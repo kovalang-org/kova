@@ -83,3 +83,54 @@ class WrittenCases(unittest.TestCase):
             row, _, message = written.run('unused', self.case, self.work, self.root)
         self.assertIn('build failed', message)
         self.assertEqual(row['status'], 'fail')
+
+    def test_target_tests_and_skips_are_accounted_for_before_the_ratchet(self):
+        output = b'1 test: 1 passed, 0 failed\n'
+        section = output + b'exit: 0\n'
+        lines = ['check', 'build', 'dev --seed=7', '--sanitize', 'dev --seed=7']
+        (self.case / 'needs.txt').write_text('targets: linux-arm64\n')
+        (self.case / 'tests.txt').write_text('\n'.join(lines))
+        (self.case / 'expected.txt').write_bytes(section + b''.join(
+            f'\ntest: {line}\n'.encode() + section for line in lines))
+        with patch('case_program.command', return_value=(0, output, b'')) as command:
+            row, actions, message = written.run('kova', self.case, self.work, self.root, 'linux-arm64')
+        self.assertEqual(row['status'], 'pass', message)
+        self.assertEqual([call.args[0][:5] for call in command.call_args_list], [
+            ['kova', 'test', '--release', '--fixes', '--target=linux-arm64'],
+            *[['kova', 'test', '--seed=7', '--target=linux-arm64', 'main.kova']] * 2])
+        self.assertEqual(row['written_static']['actions']['skipped'], 1)
+        report = self.root / 'report'
+        row['timing'] = dict(cpu_us=1, wall_us=2, actions=actions)
+        summary = ['linux-arm64 cases: 1 cases, 0 failed', *written.summary([row['written_static']], 'linux-arm64')]
+
+        def errors():
+            report.write_text(json.dumps(row) + '\n')
+            return check_cases.validate(report, {'example': self.case}, summary, 'written-static', 'linux-arm64')
+
+        self.assertEqual(errors(), [])
+        total = summary.pop(0)
+        self.assertTrue(errors())
+        summary.insert(0, total)
+        actions.pop()
+        self.assertTrue(errors())
+
+    def test_only_the_first_error_can_excuse_a_target_refusal(self):
+        gap = b"c.h:1:1: error[c-header]: 'header.h' not found\n"
+        with self.assertRaises(written.Decline):
+            written.target_refusal(1, b'warning: x\n' + gap)
+        written.target_refusal(1, b'error[type-mismatch]: x\n' + gap)
+        written.target_refusal(134, gap)
+
+    def test_target_program_strips_only_a_matching_final_emulator_note(self):
+        note = b'qemu: uncaught target signal 6 (Aborted) - core dumped\n'
+        self.fixture(('main', 'exit: 134\n'), ('main', 'exit: 143\n'))
+        with (patch.object(written.Written, 'build_program', return_value=['main']),
+              patch('case_program.command', side_effect=[(-6, b'', note), (-15, b'', note)])):
+            row, actions, message = written.run('unused', self.case, self.work, self.root, 'linux-arm64')
+        self.assertEqual(row['status'], 'fail')
+        self.assertEqual(row['written_static']['actions']['passed'], 1)
+        self.assertIn('qemu: uncaught target signal 6', message)
+        keys = [check_cases.action_key(a) for a in actions]
+        written.validate(self.case, row, False, keys, 'linux-arm64')
+        with self.assertRaises(ValueError):
+            written.validate(self.case, row, False, keys[:-1], 'linux-arm64')

@@ -1,4 +1,4 @@
-"""Host written-static pass: build each eligible run, then execute the file it produced."""
+"""Linux written-static pass: build each eligible run, then execute the file it produced."""
 
 from collections import Counter
 from functools import cached_property
@@ -67,9 +67,8 @@ def link(path):
         return 'musl'
 
 
-def runs(case, lines):
+def runs(text, lines):
     """Consume the oracle in order. Repeated identical commands can have different results."""
-    text = snapshot.runtime_snapshot(case_files.snapshot(case))
     _, sep, rest = text.partition(b'\nrun: ')
     if not sep:
         return
@@ -88,6 +87,38 @@ def runs(case, lines):
         raise ValueError('unconsumed run snapshot')
 
 
+def target_tests(case, text):
+    """Only tests whose snapshot shows execution, in fixture order (including repeats)."""
+    default, *sections = re.split(rb'(?=\ntest: )', re.split(rb'\n(?:run|library): ', text, maxsplit=1)[0])
+    if snapshot.ran_tests(default.rpartition(b'\nexit: ')[0]):
+        yield None, 'test', ['--fixes'], {}, default
+    for line in program.lines(case / 'tests.txt'):
+        header = f'\ntest: {line}\n'.encode()
+        if not sections or not sections[0].startswith(header):
+            continue
+        section = sections.pop(0)[len(header):]
+        if not snapshot.ran_tests(section.rpartition(b'\nexit: ')[0]):
+            continue
+        kind, flags, env, _ = run_cases.variant(line)
+        if kind not in ('build', 'check'):
+            yield line, kind, flags, env, None if any(f.startswith('--sanitize') for f in flags) else section
+    if sections:
+        raise ValueError('unconsumed test snapshot')
+
+
+def target_refusal(code, output):
+    if code != 1:
+        return
+    first = next((line for line in output.splitlines() if b'error[' in line), b'')
+    if (b'error[not-supported]: ' in first or b'error[target-limit]: ' in first
+            or b"error[c-header]: '" in first and first.endswith(b"' not found")):
+        raise Decline(first.decode(errors='replace'))
+
+
+def host_skipped(case, text):
+    return (case / 'host.c').is_file() and b'\nhost:\n' in text.partition(b'\nlibrary: ')[2]
+
+
 class Decline(Exception):
     pass
 
@@ -95,13 +126,15 @@ class Decline(Exception):
 # Replay diagnostics on the actual stderr (possibly a controlling terminal) before exec.
 # Exec in place: the watchdog and signal scripts already supervise this process directly.
 LAUNCH = '''import os, signal, sys
-report, path, *args = sys.argv[1:]
+report, relay, runner, path, *args = sys.argv[1:]
 if report:
     with open(report, 'rb') as f:
         sys.stderr.buffer.write(f.read())
         sys.stderr.buffer.flush()
 for sig in (signal.SIGPIPE, signal.SIGXFSZ):
     signal.signal(sig, signal.SIG_DFL)
+if relay:
+    os.execv(relay, [relay, '--internal-exec-qemu', runner, '-0', os.path.basename(path), path, *args])
 os.execv(path, [os.path.basename(path), *args])
 '''
 
@@ -115,28 +148,60 @@ class Written(run_cases.Case):
         number = sum(self.counts[key] for key in ('passed', 'failed', 'declined'))
         dest = Path(self.env['TMPDIR']) / f'written-{number}' / 'output'
         dest.mkdir(parents=True)
-        argv = [self.kova, 'build', f'--out-dir={dest}', *self.release(flags), *flags, self.target]
+        argv = [self.kova, 'build', f'--out-dir={dest}', *self.release(flags), *self.target_flags, *flags, self.target]
         code, out, err = program.command(argv, self.cwd, env)
         if code == 125:
             match = re.search(rb'^(?:.+:\d+:\d+: )?native build blocked(?: in .+)?: .+$', err, re.M)
             if match:
                 raise Decline(match[0].removeprefix(b'native build blocked: ').decode(errors='replace'))
+        if self.target_flags:
+            target_refusal(code, err)
         if code:
             raise ValueError(f'build failed ({code}): {out + err!r}')
         files = list(dest.iterdir())
         if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
             raise ValueError('expected one written executable')
-        self.counts[link(files[0])] += 1
+        relay = runner = ''
+        if self.target_flags:
+            relay, runner = self.kova, os.environ['KOVA_INTERNAL_RUNNER']
+        else:
+            self.counts[link(files[0])] += 1
         report = ''
         if err:
             report = dest.parent / 'build.stderr'
             report.write_bytes(err)
-        return [sys.executable, '-I', '-S', '-c', LAUNCH, report, files[0]]
+        return [sys.executable, '-I', '-S', '-c', LAUNCH, report, relay, runner, files[0]]
 
-    def execute(self, lane):
+    def execute_tests(self, lane, tests):
+        for line, kind, flags, env, wanted in tests:
+            if wanted is None:
+                self.counts['skipped'] += 1
+                continue
+            self.counts['failed'] += 1
+            with self.action('test_variant' if line else 'test_default', line):
+                code, out, err = self.test(kind, flags, self.env | env)
+                shown = snapshot.diagnostics(self.name, self.io_notes(out), False) + err
+                shown = re.sub(rb'^ *qemu: uncaught target signal \d+ \(.*\)(?: - core dumped)?(?:\n|\Z)',
+                               b'', shown, flags=re.M)
+                try:
+                    target_refusal(code, shown)
+                except Decline as exc:
+                    self.counts['declined'] += 1
+                    lane.setdefault('first_blocker', str(exc))
+                else:
+                    actual = shown + program.status(code)
+                    if not snapshot.matches(wanted, actual):
+                        snapshot.compare(line or 'default tests', wanted, actual)
+                    self.counts['passed'] += 1
+                self.counts['failed'] -= 1
+
+    def execute(self, lane, text, target, tests):
         self.counts = counts = lane['actions']
+        if target:
+            self.target_flags = [f'--target={target}']
+            self.execute_tests(lane, tests)
         failures = []
-        for line, flags, args, wanted in runs(self.case, self.run_lines()):
+        for line, flags, args, wanted in runs(text, self.run_lines()):
             if wanted is None:
                 counts['skipped'] += 1
                 continue
@@ -162,26 +227,30 @@ class Written(run_cases.Case):
                 counts['failed'] -= 1
         if failures:
             raise ValueError('\n'.join(failures))
+        if target and host_skipped(self.case, text):
+            counts['skipped'] += 1
 
 
 def detail(status='not-run'):
     return dict(status=status, actions=dict(passed=0, declined=0, failed=0, skipped=0, musl=0, glibc_linked=0))
 
 
-def run(kova, case, work, shared):
+def run(kova, case, work, shared, target=None):
     lane = detail()
     row = {'case': case.name, 'class': case_files.case_class(case), 'status': 'not-run', 'written_static': lane}
     actions = []
     tmp = work / 'tmp'
     tmp.mkdir()
     cc = os.environ.get('CC', '').split() or ['cc']
-    if reason := case_files.missing(case, tmp, cc):
+    if reason := case_files.missing(case, tmp, cc, target or case_files.HOST):
         return row, actions, f'skip {case.name}: {reason}, which its `needs.txt` names; expected.txt kept'
     try:
-        if b'\nrun: ' in case_files.snapshot(case):
+        text = snapshot.runtime_snapshot(case_files.snapshot(case))
+        tests = list(target_tests(case, text)) if target else []
+        if tests or b'\nrun: ' in text or (target and host_skipped(case, text)):
             env = case_files.environment(case, tmp, cc)
             case_cache.share_cache(case, tmp, shared)
-            Written(kova, case, work, env, actions).execute(lane)
+            Written(kova, case, work, env, actions).execute(lane, text, target, tests)
     except (OSError, ValueError) as exc:
         row['status'], lane['status'] = 'fail', 'failed'
         message = f'FAIL {case.name}: {exc}'
@@ -196,11 +265,16 @@ def run(kova, case, work, shared):
     return row, actions, message
 
 
-def summary(details):
+def summary(details, target=None):
     cases = Counter(d['status'] for d in details)
     totals = Counter()
     for d in details:
         totals.update(d['actions'])
+    if target:
+        return (f"{target} outcomes: {cases['passed']} passed, {cases['declined']} not yet, "
+                f"{cases['failed']} failed, {cases['not-run']} not run",
+                f"{target} runs: {totals['passed']} passed, {totals['declined']} not yet, "
+                f"{totals['failed']} failed, {totals['skipped']} not run")
     return (f"written-static cases: {cases['passed']} passed, {cases['declined']} declined, "
             f"{cases['failed']} failed, {cases['not-run']} not run",
             f"written-static actions: {totals['passed']} passed, {totals['declined']} declined, "
@@ -208,14 +282,40 @@ def summary(details):
             f"{totals['glibc_linked']} glibc-linked")
 
 
-def validate(case, row, skipped, actions):
-    expected = [] if skipped else list(runs(case, program.lines(case / 'runs.txt')))
+def validate(case, row, skipped, actions, target=None):
+    text = b'' if skipped else snapshot.runtime_snapshot(case_files.snapshot(case))
+    expected = list(runs(text, program.lines(case / 'runs.txt')))
     active = [('run', line) for line, _, _, wanted in expected if wanted is not None]
+    excluded = len(expected) - len(active)
+    if target and not skipped:
+        tests = list(target_tests(case, text))
+        selected = [('test_variant' if line else 'test_default', line)
+                    for line, _, _, _, wanted in tests if wanted is not None]
+        excluded += len(tests) - len(selected) + host_skipped(case, text)
+        active = selected + active
     lane = row['written_static']
     counts = lane['actions']
-    if (not isinstance(counts, dict) or actions != active or row['status'] != ('pass' if active else 'not-run')
-            or lane['status'] != ('passed' if active else 'not-run') or 'first_blocker' in row or 'first_blocker' in lane
-            or counts.keys() != detail()['actions'].keys() or any(type(n) is not int or n < 0 for n in counts.values())
-            or counts['passed'] != len(active) or counts['skipped'] != len(expected) - len(active)
-            or counts['failed'] or counts['declined'] or counts['musl'] + counts['glibc_linked'] != len(active)):
+    if (not isinstance(counts, dict) or counts.keys() != detail()['actions'].keys()
+            or any(type(n) is not int or n < 0 for n in counts.values())):
+        raise ValueError(f'{case.name}: invalid written counts')
+    status, result = ('pass', 'passed') if active else ('not-run', 'not-run')
+    blocked = counts['declined']
+    if target and blocked:
+        status, result = 'decline', 'declined'
+        why = row.get('first_blocker')
+        if not isinstance(why, str) or not why or why != lane.get('first_blocker'):
+            raise ValueError(f'{case.name}: missing or inconsistent target refusal')
+    elif blocked or 'first_blocker' in row or 'first_blocker' in lane:
+        raise ValueError(f'{case.name}: unexpected refusal')
+    # A failed action can stop the case early, but must still appear in order.
+    failed = counts['failed']
+    if target and failed:
+        status, result = 'fail', 'failed'
+        active = active[:len(actions)]
+        excluded = min(excluded, counts['skipped'])
+    # A declined producer can leave a later action without its scratch input.
+    extra = counts['skipped'] - excluded
+    if (actions != active or row['status'] != status or lane['status'] != result or (failed and not target)
+            or extra < 0 or (extra and not blocked) or counts['passed'] + blocked + failed + extra != len(active)
+            or counts['musl'] + counts['glibc_linked'] != (0 if target else len(active))):
         raise ValueError(f'{case.name}: wrong written actions or status')

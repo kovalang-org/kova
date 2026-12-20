@@ -112,7 +112,7 @@ def action_key(action):
     return kind, action.get('variant')
 
 
-def validate(report, paths, lines, mode='check'):
+def validate(report, paths, lines, mode='check', target=None):
     """Judge against the selection before staging, not the runner's discovery or its total."""
     try:
         if not paths or not report.read_bytes().endswith(b'\n'):
@@ -120,10 +120,15 @@ def validate(report, paths, lines, mode='check'):
         rows = chunks.case_rows(report, paths)
         route = '' if mode == 'ordinary' else mode
         skips = verdicts.target_skips(lines)
-        failures = verdicts.cases(lines, route, len(paths)) + chunks.check_rows(rows, route, skips)
+        # Only the target ratchet can decide whether a decline or failure is a regression.
+        failed = sum(row['status'] == 'fail' for row in rows.values()) if target else 0
+        failures = verdicts.cases(lines, target or route, len(paths), failed)
+        if not target:
+            failures += chunks.check_rows(rows, route, skips)
         targets = set()
         for name, case in paths.items():
-            if any(case_files.target_skip(line) for line in case_files.needs(case) if line.startswith('targets:')):
+            if any(case_files.target_skip(line, target or case_files.HOST) for line in case_files.needs(case)
+                   if line.startswith('targets:')):
                 targets.add(name)
             skipped = name in targets or (mode == 'check' and (case / 'internals.txt').is_file())
             if not skipped and mode in ('checked-heap', 'sanitized-runtime'):
@@ -137,14 +142,14 @@ def validate(report, paths, lines, mode='check'):
             if not within_budget(row['timing']):
                 failures.append(f'{name}: invalid case timing or case over budget')
             if mode == 'written-static':
-                written_cases.validate(case, row, skipped, [action_key(a) for a in actions])
+                written_cases.validate(case, row, skipped, [action_key(a) for a in actions], target)
                 continue
             expected = [('check', None)] if mode == 'check' else run_cases.expected_actions(case, mode)
             if (row['status'] != ('not-run' if skipped else 'pass')
                     or [action_key(a) for a in actions] != ([] if skipped else list(expected))):
                 failures.append(f'{name}: wrong {mode} actions or status')
         if mode == 'written-static':
-            for total in written_cases.summary([row['written_static'] for row in rows.values()]):
+            for total in written_cases.summary([row['written_static'] for row in rows.values()], target):
                 if total not in lines:
                     failures.append('expected ' + total)
         if skips != targets:
@@ -162,7 +167,10 @@ def main():
     parser.add_argument('--mode', required=True, choices=['check', 'ordinary', 'checked-heap', 'sanitized-runtime', 'written-static'])
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--filter')
+    parser.add_argument('--target', choices=['linux-arm64'])
     args = parser.parse_args()
+    if args.target and (args.mode != 'written-static' or not os.environ.get('KOVA_INTERNAL_RUNNER')):
+        parser.error('--target needs written-static and KOVA_INTERNAL_RUNNER')
     if args.jobs < 1:
         parser.error('need at least one job')
     for key in ('KOVA_CASE_TRACE', 'KOVA_INTERNAL_STD_PREFIX_DIFF', 'KOVA_INTERNAL_CHECK_CACHE',
@@ -195,7 +203,7 @@ def main():
             if args.mode == 'check':
                 return check(kova, case, work)
             if written:
-                return written_cases.run(kova, case, work, shared)
+                return written_cases.run(kova, case, work, shared, args.target)
             return run_cases.execute(kova, case, work, shared, args.mode)
 
         for case, result in case_watch.guarded(args.jobs, cases, run):
@@ -215,10 +223,10 @@ def main():
     if skipped:
         print(f'cases: {skipped} case(s) skipped for missing prerequisites, named above')
     scope = f'{len(names)} of {len(paths)} cases (filter: {args.filter})' if args.filter else f'{len(names)} cases'
-    prefix = '' if args.mode == 'ordinary' else args.mode + ' '
+    prefix = '' if args.mode == 'ordinary' else (args.target or args.mode) + ' '
     print(f'{prefix}cases: {scope}, {failed} failed')
     if written:
-        print(*written_cases.summary(details), sep='\n')
+        print(*written_cases.summary(details, args.target), sep='\n')
     return int(bool(failed))
 
 

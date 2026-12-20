@@ -176,6 +176,7 @@ ROUTES = (
     # The case runner's own checks: its check mode over a sample of every subject too.
     Route('case runner', r'src/cases(?:/|\.zig$)|tools/gate/(?:check_cases|run_cases|written_cases|case_cache|case_runtime|case_program|case_snapshot|case_files|case_watch)\.py$',
           fast=frozenset({'check sample'})),
+    Route('written runner', r'tools/gate/(?:written_cases|case_program)\.py$', fast=frozenset({'linux-arm64'})),
     # Build the compiler, then test the edited modules (fast_plan's kova_steps).
     Route('compiler package', r'compiler/', fast=frozenset({'compiler-tests'})),
     Route('compiler implementation', r'compiler/(?:src/|cmd/|c\.h$|kova\.toml$|.*\.kova$)',
@@ -876,7 +877,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             targets[target] = sorted((touched | select(paths, filters)) & paths.keys())
     targets = {target: names for target, names in targets.items() if names != []}
     python_cases = python_check and not update
-    zig_runner = zig_check or targets or (cases and not python_cases)
+    zig_runner = zig_check or (targets and not python_check) or (cases and not python_cases)
     needs_build = scoped_paths if only in SUPPLEMENTAL else (
         cases or targets or 'api' in extra or zig_check or wants_fuzz)
     if only == 'std-check':
@@ -1092,11 +1093,13 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             if names is not None and not where.exists():
                 stage_cases(case_paths(ROOT), where, names)
 
-        add(target, why, [*queued('cases'), 'env', f'{target_runner}={TARGETS[target]}', 'zig-out/bin/cases',
+        runner = [sys.executable, '-B', CHECK_RUNNER] if python_check else ['zig-out/bin/cases']
+        add(target, why, [*queued('cases'), *runner,
                           target_compiler, str(where), '--mode=written-static', f'--target={target}',
                           f'--jobs={CASE_JOBS}', f'--report={report}'],
-            passing=(0, 1), prepare=stage,
-            validate=partial(target_verdict, target, report, update, names, missing_cross_c_tools()))
+            passing=(0, 1), prepare=stage, env={target_runner: TARGETS[target]},
+            validate=partial(target_verdict, target, report, update, names, missing_cross_c_tools(),
+                             python_runner=python_check))
     if 'api' in extra:
         def current_api():
             return check_api(Path(dev), verify_switch.runtime(ROOT, scratch / 'bootstrap/reference'))
@@ -1286,13 +1289,19 @@ def supplemental_verdict(mode, report, paths, lines):
     return case_verdict(lines, mode, len(paths)) + check_rows(rows, mode, target_skips(lines))
 
 
-def target_verdict(target, report, record, names, missing, lines, qemu=True):
+def target_verdict(target, report, record, names, missing, lines, qemu=True, python_runner=False):
     """A target lane's verdict, under qemu-user (else on the target's machine, `qemu` false), against its ratchet
     (target_cases.py) over the cases it ran, `names` (None: every case); with `record`, its new passes are written
     down. `missing`: the tools to build a program with C for the target this host lacks; a case refused for one is
     not run, and says so. The judgement's lines go to the step's log; its failures fail the step."""
     if not report.is_file():
         return [f'{target}: the case runner wrote no report']
+    if python_runner:
+        import check_cases
+        paths = case_paths(ROOT)
+        selected = paths if names is None else {name: paths[name] for name in names}
+        if errors := check_cases.validate(report, selected, lines, 'written-static', target):
+            return errors
     judged = io.StringIO()
     failed = target_check(target, report, qemu=qemu, record=record, scope=names, missing=missing, out=judged)
     lines = judged.getvalue().splitlines()

@@ -61,18 +61,18 @@ def needs(case):
                 yield line
 
 
-def target_skip(line):
+def target_skip(line, target=HOST):
     names = line.removeprefix('targets:').strip()
     if not names or set(names.split()) - TARGETS:
         raise ValueError(f'invalid targets: {names}')
-    if HOST not in names.split():
-        return f'the build is for `{HOST}`, not `{names}`'
+    if target not in names.split():
+        return f'the build is for `{target}`, not `{names}`'
 
 
-def missing(case, tmp, cc):
+def missing(case, tmp, cc, target=HOST):
     for line in needs(case):
         if line.startswith('targets:'):
-            if reason := target_skip(line):
+            if reason := target_skip(line, target):
                 return reason
         elif line.startswith('cpu:'):
             flags = next((s.split(':')[1].split() for s in Path('/proc/cpuinfo').read_text().splitlines()

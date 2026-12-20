@@ -241,6 +241,9 @@ def program(case, cwd, line, flags, args, *, build=None):
     if -code in hard or (not build and code - 128 in hard and shown.endswith(b'\nnative program crashed\n')):
         raise ValueError('native program crashed')
     if build:
+        if case.target_flags and (code < 0 or code > 128):
+            number = -code if code < 0 else code - 128
+            shown = re.sub(rb'qemu: uncaught target signal %d \([^\n]*\n\Z' % number, b'', shown)
         if code < 0:
             # A supervisor re-raises the first scripted signal on abnormal exit.
             # A signal from the program itself instead becomes a shell status.

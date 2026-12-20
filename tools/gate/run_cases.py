@@ -84,6 +84,8 @@ def expected_actions(case, mode):
 
 
 class Case:
+    target_flags = ()
+
     def __init__(self, kova, case, work, env, actions, mode='ordinary'):
         self.mode = mode
         self.kova, self.case, self.work = kova, case, work
@@ -150,7 +152,7 @@ class Case:
             return program.command([self.kova, 'check', *self.release([]), *flags, *target], self.copy, env)
         release = [] if kind == 'dev' else self.release(flags)
         runtime = self.runtime(flags)
-        argv = [self.kova, 'test', *release, *runtime, *self.internals, *flags, *target]
+        argv = [self.kova, 'test', *release, *runtime, *self.internals, *flags, *self.target_flags, *target]
         times = self.work / f'fix-{len(self.actions)}'
         if '--fixes' in flags:
             argv.insert(-1, f'--internal-fix-times={times}')
@@ -162,6 +164,7 @@ class Case:
         prefix = '\n    replay: '
         # A replay names the injected sanitizer, but not the internal heap flag.
         extra = ' ' + SANITIZE if SANITIZE in runtime else ''
+        extra += ''.join(' ' + f for f in self.target_flags)
         launcher = f'{prefix}{quoted(str(self.kova))} test{mode}{extra} '
         out = out.replace(launcher.encode(), f'{prefix}<kova> test{mode} '.encode())
         return code, out, err

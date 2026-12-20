@@ -747,6 +747,18 @@ class Fast(unittest.TestCase):
         self.assertIn('<scratch>/bootstrap/target/bin/kova', planned['cases'].argv)
         self.assertIn('build', planned['cases'].after)
 
+    def test_mixed_edits_need_the_cross_install_but_not_the_installed_runner(self):
+        changed = Diff(('compiler/src/checker/engine_moves.kova', 'tests/cases/programs/hello/runs.txt'))
+        with patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'):
+            planned, _ = steps(changed, development=True)
+        self.assertIn('install', planned['build'].argv)
+        self.assertNotIn('cases-runner', planned['build'].argv)
+        arm = planned['linux-arm64']
+        self.assertIn('build', arm.after)
+        self.assertIn(t.CHECK_RUNNER, arm.argv)
+        self.assertIn('<scratch>/bootstrap/target/bin/kova', arm.argv)
+        self.assertEqual(arm.env, {'KOVA_INTERNAL_RUNNER': 'qemu-aarch64-static'})
+
     def test_focused_host_commands_do_not_inherit_other_checks_reference_tools(self):
         changed = Diff(('lib/std/ascii/ascii.kova', 'compiler/src/native_link.kova',
                         'tests/probes/static-io/probe.sh'))
@@ -784,7 +796,7 @@ class Fast(unittest.TestCase):
                 codegen = Diff(('src/core/a.zig', 'tests/cases/programs/touched/main.kova'))
                 planned, notes = steps(codegen, filters=['oth'], scratch=root)
                 step = planned['linux-arm64']
-                self.assertEqual(step.argv[3:5], ['env', 'KOVA_INTERNAL_RUNNER=qemu-aarch64-static'])
+                self.assertEqual(step.env, {'KOVA_INTERNAL_RUNNER': 'qemu-aarch64-static'})
                 self.assertIn('--target=linux-arm64', step.argv)
                 # The touched cases and those --filter adds; the rest is main's.
                 self.assertTrue(step.why.endswith(': other, touched'), step.why)
@@ -1119,7 +1131,7 @@ class Fast(unittest.TestCase):
             '  step py-tools: -m unittest test_arm64_encodings test_c_abi_tables (Zig edit: arm64 assembler and C ABI tables)',
             '  step build: zig build install cases-runner (kova and the case runner for the checks below)',
             "  step cases: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/ordinary-cases' --mode=ordinary --jobs=3 '--report=<scratch>/cases.jsonl' (cases: hello)",
-            "  step linux-arm64: env KOVA_INTERNAL_RUNNER=qemu-aarch64-static zig-out/bin/cases "
+            "  step linux-arm64: tools/gate/check_cases.py "
             "'<scratch>/bootstrap/target/bin/kova' '<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 "
             "'--report=<scratch>/linux-arm64.jsonl' (code generation or std (src/opt/a.zig): hello)",
             '  prerequisite bootstrap: verified Kova seed → development compiler',
