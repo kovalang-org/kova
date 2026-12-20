@@ -116,6 +116,7 @@ class NativeDecline(ValueError):
 
 class Case:
     target_flags = ()
+    emulated = False
 
     def __init__(self, kova, case, work, env, actions, mode='ordinary'):
         self.mode = mode
@@ -149,6 +150,13 @@ class Case:
 
     def runtime(self, flags):
         return injected(self.mode, flags)
+
+    def run_hosts(self):
+        actual = bytearray()
+        for flag in hosts(self.case):
+            with self.action('host', None if flag == '--sanitize' else flag):
+                actual.extend(program.host(self, self.cwd, flag))
+        return bytes(actual)
 
     def release(self, flags):
         return [] if self.dev or '--release' in flags else ['--release']
@@ -197,7 +205,8 @@ class Case:
         prefix = '\n    replay: '
         # A replay names the injected sanitizer, but not the internal heap flag.
         extra = ' ' + SANITIZE if SANITIZE in runtime else ''
-        extra += ''.join(' ' + f for f in self.target_flags)
+        if self.emulated:  # A replay names only a target other than the host.
+            extra += ''.join(' ' + f for f in self.target_flags)
         launcher = f'{prefix}{quoted(str(self.kova))} test{mode}{extra} '
         out = out.replace(launcher.encode(), f'{prefix}<kova> test{mode} '.encode())
         return code, out, err
@@ -343,9 +352,7 @@ class Case:
                 with self.action('run', line):
                     actual.extend(f'\nrun: {line}\n'.encode() + program.program(self, self.cwd, line, flags, args))
             if ordinary:
-                for flag in hosts(self.case):
-                    with self.action('host', None if flag == '--sanitize' else flag):
-                        actual.extend(program.host(self, self.cwd, flag))
+                actual.extend(self.run_hosts())
             elif (self.case / 'host.c').is_file():
                 _, marker, host = wanted.partition(b'\nlibrary: ')
                 actual.extend(marker + host)

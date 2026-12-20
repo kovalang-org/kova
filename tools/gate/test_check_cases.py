@@ -220,3 +220,24 @@ class CheckCases(unittest.TestCase):
         self.assertEqual(row['status'], 'fail')
         self.assertEqual(len(actions), 1)
         self.assertIn('rewrote', message)
+
+    def test_native_written_requires_direct_guarded_execution(self):
+        target = 'linux-arm64'
+        argv = ['check_cases.py', str(self.expected), str(self.root), '--mode=written-static',
+                '--target=' + target, f'--report={self.report}']
+        with (patch.object(case_files, 'HOST', target), patch.dict('os.environ', clear=True),
+              patch('sys.argv', argv), patch('sys.stderr'), patch('sys.stdout'),
+              patch.object(check_cases.resource, 'setrlimit'), patch('case_cache.warm', return_value=self.root),
+              patch('case_watch.guarded', return_value=[(self.case, None)]) as watch):
+            with patch.dict('os.environ', KOVA_INTERNAL_RUNNER='qemu'), self.assertRaises(SystemExit):
+                check_cases.main()
+            with patch('sys.argv', argv + ['--native-only', 'example', 'exclude']), self.assertRaises(SystemExit):
+                check_cases.main()
+            with patch.object(case_files, 'HOST', 'linux-x86_64'), self.assertRaises(SystemExit):
+                check_cases.main()
+            watch.assert_not_called()
+            self.assertEqual(check_cases.main(), 1)
+            watch.assert_called_once()
+        # A hung worker or one leaving a child behind returns no timing receipt.
+        self.assertTrue(check_cases.validate(self.report, {'example': self.case},
+                                             ['linux-arm64 cases: 1 cases, 1 failed'], 'written-static', target))

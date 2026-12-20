@@ -67,7 +67,7 @@ def link(path):
         return 'musl'
 
 
-def runs(text, lines):
+def runs(text, lines, native=False):
     """Consume the oracle in order. Repeated identical commands can have different results."""
     _, sep, rest = text.partition(b'\nrun: ')
     if not sep:
@@ -80,14 +80,14 @@ def runs(text, lines):
         end = remaining.find(b'\nrun: ', 1)
         section, remaining = (remaining, b'') if end < 0 else (remaining[:end], remaining[end:])
         flags, args = program.run_args(line)
-        sanitized = any(flag.startswith('--sanitize') for flag in flags)
+        sanitized = not native and any(flag.startswith('--sanitize') for flag in flags)
         missing = list(map(program.plain, args[-2:])) == ['>', '/dev/full'] and not Path('/dev/full').exists()
         yield line, flags, args, None if sanitized or missing or snapshot.rejected_run(section) else section[len(header):]
     if remaining:
         raise ValueError('unconsumed run snapshot')
 
 
-def target_tests(case, text):
+def target_tests(case, text, native=False):
     """Only tests whose snapshot shows execution, in fixture order (including repeats)."""
     default, *sections = re.split(rb'(?=\ntest: )', re.split(rb'\n(?:run|library): ', text, maxsplit=1)[0])
     if snapshot.ran_tests(default.rpartition(b'\nexit: ')[0]):
@@ -101,7 +101,8 @@ def target_tests(case, text):
             continue
         kind, flags, env, _ = run_cases.variant(line)
         if kind not in ('build', 'check'):
-            yield line, kind, flags, env, None if any(f.startswith('--sanitize') for f in flags) else section
+            sanitized = any(f.startswith('--sanitize') for f in flags)
+            yield line, kind, flags, env, None if sanitized and not native else section
     if sections:
         raise ValueError('unconsumed test snapshot')
 
@@ -115,7 +116,7 @@ def target_refusal(code, output):
         raise Decline(first.decode(errors='replace'))
 
 
-def host_skipped(case, text):
+def has_hosts(case, text):
     return (case / 'host.c').is_file() and b'\nhost:\n' in text.partition(b'\nlibrary: ')[2]
 
 
@@ -162,9 +163,9 @@ class Written(run_cases.Case):
         if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
             raise ValueError('expected one written executable')
         relay = runner = ''
-        if self.target_flags:
+        if self.emulated:
             relay, runner = self.kova, os.environ['KOVA_INTERNAL_RUNNER']
-        else:
+        elif not self.target_flags:
             self.counts[link(files[0])] += 1
         report = ''
         if err:
@@ -181,8 +182,9 @@ class Written(run_cases.Case):
             with self.action('test_variant' if line else 'test_default', line):
                 code, out, err = self.test(kind, flags, self.env | env)
                 shown = snapshot.diagnostics(self.name, self.io_notes(out), False) + err
-                shown = re.sub(rb'^ *qemu: uncaught target signal \d+ \(.*\)(?: - core dumped)?(?:\n|\Z)',
-                               b'', shown, flags=re.M)
+                if self.emulated:
+                    shown = re.sub(rb'^ *qemu: uncaught target signal \d+ \(.*\)(?: - core dumped)?(?:\n|\Z)',
+                                   b'', shown, flags=re.M)
                 try:
                     target_refusal(code, shown)
                 except Decline as exc:
@@ -196,12 +198,15 @@ class Written(run_cases.Case):
                 self.counts['failed'] -= 1
 
     def execute(self, lane, text, target, tests):
+        native = target == case_files.HOST
+        self.emulated = bool(target and not native)
         self.counts = counts = lane['actions']
         if target:
             self.target_flags = [f'--target={target}']
             self.execute_tests(lane, tests)
         failures = []
-        for line, flags, args, wanted in runs(text, self.run_lines()):
+        declined_run = False
+        for line, flags, args, wanted in runs(text, self.run_lines(), native):
             if wanted is None:
                 counts['skipped'] += 1
                 continue
@@ -212,11 +217,12 @@ class Written(run_cases.Case):
                     if not snapshot.matches(wanted, actual):
                         snapshot.compare(line, wanted, actual)
                 except Decline as exc:
+                    declined_run = True
                     counts['declined'] += 1
                     lane.setdefault('first_blocker', str(exc))
                 except program.MissingInput as exc:
                     # A declined producer cannot supply its scratch input to a later action.
-                    if not counts['declined'] or not Path(exc.filename).is_relative_to(self.env['TMPDIR']):
+                    if not declined_run or not Path(exc.filename).is_relative_to(self.env['TMPDIR']):
                         raise
                     counts['skipped'] += 1
                 except ValueError as exc:
@@ -227,8 +233,23 @@ class Written(run_cases.Case):
                 counts['failed'] -= 1
         if failures:
             raise ValueError('\n'.join(failures))
-        if target and host_skipped(self.case, text):
-            counts['skipped'] += 1
+        if target and has_hosts(self.case, text):
+            if self.emulated:
+                counts['skipped'] += 1
+                return
+            # Each host is timed, but the library snapshot has one outcome.
+            counts['failed'] += 1
+            try:
+                actual = self.run_hosts()
+            except run_cases.NativeDecline as exc:
+                counts['declined'] += 1
+                lane.setdefault('first_blocker', exc.blocker)
+            else:
+                wanted = text[text.index(b'\nlibrary: '):]
+                if not snapshot.matches(wanted, actual):
+                    snapshot.compare('C hosts', wanted, actual)
+                counts['passed'] += 1
+            counts['failed'] -= 1
 
 
 def detail(status='not-run'):
@@ -248,8 +269,8 @@ def run(kova, case, work, shared, target=None, native_notice=None):
         return row, actions, f'skip {case.name}: {reason}, which its `needs.txt` names; expected.txt kept'
     try:
         text = snapshot.runtime_snapshot(case_files.snapshot(case))
-        tests = list(target_tests(case, text)) if target else []
-        if tests or b'\nrun: ' in text or (target and host_skipped(case, text)):
+        tests = list(target_tests(case, text, target == case_files.HOST)) if target else []
+        if tests or b'\nrun: ' in text or (target and has_hosts(case, text)):
             env = case_files.environment(case, tmp, cc)
             case_cache.share_cache(case, tmp, shared)
             Written(kova, case, work, env, actions).execute(lane, text, target, tests)
@@ -286,21 +307,28 @@ def summary(details, target=None):
 
 def validate(case, row, skipped, actions, target=None):
     text = b'' if skipped else snapshot.runtime_snapshot(case_files.snapshot(case))
-    expected = list(runs(text, program.lines(case / 'runs.txt')))
+    native = target == case_files.HOST
+    expected = list(runs(text, program.lines(case / 'runs.txt'), native))
     active = [('run', line) for line, _, _, wanted in expected if wanted is not None]
     excluded = len(expected) - len(active)
+    host_variants = []
     if target and not skipped:
-        tests = list(target_tests(case, text))
+        tests = list(target_tests(case, text, native))
         selected = [('test_variant' if line else 'test_default', line)
                     for line, _, _, _, wanted in tests if wanted is not None]
-        excluded += len(tests) - len(selected) + host_skipped(case, text)
+        excluded += len(tests) - len(selected)
         active = selected + active
+        if has_hosts(case, text):
+            if native:
+                host_variants = [('host', None if flag == '--sanitize' else flag) for flag in run_cases.hosts(case)]
+            else:
+                excluded += 1
     lane = row['written_static']
     counts = lane['actions']
     if (not isinstance(counts, dict) or counts.keys() != detail()['actions'].keys()
             or any(type(n) is not int or n < 0 for n in counts.values())):
         raise ValueError(f'{case.name}: invalid written counts')
-    status, result = ('pass', 'passed') if active else ('not-run', 'not-run')
+    status, result = ('pass', 'passed') if active or host_variants else ('not-run', 'not-run')
     blocked = counts['declined']
     if target and blocked:
         status, result = 'decline', 'declined'
@@ -313,11 +341,14 @@ def validate(case, row, skipped, actions, target=None):
     failed = counts['failed']
     if target and failed:
         status, result = 'fail', 'failed'
-        active = active[:len(actions)]
-        excluded = min(excluded, counts['skipped'])
+        if not native:
+            active = active[:len(actions)]
+            excluded = min(excluded, counts['skipped'])
     # A declined producer can leave a later action without its scratch input.
     extra = counts['skipped'] - excluded
-    if (actions != active or row['status'] != status or lane['status'] != result or (failed and not target)
-            or extra < 0 or (extra and not blocked) or counts['passed'] + blocked + failed + extra != len(active)
+    outcomes = len(active) + bool(host_variants)
+    if (actions != active + host_variants or row['status'] != status or lane['status'] != result
+            or (failed and not target) or extra < 0 or (extra and not blocked)
+            or counts['passed'] + blocked + failed + extra != outcomes
             or counts['musl'] + counts['glibc_linked'] != (0 if target else len(active))):
         raise ValueError(f'{case.name}: wrong written actions or status')

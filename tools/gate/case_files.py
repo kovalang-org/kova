@@ -1,13 +1,14 @@
-"""Linux x86-64 case targets, prerequisites and local fixture dependencies."""
+"""Linux case targets, prerequisites and local fixture dependencies."""
 
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
 
 
-HOST = 'linux-x86_64'
+HOST = 'linux-arm64' if platform.machine() in ('arm64', 'aarch64') else 'linux-x86_64'
 TARGETS = {f'{system}-{arch}' for system in ('linux', 'macos', 'windows') for arch in ('x86_64', 'arm64')}
 
 

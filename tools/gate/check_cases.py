@@ -1,4 +1,4 @@
-"""Case runner on Linux x86-64."""
+"""Linux case runner."""
 
 import argparse
 from dataclasses import dataclass
@@ -304,8 +304,14 @@ def main():
     native_only = dict(args.native_only)
     if args.update and args.mode != 'ordinary':
         parser.error('--update requires ordinary mode')
-    if args.target and (args.mode != 'written-static' or not os.environ.get('KOVA_INTERNAL_RUNNER')):
-        parser.error('--target needs written-static and KOVA_INTERNAL_RUNNER')
+    if args.target:
+        if args.mode != 'written-static':
+            parser.error('--target needs written-static')
+        if args.target == case_files.HOST:
+            if args.native_only or 'KOVA_INTERNAL_RUNNER' in os.environ:
+                parser.error('native target does not take a runner or exclusions')
+        elif not os.environ.get('KOVA_INTERNAL_RUNNER'):
+            parser.error('cross target needs KOVA_INTERNAL_RUNNER')
     if args.jobs < 1:
         parser.error('need at least one job')
     cache = None
@@ -351,7 +357,9 @@ def main():
         details = []
         if args.mode != 'check':
             resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
-        shared = case_cache.warm(kova, cases, Path(scratch), args.mode)
+        # Native targets also build the ordinary sanitizer and C host variants.
+        warm_mode = 'ordinary' if args.target == case_files.HOST else args.mode
+        shared = case_cache.warm(kova, cases, Path(scratch), warm_mode)
 
         run = Run(kova, shared, args.mode, cache, args.target, native_only, args.update)
         for case, result in case_watch.guarded(args.jobs, cases, run):

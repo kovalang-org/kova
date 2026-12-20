@@ -14,7 +14,7 @@ lanes do; tools/gate/workflow.py's archive-setup prepares the runner):
 
 - x86-64 Linux: the Python runner's ordinary pass of every case, judged as `main`'s case lanes judge it: each
   case passes, or doesn't run because its `needs.txt` names other targets.
-- arm64 Linux and macOS: build the runner with Zig for the first pass of the platform's target lane
+- arm64: run the first pass of the platform's target lane with Python on Linux and a Zig runner on macOS
   (tools/target_cases.py's NATIVE), judged against its ratchet; new passes are noted, not failed.
 
 Then it prints the pass's wall and CPU time. `--filter` runs only the cases whose name contains one of its words.
@@ -68,8 +68,8 @@ def identity(archive, kova):
             f'kova-runtime sha256={tree.hexdigest()}')
 
 
-def unpack(archive, scratch):
-    top = 'kova-linux-x86_64'
+def unpack(archive, scratch, platform):
+    top = f'kova-{platform}'
     with tarfile.open(archive, 'r:gz') as packed:
         for member in packed:
             if not (member.isfile() or member.isdir()) or member.name.split('/')[0] != top:
@@ -84,7 +84,7 @@ def log_runner(runner, identity):
     print(f'release cases: {platform} revision={revision} runner={runner} {identity}', flush=True)
 
 
-def ordinary(archive, kova, scratch, paths, jobs, report):
+def linux(archive, kova, scratch, paths, jobs, report, case_pass):
     import check_cases
 
     before = identity(archive, kova)
@@ -93,13 +93,17 @@ def ordinary(archive, kova, scratch, paths, jobs, report):
     cases = scratch / 'cases'
     chunks.stage_cases(paths, cases, paths)
     env = {k: v for k, v in os.environ.items() if k != 'KOVA' and not k.startswith('KOVA_')}
+    flags = case_pass.flags if case_pass else ('--mode=ordinary',)
     status, lines = run([*target_cases.DELEGATED, sys.executable, chunks.PYTHON_RUNNER, kova, cases,
-                         '--mode=ordinary', f'--jobs={jobs}', f'--report={report}'], env=env)
-    problems = check_cases.validate(report, paths, lines, mode='ordinary')
-    if status:
+                         *flags, f'--jobs={jobs}', f'--report={report}'], env=env)
+    problems = check_cases.validate(report, paths, lines, mode='written-static' if case_pass else 'ordinary',
+                                    target=case_pass.ratchet if case_pass else None)
+    if status not in ((0, 1, 125) if case_pass else (0,)):
         problems.append(f'the case runner exited {status}')
     if identity(archive, kova) != before:
         problems.append('archive, compiler or runtime changed during cases')
+    if not problems and case_pass and target_cases.check(case_pass.ratchet, report, new_ok=True, scope=paths):
+        problems.append('native target ratchet failed')
     return problems
 
 
@@ -127,7 +131,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='kova-release-cases-') as scratch:
         scratch = Path(scratch)
         report = args.report.absolute() if args.report else scratch / 'report.jsonl'
-        if case_pass:
+        if platform == 'macos-arm64':
             log_runner('zig', f'archive sha256={verdicts.compiler_digest(args.archive)}')
             subprocess.run(['tar', 'xzf', args.archive.resolve(), '-C', scratch], check=True)
             kova = next(scratch.glob('kova-*/kova'), None)
@@ -138,12 +142,12 @@ def main():
                            cwd=ROOT, check=True)
         else:
             try:
-                kova = unpack(args.archive, scratch)
+                kova = unpack(args.archive, scratch, platform)
             except (OSError, ValueError, tarfile.TarError) as exc:
                 print(f'FAIL: {exc}')
                 return 1
         start, cpu = time.monotonic(), children_cpu()
-        if case_pass:
+        if platform == 'macos-arm64':
             status, lines = run([*target_cases.DELEGATED, scratch / 'runner/bin/cases', kova, target_cases.CASES,
                                  *case_pass.flags,
                                  *([f'--filter={",".join(args.filter)}'] if args.filter else []),
@@ -169,7 +173,7 @@ def main():
         else:
             try:
                 selected = {name: paths[name] for name in names}
-                problems = ordinary(args.archive, kova, scratch, selected, args.jobs, report)
+                problems = linux(args.archive, kova, scratch, selected, args.jobs, report, case_pass)
             except (OSError, ValueError) as exc:
                 problems = [str(exc)]
             for line in problems:

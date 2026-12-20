@@ -13,6 +13,7 @@ import written_cases as written
 
 class WrittenCases(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(written.case_files, 'HOST', 'linux-x86_64'))
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.case = self.root / 'example'
         self.case.mkdir()
@@ -153,3 +154,76 @@ class WrittenCases(unittest.TestCase):
         written.validate(self.case, row, False, keys, 'linux-arm64')
         with self.assertRaises(ValueError):
             written.validate(self.case, row, False, keys[:-1], 'linux-arm64')
+
+    def test_native_target_keeps_repeats_sanitizers_and_each_host(self):
+        target = 'linux-arm64'
+        flags = ['--sanitize', '--sanitize=thread']
+        output = b'1 test: 1 passed, 0 failed\n'
+        section = output + b'exit: 0\n'
+        hosts = [b'\nlibrary: a\nhost:\nexit: 0\n', b'\nlibrary: b\nhost:\nexit: 0\n']
+        (self.case / 'host.c').touch()
+        (self.case / 'host.txt').write_text('\n'.join(flags))
+        (self.case / 'tests.txt').write_text('--sanitize\n--sanitize\n')
+        (self.case / 'runs.txt').write_text('--sanitize=thread main\n' * 2)
+        (self.case / 'expected.txt').write_bytes(
+            section + (b'\ntest: --sanitize\n' + section) * 2
+            + b'\nrun: --sanitize=thread main\nexit: 143\n' * 2 + b''.join(hosts))
+
+        def command(argv, cwd, env, **kwargs):
+            if argv[0] == 'kova':
+                self.assertIn('--target=linux-arm64', argv)
+                if argv[1] == 'test':
+                    return 0, output, b''
+                self.assertIn('--sanitize=thread', argv)
+                (Path(argv[2].removeprefix('--out-dir=')) / 'main').touch()
+                return 0, b'', b''
+            self.assertEqual(argv[-3:-1], ['', ''])  # No relay or runner; no x86 ELF check.
+            return -signal.SIGTERM, b'', b''
+
+        with (patch.object(written.case_files, 'HOST', target), patch('case_program.command', command),
+              patch('case_program.host', side_effect=hosts) as host):
+            row, actions, message = written.run('kova', self.case, self.work, self.root, target)
+            self.assertEqual(row['status'], 'pass', message)
+            self.assertEqual(row['written_static']['actions']['passed'], 6)
+            self.assertEqual([call.args[-1] for call in host.call_args_list], flags)
+            keys = [check_cases.action_key(a) for a in actions]
+            self.assertEqual(keys, [('test_default', None)] + [('test_variant', '--sanitize')] * 2
+                             + [('run', '--sanitize=thread main')] * 2 + [('host', None), ('host', flags[1])])
+            written.validate(self.case, row, False, keys, target)
+            for i in range(len(keys)):
+                with self.assertRaises(ValueError):
+                    written.validate(self.case, row, False, keys[:i] + keys[i + 1:], target)
+
+    def test_native_replay_omits_the_host_target(self):
+        output = b'FAIL  example\n    replay: /bin/kova test --release main.kova\n1 test: 0 passed, 1 failed\n'
+        (self.case / 'expected.txt').write_bytes(output.replace(b'/bin/kova', b'<kova>') + b'exit: 1\n')
+        with (patch.object(written.case_files, 'HOST', 'linux-arm64'),
+              patch('case_program.command', return_value=(1, output, b''))):
+            row, _, message = written.run('/bin/kova', self.case, self.work, self.root, 'linux-arm64')
+        self.assertEqual(row['status'], 'pass', message)
+
+    def test_declined_test_cannot_excuse_a_missing_run_input(self):
+        self.fixture(('consumer < $TMPDIR/missing', 'exit: 0\n'))
+        expected = self.case / 'expected.txt'
+        expected.write_bytes(b'1 test: 1 passed, 0 failed\n' + expected.read_bytes())
+        with (patch.object(written.case_files, 'HOST', 'linux-arm64'),
+              patch('case_program.command', return_value=(1, b'', b'error[target-limit]: unsupported\n'))):
+            row, _, message = written.run('kova', self.case, self.work, self.root, 'linux-arm64')
+        self.assertEqual(row['status'], 'fail', message)
+        self.assertEqual(row['first_blocker'], 'error[target-limit]: unsupported')
+        self.assertIn('missing', message)
+
+    def test_cross_target_uses_relay(self):
+        self.fixture(('main', 'exit: 0\n'))
+
+        def command(argv, cwd, env, **kwargs):
+            if argv[0] == 'kova':
+                (Path(argv[2].removeprefix('--out-dir=')) / 'main').touch()
+            else:
+                self.assertEqual(argv[-3:-1], ['kova', 'qemu-aarch64-static'])
+            return 0, b'', b''
+
+        with (patch.dict('os.environ', KOVA_INTERNAL_RUNNER='qemu-aarch64-static'),
+              patch('case_program.command', command)):
+            row, _, message = written.run('kova', self.case, self.work, self.root, 'linux-arm64')
+        self.assertEqual(row['status'], 'pass', message)

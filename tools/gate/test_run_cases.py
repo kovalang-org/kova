@@ -400,6 +400,28 @@ sys.stdout.buffer.write(b'one\\ntwo\\n')
         self.assertFalse(snapshot.matches(trace, trace.replace(b'39', b'1')))
         self.assertFalse(snapshot.matches(trace, trace.replace(b'1:2', b'2:1')))
 
+    def test_asan_snapshot_keeps_fault_and_options_without_a_symbolizer(self):
+        case = run_cases.Case('kova', self.case, self.root, {'TMPDIR': str(self.root)}, [])
+        line = '--release --sanitize ASAN_OPTIONS=quarantine_size_mb=0 main'
+        report = b'==17==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x123\n'
+        with patch.object(program, 'command', return_value=(1, b'', report)) as command:
+            shown = program.program(case, self.case, line, *program.run_args(line), build=lambda *_: ['exe'])
+            self.assertEqual(command.call_args.args[2]['ASAN_OPTIONS'], 'quarantine_size_mb=0:symbolize=0')
+            self.assertEqual(shown, b'stderr:\n| AddressSanitizer: heap-buffer-overflow '
+                                    b'(the rest of its report differs on each run)\nexit: 1\n')
+            program.program(case, self.case, 'main', [], ['main'])
+            self.assertNotIn('ASAN_OPTIONS', command.call_args.args[2])
+
+    def test_sanitized_terminal_keeps_symbolized_frames(self):
+        case = run_cases.Case('kova', self.case, self.root, {'TMPDIR': str(self.root)}, [])
+        (self.case / 'input.txt').touch()
+        line = '--sanitize main & tty input.txt'
+        report = b'ERROR: AddressSanitizer: heap-buffer-overflow\n    #0 in main\n'
+        with patch.object(program, 'terminal', return_value=((1, report, b''), b'')) as terminal:
+            shown = program.program(case, self.case, line, *program.run_args(line))
+            self.assertNotIn('ASAN_OPTIONS', terminal.call_args.args[2])
+            self.assertIn(b'#0 in main', shown)
+
     def test_variants_and_bad_inputs(self):
         self.assertEqual(run_cases.variant("heap X='two words' dev --name='one two'"),
                          ('dev', ['--name=one two', '--internal-checked-heap'], {'X': 'two words'}, True))

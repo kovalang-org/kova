@@ -4,7 +4,7 @@ around tools/test.py, which plans, runs and judges it.
 
   tools/gate/workflow.py setup DIR      the host's packages (and on Linux its user manager); Zig and Go in DIR when needed;
                                         on another branch, its commit as main (in a GitHub Actions job only)
-  tools/gate/workflow.py archive-setup DIR   host tools for archive cases (Zig only on arm64)
+  tools/gate/workflow.py archive-setup DIR   host tools for archive cases (Zig only on macOS)
   tools/gate/workflow.py seed FILE      verify and install a previously downloaded Linux x86-64 bootstrap seed
   tools/gate/workflow.py zig DIR        Zig alone, as setup installs it (the release workflow's build)
   tools/gate/workflow.py report OUT     the job summary, and the artifact's files in OUT
@@ -189,7 +189,7 @@ def setup(directory, *, archive=False):
     from preflight import NATIVE_ONLY, WORKER_EXTRA, shard_needs_zig
 
     directory = Path(directory)
-    if archive and host_target() == 'linux-x86_64':
+    if archive and host_target() in ('linux-x86_64', 'linux-arm64'):
         return install_go(directory)
     shard = os.environ.get('SHARD')
     if host_target() == 'linux-x86_64' and os.environ.get('TIER') == 'main' and (not shard or shard == 'bootstrap'):

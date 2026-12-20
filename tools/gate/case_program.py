@@ -45,6 +45,13 @@ def quoted(text, env):
             + (b'' if text.endswith(b'\n') else b'(no newline at the end)\n'))
 
 
+def asan_snapshot(env):
+    # sanitizer() discards the stack. Don't launch an external symbolizer for it:
+    # the helper can still be exiting when the watchdog checks for descendants.
+    options = env.get('ASAN_OPTIONS', '')
+    env['ASAN_OPTIONS'] = options + ':symbolize=0' if options else 'symbolize=0'
+
+
 def sanitizer(text):
     match = re.search(rb'^(?:=*\n)?[^\n]*?ERROR: AddressSanitizer: ([^\n]*)', text, re.M)
     if not match:
@@ -277,10 +284,11 @@ def program(case, cwd, line, flags, args, *, build=None):
             del args[-2:]
         if set(args) & {'<', '>', '|', '&'}:
             raise ValueError(f'invalid redirect: {line}')
+        runtime = [] if build else case.runtime(flags)
         if build:
             argv = [*build(flags, env), *args[1:]]
         else:
-            argv = [case.kova, 'run', *case.release(flags), *case.runtime(flags),
+            argv = [case.kova, 'run', *case.release(flags), *runtime,
                     '--internal-report-run-fault', *flags, case.target]
             if len(args) > 1:
                 argv += ['--', *args[1:]]
@@ -288,12 +296,14 @@ def program(case, cwd, line, flags, args, *, build=None):
             (code, shown, _), tail = terminal(argv, cwd, env, steps)
             shown = shown.replace(b'\r\n', b'\n')
         else:
+            if '--sanitize' in flags or '--sanitize' in runtime:
+                asan_snapshot(env)
             code, out, shown = command(argv, cwd, env, **redirects)
     hard = (signal.SIGSEGV, signal.SIGILL, signal.SIGBUS, signal.SIGFPE, signal.SIGTRAP)
     if -code in hard or (not build and code - 128 in hard and shown.endswith(b'\nnative program crashed\n')):
         raise ValueError('native program crashed')
     if build:
-        if case.target_flags and (code < 0 or code > 128):
+        if case.emulated and (code < 0 or code > 128):
             number = -code if code < 0 else code - 128
             shown = re.sub(rb'qemu: uncaught target signal %d \([^\n]*\n\Z' % number, b'', shown)
         if code < 0:
@@ -361,7 +371,10 @@ def host(case, cwd, flag):
                               *link[1].decode().split(), '-o', exe, '-Wall', '-Wextra', '-Werror'], cwd, case.env)
     if code:
         raise ValueError(f'host.c failed to compile: {out + err!r}')
-    code, out, err = command([exe], cwd, {'ASAN_OPTIONS': 'abort_on_error=0', **case.env})
+    env = {'ASAN_OPTIONS': 'abort_on_error=0', **case.env}
+    if not thread:
+        asan_snapshot(env)
+    code, out, err = command([exe], cwd, env)
     # A C host can deliberately provoke a panic at the library boundary.
     if code < 0 and code != -signal.SIGABRT:
         raise ValueError(f'host interrupted ({code})')
