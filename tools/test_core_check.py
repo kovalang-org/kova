@@ -1,5 +1,6 @@
 """Core agreement routing, containment, and deadlines without running Kova."""
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 import io
 import json
 import os
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import core_casebook as book
 import core_check
 
 
@@ -21,6 +23,7 @@ class Sections(unittest.TestCase):
         self.assertEqual(core_check.routed_sections(('bench/set/kova/src/main.kova',)), ('iteration', 'collections', *core_check.SMOKE))
         self.assertEqual(core_check.routed_sections(('bench/build_scale/gen.py',)), ('scale', *core_check.SMOKE))
         self.assertEqual(core_check.routed_sections(('tools/core_check.py',)), core_check.SMOKE)
+        self.assertEqual(core_check.routed_sections(('tools/core_casebook.py',)), ('scale', *core_check.SMOKE))
 
     def test_unregistered_core_route_paths_still_run_smoke(self):
         for path in ('tests/cases/native/dev_core_field_read/main.kova',
@@ -165,6 +168,76 @@ class Sections(unittest.TestCase):
             self.assertEqual(core_check.run_sections(Path('kova'), out, tuple(specs), 2), 0)
             self.assertEqual({p.relative_to(out).as_posix() for p in out.glob('*/reports/*.json')},
                              {f'{name}/reports/one.json' for name in specs})
+
+
+class CasebookTests(unittest.TestCase):
+    def test_exact_sequence_including_repeat_flags_and_test_names(self):
+        pair = core_check.Compilers(Path('native'), Path('llvm'), True)
+        actions = list(book.scale_actions(pair, Path('out')))
+        self.assertEqual(len(actions), 14)
+        self.assertEqual(actions[1], actions[4])
+
+        def replay(rows):
+            with book.expect('scale', actions):
+                for row in rows:
+                    result = subprocess.CompletedProcess(row.argv, row.status, row.stdout, row.stderr)
+                    book.observe(result, {'cwd': row.cwd, 'input': row.stdin})
+                    result.stderr = b''  # Later processing must not rewrite the observation.
+
+        replay(actions)
+        for bad in (actions[:-1], actions + actions[:1], [actions[1], *actions[1:]], actions[::-1]):
+            with self.assertRaises(AssertionError):
+                replay(bad)
+        test = actions[2]
+        for change in (dict(argv=test.argv[:2] + test.argv[3:]), dict(stdin=b'unexpected'), dict(status=-11),
+                       dict(stdout=test.stdout.replace(b'm001', b'm000')), dict(stderr=test.stderr + b'in wrong frame\n')):
+            with self.subTest(change=change), self.assertRaisesRegex(AssertionError, 'scale command 3'):
+                replay([*actions[:2], replace(test, **change), *actions[3:]])
+
+    def test_successful_wrong_product_rejected_by_both_checks(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pair = core_check.Compilers(root / 'native', root / 'llvm', True)
+            actions = list(book.scale_actions(pair, root))
+            native, other = actions[4:6]
+            for action, score in ((native, 1), (other, 14159273347287839628)):
+                action.cwd.mkdir()
+                exe = Path(action.argv[0])
+                exe.write_text(f'#!/bin/sh\necho {score}\n')
+                exe.chmod(0o755)
+            check = core_check.Check(pair, root / 'check')
+            with patch.object(check, 'llvm_build', return_value=Path(other.argv[0])), self.assertRaises(AssertionError):
+                check.agree('scale', Path(native.argv[0]))
+            with self.assertRaisesRegex(AssertionError, 'scale command 1'), book.expect('scale', [native]):
+                result = check.execute(Path(native.argv[0]))
+                self.assertEqual(core_check.outcome(result), (0, b'1\n', b''))
+
+    def test_package_and_extra_file_changes_are_not_accepted(self):
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            source = out / 'scale-10000'
+            source.mkdir()
+            (source / 'main.kova').write_text('fn main() {}')
+            with self.assertRaisesRegex(AssertionError, 'changed scale package'):
+                book.scale_source(source, 10_000)
+            native = out / 'dev-scale-10000'
+            native.mkdir()
+            (native / 'scale').touch()
+            (native / 'leftover').touch()
+            with patch.object(book, 'scale_source'), self.assertRaisesRegex(AssertionError, 'leftover'):
+                book.scale_files(out)
+
+    def test_scale_report_must_match_the_command(self):
+        with TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            record = dict(input='scale-10000', action='build', tier='dev')
+            (reports / 'one.jsonl').write_text(json.dumps(record))
+            self.assertEqual(book.scale_report(reports, set(), 'scale-10000', 'build'), record)
+            for source, action in [('scale-100000', 'build'), ('scale-10000', 'tests')]:
+                with self.assertRaisesRegex(AssertionError, 'wrong scale report'):
+                    book.scale_report(reports, set(), source, action)
+            with self.assertRaisesRegex(AssertionError, 'one new report'):
+                book.scale_report(reports, set(reports.iterdir()), 'scale-10000', 'build')
 
 
 class CompilerOutputTests(unittest.TestCase):

@@ -114,7 +114,7 @@ SUMMARY = re.compile(
     r'^\s*(?:command comparison:|command ratchet:|check inventory:|check no-crash:|compiler:|front-end:|Build Summary:|native-probes:|incremental:|(?:check|fragment) cache:|std pack:|'
     r'(?:checked-heap |sanitized-runtime |written-static |release-compile |check )?cases:|'
     r'written-static actions:|[\w-]+ (?:outcomes|runs): \d+ passed|[a-z]+-[a-z0-9_]+ cases: \d+|target (?:cases|host|ratchet|probes|units|tls-suites|times):|'
-    r'core compilers:|core: (?:\S+ pass in |\d+/\d+ sections passed)|'
+    r'core compilers:|core casebook:|core: (?:\S+ pass in |\d+/\d+ sections passed)|'
     r'facts census:|CLI smoke:|difftest:|tls compiler:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
     r'fuzz:|value-fuzz:|declines:|.*: (?:incomplete; rerun the same command|requested rows complete;)|'
     r'verdict:|\d+ verdicts:|\d+ programs in |execution:|coverage:|\d+ programs:|epoll:|bench:|skip |runtime (?:conformance|passed):|c-table-parity:|'
@@ -168,6 +168,7 @@ def runtime_conformance(targets, lines):
 
 
 def core(lines, candidate, reference, clang):
+    from core_casebook import scale_receipts
     from core_check import SECTIONS
 
     assets = reference.resolve().with_name('kova-runtime').resolve()
@@ -176,6 +177,7 @@ def core(lines, candidate, reference, clang):
     errors = completed('core compiler roles', [identity], [s for s in lines if s.startswith('core compilers:')])
     passed = [m[1] for s in lines if (m := re.fullmatch(r'core: (\S+) pass in [0-9]+\.[0-9]s', s))]
     errors += completed('core sections', SECTIONS.keys(), passed)
+    errors += completed('core casebook', scale_receipts(), [s for s in lines if s.startswith('core casebook:')])
     if error := require(lines, f'core: {len(SECTIONS)}/{len(SECTIONS)} sections passed'):
         errors.append(error)
     return errors

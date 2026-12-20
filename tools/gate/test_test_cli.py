@@ -3223,6 +3223,7 @@ class IntegratedRun(unittest.TestCase):
         self.git.return_value = 'fork-point\n'
         for lane, path in (('native-probes', 'tests/probes/watchdog.py'),
                            ('core', 'tools/core_cases/c_boundary/host.c'),
+                           ('core', 'tools/core_casebook.py'),
                            ('matrix', 'tools/soundness/packs.py'),
                            ('facts-matrix', 'tools/soundness/packed.py')):
             with self.subTest(lane=lane), patch.object(t.batch.Support, 'at', return_value=Support(True, True)):

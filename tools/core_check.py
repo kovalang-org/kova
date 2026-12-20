@@ -25,6 +25,7 @@ import time
 import traceback
 from typing import Callable
 
+import core_casebook
 from kova_output import comparable_test_output, diagnostic_codes, summary, test_counts, test_report, without_package_banner
 from no_core_dumps import no_core_dumps
 from source_layout import program_name, source_target
@@ -134,6 +135,7 @@ def invoke(argv, *, llvm=False, **kwargs):
         argv = [pair.llvm if llvm else pair.native, argv[1], *flags, *argv[2:]]
         print(f'core command: {kwargs["cwd"]} {shlex.join(map(str, argv))}', flush=True)
     result = subprocess.run(argv, **kwargs)
+    core_casebook.observe(result, kwargs)
     if isinstance(pair, Compilers):
         stderr = result.stderr or ''
         if isinstance(stderr, bytes):
@@ -1294,6 +1296,14 @@ def written_images(check, verdicts, heap_cases=()):
 
 
 def scale(check):
+    with core_casebook.expect('scale', core_casebook.scale_actions(check.kova, check.out)):
+        scale_packages(check)
+    core_casebook.scale_files(check.out)
+    for receipt in core_casebook.scale_receipts():
+        print(receipt, flush=True)
+
+
+def scale_packages(check):
     kova, out, env, report = check.kova, check.out, check.env, check.report
     short, agree, test_agreement = check.short, check.agree, check.test_agreement
     spec = importlib.util.spec_from_file_location('build_scale', ROOT / 'bench/build_scale/gen.py')
@@ -1303,23 +1313,20 @@ def scale(check):
     for size in (10_000, 100_000):
         source = out / f'scale-{size}'
         gen.write_package(source, size, 964)
+        core_casebook.scale_source(source, size)
         roots = len(list((source / 'src').glob('*.test.kova')))
         assert roots > 0
         path = out / f'dev-scale-{size}'
         path.mkdir()
         before = set(report.iterdir())
         made = run_kova([kova, 'build', str(source)], cwd=path, env=env, capture_output=True, timeout=60)
-        records = set(report.iterdir()) - before
-        assert len(records) == 1, made
-        r = json.loads(records.pop().read_bytes())
+        r = core_casebook.scale_report(report, before, source, 'build')
         assert made.returncode == 0 and r['built'] and r['closure_complete'] and not r['gaps'], (made, r)
         ran = short(path / 'scale')
         assert ran[0] == 0 and ran[1].strip().isdigit() and not ran[2], ran
         before = set(report.iterdir())
         tested = run_kova([kova, 'test', str(source)], cwd=path, env=env, capture_output=True, timeout=180)
-        records = set(report.iterdir()) - before
-        assert len(records) == 1, tested
-        r = json.loads(records.pop().read_bytes())
+        r = core_casebook.scale_report(report, before, source, 'tests')
         assert tested.returncode == 0 and test_counts(tested.stdout, roots), (tested, r)
         assert r['test_executions'] == [True] * roots, r
         agree(source, path / 'scale', timeout=180)
@@ -2314,7 +2321,7 @@ C_ABI_SOURCES = ('src/core/abi.zig', 'src/core/abi', 'src/core/foreign.zig', 'sr
 
 # Put the longer sections first so they overlap when running the whole suite.
 SECTIONS = {
-    'scale': section(scale, paths=('bench/build_scale/gen.py',)),
+    'scale': section(scale, paths=('bench/build_scale/gen.py', 'tools/core_casebook.py')),
     'iteration': section(iteration, native=(*ITERATION_CASES, *(f'dev_core_{case}' for case in ITERATION_VERDICTS),
                                            'native_iterator_read_capture', 'native_iterator_readonly_named_item',
                                            'native_shape_mut_values_write'),

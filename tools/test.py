@@ -402,7 +402,7 @@ LANE_PATHS = {
     'value-fuzz': r'tools/soundness/(?:value_fuzz\.py$|declines/)',
     'matrix': MATRIX_CODE,
     'facts-matrix': rf'(?:{MATRIX_CODE}|tools/facts_check\.py$)',
-    'core': r'tools/core_(?:(?:lint|check)\.py$|cases/)',
+    'core': r'tools/core_(?:(?:lint|check|casebook)\.py$|cases/)',
     'core-acceptance': r'tools/core_acceptance\.(?:py|json)$',
     'core-lox': r'(?:tools/core_lox\.py$|bench/scoreboard_inputs\.py$|bench/frozen/oracle/)',
     **dict.fromkeys(('facts', 'facts-probes', 'facts-value'), r'tools/facts_check\.py$'),
