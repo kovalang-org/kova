@@ -32,6 +32,18 @@ ALONE = TARGET_CHECKS | EVERY_MACHINE
 TIME, TIMEOUT = ('/usr/bin/time', 'timeout') if sys.platform == 'linux' else ('gtime', 'gtimeout')
 
 
+# Every worker imports bootstrap and Darwin. Only the fixture consumers
+# also build or invoke Zig tools; package uses the prebuilt comparison pair.
+WORKER_EXTRA = {'package': 'zig-reference', 'checks': 'fixtures', 'probes': 'fixtures', 'suites': 'fixtures',
+                **dict.fromkeys(CASE_SHARDS)}
+
+
+def shard_needs_zig(shard):
+    if shard in WORKER_EXTRA:
+        return WORKER_EXTRA[shard] == 'fixtures'
+    return shard != 'bootstrap'
+
+
 # These single lanes need no Zig install or reference compiler.
 NATIVE_ONLY = {'cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity'}
 
@@ -46,7 +58,7 @@ def required_tools(config, env):
     if config.get('only') in ALONE:
         return found_tools([sys.executable, TIME, TIMEOUT, 'git', 'nice'], env)
     names = [sys.executable, TIME, *BASE_TOOLS]
-    if config.get('shard') not in CASE_SHARDS and not native_only(config):
+    if shard_needs_zig(config.get('shard')) and not native_only(config):
         names.append('zig')
     if config.get('only') not in BUILD_CHECKS:
         names += PROBE_TOOLS

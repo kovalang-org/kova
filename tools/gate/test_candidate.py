@@ -110,18 +110,64 @@ class Candidate(unittest.TestCase):
                 self.assertEqual(batch.execute(root / only, cfg, None, 'commit'), 'pass')
                 run.assert_called_once()
 
-    def test_case_workers_stage_only_the_development_compiler_and_runtime(self):
-        for shard in batch.CASE_SHARDS:
-            with self.subTest(shard=shard), TemporaryDirectory() as tmp:
-                g = batch.Gate(Path(tmp), dict(tier='main', compiler='development', shard=shard), 'commit')
-                source = Path(tmp) / 'kova'
-                source.write_bytes(b'\x7fELF')
-                runtime = source.with_name('kova-runtime')
-                runtime.mkdir()
-                g.stage_compiler(source)
-                binary = batch.compiler(g, g.prefix)
+    def test_workers_dispatch_with_only_their_own_installs(self):
+        self.enterContext(patch.object(batch.target_cases(), 'host_target', return_value='linux-x86_64'))
+
+        def which(name, **_):
+            if not fixtures:
+                self.assertNotIn(name, ('zig', 'go'))
+            return '/bin/' + name
+
+        schedule = batch.dispatch
+
+        def dispatch(g, jobs, needs, stops):
+            binary = batch.compiler(g, g.prefix)
+            self.assertTrue(binary.with_name('kova-runtime').samefile(runtime))
+            if fixtures:
+                self.assertTrue(binary.with_name('cases').samefile(g.prefix / 'bin/cases'))
+                self.assertIn({'checks': 'python-tests', 'probes': 'native-probes', 'suites': 'core'}[shard], jobs)
+            else:
+                self.assertFalse(g.prefix.exists())
                 self.assertEqual(set(binary.parent.iterdir()), {binary, binary.with_name('kova-runtime')})
-                self.assertTrue(binary.with_name('kova-runtime').samefile(runtime))
+            if shard == 'package':
+                self.assertEqual(set(jobs), {'compiler-package'})
+                self.assertEqual(g.reference, installs / 'zig-reference')
+                verify.assert_called_once_with(g.root, g.reference, 'commit')
+                schedule(g, jobs, needs, stops)
+                package.assert_called_once_with(g, binary)
+            else:
+                verify.assert_not_called()
+
+        for shard in ('package', 'checks', 'probes', 'suites', *batch.CASE_SHARDS):
+            with self.subTest(shard=shard), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'expected.txt').touch()
+                installs = root / 'installs'
+                bootstrap = installs / 'bootstrap'
+                runtime = bootstrap / 'dev/bin/kova-runtime'
+                runtime.mkdir(parents=True)
+                binary = runtime.with_name('kova')
+                binary.write_bytes(b'\x7fELF')
+                (bootstrap / 'builder.txt').write_text('seed')
+                fixtures = shard in ('checks', 'probes', 'suites')
+                if fixtures:
+                    for name in ('kova', 'cases'):
+                        executable(installs / 'fixtures/bin' / name, name, 0)
+                    batch.verify_switch.export_pair(installs / 'fixtures', 'commit')
+                cfg = dict(tier='main', shard=shard, compiler='development', base='base', lanes={'native-probes': []},
+                           all_cases=True, tls_suites=True)
+                files = ['tests/cases/programs/hello/expected.txt\0'] if shard == 'checks' or shard in batch.CASE_SHARDS else []
+                imported = binary, {'KOVA_SELFHOST_RUNTIME_ID': 'runtime'}
+                with (patch.dict(os.environ, RUNNER_TEMP=tmp), redirect_stdout(io.StringIO()), patch('batch.headline'),
+                      patch('batch.verify_switch.import_install', return_value=imported) as load,
+                      patch('batch.verify_switch.verify_reference') as verify, patch('preflight.shutil.which', which),
+                      patch('batch.check_tool_capabilities'), patch('batch.Support.at', return_value=batch.Support(True, True)),
+                      patch('batch.case_paths', return_value={'hello': root}), patch('batch.git', side_effect=[*files, 'commit', '']),
+                      patch('batch.compiler_package', return_value=True) as package,
+                      patch('batch.dispatch', wraps=dispatch) as run):
+                    self.assertEqual(batch.execute(root / shard, cfg, None, 'commit'), 'pass')
+                    load.assert_called_once_with(batch.ROOT, bootstrap, 'commit')
+                    run.assert_called_once()
 
     def test_main_case_inventory_and_chunks_do_not_use_the_reference(self):
         for config in ({'shard': 'cases-1'}, {}, {'compiler': 'external', 'only': 'cases'}):

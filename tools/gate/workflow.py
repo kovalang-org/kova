@@ -186,7 +186,7 @@ def setup(directory, *, archive=False):
         output('GITHUB_ENV', f'XDG_RUNTIME_DIR=/run/user/{uid}')
         output('GITHUB_ENV', f'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus')
 
-    from chunks import CASE_SHARDS
+    from preflight import NATIVE_ONLY, WORKER_EXTRA, shard_needs_zig
 
     directory = Path(directory)
     if archive and host_target() == 'linux-x86_64':
@@ -194,13 +194,15 @@ def setup(directory, *, archive=False):
     shard = os.environ.get('SHARD')
     if host_target() == 'linux-x86_64' and os.environ.get('TIER') == 'main' and (not shard or shard == 'bootstrap'):
         from batch import DEVELOPMENT_LANES
-        from preflight import NATIVE_ONLY
         if not only or only in DEVELOPMENT_LANES:
             install_seed()
             if not shard and only in NATIVE_ONLY:
                 return 0
-    if shard == 'bootstrap' or shard in CASE_SHARDS:
-        return 0  # Native compiler fixpoint or Python cases using the imported runtime.
+    if extra := WORKER_EXTRA.get(shard):
+        output('GITHUB_OUTPUT', f'extra={extra}')
+    if not shard_needs_zig(shard):
+        output('GITHUB_OUTPUT', 'no_zig=true')
+        return 0
     zig(directory)
     return install_go(directory)
 

@@ -366,7 +366,7 @@ class NativeBuild(unittest.TestCase):
         verify_switch.export_install(producer, consumer, 'commit')
         return consumer, original
 
-    def test_package_requires_the_matching_reference_and_fixtures(self):
+    def test_package_requires_the_matching_reference_pair_and_std(self):
         consumer, _ = self.transfer()
         g = batch.Gate(self.root, {'shard': 'package'}, 'commit')
         g.root = self.root
@@ -378,9 +378,50 @@ class NativeBuild(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'reference commit'):
             g.import_worker(consumer)
         source.write_text('commit')
-        (self.root / 'fixtures').mkdir()
-        (self.root / 'fixtures/source').write_text('older')
+        for name in ('kova', 'cases'):
+            with self.assertRaisesRegex(ValueError, 'invalid executable: .*' + name):
+                g.import_worker(consumer)
+            path = reference / 'bin' / name
+            path.write_text(name)
+            path.chmod(0o755)
+        verify_switch.export_pair(reference, 'commit')
+        for name in ('kova', 'cases'):
+            path = reference / 'bin' / name
+            path.write_text('changed')
+            with self.assertRaisesRegex(ValueError, 'reference executable mismatch'):
+                g.import_worker(consumer)
+            path.write_text(name)
+        record = reference / seed.ASSETS / 'std.inputs'
+        saved = record.read_bytes()
+        record.write_bytes(bytes(64))
+        with self.assertRaisesRegex(ValueError, 'std binding mismatch'):
+            g.import_worker(consumer)
+        record.write_bytes(saved)
+        binary, _ = g.import_worker(consumer)
+        self.check_driver(binary)
+        binary.write_bytes(b'wrong')
+        with self.assertRaisesRegex(ValueError, 'wrong development compiler'):
+            g.import_worker(consumer)
+
+    def test_fixture_workers_reject_missing_or_wrong_fixtures(self):
+        g = batch.Gate(self.root, {'shard': 'checks'}, 'commit')
+        consumer = self.root / 'bootstrap'
+        with self.assertRaises(FileNotFoundError):
+            g.import_worker(consumer)
+        fixtures = self.root / 'fixtures'
+        fixtures.mkdir()
+        (fixtures / 'source').write_text('older')
         with self.assertRaisesRegex(ValueError, 'fixture commit'):
+            g.import_worker(consumer)
+        g.prefix.rename(fixtures)
+        (fixtures / 'bin').mkdir()
+        for name in ('kova', 'cases'):
+            path = fixtures / 'bin' / name
+            path.write_text(name)
+            path.chmod(0o755)
+        verify_switch.export_pair(fixtures, 'commit')
+        (fixtures / 'bin/kova').write_text('damaged')
+        with self.assertRaisesRegex(ValueError, 'fixture executable mismatch'):
             g.import_worker(consumer)
 
     def test_case_worker_rejects_wrong_darwin_manifest(self):

@@ -36,16 +36,16 @@ class Preflight(unittest.TestCase):
                             {'only': 'release-compile', 'tier': 'full', 'compiler': None}):
                 self.assertIn('zig', required_tools(cfg | control, {}))
 
-    def test_case_shards_need_neither_toolchain_even_when_the_plan_includes_tls(self):
+    def test_package_and_cases_need_neither_toolchain_even_when_the_plan_includes_tls(self):
         def which(name, **_):
             return None if name in ('zig', 'go') else '/bin/' + name
 
         with TemporaryDirectory() as tmp, patch('preflight.shutil.which', which), patch('preflight.subprocess.run'):
-            for shard in CASE_SHARDS:
+            for shard in ('package', *CASE_SHARDS):
                 gate = Gate(Path(tmp), {'shard': shard, 'tls_suites': True}, 'commit')
                 gate.preflight()
                 self.assertIn('gcc', gate.tools)
-            for shard in (None, 'checks', 'fixtures', 'zig-reference'):
+            for shard in (None, 'checks', 'probes', 'suites', 'fixtures', 'zig-reference'):
                 with self.assertRaisesRegex(ValueError, 'missing required host tools: zig$'):
                     required_tools({'shard': shard, 'tls_suites': False}, {})
 

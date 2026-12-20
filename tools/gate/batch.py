@@ -31,7 +31,8 @@ sys.dont_write_bytecode = True
 from chunks import (CASE_JOBS, CASE_SHARDS, CLASSES, PYTHON_RUNNER, CaseLanes, Lane, case_paths, case_rows,
                     case_runner, check_rows, class_counts, compiler, diagnostic_only, select)
 from extras import BENCHMARKS, benchmark_tiers
-from preflight import EVERY_MACHINE, TIME, TIMEOUT, check_tool_capabilities, native_only, required_tools
+from preflight import (EVERY_MACHINE, TIME, TIMEOUT, WORKER_EXTRA, check_tool_capabilities, native_only,
+                       required_tools, shard_needs_zig)
 import verdicts
 import verify_switch
 import facts_check
@@ -280,12 +281,13 @@ class Gate:
         self.needs = {}  # lane → the lanes it waited for, for the critical path
 
     def import_worker(self, bootstrap):
-        if self.config['shard'] not in CASE_SHARDS:
+        extra = WORKER_EXTRA[self.config['shard']]
+        if extra == 'zig-reference':
             self.reference = bootstrap.parent / 'zig-reference'
             verify_switch.verify_reference(self.root, self.reference, self.sha)
+        elif extra == 'fixtures':
             (bootstrap.parent / 'fixtures').rename(self.prefix)
-            if (self.prefix / 'source').read_text() != self.sha:
-                raise ValueError('wrong fixture commit')
+            verify_switch.verify_pair(self.prefix, self.sha, 'fixture')
         return verify_switch.import_install(self.root, bootstrap, self.sha)
 
     def stage_compiler(self, source):
@@ -300,7 +302,7 @@ class Gate:
         with target.open('rb') as binary:
             if binary.read(4) != b'\x7fELF':
                 raise ValueError(f'--candidate needs the compiler binary, not a script: {source}')
-        if self.config.get('shard') not in CASE_SHARDS and not native_only(self.config):
+        if shard_needs_zig(self.config.get('shard')) and not native_only(self.config):
             link_reference_tools(target, self.prefix)
         runtime = source.with_name('kova-runtime')
         if runtime.exists():
@@ -334,8 +336,10 @@ class Gate:
                     raise ValueError(f'{lane}: no candidate compiler recorded')
 
     def preflight(self):
-        # tls_suites describes the whole plan, not the case partition.
-        config = self.config | {'tls_suites': False} if self.config.get('shard') in CASE_SHARDS else self.config
+        # tls_suites describes the whole plan, not the worker partition.
+        config = self.config
+        if not shard_needs_zig(config.get('shard')):
+            config = config | {'tls_suites': False}
         self.tools = required_tools(config, self.env)
         check_tool_capabilities(config, self.tools, self.env, self.tmp)
 
@@ -839,7 +843,7 @@ def probe_plan(cfg, support):
 # Partition an already routed plan. Every case worker checks its own containment
 # and full inventory, then runs a disjoint slice of each selected mode.
 PREPARE_SHARDS = ('bootstrap', 'zig-reference', 'fixtures')
-SHARDS = (*PREPARE_SHARDS, 'package', 'checks', 'probes', 'suites', *CASE_SHARDS)
+SHARDS = (*PREPARE_SHARDS, *WORKER_EXTRA)
 
 
 def lane_shards(lane):
@@ -2121,7 +2125,7 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
         if shard == 'zig-reference':
             reference = installs / shard
             verify_switch.install_reference(ROOT, reference, portable=True)
-            (reference / 'source').write_text(sha)
+            verify_switch.export_pair(reference, sha)
         elif config.get('compiler') == 'development' and shard != 'fixtures':
             bootstrap = g.tmp / 'bootstrap'
             try:
@@ -2157,7 +2161,7 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
         if g.state() == 'pass' and shard == 'bootstrap':
             verify_switch.export_install(bootstrap, installs / shard, sha)
         if g.state() == 'pass' and shard == 'fixtures':
-            (g.prefix / 'source').write_text(sha)
+            verify_switch.export_pair(g.prefix, sha)
             g.prefix.rename(installs / shard)
         if git('rev-parse', 'HEAD') != sha or git('status', '--porcelain'):
             raise ValueError('candidate changed during the run')

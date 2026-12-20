@@ -273,8 +273,28 @@ def export_install(out, dest, sha):
     (dest / 'source').write_text(sha)
 
 
+def pair_manifest(prefix):
+    entries = []
+    for name in ('kova', 'cases'):
+        path = prefix / 'bin' / name
+        require(not path.is_symlink() and path.is_file() and path.stat().st_size and os.access(path, os.X_OK),
+                f'missing or invalid executable: {path}')
+        entries.append(f'{digest(path)}  bin/{name}\n')
+    return ''.join(entries)
+
+
+def export_pair(prefix, sha):
+    (prefix / 'pair.sha256').write_text(pair_manifest(prefix))
+    (prefix / 'source').write_text(sha)
+
+
+def verify_pair(prefix, sha, role):
+    require((prefix / 'source').read_text() == sha, f'wrong {role} commit')
+    require(pair_manifest(prefix) == (prefix / 'pair.sha256').read_text(), f'{role} executable mismatch')
+
+
 def verify_reference(root, reference, sha):
-    require((reference / 'source').read_text() == sha, 'wrong reference commit')
+    verify_pair(reference, sha, 'reference')
     assets = reference / 'bin/kova-runtime'
     inputs = std_inputs(root)
     verify_snapshot(assets, assets / 'snapshot', inputs, binding(assets, inputs))

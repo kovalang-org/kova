@@ -114,15 +114,12 @@ class Setup(unittest.TestCase):
                 workflow.install_seed(archive)
             self.assertFalse((Path(tmp) / '.local/share/kova/seeds' / seed_build.PUBLIC_PIN).exists())
 
-    def test_only_bootstrap_needs_the_seed_and_neither_it_nor_cases_download_toolchains(self):
+    def test_bootstrap_installs_only_the_seed(self):
         with (patch.dict('os.environ', TIER='main', SHARD='bootstrap', GREEN='', ONLY='', USER='runner'),
               patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
               patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
               patch.object(workflow, 'fetch') as fetch, patch.object(workflow, 'install_seed') as install):
             workflow.setup('/tools')
-            for shard in batch.CASE_SHARDS:
-                with patch.dict('os.environ', SHARD=shard):
-                    workflow.setup('/tools')
             install.assert_called_once_with()
             zig.assert_not_called()
             fetch.assert_not_called()
@@ -193,16 +190,36 @@ class Matrix(unittest.TestCase):
         self.assertEqual(self.started(''), list(RUNNERS))  # no `only`, by dispatch or release.yml's call
         self.assertLessEqual({runner for _, runners in terms for runner in runners}, set(names))
 
-    def test_case_workers_fetch_and_unpack_only_bootstrap_beside_darwin(self):
+    def test_worker_downloads_and_unpack_match_setup(self):
         text = (WORKFLOWS / 'tests.yml').read_text()
-        self.assertIn("pattern: install-${{ startsWith(env.SHARD, 'cases-') && 'bootstrap' || '*' }}", text)
-        unpack = text.split('if [[ "$GITHUB_JOB" == workers ]]; then', 1)[1].split('unset SPLIT', 1)[0]
+        self.assertIn('name: install-bootstrap', text)
+        self.assertIn("if: github.job == 'workers' && steps.setup.outputs.extra", text)
+        self.assertIn('name: install-${{ steps.setup.outputs.extra }}', text)
+        self.assertIn('EXTRA: ${{ steps.setup.outputs.extra }}', text)
+        self.assertIn('NO_ZIG: ${{ steps.setup.outputs.no_zig }}', text)
+        run = text.split('if [[ "$GITHUB_JOB" == workers ]]; then', 1)[1].split('if [[ "$SHARD" != zig-reference', 1)[0]
+        script = 'tar() { echo "$3"; }; zig() { :; }; if true; then' + run
         for shard in set(batch.SHARDS) - set(batch.PREPARE_SHARDS):
-            script = 'tar() { echo "$3"; }\nif true; then' + unpack
-            result = subprocess.run(['bash', '-ec', script], env=dict(SHARD=shard, RUNNER_TEMP='/inputs'),
-                                    capture_output=True, text=True, check=True)
-            installs = ('bootstrap',) if shard in batch.CASE_SHARDS else batch.PREPARE_SHARDS
-            self.assertEqual(result.stdout.splitlines(), [f'/inputs/{name}.tar.zst' for name in installs])
+            with (self.subTest(shard=shard), patch.dict('os.environ', TIER='main', SHARD=shard, GREEN='', ONLY='', USER='runner'),
+                  patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
+                  patch.object(workflow, 'output') as output, patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
+                  patch.object(workflow, 'install_go') as go, patch.object(workflow, 'install_seed') as seed):
+                workflow.setup('/tools')
+                seed.assert_not_called()
+                extra = None if shard in batch.CASE_SHARDS else 'zig-reference' if shard == 'package' else 'fixtures'
+                self.assertEqual(zig.called, extra == 'fixtures')
+                self.assertEqual(go.called, extra == 'fixtures')
+                outputs = dict(line.split('=') for (dest, line), _ in output.call_args_list if dest == 'GITHUB_OUTPUT')
+            env = dict(SHARD=shard, RUNNER_TEMP='/inputs', EXTRA=outputs.get('extra', ''), NO_ZIG=outputs.get('no_zig', ''))
+            result = subprocess.run(['bash', '-ec', script], env=env, capture_output=True, text=True)
+            expected = ['/inputs/bootstrap.tar.zst']
+            if extra:
+                expected.append(f'/inputs/{extra}.tar.zst')
+            if extra != 'fixtures':
+                expected.append('zig')  # command -v found the poisoned PATH
+                self.assertIn('requires a PATH without Zig', result.stderr)
+            self.assertEqual(result.returncode, int(extra != 'fixtures'), result.stderr)
+            self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_queue_and_shards(self):
         text = (WORKFLOWS / 'tests.yml').read_text()
