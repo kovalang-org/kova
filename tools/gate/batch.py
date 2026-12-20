@@ -1046,7 +1046,7 @@ DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 
 
 # Full groups with a development subject. Core still needs the reference LLVM oracle.
-FULL_NATIVE = {'bench', 'core', 'core-acceptance', 'release-compile'}
+FULL_NATIVE = {'bench', 'core', 'core-acceptance', 'release-compile', 'tls-suites'}
 
 
 def development_roles(tier, only):
@@ -1529,17 +1529,30 @@ def batch(g):
                                                                  for tier in benchmark_tiers(n)])
     if 'tls-suites' in runs:
         tools = ROOT / 'tools/tls_suites'
+        verify = subject(cfg, 'tls-suites') == 'development'
+        flags = ['--internal-verify-lowered'] if verify else []
+
+        def tls(lane, script, pattern, *args):
+            binary = kova(lane)
+            actions = ['build --internal-verify-lowered --out-dir=. --release']
+            if script == 'fuzz':
+                actions[0] += ' --sanitize'
+                actions.append('test --internal-verify-lowered --release')
+
+            def validate(lines):
+                yield verdicts.require(lines, pattern)
+                if verify:
+                    for action in actions:
+                        prefix = f'tls compiler: {binary} {action} '
+                        yield verdicts.require(lines, re.escape(prefix) + r'.+')
+
+            checks[lane] = partial(g.check, lane, ['bash', tools / f'{script}.sh', binary, *flags, *args],
+                                   kind='cases', suite_cap=True, validate=validate)
+
         for suite, pattern in verdicts.TLS.items():
-            script = 'x509_diff' if suite == 'x509' else suite
-            lane = f'tls-{suite}'
-            checks[lane] = partial(g.check, lane, ['bash', tools / f'{script}.sh', kova(lane)],
-                                   kind='cases', suite_cap=True,
-                                   validate=lambda lines, p=pattern: [verdicts.require(lines, p)])
+            tls(f'tls-{suite}', 'x509_diff' if suite == 'x509' else suite, pattern)
         for target in verdicts.FUZZ_TARGETS:
-            lane = f'tls-fuzz-{target}'
-            checks[lane] = partial(g.check, lane,
-                ['bash', tools / 'fuzz.sh', kova(lane), f'--targets={target}'],
-                kind='cases', suite_cap=True, validate=lambda lines, t=target: [verdicts.require(lines, verdicts.fuzz(t))])
+            tls(f'tls-fuzz-{target}', 'fuzz', verdicts.fuzz(target), f'--targets={target}')
     for lane in STD_CASES:
         if lane in runs:
             checks[lane] = partial(pack_cases, g, packed, scope, lane)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: tools/tls_suites/wycheproof.sh [kova] [--update]
+# Usage: tools/tls_suites/wycheproof.sh /absolute/path/to/kova [--update]
 # Wycheproof (C2SP/wycheproof, pinned below, testvectors_v1) through std::crypto: each test of
 # the files below, a line each (wycheproof.py lines), run by wycheproof_kova, a Kova program
 # over std::crypto, and judged (wycheproof.py report): a valid case accepted with Wycheproof's
@@ -12,9 +12,8 @@
 # Needs python3, curl (the first run only: the files are fetched once into
 # $XDG_CACHE_HOME/kova/suites/, sha256-checked, never vendored), sha256sum and a C compiler.
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd)
-kova=$(realpath "${1:-$here/../../zig-out/bin/kova}")
-update=${2:-}
+. "$(dirname "$0")/compiler.sh"
+update=${1:-}
 
 rev=65ca494727a52944c204441c860b039e6786b99b
 sums="
@@ -98,7 +97,7 @@ done <<<"$sums"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 python3 "$here/wycheproof.py" lines "${files[@]}" >"$work/lines.txt"
-(cd "$work" && "$kova" build --out-dir=. --release "$here/wycheproof_kova/wycheproof_kova.kova" >/dev/null)
+(cd "$work" && kova build --out-dir=. --release "$here/wycheproof_kova/wycheproof_kova.kova" >/dev/null)
 ran=0
 "$work/wycheproof_kova" "$work/lines.txt" >"$work/outcomes.txt" || ran=$?
 status=0

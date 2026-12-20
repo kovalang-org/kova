@@ -116,7 +116,7 @@ SUMMARY = re.compile(
     r'(?:checked-heap |sanitized-runtime |written-static |release-compile |check )?cases:|'
     r'written-static actions:|[\w-]+ (?:outcomes|runs): \d+ passed|[a-z]+-[a-z0-9_]+ cases: \d+|target (?:cases|host|ratchet|probes|units|tls-suites|times):|'
     r'core compilers:|core: (?:\S+ pass in |\d+/\d+ sections passed)|'
-    r'facts census:|CLI smoke:|difftest:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
+    r'facts census:|CLI smoke:|difftest:|tls compiler:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
     r'fuzz:|value-fuzz:|declines:|.*: (?:incomplete; rerun the same command|requested rows complete;)|'
     r'verdict:|execution:|coverage:|\d+ programs:|epoll:|bench:|skip |runtime conformance:|c-table-parity:|'
     r'near limit:|shared build: |FAIL |Ran \d+ tests? in |OK(?: \(|$)|FAILED \(|API\.txt: |check_docs: )')

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: tools/tls_suites/fuzz.sh [kova] [--seconds=N] [--seed=N] [--targets="parse pem verify client"]
+# Usage: tools/tls_suites/fuzz.sh /absolute/path/to/kova [--seconds=N] [--seed=N] [--targets="parse pem verify client"]
 # The fuzzer of what a peer's bytes reach: fuzz_kova, a
 # Kova program over std::x509 and std::tls built with AddressSanitizer and LeakSanitizer
 # (`kova build --release --sanitize`: -O2, every check on), mutates real inputs with a seeded
@@ -31,13 +31,7 @@
 # Needs curl (the first run only: limbo.json, fetch.sh), python3, a C compiler with
 # AddressSanitizer (clang, or gcc with libasan).
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd)
-kova=$here/../../zig-out/bin/kova
-if [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; then
-  kova=$1
-  shift
-fi
-kova=$(realpath "$kova")
+. "$(dirname "$0")/compiler.sh"
 seconds=$((${KOVA_FUZZ_MINUTES:-0} * 60))
 [ "$seconds" -gt 0 ] || seconds=12
 seed=${KOVA_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}
@@ -81,8 +75,8 @@ trap cleanup EXIT
 python3 "$here/limbo.py" lines "$limbo" 1767225600 >"$work/lines.txt"
 # The modules of `std` the targets reach: their panics name their own lines.
 internals="--internals=std::der --internals=std::x509 --internals=std::crypto --internals=std::tls"
-(cd "$work" && "$kova" build --out-dir=. --release --sanitize $internals "$here/fuzz" >/dev/null)
-if ! "$kova" test --release "$here/fuzz" >"$work/tests.out" 2>&1; then
+(cd "$work" && kova build --out-dir=. --release --sanitize $internals "$here/fuzz" >/dev/null)
+if ! kova test --release "$here/fuzz" >"$work/tests.out" 2>&1; then
   echo "fuzz: the fuzzer's own tests failed:"
   head -n 30 "$work/tests.out" | sed 's/^/  /'
   exit 1
@@ -117,7 +111,7 @@ for i in "${!pids[@]}"; do
     head -n 30 "$work/$t.err" | sed 's/^/  /'
     if [ -n "$case_seed" ] && [ $status -ne 124 ] && grep -q '^panic: ' "$work/$t.err"; then
       # A release build's panic names its line alone; a development build's adds the trace.
-      [ -x "$work/dev/fuzz" ] || (mkdir -p "$work/dev" && cd "$work/dev" && "$kova" build --out-dir=. --sanitize $internals "$here/fuzz" >/dev/null) || true
+      [ -x "$work/dev/fuzz" ] || (mkdir -p "$work/dev" && cd "$work/dev" && kova build --out-dir=. --sanitize $internals "$here/fuzz" >/dev/null) || true
       echo "  in a development build:"
       # The braces' stderr takes bash's own line on the abort.
       { timeout 300 "$work/dev/fuzz" "$t" "$work/lines.txt" "$bundle" case "$case_seed" 2>&1 >/dev/null; } 2>/dev/null | head -n 30 | sed 's/^/  /' || true

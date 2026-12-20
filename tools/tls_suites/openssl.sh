@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: tools/tls_suites/openssl.sh [kova]
+# Usage: tools/tls_suites/openssl.sh /absolute/path/to/kova
 # std::tls's client against `openssl s_server`, on 127.0.0.1 only: each case starts one
 # server (its certificate chain made here with `openssl`, valid from now), connects
 # openssl_kova, a Kova program over std::tls, to it, and prints `CASE CLIENT | server:
@@ -45,14 +45,13 @@
 # OpenSSL 4 words them otherwise too), python3 (a free port) and a C compiler.
 # Bash 3.2 (macOS's) takes an empty array under `set -u` as unset: `${a[@]+"${a[@]}"}` expands it.
 set -euo pipefail
+. "$(dirname "$0")/compiler.sh"
 version=$(openssl version)
 minor=$(echo "$version" | sed -n 's/^OpenSSL 3\.\([0-9]*\)\..*/\1/p')
 if [ -z "$minor" ] || [ "$minor" -lt 5 ]; then
   echo "openssl: needs OpenSSL 3.5 or a later 3.x, found $(command -v openssl): $version" >&2
   exit 1
 fi
-here=$(cd "$(dirname "$0")" && pwd)
-kova=$(realpath "${1:-$here/../../zig-out/bin/kova}")
 
 work=$(mktemp -d)
 pids=()
@@ -62,7 +61,7 @@ cleanup() {
 }
 trap cleanup EXIT
 cd "$work"
-"$kova" build --out-dir=. --release "$here/openssl_kova/openssl_kova.kova" >/dev/null
+kova build --out-dir=. --release "$here/openssl_kova/openssl_kova.kova" >/dev/null
 
 # ca NAME KEY…: a self-signed root, NAME.pem and NAME.key.
 ca() {

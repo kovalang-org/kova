@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: tools/tls_suites/live.sh [kova]
+# Usage: tools/tls_suites/live.sh /absolute/path/to/kova
 # std::http's client against sites on the internet (opt-in: `zig build tls-suites
 # -Dsuite=live`, never in the suites' default run; the network, so its outcome is the
 # internet's). live_kova GETs each site's URL through one http::Client with the system's
@@ -13,8 +13,7 @@
 # run.
 # Needs openssl, a C compiler, the network.
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd)
-kova=$(realpath "${1:-$here/../../zig-out/bin/kova}")
+. "$(dirname "$0")/compiler.sh"
 
 sites=(
   www.google.com        # P-256 leaf; Google Trust Services
@@ -42,7 +41,7 @@ sites=(
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
-"$kova" build --out-dir=. --release "$here/live_kova/live_kova.kova" >/dev/null
+kova build --out-dir=. --release "$here/live_kova/live_kova.kova" >/dev/null
 urls=()
 for s in "${sites[@]}"; do urls+=("https://$s/"); done
 ./live_kova "${urls[@]}" >kova.txt

@@ -223,8 +223,8 @@ class Setup(unittest.TestCase):
 
     def test_native_tls_still_installs_go(self):
         with (patch.dict('os.environ', TIER='full', ONLY='tls-suites', SHARD='', GREEN='', USER='runner'),
-              patch.object(batch, 'FULL_NATIVE', {'tls-suites'}), patch.object(workflow, 'as_main'),
-              patch.object(workflow, 'host_target', return_value='linux-x86_64'), patch('subprocess.run'),
+              patch.object(workflow, 'as_main'), patch('subprocess.run'),
+              patch.object(workflow, 'host_target', return_value='linux-x86_64'),
               patch.object(workflow, 'output') as output, patch.object(workflow, 'zig') as zig,
               patch.object(workflow, 'install_seed') as seed, patch.object(workflow, 'install_go') as go):
             workflow.setup('/tools')

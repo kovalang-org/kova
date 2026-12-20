@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: tools/tls_suites/x509_diff.sh [kova]
+# Usage: tools/tls_suites/x509_diff.sh /absolute/path/to/kova
 # The x509 differential: every certificate of x509-limbo's limbo.json (C2SP/x509-limbo, pinned in
 # fetch.sh) and of the system's bundle ($SSL_CERT_FILE, else the first of the usual paths that
 # exists), parsed by Go's crypto/x509 (x509_go) and by std::x509 (x509_kova), each printing
@@ -8,8 +8,7 @@
 # differences not listed and the listed ones that went away; exits 1 if there is either.
 # Needs go, curl (the first run only: limbo.json is fetched once, fetch.sh), sha256sum.
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd)
-kova=$(realpath "${1:-$here/../../zig-out/bin/kova}")
+. "$(dirname "$0")/compiler.sh"
 
 . "$here/fetch.sh"
 fetch_limbo
@@ -28,7 +27,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 (cd "$here/x509_go" && go run . list "$limbo" "$bundle") >"$work/certs.txt"
 (cd "$here/x509_go" && go run . fields "$work/certs.txt" "$bundle") >"$work/go.txt"
-(cd "$work" && "$kova" build --out-dir=. --release "$here/x509_kova/x509_kova.kova" >/dev/null)
+(cd "$work" && kova build --out-dir=. --release "$here/x509_kova/x509_kova.kova" >/dev/null)
 "$work/x509_kova" "$work/certs.txt" "$bundle" "$work/go.txt" >"$work/kova.txt"
 if [ "$(wc -l <"$work/go.txt")" != "$(wc -l <"$work/kova.txt")" ]; then
   echo "x509_diff: x509_go and x509_kova printed different numbers of lines" >&2

@@ -32,6 +32,9 @@ class Preflight(unittest.TestCase):
             for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest',
                          'check-docs', 'ownership-fuzz', 'value-fuzz'):
                 self.assertIn('gcc', required_tools(dict(cfg, only=only), {}))
+            for roles in (cfg, dict(tier='full', development_groups=['tls-suites'])):
+                tools = required_tools(dict(roles, only='tls-suites', tls_suites=True), {})
+                self.assertTrue({'go', 'openssl'} <= tools.keys())
             sweep = dict(tier='full', development_groups=['bench', 'release-compile'], tls_suites=False)
             for only in sweep['development_groups']:
                 self.assertIn('gcc', required_tools(dict(sweep, only=only), {}))

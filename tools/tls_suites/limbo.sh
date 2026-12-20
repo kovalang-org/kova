@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: tools/tls_suites/limbo.sh [kova]
+# Usage: tools/tls_suites/limbo.sh /absolute/path/to/kova
 # x509-limbo (C2SP/x509-limbo, pinned in fetch.sh) through x509::verify: each case of
 # limbo.json, a line each (limbo.py lines), verified by limbo_kova, a Kova program over
 # std::x509, passes where its outcome is limbo's expected result. Beside it, the
@@ -13,8 +13,7 @@
 # are fetched once, fetch.sh; Go's modules once into its module cache), sha256sum, a C
 # compiler.
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd)
-kova=$(realpath "${1:-$here/../../zig-out/bin/kova}")
+. "$(dirname "$0")/compiler.sh"
 
 . "$here/fetch.sh"
 fetch_limbo
@@ -31,7 +30,7 @@ EOF
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 python3 "$here/limbo.py" lines "$limbo" >"$work/lines.txt"
-(cd "$work" && "$kova" build --out-dir=. --release "$here/limbo_kova/limbo_kova.kova" >/dev/null)
+(cd "$work" && kova build --out-dir=. --release "$here/limbo_kova/limbo_kova.kova" >/dev/null)
 ran=0
 "$work/limbo_kova" "$work/lines.txt" >"$work/kova.txt" || ran=$?
 if [ $ran -ne 0 ]; then

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: tools/tls_suites/bogo.sh [kova] [--update]
+# Usage: tools/tls_suites/bogo.sh /absolute/path/to/kova [--update]
 # BoGo, BoringSSL's TLS test runner (ssl/test/runner, pinned in fetch.sh), against
 # bogo_shim, a Kova program over std::tls, on localhost only: the runner starts the shim
 # once a test, with the test's flags, as it starts BoringSSL's own; the shim exits 89 on a
@@ -13,9 +13,8 @@
 # Needs go (1.26), python3, curl and the network once (the runner's tree, fetch.sh, and
 # its Go modules, into Go's module cache), sha256sum, tar and a C compiler.
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd)
-kova=$(realpath "${1:-$here/../../zig-out/bin/kova}")
-update=${2:-}
+. "$(dirname "$0")/compiler.sh"
+update=${1:-}
 
 . "$here/fetch.sh"
 fetch_bogo
@@ -24,7 +23,7 @@ runner=$bogo/ssl/test/runner
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
-"$kova" build --out-dir=. --release "$here/bogo_shim/bogo_shim.kova" >/dev/null
+kova build --out-dir=. --release "$here/bogo_shim/bogo_shim.kova" >/dev/null
 
 # The runner's `init*()` and `add*Tests()` calls, in its `main`'s order, into the listing
 # test, which an overlay adds to the runner's package for this build alone.

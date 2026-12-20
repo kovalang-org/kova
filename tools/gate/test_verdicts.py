@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from batch import (ROOT, PYTHON_RUNNER, UNITTESTS, Gate, Step, Support, OWNERSHIP_FUZZ_STRIDE, VALUE_FUZZ_SEEDS,
+from batch import (ROOT, PYTHON_RUNNER, UNITTESTS, Gate, Step, Support, development_roles, OWNERSHIP_FUZZ_STRIDE, VALUE_FUZZ_SEEDS,
                    VALUE_FUZZ_STRIDE, batch, kova_check, matrix, matrix_coverage, ownership_fuzz, pack_cases, routing,
                    soundness_checks, summary_lines, target_cases, value_fuzz)
 import verdicts
@@ -302,6 +302,66 @@ class Receipts(unittest.TestCase):
             cases.return_value.run.return_value = {'cases': {}, 'cases-diagnostics': {}}
             batch(g)
         return check, classes, soundness
+
+    def test_native_tls_requires_each_script_target_and_compiler_action(self):
+        only = 'tls-suites'
+        g = Gate(self.root, dict(development_roles('full', only), tier='full', full=True, base='base',
+                                lanes={only: ['full']}, only=only, tls_suites=True), 'commit')
+        tools = ROOT / 'tools/tls_suites'
+        with (patch.object(target_cases(), 'host_target', return_value='linux-x86_64'),
+              patch('batch.Support.at', return_value=Support(False, False)), patch('batch.dispatch', sequential),
+              patch.object(g, 'check', return_value=True) as check):
+            batch(g)
+        jobs = {call.args[0]: call for call in check.call_args_list}
+        scripts = {'wycheproof', 'x509', 'limbo', 'openssl', 'bogo'}
+        targets = {'parse', 'pem', 'verify', 'client'}
+        self.assertEqual(set(jobs), {f'tls-{s}' for s in scripts} | {f'tls-fuzz-{t}' for t in targets})
+        flag = '--internal-verify-lowered'
+        for lane, call in jobs.items():
+            name = lane.removeprefix('tls-')
+            script = 'x509_diff' if name == 'x509' else name.split('-')[0]
+            args = [f'--targets={name[5:]}'] if script == 'fuzz' else []
+            self.assertEqual(call.args[1], ['bash', tools / f'{script}.sh', g.candidate, flag, *args])
+            self.assertTrue(call.kwargs['suite_cap'])
+
+        # Run the shell adapter offline. The compiler sees the same arguments as the log,
+        # including when the harness captures test output separately.
+        g.candidate.parent.mkdir(parents=True)
+        g.candidate.write_text('#!/bin/sh\necho "$*" >> "$0.args"\n')
+        g.candidate.chmod(0o755)
+        script = ('set -eu; . "$0"; kova build --out-dir=. --release --sanitize package; '
+                  'kova test --release package >/dev/null 2>&1')
+        cmd = ['bash', '-c', script, tools / 'compiler.sh']
+        for invalid in ([], ['kova'], [self.root / 'missing']):
+            self.assertEqual(subprocess.run([*cmd, *invalid], capture_output=True).returncode, 2)
+        log = self.root / 'compiler.log'
+        with log.open('w') as stderr:
+            subprocess.run([*cmd, g.candidate, flag], stderr=stderr, check=True)
+        build, test = summary_lines(log)
+        actual = g.candidate.with_suffix('.args').read_text().splitlines()
+        self.assertEqual([build, test], [f'tls compiler: {g.candidate} {args}' for args in actual])
+        judge = jobs['tls-fuzz-client'].kwargs['validate']
+        result = 'fuzz: client: 100 cases from seed 42, passed, 12 CPU-s'
+        self.assertFalse(any(judge([build, test, result])))
+        for bad in ([build, result], [build, test], [build, test, result.replace('client', 'parse')],
+                    [build.replace(flag, ''), test, result], [build.replace('--sanitize', ''), test, result]):
+            self.assertTrue(any(judge(bad)))
+
+        # A stale exception makes the real producer fail even with the same valid totals.
+        lines, outcomes, go, expected = (self.root / n for n in ('lines', 'outcomes', 'go', 'expected'))
+        lines.write_text('sample SUCCESS 0 example.org 0 cert\n')
+        outcomes.write_text('sample SUCCESS\n')
+        go.write_text('{"results":[{"id":"sample","actual_result":"SUCCESS"}]}')
+        call = jobs['tls-limbo']
+        for extra in ('', 'sample # stale exception\n'):
+            expected.write_text(extra)
+            ran = subprocess.run([sys.executable, tools / 'limbo.py', 'report', lines, outcomes, go, outcomes, expected],
+                                 capture_output=True, text=True)
+            summary = [build.replace(' --sanitize', ''), *ran.stdout.splitlines()]
+            self.assertFalse(any(call.kwargs['validate'](summary)))
+            step = Step('tls-limbo', 'run', ran.returncode, 1, 1, summary)
+            with patch.object(g, 'run', return_value=step):
+                self.assertEqual(g.check(*call.args, **call.kwargs), not extra)
 
     def test_single_difftest_requires_all_recorded_results(self):
         g = self.driver()
