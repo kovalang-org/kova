@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 import case_cache
 import case_files
 import case_program
+import case_runtime
 import case_snapshot
 import case_watch
 import chunks
@@ -158,7 +159,7 @@ def verified_flags(name, mode, action):
     if kind in ('check', 'format', 'doc'):
         return True
     flags = action.get('compiler_flags')
-    if not isinstance(flags, list) or '--internal-verify-lowered' not in flags:
+    if not isinstance(flags, list) or not all(isinstance(f, str) for f in flags) or '--internal-verify-lowered' not in flags:
         return False
     if mode == 'release-compile':
         return '--release' in flags
@@ -173,6 +174,19 @@ def verified_flags(name, mode, action):
     else:
         command, required, _, _ = run_cases.variant(action['variant'])
         dev = dev or command == 'dev'
+    if mode in ('checked-heap', 'sanitized-runtime', 'written-static'):
+        # Compare selectors exactly: an extra target or runtime changes what was exercised.
+        targets = [f for f in required if f.startswith('--target=')]
+        if [f for f in flags if f.startswith('--target=')] != targets:
+            return False
+        runtime = (case_runtime.HEAP, case_runtime.SANITIZE)
+        expected = [f for f in required if f.startswith(runtime)]
+        if mode == 'checked-heap':
+            expected = [case_runtime.HEAP]
+        elif mode == 'sanitized-runtime' and all(t == '--target=' + case_files.HOST for t in targets):
+            expected = [case_runtime.SANITIZE]
+        if [f for f in flags if f.startswith(runtime)] != expected:
+            return False
     release = not dev or '--release' in required
     return (('--release' in flags) == release
             and all(f in flags for f in required if f.startswith('--')))
@@ -215,18 +229,20 @@ def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset
             if not case_watch.within_budget(row['timing']):
                 failures.append(f'{name}: invalid case timing or case over budget')
             if mode == 'written-static':
-                written_cases.validate(case, row, skipped or name in native_only, [action_key(a) for a in actions], target)
-                continue
-            if mode == 'release-compile' and (row.get('first_blocker') or any('fix_rechecks' in a for a in actions)):
-                failures.append(f'{name}: unexpected blocker or fixes in release sweep')
-            expected = check_actions(cache) if mode == 'check' else run_cases.expected_actions(case, mode)
-            # A native ordinary verdict belongs to the ratchet, but even a known
-            # failure must account for the entire action plan.
-            statuses = ('pass', 'fail', 'decline') if target and mode == 'ordinary' else ('pass',)
-            if (row['status'] not in (('not-run',) if skipped else statuses)
-                    or [action_key(a) for a in actions] != ([] if skipped else list(expected))):
-                failures.append(f'{name}: wrong {mode} actions or status')
-            elif verify_lowered and not all(verified_flags(name, mode, a) for a in actions):
+                written_cases.validate(case, row, skipped or name in native_only, [action_key(a) for a in actions],
+                                       target, verify_lowered=verify_lowered)
+            else:
+                if mode == 'release-compile' and (row.get('first_blocker') or any('fix_rechecks' in a for a in actions)):
+                    failures.append(f'{name}: unexpected blocker or fixes in release sweep')
+                expected = check_actions(cache) if mode == 'check' else run_cases.expected_actions(case, mode)
+                # A native ordinary verdict belongs to the ratchet, but even a known
+                # failure must account for the entire action plan.
+                statuses = ('pass', 'fail', 'decline') if target and mode == 'ordinary' else ('pass',)
+                if (row['status'] not in (('not-run',) if skipped else statuses)
+                        or [action_key(a) for a in actions] != ([] if skipped else list(expected))):
+                    failures.append(f'{name}: wrong {mode} actions or status')
+                    continue
+            if verify_lowered and not all(verified_flags(name, mode, a) for a in actions):
                 label = 'release' if mode == 'release-compile' else mode
                 failures.append(f'{name}: missing verified {label} flags')
         if mode == 'written-static':
@@ -292,7 +308,8 @@ class Run:
         if self.mode == 'check':
             return check(self.kova, case, work, self.shared, self.cache)
         if self.mode == 'written-static':
-            return written_cases.run(self.kova, case, work, self.shared, self.target, self.native_only.get(case.name))
+            return written_cases.run(self.kova, case, work, self.shared, self.target, self.native_only.get(case.name),
+                                     verify_lowered=self.verify_lowered)
         return run_cases.execute(self.kova, case, work, self.shared, self.mode, self.update,
                                  verify_lowered=self.verify_lowered)
 
@@ -335,8 +352,8 @@ def main():
     parser.add_argument('--target', choices=['linux-arm64'])
     parser.add_argument('--native-only', nargs=2, action='append', default=[], metavar=('CASE', 'REASON'))
     args = parser.parse_args()
-    if args.verify_lowered and args.mode not in ('ordinary', 'release-compile'):
-        parser.error('--verify-lowered requires ordinary or release-compile mode')
+    if args.verify_lowered and (args.mode == 'check' or args.target):
+        parser.error('--verify-lowered requires a native code-producing mode')
     if args.native_only and not args.target:
         parser.error('--native-only requires --target')
     native_only = dict(args.native_only)

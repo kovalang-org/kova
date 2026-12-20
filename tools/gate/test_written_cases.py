@@ -51,6 +51,60 @@ class WrittenCases(unittest.TestCase):
         actions.pop()
         self.assertTrue(verdict())
 
+    def test_verified_written_program_requires_static_build_and_execution(self):
+        self.fixture(('main', 'exit: 7\n'))
+
+        def command(argv, cwd, env, **kwargs):
+            if argv[0] == 'kova':
+                self.assertEqual(argv[1:3], ['build', '--internal-verify-lowered'])
+                self.product = Path(argv[3].removeprefix('--out-dir=')) / 'main'
+                self.product.touch()
+                return 0, b'', b''
+            self.assertEqual(argv[-1], self.product)
+            return 7, b'', b''
+
+        with patch('case_program.command', command), patch('written_cases.link', return_value='musl'):
+            row, actions, message = written.run('kova', self.case, self.work, self.root, verify_lowered=True)
+        self.assertEqual(message, '')
+        row['timing'] = dict(cpu_us=1, wall_us=2, actions=actions)
+
+        def errors():
+            report = self.root / 'report'
+            report.write_text(json.dumps(row) + '\n')
+            lines = ['written-static cases: 1 cases, 0 failed', *written.summary([row['written_static']])]
+            return check_cases.validate(report, {'example': self.case}, lines, 'written-static', verify_lowered=True)
+
+        self.assertEqual(errors(), [])
+        action, = actions
+        for field in ('compiler_flags', 'exit', 'link'):
+            value = action.pop(field)
+            self.assertTrue(errors(), field)
+            action[field] = value
+        for flag in ('--sanitize', '--internal-checked-heap', '--target=linux-arm64'):
+            action['compiler_flags'].append(flag)
+            self.assertTrue(errors(), flag)
+            action['compiler_flags'].pop()
+        action['link'] = 'glibc_linked'
+        row['written_static']['actions'].update(musl=0, glibc_linked=1)
+        self.assertIn('unexpected dynamic executable', errors()[0])
+        src = self.case / 'src'
+        src.mkdir()
+        (self.case / 'main.kova').rename(src / 'main.kova')
+        manifest = self.case / 'kova.toml'
+        manifest.write_text('name = "example"\n')
+        (self.case / 'c.h').touch()
+        self.assertIn('unexpected dynamic executable', errors()[0])
+        test = src / 'main.test.kova'
+        test.write_text('import c\n')
+        self.assertEqual(errors(), [])
+        action['link'] = 'musl'
+        row['written_static']['actions'].update(musl=1, glibc_linked=0)
+        self.assertIn('unexpected static executable', errors()[0])
+        test.unlink()
+        self.assertEqual(errors(), [])
+        manifest.write_text('[c]\nsources = ["constructor.c"]\n')
+        self.assertIn('unexpected static executable', errors()[0])
+
     def test_decline_leaves_missing_scratch_input_unrun_but_attempts_next_build(self):
         self.fixture(('producer', 'exit: 0\n'), ('consumer < $TMPDIR/missing', 'exit: 0\n'), ('another', 'exit: 0\n'))
         with patch('case_program.command', side_effect=[(125, b'', b'native build blocked: first\n'),

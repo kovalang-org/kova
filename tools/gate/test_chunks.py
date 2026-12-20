@@ -100,6 +100,15 @@ class Chunks(unittest.TestCase):
             self.assertEqual(order, [('second', 'd')])
             self.assertEqual(out.getvalue().splitlines()[0], 'second/0000: d')
 
+    def test_supplemental_lane_rejects_missing_or_repeated_chunks(self):
+        lane = Lane('checking-heap', {'a', 'b'}, 1, 'checked-heap')
+        for rows in (({'a': {}}, {}), ({'a': {}}, {'a': {}, 'b': {}})):
+            with TemporaryDirectory() as tmp, ThreadPoolExecutor(1) as pool:
+                gate = Gate(Path(tmp), {}, 'commit')
+                with patch('chunks.run_chunk', side_effect=[(r, set(), []) for r in rows]):
+                    CaseLanes(gate, [lane], 1).run(pool)
+                self.assertTrue(gate.failed(lane.name))
+
     def run_batch(self, root, *, full=False, lanes=None):
         gate = Mock(root=root, directory=root, tmp=root, artifacts=root / 'run', prefix=root / 'release',
                     commands=COMMANDS, build_slots=1,
@@ -164,7 +173,9 @@ class Chunks(unittest.TestCase):
             self.assertEqual(gate.needs['std-pack-build'], {'release-build'})
             self.assertEqual(gate.targets, ['linux-arm64', 'linux-arm64-16k', 'macos-arm64'])
             self.assertFalse(any(c.kwargs['sample'] for c in gate.target_calls))  # full: every case
-            self.assertEqual(full['sanitized-runtime'].names, scope)
+            self.assertEqual((full['sanitized-runtime'].names, full['sanitized-runtime'].size), (scope, 9))
+            self.assertEqual((full['written-static'].names, full['written-static'].size), (scope, 48))
+            self.assertEqual(full['checking-heap'].size, 24)
             self.assertEqual((full['cases'].names, full['cases'].size), (scope, 18))
             self.assertEqual((full['cases-diagnostics'].names, full['cases-diagnostics'].size), ({'err_hello'}, 42))
             for lane in full.values():

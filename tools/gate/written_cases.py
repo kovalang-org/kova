@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import struct
 import sys
+import tomllib
 
 import case_cache
 import case_files
@@ -150,7 +151,7 @@ class Written(run_cases.Case):
         dest = Path(self.env['TMPDIR']) / f'written-{number}' / 'output'
         dest.mkdir(parents=True)
         argv = [self.kova, 'build', f'--out-dir={dest}', *self.release(flags), *self.target_flags, *flags, self.target]
-        code, out, err = program.command(argv, self.cwd, env)
+        code, out, err = program.command(self.compiler_argv(argv), self.cwd, env)
         if code == 125:
             match = re.search(rb'^(?:.+:\d+:\d+: )?native build blocked(?: in .+)?: .+$', err, re.M)
             if match:
@@ -166,7 +167,10 @@ class Written(run_cases.Case):
         if self.emulated:
             relay, runner = self.kova, os.environ['KOVA_INTERNAL_RUNNER']
         elif not self.target_flags:
-            self.counts[link(files[0])] += 1
+            linkage = link(files[0])
+            self.counts[linkage] += 1
+            if self.verify_lowered:
+                self.actions[-1]['link'] = linkage
         report = ''
         if err:
             report = dest.parent / 'build.stderr'
@@ -256,7 +260,7 @@ def detail(status='not-run'):
     return dict(status=status, actions=dict(passed=0, declined=0, failed=0, skipped=0, musl=0, glibc_linked=0))
 
 
-def run(kova, case, work, shared, target=None, native_notice=None):
+def run(kova, case, work, shared, target=None, native_notice=None, *, verify_lowered=False):
     lane = detail()
     row = {'case': case.name, 'class': case_files.case_class(case), 'status': 'not-run', 'written_static': lane}
     actions = []
@@ -273,7 +277,8 @@ def run(kova, case, work, shared, target=None, native_notice=None):
         if tests or b'\nrun: ' in text or (target and has_hosts(case, text)):
             env = case_files.environment(case, tmp, cc)
             case_cache.share_cache(case, tmp, shared)
-            Written(kova, case, work, env, actions).execute(lane, text, target, tests)
+            job = Written(kova, case, work, env, actions, verify_lowered=verify_lowered)
+            job.execute(lane, text, target, tests)
     except (OSError, ValueError) as exc:
         row['status'], lane['status'] = 'fail', 'failed'
         message = f'FAIL {case.name}: {exc}'
@@ -305,7 +310,23 @@ def summary(details, target=None):
             f"{totals['glibc_linked']} glibc-linked")
 
 
-def validate(case, row, skipped, actions, target=None):
+def system_link(case):
+    # A package reads c.h for any import of c, even in a test file. Test
+    # exports, unlike those imports, don't enter the program's C interface.
+    for manifest in case.rglob('kova.toml'):
+        c = tomllib.loads(manifest.read_text()).get('c', {})
+        if c.get('sources') or c.get('libs'):
+            return True
+    for source in case.rglob('*.kova'):
+        text = source.read_bytes()
+        if re.search(rb'^import c\b', text, re.M):
+            return True
+        if not source.name.endswith('.test.kova') and re.search(rb'^export fn ', text, re.M):
+            return True
+    return False
+
+
+def validate(case, row, skipped, actions, target=None, *, verify_lowered=False):
     text = b'' if skipped else snapshot.runtime_snapshot(case_files.snapshot(case))
     native = target == case_files.HOST
     expected = list(runs(text, program.lines(case / 'runs.txt'), native))
@@ -328,6 +349,21 @@ def validate(case, row, skipped, actions, target=None):
     if (not isinstance(counts, dict) or counts.keys() != detail()['actions'].keys()
             or any(type(n) is not int or n < 0 for n in counts.values())):
         raise ValueError(f'{case.name}: invalid written counts')
+    if verify_lowered:
+        receipts = row['timing']['actions']
+        outputs = (wanted for _, _, _, wanted in expected if wanted is not None)
+        for action, wanted in zip(receipts, outputs, strict=True):
+            code = action.get('exit')
+            if type(code) is not int or not wanted.endswith(program.status(code)):
+                raise ValueError(f'{case.name}: missing or wrong written exit')
+        links = Counter(a.get('link') for a in receipts)
+        if links != Counter(musl=counts['musl'], glibc_linked=counts['glibc_linked']):
+            raise ValueError(f'{case.name}: inconsistent written links')
+        if receipts:
+            expected_link = 'glibc_linked' if system_link(case) else 'musl'
+            if links[expected_link] != len(receipts):
+                wrong = 'static' if expected_link == 'glibc_linked' else 'dynamic'
+                raise ValueError(f'{case.name}: unexpected {wrong} executable')
     status, result = ('pass', 'passed') if active or host_variants else ('not-run', 'not-run')
     blocked = counts['declined']
     if target and blocked:

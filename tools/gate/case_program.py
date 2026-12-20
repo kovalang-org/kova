@@ -311,6 +311,8 @@ def program(case, cwd, line, flags, args, *, build=None):
             # A supervisor re-raises the first scripted signal on abnormal exit.
             # A signal from the program itself instead becomes a shell status.
             code = -signals[0] if signals and b'\n' in out else 128 - code
+        if case.verify_lowered:
+            case.actions[-1]['exit'] = code
     else:
         if code < 0 and -code not in signals:
             raise ValueError(f'run interrupted ({code})')

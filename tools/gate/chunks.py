@@ -149,9 +149,9 @@ def run_chunk(gate, lane, label, targets, jobs):
         if python or lane.route:
             argv.append(f'--mode={mode}')
         # The reference has these checks compiled in. The development
-        # compiler selects them per invocation for the sweep and full ordinary pass.
-        verify_lowered = ((mode == 'release-compile' and bool(subject(gate.config, lane.name)))
-                          or (mode == 'ordinary' and development_group(gate.config, lane.name)))
+        # compiler selects them per invocation for the sweep and all full case lanes.
+        verify_lowered = (development_group(gate.config, lane.name)
+                          or (mode == 'release-compile' and bool(subject(gate.config, lane.name))))
         if verify_lowered:
             argv.append('--verify-lowered')
 
@@ -221,11 +221,15 @@ class CaseRun:
 
     def collect(self, result):
         rows, errors = result
+        if self.rows.keys() & rows.keys():
+            self.errors.append('duplicate case across chunks')
         self.rows.update(rows)
         self.errors.extend(errors)
-        return not errors
+        return not self.errors
 
     def finish(self):
+        if not self.errors and self.rows.keys() != self.lane.names:
+            self.errors.append('case receipts disagree with the lane selection')
         self.gate.write_jsonl(self.folder / 'cases.jsonl', (self.rows[n] for n in sorted(self.rows)))
         self.gate.finish(self.lane.name, self.errors)
 

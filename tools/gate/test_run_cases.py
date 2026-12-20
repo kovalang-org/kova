@@ -378,6 +378,44 @@ esac
         override.unlink()
         self.assertEqual(list(run_cases.expected_actions(self.case, mode)), keys[:-1])
 
+    def test_verified_supplemental_receipts_need_the_runtime_on_every_action(self):
+        (self.case / 'host.c').touch()
+        (self.case / 'runs.txt').write_text('main\n')
+        (self.case / 'tests.txt').write_text('--target=macos-arm64\n')
+        self.expected.write_bytes(self.expected.read_bytes() + (
+            b'\ntest: --target=macos-arm64\nexit: 1\n\nrun: main\nexit: 0\n\nlibrary: foo\nhost:\nexit: 0\n'))
+        passed = (0, b'1 test: 1 passed, 0 failed\n', b'')
+        for mode, runtime in [('checked-heap', '--internal-checked-heap'), ('sanitized-runtime', '--sanitize')]:
+            work = self.root / mode
+            work.mkdir()
+            with patch.object(program, 'command', side_effect=[passed, (1, b'', b''), (0, b'', b'')]):
+                row, actions, message = run_cases.execute('kova', self.case, work, self.root, mode, verify_lowered=True)
+            self.assertEqual(message, '')
+            self.assertEqual(row['class'], 'host-only')
+            row['timing'] = dict(cpu_us=1, wall_us=2, actions=actions)
+
+            def errors():
+                report = work / 'report'
+                report.write_text(json.dumps(row) + '\n')
+                return check_cases.validate(report, {'example': self.case}, [f'{mode} cases: 1 cases, 0 failed'],
+                                            mode, verify_lowered=True)
+
+            self.assertEqual(errors(), [])
+            self.assertEqual([a['kind'] for a in actions], ['test_default', 'test_variant', 'run'])
+            for action in actions:
+                flags = action['compiler_flags']
+                if mode == 'sanitized-runtime' and action['kind'] == 'test_variant':
+                    self.assertNotIn(runtime, flags)
+                    flags.append(runtime)
+                    self.assertTrue(errors())
+                    flags.pop()
+                else:
+                    flags.remove(runtime)
+                    self.assertTrue(errors())
+                    flags.append(runtime)
+            actions.pop()
+            self.assertTrue(errors())
+
     def test_clean_run_rejects_sanitizer_reports_even_at_exit_zero(self):
         (self.case / 'runs.txt').write_text('main\n')
         self.expected.write_bytes(self.expected.read_bytes() + b'\nrun: main\nexit: 0\n')
@@ -387,7 +425,8 @@ esac
                 (b'example.c:1:2: runtime error: signed integer overflow\n', 'signed integer overflow')):
             with self.subTest(fault=fault), patch('case_program.command', side_effect=[passed, (0, b'', report)]):
                 with self.assertRaisesRegex(ValueError, fault):
-                    run_cases.Case('kova', self.case, self.root, {'TMPDIR': str(self.root)}, [], 'sanitized-runtime').run()
+                    run_cases.Case('kova', self.case, self.root, {'TMPDIR': str(self.root)}, [],
+                                   'sanitized-runtime', verify_lowered=True).run()
 
     def test_sanitized_replay_requires_exact_injected_flag_and_order(self):
         compiler = self.root / 'compiler'

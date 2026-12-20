@@ -34,6 +34,7 @@ from chunks import (CASE_JOBS, CASE_SHARDS, CLASSES, PYTHON_RUNNER, CaseLanes, L
 from extras import BENCHMARKS, benchmark_tiers
 from preflight import (EVERY_MACHINE, TIME, TIMEOUT, WORKER_EXTRA, check_tool_capabilities, native_only,
                        required_tools, shard_needs_zig)
+import case_files
 import verdicts
 import verify_switch
 from bootstrap import seed
@@ -449,7 +450,7 @@ class Gate:
                         or env.get('KOVA_INTERNAL_FACTS_CENSUS') != str(folder / 'reports')):
                     raise ValueError(f'{lane}: expected the candidate with a verdict-only census')
             matrix_token = lane == 'matrix' and label.startswith('token-')
-            if sweep or (native and (group(lane) in (*ORDINARY, 'bench', 'difftest', 'hand-probes', 'native-accept')
+            if sweep or (native and (group(lane) in (*CASE_LANES, 'bench', 'difftest', 'hand-probes', 'native-accept')
                                      or matrix_token)):
                 if self.candidate not in argv or '--verify-lowered' not in argv:
                     raise ValueError(f'{lane}: expected the candidate with lowered verification')
@@ -761,7 +762,6 @@ def case_classes(g, scope):
     if len(rows) != len({row['case'] for row in rows}) or classes.keys() != scope:
         raise ValueError('missing or duplicate case classes')
     class_counts(classes.values())
-    g.finish('case-classes')
     return classes
 
 
@@ -935,10 +935,8 @@ def plan(cfg, support):
         'release-build': release_build,
         'case-containment': (True, 'cgroup v2 delegation and case cleanup'),
         'case-classes': (True, 'case inventory'),
-        'cases': (True, 'ordinary pass, executable cases'
-                  + ('; lowered verification' if development_group(cfg, 'cases') else '')),
-        'cases-diagnostics': (True, 'ordinary pass, diagnostic-only cases, CC=gcc'
-                              + ('; lowered verification' if development_group(cfg, 'cases-diagnostics') else '')),
+        'cases': (True, 'ordinary pass, executable cases'),
+        'cases-diagnostics': (True, 'ordinary pass, diagnostic-only cases, CC=gcc'),
         'checking-heap': (True, f'cases matching {", ".join(cfg.get("heap_filter", ()))} and executable cases changed since '
                           + cfg['base'][:12]),
         'difftest': (True, 'seeds 0..127 against the recorded results'
@@ -961,6 +959,10 @@ def plan(cfg, support):
         rows['checking-heap'] = (True, 'every executable case')
         rows['sanitized-runtime'] = triggered('sanitized-runtime', 'every executable case')
     rows['written-static'] = triggered('written-static', 'program actions of executable cases')
+    for lane in CASE_LANES:
+        if lane in rows and development_group(cfg, lane):
+            run, reason = rows[lane]
+            rows[lane] = run, reason + '; lowered verification'
     probes = probe_plan(cfg, support)
     rows['native-probes'] = (True, 'flags: ' + (' '.join(probes[0]) or 'none, every probe') + '; ' +
                              '; '.join(dict.fromkeys(lanes.get('native-probes', []) + lanes.get('runtime-probes', [])))
@@ -1099,8 +1101,8 @@ DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 ORDINARY = ('cases', 'cases-diagnostics')
 
 # Full groups with a development subject. Core still needs the reference LLVM oracle.
-FULL_NATIVE = {*ORDINARY, 'bench', 'core', 'core-acceptance', 'core-lox', 'difftest', 'facts-matrix', 'facts-value', 'hand-probes',
-               'matrix', 'native-accept', 'release-compile', 'tls-suites', *THREADED}
+FULL_NATIVE = {*CASE_LANES, 'bench', 'core', 'core-acceptance', 'core-lox', 'difftest', 'facts-matrix', 'facts-value', 'hand-probes',
+               'matrix', 'native-accept', 'tls-suites', *THREADED}
 
 
 def development_roles(tier, only):
@@ -1503,6 +1505,13 @@ def batch(g):
 
     def inventory():
         classes.update(case_classes(g, scope))
+        if development_group(cfg, 'sanitized-runtime'):
+            # A misclassified case could disappear from a standalone sanitizer
+            # selection before the chunk validator ever sees its receipt.
+            for name in scope:
+                if classes[name]['class'] != case_files.case_class(check_paths[name]):
+                    raise ValueError(f'{name}: wrong case class in inventory')
+        g.finish('case-classes')
         return True
 
     jobs['case-classes'] = inventory
