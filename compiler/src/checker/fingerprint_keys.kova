@@ -58,8 +58,9 @@ fn FingerprintKeys.init(
 
 struct SpellingResolution {
     digest: [16]u8,
-    first: usize,
-    end: usize,
+    // With no top-level candidates, even an empty result is good across files.
+    file: ?usize,
+    vertices: List<u32>,
     last: usize,
 }
 
@@ -182,7 +183,6 @@ fn (options: WorldOptions).compute_keys(
     let base: store::Key = common.finish()
     var visible = Set<u32>.new()
     var scope = Spellings{ recent: [256]usize.filled(0), .. }
-    var vertices = List<u32>.new()
     var scanned = List<[2]u32>.new()
     var test_roots = List<?u32>.new()
     for job in jobs {
@@ -259,10 +259,6 @@ fn (options: WorldOptions).compute_keys(
         prefix->add(bytes)
         var file_hash = store::BodyHash.new()
         file_hash->update(prefix.finish())
-        scope.slots->clear()
-        scope.names->clear()
-        scope.entries->clear()
-        vertices->clear()
         for decl in unit.file.decls {
             let function: bool
             let end_at: u32
@@ -379,10 +375,13 @@ fn (options: WorldOptions).compute_keys(
                 }
                 let word: String = unit.src.text[usize(word_span[0])..<usize(word_span[1])]
                 let slot: usize = scope->get_or_put(word)
-                if slot == scope.entries.len() {
+                if (
+                    slot == scope.entries.len()
+                    || (scope.entries[slot].file != null && scope.entries[slot].file != k)
+                ) {
                     fps->clear()
-                    let first: usize = vertices.len()
-                    let found: !RowError = keys.graph.candidates_of(
+                    var vertices = List<u32>.new()
+                    let scoped: bool!RowError = keys.graph.candidates_of(
                         mut vertices,
                         candidates,
                         engine.input.types.installed(),
@@ -391,10 +390,10 @@ fn (options: WorldOptions).compute_keys(
                         home,
                         unit.src.in_std,
                     )
-                    if found.error != null {
+                    if scoped.error != null {
                         return BodyError.PrefixDamage
                     }
-                    for v in vertices[first..] {
+                    for v in vertices {
                         fps->push(keys.graph.vertex_digest(v))
                     }
                     let digest: [16]u8
@@ -410,22 +409,28 @@ fn (options: WorldOptions).compute_keys(
                         }
                         digest = combined.digest()
                     }
-                    scope.entries->push(
-                        SpellingResolution{
-                            digest: digest,
-                            first: first,
-                            end: vertices.len(),
-                            last: 0,
-                        },
-                    )
+                    var resolution = SpellingResolution{
+                        digest: digest,
+                        file: null,
+                        vertices: own vertices,
+                        last: 0,
+                    }
+                    if scoped {
+                        resolution.file = k
+                    }
+                    if slot == scope.entries.len() {
+                        scope.entries->push(own resolution)
+                    } else {
+                        scope.entries[slot] = own resolution
+                    }
                 }
                 let r: SpellingResolution = scope.entries[slot]
                 if r.last == ordinal {
                     continue
                 }
-                scope.entries[slot].last = ordinal
                 h->update(r.digest)
-                direct->append(vertices[r.first..<r.end])
+                direct->append(r.vertices[0..])
+                scope.entries[slot].last = ordinal
             }
             let probe = BodyProbe{ key: h.final_result(), roots: own direct, .. }
             if function {

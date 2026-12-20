@@ -55,7 +55,6 @@ struct ReadScope {
     slot: u32,
     proofs: [3]Set<usize> = [Set<usize>.new(), Set<usize>.new(), Set<usize>.new()],
     eager: ?Set<u32> = null,
-    reference: bool = false,
     diagnoses: List<u64> = List<u64>.new(),
     diagnostic_probe: ?store::Key = null,
     decisions: List<String> = List<String>.new(),
@@ -206,15 +205,7 @@ fn (c: mut Engine)->engine_reads_record(
     }
     if c.input.audit.current.eager != null || !c.input.audit.current.proved(kind, idx) {
         c.read_scope = null
-        var scope: ?ReadScope = mem::replace(mut c.input.audit.current, null)
-        if scope == null {
-            panic("missing declaration read scope")
-        }
-        let result: !BodyError = scope->fallback(mut c, kind, idx, count)
-        if c.input.audit == null {
-            panic("lost declaration audit")
-        }
-        c.input.audit.current = own scope
+        let result: !BodyError = c->fallback(kind, idx, count)
         c.read_scope = current
         if result.error != null {
             return result.error
@@ -255,19 +246,21 @@ fn (r: ReadScope).read_vertex(kind: EngineReadKind, idx: usize) ?u32 {
 }
 
 // zig: result_hashes.zig:Scope.fallback
-fn (r: mut ReadScope)->fallback(
-    c: mut Engine,
-    kind: EngineReadKind,
-    idx: usize,
-    count: u64,
-) !BodyError {
-    let accepted: bool = (
-        idx != usize.MAX
-        && ((r.eager != null && r.proved(kind, idx)) || try r->accepts(mut c, kind, idx))
-    )
-    if accepted {
+fn (c: mut Engine)->fallback(kind: EngineReadKind, idx: usize, count: u64) !BodyError {
+    if c.input.audit == null || c.input.audit.current == null {
+        panic("missing declaration read scope")
+    }
+    let r: ReadScope = c.input.audit.current
+    if idx != usize.MAX && ((r.eager != null && r.proved(kind, idx)) || try c->accepts(kind, idx)) {
         return
     }
+    if c.input.audit == null || c.input.audit.current == null {
+        panic("lost declaration read scope")
+    }
+    c.input.audit.current->miss(kind, idx, count)
+}
+
+fn (r: mut ReadScope)->miss(kind: EngineReadKind, idx: usize, count: u64) {
     if r.missed + r.diagnostic_only == 0 {
         r.first_kind = kind
         if idx != usize.MAX {
@@ -283,23 +276,32 @@ fn (r: mut ReadScope)->fallback(
 }
 
 // zig: result_hashes.zig:Scope.accepts
-fn (r: mut ReadScope)->accepts(c: mut Engine, kind: EngineReadKind, idx: usize) bool!BodyError {
-    if try r->constructed(mut c, kind, idx) {
+fn (c: mut Engine)->accepts(kind: EngineReadKind, idx: usize) bool!BodyError {
+    if try c->constructed(kind, idx) {
         return true
     }
-    if c.input.audit == null || c.input.audit.no_roots || r.body.expanded {
+    if c.input.audit == null || c.input.audit.no_roots {
+        return false
+    }
+    let r: mut ?ReadScope = mut c.input.audit.current
+    if r == null || r.body.expanded {
         return false
     }
     let probe: BodyProbe = c.input.audit.keys->subject_probe(r.test_, r.slot)
     c.input.audit.closures->expand(mut r.body, probe.roots, c.input.audit.keys.graph)
     let v: ?u32 = r.read_vertex(kind, idx)
-    return (v != null && r.body.contains(v)) || try r->constructed(mut c, kind, idx)
+    return (v != null && r.body.contains(v)) || try c->constructed(kind, idx)
 }
 
-// zig: result_hashes.zig:Scope.constructed
-fn (r: mut ReadScope)->constructed(c: mut Engine, kind: EngineReadKind, idx: usize) bool!BodyError {
-    if r.reference && r.scope_proved(kind, idx) {
-        return true
+// Keep the scope in place for frozen rows. Only a construction that
+// reenters the checker needs to take the scope or the audit out of it.
+fn (c: mut Engine)->constructed(kind: EngineReadKind, idx: usize) bool!BodyError {
+    if c.input.audit == null {
+        panic("lost declaration audit")
+    }
+    let r: mut ?ReadScope = mut c.input.audit.current
+    if r == null {
+        panic("missing declaration read scope")
     }
     match kind {
         EngineReadKind.Sig, EngineReadKind.Constant => return false
@@ -309,9 +311,6 @@ fn (r: mut ReadScope)->constructed(c: mut Engine, kind: EngineReadKind, idx: usi
             }
             if !r.test_ && idx == usize(r.slot) {
                 return true
-            }
-            if c.input.audit == null {
-                panic("lost declaration audit")
             }
             let b: BodyProbe = c.input.audit.keys->body(u32(idx))
             if (
@@ -325,20 +324,55 @@ fn (r: mut ReadScope)->constructed(c: mut Engine, kind: EngineReadKind, idx: usi
             return true
         }
         EngineReadKind.Decl => {
-            var audit: ?DeclarationAudit = mem::replace(mut c.input.audit, null)
-            if audit == null {
-                panic("lost declaration audit")
-            }
-            let roots: List<u32>!BodyError = audit.keys->type_roots(mut c, u32(idx))
-            c.input.audit = own audit
-            if roots.error != null || !r.body.contains_roots(roots) {
-                return false
+            // An installed type contributes no roots. All others need a
+            // construction, even if their index fits the declaration graph.
+            let i = u32(idx)
+            checked::Type.of_named(i)  // Validate the packed type range before probing.
+            if i >= c.input.audit.keys.graph.types.start {
+                let b: ?BodyProbe = c.input.audit.keys.type_keys.get(i)
+                if b == null {
+                    if c.input.audit.keys.sealed {
+                        return false
+                    }
+                    return c->construct_decl(i)
+                }
+                if !r.body.contains_roots(b.roots) {
+                    return false
+                }
             }
             r->remember(kind, idx)
             return true
         }
-        EngineReadKind.Info => return try r->info(mut c, idx)
+        EngineReadKind.Info => {
+            var scope: ?ReadScope = mem::replace(mut c.input.audit.current, null)
+            if scope == null {
+                panic("missing declaration read scope")
+            }
+            let result: bool!BodyError = scope->info(mut c, idx)
+            if c.input.audit == null {
+                panic("lost declaration audit")
+            }
+            c.input.audit.current = own scope
+            if result.error != null {
+                return result.error
+            }
+            return result
+        }
     }
+}
+
+fn (c: mut Engine)->construct_decl(i: u32) bool {
+    var audit: ?DeclarationAudit = mem::replace(mut c.input.audit, null)
+    if audit == null || audit.current == null {
+        panic("missing declaration read scope")
+    }
+    let named: BodyProbe!BodyError = audit.keys->type_key(mut c, i)
+    let covered: bool = named.error == null && audit.current.body.contains_roots(named.roots)
+    if covered {
+        audit.current->remember(EngineReadKind.Decl, usize(i))
+    }
+    c.input.audit = own audit
+    return covered
 }
 
 // zig: result_hashes.zig:Scope.contains
@@ -349,12 +383,6 @@ fn (body: ReadSet).contains_roots(roots: []u32) bool {
         }
     }
     return true
-}
-
-// Each scope owns its proof sets, including a separate set for the reference walk.
-// zig: result_hashes.zig:Scope.proved
-fn (r: ReadScope).scope_proved(kind: EngineReadKind, idx: usize) bool {
-    return r.proved(kind, idx)
 }
 
 // zig: result_hashes.zig:Scope.remember
@@ -372,7 +400,7 @@ fn (r: mut ReadScope)->info(c: mut Engine, idx: usize) bool!BodyError {
     if idx < r.n_types && r.body.contains(u32(idx)) {
         return true
     }
-    if r.scope_proved(EngineReadKind.Info, idx) {
+    if r.proved(EngineReadKind.Info, idx) {
         return true
     }
     // The graph table excludes the body job. Private indices may be reused.

@@ -77,15 +77,17 @@ test "shared cuts cover only reachable vertices across scopes and graph generati
     let common = Set<u32>.from([2])
     for linked in [true, false] {
         var graph: FingerprintGraph = cycle_graph(false)
-        graph.edges[2]->append([64]u32.filled(5))
+        // Both ends of the cycle qualify for medium-fanout cuts.
+        graph.edges[2]->append([5]u32.filled(5))
+        graph.edges[5]->append([6]u32.filled(2))
         if !linked {
             graph.edges[5]->clear()
         }
         var memo = ReadClosures{ .. }
-        for v in [u32(7), 4, 2, 7] {
+        for v in [u32(7), 0, 1, 2, 3, 4, 5, 6, 7] {
             let roots: [_]u32 = [v, v]
             var body: ReadSet = memo->from_roots(roots, graph, common)
-            testing::expect(!body.contains(6))
+            testing::expect(body.contains(6) == (v == 6))
             memo->expand(mut body, roots, graph)
             let reference: Set<u32> = eager_set(common, roots, graph)
             for i in 0..<graph.fp.len() {
@@ -94,4 +96,32 @@ test "shared cuts cover only reachable vertices across scopes and graph generati
             memo.spare->push(own body.reached)
         }
     }
+}
+
+test "sealed reads use constructed roots only within the active scope" {
+    var keys = FingerprintKeys.init(cycle_graph(false), [32]u8.filled(1), 0)
+    keys.sealed = true
+    keys.bodies->push(BodyProbe{ key: [32]u8.filled(2), roots: List<u32>.from([5]), .. })
+    keys.bodies->push(BodyProbe{ key: [32]u8.filled(3), .. })
+    keys.type_keys->put(9, BodyProbe{ key: [32]u8.filled(4), roots: List<u32>.from([3]), .. })
+    var input = BodyInput.new(TypeStore.new(null))
+    input->install_audit(own keys, ReadSampling{ .. }, false, false)
+    var c: Engine = input->take_table()
+    c->watch_phase(false, 1, "outer")
+    // The first read needs expansion. A missing construction is still a miss.
+    try c->engine_reads_record(1, EngineReadKind.Decl, 9, 2)
+    try c->engine_reads_record(1, EngineReadKind.Decl, 10, 3)
+    c->watch_phase(false, 2, "inner")
+    try c->engine_reads_record(2, EngineReadKind.Decl, 9, 4)
+    try c->engine_reads_record(2, EngineReadKind.Decl, 0, 1)
+    c->end_phase(false)
+    try c->engine_reads_record(1, EngineReadKind.Decl, 9, 1)
+    c->end_phase(false)
+    if c.input.audit == null {
+        panic("missing audit")
+    }
+    let inner: ReadOutcome = c.input.audit.later[0]
+    let outer: ReadOutcome = c.input.audit.later[1]
+    testing::expect(inner.count == 5 && inner.missed == 4 && inner.first_index == 9)
+    testing::expect(outer.count == 6 && outer.missed == 3 && outer.first_index == 10)
 }

@@ -232,6 +232,82 @@ test "spelling hints check collisions and stale slots across files" {
     testing::expect(s->get_or_put("CUT") == 0)
 }
 
+test "a shadowing local cannot hide a later file's private dependency" (io: std::Io) {
+    var units = List<Unit>.new()
+    var files = List<FileScope>.new()
+    var reports = diag::DiagnosticList{ .. }
+    var input = BodyInput.new(TypeStore.new(null))
+    let texts: [_]String = [
+        "fn left() usize {\n    let size: usize = 1\n    return size\n}\n",
+        "fn call() usize {\n    return size()\n}\n",
+        "fn size() usize {\n    return 2\n}\n",
+    ]
+    for i, name in ["left", "call", "size"] {
+        var src = diag::Source.init(name.clone(), texts[i].clone())
+        src.module = "pkg::inner"
+        if i == 0 {
+            src.module = "pkg::outer"
+        }
+        let file: ast::File = try parser::parse(mut src, mut reports, io)
+        units->push(Unit{ src: own src, file: own file, .. })
+        files->push(FileScope{ is_test_file: false, .. })
+        input.sigs->push(
+            SignatureRow{
+                callee: Callee{
+                    slot: u32(i),
+                    types: SignatureTypes{ ret: checked::USIZE, ret_at: 10, .. },
+                    short: name.clone(),
+                    access: MemberAccess{ src: SourceRef.File{ index: u32(i) }, public: false, .. },
+                    ..
+                },
+                name: name.clone(),
+                name_start: 3,
+                line: 1,
+                ..
+            },
+        )
+    }
+    input.modules = Modules.of([], units)
+    input.written.end = 3
+    let options = WorldOptions{ compiler: [32]u8.filled(7), target: "linux-x86_64", .. }
+    let keys: ?FingerprintKeys = try options.build_keys(
+        mut input,
+        units,
+        files,
+        [],
+        false,
+        null,
+        null,
+        false,
+    )
+    if keys == null {
+        panic("missing keys")
+    }
+    testing::expect(keys.bodies[0].roots.len() == 2)
+    testing::expect(keys.bodies[1].roots.len() == 3 && keys.bodies[1].roots[2] == 2)
+}
+
+test "a hidden top-level candidate still ties a spelling to its file" {
+    let graph: FingerprintGraph = cycle_graph(false)
+    var names = CandidateIndex{ .. }
+    names->top_name(
+        "size",
+        CandidateEntry{ vertex: 5, module: 2, in_std: false, public: true, test_file: false },
+    )
+    names.attached->put("length", List<u32>.from([2]))
+    var roots = List<u32>.new()
+    var visible = Set<u32>.new()
+    testing::expect(try graph.candidates_of(mut roots, names, null, "size", visible, 1, false))
+    testing::expect(roots.len() == 0)
+    visible->add(2)
+    testing::expect(try graph.candidates_of(mut roots, names, null, "size", visible, 1, false))
+    testing::expect(roots.len() == 1 && roots[0] == 5)
+    testing::expect(!try graph.candidates_of(mut roots, names, null, "length", visible, 1, false))
+    testing::expect(roots.len() == 2 && roots[1] == 2)
+    testing::expect(!try graph.candidates_of(mut roots, names, null, "absent", visible, 1, false))
+    testing::expect(roots.len() == 2)
+}
+
 test "C declaration fingerprints carry inaccessible members and the header identity" {
     var engine: Engine = try packed_node_engine()
     try engine->engine_record_type(1, "struct node")
