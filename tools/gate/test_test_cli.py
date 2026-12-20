@@ -1109,6 +1109,14 @@ class Fast(unittest.TestCase):
         self.assertNotIn('core', steps(diff)[0])
         self.assertEqual(steps(diff, only='core'), ({}, ['no core sections routed by changed paths']))
 
+    def test_probe_c_edits_run_the_probe_python_suite(self):
+        for script in ('compile_c.py', 'test_compile_c.py'):
+            diff = Diff((f'tests/probes/{script}',))
+            self.assertIn('py-probes', steps(diff)[0])
+        plan, _ = steps(Diff(()), only='probe-c')
+        self.assertEqual(list(plan), ['probe-c'])
+        self.assertEqual(plan['probe-c'].passing, (0, 125))
+
     def test_a_tools_change_runs_the_python_tests_not_the_zig_units(self):
         planned, notes = steps(Diff(('tools/gate/batch.py', 'tools/difftest.py')))
         self.assertEqual(list(planned), ['doc-links', 'py-gate', 'py-tools'])
@@ -1901,6 +1909,18 @@ class FastSelection(FastCheckout):
         for step in ('compiler-build', 'compiler-tests', 'cases'):
             self.assertIn(str(self.dev), self.commands[step])
 
+    def test_probe_c_missing_inputs_are_visible_and_never_cached(self):
+        message = 'not run: probe-c: missing header cache; run python3 tests/probes/compile_c.py --provision'
+
+        def absent(argv, *, stdout, **options):
+            stdout.write(message + '\n')
+            return 125, 0
+
+        with patch.object(t.Commands, 'call', side_effect=absent):
+            self.assertIn(message, self.fast('--only', 'probe-c'))
+        self.assertNotIn('saved', self.fast('--only', 'probe-c'))
+        self.assertIn('probe-c', self.commands)
+
     def test_darwin_miss_skips_only_the_cross_link_and_never_saves_a_pass(self):
         self.write('tests/cases/programs/example/tests.txt', 'build --target=macos-arm64\n')
         with patch.object(t.native_assets, 'darwin', side_effect=t.verify_switch.NotRun('no Mac')):
@@ -2182,12 +2202,12 @@ class GatePlan(unittest.TestCase):
         bench = Diff(('bench/bench.py',))
         rows = plan(self.config(python=t.python_suites(bench)), Support(test_slow=True, probe_tier=True))
         self.assertEqual(rows['python-tests'],
-                         (True, 'gate/ and tools/ Python unit tests, private references in every file, every lint; '
+                         (True, 'gate/ and tools/ Python unit tests, private references in every file, every lint, probe C hosts; '
                                 'bench: bench (bench/bench.py)'))
         tools = Diff(('tools/difftest.py',))
         rows = plan(self.config(python=t.python_suites(tools)), Support(test_slow=True, probe_tier=True))
         self.assertEqual(rows['python-tests'],
-                         (True, 'gate/ and tools/ Python unit tests, private references in every file, every lint'))
+                         (True, 'gate/ and tools/ Python unit tests, private references in every file, every lint, probe C hosts'))
 
     def print_plan(self, verbose, *, full=False, slots=(12, 1)):
         diff = Diff(('src/opt/a.zig',))
@@ -2587,18 +2607,24 @@ class Dispatch(unittest.TestCase):
 
 
 class PythonTests(unittest.TestCase):
-    def folders(self, python):
+    def folders(self, python, *, probe_rc=0):
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
             g = Gate(Path(tmp), {'python': python}, 'commit')
             ok = Step('python-tests', 'x', 0, 1, 1, ['Ran 3 tests in 0.1s', 'OK'])
-            with patch.object(g, 'run', return_value=ok) as run, redirect_stdout(io.StringIO()):
-                self.assertTrue(python_tests(g))
+            def answer(lane, label, *args, **kwargs):
+                return Step(lane, label, probe_rc, 1, 1, []) if label == 'probe-c' else ok
+
+            with patch.object(g, 'run', side_effect=answer) as run, redirect_stdout(io.StringIO()):
+                self.assertEqual(python_tests(g), probe_rc == 0)
         return [(call.args[1], call.kwargs['cwd'].relative_to(t.ROOT).as_posix()) for call in run.call_args_list]
+
+    def test_hosted_probe_c_cannot_decline_missing_inputs(self):
+        self.folders({}, probe_rc=125)
 
     def test_runs_the_gate_suites_and_the_routed_ones(self):
         always = [('gate', 'tools/gate'), ('tools', 'tools')]
         # The private references and every lint, over the whole tree.
-        tree = [('private-refs', '.'), *((name, '.') for name in t.LINTS)]
+        tree = [('private-refs', '.'), *((name, '.') for name in t.LINTS), ('probe-c', '.')]
         self.assertEqual(self.folders({}), [*always, *tree])
         self.assertEqual(self.folders(t.python_suites(Diff(('tools/test.py',)))), [*always, *tree])
         self.assertEqual(self.folders(t.python_suites(Diff(('bench/bench.py',)))),

@@ -868,7 +868,7 @@ def plan(cfg, support):
         'zig-fmt': (True, 'zig fmt --check on tracked Zig files outside vendor/'),
         'debug-units': (True, 'Debug units; installs the Debug kova for kova-check'),
         'python-tests': (True, '; '.join(
-            ['gate/ and tools/ Python unit tests, private references in every file, every lint'] +
+            ['gate/ and tools/ Python unit tests, private references in every file, every lint, probe C hosts'] +
             [f'{folder}: {"; ".join(why)}' for folder, why in python_suites(cfg).items()])),
         'kova-check': (True, '`kova check` of every selected case on the Debug kova'),
         'release-build': release_build,
@@ -1863,7 +1863,9 @@ def python_tests(g):
         g.alarm(lane, 'private-refs', errors)
     failures += [f'private-refs: {e}' for e in errors]
     # Every lint over the whole tree: `fast` runs one only after a change to what it reads.
-    for name, argv in routing().whole_lints(ROOT).items():
+    checks = routing().whole_lints(ROOT)
+    checks['probe-c'] = [sys.executable, '-B', ROOT / 'tests/probes/compile_c.py']
+    for name, argv in checks.items():
         step = g.run(lane, name, argv, cwd=ROOT)
         if errors := step.errors():
             g.alarm(lane, name, errors)

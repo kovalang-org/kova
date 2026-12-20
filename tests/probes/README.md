@@ -22,6 +22,19 @@ For a focused check, run just the probe families that cover the changed code. `-
 
 Direct runs of threaded probes need `kova-threads` beside `kova` (`zig build install kova-threads`). The ordinary compiler selects I/O automatically; `kova-threads` runs only the threaded variants. A local run can supply `KOVA_PROBE_RELEASE` to select a separate compiler for the epoll checking-heap, ASan and TSan variants. On x86-64 Linux with a musl host or target, only `static-runtime` is available.
 
+## Checking C hosts without running them
+
+```sh
+python3 tests/probes/compile_c.py --provision
+python3 tools/test.py fast --only probe-c
+```
+
+Only the first command uses the network (`curl`). It caches four Debian 13 packages in `~/.cache/kova/probe-c`. Copying those same files there works offline. Without the cache, local `fast` reports `not run` with the provisioning command. An incomplete or corrupt cache fails: remove the damaged package and provision again. Hosted `python-tests` requires the check; its workflow restores a cache keyed by [the pins](compile_c.py) and provisions before testing.
+
+Each check verifies all four package SHA-256s, uses `ar` to unpack only the two targets' include files into fresh temporary directories, and verifies each combined tree. Use a case-sensitive filesystem for `TMPDIR`: some Linux header names differ only in case. Clang (`--no-default-config`, `-nostdinc`) sees the repository headers, its own resource headers and one target's headers. The log identifies the compiler and resource headers by SHA-256. These are **probe preprocessing inputs only**. This checks GNU C syntax and types for both Linux targets; it neither links nor runs a probe, and does not change the glibc 2.34 floor for shipped artifacts.
+
+To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `main`'s `cross-toolchain-base` packages. Verify the distribution's `InRelease` with the Debian archive keyring, then its SHA-256 for `main/binary-amd64/Packages.xz` and that index's SHA-256s for `libc6-dev-{amd64,arm64}-cross` and `linux-libc-dev-{amd64,arm64}-cross` (architecture `all`). The snapshot provides the packages' copyright notices and corresponding source; no packages ship here. Check the target paths and licenses before updating the timestamp, versions and package hashes. For each triple unpack both packages independently and compute `tree_digest` over `usr/TRIPLE/include`: SHA-256 of the concatenated relative path, NUL and raw file SHA-256 for each regular file in sorted Python path order. Update both tree hashes and run the commands above.
+
 ## Families
 
 | Change | Probe prefixes for `-Dfilter=` |

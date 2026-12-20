@@ -1,8 +1,10 @@
-"""Which configurations compile_c.py builds, without invoking a compiler."""
+"""Probe C configurations, header integrity and isolated Clang checks."""
 
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import compile_c
 
@@ -41,6 +43,52 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_every_probe_line_names_a_runtime_source(self):
         self.assertTrue(compile_c.configurations())
+
+
+class HeaderTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_offline_inputs_fail_closed_before_compilation(self):
+        package = self.root / 'bad.deb'
+        with self.assertRaises(FileNotFoundError):
+            compile_c.unpack(package, '0' * 64, self.root, False)
+        package.write_bytes(b'corrupt')
+        with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+            compile_c.unpack(package, '0' * 64, self.root, False)
+        with patch.object(compile_c, 'unpack'), self.assertRaisesRegex(ValueError, 'include tree SHA-256 mismatch'):
+            compile_c.headers(self.root, False)
+
+    def test_only_the_selected_target_headers_and_defines_are_visible(self):
+        source = self.root / 'host.c'
+        ambient = self.root / 'ambient'
+        ambient.mkdir()
+        (ambient / 'entry.h').write_text('void kova_start(void);')
+        self.enterContext(patch.dict(os.environ, CPATH=str(ambient), C_INCLUDE_PATH=str(ambient)))
+        _, command = compile_c.compiler()
+        arches = {'x86_64-linux-gnu': '__x86_64__', 'aarch64-linux-gnu': '__aarch64__'}
+        self.assertEqual(arches.keys(), compile_c.TARGETS.keys())
+        for target, arch in arches.items():
+            with self.subTest(target=target):
+                def check(text):
+                    source.write_text('#include <entry.h>\n' + text)
+                    return compile_c.compile_one(command, self.root, source, ('-DPROBE=1',), target)
+
+                header = self.root / target / 'include/entry.h'
+                header.parent.mkdir(parents=True)
+                self.assertIn('file not found', check(''))
+                header.write_text('#if !defined(' + arch + ') || !PROBE || !defined(_GNU_SOURCE) || !defined(_REENTRANT)'
+                                  ' || __STDC_VERSION__ != 201112L || defined(__STRICT_ANSI__)\n#error wrong target or flags'
+                                  '\n#endif\nvoid kova_start(void);')
+                use = 'extern __typeof__(kova_start) rt_start;'
+                self.assertIsNone(check(use))
+                self.assertIn('incompatible pointer', check('int *p; double *q(void) { return p; }'))
+                self.assertIn('undeclared function', check('void f(void) { missing(); }'))
+                self.assertIn('integer to pointer', check('int *p = 2;'))
+                header.write_text('#error wrong sysroot')
+                self.assertIn('wrong sysroot', check(use))
+                header.write_text('')
+                self.assertIn('kova_start', check(use))
 
 
 if __name__ == '__main__':

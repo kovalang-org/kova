@@ -116,7 +116,7 @@ class Route:
 
 # The Python unit-test folders the batch python-tests lane runs; `fast` runs them for a tools change.
 GATE_PYTHON = ('tools/gate', 'tools')
-PYTHON_ONLY = {'py-' + Path(folder).name: folder for folder in GATE_PYTHON}
+PYTHON_ONLY = {'py-' + Path(folder).name: folder for folder in (*GATE_PYTHON, 'tests/probes')}
 ZIG_INTEGRATIONS = {
     'tools/gate': ('zig fmt', ['test_test_cli.Fast.test_zig_format_checks_the_whole_snapshot_without_rewriting']),
     'tools': ('arm64 assembler and C ABI tables', ['test_arm64_encodings', 'test_c_abi_tables']),
@@ -800,7 +800,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             add(name, f'reads {read[0]}{more}' if read else f'--only={name}', lint_command(name, read))
     if 'probe-c' in extra or only == 'probe-c':
         add('probe-c', extra.get('probe-c', '--only=probe-c'),
-            [sys.executable, '-B', str(ROOT / 'tests/probes/compile_c.py')])
+            [sys.executable, '-B', str(ROOT / 'tests/probes/compile_c.py')], passing=(0, 125))
     if ('heavy-queue' in extra or only == 'heavy-queue') and X86_LINUX:
         add('heavy-queue', extra.get('heavy-queue', '--only=heavy-queue'),
             [sys.executable, '-B', str(ROOT / 'tools/gate/check_heavy.py')])
@@ -1508,7 +1508,11 @@ def run_step(step, commands, scratch, title, verbose, index_env):
         ok, summary = False, errors[0]
         with log.open('a') as out:
             out.write('\n'.join(errors) + '\n')
-    return Row(step.name, ok, time.monotonic() - begun, summary, tally(picked), cpu, rc, runner)
+    count = tally(picked)
+    if step.name == 'probe-c' and rc == 125:
+        ok = summary.startswith('not run: probe-c:')
+        count = summary
+    return Row(step.name, ok, time.monotonic() - begun, summary, count, cpu, rc, runner)
 
 
 def usage():
@@ -1764,8 +1768,9 @@ def fast(args):
         changed = changes(base, worktree=True, end=tree, env=env)
         routes, steps, notes, compiler_mode = fast_plan(
             changed, scratch=Path('<scratch>') if args.dry_run else scratch, **plan)
-        # A cached verdict cannot attest to the actual builder, runtime or external ratchet candidate.
-        cacheable = not (args.update or plan['only'] == 'command-ratchet' or needs_bootstrap(steps))
+        # A cached verdict cannot attest to the actual builder, runtime, external ratchet candidate or probe headers.
+        cacheable = not (args.update or plan['only'] == 'command-ratchet' or needs_bootstrap(steps)
+                         or any(step.name == 'probe-c' for step in steps))
         darwin = None
         if not args.dry_run and any(str(scratch / 'bootstrap/target/bin/kova') in (step.argv or ()) for step in steps):
             try:
