@@ -52,6 +52,11 @@ class DifferentialTest(unittest.TestCase):
             path = Path(tmp) / 'expected.jsonl'
             path.write_text(json.dumps(record) + '\n')
             self.assertEqual({5: record}, load_expected(path))
+            # JSON booleans and floats can compare equal to integer keys.
+            for seed in (False, 5.0):
+                path.write_text(json.dumps(dict(record, seed=seed)))
+                with self.assertRaisesRegex(ValueError, 'invalid seed'):
+                    load_expected(path)
             path.write_text((json.dumps(record) + '\n') * 2)
             with self.assertRaises(ValueError):
                 load_expected(path)
@@ -79,20 +84,45 @@ class DifferentialTest(unittest.TestCase):
                     launch.assert_not_called()
                 self.assertIn('no recorded result for this source', next(path.glob('*/failure.txt')).read_text())
 
+    def test_verified_sweep_compares_both_commands_to_read_only_records(self):
+        records = load_expected(RECORDED)
+        binary = Path(sys.executable).resolve()
+        verify = '--internal-verify-lowered'
+        commands = [[binary, 'test', verify, FILE], [binary, 'test', verify, '--release', FILE]]
+        for corrupt in (None, 'digest', 'seed'):
+            with self.subTest(corrupt=corrupt), tempfile.TemporaryDirectory(dir='/var/tmp') as tmp:
+                expected = Path(tmp) / 'expected.jsonl'
+                fixture = records.copy()
+                if corrupt:
+                    fixture[0] = dict(records[0], **{corrupt: 'digest 0' if corrupt == 'digest' else 128})
+                text = ''.join(json.dumps(row) + '\n' for row in fixture.values())
+                expected.write_text(text)
+                argv = ['difftest.py', sys.executable, '--verify-lowered', '--seeds=0..127',
+                        f'--expected={expected}', f'--output={tmp}']
+                with patch.object(sys, 'argv', argv), patch.object(subprocess, 'Popen') as launch, \
+                        patch.object(difftest, 'no_core_dumps'), patch('builtins.print'):
+                    child = launch.return_value
+                    child.returncode = 1
+                    child.communicate.side_effect = [(recorded_run(records[i]).stdout.encode(), b'')
+                                                     for i in range(128) for _ in commands]
+                    self.assertEqual(difftest.main(), 1 if corrupt else 0)
+                self.assertEqual(expected.read_text(), text)
+                count = {None: 128, 'digest': 1, 'seed': 0}[corrupt]
+                self.assertEqual([c.args[0] for c in launch.call_args_list], commands * count)
+
     def test_compares_each_native_tier_to_the_record(self):
         want = recorded_run(load_expected(RECORDED)[0])
         for mismatch in ('fast', 'optimised'):
             with self.subTest(lane=mismatch), tempfile.TemporaryDirectory(dir='/var/tmp') as tmp:
-                def launch(_kova, _pkg, lane, _env, _source):
-                    self.assertIn(lane, ('fast', 'optimised'))
-                    out = want.stdout if lane != mismatch else want.stdout.replace(want.transcript()[0], '      digest 0')
+                def launch(_kova, _pkg, flags, _env, _source):
+                    out = want.stdout if flags != LANES[mismatch] else want.stdout.replace(want.transcript()[0], '      digest 0')
                     return Run(1, out, '', False)
 
                 argv = ['difftest.py', sys.executable, '--seeds=0..0', f'--output={tmp}']
                 with patch.object(sys, 'argv', argv), patch.object(difftest, 'run', side_effect=launch) as test, \
                         patch.object(difftest, 'no_core_dumps'), patch('builtins.print'):
                     self.assertEqual(1, difftest.main())
-                    self.assertEqual(['fast', 'optimised'], [c.args[2] for c in test.call_args_list])
+                    self.assertEqual([(), ('--release',)], [c.args[2] for c in test.call_args_list])
                 self.assertIn(f'{mismatch}: digest', next(Path(tmp).glob('*/failure.txt')).read_text())
 
     def test_native_checks_status_and_stderr_even_with_identical_stdout(self):

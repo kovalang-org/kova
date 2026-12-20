@@ -405,8 +405,13 @@ class Receipts(unittest.TestCase):
                 self.assertEqual(g.check(*call.args, **call.kwargs), not extra)
 
     def test_single_difftest_requires_all_recorded_results(self):
+        for tier in ('main', 'full'):
+            with self.subTest(tier=tier):
+                self.check_difftest(tier)
+
+    def check_difftest(self, tier):
         g = self.driver()
-        g.config.update(tier='main', base='base', lanes={}, compiler='development', only='difftest')
+        g.config.update(tier=tier, base='base', lanes={}, only='difftest', **development_roles(tier, 'difftest'))
         g.tools = {}
         with (patch.object(target_cases(), 'host_target', return_value='linux-x86_64'),
               patch('batch.Support.at', return_value=Support(False, False)), patch('batch.dispatch', sequential),
@@ -416,8 +421,14 @@ class Receipts(unittest.TestCase):
         lane, argv = call.args
         self.assertEqual(lane, 'difftest')
         self.assertEqual(argv[1:4], [ROOT / 'tools/difftest.py', g.tmp / 'candidate/bin/kova', '--seeds=0..127'])
+        self.assertEqual(argv[4:], [f'--output={g.artifacts / "difftest/failures"}']
+                         + (['--verify-lowered'] if tier == 'full' else []))
         judge = call.kwargs['validate']
         good = 'difftest: 128 seeds (0..127), fast native = optimised native = recorded results; 0 mismatches'
+        if tier == 'full':
+            self.assertTrue(any(judge([good])))
+            good += '; lowered verification'
+        self.assertTrue(any(judge([good, good.replace('0..127', '1..128')])))
         self.assertEqual(judge([good]), [None])
         self.assertTrue(any(judge([good.replace('0 mismatches', '1 mismatch')])))
         self.assertTrue(any(judge([good.replace('128 seeds', '127 seeds')])))

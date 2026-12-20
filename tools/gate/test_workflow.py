@@ -218,14 +218,14 @@ class Setup(unittest.TestCase):
                 zig.assert_called_once()
 
     def test_full_installs_the_seed_for_the_sweep_and_static_bundle_probes(self):
-        for only in ('', 'bench', 'core', 'core-acceptance', 'native-accept', 'release-compile', 'native-probes', 'facts-probes', 'cases'):
+        for only in ('', 'bench', 'core', 'core-acceptance', 'difftest', 'native-accept', 'release-compile', 'native-probes', 'facts-probes', 'cases'):
             with (self.subTest(only=only), patch.dict('os.environ', TIER='full', ONLY=only, SHARD='', GREEN='', USER='runner'),
                   patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
                   patch.object(workflow, 'output') as output, patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
                   patch.object(workflow, 'fetch'), patch.object(workflow, 'install_seed') as install):
                 workflow.setup('/tools')
                 self.assertEqual(install.call_count, 0 if only == 'cases' else 1)
-                self.assertEqual(zig.called, only not in ('bench', 'core-acceptance', 'native-accept', 'release-compile'))
+                self.assertEqual(zig.called, only not in ('bench', 'core-acceptance', 'difftest', 'native-accept', 'release-compile'))
                 if not zig.called:
                     output.assert_any_call('GITHUB_OUTPUT', 'no_zig=true')
         text = (WORKFLOWS / 'tests.yml').read_text()

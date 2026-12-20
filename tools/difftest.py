@@ -364,11 +364,11 @@ class Run:
         return digests[0], reason, (int(line), int(column))
 
 
-def run(kova, pkg, lane, env, source):
+def run(kova, pkg, flags, env, source):
     path = pkg / FILE
     expected = source.encode('utf-8')
     path.write_bytes(expected)
-    argv = [kova, 'test', *LANES[lane], FILE]
+    argv = [kova, 'test', *flags, FILE]
     child = subprocess.Popen(argv, cwd=pkg, env=dict(env, KOVA_TEST_FRESH='1'),
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, start_new_session=True)
@@ -453,6 +453,8 @@ def load_expected(path):
     records = {}
     for n, text in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
         record = json.loads(text)
+        if type(record['seed']) is not int or not 0 <= record['seed'] <= MASK:
+            raise ValueError(f'{path}:{n}: invalid seed')
         if record['seed'] in records:
             raise ValueError(f'{path}:{n}: seed {record["seed"]} recorded twice')
         records[record['seed']] = record
@@ -463,6 +465,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kova', type=Path)
     parser.add_argument('--seeds', type=seed_range, default=DEFAULT_SEEDS)
+    parser.add_argument('--verify-lowered', action='store_true')
     parser.add_argument('--output', type=Path, default=Path('difftest-failures'))
     parser.add_argument('--expected', type=Path, default=RECORDED,
                         help=f'recorded results (JSONL; default {RECORDED.name})')
@@ -473,6 +476,7 @@ def main():
     except (OSError, ValueError, KeyError) as exc:
         parser.error(f'--expected: {exc}')
     no_core_dumps()
+    verify = ('--internal-verify-lowered',) if args.verify_lowered else ()
     seeds = args.seeds
     with tempfile.TemporaryDirectory(prefix='kova-difftest-', dir='/var/tmp') as tmp:
         root = Path(tmp)
@@ -495,7 +499,7 @@ def main():
                 dest = save(args.output, seed, 'invalid recorded result', source, results)
                 print(f'difftest: seed {seed} invalid recorded result; saved {dest}', flush=True)
                 return 1
-            native = {lane: run(kova, pkg, lane, env, source) for lane in LANES}
+            native = {lane: run(kova, pkg, verify + flags, env, source) for lane, flags in LANES.items()}
             for lane, candidate in native.items():
                 if not (mismatch := difference(oracle, candidate)):
                     continue
@@ -503,7 +507,8 @@ def main():
                 print(f'difftest: seed {seed} {lane} mismatch ({mismatch}); saved {dest}', flush=True)
                 return 1
     print(f'difftest: {seeds.stop - seeds.start} seeds ({seeds.start}..{seeds.stop - 1}), '
-          'fast native = optimised native = recorded results; 0 mismatches', flush=True)
+          'fast native = optimised native = recorded results; 0 mismatches'
+          + ('; lowered verification' if verify else ''), flush=True)
     return 0
 
 

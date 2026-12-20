@@ -321,7 +321,7 @@ class Gate:
     def record_compiler(self, lane, path):
         with self.lock:
             if path not in self.identities:
-                if path.name == 'cases' or path == PYTHON_RUNNER:
+                if path.name == 'cases' or path in (PYTHON_RUNNER, ROOT / 'tools/difftest.py'):
                     digest = verdicts.compiler_digest(path)
                     self.identities[path] = digest, f'runner: {path.name} sha256={digest}'
                 else:
@@ -432,7 +432,7 @@ class Gate:
                 env = (env or {}) | self.candidate_env
             elif self.config.get('development_groups') and self.candidate in argv:
                 raise ValueError(f'{lane}: unexpected candidate in reference command')
-            if sweep or (native and group(lane) in ('bench', 'native-accept')):
+            if sweep or (native and group(lane) in ('bench', 'difftest', 'native-accept')):
                 if self.candidate not in argv or '--verify-lowered' not in argv:
                     raise ValueError(f'{lane}: expected the candidate with lowered verification')
             for index, arg in enumerate(argv):
@@ -451,7 +451,7 @@ class Gate:
                         # Match its measured bytes even when facts_check copies it.
                         if self.compiler_roles[arg].startswith('zig-'):
                             env = dict(env or {}, KOVA_PROBE_ZIG_SHA256=self.identities[arg][0])
-            for runner in (self.prefix / 'bin/cases', PYTHON_RUNNER):
+            for runner in (self.prefix / 'bin/cases', PYTHON_RUNNER, ROOT / 'tools/difftest.py'):
                 if runner in argv:
                     self.record_compiler(lane, runner)
             if self.verbose:
@@ -915,7 +915,8 @@ def plan(cfg, support):
         'cases-diagnostics': (True, 'ordinary pass, diagnostic-only cases, CC=gcc'),
         'checking-heap': (True, f'cases matching {", ".join(cfg.get("heap_filter", ()))} and executable cases changed since '
                           + cfg['base'][:12]),
-        'difftest': (True, 'seeds 0..127 against the recorded results'),
+        'difftest': (True, 'seeds 0..127 against the recorded results'
+                     + ('; lowered verification' if development_group(cfg, 'difftest') else '')),
         'test-slow': (support.test_slow,
                       ('Debug slow units' if support.test_slow else 'build.zig defines no test-slow')),
         'check-docs': (True, 'verify every docs/*.md file and ```kova code block'),
@@ -1053,7 +1054,7 @@ DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 
 
 # Full groups with a development subject. Core still needs the reference LLVM oracle.
-FULL_NATIVE = {'bench', 'core', 'core-acceptance', 'native-accept', 'release-compile', 'tls-suites'}
+FULL_NATIVE = {'bench', 'core', 'core-acceptance', 'difftest', 'native-accept', 'release-compile', 'tls-suites'}
 
 
 def development_roles(tier, only):
@@ -1482,10 +1483,13 @@ def batch(g):
 
     checks = {}
     if 'difftest' in runs:
+        verified = development_group(cfg, 'difftest')
+        flags = ['--verify-lowered'] if verified else []
+        pattern = verdicts.DIFFTEST + ('; lowered verification' if verified else '')
         checks['difftest'] = partial(
             g.check, 'difftest', [sys.executable, ROOT / 'tools/difftest.py', kova('difftest'),
-                                  '--seeds=0..127', f'--output={g.artifacts / "difftest/failures"}'], cwd=ROOT,
-            validate=lambda lines: [verdicts.require(lines, verdicts.DIFFTEST)])
+                                  '--seeds=0..127', f'--output={g.artifacts / "difftest/failures"}', *flags], cwd=ROOT,
+            validate=lambda lines, p=pattern: [verdicts.require(lines, p, candidates='difftest:')])
     if 'test-slow' in runs:
         checks['test-slow'] = partial(zig, 'test-slow', 'test-slow', into=debug, optimize='Debug', units=True)
     if 'check-docs' in runs:

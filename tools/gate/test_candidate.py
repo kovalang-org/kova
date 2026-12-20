@@ -333,7 +333,7 @@ class Candidate(unittest.TestCase):
         return commands
 
     def test_full_groups_select_expanded_commands_without_switching_siblings(self):
-        groups = {'core', 'core-acceptance', 'release-compile', 'bench', 'tls-suites', 'native-accept', 'hand-probes', 'check-cache'}
+        groups = batch.FULL_NATIVE | {'native-accept', 'hand-probes', 'check-cache'}
         with TemporaryDirectory() as tmp, patch.object(batch, 'FULL_NATIVE', groups), redirect_stdout(io.StringIO()):
             cfg = dict(batch.development_roles('full', None), tier='full', full=True, base='base',
                        lanes=batch.routing().gate_lanes(None, full=True), heap_filter=['hello'],
