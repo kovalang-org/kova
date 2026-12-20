@@ -62,7 +62,7 @@ for flags, fault in (((), 'truncated'), (('--internal-checked-heap',), 'missing'
     closure, = closures() - before
     assert product.read_bytes() == expected
     assert subprocess.run([product], timeout=10).returncode == 42
-    # Restore a usable index. The exact closure should still win: the store
+    # Restore a usable index. The exact closure must beat the index: the store
     # explicitly refreshes its access time on a hit, even on noatime mounts.
     shutil.copy2(kova.parent / bundle / index.name, index)
     mtime = closure.stat().st_mtime_ns

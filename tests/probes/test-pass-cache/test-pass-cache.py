@@ -259,7 +259,8 @@ test "local dependency" {
 ''')
 select = ('src/use.test.kova',)
 # Store the reached fragments with their wire digests. A fresh encoding,
-# verification and a hit must all key the same pass.
+# verification and a hit must all key the same pass. KOVA_CACHE=0
+# forces fresh fragments, unlike --no-cache which also bypasses passes.
 verdicts(run(*select, cwd='consumer', KOVA_CACHE='1'), **{'local dependency': 'pass'})
 verdicts(run(*select, cwd='consumer', KOVA_CACHE='0'), **{'local dependency': 'cached'})
 verdicts(run(*select, cwd='consumer', KOVA_CACHE_VERIFY='1', KOVA_CACHE='1'), **{'local dependency': 'cached'})
