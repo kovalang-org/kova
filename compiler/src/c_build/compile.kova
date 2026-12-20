@@ -149,6 +149,7 @@ pub enum BatchResult {
 pub struct Objects {
     pub dir: String,
     pub env: List<String>,
+    settings: ?List<String> = null,
     cache: ?fs::Dir = null,
     missed: bool = false,
     next: usize = 0,
@@ -215,10 +216,30 @@ fn cacheable_command(cc: []String) bool {
     return cc.len() != 0 && virtual_cwd_driver(cc[0]) && compile_start(cc) == cc.len()
 }
 
+// Resolve before changing cwd and check the actual executable each time.
+// Only a trusted system driver gets the cache environment, even if the
+// object store is unavailable. Other tools keep their normal environment.
+pub fn (batch: Objects).compile_env(words: mut []String, io: std::Io) ?List<String> {
+    if batch.settings == null {
+        return null
+    }
+    let exe: ?String = host::find_program(batch.env, words[0], io)
+    if exe == null || !trusted_driver(exe, io) {
+        return null
+    }
+    words[0] = own exe
+    return batch.settings.clone()
+}
+
 pub fn (batch: mut Objects)->begin_cache(flags: Flags, io: std::Io) {
-    if !host::include_trace_supported() || !cacheable_command(flags.cc) {
+    if (
+        !host::include_trace_supported()
+        || !cacheable_command(flags.cc)
+        || !cacheable_environment(batch.env)
+    ) {
         return
     }
+    batch.settings = driver_env(batch.env)
     let root: ?String = store::cache_path("obj", io)
     if root == null || fs::mkdir(root, io).error != null {
         return
@@ -250,29 +271,18 @@ struct ObjectInput {
 fn (batch: Objects).object_input(
     cwd: String,
     source: SourceJob,
-    words: mut []String,
+    words: []String,
+    env: ?List<String>,
     io: std::Io,
 ) ?ObjectInput {
-    if (
-        batch.cache == null
-        || !source.path.ends_with(".c")
-        || source.path.starts_with("@")
-        || source.path.starts_with("-")
-    ) {
+    if batch.cache == null || env == null {
         return null
     }
-    // Resolve once, before changing cwd. The key, compile and clock check
-    // must all use the same executable, even on a changing PATH.
-    let exe: ?String = host::find_program(batch.env, words[0], io)
-    if exe == null || !trusted_driver(batch.env, exe, io) {
-        return null
-    }
-    words[0] = own exe
     let primary: ?Primary = Primary.open(cwd, source)
     if primary == null {
         return null
     }
-    let record: ?String = object_key(batch.env, words, primary.digest, source.generated, io)
+    let record: ?String = object_key(env, words, primary.digest, source.generated, io)
     if record == null {
         return null
     }
@@ -323,7 +333,17 @@ fn (batch: mut Objects)->object_one(
     let cwd: String = own prepared
     var out = "${batch.dir}/.loose-${batch.next}.o"
     batch.next += 1
-    var input: ?ObjectInput = batch.object_input(cwd, source, mut words, io)
+    let env: ?List<String>
+    if (
+        source.path.ends_with(".c")
+        && !source.path.starts_with("@")
+        && !source.path.starts_with("-")
+    ) {
+        env = batch.compile_env(mut words, io)
+    } else {
+        env = null
+    }
+    var input: ?ObjectInput = batch.object_input(cwd, source, words, env, io)
     if input != null && batch.cache != null {
         let hit: ?CompiledObject!std::IoError = lookup(
             batch.cache,
@@ -349,7 +369,15 @@ fn (batch: mut Objects)->object_one(
         }
     }
     let deps = "${out}.d"
-    let ran: CompileRun!host::RunError = batch.compile_c(words, cwd, out, deps, input != null, io)
+    let ran: CompileRun!host::RunError = batch.compile_c(
+        words,
+        env,
+        cwd,
+        out,
+        deps,
+        input != null,
+        io,
+    )
     if ran.error != null {
         return CompileError.Tool{ why: ran.error }
     }
@@ -365,8 +393,9 @@ fn (batch: mut Objects)->object_one(
     if (
         input != null
         && batch.cache != null
+        && env != null
         && run.trace != null
-        && object_key(batch.env, words, input.primary.digest, source.generated, io) == input.record
+        && object_key(env, words, input.primary.digest, source.generated, io) == input.record
     ) {
         let kept: !std::IoError = input.keep(batch.cache, cwd, run.trace, inputs, out, io)
         if kept.error != null {}
@@ -385,6 +414,7 @@ fn rejected(result: own host::RunResult) CompileResult {
 
 fn (batch: Objects).compile_c(
     words: []String,
+    settings: ?List<String>,
     cwd: String,
     out: String,
     deps: String,
@@ -393,7 +423,7 @@ fn (batch: Objects).compile_c(
 ) CompileRun!host::RunError {
     var argv = List<String>.new()
     target::append_c_flags(mut argv, words)
-    var env: List<String> = batch.env.clone()
+    var env: List<String> = settings.clone() ?? batch.env.clone()
     let here: String
     if virtual_cwd_driver(words[0]) {
         here = host::TRACE_VIRTUAL_CWD
@@ -403,12 +433,15 @@ fn (batch: Objects).compile_c(
     let map_flag = "-ffile-prefix-map=${here}=."
     if host::include_trace_supported() && !here.contains("=") {
         argv->push(map_flag.clone())
-        env->push("PWD=${here}")
+        if settings == null {
+            env->push("PWD=${here}")
+        } else {
+            // Keep assembler intermediates off disk without giving the driver a
+            // different TMPDIR on every miss. Writes outside scratch still veto reuse.
+            argv->push("-pipe")
+        }
     }
     target::append_c_flags(mut argv, ["-o", out.clone(), "-MD", "-MF", deps.clone()])
-    if observe {
-        env->push("TMPDIR=${path::dirname(out)}")
-    }
     let options = host::RunOptions{ cwd: cwd.clone(), env: own env, .. }
     if !observe {
         let result: host::RunResult = try host::run_c_compile(argv, options, io)
@@ -586,21 +619,78 @@ fn virtual_cwd_driver(program: String) bool {
     return name == "cc" || name == "gcc" || host::is_clang_driver(program)
 }
 
-fn trusted_driver(env: []String, program: String, io: std::Io) bool {
-    for key in [
-        "CCC_OVERRIDE_OPTIONS",
-        "DEPENDENCIES_OUTPUT",
-        "SUNPRO_DEPENDENCIES",
-        "GCC_EXEC_PREFIX",
-        "COMPILER_PATH",
-        "LD_PRELOAD",
-        "LD_LIBRARY_PATH",
-        "LD_AUDIT",
+// The caller has already applied tool_env (last assignment wins). Build the
+// actual child environment, not a list of exceptions for the key. CC has
+// already selected the command; neither it nor arbitrary program settings
+// should be available to specs or subprocesses.
+fn driver_env(env: []String) List<String> {
+    var out = List<String>.from(["PWD=${host::TRACE_VIRTUAL_CWD}"])
+    for name in [
+        "PATH",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CONFIG_DIRS",
+        "CLANG_CONFIG_FILE_USER_DIR",
+        "CLANG_CONFIG_FILE_SYSTEM_DIR",
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "OBJC_INCLUDE_PATH",
+        "OBJCPLUS_INCLUDE_PATH",
+        "LIBRARY_PATH",
+        "SOURCE_DATE_EPOCH",
+        "TZ",
+        "TZDIR",
+        "SDKROOT",
+        "DEVELOPER_DIR",
+        "MACOSX_DEPLOYMENT_TARGET",
     ] {
-        if host::env_value(env, key) != null {
-            return false
+        let value: ?String = host::env_value(env, name)
+        if value != null {
+            out->push("${name}=${value}")
         }
     }
+    out->push("LC_ALL=C")
+    return out
+}
+
+// Check overrides before filtering. They may select different tools, change
+// driver options or request extra outputs a cache hit would never produce.
+fn cacheable_environment(env: []String) bool {
+    for entry in env {
+        if (
+            entry.starts_with("CLANG_CONFIG_FILE_USER_DIR=")
+            || entry.starts_with("CLANG_CONFIG_FILE_SYSTEM_DIR=")
+        ) {
+            continue
+        }
+        for prefix in [
+            "CCC_",
+            "CC_",
+            "CLANG_",
+            "LLVM_",
+            "GCC_",
+            "LD_",
+            "DYLD_",
+            "DEPENDENCIES_OUTPUT=",
+            "SUNPRO_DEPENDENCIES=",
+            "COMPILER_PATH=",
+            "COLLECT_GCC=",
+            "COLLECT_GCC_OPTIONS=",
+            "COLLECT_LTO_WRAPPER=",
+            "GLIBC_TUNABLES=",
+            "LDEMULATION=",
+            "GNUTARGET=",
+        ] {
+            if entry.starts_with(prefix) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn trusted_driver(program: String, io: std::Io) bool {
     if !program.starts_with("/") || !virtual_cwd_driver(program) || !host::executable(program) {
         return false
     }
@@ -640,7 +730,7 @@ fn object_key(
     if stamp.error != null {
         return null
     }
-    var key = store::KeyBuilder.new(digest, "C object", "1")
+    var key = store::KeyBuilder.new(digest, "C object", "2")
     key->add([u8(generated)])
     key->add(real)
     key->add(u64.to_little_endian(stamp.inode))
@@ -649,31 +739,8 @@ fn object_key(
         key->add(u64.to_little_endian(t.low))
         key->add(i32.to_little_endian(t.high))
     }
-    // Include the effective environment, not just the known include paths:
-    // driver and loader switches vary across toolchain versions. PWD and TMPDIR
-    // are replaced for the compile. Ignore launcher identity (systemd's scope
-    // and the shell's last command) and Kova and Git settings, but keep HOME:
-    // a driver may use it to locate configuration files.
-    var settings = List<String>.new()
+    key->add(u64.to_little_endian(u64(env.len())))
     for entry in env {
-        if (
-            entry.starts_with("CC=")
-            || entry.starts_with("PWD=")
-            || entry.starts_with("TMPDIR=")
-            || entry.starts_with("INVOCATION_ID=")
-            || entry.starts_with("_=")
-            || entry.starts_with("KOVA=")
-            || entry.starts_with("KOVA_")
-            || entry.starts_with("GIT_")
-            || entry.starts_with("XDG_CACHE_HOME=")
-        ) {
-            continue
-        }
-        settings->push(entry.clone())
-    }
-    settings->sort()
-    key->add(u64.to_little_endian(u64(settings.len())))
-    for entry in settings {
         key->add(entry)
     }
     // CC is represented by the resolved command. Skip only its leading

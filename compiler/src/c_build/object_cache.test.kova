@@ -186,6 +186,25 @@ test "C object caching allows link search paths but not arbitrary driver options
     testing::expect(!cacheable_command(["wrapper", "cc"]))
 }
 
+test "C driver overrides bypass caching before projecting the environment" {
+    testing::expect(cacheable_environment(["CLANG_CONFIG_FILE_USER_DIR=/conf", "CC=cc"]))
+    for key in [
+        "CCC_OVERRIDE_OPTIONS",
+        "DEPENDENCIES_OUTPUT",
+        "SUNPRO_DEPENDENCIES",
+        "GCC_EXEC_PREFIX",
+        "COMPILER_PATH",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "GCC_COMPARE_DEBUG",
+        "CC_PRINT_OPTIONS",
+        "LLVM_PROFILE_FILE",
+    ] {
+        testing::expect(!cacheable_environment(["${key}="]))
+    }
+}
+
 // Tests run undumpable: feed the publisher observations directly instead of
 // relying on permission to trace a child compiler.
 fn publication_fixture(root: String, io: std::Io) !std::IoError {
@@ -212,7 +231,7 @@ fn publication_fixture(root: String, io: std::Io) !std::IoError {
         ]),
     }
     let build = "${root}/build"
-    let env: [1]String = ["CPATH=one"]
+    let env: List<String> = driver_env(["CPATH=one"])
     try cache_write(dir, "driver", "first", io)
     var flags = Flags{
         cc: List<String>.from(["${root}/driver"]),
@@ -225,9 +244,39 @@ fn publication_fixture(root: String, io: std::Io) !std::IoError {
     if key == null {
         panic("missing key")
     }
-    let launch: [4]String = ["CPATH=one", "INVOCATION_ID=abc", "KOVA=/bin/kova", "_=/bin/kova"]
+    let launch: List<String> = driver_env([
+        "CPATH=one",
+        "INVOCATION_ID=abc",
+        "KOVA=/bin/kova",
+        "_=/bin/kova",
+        "PROGRAM_MODE=two",
+        "PWD=/caller",
+        "TMPDIR=/caller",
+        "XDG_CACHE_HOME=/cache",
+    ])
+    testing::expect(launch == env)
     testing::expect(object_key(launch, words, primary.digest, false, io) == key)
-    testing::expect(object_key(["CPATH=two"], words, primary.digest, false, io) != key)
+    for name in [
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "SOURCE_DATE_EPOCH",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "CLANG_CONFIG_FILE_USER_DIR",
+        "PATH",
+        "LIBRARY_PATH",
+    ] {
+        let one: List<String> = driver_env(["${name}=one"])
+        let two: List<String> = driver_env(["${name}=two"])
+        testing::expect(one.contains("${name}=one"))
+        testing::expect(
+            object_key(one, words, primary.digest, false, io)
+            != object_key(two, words, primary.digest, false, io),
+        )
+    }
+    var runtime: List<String> = words.clone()
+    runtime[1] = "-DKOVA_INTERNAL_IO_AUTO=1"
+    testing::expect(object_key(env, runtime, primary.digest, false, io) != key)
     flags.sanitizer = core::Sanitizer.Thread
     let tsan: List<String> = source.words(flags.object_words(Flavor.Std))
     testing::expect(object_key(env, tsan, primary.digest, false, io) != key)
@@ -235,17 +284,13 @@ fn publication_fixture(root: String, io: std::Io) !std::IoError {
     for word in words[1..] {
         linked->push(word.clone())
     }
-    let link_env: [2]String = ["CPATH=one", "CC=cc -L/lib -fuse-ld=lld"]
+    let link_env: List<String> = driver_env(["CPATH=one", "CC=cc -L/lib -fuse-ld=lld"])
     testing::expect(object_key(link_env, linked, primary.digest, false, io) == key)
     linked[3] = "-DOFFSET=1"
     testing::expect(object_key(link_env, linked, primary.digest, false, io) != key)
     var changed: List<String> = words.clone()
     changed[1] = "-O0"
     testing::expect(object_key(env, changed, primary.digest, false, io) != key)
-    testing::expect(
-        object_key(["CLANG_CONFIG_FILE_USER_DIR=two"], words, primary.digest, false, io)
-        != object_key([], words, primary.digest, false, io),
-    )
     try dir.remove_file("driver", io)
     try cache_write(dir, "driver", "replacement", io)
     testing::expect(object_key(env, words, primary.digest, false, io) != key)
