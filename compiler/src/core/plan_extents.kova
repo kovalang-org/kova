@@ -256,18 +256,25 @@ fn fit_extent(size: u64, alignment: u64) Realized {
     return Realized.Extent{ size: aligned, alignment: alignment }
 }
 
-// Field `index` of the record `ty`, or of its variant `arm`.
-fn (p: Plan).field_row(
+struct FieldRun {
+    fields: checked::Run<checked::Field>,
+    named: u32,
+    reads: u64,
+}
+
+// The run containing field `index` of the record `ty`, or of its variant `arm`.
+fn (p: Plan).field_run(
     m: checked::Module,
     ty: checked::Type,
     arm: ?u32,
     index: u32,
-) checked::Field!PlanFault {
+) FieldRun!PlanFault {
     let named: ?u32 = ty.named_index()
     if named == null {
         return p.bad()
     }
-    let decl: checked::TypeDecl = try p.type_row(m, named)
+    var reads: u64 = 0
+    let decl: checked::TypeDecl = try p.lookup_type(m, named, mut reads)
     let fields: checked::Run<checked::Field>
     if arm == null {
         fields = decl.fields
@@ -281,7 +288,17 @@ fn (p: Plan).field_row(
     if index >= fields.count {
         return p.bad()
     }
-    return m.field_run(fields)[usize(index)]
+    return FieldRun{ fields: fields, named: named, reads: reads }
+}
+
+fn (p: Plan).field_row(
+    m: checked::Module,
+    ty: checked::Type,
+    arm: ?u32,
+    index: u32,
+) checked::Field!PlanFault {
+    let run: FieldRun = try p.field_run(m, ty, arm, index)
+    return m.field_run(run.fields)[usize(index)]
 }
 
 // Where field `index` of the record `ty` (or its variant `arm`) lies:
@@ -293,15 +310,23 @@ fn (p: Plan).member_offset(
     arm: ?u32,
     index: u32,
 ) u32!PlanFault {
-    let at: checked::Field = try p.field_row(m, ty, arm, index)
-    let foreign: ?checked::FieldOffset = at.c_at
+    let run: FieldRun = try p.field_run(m, ty, arm, index)
+    let fields: []checked::Field = m.field_run(run.fields)
+    let foreign: ?checked::FieldOffset = fields[usize(index)].c_at
     if arm == null && foreign != null {
         return u32(foreign.offset)
     }
     var end: u64 = 0
     for k in 0..<(index + 1) {
-        let f: checked::Field = try p.field_row(m, ty, arm, k)
-        let extent: ?checked::Layout = try p.field_extent(m, f)
+        let extent: ?checked::Layout!PlanFault = p.field_extent(m, fields[usize(k)])
+        // The first lookup already established read order. Charge one
+        // lookup per field visited, including a field that stopped the walk.
+        if extent.error != null || extent == null || k == index {
+            m.note_reads(false, run.named, (u64(k) + 1) * run.reads)
+        }
+        if extent.error != null {
+            return extent.error
+        }
         if extent == null {
             return p.bad()
         }

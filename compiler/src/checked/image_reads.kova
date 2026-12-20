@@ -17,6 +17,8 @@ pub enum ImagePhase implements std::Equality {
 }
 
 pub struct ImageRead {
+    pub count: u64,
+    next: usize,
     pub function: bool,
     pub index: u32,
 }
@@ -32,6 +34,7 @@ pub struct ImageScope {
 pub struct ImageReads {
     pub scopes: List<ImageScope> = List<ImageScope>.new(),
     active: ?usize = null,
+    heads: List<usize> = List<usize>.new(),
 }
 
 pub struct RecipeInputs {
@@ -58,12 +61,34 @@ pub fn (m: mut Module)->observe_image() {
     m.reads.log = std::Mutex<ImageReads>.new(ImageReads{ .. })
 }
 
+// The active scope's ordered rows double as collision chains. Reuse one
+// index across scopes and clear only the buckets the outgoing scope used.
+const READ_BUCKETS: usize = 4096
+
+fn (log: mut ImageReads)->activate(next: ?usize) {
+    if log.heads.len() == 0 {
+        log.heads = List<usize>.filled(READ_BUCKETS, usize.MAX)
+    }
+    let active: ?usize = log.active
+    if active != null {
+        for row in log.scopes[active].rows {
+            log.heads[usize(row.index) % READ_BUCKETS] = usize.MAX
+        }
+    }
+    log.active = next
+    if next != null {
+        for i, row in log.scopes[next].rows {
+            log.heads[usize(row.index) % READ_BUCKETS] = i
+        }
+    }
+}
+
 pub fn (m: Module).begin_reads(slot: u32, phase: ImagePhase) {
     let log: ?std::Mutex<ImageReads> = m.reads.log
     if log != null {
         lock mut log {
-            log.active = log.scopes.len()
             log.scopes->push(ImageScope{ slot: slot, phase: phase, .. })
+            log->activate(log.scopes.len() - 1)
         }
     }
 }
@@ -74,7 +99,6 @@ pub fn (m: Module).begin_recipe(type: Type, iface: ?u32) {
     if log != null {
         lock mut log {
             let previous: ?usize = log.active
-            log.active = log.scopes.len()
             log.scopes->push(
                 ImageScope{
                     slot: u32.MAX,
@@ -84,6 +108,7 @@ pub fn (m: Module).begin_recipe(type: Type, iface: ?u32) {
                     ..
                 },
             )
+            log->activate(log.scopes.len() - 1)
         }
     }
 }
@@ -94,19 +119,36 @@ pub fn (m: Module).end_reads() {
         lock mut log {
             let active: ?usize = log.active
             if active != null {
-                log.active = log.scopes[active].previous
+                log->activate(log.scopes[active].previous)
             }
         }
     }
 }
 
 pub fn (m: Module).note_read(function: bool, index: u32) {
+    m.note_reads(function, index, 1)
+}
+
+pub fn (m: Module).note_reads(function: bool, index: u32, count: u64) {
     let log: ?std::Mutex<ImageReads> = m.reads.log
     if log != null {
         lock mut log {
             let active: ?usize = log.active
             if active != null {
-                log.scopes[active].rows->push(ImageRead{ function: function, index: index })
+                let rows: mut List<ImageRead> = mut log.scopes[active].rows
+                let bucket = usize(index) % READ_BUCKETS
+                let head: usize = log.heads[bucket]
+                var i: usize = head
+                for i != usize.MAX {
+                    let row: mut ImageRead = mut rows[i]
+                    if row.index == index && row.function == function {
+                        row.count += count
+                        return
+                    }
+                    i = row.next
+                }
+                log.heads[bucket] = rows.len()
+                rows->push(ImageRead{ count: count, next: head, function: function, index: index })
             }
         }
     }
