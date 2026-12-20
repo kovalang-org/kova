@@ -98,6 +98,71 @@ test "writable twins reuse the resolved shape and mark only returned calls" (io:
     testing::expect(c.rows.written.len() == 1 && c.rows.written[0] == call)
 }
 
+test "twin selection audits both slots and marks only a selected non-iterator twin" {
+    var c: Engine = trial_engine()
+    let call = ast::ExprKind.MethodCall{
+        object: ast::ExprRef{ index: 0 },
+        name: ast::Name.span(3, 6),
+        args: ast::Run<ast::ExprRef>{ .. },
+        arrow: true,
+        type_args: null,
+    }
+    let e: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 0, end: 8, kind: call })
+    for i in 0..<2 {
+        var row: SignatureRow = dispatch_row(u32(i), 0, "get", SignatureKind.Declared, 1)
+        row.callee.on_value = true
+        row.callee.twin = i == 1
+        row.callee.types.params->push(
+            ParamType{
+                name: "b",
+                type: checked::TYPE_U8,
+                writable: i == 1,
+                owned: false,
+                start: 0,
+            },
+        )
+        c.input.sigs->push(own row)
+    }
+    let probe = [32]u8.filled(1)
+    var keys = FingerprintKeys.init(c.input.positional(), probe, 0)
+    keys.common->add(keys.graph.sig_vertex(0))
+    keys.common->add(keys.graph.sig_vertex(1))
+    keys.bodies->push(BodyProbe{ key: probe, .. })
+    c.input->install_audit(own keys, ReadSampling{ .. }, false, false)
+    c->watch_phase(false, 0, "check")
+    testing::expect(try c->engine_chosen(e, 0) == 0 && c.rows.arrowed.len() == 0)
+    c->end_phase(false)
+    c.input.sigs[0].pair = 1
+    c.input.sigs[1].pair = 0
+    c.input.sigs[1].callee.iterator_ = true
+    c->watch_phase(false, 0, "check")
+    testing::expect(try c->engine_chosen(e, 1) == 1 && c.rows.arrowed.len() == 0)
+    c->end_phase(false)
+    c.input.sigs[1].callee.iterator_ = false
+    c->watch_phase(false, 0, "check")
+    testing::expect(try c->engine_chosen(e, 0) == 1 && c.rows.arrowed.contains(e))
+    c->end_phase(false)
+    if c.input.audit == null {
+        panic("missing audit")
+    }
+    let reads: List<ReadOutcome> = c.input.audit.later
+    testing::expect(reads.len() == 3)
+    for read in reads {
+        testing::expect(read.count == 2 && read.missed == 0)
+    }
+
+    var prefix = Prefix{ files: StdFiles.of(["box.kova"]), .. }
+    prefix.live->push(LivePrefix{ sigs: c.input.sigs.clone(), .. })
+    prefix.live[0].sigs[0].pair = 2
+    c.input.types = TypeStore.new(own prefix)
+    c.input.written = DeclarationRuns{ start: 3, end: 3, .. }
+    c.input.sigs->clear()
+    c.rows.arrowed->clear()
+    testing::expect(try c->engine_chosen(e, 1) == 1 && c.rows.arrowed.contains(e))
+    let missing: u32!BodyError = c->engine_chosen(e, 0)
+    testing::expect(missing.error != null)
+}
+
 test "a yielded item follows the outer binding of a shadowed collection" (io: std::Io) {
     var c: Engine = trial_engine()
     c.src = diag::Source.init(
