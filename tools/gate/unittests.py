@@ -41,6 +41,8 @@ def run_module(folder, pattern, log):
                 warnings.simplefilter('default')  # as unittest's own runner does
                 unittest.TestLoader().discover(folder, pattern).run(result)
             result.printErrors()
+            for test, reason in result.skipped:
+                print(f'SKIP {test.id()}: {reason}', file=sys.stderr)
         finally:
             sys.stdout.flush()
             sys.stderr.flush()

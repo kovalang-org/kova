@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import fcntl
 from functools import partial
 import io
+import os
 from pathlib import Path
 import re
 import shutil
@@ -679,6 +680,8 @@ class Fast(unittest.TestCase):
             self.assertEqual(list(planned), ['zig-fmt'])
             step = planned['zig-fmt']
             self.assertEqual(step.argv, t.zig_fmt_command(['-untouched file.zig', 'new.zig']))
+            if os.environ.get('KOVA_TEST_ZIG') == 'skip':
+                self.skipTest('no Zig edit; main runs zig fmt integration')
             ran = subprocess.run(step.argv, cwd=root, stdout=subprocess.PIPE, text=True)
             self.assertEqual(ran.returncode, 1)
             self.assertIn('-untouched file.zig', ran.stdout)
@@ -794,8 +797,8 @@ class Fast(unittest.TestCase):
     def test_codegen_leaves_the_bug_hunts_and_samples_to_main_and_runs_changed_probes(self):
         diff = Diff(('src/native/emit.zig', 'tests/probes/static-io/probe.sh', 'src/checker/views.zig'))
         planned, notes = steps(diff)
-        self.assertEqual(list(planned), ['doc-links', 'src-map', 'core-lint', 'table-reads', 'host-lint', 'units', 'py-probes', 'build',
-                                         'probes'])
+        self.assertEqual(list(planned), ['doc-links', 'src-map', 'core-lint', 'table-reads', 'host-lint', 'units',
+                                         'py-probes', 'py-gate', 'py-tools', 'build', 'probes'])
         self.assertEqual(planned['build'].why, 'compiler source (src/native/emit.zig, +1 more)')
         self.assertEqual(planned['build'].argv[6:10], ['zig', 'build', 'install', 'cases-runner'])
         self.assertLessEqual({'native-probes', 'value-fuzz'}, t.gate_lanes(diff).keys())
@@ -961,9 +964,24 @@ class Fast(unittest.TestCase):
                 self.assertIn('value-fuzz', t.gate_lanes(Diff((path,))))
         self.assertNotIn('value-fuzz', steps(Diff(('tools/soundness/fuzz.py',)))[0])
 
+    def test_python_zig_checks_follow_the_edit_not_the_installed_tools(self):
+        for paths, action in [(('tools/test.py',), 'skip'), (('tools/test.py', 'new.zig'), 'run')]:
+            planned, _ = steps(Diff(paths))
+            for name in ('py-gate', 'py-tools'):
+                self.assertEqual(planned[name].env['KOVA_TEST_ZIG'], action)
+                self.assertEqual('no Zig edit' in planned[name].why, action == 'skip')
+                self.assertEqual(planned[name].argv, t.batch.UNITTESTS)
+        for path in ('src/opt/a.zig', 'src/core/abi/tables/sysv.txt', 'build.zig', 'tools/a.zig', 'tests/a.zig'):
+            with self.subTest(path=path):
+                planned, _ = steps(Diff((path,)))
+                for name in ('py-gate', 'py-tools'):
+                    self.assertEqual(planned[name].env['KOVA_TEST_ZIG'], 'run')
+                self.assertIn('test_zig_format', planned['py-gate'].argv[-1])
+                self.assertEqual(planned['py-tools'].argv[-2:], ['test_arm64_encodings', 'test_c_abi_tables'])
+
     def test_the_host_queue_test_runs_alone_after_a_change_to_the_queue(self):
         planned, _ = steps(Diff(('tools/gate/batch.py',)))
-        self.assertEqual(planned['py-gate'].env, {t.HEAVY_QUEUE_TEST: 'routed'})  # test_heavy.py skips it
+        self.assertEqual(planned['py-gate'].env[t.HEAVY_QUEUE_TEST], 'routed')  # test_heavy.py skips it
         self.assertNotIn('heavy-queue', planned)
         for path in ('tools/heavy.sh', 'tools/gate/check_heavy.py', 'tools/gate/test_heavy.py'):
             with self.subTest(path=path):
@@ -1057,6 +1075,9 @@ class Fast(unittest.TestCase):
             '  step core-lint: tools/core_lint.py (reads src/opt/a.zig)',
             '  step host-lint: tools/host_lint.py (reads src/opt/a.zig)',
             '  step units: zig build test-units (compiler source (src/opt/a.zig))',
+            '  step py-gate: -m unittest test_test_cli.Fast.test_zig_format_checks_the_whole_snapshot_without_rewriting '
+            '(Zig edit: zig fmt)',
+            '  step py-tools: -m unittest test_arm64_encodings test_c_abi_tables (Zig edit: arm64 assembler and C ABI tables)',
             '  step build: zig build install cases-runner (kova and the case runner for the checks below)',
             "  step cases: zig-out/bin/cases '<scratch>/bootstrap/dev/bin/kova' tests/cases --filter=hello --jobs=3 (cases: hello)",
             "  step linux-arm64: env KOVA_INTERNAL_RUNNER=qemu-aarch64-static zig-out/bin/cases "

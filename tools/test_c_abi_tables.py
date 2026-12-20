@@ -1,14 +1,13 @@
 """Run from tools with python3 -m unittest test_c_abi_tables."""
 
 import os
-import shutil
 import unittest
 
 import c_abi_tables
 
 
-@unittest.skipIf(shutil.which('zig') is None, 'needs zig on PATH')
 class TablesTest(unittest.TestCase):
+    @unittest.skipIf(os.environ.get('KOVA_TEST_ZIG') == 'skip', 'no Zig edit; main runs zig cc integration')
     def test_tables_are_what_clang_does_now(self):
         for conv in c_abi_tables.TARGETS:
             path = os.path.join(c_abi_tables.TABLES, f'{conv}.txt')

@@ -116,6 +116,11 @@ class Route:
 
 # The Python unit-test folders the batch python-tests lane runs; `fast` runs them for a tools change.
 GATE_PYTHON = ('tools/gate', 'tools')
+PYTHON_ONLY = {'py-' + Path(folder).name: folder for folder in GATE_PYTHON}
+ZIG_INTEGRATIONS = {
+    'tools/gate': ('zig fmt', ['test_test_cli.Fast.test_zig_format_checks_the_whole_snapshot_without_rewriting']),
+    'tools': ('arm64 assembler and C ABI tables', ['test_arm64_encodings', 'test_c_abi_tables']),
+}
 FIXTURE_SCHEMA = 'tools/selfhost/fixture-schema.txt'
 
 
@@ -336,7 +341,7 @@ FULL_ONLY = ('incremental', 'check-cache', 'fragment-cache', 'native-accept', 'r
 SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 # The case modes whose main lane runs a fixed set: a route that leaves one to main has the lane add its routed cases.
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
-FAST_ONLY = ('py-gate', 'units', 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
+FAST_ONLY = (*PYTHON_ONLY, 'units', 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
              'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'zig-fmt', 'std-check', 'core', 'cli-smoke', 'selfhost',
              'compiler-tests', 'compiler-receipts', 'command-ratchet', 'seam-fixtures', 'fixture-schema', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
@@ -791,7 +796,13 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     wants_fuzz = 'value-fuzz' in extra or only == 'value-fuzz'
     core_change = any(re.match(CORE_SOURCE, path) for path in changed.paths)
     core_sections = routed_sections(changed.paths, shared_change=core_change) if only in (None, 'core') else ()
-    suites = {'tools/gate': ['--only=py-gate']} if only == 'py-gate' else python_suites(changed)
+    suites = {PYTHON_ONLY[only]: [f'--only={only}']} if only in PYTHON_ONLY else python_suites(changed)
+    zig_edit = any(path.endswith('.zig') or path == 'build.zig.zon'
+                   or (path.startswith('src/') and not path.endswith('.md')) for path in changed.paths)
+    # A Zig change alone needs just the integrations, not both entire Python suites.
+    if zig_edit and only is None:
+        for folder in ZIG_INTEGRATIONS:
+            suites.setdefault(folder, [])
     selfhost_units = suites.pop('tools/selfhost', [])
     if selfhost_units or only == 'selfhost':
         add('selfhost-units', (selfhost_units or ['--only=selfhost'])[0],
@@ -804,9 +815,19 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         notes += [f'not run: {names}: {X86_LINUX_STEPS[key]}; main checks it' for names, key, on in wanted if on]
         core_sections, wants_cli, suites = (), False, {}
     for folder, whys in suites.items():
-        add('py-' + Path(folder).name, whys[0],
-            batch.UNITTESTS, cwd=ROOT / folder,
-            env={HEAVY_QUEUE_TEST: 'routed'})
+        env = {HEAVY_QUEUE_TEST: 'routed'}
+        argv = batch.UNITTESTS
+        if not whys:
+            checks, tests = ZIG_INTEGRATIONS[folder]
+            why = f'Zig edit: {checks}'
+            argv = [sys.executable, '-B', '-m', 'unittest', *tests]
+        else:
+            why = whys[0]
+            if folder in ZIG_INTEGRATIONS and not zig_edit:
+                why += f'; skip {ZIG_INTEGRATIONS[folder][0]} (no Zig edit; main runs it)'
+        if folder in ZIG_INTEGRATIONS:
+            env['KOVA_TEST_ZIG'] = 'run' if zig_edit else 'skip'
+        add('py-' + Path(folder).name, why, argv, cwd=ROOT / folder, env=env)
     supplemental = [mode for mode in SUPPLEMENTAL if (only is None and mode in extra) or only == mode]
     if HOST_PASSES and (lacking := [mode for mode in supplemental if mode not in HOST_PASSES]):
         notes.append(f'not run: {", ".join(lacking)}: {HOST_PASSES["cases"].target}\'s lane has no such pass; '
