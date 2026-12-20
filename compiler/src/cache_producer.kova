@@ -4,6 +4,7 @@
 import std
 import std::crypto
 import std::env
+import std::fs
 import kova_selfhost::host
 import kova_selfhost::store
 import kova_selfhost::target
@@ -31,19 +32,36 @@ fn (p: CacheProducer).key(machine: target::Target, mode: String) store::Key {
 // Both stages must open the running image, not just the launch path (which
 // may now name a replacement). Reuse only the bytes hashed for that image
 // while its stamp is unchanged, never the library or runtime binding.
-fn running_compiler(path: String, prior: ?CompilerIdentity) ?CompilerIdentity {
+fn running_compiler(
+    path: String,
+    prior: ?CompilerIdentity,
+    fresh: bool,
+    io: std::Io,
+) ?CompilerIdentity {
     let file: host::PinnedFile!host::SystemError = host::PinnedFile.open(path)
-    if file.error != null || !file.is_self() {
+    if (
+        file.error != null || !file.is_self() || !file.initial.regular() || file.initial.size() == 0
+    ) {
         return null
     }
     if prior != null {
-        if !prior.stamp.same_file(file.initial) || !executable_stable(file) {
+        if (
+            prior.stamp.producer_words() != file.initial.producer_words()
+            || !executable_stable(file)
+        ) {
             return null
         }
         return prior
     }
-    let digest: ?store::Key = executable_digest(file)
+    let key: ?store::Key = executable_memo(file, fresh, io)
+    var digest: ?store::Key = memo_read(key, io)
     if digest == null {
+        digest = executable_digest(file)
+        if digest == null {
+            return null
+        }
+        store::memo_write(key, digest, io)
+    } else if !executable_stable(file) {
         return null
     }
     return CompilerIdentity{ digest: digest, stamp: file.initial }
@@ -51,7 +69,7 @@ fn running_compiler(path: String, prior: ?CompilerIdentity) ?CompilerIdentity {
 
 fn executable_stable(file: host::PinnedFile) bool {
     let after: host::FileStamp!host::SystemError = file.stat()
-    return after.error == null && file.initial.same_file(after)
+    return after.error == null && file.initial.producer_words() == after.producer_words()
 }
 
 fn executable_digest(file: host::PinnedFile) ?store::Key {
@@ -81,6 +99,7 @@ fn cache_producer(
     runtime: store::Key,
     verified: ?store::Key,
     prior: ?CompilerIdentity,
+    fresh: bool,
     io: std::Io,
 ) ?CacheProducer {
     let library: store::Key
@@ -97,9 +116,87 @@ fn cache_producer(
         }
         library = inputs.digest
     }
-    let executable: ?CompilerIdentity = running_compiler(host::self_path(), prior)
+    let executable: ?CompilerIdentity = running_compiler(host::self_path(), prior, fresh, io)
     if executable == null {
         return null
     }
     return CacheProducer{ executable: executable, runtime: runtime, library: library }
+}
+
+fn executable_memo(file: host::PinnedFile, fresh: bool, io: std::Io) ?store::Key {
+    let boot: ?host::Boot = store::memo_boot(fresh, io)
+    if boot == null || !file.local_volume() {
+        return null
+    }
+    var key: store::KeyBuilder = store::memo_key(boot, "running executable")
+    if !key->add_stamp(file.initial, boot.now) {
+        return null
+    }
+    return key.finish()
+}
+
+fn memo_read(key: ?store::Key, io: std::Io) ?store::Key {
+    let bytes: ?List<u8> = store::memo_read(key, 32, io)
+    if bytes == null {
+        return null
+    }
+    var digest = [32]u8.filled(0)
+    digest[..] = bytes
+    return digest
+}
+
+struct StdInventory {
+    key: store::Key,
+    paths: List<String>,
+    stamps: List<host::FileStamp>,
+}
+
+// Walk lists siblings in byte order and never descends through a link.
+// Include directories too, but return only sorted file names to Prefix.
+fn std_inventory(
+    boot: ?host::Boot,
+    assets: String,
+    dir: String,
+    record: String,
+    io: std::Io,
+) ?StdInventory!std::IoError {
+    if boot == null {
+        return null
+    }
+    var key: store::KeyBuilder = store::memo_key(boot, "installed std binding")
+    key->add(assets)
+    key->add(dir)
+    key->add(record)
+    let root: ?host::FileStamp = host::local_stamp(dir)
+    if root == null || root.producer_words()[0] != 2 || !key->add_stamp(root, boot.now) {
+        return null
+    }
+    var walk = try fs::Walk.open(dir, io)
+    var paths = List<String>.new()
+    for let e = try walk->next(io) {
+        let name: String = e.path.trim_prefix("${dir.trim_suffix("/")}/")
+        if e.kind == fs::Kind.File {
+            paths->push(name.clone())
+            continue
+        }
+        if e.kind != fs::Kind.Dir {
+            return null
+        }
+        key->add(name)
+        let stamp: ?host::FileStamp = host::local_stamp(e.path)
+        if stamp == null || stamp.producer_words()[0] != 2 || !key->add_stamp(stamp, boot.now) {
+            return null
+        }
+    }
+    paths->sort()
+    var stamps = List<host::FileStamp>.new()
+    for name in paths {
+        key->add(name)
+        let stamp: ?host::FileStamp = host::local_stamp("${dir}/${name}")
+        if stamp == null || !stamp.regular() || !key->add_stamp(stamp, boot.now) {
+            return null
+        }
+        stamps->push(stamp)
+    }
+    return StdInventory{ key: key.finish(), paths: own paths, stamps: own stamps }
 }

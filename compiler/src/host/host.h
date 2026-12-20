@@ -196,6 +196,9 @@ int32_t kova_host_open_product(int32_t dir, const char *name, uint32_t *mode);
 // Create an exclusive product stage under an already opened directory.
 int32_t kova_host_create_product(int32_t dir, const char *name, uint32_t mode);
 int32_t kova_host_set_file_mode(int32_t fd, uint32_t mode);
+bool kova_host_boot(uint8_t *id, size_t len, int64_t *times, size_t count);
+bool kova_host_local(int32_t fd);
+// With fd -2 reject links and require a local filesystem; word eight, if present, is the device.
 // stat(2) of `path` through links, or fstat(2) of `fd` where it is 0 or more, into `out`'s seven
 // fields: the kind (0 block device, 1 character device, 2 directory, 3 pipe, 4 link, 5 file,
 // 6 socket, 7 whiteout, 10 other), the inode, the size, the modification time's seconds and

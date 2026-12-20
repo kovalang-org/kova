@@ -179,6 +179,14 @@ fn main(io: std::Io) !std::IoError {{
     # stamp. A hosted stamp instead forces fallback to source.
     pack.write_bytes(original[:32] + (len(original) + 1).to_bytes(4, 'little') + original[36:] + b'\0')
     assert build(22) == (edited, (0, 0))
+    assert build(22) == (edited, (early, 0))
+    # Change just that byte, keeping the file identity, size and mtime.
+    before = pack.stat()
+    with pack.open('r+b') as f:
+        f.seek(-1, os.SEEK_END)
+        f.write(b'\x01')
+    os.utime(pack, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert build(22) == (edited, (0, 0))
     pack.write_bytes((runtime / 'std-hosted.pack').read_bytes())
     assert build(22) == build(22, cache=False)
     pack.write_bytes(original)

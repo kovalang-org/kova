@@ -268,7 +268,7 @@ pub struct PinnedFile implements std::Cleanup {
 }
 
 pub struct FileStamp {
-    words: [7]i64,
+    words: [8]i64,
 }
 
 pub fn (stamp: FileStamp).regular() bool {
@@ -282,12 +282,60 @@ pub fn (stamp: FileStamp).size() u64 {
 // Inode, size and both parts of mtime and ctime, excluding the kind.
 // zig: driver/test_cache.zig:sameFile
 pub fn (stamp: FileStamp).same_file(other: FileStamp) bool {
-    return stamp.words[1..] == other.words[1..]
+    return stamp.words[1..<7] == other.words[1..<7]
+}
+
+// Unlike the serialized input stamps, producer observations include the device.
+pub fn (stamp: FileStamp).matches(s: fs::FileSnapshot) bool {
+    return (
+        stamp.regular()
+        && u64.wrap(stamp.words[7]) == s.identity.device
+        && u64.wrap(stamp.words[1]) == s.identity.inode
+        && stamp.size() == s.size
+        && stamp.words[3] == s.mtime.unix_seconds()
+        && stamp.words[4] == s.mtime.subsecond() / 1ns
+        && stamp.words[5] == s.ctime.unix_seconds()
+        && stamp.words[6] == s.ctime.subsecond() / 1ns
+    )
+}
+
+pub fn (stamp: FileStamp).producer_words() [8]i64 {
+    return stamp.words
+}
+
+#c(blocks)
+pub fn (file: PinnedFile).local_volume() bool {
+    return c::kova_host_local(file.fd)
+}
+
+// A pinned stat, refusing links and volumes without reliable local change times.
+pub fn local_stamp(path: String) ?FileStamp {
+    let stamp: FileStamp!SystemError = file_stamp(path, -2)
+    if stamp.error != null {
+        return null
+    }
+    return stamp
+}
+
+pub struct Boot {
+    pub id: [37]u8,
+    pub now: i64,
+    pub elapsed: i64,
+}
+
+#c(blocks)
+pub fn boot() ?Boot {
+    var id = [37]u8.filled(0)
+    var times = [2]i64.filled(0)
+    if !c::kova_host_boot(mut id, id.len(), mut times, times.len()) {
+        return null
+    }
+    return Boot{ id: id, now: times[0], elapsed: times[1] }
 }
 
 #c(blocks)
 fn file_stamp(path: String, fd: i32) FileStamp!SystemError {
-    var words = [7]i64.filled(0)
+    var words = [8]i64.filled(0)
     try file_errno(c::kova_host_stat(path.bytes(), path.len(), fd, mut words, words.len()))
     return FileStamp{ words: words }
 }

@@ -76,11 +76,17 @@ for flags, fault in (((), 'truncated'), (('--internal-checked-heap',), 'missing'
     os.utime(closure, ns=(mtime + 60_000_000_000, mtime))
     untouched = closure.stat().st_atime_ns
     if not flags and not reference:
-        # An extra byte leaves the ELF runnable but changes the producer.
+        # Change an ELF identification padding byte in place. Even with
+        # inode, size and mtime unchanged this is a different producer.
+        original = copy_kova.stat()
         copy_kova.chmod(0o700)
-        with copy_kova.open('ab') as f:
-            f.write(b'\0')
+        with copy_kova.open('r+b') as f:
+            f.seek(15)
+            padding = f.read(1)
+            f.seek(15)
+            f.write(bytes([padding[0] ^ 1]))
         shutil.copymode(kova, copy_kova)
+        os.utime(copy_kova, ns=(original.st_atime_ns, original.st_mtime_ns))
         result = build(copy_kova, *flags)
         assert result.returncode == 0, result
         assert closure.stat().st_atime_ns == untouched, 'hit a foreign runtime closure'

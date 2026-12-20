@@ -1,0 +1,75 @@
+import std
+import std::env
+import kova_selfhost::host
+
+// Only the memo uses machine stamps. The store checksum covers both the
+// domain-separated, framed observation and the complete digest.
+pub fn memo_boot(fresh: bool, io: std::Io) ?host::Boot {
+    if (
+        fresh
+        || env::get("KOVA_CACHE", io) == "0"
+        || cache_share(env::get("KOVA_CACHE_MIB", io) ?? "") == 0
+    ) {
+        return null
+    }
+    return host::boot()
+}
+
+pub fn memo_key(boot: host::Boot, domain: String) KeyBuilder {
+    var key = KeyBuilder.new([32]u8.filled(0), domain, "1")
+    key->add(boot.id)
+    // A clock step larger than this bucket changes the namespace. Reject
+    // stamps closer than two buckets to the start of the observation.
+    key->add(i64.to_little_endian((boot.now - boot.elapsed) / 50000000))
+    return key
+}
+
+fn settled(seconds: i64, nanos: i64, now: i64) bool {
+    // Reject whole-second ctimes even on a nominally fine-grained volume
+    // (in particular ext filesystems with old inode layouts).
+    if seconds <= 0 || nanos <= 0 || nanos >= 1000000000 || now <= 100000000 {
+        return false
+    }
+    let limit: i64 = now - 100000000
+    return (
+        seconds < limit / 1000000000
+        || (seconds == limit / 1000000000 && nanos < limit % 1000000000)
+    )
+}
+
+pub fn (key: mut KeyBuilder)->add_stamp(stamp: host::FileStamp, now: i64) bool {
+    let words: [8]i64 = stamp.producer_words()
+    if !settled(words[5], words[6], now) {
+        return false
+    }
+    var bytes = [64]u8.filled(0)
+    for i, word in words {
+        bytes[(i * 8)..<((i + 1) * 8)] = i64.to_little_endian(word)
+    }
+    key->add(bytes)
+    return true
+}
+
+pub fn memo_read(key: ?Key, size: usize, io: std::Io) ?List<u8> {
+    if key == null {
+        return null
+    }
+    let blobs: ?Blobs = Blobs.for_build(io)
+    if blobs == null {
+        return null
+    }
+    let bytes: ?List<u8> = blobs.get(key, size, 0s, io)
+    if bytes == null || bytes.len() != size {
+        return null
+    }
+    return bytes
+}
+
+pub fn memo_write(key: ?Key, digest: []u8, io: std::Io) {
+    if key != null {
+        let blobs: ?Blobs = Blobs.for_build(io)
+        if blobs != null {
+            blobs.put(key, digest, 0s, io)
+        }
+    }
+}

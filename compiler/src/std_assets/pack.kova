@@ -7,6 +7,8 @@
 //! fragments are read.
 
 import std
+import std::fs
+import kova_selfhost::host
 import kova_selfhost::image
 import kova_selfhost::store
 import kova_selfhost::target
@@ -91,6 +93,7 @@ pub struct Pack {
     // Where the record table starts, after the frame.
     table: usize,
     slots: usize,
+    memo: ?store::Key = null,
 }
 
 // The pack in `bytes`: null unless it is stamped `stamp`, its size is its
@@ -107,15 +110,61 @@ fn Pack.framed(bytes: own String, table: usize) ?Pack {
     if slots == 0 || slots > (bytes.len() - table) / 4 {
         return null
     }
-    return Pack{ data: own bytes, table: table, slots: slots }
+    return Pack{ data: own bytes, table: table, slots: slots, .. }
 }
 
 pub fn Pack.open(file: String, stamp: store::Key, modules: HeaderSlots, io: std::Io) ?Pack {
-    let bytes: ?String = read_asset(file, modules, io)
-    if bytes == null {
+    return Pack.load(file, stamp, modules, null, io)
+}
+
+// Retain an observation only for the reader that supplied the checked pack.
+// Replay can happen much later, when the pathname may name another file.
+fn Pack.load(
+    file: String,
+    stamp: store::Key,
+    modules: HeaderSlots,
+    boot: ?host::Boot,
+    io: std::Io,
+) ?Pack {
+    let opened: fs::FileReader!std::IoError = fs::FileReader.open(file, io)
+    if opened.error != null {
         return null
     }
-    return Pack.read(own bytes, stamp, modules)
+    var input: fs::FileReader = own opened
+    var observed: ?host::FileStamp = null
+    if boot != null {
+        observed = host::local_stamp(file)
+        let before: fs::FileSnapshot!std::IoError = input.snapshot(io)
+        if before.error != null || observed == null || !observed.matches(before) {
+            observed = null
+        }
+    }
+    let bytes: String!std::IoError = input->read_all(MAX_ASSET, io)
+    if bytes.error != null {
+        return null
+    }
+    var pack: ?Pack = Pack.read(own bytes, stamp, modules)
+    if boot != null && pack != null && observed != null {
+        let after: fs::FileSnapshot!std::IoError = input.snapshot(io)
+        var key: store::KeyBuilder = store::memo_key(boot, "written std pack")
+        key->add(stamp)
+        if after.error == null && observed.matches(after) && key->add_stamp(observed, boot.now) {
+            pack.memo = key.finish()
+        }
+    }
+    return pack
+}
+
+pub fn (p: Pack).fingerprint(io: std::Io) [16]u8 {
+    let cached: ?List<u8> = store::memo_read(p.memo, 16, io)
+    if cached != null {
+        var digest = [16]u8.filled(0)
+        digest[..] = cached
+        return digest
+    }
+    let digest: [16]u8 = store::bytes_digest(p.bytes())
+    store::memo_write(p.memo, digest, io)
+    return digest
 }
 
 pub fn (p: Pack).bytes() []u8 in p {
@@ -247,8 +296,19 @@ pub fn InstalledPacks.open(
     modules: HeaderSlots,
     io: std::Io,
 ) InstalledPacks {
+    return InstalledPacks.for_build(dir, written_only, stamps, modules, null, io)
+}
+
+pub fn InstalledPacks.for_build(
+    dir: String,
+    written_only: bool,
+    stamps: PackStamps,
+    modules: HeaderSlots,
+    boot: ?host::Boot,
+    io: std::Io,
+) InstalledPacks {
     var out = InstalledPacks{ .. }
-    out.written = Pack.open("${dir}/${PackForm.Written.file()}", stamps.written, modules, io)
+    out.written = Pack.load("${dir}/${PackForm.Written.file()}", stamps.written, modules, boot, io)
     if !written_only {
         out.hosted = Pack.open("${dir}/${PackForm.Hosted.file()}", stamps.hosted, modules, io)
     }

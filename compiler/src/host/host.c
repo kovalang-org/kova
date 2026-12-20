@@ -26,12 +26,16 @@
 
 #ifdef __linux__
 #include <linux/filter.h>
+#include <linux/magic.h>
+#include <sys/vfs.h>
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #define KOVA_HOST_FD_DIR "/proc/self/fd"
 #else
 #include <mach-o/dyld.h>
+#include <sys/mount.h>
+#include <sys/sysctl.h>
 #include <sys/proc_info.h>
 #include <sys/event.h>
 #define KOVA_HOST_FD_DIR "/dev/fd"
@@ -1559,6 +1563,59 @@ int32_t kova_host_open_read(const uint8_t *path, size_t path_len) {
     return fd < 0 ? -err : fd;
 }
 
+// Machine stamps are meaningful only within one boot. Sample the boot-relative
+// clock too so a wall clock step can invalidate earlier observations.
+bool kova_host_boot(uint8_t *id, size_t len, int64_t *times, size_t count) {
+    if (len != 37 || count != 2) return false;
+#ifdef __APPLE__
+    if (sysctlbyname("kern.bootsessionuuid", id, &len, NULL, 0) != 0 || len != 37) return false;
+    const clockid_t elapsed = CLOCK_MONOTONIC;
+#else
+    const int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const ssize_t n = read(fd, id, len);
+    close(fd);
+    if (n != 37) return false;
+    const clockid_t elapsed = CLOCK_BOOTTIME;
+#endif
+    struct timespec wall, up;
+    if (clock_gettime(CLOCK_REALTIME, &wall) || clock_gettime(elapsed, &up)) return false;
+    times[0] = wall.tv_sec * 1000000000LL + wall.tv_nsec;
+    times[1] = up.tv_sec * 1000000000LL + up.tv_nsec;
+    return true;
+}
+
+static bool local_volume(const struct statfs *fs) {
+#ifdef __APPLE__
+    return (fs->f_flags & MNT_LOCAL) && !strcmp(fs->f_fstypename, "apfs");
+#else
+    return fs->f_type == BTRFS_SUPER_MAGIC || fs->f_type == EXT4_SUPER_MAGIC ||
+           fs->f_type == XFS_SUPER_MAGIC || fs->f_type == TMPFS_MAGIC;
+#endif
+}
+
+bool kova_host_local(int32_t fd) {
+    struct statfs fs;
+    return !fstatfs(fd, &fs) && local_volume(&fs);
+}
+
+// A path can switch volumes between lstat and statfs. Take both observations
+// from one descriptor, without following a final link or reading file data.
+static int local_stat(const char *path, struct stat *st) {
+#ifdef __linux__
+    const int access = O_PATH;
+#else
+    const int access = O_EVTONLY;
+#endif
+    const int fd = open(path, access | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return errno;
+    int err = 0;
+    if (fstat(fd, st) != 0) err = errno;
+    else if (S_ISLNK(st->st_mode) || !kova_host_local(fd)) err = ENOTSUP;
+    close(fd);
+    return err;
+}
+
 int32_t kova_host_stat(const uint8_t *path, size_t path_len, int32_t fd, int64_t *out, size_t out_len) {
     if (out_len < 7) return EINVAL;
     struct stat st;
@@ -1568,10 +1625,9 @@ int32_t kova_host_stat(const uint8_t *path, size_t path_len, int32_t fd, int64_t
         if (memchr(path, 0, path_len) != NULL) return EINVAL;
         char *z = strndup((const char *)path, path_len);
         if (z == NULL) return ENOMEM;
-        const int r = stat(z, &st);
-        const int err = errno;
+        const int err = fd == -2 ? local_stat(z, &st) : (stat(z, &st) == 0 ? 0 : errno);
         free(z);
-        if (r != 0) return err;
+        if (err) return err;
     }
     int64_t kind = 10;
     switch (st.st_mode & S_IFMT) {
@@ -1586,6 +1642,7 @@ int32_t kova_host_stat(const uint8_t *path, size_t path_len, int32_t fd, int64_t
     case S_IFWHT: kind = 7; break;
 #endif
     }
+    if (out_len >= 8) out[7] = (int64_t)st.st_dev;
     out[0] = kind;
     out[1] = (int64_t)st.st_ino;
     out[2] = (int64_t)st.st_size;
