@@ -9,15 +9,14 @@ the processor's fiber switch. It is built four times, as the development runtime
 traces) and as the release runtime is (`-O2`), each with automatic I/O selection (the epoll
 backend where it runs) and with the thread backend, warnings as errors, and each build runs.
 
-A TARGET is `host` (the default), built with `$CC` (default `cc`; on macOS for the runtime's
-deployment target, `target::MACOS_MIN`) and run here, or a Zig triple such as `aarch64-linux-musl`, built with
-`zig cc -target TRIPLE` (a musl triple links static). A Linux triple runs on Linux: here when its
-processor is this machine's, else under `qemu-<arch>-static` user-mode emulation; on another OS its
-builds are only compiled and linked. A macOS triple (`aarch64-macos`, given that deployment target
-unless it names one) runs on a Mac whose processor it is; elsewhere its builds are only compiled
-and linked, which still finds the runtime naming what macOS lacks. --remote runs the whole command on the Mac instead, through
-`tools/remote_run.py --host macos --no-build` (KOVA_REMOTE_HOST). A target whose `zig` or qemu
-is missing prints "not run" and doesn't fail, as does --remote when the Mac can't be reached.
+A TARGET is `host` (the default), built with `$CC` (default `cc`), `x86_64-linux-musl` or
+`aarch64-linux-musl` (Clang and LLD with the static bundle's pinned libc), or `aarch64-macos`
+(Clang and the macOS SDK; off Mac set SDKROOT and install ld64.lld). macOS builds target
+`target::MACOS_MIN` unless the triple names a version. Linux builds run on Linux, under
+qemu-user if the processor differs. macOS builds run on a matching Mac. Other builds only
+compile and link. --remote runs the whole command on the Mac instead, through
+`tools/remote_run.py --host macos --no-build` (KOVA_REMOTE_HOST). A missing emulator or
+cross SDK prints "not run", as does --remote when the Mac can't be reached.
 Exit status 1 when a build or a check fails, with what the compiler or the suite printed, or when a
 TARGET is named twice. The last line counts the builds: `runtime conformance: P passed, B built
 only, F failed, N not run`, each build of a target not run, or whose heap doesn't build, among the
@@ -32,15 +31,19 @@ host's memory order, so under qemu it checks only the logic. --tsan builds with
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 
+import build_runtime
 from macos_target import MACOS_MIN
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,30 +65,71 @@ TIMEOUT = 120
 NOT_RUN = 75
 
 
-def runner(target):
-    """(compiler argv, prefix argv to run the program, or None to build only) for `target`, or a reason it can't
-    be built here."""
-    if target == 'host':
-        cc = shlex.split(os.environ.get('CC') or 'cc')
-        return (cc + [f'-mmacosx-version-min={MACOS_MIN}'] if sys.platform == 'darwin' else cc), []
-    zig = shutil.which('zig')
-    if zig is None:
-        return 'no zig'
-    arch, os_name = target.split('-')[:2]
+@dataclass
+class Toolchain:
+    cc: list
+    prefix: list | None  # None: build only
+    inputs: list
+    env: dict | None = None
+    heap: Path | None = None
+
+    def compile(self, *args):
+        command = [*self.cc, *args]
+        print('$', shlex.join(map(str, command)), flush=True)
+        return subprocess.run(command, env=self.env, capture_output=True, text=True)
+
+
+def musl(scratch, target, prefix):
+    # The arm archive adds architecture-specific files to the common x86 kit.
+    for triple in dict.fromkeys((build_runtime.TARGET, target)):
+        path = ROOT / build_runtime.bundle(triple)
+        if build_runtime.digest(path) != build_runtime.PINS[triple]:
+            raise SystemExit(f'wrong SHA-256: {path}')
+        print(f'{triple} inputs: {build_runtime.PINS[triple]}')
+        with tarfile.open(path) as archive:
+            archive.extractall(scratch, filter='data')
+    resource = subprocess.check_output(['clang', '--no-default-config', '-print-resource-dir'],
+                                       env=build_runtime.C_ENV, text=True).strip()
+    cc = build_runtime.musl_cc(scratch, Path(resource) / 'include', target)
+    bundle = scratch / target
+    cc.extend(['-UNDEBUG', '-nostdlib', '-static', '-fuse-ld=lld', '-Wl,--gc-sections', bundle / 'crt1.o'])
+    inputs = [bundle / name for name in ('libc.a', 'libzigc.a', 'libcompiler_rt.a')]
+    return Toolchain(cc, prefix, inputs, env=build_runtime.C_ENV)
+
+
+def runner(target, scratch, tsan):
+    """The toolchain or a reason a cross run is unavailable."""
     machine = {'arm64': 'aarch64', 'amd64': 'x86_64'}.get(platform.machine(), platform.machine())
-    if os_name.startswith('macos'):
-        if os_name == 'macos':
-            target += '.' + MACOS_MIN
-        here = sys.platform == 'darwin' and arch == machine
-        return [zig, 'cc', '-target', target], [] if here else None
-    if sys.platform != 'linux':
-        return [zig, 'cc', '-target', target], None
-    if arch == machine:
-        return [zig, 'cc', '-target', target], []
-    qemu = shutil.which(f'qemu-{arch}-static') or shutil.which(f'qemu-{arch}')
-    if qemu is None:
-        return f'no qemu-{arch}-static'
-    return [zig, 'cc', '-target', target], [qemu]
+    if target in build_runtime.PINS:
+        arch = target.split('-')[0]
+        prefix = [] if sys.platform == 'linux' else None
+        if prefix is not None and arch != machine:
+            qemu = shutil.which(f'qemu-{arch}-static') or shutil.which(f'qemu-{arch}')
+            if qemu is None:
+                return f'no qemu-{arch}-static or qemu-{arch}'
+            prefix = [qemu]
+        return musl(scratch / target, target, prefix)
+    if target == 'host':
+        cc = ['clang', '-fsanitize=thread', '-g'] if tsan else shlex.split(os.environ.get('CC') or 'cc')
+        if sys.platform != 'darwin':
+            return Toolchain(cc, [], ['-lm'])
+        cc.append(f'-mmacosx-version-min={MACOS_MIN}')
+        prefix = []
+    else:
+        match = re.fullmatch(r'(aarch64|x86_64)-macos(?:\.([0-9]+(?:\.[0-9]+)*))?', target)
+        if not match:
+            raise SystemExit(f'unsupported runtime target: {target}')
+        arch, version = match.groups()
+        cc = ['clang', f'--target={arch}-apple-macos{version or MACOS_MIN}']
+        prefix = [] if sys.platform == 'darwin' and arch == machine else None
+    if sys.platform == 'darwin':
+        sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
+    elif sdk := os.environ.get('SDKROOT'):
+        cc.append('-fuse-ld=lld')
+    else:
+        return 'no macOS SDK (set SDKROOT or use --remote)'
+    heap = scratch / f'{target}-heap.o'
+    return Toolchain(cc + ['-isysroot', sdk], prefix, [heap, '-lm'], heap=heap)
 
 
 def remote(args):
@@ -97,17 +141,6 @@ def remote(args):
         print('not run (the Mac: see remote_run above)')
         return 0
     return code
-
-
-def build(cc, flags, exe, suite, inputs):
-    return subprocess.run([*cc, *FLAGS, *flags, '-I', str(RUNTIME), '-o', exe, str(suite), *inputs, '-lm'],
-                          capture_output=True, text=True)
-
-
-def heap(cc, out):
-    """macOS's runtime heap as `build.zig` compiles it, an object of its own: it isn't held to the suite's warnings."""
-    return subprocess.run([*cc, '-c', '-O2', '-w', '-fvisibility=hidden', '-DNDEBUG', '-include', str(HEAP / 'kova_names.h'),
-                           '-I', str(HEAP / 'include'), '-o', out, str(HEAP / 'src/static.c')], capture_output=True, text=True)
 
 
 def main(args):
@@ -132,22 +165,20 @@ def main(args):
     suites = [(SUITE, []), (STRESS, ['0'])] if seconds is None else [(STRESS, [str(seconds)])]
     timeout = TIMEOUT if seconds is None else seconds + TIMEOUT
     passed = built_only = failed = not_run = 0
-    with tempfile.TemporaryDirectory(prefix='kova-conformance-') as scratch:
+    with (tempfile.TemporaryDirectory(prefix='kova-conformance-') as scratch,
+          ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool):
         jobs = []
         for target in targets:
-            how = runner(target)
+            how = runner(target, Path(scratch), tsan)
             label = '' if target == 'host' else target + ' '
             if isinstance(how, str):
                 print(f'{label}not run ({how})')
                 not_run += len(suites) * len(BUILDS)
                 continue
-            cc, prefix = how
-            if tsan:
-                cc = ['clang', '-fsanitize=thread', '-g']
-            inputs = []
-            if (sys.platform == 'darwin') if target == 'host' else target.split('-')[1].startswith('macos'):
-                inputs = [str(Path(scratch) / f'{target}-heap.o')]
-                built = heap(cc, inputs[0])
+            if how.heap:
+                # The private heap is not held to the suite's warnings.
+                built = how.compile('-c', '-O2', '-w', '-fvisibility=hidden', '-DNDEBUG', '-include', HEAP / 'kova_names.h',
+                                    '-I', HEAP / 'include', '-o', how.heap, HEAP / 'src/static.c')
                 if built.returncode != 0:
                     print(f'{label}heap does not build\n{built.stdout}{built.stderr}', end='')
                     failed += len(suites) * len(BUILDS)
@@ -155,35 +186,43 @@ def main(args):
             for suite, argv in suites:
                 for name, flags in BUILDS.items():
                     exe = str(Path(scratch) / f'{target}-{suite.stem}-{name}')
-                    jobs.append((label + name, prefix, exe, cc, flags, suite, argv, inputs))
-        with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
-            builds = [pool.submit(build, cc, flags, exe, suite, inputs) for _, _, exe, cc, flags, suite, _, inputs in jobs]
-            for (name, prefix, exe, _, _, suite, argv, _), built in zip(jobs, builds):
-                built = built.result()
-                if built.returncode != 0:
-                    print(f'{name}: {suite.name} does not build\n{built.stdout}{built.stderr}', end='')
-                    failed += 1
-                    continue
-                if prefix is None:
-                    where = 'a Mac: --remote' if '-macos' in Path(exe).name else 'Linux'
-                    print(f'{name}: {suite.name} builds (runs on {where})')
-                    built_only += 1
-                    continue
-                try:
-                    ran = subprocess.run([*prefix, exe, *argv], stdin=subprocess.DEVNULL, capture_output=True,
-                                         text=True, cwd=scratch, timeout=timeout)
-                except subprocess.TimeoutExpired as late:
-                    # What it wrote before it was stopped (its stdout as far as it flushed), which says where.
-                    wrote = ''.join(out if isinstance(out, str) else out.decode(errors='replace')
-                                    for out in (late.stdout, late.stderr) if out).rstrip()
-                    print(f'{name}: {suite.name} ran past {timeout:g} s' + (f'; it wrote:\n{wrote}' if wrote else ''))
-                    failed += 1
-                    continue
-                print(f'{name}: {ran.stdout}{ran.stderr}', end='')
-                if ran.returncode < 0:
-                    print(f'{name}: ended by signal {-ran.returncode}')
-                failed += ran.returncode != 0
-                passed += ran.returncode == 0
+                    built = pool.submit(how.compile, *FLAGS, *flags, '-I', RUNTIME, '-o', exe, suite, *how.inputs)
+                    jobs.append((target, name, how.prefix, exe, suite, argv, built))
+        for target, mode, prefix, exe, suite, argv, built in jobs:
+            name = f'{target} {mode}'
+            built = built.result()
+            if built.returncode != 0:
+                print(f'{name}: {suite.name} does not build\n{built.stdout}{built.stderr}', end='')
+                failed += 1
+                continue
+            if prefix is None:
+                where = 'a Mac: --remote' if '-macos' in target else 'Linux'
+                print(f'{name}: {suite.name} builds (runs on {where})')
+                built_only += 1
+                continue
+            command = [*prefix, exe, *argv]
+            print('$', shlex.join(command), flush=True)
+            try:
+                ran = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                                     text=True, cwd=scratch, timeout=timeout)
+            except subprocess.TimeoutExpired as late:
+                # What it wrote before it was stopped (its stdout as far as it flushed), which says where.
+                wrote = ''.join(out if isinstance(out, str) else out.decode(errors='replace')
+                                for out in (late.stdout, late.stderr) if out).rstrip()
+                print(f'{name}: {suite.name} ran past {timeout:g} s' + (f'; it wrote:\n{wrote}' if wrote else ''))
+                failed += 1
+                continue
+            print(f'{name}: {ran.stdout}{ran.stderr}', end='')
+            if ran.returncode < 0:
+                print(f'{name}: ended by signal {-ran.returncode}')
+            verdict = (r'os conformance: [1-9]\d* checks passed' if suite == SUITE else
+                       r'runtime stress: [1-9]\d* rounds? of [1-9]\d* patterns on io and cpu groups in .* s passed')
+            if ran.returncode or not re.search(f'^{verdict}$', ran.stdout, re.M):
+                print(f'{name}: {suite.name} failed (exit {ran.returncode}, expected a passing verdict)')
+                failed += 1
+            else:
+                print(f'runtime passed: {target} {suite.name} {mode}')
+                passed += 1
     print(f'runtime conformance: {passed} passed, {built_only} built only, {failed} failed, {not_run} not run')
     return 1 if failed else 0
 

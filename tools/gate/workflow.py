@@ -198,6 +198,9 @@ def setup(directory, *, archive=False):
     directory = Path(directory)
     if archive and host_target() in ('linux-x86_64', 'linux-arm64'):
         return install_go(directory)
+    if only == 'runtime-conformance':  # C tools only, on every machine.
+        output('GITHUB_OUTPUT', 'no_zig=true')
+        return 0
     shard = os.environ.get('SHARD')
     target = host_target()
     if not archive and target in ('linux-arm64', 'macos-arm64') and (not only or only == target):

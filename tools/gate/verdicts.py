@@ -118,7 +118,7 @@ SUMMARY = re.compile(
     r'core compilers:|core: (?:\S+ pass in |\d+/\d+ sections passed)|'
     r'facts census:|CLI smoke:|difftest:|tls compiler:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'
     r'fuzz:|value-fuzz:|declines:|.*: (?:incomplete; rerun the same command|requested rows complete;)|'
-    r'verdict:|execution:|coverage:|\d+ programs:|epoll:|bench:|skip |runtime conformance:|c-table-parity:|'
+    r'verdict:|execution:|coverage:|\d+ programs:|epoll:|bench:|skip |runtime (?:conformance|passed):|c-table-parity:|'
     r'near limit:|shared build: |FAIL |Ran \d+ tests? in |OK(?: \(|$)|FAILED \(|API\.txt: |check_docs: )')
 # The lines of a failed command's log that say why, for the excerpt test.py and batch.py print.
 FAILURE = re.compile(r'^\s*(?:FAIL\b|FAILED\b|ERROR\b|error(?:\[[^\]]*\])?:|\w+Error\b|(?:[^\n]+?:[0-9]+:[0-9]+: )?native (?:test|run|build) blocked\b|'
@@ -159,8 +159,13 @@ def build(lines, units=False):
                    candidates='Build Summary:')
 
 
-# Every build of tools/runtime_conformance.py ran here and passed: none only built, failed or not run.
-RUNTIME_CONFORMANCE = r'runtime conformance: [1-9]\d* passed, 0 built only, 0 failed, 0 not run'
+def runtime_conformance(targets, lines):
+    expected = [f'runtime passed: {target} {suite} {mode}' for target in targets
+                for suite in ('conformance_test.c', 'stress_test.c')
+                for mode in ('dev', 'dev-threads', 'release', 'release-threads')]
+    passed = [line.strip() for line in lines if line.strip().startswith('runtime passed:')]
+    summary = f'runtime conformance: {len(expected)} passed, 0 built only, 0 failed, 0 not run'
+    return completed('runtime builds', expected, passed) + [require(lines, summary, candidates='runtime conformance:')]
 
 
 def core(lines, candidate, reference, clang):

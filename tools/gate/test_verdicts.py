@@ -529,10 +529,15 @@ class Receipts(unittest.TestCase):
         (conformance,) = [call for call in checks.call_args_list if call.args[0] == 'runtime-conformance']
         self.assertEqual(conformance.args[1][:4], [sys.executable, '-B', ROOT / 'tools/runtime_conformance.py', 'host'])
         judge = conformance.kwargs['validate']
-        self.assertEqual(judge(['runtime conformance: 16 passed, 0 built only, 0 failed, 0 not run']), [None])
+        passed = [f'runtime passed: {target} {suite}_test.c {mode}' for target in conformance.args[1][3:]
+                  for suite in ('conformance', 'stress') for mode in ('dev', 'dev-threads', 'release', 'release-threads')]
+        summary = f'runtime conformance: {len(passed)} passed, 0 built only, 0 failed, 0 not run'
+        self.assertEqual(judge(passed + [summary]), [None])
+        for rows in (passed[1:], passed[1:] + [passed[1]], [], passed + [summary]):
+            self.assertTrue(any(judge(rows + [summary])))
         for red in ('8 passed, 0 built only, 0 failed, 8 not run', '8 passed, 8 built only, 0 failed, 0 not run',
                     '0 passed, 0 built only, 0 failed, 0 not run'):
-            self.assertTrue(judge([f'runtime conformance: {red}'])[0], red)
+            self.assertTrue(any(judge(passed + [f'runtime conformance: {red}'])), red)
 
         (parity,) = [call for call in checks.call_args_list if call.args[0] == 'c-table-parity']
         judge = parity.kwargs['validate']

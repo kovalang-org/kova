@@ -1560,7 +1560,7 @@ def batch(g):
         checks['runtime-conformance'] = partial(
             g.check, 'runtime-conformance', [sys.executable, '-B', ROOT / 'tools/runtime_conformance.py',
                                              *conformance_targets()], cwd=ROOT,
-            validate=lambda lines: [verdicts.require(lines, verdicts.RUNTIME_CONFORMANCE)])
+            validate=partial(verdicts.runtime_conformance, conformance_targets()))
     if 'c-table-parity' in runs:
         checks['c-table-parity'] = partial(
             g.check, 'c-table-parity', [sys.executable, '-B', ROOT / 'tools/selfhost/c_table_parity.py',

@@ -73,7 +73,7 @@ import uuid
 #           arm64 Linux, nothing run),
 #           'runtime-conformance' (runtime_conformance.py: the runtime's C suite on this host; with
 #           --only runtime-conformance also for aarch64 Linux under qemu-user where it is installed, and for
-#           aarch64 macOS built only),
+#           aarch64 macOS built only with an SDK),
 #           'heavy-queue' (gate/check_heavy.py: heavy.sh's queue, on a private one),
 #           'linux-arm64 cases' (the target lane under qemu-user over the cases the diff touches or --filter adds),
 #           'linux-arm64' (the same, and a fixed sample of the cases its ratchet names as passing,
@@ -216,6 +216,9 @@ ROUTES = (
     # Where C calls and entries are placed: the probe that pairs Kova and C across every shape.
     Route('C calling convention', KOVA_ABI + r'|src/core/(?:abi(?:/|\.zig$)|foreign\.zig$|c_entry\.zig$)', cases=C_ABI,
           gate=frozenset({'native-probes'})),
+    # Only the native lanes exercise musl and the macOS SDK on their respective hosts.
+    Route('runtime conformance inputs', r'tools/(?:build_runtime|macos_target)\.py$|vendor/runtime/.*\.tar\.xz$|'
+          r'compiler/src/target/target\.kova$', gate=frozenset({'runtime-conformance'})),
     Route('runtime conformance suite', r'tools/runtime_conformance\.py$', fast=frozenset({'runtime-conformance'}),
           hand=frozenset({'runtime-conformance targets'}), gate=frozenset({'runtime-conformance'})),
     # The heap the macOS runtime links under names of its own.
@@ -488,7 +491,7 @@ HAND = {
     # other OS lacks.
     'runtime-conformance targets': ("the runtime's C suite for arm64 Linux and macOS",
                                     "main's runtime-conformance lane runs it on each CI machine",
-                                    'runtime-conformance', 'it for both (under qemu, built only)'),
+                                    'runtime-conformance', 'it for both (under qemu, built only with an SDK)'),
 }
 # The `hand` checks that run whole where a route has them in `fast`: then the plan runs them, and no note says otherwise.
 RUN_WHOLE = frozenset({'docs', 'check sample'})

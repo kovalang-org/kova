@@ -126,8 +126,7 @@ def build_c(runtime, obj, headers, *, host_linker=None):
         build_musl(runtime, obj, headers, triple, host_linker)
 
 
-def build_musl(runtime, obj, headers, triple, host_linker):
-    target = runtime / triple
+def musl_cc(runtime, headers, triple):
     cc = ['clang', '--no-default-config', f'--target={triple}', '-nostdinc', '-isystem', headers]
     if triple == ARM:
         # Baseline ARMv8 atomics, with no calls to an external libgcc dispatcher.
@@ -138,7 +137,13 @@ def build_musl(runtime, obj, headers, triple, host_linker):
         linux = 'x86-linux-any'
     for name in (triple, 'generic-musl', linux, 'any-linux-any'):
         cc.extend(['-isystem', runtime / 'include' / name])
-    cc.extend(['-fno-pic', '-fno-pie', '-ffunction-sections', '-fdata-sections', '-ffile-prefix-map=lib/=', '-c'])
+    cc.extend(['-fno-pic', '-fno-pie', '-ffunction-sections', '-fdata-sections', '-ffile-prefix-map=lib/='])
+    return cc
+
+
+def build_musl(runtime, obj, headers, triple, host_linker):
+    target = runtime / triple
+    cc = [*musl_cc(runtime, headers, triple), '-c']
     common = ['-fvisibility=hidden', '-pthread', '-fstack-clash-protection', '-ffp-contract=off', '-fno-math-errno']
 
     def compile_one(source, output, flags):

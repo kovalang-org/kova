@@ -986,6 +986,11 @@ class Fast(unittest.TestCase):
                           ['not run', ' linux-arm64 over every case'],
                           ['no cases routed', ' rerun this command with --filter=CASE']])
 
+    def test_runtime_conformance_tracks_the_target_inputs(self):
+        for path in ('compiler/src/target/target.kova', 'tools/macos_target.py', 'tools/build_runtime.py',
+                     'vendor/runtime/x86_64-linux-musl.tar.xz', 'vendor/runtime/aarch64-linux-musl.tar.xz'):
+            self.assertIn('runtime-conformance', t.gate_lanes(Diff((path,))), path)
+
     def test_runtime_changes_run_strict_c_hosts_and_walk_growth_oom(self):
         for path in ('lib/runtime/core/core.h', 'lib/runtime/os/linux/sys.h'):
             with self.subTest(path=path):
@@ -1014,7 +1019,7 @@ class Fast(unittest.TestCase):
                                  [str(t.ROOT / 'tools/runtime_conformance.py'), 'host'])
                 self.assertIn("not run: the runtime's C suite for arm64 Linux and macOS: main's runtime-conformance "
                               'lane runs it on each CI machine; --only runtime-conformance runs it for both (under qemu, '
-                              'built only) here', notes)
+                              'built only with an SDK) here', notes)
                 self.assertEqual(steps(Diff((path,)), only='runtime-conformance')[0]['runtime-conformance'].argv[-3:],
                                  ['host', 'aarch64-linux-musl', 'aarch64-macos'])
 

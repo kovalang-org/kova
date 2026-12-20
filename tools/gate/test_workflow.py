@@ -137,6 +137,18 @@ class Setup(unittest.TestCase):
                 workflow.install_seed(archive)
             self.assertFalse((Path(tmp) / '.local/share/kova/seeds' / seed_build.PUBLIC_PIN).exists())
 
+    def test_runtime_conformance_uses_only_c_tools(self):
+        for host in workflow.PLATFORMS:
+            with (self.subTest(host=host), patch.dict('os.environ', ONLY='runtime-conformance', GREEN='', USER='runner'),
+                  patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value=host),
+                  patch.object(workflow, 'output') as output, patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
+                  patch.object(workflow, 'fetch') as fetch, patch.object(workflow, 'install_seed') as install):
+                workflow.setup('/tools')
+                output.assert_any_call('GITHUB_OUTPUT', 'no_zig=true')
+                zig.assert_not_called()
+                install.assert_not_called()
+                fetch.assert_not_called()
+
     @patch.object(workflow, 'host_target', lambda: 'linux-x86_64')
     def test_only_online_setup_provisions_the_compiler_dependency(self):
         import seed_build
