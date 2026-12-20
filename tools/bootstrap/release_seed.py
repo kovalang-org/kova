@@ -10,6 +10,7 @@ import tomllib
 
 from bootstrap import seed
 import cread
+import native_assets
 import seed_build
 import verdicts
 import verify_switch
@@ -77,9 +78,9 @@ def capture(source, proof):
 
     bridge = build('development')
     old_fmt = build('development-format', command='kova_format')
-    # Only runtime and std assets come from the reference install, never a compiler generation.
-    run('assets', ['zig', 'build', 'install', '-Doptimize=ReleaseFast', '--prefix', reference],
-        verify_switch.zig_environment(os.environ))
+    # The bridge writes the current image and packs without the seed's sidecars.
+    metadata = seed_build.inputs(root, parent, pin=pin)
+    native_assets.install(root, reference, bridge, metadata, environment(proof / 'assets', None), [], os.environ)
     assets = reference / seed.ASSETS
     (assets / 'commit').write_text(source + '\n')
     seed.require(std == verify_switch.std_inputs(root), 'std changed during install')
@@ -95,7 +96,7 @@ def capture(source, proof):
     manifest = dict(source=source, tree=tree, host=seed.host(), tools=seed.tools(),
                     origin='native checked release via development bridge', parent=pin,
                     parent_source=origin['source'], builds=results, tests=seed.digest(proof / 'tests.log'),
-                    zig=subprocess.check_output(['zig', 'version'], text=True).strip())
+                    std_writer=seed.digest(bridge))
     dest = proof / 'seed'
     result = seed.pack(dest, manifest, c, results['C']['sha256'], reference, pair)
     seed.verify(dest, result)

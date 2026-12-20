@@ -109,6 +109,8 @@ def produce(dest, stamp, binary, sdk, linker):
         # Only the index writer builds against the seed kit. A checks today's std
         # without a prefix, packs, or a runtime directory beside its executable.
         runtime.write_index(work, os.environ['KOVA'], dest / 'bin', stamp, full=True)
+        # Cross installs index the Darwin archives once those arrive separately.
+        (work / 'runtime_index').rename(dest / 'runtime_index')
         env = dict(PATH='/usr/bin', LC_ALL='C', HOME=tmp, TMPDIR=tmp, KOVA_SELFHOST_RUNTIME_ID=stamp,
                    KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std'))
         write_std(binary, dest / 'bin/kova-runtime', env)

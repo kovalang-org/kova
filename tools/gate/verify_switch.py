@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import cread  # noqa: E402
 import native_assets  # noqa: E402
 import seed_build  # noqa: E402
+import shared_build  # noqa: E402
 from shared_host import SHARED_HOST  # noqa: E402
 
 
@@ -213,27 +214,66 @@ def install_reference(root, prefix, *, portable=False, queue=(), environment=Non
     bind_std(prefix / 'bin/kova-runtime', snapshot, portable=portable)
 
 
+def cross_install(root, linux, reference, target):
+    """Publish a separate generation; never overlay the tested Linux install."""
+    source = linux / 'bin/kova-runtime'
+    dest = target / 'bin/kova-runtime'
+    inputs = std_inputs(root)
+    record = binding(source, inputs)
+    verify_snapshot(source, source / 'snapshot', inputs, record)
+    require(not dest.exists(), 'target runtime already published')
+    # Install archives before their indexes: newer inputs invalidate the index.
+    if (source / 'commit').is_file():
+        dest.mkdir(parents=True)
+        shutil.copy2(source / 'commit', dest / 'commit')
+    for name in sorted([*runtime_files(source), *STD_ASSETS]):
+        path = dest / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shared_build.clone(source / name, path)
+        if path.suffix in ('.o', '.a') and shared_build.sealed(source / name):
+            shared_build.seal(path)
+
+    # Only the Darwin C archives still need Zig's SDK. Never take a Linux
+    # archive, an index, the declarations image or either pack from Zig.
+    mac = seed_build.seed.RUNTIMES['arm64']
+    archives = ['libkova-std.a', *(f'libkova-runtime-{mode}-threads.a' for mode in ('dev', 'release'))]
+    require(not (target / mac).exists(), 'unexpected Darwin assets in Linux install')
+    (target / mac).mkdir()
+    for name in archives:
+        path = reference / mac / name
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size, f'missing Zig Darwin archive: {path}')
+        shutil.copy2(path, target / mac / name)
+    print('Zig Darwin C archives:', seed_build.sources(target / mac), flush=True)
+    stamp = record[:32].hex()
+    run(root, linux / 'runtime_index', target / 'bin', stamp, 'darwin')
+    for mode in ('dev', 'release'):
+        require((target / mac / f'runtime-{mode}.idx').is_file(), f'missing Darwin {mode} index')
+    bind_std(dest, inputs)
+    return runtime(root, target)
+
+
 def export_install(out, dest, sha):
-    # Workers take C, not A, and get their complete target runtime separately.
+    # Transfer the exact generation used to build C, including its index writer.
     dest.mkdir()
     (dest / 'dev/bin').mkdir(parents=True)
     (out / 'rebuild/bin/kova').rename(dest / 'dev/bin/kova')
     (out / 'builder.txt').rename(dest / 'builder.txt')
+    (out / 'reference').rename(dest / 'linux')
+    (dest / 'linux.sha256').write_text(seed_build.sources(dest / 'linux'))
     (dest / 'source').write_text(sha)
 
 
 def import_install(root, dest, sha):
     require((dest / 'source').read_text() == sha, 'wrong bootstrap commit')
-    binary, prefix = dest / 'dev/bin/kova', dest.parent / 'zig-reference'
-    require((prefix / 'source').read_text() == sha, 'wrong reference commit')
+    binary, reference = dest / 'dev/bin/kova', dest.parent / 'zig-reference'
+    require((reference / 'source').read_text() == sha, 'wrong reference commit')
     builder = (dest / 'builder.txt').read_text().strip()
     require(builder.endswith(' C=' + digest(binary)), 'wrong development compiler')
-    assets = prefix / 'bin/kova-runtime'
+    assets = reference / 'bin/kova-runtime'
     inputs = std_inputs(root)
     verify_snapshot(assets, assets / 'snapshot', inputs, binding(assets, inputs))
-    pin_files(assets, assets / 'snapshot', inputs)
-    binary.with_name('kova-runtime').symlink_to(assets)
-    return binary, runtime(root, prefix)
+    require(seed_build.sources(dest / 'linux') == (dest / 'linux.sha256').read_text(), 'Linux runtime mismatch')
+    return binary, cross_install(root, dest / 'linux', reference, dest / 'dev')
 
 
 # Later code generators need not reproduce the frozen Zig compiler's output.
@@ -246,12 +286,13 @@ def require_switch(source, mode):
             'use --bootstrap-only for a development install')
 
 
-def bootstrap(root, out, source, *, mode, compare=False, queue_log=None,
+def bootstrap(root, out, source, *, mode, compare=False, cross=False, queue_log=None,
               compiler_mode='development'):
     """Keep all inputs fixed across the system-linked development builds."""
     if compare:
         require_switch(source, mode)
-    require(mode in ('fast', 'main', 'hosted', 'reference'), f'unknown bootstrap mode: {mode}')
+    else:
+        require(mode in ('fast', 'main', 'hosted', 'install'), f'unknown bootstrap mode: {mode}')
     require(compiler_mode == 'development' or (mode == 'fast' and compiler_mode == 'release'),
             'only fast can request a release compiler')
     require(not os.environ.get('KOVA_SELFHOST_CHECKER'), 'remove checker override; test the default dispatch')
@@ -288,14 +329,14 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None,
     def build(driver, name, env, command='kova', **options):
         dest = out / name / 'bin'
         dest.mkdir(parents=True)
-        if mode in ('main', 'hosted') and name in ('self', 'rebuild'):
+        if not compare and name in ('self', 'rebuild'):
             work = dest.parent / 'work'
             work.mkdir()
             env = dict(env, HOME=str(work), TMPDIR=str(work))
         with (out / (name + '.log')).open('w') as log:
             # Queue as the caller, then enter the isolated build environment.
             isolate = []
-            if mode != 'reference':
+            if not compare:
                 isolate = ['/usr/bin/env', '-i', *(f'{k}={v}' for k, v in env.items())]
             flags = ['--release'] if compiler_mode == 'release' else []
             check(name, *queue('candidate'), *isolate, driver, 'build', *flags, f'--out-dir={dest}',
@@ -317,26 +358,32 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None,
         print(name, digest(binary), flush=True)
         return binary
 
-    if mode != 'reference':
+    if compare:
+        # The original switch proof starts from Zig and keeps its historical layout.
+        install_reference(root, prefix, queue=queue('build'), environment=environment)
+        zig = prefix / 'bin/kova'
+        builder = f'builder: reference sha256={digest(zig)}'
+    else:
         pin = seed_build.PUBLIC_PIN if mode == 'hosted' else seed_build.PIN
         binary, builder, metadata, seed_env = seed_build.candidate(root, out, build, deps, compiler_mode, pin)
         print(builder, flush=True)
-
-    zig = prefix / 'bin/kova'
-    if mode in ('fast', 'hosted'):
         snapshot = std_inputs(root)
         native_assets.install(root, prefix, binary, metadata, seed_env, queue('candidate'), environment)
         require(snapshot == std_inputs(root), 'std changed during install')
+        if mode != 'fast':
+            (prefix / 'bin/kova-runtime/commit').write_text(source + '\n')
         bind_std(prefix / 'bin/kova-runtime', snapshot)
-    else:
-        install_reference(root, prefix, queue=queue('build'), environment=environment)
+        if cross or mode == 'install':
+            oracle = out / 'zig-reference'
+            install_reference(root, oracle, queue=queue('build'), environment=environment)
+            cross_install(root, prefix, oracle, out / 'target')
+            prefix = out / 'target'
     inputs = runtime(root, prefix)
-    if mode in ('main', 'hosted'):
-        env = dict(inputs, **deps, PATH=f'{out}/work:/usr/bin', LC_ALL='C')
-    if mode == 'reference':
+    if compare:
         env = cread.tool_env(environment | inputs | deps)
         binary = build(zig, 'seed', env)
-        builder = f'builder: reference sha256={digest(zig)}'
+    else:
+        env = dict(inputs, **deps, PATH=f'{out}/work:/usr/bin', LC_ALL='C')
     generations = f'A={digest(binary)}'
     if mode != 'fast':
         if compare:
@@ -347,10 +394,10 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None,
         if compare:
             ref = build(zig, 'reference-compiler', env, KOVA_INTERNAL_NO_STD_PACK='1')
             run(out, 'cmp', first, ref)
-        last = build(first, 'dev' if mode == 'reference' else 'rebuild', env)
+        last = build(first, 'dev' if compare else 'rebuild', env)
         check('compiler fixpoint', 'cmp', first, last)
         generations += f' B={digest(first)} C={digest(last)}'
-        if mode in ('reference', 'hosted'):
+        if mode in ('install', 'hosted', 'reference'):
             binary = last
     binary.with_name('kova-runtime').symlink_to(prefix / 'bin/kova-runtime')
     if compare:
@@ -536,7 +583,7 @@ def main():
     if a.bootstrap_only:
         require(a.out and not a.out.resolve().is_relative_to(ROOT), 'need new --out outside checkout')
         out = a.out.resolve()
-        binary, env = bootstrap(ROOT, out, sha, mode='reference')
+        binary, env = bootstrap(ROOT, out, sha, mode='install')
         clean()
         write_environment(out, binary, env)
         print('Development install only; no parity or suite verdict.')

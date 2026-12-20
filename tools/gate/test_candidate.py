@@ -190,10 +190,11 @@ class CompilerPackage(unittest.TestCase):
         (root / 'compiler/cmd/kova_format').mkdir(parents=True)
         source = root / 'compiler/main.kova'
         source.write_text('original')
-        reference = root / 'reference/bin/kova'
+        g.reference = root / 'reference'
+        reference = g.reference / 'bin/kova'
         executable(reference, 'reference', 1)
         executable(reference.with_name('cases'), 'runner', 1)
-        g.env.update(KOVA_SELFHOST_RUNTIME_BIN=str(reference.parent), KOVA_SELFHOST_RUNTIME_ID='runtime',
+        g.env.update(KOVA_SELFHOST_RUNTIME_BIN=str(root / 'native/bin'), KOVA_SELFHOST_RUNTIME_ID='runtime',
                      KOVA_SELFHOST_STD_SOURCE='source', KOVA_SELFHOST_STD_PREFIX='prefix', FAULT=fault)
         self.facts_inputs(g, fault)
         candidate = batch.compiler(g, g.prefix)
@@ -296,7 +297,8 @@ if fault == 'crash':
         smoke.with_name('receipts.py').write_text(r'''
 import os, sys
 from pathlib import Path
-assert sys.argv[1] == os.environ['KOVA_SELFHOST_RUNTIME_BIN'] + '/kova'
+assert sys.argv[1].endswith('/reference/bin/kova')
+assert os.environ['KOVA_SELFHOST_RUNTIME_BIN'].endswith('/native/bin')
 assert sys.argv[sys.argv.index('--builder') + 1].endswith('/candidate/bin/kova')
 assert os.environ['KOVA_SLICE_TRACE_LINES'] == '0'
 fault = os.environ['FAULT']

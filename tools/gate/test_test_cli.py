@@ -742,6 +742,9 @@ class Fast(unittest.TestCase):
                 self.assertIn(t.CHECK_RUNNER, planned[mode].argv)
                 self.assertIn('--mode=' + mode, planned[mode].argv)
                 self.assertIn('<scratch>/bootstrap/dev/bin/kova', planned[mode].argv)
+        planned, _ = steps(Diff(()), filters=['=c_zero_width_bitfield_disputed'], only='cases', development=True)
+        self.assertNotIn('build', planned)
+        self.assertIn('<scratch>/bootstrap/dev/bin/kova', planned['cases'].argv)
         planned, _ = steps(Diff(()), filters=['=other_target'], only='cases', development=True)
         self.assertIn('install', planned['build'].argv)
         self.assertIn('<scratch>/bootstrap/target/bin/kova', planned['cases'].argv)
@@ -1686,6 +1689,16 @@ class FastCheckout(unittest.TestCase):
         self.index = self.write(out / 'reference/bin/kova-runtime/x86_64-linux-musl/runtime-dev.idx', 'KOVARIX\x03' + 'a' * 32)
         for name in t.verify_switch.STD_ASSETS:
             self.write(out / 'reference/bin/kova-runtime' / name, 'asset')
+        writer = self.write(out / 'reference/runtime_index', '''#!/usr/bin/python3
+import sys
+from pathlib import Path
+for mode in ('dev', 'release'):
+    index = Path(sys.argv[1]) / 'kova-runtime/aarch64-macos' / f'runtime-{mode}.idx'
+    index.write_bytes(b'KOVARIX\\x03' + bytes.fromhex(sys.argv[2]))
+''')
+        if getattr(self, 'stale', False):
+            writer.write_text(writer.read_text().replace('bytes.fromhex(sys.argv[2])', 'bytes(32)'))
+        writer.chmod(0o755)
         t.verify_switch.bind_std(out / 'reference/bin/kova-runtime', t.verify_switch.std_inputs(root))
         self.dev.with_name('kova-runtime').symlink_to(out / 'reference/bin/kova-runtime')
         self.runtime = t.verify_switch.runtime(root, out / 'reference')
@@ -1697,16 +1710,14 @@ class FastCheckout(unittest.TestCase):
         if name in ('build', 'release-build'):
             self.assertNotIn('KOVA_TOOL_LINKER_DIR', env)
             if 'install' in argv:
-                for path in sorted(t.target_runtime_files(), key=lambda p: p.suffix == '.idx'):
-                    file = self.root / 'zig-out' / path
-                    if file.name != getattr(self, 'omit', None):
-                        build = 'z' if file.name == getattr(self, 'stale', None) else 'b'
-                        self.write(file, 'KOVARIX\x03' + build * 32 if path.suffix == '.idx' else 'asset')
+                for file in ('libkova-std.a', 'libkova-runtime-dev-threads.a', 'libkova-runtime-release-threads.a'):
+                    if file != getattr(self, 'omit', None):
+                        self.write('zig-out/bin/kova-runtime/aarch64-macos/' + file, 'archive')
         if name in t.NATIVE_STEPS:
             if str(self.target) in argv:
                 self.assertTrue(self.target.samefile(self.dev))
                 self.assertFalse(self.target.with_name('kova-runtime').samefile(self.root / 'zig-out/bin/kova-runtime'))
-                self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '62' * 32)
+                self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '61' * 32)
             else:
                 self.assertLessEqual(self.runtime.items(), env.items())
         if name == 'units':
@@ -1821,16 +1832,16 @@ class FastSelection(FastCheckout):
         for step in ('compiler-build', 'compiler-tests', 'cases'):
             self.assertIn(str(self.dev), self.commands[step])
 
-    def test_target_case_requires_release_and_threads_indexes(self):
-        self.write('tests/cases/programs/example/tests.txt', 'build --target=linux-arm64\n')
-        self.omit = 'runtime-release-threads.idx'
-        with self.assertRaisesRegex(ValueError, 'incomplete target runtime'):
+    def test_target_case_requires_darwin_release_archive(self):
+        self.write('tests/cases/programs/example/tests.txt', 'build --target=macos-arm64\n')
+        self.omit = 'libkova-runtime-release-threads.a'
+        with self.assertRaisesRegex(ValueError, 'missing Zig Darwin archive'):
             self.fast('--only', 'cases', '--filter', '=example')
         self.assertNotIn('cases', self.commands)
 
     def test_target_case_rejects_mixed_runtime_ids(self):
-        self.write('tests/cases/programs/example/tests.txt', 'build --target=linux-arm64\n')
-        self.stale = 'runtime-release.idx'
+        self.write('tests/cases/programs/example/tests.txt', 'build --target=macos-arm64\n')
+        self.stale = True
         with self.assertRaisesRegex(ValueError, 'inconsistent runtime build identities'):
             self.fast('--only', 'cases', '--filter', '=example')
         self.assertNotIn('cases', self.commands)
@@ -2219,7 +2230,8 @@ class GateSummary(unittest.TestCase):
                 raise subprocess.CalledProcessError(code, args)
 
         diff = Diff(('compiler/cmd/kova/main.kova',))
-        config = configure('main', None, diff, Path('/missing.jsonl')) | {'compiler': 'development', 'builder': {'archive': 'digest'}}
+        config = configure('main', None, diff, Path('/missing.jsonl')) | {
+            'compiler': 'development', 'builder': {'archive': 'digest'}, 'shard': 'bootstrap'}
         for broken, code, red in [('self', 73, True), ('dev', -signal.SIGSEGV, True), ('missing', 0, True),
                                   ('empty', 0, True), ('rebuild', 128 + signal.SIGABRT, True),
                                   ('diff', 1, True), ('cmp', 1, True), ('self', 127, False),
@@ -2230,7 +2242,7 @@ class GateSummary(unittest.TestCase):
                   patch('batch.ROOT', root := Path(tmp)), patch('batch.verify_switch.run', run),
                   patch('batch.verify_switch.seed_build.candidate', candidate),
                   patch('batch.verify_switch.native_assets.install', install),
-                  patch.dict('os.environ', KOVA_SELFHOST_CHECKER=''),
+                  patch.dict('os.environ', KOVA_SELFHOST_CHECKER='', RUNNER_TEMP=tmp),
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
                 (root / 'compiler').mkdir()
                 for name in ('lib/std/main.kova', 'lib/runtime/object.c', 'docs/guide.md'):

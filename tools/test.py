@@ -902,7 +902,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if dev and probes and only in (None, 'probes'):
         fixture.append('kova-threads')
         needs_build = True
-    # Case actions can explicitly request another target even in the host pass.
+    # Only Darwin actions need C archives beyond the two installed Linux kits.
     # The check pass only runs the default front-end command, not these actions.
     cross_cases = False
     case_count = len(scoped_paths) * len(supplemental)
@@ -911,7 +911,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         selected_cases = select(paths, cases)
         if ordinary_cases:
             case_count += len(selected_cases)
-        cross_cases = any(b'--target' in actions.read_bytes() for name in selected_cases
+        cross_cases = any(b'macos-arm64' in actions.read_bytes() for name in selected_cases
                           for actions in (paths[name] / 'tests.txt', paths[name] / 'runs.txt') if actions.is_file())
     target_compiler = str(scratch / 'bootstrap/target/bin/kova') if dev else native
     case_compiler = target_compiler if cross_cases else native
@@ -1531,35 +1531,6 @@ def needs_bootstrap(steps):
     return X86_LINUX and any(step.name in NATIVE_STEPS for step in steps)
 
 
-def target_runtime_files():
-    # The reference install contains the Linux host kit, a second musl
-    # directory for arm64, and the threads-only Darwin archives and indexes.
-    seed = seed_build.seed
-    for name in seed.runtime_files():
-        path = seed.ASSETS / name
-        yield path
-        if path.parent == seed.MUSL and path.suffix in ('.idx', '.a', '.o'):
-            yield seed.RUNTIMES['aarch64'] / path.name
-    mac = seed.RUNTIMES['arm64']
-    yield mac / 'libkova-std.a'
-    for mode in ('dev', 'release'):
-        yield mac / f'libkova-runtime-{mode}-threads.a'
-        yield mac / f'runtime-{mode}.idx'
-
-
-def target_runtime(prefix, local_id):
-    # A shared install overlays zig-out. Agreement among whatever indexes
-    # happen to remain does not prove that every target was installed.
-    for path in target_runtime_files():
-        if not (prefix / path).is_file():
-            raise ValueError(f'incomplete target runtime: missing {path}')
-    for arch in seed_build.seed.RUNTIMES:
-        if seed_build.seed.runtime_id(prefix, arch) == local_id:
-            raise ValueError('local runtime in target install')
-    verify_switch.bind_std(prefix / 'bin/kova-runtime', verify_switch.std_inputs(ROOT))
-    return verify_switch.runtime(ROOT, prefix)
-
-
 def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, verbose, index_env, update, compiler_mode):
     """Each step as soon as the steps it comes after have passed, the others alongside; the first red
     stops the rest, which count as not run."""
@@ -1632,9 +1603,7 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
                         continue
                     rows[step.name] = row
                     if bootstrap and cross and step.name == 'build' and row.ok:
-                        shared_build.materialize(ROOT / 'zig-out/bin/kova-runtime',
-                                                 target_binary.with_name('kova-runtime'), ROOT)
-                        target_env = target_runtime(out / 'target', env['KOVA_SELFHOST_RUNTIME_ID'])
+                        target_env = verify_switch.cross_install(ROOT, out / 'reference', ROOT / 'zig-out', out / 'target')
                         target_digest = verify_switch.assets(target_binary)
                         for consumer in cross:
                             consumer.env = (consumer.env or {}) | target_env

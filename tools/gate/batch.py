@@ -1669,7 +1669,9 @@ def compiler_package(g, candidate):
     g.start(lane)
     out = g.artifacts / lane
     source, package = g.root / 'compiler', g.tmp / 'compiler'
-    reference = Path(g.env['KOVA_SELFHOST_RUNTIME_BIN']) / 'kova'
+    reference = g.reference / 'bin/kova'
+    if reference.parent == Path(g.env['KOVA_SELFHOST_RUNTIME_BIN']):
+        raise ValueError('reference and candidate must use separate installs')
     g.compiler_roles[reference] = 'zig-reference'
     compiler_env, env = routing().package_environment(g.root, reference.parent.parent)
     routing().mirror(source, package)
@@ -2084,20 +2086,15 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
             try:
                 if shard and shard != 'bootstrap':
                     bootstrap = installs / 'bootstrap'
+                    g.reference = installs / 'zig-reference'
                     binary, env = verify_switch.import_install(ROOT, bootstrap, sha)
                     (installs / 'fixtures').rename(g.prefix)
                     if (g.prefix / 'source').read_text() != sha:
                         raise ValueError('wrong fixture commit')
                 else:
                     mode = 'hosted' if 'archive' in config['builder'] else 'main'
-                    binary, env = verify_switch.bootstrap(ROOT, bootstrap, sha, mode=mode)
-                    if mode == 'hosted' and not shard:
-                        # Single-job runs also need the independent recorder and cross-target assets.
-                        reference = g.tmp / 'zig-reference'
-                        verify_switch.install_reference(ROOT, reference)
-                        binary.with_name('kova-runtime').unlink()
-                        binary.with_name('kova-runtime').symlink_to(reference / 'bin/kova-runtime')
-                        env = verify_switch.runtime(ROOT, reference)
+                    binary, env = verify_switch.bootstrap(ROOT, bootstrap, sha, mode=mode, cross=not shard)
+                    g.reference = bootstrap / 'zig-reference'
                 g.bootstrap = dict(builder=(bootstrap / 'builder.txt').read_text().strip(),
                                    runtime=env['KOVA_SELFHOST_RUNTIME_ID'], assets=verify_switch.assets(binary))
             except verify_switch.BootstrapFailure as exc:
