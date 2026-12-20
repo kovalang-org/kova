@@ -1,4 +1,4 @@
-"""Ordinary case oracles: diagnostics, panic traces and formatter rewrites."""
+"""Case oracles: diagnostics, panic traces and formatter rewrites."""
 
 import difflib
 import re
@@ -56,14 +56,44 @@ def check_kind(name, output):
         raise ValueError('only an err_ case should have compile errors')
     if name.startswith('err_'):
         return
+    if not ran_tests(output):
+        last = output.rstrip(b'\n').rpartition(b'\n')[2]
+        raise ValueError(f'expected at least one test and a valid summary, got {last!r}')
+
+
+def ran_tests(output):
     last = output.rstrip(b'\n').rpartition(b'\n')[2]
     full = re.fullmatch(rb'(\d+) (tests?): (\d+) passed, (\d+) failed', last)
     if full and (full[2] == b'test') == (int(full[1]) == 1) and int(full[1]) == int(full[3]) + int(full[4]) > 0:
-        return
+        return True
     part = re.fullmatch(rb'(\d+) of (\d+) tests \(.*\): (\d+) passed(?:, ([1-9]\d*) failed)?', last)
-    if part and 0 < int(part[1]) <= int(part[2]) and int(part[1]) == int(part[3]) + int(part[4] or 0):
-        return
-    raise ValueError(f'expected at least one test and a valid summary, got {last!r}')
+    return part is not None and 0 < int(part[1]) <= int(part[2]) and int(part[1]) == int(part[3]) + int(part[4] or 0)
+
+
+def runtime_snapshot(text):
+    return re.split(rb'\n(?:doc:\n|format: )', text, maxsplit=1)[0]
+
+
+def sections(text):
+    return re.split(rb'(?=\n(?:test: |run: |library: |fix of ))', text)
+
+
+def executable(case):
+    # Decide from the base snapshot, before selecting an override. A rejected run
+    # shows compiler diagnostics, not program execution.
+    for section in sections(runtime_snapshot((case / 'expected.txt').read_bytes())):
+        if section.startswith(b'\nrun: '):
+            rejected = section.endswith(b'\nexit: 1\n') and any(
+                line.startswith(b'| ') and (line.startswith(b'| error: ') or ERROR.match(line[2:]))
+                for line in section.split(b'\n'))
+            if not rejected:
+                return True
+        elif section.startswith(b'\nlibrary: '):
+            if b'\nhost:\n' in section:
+                return True
+        elif ran_tests(section.rpartition(b'\nexit: ')[0]):
+            return True
+    return False
 
 
 # Accept only the known GCC/Clang presentations preceding these Kova errors.

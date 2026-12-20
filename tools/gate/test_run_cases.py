@@ -1,4 +1,4 @@
-"""Ordinary case contracts independent of a particular compiler install."""
+"""Case execution contracts independent of a particular compiler install."""
 
 import json
 import sys
@@ -13,7 +13,7 @@ import check_cases
 import run_cases
 
 
-class OrdinaryCases(unittest.TestCase):
+class RunCases(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.case = self.root / 'example'
@@ -61,6 +61,55 @@ class OrdinaryCases(unittest.TestCase):
         self.expected.write_bytes(b'1 error\nexit: 1\n')
         self.assertTrue(verdict(actions))
         self.assertEqual(verdict(actions[:4] + actions[7:]), [])
+
+    def test_heap_census_ignores_rejections_and_documentation(self):
+        base = b'0 tests: 0 passed, 0 failed\nexit: 0\n'
+        for section, runs in (
+                (b'\nrun: main\nstderr:\n| main.kova:1:1: error[x]: invalid\nexit: 1\n', False),
+                (b'\nrun: main\nstderr:\n| error: invalid\nexit: 1\n', False),
+                (b'\nrun: main\nstderr:\n| invalid\nexit: 1\n', True),
+                (b'\nlibrary: foo\nhost:\nexit: 0\n', True),
+                (b'\ntest: heap\n1 of 2 tests (selected): 1 passed\nexit: 0\n', True),
+                (b'\ndoc:\n1 test: 1 passed, 0 failed\nexit: 0\n', False)):
+            self.expected.write_bytes(base + section)
+            self.assertEqual(snapshot.executable(self.case), runs, section)
+
+    def test_checked_heap_keeps_explicit_actions_and_excluded_sections_in_order(self):
+        (self.case / 'tests.txt').write_text('check\nheap dev\n--sanitize\nbuild\n--sanitize\n')
+        (self.case / 'runs.txt').write_text('--sanitize main\n--internal-checked-heap main\nmain\n')
+        (self.case / 'host.c').touch()
+        (self.case / 'docs.txt').touch()
+        wanted = self.expected.read_bytes() + (
+            b'\ntest: check\nexit: 0\n\ntest: heap dev\nexit: 0\n\ntest: --sanitize\nfirst\nexit: 0\n'
+            b'\ntest: build\nexit: 0\n\ntest: --sanitize\nsecond\nexit: 1\n\nrun: --sanitize main\nexit: 0\n'
+            b'\nrun: --internal-checked-heap main\nexit: 0\n\nrun: main\nexit: 0\n'
+            b'\nlibrary: foo\nhost:\nexit: 0\n\ndoc:\nignored\n')
+        self.expected.write_bytes(wanted)
+        compiler = self.root / 'compiler'
+        compiler.write_text('''#!/bin/sh
+case "$*" in
+  'test --release --internal-checked-heap --fixes --internal-fix-times='*' main.kova')
+    echo '1 test: 1 passed, 0 failed';;
+  'test --internal-checked-heap main.kova') ;;
+  'run --release --internal-report-run-fault --internal-checked-heap main.kova') ;;
+  'run --release --internal-checked-heap --internal-report-run-fault main.kova') ;;
+  *) exit 9;;
+esac
+''')
+        compiler.chmod(0o700)
+        actions = []
+        env = {'TMPDIR': str(self.root)}
+        mode = 'checked-heap'
+        (self.root / 'ok').mkdir()
+        (self.root / 'bad').mkdir()
+        run_cases.Case(compiler, self.case, self.root / 'ok', env, actions, mode).run()
+        keys = [('test_default', None), ('test_variant', 'heap dev'),
+                ('run', '--internal-checked-heap main'), ('run', 'main')]
+        self.assertEqual([check_cases.action_key(a) for a in actions], keys)
+        self.assertEqual(list(run_cases.expected_actions(self.case, mode)), keys)
+        self.expected.write_bytes(wanted.replace(b'\ntest: build\nexit: 0\n', b''))
+        with self.assertRaisesRegex(ValueError, 'missing snapshot section'):
+            run_cases.Case(compiler, self.case, self.root / 'bad', env, [], mode).run()
 
     def test_shared_edit_copy_and_split_streams(self):
         (self.case / 'tests.txt').write_text('check --apply=all\ncheck\ndev\n')
@@ -120,7 +169,7 @@ sys.stdout.buffer.write(b'one\\ntwo\\n')
         case = run_cases.Case('unused', self.case, self.root, {'TMPDIR': str(self.root)}, [])
         for line in ('X=x --release main', 'main | cat', 'main > file & kill -INT'):
             with self.assertRaises(ValueError):
-                program.program(case, self.case, line)
+                program.program(case, self.case, line, *program.run_args(line))
         for output in (b'0 tests: 0 passed, 0 failed', b'2 tests: 1 passed, 0 failed', b''):
             with self.assertRaises(ValueError):
                 snapshot.check_kind('example', output)

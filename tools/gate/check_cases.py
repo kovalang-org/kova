@@ -1,4 +1,4 @@
-"""Focused check and ordinary case runner on Linux x86-64."""
+"""Focused case runner on Linux x86-64."""
 
 import argparse
 import hashlib
@@ -15,6 +15,7 @@ import time
 
 import case_cache
 import case_files
+import case_snapshot
 import case_watch
 import chunks
 import run_cases
@@ -116,7 +117,7 @@ def validate(report, paths, lines, mode='check'):
         if not paths or not report.read_bytes().endswith(b'\n'):
             return ['empty selection or truncated case report']
         rows = chunks.case_rows(report, paths)
-        route = 'check' if mode == 'check' else ''
+        route = '' if mode == 'ordinary' else mode
         skips = verdicts.target_skips(lines)
         failures = verdicts.cases(lines, route, len(paths)) + chunks.check_rows(rows, route, skips)
         targets = set()
@@ -124,13 +125,15 @@ def validate(report, paths, lines, mode='check'):
             if any(case_files.target_skip(line) for line in case_files.needs(case) if line.startswith('targets:')):
                 targets.add(name)
             skipped = name in targets or (mode == 'check' and (case / 'internals.txt').is_file())
+            if not skipped and mode == 'checked-heap':
+                skipped = not case_snapshot.executable(case)
             row = rows[name]
             actions = row['timing']['actions']
             if row['class'] != case_files.case_class(case):
                 failures.append(f'{name}: wrong case class')
             if not within_budget(row['timing']):
                 failures.append(f'{name}: invalid case timing or case over budget')
-            expected = [('check', None)] if mode == 'check' else run_cases.expected_actions(case)
+            expected = [('check', None)] if mode == 'check' else run_cases.expected_actions(case, mode)
             if (row['status'] != ('not-run' if skipped else 'pass') or not isinstance(actions, list)
                     or [action_key(a) for a in actions] != ([] if skipped else list(expected))):
                 failures.append(f'{name}: wrong {mode} actions or status')
@@ -146,7 +149,7 @@ def main():
     parser.add_argument('kova', type=Path)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--jobs', type=int, default=1)
-    parser.add_argument('--mode', required=True, choices=['check', 'ordinary'])
+    parser.add_argument('--mode', required=True, choices=['check', 'ordinary', 'checked-heap'])
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--filter')
     args = parser.parse_args()
@@ -172,14 +175,14 @@ def main():
         resource.setrlimit(resource.RLIMIT_STACK, (8 << 20, hard))
     failed = skipped = 0
     with args.report.open('x', buffering=1) as report, TemporaryDirectory(prefix='kova-warm-') as scratch:
-        if args.mode == 'ordinary':
+        if args.mode != 'check':
             resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
-            shared = case_cache.warm(kova, cases, Path(scratch))
+            shared = case_cache.warm(kova, cases if args.mode == 'ordinary' else (), Path(scratch))
 
         def run(case, work):
             if args.mode == 'check':
                 return check(kova, case, work)
-            return run_cases.ordinary(kova, case, work, shared)
+            return run_cases.execute(kova, case, work, shared, args.mode)
 
         for case, result in case_watch.guarded(args.jobs, cases, run):
             if result is None:
@@ -196,7 +199,7 @@ def main():
     if skipped:
         print(f'cases: {skipped} case(s) skipped for missing prerequisites, named above')
     scope = f'{len(names)} of {len(paths)} cases (filter: {args.filter})' if args.filter else f'{len(names)} cases'
-    prefix = 'check ' if args.mode == 'check' else ''
+    prefix = '' if args.mode == 'ordinary' else args.mode + ' '
     print(f'{prefix}cases: {scope}, {failed} failed')
     return int(bool(failed))
 

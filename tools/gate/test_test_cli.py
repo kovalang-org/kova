@@ -738,8 +738,12 @@ class Fast(unittest.TestCase):
         for mode in t.SUPPLEMENTAL:
             with self.subTest(mode=mode):
                 planned, _ = steps(Diff(()), filters=['=hello'], only=mode, development=True)
-                self.assertIn('cases-runner', planned['build'].argv)
-                self.assertNotIn('install', planned['build'].argv)
+                if mode == 'checked-heap':
+                    self.assertNotIn('build', planned)
+                    self.assertIn(t.CHECK_RUNNER, planned[mode].argv)
+                else:
+                    self.assertIn('cases-runner', planned['build'].argv)
+                    self.assertNotIn('install', planned['build'].argv)
                 self.assertIn('<scratch>/bootstrap/dev/bin/kova', planned[mode].argv)
         planned, _ = steps(Diff(()), filters=['=other_target'], only='cases', development=True)
         self.assertIn('install', planned['build'].argv)
@@ -1655,10 +1659,9 @@ class FastCheckout(unittest.TestCase):
         if name in ('checked-heap', 'check', 'cases'):
             report = next(a.split('=', 1)[1] for a in argv if a.startswith('--report='))
             row = {'case': 'example', 'class': 'eligible', 'status': 'pass'}
-            if name != 'checked-heap':
-                cost = {'cpu_us': 1, 'wall_us': 2}
-                kinds = ['check'] if name == 'check' else ['test_default', 'format']
-                row['timing'] = cost | {'actions': [{'kind': kind, 'cost': cost} for kind in kinds]}
+            cost = {'cpu_us': 1, 'wall_us': 2}
+            kinds = {'check': ['check'], 'cases': ['test_default', 'format'], 'checked-heap': ['test_default']}
+            row['timing'] = cost | {'actions': [{'kind': kind, 'cost': cost} for kind in kinds[name]]}
             mode = 'ordinary' if name == 'cases' else name
             staged = Path(argv[argv.index(f'--mode={mode}') - 1])
             cases = list(staged.iterdir())

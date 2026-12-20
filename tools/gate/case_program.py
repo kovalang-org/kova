@@ -176,18 +176,25 @@ def command(argv, cwd, env, *, stdin=subprocess.DEVNULL, stdout=None, head=None,
     return child.wait(), bytes(out), bytes(err)
 
 
-def program(case, cwd, line):
-    env = case.env.copy()
+def run_args(line):
     args = words(line)
     flags = []
     while args and plain(args[0]).startswith('--'):
         flags.append(plain(args.pop(0)))
+    for arg in args:
+        if plain(arg).startswith('--'):
+            raise ValueError(f'flag after variable: {line}')
+        if not variable(arg):
+            break
+    return flags, args
+
+
+def program(case, cwd, line, flags, args):
+    env = case.env.copy()
     while args and variable(args[0]):
         key, value = plain(args.pop(0)).split('=', 1)
         env[key] = value.replace('$TMPDIR', case.env['TMPDIR'])
     args = [plain(arg).replace('$TMPDIR', case.env['TMPDIR']) for arg in args]
-    if args and args[0].startswith('--'):
-        raise ValueError(f'flag after variable: {line}')
     steps = None
     redirects = {}
     with ExitStack() as files:
@@ -211,7 +218,8 @@ def program(case, cwd, line):
             del args[-2:]
         if set(args) & {'<', '>', '|', '&'}:
             raise ValueError(f'invalid redirect: {line}')
-        argv = [case.kova, 'run', *case.release(flags), '--internal-report-run-fault', *flags, case.target]
+        argv = [case.kova, 'run', *case.release(flags), *case.runtime(flags),
+                '--internal-report-run-fault', *flags, case.target]
         if len(args) > 1:
             argv += ['--', *args[1:]]
         if steps is not None:

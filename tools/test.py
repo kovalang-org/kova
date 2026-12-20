@@ -876,7 +876,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             targets[target] = sorted((touched | select(paths, filters)) & paths.keys())
     targets = {target: names for target, names in targets.items() if names != []}
     python_cases = python_check and not update
-    zig_runner = zig_check or targets or scoped_paths or (cases and not python_cases)
+    python_modes = {'checked-heap'} if python_cases else set()
+    zig_modes = set(supplemental) - python_modes
+    zig_runner = zig_check or targets or (scoped_paths and zig_modes) or (cases and not python_cases)
     needs_build = scoped_paths if only in SUPPLEMENTAL else (
         cases or targets or 'api' in extra or zig_check or wants_fuzz)
     if only == 'std-check':
@@ -1064,9 +1066,16 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             if mode in HOST_PASSES:
                 host_pass(mode, why, HOST_PASSES[mode], scoped_dir, sorted(scoped_paths), report, prepare=stage)
                 continue
-            add(mode, why, [*queued('cases'), 'zig-out/bin/cases', case_compiler, str(scoped_dir),
+            if mode in python_modes:
+                import check_cases
+                runner = [sys.executable, '-B', CHECK_RUNNER]
+                validate = partial(check_cases.validate, report, scoped_paths, mode=mode)
+            else:
+                runner = ['zig-out/bin/cases']
+                validate = partial(supplemental_verdict, mode, report, scoped_paths)
+            add(mode, why, [*queued('cases'), *runner, case_compiler, str(scoped_dir),
                            f'--mode={mode}', f'--jobs={CASE_JOBS}', f'--report={report}'],
-                prepare=stage, validate=partial(supplemental_verdict, mode, report, scoped_paths))
+                prepare=stage, validate=validate)
     for target, names in targets.items():
         why = (extra.get(f'{target} corpus') or extra.get(target) or extra.get(f'{target} cases') or f'--only={target}') + (
             ': every case' if names is None else ': ' + (', '.join(names) or 'no case'))

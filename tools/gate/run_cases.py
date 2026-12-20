@@ -1,4 +1,4 @@
-"""Ordinary Linux execution and snapshot comparison for the focused case runner."""
+"""Linux execution and snapshot comparison for the focused case runner."""
 
 from contextlib import contextmanager
 from functools import cached_property
@@ -32,6 +32,15 @@ def quoted(arg):
     return arg if re.fullmatch(r'[a-zA-Z0-9._/:=-]+', arg) else "'" + arg.replace("'", "'\\''") + "'"
 
 
+HEAP = '--internal-checked-heap'
+
+
+def leaves(mode, kind, flags):
+    """The heap pass repeats explicit heap actions, but not other runtimes or front-end work."""
+    return mode == 'checked-heap' and (kind in ('build', 'check') or (
+        HEAP not in flags and any(flag.startswith('--sanitize') for flag in flags)))
+
+
 def variant(line):
     flags, env = [], {}
     for word in words(line):
@@ -44,7 +53,7 @@ def variant(line):
     if heap:
         if any(flag.startswith('--sanitize') for flag in flags):
             raise ValueError('use separate lines for the checking heap and sanitizers')
-        flags = flags[1:] + ['--internal-checked-heap']
+        flags = flags[1:] + [HEAP]
     kind = flags.pop(0) if flags and flags[0] in ('build', 'check', 'dev') else 'test'
     return kind, flags, env, heap
 
@@ -59,17 +68,22 @@ def hosts(case):
     return flags
 
 
-def expected_actions(case):
+def expected_actions(case, mode):
     """Independent of execution: the default snapshot exit, not the child, authorizes runs."""
     yield 'test_default', None
     for line in lines(case / 'tests.txt'):
-        kind = variant(line)[0]
-        yield kind if kind in ('build', 'check') else 'test_variant', line
+        kind, flags, _, _ = variant(line)
+        if not leaves(mode, kind, flags):
+            yield kind if kind in ('build', 'check') else 'test_variant', line
     if case_files.default_section(case).rpartition(b'\n')[2] == b'exit: 0':
         for line in lines(case / 'runs.txt'):
-            yield 'run', line
-        for flag in hosts(case):
-            yield 'host', None if flag == '--sanitize' else flag
+            if not leaves(mode, 'run', program.run_args(line)[0]):
+                yield 'run', line
+        if mode == 'ordinary':
+            for flag in hosts(case):
+                yield 'host', None if flag == '--sanitize' else flag
+    if mode != 'ordinary':
+        return
     if (case / 'expected-doc.txt').is_file():
         yield 'doc', None
     if (case / 'docs.txt').is_file():
@@ -78,7 +92,8 @@ def expected_actions(case):
 
 
 class Case:
-    def __init__(self, kova, case, work, env, actions):
+    def __init__(self, kova, case, work, env, actions, mode='ordinary'):
+        self.mode = mode
         self.kova, self.case, self.work = kova, case, work
         self.env, self.actions = env, actions
         self.target = case_files.target(case)
@@ -106,6 +121,9 @@ class Case:
             end = resource.getrusage(resource.RUSAGE_CHILDREN)
             action['cost'] = dict(wall_us=(time.monotonic_ns() - start) // 1000,
                                   cpu_us=round(1e6 * (end.ru_utime + end.ru_stime - cpu.ru_utime - cpu.ru_stime)))
+
+    def runtime(self, flags):
+        return [HEAP] if self.mode == 'checked-heap' and HEAP not in flags else []
 
     def release(self, flags):
         return [] if self.dev or '--release' in flags else ['--release']
@@ -139,7 +157,7 @@ class Case:
         if kind == 'check':
             return program.command([self.kova, 'check', *self.release([]), *flags, *target], self.copy, env)
         release = [] if kind == 'dev' else self.release(flags)
-        argv = [self.kova, 'test', *release, *self.internals, *flags, *target]
+        argv = [self.kova, 'test', *release, *self.runtime(flags), *self.internals, *flags, *target]
         times = self.work / f'fix-{len(self.actions)}'
         if '--fixes' in flags:
             argv.insert(-1, f'--internal-fix-times={times}')
@@ -212,6 +230,24 @@ class Case:
 
     def run(self):
         wanted = case_files.snapshot(self.case)
+        ordinary = self.mode == 'ordinary'
+        if not ordinary:
+            wanted = snapshot.runtime_snapshot(wanted)
+        remaining = iter(()) if ordinary else iter(snapshot.sections(wanted))
+
+        def retained(kind, line, flags):
+            if not leaves(self.mode, kind, flags):
+                return False
+            # Consume each excluded occurrence once, in fixture order. The final
+            # comparison still checks its position relative to executed actions.
+            label = 'run' if kind == 'run' else 'test'
+            header = f'\n{label}: {line}\n'.encode()
+            for section in remaining:
+                if section.startswith(header):
+                    actual.extend(section)
+                    return True
+            raise ValueError(f'missing snapshot section: {line}')
+
         with self.action('test_default'):
             code, out, err = self.test('test', ['--fixes'], self.env)
             if err or code < 0:
@@ -221,6 +257,8 @@ class Case:
             actual = bytearray(snapshot.diagnostics(self.name, self.io_notes(out), True) + status(code))
         for line in lines(self.case / 'tests.txt'):
             kind, flags, env, heap = variant(line)
+            if retained(kind, line, flags):
+                continue
             with self.action(kind if kind in ('check', 'build') else 'test_variant', line):
                 result, out, err = self.test(kind, flags, self.env | env)
                 if heap and result:
@@ -238,19 +276,27 @@ class Case:
                     if not link.exists() or link.resolve() != self.cwd.resolve():
                         link.symlink_to(self.cwd)
                 if line and not line.startswith('#'):
+                    flags, args = program.run_args(line)
+                    if retained('run', line, flags):
+                        continue
                     with self.action('run', line):
-                        actual.extend(f'\nrun: {line}\n'.encode() + program.program(self, self.cwd, line))
-            for flag in hosts(self.case):
-                with self.action('host', None if flag == '--sanitize' else flag):
-                    actual.extend(program.host(self, self.cwd, flag))
-        actual.extend(self.docs())
-        with self.action('format'):
-            actual.extend(self.formatter(release))
+                        actual.extend(f'\nrun: {line}\n'.encode() + program.program(self, self.cwd, line, flags, args))
+            if ordinary:
+                for flag in hosts(self.case):
+                    with self.action('host', None if flag == '--sanitize' else flag):
+                        actual.extend(program.host(self, self.cwd, flag))
+            elif (self.case / 'host.c').is_file():
+                _, marker, host = wanted.partition(b'\nlibrary: ')
+                actual.extend(marker + host)
+        if ordinary:
+            actual.extend(self.docs())
+            with self.action('format'):
+                actual.extend(self.formatter(release))
         if not snapshot.matches(wanted, bytes(actual)):
             snapshot.compare('expected', wanted, bytes(actual))
 
 
-def ordinary(kova, case, work, shared):
+def execute(kova, case, work, shared, mode):
     tmp = work / 'tmp'
     tmp.mkdir()
     cc = os.environ.get('CC', '').split() or ['cc']
@@ -259,9 +305,11 @@ def ordinary(kova, case, work, shared):
     if reason := case_files.missing(case, tmp, cc):
         return row, actions, f'skip {case.name}: {reason}, which its `needs.txt` names; expected.txt kept'
     try:
+        if mode != 'ordinary' and not snapshot.executable(case):
+            return row, actions, ''
         env = case_files.environment(case, tmp, cc)
         case_cache.share_cache(case, tmp, shared)
-        Case(kova, case, work, env, actions).run()
+        Case(kova, case, work, env, actions, mode).run()
     except (OSError, ValueError) as exc:
         row['status'] = 'fail'
         return row, actions, f'FAIL {case.name}: {exc}'
