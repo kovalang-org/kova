@@ -2,9 +2,11 @@
 
 from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from batch import CASE_SHARDS, Gate
 from preflight import check_tool_capabilities, required_tools
 
 
@@ -19,6 +21,19 @@ class Preflight(unittest.TestCase):
                 required_tools({'tls_suites': True}, {})
             self.assertIn('strace', required_tools({'tls_suites': False}, {}))
             self.assertNotIn('strace', required_tools({'only': 'check-docs', 'tls_suites': False}, {}))
+
+    def test_case_shards_need_neither_toolchain_even_when_the_plan_includes_tls(self):
+        def which(name, **_):
+            return None if name in ('zig', 'go') else '/bin/' + name
+
+        with TemporaryDirectory() as tmp, patch('preflight.shutil.which', which), patch('preflight.subprocess.run'):
+            for shard in CASE_SHARDS:
+                gate = Gate(Path(tmp), {'shard': shard, 'tls_suites': True}, 'commit')
+                gate.preflight()
+                self.assertIn('gcc', gate.tools)
+            for shard in (None, 'checks', 'fixtures', 'zig-reference'):
+                with self.assertRaisesRegex(ValueError, 'missing required host tools: zig$'):
+                    required_tools({'shard': shard, 'tls_suites': False}, {})
 
     def test_preflight_checks_sanitizers(self):
         for flag, label in [('-fsanitize=address,undefined', 'Clang ASan/UBSan'),

@@ -318,7 +318,7 @@ class Receipts(unittest.TestCase):
             elif lane not in {'zig-fmt', 'release-build', 'case-containment', 'runtime-conformance'}:
                 self.assertIn(kova, argv, lane)
         self.assertFalse(units)
-        self.assertEqual(classes.call_args.args, (g, g.prefix, {'hello'}))
+        self.assertEqual(classes.call_args.args, (g, {'hello'}))
         self.assertEqual(soundness.call_args.args[:2], (g, kova))
         self.assertIn('hand-probes', soundness.call_args.args[3])
 

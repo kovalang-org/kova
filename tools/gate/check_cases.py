@@ -1,4 +1,4 @@
-"""Focused case runner on Linux x86-64."""
+"""Case runner on Linux x86-64."""
 
 import argparse
 import hashlib
@@ -112,7 +112,7 @@ def action_key(action):
     return kind, action.get('variant')
 
 
-def validate(report, paths, lines, mode='check', target=None):
+def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset()):
     """Judge against the selection before staging, not the runner's discovery or its total."""
     try:
         if not paths or not report.read_bytes().endswith(b'\n'):
@@ -121,9 +121,9 @@ def validate(report, paths, lines, mode='check', target=None):
         route = '' if mode == 'ordinary' else mode
         skips = verdicts.target_skips(lines)
         # Only the target ratchet can decide whether a decline or failure is a regression.
-        failed = sum(row['status'] == 'fail' for row in rows.values()) if target else 0
+        failed = sum(row['status'] == 'fail' for row in rows.values()) if target else len(retry)
         failures = verdicts.cases(lines, target or route, len(paths), failed)
-        if not target:
+        if not target and not retry:
             failures += chunks.check_rows(rows, route, skips)
         targets = set()
         for name, case in paths.items():
@@ -134,6 +134,10 @@ def validate(report, paths, lines, mode='check', target=None):
             if not skipped and mode in ('checked-heap', 'sanitized-runtime'):
                 skipped = not case_snapshot.executable(case)
             row = rows[name]
+            # A failing worker may stop mid-action. The chunk already rejected it;
+            # still require complete evidence for every sibling before retrying it alone.
+            if name in retry and row['status'] == 'fail':
+                continue
             actions = row['timing']['actions']
             if not isinstance(actions, list):
                 raise ValueError(f'{name}: expected an action list')
@@ -197,6 +201,18 @@ def publish(staged, case, actions):
 
 
 def main():
+    if sys.argv[1:] == ['--check-cgroups']:
+        # Exercise admission, accounting and cleanup under the actual delegation.
+        [(case, result)] = case_watch.guarded(1, [Path(__file__)], lambda case, work: None)
+        if result is None:
+            return 1
+        print('cases: cgroup v2 containment ready')
+        return 0
+    if len(sys.argv) == 4 and sys.argv[1] == '-' and sys.argv[3] == '--list':
+        for subject in case_files.directories(Path(sys.argv[2])):
+            for case in case_files.directories(subject):
+                print(json.dumps({'case': case.name, 'class': case_files.case_class(case)}))
+        return 0
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('kova', type=Path)
     parser.add_argument('directory', type=Path)

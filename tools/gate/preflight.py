@@ -6,10 +6,12 @@ import shutil
 import subprocess
 import sys
 
+from chunks import CASE_SHARDS
+
 
 BASE_TOOLS = '''ar as bash cat cc clang cp dd echo env false flock gcc git git-upload-pack head id
                ld ls mkdir mv nice nm printf pwd python3 readelf rm sh /bin/sh sleep sort
-               systemctl systemd-run taskset timeout true yes zig'''.split()
+               systemctl systemd-run taskset timeout true yes'''.split()
 SCRIPT_TOOLS = 'awk cut diff dirname grep mktemp realpath sed tail wc'.split()
 PROBE_TOOLS = 'chmod cmp ln stat strace touch /bin/false'.split()
 TLS_TOOLS = 'comm curl go gzip mkfifo od openssl paste seq sha256sum tar tr'.split()
@@ -34,6 +36,8 @@ def required_tools(config, env):
     if config.get('only') in ALONE:
         return found_tools([sys.executable, TIME, TIMEOUT, 'git', 'nice'], env)
     names = [sys.executable, TIME, *BASE_TOOLS]
+    if config.get('shard') not in CASE_SHARDS:
+        names.append('zig')
     if config.get('only') not in BUILD_CHECKS:
         names += PROBE_TOOLS
     if config['tls_suites']:

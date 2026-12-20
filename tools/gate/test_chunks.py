@@ -160,6 +160,7 @@ class Chunks(unittest.TestCase):
             for name in ('cases', 'cases-diagnostics'):
                 self.assertEqual(lanes[name].env['KOVA_INTERNAL_CONTAIN'], '1')
                 self.assertEqual(lanes[name].env.get('KOVA_CACHE_VERIFY'), '1')
+            self.assertEqual(lanes['cases-diagnostics'].env['CC'], 'gcc')
             self.assertEqual(gate.targets, ['linux-arm64', 'macos-arm64'])
             # main: the macOS lane over its sample, the others whole.
             self.assertEqual({c.args[1]: c.kwargs['sample'] for c in gate.target_calls},
@@ -240,6 +241,36 @@ class Chunks(unittest.TestCase):
                     _, retry, errors = run_chunk(gate, lane, '001', sorted(lane.names), 2)
                 self.assertEqual(retry, expected)
                 self.assertTrue(errors)
+
+    def test_hosted_chunk_retries_only_after_checking_its_siblings_actions(self):
+        with TemporaryDirectory() as tmp:
+            gate = Gate(Path(tmp), {'shard': 'cases-1', 'compiler': 'development'}, 'commit')
+            gate.root = Path(tmp)
+            (gate.artifacts / "cases").mkdir()
+            for name in ('a', 'ab', 'b'):
+                case = gate.root / 'tests/cases/programs' / name
+                case.mkdir(parents=True)
+                (case / 'expected.txt').write_text('exit: 0\n')
+            lane = Lane('cases', {'a', 'b'}, 2)
+            cost = dict(cpu_us=1, wall_us=2)
+            actions = [dict(kind=kind, cost=cost) for kind in ('test_default', 'format')]
+
+            def run(name, label, argv, *, prepare, evidence, **kwargs):
+                prepare()
+                self.assertEqual(argv[2].name, 'check_cases.py')
+                self.assertEqual(argv[3], gate.tmp / 'candidate/bin/kova')
+                self.assertEqual({p.name for p in argv[4].iterdir()}, lane.names)
+                self.assertIn('--mode=ordinary', argv)
+                gate.write_jsonl(evidence[0], [
+                    {'case': 'a', 'class': 'eligible', 'status': 'pass', 'timing': dict(cost, actions=chosen)},
+                    {'case': 'b', 'class': 'eligible', 'status': 'fail'}])
+                return Step(name, label, 1, 1, 1, ['cases: 2 cases, 1 failed'])
+
+            with patch.object(gate, 'run', side_effect=run):
+                for chosen in (actions, actions[:-1], actions + actions[-1:]):
+                    _, retry, errors = run_chunk(gate, lane, '001', sorted(lane.names), 2)
+                    self.assertTrue(errors)
+                    self.assertEqual(retry, {'b'} if chosen == actions else lane.names, errors)
 
     def test_exact_receipt_coverage(self):
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:

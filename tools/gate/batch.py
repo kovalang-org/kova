@@ -28,7 +28,8 @@ import time
 import tomllib
 
 sys.dont_write_bytecode = True
-from chunks import compiler, CASE_JOBS, case_paths, CLASSES, CaseLanes, Lane, case_rows, check_rows, class_counts, diagnostic_only, select
+from chunks import (CASE_JOBS, CASE_SHARDS, CLASSES, PYTHON_RUNNER, CaseLanes, Lane, case_paths, case_rows,
+                    case_runner, check_rows, class_counts, compiler, diagnostic_only, select)
 from extras import BENCHMARKS, benchmark_tiers
 from preflight import EVERY_MACHINE, TIME, TIMEOUT, check_tool_capabilities, required_tools
 import verdicts
@@ -294,9 +295,9 @@ class Gate:
     def record_compiler(self, lane, path):
         with self.lock:
             if path not in self.identities:
-                if path.name == 'cases':
+                if path.name == 'cases' or path == PYTHON_RUNNER:
                     digest = verdicts.compiler_digest(path)
-                    self.identities[path] = digest, f'runner: cases sha256={digest}'
+                    self.identities[path] = digest, f'runner: {path.name} sha256={digest}'
                 else:
                     self.identities[path] = verdicts.compiler(path, self.compiler_roles[path])
             _, line = self.identities[path]
@@ -319,8 +320,10 @@ class Gate:
                     raise ValueError(f'{lane}: no candidate compiler recorded')
 
     def preflight(self):
-        self.tools = required_tools(self.config, self.env)
-        check_tool_capabilities(self.config, self.tools, self.env, self.tmp)
+        # tls_suites describes the whole plan, not the case partition.
+        config = self.config | {'tls_suites': False} if self.config.get('shard') in CASE_SHARDS else self.config
+        self.tools = required_tools(config, self.env)
+        check_tool_capabilities(config, self.tools, self.env, self.tmp)
 
     def failed(self, lane):
         return (self.directory / lane / 'failed').is_file()
@@ -402,8 +405,9 @@ class Gate:
                     self.record_compiler(lane, arg)
                     if lane in THREADED and (lane != 'facts-probes' or label == 'native'):
                         self.record_compiler(lane, self.prefix / 'bin/kova-threads')
-            if self.prefix / 'bin/cases' in argv:
-                self.record_compiler(lane, self.prefix / 'bin/cases')
+            for runner in (self.prefix / 'bin/cases', PYTHON_RUNNER):
+                if runner in argv:
+                    self.record_compiler(lane, runner)
             if self.verbose:
                 print(f'{lane}/{label}: {kind} (log: {log})', flush=True)
             start = time.monotonic() - self.started
@@ -669,10 +673,10 @@ def sample_lines(cfg, lanes):
             'case.')]
 
 
-def case_classes(g, prefix, scope):
+def case_classes(g, scope):
     g.start('case-classes')
     # --list ignores the runner's compiler argument.
-    step = g.run('case-classes', 'run', [prefix / 'bin/cases', '-', g.root / 'tests/cases', '--list'])
+    step = g.run('case-classes', 'run', [*case_runner(g), '-', g.root / 'tests/cases', '--list'])
     if errors := step.errors():
         g.alarm('case-classes', 'run', errors)
         raise ValueError(f'case-classes: {errors}')
@@ -820,7 +824,6 @@ def probe_plan(cfg, support):
 
 # Partition an already routed plan. Every case worker checks its own containment
 # and full inventory, then runs a disjoint slice of each selected mode.
-CASE_SHARDS = ('cases-1', 'cases-2', 'cases-3', 'cases-4')
 PREPARE_SHARDS = ('bootstrap', 'zig-reference', 'fixtures')
 SHARDS = (*PREPARE_SHARDS, 'package', 'checks', 'probes', 'suites', *CASE_SHARDS)
 
@@ -1356,14 +1359,14 @@ def batch(g):
         'release-build': partial(zig, 'release-build', 'install', 'cases-runner', 'c-table-fixture',
                                  install=('kova', 'cases', 'c-table-fixture')),
         'threaded-fixture': partial(zig, 'threaded-fixture', 'kova-threads', install=('kova-threads',)),
-        'case-containment': partial(g.check, 'case-containment', [prefix / 'bin/cases', '--check-cgroups'],
+        'case-containment': partial(g.check, 'case-containment', [*case_runner(g), '--check-cgroups'],
                                     validate=lambda lines: [None if 'cases: cgroup v2 containment ready' in lines
                                                             else 'missing cgroup v2 containment confirmation']),
     }
     classes = {}
 
     def inventory():
-        classes.update(case_classes(g, prefix, scope))
+        classes.update(case_classes(g, scope))
         return True
 
     jobs['case-classes'] = inventory

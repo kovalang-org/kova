@@ -15,6 +15,8 @@ import verdicts
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from kova_output import has_test_rows  # noqa: E402
 
+CASE_SHARDS = ('cases-1', 'cases-2', 'cases-3', 'cases-4')
+PYTHON_RUNNER = Path(__file__).with_name('check_cases.py')
 CASE_JOBS = 3  # Width of one case admission, shared by working-tree and committed checks.
 
 
@@ -108,20 +110,32 @@ def compiler(gate, prefix):
     return (gate.tmp / 'candidate' if gate.config.get('compiler') else prefix) / 'bin/kova'
 
 
+def case_runner(gate):
+    if gate.config.get('shard') in CASE_SHARDS:
+        return [sys.executable, '-B', PYTHON_RUNNER]
+    return [gate.prefix / 'bin/cases']
+
+
 def run_chunk(gate, lane, label, targets, jobs):
     receipt = gate.artifacts / lane.name / f'{label}.jsonl'
-    prefix = gate.prefix / 'bin'
+    runner = case_runner(gate)
+    python = PYTHON_RUNNER in runner
+    mode = lane.route or 'ordinary'
     # --filter matches substrings. Stage exact copies so no chunk can run a
     # longer name in another chunk or a different lane partition.
     with TemporaryDirectory(prefix='chunk-', dir=gate.tmp) as scratch:
         cases = Path(scratch) / 'cases'
-        argv = [prefix / 'cases', compiler(gate, gate.prefix), cases, f'--jobs={min(jobs, len(targets))}',
+        argv = [*runner, compiler(gate, gate.prefix), cases, f'--jobs={min(jobs, len(targets))}',
                 f'--report={receipt}']
-        if lane.route:
-            argv.append(f'--mode={lane.route}')
+        if python or lane.route:
+            argv.append(f'--mode={mode}')
+
+        selected = {}
 
         def stage():
-            stage_cases(case_paths(gate.root), cases, targets)
+            paths = case_paths(gate.root)
+            selected.update((name, paths[name]) for name in targets)
+            stage_cases(selected, cases, targets)
 
         step = gate.run(lane.name, label, argv, kind='cases',
                         suite_cap=True, prepare=stage, env=lane.env, evidence=(receipt,))
@@ -136,7 +150,11 @@ def run_chunk(gate, lane, label, targets, jobs):
     # Retry only the failed cases if the runner accounts for the whole chunk.
     # A decline, a skip but by a case's `targets:` mark, a killed runner or an inconsistent verdict
     # makes the whole chunk red.
-    failures += verdicts.cases(step.summary, lane.route, len(targets), len(rejected))
+    if python:
+        import check_cases
+        failures += check_cases.validate(receipt, selected, step.summary, mode, retry=rejected)
+    else:
+        failures += verdicts.cases(step.summary, lane.route, len(targets), len(rejected))
     if step.rc != int(bool(rejected)):
         failures += [f'exit {step.rc} inconsistent with {len(rejected)} failed case rows']
     if step.wall is None or step.cpu is None:

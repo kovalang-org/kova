@@ -185,14 +185,16 @@ def setup(directory):
         output('GITHUB_ENV', f'XDG_RUNTIME_DIR=/run/user/{uid}')
         output('GITHUB_ENV', f'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus')
 
+    from chunks import CASE_SHARDS
+
     directory = Path(directory)
     shard = os.environ.get('SHARD')
     if host_target() == 'linux-x86_64' and os.environ.get('TIER') == 'main' and (not shard or shard == 'bootstrap'):
         from batch import DEVELOPMENT_LANES
         if not only or only in DEVELOPMENT_LANES:
             install_seed()
-    if shard == 'bootstrap':
-        return 0  # Only native tools are needed for the compiler fixpoint.
+    if shard == 'bootstrap' or shard in CASE_SHARDS:
+        return 0  # Native compiler fixpoint or Python cases using the imported runtime.
     zig(directory)
     _, _, go_platform, go_sha256 = PLATFORMS[host_target()]
     go = directory / f'go-{GO}'

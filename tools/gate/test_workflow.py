@@ -114,12 +114,15 @@ class Setup(unittest.TestCase):
                 workflow.install_seed(archive)
             self.assertFalse((Path(tmp) / '.local/share/kova/seeds' / seed_build.PUBLIC_PIN).exists())
 
-    def test_bootstrap_provisions_only_the_pinned_seed_and_native_tools(self):
+    def test_only_bootstrap_needs_the_seed_and_neither_it_nor_cases_download_toolchains(self):
         with (patch.dict('os.environ', TIER='main', SHARD='bootstrap', GREEN='', ONLY='', USER='runner'),
               patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
               patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
               patch.object(workflow, 'fetch') as fetch, patch.object(workflow, 'install_seed') as install):
             workflow.setup('/tools')
+            for shard in batch.CASE_SHARDS:
+                with patch.dict('os.environ', SHARD=shard):
+                    workflow.setup('/tools')
             install.assert_called_once_with()
             zig.assert_not_called()
             fetch.assert_not_called()
