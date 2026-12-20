@@ -106,7 +106,7 @@ def produce(dest, stamp, binary, sdk, linker):
         cached('compiler-c', root, dest, lambda: dict(c=c_inputs(root, linker), sdk=sdk), compile_c)
         # Only the index writer builds against the seed kit. A checks today's std
         # without a prefix, packs, or a runtime directory beside its executable.
-        runtime.write_index(work, os.environ['KOVA'], dest / 'bin', stamp)
+        runtime.write_index(work, os.environ['KOVA'], dest / 'bin', stamp, full=True)
         env = dict(PATH='/usr/bin', LC_ALL='C', HOME=tmp, TMPDIR=tmp, KOVA_SELFHOST_RUNTIME_ID=stamp,
                    KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std'))
         write_std(binary, dest / 'bin/kova-runtime', env)

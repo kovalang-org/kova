@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import verify_switch
+import native_assets
 import seed_build
 from bootstrap import release_seed, seed
 
@@ -77,6 +78,7 @@ class NativeBuild(unittest.TestCase):
         self.enterContext(patch.object(verify_switch, 'run', self.run_command))
         (self.root / 'ld').symlink_to('/bin/sh')
         self.enterContext(patch.dict(os.environ, KOVA_SELFHOST_CHECKER='', KOVA_TOOL_LINKER_DIR=str(self.root)))
+        self.enterContext(patch.object(verify_switch, 'native_assets')).install = self.install
         self.drivers = []
         self.product = 'A'
         self.deterministic = True
@@ -103,22 +105,30 @@ class NativeBuild(unittest.TestCase):
     def request(self, name, mode='fast'):
         return verify_switch.bootstrap(self.root, self.root / name, 'source', mode=mode)
 
-    def test_package_bootstrap_uses_the_current_compiler_for_std_without_a_reference(self):
-        def assets(root, prefix, binary, metadata, env, queue, environment):
-            self.assertEqual(binary.read_text(), 'A')
-            self.assertEqual(env['KOVA'], str(self.builder / 'bin/kova'))
-            (prefix / seed.MUSL).mkdir(parents=True)
-            (prefix / seed.MUSL / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + b'y' * 32)
+    def install(self, root, prefix, binary, metadata, env, queue, environment):
+        self.assertEqual(binary.read_text(), self.product)
+        self.assertEqual(env['KOVA'], str(self.builder / 'bin/kova'))
+        (prefix / seed.MUSL).mkdir(parents=True)
+        (prefix / seed.MUSL / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + b'y' * 32)
 
-        with patch.object(verify_switch.native_assets, 'install', assets):
-            binary, env = verify_switch.bootstrap(self.root, self.root / 'local', 'source', mode='fast', compiler_only=True)
+    def test_fast_bootstrap_uses_the_current_compiler_for_std_without_a_reference(self):
+        binary, env = self.request('local')
         self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '79' * 32)
         self.assertFalse((self.root / 'local/reference/bin/kova').exists())
         self.assertTrue((binary.with_name('kova-runtime') / 'std.inputs').is_file())
 
+    def test_runtime_build_covers_each_local_tier_and_backend(self):
+        runtime = native_assets.runtime
+        self.assertEqual([name for name, _ in runtime.variants(False)], ['runtime-dev'])
+        full = dict(runtime.variants(True))
+        self.assertEqual(set(full), {'runtime-dev', 'runtime-release', 'runtime-dev-threads', 'runtime-release-threads'})
+        for name, flags in full.items():
+            self.assertEqual('-DKOVA_INTERNAL_IO_AUTO=1' in flags, not name.endswith('-threads'))
+            self.assertEqual('-DKOVA_TRACE=1' in flags, 'dev' in name)
+            self.assertEqual('-O2' in flags, 'release' in name)
+
     def test_asset_key_binds_both_writers_without_embedding_the_compiler_binary(self):
-        assets = verify_switch.native_assets
-        writer = self.root / assets.runtime.WRITER
+        writer = self.root / native_assets.runtime.WRITER
         writer.parent.mkdir()
         writer.write_text('one')
         hints = self.root / 'src/std_demand.txt'
@@ -126,12 +136,12 @@ class NativeBuild(unittest.TestCase):
         hints.write_text('roots')
         binary = self.root / 'kova'
         binary.write_text('first')
-        self.enterContext(patch.object(assets, 'c_inputs', return_value='c'))
-        cache = self.enterContext(patch.object(assets, 'cached'))
+        self.enterContext(patch.object(native_assets, 'c_inputs', return_value='c'))
+        cache = self.enterContext(patch.object(native_assets, 'cached'))
 
         def inputs():
             metadata = seed_build.inputs(self.root, self.builder)
-            assets.install(self.root, self.root / 'prefix', binary, metadata, {}, [], {})
+            native_assets.install(self.root, self.root / 'prefix', binary, metadata, {}, [], {})
             return cache.call_args.args[3]()
 
         original = inputs()
@@ -149,20 +159,16 @@ class NativeBuild(unittest.TestCase):
         self.assertNotEqual(original['stamp'], inputs()['stamp'])
 
     def test_successful_writer_must_produce_both_pack_forms(self):
-        assets = verify_switch.native_assets
-
         def produce(args, *, env, check):
             if args[1:-1] == ['--internal-std-prefix-image']:
                 args[-1].write_bytes(b'image')
             elif args[1:-1] == ['--internal-std-pack', 'written']:
                 args[-1].write_bytes(b'written')
 
-        with patch.object(assets.subprocess, 'run', produce), self.assertRaisesRegex(ValueError, 'std-hosted.pack'):
-            assets.write_std('A', self.root, {})
+        with patch.object(native_assets.subprocess, 'run', produce), self.assertRaisesRegex(ValueError, 'std-hosted.pack'):
+            native_assets.write_std('A', self.root, {})
 
     def test_generated_packs_must_pass_the_installed_reader(self):
-        assets = verify_switch.native_assets
-
         def produce(args, *, env, check):
             if args[1] == '--internal-verify-std-packs':
                 self.assertEqual(args[2], self.root)
@@ -170,21 +176,20 @@ class NativeBuild(unittest.TestCase):
                 raise subprocess.CalledProcessError(1, args)
             args[-1].write_bytes(b'truncated')
 
-        with patch.object(assets.subprocess, 'run', produce), self.assertRaises(subprocess.CalledProcessError):
-            assets.write_std('A', self.root, {})
+        with patch.object(native_assets.subprocess, 'run', produce), self.assertRaises(subprocess.CalledProcessError):
+            native_assets.write_std('A', self.root, {})
 
     def test_asset_store_reuses_only_complete_matching_outputs(self):
-        assets = verify_switch.native_assets
-        self.enterContext(patch.object(assets.shared_build, 'STORE', self.store))
+        self.enterContext(patch.object(native_assets.shared_build, 'STORE', self.store))
         builds = []
 
         def build(stage, metadata):
-            builds.append(assets.baseline.digest(metadata))
+            builds.append(native_assets.baseline.digest(metadata))
             (stage / 'asset').write_text(self.input.read_text())
 
         def install(name):
             prefix = self.root / name
-            assets.cached('example', self.root, prefix, lambda: {'source': self.input.read_text()}, build)
+            native_assets.cached('example', self.root, prefix, lambda: {'source': self.input.read_text()}, build)
             return prefix / 'asset'
 
         install('one').write_text('private change')
@@ -220,7 +225,7 @@ class NativeBuild(unittest.TestCase):
     def test_one_build_then_main_compares_only_the_two_self_builds(self):
         binary, env = self.request('local')
         self.assertEqual(self.drivers, ['builder'])
-        self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '78' * 32)
+        self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '79' * 32)
         self.assertEqual(binary.read_text(), 'A')
         binary, _ = self.request('whole', 'main')
         self.assertEqual(self.drivers, ['builder', 'A', 'B'])

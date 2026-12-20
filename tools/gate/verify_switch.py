@@ -70,8 +70,9 @@ def bind_std(assets, inputs):
     (assets / 'std.inputs').write_bytes(build + digest.digest())
 
 
-def reference_build(*, portable=False, runner=True):
-    return ['zig', 'build', 'install', *(['cases-runner'] if runner else []), '-Doptimize=ReleaseFast',
+def reference_build(*, portable=False):
+    # Bootstrap and fast's separate release prefix must request the same shared install.
+    return ['zig', 'build', 'install', 'cases-runner', '-Doptimize=ReleaseFast',
             *(['-Dcpu=baseline'] if portable else []), '--summary', 'line']
 
 
@@ -116,7 +117,7 @@ def import_install(root, dest, sha):
     return binary, runtime(root, prefix)
 
 
-def bootstrap(root, out, source, *, mode, compiler_only=False, runner=True, compare=False, queue_log=None, portable=False):
+def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portable=False):
     """Keep all inputs fixed across the system-linked development builds."""
     require(mode in ('fast', 'main', 'reference'), f'unknown bootstrap mode: {mode}')
     require(not os.environ.get('KOVA_SELFHOST_CHECKER'), 'remove checker override; test the default dispatch')
@@ -177,12 +178,11 @@ def bootstrap(root, out, source, *, mode, compiler_only=False, runner=True, comp
 
     snapshot = std_inputs(root)
     zig = prefix / 'bin/kova'
-    if compiler_only:
-        require(mode == 'fast', 'compiler assets are for fast package checks only')
+    if mode == 'fast':
         native_assets.install(root, prefix, binary, metadata, seed_env, queue('candidate'), environment)
     else:
         run(root, *PY, 'tools/shared_build.py', '--into', prefix, *queue('build'),
-            *reference_build(portable=portable, runner=runner), env=zig_environment(environment))
+            *reference_build(portable=portable), env=zig_environment(environment))
         print('reference', digest(zig), flush=True)
     require(snapshot == std_inputs(root), 'std changed during install')
     bind_std(prefix / 'bin/kova-runtime', snapshot)

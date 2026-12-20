@@ -726,6 +726,44 @@ class Fast(unittest.TestCase):
                           ' sanitized-runtime over the routed cases', ' written-static over the routed cases',
                           ' the Zig unit tests a runtime change could reach', " the runtime's C suite for arm64 Linux and macOS"])
 
+    def test_compiler_and_python_check_share_the_candidate_without_a_zig_build(self):
+        changed = Diff(('compiler/src/checker/engine_moves.kova', 'tools/gate/check_cases.py'))
+        planned, _ = steps(changed, development=True)
+        self.assertNotIn('build', planned)
+        self.assertNotIn('release-build', planned)
+        for name in ('compiler-build', 'compiler-tests', 'check'):
+            self.assertIn('<scratch>/bootstrap/dev/bin/kova', planned[name].argv)
+        self.assertIn(t.CHECK_RUNNER, planned['check'].argv)
+
+    def test_host_case_modes_need_only_the_runner_and_target_actions_get_the_full_install(self):
+        for mode in ('cases', *t.SUPPLEMENTAL):
+            with self.subTest(mode=mode):
+                planned, _ = steps(Diff(()), filters=['=hello'], only=mode, development=True)
+                self.assertIn('cases-runner', planned['build'].argv)
+                self.assertNotIn('install', planned['build'].argv)
+                self.assertIn('<scratch>/bootstrap/dev/bin/kova', planned[mode].argv)
+        planned, _ = steps(Diff(()), filters=['=other_target'], only='cases', development=True)
+        self.assertIn('install', planned['build'].argv)
+        self.assertIn('<scratch>/bootstrap/target/bin/kova', planned['cases'].argv)
+        self.assertIn('build', planned['cases'].after)
+
+    def test_focused_host_commands_do_not_inherit_other_checks_reference_tools(self):
+        changed = Diff(('lib/std/ascii/ascii.kova', 'compiler/src/native_link.kova',
+                        'tests/probes/static-io/probe.sh'))
+        for mode in ('std-check', 'value-fuzz', 'docs', 'difftest', 'check', 'c-table-parity', 'probes'):
+            with self.subTest(mode=mode):
+                planned, _ = steps(changed, only=mode, development=True)
+                compiler = 'target' if mode == 'probes' else 'dev'
+                self.assertIn(f'<scratch>/bootstrap/{compiler}/bin/kova', ' '.join(map(str, planned[mode].argv)))
+                if mode == 'probes':
+                    self.assertIn('kova-threads', planned['build'].argv)
+                elif mode == 'c-table-parity':
+                    self.assertIn('c-table-fixture', planned['build'].argv)
+                    self.assertNotIn('install', planned['build'].argv)
+                    self.assertNotIn('cases-runner', planned['build'].argv)
+                else:
+                    self.assertNotIn('build', planned)
+
     def test_updates_only_explicitly_filtered_cases(self):
         planned, _ = steps(Diff(('tests/cases/programs/hello/runs.txt',)),
                            filters=['wanted'], only='cases', update=True)
@@ -1081,7 +1119,7 @@ class Fast(unittest.TestCase):
             '  step build: zig build install cases-runner (kova and the case runner for the checks below)',
             "  step cases: zig-out/bin/cases '<scratch>/bootstrap/dev/bin/kova' tests/cases --filter=hello --jobs=3 (cases: hello)",
             "  step linux-arm64: env KOVA_INTERNAL_RUNNER=qemu-aarch64-static zig-out/bin/cases "
-            "'<scratch>/bootstrap/dev/bin/kova' '<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 "
+            "'<scratch>/bootstrap/target/bin/kova' '<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 "
             "'--report=<scratch>/linux-arm64.jsonl' (code generation or std (src/opt/a.zig): hello)",
             '  prerequisite bootstrap: verified Kova seed → development compiler',
             "  note: not run: the documentation examples: main's check-docs lane compiles them; --only docs runs them "
@@ -1550,7 +1588,8 @@ class FastCheckout(unittest.TestCase):
 
     def bootstrap(self, root, out, source, **options):
         self.assertEqual(root, self.root)
-        self.compiler_only = options['compiler_only']
+        self.assertEqual(options['mode'], 'fast')
+        self.target = out / 'target/bin/kova'
         self.dev = self.write(out / 'dev/bin/kova',
                               f'#!/bin/sh\necho "$0 $1" >> "{root}/zig-out/ran"\n'
                               'if [ "$1 $2" = "test --list" ]; then echo "src/checker/a.test.kova: example"; fi\n')
@@ -1568,8 +1607,19 @@ class FastCheckout(unittest.TestCase):
         self.commands[name] = list(map(str, argv))
         if name in ('build', 'release-build'):
             self.assertNotIn('KOVA_TOOL_LINKER_DIR', env)
+            if 'install' in argv:
+                for path in sorted(t.target_runtime_files(), key=lambda p: p.suffix == '.idx'):
+                    file = self.root / 'zig-out' / path
+                    if file.name != getattr(self, 'omit', None):
+                        build = 'z' if file.name == getattr(self, 'stale', None) else 'b'
+                        self.write(file, 'KOVARIX\x03' + build * 32 if path.suffix == '.idx' else 'asset')
         if name in t.NATIVE_STEPS:
-            self.assertLessEqual(self.runtime.items(), env.items())
+            if str(self.target) in argv:
+                self.assertTrue(self.target.samefile(self.dev))
+                self.assertTrue(self.target.with_name('kova-runtime').samefile(self.root / 'zig-out/bin/kova-runtime'))
+                self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '62' * 32)
+            else:
+                self.assertLessEqual(self.runtime.items(), env.items())
         if name == 'units':
             stdout.write('Build Summary: 1/1 steps succeeded; 1/1 tests passed\n')
         if name in ('checked-heap', 'check'):
@@ -1604,7 +1654,7 @@ class FastSelection(FastCheckout):
         self.assertEqual(set(self.commands), planned - {'api'}, receipt)
         self.assertEqual('bootstrap:' in receipt, bool(development))
         for name in development:
-            self.assertIn(str(self.dev), self.commands[name], name)
+            self.assertIn(str(self.target if name in t.TARGETS else self.dev), self.commands[name], name)
         calls = trace.read_text().splitlines()
         if 'compiler-build' in planned:
             self.assertIn(f'{self.dev} build', calls)
@@ -1672,10 +1722,30 @@ class FastSelection(FastCheckout):
         self.fast('--receipts', 'generated')
         self.assertEqual(self.commands['compiler-receipts'][-1], '--driver=generated')
 
+    def test_compiler_and_filtered_host_cases_do_not_install_a_reference(self):
+        self.write('compiler/src/checker/engine_moves.kova')
+        self.fast('--filter', '=example', '--no-cache')
+        self.assertIn('cases-runner', self.commands['build'])
+        self.assertNotIn('install', self.commands['build'])
+        for step in ('compiler-build', 'compiler-tests', 'cases'):
+            self.assertIn(str(self.dev), self.commands[step])
+
+    def test_target_case_requires_release_and_threads_indexes(self):
+        self.write('tests/cases/programs/example/tests.txt', 'build --target=linux-arm64\n')
+        self.omit = 'runtime-release-threads.idx'
+        with self.assertRaisesRegex(ValueError, 'incomplete target runtime'):
+            self.fast('--only', 'cases', '--filter', '=example')
+        self.assertNotIn('cases', self.commands)
+
+    def test_target_case_rejects_mixed_runtime_ids(self):
+        self.write('tests/cases/programs/example/tests.txt', 'build --target=linux-arm64\n')
+        self.stale = 'runtime-release.idx'
+        with self.assertRaisesRegex(ValueError, 'inconsistent runtime build identities'):
+            self.fast('--only', 'cases', '--filter', '=example')
+        self.assertNotIn('cases', self.commands)
+
     def test_focused_check_runs_only_the_python_runner_on_the_candidate(self):
-        with patch.object(t.verify_switch, 'bootstrap', wraps=self.bootstrap) as bootstrap:
-            receipt = self.fast('--only', 'check', '-v')
-        self.assertNotIn('cases-runner', t.verify_switch.reference_build(runner=bootstrap.call_args.kwargs['runner']))
+        receipt = self.fast('--only', 'check', '-v')
         self.assertEqual(list(self.commands), ['check'])
         self.assertEqual(self.commands['check'][:4], [sys.executable, '-B', t.CHECK_RUNNER, str(self.dev)])
         self.assertIn('runner: ' + t.CHECK_RUNNER, receipt)
@@ -1692,7 +1762,6 @@ class FastSelection(FastCheckout):
             with self.subTest(path=path):
                 file = self.write('compiler/src/' + path)
                 dry = self.check_run(package.union(extra), ['compiler-build', 'compiler-tests', *dev])
-                self.assertEqual(self.compiler_only, not dev)
                 self.assertIn(str(self.root / 'tools/selfhost/routing.py'), self.commands['compiler-tests'])
                 for lane in {'core', 'cli-smoke'}.intersection(extra):
                     argv = self.commands[lane]
