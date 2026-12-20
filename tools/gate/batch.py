@@ -52,7 +52,7 @@ def driver_digest():
     sources = (SOURCE_ROOT / 'tools/gate').glob('*.py')
     for path in [SOURCE_ROOT / 'tools/test.py', SOURCE_ROOT / 'tools/facts_check.py',
                  SOURCE_ROOT / 'tools/bootstrap/seed.py', SOURCE_ROOT / 'tools/kova_output.py',
-                 SOURCE_ROOT / 'tools/core_acceptance.py',
+                 SOURCE_ROOT / 'tools/core_acceptance.py', SOURCE_ROOT / 'tools/soundness/value_fuzz.py',
                  *sorted(p for p in sources if not p.name.startswith('test_'))]:
         digest.update(f'{path.relative_to(SOURCE_ROOT)}\0'.encode() + path.read_bytes() + b'\0')
     return digest.hexdigest()
@@ -1079,14 +1079,14 @@ INSTALLED_LANES = {'kova-check', 'difftest', 'core', 'c-table-parity', 'cases', 
 CANDIDATE_LANES = {
     *INSTALLED_LANES, 'core-acceptance', 'check-docs', *THREADED, 'native-accept', 'bench', 'tls-suites',
     'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
-    'value-fuzz', 'matrix', *CASE_LANES, *STD_CASES,
+    'value-fuzz', 'matrix', 'facts-value', *CASE_LANES, *STD_CASES,
 }
 
 DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 
 
 # Full groups with a development subject. Core still needs the reference LLVM oracle.
-FULL_NATIVE = {'bench', 'core', 'core-acceptance', 'difftest', 'hand-probes', 'matrix', 'native-accept', 'release-compile', 'tls-suites', *THREADED}
+FULL_NATIVE = {'bench', 'core', 'core-acceptance', 'difftest', 'facts-value', 'hand-probes', 'matrix', 'native-accept', 'release-compile', 'tls-suites', *THREADED}
 
 
 def development_roles(tier, only):
@@ -2018,6 +2018,38 @@ def python_tests(g):
     return not failures
 
 
+def facts_value(g):
+    lane = 'facts-value'
+    g.start(lane)
+    work = g.artifacts / lane
+    binary = compiler(g, g.prefix, lane)
+
+    def check_runtime():
+        runtime = binary.with_name('kova-runtime').resolve(strict=True)
+        if development_group(g.config, lane):
+            env = g.candidate_env
+            if (runtime != Path(env['KOVA_SELFHOST_RUNTIME_BIN']) / 'kova-runtime'
+                    or verify_switch.runtime(g.root, runtime.parent.parent) != env):
+                raise ValueError('facts-value: wrong candidate runtime')
+        return runtime
+
+    step = g.run(lane, 'value', facts_check.value_command(binary, work, g.root), prepare=check_runtime,
+                 evidence=(work / 'value-fuzz/results.tsv',))
+    errors = step.errors(allowed=(0, 2))
+    if not errors:
+        try:
+            if error := verdicts.require(step.summary, verdicts.VALUE_FUZZ, lambda m: m.groups() == ('0', '199', '200')):
+                raise ValueError(error)
+            reports = facts_check.value_reports(work, g.identities[binary][0], check_runtime(), step.rc)
+            facts_check.summarize_rows(reports, 'value', specialized=True)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+            errors.append(f'invalid value census: {error}')
+    if errors:
+        g.alarm(lane, step.label, errors)
+    g.finish(lane, errors)
+    return not errors
+
+
 def route_checks(g, kova, checks, runs):
     acceptance = g.artifacts / 'core-acceptance/receipts'
     subject_kova = compiler(g, g.prefix, 'core-acceptance')
@@ -2059,11 +2091,12 @@ def route_checks(g, kova, checks, runs):
             ('core-lox', 'core_lox.py', [kova, g.tmp / 'core-lox'])):
         if lane in runs:
             checks[lane] = partial(scripts, lane, [('run', script, args, 'cases', 1)])
+    if 'facts-value' in runs:
+        checks['facts-value'] = partial(facts_value, g)
     for lane, modes, kind in (
             ('facts', ('census',), 'cases'),
             # These modes take their own tokens. An outer cases token would consume a slot while they wait.
-            ('facts-probes', ('probes', 'native'), 'test'), ('facts-matrix', ('matrix',), 'test'),
-            ('facts-value', ('value',), 'test')):
+            ('facts-probes', ('probes', 'native'), 'test'), ('facts-matrix', ('matrix',), 'test')):
         if lane in runs:
             checks[lane] = partial(scripts, lane, [
                 (mode, 'facts_check.py', [mode, compiler(g, g.prefix, lane) if lane == 'facts-probes' else kova,

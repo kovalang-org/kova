@@ -19,7 +19,7 @@ from test_test_cli import FastCheckout
 
 
 CANDIDATE = batch.CANDIDATE_LANES
-REFERENCE = {'core-lox', 'facts', 'facts-matrix', 'facts-value'}
+REFERENCE = {'core-lox', 'facts', 'facts-matrix'}
 
 
 def executable(path, name, rc):
@@ -118,6 +118,25 @@ class Candidate(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'expected the candidate'):
                     g.run(lane, 'run', [g.prefix / 'bin/kova', 'check'])
 
+    def test_value_census_requires_adjacent_bootstrap_runtime_and_fresh_reports(self):
+        lane = 'facts-value'
+        with TemporaryDirectory() as tmp, patch.object(batch.target_cases(), 'DELEGATED', []):
+            g = batch.Gate(Path(tmp), batch.development_roles('full', lane), 'commit')
+            executable(g.candidate, 'candidate', 0)
+            runtime = g.candidate.with_name('kova-runtime')
+            runtime.mkdir()
+            g.candidate_env = {'KOVA_SELFHOST_RUNTIME_BIN': str(g.prefix / 'bin')}
+            with self.assertRaisesRegex(ValueError, 'wrong candidate runtime'):
+                batch.facts_value(g)
+            g.candidate_env['KOVA_SELFHOST_RUNTIME_BIN'] = str(runtime.parent)
+            summary = ('value-fuzz: generator abc, seeds 0..199: 200 programs, 200 passed, '
+                       '0 declined (known), 0 findings, 0 slips; 1 CPU-s, 1 s wall')
+            with (patch('batch.verify_switch.runtime', return_value=g.candidate_env),
+                  patch('batch.facts_check.value_command', return_value=['printf', '%s\n', summary, g.candidate]),
+                  redirect_stdout(io.StringIO())):
+                self.assertFalse(batch.facts_value(g))
+            self.assertIn('identity.json', str(g.verdicts[lane]))
+
     def test_core_refuses_swapped_roles_before_launch(self):
         for tier in ('main', 'full'):
             with self.subTest(tier=tier), TemporaryDirectory() as tmp:
@@ -177,7 +196,7 @@ class Candidate(unittest.TestCase):
                 self.assertTrue(binary.with_name('kova-runtime').is_dir())
 
         for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity', 'compiler-package',
-                     'check-docs', 'ownership-fuzz', 'value-fuzz', 'bench', 'hand-probes', 'matrix', 'native-accept', 'release-compile', 'core-acceptance'):
+                     'check-docs', 'ownership-fuzz', 'value-fuzz', 'facts-value', 'bench', 'hand-probes', 'matrix', 'native-accept', 'release-compile', 'core-acceptance'):
             tier = 'full' if only in batch.FULL_NATIVE else 'main'
             cfg = dict(batch.development_roles(tier, only), tier=tier, only=only, builder={'archive': 'seed'},
                        base='base', lanes={only: ['--only']}, ownership_fuzz=1, all_cases=True, heap_filter=[])

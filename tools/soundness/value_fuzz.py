@@ -68,6 +68,7 @@ import concurrent.futures as cf
 from dataclasses import dataclass, field, replace
 import hashlib
 import inspect
+import json
 import os
 from pathlib import Path
 import re
@@ -1142,10 +1143,25 @@ def write_package(pkg, files):
         (pkg / 'src' / name).write_text(text)
 
 
-def check_and_run(kova, pkg, env, files, spawns, has_main, route, known):
+def check_and_run(kova, pkg, env, files, spawns, has_main, route, known, facts=None):
+    actions = []
+
+    def invoke(argv):
+        if facts is None:
+            return call([str(kova), *argv], pkg, env, TIMEOUT)
+        # The reference build enabled lowered verification at compile time.
+        if argv[0] != 'check':
+            argv = [argv[0], '--internal-verify-lowered', *argv[1:]]
+        reports = facts / str(len(actions))
+        reports.mkdir()
+        rc, out = call([str(kova), *argv], pkg, dict(env, KOVA_INTERNAL_FACTS_CENSUS=str(reports)), TIMEOUT)
+        actions.append(dict(argv=argv, rc=rc, output=out))
+        (facts / 'actions.json').write_text(json.dumps(dict(input=str(pkg.resolve()), actions=actions)))
+        return rc, out
+
     write_package(pkg, files)
     # a development check formats the files, so the release builds below take what it accepted
-    rc, out = call([str(kova), "check", "."], pkg, env, TIMEOUT)
+    rc, out = invoke(["check", "."])
     log = f"$ kova check .\n{out}\n"
     codes = sorted(diagnostic_codes(out))
     if rc != 0 or codes:
@@ -1157,7 +1173,7 @@ def check_and_run(kova, pkg, env, files, spawns, has_main, route, known):
     if has_main:
         runs.append(["run", "--release", *flags, "."])
     for argv in runs:
-        rc, out = call([str(kova), *argv], pkg, env, TIMEOUT)
+        rc, out = invoke(argv)
         log += f"$ kova {' '.join(argv)}\n{out}\n"
         sig = signature(rc, out, argv[0])
         if sig == "pass":
@@ -1203,12 +1219,21 @@ class Scratch:
         shutil.rmtree(self.root, ignore_errors=True)
 
 
-def attempt(kova, scratch, prog, route, known):
-    pkg = scratch.take()
+def attempt(kova, scratch, prog, route, known, facts=None):
+    if facts is not None:
+        facts.mkdir()
+        # A report from another seed must never match this package.
+        pkg = scratch.root / facts.name
+        pkg.mkdir()
+    else:
+        pkg = scratch.take()
     try:
-        return check_and_run(kova, pkg, scratch.env, render(prog), prog.spawns(), prog.main, route, known)
+        return check_and_run(kova, pkg, scratch.env, render(prog), prog.spawns(), prog.main, route, known, facts)
     finally:
-        scratch.give(pkg)
+        if facts is None:
+            scratch.give(pkg)
+        else:
+            shutil.rmtree(pkg)
 
 
 def smaller(prog):
@@ -1305,6 +1330,13 @@ def cmd_run(a):
     kova = Path(a.kova).resolve(strict=True)
     out_dir = Path(a.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    if a.facts:
+        with kova.open('rb') as binary:
+            digest = hashlib.file_digest(binary, 'sha256').hexdigest()
+        a.facts.mkdir()
+        identity = dict(compiler=digest, runtime=str(kova.with_name('kova-runtime').resolve(strict=True)),
+                        generator=STAMP)
+        (a.facts / 'identity.json').write_text(json.dumps(identity))
     no_core_dumps()
     known = known_declines()
     routes = a.route or ["default"]
@@ -1326,7 +1358,7 @@ def cmd_run(a):
                 return
             prog = program(seed)
             for route in routes:
-                o = attempt(kova, scratch, prog, route, known)
+                o = attempt(kova, scratch, prog, route, known, a.facts / str(seed) if a.facts else None)
                 with lock:
                     rows.append((seed, route, o.cls, o.sig))
                     new = o.cls == "FINDING" and o.sig not in first
@@ -1461,6 +1493,7 @@ def main():
         x.add_argument("--route", action="append", choices=sorted(ROUTES), help="how kova builds (repeatable)")
     for x in (r, dcl):
         x.add_argument("-j", type=int, default=2)
+    r.add_argument("--facts", type=Path, help="record each default-route invocation and its facts report")
     r.add_argument("--out", default="value-fuzz-out")
     a = ap.parse_args()
     if a.cmd == "show":

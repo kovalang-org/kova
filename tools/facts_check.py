@@ -8,6 +8,7 @@ every executable-producing benchmark package's release build.
 All paths created by this script belong to its caller's scratch directory.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -95,18 +96,54 @@ WITNESSES = (
 )
 
 
-def witness_report(reports, source, checked, specialized, rows, actions, edges, transitions):
-    paths = list(reports.iterdir())
-    if len(paths) != 1 or paths[0].suffix != '.json' or not paths[0].is_file() or paths[0].is_symlink():
-        raise ValueError(f'expected one facts report, got {paths}')
-
+def read_json(path):
     def unique(pairs):
         fields = dict(pairs)
         if len(fields) != len(pairs):
             raise ValueError('duplicate facts field')
         return fields
 
-    report = json.loads(paths[0].read_text(), object_pairs_hook=unique)
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f'invalid facts file: {path}')
+    row = json.loads(path.read_bytes(), object_pairs_hook=unique)
+    if not isinstance(row, dict):
+        raise ValueError(f'{path}: expected a JSON object')
+    return row
+
+
+def invocation_report(reports, source):
+    """One fresh directory per reporting action, never a shared pool of receipts."""
+    paths = list(reports.iterdir())
+    if reports.is_symlink() or len(paths) != 1 or paths[0].suffix != '.json':
+        raise ValueError(f'expected one facts report in {reports}, got {paths}')
+    report = read_json(paths[0])
+
+    def counters(row, fields):
+        if (not isinstance(row, dict) or row.keys() != set(fields.split())
+                or any(type(n) is not int or n < 0 for n in row.values())):
+            raise ValueError(f'{source}: invalid facts counters {row}')
+
+    if (set(report) != {'input', 'counts', 'profile'} or report['input'] != str(source)
+            or not isinstance(report['counts'], dict) or report['counts'].keys() != {'checked', 'specialized'}):
+        raise ValueError(f'{source}: unexpected facts report {report}')
+    for counts in report['counts'].values():
+        counters(counts, 'expected exported validated rows actions')
+    counters(report['profile'], 'check_cpu_ns obligation_bodies obligation_edges obligation_transitions')
+    check_counts(report)
+    return report
+
+
+def check_counts(report):
+    source = report['input']
+    for kind, counts in report['counts'].items():
+        if not counts['expected'] == counts['exported'] == counts['validated']:
+            raise ValueError(f'{source}: {kind} census mismatch: {counts}')
+    if report['profile']['obligation_bodies'] != report['counts']['checked']['validated']:
+        raise ValueError(f'{source}: an exported template bypassed obligation checking')
+
+
+def witness_report(reports, source, checked, specialized, rows, actions, edges, transitions):
+    report = invocation_report(reports, source.parent.resolve())
 
     def counts(n, rows=0, actions=0):
         return dict(expected=n, exported=n, validated=n, rows=rows, actions=actions)
@@ -116,8 +153,7 @@ def witness_report(reports, source, checked, specialized, rows, actions, edges, 
                     counts=dict(checked=counts(checked, rows, actions), specialized=counts(specialized)),
                     profile=dict(check_cpu_ns=cpu, obligation_bodies=checked, obligation_edges=edges,
                                  obligation_transitions=transitions))
-    # JSON distinguishes true, 1 and 1.0; Python equality does not.
-    if type(cpu) is not int or cpu < 0 or json.dumps(report, sort_keys=True) != json.dumps(expected, sort_keys=True):
+    if report != expected:
         raise ValueError(f'expected facts {expected}, got {report}')
     return report
 
@@ -142,21 +178,27 @@ def census(kova, scratch, filters):
 
 
 def summarize(reports, label, *, specialized=False, details=False):
+    # The older reference reports carry additional allocation and table counters.
+    def rows():
+        for path in sorted(reports.glob('*.json')):
+            report = read_json(path)
+            check_counts(report)
+            yield report
+
+    summarize_rows(rows(), label, specialized=specialized, details=details)
+
+
+def summarize_rows(rows, label, *, specialized=False, details=False):
     total = {'checked': {}, 'specialized': {}}
     inputs = edges = transitions = 0
-    for path in sorted(reports.glob('*.json')):
-        row = json.loads(path.read_text())
+    for row in rows:
         inputs += 1
         profile = row['profile']
-        if profile['obligation_bodies'] != row['counts']['checked']['validated']:
-            raise RuntimeError(f'{row["input"]}: an exported template bypassed obligation checking')
         edges += profile['obligation_edges']
         transitions += profile['obligation_transitions']
         if details:
             print(json.dumps(row))
         for kind, counts in row['counts'].items():
-            if counts['expected'] != counts['exported'] or counts['expected'] != counts['validated']:
-                raise RuntimeError(f'{row["input"]}: {kind} census mismatch: {counts}')
             for key, count in counts.items():
                 total[kind][key] = total[kind].get(key, 0) + count
     if not total['checked'].get('validated') or (specialized and not total['specialized'].get('validated')):
@@ -165,22 +207,98 @@ def summarize(reports, label, *, specialized=False, details=False):
           f'over {inputs} compiler invocations: {json.dumps(total)}', flush=True)
 
 
+def queued(token):
+    # On other hosts the enclosing command already has a delegated scope.
+    return [ROOT / 'tools' / 'heavy.sh', token, '--'] if SHARED_HOST else []
+
+
+def value_command(kova, scratch, root=ROOT):
+    return [*queued('test'), sys.executable, '-B', root / 'tools/soundness/value_fuzz.py',
+            'run', '--seeds', '0..199', '-j', '2', '--kova', kova,
+            '--out', scratch / 'value-fuzz', '--facts', scratch / 'reports']
+
+
+def value_reports(scratch, digest, runtime, status, seeds=range(200)):
+    soundness = str(ROOT / 'tools/soundness')
+    if soundness not in sys.path:
+        sys.path.insert(0, soundness)
+    import value_fuzz as vf
+
+    reports = scratch / 'reports'
+    identity = dict(compiler=digest, runtime=str(runtime), generator=vf.STAMP)
+    if read_json(reports / 'identity.json') != identity:
+        raise ValueError('wrong facts compiler, runtime or value generator')
+    if reports.is_symlink() or {p.name for p in reports.iterdir()} != {'identity.json', *map(str, seeds)}:
+        raise ValueError('wrong facts seed inventory')
+    known = vf.known_declines()
+    results = ['seed\troute\tclass\tsignature']
+    declined = False
+    for seed in seeds:
+        work = reports / str(seed)
+        receipt = read_json(work / 'actions.json')
+        source = Path(receipt['input'])
+        actions = receipt['actions']
+        if not isinstance(actions, list) or not source.is_absolute() or source.name != str(seed) or work.is_symlink():
+            raise ValueError(f'seed {seed}: wrong facts input')
+        prog = vf.program(seed)
+        release = ['--internal-verify-lowered', '--release']
+        expected = [['check', '.'], ['test', *release, '--internal-checked-heap', '.']]
+        if prog.spawns():
+            expected.append(['test', *release, '--sanitize=thread', '.'])
+        if prog.main:
+            expected.append(['run', *release, '.'])
+        outcome = 'pass\tpass'
+        for index, argv in enumerate(expected):
+            if index >= len(actions) or actions[index]['argv'] != argv:
+                raise ValueError(f'seed {seed}: expected {argv}')
+            action = actions[index]
+            rc, out = action['rc'], action['output']
+            if type(rc) is not int or not isinstance(out, str):
+                raise ValueError(f'seed {seed}: invalid completion')
+            # Even a native decline follows checking. Only the remaining commands
+            # of that seed are skipped; no executed command may omit its report.
+            report = invocation_report(work / str(index), source)
+            if not report['counts']['checked']['validated']:
+                raise ValueError(f'seed {seed}: empty checked inventory for {argv}')
+            # Diagnostic checks discard concrete copies. Every release action
+            # in this generator reaches specialized bodies, even for one unit.
+            if index and not report['counts']['specialized']['validated']:
+                raise ValueError(f'seed {seed}: empty specialized inventory for {argv}')
+            yield report
+            sig = vf.signature(rc, out, argv[0])
+            if rc == 0 and sig == 'pass' and (index or not vf.diagnostic_codes(out)):
+                continue
+            if (not index or rc != 125 or vf.PANIC.search(out)
+                    or vf.blockers(out, argv[0]) != vf.blockers(out)
+                    or vf.sort_run(sig, out, known).cls != 'declined'):
+                raise ValueError(f'seed {seed}: {argv} exit {rc}: {sig}')
+            outcome = 'declined\t' + sig
+            declined = True
+            break
+        files = {'actions.json', *map(str, range(index + 1))}
+        if len(actions) != index + 1 or {p.name for p in work.iterdir()} != files:
+            raise ValueError(f'seed {seed}: extra actions or reports')
+        results.append(f'{seed}\tdefault\t{outcome}')
+    if (scratch / 'value-fuzz/results.tsv').read_text().splitlines() != results or status != (2 if declined else 0):
+        raise ValueError(f'value results disagree with actions or exit {status}')
+
+
 def qualify(kova, scratch, kind):
+    if kind == 'value':
+        scratch.mkdir(parents=True, exist_ok=True)
+        kova = pin_compiler(kova, scratch)
+        with kova.open('rb') as binary:
+            digest = hashlib.file_digest(binary, 'sha256').hexdigest()
+        runtime = kova.with_name('kova-runtime').resolve(strict=True)
+        status = subprocess.run(value_command(kova, scratch), cwd=ROOT)
+        if status.returncode not in (0, 2):
+            status.check_returncode()
+        return summarize_rows(value_reports(scratch, digest, runtime, status.returncode), kind, specialized=True)
+
     reports, env = census_env(scratch)
     tools = ROOT / 'tools' / 'soundness'
-
-    def queued(token):
-        # On a shared host, its queue; elsewhere the command this one runs in has a delegated scope already.
-        return [ROOT / 'tools' / 'heavy.sh', token, '--'] if SHARED_HOST else []
-
     kova = pin_compiler(kova, scratch, ('kova-threads',) if kind == 'native' else ())
-    if kind == 'value':
-        status = subprocess.run([*queued('test'), sys.executable, '-B', tools / 'value_fuzz.py',
-                                 'run', '--seeds', '0..199', '-j', '2', '--kova', kova,
-                                 '--out', scratch / 'value-fuzz'], env=env, cwd=ROOT)
-        if status.returncode != 2:  # Known native declines are not facts failures.
-            status.check_returncode()
-    elif kind == 'native':
+    if kind == 'native':
         zig = shutil.which('zig')
         if zig is None:
             raise RuntimeError('native probes require zig')
@@ -209,7 +327,7 @@ def qualify(kova, scratch, kind):
             if stalls == 2:
                 raise RuntimeError(f'{kind}: no facts reports in two consecutive windows')
             progress = current
-    summarize(reports, kind, specialized=kind in ('value', 'native'))
+    summarize(reports, kind, specialized=kind == 'native')
 
 
 def profile(kova, scratch):
