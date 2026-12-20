@@ -1391,11 +1391,18 @@ fn (c: mut Engine)->engine_dispatch_slots(iface: u32) List<EngineDispatchSlot>!B
         if p == null || info.iface == null {
             return BodyError.PrefixDamage
         }
-        let slots: List<EngineDispatchSlot>!RowError = p.installed_dispatch_slots(iface)
-        if slots.error != null {
-            return BodyError.PrefixDamage
+        if c.input.types.prefix_dispatch == null {
+            let runs: Map<u32, List<EngineDispatchSlot>>!RowError = p.installed_dispatch_runs()
+            if runs.error != null {
+                return BodyError.PrefixDamage
+            }
+            c.input.types.prefix_dispatch = own runs
         }
-        return slots
+        let run: ?List<EngineDispatchSlot> = c.input.types.prefix_dispatch.get(iface)
+        if run == null {
+            return List<EngineDispatchSlot>.new()
+        }
+        return run.clone()
     }
     var slots = List<EngineDispatchSlot>.new()
     let every: bool = info.name == "std::Format" && c.engine_source_in_std(info.src)
@@ -1411,38 +1418,60 @@ fn (c: mut Engine)->engine_dispatch_slots(iface: u32) List<EngineDispatchSlot>!B
     return slots
 }
 
-// Rebound installed slots keep the declaring source position. It identifies
-// std::Format's slot even when an interface writes a method of the same name.
-// storage: Installed Iface.slots, including the declaring identity of format.
-fn (p: Prefix).installed_dispatch_slots(iface: u32) List<EngineDispatchSlot>!RowError {
-    var slots = List<EngineDispatchSlot>.new()
-    var automatic: ?SignatureRow = null
-    var format: ?SignatureRow = null
-    var at: usize = 0
+struct DispatchFormat {
+    owner: ?u32,
+    src: SourceRef,
+    start: u32,
+    at: usize = 0,
+}
+
+// Rebound slots keep the declaring source position. The original format
+// may come later, so resolve the last format of each interface only after
+// every signature (including non-dispatch rows) has decoded successfully.
+fn (p: Prefix).installed_dispatch_runs() Map<u32, List<EngineDispatchSlot>>!RowError {
+    var runs = Map<u32, List<EngineDispatchSlot>>.new()
+    var rebound = Map<u32, DispatchFormat>.new()
+    var originals = List<DispatchFormat>.new()
     for j in 0..<try p.count(std_assets::PrefixSection.Signatures) {
         let decl: SignatureRow = try p.signature_row(u32(j))
         if decl.callee.kind != SignatureKind.Dispatch {
             continue
         }
-        if decl.callee.owner == iface {
-            slots->push(
-                EngineDispatchSlot{ sig: u32(j), format: decl.name == "std::Format.format" },
-            )
-            if decl.callee.short == "format" && decl.name != "std::Format.format" {
-                at = slots.len() - 1
-                format = own decl
+        let owner: ?u32 = decl.callee.owner
+        let original: bool = decl.name == "std::Format.format"
+        var site = DispatchFormat{
+            owner: owner,
+            src: decl.callee.access.src,
+            start: decl.name_start,
+            ..
+        }
+        if original {
+            originals->push(site)
+        }
+        if owner == null {
+            continue
+        }
+        if !runs.contains(owner) {
+            runs->put(owner, List<EngineDispatchSlot>.new())
+        }
+        let slots: mut List<EngineDispatchSlot> = mut runs->at(owner)
+        if !original && decl.callee.short == "format" {
+            site.at = slots.len()
+            rebound->put(owner, site)
+        }
+        slots->push(EngineDispatchSlot{ sig: u32(j), format: original })
+    }
+    for entry in rebound.entries() {
+        let site: DispatchFormat = entry.value
+        for original in originals {
+            if original.owner != entry.key {
+                runs->at(entry.key)[site.at].format = (
+                    site.src == original.src && site.start == original.start
+                )
             }
-        } else if decl.name == "std::Format.format" {
-            automatic = own decl
         }
     }
-    if format != null && automatic != null {
-        slots[at].format = (
-            format.callee.access.src == automatic.callee.access.src
-            && format.name_start == automatic.name_start
-        )
-    }
-    return slots
+    return runs
 }
 
 // zig: checked.zig:Call.formal
