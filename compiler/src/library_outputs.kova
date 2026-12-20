@@ -113,6 +113,7 @@ fn (outputs: BuildOutputs).build_library(
     }
     let flags = c_build::Flags{
         cc: own words,
+        machine: c_build::native_flags(machine),
         release: opts.release,
         sanitizer: opts.sanitizer,
         library: true,
@@ -397,7 +398,7 @@ fn (outputs: BuildOutputs).check_library(
     }
 }
 
-// Assemble a cold native Linux library. `scratch` is fresh and private;
+// Assemble a cold native library. `scratch` is fresh and private;
 // the output slots must be archive, shared library, header. Publish only on
 // `Staged`, and always finish the output set and discard scratch.
 // A nonzero tool exit retains its streams for the caller's link diagnostics.
@@ -421,16 +422,14 @@ pub fn (outputs: BuildOutputs).stage_native_library(
     }
 
     var object = ""
-    let rejected: ?LibraryAssembly = try inputs.elf_object(
-        name,
-        flags,
-        roots,
-        module,
-        scratch,
-        env,
-        mut object,
-        io,
-    )
+    let darwin: bool = machine == target::MACOS_ARM64
+    let rejected: ?LibraryAssembly
+    if darwin {
+        object = "${scratch}/${name}-all.o"
+        rejected = try inputs.darwin_object(flags, module, object, env, io)
+    } else {
+        rejected = try inputs.elf_object(name, flags, roots, module, scratch, env, mut object, io)
+    }
     if rejected != null {
         return rejected
     }
@@ -441,19 +440,27 @@ pub fn (outputs: BuildOutputs).stage_native_library(
     }
     let made = "${scratch}/${shared}"
     var argv: List<String> = flags.cc.clone()
-    argv->append([
-        "-shared",
-        "-pthread",
-        "-Wl,--gc-sections",
-        "-Wl,-z,nostart-stop-gc",
-        "-Wl,-z,text",
-        "-Wl,-z,relro",
-    ])
-    if inputs.private_heap {
-        argv->push("-Wl,-z,nodelete")
+    target::append_c_flags(mut argv, flags.machine)
+    if darwin {
+        argv->append(["-dynamiclib", "-install_name", "@rpath/${shared}", "-Wl,-dead_strip"])
+    } else {
+        argv->append([
+            "-shared",
+            "-pthread",
+            "-Wl,--gc-sections",
+            "-Wl,-z,nostart-stop-gc",
+            "-Wl,-z,text",
+            "-Wl,-z,relro",
+        ])
+        if inputs.private_heap {
+            argv->push("-Wl,-z,nodelete")
+        }
+        if flags.sanitizer == core::Sanitizer.None {
+            argv->push("-Wl,-z,defs")
+        }
     }
     match flags.sanitizer {
-        core::Sanitizer.None => argv->push("-Wl,-z,defs")
+        core::Sanitizer.None => {}
         core::Sanitizer.Address => target::append_c_flags(mut argv, target::C_ADDRESS)
         core::Sanitizer.Thread => target::append_c_flags(mut argv, target::C_THREAD)
     }
@@ -461,7 +468,9 @@ pub fn (outputs: BuildOutputs).stage_native_library(
     for lib in inputs.libraries {
         argv->push("-l${lib}")
     }
-    argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
+    if !darwin {
+        argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
+    }
     let linked: host::RunResult = try run_library_tool(argv, env, io)
     if linked.term != host::Term.Exited{ code: 0 } {
         return LibraryAssembly.Rejected{ step: LibraryStep.Shared, result: own linked }
@@ -478,6 +487,56 @@ pub fn (outputs: BuildOutputs).stage_native_library(
         return LibraryBuildError.Stage{ why: own wrote.error }
     }
     return LibraryAssembly.Staged
+}
+
+fn library_exports(module: checked::Module) List<String> {
+    var exports = List<String>.new()
+    for f in module.function_rows() {
+        let x: ?checked::Export = f.exported
+        if x != null && x.header {
+            exports->push(String.over(module.text(f.name)).clone())
+        }
+    }
+    return exports
+}
+
+// Apple's linker localizes non-exports during the join. Dead stripping
+// must wait until the final link: ld -r cannot do both.
+fn (inputs: LibraryInputs).darwin_object(
+    flags: c_build::Flags,
+    module: checked::Module,
+    object: String,
+    env: List<String>,
+    io: std::Io,
+) ?LibraryAssembly!LibraryBuildError {
+    var list = ""
+    for name in library_exports(module) {
+        list->append("_${name}\n")
+    }
+    let exports = "${object}.exports"
+    let wrote: !std::IoError = c_build::write_link_input(exports, list, io)
+    if wrote.error != null {
+        return LibraryBuildError.File{ why: wrote.error }
+    }
+    var join: List<String> = flags.cc.clone()
+    target::append_c_flags(mut join, flags.machine)
+    target::append_c_flags(mut join, target::C_JOIN)
+    join->append([
+        "-Wl,-exported_symbols_list,${exports}",
+        "-o",
+        object.clone(),
+        inputs.kova_object.clone(),
+    ])
+    target::append_c_flags(mut join, inputs.package_objects)
+    join->push(inputs.runtime.clone())
+    for standard in inputs.std_objects {
+        join->push(standard.path.clone())
+    }
+    let combined: host::RunResult = try run_library_tool(join, env, io)
+    if combined.term != host::Term.Exited{ code: 0 } {
+        return LibraryAssembly.Rejected{ step: LibraryStep.Join, result: own combined }
+    }
+    return null
 }
 
 // zig: driver/library.zig:elfObject
@@ -568,11 +627,8 @@ fn run_library_tool(
 
 fn localize_library(path: String, module: checked::Module, io: std::Io) !LibraryBuildError {
     var keep = Set<String>.new()
-    for f in module.function_rows() {
-        let x: ?checked::Export = f.exported
-        if x != null && x.header {
-            keep->add(String.over(module.text(f.name)).clone())
-        }
+    for name in library_exports(module) {
+        keep->add(name.clone())
     }
     let bytes: List<u8>!std::IoError = read_library_object(path, io)
     if bytes.error != null {

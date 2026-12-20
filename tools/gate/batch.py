@@ -1125,9 +1125,12 @@ def target_lane(g, lane, tls=False, sample=False):
                    + (r'; a sample: \d+ of the \d+ cases .+' if sample else ''))
                   for p in native.passes),
                 ('target probes:', rf'target probes: {name}: \d+ passed, .+'), ('difftest:', verdicts.DIFFTEST)]
-    g.compilers[lane] = [line for line in step.summary if line.startswith('compiler: zig-target ')]
-    for binary in ('kova', 'kova-threads'):
-        start = f'compiler: zig-target {binary} '
+    g.compilers[lane] = [line for line in step.summary if line.startswith(('compiler: zig-target ', 'compiler: seed-target '))]
+    binaries = ['zig-target kova', 'zig-target kova-threads']
+    if in_place and tc.hosted_seed(target):
+        binaries.append('seed-target kova')
+    for binary in binaries:
+        start = f'compiler: {binary} '
         required.append((start, start + r'sha256=[0-9a-f]{64} version=.+'))
     if native.units:
         required.append(('target units:', rf'target units: {name}: passed'))

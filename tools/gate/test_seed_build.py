@@ -164,6 +164,26 @@ class NativeBuild(unittest.TestCase):
         (prefix / seed.MUSL / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + b'y' * 32)
         self.assets(prefix / seed.ASSETS)
 
+    def test_arm64_uses_the_verified_seed_then_each_generation_and_rejects_drift(self):
+        pin = seed_build.PublicSeed('source', seed_build.PIN, 'archive')
+        homes = set()
+
+        def run(cwd, driver, action, *args, env):
+            if action == '--internal-finish-compiler':
+                args[0].write_text('A')
+                return
+            self.assertIn('--no-cache', args)
+            self.assertNotIn(env['HOME'], homes)
+            homes.add(env['HOME'])
+            self.drivers.append(driver.read_text())
+            product = Path(args[-2].removeprefix('--out-dir='))
+            (product / 'kova').write_text(product.name)
+
+        with (patch.dict(seed_build.PUBLIC, {'linux-arm64': pin}), patch.object(verify_switch, 'run', run),
+              self.assertRaisesRegex(ValueError, 'fixpoint mismatch')):
+            verify_switch.arm64_compiler(self.root, self.root / 'cold', 'linux-arm64')
+        self.assertEqual(self.drivers, ['builder', 'A', 'B'])
+
     def test_fast_bootstrap_uses_the_current_compiler_for_std_without_a_reference(self):
         binary, env = self.request('local')
         self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '79' * 32)

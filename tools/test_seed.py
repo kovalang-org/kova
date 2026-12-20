@@ -177,6 +177,28 @@ class Seed(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'wrong seed host'):
                 seed.verify(self.root, self.pin)
 
+    def test_portable_arm64_abi(self):
+        path = self.root / 'manifest.json'
+        manifest = json.loads(path.read_text())
+        directory = self.root / seed.MUSL
+        for system, arch, floor, host in [
+                ('Linux', 'aarch64', dict(minimum_glibc='2.38'), dict(libc='glibc 2.39')),
+                ('Darwin', 'arm64', dict(minimum_macos='15.0'), dict(macos='15.1'))]:
+            directory = directory.rename(self.root / seed.RUNTIMES[arch])
+            manifest.update(host=dict(os=system, arch=arch, **floor), files=seed.inventory(self.root))
+            path.unlink()
+            path.write_text(json.dumps(manifest))
+            pin = seed.digest(path)
+            with patch.object(seed, 'host', return_value=dict(os=system, arch=arch, **host)) as current:
+                seed.verify(self.root, pin)
+                if system == 'Linux':
+                    current.assert_called_once_with(minimum=(2, 38))
+                    current.return_value['arch'] = 'x86_64'
+                else:
+                    current.return_value['macos'] = '14.9'
+                with self.assertRaisesRegex(ValueError, 'wrong seed host'):
+                    seed.verify(self.root, pin)
+
     def test_wrong_host(self):
         with patch.object(seed, 'host', return_value={'arch': 'aarch64'}), self.assertRaisesRegex(ValueError, 'host'):
             self.launch()

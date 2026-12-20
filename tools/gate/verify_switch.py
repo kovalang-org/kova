@@ -323,6 +323,45 @@ def require_switch(source, mode):
             'use --bootstrap-only for a development install')
 
 
+def arm64_compiler(root, out, target):
+    """Cold native fixpoint with only the public kit and the pinned Git dependency."""
+    pin = seed_build.PUBLIC[target].manifest
+    builder = seed_build.location(pin)
+    source = seed_build.sources(root / 'compiler')
+    shutil.copytree(root / 'compiler', out / 'compiler', ignore=shutil.ignore_patterns('kova-out'))
+    driver = builder / 'bin/kova'
+    products = {}
+    for name in 'ABC':
+        work = out / name
+        work.mkdir()
+        env = seed.environment(builder, pin, work)
+        seed.compiler_deps(root, env)
+        run(out, driver, 'build', '--no-cache', f'--out-dir={work}', 'compiler/cmd/kova', env=env)
+        driver = work / 'kova'
+        if name == 'A':
+            staged = work / 'identified'
+            run(out, driver, '--internal-finish-compiler', staged, env=env)
+            staged.replace(driver)
+        require(seed_build.sources(out / 'compiler') == source, 'changed compiler sources')
+        products[name] = digest(driver)
+    seed.verify(builder, pin)
+    print(f'builder: seed manifest={pin}', *(f'{k}={v}' for k, v in products.items()), flush=True)
+    require(products['B'] == products['C'], 'arm64 compiler fixpoint mismatch')
+    return driver
+
+
+def arm64_install(root, binary, prefix):
+    # Publish the checkout's native assets, never the seed's historical runtime.
+    source = prefix / seed.ASSETS
+    assets = binary.with_name('kova-runtime')
+    for name in sorted([*runtime_files(source), *STD_ASSETS, 'commit']):
+        path = assets / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / name, path)
+    bind_std(assets, std_inputs(root))
+    bind_driver(binary, assets)
+
+
 def bootstrap(root, out, source, *, mode, compare=False, cross=False, reference=False, queue_log=None,
               compiler_mode='development', threaded=False):
     """Keep all inputs fixed across the system-linked development builds."""

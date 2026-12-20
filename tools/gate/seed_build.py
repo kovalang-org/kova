@@ -6,6 +6,7 @@ import shutil
 import stat
 import sys
 import time
+from typing import NamedTuple
 
 from bootstrap import seed
 import shared_build
@@ -15,9 +16,25 @@ PIN = '7a8e70f805996fac15dbaece2c15d4f792f9dc803a1a6636695a7afa66ba5d75'
 PUBLIC_SOURCE = 'b448fdc29cb090ea7f1c90633049e7f186fb8fd4'
 PUBLIC_PIN = '7870d69a540aee2963beeb4f423d9a122d64df8f658e34952c09a82555a3722e'
 PUBLIC_ARCHIVE = '0f32cc312ebc3cb923e2a795c236fa668f9e075c5aac1444290b264df583819b'
-PUBLIC_URL = (f'https://github.com/kovalang-org/kova/releases/download/bootstrap-seed-linux-x86_64-{PUBLIC_SOURCE[:9]}/'
-              'kova-bootstrap-linux-x86_64.tar.gz')
+ARM_SOURCE = 'c5f88c653540b224552e1bd08ef7968a20376b11'
 STORE = shared_build.STORE.with_name(f'kova-native-{os.geteuid()}')
+
+
+class PublicSeed(NamedTuple):
+    source: str
+    manifest: str
+    archive: str
+
+
+PUBLIC = {
+    'linux-x86_64': PublicSeed(PUBLIC_SOURCE, PUBLIC_PIN, PUBLIC_ARCHIVE),
+    'linux-arm64': PublicSeed(ARM_SOURCE,
+                              '25b88f382b77261af4a7c9091d2000ff7a7d3c9257cbcc38835be49fe31cf86f',
+                              'f7a547a59b9ac9e09f3d316751204b49703c3d8762aa8d01f004f4441e93905e'),
+    'macos-arm64': PublicSeed(ARM_SOURCE,
+                              '86195c65eaff15d803d8740474a196f30a0e973d3364be6531e2aa800154d3f6',
+                              'f192a2310db9d0c847d694ecba1ba4336460dd5b0669d20a2f88ba337a2b3497'),
+}
 
 
 def location(pin=None):

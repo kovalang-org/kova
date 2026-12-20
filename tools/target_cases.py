@@ -581,6 +581,10 @@ NATIVE = {
 RATCHETS = {p.ratchet: p for native in NATIVE.values() for p in native.passes}
 
 
+def hosted_seed(target):
+    return os.environ.get('GITHUB_ACTIONS') == 'true' and host_target() == target
+
+
 def run_native(target, jobs=None, tls=False, selected=None, sampled=False):
     """On the target's machine, in its checkout, after remote_run.py built kova: build what the lane runs, run it,
     print the host, the case rows and the verdict of each other part. The exit status: 0 when every part but the
@@ -602,20 +606,28 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False):
         print(f'{TIMES}{target}: {name}: {time.monotonic() - wall:.0f} s wall, {children_cpu() - cpu:.0f} s CPU',
               flush=True)
 
-    with part('build'):
-        built = subprocess.run(['zig', 'build', 'install', 'kova-threads', 'cases-runner', '--summary', 'line'],
-                               cwd=ROOT)
-    if built.returncode:
-        return built.returncode
-    kova, zig = str(ROOT / 'zig-out/bin/kova'), shutil.which('zig') or 'zig'
-    identities = {}
-    for name in ('kova', 'kova-threads'):
-        path = Path(kova).with_name(name)
-        identities[path] = compiler(path, 'zig-target')
-        print(identities[path][1], flush=True)
-    # The case runner and the probes that run its cases need, on Linux, a cgroup v2 subtree of their own.
-    scope = DELEGATED
     with tempfile.TemporaryDirectory(prefix='kova-target-') as scratch:
+        with part('build'):
+            candidate = None
+            if hosted_seed(target):
+                import verify_switch
+                candidate = verify_switch.arm64_compiler(ROOT, Path(scratch).resolve(), target)
+            # The reference still supplies the platform runtime, probe fixtures and runner.
+            built = subprocess.run(['zig', 'build', 'install', 'kova-threads', 'cases-runner', '--summary', 'line'],
+                                   cwd=ROOT)
+            if built.returncode:
+                return built.returncode
+            if candidate:
+                verify_switch.arm64_install(ROOT, candidate, ROOT / 'zig-out')
+        reference = ROOT / 'zig-out/bin/kova'
+        kova, zig = str(candidate or reference), shutil.which('zig') or 'zig'
+        identities = {path: compiler(path, 'zig-target') for path in (reference, reference.with_name('kova-threads'))}
+        if candidate:
+            identities[candidate] = compiler(candidate, 'seed-target')
+        for _, line in identities.values():
+            print(line, flush=True)
+        # The Linux runner and probe children need a delegated cgroup v2 subtree.
+        scope = DELEGATED
         jobs = jobs or max(1, int((os.cpu_count() or 1) * native.share))
         ok = True
         if filtered:
@@ -649,20 +661,20 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False):
                 ok &= ran.returncode in (0, 1, 125)
         if probe_words or not filtered:
             with part('probes'):
-                ok &= native_probes(target, native, scope, kova, zig, Path(scratch), probe_words,
-                                    reference_sha256=identities[Path(kova)][0])
+                ok &= native_probes(target, native, scope, str(reference), zig, Path(scratch), probe_words,
+                                    reference_sha256=identities[reference][0])
         if not filtered:
             with part('difftest'):
                 ok &= subprocess.run([sys.executable, str(ROOT / 'tools/difftest.py'), kova,
                                       f'--seeds={DIFFTEST_SEEDS}', f'--output={Path(scratch) / "difftest"}'],
                                      cwd=ROOT).returncode == 0
-    if native.units and not filtered:
-        with part('units'):
-            ok &= native_units(target)
-    if tls:
-        with part('tls-suites'):
-            ok &= native_tls(target, native, kova)
-    verify_compilers(identities)
+        if native.units and not filtered:
+            with part('units'):
+                ok &= native_units(target)
+        if tls:
+            with part('tls-suites'):
+                ok &= native_tls(target, native, kova)
+        verify_compilers(identities)
     return int(not ok)
 
 

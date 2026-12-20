@@ -5,7 +5,7 @@ around tools/test.py, which plans, runs and judges it.
   tools/gate/workflow.py setup DIR      the host's packages (and on Linux its user manager); Zig and Go in DIR when needed;
                                         on another branch, its commit as main (in a GitHub Actions job only)
   tools/gate/workflow.py archive-setup DIR   host tools for archive cases (Zig only on macOS)
-  tools/gate/workflow.py seed FILE      verify and install a previously downloaded Linux x86-64 bootstrap seed
+  tools/gate/workflow.py seed FILE      verify and install a previously downloaded native bootstrap seed
   tools/gate/workflow.py zig DIR        Zig alone, as setup installs it (the release workflow's build)
   tools/gate/workflow.py report OUT     the job summary, and the artifact's files in OUT
   tools/gate/workflow.py status start|end   the job's commit status, on a whole run only
@@ -145,21 +145,25 @@ def restore_green(tier, green, sha):
 
 def install_seed(archive=None):
     import seed_build as builder
-    url = Path(archive).resolve().as_uri() if archive else builder.PUBLIC_URL
-    dest = Path.home() / '.local/share/kova/seeds' / builder.PUBLIC_PIN
+    target = host_target()
+    pin = builder.PUBLIC[target]
+    url = (Path(archive).resolve().as_uri() if archive else
+           f'https://github.com/kovalang-org/kova/releases/download/bootstrap-seed-{target}-{pin.source[:9]}/'
+           f'kova-bootstrap-{target}.tar.gz')
+    dest = Path.home() / '.local/share/kova/seeds' / pin.manifest
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
         staged = Path(temp) / 'seed'
-        if not fetch(url, builder.PUBLIC_ARCHIVE, staged):
+        if not fetch(url, pin.archive, staged):
             raise SystemExit(f'could not verify bootstrap seed: {url}')
-        manifest = builder.seed.verify(staged, builder.PUBLIC_PIN)
-        if manifest['source'] != builder.PUBLIC_SOURCE:
+        manifest = builder.seed.verify(staged, pin.manifest)
+        if manifest['source'] != pin.source:
             raise SystemExit('wrong bootstrap seed source')
         staged.rename(dest)
     print(f'bootstrap seed: {dest}')
     if not archive:  # Hosted setup only. Installing a local archive must stay offline.
         subprocess.run([sys.executable, '-I', '-S', ROOT / 'tools/bootstrap/seed.py', 'deps',
-                        dest, builder.PUBLIC_PIN], check=True)
+                        dest, pin.manifest], check=True)
 
 
 def setup(directory, *, archive=False):
@@ -195,7 +199,10 @@ def setup(directory, *, archive=False):
     if archive and host_target() in ('linux-x86_64', 'linux-arm64'):
         return install_go(directory)
     shard = os.environ.get('SHARD')
-    if host_target() == 'linux-x86_64' and (not shard or shard == 'bootstrap'):
+    target = host_target()
+    if not archive and target in ('linux-arm64', 'macos-arm64') and (not only or only == target):
+        install_seed()
+    elif target == 'linux-x86_64' and (not shard or shard == 'bootstrap'):
         from batch import development_roles
         if roles := development_roles(os.environ.get('TIER'), only):
             install_seed()

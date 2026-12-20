@@ -252,10 +252,17 @@ def verify(root, pin):
     path = root / 'manifest.json'
     require(not path.is_symlink() and digest(path) == pin, 'seed manifest digest mismatch')
     manifest = json.loads(path.read_text())
-    if manifest['host'] == {'os': 'Linux', 'arch': 'x86_64', 'minimum_glibc': '2.34'}:
-        # The portable builder pins an ABI, not the exact SDK used to produce it.
-        current = host(minimum=(2, 34))
-        require((current['os'], current['arch']) == ('Linux', 'x86_64'), 'wrong seed host: expected Linux x86-64')
+    # Public seeds pin the ABI rather than the SDK that produced them.
+    expected_host = manifest['host']
+    if 'minimum_glibc' in expected_host:
+        current = host(minimum=tuple(map(int, expected_host['minimum_glibc'].split('.'))))
+        require(current['os'] == 'Linux' and current['arch'] == expected_host['arch'],
+                f'wrong seed host: expected {expected_host}')
+    elif 'minimum_macos' in expected_host:
+        current = host()
+        require(current['os'] == 'Darwin' and current['arch'] == expected_host['arch'] and
+                tuple(map(int, current['macos'].split('.'))) >= tuple(map(int, expected_host['minimum_macos'].split('.'))),
+                f'wrong seed host: expected {expected_host}')
     else:
         require(host() == manifest['host'], f"wrong seed host: expected {manifest['host']}")
         expected_tools = manifest['tools'].copy()

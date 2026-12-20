@@ -471,6 +471,31 @@ class Native(unittest.TestCase):
         self.enterContext(patch.object(tc, 'compiler', return_value=('digest', 'compiler: zig-target')))
         self.enterContext(patch.object(tc, 'verify_compilers'))
 
+    def test_hosted_target_uses_the_fixpoint_for_cases_difftest_and_tls(self):
+        import verify_switch
+
+        candidate = Path('C/kova')
+        calls = []
+
+        def run(argv, **_):
+            calls.append(list(map(str, argv)))
+            for arg in argv:
+                if str(arg).startswith('--report='):
+                    Path(arg.split('=', 1)[1]).write_text('{}\n')
+            return unittest.mock.Mock(returncode=0)
+
+        with (patch.dict('os.environ', GITHUB_ACTIONS='true'), patch.object(tc, 'host_target', return_value='macos-arm64'),
+              patch.object(verify_switch, 'arm64_compiler', return_value=candidate) as build,
+              patch.object(verify_switch, 'arm64_install') as install, patch.object(tc.subprocess, 'run', run),
+              patch.object(tc, 'native_probes', return_value=True) as probes,
+              patch.object(tc, 'native_tls', return_value=True) as tls, patch('sys.stdout', io.StringIO())):
+            self.assertEqual(tc.run_native('macos-arm64', jobs=1, tls=True), 0)
+        build.assert_called_once()
+        install.assert_called_once_with(tc.ROOT, candidate, tc.ROOT / 'zig-out')
+        self.assertEqual(sum(str(candidate) in args for args in calls), len(tc.NATIVE['macos-arm64'].passes) + 1)
+        self.assertEqual(tls.call_args.args[-1], str(candidate))
+        self.assertEqual(probes.call_args.args[3], str(tc.ROOT / 'zig-out/bin/kova'))
+
     def test_a_filtered_run_passes_its_words_on_and_runs_no_difftest_or_unit_tests(self):
         argvs = []
 

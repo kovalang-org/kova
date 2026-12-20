@@ -98,9 +98,32 @@ class AsMain(unittest.TestCase):
 
 
 class Setup(unittest.TestCase):
+    def test_arm64_jobs_fetch_their_own_seed_and_keep_reference_fixtures(self):
+        import seed_build
+
+        def unpack(url, digest, dest):
+            dest.mkdir()
+            return True
+
+        for target in ('linux-arm64', 'macos-arm64'):
+            pin = seed_build.PUBLIC[target]
+            with (self.subTest(target=target), TemporaryDirectory() as tmp,
+                  patch.dict('os.environ', TIER='main', SHARD='', GREEN='', ONLY=target, USER='runner', HOME=tmp),
+                  patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value=target),
+                  patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
+                  patch.object(workflow, 'install_go'), patch.object(workflow, 'fetch', side_effect=unpack) as fetch,
+                  patch.object(seed_build.seed, 'verify', return_value={'source': pin.source}) as verify):
+                workflow.setup('/tools')
+                url, archive, dest = fetch.call_args.args
+                self.assertTrue(url.endswith(f'/bootstrap-seed-{target}-{pin.source[:9]}/kova-bootstrap-{target}.tar.gz'))
+                self.assertEqual(archive, pin.archive)
+                verify.assert_called_once_with(dest, pin.manifest)
+                zig.assert_called_once()
+
     def test_bad_offline_seed_is_rejected_before_unpacking(self):
         import seed_build
-        with TemporaryDirectory() as tmp, patch.dict('os.environ', HOME=tmp):
+        with (TemporaryDirectory() as tmp, patch.dict('os.environ', HOME=tmp),
+              patch.object(workflow, 'host_target', return_value='linux-x86_64')):
             archive = Path(tmp).resolve() / 'local.tar.gz'
             archive.write_bytes(b'not the pinned archive')
 
@@ -114,7 +137,26 @@ class Setup(unittest.TestCase):
                 workflow.install_seed(archive)
             self.assertFalse((Path(tmp) / '.local/share/kova/seeds' / seed_build.PUBLIC_PIN).exists())
 
-    def test_bootstrap_installs_only_the_seed(self):
+    @patch.object(workflow, 'host_target', lambda: 'linux-x86_64')
+    def test_only_online_setup_provisions_the_compiler_dependency(self):
+        import seed_build
+
+        def unpack(url, pin, dest):
+            dest.mkdir()
+            return True
+
+        for archive in (None, 'seed.tar.gz'):
+            with (self.subTest(archive=archive), TemporaryDirectory() as tmp, patch.dict('os.environ', HOME=tmp),
+                  patch.object(workflow, 'fetch', unpack), patch.object(seed_build.seed, 'verify',
+                  return_value={'source': seed_build.PUBLIC_SOURCE}), patch('subprocess.run') as run):
+                workflow.install_seed(archive)
+                if archive:
+                    run.assert_not_called()
+                else:
+                    dest = Path(tmp) / '.local/share/kova/seeds' / seed_build.PUBLIC_PIN
+                    self.assertEqual(run.call_args.args[0][-3:], ['deps', dest, seed_build.PUBLIC_PIN])
+
+    def test_bootstrap_installs_the_seed_without_zig(self):
         with (patch.dict('os.environ', TIER='main', SHARD='bootstrap', GREEN='', ONLY='', USER='runner'),
               patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
               patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
