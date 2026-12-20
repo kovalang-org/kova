@@ -102,7 +102,8 @@ pub fn (c: mut Engine)->project_signature(sig: EngineSignature) !BodyError {
     if decl.is_main || decl.misdeclared || decl.shape_error || decl.view_error {
         return c->unported("zig:tables.zig:Table.sigAt")
     }
-    var callee: Callee = own decl.callee
+    let owner_count: usize = decl.owner_type_params
+    var callee: Callee = decl.callee.clone()
     let owner: ?u32 = callee.owner
     if owner != null && c.input.types->demand(owner) == null {
         return BodyError.PrefixDamage
@@ -118,8 +119,8 @@ pub fn (c: mut Engine)->project_signature(sig: EngineSignature) !BodyError {
         return BodyError.PrefixDamage
     }
     // Installed callees carry only the function's own parameters.
-    if decl.owner_type_params != 0 {
-        callee.type_params = List<checked::Type>.from(callee.type_params[decl.owner_type_params..])
+    if owner_count != 0 {
+        callee.type_params = List<checked::Type>.from(callee.type_params[owner_count..])
     }
     let prefix: ?Prefix = c.input.types.installed()
     callee.image_access = prefix != null && prefix.live.len() == 0 && slot < c.input.written.start
@@ -355,8 +356,6 @@ struct EngineSigRun {
     rows: List<SignatureRow> = List<SignatureRow>.new(),
 }
 
-// Installed signatures are decoded into the scan's own run, not cached
-// through a shared pointer. An incomplete run never escapes the scan.
 // zig: checked.zig:Frozen.get
 fn (p: Prefix).engine_frozen_signature(slot: u32) SignatureRow!BodyError {
     let row: SignatureRow!RowError = p.signature_row(slot)
@@ -809,18 +808,18 @@ pub fn (c: mut Engine)->engine_find_builtin(t: checked::Type, name: String) ?u32
         try c->engine_reads_note(EngineReadKind.Sig, usize(slot))
         if c.builtin_indexes != null || slot >= c.input.written.start || i > cached {
             // Source, overrides and any suffix after a local slot are body-local.
-            let row: SignatureRow = try c.input.declaration_at(slot)
+            let row: SignatureRow = try c.input->declaration_at(slot)
             if row.builtin() == t {
                 try c->engine_reads_note(EngineReadKind.Sig, usize(slot))
-                if row.callee.short == name {
+                if c.input.loaded_declaration(slot).callee.short == name {
                     return slot
                 }
             }
             continue
         }
         if i == cached {
-            let row: SignatureRow = try c.input.declaration_at(slot)
-            let key = BuiltinKey{ type: row.builtin(), short: own row.callee.short }
+            let row: SignatureRow = try c.input->declaration_at(slot)
+            let key = BuiltinKey{ type: row.builtin(), short: row.callee.short.clone() }
             c.input.types.prefix_indexes[0].builtin_keys->push(own key)
         }
         if c.input.types.prefix_indexes[0].builtin_keys[i].type == t {
@@ -943,7 +942,7 @@ fn (c: mut Engine)->signature_slot(sig: EngineSignature) u32!BodyError {
 fn (c: mut Engine)->reader_signature(sig: EngineSignature) ?SignatureRow!BodyError {
     match sig {
         EngineSignature.ProjectedFunction => return null
-        _ => return try c->signature_declaration(sig)
+        _ => return (try c->signature_declaration(sig)).clone()
     }
 }
 
@@ -955,21 +954,46 @@ fn (c: mut Engine)->tracked_signature_slot(sig: EngineSignature) u32!BodyError {
 
 // Read by key without projecting a callable into the body cache.
 // zig: tables.zig:Table.sigAt
-fn (c: mut Engine)->engine_signature_row(sig: EngineSignature) SignatureRow!BodyError {
+fn (c: mut Engine)->engine_signature_row(sig: EngineSignature) SignatureRow!BodyError in c {
     let slot: u32 = try c->tracked_signature_slot(sig)
-    return try c.input.declaration_at(slot)
+    return try c.input->declaration_at(slot)
 }
 
 // storage: Unbound declaration row for a signature key.
-fn (c: mut Engine)->signature_declaration(sig: EngineSignature) SignatureRow!BodyError {
+fn (c: mut Engine)->signature_declaration(sig: EngineSignature) SignatureRow!BodyError in c {
     let slot: u32 = try c->signature_slot(sig)
-    return try c.input.declaration_at(slot)
+    return try c.input->declaration_at(slot)
 }
 
-fn (input: BodyInput).declaration_at(slot: u32) SignatureRow!BodyError {
-    let row: SignatureRow!RowError = input.sig_at(slot)
-    if row.error != null {
+fn (input: mut BodyInput)->declaration_at(slot: u32) SignatureRow!BodyError in input {
+    if slot >= input.written.start {
+        let row: ?SignatureRow = input.written_signature(slot)
+        if row == null {
+            return BodyError.PrefixDamage
+        }
+        return row
+    }
+    let existing: ?SignatureRow = input.types.prefix_signatures.get(slot)
+    if existing != null {
+        return existing
+    }
+    let prefix: ?Prefix = input.types.installed()
+    if prefix == null {
         return BodyError.PrefixDamage
+    }
+    let row: SignatureRow = try prefix.engine_frozen_signature(slot)
+    input.types.prefix_signatures->put(slot, own row)
+    return input.loaded_declaration(slot)
+}
+
+// Reborrow a previously validated slot after mutation, without recording another read.
+fn (input: BodyInput).loaded_declaration(slot: u32) SignatureRow in input {
+    if slot >= input.written.start {
+        return input.sigs[usize(slot - input.written.start)]
+    }
+    let row: ?SignatureRow = input.types.prefix_signatures.get(slot)
+    if row == null {
+        panic("lost signature")
     }
     return row
 }

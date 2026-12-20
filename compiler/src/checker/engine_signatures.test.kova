@@ -662,3 +662,52 @@ test "installed visibility scans do not project and follow projection rollback" 
     try reader->project_signature(private_key)
     testing::expect(!reader.table_callee(private_key).image_access)
 }
+
+fn declaration_reader() Engine {
+    var live = LivePrefix{ .. }
+    for i in 0..<33 {
+        var row: SignatureRow = dispatch_row(u32(i), 0, "read", SignatureKind.Declared, 1)
+        row.callee.owner = null
+        row.callee.access.src = SourceRef.Std{ index: 0 }
+        live.sigs->push(own row)
+    }
+    // The last row claims an owner parameter but has no type parameters.
+    live.sigs[32].owner_type_params = 1
+    var c: Engine = trial_engine()
+    c.input.types = TypeStore{ prefix: live.signature_image(), .. }
+    c.input.written = DeclarationRuns{ start: 33, end: 33, .. }
+    return c
+}
+
+test "a declaration slot can be reborrowed after growing the prefix table" {
+    var c: Engine = declaration_reader()
+    let slot: u32 = (try c.input->declaration_at(0)).callee.slot
+    testing::expect(c.input.types.prefix_signatures.len() == 1)
+    for i in 1..<32 {
+        try c.input->declaration_at(u32(i))
+    }
+    let first: SignatureRow = c.input.loaded_declaration(slot)
+    testing::expect(first.callee.slot == 0 && first.callee.short == "read")
+}
+
+test "a failed declaration decode never installs a row" {
+    var c: Engine = declaration_reader()
+    for _ in 0..<2 {
+        testing::expect(c.input->declaration_at(32).error != null)
+        testing::expect(c.input.types.prefix_signatures.len() == 0)
+    }
+}
+
+test "rollback keeps the declaration but a warm read still needs an audit scope" {
+    var c: Engine = declaration_reader()
+    let lookup: EngineSignature = c.signature_scan_key(0)
+    let before: EngineSnapshot = c->snapshot()
+    try c->project_signature(lookup)
+    testing::expect(c.input.qualified.len() == 1)
+    try c->rollback(before)
+    testing::expect(c.input.qualified.len() == 0 && c.input.types.prefix_signatures.len() == 1)
+    c.read_scope = 0
+    testing::expect((try c->signature_declaration(lookup)).callee.short == "read")
+    testing::expect(c->engine_signature_row(lookup).error != null)
+    testing::expect(c.refused == "zig:checked.zig:Reads.record")
+}

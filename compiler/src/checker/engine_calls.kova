@@ -357,11 +357,12 @@ pub fn (c: mut Engine)->engine_bound_by(
     if bound.count == 0 {
         return bound
     }
+    let row: SignatureRow = c.input.loaded_declaration(i)
     let written: ?checked::Type
     if on_value {
-        written = decl.callee.types.params[0].type
+        written = row.callee.types.params[0].type
     } else {
-        written = decl.owner_type
+        written = row.owner_type
         if written == null {
             return bound
         }
@@ -373,7 +374,8 @@ pub fn (c: mut Engine)->engine_bound_by(
     var inferred = List<?checked::Type>.from(
         c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
     )
-    try c->engine_unify(decl.callee.type_params, mut inferred, written, on)
+    let params: List<checked::Type> = c.input.loaded_declaration(i).callee.type_params.clone()
+    try c->engine_unify(params, mut inferred, written, on)
     for k, t in inferred {
         if t != null {
             c.rows.bounds->put(bound.start + u32(k), t)
@@ -4071,7 +4073,7 @@ pub fn (c: mut Engine)->engine_header_fix(a: checked::Type, iface: String) ?Stri
     if c.ctx.header == null || c.input.fact_key.test_ || c.ctx.anon {
         return null
     }
-    let sig: SignatureRow = try c->signature_declaration(EngineSignature.Current)
+    let sig: SignatureRow = (try c->signature_declaration(EngineSignature.Current)).clone()
     let owner: ?u32 = sig.attached_to()
     if owner == null {
         return null
@@ -4521,7 +4523,7 @@ pub fn (c: mut Engine)->engine_receiver_first(e: ast::ExprRef, m: u32) bool!Body
             if sig == null {
                 return false
             }
-            let row: SignatureRow = try c->engine_signature_row(sig)
+            let row: SignatureRow = (try c->engine_signature_row(sig)).clone()
             if row.callee.types.params.len() != call.args.len() + 1 {
                 return false
             }
@@ -4578,7 +4580,7 @@ fn (c: mut Engine)->engine_call_on_value(e: ast::ExprRef, sig: EngineSignature) 
     let call: ast::ExprKind = node.kind
     match call {
         ast::ExprKind.MethodCall => {
-            let row: SignatureRow = try c->signature_declaration(sig)
+            let row: SignatureRow = (try c->signature_declaration(sig)).clone()
             let name: String = call.name.text(c.src).clone()
             let types: ?ast::Ref<ast::TypeArgs> = call.type_args
             let written: String
@@ -5408,7 +5410,7 @@ fn (c: mut Engine)->engine_call_parameters(sig: EngineSignature) List<checked::T
     let slot: u32 = callee.slot
     if slot < c.input.written.start && callee.owner != null {
         let declaration: SignatureRow = try c->signature_declaration(sig)
-        return declaration.callee.type_params
+        return declaration.callee.type_params.clone()
     }
     return callee.type_params.clone()
 }
@@ -5436,15 +5438,13 @@ pub fn (c: mut Engine)->engine_value_call(
         }
         _ => return BodyError.WrongDeclaration
     }
-    let chosen: EngineChosen = try c->engine_chosen(e, written)
-    let i: u32 = chosen.slot
-    let decl: SignatureRow = chosen.decl
+    let i: u32 = try c->engine_chosen(e, written)
     // Selection validated this scan row. Arrow and shape still observe it separately.
     let taken: bool = try c.engine_twins_taken(e)
     if taken {
         try c->engine_reads_note(EngineReadKind.Sig, usize(i))
     }
-    let arrow: bool = (taken && decl.arrow()) || mark
+    let arrow: bool = (taken && c.input.loaded_declaration(i).arrow()) || mark
     try c->engine_reads_note(EngineReadKind.Sig, usize(i))
     let sig: EngineSignature = try c->signature_key(i)
     let s: ?Callee = c.signature_callee(sig)
@@ -5474,7 +5474,7 @@ pub fn (c: mut Engine)->engine_value_call(
     if !try c->engine_iterator_in_loop(e, at, sig, args) {
         return EngineResolvedMethod{ .. }
     }
-    if decl.fixed_by == "std::Cleanup" {
+    if c.input.loaded_declaration(i).fixed_by == "std::Cleanup" {
         for j in 0..<args.len() {
             let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
             try c->engine_arg_alone(a)
@@ -5507,7 +5507,7 @@ pub fn (c: mut Engine)->engine_value_call(
         )
         return EngineResolvedMethod{ .. }
     }
-    if arrow != writable && !decl.any_shape() {
+    if arrow != writable && !c.input.loaded_declaration(i).any_shape() {
         let x: String = c.engine_source(object)
         if writable || owned || !try c->engine_unmarked(e, sig) {
             if !writable && owned {
@@ -5576,7 +5576,9 @@ pub fn (c: mut Engine)->engine_value_call(
     let param = "`${current.types.params[0].name}`"
     let short: String = current.short.clone()
     let formal: checked::Type = current.types.params[0].type
-    let params: checked::Run<checked::Type> = c.out->add_types(decl.callee.type_params)
+    let params: checked::Run<checked::Type> = c.out->add_types(
+        c.input.loaded_declaration(i).callee.type_params,
+    )
     let want: checked::Type = (try c->engine_applied(params, bound, formal)) ?? checked::ERR
     let name: String = try c->engine_named(sig)
     let how = EngineHow{
@@ -5664,8 +5666,8 @@ pub fn (c: mut Engine)->engine_line_iface(t: checked::Type, name: String) ?u32!B
         let key: EngineSignature = c.signature_scan_key(i)
         let decl: SignatureRow = try c->signature_declaration(key)
         match decl.callee.kind {
-            SignatureKind.Dispatch => receivers->push(own decl)
-            SignatureKind.Required => statics->push(own decl)
+            SignatureKind.Dispatch => receivers->push(decl.clone())
+            SignatureKind.Required => statics->push(decl.clone())
             _ => {}
         }
     }
@@ -8232,7 +8234,12 @@ pub fn (c: mut Engine)->engine_literal_head(x: ast::ExprRef) ?EngineLiteralCalle
     if f == null {
         return null
     }
-    return try c->engine_literal_signature(f.sig, try c->engine_signature_row(f.sig), f.args, false)
+    return try c->engine_literal_signature(
+        f.sig,
+        (try c->engine_signature_row(f.sig)).clone(),
+        f.args,
+        false,
+    )
 }
 
 // zig: calls.zig:literalSignature
@@ -8512,7 +8519,7 @@ pub fn (c: mut Engine)->engine_may_scan_call(e: ast::ExprRef) bool!BodyError {
                     let sig = EngineSignature.Candidate{ slot: slot }
                     let f: ?EngineLiteralCallee = try c->engine_literal_signature(
                         sig,
-                        try c->engine_signature_row(sig),
+                        (try c->engine_signature_row(sig)).clone(),
                         call.args,
                         true,
                     )
@@ -8801,7 +8808,7 @@ pub fn (c: mut Engine)->engine_scan_literal_scoped(e: ast::ExprRef) bool!BodyErr
     }
     let head: ?EngineLiteralCallee = try c->engine_literal_signature(
         target.func,
-        try c->engine_signature_row(target.func),
+        (try c->engine_signature_row(target.func)).clone(),
         args,
         target.receiver != null,
     )
