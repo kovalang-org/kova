@@ -126,7 +126,7 @@ def validate(report, paths, lines, mode='check'):
             if any(case_files.target_skip(line) for line in case_files.needs(case) if line.startswith('targets:')):
                 targets.add(name)
             skipped = name in targets or (mode == 'check' and (case / 'internals.txt').is_file())
-            if not skipped and mode == 'checked-heap':
+            if not skipped and mode in ('checked-heap', 'sanitized-runtime'):
                 skipped = not case_snapshot.executable(case)
             row = rows[name]
             actions = row['timing']['actions']
@@ -159,7 +159,7 @@ def main():
     parser.add_argument('kova', type=Path)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--jobs', type=int, default=1)
-    parser.add_argument('--mode', required=True, choices=['check', 'ordinary', 'checked-heap', 'written-static'])
+    parser.add_argument('--mode', required=True, choices=['check', 'ordinary', 'checked-heap', 'sanitized-runtime', 'written-static'])
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--filter')
     args = parser.parse_args()
@@ -189,7 +189,7 @@ def main():
         details = []
         if args.mode != 'check':
             resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
-            shared = case_cache.warm(kova, cases if args.mode == 'ordinary' else (), Path(scratch))
+            shared = case_cache.warm(kova, cases, Path(scratch), args.mode)
 
         def run(case, work):
             if args.mode == 'check':

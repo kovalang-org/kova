@@ -5,7 +5,9 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+import case_cache
 import case_program as program
 import case_snapshot as snapshot
 import case_watch
@@ -110,6 +112,68 @@ esac
         self.expected.write_bytes(wanted.replace(b'\ntest: build\nexit: 0\n', b''))
         with self.assertRaisesRegex(ValueError, 'missing snapshot section'):
             run_cases.Case(compiler, self.case, self.root / 'bad', env, [], mode).run()
+
+    def test_sanitized_runtime_uses_only_the_program_warmup_and_its_own_snapshot(self):
+        mode = 'sanitized-runtime'
+        (self.case / 'host.c').touch()
+        (self.case / 'host.txt').write_text('--sanitize=thread\n')
+        (self.case / 'tests.txt').write_text('heap dev\n--sanitize=thread\n--target=linux-arm64\n--target=linux-x86_64\n')
+        (self.case / 'runs.txt').write_text('--sanitize main\n--internal-checked-heap main\nmain\n')
+        self.assertEqual(case_cache.warmups([self.case], mode), {(False, '--sanitize')})
+        (self.case / 'expected-epoll.txt').write_bytes(b'# epoll\nexit: 1\n')
+        override = self.case / 'expected-sanitized-runtime.txt'
+        override.write_bytes(b'# sanitized\n' + self.expected.read_bytes() + (
+            b'\ntest: heap dev\nexit: 0\n\ntest: --sanitize=thread\nexit: 0\n'
+            b'\ntest: --target=linux-arm64\nexit: 1\n\ntest: --target=linux-x86_64\nexit: 0\n'
+            b'\nrun: --sanitize main\nexit: 0\n\nrun: --internal-checked-heap main\nexit: 0\n'
+            b'\nrun: main\nexit: 0\n\nlibrary: foo\nhost:\nexit: 0\n'))
+        compiler = self.root / 'compiler'
+        compiler.write_text('''#!/bin/sh
+case "$*" in
+  'test --release --sanitize --fixes --internal-fix-times='*' main.kova') echo '1 test: 1 passed, 0 failed';;
+  'test --release --target=linux-arm64 main.kova') exit 1;;
+  'test --release --sanitize --target=linux-x86_64 main.kova') ;;
+  'run --release --sanitize --internal-report-run-fault main.kova') ;;
+  *) exit 9;;
+esac
+''')
+        compiler.chmod(0o700)
+        actions = []
+        run_cases.Case(compiler, self.case, self.root, {'TMPDIR': str(self.root)}, actions, mode).run()
+        keys = [('test_default', None), ('test_variant', '--target=linux-arm64'),
+                ('test_variant', '--target=linux-x86_64'), ('run', 'main')]
+        self.assertEqual([check_cases.action_key(a) for a in actions], keys)
+        self.assertEqual(list(run_cases.expected_actions(self.case, mode)), keys)
+        override.write_text('#   \nexit: 0\n')
+        with self.assertRaisesRegex(ValueError, 'needs a # reason'):
+            list(run_cases.expected_actions(self.case, mode))
+        override.unlink()
+        self.assertEqual(list(run_cases.expected_actions(self.case, mode)), keys[:-1])
+
+    def test_clean_run_rejects_sanitizer_reports_even_at_exit_zero(self):
+        (self.case / 'runs.txt').write_text('main\n')
+        self.expected.write_bytes(self.expected.read_bytes() + b'\nrun: main\nexit: 0\n')
+        passed = (0, b'1 test: 1 passed, 0 failed\n', b'')
+        for report, fault in (
+                (b'=====\n==42==ERROR: AddressSanitizer: heap-buffer-overflow on 0x1234\n', 'heap-buffer-overflow'),
+                (b'example.c:1:2: runtime error: signed integer overflow\n', 'signed integer overflow')):
+            with self.subTest(fault=fault), patch('case_program.command', side_effect=[passed, (0, b'', report)]):
+                with self.assertRaisesRegex(ValueError, fault):
+                    run_cases.Case('kova', self.case, self.root, {'TMPDIR': str(self.root)}, [], 'sanitized-runtime').run()
+
+    def test_sanitized_replay_requires_exact_injected_flag_and_order(self):
+        compiler = self.root / 'compiler'
+        compiler.write_text('''#!/bin/sh
+for flags in '--release --sanitize' '--release' '--release --sanitize=thread' '--sanitize --release'; do
+    echo "FAIL"
+    echo "    replay: $0 test $flags --name=x"
+done
+''')
+        compiler.chmod(0o700)
+        case = run_cases.Case(compiler, self.case, self.root, {}, [], 'sanitized-runtime')
+        _, out, _ = case.test('test', [], {})
+        self.assertEqual(out.count(b'<kova>'), 1)
+        self.assertIn(b'\n    replay: <kova> test --release --name=x\n', out)
 
     def test_shared_edit_copy_and_split_streams(self):
         (self.case / 'tests.txt').write_text('check --apply=all\ncheck\ndev\n')

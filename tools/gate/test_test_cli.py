@@ -738,12 +738,9 @@ class Fast(unittest.TestCase):
         for mode in t.SUPPLEMENTAL:
             with self.subTest(mode=mode):
                 planned, _ = steps(Diff(()), filters=['=hello'], only=mode, development=True)
-                if mode in ('written-static', 'checked-heap'):
-                    self.assertNotIn('build', planned)
-                    self.assertIn(t.CHECK_RUNNER, planned[mode].argv)
-                else:
-                    self.assertIn('cases-runner', planned['build'].argv)
-                    self.assertNotIn('install', planned['build'].argv)
+                self.assertNotIn('build', planned)
+                self.assertIn(t.CHECK_RUNNER, planned[mode].argv)
+                self.assertIn('--mode=' + mode, planned[mode].argv)
                 self.assertIn('<scratch>/bootstrap/dev/bin/kova', planned[mode].argv)
         planned, _ = steps(Diff(()), filters=['=other_target'], only='cases', development=True)
         self.assertIn('install', planned['build'].argv)

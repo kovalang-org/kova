@@ -174,7 +174,7 @@ ROUTES = (
     Route('arm64 case lane', r'(?:src/cases(?:/|\.zig)|tests/targets/|tools/target_cases\.py$)',
           fast=frozenset({'linux-arm64'}), hand=frozenset({'linux-arm64 corpus'})),
     # The case runner's own checks: its check mode over a sample of every subject too.
-    Route('case runner', r'src/cases(?:/|\.zig$)|tools/gate/(?:check_cases|run_cases|written_cases|case_cache|case_program|case_snapshot|case_files|case_watch)\.py$',
+    Route('case runner', r'src/cases(?:/|\.zig$)|tools/gate/(?:check_cases|run_cases|written_cases|case_cache|case_runtime|case_program|case_snapshot|case_files|case_watch)\.py$',
           fast=frozenset({'check sample'})),
     # Build the compiler, then test the edited modules (fast_plan's kova_steps).
     Route('compiler package', r'compiler/', fast=frozenset({'compiler-tests'})),
@@ -876,9 +876,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             targets[target] = sorted((touched | select(paths, filters)) & paths.keys())
     targets = {target: names for target, names in targets.items() if names != []}
     python_cases = python_check and not update
-    python_modes = {'written-static', 'checked-heap'} if python_cases else set()
-    zig_modes = set(supplemental) - python_modes
-    zig_runner = zig_check or targets or (scoped_paths and zig_modes) or (cases and not python_cases)
+    zig_runner = zig_check or targets or (cases and not python_cases)
     needs_build = scoped_paths if only in SUPPLEMENTAL else (
         cases or targets or 'api' in extra or zig_check or wants_fuzz)
     if only == 'std-check':
@@ -1066,7 +1064,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             if mode in HOST_PASSES:
                 host_pass(mode, why, HOST_PASSES[mode], scoped_dir, sorted(scoped_paths), report, prepare=stage)
                 continue
-            if mode in python_modes:
+            if python_cases:
                 import check_cases
                 runner = [sys.executable, '-B', CHECK_RUNNER]
                 validate = partial(check_cases.validate, report, scoped_paths, mode=mode)

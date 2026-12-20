@@ -54,10 +54,9 @@ def share_cache(case, tmp, shared):
     link(tmp, shared)
 
 
-def warm(kova, cases, tmp):
-    shared = generation(tmp / 'shared')
-    for name in SHARED:
-        (shared / name).mkdir(exist_ok=True, parents=True)
+def warmups(cases, mode):
+    if mode != 'ordinary':
+        return {(False, '--sanitize')} if cases and mode == 'sanitized-runtime' else set()
     wanted = set()
     for case in cases:
         for file in ('tests.txt', 'runs.txt', 'host.txt'):
@@ -68,6 +67,14 @@ def warm(kova, cases, tmp):
             for line in lines(case / file):
                 if not line.lstrip().startswith('#'):
                     wanted.update((file == 'host.txt', flag) for flag in SANITIZERS.intersection(line.split(' ')))
+    return wanted
+
+
+def warm(kova, cases, tmp, mode):
+    shared = generation(tmp / 'shared')
+    for name in SHARED:
+        (shared / name).mkdir(exist_ok=True, parents=True)
+    wanted = warmups(cases, mode)
     if not wanted:
         return shared
     link(tmp, shared)

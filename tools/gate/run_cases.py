@@ -14,6 +14,7 @@ import case_cache
 import case_files
 import case_program as program
 from case_program import lines, words, plain, variable, status
+from case_runtime import HEAP, SANITIZE, injected, leaves
 import case_snapshot as snapshot
 
 
@@ -30,15 +31,6 @@ def copy_case(case, dest):
 
 def quoted(arg):
     return arg if re.fullmatch(r'[a-zA-Z0-9._/:=-]+', arg) else "'" + arg.replace("'", "'\\''") + "'"
-
-
-HEAP = '--internal-checked-heap'
-
-
-def leaves(mode, kind, flags):
-    """The heap pass repeats explicit heap actions, but not other runtimes or front-end work."""
-    return mode == 'checked-heap' and (kind in ('build', 'check') or (
-        HEAP not in flags and any(flag.startswith('--sanitize') for flag in flags)))
 
 
 def variant(line):
@@ -75,7 +67,7 @@ def expected_actions(case, mode):
         kind, flags, _, _ = variant(line)
         if not leaves(mode, kind, flags):
             yield kind if kind in ('build', 'check') else 'test_variant', line
-    if case_files.default_section(case).rpartition(b'\n')[2] == b'exit: 0':
+    if case_files.default_section(case, mode).rpartition(b'\n')[2] == b'exit: 0':
         for line in lines(case / 'runs.txt'):
             if not leaves(mode, 'run', program.run_args(line)[0]):
                 yield 'run', line
@@ -123,7 +115,7 @@ class Case:
                                   cpu_us=round(1e6 * (end.ru_utime + end.ru_stime - cpu.ru_utime - cpu.ru_stime)))
 
     def runtime(self, flags):
-        return [HEAP] if self.mode == 'checked-heap' and HEAP not in flags else []
+        return injected(self.mode, flags)
 
     def release(self, flags):
         return [] if self.dev or '--release' in flags else ['--release']
@@ -157,7 +149,8 @@ class Case:
         if kind == 'check':
             return program.command([self.kova, 'check', *self.release([]), *flags, *target], self.copy, env)
         release = [] if kind == 'dev' else self.release(flags)
-        argv = [self.kova, 'test', *release, *self.runtime(flags), *self.internals, *flags, *target]
+        runtime = self.runtime(flags)
+        argv = [self.kova, 'test', *release, *runtime, *self.internals, *flags, *target]
         times = self.work / f'fix-{len(self.actions)}'
         if '--fixes' in flags:
             argv.insert(-1, f'--internal-fix-times={times}')
@@ -167,7 +160,10 @@ class Case:
         self.reject_blocked('test', code, err)
         mode = ' --release' if '--release' in argv else ''
         prefix = '\n    replay: '
-        out = out.replace(f'{prefix}{quoted(str(self.kova))} test{mode} '.encode(), f'{prefix}<kova> test{mode} '.encode())
+        # A replay names the injected sanitizer, but not the internal heap flag.
+        extra = ' ' + SANITIZE if SANITIZE in runtime else ''
+        launcher = f'{prefix}{quoted(str(self.kova))} test{mode}{extra} '
+        out = out.replace(launcher.encode(), f'{prefix}<kova> test{mode} '.encode())
         return code, out, err
 
     def docs(self):
@@ -242,7 +238,7 @@ class Case:
                 yield line
 
     def run(self):
-        wanted = case_files.snapshot(self.case)
+        wanted = case_files.snapshot(self.case, self.mode)
         ordinary = self.mode == 'ordinary'
         if not ordinary:
             wanted = snapshot.runtime_snapshot(wanted)

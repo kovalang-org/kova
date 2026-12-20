@@ -138,16 +138,22 @@ def environment(case, tmp, cc):
                 GIT_CONFIG_VALUE_0='https://git.example/', GIT_CONFIG_VALUE_1='file://git.example/')
 
 
-def snapshot(case):
+def snapshot(case, mode='ordinary'):
     text = (case / 'expected.txt').read_bytes()
-    override = case / 'expected-epoll.txt'
-    if override.is_file():
+    overrides = ['expected-epoll.txt']
+    if mode == 'sanitized-runtime':
+        overrides.insert(0, 'expected-sanitized-runtime.txt')
+    for name in overrides:
+        override = case / name
+        if not override.is_file():
+            continue
         reason, newline, text = override.read_bytes().partition(b'\n')
         if not newline or not reason.startswith(b'# ') or not reason[2:].strip():
             raise ValueError(f'{override.name} needs a # reason')
+        break
     return text
 
 
-def default_section(case):
-    text = snapshot(case)
+def default_section(case, mode='ordinary'):
+    text = snapshot(case, mode)
     return re.split(rb'\n(?:test: |run: |library: |format: |doc:\n)', text, maxsplit=1)[0].rstrip(b'\n')
