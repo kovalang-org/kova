@@ -168,7 +168,8 @@ class Matrix(unittest.TestCase):
         self.assertEqual(parts[0].split(', '), list(batch.PREPARE_SHARDS))
         self.assertIn(f"for name in {' '.join(batch.PREPARE_SHARDS)}; do", text)
         self.assertCountEqual(', '.join(parts).split(', '), batch.SHARDS)
-        self.assertIn('needs: prepare', text)
+        self.assertIn('needs: [prepare, darwin]', text)
+        self.assertIn('DARWIN_MANIFEST: ${{ needs.darwin.outputs.manifest }}', text)
         for shard in batch.SHARDS:
             with patch.dict('os.environ', SHARD=shard, SPLIT='true'):
                 rows = commit_statuses(True, tier='main', platform='linux-x86_64', result='pass')

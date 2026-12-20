@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import verify_switch
+import build_darwin
 import native_assets
 import seed_build
 from bootstrap import release_seed, seed
@@ -99,18 +100,16 @@ class NativeBuild(unittest.TestCase):
         self.enterContext(patch.object(verify_switch, 'run', self.run_command))
         (self.root / 'ld').symlink_to('/bin/sh')
         self.enterContext(patch.dict(os.environ, KOVA_SELFHOST_CHECKER='', KOVA_TOOL_LINKER_DIR=str(self.root)))
-        self.enterContext(patch.object(verify_switch, 'native_assets')).install = self.install
+        self.enterContext(patch.object(verify_switch, 'native_assets', wraps=native_assets)).install = self.install
         self.drivers = []
         self.product = 'A'
         self.deterministic = True
 
     def reference_assets(self, reference):
-        mac = reference / seed.RUNTIMES['arm64']
-        mac.mkdir(parents=True)
-        for name in ('libkova-std.a', 'libkova-runtime-dev-threads.a', 'libkova-runtime-release-threads.a'):
-            (mac / name).write_text('Darwin')
+        # The recording compiler need not supply any Darwin inputs.
+        (reference / seed.MUSL).mkdir(parents=True, exist_ok=True)
+        (reference / seed.MUSL / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + b'x' * 32)
         self.assets(reference / seed.ASSETS)
-        (mac / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + b'x' * 32)
         (reference / seed.ASSETS / 'std-prefix.image').write_text('wrong producer')
 
     def run_command(self, cwd, *args, **options):
@@ -123,10 +122,8 @@ class NativeBuild(unittest.TestCase):
         elif cwd == self.root:  # current runtime, not the seed runtime
             self.assertNotIn('KOVA_TOOL_LINKER_DIR', options['env'])
             prefix = args[args.index('--into') + 1]
-            (prefix / seed.MUSL).mkdir(parents=True)
-            (prefix / seed.MUSL / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + b'x' * 32)
-            (prefix / 'bin/kova').write_text('reference')
             self.reference_assets(prefix)
+            (prefix / 'bin/kova').write_text('reference')
         elif '--internal-finish-compiler' in args:
             self.assertEqual(args[-3].read_text(), 'unfilled')
             args[-1].write_text(self.product)
@@ -296,7 +293,70 @@ class NativeBuild(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'damaged'):
             install('mixed')
 
-    def test_transfer_uses_bootstrap_assets_and_only_the_darwin_archives_from_zig(self):
+    def darwin_bundle(self):
+        (self.root / 'lib/std/kova.toml').write_text('')
+        bundle = self.root / 'darwin'
+        bundle.mkdir()
+        for name in build_darwin.ARCHIVES:
+            (bundle / name).write_text('native ' + name)
+        record = dict(recipe=seed.digest(Path(build_darwin.__file__)), sources=build_darwin.inputs(self.root),
+                      host='macos-arm64', sdk='15', sdk_build='test', clang='clang',
+                      flags={'common': ['-O2']}, tools={'clang': 'cc', 'libtool': 'ar'},
+                      archives={n: seed.digest(bundle / n) for n in build_darwin.ARCHIVES})
+        manifest = bundle / 'manifest.json'
+        manifest.write_text(json.dumps(record))
+        self.enterContext(patch.dict(os.environ, GITHUB_ACTIONS='true', RUNNER_TEMP=str(self.root),
+                                     DARWIN_MANIFEST=seed.digest(manifest)))
+        return bundle
+
+    def test_darwin_cache_hit_needs_no_mac_but_a_one_byte_edit_misses(self):
+        bundle = self.darwin_bundle()
+        self.enterContext(patch.dict(os.environ, GITHUB_ACTIONS='', KOVA_REMOTE_HOST=''))
+        self.enterContext(patch.object(native_assets.shared_build, 'STORE', self.store))
+
+        def produce(root, dest, metadata):
+            self.assertEqual(metadata['sources'], build_darwin.inputs(root))
+            native_assets.shared_build.materialize(bundle, dest, root)
+
+        with patch.object(native_assets, 'remote_darwin', produce):
+            first, stamp = native_assets.darwin(self.root, self.root / 'first')
+        cached, repeated = native_assets.darwin(self.root, self.root / 'cached')
+        self.assertEqual(stamp, repeated)
+        self.assertEqual(seed.inventory(first), seed.inventory(cached))
+        (self.root / 'lib/runtime/object.c').write_text('originaL')
+        with self.assertRaisesRegex(verify_switch.NotRun, 'KOVA_REMOTE_HOST'):
+            native_assets.darwin(self.root, self.root / 'changed')
+
+    def test_darwin_install_requires_the_toolchain_identity(self):
+        bundle = self.darwin_bundle()
+        manifest = bundle / 'manifest.json'
+        record = json.loads(manifest.read_bytes())
+        del record['tools']['libtool']
+        manifest.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, 'build identity'):
+            build_darwin.install(self.root, self.root / 'target', bundle, seed.digest(manifest))
+
+    def test_darwin_install_refuses_stale_sources_and_mixed_or_missing_archives(self):
+        bundle = self.darwin_bundle()
+        expected = seed.digest(bundle / 'manifest.json')
+        dest = self.root / 'target'
+        with self.assertRaisesRegex(ValueError, 'manifest SHA'):
+            build_darwin.install(self.root, dest, bundle, 'wrong')
+        src = self.root / 'lib/runtime/object.c'
+        src.write_text('originaL')
+        with self.assertRaisesRegex(ValueError, 'inputs changed'):
+            build_darwin.install(self.root, dest, bundle, expected)
+        src.write_text('original')
+        archive = bundle / build_darwin.ARCHIVES[-1]
+        archive.write_text('wrong')
+        with self.assertRaisesRegex(ValueError, 'archive SHA'):
+            build_darwin.install(self.root, dest, bundle, expected)
+        archive.unlink()
+        with self.assertRaisesRegex(ValueError, 'missing Darwin'):
+            build_darwin.install(self.root, self.root / 'other', bundle, expected)
+
+    def test_transfer_uses_bootstrap_assets_and_native_darwin_archives(self):
+        self.darwin_bundle()
         producer, consumer = self.root / 'producer', self.root / 'consumer'
         with patch.object(seed_build, 'PUBLIC_PIN', seed_build.PIN):
             _, original = self.request('producer', 'hosted')
@@ -319,6 +379,8 @@ class NativeBuild(unittest.TestCase):
 
         with patch.object(verify_switch, 'run', wraps=self.run_command) as run:
             moved, env = verify_switch.import_install(self.root, consumer, 'commit')
+        mac = consumer / 'dev' / seed.RUNTIMES['arm64']
+        self.assertEqual((mac / 'libkova-std.a').read_text(), 'native libkova-std.a')
         self.assertEqual(run.call_args.args[1], consumer / 'linux/runtime_index')
         self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], original['KOVA_SELFHOST_RUNTIME_ID'])
         self.assertEqual(env['KOVA_SELFHOST_RUNTIME_BIN'], str(moved.parent))
@@ -328,6 +390,7 @@ class NativeBuild(unittest.TestCase):
             verify_switch.import_install(self.root, consumer, 'commit')
 
     def test_unsharded_and_persistent_installs_keep_native_assets_beside_the_selected_compiler(self):
+        self.darwin_bundle()
         with patch.object(seed_build, 'PUBLIC_PIN', seed_build.PIN):
             for mode in ('hosted', 'main', 'install'):
                 with self.subTest(mode=mode):
@@ -338,7 +401,10 @@ class NativeBuild(unittest.TestCase):
                     self.assertTrue(prefix.samefile(env['KOVA_SELFHOST_STD_PREFIX']))
                     self.assertEqual(prefix.read_text(), 'generated')
                     oracle = self.root / mode / 'zig-reference' / seed.ASSETS
-                    self.assertEqual((oracle / 'std-prefix.image').read_text(), 'wrong producer')
+                    if mode == 'install':
+                        self.assertFalse(oracle.exists())
+                    else:
+                        self.assertEqual((oracle / 'std-prefix.image').read_text(), 'wrong producer')
 
     def test_hosted_uses_the_public_seed_and_native_assets_and_shares_c(self):
         with patch.object(seed_build, 'PUBLIC_PIN', seed_build.PIN), patch.object(seed_build, 'PIN', 'local'):

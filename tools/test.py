@@ -412,6 +412,7 @@ from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, case_rows, 
 from verdicts import DIFFTEST, SUMMARY, UNITS, build as build_verdict, cases as case_verdict, excerpt, require, target_skips  # noqa: E402
 import cread  # noqa: E402
 import verify_switch  # noqa: E402
+import native_assets  # noqa: E402
 import seed_build  # noqa: E402
 import batch  # noqa: E402
 import shared_build  # noqa: E402
@@ -671,6 +672,25 @@ def routable_probe(name):
     return True
 
 
+def darwin_case(path):
+    # Keep checks and expected build refusals on Linux even without a Mac.
+    import case_program
+    import case_snapshot
+    for file in ('tests.txt', 'runs.txt'):
+        for line in case_program.lines(path / file):
+            if '--target=macos-arm64' not in line:
+                continue
+            if file == 'runs.txt':
+                return True
+            if 'build' not in case_program.words(line):
+                continue
+            sections = case_snapshot.sections((path / 'expected.txt').read_bytes())
+            if not any(section.startswith(f'\ntest: {line}\n'.encode()) and
+                       re.search(rb'\nexit: [1-9]\d*\s*$', section) for section in sections):
+                return True
+    return False
+
+
 def fast_compiler(modules, cases):
     # Estimate routing.run_tests before we have a compiler to list tests. Missing
     # module tests mean a whole-package run. Never narrow the actual selection.
@@ -687,7 +707,7 @@ def fast_compiler(modules, cases):
 
 
 def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snapshot_checks=False, update=False,
-              cold=False, receipt_drivers=(), development=False, compiler_mode=None):
+              cold=False, receipt_drivers=(), development=False, compiler_mode=None, no_darwin=None):
     """The steps `fast` runs for `changed`, and the routes behind them; `cold` runs compiler/'s tests without the
     pass cache."""
     routes = matches(changed)
@@ -885,19 +905,28 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     release = reference and not any(shared_build.is_input(path) for path in changed.paths)
     c_table = selected('c-table-parity')
     seam = selected('seam-fixtures')
-    # Only Darwin actions need C archives beyond the two installed Linux kits.
-    # The check pass only runs the default front-end command, not these actions.
-    cross_cases = False
+    cross_probes = set(probes) & {'cli-build-outputs', 'static-macho-zero-fill'}
+    if dev and no_darwin and cross_probes:
+        notes.append(f'not run: probes {", ".join(sorted(cross_probes))}: {no_darwin}')
+        probes = sorted(set(probes) - cross_probes)
+    # The two cross-link probes use the development compiler alone.
+    probe_fixture = dev and bool(set(probes) - cross_probes)
+    cross_cases = set()
     case_count = len(scoped_paths) * len(supplemental)
-    if dev and (ordinary_cases or scoped_paths):
+    if dev and ordinary_cases:
+        # Supplemental passes leave explicit cross builds to the ordinary pass.
         paths = case_paths(ROOT)
-        selected_cases = select(paths, cases) if ordinary_cases else scoped_paths
-        if ordinary_cases:
-            case_count += len(selected_cases)
-        cross_cases = any(b'macos-arm64' in actions.read_bytes() for name in selected_cases
-                          for actions in (paths[name] / 'tests.txt', paths[name] / 'runs.txt') if actions.is_file())
-    target_compiler = str(scratch / 'bootstrap/target/bin/kova') if dev else native
+        selected_cases = select(paths, cases)
+        cross_cases = {name for name in selected_cases if darwin_case(paths[name])}
+        if no_darwin and cross_cases:
+            notes.append(f'not run: cases {", ".join(sorted(cross_cases))}: {no_darwin}')
+            selected_cases = set(selected_cases) - cross_cases
+            ordinary_cases = bool(selected_cases)
+            cases = ['=' + name for name in sorted(selected_cases)]
+        case_count += len(selected_cases)
+    target_compiler = str(scratch / 'bootstrap/target/bin/kova') if dev and not no_darwin else native
     case_compiler = target_compiler if cross_cases else native
+    probe_compiler = target_compiler if cross_probes else native
     # Only selected actions consume the plain install. ReleaseFast has its own
     # compiler and runner; an explicit ratchet candidate still needs both here.
     health = only is None and 'build' in extra
@@ -905,13 +934,13 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
               (not python_check and (ordinary_cases or scoped_paths or targets)))
     host_compiler = not dev and (c_table or wants_fuzz or selected('api') or wants_std)
     install = (runner or host_compiler or (reference and not release) or core_sections or wants_cli or seam
-               or cross_cases or (dev and probes))
+               or probe_fixture)
     tools = ['install'] if install else []
     if runner:
         tools.append('cases-runner')
     if c_table:
         tools.append('c-table-fixture')
-    if dev and probes:
+    if probe_fixture:
         tools.append('kova-threads')
     if tools:
         why = 'kova' + (' and the case runner' if runner else '') + ' for the checks below'
@@ -1062,7 +1091,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             else:
                 runner = ['zig-out/bin/cases']
                 validate = partial(supplemental_verdict, mode, report, scoped_paths)
-            add(mode, why, [*queued('cases'), *runner, case_compiler, str(scoped_dir),
+            add(mode, why, [*queued('cases'), *runner, native, str(scoped_dir),
                            f'--mode={mode}', f'--jobs={CASE_JOBS}', f'--report={report}'],
                 prepare=stage, validate=validate)
     for target, names in targets.items():
@@ -1133,7 +1162,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
              '--out', str(scratch / 'value-fuzz')], passing=(0, 2))
     if probes and dev:
         add('probes', 'probes: ' + ', '.join(probes),
-            [*heavy, sys.executable, '-B', 'tests/probes/run.py', target_compiler, shutil.which('zig') or 'zig',
+            [*heavy, sys.executable, '-B', 'tests/probes/run.py', probe_compiler,
+             *([shutil.which('zig') or 'zig'] if probe_fixture else []),
              '--filter=' + ','.join(probes), '--tier=full'])
     elif probes and X86_LINUX:
         add('probes', 'probes: ' + ', '.join(probes),
@@ -1170,11 +1200,11 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             after=() if python_check else ('build',))
     if only in SUPPLEMENTAL and not scoped_paths:
         notes.append('no executable cases routed; rerun this command with --filter=CASE')
-    if only == 'cases' and not cases:
+    if only == 'cases' and not cases and not cross_cases:
         notes.append('no cases: none changed or routed; rerun this command with --filter=CASE')
     elif 'units' in extra and not cases and only is None:
         notes.append('no cases routed: rerun this command with --filter=CASE')
-    if only == 'probes' and not probes:
+    if only == 'probes' and not probes and not cross_probes:
         notes.append('no native probes routed: no remaining probe has changed files')
     if only == 'core' and not core_sections:
         notes.append('no core sections routed by changed paths')
@@ -1515,7 +1545,8 @@ def needs_bootstrap(steps):
     return X86_LINUX and any(step.name in NATIVE_STEPS for step in steps)
 
 
-def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, verbose, index_env, update, compiler_mode):
+def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, verbose, index_env, update,
+              compiler_mode, darwin=None):
     """Each step as soon as the steps it comes after have passed, the others alongside; the first red
     stops the rest, which count as not run."""
     if verbose:
@@ -1552,15 +1583,16 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
             target_binary.parent.mkdir(parents=True)
             target_binary.hardlink_to(binary)
             batch.link_reference_tools(target_binary, ROOT / 'zig-out')
-            if not any(step.name == 'build' for step in steps) or any('build' not in step.after for step in cross):
-                raise ValueError('target compiler requires a completed target install')
+            target_env = verify_switch.cross_install(ROOT, out / 'reference', out / 'target', darwin)
+            target_digest = verify_switch.assets(target_binary)
+            notes.append(f'target runtime={target_env["KOVA_SELFHOST_RUNTIME_ID"]} assets={target_digest}')
         if worktree_tree(scratch)[0] != source:
             raise ValueError('source changed during compiler bootstrap')
         if any(step.name == 'build' for step in steps):
             batch.link_reference_tools(binary, ROOT / 'zig-out')
         for step in steps:
             if step.name in NATIVE_STEPS or step.name == 'command-ratchet':
-                step.env = (step.env or {}) | env
+                step.env = (step.env or {}) | (target_env if step in cross else env)
         notes.append((out / 'builder.txt').read_text().strip())
         notes.append((out / 'compiler.txt').read_text().strip() + f' runtime={env["KOVA_SELFHOST_RUNTIME_ID"]} assets={assets}')
     if SHARED_HOST:
@@ -1586,12 +1618,6 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
                     if row is None or (failed is not None and not row.ok):
                         continue
                     rows[step.name] = row
-                    if bootstrap and cross and step.name == 'build' and row.ok:
-                        target_env = verify_switch.cross_install(ROOT, out / 'reference', ROOT / 'zig-out', out / 'target')
-                        target_digest = verify_switch.assets(target_binary)
-                        for consumer in cross:
-                            consumer.env = (consumer.env or {}) | target_env
-                        notes.append(f'target runtime={target_env["KOVA_SELFHOST_RUNTIME_ID"]} assets={target_digest}')
                     if not row.ok:
                         failed = row
                         commands.stop()
@@ -1732,6 +1758,15 @@ def fast(args):
             changed, scratch=Path('<scratch>') if args.dry_run else scratch, **plan)
         # A cached verdict cannot attest to the actual builder, runtime or external ratchet candidate.
         cacheable = not (args.update or plan['only'] == 'command-ratchet' or needs_bootstrap(steps))
+        darwin = None
+        if not args.dry_run and any(str(scratch / 'bootstrap/target/bin/kova') in (step.argv or ()) for step in steps):
+            try:
+                darwin = native_assets.darwin(ROOT, scratch)
+            except verify_switch.NotRun as exc:
+                routes, steps, notes, compiler_mode = fast_plan(changed, scratch=scratch, no_darwin=exc, **plan)
+                if not steps:
+                    print(*notes, sep='\n')
+                    return 0
         if not args.dry_run and cacheable:
             key = hashlib.sha256(json.dumps([tree, base, plan['filters'], plan['only'], *drivers]).encode()).hexdigest()
             receipt = receipt_root() / 'fast' / key
@@ -1747,7 +1782,7 @@ def fast(args):
             return dry_run('fast', changed, routes, steps, notes, compiler_mode, verbose=args.verbose)
         result = run_steps('fast', changed, routes, steps, notes, scratch,
                            verbose=args.verbose, index_env=env, source=tree, start=start, update=args.update,
-                           compiler_mode=compiler_mode)
+                           compiler_mode=compiler_mode, darwin=darwin)
         if result is None:
             keep_logs = True
             return 1

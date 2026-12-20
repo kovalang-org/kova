@@ -13,11 +13,22 @@ enum Slot {
         value: Value,
         weak: bool,
     },
+    Common {
+        index: u32,
+    },
     Lazy {
         archive: u32,
         member: u64,
     },
     Needed,
+}
+
+// A tentative definition reserves the largest size at the strictest
+// alignment, which need not have come from the same object.
+struct Common {
+    at: SymbolRef,
+    size: u64,
+    alignment_log: u8,
 }
 
 // An archive member: the archive's place in the link's list and the
@@ -43,6 +54,7 @@ pub struct Bound {
     discard_flags: List<bool> = List<bool>.new(),
     symbol_names: List<u32> = List<u32>.new(),
     pub names: Names = Names{ .. },
+    commons: List<Common> = List<Common>.new(),
     slots: List<Slot> = List<Slot>.new(),
     // The archive members loaded, in order: the objects after the direct ones.
     pub pulled: List<Candidate> = List<Candidate>.new(),
@@ -68,6 +80,7 @@ pub fn (b: Bound).definition(name: u32) ?Value {
     let slot: Slot = b.slots[usize(name)]
     match slot {
         Slot.Defined => return slot.value
+        Slot.Common => return Value.Section{ at: b.commons[usize(slot.index)].at }
         _ => return null
     }
 }
@@ -153,6 +166,27 @@ fn (s: mut Binder)->intern(scope: []u8, spelling: []u8) u32 {
         s.b.slots->push(Slot.Empty)
     }
     return id
+}
+
+fn (s: mut Binder)->common(name: u32, candidate: Common) {
+    let slot: Slot = s.b.slots[usize(name)]
+    match slot {
+        Slot.Defined => return
+        Slot.Common => {
+            let c: mut Common = mut s.b.commons[usize(slot.index)]
+            if candidate.size > c.size {
+                c.size = candidate.size
+                c.at = candidate.at
+            }
+            if candidate.alignment_log > c.alignment_log {
+                c.alignment_log = candidate.alignment_log
+            }
+        }
+        _ => {
+            s.b.slots[usize(name)] = Slot.Common{ index: u32(s.b.commons.len()) }
+            s.b.commons->push(candidate)
+        }
+    }
 }
 
 fn (s: mut Binder)->define(name: u32, value: Value, weak: bool) !LinkError {
@@ -244,7 +278,16 @@ fn (s: mut Binder)->append(l: Link, o: ObjectRef) !LinkError {
                 if range == null {
                     continue
                 }
-                value = Value.Section{ at: SymbolRef{ object: fi, symbol: u32(si) } }
+                let at = SymbolRef{ object: fi, symbol: u32(si) }
+                if prop.common {
+                    let section: image::Section = sections[usize(range.section)]
+                    s->common(
+                        name,
+                        Common{ at: at, size: range.size, alignment_log: section.alignment_log },
+                    )
+                    continue
+                }
+                value = Value.Section{ at: at }
             }
         }
         try s->define(name, value, prop.weak)

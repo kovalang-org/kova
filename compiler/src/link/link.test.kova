@@ -396,7 +396,7 @@ fn object_source(
     group: ?String,
 ) Source!image::WireError {
     var packet = image::Packet<image::Image>.new(image::Image.new())
-    let code: image::Span = try packet->append_bytes([u8(0), 0, 0, 0])
+    let code: image::Span = try packet->append_bytes(u64.to_little_endian(0))
     var symbols = List<image::Symbol>.new()
     var fixups = List<image::Fixup>.new()
     var metas = List<SymbolMeta>.new()
@@ -780,5 +780,81 @@ test "the runtime's objects refuse a run cut short anywhere" {
     testing::expect(String.over(back.bytes(read, back.groups(read)[0])) == "foo")
     for end in 0..<run.len() {
         testing::expect(decode(List<u8>.from(run[0..<end])).error == LinkError.InvalidObject)
+    }
+}
+
+fn (l: mut Link)->tentative(size: u32, desc: u32) ObjectRef!LinkError {
+    var table = List<u8>.new()
+    table->append("__.SYMDEF SORTED\x00\x00\x00\x00")
+    table->append(u64.to_little_endian(0))
+    var archive: List<u8> = bsd_archive("#1/20", table)
+    let offset = u64(archive.len())
+    var member = List<u8>.new()
+    member->append("object.o\x00\x00\x00\x00")
+    // MH_OBJECT with one LC_SYMTAB and two external N_UNDF entries.
+    for w in [u32(0xfeed_facf), 0x0100_000c, 0, 1, 1, 24, 0, 0, 2, 24, 56, 2, 88, 6] {
+        member->append(u32.to_little_endian(w))
+    }
+    for w in [u32(0), (desc << 16) | 1, size, 0, 3, 1, 0, 0] {
+        member->append(u32.to_little_endian(w))
+    }
+    member->append("_x\x00_y\x00")
+    append_member(mut archive, "#1/12", member)
+    var archives = List<List<u8>>.new()
+    archives->push(own archive)
+    let archive_id = u32(l.archives.len())
+    try l->add_archives(own archives)
+    let fragment: u32 = try l->read_member(archive_id, offset)
+    let source: u32 = l.archives[usize(archive_id)].source
+    l->add_objects(source)
+    return ObjectRef{ source: source, fragment: fragment }
+}
+
+test "Apple Clang tentative definitions have writable zero-fill; an undefined name stays imported" {
+    var l = Link.new(X86_64_LINUX_MUSL)
+    let o: ObjectRef = try l->tentative(8, 0x8300)
+    let sections: []image::Section = l.sections(o)
+    testing::expect(sections.len() == 1 && sections[0].permissions == image::Permissions.Writable)
+    testing::expect(sections[0].zero_fill == 8 && sections[0].alignment_log == 3)
+    testing::expect(l.range_of(o, 0).section == 0 && l.range_of(o, 0).size == 8)
+    let x: ?image::Name = symbol_name_of(l.symbols(o)[0])
+    testing::expect(x != null && String.over(l.bytes(o, x.spelling)) == "x")
+    testing::expect(imported_name(l.symbols(o)[1]) != null)
+}
+
+test "common definitions combine size and alignment but yield to a real definition in either order" {
+    for order in 0..<2 {
+        var l = Link.new(X86_64_LINUX_MUSL)
+        let start: u32 = l->add_source(try object_source(["start"], ["x"], false, null))
+        l->add_objects(start)
+        for i in 0..<2 {
+            if i == order {
+                try l->tentative(128, 0)
+            } else {
+                try l->tentative(8, 0x0f00)
+            }
+        }
+        var rows = Placement.off()
+        let linked: Linked = try l->keep(elf_format(), mut rows)
+        let winner = SymbolRef{ object: u32(order + 1), symbol: 0 }
+        for i in 1..<3 {
+            let at = SymbolRef{ object: u32(i), symbol: 0 }
+            testing::expect(linked.bound.resolve(l, at) == Value.Section{ at: winner })
+        }
+        let placed: Placed = linked.layout.placed(winner.object, 0)
+        testing::expect(placed.live && placed.size == 128 && placed.alignment_log == 15)
+        var real = Link.new(X86_64_LINUX_MUSL)
+        for i in 0..<2 {
+            if i == order {
+                let source: u32 = real->add_source(try object_source(["x"], [], false, null))
+                real->add_objects(source)
+            } else {
+                try real->tentative(8, 0x0300)
+            }
+        }
+        let b: Bound = try real->bind(mut rows)
+        let at = SymbolRef{ object: u32(1 - order), symbol: 0 }
+        let want = Value.Section{ at: SymbolRef{ object: u32(order), symbol: 0 } }
+        testing::expect(b.resolve(real, at) == want)
     }
 }

@@ -1,0 +1,126 @@
+"""Build or install the three static C archives for arm64 macOS cross links."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import tempfile
+import tomllib
+
+ROOT = Path.cwd()
+ARCHIVES = ('libkova-std.a', 'libkova-runtime-dev-threads.a', 'libkova-runtime-release-threads.a')
+ENV = dict(PATH='/usr/bin:/bin', LC_ALL='C', SOURCE_DATE_EPOCH='0', ZERO_AR_DATE='1')
+
+
+def digest(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def inputs(root):
+    # Compile only this snapshot. Include names as well as contents so that a
+    # new header shadowing another on the include path invalidates the archives.
+    files = [Path('lib/std/kova.toml')]
+    for base in ('lib/std', 'lib/runtime', 'vendor/mimalloc'):
+        files.extend(p.relative_to(root) for p in (root / base).rglob('*') if p.suffix in ('.c', '.h', '.S', '.inc'))
+    return {str(name): digest(root / name) for name in files}
+
+
+def verify(root, bundle, expected):
+    manifest = bundle / 'manifest.json'
+    if manifest.is_symlink() or not manifest.is_file():
+        raise ValueError(f'missing Darwin archive manifest: {manifest}')
+    data = manifest.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError('wrong Darwin archive manifest SHA-256')
+    record = json.loads(data)
+    if (record.get('host') != 'macos-arm64' or not all(record.get(k) for k in ('sdk', 'sdk_build', 'clang', 'flags'))
+            or not all(record.get('tools', {}).get(k) for k in ('clang', 'libtool'))):
+        raise ValueError('incomplete Darwin build identity')
+    print(f"Darwin C manifest: {expected} SDK {record['sdk']} ({record['sdk_build']}) {record['clang']}", flush=True)
+    if record['recipe'] != digest(Path(__file__)) or record['sources'] != inputs(root):
+        raise ValueError('Darwin C inputs changed; rebuild the archives on arm64 macOS')
+    archives = {}
+    for name in ARCHIVES:
+        source = bundle / name
+        if not source.is_file() or source.is_symlink():
+            raise ValueError(f'missing Darwin archive: {source}')
+        archives[name] = source.read_bytes()
+        if not archives[name] or hashlib.sha256(archives[name]).hexdigest() != record['archives'][name]:
+            raise ValueError(f'wrong Darwin archive SHA-256: {name}')
+    return archives
+
+
+def install(root, dest, bundle, expected):
+    # Install exactly the bytes checked above, without reopening the bundle.
+    archives = verify(root, bundle, expected)
+    dest.mkdir()
+    for name, data in archives.items():
+        (dest / name).write_bytes(data)
+
+
+def build(work, dest):
+    def query(*args):
+        return subprocess.check_output(args, env=ENV, text=True).strip()
+
+    def sdk(*args):
+        return query('xcrun', '--sdk', 'macosx', *args)
+
+    tools = {name: Path(sdk('--find', name)) for name in ('clang', 'libtool')}
+    sysroot = sdk('--show-sdk-path')
+    record = dict(host='macos-arm64',
+                  recipe=digest(Path(__file__)), sources=inputs(ROOT), env=ENV,
+                  sdk=sdk('--show-sdk-version'), sdk_build=sdk('--show-sdk-build-version'),
+                  clang=query(tools['clang'], '--version').splitlines()[0],
+                  tools={name: digest(path) for name, path in tools.items()})
+    for name in record['sources']:
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / name, work / name)
+    if inputs(work) != record['sources']:
+        raise ValueError('Darwin sources changed during snapshot')
+
+    def compile_one(source, obj, flags):
+        subprocess.run([tools['clang'], *common, '-isysroot', sysroot, *flags, '-c', source, '-o', obj],
+                       cwd=work, env=ENV, check=True)
+        return obj
+
+    def archive(name, objects):
+        subprocess.run([tools['libtool'], *archive_flags, '-o', dest / name, *objects],
+                       cwd=work, env=ENV, check=True)
+
+    common = ['--no-default-config', '-target', 'arm64-apple-macos15.0', '-Werror=unguarded-availability',
+              '-ffile-prefix-map=lib/=', '-ffunction-sections', '-fdata-sections', '-fvisibility=hidden',
+              '-ffp-contract=off', '-fno-math-errno', '-pthread']
+    archive_flags = ['-static', '-D']
+    release = ['-O2', '-fno-optimize-sibling-calls']
+    std = Path('lib/std')
+    sources = [Path(s) for s in tomllib.loads((work / std / 'kova.toml').read_text())['c']['sources']]
+    dirs = dict.fromkeys(f'-I{std / d}' for s in sources for d in (s.parent, s.parts[0]))
+    std_flags = [*release, *dirs, '-include']
+    archive(ARCHIVES[0], [compile_one(std / s, f'std{i}.o', [*std_flags, std / s.parts[0] / f'{s.parts[0]}_names.h'])
+                          for i, s in enumerate(sources)])
+    heap_flags = ['-O2', '-DNDEBUG', '-Ivendor/mimalloc/include', '-include', 'vendor/mimalloc/kova_names.h']
+    heap = compile_one('vendor/mimalloc/src/static.c', 'heap.o', heap_flags)
+    runtime = ['-std=gnu11', '-Wno-psabi']
+    dev = ['-O0', '-fno-omit-frame-pointer', '-DKOVA_TRACE=1']
+    for name, flags in zip(ARCHIVES[1:], (dev, release), strict=True):
+        archive(name, [compile_one('lib/runtime/object.c', 'object.o', runtime + flags), heap])
+    record['flags'] = dict(common=common, archive=archive_flags, std=std_flags, heap=heap_flags,
+                           runtime=runtime, dev=dev, release=release)
+    record['archives'] = {name: digest(dest / name) for name in ARCHIVES}
+    manifest = dest / 'manifest.json'
+    manifest.write_text(json.dumps(record, sort_keys=True, indent=2) + '\n')
+    print(digest(manifest))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output', type=Path)
+    args = parser.parse_args()
+    if platform.system() != 'Darwin' or platform.machine() != 'arm64':
+        parser.error('run from the repository root on arm64 macOS')
+    args.output.mkdir()
+    with tempfile.TemporaryDirectory() as tmp:
+        build(Path(tmp), args.output.resolve())

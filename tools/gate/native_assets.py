@@ -5,10 +5,13 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import build_darwin  # noqa: E402
+import remote_run  # noqa: E402
 import build_runtime as runtime  # noqa: E402
 import seed_build  # noqa: E402
 import shared_build  # noqa: E402
@@ -48,6 +51,56 @@ def cached(name, root, prefix, inputs, build):
                 copy()
     shared_build.prune(store, key)
     print(f'{name}: {key[:12]} {"hit" if hit else "miss"} {time.monotonic() - start:.1f}s', flush=True)
+
+
+def darwin(root, work):
+    if os.environ.get('GITHUB_ACTIONS') == 'true':
+        if not os.environ.get('DARWIN_MANIFEST'):
+            raise ValueError('missing hosted Darwin manifest digest')
+        return Path(os.environ['RUNNER_TEMP']) / 'darwin', os.environ['DARWIN_MANIFEST']
+
+    def inputs():
+        return dict(sources=build_darwin.inputs(root), recipe=runtime.digest(Path(build_darwin.__file__)))
+
+    bundle = work / 'darwin'
+    cached('darwin', root, bundle, inputs, lambda dest, meta: remote_darwin(root, dest, meta))
+    return bundle, runtime.digest(bundle / 'manifest.json')
+
+
+def remote_darwin(root, dest, metadata):
+    # A commit isn't the input to a working-tree check. Send the same finite
+    # snapshot the SDK build consumes, including dirty and new headers.
+    host = os.environ.get('KOVA_REMOTE_HOST')
+    if not host:
+        raise remote_run.NotRun('Darwin archive cache miss; set KOVA_REMOTE_HOST to an arm64 Mac')
+    command = """set -eu
+mkdir -p ~/kova-work
+work=$(mktemp -d ~/kova-work/darwin.XXXXXXXX)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+tar -xzf -
+/opt/homebrew/bin/python3.13 tools/build_darwin.py out >&2
+tar -czf - -C out .
+"""
+    with tempfile.TemporaryFile() as payload, tempfile.TemporaryFile() as result:
+        with tarfile.open(fileobj=payload, mode='w:gz', dereference=True) as tar:
+            tar.add(build_darwin.__file__, 'tools/build_darwin.py')
+            for name in metadata['sources']:
+                tar.add(root / name, name, recursive=False)
+        payload.seek(0)
+        proc = subprocess.run([*remote_run.SSH, '--', host, command], stdin=payload, stdout=result)
+        if proc.returncode == 255:
+            raise remote_run.NotRun('Darwin archive cache miss; cannot reach KOVA_REMOTE_HOST')
+        proc.check_returncode()
+        result.seek(0)
+        with tarfile.open(fileobj=result, mode='r:gz') as tar:
+            for name in (*build_darwin.ARCHIVES, 'manifest.json'):
+                member = tar.getmember('./' + name)
+                if not member.isfile():
+                    raise ValueError(f'invalid Darwin bundle member: {name}')
+                with tar.extractfile(member) as source:
+                    (dest / name).write_bytes(source.read())
+    build_darwin.verify(root, dest, runtime.digest(dest / 'manifest.json'))
 
 
 def c_inputs(root, linker):

@@ -47,7 +47,38 @@ env:
   SPLIT: ${{ inputs.tier == 'main' && !inputs.only }}
 
 jobs:
+  darwin:
+    if: (inputs.tier || 'main') == 'main' && !startsWith(inputs.only, 'linux-arm64') && !startsWith(inputs.only, 'macos-arm64')
+    runs-on: macos-26
+    timeout-minutes: 10
+    outputs:
+      manifest: ${{ steps.build.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build Darwin archives
+        id: build
+        run: |
+          if [[ -n "$AT" ]]; then
+            git worktree add --detach "$RUNNER_TEMP/source" "$(git rev-parse --verify --end-of-options "$AT^{commit}")"
+            cd "$RUNNER_TEMP/source"
+          fi
+          python3.13 "$GITHUB_WORKSPACE/tools/build_darwin.py" "$RUNNER_TEMP/darwin"
+          echo "manifest=$(shasum -a 256 "$RUNNER_TEMP/darwin/manifest.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Share Darwin archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: darwin
+          path: ${{ runner.temp }}/darwin
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
   tests:
+    needs: darwin
+    if: ${{ !cancelled() && needs.darwin.result != 'failure' }}
     name: >-
       ${{ fromJSON('{"ubuntu-24.04": "x86-64 Linux", "ubuntu-24.04-arm": "arm64 Linux", "macos-26": "arm64 macOS"}')[matrix.runner] }}
     strategy:
@@ -107,7 +138,16 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}
 
+      - name: Fetch Darwin archives
+        if: runner.os == 'Linux' && runner.arch == 'X64' && github.job != 'prepare' && env.TIER == 'main'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: darwin
+          path: ${{ runner.temp }}/darwin
+
       - name: Run
+        env:
+          DARWIN_MANIFEST: ${{ needs.darwin.outputs.manifest }}
         run: |
           if [[ "$GITHUB_JOB" == workers ]]; then
             for name in bootstrap zig-reference fixtures; do
@@ -174,7 +214,7 @@ jobs:
     steps: *test-steps
 
   workers:
-    needs: prepare
+    needs: [prepare, darwin]
     name: x86-64 Linux / ${{ matrix.shard }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360

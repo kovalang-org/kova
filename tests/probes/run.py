@@ -278,7 +278,7 @@ def print_result(probe, result):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kova', nargs='?', type=Path, help='installed kova')
-    parser.add_argument('zig', nargs='?', type=Path, help='Zig executable used to build kova')
+    parser.add_argument('zig', nargs='?', type=Path, help='Zig executable for probes that invoke it')
     parser.add_argument('--list', action='store_true', help='list probes without running them')
     parser.add_argument('--filter', help='comma-separated probe name prefixes')
     parser.add_argument('--tier', choices=('fast', 'full'), default='full',
@@ -302,8 +302,8 @@ def main():
             print(probe.name + (f' (opt-in: {probe.opt_in})' if probe.opt_in else '')
                   + ('' if probe.fast else ' (tier: full)') + ''.join(f' ({ONLY[kind][0]})' for kind, _ in probe.only))
         return 0
-    if args.kova is None or args.zig is None:
-        parser.error('kova and zig are required unless listing')
+    if args.kova is None:
+        parser.error('kova is required unless listing')
     no_core_dumps()
     stop = 0
 
@@ -321,7 +321,8 @@ def main():
     else:
         try:
             with tempfile.TemporaryDirectory(prefix='kova-native-probes.', dir='/var/tmp') as scratch:
-                results = run(probes, args.jobs, args.kova.resolve(strict=True), args.zig.resolve(strict=True),
+                results = run(probes, args.jobs, args.kova.resolve(strict=True),
+                              args.zig.resolve(strict=True) if args.zig else '',
                               # Resolved: macOS's /var/tmp is a link to /private/var/tmp, which kova names.
                               Path(scratch).resolve(), print_result, lambda: stop, skipped)
         except Interrupted:

@@ -19,8 +19,10 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 PY = [sys.executable, '-B']
 sys.path.insert(0, str(ROOT / 'tools'))
+import build_darwin  # noqa: E402
 import cread  # noqa: E402
 import native_assets  # noqa: E402
+from remote_run import NotRun  # noqa: E402
 import seed_build  # noqa: E402
 import shared_build  # noqa: E402
 from shared_host import SHARED_HOST  # noqa: E402
@@ -214,7 +216,7 @@ def install_reference(root, prefix, *, portable=False, queue=(), environment=Non
     bind_std(prefix / 'bin/kova-runtime', snapshot, portable=portable)
 
 
-def cross_install(root, linux, reference, target):
+def cross_install(root, linux, target, darwin):
     """Publish a separate generation; never overlay the tested Linux install."""
     source = linux / 'bin/kova-runtime'
     dest = target / 'bin/kova-runtime'
@@ -233,17 +235,9 @@ def cross_install(root, linux, reference, target):
         if path.suffix in ('.o', '.a') and shared_build.sealed(source / name):
             shared_build.seal(path)
 
-    # Only the Darwin C archives still need Zig's SDK. Never take a Linux
-    # archive, an index, the declarations image or either pack from Zig.
     mac = seed_build.seed.RUNTIMES['arm64']
-    archives = ['libkova-std.a', *(f'libkova-runtime-{mode}-threads.a' for mode in ('dev', 'release'))]
     require(not (target / mac).exists(), 'unexpected Darwin assets in Linux install')
-    (target / mac).mkdir()
-    for name in archives:
-        path = reference / mac / name
-        require(path.is_file() and not path.is_symlink() and path.stat().st_size, f'missing Zig Darwin archive: {path}')
-        shutil.copy2(path, target / mac / name)
-    print('Zig Darwin C archives:', seed_build.sources(target / mac), flush=True)
+    build_darwin.install(root, target / mac, *darwin)
     stamp = record[:32].hex()
     run(root, linux / 'runtime_index', target / 'bin', stamp, 'darwin')
     for mode in ('dev', 'release'):
@@ -273,7 +267,7 @@ def import_install(root, dest, sha):
     inputs = std_inputs(root)
     verify_snapshot(assets, assets / 'snapshot', inputs, binding(assets, inputs))
     require(seed_build.sources(dest / 'linux') == (dest / 'linux.sha256').read_text(), 'Linux runtime mismatch')
-    return binary, cross_install(root, dest / 'linux', reference, dest / 'dev')
+    return binary, cross_install(root, dest / 'linux', dest / 'dev', native_assets.darwin(root, dest))
 
 
 # Later code generators need not reproduce the frozen Zig compiler's output.
@@ -373,11 +367,18 @@ def bootstrap(root, out, source, *, mode, compare=False, cross=False, queue_log=
         if mode != 'fast':
             (prefix / 'bin/kova-runtime/commit').write_text(source + '\n')
         bind_std(prefix / 'bin/kova-runtime', snapshot)
+        if cross:  # Independent command recordings and comparisons.
+            install_reference(root, out / 'zig-reference', queue=queue('build'), environment=environment)
         if cross or mode == 'install':
-            oracle = out / 'zig-reference'
-            install_reference(root, oracle, queue=queue('build'), environment=environment)
-            cross_install(root, prefix, oracle, out / 'target')
-            prefix = out / 'target'
+            try:
+                darwin = native_assets.darwin(root, out)
+            except NotRun as exc:
+                if cross:
+                    raise ValueError(str(exc)) from exc
+                print(f'not run: macOS cross install: {exc}', flush=True)
+            else:
+                cross_install(root, prefix, out / 'target', darwin)
+                prefix = out / 'target'
     inputs = runtime(root, prefix)
     if compare:
         env = cread.tool_env(environment | inputs | deps)

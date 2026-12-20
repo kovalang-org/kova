@@ -1,5 +1,5 @@
 //! Reader for the arm64 Mach-O relocatable files (`MH_OBJECT`) in a macOS
-//! install's archives, as Zig's Clang writes them: file-format numbers stop
+//! install's archives, as Clang writes them: file-format numbers stop
 //! here, and binding sees image rows and their metadata.
 //!
 //! A section split by its symbols (`MH_SUBSECTIONS_VIA_SYMBOLS`) is one
@@ -564,14 +564,48 @@ fn macho_rows(
             match n.kind & N_TYPE {
                 0x0 => {
                     if external {
-                        // A common symbol.
-                        if n.value != 0 {
-                            return LinkError.UnsupportedObject
+                        let name: image::Name = macho_name(
+                            file,
+                            base,
+                            at,
+                            end,
+                            c_scope,
+                            macho_scope,
+                        )
+                        if n.value == 0 {
+                            sym.linkage = image::Linkage.Imported{ name: name }
+                            prop = SymbolMeta{ weak: (n.desc & 0x40) != 0, .. }
+                        } else {
+                            // Apple Clang emits tentative definitions as N_UNDF
+                            // with a size and a log2 alignment in n_desc. Keep
+                            // them tentative until all definitions are bound.
+                            let r = image::Range{
+                                section: u32(out.sections.len()),
+                                offset: 0,
+                                size: n.value,
+                            }
+                            out.sections->push(
+                                image::Section{
+                                    permissions: image::Permissions.Writable,
+                                    alignment_log: u8((n.desc >> 8) & 15),
+                                    zero_fill: n.value,
+                                    ..
+                                },
+                            )
+                            out.section_metas->push(SectionMeta{ .. })
+                            sym.linkage = image::Linkage.Global{
+                                definition: image::Definition{ name: name, range: r },
+                            }
+                            prop = SymbolMeta{
+                                common: true,
+                                debug: DebugKind.Object,
+                                debug_name: image::Span{
+                                    start: u32(base + at),
+                                    len: u32(end - at),
+                                },
+                                ..
+                            }
                         }
-                        sym.linkage = image::Linkage.Imported{
-                            name: macho_name(file, base, at, end, c_scope, macho_scope),
-                        }
-                        prop = SymbolMeta{ weak: (n.desc & 0x40) != 0, .. }
                     }
                 }
                 0x2 => {

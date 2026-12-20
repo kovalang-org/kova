@@ -773,7 +773,7 @@ class Fast(unittest.TestCase):
         self.assertNotIn('build', planned)
         self.assertIn('<scratch>/bootstrap/dev/bin/kova', planned['cases'].argv)
         planned, _ = steps(Diff(()), filters=['=other_target'], only='cases', development=True)
-        self.assertIn('install', planned['build'].argv)
+        self.assertNotIn('build', planned)
         self.assertIn('<scratch>/bootstrap/target/bin/kova', planned['cases'].argv)
         self.assertIn('build', planned['cases'].after)
 
@@ -798,8 +798,7 @@ class Fast(unittest.TestCase):
         for mode in ('std-check', 'value-fuzz', 'docs', 'difftest', 'check', 'c-table-parity', 'probes'):
             with self.subTest(mode=mode):
                 planned, _ = steps(changed, only=mode, development=True)
-                compiler = 'target' if mode == 'probes' else 'dev'
-                self.assertIn(f'<scratch>/bootstrap/{compiler}/bin/kova', ' '.join(map(str, planned[mode].argv)))
+                self.assertIn('<scratch>/bootstrap/dev/bin/kova', ' '.join(map(str, planned[mode].argv)))
                 if mode == 'probes':
                     self.assertIn('kova-threads', planned['build'].argv)
                 elif mode == 'c-table-parity':
@@ -831,7 +830,7 @@ class Fast(unittest.TestCase):
         self.assertIn('--update', planned['cases'].argv)
         self.assertIn('--filter==chunks', planned['cases'].argv)
         planned, _ = steps(changed, filters=['=other_target'], only='cases', update=True, development=True)
-        self.assertIn('install', planned['build'].argv)
+        self.assertNotIn('build', planned)
         self.assertIn('<scratch>/bootstrap/target/bin/kova', planned['cases'].argv)
         self.assertIn(t.CHECK_RUNNER, planned['cases'].argv)
         planned, _ = steps(changed, only='cases', development=True)
@@ -964,6 +963,26 @@ class Fast(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertNotIn('probes', steps(Diff((path,)))[0])
                 self.assertIn('runtime-probes', t.gate_lanes(Diff((path,))))
+
+    def test_darwin_probes_and_mixed_cases_need_no_zig(self):
+        diff = Diff(('tests/probes/cli-build-outputs/probe.sh', 'tests/probes/static-macho-zero-fill/probe.sh'))
+        with patch.object(t.shutil, 'which', return_value=None):
+            planned, _ = steps(diff, filters=['=other_target', '=chunks'], development=True)
+        self.assertNotIn('build', planned)
+        for name in ('cases', 'probes'):
+            self.assertIn('<scratch>/bootstrap/target/bin/kova', planned[name].argv)
+            self.assertNotIn('zig', planned[name].argv)
+
+    def test_missing_mac_keeps_linux_probes_and_cross_platform_refusals(self):
+        diff = Diff(tuple(f'tests/probes/{name}/probe.sh' for name in
+                          ('cli-build-outputs', 'static-macho-zero-fill', 'static-io')))
+        planned, notes = steps(diff, filters=['=other_target', '=c_other_target_build'], development=True,
+                               no_darwin='no Mac')
+        self.assertIn('--filter=static-io', planned['probes'].argv)
+        self.assertIn('not run: probes cli-build-outputs, static-macho-zero-fill: no Mac', notes)
+        self.assertIn('not run: cases other_target: no Mac', notes)
+        self.assertEqual(set(planned['cases'].validate.args[1]), {'c_other_target_build'})
+        self.assertIn('<scratch>/bootstrap/dev/bin/kova', planned['cases'].argv)
 
     def test_a_probe_runs_in_fast_only_for_its_own_files_main_runs_it_for_the_rest(self):
         for path in ('src/objects.zig', 'src/core/abi/sysv.zig', 'src/main.zig', 'src/driver/build_outputs.zig',
@@ -1736,14 +1755,10 @@ for mode in ('dev', 'release'):
         self.commands[name] = list(map(str, argv))
         if name in ('build', 'release-build'):
             self.assertNotIn('KOVA_TOOL_LINKER_DIR', env)
-            if 'install' in argv:
-                for file in ('libkova-std.a', 'libkova-runtime-dev-threads.a', 'libkova-runtime-release-threads.a'):
-                    if file != getattr(self, 'omit', None):
-                        self.write('zig-out/bin/kova-runtime/aarch64-macos/' + file, 'archive')
         if name in t.NATIVE_STEPS:
             if str(self.target) in argv:
                 self.assertTrue(self.target.samefile(self.dev))
-                self.assertFalse(self.target.with_name('kova-runtime').samefile(self.root / 'zig-out/bin/kova-runtime'))
+                self.assertFalse(self.target.with_name('kova-runtime').samefile(self.dev.with_name('kova-runtime')))
                 self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '61' * 32)
             else:
                 self.assertLessEqual(self.runtime.items(), env.items())
@@ -1859,18 +1874,25 @@ class FastSelection(FastCheckout):
         for step in ('compiler-build', 'compiler-tests', 'cases'):
             self.assertIn(str(self.dev), self.commands[step])
 
-    def test_target_case_requires_darwin_release_archive(self):
+    def test_darwin_miss_skips_only_the_cross_link_and_never_saves_a_pass(self):
         self.write('tests/cases/programs/example/tests.txt', 'build --target=macos-arm64\n')
-        self.write('tools/cli_smoke.py')
-        self.omit = 'libkova-runtime-release-threads.a'
-        with self.assertRaisesRegex(ValueError, 'missing Zig Darwin archive'):
-            self.fast('--only', 'cases', '--filter', '=example')
-        self.assertNotIn('cases', self.commands)
+        with patch.object(t.native_assets, 'darwin', side_effect=t.verify_switch.NotRun('no Mac')):
+            for _ in range(2):
+                out = self.fast('--only', 'cases', '--filter', '=example')
+                self.assertIn('not run: cases example: no Mac', out)
+                self.assertNotIn('saved', out)
+            self.assertFalse(self.commands)
+            out = self.fast('--only', 'cases', '--filter', '=example,=deps')
+            self.assertIn('not run: cases example: no Mac', out)
+            self.assertIn(str(self.dev), self.commands['cases'])
+            self.assertNotIn('build', self.commands)
 
     def test_target_case_rejects_mixed_runtime_ids(self):
         self.write('tests/cases/programs/example/tests.txt', 'build --target=macos-arm64\n')
         self.stale = True
-        with self.assertRaisesRegex(ValueError, 'inconsistent runtime build identities'):
+        with (patch.object(t.native_assets, 'darwin', return_value=()),
+              patch.object(t.verify_switch.build_darwin, 'install', side_effect=lambda root, dest: dest.mkdir()),
+              self.assertRaisesRegex(ValueError, 'inconsistent runtime build identities')):
             self.fast('--only', 'cases', '--filter', '=example')
         self.assertNotIn('cases', self.commands)
 
