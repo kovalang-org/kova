@@ -60,14 +60,14 @@ def hosts(case):
     return flags
 
 
-def expected_actions(case, mode):
+def expected_actions(case, mode, *, snapshot_dir=None):
     """Independent of execution: the default snapshot exit, not the child, authorizes runs."""
     yield 'test_default', None
     for line in lines(case / 'tests.txt'):
         kind, flags, _, _ = variant(line)
         if not leaves(mode, kind, flags):
             yield kind if kind in ('build', 'check') else 'test_variant', line
-    if case_files.default_section(case, mode).rpartition(b'\n')[2] == b'exit: 0':
+    if case_files.default_section(snapshot_dir or case, mode).rpartition(b'\n')[2] == b'exit: 0':
         for line in lines(case / 'runs.txt'):
             if not leaves(mode, 'run', program.run_args(line)[0]):
                 yield 'run', line
@@ -169,7 +169,7 @@ class Case:
         out = out.replace(launcher.encode(), f'{prefix}<kova> test{mode} '.encode())
         return code, out, err
 
-    def docs(self):
+    def docs(self, updates):
         wanted = self.case / 'expected-doc.txt'
         if wanted.exists():
             with self.action('doc'):
@@ -190,12 +190,17 @@ class Case:
                     banner = f'$ cd {quoted(args[1])} && kova doc' + ''.join(' ' + quoted(a) for a in args[3:])
                     args = args[3:]
                 code, out, err = program.command([self.kova, 'doc', *args], cwd, self.env)
+                if code < 0:
+                    raise ValueError(f'doc interrupted ({code})')
                 parts.append(banner.encode() + b'\n' + out + (b'stderr:\n' if err else b'') + err + status(code))
             actual = b'\n'.join(parts)
             wanted = self.case / 'expected-docs.txt'
             if not wanted.exists():
                 return b'\ndoc:\n' + actual
-            snapshot.compare(wanted.name, wanted.read_bytes(), actual)
+            if updates is not None:
+                updates[wanted] = actual
+            else:
+                snapshot.compare(wanted.name, wanted.read_bytes(), actual)
             return b''
 
     def formatter(self, release):
@@ -240,8 +245,9 @@ class Case:
             if line and not line.startswith('#'):
                 yield line
 
-    def run(self):
-        wanted = case_files.snapshot(self.case, self.mode)
+    def run(self, update=False):
+        path, reason, wanted = case_files.snapshot_file(self.case, self.mode)
+        updates = {} if update else None
         ordinary = self.mode == 'ordinary'
         if not ordinary:
             wanted = snapshot.runtime_snapshot(wanted)
@@ -273,6 +279,8 @@ class Case:
                 continue
             with self.action(kind if kind in ('check', 'build') else 'test_variant', line):
                 result, out, err = self.test(kind, flags, self.env | env)
+                if result < 0:
+                    raise ValueError(f'{kind} interrupted ({result})')
                 if heap and result:
                     raise ValueError(f'checking-heap test failed: {out + err!r}')
                 actual.extend(f'\ntest: {line}\n'.encode() + snapshot.diagnostics(self.name, self.io_notes(out), False)
@@ -292,14 +300,20 @@ class Case:
                 _, marker, host = wanted.partition(b'\nlibrary: ')
                 actual.extend(marker + host)
         if ordinary:
-            actual.extend(self.docs())
+            actual.extend(self.docs(updates))
             with self.action('format'):
                 actual.extend(self.formatter(release))
-        if not snapshot.matches(wanted, bytes(actual)):
+        if updates is not None:
+            updates[path] = reason + actual
+            for target, data in updates.items():
+                if target.is_symlink():
+                    raise ValueError(f'cannot update symlink {target.name}')
+                target.write_bytes(data)
+        elif not snapshot.matches(wanted, bytes(actual)):
             snapshot.compare('expected', wanted, bytes(actual))
 
 
-def execute(kova, case, work, shared, mode):
+def execute(kova, case, work, shared, mode, update=False):
     tmp = work / 'tmp'
     tmp.mkdir()
     cc = os.environ.get('CC', '').split() or ['cc']
@@ -312,7 +326,7 @@ def execute(kova, case, work, shared, mode):
             return row, actions, ''
         env = case_files.environment(case, tmp, cc)
         case_cache.share_cache(case, tmp, shared)
-        Case(kova, case, work, env, actions, mode).run()
+        Case(kova, case, work, env, actions, mode).run(update)
     except (OSError, ValueError) as exc:
         row['status'] = 'fail'
         return row, actions, f'FAIL {case.name}: {exc}'

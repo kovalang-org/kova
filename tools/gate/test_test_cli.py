@@ -794,6 +794,19 @@ class Fast(unittest.TestCase):
         self.assertIn('-Dfilter=wanted', planned['cases'].argv)
         self.assertIn('-Dupdate=true', planned['cases'].argv)
 
+        changed = Diff(('tests/cases/programs/hello/runs.txt',))
+        planned, _ = steps(changed, filters=['=chunks'], only='cases', update=True, development=True)
+        self.assertEqual(list(planned), ['cases'])
+        self.assertIn(t.CHECK_RUNNER, planned['cases'].argv)
+        self.assertIn('--update', planned['cases'].argv)
+        self.assertIn('--filter==chunks', planned['cases'].argv)
+        planned, _ = steps(changed, filters=['=other_target'], only='cases', update=True, development=True)
+        self.assertIn('install', planned['build'].argv)
+        self.assertIn('<scratch>/bootstrap/target/bin/kova', planned['cases'].argv)
+        self.assertIn(t.CHECK_RUNNER, planned['cases'].argv)
+        planned, _ = steps(changed, only='cases', development=True)
+        self.assertNotIn('--update', planned['cases'].argv)
+
     def test_arm64_lane_runs_the_touched_cases_under_qemu_its_ratchet_by_hand_or_says_not_run(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp:
             root = Path(tmp)
@@ -1525,6 +1538,12 @@ class FastScope(unittest.TestCase):
         with patch.object(t, 'X86_LINUX', True), patch.object(t, 'case_paths', return_value=paths):
             text = self.dry_run((), '--only=cases', '--filter=example')
             self.assertIn('release compiler: planned test files: 0, case passes: 64', text)
+
+    def test_update_cannot_be_abbreviated(self):
+        for flag in ('-D', '-Dup', '-Dupdate=false'):
+            with self.subTest(flag=flag), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                t.main(['fast', '--dry-run', '--only=cases', '--filter==hello', flag])
+            self.assertEqual(exc.exception.code, 2)
 
     def test_filter_takes_case_paths_and_refuses_a_part_that_selects_no_case(self):
         text = self.dry_run((), '--only=cases', '--filter=c-abi/cabi,tests/cases/modules/err_deps/')

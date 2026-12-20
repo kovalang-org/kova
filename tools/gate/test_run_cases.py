@@ -1,6 +1,7 @@
 """Case execution contracts independent of a particular compiler install."""
 
 import json
+import shutil
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -174,6 +175,67 @@ done
         _, out, _ = case.test('test', [], {})
         self.assertEqual(out.count(b'<kova>'), 1)
         self.assertIn(b'\n    replay: <kova> test --release --name=x\n', out)
+
+    def test_update_publishes_only_the_checked_snapshot_and_separate_docs(self):
+        reason = b'#  why this differs  \r\n'
+        override = self.case / 'expected-epoll.txt'
+        override.write_bytes(reason + b'stale')
+        self.expected.write_bytes(b'')
+        (self.case / 'docs.txt').write_text('example\n')
+        docs = self.case / 'expected-docs.txt'
+        docs.write_bytes(b'stale')
+        listing = self.case / 'expected-doc.txt'
+        listing.write_bytes(b'list\n')
+        staged = shutil.copytree(self.case, self.root / 'stage' / self.case.name)
+        actions = []
+        passed = b'1 test: 1 passed, 0 failed\n'
+        output = [(0, passed, b''), (0, b'list\n', b''), (0, b'doc\n', b''), (0, b'', b'')]
+        work = self.root / 'work'
+        work.mkdir()
+        with patch('case_program.command', side_effect=output):
+            run_cases.Case('kova', staged, work, {}, actions).run(update=True)
+        # A run missing from the worker's copy must not disappear from the checks.
+        runs = self.case / 'runs.txt'
+        runs.write_text('main\n')
+        with self.assertRaisesRegex(ValueError, 'wrong ordinary actions'):
+            check_cases.publish(staged, self.case, actions)
+        runs.unlink()
+        self.assertEqual(docs.read_bytes(), b'stale')
+        self.assertEqual(override.read_bytes(), reason + b'stale')
+        replace = Path.replace
+
+        def fail_snapshot(source, dest):
+            if dest == override:
+                raise OSError('cannot replace snapshot')
+            return replace(source, dest)
+
+        with patch.object(Path, 'replace', fail_snapshot), self.assertRaisesRegex(OSError, 'cannot replace'):
+            check_cases.publish(staged, self.case, actions)
+        self.assertEqual(docs.read_bytes(), b'stale')
+        self.assertEqual(override.read_bytes(), reason + b'stale')
+        check_cases.publish(staged, self.case, actions)
+        self.assertEqual(override.read_bytes(), reason + passed + b'exit: 0\n')
+        self.assertEqual(docs.read_bytes(), b'$ kova doc example\ndoc\nexit: 0\n')
+        self.assertEqual(self.expected.read_bytes(), b'')
+        self.assertEqual(listing.read_bytes(), b'list\n')
+
+    def test_update_does_not_bless_a_failed_action(self):
+        self.expected.write_bytes(b'')
+        (self.case / 'docs.txt').write_text('example\n')
+        docs = self.case / 'expected-docs.txt'
+        docs.write_bytes(b'stale')
+        passed = (0, b'1 test: 1 passed, 0 failed\n', b'')
+        for message, output in [
+                ('valid summary', [(0, b'', b'')]),
+                ('interrupted', [passed, (-15, b'partial', b'')]),
+                ('formatter failed', [passed, (0, b'doc', b''), (1, b'', b'failed')])]:
+            work = self.root / message
+            work.mkdir()
+            with self.subTest(message), patch('case_program.command', side_effect=output):
+                with self.assertRaisesRegex(ValueError, message):
+                    run_cases.Case('kova', self.case, work, {}, []).run(update=True)
+                self.assertEqual(docs.read_bytes(), b'stale')
+                self.assertEqual(self.expected.read_bytes(), b'')
 
     def test_shared_edit_copy_and_split_streams(self):
         (self.case / 'tests.txt').write_text('check --apply=all\ncheck\ndev\n')

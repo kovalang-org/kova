@@ -249,6 +249,8 @@ def program(case, cwd, line, flags, args, *, build=None):
             # A signal from the program itself instead becomes a shell status.
             code = -signals[0] if signals and b'\n' in out else 128 - code
     else:
+        if code < 0 and -code not in signals:
+            raise ValueError(f'run interrupted ({code})')
         case.reject_blocked('run', code, shown)
     shown = case.io_notes(shown)
     if steps is not None:
@@ -270,6 +272,8 @@ def host(case, cwd, flag):
     dest.mkdir()
     source = (cwd / case.target).resolve()
     code, out, err = case.build(dest, source, source, [flag], release=True, env=case.env)
+    if code < 0:
+        raise ValueError(f'library build interrupted ({code})')
     case.reject_blocked('build', code, err)
     if re.search(rb'ERROR: (?:Address|Leak)Sanitizer|AddressSanitizer:DEADLYSIGNAL|(?:WARNING|FATAL): ThreadSanitizer|: runtime error: ', out + b'\n' + err):
         raise ValueError(f'sanitizer fault during library build: {out + err!r}')
@@ -306,4 +310,7 @@ def host(case, cwd, flag):
     if code:
         raise ValueError(f'host.c failed to compile: {out + err!r}')
     code, out, err = command([exe], cwd, {'ASAN_OPTIONS': 'abort_on_error=0', **case.env})
+    # A C host can deliberately provoke a panic at the library boundary.
+    if code < 0 and code != -signal.SIGABRT:
+        raise ValueError(f'host interrupted ({code})')
     return shown + b'host:\n' + streams((code, out, sanitizer(err)), case.env)

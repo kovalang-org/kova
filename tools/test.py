@@ -876,9 +876,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         elif f'{target} cases' in extra:
             targets[target] = sorted((touched | select(paths, filters)) & paths.keys())
     targets = {target: names for target, names in targets.items() if names != []}
-    python_cases = python_check and not update
     ordinary_cases = cases and only in (None, 'cases')
-    zig_runner = zig_check or (targets and not python_check) or (ordinary_cases and not python_cases)
+    zig_runner = zig_check or ((targets or ordinary_cases) and not python_check)
     needs_build = scoped_paths if only in SUPPLEMENTAL else (
         cases or targets or 'api' in extra or zig_check or wants_fuzz)
     if only == 'std-check':
@@ -929,7 +928,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     elif core_sections and (only == 'core' or not needs_build) and only != 'cli-smoke':
         add('build', 'kova for the core route', zig_build('install', *fixture))
     elif needs_build and only != 'core':
-        runner = [] if only == 'std-check' or (python_cases and not zig_runner and 'build' not in extra) else ['cases-runner']
+        runner = [] if only == 'std-check' or (python_check and not zig_runner and 'build' not in extra) else ['cases-runner']
         add('build', 'kova' + (' and the case runner' if runner else '') + ' for the checks below',
             zig_build('install', *runner, *fixture))
     elif wants_cli or (reference and not release) or c_table or seam:
@@ -1026,13 +1025,18 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         host_pass('cases', 'cases: ' + ', '.join(sorted(set(cases))), HOST_PASSES['cases'], 'tests/cases',
                   sorted(select(case_paths(ROOT), cases)), scratch / 'cases.jsonl',
                   '--filter=' + ','.join(cases), *(['--update'] if update else []))
-    elif ordinary_cases and python_cases:
+    elif ordinary_cases and python_check:
         import check_cases
         ordinary_dir = scratch / 'ordinary-cases'
         ordinary_report = scratch / 'cases.jsonl'
         paths = case_paths(ROOT)
         ordinary = {name: paths[name] for name in select(paths, cases)}
         missing = touched - paths.keys()
+        flags = []
+        if update:
+            # The runner stages updates itself so only successful cases write back.
+            ordinary_dir = ROOT / 'tests/cases'
+            flags = ['--update', '--filter=' + ','.join('=' + name for name in sorted(ordinary))]
 
         def stage_ordinary():
             if missing:
@@ -1041,7 +1045,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
 
         add('cases', 'cases: ' + ', '.join(cases),
             [*queued('cases'), sys.executable, '-B', CHECK_RUNNER, case_compiler, str(ordinary_dir),
-             '--mode=ordinary', f'--jobs={CASE_JOBS}', f'--report={ordinary_report}'], prepare=stage_ordinary,
+             '--mode=ordinary', *flags, f'--jobs={CASE_JOBS}', f'--report={ordinary_report}'],
+            prepare=None if update else stage_ordinary,
             validate=partial(check_cases.validate, ordinary_report, ordinary, mode='ordinary'))
     elif ordinary_cases and dev:
         add('cases', 'cases: ' + ', '.join(cases),
@@ -1066,7 +1071,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             if mode in HOST_PASSES:
                 host_pass(mode, why, HOST_PASSES[mode], scoped_dir, sorted(scoped_paths), report, prepare=stage)
                 continue
-            if python_cases:
+            if python_check:
                 import check_cases
                 runner = [sys.executable, '-B', CHECK_RUNNER]
                 validate = partial(check_cases.validate, report, scoped_paths, mode=mode)
@@ -2028,7 +2033,8 @@ def main(argv=None):
     fast_parser.add_argument('--no-cache', action='store_true',
                              help="run compiler/'s package tests without their pass cache, even where a receipt "
                                   'says this tree passed')
-    fast_parser.add_argument('-Dupdate=true', dest='update', action='store_true',
+    # A single-dash multi-letter option would let argparse accept even bare -D.
+    fast_parser.add_argument('-D', dest='update', choices=['update=true'], metavar='update=true',
                              help='regenerate snapshots for the explicit --filter with --only cases; with --only '
                                   'TARGET, record the cases that pass there')
     main_parser = sub.add_parser('main', help='whole-corpus and diff-routed checks on a commit of main')
@@ -2047,6 +2053,7 @@ def main(argv=None):
         parser.add_argument('-v', '--verbose', action='store_true', help='show commands and detailed output')
     args = p.parse_args(argv)
     if args.command == 'fast':
+        args.update = args.update is not None
         if args.receipts is not None:
             names = args.receipts.split(',')
             if not all(re.fullmatch(r'[a-z0-9_]+', name) for name in names):

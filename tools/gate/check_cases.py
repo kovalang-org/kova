@@ -159,6 +159,43 @@ def validate(report, paths, lines, mode='check', target=None):
         return [f'invalid case report: {exc}']
 
 
+def publish(staged, case, actions):
+    # The worker writes only its private copy. Even a completed worker can fail
+    # the watchdog (budget or leftover child), or omit an action.
+    # Only the proposed exit comes from staging, never the worker's copy of the fixtures.
+    expected = run_cases.expected_actions(case, 'ordinary', snapshot_dir=staged)
+    if [action_key(a) for a in actions] != list(expected):
+        raise ValueError('wrong ordinary actions')
+    files = [case_files.snapshot_file(staged)[0]]
+    if (case / 'docs.txt').is_file() and (case / 'expected-docs.txt').is_file():
+        files.append(staged / 'expected-docs.txt')
+    with TemporaryDirectory(dir=case) as tmp:
+        pending = []
+        for source in files:
+            dest = case / source.name
+            if dest.exists() and source.read_bytes() == dest.read_bytes():
+                continue
+            ready = Path(tmp) / source.name
+            shutil.copy(source, ready)
+            pending.append((ready, dest))
+        if not pending:
+            return
+        ready, dest = pending[0]
+        if len(pending) == 2:
+            # Separate docs always exist, even when creating the first snapshot.
+            # Keep their old inode until both replacements have succeeded.
+            docs, original = pending[1]
+            backup = Path(tmp) / 'original-docs'
+            backup.hardlink_to(original)
+            docs.replace(original)
+        try:
+            ready.replace(dest)
+        except OSError:
+            if len(pending) == 2:
+                backup.replace(original)
+            raise
+
+
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('kova', type=Path)
@@ -167,8 +204,11 @@ def main():
     parser.add_argument('--mode', required=True, choices=['check', 'ordinary', 'checked-heap', 'sanitized-runtime', 'written-static'])
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--filter')
+    parser.add_argument('--update', action='store_true')
     parser.add_argument('--target', choices=['linux-arm64'])
     args = parser.parse_args()
+    if args.update and args.mode != 'ordinary':
+        parser.error('--update requires ordinary mode')
     if args.target and (args.mode != 'written-static' or not os.environ.get('KOVA_INTERNAL_RUNNER')):
         parser.error('--target needs written-static and KOVA_INTERNAL_RUNNER')
     if args.jobs < 1:
@@ -187,12 +227,23 @@ def main():
     names = chunks.select(paths, args.filter.split(',')) if args.filter is not None else paths
     if not names:
         parser.error('no matching cases')
-    cases = [paths[name] for name in sorted(names)]
+    names = sorted(names)
     hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
     if hard == resource.RLIM_INFINITY or hard >= 8 << 20:
         resource.setrlimit(resource.RLIMIT_STACK, (8 << 20, hard))
     failed = skipped = 0
     with args.report.open('x', buffering=1) as report, TemporaryDirectory(prefix='kova-warm-') as scratch:
+        if args.update:
+            staged = Path(scratch) / 'cases'
+            chunks.stage_cases(paths, staged, names)
+            cases = [staged / name for name in names]
+            # A grouped case can be selected before its first snapshot exists.
+            for case in cases:
+                base = case / 'expected.txt'
+                if not base.exists() and not base.is_symlink():
+                    base.touch()
+        else:
+            cases = [paths[name] for name in names]
         written = args.mode == 'written-static'
         details = []
         if args.mode != 'check':
@@ -204,7 +255,7 @@ def main():
                 return check(kova, case, work)
             if written:
                 return written_cases.run(kova, case, work, shared, args.target)
-            return run_cases.execute(kova, case, work, shared, args.mode)
+            return run_cases.execute(kova, case, work, shared, args.mode, args.update)
 
         for case, result in case_watch.guarded(args.jobs, cases, run):
             if result is None:
@@ -213,6 +264,12 @@ def main():
             else:
                 (row, actions, message), timing = result
                 row['timing'] = dict(timing, actions=actions)
+                if args.update and row['status'] == 'pass':
+                    try:
+                        publish(case, paths[case.name], actions)
+                    except (OSError, ValueError) as exc:
+                        row['status'] = 'fail'
+                        message = f'FAIL {case.name}: {exc}'
             if written:
                 details.append(row.setdefault('written_static', written_cases.detail('failed')))
             if message:
@@ -222,7 +279,9 @@ def main():
             print(json.dumps(row, separators=(',', ':')), file=report)
     if skipped:
         print(f'cases: {skipped} case(s) skipped for missing prerequisites, named above')
-    scope = f'{len(names)} of {len(paths)} cases (filter: {args.filter})' if args.filter else f'{len(names)} cases'
+    scope = f'{len(names)} cases'
+    if args.filter and not args.update:
+        scope = f'{len(names)} of {len(paths)} cases (filter: {args.filter})'
     prefix = '' if args.mode == 'ordinary' else (args.target or args.mode) + ' '
     print(f'{prefix}cases: {scope}, {failed} failed')
     if written:

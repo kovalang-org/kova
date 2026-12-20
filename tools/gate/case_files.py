@@ -138,20 +138,28 @@ def environment(case, tmp, cc):
                 GIT_CONFIG_VALUE_0='https://git.example/', GIT_CONFIG_VALUE_1='file://git.example/')
 
 
-def snapshot(case, mode='ordinary'):
-    text = (case / 'expected.txt').read_bytes()
+def snapshot_file(case, mode='ordinary'):
+    """Return the selected file, its preserved prefix and the comparison bytes."""
+    base = case / 'expected.txt'
+    text = base.read_bytes()
     overrides = ['expected-epoll.txt']
     if mode == 'sanitized-runtime':
         overrides.insert(0, 'expected-sanitized-runtime.txt')
     for name in overrides:
         override = case / name
-        if not override.is_file():
+        if not override.exists() and not override.is_symlink():
             continue
+        if not override.is_file():
+            raise ValueError(f'{override.name} must be a file')
         reason, newline, text = override.read_bytes().partition(b'\n')
         if not newline or not reason.startswith(b'# ') or not reason[2:].strip():
             raise ValueError(f'{override.name} needs a # reason')
-        break
-    return text
+        return override, reason + newline, text
+    return base, b'', text
+
+
+def snapshot(case, mode='ordinary'):
+    return snapshot_file(case, mode)[2]
 
 
 def default_section(case, mode='ordinary'):
