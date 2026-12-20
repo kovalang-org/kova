@@ -409,7 +409,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [str(GATE), str(ROOT / 'tools')]
 from core_check import routed_sections  # noqa: E402
 from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, case_rows, check_rows, diagnostic_only, select, stage_cases  # noqa: E402
-from verdicts import SUMMARY, UNITS, build as build_verdict, cases as case_verdict, excerpt, target_skips  # noqa: E402
+from verdicts import DIFFTEST, SUMMARY, UNITS, build as build_verdict, cases as case_verdict, excerpt, require, target_skips  # noqa: E402
 import cread  # noqa: E402
 import verify_switch  # noqa: E402
 import seed_build  # noqa: E402
@@ -877,7 +877,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             targets[target] = sorted((touched | select(paths, filters)) & paths.keys())
     targets = {target: names for target, names in targets.items() if names != []}
     python_cases = python_check and not update
-    zig_runner = zig_check or (targets and not python_check) or (cases and not python_cases)
+    ordinary_cases = cases and only in (None, 'cases')
+    zig_runner = zig_check or (targets and not python_check) or (ordinary_cases and not python_cases)
     needs_build = scoped_paths if only in SUPPLEMENTAL else (
         cases or targets or 'api' in extra or zig_check or wants_fuzz)
     if only == 'std-check':
@@ -909,7 +910,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if dev and cases and only in (None, 'cases', *SUPPLEMENTAL):
         paths = case_paths(ROOT)
         selected_cases = select(paths, cases)
-        if only in (None, 'cases'):
+        if ordinary_cases:
             case_count += len(selected_cases)
         cross_cases = any(b'--target' in actions.read_bytes() for name in selected_cases
                           for actions in (paths[name] / 'tests.txt', paths[name] / 'runs.txt') if actions.is_file())
@@ -1021,11 +1022,11 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         # The compiler checks all of std together, including users of changed modules.
         add('std-check', extra['std-check'],
             [*heavy, native, 'check', '--release', '--std=lib/std', 'lib/std'])
-    if cases and 'cases' in HOST_PASSES:
+    if ordinary_cases and 'cases' in HOST_PASSES:
         host_pass('cases', 'cases: ' + ', '.join(sorted(set(cases))), HOST_PASSES['cases'], 'tests/cases',
                   sorted(select(case_paths(ROOT), cases)), scratch / 'cases.jsonl',
                   '--filter=' + ','.join(cases), *(['--update'] if update else []))
-    elif cases and python_cases:
+    elif ordinary_cases and python_cases:
         import check_cases
         ordinary_dir = scratch / 'ordinary-cases'
         ordinary_report = scratch / 'cases.jsonl'
@@ -1042,11 +1043,11 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             [*queued('cases'), sys.executable, '-B', CHECK_RUNNER, case_compiler, str(ordinary_dir),
              '--mode=ordinary', f'--jobs={CASE_JOBS}', f'--report={ordinary_report}'], prepare=stage_ordinary,
             validate=partial(check_cases.validate, ordinary_report, ordinary, mode='ordinary'))
-    elif cases and dev:
+    elif ordinary_cases and dev:
         add('cases', 'cases: ' + ', '.join(cases),
             [*queued('cases'), 'zig-out/bin/cases', case_compiler, 'tests/cases', '--filter=' + ','.join(cases),
              *(['--update'] if update else []), f'--jobs={CASE_JOBS}'])
-    elif cases:
+    elif ordinary_cases:
         add('cases', 'cases: ' + ', '.join(sorted(set(cases))),
             [*heavy, 'zig', 'build', 'cases', VERIFY, '-Dfilter=' + ','.join(cases),
              *(['-Dupdate=true'] if update else []), f'-Djobs={CASE_JOBS}', '--summary', 'line'])
@@ -1123,9 +1124,11 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             [*heavy, sys.executable, '-B', 'tools/cli_smoke.py', native, str(scratch / 'cli-smoke'),
              *llvm_oracle, *recorder])
     if 'difftest' in extra or only == 'difftest':
-        add('difftest', extra.get('difftest', '--only=difftest'),
-            [*heavy, 'zig', 'build', 'difftest', VERIFY, *([f'-Ddifftest-kova={dev}'] if dev else []),
-             '-Dseeds=0..127', '--summary', 'line'])
+        argv = ([sys.executable, '-B', 'tools/difftest.py', dev, '--seeds=0..127',
+                 f'--output={scratch / "difftest/failures"}'] if dev else
+                ['zig', 'build', 'difftest', VERIFY, '-Dseeds=0..127', '--summary', 'line'])
+        add('difftest', extra.get('difftest', '--only=difftest'), [*heavy, *argv],
+            validate=lambda lines: [error] if (error := require(lines, DIFFTEST)) else [])
     if wants_fuzz:
         # Exit 2: only declines the decline set records.
         add('value-fuzz', extra.get('value-fuzz', '--only=value-fuzz'),

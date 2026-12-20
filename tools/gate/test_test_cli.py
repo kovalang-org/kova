@@ -779,6 +779,14 @@ class Fast(unittest.TestCase):
                 else:
                     self.assertNotIn('build', planned)
 
+    def test_difftest_runs_the_development_compiler_directly(self):
+        planned, _ = steps(Diff(()), only='difftest', development=True)
+        self.assertEqual(list(planned), ['difftest'])
+        self.assertEqual(planned['difftest'].argv, [
+            *t.queued('test'), sys.executable, '-B', 'tools/difftest.py', '<scratch>/bootstrap/dev/bin/kova',
+            '--seeds=0..127', '--output=<scratch>/difftest/failures'])
+        self.assertTrue(planned['difftest'].validate([]))
+
     def test_updates_only_explicitly_filtered_cases(self):
         planned, _ = steps(Diff(('tests/cases/programs/hello/runs.txt',)),
                            filters=['wanted'], only='cases', update=True)
@@ -838,9 +846,17 @@ class Fast(unittest.TestCase):
                 recorded, _ = steps(Diff(('docs/x.md',)), only='linux-arm64', update=True, filters=['oth'], scratch=root)
                 self.assertEqual(list(recorded), ['build', 'linux-arm64'])
                 self.assertTrue(recorded['linux-arm64'].why.endswith(': other'))
+                native, _ = steps(Diff(()), only='linux-arm64', update=True, filters=['oth'], development=True)
+                self.assertEqual(list(native), ['linux-arm64'])
+                self.assertEqual(native['linux-arm64'].argv, [
+                    *t.queued('cases'), sys.executable, '-B', t.CHECK_RUNNER, '<scratch>/bootstrap/dev/bin/kova',
+                    '<scratch>/linux-arm64-cases', '--mode=written-static', '--target=linux-arm64',
+                    f'--jobs={t.CASE_JOBS}', '--report=<scratch>/linux-arm64.jsonl'])
                 self.assertNotIn('linux-arm64', steps(Diff(('src/checker/views.zig',)), filters=['oth'])[0])
                 # A case change alone: no other case's outcome can change.
                 alone, _ = steps(Diff(('tests/cases/programs/touched/main.kova',)), scratch=root)
+                self.assertIn('cases-runner', alone['build'].argv)
+                self.assertIn('zig-out/bin/cases', alone['linux-arm64'].argv)
                 self.assertTrue(alone['linux-arm64'].why.endswith(': touched'), alone['linux-arm64'].why)
                 self.assertTrue(alone['linux-arm64'].why.startswith('case ('), alone['linux-arm64'].why)
             with patch.object(t.shutil, 'which', return_value=None):

@@ -485,7 +485,7 @@ class Native(unittest.TestCase):
         runs = [argv for argv in argvs if '--filter=a' in argv]
         self.assertEqual(len(runs), len(tc.NATIVE['macos-arm64'].passes))
         self.assertEqual(probes.call_args.args[-1], ['p'])
-        self.assertFalse([argv for argv in argvs if 'test-units' in argv or any('difftest' in a for a in argv)])
+        self.assertFalse([argv for argv in argvs if 'test-units' in argv or any(Path(a).stem == 'difftest' for a in argv)])
 
     def test_a_sampled_run_gives_each_pass_exactly_its_sample_and_runs_the_rest_whole(self):
         ran = {}
@@ -497,7 +497,7 @@ class Native(unittest.TestCase):
                 cases = argv[argv.index(str(tc.ROOT / 'zig-out/bin/kova')) + 1]
                 ran[Path(report).stem] = (cases, [a for a in argv if a.startswith('--filter=')])
                 Path(report[len('--report='):]).write_text(json.dumps({'case': 'a', 'status': 'pass'}) + '\n')
-            elif 'test-units' in argv or any('difftest' in a for a in argv):
+            elif 'test-units' in argv or any(Path(a).stem == 'difftest' for a in argv):
                 ran[argv[2] if 'test-units' in argv else 'difftest'] = 'whole'
             return unittest.mock.Mock(returncode=0)
 
