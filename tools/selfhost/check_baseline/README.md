@@ -1,0 +1,37 @@
+# Linux x86-64 command checks, without installed std sidecars
+
+These are independent expectations, not a cache. Only the frozen Zig ReleaseFast compiler and case runner from `2dabda44b17ed670bff1783f3aec3f1e72bf2d24` produced them. The fixtures and command ratchet are from `8d1a0694ee3884a9fa05050fb304464f0d4fdd36`. The producer hashes are in `check_baseline.py`. The runtime hash covers `tree_inputs` of the adjacent runtime as staged: directory permissions 0755, no commit receipt, std image or packs. The compiler used its embedded std. No bootstrap overrides or results from the compiler under test enter these expectations.
+
+Two fresh installations in different directories ran all four commands through `record_case.sh`, with pinned fixture times, isolated homes, empty caches and umask 022. The absent-sidecar probe checked the std origin and both link forms. Both recordings agreed on every field below, including the default test exits (314 successes, 403 failures), which also matched the ordinary snapshots. Only successful default tests authorize runs and C hosts. No case was skipped.
+
+## Reading the index
+
+`checks.tsv` lists every member of each group, in fixture order within a case. The fixture digest covers names, modes, links, directory entries and file contents. The literal label and one-based occurrence identify a `check` in the absent lane. The planner independently checks argv, order and obligation against the fixture and `cases-ratchet.tsv`.
+
+| Command shape | Equal | Prerequisite state |
+| --- | ---: | ---: |
+| Explicit `tests.txt` check | 3 | 17 |
+| Default release check | 49 | 627 |
+| Formatter writes | 18 | 0 |
+| Format probe | 707 | 0 |
+
+All 777 equality results and 644 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
+
+`-` means empty bytes. Other stdout, stderr and bodies cells are SHA-256 keys into `streams.tsv.xz`: each line is the key, a tab and a JSON string encoding the exact UTF-8 bytes. Only `world` and `cache` observations were removed from checked-bodies v3. To inspect a stream from this directory:
+
+```sh
+key=$(awk -F '\t' 'NR == 2 {print $11}' checks.tsv)
+xzcat streams.tsv.xz | grep "^$key" | cut -f2- | python3 -c 'import json,sys; sys.stdout.write(json.load(sys.stdin))'
+```
+
+`changes` is an absolute delta from the bound fixture and empty scratch directory, not from the previous command. A digest names a regular 0644 file in `files/`. `cwd` denotes the exact absolute target requested by `effects/files_cwd/runs.txt`: the original `input/effects/files_cwd` in that run's lane. No file contents or link text are masked.
+
+## Cross-checks
+
+- All 20 explicit checks agree with their snapshot sections. `tooling/other_target` reports the invalid `linux-amd64` spelling on stderr with exit 2. The other checks have empty stderr.
+- Of 676 default checks, 306 succeed silently. The other 370 report the default snapshot diagnostics: 140 complete sections and 230 before the additional `fix of` reports made by `test --fixes`.
+- Three probes name a file with a format diagnostic: `effects/err_fs_lock_try`, `tooling/err_fix_kept_code` and `tooling/err_format_first_line`. The other 704 are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
+- `modules/err_import_apply` adds three imports, `modules/err_import_apply_unused` removes unused imports in three files and `tooling/err_apply_in_copy` adds `own`. The next check sees each repair, the fresh formatter copy does not. `modules/err_import_apply_words` declines the repair without writing.
+- Both observations in `c-abi/c_cc_unstartable` preserve the bytes of `cc` and `not-a-program` without their executable bits. `c-abi/err_c_left_out_link` records a regular copy of the linked header. The cwd link above is the only scratch change.
+
+There is no update command. A mismatch needs investigation against the fixture and the independent expectation, not a new recording of the implementation being tested.

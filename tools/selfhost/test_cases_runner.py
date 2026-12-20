@@ -1,5 +1,7 @@
 import csv
+import hashlib
 import json
+import lzma
 import os
 from pathlib import Path
 import shutil
@@ -11,6 +13,7 @@ from unittest.mock import patch
 
 from cases_runner import (Action, actions, case_rows, check_health, classify, compare_cases, inventory_reader, main,
                           ratchet_failures, sweep, write_reports)
+import check_baseline as frozen
 import check_contract as contract
 import check_vectors as vectors
 import oracle
@@ -683,6 +686,56 @@ class CheckContract(unittest.TestCase):
         (workspace / 'link').symlink_to('src/answer.test.kova')
         with self.assertRaisesRegex(ValueError, 'workspace/link'):
             self.validate()
+
+
+class CheckBaseline(unittest.TestCase):
+    def test_covers_ratchet_and_matches_reviewed_examples(self):
+        root = Path('/cold')
+        cases = frozen.load(root)
+        self.assertEqual(len(cases), 717)
+        self.assertEqual(sum(len(case.required) for case in cases.values()), 777)
+        self.assertEqual(sum(len(case.expectations) for case in cases.values()), 777 + 644)
+        self.assertEqual(sum(case.run_eligible for case in cases.values()), 314)
+        for name, expected in vectors.examples().items():
+            self.assertEqual(cases[name].expectations, expected)
+        for step in cases['effects/files_cwd'].expectations:
+            self.assertEqual(step.changes, {'scratch/here': b'/cold/input/effects/files_cwd'})
+
+    def test_rejects_wrong_producer_stale_input_and_schedule_drift(self):
+        name = 'modules/check_declarations'
+        with (frozen.DATA / 'checks.tsv').open() as file:
+            rows = [r for r in csv.DictReader(file, delimiter='\t', quoting=csv.QUOTE_NONE) if r['case'] == name]
+        keys = {key for key in command_ratchet(oracle.ROOT) if key[0] == name}
+        values = {r['bodies']: e.rows for r, e in zip(rows, vectors.examples()[name], strict=True)}
+        values['-'] = b''
+
+        def read(items):
+            frozen.read_case(name, keys, items, values, Path('/cold'))
+
+        read(rows)
+        with patch.dict(frozen.SOURCE, compiler='other'), self.assertRaisesRegex(ValueError, 'setup'):
+            read(rows)
+        with self.assertRaisesRegex(ValueError, 'fixture'):
+            read([rows[0] | {'fixture': 'stale'}, *rows[1:]])
+        with self.assertRaisesRegex(ValueError, 'disagrees'):
+            read([rows[0] | {'test_exit': '1'}, *rows[1:]])
+        for bad in (rows[:-1], rows + rows[:1], rows[::-1]):
+            with self.assertRaises(ValueError):
+                read(bad)
+
+    def test_rejects_corrupt_evidence_and_edited_file(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(frozen, 'DATA', Path(tmp)):
+            rows = vectors.rows('array-cold')
+            digest = hashlib.sha256(rows).hexdigest()
+            with lzma.open(frozen.DATA / 'streams.tsv.xz', 'wt') as stream:
+                print(digest, json.dumps(rows.decode().replace('checked\t', 'summary\t')), sep='\t', file=stream)
+            with self.assertRaisesRegex(ValueError, 'changed or duplicate'):
+                frozen.streams()
+            (frozen.DATA / 'files').mkdir()
+            digest = hashlib.sha256(b'original').hexdigest()
+            (frozen.DATA / 'files' / digest).write_bytes(b'edited')
+            with self.assertRaisesRegex(ValueError, 'changed check file'):
+                dict(frozen.changes('case', {'workspace/main.kova': digest}, Path(tmp)))
 
 
 if __name__ == '__main__':
