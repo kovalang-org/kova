@@ -999,18 +999,6 @@ fn (e: mut ReceiptEncode)->binary(
     e.parent = parent
 }
 
-// zig: checker/body_receipt.zig:Encode.value
-fn (e: mut ReceiptEncode)->statements(
-    l: ReceiptLane,
-    types: checker::TypeStore,
-    b: checked::Bodies,
-    h: mut store::Blake3,
-    run: checked::Run<checked::Stmt>,
-) {
-    receipt_count(mut h, usize(run.count))
-    e->statement_rows(l, types, b, mut h, run)
-}
-
 // Keep destination steps at their original offsets for shared nodes, but
 // schedule their first visit after the source and any binding.
 fn (e: mut ReceiptEncode)->begin_destination(source_first: bool) ?usize {
@@ -1029,23 +1017,45 @@ fn (e: mut ReceiptEncode)->resolve_destination(at: ?usize, end: usize) {
     }
 }
 
-// A spawn's write is one statement, without the count of a statement list.
-fn (e: mut ReceiptEncode)->statement_rows(
+// zig: checker/body_receipt.zig:Encode.value
+fn (e: mut ReceiptEncode)->statements(
     l: ReceiptLane,
     types: checker::TypeStore,
     b: checked::Bodies,
     h: mut store::Blake3,
     run: checked::Run<checked::Stmt>,
 ) {
+    receipt_count(mut h, usize(run.count))
     if !run.fits(usize(b.stmt_count())) {
         e.complete = false
         return
     }
-    for i, s in b.stmt_run(run) {
-        let id: u32 = run.start + u32(i)
+    // A suspended run still starts at its active statement. Finish its
+    // trailing fields only after the entire child run has been encoded.
+    var parents = List<checked::Run<checked::Stmt>>.new()
+    var rows: checked::Run<checked::Stmt> = run
+    for {
+        if rows.count == 0 {
+            let parent: ?checked::Run<checked::Stmt> = parents->pop()
+            if parent == null {
+                return
+            }
+            rows = parent
+            let s: checked::Stmt = b.stmt(checked::StmtId{ index: rows.start })
+            e->after_statements(l, types, b, mut h, s)
+            e.active_stmts->remove(rows.start)
+            rows.start += 1
+            rows.count -= 1
+            continue
+        }
+        let id: u32 = rows.start
+        let s: checked::Stmt = b.stmt(checked::StmtId{ index: id })
+        var child: ?checked::Run<checked::Stmt> = null
         if e.active_stmts.contains(id) {
             e.complete = false
-            return
+            // End this run without removing the enclosing statement.
+            rows.count = 0
+            continue
         }
         e.active_stmts->add(id)
         match s {
@@ -1061,12 +1071,12 @@ fn (e: mut ReceiptEncode)->statement_rows(
                 if operator != null {
                     if op == null {
                         e.complete = false
-                        return
+                        break
                     }
                     e->select_target(l, types, b, operator, a.type_args, checked::ExprRun{ .. })
                 } else if a.type_args.count != 0 || !b.has_types(a.type_args) {
                     e.complete = false
-                    return
+                    break
                 }
                 let rhs_first: bool = op == null || a.bind != null
                 // zig: checked.zig:walk.Walk.assignment
@@ -1108,7 +1118,7 @@ fn (e: mut ReceiptEncode)->statement_rows(
                 let it: checked::Iterate = s.iterate
                 if !b.has_iteration_inputs(it) {
                     e.complete = false
-                    return
+                    break
                 }
                 receipt_integer(mut h, it.occurrence)
                 e->call(l, types, b, mut h, it.call)
@@ -1124,19 +1134,12 @@ fn (e: mut ReceiptEncode)->statement_rows(
                     receipt_flag(mut h, capture.uses.move)
                     receipt_flag(mut h, false)
                 }
-                e->statements(l, types, b, mut h, it.body)
-                l.loc(mut h, b, it.item_loc)
-                let end: ?checked::LocId = it.body_end
-                receipt_flag(mut h, end != null)
-                if end != null {
-                    l.loc(mut h, b, b.loc(end))
-                }
+                child = it.body
             }
             checked::Stmt.Loop => {
                 receipt_bytes(mut h, "loop")
                 e->maybe_expr(l, types, b, mut h, s.cond)
-                e->statements(l, types, b, mut h, s.body)
-                l.maybe_loc(mut h, b, s.body_end)
+                child = s.body
             }
             checked::Stmt.Range => {
                 receipt_bytes(mut h, "range")
@@ -1147,9 +1150,7 @@ fn (e: mut ReceiptEncode)->statement_rows(
                 e->expression(l, types, b, mut h, r.end)
                 receipt_flag(mut h, r.inclusive)
                 receipt_flag(mut h, r.reversed)
-                e->statements(l, types, b, mut h, r.body)
-                l.maybe_loc(mut h, b, r.body_end)
-                optional_word(mut h, r.prefix_run)
+                child = r.body
             }
             checked::Stmt.Each => {
                 receipt_bytes(mut h, "each")
@@ -1158,12 +1159,7 @@ fn (e: mut ReceiptEncode)->statement_rows(
                 e->expression(l, types, b, mut h, r.list)
                 receipt_integer(mut h, r.items)
                 receipt_integer(mut h, r.count)
-                e->statements(l, types, b, mut h, r.body)
-                l.maybe_loc(mut h, b, r.body_end)
-                e->maybe_expr(l, types, b, mut h, r.chunk)
-                receipt_flag(mut h, r.reversed)
-                l.maybe_loc(mut h, b, r.loc)
-                optional_word(mut h, r.index)
+                child = r.body
             }
             checked::Stmt.Break => {
                 receipt_bytes(mut h, "break")
@@ -1234,8 +1230,7 @@ fn (e: mut ReceiptEncode)->statement_rows(
             }
             checked::Stmt.Block => {
                 receipt_bytes(mut h, "block")
-                e->statements(l, types, b, mut h, s.stmts)
-                l.maybe_loc(mut h, b, s.end)
+                child = s.stmts
             }
             checked::Stmt.PtrWrite => {
                 receipt_bytes(mut h, "ptr_write")
@@ -1267,27 +1262,21 @@ fn (e: mut ReceiptEncode)->statement_rows(
                 let g: checked::Group = s.group
                 if !b.has_types(g.errors) {
                     e.complete = false
-                    return
+                    break
                 }
                 receipt_integer(mut h, g.local)
                 receipt_flag(mut h, g.cpu)
                 e->expression(l, types, b, mut h, g.cap)
                 e->maybe_expr(l, types, b, mut h, g.limit)
                 l.loc(mut h, b, g.loc)
-                e->statements(l, types, b, mut h, g.body)
-                l.maybe_loc(mut h, b, g.end)
-                e->maybe_expr(l, types, b, mut h, g.fail)
-                receipt_count(mut h, usize(g.errors.count))
-                for t in b.type_run(g.errors) {
-                    e->type_ref(l, types, mut h, t, true)
-                }
+                child = g.body
             }
             checked::Stmt.Spawn => {
                 receipt_bytes(mut h, "spawn")
                 let task: checked::Spawn = s.spawn_
                 if !b.has_spawn_inputs(task) {
                     e.complete = false
-                    return
+                    break
                 }
                 receipt_integer(mut h, task.group)
                 e->call(l, types, b, mut h, task.call)
@@ -1303,16 +1292,12 @@ fn (e: mut ReceiptEncode)->statement_rows(
                 receipt_flag(mut h, task.fails)
                 let write: ?checked::StmtId = task.write
                 receipt_flag(mut h, write != null)
+                // A spawn's write is one statement without a list count.
                 if write != null {
-                    e->statement_rows(
-                        l,
-                        types,
-                        b,
-                        mut h,
-                        checked::Run<checked::Stmt>{ start: write.index, count: 1 },
-                    )
+                    child = checked::Run<checked::Stmt>{ start: write.index, count: 1 }
+                } else {
+                    e->items(l, types, b, mut h, task.slots)
                 }
-                e->items(l, types, b, mut h, task.slots)
             }
             checked::Stmt.Lock => {
                 receipt_bytes(mut h, "lock")
@@ -1323,13 +1308,83 @@ fn (e: mut ReceiptEncode)->statement_rows(
                 receipt_integer(mut h, guard.state)
                 receipt_integer(mut h, guard.value)
                 receipt_flag(mut h, guard.read_only)
-                e->statements(l, types, b, mut h, guard.body)
-                l.loc(mut h, b, guard.loc)
-                l.maybe_loc(mut h, b, guard.end)
+                child = guard.body
             }
             _ => e.complete = false
         }
+        if child != null {
+            if !child.fits(usize(b.stmt_count())) {
+                e.complete = false
+                break
+            }
+            match s {
+                checked::Stmt.Spawn => {}
+                _ => receipt_count(mut h, usize(child.count))
+            }
+            parents->push(rows)
+            rows = child
+            continue
+        }
         e.active_stmts->remove(id)
+        rows.start += 1
+        rows.count -= 1
+    }
+    // Invalid input after acquiring the current ID. Leave any active
+    // statements from an enclosing expression walk untouched.
+    e.active_stmts->remove(rows.start)
+    for parent in parents {
+        e.active_stmts->remove(parent.start)
+    }
+}
+
+fn (e: mut ReceiptEncode)->after_statements(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    h: mut store::Blake3,
+    s: checked::Stmt,
+) {
+    match s {
+        checked::Stmt.Iterate => {
+            let it: checked::Iterate = s.iterate
+            l.loc(mut h, b, it.item_loc)
+            let end: ?checked::LocId = it.body_end
+            receipt_flag(mut h, end != null)
+            if end != null {
+                l.loc(mut h, b, b.loc(end))
+            }
+        }
+        checked::Stmt.Loop => l.maybe_loc(mut h, b, s.body_end)
+        checked::Stmt.Range => {
+            let r: checked::RangeLoop = s.range
+            l.maybe_loc(mut h, b, r.body_end)
+            optional_word(mut h, r.prefix_run)
+        }
+        checked::Stmt.Each => {
+            let r: checked::Each = s.each
+            l.maybe_loc(mut h, b, r.body_end)
+            e->maybe_expr(l, types, b, mut h, r.chunk)
+            receipt_flag(mut h, r.reversed)
+            l.maybe_loc(mut h, b, r.loc)
+            optional_word(mut h, r.index)
+        }
+        checked::Stmt.Block => l.maybe_loc(mut h, b, s.end)
+        checked::Stmt.Group => {
+            let g: checked::Group = s.group
+            l.maybe_loc(mut h, b, g.end)
+            e->maybe_expr(l, types, b, mut h, g.fail)
+            receipt_count(mut h, usize(g.errors.count))
+            for t in b.type_run(g.errors) {
+                e->type_ref(l, types, mut h, t, true)
+            }
+        }
+        checked::Stmt.Spawn => e->items(l, types, b, mut h, s.spawn_.slots)
+        checked::Stmt.Lock => {
+            let guard: checked::Lock = s.lock_
+            l.loc(mut h, b, guard.loc)
+            l.maybe_loc(mut h, b, guard.end)
+        }
+        _ => e.complete = false
     }
 }
 
