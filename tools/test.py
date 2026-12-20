@@ -712,7 +712,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             (extra if only == check.split()[0] else hand).setdefault(check, reason(route, hits))
     routed_filters = [c for c in cases if c]
     cases = sorted(set(filters) if update else set(routed_filters) | {'=' + name for name in touched})
-    probes = sorted(p for p in set(probes) if routable_probe(p))
+    probes = sorted(p for p in set(probes) if routable_probe(p)) if only in (None, 'probes') else []
     heavy = queued('test')
     steps = []
     dev = str(scratch / 'bootstrap/dev/bin/kova') if development else None
@@ -739,19 +739,13 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     wants_ratchet = only == 'command-ratchet'
     auto_candidate = wants_ratchet and not os.environ.get('KOVA_COMMAND_CANDIDATE')
 
+    def selected(name):
+        return only == name or (only is None and name in extra)
+
     def add(name, why, argv=None, run=None, cwd=ROOT, passing=(0,), prepare=None, validate=None, env=None, after=()):
-        if (only in (None, name) or (only == 'selfhost' and name in ('selfhost-units', 'release-build', 'compiler-build',
-                                                                       'compiler-tests'))
-                or (only in ('compiler-tests', 'compiler-receipts') and name in ('release-build', 'compiler-build'))
-                or (wants_ratchet and
-                    (name == 'build' or (auto_candidate and name in ('release-build', 'compiler-build'))))
-                or (name == 'build' and only == 'probes' and dev and probes)
-                or (name == 'build' and only in ('compiler-tests', 'std-check', 'value-fuzz') and not dev)
-                or (name == 'build' and only == 'check' and not python_check)
-                or (name == 'build' and only in ('cases', 'core', 'cli-smoke',
-                                                  'selfhost', 'compiler-receipts', 'c-table-parity', 'seam-fixtures',
-                                                  *SUPPLEMENTAL,
-                                                  *TARGETS))):
+        # Prerequisites are planned from the selected checks below.
+        if (only in (None, name) or name in ('build', 'release-build', 'compiler-build')
+                or (only == 'selfhost' and name in ('selfhost-units', 'compiler-tests'))):
             # A host pass runs the installed runner.
             if name in AFTER_BUILD or name in HOST_PASSES or (dev and name in ('cases', 'probes')):
                 after = ('build', *after)
@@ -813,8 +807,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     wants_check = bool(check_names) or sample_check
     zig_check = wants_check and not python_check
     wants_docs = 'docs' in extra or only == 'docs'
-    wants_cli = 'cli-smoke' in extra or only == 'cli-smoke'
-    wants_fuzz = 'value-fuzz' in extra or only == 'value-fuzz'
+    wants_cli = selected('cli-smoke')
+    wants_fuzz = selected('value-fuzz')
+    wants_std = 'std-check' in extra and only in (None, 'std-check')
     core_change = any(re.match(CORE_SOURCE, path) for path in changed.paths)
     core_sections = routed_sections(changed.paths, shared_change=core_change) if only in (None, 'core') else ()
     suites = {PYTHON_ONLY[only]: [f'--only={only}']} if only in PYTHON_ONLY else python_suites(changed)
@@ -877,65 +872,54 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             targets[target] = sorted((touched | select(paths, filters)) & paths.keys())
     targets = {target: names for target, names in targets.items() if names != []}
     ordinary_cases = cases and only in (None, 'cases')
-    zig_runner = zig_check or ((targets or ordinary_cases) and not python_check)
-    needs_build = scoped_paths if only in SUPPLEMENTAL else (
-        cases or targets or 'api' in extra or zig_check or wants_fuzz)
-    if only == 'std-check':
-        needs_build = 'std-check' in extra
-    elif only == 'cli-smoke':
-        needs_build = False
     # The reference provides headers, fixtures and the recording compiler. Development commands
     # use the self-built compiler where supported, never the recording compiler as a fallback.
     if only is None and edited_drivers and 'compiler-receipts' not in extra:
         receipt_drivers = sorted(edited_drivers)
         extra['compiler-receipts'] = 'edited drivers: ' + ', '.join(receipt_drivers)
-    receipts = only == 'compiler-receipts' or (only is None and 'compiler-receipts' in extra)
-    compare = only == 'selfhost' or (only is None and 'selfhost' in extra)
+    receipts = selected('compiler-receipts')
+    compare = selected('selfhost')
     package_tests = only == 'compiler-tests' or (only in (None, 'selfhost') and 'compiler-tests' in extra)
     kova_steps = package_tests or compare or receipts or auto_candidate
     reference = kova_steps and (not dev or receipts or auto_candidate)
     release = reference and not any(shared_build.is_input(path) for path in changed.paths)
-    needs_build = needs_build or (wants_ratchet and not (auto_candidate and release))
-    c_table = only == 'c-table-parity' or (only is None and 'c-table-parity' in extra)
-    seam = 'seam-fixtures' in extra or only == 'seam-fixtures'
-    fixture = ['c-table-fixture'] if c_table else []
-    if dev and probes and only in (None, 'probes'):
-        fixture.append('kova-threads')
-        needs_build = True
+    c_table = selected('c-table-parity')
+    seam = selected('seam-fixtures')
     # Only Darwin actions need C archives beyond the two installed Linux kits.
     # The check pass only runs the default front-end command, not these actions.
     cross_cases = False
     case_count = len(scoped_paths) * len(supplemental)
-    if dev and cases and only in (None, 'cases', *SUPPLEMENTAL):
+    if dev and (ordinary_cases or scoped_paths):
         paths = case_paths(ROOT)
-        selected_cases = select(paths, cases)
+        selected_cases = select(paths, cases) if ordinary_cases else scoped_paths
         if ordinary_cases:
             case_count += len(selected_cases)
         cross_cases = any(b'macos-arm64' in actions.read_bytes() for name in selected_cases
                           for actions in (paths[name] / 'tests.txt', paths[name] / 'runs.txt') if actions.is_file())
     target_compiler = str(scratch / 'bootstrap/target/bin/kova') if dev else native
     case_compiler = target_compiler if cross_cases else native
-    # A focused host check does not consume fixtures routed by unrelated edits.
-    reference_tools = (probes or core_sections or wants_cli or seam or (reference and not release) or 'build' in extra)
-    standalone = only in ('cases', 'check', 'c-table-parity', 'linux-arm64', *SUPPLEMENTAL) or (
-        only is None and not reference_tools)
-    if dev and standalone and not cross_cases:
-        # The reader archive comes from the verified host dependency, not Zig's install.
-        runner = needs_build and zig_runner and only != 'c-table-parity'
-        tools = (['cases-runner'] if runner else []) + fixture
-        if tools:
-            add('build', 'standalone ' + ' and '.join(tools), zig_build(*tools))
-    elif core_sections and (only == 'core' or not needs_build) and only != 'cli-smoke':
-        add('build', 'kova for the core route', zig_build('install', *fixture))
-    elif needs_build and only != 'core':
-        runner = [] if only == 'std-check' or (python_check and not zig_runner and 'build' not in extra) else ['cases-runner']
-        add('build', 'kova' + (' and the case runner' if runner else '') + ' for the checks below',
-            zig_build('install', *runner, *fixture))
-    elif wants_cli or (reference and not release) or c_table or seam:
-        add('build', 'kova for the checks below', zig_build('install', *fixture))
-    elif 'build' in extra and only is None:
-        # Units build only the code their tests reach: whether the compiler and the case runner still build.
-        add('build', extra['build'], zig_build('install', 'cases-runner', *fixture))
+    # Only selected actions consume the plain install. ReleaseFast has its own
+    # compiler and runner; an explicit ratchet candidate still needs both here.
+    health = only is None and 'build' in extra
+    runner = (health or (wants_ratchet and not release) or zig_check or
+              (not python_check and (ordinary_cases or scoped_paths or targets)))
+    host_compiler = not dev and (c_table or wants_fuzz or selected('api') or wants_std)
+    install = (runner or host_compiler or (reference and not release) or core_sections or wants_cli or seam
+               or cross_cases or (dev and probes))
+    tools = ['install'] if install else []
+    if runner:
+        tools.append('cases-runner')
+    if c_table:
+        tools.append('c-table-fixture')
+    if dev and probes:
+        tools.append('kova-threads')
+    if tools:
+        why = 'kova' + (' and the case runner' if runner else '') + ' for the checks below'
+        if not install:
+            why = 'standalone ' + ' and '.join(tools)
+        elif health and not (ordinary_cases or targets):
+            why = extra['build']
+        add('build', why, zig_build(*tools))
     ratchet_argv = [sys.executable, '-B', 'tools/selfhost/cases_runner.py']
     if wants_ratchet:
         command_count = len(command_ratchet(ROOT))
@@ -1017,7 +1001,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                 after=('compiler-build',),
                 # Use the recording compiler's verifier policy, independently of the recorded bytes.
                 env=dict(compiler_env, KOVA_SLICE_TRACE_LINES='0' if release else '1'))
-    if 'std-check' in extra:
+    if wants_std:
         # The compiler checks all of std together, including users of changed modules.
         add('std-check', extra['std-check'],
             [*heavy, native, 'check', '--release', '--std=lib/std', 'lib/std'])

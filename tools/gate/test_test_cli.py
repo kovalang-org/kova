@@ -261,6 +261,33 @@ class Fast(unittest.TestCase):
         unrelated, _ = steps(Diff(('design/memory.md',)))
         self.assertTrue({'release-build', 'compiler-build', 'selfhost-units', 'selfhost'}.isdisjoint(unrelated))
 
+    def test_focused_builds_ignore_unselected_cli_and_case_routes(self):
+        diff = Diff(('compiler/src/seam/body_receipt.kova', 'compiler/src/seam/body_receipt.test.kova',
+                     'tools/cli_smoke.py'))
+        planned, _ = steps(diff, only='selfhost', development=True)
+        self.assertEqual(set(planned), {'selfhost-units', 'compiler-build', 'compiler-tests', 'selfhost'})
+        self.assertIn('<scratch>/bootstrap/dev/bin/kova', planned['compiler-build'].argv)
+        self.assertEqual(planned['compiler-tests'].argv[-2:], ['test', str(t.COMPILER_SCRATCH / 'compiler')])
+        self.assertIn(str(t.COMPILER_SCRATCH / 'compiler-out/kova_format'), planned['selfhost'].argv)
+        self.assertEqual(steps(diff, only='core', development=True)[0], {})
+        with patch.object(t.shutil, 'which', side_effect=AssertionError('unexpected tool lookup')):
+            probes = Diff((*diff.paths, 'tests/probes/static-io/probe.sh'))
+            self.assertNotIn('build', steps(probes, only='selfhost', development=True)[0])
+        cli, _ = steps(diff, only='cli-smoke', development=True)
+        self.assertIn('install', cli['build'].argv)
+        self.assertIn('--recorder', cli['cli-smoke'].argv)
+        with patch.dict(t.os.environ, KOVA_COMMAND_CANDIDATE=''):
+            for mode in ('compiler-receipts', 'command-ratchet'):
+                with self.subTest(mode=mode):
+                    planned, _ = steps(diff, only=mode, filters=['=hello'], development=True)
+                    self.assertEqual(set(planned), {'release-build', 'compiler-build', mode})
+                    self.assertIn(str(t.RELEASE_PREFIX / 'bin/kova'), planned[mode].argv)
+                    edited = Diff((*diff.paths, 'build.zig'))
+                    debug, _ = steps(edited, only=mode, development=True)
+                    self.assertEqual(set(debug), {'build', 'compiler-build', mode})
+                    self.assertIn('install', debug['build'].argv)
+                    self.assertEqual('cases-runner' in debug['build'].argv, mode == 'command-ratchet')
+
     def test_command_ratchet_uses_the_compiler_build_without_a_second_install(self):
         diff = Diff(('compiler/src/checker/array_lengths.kova',))
         with patch.dict(t.os.environ, KOVA_COMMAND_CANDIDATE=''):
@@ -1834,6 +1861,7 @@ class FastSelection(FastCheckout):
 
     def test_target_case_requires_darwin_release_archive(self):
         self.write('tests/cases/programs/example/tests.txt', 'build --target=macos-arm64\n')
+        self.write('tools/cli_smoke.py')
         self.omit = 'libkova-runtime-release-threads.a'
         with self.assertRaisesRegex(ValueError, 'missing Zig Darwin archive'):
             self.fast('--only', 'cases', '--filter', '=example')
