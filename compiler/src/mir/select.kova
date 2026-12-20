@@ -57,6 +57,13 @@ pub enum Sink implements std::Equality {
     Rmw,
 }
 
+// Only addresses and folded expressions need their inputs traced when live.
+enum Need implements std::Equality {
+    Unused,
+    Follow,
+    Live,
+}
+
 struct Deferred {
     before: u32,
     block: BlockId,
@@ -139,6 +146,7 @@ struct IntComparison {
 
 pub struct Selector {
     rules: Rules,
+    env: abi::RegEnv,
     o: Options = Options{ .. },
     entry: core::Shape = core::Shape{ .. },
     block: BlockId = BlockId{ index: 0 },
@@ -164,7 +172,7 @@ pub struct Selector {
     starts: List<bool> = List<bool>.new(),
     plan: abi::Plan = abi::Plan{ .. },
     sig: abi::Signature = abi::Signature{ .. },
-    live: List<bool> = List<bool>.new(),
+    need: List<Need> = List<Need>.new(),
     pending: List<ValueId> = List<ValueId>.new(),
     cursor: List<u32> = List<u32>.new(),
     scratch: List<Deferred> = List<Deferred>.new(),
@@ -203,7 +211,7 @@ fn lane_key(ty: Lane) u16 {
 }
 
 pub fn Selector.new() Selector {
-    return Selector{ rules: Isa.X8664.rules_of(), .. }
+    return Selector{ rules: Isa.X8664.rules_of(), env: Isa.X8664.env_of(), .. }
 }
 
 fn fill_list<T: std::Clone>(rows: mut List<T>, n: usize, x: T) {
@@ -341,18 +349,19 @@ pub fn same_bits(from: Lane, to: Lane) bool {
 
 // Rows.
 
-fn (s: Selector).env() abi::RegEnv {
-    return s.rules.isa.env_of()
-}
-
 fn (s: Selector).add(m: mut Func, op: Op, src: []Operand, dst: ?Operand, clobbers: u64) {
     let start = u32(m.operands.len())
     m.operands->append(src)
+    s.finish(mut m, op, start, dst, clobbers)
+}
+
+// Finish a row whose operands were written directly to the operand run.
+fn (s: Selector).finish(m: mut Func, op: Op, start: u32, dst: ?Operand, clobbers: u64) {
     m.insts->push(
         Inst{
             block: s.block,
             op: op,
-            src: Run<Operand>{ start: start, count: u32(src.len()) },
+            src: Run<Operand>{ start: start, count: u32(m.operands.len()) - start },
             dst: dst,
             clobbers: clobbers,
         },
@@ -361,44 +370,20 @@ fn (s: Selector).add(m: mut Func, op: Op, src: []Operand, dst: ?Operand, clobber
 
 fn (s: Selector).add0(m: mut Func, op: Op, dst: ?Operand) {
     let start = u32(m.operands.len())
-    m.insts->push(
-        Inst{
-            block: s.block,
-            op: op,
-            src: Run<Operand>{ start: start, count: 0 },
-            dst: dst,
-            clobbers: 0,
-        },
-    )
+    s.finish(mut m, op, start, dst, 0)
 }
 
 fn (s: Selector).add1(m: mut Func, op: Op, u: Operand, dst: ?Operand, clobbers: u64) {
     let start = u32(m.operands.len())
     m.operands->push(u)
-    m.insts->push(
-        Inst{
-            block: s.block,
-            op: op,
-            src: Run<Operand>{ start: start, count: 1 },
-            dst: dst,
-            clobbers: clobbers,
-        },
-    )
+    s.finish(mut m, op, start, dst, clobbers)
 }
 
 fn (s: Selector).add2(m: mut Func, op: Op, u: Operand, w: Operand, dst: ?Operand, clobbers: u64) {
     let start = u32(m.operands.len())
     m.operands->push(u)
     m.operands->push(w)
-    m.insts->push(
-        Inst{
-            block: s.block,
-            op: op,
-            src: Run<Operand>{ start: start, count: 2 },
-            dst: dst,
-            clobbers: clobbers,
-        },
-    )
+    s.finish(mut m, op, start, dst, clobbers)
 }
 
 fn Selector.temp(m: mut Func, ty: Lane) ValueId {
@@ -421,7 +406,7 @@ fn (s: Selector).clobbers_of(form: Form) u64 {
 
 // C argument register `n` of the general class.
 fn (s: Selector).c_arg(n: usize, value: ValueId) Operand {
-    return pinned(s.env().c.arg(abi::Class.Gpr, n), value)
+    return pinned(s.env.c.arg(abi::Class.Gpr, n), value)
 }
 
 fn (s: Selector).sunk(v: ValueId) Sink {
@@ -445,21 +430,26 @@ fn (s: Selector).original(v: ValueId) ValueId {
 
 // The op that defines core value `v`, if a core instruction does.
 fn (s: Selector).def(g: core::Graph, v: ValueId) ?core::Op {
-    if usize(v.index) >= s.defs.len() {
-        return null
-    }
-    let k: u32 = s.defs[usize(v.index)]
+    let k: u32 = s.def_index(v)
     if k == NO_DEF {
         return null
     }
     return op_of(g, k)
 }
 
+fn (s: Selector).def_index(v: ValueId) u32 {
+    if usize(v.index) >= s.core_values {
+        return NO_DEF
+    }
+    return s.defs[usize(v.index)]
+}
+
 fn (s: Selector).iconst(g: core::Graph, v: ValueId) ?u64 {
-    let op: ?core::Op = s.def(g, v)
-    if op == null {
+    let k: u32 = s.def_index(v)
+    if k == NO_DEF {
         return null
     }
+    let op: core::Op = g.inst_rows()[usize(k)].op
     match op {
         core::Op.Iconst => return op.bits
         _ => return null
@@ -487,10 +477,11 @@ fn (s: Selector).displacement(g: core::Graph, v: ValueId) ?i32 {
 
 // A constant operand as a register holds it.
 fn (s: Selector).canonical_value(g: core::Graph, v: ValueId, ty: Lane) ?i64 {
-    let op: ?core::Op = s.def(g, v)
-    if op == null {
+    let k: u32 = s.def_index(v)
+    if k == NO_DEF {
         return null
     }
+    let op: core::Op = g.inst_rows()[usize(k)].op
     match op {
         core::Op.Pnull => return 0
         core::Op.Iconst => return i64.wrap(lane_extend(ty, op.bits))
@@ -575,22 +566,21 @@ pub fn (s: mut Selector)->select(
 ) {
     m->reset(isa)
     s.rules = isa.rules_of()
+    s.env = isa.env_of()
     s.o = o
     s.entry = x.shape(entry)
     let blocks: []core::Basic = g.block_rows()
     let nb: usize = blocks.len()
     let nv: usize = g.lane_rows().len()
     s.core_values = nv
-    for b in blocks {
-        m.blocks->push(NO_START)
-        m.params->push(b.params)
-    }
     m.types->append(g.lane_rows())
     m.graph_slots = u32(g.slot_rows().len())
     m.trace = g.trace
     m.sanitize = g.sanitizer
     m.c_entry = s.entry.foreign
     fill_list(mut s.defs, nv, NO_DEF)
+    fit(mut s.need, nv, Need.Unused)
+    paint(mut s.need[0..<nv], Need.Unused)
     s.folds->clear()
     s.copies->clear()
     s.sinks->clear()
@@ -609,6 +599,7 @@ pub fn (s: mut Selector)->select(
         s.defs[usize(r.index)] = u32(k)
         match inst.op {
             core::Op.Bitcast => has_bitcast = true
+            core::Op.PtrAdd => s.need[usize(r.index)] = Need.Follow
             core::Op.CallLane => {
                 if s.lanes_of.len() == 0 {
                     fill_list(mut s.lanes_of, nv, NO_DEF)
@@ -626,6 +617,8 @@ pub fn (s: mut Selector)->select(
     fill_list(mut s.side, nb, false)
     fill_list(mut s.joined, nb, false)
     for b in blocks {
+        m.blocks->push(NO_START)
+        m.params->push(b.params)
         let t: ?core::Term = b.term
         if t == null {
             continue
@@ -690,7 +683,7 @@ pub fn (s: mut Selector)->select(
                 var args = ArgCursor{ private: true, .. }
                 for i in 0..<s.entry.inputs() {
                     let v = ValueId{ index: u32(i) }
-                    let arg: Arg = args->next(s.env(), g.lane(v))
+                    let arg: Arg = args->next(s.env, g.lane(v))
                     match arg {
                         Arg.InReg => {
                             if !stack {
@@ -725,7 +718,7 @@ pub fn (s: mut Selector)->select(
                         if o.scalar_float {
                             s->defer(m, i.result)
                         } else {
-                            s->select_inst(mut m, g, p, x, emitted, k, mut frame)
+                            s->select_inst(mut m, g, p, x, emitted, i, mut frame)
                         }
                     }
                     core::Op.Iconst, core::Op.Pnull, core::Op.PtrAdd, core::Op.SlotAddr => {
@@ -741,7 +734,7 @@ pub fn (s: mut Selector)->select(
                                             Op.Lifetime{ slot: i.op.slot, live: true },
                                             [],
                                             null,
-                                            s.env().call_clobbers,
+                                            s.env.call_clobbers,
                                         )
                                     }
                                 }
@@ -751,15 +744,14 @@ pub fn (s: mut Selector)->select(
                         s->defer(m, i.result)
                     }
                     core::Op.Compare => {
-                        if o.matcher {
-                            if (
+                        if (
+                            !o.matcher
+                            || (
                                 !s->sink_compare(g, p, core_block, k)
                                 && !s->sink_arm(g, p, core_block, k)
-                            ) {
-                                s->select_inst(mut m, g, p, x, emitted, k, mut frame)
-                            }
-                        } else {
-                            s->select_inst(mut m, g, p, x, emitted, k, mut frame)
+                            )
+                        ) {
+                            s->select_inst(mut m, g, p, x, emitted, i, mut frame)
                         }
                     }
                     core::Op.Load => {
@@ -772,7 +764,7 @@ pub fn (s: mut Selector)->select(
                                 && s->sink_load(m, g, p, core_block, k, frame)
                             )
                         ) {
-                            s->select_inst(mut m, g, p, x, emitted, k, mut frame)
+                            s->select_inst(mut m, g, p, x, emitted, i, mut frame)
                         }
                     }
                     core::Op.Arithmetic => {
@@ -786,10 +778,10 @@ pub fn (s: mut Selector)->select(
                         ) {
                             s->defer(m, i.result)
                         } else {
-                            s->select_inst(mut m, g, p, x, emitted, k, mut frame)
+                            s->select_inst(mut m, g, p, x, emitted, i, mut frame)
                         }
                     }
-                    _ => s->select_inst(mut m, g, p, x, emitted, k, mut frame)
+                    _ => s->select_inst(mut m, g, p, x, emitted, i, mut frame)
                 }
                 k += 1
             }
@@ -846,7 +838,7 @@ pub fn (s: mut Selector)->select(
         }
     }
     if !s.entry.foreign {
-        if s.env().wide_constant != abi::WideConstant.None {
+        if s.env.wide_constant != abi::WideConstant.None {
             s->hoist_constants(mut m, g, false)
         } else if s.rules.spare_constant && laid && s.layout.hoist.len() != 0 {
             s->hoist_constants(mut m, g, true)
@@ -884,11 +876,11 @@ fn (s: mut Selector)->end_body() {
     keep_pushed(mut s.exits, 4, 0, mut s.retain)
     keep_pushed(mut s.deferred, 12, 0, mut s.retain)
     keep_pushed(mut s.starts, 1, 0, mut s.retain)
-    keep_pushed(mut s.live, 1, 0, mut s.retain)
+    keep(mut s.need, 1, mut s.retain)
     keep_pushed(mut s.pending, 4, values, mut s.retain)
     keep_pushed(mut s.cursor, 4, 0, mut s.retain)
     keep_pushed(mut s.scratch, 12, 0, mut s.retain)
-    keep_pushed(mut s.rows, 48, 0, mut s.retain)
+    keep_pushed(mut s.rows, 88, 0, mut s.retain)
     keep_pushed(mut s.same, 4, 0, mut s.retain)
     // An entry, its slot and its control byte.
     keep_held(s.kept.len(), 32, mut s.retain)

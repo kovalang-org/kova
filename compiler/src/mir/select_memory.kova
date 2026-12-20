@@ -754,27 +754,45 @@ fn (s: Selector).address_of(
 ) Addressed {
     var addr = Memory{ ty: ty, offset: offset ?? 0, .. }
     var base: ValueId = ptr
-    // A field of a field: each displacement the address adds is the access's own.
+    // Peel field offsets once. Keep the first dynamic pair for indexing,
+    // or the terminal slot for a direct frame access.
+    var dynamic: ?[2]ValueId = null
     for {
-        let pa: ?[2]ValueId = s.ptr_add_of(g, base)
-        if pa == null {
+        let k: u32 = s.def_index(base)
+        if k == NO_DEF {
             break
         }
-        let d: ?i32 = s.displacement(g, pa[1])
-        if d == null {
-            break
+        let op: core::Op = g.inst_rows()[usize(k)].op
+        match op {
+            core::Op.PtrAdd => {
+                let d: ?i32 = s.displacement(g, op.pair[1])
+                if d == null {
+                    dynamic = op.pair
+                    break
+                }
+                let off: ?i32 = i32.checked(i64(addr.offset) + i64(d))
+                if off == null || !s.rules.address.fits_disp(off, ty) {
+                    break
+                }
+                addr.offset = off
+                base = op.pair[0]
+            }
+            core::Op.SlotAddr => {
+                if g.sanitizer == core::Sanitizer.None {
+                    let size: u32 = g.slot_rows()[usize(op.slot.index)].size
+                    if addr.offset >= 0 && u64(addr.offset) + u64(lane_bytes(ty)) <= u64(size) {
+                        addr.slot = op.slot
+                    }
+                }
+                break
+            }
+            _ => break
         }
-        let off: ?i32 = i32.checked(i64(addr.offset) + i64(d))
-        if off == null || !s.rules.address.fits_disp(off, ty) {
-            break
-        }
-        addr.offset = off
-        base = pa[0]
     }
     var index: ?ValueId = null
     if g.sanitizer == core::Sanitizer.None {
-        let pa: ?[2]ValueId = s.ptr_add_of(g, base)
-        if pa != null && s.displacement(g, pa[1]) == null {
+        let pa: ?[2]ValueId = dynamic
+        if pa != null {
             var idx: Index = s.address_index(m, g, pa[1])
             var stride: ?Stride = null
             if idx.shift == 0 && s.sinks.len() != 0 && !s.rules.address.lea_stride {
@@ -865,19 +883,6 @@ fn (s: Selector).address_of(
                     return Addressed{ mem: addr, base: base, index: index, stride: stride }
                 }
             }
-        }
-    }
-    let op: ?core::Op = s.def(g, base)
-    if op != null && g.sanitizer == core::Sanitizer.None && index == null {
-        match op {
-            core::Op.SlotAddr => {
-                // Frame accesses use their own slot.
-                let size: u32 = g.slot_rows()[usize(op.slot.index)].size
-                if addr.offset >= 0 && u64(addr.offset) + u64(lane_bytes(ty)) <= u64(size) {
-                    addr.slot = op.slot
-                }
-            }
-            _ => {}
         }
     }
     return Addressed{ mem: addr, base: base, index: index, .. }
@@ -994,29 +999,25 @@ fn (s: mut Selector)->select_memory(
             frame->remember(address, (d ?? no_operand()).value)
         }
     }
-    var uses: [3]Operand = [no_operand(), no_operand(), no_operand()]
-    var n: usize = 0
+    let start = u32(m.operands.len())
     if value != null {
         let k: ?i32 = s.store_immediate(g, ty, value)
         if k != null {
             addr.imm = k
         } else {
-            uses[n] = in_reg(value)
-            n += 1
+            m.operands->push(in_reg(value))
         }
     }
     if addr.slot == null {
-        uses[n] = in_reg(where.base)
-        n += 1
+        m.operands->push(in_reg(where.base))
     }
     if index != null {
-        uses[n] = in_reg(index)
-        n += 1
+        m.operands->push(in_reg(index))
     }
     if value != null {
-        s.add(mut m, Op.Store{ mem: addr }, uses[0..<n], dst, 0)
+        s.finish(mut m, Op.Store{ mem: addr }, start, dst, 0)
     } else {
-        s.add(mut m, Op.Load{ mem: addr }, uses[0..<n], dst, 0)
+        s.finish(mut m, Op.Load{ mem: addr }, start, dst, 0)
     }
 }
 
@@ -1062,7 +1063,7 @@ fn (s: Selector).access(
             Op.SanitizerAccess{ write: write, size: size },
             s.c_arg(0, ptr),
             null,
-            s.env().call_clobbers,
+            s.env.call_clobbers,
         )
     } else {
         s.add2(
@@ -1071,7 +1072,7 @@ fn (s: Selector).access(
             s.c_arg(0, ptr),
             s.c_arg(1, bulk),
             null,
-            s.env().call_clobbers,
+            s.env.call_clobbers,
         )
     }
 }
@@ -1212,6 +1213,7 @@ fn (s: mut Selector)->defer_fold(g: core::Graph, p: core::Payloads, value: ?Valu
         fill_list(mut s.folds, g.lane_rows().len(), NO_DEF)
     }
     s.folds[usize(v.index)] = s.block.index
+    s.need[usize(v.index)] = Need.Follow
     return true
 }
 

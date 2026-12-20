@@ -24,12 +24,13 @@ pub struct ArgCursor {
 }
 
 pub fn (a: mut ArgCursor)->next(env: abi::RegEnv, ty: Lane) Arg {
-    let conv: abi::RegConvention
     if a.private {
-        conv = env.private
-    } else {
-        conv = env.c
+        return a->place(env.private, ty)
     }
+    return a->place(env.c, ty)
+}
+
+fn (a: mut ArgCursor)->place(conv: abi::RegConvention, ty: Lane) Arg {
     if lane_float(ty) {
         if usize(a.fp) < usize(conv.vec_count) {
             let r: abi::Preg = conv.vec_args[usize(a.fp)]
@@ -183,7 +184,8 @@ fn (s: mut Selector)->select_float_run(
         }
     }
     for k in 0..<len {
-        s->select_inst(mut m, g, p, x, emitted, start + usize(rows[k]), mut frame)
+        let i: core::Inst = g.inst_rows()[start + usize(rows[k])]
+        s->select_inst(mut m, g, p, x, emitted, i, mut frame)
     }
     return len
 }
@@ -473,33 +475,15 @@ fn (s: mut Selector)->select_inst(
     p: core::Payloads,
     x: core::Prototypes,
     emitted: []u32,
-    k: usize,
+    i: core::Inst,
     frame: mut FrameValues,
 ) {
-    let i: core::Inst = g.inst_rows()[k]
     let result: ValueId = i.result ?? NO_RESULT
     let dst: ?Operand
     if i.result != null {
         dst = in_reg(result)
     } else {
         dst = null
-    }
-    match i.op {
-        core::Op.RuntimeCall => {
-            if s.o.read_seed && p.call(i.op.call).callee == core::RUNTIME_HASH_SEED {
-                s.add0(mut m, Op.HashSeed, dst)
-                return
-            }
-        }
-        _ => {}
-    }
-    match i.op {
-        core::Op.Call,
-        core::Op.CallIndirect,
-        core::Op.ForeignCall,
-        core::Op.RuntimeCall,
-        core::Op.MemFill => frame->clear()
-        _ => {}
     }
     match i.op {
         core::Op.Iconst, core::Op.Pnull, core::Op.SlotAddr, core::Op.PtrAdd => {
@@ -524,7 +508,7 @@ fn (s: mut Selector)->select_inst(
                     Op.Lifetime{ slot: i.op.slot, live: i.op.live },
                     [],
                     null,
-                    s.env().call_clobbers,
+                    s.env.call_clobbers,
                 )
             }
         }
@@ -568,6 +552,7 @@ fn (s: mut Selector)->select_inst(
             }
         }
         core::Op.MemFill => {
+            frame->clear()
             if !s.fill_inline(mut m, g, i.op.dest, i.op.byte, i.op.bytes, mut frame) {
                 s.bulk(mut m, g, core::RUNTIME_MEMSET, i.op.dest, i.op.byte, i.op.bytes)
             }
@@ -693,6 +678,11 @@ fn (s: mut Selector)->select_inst(
         core::Op.StaticAddr => s.add0(mut m, Op.StaticAddr{ data: i.op.data }, dst)
         core::Op.RuntimeCall => {
             let call: core::CallRow = p.call(i.op.call)
+            if s.o.read_seed && call.callee == core::RUNTIME_HASH_SEED {
+                s.add0(mut m, Op.HashSeed, dst)
+                return
+            }
+            frame->clear()
             let args: []ValueId = p.values(call.args)
             // A count folded to a constant: the copy needs no call.
             if call.callee == core::RUNTIME_MEMMOVE && g.sanitizer == core::Sanitizer.None {
@@ -715,7 +705,7 @@ fn (s: mut Selector)->select_inst(
                         s.c_arg(0, args[1]),
                         s.c_arg(1, args[2]),
                         null,
-                        s.env().call_clobbers,
+                        s.env.call_clobbers,
                     )
                 }
                 s.add2(
@@ -724,12 +714,13 @@ fn (s: mut Selector)->select_inst(
                     s.c_arg(0, args[0]),
                     s.c_arg(1, args[2]),
                     null,
-                    s.env().call_clobbers,
+                    s.env.call_clobbers,
                 )
             }
             s->runtime_call(mut m, g, call.callee, args, i.result)
         }
         core::Op.ForeignCall => {
+            frame->clear()
             let call: core::CallRow = p.call(i.op.call)
             s.note_site(mut m, g, p, call.site)
             s->foreign_call(
@@ -744,6 +735,7 @@ fn (s: mut Selector)->select_inst(
             )
         }
         core::Op.CallIndirect => {
+            frame->clear()
             let call: core::CallRow = p.call(i.op.call)
             let shape: core::Shape = x.shape(call.prototype ?? 0)
             if shape.foreign {
@@ -798,6 +790,7 @@ fn (s: mut Selector)->select_inst(
             }
         }
         core::Op.Call => {
+            frame->clear()
             let call: core::CallRow = p.call(i.op.call)
             let op = Op.Call{ code: Code.Entry{ ordinal: call.callee } }
             let several: bool
@@ -1223,7 +1216,7 @@ fn (s: Selector).bulk(
         return
     }
     let uses: [3]Operand = [s.c_arg(0, dest), s.c_arg(1, src_or_byte), s.c_arg(2, count)]
-    s.add(mut m, Op.RuntimeCall{ callee: callee }, uses[0..<3], null, s.env().call_clobbers)
+    s.add(mut m, Op.RuntimeCall{ callee: callee }, uses[0..<3], null, s.env.call_clobbers)
 }
 
 // A fill of zeros, at least a word and no longer than the target's
@@ -1246,7 +1239,7 @@ fn (s: Selector).fill_inline(
     frame->clear()
     let clobbers: u64
     if !s.rules.zero_register {
-        clobbers = s.env().lowest(abi::Class.Vec, 1)
+        clobbers = s.env.lowest(abi::Class.Vec, 1)
     } else {
         clobbers = 0
     }
@@ -1257,7 +1250,7 @@ fn (s: Selector).fill_inline(
 fn (s: Selector).copy_inline(m: mut Func, dest: ValueId, src: ValueId, bytes: u32) {
     let chunks: u32 = bytes / 16
     let prefix: u32 = chunks * 16
-    let clobbers: u64 = s.env().lowest(abi::Class.Vec, u8(chunks))
+    let clobbers: u64 = s.env.lowest(abi::Class.Vec, u8(chunks))
     // The tail uses disjoint scalar lanes, captured before the vector stores.
     var lanes: [4]Memory = [
         Memory{ ty: Lane.Bool, .. },
