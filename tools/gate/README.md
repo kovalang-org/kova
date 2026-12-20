@@ -61,6 +61,25 @@ python3 -I -S tools/bootstrap/seed.py run "$seed" "$pin" --version && ln -sT "$s
 
 The launcher checks the manifest digest and every file before executing the compiler. Keep the target directory intact. The pin is the SHA-256 of `manifest.json`, not of `bin/kova`. A new capture may record different proof paths and is not a substitute for this manifest.
 
+#### Compiler Git dependency
+
+With either verified seed installed, set `pin` to its manifest SHA-256 as above. Run once with Git and network access:
+
+```sh
+entry=$(python3 -I -S tools/bootstrap/seed.py deps "$HOME/.local/share/kova/seeds/$pin" "$pin") || exit 1
+```
+
+This uses the seed's normal resolver for the [kstash pin](../../compiler/kova.toml). It prints the verified package directory under `${XDG_CACHE_HOME:-$HOME/.cache}/kova/deps`. A damaged entry fails verification; remove that entry before provisioning again. Isolated builds copy only that package into each fresh cache and disable Git transport. The launcher checks the tree's SHA-256 even on a shared compiler hit; Kova checks the manifest's BLAKE3 hash on resolution. Hosted setup provisions once and transfers the entry with the bootstrap install for the package and probe workers. The `static-bundle` probe rebuilds the compiler with different C flags in its own cache, so the x86-64 Linux `full` workflow also provisions the dependency before running `native-probes` or `facts-probes`.
+
+Source archives, including `capture-release`'s `source.tar`, contain the manifest, not a second copy of the package. For an offline rebuild, transfer the directory printed above alongside the seed and source archive. Copy it under the same basename into `${XDG_CACHE_HOME:-$HOME/.cache}/kova/deps/` on the build host. From the extracted source root, with `pin` set as above, build the compiler offline:
+
+```sh
+out=$(mktemp -d)
+python3 -I -S tools/bootstrap/seed.py run "$HOME/.local/share/kova/seeds/$pin" "$pin" build --no-cache --out-dir="$out" compiler/cmd/kova
+```
+
+This produces a compiler executable, not a new runtime or standard library install. Only `deps` may fetch; `run` disables Git transport. For direct builds, use the [C reader settings](../../compiler/PORTING.md) and `GIT_ALLOW_PROTOCOL=none` to forbid fetching.
+
 #### Original development seed for rollback
 
 Retain the development seed from `2dabda44b17ed670bff1783f3aec3f1e72bf2d24` alongside the release seed. The current launcher still verifies the complete inventory of old seeds but uses only the C reader from the kit. New captures omit the kstash archive: the compiler brings its own [source dependency](../../vendor/kstash/VENDOR.md). To recover the original seed from its verified proof, use the historical checkout for both capture and replay (its compiler still required the archive):
