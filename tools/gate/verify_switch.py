@@ -409,7 +409,7 @@ def bootstrap(root, out, source, *, mode, compare=False, cross=False, reference=
     out.mkdir()
     prefix = out / 'reference'
     try:
-        deps = cread.compiler_env(root, 'linux-x86_64', prefix)
+        deps = cread.release_env(root, seed_build.linux_host())
     except SystemExit as exc:
         raise BootstrapFailure(str(exc)) from exc
 
@@ -478,7 +478,7 @@ def bootstrap(root, out, source, *, mode, compare=False, cross=False, reference=
         zig = prefix / 'bin/kova'
         builder = f'builder: reference sha256={digest(zig)}'
     else:
-        pin = seed_build.PUBLIC_PIN if mode == 'hosted' else seed_build.PIN
+        pin = seed_build.PUBLIC[seed_build.linux_host()].manifest if mode == 'hosted' else seed_build.PIN
         binary, builder, metadata, seed_env = seed_build.candidate(root, out, build, deps, compiler_mode, pin)
         print(builder, flush=True)
         snapshot = std_inputs(root)

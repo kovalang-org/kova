@@ -244,11 +244,11 @@ class Candidate(unittest.TestCase):
         main = (*batch.ORDINARY, 'kova-check', 'c-table-parity', 'compiler-package', 'check-docs',
                 'ownership-fuzz', 'value-fuzz')
         full = (*batch.CASE_LANES, 'difftest', 'facts', 'facts-matrix', 'facts-value', 'bench', 'hand-probes', 'matrix',
-                'native-accept', 'core-acceptance', 'core-lox')
+                'native-accept', 'core-acceptance', 'core-lox', 'std-pack')
         for tier, only in [('main', lane) for lane in main] + [('full', lane) for lane in full]:
             cfg = dict(batch.development_roles(tier, only), tier=tier, full=tier == 'full', only=only, builder={'archive': 'seed'},
                        base='base', lanes={only: ['--only']}, ownership_fuzz=1, all_cases=True, heap_filter=[])
-            files = ['tests/cases/programs/hello/expected.txt\0'] if only in (*batch.CASE_LANES, 'kova-check', 'facts') else []
+            files = ['tests/cases/programs/hello/expected.txt\0'] if only in (*batch.CASE_LANES, 'kova-check', 'facts', 'std-pack') else []
             with (self.subTest(tier=tier, only=only), redirect_stdout(io.StringIO()), patch('batch.headline'),
                   patch.dict(os.environ, KOVA_SELFHOST_STD_SOURCE='other', KOVA_SELFHOST_RUNTIME_ID='other'),
                   patch('batch.verify_switch.bootstrap', bootstrap), patch.object(batch.Gate, 'preflight'),
@@ -459,7 +459,8 @@ class Candidate(unittest.TestCase):
                 elif candidate and lane not in (*batch.CASE_LANES, 'facts', 'facts-probes'):
                     self.assertNotIn('release-build', g.needs[lane])
             self.assertNotIn('threaded-fixture', g.needs['native-probes'])
-            self.assertIn('std-pack-build', g.needs['std-pack'])
+            self.assertFalse(g.needs['std-pack'])
+            self.assertIn('std-pack-build', g.needs['std-pack-diff'])
             for only in groups - {'release-compile'}:
                 roles = batch.development_roles('full', only)
                 self.assertEqual(roles, {'development_groups': [only]})
@@ -474,16 +475,24 @@ class Candidate(unittest.TestCase):
             self.assertEqual(batch.development_roles('main', 'cases'), {'compiler': 'development'})
 
     def test_full_groups_do_not_admit_reference_fixtures_or_external_overrides(self):
-        for lane in ('debug-units', 'std-pack'):
+        for lane in ('debug-units', 'std-pack-diff', 'std-prefix-diff'):
             with patch.object(batch, 'FULL_NATIVE', {lane}), self.assertRaisesRegex(ValueError, 'unsupported'):
                 batch.development_roles('full', lane)
         with TemporaryDirectory() as tmp:
-            cfg = dict(tier='full', development_groups=['bench', 'native-accept'])
+            cfg = dict(tier='full', development_groups=['bench', 'native-accept', 'std-pack'])
             with self.assertRaisesRegex(ValueError, 'separate bootstrap'):
                 batch.Gate(Path(tmp), dict(cfg, compiler='external'), 'commit')
             g = batch.Gate(Path(tmp), cfg, 'commit')
             with self.assertRaisesRegex(ValueError, 'unexpected candidate'):
                 g.run('facts', 'bad', [g.candidate])
+            runner = [sys.executable, '-B', chunks.PYTHON_RUNNER]
+            for argv in ([*runner, g.prefix / 'bin/kova', g.candidate], [g.candidate, *runner]):
+                with self.assertRaisesRegex(ValueError, 'expected the candidate and Python case runner'):
+                    g.run('std-pack', 'run', argv)
+            g.candidate.with_name('kova-runtime').mkdir(parents=True)
+            g.candidate_env = {'KOVA_SELFHOST_RUNTIME_BIN': str(g.prefix / 'bin')}
+            with self.assertRaisesRegex(ValueError, 'wrong candidate runtime'):
+                g.run('std-pack', 'run', [*runner, g.candidate])
             for lane in ('bench-example', 'native-accept-dev', 'native-accept-release'):
                 with self.assertRaisesRegex(ValueError, 'expected the candidate'):
                     g.run(lane, 'bad', [g.prefix / 'bin/kova'])

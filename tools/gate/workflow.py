@@ -203,15 +203,14 @@ def setup(directory, *, archive=False):
         return 0
     shard = os.environ.get('SHARD')
     target = host_target()
-    if target in ('linux-arm64', 'macos-arm64') and (not only or only == target):
+    from batch import development_roles
+    if (not shard or shard == 'bootstrap') and (roles := development_roles(os.environ.get('TIER'), only, target)):
         install_seed()
-    elif target == 'linux-x86_64' and (not shard or shard == 'bootstrap'):
-        from batch import development_roles
-        if roles := development_roles(os.environ.get('TIER'), only):
-            install_seed()
-            if not needs_zig(dict(roles, only=only, shard=shard)):
-                output('GITHUB_OUTPUT', 'no_zig=true')
-                return install_go(directory) if only == 'tls-suites' else 0
+        if not needs_zig(dict(roles, only=only, shard=shard)):
+            output('GITHUB_OUTPUT', 'no_zig=true')
+            return install_go(directory) if only == 'tls-suites' else 0
+    elif target in ('linux-arm64', 'macos-arm64') and (not only or only == target):
+        install_seed()
     if extra := WORKER_EXTRA.get(shard):
         output('GITHUB_OUTPUT', f'extra={extra}')
     if not shard_needs_zig(shard):

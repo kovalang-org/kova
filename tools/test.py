@@ -2029,7 +2029,9 @@ def integrated(args):
     report = directory / 'REPORT.md'
     saved = directory / 'result'
 
-    roles = batch.development_roles(tier, only) if X86_LINUX and not args.candidate else {}
+    roles = {}
+    if not args.candidate and (X86_LINUX or os.environ.get('GITHUB_ACTIONS') == 'true'):
+        roles = batch.development_roles(tier, only, host_target())
     builder = seed_build.main_builder() if roles else None
     if 'development_groups' in roles and 'archive' in builder:
         builder['darwin'] = os.environ.get('DARWIN_MANIFEST')

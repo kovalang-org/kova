@@ -1,6 +1,7 @@
 """One compiler build per mode and set of seed, source and native tool inputs."""
 import fcntl
 import os
+import platform
 from pathlib import Path
 import shutil
 import stat
@@ -45,9 +46,14 @@ def location(pin=None):
     return path.resolve(strict=True)
 
 
+def linux_host():
+    return {'aarch64': 'linux-arm64', 'x86_64': 'linux-x86_64'}[platform.machine()]
+
+
 def main_builder():
     if os.environ.get('GITHUB_ACTIONS') == 'true':
-        return dict(manifest=PUBLIC_PIN, archive=PUBLIC_ARCHIVE)
+        pin = PUBLIC[linux_host()]
+        return dict(manifest=pin.manifest, archive=pin.archive)
     return dict(manifest=PIN, toolchain=toolchain())
 
 
@@ -77,11 +83,11 @@ def toolchain():
     return dict(linker=ld, tools=baseline.tool_files(tools), system=list(os.uname()), cpu=baseline.cpu_identity())
 
 
-def inputs(root, builder, compiler_mode='development', pin=None, *, reader_host='linux-x86_64'):
+def inputs(root, builder, compiler_mode='development', pin=None, *, reader_host=None):
     recipe = [Path(__file__), Path(seed.__file__), Path(__file__).with_name('verify_switch.py'),
               Path(__file__).parents[1] / 'cread.py']
     return dict(seed=pin or PIN, mode=compiler_mode, path=str(builder), compiler=sources(root / 'compiler'), toolchain=toolchain(),
-                reader=sources(root / 'vendor/cread' / reader_host),
+                reader=sources(root / 'vendor/cread' / (reader_host or linux_host())),
                 recipe=[baseline.file_digest(path) for path in recipe])
 
 

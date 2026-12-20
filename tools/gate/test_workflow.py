@@ -220,6 +220,23 @@ class Setup(unittest.TestCase):
                 install.assert_called_once_with()
                 zig.assert_called_once()
 
+    def test_std_pack_on_arm_uses_the_candidate_only_on_linux(self):
+        for host in ('linux-arm64', 'macos-arm64'):
+            linux = host == 'linux-arm64'
+            for only in ('', host, 'std-pack'):
+                with (self.subTest(host=host, only=only), patch.dict('os.environ', TIER='full', ONLY=only,
+                      SHARD='', GREEN='', USER='runner'), patch.object(workflow, 'as_main'),
+                      patch.object(workflow, 'host_target', return_value=host), patch.object(workflow, 'output'),
+                      patch('subprocess.run'), patch.object(workflow, 'zig') as zig, patch.object(workflow, 'fetch'),
+                      patch.object(workflow, 'install_seed') as install):
+                    workflow.setup('/tools')
+                    self.assertEqual(install.called, linux or only != 'std-pack')
+                    self.assertEqual(zig.called, not linux or only != 'std-pack')
+                    self.assertEqual(batch.development_roles('full', only, host),
+                                     {'development_groups': ['std-pack']} if linux else {})
+            self.assertFalse(batch.development_roles('full', 'std-pack-diff', host))
+            self.assertFalse(batch.development_roles('main', host, host))
+
     def test_full_installs_the_seed_for_the_sweep_and_static_bundle_probes(self):
         for only in ('', 'fragment-cache', *sorted(batch.FULL_NATIVE)):
             with (self.subTest(only=only), patch.dict('os.environ', TIER='full', ONLY=only, SHARD='', GREEN='', USER='runner'),

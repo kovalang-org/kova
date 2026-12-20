@@ -116,6 +116,7 @@ class NativeBuild(unittest.TestCase):
                                             tools={}, host=host)))
         self.store = self.root / 'store'
         self.enterContext(patch.multiple(seed_build, PIN=seed.digest(manifest), STORE=self.store))
+        self.public_seed = {'linux-x86_64': seed_build.PublicSeed('source', seed_build.PIN, 'archive')}
         self.enterContext(patch.object(seed_build, 'location', return_value=self.builder))
         self.enterContext(patch.object(seed_build.baseline, 'tool_files', return_value='sdk'))
         self.enterContext(patch.object(seed, 'tools', return_value={}))
@@ -174,7 +175,7 @@ class NativeBuild(unittest.TestCase):
             driver = args[args.index('build') - 1]
             self.drivers.append(driver.read_text())
             self.build_envs.append(dict(arg.split('=', 1) for arg in args[args.index('-i') + 1:args.index('build') - 1]))
-            self.assertIn(f'CC=cc -L{self.root}/vendor/cread/linux-x86_64', args)
+            self.assertIn(f'CC=cc -L{self.root}/vendor/cread/{seed_build.linux_host()}', args)
             self.assertFalse(any(str(a).startswith('LIBRARY_PATH=') for a in args))
             binary = Path(args[-2].removeprefix('--out-dir=')) / Path(args[-1]).name
             if binary.name == 'kova_threads':
@@ -722,7 +723,7 @@ class NativeBuild(unittest.TestCase):
     def transfer(self, *, threaded=False):
         self.darwin_bundle()
         producer, consumer = self.root / 'producer', self.root / 'bootstrap'
-        with patch.object(seed_build, 'PUBLIC_PIN', seed_build.PIN):
+        with patch.dict(seed_build.PUBLIC, self.public_seed):
             _, original = self.request('producer', 'hosted', threaded=threaded)
         verify_switch.export_install(producer, consumer, 'commit')
         return consumer, original
@@ -836,7 +837,7 @@ class NativeBuild(unittest.TestCase):
 
     def test_threaded_fixture_uses_the_selected_candidate_and_its_own_binding(self):
         self.threaded_product = 'threads'
-        with patch.object(seed_build, 'PUBLIC_PIN', seed_build.PIN):
+        with patch.dict(seed_build.PUBLIC, self.public_seed):
             for mode, selected in [('fast', 'A'), ('hosted', 'B')]:
                 binary, _ = self.request(mode, mode, threaded=True)
                 self.assertEqual(self.drivers[-1], selected)
@@ -875,7 +876,7 @@ class NativeBuild(unittest.TestCase):
     @patch.dict(os.environ, KOVA_COMMAND_QUALIFY='live-python')
     def test_unsharded_and_persistent_installs_keep_native_assets_beside_the_selected_compiler(self):
         self.darwin_bundle()
-        with patch.object(seed_build, 'PUBLIC_PIN', seed_build.PIN):
+        with patch.dict(seed_build.PUBLIC, self.public_seed):
             for mode in ('hosted', 'main', 'install'):
                 with self.subTest(mode=mode):
                     binary, env = self.request(mode, mode, cross=mode != 'install',
@@ -904,8 +905,16 @@ class NativeBuild(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'archive SHA'):
                 self.request('corrupt', 'main', cross=True)
 
+    def test_hosted_arm_uses_the_native_seed_and_reader(self):
+        pin = seed_build.PublicSeed('source', seed_build.PIN, 'arm-archive')
+        with (patch.dict(os.environ, GITHUB_ACTIONS='true'), patch.object(seed_build.platform, 'machine', return_value='aarch64'),
+              patch.dict(seed_build.PUBLIC, {'linux-arm64': pin})):
+            self.assertEqual(seed_build.main_builder(), dict(manifest=pin.manifest, archive=pin.archive))
+            binary, _ = self.request('hosted', 'hosted')
+        self.assertEqual(binary.read_text(), 'B')
+
     def test_hosted_uses_the_public_seed_and_native_assets_and_shares_c(self):
-        with patch.object(seed_build, 'PUBLIC_PIN', seed_build.PIN), patch.object(seed_build, 'PIN', 'local'):
+        with patch.dict(seed_build.PUBLIC, self.public_seed), patch.object(seed_build, 'PIN', 'local'):
             binary, env = self.request('hosted', 'hosted')
         self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '79' * 32)
         self.assertEqual(self.drivers, ['builder', 'A', 'B'])

@@ -127,7 +127,7 @@ def compiler(gate, prefix, lane):
 
 
 def case_runner(gate, lane=None):
-    # Only x86-64 Linux runs these lanes. main --branch also schedules the release sweep.
+    # main --branch also schedules the release sweep.
     tier = gate.config.get('tier', 'full' if gate.config.get('full') else 'main')
     lane = lane or gate.config.get('only') or ''
     if tier == 'main' or lane == 'release-compile' or development_group(gate.config, lane):

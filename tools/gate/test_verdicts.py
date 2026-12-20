@@ -529,6 +529,68 @@ class Receipts(unittest.TestCase):
                 self.assertFalse(pack_cases(g, g.prefix, {'hello'}, 'std-pack'))
             self.assertIn('expected one verdict', g.verdicts['std-pack'][1][0])
 
+    def pack_driver(self):
+        g = self.driver()
+        g.config.update(tier='full', **development_roles('full', 'std-pack'))
+        g.candidate = g.tmp / 'candidate/bin/kova'
+        (g.artifacts / 'std-pack').mkdir()
+        return g
+
+    def test_candidate_pack_requires_both_forms_and_the_ordered_case_actions(self):
+        case = self.root / 'example'
+        case.mkdir()
+        (case / 'expected.txt').write_text('exit: 0\n')
+        hosted = 'std pack: hosted linked=2/3 std operator graphs=1'
+        written = 'std pack: written linked=1/4 std operator graphs=0'
+        for fault in ('verify', 'wrong-form', 'extra', 'missing-graphs', 'impossible', 'missing', 'reordered', None):
+            g = self.pack_driver()
+            def run(lane, label, argv, **kw):
+                lines = []
+                if label == 'verify':
+                    self.assertEqual(argv, [g.candidate, '--internal-verify-std-packs', g.candidate.with_name('kova-runtime')])
+                elif label in ('test', 'build'):
+                    self.assertEqual(argv, [g.candidate, label, '--no-cache', '.'])
+                    self.assertEqual(kw['env'], dict(KOVA_TEST_FRESH='1', KOVA_INTERNAL_STD_PACK_STATS='1'))
+                    lines = [hosted] if label == 'test' else {
+                        'wrong-form': [hosted], 'extra': [written, hosted], 'missing-graphs': [written.split(' std')[0]],
+                        'impossible': [written.replace('1/4', '5/4')]}.get(fault, [written])
+                else:
+                    self.assertEqual(argv[:4], [sys.executable, '-B', PYTHON_RUNNER, g.candidate])
+                    self.assertIn('--mode=ordinary', argv)
+                    cost = dict(cpu_us=1, wall_us=1)
+                    actions = [dict(kind=k, cost=cost) for k in ('test_default', 'format')]
+                    if fault == 'missing':
+                        actions.pop()
+                    if fault == 'reordered':
+                        actions.reverse()
+                    row = {'case': 'example', 'class': 'eligible', 'status': 'pass', 'timing': dict(cost, actions=actions)}
+                    kw['evidence'][0].write_text(json.dumps(row) + '\n')
+                    lines = ['cases: 1 case, 0 failed']
+                return Step(lane, label, int(label == fault), 1, 1, lines)
+
+            with self.subTest(fault=fault), patch.object(g, 'run', side_effect=run) as invoke:
+                self.assertEqual(pack_cases(g, g.prefix, {'example': case}, 'std-pack'), fault is None, g.verdicts)
+                self.assertEqual(invoke.call_count, 1 if fault == 'verify' else 4 if fault in ('missing', 'reordered', None) else 3)
+
+    def test_arm_pack_pass_preserves_written_target_and_ratchet(self):
+        from batch import std_case_pass
+        ratchet = self.root / 'tests/targets/linux-arm64.txt'
+        ratchet.parent.mkdir(parents=True)
+        ratchet.write_text('example\n')
+        for rc, status in [(0, 'pass'), (1, 'pass'), (125, 'pass'), (2, 'pass'), (0, 'fail')]:
+            g = self.pack_driver()
+            g.root = self.root
+            report = g.artifacts / 'std-pack/cases.jsonl'
+            report.write_text(json.dumps({'case': 'example', 'class': 'eligible', 'status': status}) + '\n')
+            step = Step('std-pack', 'run', rc, 1, 1, [])
+            paths = {'example': self.root}
+            with (self.subTest(rc=rc, status=status), patch.object(target_cases(), 'host_target', return_value='linux-arm64'),
+                  patch.object(g, 'run', return_value=step) as invoke, patch('check_cases.validate', return_value=[]) as validate):
+                errors = std_case_pass(g, g.prefix, paths, 'std-pack', 'run')
+                self.assertEqual(bool(errors), status == 'fail' or rc == 2)
+                self.assertEqual(invoke.call_args.args[2][5:7], ['--mode=written-static', '--target=linux-arm64'])
+                validate.assert_called_once_with(report, paths, step.summary, 'written-static', 'linux-arm64')
+
     def test_pack_diff_rejects_unexplained_not_run_even_with_real_hits(self):
         g = self.driver()
         g.root = self.root

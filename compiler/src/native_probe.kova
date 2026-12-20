@@ -3,7 +3,9 @@
 //! slots it could not fill, can be compared without supplying reference bytes.
 
 import std
+import std::env
 import std::mem
+import std::stderr
 import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::core
@@ -46,12 +48,23 @@ pub fn (w: mut NativePipeline)->probe_fragments(
 fn (w: mut NativePipeline)->probe_command(
     m: checked::Module,
     settings: NativeSettings,
-    pack: ?std_assets::Pack,
+    packs: std_assets::InstalledPacks,
+    can_host: bool,
     tables: []c_table::Table,
     tests: bool,
     io: std::Io,
 ) NativeProbe!NativeFault {
-    let probe: NativeProbe!NativeFault = w->probe_image(m, settings, pack, null, tables, tests, io)
+    let probe: NativeProbe!NativeFault = w->probe_image(
+        m,
+        settings,
+        packs.written,
+        packs.hosted,
+        can_host,
+        null,
+        tables,
+        tests,
+        io,
+    )
     if w.plan.gap_rows().len() == 0 {
         if probe.error != null {
             w->note_frame_limit(m, probe.error)
@@ -74,14 +87,16 @@ pub fn (w: mut NativePipeline)->probe_with_c(
     tables: []c_table::Table,
     io: std::Io,
 ) NativeProbe!NativeFault {
-    return try w->probe_image(m, settings, pack, cleanup, tables, is_test_image(m), io)
+    return try w->probe_image(m, settings, pack, null, false, cleanup, tables, is_test_image(m), io)
 }
 
 // zig: core/build.zig:fragments
 fn (w: mut NativePipeline)->probe_image(
     m: checked::Module,
     settings: NativeSettings,
-    pack: ?std_assets::Pack,
+    written: ?std_assets::Pack,
+    hosted: ?std_assets::Pack,
+    can_host: bool,
     cleanup: ?String,
     tables: []c_table::Table,
     tests: bool,
@@ -92,7 +107,7 @@ fn (w: mut NativePipeline)->probe_image(
     if plan.sanitizer != core::Sanitizer.None && !plan.system_link {
         return native_unported("zig:core/build.zig:fragments: sanitizer without a system link")
     }
-    if plan.system_link && (pack != null || plan.std_packs) {
+    if plan.system_link && (written != null || plan.std_packs) {
         return native_unported("zig:core/build.zig:fragments: system link with a std pack")
     }
     if plan.sanitizer == core::Sanitizer.None && plan.release != (settings.optimise != null) {
@@ -103,10 +118,10 @@ fn (w: mut NativePipeline)->probe_image(
     if plan.transport && !plan.release {
         return native_unported("zig:core/build.zig:fragments: development lane transport")
     }
-    if pack != null && plan.release {
+    if written != null && plan.release {
         return native_unported("zig:core/build.zig:fragments: release with a std pack")
     }
-    if pack != null && settings.checked_heap {
+    if written != null && settings.checked_heap {
         return native_unported("zig:core/build.zig:fragments: checked heap with a std pack")
     }
     if cleanup != null && plan.release {
@@ -131,6 +146,14 @@ fn (w: mut NativePipeline)->probe_image(
         }
     } else {
         try w->plan_image(m, plan, tables)
+    }
+    // Only the scanned plan knows whether the program needs its own executable.
+    let pack: ?std_assets::Pack
+    w.hosted = can_host && !reads_own_file(w.plan, m)
+    if w.hosted {
+        pack = hosted
+    } else {
+        pack = written
     }
     var gaps = Map<u32, core::PlanGap>.new()
     for gap in w.plan.gap_rows() {
@@ -466,5 +489,41 @@ fn note_hole(
 ) {
     holes->push(
         NativeHole{ before: out.out.rows.fragments().len(), key: own key, fault: own fault },
+    )
+}
+
+// Count the final packet, after hosted roots replace the written startup.
+fn (probe: NativeProbe).pack_stats(
+    m: checked::Module,
+    plan: core::Plan,
+    hosted: bool,
+    io: std::Io,
+) {
+    if env::get("KOVA_INTERNAL_STD_PACK_STATS", io) == null {
+        return
+    }
+    let fragments: []image::Fragment = probe.emitted.rows.fragments()
+    var hits: usize = 0
+    for f in fragments {
+        if f.from_pack {
+            hits += 1
+        }
+    }
+    var log = checked::ReadBatch.new()
+    var operators: usize = 0
+    for job in plan.entry_rows() {
+        if job.dev_operator && planned_function(plan, m, mut log, job.function).in_std {
+            operators += 1
+        }
+    }
+    let form: String
+    if hosted {
+        form = "hosted"
+    } else {
+        form = "written"
+    }
+    stderr::print(
+        "std pack: ${form} linked=${hits}/${fragments.len()} std operator graphs=${operators}\n",
+        io,
     )
 }

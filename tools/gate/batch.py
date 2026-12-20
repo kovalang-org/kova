@@ -445,6 +445,11 @@ class Gate:
                 if self.candidate not in argv:
                     raise ValueError(f'{lane}: expected the candidate')
                 env = dict(env or {}, KOVA_INTERNAL_VERIFY_LOWERED='1')
+            if native and lane == 'std-pack':
+                expected = [sys.executable, '-B', PYTHON_RUNNER, self.candidate] if label == 'run' else [self.candidate]
+                if argv[:len(expected)] != expected:
+                    raise ValueError('std-pack: expected the candidate and Python case runner')
+                checked_runtime(self, lane, self.candidate)
             if native and lane == 'facts-matrix' and label.startswith('token-'):
                 if (self.candidate not in argv or '--verdict-only' not in argv
                         or env.get('KOVA_INTERNAL_FACTS_CENSUS') != str(folder / 'reports')):
@@ -1015,7 +1020,8 @@ def plan(cfg, support):
             ('check-cache', 'development checks of every case: cold, verify every hit, reuse'),
             ('fragment-cache', 'development fragments of every case: cold, verify every hit, reuse'),
             ('std-pack-build', 'ReleaseFast kova with native hosted and written std packs and case runner'),
-            ('std-pack', 'native case pass with the std packs installed'),
+            ('std-pack', 'Python native case pass with verified candidate packs' if development_group(cfg, 'std-pack')
+             else 'native case pass with reference packs; candidate qualification pending'),
             ('std-pack-diff', 'every packed development fragment against source, by form and symbol'),
             ('std-prefix-diff', 'installed std declarations image vs the same rows produced without it, in both tiers, with and without packs and caching'),
             ('release-compile', 'Python runner: ordinary release compilations, chunks of 24' +
@@ -1102,15 +1108,19 @@ ORDINARY = ('cases', 'cases-diagnostics')
 
 # Full groups with a development subject. Core still needs the reference LLVM oracle.
 FULL_NATIVE = {*CASE_LANES, 'bench', 'core', 'core-acceptance', 'core-lox', 'difftest', 'facts', 'facts-matrix', 'facts-value', 'hand-probes',
-               'matrix', 'native-accept', 'tls-suites', *THREADED}
+               'matrix', 'native-accept', 'std-pack', 'tls-suites', *THREADED}
 
 
-def development_roles(tier, only):
-    """Default x86-64 Linux subjects, saved with the plan so a resume checks the same selection."""
+def development_roles(tier, only, host='linux-x86_64'):
+    """Default subjects, saved with the plan so a resume checks the same selection."""
+    if host != 'linux-x86_64':
+        if host == 'linux-arm64' and tier == 'full' and only in (None, '', host, 'std-pack'):
+            return {'development_groups': ['std-pack']}
+        return {}
     if tier == 'main' and (not only or only in DEVELOPMENT_LANES):
         return {'compiler': 'development'}
     if tier == 'full' and (not only or only in FULL_NATIVE):
-        supported = CANDIDATE_LANES - set(STD_CASES)
+        supported = CANDIDATE_LANES - {'std-pack-diff', 'std-prefix-diff'}
         if unsupported := FULL_NATIVE - supported:
             raise ValueError(f'unsupported development groups: {sorted(unsupported)}')
         return {'development_groups': [only] if only else sorted(FULL_NATIVE)}
@@ -1627,7 +1637,7 @@ def batch(g):
             tls(f'tls-fuzz-{target}', 'fuzz', verdicts.fuzz(target), f'--targets={target}')
     for lane in STD_CASES:
         if lane in runs:
-            checks[lane] = partial(pack_cases, g, packed, scope, lane)
+            checks[lane] = partial(pack_cases, g, packed, check_paths if development_group(cfg, lane) else scope, lane)
     if 'runtime-conformance' in runs:
         checks['runtime-conformance'] = partial(
             g.check, 'runtime-conformance', [sys.executable, '-B', ROOT / 'tools/runtime_conformance.py',
@@ -1726,20 +1736,30 @@ def dispatch(g, jobs, needs, stops):
 
 
 def pack_cases(g, prefix, scope, lane):
-    """Use this machine's ReleaseFast install, including the native packs."""
+    """Prove the selected install's packs are usable before running the native pass."""
     g.start(lane)
     kova = compiler(g, prefix, lane)
     failures = []
     if lane == 'std-pack':
+        candidate = development_group(g.config, lane)
+        if candidate:
+            step = g.run(lane, 'verify', [kova, '--internal-verify-std-packs', kova.with_name('kova-runtime')],
+                         suite_cap=True)
+            if failures := step.errors():
+                g.alarm(lane, 'verify', failures)
+                g.finish(lane, failures)
+                return False
         # Most snapshots request release code. Prove that development tests and builds
         # actually take both packs, rather than silently falling back to embedded source.
         with tempfile.TemporaryDirectory(dir=g.tmp) as scratch:
             hello = shutil.copytree(g.root / 'tests/cases/programs/hello', Path(scratch) / 'hello')
             for cmd, form in [('test', 'hosted'), ('build', 'written')]:
-                step = g.run(lane, cmd, [kova, cmd, '.'], cwd=hello, suite_cap=True,
+                flags = ['--no-cache'] if candidate else []
+                step = g.run(lane, cmd, [kova, cmd, *flags, '.'], cwd=hello, suite_cap=True,
                              env={'KOVA_INTERNAL_STD_PACK_STATS': '1', 'KOVA_TEST_FRESH': '1'})
-                pattern = rf'std pack: {form} linked=[1-9]\d*/\d+ std operator graphs=\d+'
-                failures += step.errors() or [v for v in [verdicts.require(step.summary, pattern)] if v]
+                pattern = rf'std pack: {form} linked=([1-9]\d*)/([1-9]\d*) std operator graphs=\d+'
+                error = verdicts.require(step.summary, pattern, lambda m: int(m[1]) <= int(m[2]), candidates='std pack:')
+                failures += step.errors() or ([error] if error else [])
                 if failures:
                     g.alarm(lane, cmd, failures)
                     g.finish(lane, failures)
@@ -1761,15 +1781,28 @@ def std_case_pass(g, prefix, scope, lane, label):
             env['KOVA_INTERNAL_NO_STD_PACK'] = '1'
     elif lane == 'std-pack-diff':
         env['KOVA_INTERNAL_STD_PACK_DIFF'] = '1'
-    runner, kova = prefix / 'bin/cases', compiler(g, prefix, lane)
+    python = development_group(g.config, lane)
+    runner = case_runner(g, lane) if python else [prefix / 'bin/cases']
+    kova = compiler(g, prefix, lane)
     report = g.artifacts / lane / ('cases.jsonl' if label == 'run' else f'{label}.jsonl')
     diff = lane != 'std-pack'
     native = target_cases().NATIVE.get(target_cases().host_target())
     case_pass = native.passes[0] if native and not diff else None
     flags = ['--mode=check'] if diff else case_pass.flags if case_pass else []
-    step = g.run(lane, label, [runner, kova, g.root / 'tests/cases', *flags, f'--jobs={CASE_JOBS}',
+    if python and not flags:
+        flags = ['--mode=ordinary']
+    step = g.run(lane, label, [*runner, kova, g.root / 'tests/cases', *flags, f'--jobs={CASE_JOBS}',
                                f'--report={report}'], kind='cases', cap=IN_PLACE_WALL_CAP, evidence=(report,), env=env)
     failures = step.errors(allowed=(0, 1, 125) if case_pass else (0,))
+    if python:
+        import check_cases
+        mode = 'written-static' if '--mode=written-static' in flags else 'ordinary'
+        failures += check_cases.validate(report, scope, step.summary, mode, case_pass.ratchet if case_pass else None)
+        if not case_pass:
+            if failures:
+                g.alarm(lane, label, failures)
+            return failures
+        scope = set(scope)
     try:
         rows = case_rows(report, scope)
     except (OSError, ValueError, KeyError, TypeError) as exc:
