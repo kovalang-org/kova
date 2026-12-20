@@ -157,7 +157,27 @@ def evidence(reference, candidate):
     return gap or ('equal', '', '')
 
 
-def classify(reference, candidate, windows):
+# On the second check Zig replays a summary. Kova's unchanged_job() deliberately
+# excludes bodies that create types: replay cannot restore the new array type.
+# Pin both complete observations; even convergence needs a new review.
+WARM_ARRAY = ('absent', 'memory/dev_array_init_stack', 'check', 'format check', 2)
+
+
+def warm_array_rows(reference, candidate):
+    for side, action in (('zig', reference), ('kova', candidate)):
+        if action.trace is None:
+            return 'differs', 'rows', f'{side}: missing trace'
+        try:
+            expected = Path(__file__).with_name(f'dev_array_init_stack.{side}.tsv').read_bytes()
+            actual = checked_rows((action.trace / 'bodies.tsv').read_bytes())
+        except (OSError, ValueError) as error:
+            return 'differs', 'rows', f'{side}: {error}'
+        if delta := difference(expected, actual):
+            return 'differs', 'rows', f'{side}: {delta}'
+    return 'equal', '', ''
+
+
+def classify(reference, candidate, windows, *, warm_array=False):
     if reference is None or candidate is None:
         return 'differs', 'action', 'missing on ' + ('reference' if reference is None else 'candidate')
     if reference.argv != candidate.argv:
@@ -173,7 +193,7 @@ def classify(reference, candidate, windows):
         return 'differs', 'action', candidate.skip
     stream, delta = first_difference(reference.fields, candidate.fields, windows)
     if not stream:
-        return evidence(reference, candidate)
+        return warm_array_rows(reference, candidate) if warm_array else evidence(reference, candidate)
     if reason := unported(candidate.fields):
         return 'unported', '', reason
     if candidate.argv[1] == 'check' and candidate.fields['exit'] == b'3':
@@ -186,7 +206,7 @@ def classify(reference, candidate, windows):
     return 'differs', stream, delta
 
 
-def compare_cases(paths, artifacts, lane):
+def compare_cases(paths, artifacts, lane, *, ratchet=False):
     (left, lskip, lw), (right, rskip, rw) = [json.loads((p / 'summary.json').read_text()) for p in artifacts]
     if left.keys() != right.keys() or left.keys() != {p.name for p in paths}:
         raise ValueError('case report does not cover the selected cases on both sides')
@@ -212,7 +232,7 @@ def compare_cases(paths, artifacts, lane):
             # Do not pass ratchet rows from a trace whose preceding actions were reordered.
             yield (*prefix, 'case', '', 0, 'differs', 'action order', 'compiler actions reordered', False)
             continue
-        yield from case_rows(prefix, a, b, (window, rw))
+        yield from case_rows(prefix, a, b, (window, rw), ratchet=ratchet)
 
 
 def files(action, kinds=FILES):
@@ -228,7 +248,7 @@ def changed_files(reference, candidate, windows):
             if k not in reference or k not in candidate or difference(reference[k], candidate[k], windows, key=k)]
 
 
-def case_rows(prefix, a, b, windows):
+def case_rows(prefix, a, b, windows, *, ratchet=False):
     # A refused candidate action leaves the copy as it was, while the reference's may
     # edit it (`check --apply`). Until both sides' copies agree again, a later action
     # starts from other files: its difference says nothing about the candidate.
@@ -239,7 +259,7 @@ def case_rows(prefix, a, b, windows):
     produced, written = {}, None
     for key in dict.fromkeys((*a, *b)):
         reference, candidate = a.get(key), b.get(key)
-        verdict = classify(reference, candidate, windows)
+        verdict = classify(reference, candidate, windows, warm_array=ratchet and (*prefix, *key) == WARM_ARRAY)
         if refused and verdict[2] == 'missing input from a prior action':
             verdict = 'unported', '', f'input not written by the refused `{refused}`'
         # Missing recorder support does not block subsequent commands.
@@ -429,7 +449,7 @@ def sweep(args, paths, health_paths=None):
                 })(side, i)
 
             oracle.collect(exe, root, observe, root / 'receipts-1')
-            rows.extend(compare_cases(paths, [root / 'receipts-0', root / 'receipts-1'], lane))
+            rows.extend(compare_cases(paths, [root / 'receipts-0', root / 'receipts-1'], lane, ratchet=args.ratchet))
             if health_paths is not None:
                 checks, failures = check_receipts(paths, root / 'receipts-1')
             shutil.rmtree(root)

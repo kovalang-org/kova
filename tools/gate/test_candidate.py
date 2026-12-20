@@ -352,7 +352,7 @@ assert sys.argv[2].endswith('/compiler-package/build/kova')
 assert sys.argv[3:8] == ['--runner', str(Path(sys.argv[1]).with_name('cases')),
                         '--candidate-commands=check', '--ratchet', '--no-crash']
 assert os.getenv('KOVA_SELFHOST_STD_SOURCE') == 'source' and os.getenv('KOVA_SELFHOST_STD_PREFIX') == 'prefix'
-assert 'KOVA_SELFHOST_RUNTIME_BIN' not in os.environ and 'KOVA_SELFHOST_RUNTIME_ID' not in os.environ
+assert 'KOVA_SELFHOST_RUNTIME_BIN' not in os.environ and os.environ['KOVA_SELFHOST_RUNTIME_ID'] == 'runtime'
 fault = os.environ['FAULT']
 keys = 776 if fault in ('floor', 'short') else 777
 print(f'command ratchet: {keys} keys, 0 failures')

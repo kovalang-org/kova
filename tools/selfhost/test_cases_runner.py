@@ -349,7 +349,7 @@ class CasesRunner(unittest.TestCase):
             (case / 'main.kova').write_text('input')
             binary = root / 'kova'
             binary.write_bytes(b'compiler')
-            args = SimpleNamespace(reference=binary, candidate=binary, runner=binary, scratch=root,
+            args = SimpleNamespace(reference=binary, candidate=binary, runner=binary, scratch=root, ratchet=False,
                                    reference_cache=root / 'cache', sidecars='absent', jobs=1, candidate_commands='check')
             visits = []
 
@@ -421,6 +421,42 @@ class CasesRunner(unittest.TestCase):
                 self.assertTrue((current / 'a').exists())
             self.assertFalse(old.exists())
             self.assertEqual(len(list(current.iterdir())), 1)
+
+    def test_warm_array_ratchet_pins_both_receipts_even_on_convergence(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        key = ('memory/dev_array_init_stack', 'check', 'format check', 2)
+        argv = ['<kova>', 'check', 'main.kova']
+        fields = {'exit': b'0', 'stdout': b'', 'stderr': b''}
+        sides = [Action(argv, fields.copy(), trace=root / name) for name in ('zig', 'kova')]
+        left, right = [side.trace / 'bodies.tsv' for side in sides]
+        for side in sides:
+            side.trace.mkdir()
+            shutil.copyfile(Path(__file__).with_name(f'dev_array_init_stack.{side.trace.name}.tsv'),
+                            side.trace / 'bodies.tsv')
+
+        def verdict(occurrence=2, ratchet=True):
+            actions = [{(*key[1:3], occurrence): side} for side in sides]
+            row, = case_rows(('absent', key[0]), *actions, None, ratchet=ratchet)
+            return row[5:7]
+
+        self.assertIn(key, command_ratchet(Path(__file__).resolve().parents[2]))
+        self.assertEqual(verdict(), ('equal', ''))
+        self.assertEqual(verdict(1), ('differs', 'rows'))
+        self.assertEqual(verdict(ratchet=False), ('differs', 'rows'))
+        sides[1].fields['exit'] = b'1'
+        self.assertEqual(verdict(), ('differs', 'exit'))
+        sides[1].fields['exit'] = b'0'
+        for path in (left, right):
+            original = path.read_bytes()
+            path.write_bytes(original + b'event\textra\n')
+            self.assertEqual(verdict(), ('differs', 'rows'))
+            path.write_bytes(original)
+        right.write_bytes(left.read_bytes())
+        self.assertEqual(verdict(), ('differs', 'rows'))
+        right.write_bytes(b'receipt unported: zig:checker/check_cache.zig:Cache.lookup\n')
+        self.assertEqual(verdict(), ('differs', 'rows'))
+        right.unlink()
+        self.assertEqual(verdict(), ('differs', 'rows'))
 
     def test_ratchet_rejects_unported_and_vanished_actions(self):
         with tempfile.TemporaryDirectory() as tmp:

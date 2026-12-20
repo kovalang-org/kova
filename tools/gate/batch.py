@@ -1758,11 +1758,12 @@ def compiler_package(g, candidate):
 
 def package_commands(g, lane, reference, rebuilt):
     # Use bootstrap's ReleaseFast pair, not the snapshot lanes' ReleaseSafe install.
-    # As in fast, pass std source and prefix but no runtime overrides to the candidate.
+    # Keep the verified runtime identity for candidate summary probes, as in
+    # fast. The reference uses its own install, never the candidate's runtime.
     runner = reference.with_name('cases')
     g.record_compiler(lane, runner)
     step = g.run(lane, 'commands', [
-        'env', '-u', 'KOVA_SELFHOST_RUNTIME_BIN', '-u', 'KOVA_SELFHOST_RUNTIME_ID',
+        'env', '-u', 'KOVA_SELFHOST_RUNTIME_BIN',
         f'KOVA_SELFHOST_STD_SOURCE={g.env.get("KOVA_SELFHOST_STD_SOURCE", g.root / "lib/std")}',
         sys.executable, '-B', g.root / 'tools/selfhost/cases_runner.py', reference, rebuilt, '--runner', runner,
         '--candidate-commands=check', '--ratchet', '--no-crash', '--scratch', g.tmp,
