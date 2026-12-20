@@ -56,13 +56,8 @@ fn (g: Graph).walk(
         if term == null {
             continue
         }
-        for n in usize(b.insts.start)..<b.insts.end() {
-            at.order = u32(n - usize(b.insts.start)) + 1
-            let pending: bool = try g.verify_inst(p, ix, at, g.insts[n], inputs, named, bound)
-            if pending {
-                ix.pending->push(Def{ block: id, order: at.order })
-            }
-        }
+        let rows: []Inst = g.insts[usize(b.insts.start)..<b.insts.end()]
+        try g.verify_rows(p, mut ix, Def{ block: id, order: 1 }, rows, inputs, named, bound)
         at.order = b.insts.count + 1
         try g.verify_term(p, ix, at, term, sig, results)
     }
@@ -80,10 +75,10 @@ fn (g: Graph).verify_bindings(
 ) !Fault {
     try ix->check_items(g, p, inputs, layouts, true)
     let named: bool = inputs.rules.trace_lines && g.trace_named()
-    for site in ix.pending {
-        let at = Fault{ block: site.block, order: site.order, .. }
+    for i in 0..<ix.pending.len() {
+        let site: Def = ix.pending[i]
         let n: u32 = g.basic(site.block).insts.start + (site.order - 1)
-        try g.verify_inst(p, ix, at, g.insts[usize(n)], inputs, named, true)
+        try g.verify_rows(p, mut ix, site, g.insts[usize(n)..<(usize(n) + 1)], inputs, named, true)
     }
     reset_column(mut ix.pending, 8)
 }
@@ -102,7 +97,7 @@ fn (g: Graph).trace_named() bool {
     }
 }
 
-fn (g: Graph).use_lane(ix: Index, at: Fault, value: ValueId) Lane!Fault {
+fn (g: Graph).use_lane(ix: Index, at: Fault, value: ValueId) Lane!Fault in g {
     let d: ?Def = ix.definition(value)
     if d == null {
         return Fault{ kind: FaultKind.UndefinedValue, block: at.block, order: at.order }
@@ -118,7 +113,7 @@ fn (g: Graph).use_lane(ix: Index, at: Fault, value: ValueId) Lane!Fault {
     } else if !ix.dominates(d.block, block) {
         return at
     }
-    return g.lane(value)
+    return g.lanes[usize(value.index)]
 }
 
 fn (g: Graph).pair_lane(ix: Index, at: Fault, pair: [2]ValueId) Lane!Fault {
@@ -149,6 +144,14 @@ fn (g: Graph).const_of(ix: Index, value: ValueId) ?u64 {
 
 pub fn (lane: Lane).is_float() bool {
     return lane == Lane.F32 || lane == Lane.F64
+}
+
+// Pointer checks need only the tag, never the integer lane payload.
+fn pointer_lane(lane: ?Lane) bool {
+    match lane {
+        Lane.Ptr => return true
+        null, _ => return false
+    }
 }
 
 fn (lane: Lane).int_or_bool() bool {
@@ -183,409 +186,427 @@ fn (lane: Lane).promoted() Lane {
     }
 }
 
-// True only when the local rule succeeded but this instruction still
-// needs Plan's bindings. The bound walk runs the same rule at that site.
-fn (g: Graph).verify_inst(
+// Walk a block in one call. The local walk records sites that still need
+// Plan's bindings; the bound walk runs the same rules on one row per site.
+fn (g: Graph).verify_rows(
     p: Payloads,
-    ix: Index,
-    at: Fault,
-    row: Inst,
+    ix: mut Index,
+    first: Def,
+    rows: []Inst,
     inputs: VerifyInputs,
     named: bool,
     bound: bool,
-) bool!Fault {
-    let out: ?Lane
-    if row.result != null {
-        out = g.lane(row.result)
-    } else {
-        // A missing result wins over bad uses in value-producing instructions.
+) !Fault {
+    for i, row in rows {
+        let site = Def{ block: first.block, order: first.order + u32(i) }
+        let at = Fault{ block: site.block, order: site.order, .. }
+        let out: ?Lane
+        if row.result != null {
+            out = g.lanes[usize(row.result.index)]
+        } else {
+            // A missing result wins over bad uses in value-producing instructions.
+            match row.op {
+                Op.Lifetime,
+                Op.Store,
+                Op.MemCopy,
+                Op.MemFill,
+                Op.RuntimeCall,
+                Op.ForeignCall,
+                Op.Call,
+                Op.CallIndirect => {}
+                _ => return at
+            }
+            out = null
+        }
+        // A named frame of a development trace shows the line of the call it
+        // is in: a checked compiler stops at a call without one.
+        if named {
+            match row.op {
+                Op.Call => try p.names_line(at, row.op.call)
+                Op.CallIndirect => try p.names_line(at, row.op.call)
+                Op.ForeignCall => try p.names_line(at, row.op.call)
+                _ => {}
+            }
+        }
         match row.op {
-            Op.Lifetime,
-            Op.Store,
-            Op.MemCopy,
-            Op.MemFill,
-            Op.RuntimeCall,
-            Op.ForeignCall,
-            Op.Call,
-            Op.CallIndirect => {}
-            _ => return at
-        }
-        out = null
-    }
-    // A named frame of a development trace shows the line of the call it
-    // is in: a checked compiler stops at a call without one.
-    if named {
-        match row.op {
-            Op.Call => try p.names_line(at, row.op.call)
-            Op.CallIndirect => try p.names_line(at, row.op.call)
-            Op.ForeignCall => try p.names_line(at, row.op.call)
-            _ => {}
-        }
-    }
-    match row.op {
-        Op.Iconst => {
-            if out == null || !out.int_or_bool() {
-                return at
-            }
-        }
-        Op.Fconst => {
-            if out == null || !out.is_float() || (out == Lane.F32 && row.op.bits > u64(u32.MAX)) {
-                return at
-            }
-        }
-        Op.SlotAddr => {
-            if out != Lane.Ptr || usize(row.op.slot.index) >= g.slots.len() {
-                return at
-            }
-        }
-        Op.PtrAdd => {
-            if (
-                out != Lane.Ptr
-                || try g.use_lane(ix, at, row.op.pair[0]) != Lane.Ptr
-                || try g.use_lane(ix, at, row.op.pair[1]) != WORD
-            ) {
-                return at
-            }
-        }
-        Op.Load => {
-            if out == null {
-                return at
-            }
-            try g.access(ix, at, row.op.pointer, out.bytes())
-        }
-        Op.Store => {
-            let value: Lane = try g.use_lane(ix, at, row.op.value)
-            if out != null || value.bytes() > 8 {
-                return at
-            }
-            try g.access(ix, at, row.op.pointer, value.bytes())
-        }
-        Op.MemCopy => {
-            if out != null {
-                return at
-            }
-            try g.bulk_range(ix, at, row.op.dest, row.op.bytes)
-            try g.bulk_range(ix, at, row.op.source, row.op.bytes)
-        }
-        Op.MemFill => {
-            if out != null || try g.use_lane(ix, at, row.op.byte) != STATUS {
-                return at
-            }
-            try g.bulk_range(ix, at, row.op.dest, row.op.bytes)
-        }
-        Op.SymAddr => return try at.address(out, row.op.ordinal, inputs.callbacks, bound)
-        Op.ImportAddr => return try at.address(out, row.op.ordinal, inputs.import_count, bound)
-        Op.WitnessAddr => return try at.address(out, row.op.ordinal, inputs.witnesses, bound)
-        Op.OutlineAddr => return try at.address(out, row.op.ordinal, inputs.outlines, bound)
-        Op.ClosureAddr => return try at.address(out, row.op.ordinal, inputs.closures, bound)
-        Op.EntryAddr => return try at.address(out, row.op.ordinal, inputs.entry_count, bound)
-        Op.Pnull => {
-            if out != Lane.Ptr {
-                return at
-            }
-        }
-        Op.CallIndirect => {
-            if usize(row.op.call.index) >= p.calls.len() {
-                return at
-            }
-            let call: CallRow = p.call(row.op.call)
-            let code: Lane = try g.use_lane(ix, at, row.op.code)
-            if !bound {
-                if code != Lane.Ptr {
-                    return at
-                }
-                try g.verify_call(p, ix, at, row.op.call)
-                return true
-            }
-            let proto: ?u32 = call.prototype
-            if proto == null || usize(proto) >= inputs.prototypes.len() {
-                return at
-            }
-            let shape: Shape = inputs.shapes.shape(inputs.prototypes[usize(proto)])
-            if code != Lane.Ptr || shape.result != out {
-                return at
-            }
-            try g.arguments(p, ix, at, inputs.shapes, shape, call.args)
-        }
-        Op.Call => {
-            if !bound {
-                try g.verify_call(p, ix, at, row.op.call)
-                return true
-            }
-            let call: CallRow = p.call(row.op.call)
-            let shape: ?u32 = inputs.entries.get(call.callee)
-            if call.callee >= inputs.entry_count {
-                return at
-            }
-            if shape == null {
-                if inputs.allow_unrecorded_calls {
-                    try g.verify_call(p, ix, at, row.op.call)
-                    return false
-                }
-                return at
-            }
-            let entry: Shape = inputs.shapes.shape(shape)
-            let wanted: []Lane = inputs.shapes.param_lanes(entry)
-            if entry.result != out || wanted.len() != usize(call.args.count) {
-                return at
-            }
-            for k, arg in p.values(call.args) {
-                if try g.use_lane(ix, at, arg) != wanted[k] {
+            Op.Iconst => {
+                if out == null || !out.int_or_bool() {
                     return at
                 }
             }
-        }
-        Op.ForeignCall => {
-            if !bound {
-                try g.verify_call(p, ix, at, row.op.call)
-                return true
-            }
-            let call: CallRow = p.call(row.op.call)
-            let imported: ?u32 = inputs.imports.get(call.callee)
-            let proto: ?u32 = call.prototype
-            if (
-                call.callee >= inputs.import_count
-                || proto == null
-                || usize(proto) >= inputs.prototypes.len()
-            ) {
-                return at
-            }
-            let site: Shape = inputs.shapes.shape(inputs.prototypes[usize(proto)])
-            if !site.foreign || site.result != out {
-                return at
-            }
-            if imported != null {
-                let shape: Shape = inputs.shapes.shape(imported)
-                if !shape.foreign || !inputs.shapes.same_lanes(shape, site) {
-                    return at
-                }
-            } else if !inputs.allow_unrecorded_calls {
-                return at
-            }
-            try g.arguments(p, ix, at, inputs.shapes, site, call.args)
-        }
-        Op.RuntimeCall => {
-            if !bound {
-                try g.verify_call(p, ix, at, row.op.call)
-                return true
-            }
-            let call: CallRow = p.call(row.op.call)
-            let id: ?u32 = inputs.runtime.get(call.callee)
-            if id == null {
-                if inputs.allow_unrecorded_calls {
-                    try g.verify_call(p, ix, at, row.op.call)
-                    return false
-                }
-                return Fault{ kind: FaultKind.UnboundRuntimeCall, block: at.block, order: at.order }
-            }
-            let shape: Shape = inputs.shapes.shape(id)
-            let wanted: []Lane = inputs.shapes.param_lanes(shape)
-            if wanted.len() != usize(call.args.count) || shape.result != out {
-                return at
-            }
-            for k, arg in p.values(call.args) {
-                if try g.use_lane(ix, at, arg) != wanted[k] {
-                    return at
-                }
-            }
-        }
-        Op.CallLane => {
-            try g.use_lane(ix, at, row.op.call)
-            let no_call = Fault{
-                kind: FaultKind.CallLaneWithoutCall,
-                block: at.block,
-                order: at.order,
-            }
-            let def: ?Op = g.op_of(ix, row.op.call)
-            let callee: u32
-            match def {
-                Op.Call => callee = p.call(def.call).callee
-                null, _ => return no_call
-            }
-            if row.op.lane == 0 {
-                return at
-            }
-            if !bound {
-                return true
-            }
-            let shape: ?u32 = inputs.entries.get(callee)
-            if shape == null {
-                return at
-            }
-            let lanes: []Lane = inputs.shapes.result_lanes(inputs.shapes.shape(shape))
-            if usize(row.op.lane) > lanes.len() || lanes[usize(row.op.lane) - 1] != out {
-                return at
-            }
-        }
-        Op.Select => {
-            let cond: Lane = try g.use_lane(ix, at, row.op.cond)
-            let yes: Lane = try g.use_lane(ix, at, row.op.yes)
-            let no: Lane = try g.use_lane(ix, at, row.op.no)
-            if cond != Lane.Bool || out != yes || out != no {
-                return at
-            }
-        }
-        Op.DataAddr => {
-            if out != Lane.Ptr || !row.op.bytes.within(p.bytes.rows.len()) {
-                return at
-            }
-        }
-        Op.StaticAddr => {
-            if out != Lane.Ptr || usize(row.op.data.index) >= p.statics.len() {
-                return at
-            }
-            let data: StaticRow = p.static_data(row.op.data)
-            if (
-                !data.bytes.within(p.bytes.rows.len())
-                || !data.texts.within(p.texts.rows.len())
-                || data.alignment == 0
-                || (data.alignment & (data.alignment - 1)) != 0
-            ) {
-                return at
-            }
-            var end: usize = 0
-            for text in p.static_texts(data.texts) {
-                let offset = usize(text.offset)
+            Op.Fconst => {
                 if (
-                    offset % 8 != 0
-                    || offset < end
-                    || offset + 8 > usize(data.bytes.count)
-                    || !text.bytes.within(p.bytes.rows.len())
+                    out == null
+                    || !out.is_float()
+                    || (out == Lane.F32 && row.op.bits > u64(u32.MAX))
                 ) {
                     return at
                 }
-                end = offset + 8
             }
-        }
-        Op.Lifetime => {
-            let slot = usize(row.op.slot.index)
-            if out != null || slot >= g.slots.len() {
-                return at
-            }
-            match g.sanitizer {
-                Sanitizer.None => {}
-                Sanitizer.Address => {
-                    if !g.slots[slot].source {
-                        return at
-                    }
-                }
-                Sanitizer.Thread => return at
-            }
-        }
-        Op.Convert => {
-            let from: Lane = try g.use_lane(ix, at, row.op.value)
-            if out == null || !from.int_or_bool() {
-                return at
-            }
-            match out {
-                Lane.Int => {}
-                _ => return at
-            }
-        }
-        Op.NumericConvert => {
-            let from: Lane = try g.use_lane(ix, at, row.op.value)
-            if out == null {
-                return at
-            }
-            match out {
-                Lane.Int => {
-                    if !from.is_float() && !from.int_or_bool() {
-                        return at
-                    }
-                }
-                Lane.F32, Lane.F64 => {
-                    match from {
-                        Lane.Int => {}
-                        Lane.F32, Lane.F64 => {
-                            if out == from {
-                                return at
-                            }
-                        }
-                        _ => return at
-                    }
-                }
-                _ => return at
-            }
-            // Unchecked only where it can't fail, or with checks off.
-            let needed: bool = out.needs_conversion_check(from)
-            let checked_at: ?BlockId = row.op.checked_at
-            if checked_at == null {
-                if g.checked && needed {
+            Op.SlotAddr => {
+                if !pointer_lane(out) || usize(row.op.slot.index) >= g.slots.len() {
                     return at
                 }
-                return false
             }
-            if !needed {
-                return at
+            Op.PtrAdd => {
+                if (
+                    !pointer_lane(out)
+                    || !pointer_lane(try g.use_lane(ix, at, row.op.pair[0]))
+                    || try g.use_lane(ix, at, row.op.pair[1]) != WORD
+                ) {
+                    return at
+                }
             }
-            let proof: Predicate = try g.guard(p, ix, at, checked_at, GuardKind.Conversion)
-            match proof {
-                Predicate.Conversion => {
-                    if proof.value != row.op.value || proof.to != out {
+            Op.Load => {
+                if out == null {
+                    return at
+                }
+                try g.access(ix, at, row.op.pointer, out.bytes())
+            }
+            Op.Store => {
+                let value: Lane = try g.use_lane(ix, at, row.op.value)
+                if out != null || value.bytes() > 8 {
+                    return at
+                }
+                try g.access(ix, at, row.op.pointer, value.bytes())
+            }
+            Op.MemCopy => {
+                if out != null {
+                    return at
+                }
+                try g.bulk_range(ix, at, row.op.dest, row.op.bytes)
+                try g.bulk_range(ix, at, row.op.source, row.op.bytes)
+            }
+            Op.MemFill => {
+                if out != null || try g.use_lane(ix, at, row.op.byte) != STATUS {
+                    return at
+                }
+                try g.bulk_range(ix, at, row.op.dest, row.op.bytes)
+            }
+            Op.SymAddr => try ix->address(site, out, row.op.ordinal, inputs.callbacks, bound)
+            Op.ImportAddr => try ix->address(site, out, row.op.ordinal, inputs.import_count, bound)
+            Op.WitnessAddr => try ix->address(site, out, row.op.ordinal, inputs.witnesses, bound)
+            Op.OutlineAddr => try ix->address(site, out, row.op.ordinal, inputs.outlines, bound)
+            Op.ClosureAddr => try ix->address(site, out, row.op.ordinal, inputs.closures, bound)
+            Op.EntryAddr => try ix->address(site, out, row.op.ordinal, inputs.entry_count, bound)
+            Op.Pnull => {
+                if !pointer_lane(out) {
+                    return at
+                }
+            }
+            Op.CallIndirect => {
+                if usize(row.op.call.index) >= p.calls.len() {
+                    return at
+                }
+                let call: CallRow = p.call(row.op.call)
+                let code: Lane = try g.use_lane(ix, at, row.op.code)
+                if !bound {
+                    if code != Lane.Ptr {
+                        return at
+                    }
+                    try g.verify_call(p, ix, at, row.op.call)
+                    ix.pending->push(site)
+                    continue
+                }
+                let proto: ?u32 = call.prototype
+                if proto == null || usize(proto) >= inputs.prototypes.len() {
+                    return at
+                }
+                let shape: Shape = inputs.shapes.shape(inputs.prototypes[usize(proto)])
+                if code != Lane.Ptr || shape.result != out {
+                    return at
+                }
+                try g.arguments(p, ix, at, inputs.shapes, shape, call.args)
+            }
+            Op.Call => {
+                if !bound {
+                    try g.verify_call(p, ix, at, row.op.call)
+                    ix.pending->push(site)
+                    continue
+                }
+                let call: CallRow = p.call(row.op.call)
+                let shape: ?u32 = inputs.entries.get(call.callee)
+                if call.callee >= inputs.entry_count {
+                    return at
+                }
+                if shape == null {
+                    if inputs.allow_unrecorded_calls {
+                        try g.verify_call(p, ix, at, row.op.call)
+                        continue
+                    }
+                    return at
+                }
+                let entry: Shape = inputs.shapes.shape(shape)
+                let wanted: []Lane = inputs.shapes.param_lanes(entry)
+                if entry.result != out || wanted.len() != usize(call.args.count) {
+                    return at
+                }
+                for k, arg in p.values(call.args) {
+                    if try g.use_lane(ix, at, arg) != wanted[k] {
                         return at
                     }
                 }
-                _ => panic("a guard of the wrong predicate")
             }
-        }
-        Op.Bitcast => {
-            let from: Lane = try g.use_lane(ix, at, row.op.value)
-            if out == null || !from.valid_bitcast(out) {
-                return at
+            Op.ForeignCall => {
+                if !bound {
+                    try g.verify_call(p, ix, at, row.op.call)
+                    ix.pending->push(site)
+                    continue
+                }
+                let call: CallRow = p.call(row.op.call)
+                let imported: ?u32 = inputs.imports.get(call.callee)
+                let proto: ?u32 = call.prototype
+                if (
+                    call.callee >= inputs.import_count
+                    || proto == null
+                    || usize(proto) >= inputs.prototypes.len()
+                ) {
+                    return at
+                }
+                let prototype: Shape = inputs.shapes.shape(inputs.prototypes[usize(proto)])
+                if !prototype.foreign || prototype.result != out {
+                    return at
+                }
+                if imported != null {
+                    let shape: Shape = inputs.shapes.shape(imported)
+                    if !shape.foreign || !inputs.shapes.same_lanes(shape, prototype) {
+                        return at
+                    }
+                } else if !inputs.allow_unrecorded_calls {
+                    return at
+                }
+                try g.arguments(p, ix, at, inputs.shapes, prototype, call.args)
             }
-        }
-        Op.FloatSqrt => {
-            let from: Lane = try g.use_lane(ix, at, row.op.value)
-            if out != from || !from.is_float() {
-                return at
-            }
-        }
-        Op.ByteSwap => {
-            let from: Lane = try g.use_lane(ix, at, row.op.value)
-            if out != from {
-                return at
-            }
-            match from {
-                Lane.Int => {
-                    if from.signed || (from.bits != 16 && from.bits != 32 && from.bits != 64) {
+            Op.RuntimeCall => {
+                if !bound {
+                    try g.verify_call(p, ix, at, row.op.call)
+                    ix.pending->push(site)
+                    continue
+                }
+                let call: CallRow = p.call(row.op.call)
+                let id: ?u32 = inputs.runtime.get(call.callee)
+                if id == null {
+                    if inputs.allow_unrecorded_calls {
+                        try g.verify_call(p, ix, at, row.op.call)
+                        continue
+                    }
+                    return Fault{
+                        kind: FaultKind.UnboundRuntimeCall,
+                        block: at.block,
+                        order: at.order,
+                    }
+                }
+                let shape: Shape = inputs.shapes.shape(id)
+                let wanted: []Lane = inputs.shapes.param_lanes(shape)
+                if wanted.len() != usize(call.args.count) || shape.result != out {
+                    return at
+                }
+                for k, arg in p.values(call.args) {
+                    if try g.use_lane(ix, at, arg) != wanted[k] {
                         return at
                     }
                 }
-                _ => return at
             }
-        }
-        Op.Arithmetic => {
-            try g.verify_arithmetic(
-                p,
-                ix,
-                at,
-                out,
-                row.op.kind,
-                row.op.pair,
-                row.op.checked_at,
-                row.op.overflow_at,
-            )
-        }
-        Op.Compare => {
-            if out != Lane.Bool {
-                return at
+            Op.CallLane => {
+                try g.use_lane(ix, at, row.op.call)
+                let no_call = Fault{
+                    kind: FaultKind.CallLaneWithoutCall,
+                    block: at.block,
+                    order: at.order,
+                }
+                let def: ?Op = g.op_of(ix, row.op.call)
+                let callee: u32
+                match def {
+                    Op.Call => callee = p.call(def.call).callee
+                    null, _ => return no_call
+                }
+                if row.op.lane == 0 {
+                    return at
+                }
+                if !bound {
+                    ix.pending->push(site)
+                    continue
+                }
+                let shape: ?u32 = inputs.entries.get(callee)
+                if shape == null {
+                    return at
+                }
+                let lanes: []Lane = inputs.shapes.result_lanes(inputs.shapes.shape(shape))
+                if usize(row.op.lane) > lanes.len() || lanes[usize(row.op.lane) - 1] != out {
+                    return at
+                }
             }
-            let ty: Lane = try g.pair_lane(ix, at, row.op.pair)
-            if ty == Lane.Ptr && row.op.kind != Comparison.Eq && row.op.kind != Comparison.Ne {
-                return at
+            Op.Select => {
+                let cond: Lane = try g.use_lane(ix, at, row.op.cond)
+                let yes: Lane = try g.use_lane(ix, at, row.op.yes)
+                let no: Lane = try g.use_lane(ix, at, row.op.no)
+                if cond != Lane.Bool || out != yes || out != no {
+                    return at
+                }
+            }
+            Op.DataAddr => {
+                if !pointer_lane(out) || !row.op.bytes.within(p.bytes.rows.len()) {
+                    return at
+                }
+            }
+            Op.StaticAddr => {
+                if !pointer_lane(out) || usize(row.op.data.index) >= p.statics.len() {
+                    return at
+                }
+                let data: StaticRow = p.static_data(row.op.data)
+                if (
+                    !data.bytes.within(p.bytes.rows.len())
+                    || !data.texts.within(p.texts.rows.len())
+                    || data.alignment == 0
+                    || (data.alignment & (data.alignment - 1)) != 0
+                ) {
+                    return at
+                }
+                var end: usize = 0
+                for text in p.static_texts(data.texts) {
+                    let offset = usize(text.offset)
+                    if (
+                        offset % 8 != 0
+                        || offset < end
+                        || offset + 8 > usize(data.bytes.count)
+                        || !text.bytes.within(p.bytes.rows.len())
+                    ) {
+                        return at
+                    }
+                    end = offset + 8
+                }
+            }
+            Op.Lifetime => {
+                let slot = usize(row.op.slot.index)
+                if out != null || slot >= g.slots.len() {
+                    return at
+                }
+                match g.sanitizer {
+                    Sanitizer.None => {}
+                    Sanitizer.Address => {
+                        if !g.slots[slot].source {
+                            return at
+                        }
+                    }
+                    Sanitizer.Thread => return at
+                }
+            }
+            Op.Convert => {
+                let from: Lane = try g.use_lane(ix, at, row.op.value)
+                if out == null || !from.int_or_bool() {
+                    return at
+                }
+                match out {
+                    Lane.Int => {}
+                    _ => return at
+                }
+            }
+            Op.NumericConvert => {
+                let from: Lane = try g.use_lane(ix, at, row.op.value)
+                if out == null {
+                    return at
+                }
+                match out {
+                    Lane.Int => {
+                        if !from.is_float() && !from.int_or_bool() {
+                            return at
+                        }
+                    }
+                    Lane.F32, Lane.F64 => {
+                        match from {
+                            Lane.Int => {}
+                            Lane.F32, Lane.F64 => {
+                                if out == from {
+                                    return at
+                                }
+                            }
+                            _ => return at
+                        }
+                    }
+                    _ => return at
+                }
+                // Unchecked only where it can't fail, or with checks off.
+                let needed: bool = out.needs_conversion_check(from)
+                let checked_at: ?BlockId = row.op.checked_at
+                if checked_at == null {
+                    if g.checked && needed {
+                        return at
+                    }
+                    continue
+                }
+                if !needed {
+                    return at
+                }
+                let proof: Predicate = try g.guard(p, ix, at, checked_at, GuardKind.Conversion)
+                match proof {
+                    Predicate.Conversion => {
+                        if proof.value != row.op.value || proof.to != out {
+                            return at
+                        }
+                    }
+                    _ => panic("a guard of the wrong predicate")
+                }
+            }
+            Op.Bitcast => {
+                let from: Lane = try g.use_lane(ix, at, row.op.value)
+                if out == null || !from.valid_bitcast(out) {
+                    return at
+                }
+            }
+            Op.FloatSqrt => {
+                let from: Lane = try g.use_lane(ix, at, row.op.value)
+                if out != from || !from.is_float() {
+                    return at
+                }
+            }
+            Op.ByteSwap => {
+                let from: Lane = try g.use_lane(ix, at, row.op.value)
+                if out != from {
+                    return at
+                }
+                match from {
+                    Lane.Int => {
+                        if from.signed || (from.bits != 16 && from.bits != 32 && from.bits != 64) {
+                            return at
+                        }
+                    }
+                    _ => return at
+                }
+            }
+            Op.Arithmetic => {
+                try g.verify_arithmetic(
+                    p,
+                    ix,
+                    at,
+                    out,
+                    row.op.kind,
+                    row.op.pair,
+                    row.op.checked_at,
+                    row.op.overflow_at,
+                )
+            }
+            Op.Compare => {
+                if out != Lane.Bool {
+                    return at
+                }
+                let ty: Lane = try g.pair_lane(ix, at, row.op.pair)
+                if ty == Lane.Ptr && row.op.kind != Comparison.Eq && row.op.kind != Comparison.Ne {
+                    return at
+                }
             }
         }
     }
-    return false
 }
 
 // A binding's address: a pointer, and given Plan's bindings, an ordinal
 // within its table.
-fn (at: Fault).address(out: ?Lane, ordinal: u32, count: u32, bound: bool) bool!Fault {
-    if out != Lane.Ptr || (bound && ordinal >= count) {
-        return at
+fn (ix: mut Index)->address(site: Def, out: ?Lane, ordinal: u32, count: u32, bound: bool) !Fault {
+    if !pointer_lane(out) || (bound && ordinal >= count) {
+        return Fault{ block: site.block, order: site.order, .. }
     }
-    return !bound
+    if !bound {
+        ix.pending->push(site)
+    }
 }
 
 fn (g: Graph).verify_arithmetic(
@@ -758,7 +779,7 @@ fn (g: Graph).guard(
 
 // A pointer to `bytes` bytes: within its item when a receipt certifies it.
 fn (g: Graph).access(ix: Index, at: Fault, pointer: ValueId, bytes: u32) !Fault {
-    if try g.use_lane(ix, at, pointer) != Lane.Ptr {
+    if !pointer_lane(try g.use_lane(ix, at, pointer)) {
         return at
     }
     let size: ?u32 = ix.receipts.item_bytes(pointer)
@@ -770,7 +791,7 @@ fn (g: Graph).access(ix: Index, at: Fault, pointer: ValueId, bytes: u32) !Fault 
 // Exact known ranges only: a checked item, or a slot at a constant offset.
 // No provenance through calls, loads or dynamic offsets.
 fn (g: Graph).bulk_range(ix: Index, at: Fault, pointer: ValueId, bytes: u32) !Fault {
-    if try g.use_lane(ix, at, pointer) != Lane.Ptr {
+    if !pointer_lane(try g.use_lane(ix, at, pointer)) {
         return at
     }
     if bytes == 0 {
@@ -848,7 +869,7 @@ fn (g: Graph).arguments(
         return at
     }
     for dest in all[0..<hidden] {
-        if try g.use_lane(ix, at, dest) != Lane.Ptr {
+        if !pointer_lane(try g.use_lane(ix, at, dest)) {
             return at
         }
     }
@@ -1075,7 +1096,7 @@ fn (g: Graph).verify_term(
                     }
                 }
                 PanicReason.Dynamic => {
-                    if try g.use_lane(ix, at, payload.reason.address) != Lane.Ptr {
+                    if !pointer_lane(try g.use_lane(ix, at, payload.reason.address)) {
                         return at
                     }
                 }

@@ -686,3 +686,85 @@ test "discard and binding both consume the local verification" {
         testing::expect(!lower.has_graph())
     }
 }
+
+test "a pending address does not hide a later wrong pointer lane or change operand order" {
+    var g = Graph.new()
+    var ix = Index.new()
+    let p = Payloads.new()
+    let inputs = VerifyInputs.new()
+    let sig = Signature{ inputs: 1, .. }
+    g->start([WORD])
+    g->emit(Lane.Ptr, Op.EntryAddr{ ordinal: 0 })
+    g->emit(Lane.Ptr, Op.PtrAdd{ pair: [ValueId{ index: 0 }, ValueId{ index: 99 }] })
+    g->end(Term.Ret{ value: null })
+    let local: ?Fault = g.verify_local(p, sig, [], mut ix).error
+    testing::expect(local == Fault{ block: ENTRY, order: 2, .. })
+    testing::expect(
+        local != null
+        && local.describe(g, p, inputs.rules) == "invalid graph, block 0 instruction 2 (ptr_add)",
+    )
+    testing::expect(
+        g.verify(p, sig, [], inputs, NoLayouts{}, mut ix).error
+        == Fault{ block: ENTRY, order: 1, .. },
+    )
+}
+
+test "an invalid result index precedes an undefined pointer use" {
+    var g = Graph.new()
+    var ix = Index.new()
+    let p = Payloads.new()
+    let sig = Signature{ inputs: 1, .. }
+    let missing = ValueId{ index: 3 }
+    g->start([WORD])
+    g->emit(Lane.Ptr, Op.PtrAdd{ pair: [missing, ValueId{ index: 0 }] })
+    let result: ValueId = g->emit(Lane.Ptr, Op.Pnull)
+    g->end(Term.Ret{ value: null })
+    g.insts[1].result = missing
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == Fault{ block: ENTRY, order: 2, .. })
+    g.insts[1].result = result
+    let bad: ?Fault = g.verify_local(p, sig, [], mut ix).error
+    testing::expect(bad == Fault{ kind: FaultKind.UndefinedValue, block: ENTRY, order: 1 })
+    testing::expect(
+        bad != null
+        && bad.describe(g, p, Rules{ .. })
+            == "use of an undefined value, block 0 instruction 1 (ptr_add)",
+    )
+}
+
+test "a word result cannot stand for a binding address even before binding" {
+    var g = Graph.new()
+    var ix = Index.new()
+    let p = Payloads.new()
+    g->start([])
+    g->emit(WORD, Op.EntryAddr{ ordinal: 0 })
+    g->end(Term.Ret{ value: null })
+    let bad: ?Fault = g.verify_local(p, Signature{ inputs: 0, .. }, [], mut ix).error
+    testing::expect(bad == Fault{ block: ENTRY, order: 1, .. })
+    testing::expect(
+        bad != null
+        && bad.describe(g, p, Rules{ .. }) == "invalid graph, block 0 instruction 1 (entry_addr)",
+    )
+}
+
+test "a pointer defined in a sibling block is unavailable at the last instruction" {
+    var g = Graph.new()
+    var ix = Index.new()
+    let p = Payloads.new()
+    g->start([Lane.Bool])
+    let left: BlockId = g->block([])
+    let right: BlockId = g->block([])
+    g->end(Term.Branch{ cond: ValueId{ index: 0 }, yes: left, no: right })
+    g->begin(left)
+    let ptr: ValueId = g->emit(Lane.Ptr, Op.Pnull)
+    g->end(Term.Ret{ value: null })
+    g->begin(right)
+    let offset: ValueId = g->emit(WORD, Op.Iconst{ bits: 0 })
+    g->emit(Lane.Ptr, Op.PtrAdd{ pair: [ptr, offset] })
+    g->end(Term.Ret{ value: null })
+    let bad: ?Fault = g.verify_local(p, Signature{ inputs: 1, .. }, [], mut ix).error
+    testing::expect(bad == Fault{ block: right, order: 2, .. })
+    testing::expect(
+        bad != null
+        && bad.describe(g, p, Rules{ .. }) == "invalid graph, block 2 instruction 2 (ptr_add)",
+    )
+}
