@@ -129,7 +129,7 @@ env -u KOVA_TOOL_LINKER_DIR python3 -I -S tools/bootstrap/seed.py shadow-release
 
 This offline build uses the committed sources, not local edits. It follows the bridge and compiler/formatter comparisons below, bypasses both runtime and compiler caches, and verifies the linked compiler IDs. The final line is the SHA-256 of `release.json`, which records the inputs, drivers, products, options and generated asset digests. `C/kova` and `reference/bin/kova-runtime` are separate build outputs, not a relocatable install. This command does not run the seed qualification package tests, pack a seed or build a distribution archive.
 
-### Installing the checked release build (Linux x86-64)
+### Installing the checked release build (Linux)
 
 Keep the complete `shadow-release` output and its printed digest (`release_sha256`). For macOS cross links, supply the `darwin` artifact from the tests workflow and the manifest digest from the producing job, **not** a checksum taken from the download. Alternatively run `python3 tools/build_darwin.py "$darwin"` on arm64 macOS with the same sources and transfer that directory and the printed digest separately. Choose a new install directory on the destination filesystem.
 
@@ -146,16 +146,23 @@ Each invocation reads and hashes the startup files again. A cached device, inode
 
 These checks detect damaged or mixed files, not a replacement of the whole install. Verify the archive checksum before extracting it.
 
-### Checking the Linux x86-64 release floor
+### Checking the Linux release floor (x86-64 and arm64)
 
-A successful install on a new Linux distribution does not prove compatibility with glibc 2.34. From a clean checkout, use the **public** seed's `pin`, the verified `entry` from [Compiler Git dependency](#compiler-git-dependency) and the same `darwin` directory and independent `darwin_sha256` as above. With rootless Podman, choose an empty output directory outside the checkout. Queue the shell script with `tools/heavy.sh build --` on a shared development host.
+A successful install on a new Linux distribution does not prove compatibility with glibc 2.34. From a clean checkout, use the **public** seed for [x86-64](#relocatable-development-seed-linux-x86-64) or [arm64](#hosted-arm64-bootstrap), its manifest digest `pin`, the verified `entry` from [Compiler Git dependency](#compiler-git-dependency) and the same `darwin` directory and independent `darwin_sha256` as above. With rootless Podman, choose an empty output directory outside the checkout. Queue the shell script with `tools/heavy.sh build --` on a shared development host.
 
 ```sh
-podman build -t localhost/kova-linux-x86_64 -f tools/release/Containerfile.linux-x86_64 tools/release
-bash tools/release/linux-x86_64.sh "$out" "$pin" "$entry" "$darwin" "$darwin_sha256"
+case $(uname -m) in
+    aarch64) target=linux-arm64 ;;
+    x86_64) target=linux-x86_64 ;;
+    *) exit 1 ;;
+esac
+podman build -t "localhost/kova-$target" -f "tools/release/Containerfile.$target" tools/release
+bash tools/release/linux.sh "$out" "$pin" "$entry" "$darwin" "$darwin_sha256"
 ```
 
-This runs `shadow-release` and `install-release` offline with the pinned AlmaLinux 9 sysroot and C tools. It checks the static C reader and Linux objects, rejects newer glibc imports and unexpected libraries, and resolves the compiler and shared libraries against glibc 2.34. See `build.log`, `proof/release.json` and `elf.log` under `out`. Two fresh containers (AlmaLinux 9 and Ubuntu 22.04) then run the same read-only install with no seed or build tools. This does not build or publish a distribution archive.
+On arm64, provision the public seed on glibc 2.38 or newer. Inside the build container only the seed and the Python process verifying it use a private Ubuntu 24.04 loader and libraries. The loader’s `--library-path` does not change the search path of child processes. All C compilation, links, subsequent compiler generations, installation and ELF checks use AlmaLinux 9. The arm64 C target is ARMv8-A without outlined atomics.
+
+The script runs `shadow-release` and `install-release` offline with the pinned AlmaLinux 9 sysroot and C tools. It checks the static C reader and Linux objects, rejects newer glibc imports and unexpected libraries, and resolves the compiler and shared libraries against glibc 2.34. See `build.log`, `proof/release.json` and `elf.log` under `out`. Two fresh containers (AlmaLinux 9 and Ubuntu 22.04) then run the same read-only install with no seed or build tools. This does not build or publish a distribution archive.
 
 ### Checking a release builder (Linux x86-64)
 

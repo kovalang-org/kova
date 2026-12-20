@@ -1,17 +1,21 @@
-"""Check the installed Linux x86-64 compiler and its libraries on glibc 2.34."""
+"""Check the installed Linux compiler and its libraries on glibc 2.34."""
 import argparse
 import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 
 
-LOADER = '/lib64/ld-linux-x86-64.so.2'
-LIBRARIES = {'libc.so.6', 'libm.so.6', Path(LOADER).name}
+MACHINES = {'x86_64': 'Advanced Micro Devices X86-64', 'aarch64': 'AArch64'}
+LOADERS = {'x86_64': '/lib64/ld-linux-x86-64.so.2', 'aarch64': '/lib/ld-linux-aarch64.so.1'}
 SYSTEM = dict(PATH='/usr/bin', LC_ALL='C')
 
 
-def inspect(path, *, compiler=False):
+def inspect(path, *, compiler=False, cross=None):
+    host = platform.machine()
+    loader = LOADERS[host]
+    libraries = {'libc.so.6', 'libm.so.6', Path(loader).name}
     # GNU readelf visits each member of a static archive. Include the symbol
     # tables: a relocatable object can already carry a .symver requirement.
     result = subprocess.run(['readelf', '-WhldVsn', path], capture_output=True, text=True, env=SYSTEM, check=True)
@@ -19,8 +23,17 @@ def inspect(path, *, compiler=False):
     types = re.findall(r'^\s*Type:\s+(\w+)', text, re.M)
     if result.stderr or not types or re.search(r'x86 ISA needed:.*x86-64-v', text):
         raise ValueError(f'{path}: invalid or non-baseline ELF: {result.stderr}')
-    versions = set(re.findall(r'\bName: (\S+)\s+Flags:', text))
-    versions.update(re.findall(r'\bUND[ \t]+[^@\s]+@+(\S+)', text))
+    # Only the written musl kits can contain objects for the other CPU.
+    arch = cross or host
+    machines = re.findall(r'^\s*Machine:\s+(.+)$', text, re.M)
+    if machines != [MACHINES[arch]] * len(types) or (cross and set(types) != {'REL'}):
+        raise ValueError(f'{path}: expected {arch} ELF objects')
+    requirements = set(re.findall(r'\bName: (\S+)\s+Flags:', text))
+    # readelf -Ws: Num: Value Size Type Bind Vis Ndx Name. A .symver
+    # alias can be defined in an archive member, not just imported (UND).
+    # FILE entries are source paths, which can contain package@version.
+    symbols = re.findall(r'^\s*\d+:[ \t]+(?:\S+[ \t]+){2}(?!FILE\b)(?:\S+[ \t]+){4}[^@\s]+@+(\S+)', text, re.M)
+    versions = requirements.union(symbols)
     floor = ()
     for version in sorted(versions):
         match = re.fullmatch(r'GLIBC_(\d+\.\d+(?:\.\d+)?)', version)
@@ -28,7 +41,7 @@ def inspect(path, *, compiler=False):
             raise ValueError(f'{path}: unsupported symbol version {version}')
         floor = max(floor, number)
     needed = set(re.findall(r'\(NEEDED\).*?\[(.*?)\]', text))
-    if needed - LIBRARIES or re.search(r'\((RPATH|RUNPATH|AUDIT|DEPAUDIT|FILTER|AUXILIARY)\)', text):
+    if needed - libraries or re.search(r'\((RPATH|RUNPATH|AUDIT|DEPAUDIT|FILTER|AUXILIARY)\)', text):
         raise ValueError(f'{path}: unexpected dynamic dependencies: {sorted(needed)}')
     if set(types) == {'REL'} and not compiler and path.suffix != '.so':
         if needed or versions:
@@ -36,9 +49,9 @@ def inspect(path, *, compiler=False):
         print(f'{path}: {len(types)} relocatable, no glibc dependencies')
         return
     interp = re.findall(r'Requesting program interpreter: (.*?)\]', text)
-    if (types not in (['DYN'], ['EXEC']) or 'Advanced Micro Devices X86-64' not in text or
-            interp != ([LOADER] if compiler else []) or (compiler and not needed) or (needed and not floor)):
-        raise ValueError(f'{path}: expected a linked Linux x86-64 image')
+    if (types not in (['DYN'], ['EXEC']) or
+            interp != ([loader] if compiler else []) or (compiler and not needed) or (needed and not requirements)):
+        raise ValueError(f'{path}: expected a linked Linux {host} image')
     if not needed:
         if versions or re.search(r'\bUND[ \t]+\S', text):
             raise ValueError(f'{path}: imports without dependencies')
@@ -48,10 +61,10 @@ def inspect(path, *, compiler=False):
     # Use the loader like ldd -r, without its warnings for non-executable
     # libraries. Check the output: even unresolved symbols can exit zero.
     env = dict(SYSTEM, LD_TRACE_LOADED_OBJECTS='1', LD_WARN='yes', LD_BIND_NOW='yes')
-    links = subprocess.check_output([LOADER, path], stderr=subprocess.STDOUT, text=True, env=env)
+    links = subprocess.check_output([loader, path], stderr=subprocess.STDOUT, text=True, env=env)
     print(links, end='')
     resolved = {Path(line.split()[0]).name for line in links.splitlines()}
-    if not needed <= resolved <= LIBRARIES | {'linux-vdso.so.1'} or 'not found' in links:
+    if not needed <= resolved <= libraries | {'linux-vdso.so.1'} or 'not found' in links:
         raise ValueError(f'{path}: unresolved or unexpected dependency: {links}')
 
 
@@ -63,6 +76,7 @@ def check(install, reader):
     runtime = install / 'kova-runtime'
     if not runtime.is_dir():
         raise ValueError(f'missing runtime: {runtime}')
+    kits = {runtime / f'{arch}-linux-musl': arch for arch in MACHINES}
     for path in sorted(install.rglob('*')):
         if not path.is_file() or path == install / 'kova':
             continue
@@ -71,7 +85,7 @@ def check(install, reader):
         if header == b'!<arch>\n' and path.parent == runtime / 'aarch64-macos':
             continue  # Mach-O cross-link inputs, checked by the SDK transfer.
         if header.startswith(b'\x7fELF') or header == b'!<arch>\n' or path.suffix in {'.o', '.a', '.so'}:
-            inspect(path)
+            inspect(path, cross=kits.get(path.parent))
 
 
 if __name__ == '__main__':

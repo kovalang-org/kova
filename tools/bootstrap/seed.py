@@ -309,11 +309,11 @@ def main():
     export.add_argument('proof', type=Path)
     export.add_argument('seed', type=Path)
     release = commands.add_parser('capture-release', help='build and check a native release seed from Git')
-    shadow = commands.add_parser('shadow-release', help='check a release build from the public Linux x86-64 seed')
+    shadow = commands.add_parser('shadow-release', help='check a release build from the public Linux seed')
     for command in (release, shadow):
         command.add_argument('source', help='full Git commit ID')
         command.add_argument('proof', type=Path, help='new output directory')
-    install = commands.add_parser('install-release', help='materialize a checked Linux x86-64 build with cross assets')
+    install = commands.add_parser('install-release', help='materialize a checked Linux build with cross assets')
     install.add_argument('proof', type=Path)
     install.add_argument('release_sha256', help='digest printed by shadow-release')
     install.add_argument('darwin', type=Path, help='verified SDK transfer directory')

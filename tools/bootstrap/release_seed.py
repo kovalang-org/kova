@@ -16,11 +16,12 @@ from bootstrap import seed
 import cread
 import native_assets
 import seed_build
+from target_cases import host_target
 import verdicts
 import verify_switch
 
 
-TARGET = 'linux-x86_64'
+TARGET = host_target()
 
 
 def linked_id(binary):
@@ -98,7 +99,7 @@ def capture(source, proof):
 
 def generate(source, proof, *, public):
     host = seed.host(minimum=(2, 34)) if public else seed.host()
-    seed.require(host['arch'] == 'x86_64', 'release capture requires Linux x86-64')
+    seed.require(TARGET == 'linux-x86_64' or (public and TARGET == 'linux-arm64'), 'unsupported release host')
     seed.require(re.fullmatch('[0-9a-f]{40}', source), 'expected a full commit ID')
     seed.require(not os.environ.get('KOVA_TOOL_LINKER_DIR'), 'remove linker override for capture')
     expected = seed_build.PUBLIC[TARGET] if public else None
@@ -122,7 +123,13 @@ def generate(source, proof, *, public):
     deps = cread.release_env(root, TARGET)
     if public:
         # Enterprise Linux 9 defaults to x86-64-v2, above the release baseline.
-        deps['CC'] += ' -march=x86-64 -mtune=generic'
+        deps['CC'] += ' ' + ' '.join(native_assets.runtime.baseline(host['arch']))
+        if TARGET == 'linux-x86_64':
+            deps['CC'] += ' -mtune=generic'
+        else:
+            # GNU ld records the temporary kova-code.o path in the arm64
+            # symbol table. Use the same pinned LLD as the runtime links.
+            deps['CC'] += ' -fuse-ld=lld'
     results = {}
     products = {parent / 'bin/kova': seed.digest(parent / 'bin/kova')}
     metadata = seed_build.inputs(root, parent, pin=pin, reader_host=TARGET)
@@ -153,12 +160,16 @@ def generate(source, proof, *, public):
         if driver:
             env.pop('KOVA_SELFHOST_STD_SOURCE')
             env.update(verify_switch.runtime(root, reference), KOVA=str(driver))
+        elif TARGET == 'linux-arm64':
+            # The public seed alone needs a newer libc. Don't pass a library
+            # search path to its children (especially the C compiler/linker).
+            env['KOVA'] = '/opt/seed/kova'
         return env
 
     def build(name, driver=None, *, release=False, command='kova'):
         work = proof / name
         env = environment(work, driver)
-        builder = Path(env['KOVA'])
+        builder = driver or parent / 'bin/kova'
         seed.require(products[builder] == seed.digest(builder), f'{name} driver changed')
         flags = ['--no-cache', *(['--release'] if release else [])]
         run(name, [env['KOVA'], 'build', *flags, f'--out-dir={work}', f'compiler/cmd/{command}'], env)
@@ -180,7 +191,7 @@ def generate(source, proof, *, public):
     old_fmt = build('development-format', command='kova_format')
     # The bridge writes the current image and packs without the seed's sidecars.
     asset_env = environment(proof / 'assets', None)
-    native_assets.install(root, reference, bridge, metadata, asset_env, [], os.environ, cold=public)
+    native_assets.install(root, reference, bridge, metadata, asset_env, [], os.environ, cold=public, reader_host=TARGET)
     if public:
         seed.compiler_deps(root, asset_env, stage=False)
         writer = seed.digest(reference / 'runtime_index')

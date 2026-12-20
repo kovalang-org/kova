@@ -130,7 +130,7 @@ def asset_stamp(root, metadata):
                                  pack_roots=runtime.digest(root / 'src/std_demand.txt')))
 
 
-def install(root, prefix, binary, metadata, seed_env, queue, environment, *, cold=False):
+def install(root, prefix, binary, metadata, seed_env, queue, environment, *, cold=False, reader_host='linux-x86_64'):
     sdk = metadata['toolchain']['tools']
     linker = metadata['toolchain']['linker']
 
@@ -145,7 +145,7 @@ def install(root, prefix, binary, metadata, seed_env, queue, environment, *, col
                        cwd=root, env=environment, check=True)
         builder = Path(metadata['path'])
         seed_build.seed.verify(builder, metadata['seed'])
-        if seed_build.inputs(root, builder, metadata['mode'], metadata['seed']) != metadata:
+        if seed_build.inputs(root, builder, metadata['mode'], metadata['seed'], reader_host=reader_host) != metadata:
             raise ValueError('compiler inputs changed while generating assets')
 
     if cold:

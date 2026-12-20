@@ -444,7 +444,7 @@ class NativeBuild(unittest.TestCase):
         hints.write_text('roots')
         binary = self.root / 'kova'
         binary.write_text('bridge')
-        metadata = seed_build.inputs(self.root, self.builder)
+        metadata = seed_build.inputs(self.root, self.builder, reader_host='linux-arm64')
 
         def build(argv, **kwargs):
             self.assertEqual(argv[-1], '--cold')
@@ -454,7 +454,8 @@ class NativeBuild(unittest.TestCase):
               patch.object(native_assets, 'cached', side_effect=AssertionError('unexpected reuse')),
               patch.object(subprocess, 'run', build),
               self.assertRaisesRegex(ValueError, 'asset inputs changed')):
-            native_assets.install(self.root, self.root / 'prefix', binary, metadata, {}, [], {}, cold=True)
+            native_assets.install(self.root, self.root / 'prefix', binary, metadata, {}, [], {},
+                                  cold=True, reader_host='linux-arm64')
 
     def test_successful_writer_must_produce_both_pack_forms(self):
         def produce(args, *, env, check):
@@ -613,7 +614,8 @@ class NativeBuild(unittest.TestCase):
                        driver=seed.digest(binary), linked_id=identity.hex())
         receipt = proof / 'release.json'
         receipt.write_text(json.dumps(dict(source='source', target=release_seed.TARGET, checks=True,
-                                           parent=seed_build.PUBLIC_PIN, builds=dict(B=product, C=product),
+                                           parent=seed_build.PUBLIC[release_seed.TARGET].manifest,
+                                           builds=dict(B=product, C=product),
                                            std_writer='bridge', assets=seed.inventory(assets),
                                            index_writer=seed.digest(writer), runtime_id=stamp.hex())))
         expected = seed.digest(receipt)

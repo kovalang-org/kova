@@ -6,21 +6,36 @@ import unittest
 from unittest.mock import patch
 
 from macos_target import MACOS_MIN, read_minimum
-from release import archive, linux_x86
+from release import archive, linux_floor
 
 
-@unittest.skipUnless(platform.system() == 'Linux' and platform.machine() == 'x86_64', 'Linux x86-64 ELF')
+@unittest.skipUnless(platform.system() == 'Linux' and platform.machine() in linux_floor.LOADERS, 'Linux ELF')
 class LinuxFloor(unittest.TestCase):
-    def test_versioned_import_in_second_archive_member(self):
+    def test_native_compiler_and_wrong_reader_member(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        # Avoid distribution-specific startup objects and their build notes.
+        subprocess.run(['cc', '-nostdlib', '-Wl,-e,main', '-x', 'c', '-', '-lc', '-o', 'compiler'],
+                       cwd=root, check=True, input=b'extern int puts(const char *); int main(void) { return puts("ok"); }')
+        linux_floor.inspect(root / 'compiler', compiler=True)
+        subprocess.run(['cc', '-c', '-x', 'c', '-', '-o', 'first.o'], cwd=root, check=True, input=b'int x;')
+        # Change just e_machine in the second ELF header.
+        other = bytearray((root / 'first.o').read_bytes())
+        other[18:20] = (183 if platform.machine() == 'x86_64' else 62).to_bytes(2, 'little')
+        (root / 'second.o').write_bytes(other)
+        subprocess.run(['ar', 'rcs', 'reader.a', 'first.o', 'second.o'], cwd=root, check=True)
+        with self.assertRaisesRegex(ValueError, 'expected .* ELF objects'):
+            linux_floor.inspect(root / 'reader.a')
+
+    def test_versioned_symbol_in_second_archive_member(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         cc = ['cc', '-c', '-x', 'c', '-', '-o']
         subprocess.run([*cc, 'first.o'], input=b'int first;', cwd=root, check=True)
-        for version in ('GLIBC_2.38', 'OTHER_1'):
-            source = f'__asm__(".symver future, future@{version}"); extern int future; int *p = &future;'
+        for version, storage in [('GLIBC_2.38', 'extern'), ('OTHER_1', 'extern'), ('GLIBC_2.38', '')]:
+            source = f'__asm__(".symver future, future@{version}"); {storage} int future; int *p = &future;'
             subprocess.run([*cc, 'second.o'], input=source.encode(), cwd=root, check=True)
             subprocess.run(['ar', 'rcs', 'reader.a', 'first.o', 'second.o'], cwd=root, check=True)
             with self.assertRaisesRegex(ValueError, f'reader.a: unsupported symbol version {version}'):
-                linux_x86.inspect(root / 'reader.a')
+                linux_floor.inspect(root / 'reader.a')
 
     def test_new_symbol_in_renamed_library(self):
         # Give the linker a newer libc export without needing a newer host.
@@ -33,7 +48,7 @@ class LinuxFloor(unittest.TestCase):
         subprocess.run([*cc, '-L.', '-lfuture', '-o', 'plugin'], cwd=root, check=True,
                        input=b'extern void future(void); void use(void) { future(); }')
         with self.assertRaisesRegex(ValueError, 'plugin: unsupported symbol version GLIBC_2.35'):
-            linux_x86.inspect(root / 'plugin')
+            linux_floor.inspect(root / 'plugin')
 
 
 class MacosTarget(unittest.TestCase):
