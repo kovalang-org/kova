@@ -15,24 +15,34 @@ VECTORS = (
     (b'fn main() {}\n', b'fn main() {}\n'),
     (b'  fn  main() { }\n', b'fn main() {}\n'),
     (b'fn main( {\n', None),
+    (b'fn main() {', None),
     (b'fn main() { missing() }\n', b'fn main() {\n    missing()\n}\n'),
     (b'import c\n\nfn main() { c::foo() }\n', b'import c\n\nfn main() {\n    c::foo()\n}\n'),
 )
 SMOKE = tuple(source for source, _ in VECTORS)
-# The brace cannot start a parameter. Point to it and leave the file alone.
-SYNTAX = b'''input.kova:1:10: error[syntax]: expected a name after `(` or `,`, found `{`
+# Reject a malformed parameter list and a truncated body before printing.
+SYNTAX = {
+    b'fn main( {\n': b'''input.kova:1:10: error[syntax]: expected a name after `(` or `,`, found `{`
     fn main( {
              ^
 
 1 error
-'''
+''',
+    b'fn main() {': b'''input.kova:1:1: error[syntax]: this function has no closing `}`
+    fn main() {
+    ^
+  fix: add `}` after its last statement
+
+1 error
+''',
+}
 
 
 def expected():
     rows = {}
     for i, (source, canonical) in enumerate(VECTORS):
         if canonical is None:
-            rows[i, 'original'] = {'exit': 1, 'source': source, 'diagnostics': SYNTAX}
+            rows[i, 'original'] = {'exit': 1, 'source': source, 'diagnostics': SYNTAX[source]}
             rows[i, 'untidy'] = Skip('original rejected by parser/formatter')
             rows[i, 'second pass'] = Skip('no successful untidy formatting')
         else:
@@ -47,7 +57,7 @@ def check(actual):
     for key in sorted(wanted.keys() | actual.keys()):
         i, variant = key
         report.compare(f'{i + 1} ({variant})', wanted.get(key), actual.get(key))
-    return report.finish() and (report.compared, report.skipped) == (13, 2)
+    return report.finish() and (report.compared, report.skipped) == (14, 4)
 
 
 def run(source, *, cwd, program):

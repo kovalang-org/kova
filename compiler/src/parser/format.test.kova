@@ -1139,3 +1139,61 @@ test "replacement layout accepts one complete statement" {
         testing::expect(layout_replacement(shown, 4, false) == shown)
     }
 }
+
+test "checked formatting rejects mismatched inputs and recovers" (io: std::Io) {
+    let plus = "fn f()u32{return 1+2} // keep\n"
+    let minus = "fn f()u32{return 1-2} // keep\n"
+    var parsed: FormatTest = parse_format_test(plus, false, io)
+    var writer = FormatWorkspace.new()
+    var src = diag::Source.init("t.kova", minus.clone())
+    // Minus tokens disagree with the tree at print time. Plus tokens fit the tree,
+    // but print a minus from the source span, so the reparse must disagree.
+    for input in [minus.clone(), plus.clone()] {
+        var lexed: lexer::Lexed = lexer::tokenize(input)
+        let tokens: List<lexer::Token> = lexed.tokens.clone()
+        let comment: lexer::Comment = lexed.comments[0]
+        let outcome: Outcome = writer->checked(mut src, parsed.file, mut lexed, io)
+        match outcome {
+            Outcome.Bug => {}
+            _ => panic("accepted inconsistent formatter input")
+        }
+        testing::expect(src.text == minus && lexed.tokens == tokens)
+        testing::expect(
+            lexed.comments.len() == 1
+            && lexed.comments[0].start == comment.start
+            && lexed.comments[0].end == comment.end,
+        )
+    }
+    var valid: lexer::Lexed = lexer::tokenize(plus)
+    let result: Outcome = writer->checked(mut parsed.src, parsed.file, mut valid, io)
+    match result {
+        Outcome.Changed => {
+            testing::expect(result.src.text == "fn f() u32 {\n    return 1 + 2\n}  // keep\n")
+        }
+        _ => panic("failed to format after rejecting inconsistent input")
+    }
+}
+
+test "only nesting diagnostics can leave a failed reparse unchanged" (io: std::Io) {
+    let depth = usize(MAX_DEPTH) + 1
+    // Keep the tree and token spans of a single name, but make the printer
+    // emit an over-nested expression or an incomplete one in its place.
+    let original = "fn f(){return ${"a".repeat(depth * 2 + 1)}}"
+    let parsed: FormatTest = parse_format_test(original, false, io)
+    var lexed: lexer::Lexed = lexer::tokenize(original)
+    var writer = FormatWorkspace.new()
+    let nested = "fn f(){return ${"(".repeat(depth)}x${")".repeat(depth)}}"
+    var src = diag::Source.init("t.kova", nested.clone())
+    let deep: Outcome = writer->checked(mut src, parsed.file, mut lexed, io)
+    match deep {
+        Outcome.Unchanged => testing::expect(src.text == nested)
+        _ => panic("expected nesting to preserve the original")
+    }
+    let broken = "fn f(){return ${"a".repeat(depth * 2)}+}"
+    src->load("t.kova", broken.clone())
+    let invalid: Outcome = writer->checked(mut src, parsed.file, mut lexed, io)
+    match invalid {
+        Outcome.Bug => testing::expect(src.text == broken)
+        _ => panic("accepted a syntax error on reparse")
+    }
+}

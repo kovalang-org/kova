@@ -387,6 +387,9 @@ class CompilerPackage(unittest.TestCase):
         g.root = root
         (root / 'vendor').symlink_to(batch.ROOT / 'vendor')
         (root / 'compiler/cmd/kova_format').mkdir(parents=True)
+        focused = root / 'compiler/src/parser/format.test.kova'
+        focused.parent.mkdir(parents=True)
+        focused.write_text('test "second" {}')
         source = root / 'compiler/main.kova'
         source.write_text('original')
         g.reference = root / 'reference'
@@ -419,15 +422,22 @@ if [ "$1" = test ]; then
     if [ "$2" = --list ]; then
         echo "package kova_selfhost at $3" >&2
         echo 'src/a.test.kova: first'
-        echo 'src/a.test.kova: second'
+        echo 'src/parser/format.test.kova: second'
         exit 0
     fi
     [ "$2" = --no-cache ]
+    if [ "$3" = --release ]; then
+        case "$4" in */compiler/src/parser/format.test.kova) ;; *) exit 2 ;; esac
+        if [ "$FAULT" = release-rewrite ]; then echo changed > "$4"; fi
+        if [ "$FAULT" != release-missing ]; then echo 'pass  src/parser/format.test.kova "second"'; fi
+        echo "1 of 1 tests ($4): 1 passed"
+        exit 0
+    fi
     echo 'pass  src/a.test.kova "first"'
     case "$FAULT" in
         duplicate) echo 'pass  src/a.test.kova "first"' ;;
-        cached) echo 'cached  src/a.test.kova "second"' ;;
-        *) echo 'pass  src/a.test.kova "second"' ;;
+        cached) echo 'cached  src/parser/format.test.kova "second"' ;;
+        *) echo 'pass  src/parser/format.test.kova "second"' ;;
     esac
     if [ "$FAULT" != truncated ]; then echo '2 tests: 2 passed, 0 failed'; fi
     exit 0
@@ -487,9 +497,9 @@ if fault == 'crash':
                          'assert sys.argv[1::2] == ["--formatter", "--scratch"]\n'
                          'assert sys.argv[2].endswith("/compiler-package/build/kova_format")\n'
                          'if os.environ["FAULT"] == "extra-skip":\n'
-                         '    print("front-end: 12 compared, 0 different, 0 unmatched, 3 skipped")\n'
+                         '    print("front-end: 13 compared, 0 different, 0 unmatched, 5 skipped")\n'
                          'elif os.environ["FAULT"] != "silent":\n'
-                         '    print("front-end: 13 compared, 0 different, 0 unmatched, 2 skipped")\n'
+                         '    print("front-end: 14 compared, 0 different, 0 unmatched, 4 skipped")\n'
                          'if os.environ["FAULT"] == "conflict": print("front-end: 1 different")\n')
         for name, spec in [('one', ''), ('two', ''), ('elsewhere', 'host = "other"')]:
             declaration = root / 'compiler/tests' / name / 'receipt.toml'
@@ -527,6 +537,7 @@ if fault != 'no-report':
 
     def test_missing_or_substituted_results_fail_even_with_zero_exit(self):
         for fault, message in [('duplicate', 'second'), ('cached', 'cached'), ('truncated', 'expected one verdict'),
+                               ('release-rewrite', 'rewrites'), ('release-missing', 'second'),
                                ('repeat', 'two'), ('no-report', 'receipt drivers')]:
             with self.subTest(fault=fault):
                 state, errors = self.exercise(fault).verdicts['compiler-package']
@@ -537,7 +548,7 @@ if fault != 'no-report':
         for fault, message in [('wrong-compiler', 'requires the candidate'), ('missing', 'invalid product'), ('empty', 'invalid product'),
                                ('rewrite', 'rewrites'), ('mismatch', 'formatter builds differ'),
                                ('touch', 'rewrites'), ('silent', 'got 0'), ('conflict', 'got 2'),
-                               ('extra-skip', '13 compared'), ('floor', 'at least 777'), ('short', 'command ratchet:'),
+                               ('extra-skip', '14 compared'), ('floor', 'at least 777'), ('short', 'command ratchet:'),
                                ('inventory', 'check inventory:'), ('skip', 'check inventory:'), ('crash', 'exit 1')]:
             with self.subTest(fault=fault):
                 state, errors = self.exercise(fault).verdicts['compiler-package']
@@ -558,6 +569,7 @@ if fault != 'no-report':
         self.assertIn('check inventory: 1 cases, 0 skipped, 2 actions', report)
         self.assertIn('runner: cases sha256=', report)
         self.assertIn('2 tests: 2 passed, 0 failed', (products / 'tests.log').read_text())
+        self.assertIn('1 of 1 tests', (products / 'format-release.log').read_text())
         self.assertEqual((products / 'completed.txt').read_text().splitlines(), ['one', 'two'])
         facts = [json.loads(line) for line in (products / 'facts.jsonl').read_text().splitlines()]
         self.assertEqual([row['source'] for row in facts], ['tests/cases/memory/dev_facts_cleanup_agreement/main.kova',

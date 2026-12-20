@@ -1750,8 +1750,8 @@ def compiler_package(g, candidate):
     step = g.run(lane, 'smoke', [sys.executable, '-B', g.root / 'tools/selfhost/formatter_smoke.py',
                                  '--formatter', formatter, '--scratch', g.tmp], suite_cap=True)
     errors = step.errors()
-    # The malformed sample has no untidy or second pass.
-    if error := verdicts.require(step.summary, 'front-end: 13 compared, 0 different, 0 unmatched, 2 skipped',
+    # Rejected samples have no untidy or second pass.
+    if error := verdicts.require(step.summary, 'front-end: 14 compared, 0 different, 0 unmatched, 4 skipped',
                                  candidates='front-end:'):
         errors.append(error)
     if errors:
@@ -1768,6 +1768,15 @@ def compiler_package(g, candidate):
     failures += routing().rewritten(source, package)
     if failures:
         g.alarm(lane, 'tests', failures)
+
+    focus = 'src/parser/format.test.kova'
+    release = g.run(lane, 'format-release', [candidate, 'test', '--no-cache', '--release', package / focus],
+                    env=env, suite_cap=True, cpus=4)
+    errors = release.errors() or routing().rewritten(source, package) or verdicts.file_tests(
+        out / 'list.log', out / 'format-release.log', package, focus)
+    if errors:
+        g.alarm(lane, 'format-release', errors)
+        failures += errors
 
     # Keep the reference's recordings and verifier policy, but compile the drivers with the candidate.
     selected = receipt_inventory(source)

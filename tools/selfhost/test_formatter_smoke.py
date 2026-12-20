@@ -21,7 +21,7 @@ class FormatterSmoke(unittest.TestCase):
             if output is None:
                 if fault == 'rewrite':
                     (cwd / source).write_bytes(b'')
-                return CompletedProcess([], 1, b'partial' if fault == 'stdout' else b'', smoke.SYNTAX)
+                return CompletedProcess([], 1, b'partial' if fault == 'stdout' else b'', smoke.SYNTAX[calls[i][0]])
             if fault == 'unstable' and i == 0 and len(calls[i]) == 3:
                 output += b'\n'
             return CompletedProcess([], 0, output, b'')
@@ -29,7 +29,7 @@ class FormatterSmoke(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             rows = frontend.observe(run, Path(folder), smoke.SMOKE, 'formatter')
         for i, (source, canonical) in enumerate(smoke.VECTORS):
-            self.assertEqual(calls[i], [source] if i == 2 else [source, b'\n\n   ' + source, canonical])
+            self.assertEqual(calls[i], [source] if canonical is None else [source, b'\n\n   ' + source, canonical])
         return rows
 
     def test_exact_observations(self):
@@ -44,7 +44,7 @@ class FormatterSmoke(unittest.TestCase):
             self.assertFalse(smoke.check(self.observe('rewrite')))
             self.assertFalse(smoke.check(rows | {(0, 'untidy'): Skip('original rejected by parser/formatter')}))
             self.assertFalse(smoke.check(rows | {(2, 'untidy'): Skip('unexplained')}))
-            self.assertFalse(smoke.check(rows | {(5, 'original'): rows[0, 'original']}))
+            self.assertFalse(smoke.check(rows | {(len(smoke.SMOKE), 'original'): rows[0, 'original']}))
             for key in rows:
                 incomplete = rows.copy()
                 del incomplete[key]

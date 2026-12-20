@@ -33,6 +33,13 @@ class Selection(unittest.TestCase):
         self.assertEqual(routing.test_modules(changed), ['src/input'])
         self.assertEqual(routing.receipt_selection(self.root, changed), (['generated', 'shared'], ['other']))
 
+    def test_formatter_edits_keep_the_parser_module_in_development(self):
+        focus = Path('src/parser/format.test.kova')
+        files = {focus, Path('src/parser/parser.test.kova'), Path('src/checker/format.test.kova')}
+        for path in ('compiler/src/parser/format.kova', f'compiler/{focus}'):
+            modules = set(map(Path, routing.test_modules([path])))
+            self.assertEqual(routing.test_targets(files, modules), [focus.parent])
+
     def test_missing_modules_widen_even_in_mixed_edits(self):
         package = self.root / 'compiler'
         with patch('routing.subprocess.run') as listing, patch('routing.subprocess.call', return_value=0) as run:

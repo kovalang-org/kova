@@ -33,6 +33,34 @@ def sequential(g, jobs, needs, stops):
 
 
 class Verdicts(unittest.TestCase):
+    def test_release_file_needs_each_declared_test_listed_and_passed_uncached(self):
+        package = Path(self.enterContext(TemporaryDirectory()))
+        focus = 'format.test.kova'
+        target = package / focus
+        target.write_text('test "a" {}\ntest "b" (io: std::Io) {}\n')
+        catalog, report = package / 'list', package / 'report'
+        listing = ['other.test.kova: a', f'{focus}: a', f'{focus}: b']
+        a, b = [f'pass  {focus} "{name}"' for name in 'ab']
+        summary = f'2 of 2 tests ({target}): 2 passed'
+
+        def check(rows, lines):
+            catalog.write_text('list command\n' + '\n'.join(rows))
+            report.write_text('test command\n' + '\n'.join(lines))
+            return verdicts.file_tests(catalog, report, package, focus)
+
+        self.assertEqual(check(listing, [a, b, summary]), [])
+        # Discovery and execution can agree on the same omission or wrong name.
+        self.assertTrue(check(listing[:2], [a, f'1 of 1 tests ({target}): 1 passed']))
+        renamed = [a, f'pass  {focus} "c"', summary]
+        self.assertTrue(check(listing[:2] + [f'{focus}: c'], renamed))
+        self.assertTrue(check(listing, renamed))
+        for rows in ([], listing[:2], listing + listing[1:]):
+            self.assertTrue(check(rows, [a, b, summary]))
+        for lines in ([], [a, b], [a, a, summary], [a, summary], [a, b, b, summary],
+                      [a, b.replace('pass', 'cached'), summary], [a, b, summary.replace('2 of 2', '2 of 3')],
+                      [a, b, summary, '0 tests: 0 passed, 0 failed'], [a, b.replace(focus, 'other.test.kova'), summary]):
+            self.assertTrue(check(listing, lines))
+
     def test_pack_diff_requires_both_forms_and_each_passing_cases_three_commands(self):
         rows = {'hello': {'status': 'pass'}, 'other': {'status': 'not-run'}}
         build = 'std pack matched: hello build hosted=0 written=12'

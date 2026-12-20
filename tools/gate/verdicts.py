@@ -21,7 +21,18 @@ def package_tests(catalog, report):
     return package_results(catalog.read_text().splitlines()[1:], report.read_text().splitlines()[1:])
 
 
-def package_results(rows, lines):
+def file_tests(catalog, report, package, relative):
+    # Check the package listing against the declarations too: a test missing
+    # from both discovery and execution must not silently shrink this suite.
+    target = package / relative
+    names = re.findall(r'^test "([^"\n]+)"', target.read_text(), re.MULTILINE)
+    declared = [f'{relative}: {name}' for name in names]
+    listed = [row for row in catalog.read_text().splitlines()[1:] if row.startswith(f'{relative}: ')]
+    return (completed('file test listing', declared, listed)
+            or package_results(listed, report.read_text().splitlines()[1:], selector=target))
+
+
+def package_results(rows, lines, *, selector=None):
     selected = []
     # The log combines the catalog on stdout and the package banner on stderr.
     if rows and rows[0].startswith('package kova_selfhost at '):
@@ -33,7 +44,10 @@ def package_results(rows, lines):
         selected.append(f'pass  {path} "{name}"')
     errors = completed('package tests', selected, [s for s in lines if s.startswith(('pass  ', 'cached  ', 'FAIL  '))])
     n = len(selected)
-    if error := require(lines, f"{n} test{'' if n == 1 else 's'}: {n} passed, 0 failed"):
+    if selector is not None:
+        summary = f'{n} of {n} tests ({selector}): {n} passed'
+        errors += completed('file test summary', [summary], [s for s in lines if re.match(r'^\d+ (?:of |tests?:)', s)])
+    elif error := require(lines, f"{n} test{'' if n == 1 else 's'}: {n} passed, 0 failed"):
         errors.append(error)
     return errors
 
