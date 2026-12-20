@@ -422,10 +422,15 @@ class NativeBuild(unittest.TestCase):
         self.assertEqual(run.call_args.args[1], consumer / 'linux/runtime_index')
         self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], original['KOVA_SELFHOST_RUNTIME_ID'])
         self.assertEqual(env['KOVA_SELFHOST_RUNTIME_BIN'], str(moved.parent))
+        self.check_driver(moved)
         self.assertEqual(Path(env['KOVA_SELFHOST_STD_PREFIX']).read_text(), 'generated')
         moved.write_bytes(b'wrong')
         with self.assertRaisesRegex(ValueError, 'compiler'):
             verify_switch.import_install(self.root, consumer, 'commit')
+
+    def check_driver(self, binary):
+        driver = binary.with_name('kova-runtime') / 'snapshot/driver'
+        self.assertEqual(driver.read_bytes(), bytes.fromhex(verify_switch.digest(binary)) + b'y' * 32)
 
     def test_unsharded_and_persistent_installs_keep_native_assets_beside_the_selected_compiler(self):
         self.darwin_bundle()
@@ -444,6 +449,8 @@ class NativeBuild(unittest.TestCase):
                         self.assertFalse(oracle.exists())
                     else:
                         self.assertEqual((oracle / 'std-prefix.image').read_text(), 'wrong producer')
+                    moved = (self.root / mode).rename(self.root / f'{mode}-moved')
+                    self.check_driver(moved / binary.relative_to(self.root / mode))
 
     def test_cross_without_a_reference_still_requires_verified_darwin_assets(self):
         bundle = self.darwin_bundle()

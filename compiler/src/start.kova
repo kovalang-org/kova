@@ -140,25 +140,50 @@ fn is_check_batch(args: []String) bool {
     return args.len() >= 3 && args[1] == "check" && args[2] == "--internal-check-batch"
 }
 
-fn valid_install(pin: String, io: std::Io) bool {
-    let pins: bool!std::IoError = std_assets::validate_snapshot(pin, io)
+fn valid_install(io: std::Io) bool!std::IoError {
+    if !std_assets::uses_snapshot(io) {
+        return true
+    }
     let dir: ?String = std_assets::installed_dir(io)
-    if pins.error != null || !pins || dir == null {
+    if dir == null || !(try std_assets::validate_snapshot(io)) {
         return false
     }
-    let binaries: !std::IoError = std_assets::Inputs.Binaries.verify(io)
-    if binaries.error != null {
+    try std_assets::Inputs.Binaries.verify(io)
+    let inventory: std_assets::Inventory = try std_assets::inventory(dir, io)
+    if inventory.build != bootstrap_runtime_digest(io) {
         return false
     }
-    let inventory: std_assets::Inventory!std::IoError = std_assets::inventory(dir, io)
-    return inventory.error == null && inventory.build == bootstrap_runtime_digest(io)
+    // Only a bare bootstrap compiler may use an external kit. A launcher
+    // pin must not hide a broken sibling or select a different install.
+    if env::get("KOVA_SELFHOST_STD_SNAPSHOT", io) != null {
+        let sibling: ?String = std_assets::adjacent_dir(io)
+        if sibling == null {
+            return false
+        }
+        if try fs::lstat(sibling, io) == null {
+            return true
+        }
+        if try fs::realpath(sibling, io) != try fs::realpath(dir, io) {
+            return false
+        }
+    }
+    let compiler: ?CompilerIdentity = running_compiler(host::self_path(), null)
+    let pair: String = try installed_pair(dir, io)
+    return (
+        compiler != null
+        && pair.bytes()[..<32] == compiler.digest
+        && pair.bytes()[32..] == inventory.build
+    )
 }
 
 // zig: main.zig:runCli
 pub fn run_cli(args: []String, started: Started, io: std::Io) u8 {
-    let pin: ?String = std_assets::snapshot_pin(io)
-    if pin != null && !valid_install(pin, io) {
-        stderr::print("error: damaged or mixed standard library installation; reinstall Kova\n", io)
+    let valid: bool!std::IoError = valid_install(io)
+    if valid.error != null || !valid {
+        stderr::print(
+            "error: damaged or mixed standard library installation or runtime; reinstall Kova\n",
+            io,
+        )
         return 1
     }
     var hashes = seam::FragmentHashes.begin(is_check_batch(args), io)

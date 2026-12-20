@@ -189,6 +189,19 @@ def assets(binary):
     return seed_build.sources(binary.with_name('kova-runtime').resolve(strict=True))
 
 
+def bind_driver(binary, assets):
+    # Match running_compiler: a filled, page-aligned compiler ID slot, or
+    # the whole executable for a builder without a linked ID.
+    image = binary.read_bytes()
+    tag = b'Kova:compiler:v1Kova:content-id:'
+    ids = [image[i + 32:i + 64] for i in range(0, len(image) - 95, 4096)
+           if image.startswith(tag, i) and image[i + 32:i + 64] == image[i + 64:i + 96]]
+    require(len(ids) <= 1, 'ambiguous compiler identity')
+    identity = ids[0] if ids and any(ids[0]) else hashlib.sha256(image).digest()
+    with (assets / 'snapshot/driver').open('xb') as f:
+        f.write(identity + (assets / 'std.inputs').read_bytes()[:32])
+
+
 def runtime(root, prefix):
     bin_dir = (prefix / 'bin').resolve(strict=True)
     assets = bin_dir / 'kova-runtime'
@@ -243,6 +256,9 @@ def cross_install(root, linux, target, darwin):
     for mode in ('dev', 'release'):
         require((target / mac / f'runtime-{mode}.idx').is_file(), f'missing Darwin {mode} index')
     bind_std(dest, inputs)
+    binary = target / 'bin/kova'
+    if binary.exists():
+        bind_driver(binary, dest)
     return runtime(root, target)
 
 
@@ -409,7 +425,10 @@ def bootstrap(root, out, source, *, mode, compare=False, cross=False, reference=
         generations += f' B={digest(first)} C={digest(last)}'
         if mode in ('install', 'hosted', 'reference'):
             binary = last
-    binary.with_name('kova-runtime').symlink_to(prefix / 'bin/kova-runtime')
+    assets_dir = prefix / 'bin/kova-runtime'
+    if not compare:
+        bind_driver(binary, assets_dir)
+    binary.with_name('kova-runtime').symlink_to(os.path.relpath(assets_dir, binary.parent))
     if compare:
         run(root, *queue('test'), 'bash', 'compiler/tests/std_assets/stale.sh',
             env=dict(env, KOVA=str(binary), TMPDIR=str(out)))

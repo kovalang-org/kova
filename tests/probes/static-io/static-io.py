@@ -82,6 +82,10 @@ test "self-file" (io: std::Io) panics "from the written test" {
             shutil.copy2(kova, installed)
             if backend == 'threads':
                 shutil.copy2(threaded, installed)
+            # Keep the compiler/runtime identity for a launch without environment pins.
+            snapshot = kova.parent / 'kova-runtime/snapshot'
+            if snapshot.is_dir():
+                (installed / 'kova-runtime/snapshot').symlink_to(snapshot)
             selected = f'libkova-runtime-{mode}{suffix}.a'
             for artifact in (kova.parent / support).iterdir():
                 if artifact.name.startswith('libkova-runtime-') and artifact.name != selected:
@@ -95,8 +99,12 @@ test "self-file" (io: std::Io) panics "from the written test" {
         ):
             exe = root / f'{mode}-{selected}' / compiler.name
             package = root / package_kind / 'static_io'
+            # The single-archive fixture is deliberately incomplete, not a sealed install.
+            # Use live std and only this fixture's runtime, never the launcher's full kit.
+            env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_SELFHOST_')}
             # An obsolete setting must neither change the selected archive nor suppress the note.
-            env = dict(os.environ, CC='/dev/null', TMPDIR=tmp, XDG_CACHE_HOME=str(root / 'cache'),
+            env.update(CC='/dev/null', TMPDIR=tmp, XDG_CACHE_HOME=str(root / 'cache'),
+                       KOVA_SELFHOST_STD_SOURCE=str(Path(__file__).resolve().parents[3] / 'lib/std'),
                        KOVA_INTERNAL_IO_SELECT='threads')
             for command, status in (('build', 0), ('run', 42)):
                 build_flags = ['--out-dir=.'] if command == 'build' else []

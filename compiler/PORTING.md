@@ -27,7 +27,7 @@ Run `compiler/kova-out/dev/kova_format <source>` to write formatted bytes to std
 
 ## Cold `check`
 
-A development install uses the environment written alongside the compiler. It pins a concrete runtime directory, including a verified `snapshot/` of std, runtime sources and documentation. Its versioned inventory supplies the prefix file order, source digest and written pack identity without rescanning std. Treat the whole installation as immutable: build replacements in a new directory and switch environments only after publication. Keep the previous directory until its builds finish. If the installation changes or is damaged, reinstall it.
+A development install finds `kova-runtime` next to the real executable. The optional environment file pins that same directory, including a verified `snapshot/` of std, runtime sources and documentation. Its versioned inventory supplies the prefix file order, source digest and written pack identity without rescanning std. Treat the whole installation as immutable: build replacements in a new directory and switch environments only after publication. Keep the previous directory until its builds finish. If the installation changes or is damaged, reinstall it.
 
 For a mutable checkout, build just the command and explicitly give it the installed declarations image and the matching std source directory:
 
@@ -55,7 +55,7 @@ There are no changes to Zig's parser subjects or its document printer in that ra
 
 ## Cold `build` and `run`
 
-On x86-64 Linux, the command can build a formatted standalone development program with ordinary functions and no imports. Use the same installed std prefix as for `check`. Also set `KOVA_SELFHOST_RUNTIME_BIN` to that install's `bin/` and `KOVA_SELFHOST_RUNTIME_ID` to its compiler digest (the 32 bytes at offset 8 in its trusted `kova-runtime/x86_64-linux-musl/runtime-dev.idx`, in hex).
+The development install discovers its verified standard library and runtime beside the executable for `build`, `run` and `test`. For a bare bootstrap compiler on x86-64 Linux using explicit live sources, use the same installed std prefix as for `check`. Also set `KOVA_SELFHOST_RUNTIME_BIN` to that install's `bin/` and `KOVA_SELFHOST_RUNTIME_ID` to its compiler digest (the 32 bytes at offset 8 in its trusted `kova-runtime/x86_64-linux-musl/runtime-dev.idx`, in hex).
 
 `kova build file.kova` publishes `kova-out/dev/file` beside the source and prints its path relative to the working directory. `--out-dir=DIR` replaces that destination. `kova run file.kova` starts the written executable privately and returns its exit status. Before writing or launching an executable, it refuses recursive call graphs and images that import runtime operations beyond startup and tracing. Runtime reports and program output are not supported by this launcher. Both commands take the checked module directly from the cold check; neither reads a checked-body recording or takes emission bytes from the bootstrap compiler.
 

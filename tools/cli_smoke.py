@@ -142,6 +142,81 @@ pub fn main() {
         assert run(edited, cache='0') == run(edited, verified=1) == run(edited, skipped=1)
 
 
+def standalone_install(kova, work, env):
+    work.mkdir()
+    clean = dict(PATH='/usr/bin', HOME=str(work), TMPDIR=str(work), LC_ALL='C')
+    body = '\n'.join(['    if try process::executable(io) == "" {', '        panic("no executable")', '    }'])
+    imports = 'import std\nimport std::process\n\n'
+    (work / 'app.kova').write_text(imports + 'fn main(io: std::Io) !std::IoError {\n' + body + '\n}\n')
+    (work / 'app.test.kova').write_text(imports + 'test "written" (io: std::Io) {\n' + body + '\n}\n')
+    (work / 'pure.test.kova').write_text('test "pure" {}\n')
+
+    def launch(exe, *args, refused=False, options=clean):
+        result = subprocess.run([exe, *args], cwd=work, env=options, capture_output=True, timeout=30)
+        if refused:
+            assert result.returncode == 1 and b'reinstall Kova' in result.stderr, result
+            assert b'cached' not in result.stdout, result
+        else:
+            assert result.returncode == 0, result
+
+    launch(kova, 'build', '--out-dir=out', 'app.kova')
+    launch(work / 'out/app')
+    launch(kova, 'run', 'app.kova')
+    launch(kova, 'test', 'app.test.kova')
+    launch(kova, 'test', 'pure.test.kova')
+
+    # Keep the original file pins. Never change the shared generation.
+    stage = work / 'stage'
+    runtime = stage / 'kova-runtime'
+    runtime.mkdir(parents=True)
+    shutil.copy2(kova, stage / 'kova')
+    for item in kova.with_name('kova-runtime').iterdir():
+        (runtime / item.name).symlink_to(item)
+    moved = stage.rename(work / 'moved')
+    alias = work / 'compiler'
+    alias.symlink_to(moved / 'kova')
+    # Neither the alias's sibling nor the first compiler on PATH owns this install.
+    (work / 'kova-runtime').symlink_to(kova.with_name('kova-runtime'))
+    clean['PATH'] = f'{kova.parent}:/usr/bin'
+    moved.chmod(0o555)
+    try:
+        launch(alias, 'run', 'app.kova')
+        launch(alias, 'test', 'pure.test.kova')
+    finally:
+        moved.chmod(0o755)
+    runtime = moved / 'kova-runtime'
+    library = next(runtime.glob('libkova-runtime-dev.*'))
+    original = library.resolve()
+    library.unlink()
+    launch(alias, 'test', 'pure.test.kova', refused=True)
+    library.write_bytes(original.read_bytes() + b'\0')
+    launch(alias, 'test', 'pure.test.kova', refused=True)
+    library.unlink()
+    library.symlink_to(original)
+    snapshot = runtime / 'snapshot'
+    published = snapshot.resolve()
+    snapshot.unlink()
+    snapshot.mkdir()
+    for item in published.iterdir():
+        if item.name != 'driver':
+            (snapshot / item.name).symlink_to(item)
+    launch(alias, 'build', 'app.kova', refused=True)
+    driver = (published / 'driver').read_bytes()
+    for wrong in (bytes(32) + driver[32:], driver[:32] + bytes(32)):
+        (snapshot / 'driver').write_bytes(wrong)
+        launch(alias, 'build', 'app.kova', refused=True)
+    runtime.rename(moved / 'absent')
+    launch(alias, 'run', 'app.kova', refused=True)
+    # A bare bootstrap compiler accepts an explicit kit. Even a dangling
+    # sibling makes this an install instead, not a bootstrap compiler.
+    launch(alias, 'run', 'app.kova', options=env)
+    runtime.symlink_to('missing')
+    launch(alias, 'run', 'app.kova', options=env, refused=True)
+    runtime.unlink()
+    runtime.symlink_to('absent')
+    launch(alias, 'run', 'app.kova', options=env, refused=True)
+
+
 def packed_replay(kova, work, env):
     # Keep the compiler and source path fixed. Change only the private copy
     # of the installed pack, never the compiler's shared runtime directory.
@@ -1420,6 +1495,8 @@ def main(kova, work, llvm_oracle, recorder):
     test_selection(kova, work, env)
     measurement_layout(kova, work, env)
     first_written_type(kova, work, env)
+    if 'KOVA_SELFHOST_STD_SNAPSHOT' in env:
+        standalone_install(kova, work / 'standalone', env)
     packed_replay(kova, work / 'packed', env)
     assert build_output_flags(kova) == ('--out-dir=.',), 'build output flag missing from CLI help'
     benchmark('lox', kova, work / 'bench')
