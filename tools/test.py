@@ -110,6 +110,7 @@ class Route:
     probes: tuple = ()
     fast: frozenset = frozenset()
     hand: frozenset = frozenset()
+    drivers: tuple = ()
     python: tuple = ()
     gate: frozenset = frozenset()
 
@@ -184,6 +185,11 @@ ROUTES = (
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
     # Run edited drivers locally; main checks every driver against compiler changes.
     Route('receipt driver', r'compiler/tests/([^/]+)/'),
+    # Public field changes can invalidate settings literals outside the compiler package.
+    Route('native settings', r'compiler/src/native_pipeline\.kova$', lines=r'\s*pub \w+:',
+          drivers=('body_slice', 'native_pipeline')),
+    Route('plan settings', r'compiler/src/core/plan\.kova$', lines=r'\s*pub \w+:',
+          drivers=('body_slice', 'native_pipeline', 'transport_slice')),
     Route('compiler receipts', r'tools/selfhost/(?:(?:test_receipts|receipts|routing|seam_fixtures)\.py|seam_smoke\.kova)$',
           fast=frozenset({'compiler-receipts'})),
     # Standalone formatter examples: what it reads (lexer, parser, syntax tree, doc comments) and the command.
@@ -716,10 +722,11 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     pass cache."""
     routes = matches(changed)
     cases, touched, probes, extra, hand = list(filters), set(), [], {}, {}
-    edited_drivers = set()
+    local_drivers = set()
     for route, hits in routes:
+        local_drivers.update(route.drivers)
         if route.why == 'receipt driver':
-            edited_drivers.update(m[1] for m in hits if (ROOT / m[0] / 'receipt.toml').is_file())
+            local_drivers.update(m[1] for m in hits if (ROOT / m[0] / 'receipt.toml').is_file())
             continue
         if route.why == 'case':
             # A case removed whole has nothing left to run; one whose directory is left, its snapshot gone, is still
@@ -899,9 +906,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     ordinary_cases = cases and only in (None, 'cases')
     # The reference provides headers, fixtures and the recording compiler. Development commands
     # use the self-built compiler where supported, never the recording compiler as a fallback.
-    if only is None and edited_drivers and 'compiler-receipts' not in extra:
-        receipt_drivers = sorted(edited_drivers)
-        extra['compiler-receipts'] = 'edited drivers: ' + ', '.join(receipt_drivers)
+    if only is None and local_drivers and 'compiler-receipts' not in extra:
+        receipt_drivers = sorted(local_drivers)
+        extra['compiler-receipts'] = 'routed drivers: ' + ', '.join(receipt_drivers)
     receipts = selected('compiler-receipts')
     compare = selected('selfhost')
     package_tests = only == 'compiler-tests' or (only in (None, 'selfhost') and 'compiler-tests' in extra)

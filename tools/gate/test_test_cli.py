@@ -440,6 +440,16 @@ class Fast(unittest.TestCase):
         self.assertEqual(receipts.argv[7:], ['--queue', '--fit-memory', '--driver=symbols'])
         self.assertEqual(receipts.env['KOVA_SLICE_TRACE_LINES'], '1')
 
+    def test_pipeline_fields_route_the_drivers_that_construct_settings(self):
+        native = 'compiler/src/native_pipeline.kova'
+        plan = 'compiler/src/core/plan.kova'
+        fields = {native: ['    pub verify_lowered: bool = false,'], plan: ['    pub trace: bool = false,']}
+        self.assertNotIn('compiler-receipts', steps(Diff((native,), {native: ['    return settings']}))[0])
+        users = ['--driver=body_slice', '--driver=native_pipeline']
+        for path, expected in ((native, users), (plan, users + ['--driver=transport_slice'])):
+            receipts = steps(Diff((path,), fields))[0]['compiler-receipts']
+            self.assertEqual([arg for arg in receipts.argv if arg.startswith('--driver=')], expected)
+
     def test_receipt_builder_is_independent_of_selection_and_recorder(self):
         for debug in (False, True):
             paths = ('src/format.zig',) if debug else ()
