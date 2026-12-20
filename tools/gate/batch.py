@@ -53,7 +53,9 @@ def driver_digest():
     for path in [SOURCE_ROOT / 'tools/gate/case_containment.c',
                  SOURCE_ROOT / 'tools/test.py', SOURCE_ROOT / 'tools/facts_check.py',
                  SOURCE_ROOT / 'tools/bootstrap/seed.py', SOURCE_ROOT / 'tools/kova_output.py',
-                 SOURCE_ROOT / 'tools/core_acceptance.py', SOURCE_ROOT / 'tools/soundness/value_fuzz.py',
+                 SOURCE_ROOT / 'tools/core_acceptance.py', SOURCE_ROOT / 'tools/core_lox.py',
+                 SOURCE_ROOT / 'bench/scoreboard_inputs.py', SOURCE_ROOT / 'bench/lox/oracle.py',
+                 SOURCE_ROOT / 'tools/soundness/value_fuzz.py',
                  *sorted(p for p in sources if not p.name.startswith('test_'))]:
         digest.update(f'{path.relative_to(SOURCE_ROOT)}\0'.encode() + path.read_bytes() + b'\0')
     return digest.hexdigest()
@@ -1013,7 +1015,7 @@ def plan(cfg, support):
             ('release-compile', 'Python runner: ordinary release compilations, chunks of 24' +
              ('; development compiler with lowered verification' if development_group(cfg, 'release-compile') else '')),
             ('core-acceptance', 'executed shape probes in both tiers with lowered verification'),
-            ('core-lox', 'frozen Lox inputs on core and LLVM'),
+            ('core-lox', 'native Lox interpreter against frozen outputs with heap checks and ASan'),
             ('facts', 'checked-body census of the corpus and the benchmark builds'),
             ('facts-probes', 'ownership and native probes'),
             ('facts-matrix', 'soundness matrix packages'),
@@ -1082,7 +1084,7 @@ CASE_LANES = ('cases', 'sanitized-runtime', 'cases-diagnostics', 'checking-heap'
 # Single-lane diagnostics can consume installed fixtures instead of building them.
 INSTALLED_LANES = {'kova-check', 'difftest', 'core', 'c-table-parity', 'cases', 'cases-diagnostics', 'checking-heap'}
 CANDIDATE_LANES = {
-    *INSTALLED_LANES, 'core-acceptance', 'check-docs', *THREADED, 'native-accept', 'bench', 'tls-suites',
+    *INSTALLED_LANES, 'core-acceptance', 'core-lox', 'check-docs', *THREADED, 'native-accept', 'bench', 'tls-suites',
     'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
     'value-fuzz', 'matrix', 'facts-value', *CASE_LANES, *STD_CASES,
 }
@@ -1093,7 +1095,7 @@ DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 ORDINARY = ('cases', 'cases-diagnostics')
 
 # Full groups with a development subject. Core still needs the reference LLVM oracle.
-FULL_NATIVE = {*ORDINARY, 'bench', 'core', 'core-acceptance', 'difftest', 'facts-value', 'hand-probes',
+FULL_NATIVE = {*ORDINARY, 'bench', 'core', 'core-acceptance', 'core-lox', 'difftest', 'facts-value', 'hand-probes',
                'matrix', 'native-accept', 'release-compile', 'tls-suites', *THREADED}
 
 
@@ -2039,20 +2041,22 @@ def python_tests(g):
     return not failures
 
 
+def checked_runtime(g, lane, binary):
+    runtime = binary.with_name('kova-runtime').resolve(strict=True)
+    if development_group(g.config, lane):
+        env = g.candidate_env
+        if (runtime != Path(env['KOVA_SELFHOST_RUNTIME_BIN']) / 'kova-runtime'
+                or verify_switch.runtime(g.root, runtime.parent.parent) != env):
+            raise ValueError(f'{lane}: wrong candidate runtime')
+    return runtime
+
+
 def facts_value(g):
     lane = 'facts-value'
     g.start(lane)
     work = g.artifacts / lane
     binary = compiler(g, g.prefix, lane)
-
-    def check_runtime():
-        runtime = binary.with_name('kova-runtime').resolve(strict=True)
-        if development_group(g.config, lane):
-            env = g.candidate_env
-            if (runtime != Path(env['KOVA_SELFHOST_RUNTIME_BIN']) / 'kova-runtime'
-                    or verify_switch.runtime(g.root, runtime.parent.parent) != env):
-                raise ValueError('facts-value: wrong candidate runtime')
-        return runtime
+    check_runtime = partial(checked_runtime, g, lane, binary)
 
     step = g.run(lane, 'value', facts_check.value_command(binary, work, g.root), prepare=check_runtime,
                  evidence=(work / 'value-fuzz/results.tsv',))
@@ -2074,6 +2078,9 @@ def facts_value(g):
 def route_checks(g, kova, checks, runs):
     acceptance = g.artifacts / 'core-acceptance/receipts'
     subject_kova = compiler(g, g.prefix, 'core-acceptance')
+    lox_kova = compiler(g, g.prefix, 'core-lox')
+    lox_receipt = g.artifacts / 'core-lox/lox.json'
+    lox_work = g.tmp / 'core-lox'
 
     def scripts(lane, commands):
         g.start(lane)
@@ -2082,8 +2089,9 @@ def route_checks(g, kova, checks, runs):
             if jobs > 1:
                 argv.extend(['--jobs', str(jobs)])
             timings = g.tmp / 'facts-native/native-probes.tsv' if lane == 'facts-probes' and mode == 'native' else None
-            evidence = (acceptance / 'acceptance.jsonl',) if lane == 'core-acceptance' else ()
-            step = g.run(lane, mode, argv, kind=kind, cpus=jobs, evidence=(timings,) if timings else evidence)
+            receipt = {'core-acceptance': acceptance / 'acceptance.jsonl', 'core-lox': lox_receipt}.get(lane, timings)
+            prepare = partial(checked_runtime, g, lane, lox_kova) if lane == 'core-lox' else None
+            step = g.run(lane, mode, argv, kind=kind, cpus=jobs, prepare=prepare, evidence=(receipt,) if receipt else ())
             errors = step.errors()
             if timings:
                 errors += verdicts.probe_receipts(step.summary, timings, probe_names([]), every=True)
@@ -2093,7 +2101,10 @@ def route_checks(g, kova, checks, runs):
                 errors = verdicts.core(step.summary, g.candidate, kova, g.tools['clang'])
             if not errors and lane == 'core-acceptance':
                 import core_acceptance
-                errors = core_acceptance.validate(evidence[0], g.identities[subject_kova][0], g.root)
+                errors = core_acceptance.validate(receipt, g.identities[subject_kova][0], g.root)
+            if not errors and lane == 'core-lox':
+                import core_lox
+                errors = core_lox.validate(lox_receipt, g.identities[lox_kova][0], lox_work, g.root)
             if errors:
                 g.alarm(lane, mode, errors)
                 g.finish(lane, errors)
@@ -2109,7 +2120,7 @@ def route_checks(g, kova, checks, runs):
             ('check', 'core_check.py', args, 'cases', CASE_JOBS)])
     for lane, script, args in (
             ('core-acceptance', 'core_acceptance.py', ['--kova', subject_kova, '--out', acceptance]),
-            ('core-lox', 'core_lox.py', [kova, g.tmp / 'core-lox'])):
+            ('core-lox', 'core_lox.py', [lox_kova, lox_work, lox_receipt])):
         if lane in runs:
             checks[lane] = partial(scripts, lane, [('run', script, args, 'cases', 1)])
     if 'facts-value' in runs:

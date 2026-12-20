@@ -19,7 +19,7 @@ from test_test_cli import FastCheckout
 
 
 CANDIDATE = batch.CANDIDATE_LANES
-REFERENCE = {'core-lox', 'facts', 'facts-matrix'}
+REFERENCE = {'facts', 'facts-matrix'}
 
 
 def executable(path, name, rc):
@@ -137,6 +137,28 @@ class Candidate(unittest.TestCase):
                 self.assertFalse(batch.facts_value(g))
             self.assertIn('identity.json', str(g.verdicts[lane]))
 
+    def test_lox_refuses_wrong_assets_and_zero_exit_without_fresh_actions(self):
+        lane = 'core-lox'
+        with (TemporaryDirectory() as tmp, patch.object(batch.target_cases(), 'DELEGATED', []),
+              batch.in_checkout(Path(tmp)), redirect_stdout(io.StringIO())):
+            g = batch.Gate(Path(tmp), batch.development_roles('full', lane), 'commit')
+            executable(g.candidate, 'candidate', 0)
+            g.candidate.with_name('kova-runtime').mkdir()
+            g.candidate_env = {'KOVA_SELFHOST_RUNTIME_BIN': str(g.prefix / 'bin')}
+            checks = {}
+            batch.route_checks(g, g.prefix / 'bin/kova', checks, {lane})
+            with self.assertRaisesRegex(ValueError, 'wrong candidate runtime'):
+                checks[lane]()
+            g.candidate_env['KOVA_SELFHOST_RUNTIME_BIN'] = str(g.candidate.parent)
+            (g.root / 'tools').mkdir()
+            (g.root / 'tools/core_lox.py').touch()
+            receipt = g.artifacts / lane / 'lox.json'
+            receipt.write_text('stale')
+            with patch('batch.verify_switch.runtime', return_value=g.candidate_env):
+                self.assertFalse(checks[lane]())
+            self.assertFalse(receipt.exists())
+            self.assertIn('lox.json', str(g.verdicts[lane]))
+
     def test_core_refuses_swapped_roles_before_launch(self):
         for tier in ('main', 'full'):
             with self.subTest(tier=tier), TemporaryDirectory() as tmp:
@@ -199,7 +221,7 @@ class Candidate(unittest.TestCase):
         main = (*batch.ORDINARY, 'kova-check', 'c-table-parity', 'compiler-package', 'check-docs',
                 'ownership-fuzz', 'value-fuzz')
         full = (*batch.ORDINARY, 'difftest', 'facts-value', 'bench', 'hand-probes', 'matrix',
-                'native-accept', 'release-compile', 'core-acceptance')
+                'native-accept', 'release-compile', 'core-acceptance', 'core-lox')
         for tier, only in [('main', lane) for lane in main] + [('full', lane) for lane in full]:
             cfg = dict(batch.development_roles(tier, only), tier=tier, only=only, builder={'archive': 'seed'},
                        base='base', lanes={only: ['--only']}, ownership_fuzz=1, all_cases=True, heap_filter=[])
