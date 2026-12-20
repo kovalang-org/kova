@@ -10,7 +10,7 @@ traces) and as the release runtime is (`-O2`), each with automatic I/O selection
 backend where it runs) and with the thread backend, warnings as errors, and each build runs.
 
 A TARGET is `host` (the default), built with `$CC` (default `cc`; on macOS for the runtime's
-deployment target, `src/target.zig`'s `macos_min`) and run here, or a Zig triple such as `aarch64-linux-musl`, built with
+deployment target, `target::MACOS_MIN`) and run here, or a Zig triple such as `aarch64-linux-musl`, built with
 `zig cc -target TRIPLE` (a musl triple links static). A Linux triple runs on Linux: here when its
 processor is this machine's, else under `qemu-<arch>-static` user-mode emulation; on another OS its
 builds are only compiled and linked. A macOS triple (`aarch64-macos`, given that deployment target
@@ -35,12 +35,13 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import platform
-import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+
+from macos_target import MACOS_MIN
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / 'lib/runtime'
@@ -58,8 +59,6 @@ BUILDS = {
     'release-threads': ['-O2'],
 }
 TIMEOUT = 120
-# The oldest macOS Kova supports, as `src/target.zig` names it.
-MACOS_MIN = re.search(r'^pub const macos_min = "(.+)";$', (ROOT / 'src/target.zig').read_text(), re.M)[1]
 NOT_RUN = 75
 
 

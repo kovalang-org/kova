@@ -32,17 +32,19 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
+import build_runtime  # noqa: E402
+from macos_target import MACOS_MIN  # noqa: E402
 from target_cases import host_target  # noqa: E402
 
 # The Zig target each archive's `kova` is built for. Linux: GNU's C library, dynamically linked, from 2.34
 # on, the oldest the in-memory runtime libraries `kova` loads support (`build.zig`, `gnuTarget`): `kova`
 # loads them into its own process, which a static `kova` can't. macOS: from the oldest Kova supports, as the
-# runtime (`src/target.zig`, `macos_min`).
-MACOS_MIN = re.search(r'^pub const macos_min = "(.+)";$', (ROOT / 'src/target.zig').read_text(), re.M)[1]
+# runtime (`target::MACOS_MIN`).
 PLATFORMS = {
     'linux-x86_64': 'x86_64-linux-gnu.2.34',
     'linux-arm64': 'aarch64-linux-gnu.2.34',
@@ -71,36 +73,65 @@ OPTIMIZE = 'ReleaseFast'
 # archive 33; without it, the macOS ones are 26 and 17), in every download, for the rare report whose
 # source doesn't reproduce the crash.
 
-# Each licence text the archive's parts need (THIRD_PARTY_NOTICES.md says which part each covers):
-# its path in the archive's `licenses/`, its source (`zig:` = in the Zig installation), and the platforms
-# whose archive holds the part (None: all).
-LICENSES = [
-    ('zig/LICENSE', 'zig:LICENSE', None),
-    ('glibc/LICENSES', 'zig:lib/libc/glibc/LICENSES', ('linux-x86_64', 'linux-arm64')),
-    ('musl/COPYRIGHT', 'zig:lib/libc/musl/COPYRIGHT', None),
-    ('mimalloc/LICENSE', 'vendor/mimalloc/LICENSE', None),
-    ('kstash/LICENSE', 'vendor/kstash/LICENSE', None),
-    ('hacl/LICENSE.txt', 'lib/std/crypto/hacl/LICENSE.txt', None),
-    ('hacl/LICENSE', 'lib/std/crypto/hacl/LICENSE', None),
-    ('fiat-crypto/LICENSE-MIT', 'lib/std/crypto/fiat/LICENSE-MIT', None),
-    ('fiat-crypto/LICENSE-APACHE', 'lib/std/crypto/fiat/LICENSE-APACHE', None),
-    ('fiat-crypto/LICENSE-BSD-1', 'lib/std/crypto/fiat/LICENSE-BSD-1', None),
-    ('bearssl/LICENSE.txt', 'lib/std/crypto/bearssl/LICENSE.txt', None),
-    ('mlkem-native/LICENSE', 'lib/std/crypto/mlkem/LICENSE', None),
-    ('monocypher/LICENCE.md', 'lib/std/password_kdf/monocypher/LICENCE.md', None),
-    ('go/LICENSE', 'lib/std/regex/LICENSE-GO', None),
-    ('unicode/LICENSE', 'lib/std/unicode/LICENSE-UNICODE', None),
-    # The Linux kernel's own texts (`COPYING` and `LICENSES/`, v6.12) for its user-space API headers in
-    # `kova-runtime/include/`, which Zig doesn't carry.
-    *((f'linux/{name}', f'tools/release/licenses/linux/{name}', None)
-      for name in ('COPYING', 'GPL-2.0', 'Linux-syscall-note', 'LGPL-2.1', 'MIT', 'BSD-3-Clause')),
-]
+# Archive name to verbatim text. Zig 0.17.1's LICENSE and musl COPYRIGHT
+# already accompany Aro and std's libm; only the glibc text needs a copy.
+LICENSES = {
+    'zig/LICENSE': 'vendor/aro/LICENSE',
+    'glibc/LICENSES': 'tools/release/licenses/glibc/LICENSES',
+    'musl/COPYRIGHT': 'lib/std/math/musl/COPYRIGHT',
+    'mimalloc/LICENSE': 'vendor/mimalloc/LICENSE',
+    'kstash/LICENSE': 'vendor/kstash/LICENSE',
+    'hacl/LICENSE.txt': 'lib/std/crypto/hacl/LICENSE.txt',
+    'hacl/LICENSE': 'lib/std/crypto/hacl/LICENSE',
+    'fiat-crypto/LICENSE-MIT': 'lib/std/crypto/fiat/LICENSE-MIT',
+    'fiat-crypto/LICENSE-APACHE': 'lib/std/crypto/fiat/LICENSE-APACHE',
+    'fiat-crypto/LICENSE-BSD-1': 'lib/std/crypto/fiat/LICENSE-BSD-1',
+    'bearssl/LICENSE.txt': 'lib/std/crypto/bearssl/LICENSE.txt',
+    'mlkem-native/LICENSE': 'lib/std/crypto/mlkem/LICENSE',
+    'monocypher/LICENCE.md': 'lib/std/password_kdf/monocypher/LICENCE.md',
+    'go/LICENSE': 'lib/std/regex/LICENSE-GO',
+    'unicode/LICENSE': 'lib/std/unicode/LICENSE-UNICODE',
+    **{f'linux/{name}': f'tools/release/licenses/linux/{name}'
+       for name in ('COPYING', 'GPL-2.0', 'Linux-syscall-note', 'LGPL-2.1', 'MIT', 'BSD-3-Clause')},
+}
 
 
-def zig_root():
-    """The pinned Zig installation's top directory, which holds its `LICENSE` and `lib/`."""
-    text = subprocess.run(['zig', 'env'], check=True, capture_output=True, text=True).stdout
-    return Path(re.search(r'\.lib_dir = "([^"]+)"', text)[1]).parent
+def check_components(root):
+    # The reader and static link bundles share licences with Aro and musl.
+    vendors = {p.name for p in (root / 'vendor').iterdir() if p.is_dir()}
+    package = tomllib.loads((root / 'compiler/kova.toml').read_text())
+    if (vendors != {'aro', 'cread', 'kstash', 'mimalloc', 'runtime'} or set(package['deps']) != {'kstash'}
+            or set(package['c']['libs']) != {'kova_cread', 'm'}):
+        raise ValueError('compiler dependencies changed; review THIRD_PARTY_NOTICES.md')
+    for directory in ('vendor', 'lib/std', 'lib/runtime', 'tools/release/licenses'):
+        for path in (root / directory).rglob('*'):
+            if directory != 'tools/release/licenses' and not re.match(r'LICEN[CS]E|COPYRIGHT|COPYING|NOTICE', path.name, re.I):
+                continue
+            if path.is_file() and str(path.relative_to(root)) not in LICENSES.values():
+                raise ValueError(f'unaccounted licence: {path}')
+
+
+def notices(platform, prefix):
+    check_components(ROOT)
+    entries = {'LICENSE': ROOT / 'LICENSE', 'THIRD_PARTY_NOTICES.md': ROOT / 'THIRD_PARTY_NOTICES.md'}
+    entries.update({f'licenses/{name}': ROOT / source for name, source in LICENSES.items()})
+    # Both architectures and the C reader use these common support notices.
+    target = build_runtime.TARGET
+    bundle = ROOT / build_runtime.bundle(target)
+    if build_runtime.digest(bundle) != build_runtime.PINS[target]:
+        raise ValueError(f'wrong runtime bundle digest: {bundle}')
+    with tarfile.open(bundle) as tar:
+        for name in ('musl-NOTICES', 'compiler-rt/LICENSE.TXT', 'compiler-rt/CREDITS.TXT'):
+            path = prefix / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(tar.extractfile(f'{target}/{name}').read())
+            entries[f'licenses/{name}'] = path
+    sums = ''.join(f'{build_runtime.digest(path)}  {name}\n' for name, path in sorted(entries.items()))
+    if sums != (ROOT / 'tools/release/notices.sha256').read_text():
+        raise ValueError('release notices changed; check paths and texts against tools/release/notices.sha256')
+    if platform == 'macos-arm64':
+        del entries['licenses/glibc/LICENSES']
+    return entries.items()
 
 
 def commit_time():
@@ -113,7 +144,24 @@ def build(platform, optimize, prefix):
                     f'-Doptimize={optimize}', '--prefix', str(prefix), '--summary', 'none'], cwd=ROOT, check=True)
 
 
-def files(platform, prefix, zig):
+def check_macos_link(path, *, native):
+    # Kova's native linker writes the deployment target as the SDK too.
+    # The external linker building the compiler may use a newer SDK.
+    text = subprocess.check_output(['xcrun', 'vtool', '-show-build', path], text=True)
+    # Keep malformed fields too: a second, incomplete command must not disappear.
+    fields = [parts for line in text.splitlines() if (parts := line.split())
+              and parts[0] in ('cmd', 'platform', 'minos', 'sdk')]
+    expected = [['cmd', 'LC_BUILD_VERSION'], ['platform', 'MACOS'], ['minos', MACOS_MIN]]
+    if fields[:-1] != expected or len(fields[-1]) != 2 or fields[-1][0] != 'sdk':
+        raise ValueError(f'{path}: expected one macOS {MACOS_MIN} build version, got {fields}')
+    sdk = fields[-1][1]
+    if (not re.fullmatch(r'[0-9]+\.[0-9]+(?:\.[0-9]+)?', sdk) or (native and sdk != MACOS_MIN)
+            or tuple(map(int, sdk.split('.'))) < tuple(map(int, MACOS_MIN.split('.')))):
+        raise ValueError(f'{path}: unexpected SDK {sdk} for macOS {MACOS_MIN}')
+    print(f'{path.name}: macOS {MACOS_MIN}, SDK {sdk}')
+
+
+def files(platform, prefix):
     """Each file of the archive: its path under the top directory, and where it comes from."""
     bin_dir = prefix / 'bin'
     for path in sorted(bin_dir.rglob('*')):
@@ -121,11 +169,7 @@ def files(platform, prefix, zig):
             sys.exit(f'{path}: only files and directories go in an archive')
         if path.is_file():
             yield path.relative_to(bin_dir).as_posix(), path
-    yield 'LICENSE', ROOT / 'LICENSE'
-    yield 'THIRD_PARTY_NOTICES.md', ROOT / 'THIRD_PARTY_NOTICES.md'
-    for name, source, platforms in LICENSES:
-        if platforms is None or platform in platforms:
-            yield f'licenses/{name}', zig / source.removeprefix('zig:') if source.startswith('zig:') else ROOT / source
+    yield from notices(platform, prefix)
 
 
 def write(archive, top, entries, mtime):
@@ -166,12 +210,17 @@ def main():
     if host not in PLATFORMS or args.platform != host:
         p.error(f'the compiler must run here to build its std packs and image: requested {args.platform}, host {host}')
     args.out.mkdir(parents=True, exist_ok=True)
-    zig, mtime = zig_root(), commit_time()
+    mtime = commit_time()
     with tempfile.TemporaryDirectory(prefix='kova-release-') as scratch:
         prefix = Path(scratch)
         build(host, args.optimize, prefix)
+        if host == 'macos-arm64':
+            compiler = prefix / 'bin/kova'
+            check_macos_link(compiler, native=False)
+            subprocess.run([compiler, 'build', f'--out-dir={prefix}', ROOT / 'tests/cases/programs/hello'], check=True)
+            check_macos_link(prefix / 'hello', native=True)
         top = f'kova-{host}'
-        entries = list(files(host, prefix, zig))
+        entries = list(files(host, prefix))
         archive = args.out / f'{top}.tar.gz'
         write(archive, top, entries, mtime)
         commit = (prefix / 'bin/kova-runtime/commit').read_text().split() or ['(none)']

@@ -9,22 +9,21 @@ private heap beside the C allocator. Run this after changing `vendor/mimalloc`.
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 
+from macos_target import MACOS_MIN
 from std_c_names import defined_globals as elf_globals
 
 ROOT = Path(__file__).resolve().parents[1]
 HEAP = ROOT / 'vendor/mimalloc'
 HEADER = HEAP / 'kova_names.h'
 # The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
-READS = r'(?:vendor/mimalloc/|src/target\.zig$|tools/std_c_names\.py$)'
-# The runtime's target: the oldest macOS Kova supports, as `src/target.zig` names it.
-MACOS = 'aarch64-macos.' + re.search(r'^pub const macos_min = "(.+)";$', (ROOT / 'src/target.zig').read_text(), re.M)[1]
+READS = r'(?:vendor/mimalloc/|compiler/src/target/target\.kova$|tools/(?:macos_target|std_c_names)\.py$)'
+MACOS = 'aarch64-macos.' + MACOS_MIN
 TARGETS = (MACOS, 'x86_64-linux-gnu.2.34', 'aarch64-linux-gnu.2.34')
 
 
