@@ -1810,6 +1810,9 @@ fn (f: FactRows).visible(packet: Facts, t: Template, id: OccId) bool {
     if id.index >= t.occurrences.count {
         return false
     }
+    if packet.holes.count == 0 {
+        return true
+    }
     for hole in f.holes[usize(packet.holes.start)..<usize(packet.holes.end())] {
         if id.index < hole.start {
             break
@@ -1823,26 +1826,33 @@ fn (f: FactRows).visible(packet: Facts, t: Template, id: OccId) bool {
 
 // An occurrence of the packet, or null outside it or inside one of its holes.
 pub fn (f: FactRows).occurrence(packet: Facts, id: OccId) ?Occurrence {
-    return f.occurrence_in(packet, f.template(packet.template), id)
-}
-
-// As occurrence, when the caller already holds packet's template.
-pub fn (f: FactRows).occurrence_in(packet: Facts, t: Template, id: OccId) ?Occurrence {
-    if !f.visible(packet, t, id) {
+    let rows: []Occurrence = f.occurrence_in(packet, f.template(packet.template), id)
+    if rows.len() == 0 {
         return null
     }
-    return f.occurrences[usize(t.occurrences.start + id.index)]
+    return rows[0]
+}
+
+// A cursor needs only the role, subtree end and value ID. Give it a
+// view of the visible row (empty at a hole) rather than copying a row
+// into an optional on every visit.
+pub fn (f: FactRows).occurrence_in(packet: Facts, t: Template, id: OccId) []Occurrence in f {
+    if !f.visible(packet, t, id) {
+        return f.occurrences[0..<0]
+    }
+    let i: usize = usize(t.occurrences.start + id.index)
+    return f.occurrences[i..<(i + 1)]
 }
 
 // The value of an occurrence, with the packet's type edits applied and
 // optional read origins normalized for the specialized type.
 pub fn (f: FactRows).value(packet: Facts, id: OccId) ?ValueRow {
     let t: Template = f.template(packet.template)
-    let occurrence: ?Occurrence = f.occurrence_in(packet, t, id)
-    if occurrence == null {
+    if !f.visible(packet, t, id) {
         return null
     }
-    return f.selected_value(packet, t, occurrence.value)
+    let at: ?ValueId = f.occurrences[usize(t.occurrences.start + id.index)].value
+    return f.selected_value(packet, t, at)
 }
 
 // The value of a visible occurrence selected by occurrence_in for this packet.
@@ -1851,23 +1861,8 @@ pub fn (f: FactRows).selected_value(packet: Facts, t: Template, at: ?ValueId) ?V
         return null
     }
     var row: ValueRow = f.values[usize(t.values.start + at.index)]
-    let edits: []TypeEdit = (
-        f.type_edits[usize(packet.type_edits.start)..<usize(packet.type_edits.end())]
-    )
-    var lo: usize = 0
-    var hi: usize = edits.len()
-    for lo < hi {
-        let mid: usize = lo + (hi - lo) / 2
-        let key: u32 = edits[mid].value
-        if key == at.index {
-            row.source = edits[mid].type
-            break
-        }
-        if key < at.index {
-            lo = mid + 1
-        } else {
-            hi = mid
-        }
+    if packet.type_edits.count != 0 {
+        row.source = f.edited(packet.type_edits, at, row.source)
     }
     let ordinal: ?u32 = t.signature.in_formal
     if (
@@ -1880,6 +1875,25 @@ pub fn (f: FactRows).selected_value(packet: Facts, t: Template, at: ?ValueId) ?V
         row.mode = Mode.ReadPlaceLeaf
     }
     return row
+}
+
+fn (f: FactRows).edited(span: Run<TypeEdit>, at: ValueId, original: Type) Type {
+    let edits: []TypeEdit = f.type_edits[usize(span.start)..<usize(span.end())]
+    var lo: usize = 0
+    var hi: usize = edits.len()
+    for lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        let key: u32 = edits[mid].value
+        if key == at.index {
+            return edits[mid].type
+        }
+        if key < at.index {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return original
 }
 
 // A read origin carries presence around the payload's place; it need not
