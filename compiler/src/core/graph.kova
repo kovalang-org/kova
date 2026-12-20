@@ -1,7 +1,7 @@
 //! Reusable graph rows and the separate body-local store they name.
 
 // List doubles on growth. No reservation on these columns may exceed the
-// subsequent live length (except an initialized instruction/work prefix).
+// subsequent live length (except an initialized work prefix).
 // An ordinary column thus keeps at most twice this many payload bytes.
 const KEEP: usize = 64 * 1024
 
@@ -31,7 +31,6 @@ pub struct Graph {
     lanes: List<Lane> = List<Lane>.new(),
     blocks: List<Basic> = List<Basic>.new(),
     insts: List<Inst> = List<Inst>.new(),
-    live_insts: usize = 0,
     slots: List<SlotRow> = List<SlotRow>.new(),
     items: List<ItemBounds> = List<ItemBounds>.new(),
     homes: List<InputHome> = List<InputHome>.new(),
@@ -57,10 +56,7 @@ pub fn Graph.new() Graph {
 pub fn (g: mut Graph)->reset() {
     reset_column(mut g.lanes, 4)
     reset_column(mut g.blocks, 64)
-    if g.insts.len() > KEEP / 64 {
-        g.insts = List<Inst>.new()
-    }
-    g.live_insts = 0
+    reset_column(mut g.insts, 64)
     reset_column(mut g.slots, 32)
     reset_column(mut g.items, 32)
     reset_column(mut g.homes, 16)
@@ -111,7 +107,7 @@ pub fn (g: mut Graph)->begin(id: BlockId) {
         panic("cannot begin a block while another is open or after it was terminated")
     }
     g.current = id
-    g.blocks[usize(id.index)].insts.start = u32(g.live_insts)
+    g.blocks[usize(id.index)].insts.start = u32(g.insts.len())
 }
 
 pub fn (g: mut Graph)->end(term: Term) {
@@ -120,7 +116,7 @@ pub fn (g: mut Graph)->end(term: Term) {
         panic("terminator without a current block")
     }
     let row: mut Basic = mut g.blocks[usize(id.index)]
-    row.insts.count = u32(g.live_insts) - row.insts.start
+    row.insts.count = u32(g.insts.len()) - row.insts.start
     row.term = term
     g.current = null
 }
@@ -131,7 +127,7 @@ pub fn (g: mut Graph)->emit(lane: Lane, op: Op) ValueId {
     }
     let value = ValueId{ index: u32(g.lanes.len()) }
     g.lanes->push(lane)
-    g->append_inst(Inst{ result: value, op: op })
+    g.insts->push(Inst{ result: value, op: op })
     return value
 }
 
@@ -139,15 +135,7 @@ pub fn (g: mut Graph)->effect(op: Op) {
     if g.current == null {
         panic("instruction without a current block")
     }
-    g->append_inst(Inst{ op: op, .. })
-}
-
-fn (g: mut Graph)->append_inst(row: Inst) {
-    if g.live_insts == g.insts.len() {
-        g.insts->append([32]Inst.filled(Inst{ .. }))
-    }
-    g.insts[g.live_insts] = row
-    g.live_insts += 1
+    g.insts->push(Inst{ op: op, .. })
 }
 
 // Start a rewrite preserving block, value and slot IDs. Use the same body
@@ -175,9 +163,7 @@ pub fn (g: mut Graph)->append_insts(rows: []Inst) {
     if g.current == null {
         panic("instructions without a current block")
     }
-    g.insts->keep_first(g.live_insts)
     g.insts->append(rows)
-    g.live_insts = g.insts.len()
 }
 
 pub fn (g: Graph).block_rows() []Basic in g {
@@ -185,7 +171,7 @@ pub fn (g: Graph).block_rows() []Basic in g {
 }
 
 pub fn (g: Graph).inst_rows() []Inst in g {
-    return g.insts[0..<g.live_insts]
+    return g.insts[0..<g.insts.len()]
 }
 
 pub fn (g: Graph).lane_rows() []Lane in g {
@@ -250,7 +236,7 @@ fn (g: Graph).slot_of(address: ValueId) ?SlotId {
         return null
     }
     var current: ValueId = address
-    var k: usize = g.live_insts
+    var k: usize = g.insts.len()
     for k != 0 {
         k -= 1
         let inst: Inst = g.insts[k]
