@@ -1,16 +1,91 @@
+import std
+import std::fs
 import std::testing
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::link
 import kova_selfhost::target
 
-test "system ELF links use cross tools only for foreign Linux programs" {
+test "system links use cross tools only for foreign Linux programs" {
     for here in [target::LINUX_X86_64, target::LINUX_ARM64, target::MACOS_ARM64] {
         testing::expect(c_target(here).name() == here.name())
         for t in [target::LINUX_X86_64, target::LINUX_ARM64] {
-            testing::expect(elf_route(here, t, false, false) == (here == t))
-            testing::expect(elf_route(here, t, false, true) == (here == t))
-            testing::expect(elf_route(here, t, true, false) == (here != t))
-            testing::expect(!elf_route(here, t, true, true))
+            testing::expect(system_route(here, t, false, false) == (here == t))
+            testing::expect(system_route(here, t, false, true) == (here == t))
+            testing::expect(system_route(here, t, true, false) == (here != t))
+            testing::expect(!system_route(here, t, true, true))
         }
-        testing::expect(!elf_route(here, target::MACOS_ARM64, false, false))
-        testing::expect(!elf_route(here, target::MACOS_ARM64, true, false))
+        testing::expect(
+            system_route(here, target::MACOS_ARM64, false, false) == (here == target::MACOS_ARM64),
+        )
+        testing::expect(!system_route(here, target::MACOS_ARM64, false, true))
+        testing::expect(!system_route(here, target::MACOS_ARM64, true, false))
     }
+}
+
+test "macOS uses a Mach-O object and Apple's driver for the runtime and package inputs" {
+    let t: target::Target = target::MACOS_ARM64
+    let flags = Flags{ cc: List<String>.from(["cc"]), machine: native_flags(t), release: false, .. }
+    for flavor in [Flavor.Package, Flavor.Side, Flavor.Std] {
+        let words: List<String> = flags.object_words(flavor)
+        testing::expect(words.contains("-mmacosx-version-min=15.0"))
+    }
+    let runtime: String = host::system_runtime(
+        t,
+        host::Runtime.Dev,
+        host::IoBackend.Threads,
+        host::Variant.Program,
+    )
+    testing::expect(runtime == "kova-runtime/aarch64-macos/libkova-runtime-dev-threads.a")
+    let program = SystemProgram{
+        output: "app",
+        kova_object: "code.o",
+        inputs: LinkObjects{
+            runtime: runtime.clone(),
+            package_objects: List<String>.from(["package.o"]),
+            std_objects: List<StdObject>.new(),
+        },
+        libraries: List<String>.from(["support"]),
+    }
+    let fragments = image::Packet<image::Image>.new(image::Image.new())
+    let names = link::ObjectNames.new()
+    let object: List<u8>!SystemLinkError = system_object(t, fragments, names)
+    if object.error != null {
+        panic("cannot write Mach-O")
+    }
+    testing::expect(u32.from_little_endian(object[0..<4]) == 0xfeed_facf)
+    let argv: List<String> = program.system_words(t, flags, fragments, names)
+    let words: []String = argv
+    testing::expect(words.starts_with(["cc", "-arch", "arm64", "-mmacosx-version-min=15.0"]))
+    testing::expect(
+        words.ends_with([
+            "-Wl,-dead_strip",
+            "-o",
+            "app",
+            "code.o",
+            runtime,
+            "package.o",
+            "-lsupport",
+        ]),
+    )
+}
+
+test "Darwin runtime preflight reserves only C names from a readable BSD index" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let path = "${dir}/runtime.a"
+    // Three 32-bit ranlib entries, followed by the string table.
+    let names = "_kova_alloc\x00kova_local\x00_other\x00"
+    var archive = List<u8>.new()
+    archive->append("!<arch>\n__.SYMDEF                                       62        `\n")
+    for word in [u32(24), 0, 130, 12, 130, 23, 130, u32(names.len())] {
+        archive->append(u32.to_little_endian(word))
+    }
+    archive->append(names)
+    try write_link_input(path, archive, io)
+    let kept: Set<String> = try runtime_c_names(path, target::MACOS_ARM64, io)
+    testing::expect(kept.len() == 1 && kept.contains("kova_alloc"))
+    let broken = "${dir}/broken.a"
+    try write_link_input(broken, archive[0..<(archive.len() - 1)], io)
+    testing::expect(runtime_c_names(broken, target::MACOS_ARM64, io).error != null)
+    try fs::remove_tree(dir, io)
 }

@@ -1,4 +1,4 @@
-//! System C-driver link for a Linux program. The caller owns
+//! System C-driver link for a program. The caller owns
 //! the private output paths and has selected the runtime and C inputs.
 
 import std
@@ -55,7 +55,7 @@ pub fn (program: SystemProgram).system_link(
 ) host::RunResult!SystemLinkError {
     try check_native_c_route(machine, flags, false)
     let object: List<u8> = try system_object(machine, fragments, names)
-    return try program.link_system_object(flags, fragments, names, object, env, io)
+    return try program.link_system_object(machine, flags, fragments, names, object, env, io)
 }
 
 // Cold native link for a single package without C headers or Kova C exports.
@@ -160,6 +160,7 @@ pub fn (program: SystemProgram).link_package(
         io,
     )
     let ran: host::RunResult = try program.link_system_object(
+        machine,
         flags,
         fragments,
         names,
@@ -250,18 +251,21 @@ pub fn check_native_c_route(machine: target::Target, flags: Flags, library: bool
     if flags.library != library || flags.cc.len() == 0 {
         return SystemLinkError.Unsupported
     }
-    if !elf_route(host::running_target(), machine, flags.cross != null, library) {
+    if !system_route(host::running_target(), machine, flags.cross != null, library) {
         return SystemLinkError.Unsupported
     }
-    if flags.cross == null && flags.machine.len() != 0 {
+    if flags.cross == null && flags.machine != native_flags(machine) {
         return SystemLinkError.Unsupported
     }
 }
 
-// This linker emits ELF and passes GNU linker options. A foreign Linux
-// program uses the bundled sysroot; libraries require a native toolchain.
-fn elf_route(here: target::Target, t: target::Target, cross: bool, library: bool) bool {
-    return t.os == target::Os.Linux && cross == (t != here) && !(cross && library)
+// Only a foreign Linux program can use the bundled cross toolchain.
+// Library outputs still require the native ELF linker.
+fn system_route(here: target::Target, t: target::Target, cross: bool, library: bool) bool {
+    if cross {
+        return t.os == target::Os.Linux && t != here && !library
+    }
+    return t == here && (t.os == target::Os.Linux || (t == target::MACOS_ARM64 && !library))
 }
 
 // zig: system_cc.zig:writeObject
@@ -270,7 +274,12 @@ fn system_object(
     fragments: image::Packet<image::Image>,
     names: link::ObjectNames,
 ) List<u8>!SystemLinkError {
-    let object: List<u8>!link::ObjectError = link::write_elf_object(fragments, machine.arch, names)
+    let object: List<u8>!link::ObjectError
+    if machine == target::MACOS_ARM64 {
+        object = link::write_macho_object(fragments, names)
+    } else {
+        object = link::write_elf_object(fragments, machine.arch, names)
+    }
     if object.error == link::ObjectError.InvalidImage {
         return SystemLinkError.Diagnostic{
             text: "error[native-link]: cannot write the native Kova object (InvalidImage); ${host::BUG_REPORT}\n",
@@ -283,6 +292,7 @@ fn system_object(
 }
 
 fn (program: SystemProgram).link_system_object(
+    machine: target::Target,
     flags: Flags,
     fragments: image::Packet<image::Image>,
     names: link::ObjectNames,
@@ -294,7 +304,7 @@ fn (program: SystemProgram).link_system_object(
     if wrote.error != null {
         return SystemLinkError.File{ why: wrote.error }
     }
-    let argv: List<String> = program.system_words(flags, fragments, names)
+    let argv: List<String> = program.system_words(machine, flags, fragments, names)
     let run: host::RunResult!host::RunError = host::run_tool(
         argv,
         host::RunOptions{ env: env, .. },
@@ -307,19 +317,28 @@ fn (program: SystemProgram).link_system_object(
 }
 
 fn (program: SystemProgram).system_words(
+    machine: target::Target,
     flags: Flags,
     fragments: image::Packet<image::Image>,
     names: link::ObjectNames,
 ) List<String> {
     var argv: List<String> = flags.link_words()
     let other: ?Cross = flags.cross
-    append_export_roots(mut argv, fragments, names, false, other == null)
-    argv->append(["-Wl,--gc-sections", "-Wl,-z,nostart-stop-gc", "-Wl,-z,text", "-Wl,-z,relro"])
-    if other != null {
-        target::append_c_flags(mut argv, other.link)
-        argv->append(["-o", program.output.clone(), other.start.clone()])
+    if machine == target::MACOS_ARM64 {
+        // The Mach-O writer marks exports N_NO_DEAD_STRIP.
+        argv->push("-Wl,-dead_strip")
     } else {
-        argv->append(["-pie", "-o", program.output.clone()])
+        append_export_roots(mut argv, fragments, names, false, other == null)
+        argv->append(["-Wl,--gc-sections", "-Wl,-z,nostart-stop-gc", "-Wl,-z,text", "-Wl,-z,relro"])
+        if other != null {
+            target::append_c_flags(mut argv, other.link)
+        } else {
+            argv->push("-pie")
+        }
+    }
+    argv->append(["-o", program.output.clone()])
+    if other != null {
+        argv->push(other.start.clone())
     }
     argv->append([program.kova_object.clone(), program.inputs.runtime.clone()])
     target::append_c_flags(mut argv, program.inputs.package_objects)
@@ -333,7 +352,10 @@ fn (program: SystemProgram).system_words(
     for library in program.libraries {
         argv->push("-l${library}")
     }
-    argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
+    // Apple's driver already links the math functions in libSystem.
+    if machine.os == target::Os.Linux {
+        argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
+    }
     return argv
 }
 
