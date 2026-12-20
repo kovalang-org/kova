@@ -487,6 +487,35 @@ def dump_test_cache(kova, work, env):
             receipt.unlink()
 
 
+def written_test_environment(kova, work, env):
+    # Written tests bypass the hosted helper, which normally strips recorders.
+    work.mkdir()
+    source = work / 'written.test.kova'
+    source.write_text('''import std
+import std::env
+import std::process
+
+test "written environment" (io: std::Io) {
+    if try process::executable(io) == "" {
+        panic("missing executable")
+    }
+    if env::get("KOVA_INTERNAL_IMAGE_PLACEMENT_NOTE", io) != "ordinary value" {
+        panic("missing user variable")
+    }
+    if env::get("KOVA_INTERNAL_IMAGE_PLACEMENT", io) != null {
+        panic("leaked recorder")
+    }
+}
+''')
+    placement = work / 'placement'
+    placement.mkdir()
+    settings = dict(env, KOVA_INTERNAL_IMAGE_PLACEMENT_NOTE='ordinary value',
+                    KOVA_INTERNAL_IMAGE_PLACEMENT=str(placement))
+    result = subprocess.run([kova, 'test', source.name], cwd=work, env=settings, capture_output=True, timeout=30)
+    assert result.returncode == 0 and result.stdout.startswith(b'pass  '), result
+    assert not list(placement.iterdir())
+
+
 def recorder_environment(kova, work, env):
     work.mkdir()
     placement = work / 'placement'
@@ -1303,6 +1332,7 @@ def main(kova, work, llvm_oracle, recorder):
     candidate_receipts(kova, work / 'precheck', env)
     apply_receipts(kova, work, env)
     body_cache_probes(kova, work / 'body-cache-probes', env)
+    written_test_environment(kova, work / 'written-env', env)
     for check, directory in recordings:
         check(recorder, directory, env)
     print(f'{roles} passed', flush=True)
