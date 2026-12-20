@@ -710,31 +710,34 @@ pub fn (s: mut Selector)->select(
         for {
             let start = usize(blocks[bi].insts.start) + skip
             let end: usize = blocks[bi].insts.end()
-            var k: usize = start
-            for k < end {
-                let i: core::Inst = g.inst_rows()[k]
+            var scheduled_until: usize = start
+            for offset, inst in g.inst_rows()[start..<end] {
+                let k: usize = start + offset
+                if k < scheduled_until {
+                    continue
+                }
                 if g.access_rows().len() != 0 {
                     s.note_access(mut m, g, k)
                 }
-                match i.op {
+                match inst.op {
                     core::Op.Fconst => {
                         if o.scalar_float {
-                            s->defer(m, i.result)
+                            s->defer(m, inst.result)
                         } else {
-                            s->select_inst(mut m, g, p, x, emitted, i, mut frame)
+                            s->select_inst(mut m, g, p, x, emitted, inst, mut frame)
                         }
                     }
                     core::Op.Iconst, core::Op.Pnull, core::Op.PtrAdd, core::Op.SlotAddr => {
-                        match i.op {
+                        match inst.op {
                             core::Op.SlotAddr => {
                                 if g.sanitizer == core::Sanitizer.Address {
                                     let storage: core::SlotRow = (
-                                        g.slot_rows()[usize(i.op.slot.index)]
+                                        g.slot_rows()[usize(inst.op.slot.index)]
                                     )
                                     if storage.exposed && !storage.source {
                                         s.add(
                                             mut m,
-                                            Op.Lifetime{ slot: i.op.slot, live: true },
+                                            Op.Lifetime{ slot: inst.op.slot, live: true },
                                             [],
                                             null,
                                             s.env.call_clobbers,
@@ -744,7 +747,7 @@ pub fn (s: mut Selector)->select(
                             }
                             _ => {}
                         }
-                        s->defer(m, i.result)
+                        s->defer(m, inst.result)
                     }
                     core::Op.Compare => {
                         if (
@@ -754,7 +757,7 @@ pub fn (s: mut Selector)->select(
                                 && !s->sink_arm(g, p, core_block, k)
                             )
                         ) {
-                            s->select_inst(mut m, g, p, x, emitted, i, mut frame)
+                            s->select_inst(mut m, g, p, x, emitted, inst, mut frame)
                         }
                     }
                     core::Op.Load => {
@@ -767,26 +770,97 @@ pub fn (s: mut Selector)->select(
                                 && s->sink_load(m, g, p, core_block, k, frame)
                             )
                         ) {
-                            s->select_inst(mut m, g, p, x, emitted, i, mut frame)
+                            s->select_memory(
+                                mut m,
+                                g,
+                                inst.op.pointer,
+                                0,
+                                inst.result ?? NO_RESULT,
+                                false,
+                                mut frame,
+                            )
+                        }
+                    }
+                    core::Op.Store => {
+                        s->select_memory(
+                            mut m,
+                            g,
+                            inst.op.pointer,
+                            0,
+                            inst.op.value,
+                            true,
+                            mut frame,
+                        )
+                    }
+                    core::Op.MemCopy => {
+                        let bytes: u32 = inst.op.bytes
+                        let compact: bool = (
+                            g.compact_copies
+                            && g.sanitizer == core::Sanitizer.None
+                            && bytes >= 16
+                            && bytes <= MAX_COMPACT_COPY_WORDS * 8
+                            && bytes % 8 == 0
+                        )
+                        if (
+                            compact
+                            || (
+                                inst.op.snapshot
+                                && bytes >= 32
+                                && bytes <= MAX_COMPACT_COPY_WORDS * 8
+                                && bytes % 8 == 0
+                            )
+                        ) {
+                            s->copy_words(mut m, g, inst.op.dest, inst.op.source, bytes, mut frame)
+                        } else {
+                            frame->clear()
+                            s.bulk(
+                                mut m,
+                                g,
+                                core::RUNTIME_MEMMOVE,
+                                inst.op.dest,
+                                inst.op.source,
+                                bytes,
+                            )
+                        }
+                    }
+                    core::Op.MemFill => {
+                        frame->clear()
+                        if (
+                            !s.fill_inline(
+                                mut m,
+                                g,
+                                inst.op.dest,
+                                inst.op.byte,
+                                inst.op.bytes,
+                                mut frame,
+                            )
+                        ) {
+                            s.bulk(
+                                mut m,
+                                g,
+                                core::RUNTIME_MEMSET,
+                                inst.op.dest,
+                                inst.op.byte,
+                                inst.op.bytes,
+                            )
                         }
                     }
                     core::Op.Arithmetic => {
-                        if o.schedule_float && end - k >= 3 && schedulable(g, i) {
-                            k += s->select_float_run(mut m, g, p, x, emitted, k, end, mut frame) - 1
+                        if o.schedule_float && end - k >= 3 && schedulable(g, inst) {
+                            scheduled_until = k + s->select_float_run(mut m, g, k, end)
                         } else if (
                             o.shifted_operands
                             && s.rules.shifted_operands
-                            && s.operand_fold(g, m, i.result) != null
-                            && s->defer_fold(g, p, i.result)
+                            && s.operand_fold(g, m, inst.result) != null
+                            && s->defer_fold(g, p, inst.result)
                         ) {
-                            s->defer(m, i.result)
+                            s->defer(m, inst.result)
                         } else {
-                            s->select_inst(mut m, g, p, x, emitted, i, mut frame)
+                            s->select_arithmetic(mut m, g, inst)
                         }
                     }
-                    _ => s->select_inst(mut m, g, p, x, emitted, i, mut frame)
+                    _ => s->select_inst(mut m, g, p, x, emitted, inst, mut frame)
                 }
-                k += 1
             }
             skip = 0
             let term: core::Term = last_term(g, bi)

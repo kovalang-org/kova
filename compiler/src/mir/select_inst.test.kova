@@ -1,0 +1,242 @@
+import std::testing
+import kova_selfhost::core
+
+fn float_add(g: mut core::Graph, a: ValueId, b: ValueId) ValueId {
+    return g->emit(
+        Lane.F64,
+        core::Op.Arithmetic{
+            kind: core::Arithmetic.Add,
+            pair: [a, b],
+            checked_at: null,
+            overflow_at: null,
+        },
+    )
+}
+
+test "scheduled arithmetic skips exactly its run and resumes at the next operation" {
+    var g = core::Graph.new()
+    g->start([Lane.F64, Lane.F64, Lane.Ptr])
+    let a = ValueId{ index: 0 }
+    let b = ValueId{ index: 1 }
+    let first: ValueId = float_add(mut g, a, b)
+    let dependent: ValueId = float_add(mut g, first, b)
+    let independent: ValueId = float_add(mut g, a, a)
+    let root: ValueId = g->emit(Lane.F64, core::Op.FloatSqrt{ value: dependent })
+    let sum: ValueId = float_add(mut g, independent, root)
+    g->end(core::Term.Ret{ value: sum })
+    var x = core::Prototypes.new()
+    x.lanes->append([Lane.F64, Lane.F64])
+    x.rows->push(core::Shape{ params: core::Run<Lane>{ start: 0, count: 2 }, result: Lane.F64, .. })
+    var s = Selector.new()
+    var m = Func.new()
+    for isa in [Isa.X8664, Isa.Arm64] {
+        s->select(
+            g,
+            core::Payloads.new(),
+            x,
+            0,
+            [],
+            isa,
+            Options{ schedule_float: true, .. },
+            mut m,
+        )
+        let want: [_]ValueId = [first, independent, dependent, root, sum]
+        testing::expect(m.insts.len() == 3 + want.len() + 1)
+        for k, value in want {
+            let dst: ?Operand = m.insts[3 + k].dst
+            testing::expect(dst != null && dst.value == value)
+        }
+        // The independent add reads the same input twice at its last use.
+        for mode in [Mode.Fast, Mode.Full] {
+            var allocator = Allocator.new()
+            let outcome: Outcome = allocator->allocate(m, 0, mode)
+            allocator.check_allocation(m, outcome, "test", "scheduled")
+        }
+    }
+}
+
+test "sanitized float accesses keep the data lane and operand order" {
+    var g = core::Graph.new()
+    g->start([Lane.Ptr, Lane.Ptr])
+    g.sanitizer = core::Sanitizer.Address
+    let ptr = ValueId{ index: 0 }
+    let v: ValueId = g->emit(Lane.F32, core::Op.Load{ pointer: ptr })
+    g->effect(core::Op.Store{ pointer: ptr, value: v })
+    g->end(core::Term.Ret{ value: null })
+    var x = core::Prototypes.new()
+    x.lanes->push(Lane.Ptr)
+    x.rows->push(core::Shape{ params: core::Run<Lane>{ start: 0, count: 1 }, .. })
+    var s = Selector.new()
+    var m = Func.new()
+    for isa in [Isa.X8664, Isa.Arm64] {
+        s->select(g, core::Payloads.new(), x, 0, [], isa, Options{ .. }, mut m)
+        for k in [_]usize([2, 4]) {
+            let hook: Op = m.insts[k].op
+            match hook {
+                Op.SanitizerAccess => testing::expect(hook.size == 4 && hook.write == (k == 4))
+                _ => panic("expected an access hook")
+            }
+        }
+        let load: Inst = m.insts[3]
+        let store: Inst = m.insts[5]
+        match load.op {
+            Op.Load => testing::expect(load.op.mem.ty == Lane.F32)
+            _ => panic("expected a load")
+        }
+        match store.op {
+            Op.Store => testing::expect(store.op.mem.ty == Lane.F32)
+            _ => panic("expected a store")
+        }
+        let dst: ?Operand = load.dst
+        testing::expect(dst != null && dst.value == v && store.dst == null)
+        testing::expect(m.uses(load).len() == 1 && m.uses(load)[0].value == ptr)
+        let uses: []Operand = m.uses(store)
+        testing::expect(uses.len() == 2 && uses[0].value == v && uses[1].value == ptr)
+        for mode in [Mode.Fast, Mode.Full] {
+            var allocator = Allocator.new()
+            let outcome: Outcome = allocator->allocate(m, 0, mode)
+            allocator.check_allocation(m, outcome, "test", "sanitized")
+        }
+    }
+}
+
+test "indexed stores keep wide constants in order across folded addresses" {
+    var g = core::Graph.new()
+    g->start([Lane.Ptr, core::WORD, Lane.Ptr])
+    let base = ValueId{ index: 0 }
+    let index = ValueId{ index: 1 }
+    let wide: ValueId = g->emit(core::WORD, core::Op.Iconst{ bits: 0x80000000 })
+    let ptr: ValueId = g->emit(Lane.Ptr, core::Op.PtrAdd{ pair: [base, index] })
+    let high: ValueId = g->emit(core::WORD, core::Op.Iconst{ bits: 0x100000000 })
+    let zero: ValueId = g->emit(core::WORD, core::Op.Iconst{ bits: 0 })
+    for value in [wide, high, zero] {
+        g->effect(core::Op.Store{ pointer: ptr, value: value })
+    }
+    g->end(core::Term.Ret{ value: null })
+    var x = core::Prototypes.new()
+    x.lanes->append([Lane.Ptr, core::WORD])
+    x.rows->push(core::Shape{ params: core::Run<Lane>{ start: 0, count: 2 }, .. })
+    var s = Selector.new()
+    var m = Func.new()
+    for isa in [Isa.X8664, Isa.Arm64] {
+        s->select(g, core::Payloads.new(), x, 0, [], isa, Options{ .. }, mut m)
+        testing::expect(m.insts.len() == 9)
+        for j, v in [wide, high] {
+            let dst: ?Operand = m.insts[3 + j].dst
+            testing::expect(dst != null && dst.value == v)
+        }
+        for j, v in [wide, high, zero] {
+            let row: Inst = m.insts[5 + j]
+            match row.op {
+                Op.Store => {
+                    testing::expect(row.op.mem == Memory{ ty: core::WORD, index_shift: 0, .. })
+                }
+                _ => panic("expected indexed store")
+            }
+            let uses: []Operand = m.uses(row)
+            if v == zero {
+                testing::expect(uses.len() == 2)
+            } else {
+                testing::expect(uses.len() == 3 && uses[0].value == v)
+            }
+            testing::expect(
+                uses[uses.len() - 2].value == base && uses[uses.len() - 1].value == index,
+            )
+        }
+    }
+}
+
+test "snapshot loads precede overlapping stores, then vector copy and zero fill" {
+    var g = core::Graph.new()
+    g->start([Lane.Ptr, Lane.Ptr, Lane.Ptr])
+    let src = ValueId{ index: 0 }
+    let dest = ValueId{ index: 1 }
+    g->effect(core::Op.MemCopy{ dest: dest, source: src, bytes: 64, snapshot: true })
+    g->effect(core::Op.MemCopy{ dest: dest, source: src, bytes: 16, snapshot: false })
+    let zero: ValueId = g->emit(core::STATUS, core::Op.Iconst{ bits: 0 })
+    g->effect(core::Op.MemFill{ dest: dest, byte: zero, bytes: 16 })
+    g->end(core::Term.Ret{ value: null })
+    var x = core::Prototypes.new()
+    x.lanes->append([Lane.Ptr, Lane.Ptr])
+    x.rows->push(core::Shape{ params: core::Run<Lane>{ start: 0, count: 2 }, .. })
+    var s = Selector.new()
+    var m = Func.new()
+    for isa in [Isa.X8664, Isa.Arm64] {
+        s->select(g, core::Payloads.new(), x, 0, [], isa, Options{ .. }, mut m)
+        for j in 0..<8 {
+            let load: Inst = m.insts[3 + j]
+            let store: Inst = m.insts[11 + j]
+            let mem = Memory{ ty: core::WORD, offset: i32(j * 8), .. }
+            match load.op {
+                Op.Load => testing::expect(load.op.mem == mem)
+                _ => panic("expected snapshot load")
+            }
+            match store.op {
+                Op.Store => testing::expect(store.op.mem == mem)
+                _ => panic("expected snapshot store")
+            }
+            let dst: ?Operand = load.dst
+            testing::expect(dst != null && m.uses(store)[0].value == dst.value)
+            testing::expect(m.uses(load)[0].value == src && m.uses(store)[1].value == dest)
+        }
+        let copy: Op = m.insts[19].op
+        match copy {
+            Op.Copy => testing::expect(copy.bytes == 16)
+            _ => panic("expected vector copy")
+        }
+        let z: Op = m.insts[20].op
+        match z {
+            Op.Zero => testing::expect(z.bytes == 16)
+            _ => panic("expected zero fill")
+        }
+    }
+}
+
+test "back edge keeps a pointer across a bulk call and passes it twice" {
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([Lane.Ptr, Lane.Ptr, Lane.Ptr])
+    let head: BlockId = g->block([Lane.Ptr, Lane.Ptr])
+    let body: BlockId = g->block([])
+    let done: BlockId = g->block([])
+    let seed: core::Run<core::Id<core::ValueKey>> = p->add_values([
+        ValueId{ index: 0 },
+        ValueId{ index: 1 },
+    ])
+    g->end(core::Term.Jump{ to: head, args: seed })
+    g->begin(head)
+    let a = ValueId{ index: g.basic(head).params.start }
+    let b = ValueId{ index: a.index + 1 }
+    let more: ValueId = g->emit(Lane.Bool, core::Op.Load{ pointer: b })
+    g->end(core::Term.Branch{ cond: more, yes: body, no: done })
+    g->begin(body)
+    let byte: ValueId = g->emit(core::STATUS, core::Op.Iconst{ bits: 1 })
+    g->effect(core::Op.MemFill{ dest: a, byte: byte, bytes: 256 })
+    g->end(core::Term.Jump{ to: head, args: p->add_values([a, a]) })
+    g->begin(done)
+    g->end(core::Term.Ret{ value: a })
+    var x = core::Prototypes.new()
+    x.lanes->append([Lane.Ptr, Lane.Ptr])
+    x.rows->push(core::Shape{ params: core::Run<Lane>{ start: 0, count: 2 }, result: Lane.Ptr, .. })
+    var s = Selector.new()
+    var m = Func.new()
+    for isa in [Isa.X8664, Isa.Arm64] {
+        s->select(g, p, x, 0, [], isa, Options{ .. }, mut m)
+        var calls: usize = 0
+        for row in m.insts {
+            match row.op {
+                Op.RuntimeCall => {
+                    testing::expect(row.op.callee == core::RUNTIME_MEMSET)
+                    calls += 1
+                }
+                _ => {}
+            }
+        }
+        testing::expect(calls == 1)
+        for mode in [Mode.Fast, Mode.Full] {
+            var allocator = Allocator.new()
+            let outcome: Outcome = allocator->allocate(m, 0, mode)
+            allocator.check_allocation(m, outcome, "test", "back_edge")
+        }
+    }
+}

@@ -424,7 +424,7 @@ fn (s: Selector).in_frame_cache(
     ptr: ValueId,
     frame: FrameValues,
 ) bool {
-    let where: Addressed = s.address_of(m, g, ty, ptr, null)
+    let where: Addressed = s.address_of(m, g, ty, ptr, 0)
     let address: ?FrameAddress = where.mem.frame_address()
     if address == null {
         return false
@@ -490,8 +490,8 @@ fn (s: Selector).rmw_of(
                     let ty: Lane = g.lane(v)
                     let load: ValueId = pointer_of(g.inst_rows()[k].op)
                     if st.pointer != load {
-                        let from: Addressed = s.address_of(m, g, ty, load, null)
-                        let to: Addressed = s.address_of(m, g, ty, st.pointer, null)
+                        let from: Addressed = s.address_of(m, g, ty, load, 0)
+                        let to: Addressed = s.address_of(m, g, ty, st.pointer, 0)
                         if (
                             from.mem != to.mem
                             || from.index != to.index
@@ -750,9 +750,9 @@ fn (s: Selector).address_of(
     g: core::Graph,
     ty: Lane,
     ptr: ValueId,
-    offset: ?i32,
+    offset: i32,
 ) Addressed {
-    var addr = Memory{ ty: ty, offset: offset ?? 0, .. }
+    var addr = Memory{ ty: ty, offset: offset, .. }
     var base: ValueId = ptr
     // Peel field offsets once. Keep the first dynamic pair for indexing,
     // or the terminal slot for a direct frame access.
@@ -911,7 +911,7 @@ fn (s: mut Selector)->stride_index(m: mut Func, st: Stride) ValueId {
 
 fn (s: mut Selector)->memory_operand(m: mut Func, g: core::Graph, v: ValueId) Operands {
     let pointer: ValueId = pointer_of(op_of(g, s.defs[usize(v.index)]))
-    let where: Addressed = s.address_of(m, g, g.lane(v), pointer, null)
+    let where: Addressed = s.address_of(m, g, g.lane(v), pointer, 0)
     var o = Operands{ mem: u32(m.memories.len()), uses: [no_operand(), no_operand()], n: 0 }
     m.memories->push(where.mem)
     if where.mem.slot == null {
@@ -955,25 +955,26 @@ fn (s: Selector).store_immediate(g: core::Graph, ty: Lane, v: ValueId) ?i32 {
     return i32.wrap(bits)
 }
 
+// A memory operation has one data value: the register result of a load
+// or the source of a store. Its lane also determines the access width.
 fn (s: mut Selector)->select_memory(
     m: mut Func,
     g: core::Graph,
-    ty: Lane,
     ptr: ValueId,
-    offset: ?i32,
-    value: ?ValueId,
-    dst: ?Operand,
+    offset: i32,
+    value: ValueId,
+    store: bool,
     frame: mut FrameValues,
 ) {
-    if value != null && s.sunk(value) == Sink.Rmw {
+    if store && s.sunk(value) == Sink.Rmw {
         s->select_rmw(mut m, g, value, mut frame)
         return
     }
+    let ty: Lane = m.types[usize(value.index)]
     if g.sanitizer != core::Sanitizer.None {
-        s.access(mut m, g, value != null, ptr, lane_bytes(ty), null)
+        s.access(mut m, g, store, ptr, lane_bytes(ty), null)
     }
-    let where: Addressed = s.address_of(m, g, ty, ptr, offset)
-    var addr: Memory = where.mem
+    var where: Addressed = s.address_of(m, g, ty, ptr, offset)
     let index: ?ValueId
     let st: ?Stride = where.stride
     if st != null {
@@ -982,8 +983,8 @@ fn (s: mut Selector)->select_memory(
         index = where.index
     }
     if g.sanitizer == core::Sanitizer.None {
-        let address: ?FrameAddress = addr.frame_address()
-        if value != null {
+        let address: ?FrameAddress = where.mem.frame_address()
+        if store {
             if address != null {
                 frame->store(address, value)
             } else {
@@ -991,33 +992,35 @@ fn (s: mut Selector)->select_memory(
             }
         } else if address != null {
             let known: ?ValueId = frame.lookup(address)
-            let d: ?Operand = dst
             if known != null {
-                s->convert_copy(mut m, ty, known, d)
+                s->convert_copy(mut m, ty, known, in_reg(value))
                 return
             }
-            frame->remember(address, (d ?? no_operand()).value)
+            frame->remember(address, value)
         }
     }
     let start = u32(m.operands.len())
-    if value != null {
+    if store {
         let k: ?i32 = s.store_immediate(g, ty, value)
         if k != null {
-            addr.imm = k
+            where.mem.imm = k
         } else {
             m.operands->push(in_reg(value))
         }
     }
-    if addr.slot == null {
+    if where.mem.slot == null {
         m.operands->push(in_reg(where.base))
     }
     if index != null {
         m.operands->push(in_reg(index))
     }
-    if value != null {
-        s.finish(mut m, Op.Store{ mem: addr }, start, dst, 0)
+    let src = Run<Operand>{ start: start, count: u32(m.operands.len()) - start }
+    if store {
+        m.insts->push(Inst{ block: s.block, op: Op.Store{ mem: where.mem }, src: src, .. })
     } else {
-        s.finish(mut m, Op.Load{ mem: addr }, start, dst, 0)
+        m.insts->push(
+            Inst{ block: s.block, op: Op.Load{ mem: where.mem }, src: src, dst: in_reg(value), .. },
+        )
     }
 }
 

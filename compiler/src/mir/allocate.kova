@@ -461,8 +461,11 @@ fn (x: Info).home(block: u32, full: bool) u8 {
 }
 
 fn passes_itself(homes: []ParamHome, params: Span, value: u32, j: usize) bool {
+    if j >= usize(params.size) {
+        return false
+    }
     let p = usize(params.start) + j
-    return j < usize(params.size) && usize(value) == p && homes[p].kind == HomeKind.Slot
+    return usize(value) == p && homes[p].kind == HomeKind.Slot
 }
 
 fn (s: mut Scan)->transfer(params: Span, operands: []Use, start: usize) {
@@ -863,12 +866,18 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
         let start = usize(i.src.start)
         for j in 0..<operands.len() {
             let u: Use = operands[j]
-            let v: Info = s.info[usize(u.value)]
             if passes_itself(s.homes, params, u.value, j) {
                 s.uses[start + j] = 0
                 continue
             }
-            let v_home: u8 = v.home(i.block, full)
+            let v_home: u8 = s.info[usize(u.value)].home(i.block, full)
+            // An unconstrained use reads its home directly. It is already
+            // taken, either in `homed` or by a preceding use binding it.
+            if u.fixed == NO_PREG && v_home != NO_PREG {
+                s.uses[start + j] = v_home
+                continue
+            }
+            let v: Info = s.info[usize(u.value)]
             var dup: u8 = NO_PREG
             for x in 0..<j {
                 let prev: Use = operands[x]
@@ -892,9 +901,6 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
             var r: u8 = u.fixed
             if r == NO_PREG {
                 r = dup
-            }
-            if r == NO_PREG {
-                r = v_home
             }
             if (
                 r == NO_PREG
@@ -955,7 +961,9 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
                 }
                 z->bind(mut s, u.value, h)
                 taken |= reg_bit(h)
-                s->add(EditKind.Move, r, u32(h))
+                if h != r {
+                    s->add(EditKind.Move, r, u32(h))
+                }
             }
         }
         let after: usize = s.edits.len()
@@ -963,7 +971,7 @@ fn (s: mut Scan)->local(m: Input, b: Body, full: bool, l: Live, a: Assigned) boo
             s->transfer(params, operands, start)
         }
         if def != NO_PREG {
-            if dst_home != NO_PREG {
+            if dst_home != NO_PREG && dst_home != def {
                 s->add(EditKind.Move, dst_home, u32(def))
             }
             let slot: u32 = s.info[dst].spill
