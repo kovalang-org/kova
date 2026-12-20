@@ -419,20 +419,15 @@ class Fast(unittest.TestCase):
         receipts = steps(Diff(paths), only='compiler-receipts')[0]['compiler-receipts']
         return {arg.removeprefix('--driver=') for arg in receipts.argv if arg.startswith('--driver=')}
 
-    def test_engine_methods_and_recorded_checker_rows(self):
-        engine = self.receipt_drivers('compiler/src/checker/engine_moves.kova')
-        self.assertEqual(engine, {'body_slice', 'c_checking', 'native_pipeline', 'symbols', 'types_slice'})
-        self.assertIn('checked_image', self.receipt_drivers('compiler/src/checker/row_hash.kova'))
-
-    def test_direct_and_indirect_parser_and_native_users(self):
-        parser = 'compiler/src/parser/binary.kova'
-        native = 'compiler/src/mir/allocate.kova'
-        front = self.receipt_drivers(parser)
-        self.assertTrue({'package_selection', 'c_headers', 'written_outputs'} <= front)
-        self.assertNotIn('checked_image', front)
-        back = self.receipt_drivers(native)
-        self.assertEqual(back, {'alloc_slice', 'body_slice', 'emit_slice', 'mir_slice', 'native_pipeline'})
-        self.assertEqual(self.receipt_drivers(parser, native), front | back)
+    def test_explicit_receipts_forward_the_selection_for_all_edits(self):
+        paths = ('compiler/src/parser/binary.kova', 'compiler/src/mir/allocate.kova')
+        selection = (['native_pipeline', 'package_selection'], ['checked_image'])
+        with patch.object(t, 'receipt_selection', return_value=selection) as select:
+            planned, notes = steps(Diff(paths), only='compiler-receipts')
+        select.assert_called_once_with(t.ROOT, paths)
+        self.assertEqual(planned['compiler-receipts'].argv[7:],
+                         ['--queue', '--fit-memory', '--driver=native_pipeline', '--driver=package_selection'])
+        self.assertIn('compiler-receipts/checked_image: not run: unaffected', notes)
 
     def test_driver_and_shared_fixture_inputs(self):
         for path in ('symbols/src/main.kova', 'checked_image/receipt.toml', 'body_slice/generate.py',

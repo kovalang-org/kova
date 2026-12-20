@@ -38,6 +38,30 @@ class ReceiptRouting(unittest.TestCase):
         self.assertEqual(self.select('compiler/src/middle/b.kova'), (['indirect'], ['direct', 'lower']))
         self.assertEqual(self.select('compiler/src/lower/lower.kova'), (['lower'], ['direct', 'indirect']))
 
+    def test_recorded_rows_do_not_run_the_checker_engine(self):
+        self.write('src/checker/engine_moves.kova', 'pub fn (e: mut Engine)->run() {}')
+        self.write('src/checker/row_hash.kova', '')
+        self.driver('rows', 'import compiler::checker', 'via = []')
+        self.driver('check', 'import compiler::checker', 'via = ["checker.Engine"]')
+        self.assertEqual(self.select('compiler/src/checker/engine_moves.kova')[0], ['check'])
+        self.assertEqual(self.select('compiler/src/checker/row_hash.kova')[0], ['check', 'rows'])
+
+    def test_direct_and_indirect_parser_and_native_users(self):
+        # Keep the import graph fixed: real compiler imports can change independently of routing.
+        parser, native = 'compiler/src/parser/read.kova', 'compiler/src/mir/allocate.kova'
+        self.write('src/parser/read.kova', '')
+        self.write('src/mir/allocate.kova', '')
+        self.write('src/seam/read.kova', 'import compiler::parser')
+        # Even drivers that only read recordings compile the whole seam module.
+        self.write('src/seam/native_replay.kova', 'import compiler::mir')
+        self.driver('recorded', 'import compiler::seam', 'via = []')
+        self.driver('front', 'import compiler::seam', 'via = ["parser"]')
+        self.driver('allocate', 'import compiler::mir', 'via = []')
+        self.driver('parse', 'import compiler::parser', 'via = []')
+        self.assertEqual(self.select(parser)[0], ['front', 'parse'])
+        self.assertEqual(self.select(native)[0], ['allocate', 'front', 'recorded'])
+        self.assertEqual(self.select(parser, native)[0], ['allocate', 'front', 'parse', 'recorded'])
+
     def test_direct_driver_edits_and_cross_driver_inputs(self):
         self.driver('fixture_consumer', 'import compiler::lower\n',
                     '[record]\nx = { source = "{dir}/../direct/input.kova" }\n')
