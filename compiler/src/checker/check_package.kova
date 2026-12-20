@@ -485,6 +485,12 @@ pub fn check_package<Observer: MarkVisitor>(
     ) {
         summaries = CheckSummaries.open(input, image.keep, io)
     }
+    // Header fingerprints fix the initial layouts, not the fields installed by
+    // earlier bodies. Bind C probes to every preceding type writer in job order.
+    var history: ?store::BodyHash = null
+    if summaries != null && input.headers.len() != 0 {
+        history = store::BodyHash.new()
+    }
     for job in functions.jobs {
         let k: usize = job.unit
         if unit != k {
@@ -555,19 +561,29 @@ pub fn check_package<Observer: MarkVisitor>(
         let first_candidate: usize = authority.candidates.len()
         let first_demand: usize = mono.walk.demands.len()
         let first_root: usize = reach.roots.len()
+        // Eager literals have already marked the header. Deferred literals
+        // run before the type journal opens, so never skip their walk.
+        let eager_c: bool = input.c != null && units[k].pending_at(job.decl) == null
+        input.types.observed_c = false
         var lookup: ?SummaryLookup = null
         if (
             summaries != null
             && fast
             && input.request_types
-            && input.c == null
+            && (input.c == null || (eager_c && history != null))
             && job.scope.len() == 0
             && !input.twin
             && job.pair == null
             && (callee == null || callee.type_params.len() == 0)
             && declaration_c_mark(units[k].file.decls[job.decl], units[k].src) == null
         ) {
-            let probe: ?store::Key = input->summary_probe(job.test_, job.slot)
+            input.types.changed_row = false
+            var probe: ?store::Key = input->summary_probe(job.test_, job.slot)
+            if probe != null && eager_c && history != null {
+                var bound = store::BodyKeyBuilder.new(probe, "eager C history", "1")
+                bound->add(history.digest())
+                probe = bound.finish()
+            }
             if probe != null {
                 lookup = summaries->lookup(job, probe, input)
             }
@@ -610,6 +626,11 @@ pub fn check_package<Observer: MarkVisitor>(
                     before,
                     before,
                 )
+                // Replay only reads types. If it installs or rebinds rows,
+                // the writer prefix no longer describes this store.
+                if input.types.changed_row {
+                    history = null
+                }
                 summaries.stats.skipped_walks += 1
                 continue
             }
@@ -902,11 +923,19 @@ pub fn check_package<Observer: MarkVisitor>(
             mut workspace.function_values,
             mut input,
         )
+        if history != null && !workspace.unchanged_types {
+            history->update(u64.to_little_endian(job.read_subject()))
+            history->update(u32.to_little_endian(job.span.start))
+            history->update(u32.to_little_endian(job.span.end))
+            history->update(src.text[usize(job.span.start)..<usize(job.span.end)])
+        }
         if summaries != null && lookup != null {
             var packet: ?List<u8> = null
             if (
                 workspace.warned
                 && !workspace.calls_c
+                && (input.c == null || eager_c)
+                && !input.types.observed_c
                 && workspace.fact_gap == null
                 && workspace.defaults.uses.len() == 0
                 && !input.needs_callback_check

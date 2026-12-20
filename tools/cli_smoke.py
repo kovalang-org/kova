@@ -194,6 +194,65 @@ def acceptance(kova, work):
         native_accept.test_labels(tested.returncode, tested.stdout, tested.stderr, tests)
 
 
+def c_summary_history(kova, work, env):
+    # The first access installs the macro field. The second can replay only
+    # while that installation is unchanged, even at the same field ordinal.
+    (work / 'src').mkdir(parents=True)
+    (work / 'kova.toml').write_text('name = "pairs"\nversion = "0.1.0"\n')
+    header = '''#include <stdint.h>
+typedef struct { int32_t x; int32_t y; } Pair;
+static inline Pair pair(void) { return (Pair){2,3}; }
+#define z x
+#define w y
+'''
+    source = '''import c
+
+fn first(p: c::Pair) i32 {
+    return p.z
+}
+
+fn second(p: c::Pair) i32 {
+    return p.z
+}
+
+#c(never_blocks)
+fn main() {
+    if first(c::pair()) + second(c::pair()) < 0 {
+        panic("bad pair")
+    }
+}
+'''
+    options = dict(env, KOVA_CACHE='1', KOVA_INTERNAL_CACHE_STATS='1')
+
+    def check(field, hits, verified):
+        for verify in (False, True):
+            (work / 'src/main.kova').write_text(source.replace('p.z', f'p.{field}', 1))
+            result = subprocess.run([kova, 'check', work], env=dict(options, KOVA_CACHE_VERIFY=str(int(verify))),
+                                    capture_output=True, text=True, timeout=30)
+            expected = f'skipped 0 verified {verified}' if verify else f'skipped {hits} verified 0'
+            assert result.returncode == 0 and expected in result.stderr, (field, verify, result)
+
+    (work / 'c.h').write_text(header)
+    check('z', 0, 1)
+    check('z', 1, 1)
+    check('y', 0, 1)  # second now installs z itself
+    check('w', 0, 0)  # two distinct macros, both readers install fields
+    (work / 'c.h').write_text(header.replace('z x', 'z y'))
+    check('z', 0, 1)
+
+    # A file without import c can still read an installed macro through
+    # a helper. Only second has a key that includes the installation.
+    (work / 'src/reader.kova').write_text('fn read() i32 {\n    return make().z\n}\n')
+    source = source.replace('fn main()', '''fn make() c::Pair {
+    return c::pair()
+}
+
+#c(never_blocks)
+fn main()''').replace(' < 0', ' + read() < 0')
+    check('z', 0, 1)
+    check('z', 1, 1)
+
+
 def dump_cache_controls(kova, work, env):
     shutil.copyfile(ROOT / 'tools/incremental/outside_read.kova', work / 'main.kova')
     dump = work / 'results.tsv'
@@ -651,6 +710,7 @@ def main(kova, work, llvm_oracle, recorder):
     assert check_docs.runs_here(kova), f'this machine\'s target missing from `kova build --help`: {built_targets(kova)}'
     soundness(kova, work, env, tested)
     acceptance(kova, work)
+    c_summary_history(kova, work / 'c-summary', env)
     for check, directory in recordings:
         check(recorder, directory, env)
     print(f'{roles} passed', flush=True)
