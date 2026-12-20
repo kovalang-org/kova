@@ -1,18 +1,49 @@
 import kova_selfhost::ast
 import kova_selfhost::store
 
-// The common vertices are always covered, but only a direct or transitive
-// reference to one permits reading its dependencies.
-// Keep those two roles separate: every scope borrows the common set at
-// lookup, and only vertices reached from this body's roots enter the walk.
+// The audit owns one fixed declaration graph. A new graph gets a new memo;
+// later specializations add probes, not vertices or edges. Decompose a root
+// set into singleton closures so even distinct bodies share the expensive
+// part of the walk. Only reachability is shared, never construction proofs.
+struct ReadClosures {
+    common: List<u64> = List<u64>.new(),
+    spare: List<List<u64>> = List<List<u64>>.new(),
+    pending: List<u32> = List<u32>.new(),
+    cuts: List<ReadCut> = List<ReadCut>.new(),
+    words: List<ReadWord> = List<ReadWord>.new(),
+}
+
+struct ReadCut {
+    start: usize,
+    end: usize,
+}
+
+struct ReadWord {
+    index: usize,
+    bits: u64,
+}
+
 struct ReadSet {
-    // Vertices are dense declaration indices. Each active scope owns one bit per vertex.
     reached: List<u64>,
     expanded: bool = false,
 }
 
-fn ReadSet.from_roots(roots: []u32, graph: FingerprintGraph) ReadSet {
-    var body = ReadSet{ reached: List<u64>.filled((graph.fp.len() + 63) / 64, 0), .. }
+fn (memo: mut ReadClosures)->from_roots(
+    roots: []u32,
+    graph: FingerprintGraph,
+    common: Set<u32>,
+) ReadSet {
+    let n: usize = (graph.fp.len() + 63) / 64
+    if memo.common.len() == 0 {
+        var mask = ReadSet{ reached: List<u64>.filled(n, 0), .. }
+        for v in common.items() {
+            mask->mark(v)
+        }
+        memo.common = own mask.reached
+    }
+    var body = ReadSet{ reached: memo.spare->pop() ?? List<u64>.new(), .. }
+    body.reached->clear()
+    body.reached->append(memo.common[0..])
     for v in roots {
         body->mark(v)
     }
@@ -29,22 +60,70 @@ fn (body: mut ReadSet)->mark(v: u32) bool {
     return true
 }
 
-fn (body: ReadSet).contains(common: Set<u32>, v: u32) bool {
+fn (body: ReadSet).contains(v: u32) bool {
     let word: usize = usize(v) / 64
-    return (
-        (word < body.reached.len() && (body.reached[word] & (u64(1) << u64(v % 64))) != 0)
-        || common.contains(v)
-    )
+    return word < body.reached.len() && (body.reached[word] & (u64(1) << u64(v % 64))) != 0
 }
 
-fn (body: mut ReadSet)->expand(roots: []u32, graph: FingerprintGraph) {
-    var pending: List<u32> = roots.clone()
-    for let v = pending->pop() {
-        for dep in graph.deps(v) {
-            if body->mark(dep) {
-                pending->push(dep)
+fn (memo: mut ReadClosures)->reach(body: mut ReadSet, v: u32) {
+    if !body->mark(v) {
+        return
+    }
+    let cut: ReadCut = memo.cuts[usize(v)]
+    if cut.start == cut.end {
+        memo.pending->push(v)
+        return
+    }
+    for word in memo.words[cut.start..<cut.end] {
+        body.reached[word.index] |= word.bits
+    }
+}
+
+fn (memo: mut ReadClosures)->walk(body: mut ReadSet, roots: []u32, graph: FingerprintGraph) {
+    for i in 0..<body.reached.len() {
+        body.reached[i] = 0
+    }
+    for root in roots {
+        memo->reach(mut body, root)
+        for let v = memo.pending->pop() {
+            for dep in graph.deps(v) {
+                memo->reach(mut body, dep)
             }
         }
+    }
+}
+
+fn (memo: mut ReadClosures)->expand(body: mut ReadSet, roots: []u32, graph: FingerprintGraph) {
+    if memo.cuts.len() == 0 {
+        let n: usize = graph.fp.len()
+        memo.cuts = List<ReadCut>.filled(n, ReadCut{ start: 0, end: 0 })
+        memo.pending->reserve(n)
+        // Bound both preprocessing walks and retained space, even when
+        // every declaration reaches every other declaration.
+        var remaining: usize = 64
+        for i, deps in graph.edges {
+            if deps.len() < 64 {
+                continue
+            }
+            if remaining == 0 {
+                break
+            }
+            remaining -= 1
+            memo->walk(mut body, [u32(i)], graph)
+            let start: usize = memo.words.len()
+            for at, bits in body.reached {
+                if bits != 0 {
+                    memo.words->push(ReadWord{ index: at, bits: bits })
+                }
+            }
+            memo.cuts[i] = ReadCut{ start: start, end: memo.words.len() }
+        }
+    }
+    // Common vertices are covered, but only a path from a root permits
+    // reading their dependencies. Union them after the walk, never before.
+    memo->walk(mut body, roots, graph)
+    for i, bits in memo.common {
+        body.reached[i] |= bits
     }
     body.expanded = true
 }

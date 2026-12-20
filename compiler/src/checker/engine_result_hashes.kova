@@ -36,6 +36,7 @@ pub struct DeclarationAudit {
     planned: Set<u32> = Set<u32>.new(),
     lowered: Set<u32> = Set<u32>.new(),
     keys: FingerprintKeys,
+    closures: ReadClosures = ReadClosures{ .. },
     sampling: ReadSampling,
     previous: List<?ReadScope> = List<?ReadScope>.new(),
     later: List<ReadOutcome> = List<ReadOutcome>.new(),
@@ -166,7 +167,7 @@ fn (a: mut DeclarationAudit)->watch_reads(test_: bool, slot: u32, phase: String)
     } else {
         roots = probe.roots
     }
-    let body = ReadSet.from_roots(roots, a.keys.graph)
+    let body: ReadSet = a.closures->from_roots(roots, a.keys.graph, a.keys.common)
     let eager: ?Set<u32>
     if a.diagnostic_dump {
         eager = eager_set(a.keys.common, roots, a.keys.graph)
@@ -192,7 +193,7 @@ fn (c: mut Engine)->engine_reads_record(current: u32, kind: EngineReadKind, idx:
     }
     c.input.audit.current.count += 1
     let v: ?u32 = c.input.audit.current.read_vertex(kind, idx)
-    if v != null && c.input.audit.current.body.contains(c.input.audit.keys.common, v) {
+    if v != null && c.input.audit.current.body.contains(v) {
         if c.input.audit.current.eager != null && !c.input.audit.current.eager.contains(v) {
             panic("direct read absent from eager closure")
         }
@@ -278,12 +279,9 @@ fn (r: mut ReadScope)->accepts(c: mut Engine, kind: EngineReadKind, idx: usize) 
         return false
     }
     let probe: BodyProbe = c.input.audit.keys->subject_probe(r.test_, r.slot)
-    r.body->expand(probe.roots, c.input.audit.keys.graph)
+    c.input.audit.closures->expand(mut r.body, probe.roots, c.input.audit.keys.graph)
     let v: ?u32 = r.read_vertex(kind, idx)
-    return (
-        (v != null && r.body.contains(c.input.audit.keys.common, v))
-        || try r->constructed(mut c, kind, idx)
-    )
+    return (v != null && r.body.contains(v)) || try r->constructed(mut c, kind, idx)
 }
 
 // zig: result_hashes.zig:Scope.constructed
@@ -306,8 +304,8 @@ fn (r: mut ReadScope)->constructed(c: mut Engine, kind: EngineReadKind, idx: usi
             let b: BodyProbe = c.input.audit.keys->body(u32(idx))
             if (
                 b.instance_of == null
-                || !r.body.contains(c.input.audit.keys.common, u32(r.n_types) + b.instance_of)
-                || !r.contains_roots(c, b.roots[b.arguments_start..])
+                || !r.body.contains(u32(r.n_types) + b.instance_of)
+                || !r.body.contains_roots(b.roots[b.arguments_start..])
             ) {
                 return false
             }
@@ -321,7 +319,7 @@ fn (r: mut ReadScope)->constructed(c: mut Engine, kind: EngineReadKind, idx: usi
             }
             let roots: List<u32>!BodyError = audit.keys->type_roots(mut c, u32(idx))
             c.input.audit = own audit
-            if roots.error != null || !r.contains_roots(c, roots) {
+            if roots.error != null || !r.body.contains_roots(roots) {
                 return false
             }
             r->remember(kind, idx)
@@ -332,12 +330,9 @@ fn (r: mut ReadScope)->constructed(c: mut Engine, kind: EngineReadKind, idx: usi
 }
 
 // zig: result_hashes.zig:Scope.contains
-fn (r: ReadScope).contains_roots(c: Engine, roots: []u32) bool {
-    if c.input.audit == null {
-        panic("lost declaration audit")
-    }
+fn (body: ReadSet).contains_roots(roots: []u32) bool {
     for v in roots {
-        if !r.body.contains(c.input.audit.keys.common, v) {
+        if !body.contains(v) {
             return false
         }
     }
@@ -362,11 +357,7 @@ fn (r: mut ReadScope)->remember(kind: EngineReadKind, idx: usize) {
 
 // zig: result_hashes.zig:Scope.info
 fn (r: mut ReadScope)->info(c: mut Engine, idx: usize) bool!BodyError {
-    if (
-        idx < r.n_types
-        && c.input.audit != null
-        && r.body.contains(c.input.audit.keys.common, u32(idx))
-    ) {
+    if idx < r.n_types && r.body.contains(u32(idx)) {
         return true
     }
     if r.scope_proved(EngineReadKind.Info, idx) {
@@ -501,6 +492,7 @@ fn (a: mut DeclarationAudit)->end_scope(changed: bool) {
     if r == null {
         return
     }
+    a.closures.spare->push(own r.body.reached)
     let probe: BodyProbe = a.keys->subject_probe(r.test_, r.slot)
     let name: String
     match r.first_kind {

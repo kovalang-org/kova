@@ -18,14 +18,80 @@ test "a common dependency expands only when reached from roots" {
         ..
     }
     let roots: [_]u32 = [63, 63]
-    var body = ReadSet.from_roots(roots, graph)
-    testing::expect(body.contains(common, 3) && !body.contains(common, 64))
-    body->expand(roots, graph)
+    var memo = ReadClosures{ .. }
+    var body: ReadSet = memo->from_roots(roots, graph, common)
+    testing::expect(body.contains(3) && !body.contains(64))
+    memo->expand(mut body, roots, graph)
     let reference: Set<u32> = eager_set(common, roots, graph)
-    testing::expect(body.expanded && !body.contains(common, 128))
+    testing::expect(body.expanded && !body.contains(128))
     for v in 0..<65 {
-        testing::expect(body.contains(common, u32(v)) == reference.contains(u32(v)))
+        testing::expect(body.contains(u32(v)) == reference.contains(u32(v)))
     }
     testing::expect(!reference.contains(4))
     testing::expect(eager_set(common, [], graph).len() == 2)
+}
+
+test "nested reads keep their own misses and a new audit replaces the graph" {
+    var input = BodyInput.new(TypeStore.new(null))
+    var c: Engine = input->take_table()
+    for grown in [false, true] {
+        var graph: FingerprintGraph = cycle_graph(false)
+        graph.edges[2]->append([64]u32.filled(5))
+        if grown {
+            for _ in 8..<65 {
+                graph.fp->push([16]u8.filled(0))
+                graph.edges->push(List<u32>.new())
+            }
+            graph.constants.end = 65
+            graph.edges[5][1] = 64
+        }
+        var keys = FingerprintKeys.init(own graph, [32]u8.filled(1), 0)
+        keys.common->add(2)
+        keys.bodies->push(BodyProbe{ key: [32]u8.filled(2), roots: List<u32>.from([7]), .. })
+        c.input->install_audit(own keys, ReadSampling{ .. }, false, true)
+        c->watch_phase(false, 1, "outer")
+        // Constant zero moves out of the closure when vertex 64 takes its place.
+        try c->engine_reads_note(EngineReadKind.Constant, 0)
+        c->watch_phase(false, 0, "inner")
+        for i in [usize(1), 0, 1] {
+            try c->engine_reads_note(EngineReadKind.Constant, i)
+        }
+        c->end_phase(false)
+        try c->engine_reads_note(EngineReadKind.Constant, 0)
+        if grown {
+            try c->engine_reads_note(EngineReadKind.Constant, 58)
+        }
+        c->end_phase(false)
+        if c.input.audit == null {
+            panic("missing audit")
+        }
+        let inner: ReadOutcome = c.input.audit.later[0]
+        let outer: ReadOutcome = c.input.audit.later[1]
+        testing::expect(inner.count == 3 && inner.missed == 3 && inner.first_index == 1)
+        testing::expect(outer.count == 2 + u64(grown) && outer.missed == 2 * u64(grown))
+        testing::expect((outer.first_index == 0) == grown)
+    }
+}
+
+test "shared cuts cover only reachable vertices across scopes and graph generations" {
+    let common = Set<u32>.from([2])
+    for linked in [true, false] {
+        var graph: FingerprintGraph = cycle_graph(false)
+        graph.edges[2]->append([64]u32.filled(5))
+        if !linked {
+            graph.edges[5]->clear()
+        }
+        var memo = ReadClosures{ .. }
+        for v in [u32(7), 4, 2, 7] {
+            let roots: [_]u32 = [v, v]
+            var body: ReadSet = memo->from_roots(roots, graph, common)
+            testing::expect(!body.contains(6))
+            memo->expand(mut body, roots, graph)
+            let reference: Set<u32> = eager_set(common, roots, graph)
+            for i in 0..<graph.fp.len() {
+                testing::expect(body.contains(u32(i)) == reference.contains(u32(i)))
+            }
+            memo.spare->push(own body.reached)
+        }
+    }
 }
