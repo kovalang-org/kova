@@ -1647,6 +1647,8 @@ class FastCheckout(unittest.TestCase):
         self.write('compiler/src/parser/expr.kova')
         self.write('compiler/src/add.kova')
         self.write('lib/std/API.txt')
+        self.write('lib/runtime/object.c')
+        self.write('docs/guide.md')
         self.git('add', '-A')
         self.git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'sources')
         self.commands = {}
@@ -1677,7 +1679,9 @@ class FastCheckout(unittest.TestCase):
         self.dev.chmod(0o755)
         self.write(out / 'compiler.txt', source)
         self.write(out / 'builder.txt', 'builder: seed')
-        self.index = self.write(out / 'reference/bin/kova-runtime/x86_64-linux-musl/runtime-dev.idx', 'a' * 40)
+        self.index = self.write(out / 'reference/bin/kova-runtime/x86_64-linux-musl/runtime-dev.idx', 'KOVARIX\x03' + 'a' * 32)
+        for name in t.verify_switch.STD_ASSETS:
+            self.write(out / 'reference/bin/kova-runtime' / name, 'asset')
         t.verify_switch.bind_std(out / 'reference/bin/kova-runtime', t.verify_switch.std_inputs(root))
         self.dev.with_name('kova-runtime').symlink_to(out / 'reference/bin/kova-runtime')
         self.runtime = t.verify_switch.runtime(root, out / 'reference')
@@ -1697,7 +1701,7 @@ class FastCheckout(unittest.TestCase):
         if name in t.NATIVE_STEPS:
             if str(self.target) in argv:
                 self.assertTrue(self.target.samefile(self.dev))
-                self.assertTrue(self.target.with_name('kova-runtime').samefile(self.root / 'zig-out/bin/kova-runtime'))
+                self.assertFalse(self.target.with_name('kova-runtime').samefile(self.root / 'zig-out/bin/kova-runtime'))
                 self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '62' * 32)
             else:
                 self.assertLessEqual(self.runtime.items(), env.items())
@@ -2193,6 +2197,8 @@ class GateSummary(unittest.TestCase):
                 raise subprocess.CalledProcessError(code, ['install'])
             target = prefix / 'bin/kova-runtime/x86_64-linux-musl'
             target.mkdir(parents=True)
+            for name in t.verify_switch.STD_ASSETS:
+                (target.parent / name).write_bytes(b'asset')
             (target / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + bytes(32))
 
         def run(cwd, *args, **kwargs):
@@ -2223,6 +2229,10 @@ class GateSummary(unittest.TestCase):
                   patch.dict('os.environ', KOVA_SELFHOST_CHECKER=''),
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
                 (root / 'compiler').mkdir()
+                for name in ('lib/std/main.kova', 'lib/runtime/object.c', 'docs/guide.md'):
+                    path = root / name
+                    path.parent.mkdir(parents=True)
+                    path.write_text('source')
                 if broken != 'reader':
                     (root / 'vendor').symlink_to(t.ROOT / 'vendor')
                 status = execute(root, config, diff, 'c' * 40)

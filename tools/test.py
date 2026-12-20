@@ -1587,7 +1587,6 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
             # executable a second path for the complete target and probe install.
             target_binary.parent.mkdir(parents=True)
             target_binary.hardlink_to(binary)
-            target_binary.with_name('kova-runtime').symlink_to(ROOT / 'zig-out/bin/kova-runtime')
             batch.link_reference_tools(target_binary, ROOT / 'zig-out')
             if not any(step.name == 'build' for step in steps) or any('build' not in step.after for step in cross):
                 raise ValueError('target compiler requires a completed target install')
@@ -1624,6 +1623,8 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
                         continue
                     rows[step.name] = row
                     if bootstrap and cross and step.name == 'build' and row.ok:
+                        shared_build.materialize(ROOT / 'zig-out/bin/kova-runtime',
+                                                 target_binary.with_name('kova-runtime'), ROOT)
                         target_env = target_runtime(out / 'target', env['KOVA_SELFHOST_RUNTIME_ID'])
                         target_digest = verify_switch.assets(target_binary)
                         for consumer in cross:

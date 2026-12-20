@@ -56,6 +56,7 @@ def capture(source, proof):
         env.pop('LIBRARY_PATH')
         env.update(deps)
         if driver:
+            env.pop('KOVA_SELFHOST_STD_SOURCE')
             env.update(verify_switch.runtime(root, reference), KOVA=str(driver))
         return env
 

@@ -1564,7 +1564,7 @@ fn installed_std(fresh: bool, io: std::Io) ?checker::Prefix {
     if env::get("KOVA_INTERNAL_NO_STD_PREFIX_IMAGE", io) != null {
         return null
     }
-    let dir: ?String = env::get("KOVA_SELFHOST_STD_SOURCE", io)
+    let dir: ?String = std_assets::source_dir(io)
     if dir == null {
         return null
     }
@@ -1606,6 +1606,7 @@ fn installed_std(fresh: bool, io: std::Io) ?checker::Prefix {
     var library: checker::Prefix = own opened
     library.source_digest = inputs.digest
     library.pack_stamps = std_assets::PackStamps.of(inputs.build, machine)
+    library.written_digest = inputs.written
     return library
 }
 
@@ -1613,11 +1614,21 @@ struct StdInputs {
     digest: store::Key,
     build: store::Key,
     paths: List<String>,
+    written: ?store::Key = null,
 }
 
 // std.inputs is written once with the install: build ID, then the key of
 // the sorted relative names and bytes (including C sources and headers).
 fn std_inputs(assets: String, dir: String, fresh: bool, io: std::Io) ?StdInputs!std::IoError {
+    if std_assets::snapshot_pin(io) != null {
+        let inv: std_assets::Inventory = try std_assets::inventory(assets, io)
+        return StdInputs{
+            digest: inv.digest,
+            build: inv.build,
+            paths: inv.paths(),
+            written: inv.written,
+        }
+    }
     var input = try fs::FileReader.open("${assets}/std.inputs", io)
     let record: String = try input->read_all(64, io)
     if record.len() != 64 {
@@ -1636,7 +1647,7 @@ fn std_inputs(assets: String, dir: String, fresh: bool, io: std::Io) ?StdInputs!
     }
     let cached: ?store::Key = memo_read(before.key, io)
     if cached != null && cached == record.bytes()[32..] {
-        return StdInputs{ digest: cached, build: build, paths: own before.paths }
+        return StdInputs{ digest: cached, build: build, paths: own before.paths, .. }
     }
     let digest: store::Key = try std_contents(build, dir, before.paths, before.stamps, io)
     if digest != record.bytes()[32..] {
@@ -1647,13 +1658,13 @@ fn std_inputs(assets: String, dir: String, fresh: bool, io: std::Io) ?StdInputs!
         return null
     }
     store::memo_write(before.key, digest, io)
-    return StdInputs{ digest: digest, build: build, paths: own before.paths }
+    return StdInputs{ digest: digest, build: build, paths: own before.paths, .. }
 }
 
 fn std_tree(build: store::Key, dir: String, io: std::Io) StdInputs!std::IoError {
-    let paths: List<String> = try std_source_paths(dir, io)
+    let paths: List<String> = try live_std_paths(dir, io)
     let digest: store::Key = try std_contents(build, dir, paths, null, io)
-    return StdInputs{ digest: digest, build: build, paths: own paths }
+    return StdInputs{ digest: digest, build: build, paths: own paths, .. }
 }
 
 // A pair of identical walks alone cannot prove which files supplied the
@@ -1682,6 +1693,18 @@ fn std_contents(
 }
 
 fn std_source_paths(dir: String, io: std::Io) List<String>!std::IoError {
+    if std_assets::snapshot_pin(io) != null {
+        let assets: ?String = std_assets::installed_dir(io)
+        if assets == null {
+            return std::IoError.NotFound
+        }
+        let inv: std_assets::Inventory = try std_assets::inventory(assets, io)
+        return inv.paths()
+    }
+    return try live_std_paths(dir, io)
+}
+
+fn live_std_paths(dir: String, io: std::Io) List<String>!std::IoError {
     var walk = try fs::Walk.open(dir, io)
     var paths = List<String>.new()
     for {

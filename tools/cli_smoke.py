@@ -133,6 +133,29 @@ def packed_replay(kova, work, env):
     pack.write_bytes(original)
     source = work / 'answer.kova'
     options = dict(env, XDG_CACHE_HOME=str(work / 'cache'), KOVA_INTERNAL_CACHE_STATS='1')
+    if 'KOVA_SELFHOST_STD_SNAPSHOT' in env and 'KOVA_SELFHOST_STD_SOURCE' not in env:
+        # A launch cannot splice the private copy into the pinned generation,
+        # even though its runtime ID and all of its asset bytes match.
+        source.write_text('fn main() {}\n')
+        foreign = dict(options, KOVA_SELFHOST_RUNTIME_BIN=str(work),
+                       KOVA_SELFHOST_STD_PREFIX=str(runtime / 'std-prefix.image'))
+        result = subprocess.run([compiler, 'check', source], env=foreign, capture_output=True, timeout=30)
+        assert result.returncode == 1 and b'mixed standard library installation' in result.stderr, result
+        # Restore the pinned pack, but substitute just one hosted library.
+        pack.unlink()
+        pack.symlink_to(assets / pack.name)
+        target = next(assets.glob('libkova-runtime-dev*'))
+        staged = runtime / target.name
+        staged.unlink()
+        shutil.copy2(target, staged)
+        result = subprocess.run([compiler, 'check', source], env=foreign, capture_output=True, timeout=30)
+        assert result.returncode == 1 and b'mixed standard library installation' in result.stderr, result
+        staged.unlink()
+        staged.symlink_to(target)
+        pack.unlink()
+        pack.write_bytes(original)
+        # Editing the pack in place is only supported in mutable mode.
+        options['KOVA_SELFHOST_STD_SOURCE'] = str(assets / 'snapshot/lib/std')
 
     def build(value, verify=False, cache=True):
         source.write_text(f'''import std
@@ -263,7 +286,7 @@ def acceptance(kova, work):
         scratch = work / 'acceptance'
         scratch.mkdir()
         suite = native_accept.Acceptance(scratch, kova, tracer, native_accept.executable('readelf'), ())
-        suite.action(source, 'test', tests=tests, std_source=os.environ.get('KOVA_SELFHOST_STD_SOURCE'))
+        suite.action(source, 'test', tests=tests, std_source=os.environ.get('KOVA_SELFHOST_STD_SOURCE', str(ROOT / 'lib/std')))
         assert suite.verdicts == ['pass'], suite.verdicts
     else:
         tested = core_check.run_kova([kova, 'test', source], cwd=work, capture_output=True, timeout=30)

@@ -6,6 +6,7 @@ import std::json
 import std::math
 import std::path
 import std::serde
+import kova_selfhost::std_assets
 import kova_selfhost::ast
 import kova_selfhost::c_build
 import kova_selfhost::checker
@@ -28,17 +29,30 @@ pub struct DocAssets {
 // zig: build.zig:docTopicsModule
 fn DocAssets.load(std_dir: String, io: std::Io) DocAssets!std::IoError {
     let dir: String = package::join(std_dir, "../../docs")
-    let entries: ?List<fs::DirEntry> = try fs::readdir(dir, io)
-    if entries == null {
-        return std::IoError.NotFound
-    }
     var names = List<String>.new()
-    for entry in entries {
-        if entry.kind == fs::Kind.File && entry.name.ends_with(".md") {
-            names->push(entry.name.clone())
+    let assets: ?String = std_assets::installed_dir(io)
+    if (
+        std_assets::snapshot_pin(io) != null
+        && assets != null
+        && std_dir == std_assets::source_dir(io)
+    ) {
+        let inv: std_assets::Inventory = try std_assets::inventory(assets, io)
+        try std_assets::Inputs.Docs.verify(io)
+        for name in inv.guides.split("\n") {
+            names->push(name.clone())
         }
+    } else {
+        let entries: ?List<fs::DirEntry> = try fs::readdir(dir, io)
+        if entries == null {
+            return std::IoError.NotFound
+        }
+        for entry in entries {
+            if entry.kind == fs::Kind.File && entry.name.ends_with(".md") {
+                names->push(entry.name.clone())
+            }
+        }
+        sort_strings(mut names)
     }
-    sort_strings(mut names)
     var guides = List<RawDoc>.new()
     for name in names {
         let text: String = try package::read_file(package::join(dir, name), io)
@@ -467,7 +481,26 @@ fn (assets: DocAssets).run_overview(out: mut String) u8!std::IoError {
 // zig: src/driver/doc.zig:loadStdEmbedded
 fn (assets: DocAssets).load_std_embedded(ws: mut DocWorkspace, io: std::Io) !std::IoError {
     var diags = diag::DiagnosticList.capturing_lines()
-    var files: List<package::File> = try package::std_files(assets.std_dir, mut diags, io)
+    var files = List<package::File>.new()
+    if std_assets::snapshot_pin(io) != null && assets.std_dir == std_assets::source_dir(io) {
+        try std_assets::Inputs.Library.verify(io)
+        let catalog = checker::StdFiles.of(try std_source_paths(assets.std_dir, io))
+        for file in catalog.all() {
+            let rel: String = file.name.trim_prefix("std/")
+            files->push(
+                package::File{
+                    path: rel.clone(),
+                    read: rel.clone(),
+                    module: file.module.clone(),
+                    root: false,
+                    package: 0,
+                    ..
+                },
+            )
+        }
+    } else {
+        files = try package::std_files(assets.std_dir, mut diags, io)
+    }
     // Embedded names include the std directory; disk reads stay relative to it.
     for f in mut files {
         f.path = "std/${f.path}"

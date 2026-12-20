@@ -35,7 +35,7 @@ python3 -B tools/gate/verify_switch.py "$(git rev-parse HEAD)" --bootstrap-only 
 "$KOVA" check compiler
 ```
 
-Keep the directory intact. `dev/bin/kova` runs with `reference/bin/kova-runtime` and the matching checkout's `lib/std`; the environment file sets their paths and the runtime identity. Use a new directory after changing sources. Run tests in a fresh shell. `zig build` still builds the reference, not the development compiler. To recover, use `reference/bin/kova` directly or rebuild it with `zig build install cases-runner -Doptimize=ReleaseFast` in a clean checkout. Repair `compiler/` and bootstrap again. A reference-only pass does not verify the repair.
+Keep the directory intact. `dev/bin/kova` runs with `reference/bin/kova-runtime` and its verified std snapshot; the environment file pins that installation and its runtime identity. Set `KOVA_SELFHOST_STD_SOURCE` only for a live source override. Use a new directory after changing sources. Run tests in a fresh shell. `zig build` still builds the reference, not the development compiler. To recover, use `reference/bin/kova` directly or rebuild it with `zig build install cases-runner -Doptimize=ReleaseFast` in a clean checkout. Repair `compiler/` and bootstrap again. A reference-only pass does not verify the repair.
 
 ### Relocatable development seed (Linux x86-64)
 

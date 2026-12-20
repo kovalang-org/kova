@@ -1755,6 +1755,7 @@ def package_commands(g, lane, reference, rebuilt):
     g.record_compiler(lane, runner)
     step = g.run(lane, 'commands', [
         'env', '-u', 'KOVA_SELFHOST_RUNTIME_BIN', '-u', 'KOVA_SELFHOST_RUNTIME_ID',
+        f'KOVA_SELFHOST_STD_SOURCE={g.env.get("KOVA_SELFHOST_STD_SOURCE", g.root / "lib/std")}',
         sys.executable, '-B', g.root / 'tools/selfhost/cases_runner.py', reference, rebuilt, '--runner', runner,
         '--candidate-commands=check', '--ratchet', '--no-crash', '--scratch', g.tmp,
     ], kind='cases', suite_cap=True, cpus=3)

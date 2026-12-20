@@ -14,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 PY = [sys.executable, '-B']
@@ -40,17 +41,27 @@ def run(root, *args, **kwargs):
 
 
 def std_inputs(root):
-    std = root / 'lib/std'
-    return [(os.fsencode(p.relative_to(std)), p.read_bytes())
-            for p in sorted(std.rglob('*'), key=os.fsencode) if p.is_file()]
+    """Capture all named source bytes before building any assets."""
+    inputs = {}
+    for directory in ('lib/std', 'lib/runtime', 'docs'):
+        files = {}
+        tree = root / directory
+        require(tree.is_dir() and not tree.is_symlink(), f'invalid snapshot directory: {tree}')
+        for path in sorted(tree.rglob('*'), key=os.fsencode):
+            require(not path.is_symlink(), f'unexpected snapshot symlink: {path}')
+            if not path.is_dir():
+                require(path.is_file(), f'invalid snapshot file: {path}')
+                files[os.fsencode(path.relative_to(tree))] = path.read_bytes()
+        inputs[directory] = files
+    return inputs
 
 
-def bind_std(assets, inputs):
+def binding(assets, inputs):
     """Bind the producer's build ID to the external sources once, at install time."""
     builds = set()
     for index in assets.glob('*/runtime-*.idx'):
         with index.open('rb') as stream:
-            stream.seek(8)
+            require(stream.read(8) == b'KOVARIX\x03', f'invalid runtime index: {index}')
             builds.add(stream.read(32))
     require(len(builds) == 1, 'missing or inconsistent runtime build identities')
     build = builds.pop()
@@ -64,10 +75,100 @@ def bind_std(assets, inputs):
 
     for field in (b'kova store/v2', build, b'std inputs', b'1'):
         add(field)
-    for name, data in inputs:
+    for name, data in inputs['lib/std'].items():
         add(name)
         add(data)
-    (assets / 'std.inputs').write_bytes(build + digest.digest())
+    return build + digest.digest()
+
+
+STD_ASSETS = ('std-prefix.image', 'std-written.pack', 'std-hosted.pack')
+
+
+def inventory(assets, inputs, record):
+    # Names are byte-sorted relative paths, not absolute install locations.
+    names = inputs['lib/std']
+    require(names and all(b'\n' not in n for n in names), 'invalid std inventory')
+    guides = [name for name in inputs['docs'] if name.endswith(b'.md') and b'/' not in name]
+    require(guides and all(b'\n' not in n for n in guides), 'invalid documentation inventory')
+    hashes = b''.join(bytes.fromhex(digest(assets / name)) for name in STD_ASSETS)
+    return b'KOVASTD1' + record + hashes + b'\n'.join(names) + b'\n\n' + b'\n'.join(guides)
+
+
+def runtime_files(assets):
+    for path in sorted(assets.rglob('*')):
+        name = path.relative_to(assets)
+        if name.parts[0] == 'snapshot' or name.name in (*STD_ASSETS, 'std.inputs', 'commit'):
+            continue
+        require(not path.is_symlink(), f'unexpected runtime symlink: {path}')
+        if path.is_file():
+            yield name.as_posix()
+
+
+def runtime_manifest(assets):
+    return ''.join(f'{digest(assets / name)} {name}\n' for name in runtime_files(assets))
+
+
+def pin_files(assets, snapshot, inputs):
+    # Local inode identities change when a verified distribution is unpacked.
+    # Keep source pins separate: only source consumers need to open them.
+    sources = [f'{directory}/{os.fsdecode(name)}' for directory, files in inputs.items() for name in files]
+    binaries, headers = [], []
+    for name in runtime_files(assets):
+        (headers if name.startswith('include/') else binaries).append(name)
+    for filename, root, names in [('sources', snapshot, sources), ('runtime', assets, binaries),
+                                  ('headers', assets, headers)]:
+        rows = [f'{file_pin(root / name)} {name}' for name in names]
+        with (snapshot / filename).open('x') as f:
+            f.write('\n'.join(rows))
+    with (snapshot / 'seal').open('x') as f:
+        f.write(seal(assets, snapshot))
+
+
+def seal(assets, snapshot):
+    files = [snapshot / name for name in ('inventory', 'runtime', 'sources', 'headers')]
+    files.extend(assets / name for name in ('std.inputs', *STD_ASSETS))
+    return ','.join(map(file_pin, files))
+
+
+def verify_snapshot(assets, snapshot, inputs, record):
+    require((snapshot / 'manifest').read_text() == runtime_manifest(assets), 'installed runtime mismatch')
+    require(std_inputs(snapshot) == inputs, 'installed std source mismatch')
+    require((snapshot / 'inventory').read_bytes() == inventory(assets, inputs, record),
+            'installed std inventory mismatch')
+    require((assets / 'std.inputs').read_bytes() == record, 'installed std binding mismatch')
+    for name in STD_ASSETS:
+        require((assets / name).stat().st_size > 0, f'missing std asset: {name}')
+
+
+def bind_std(assets, inputs, *, portable=False):
+    # The runtime is private until publication. Never update a published
+    # generation in place, even if the new build has the same runtime ID.
+    dest = assets / 'snapshot'
+    require(not dest.exists(), 'std already published')
+    record = binding(assets, inputs)
+    with tempfile.TemporaryDirectory(dir=assets.parent) as tmp:
+        stage = Path(tmp) / 'snapshot'
+        for directory, files in inputs.items():
+            for name, data in files.items():
+                path = stage / directory / os.fsdecode(name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+                path.chmod(0o444)
+        (stage / 'inventory').write_bytes(inventory(assets, inputs, record))
+        (stage / 'inventory').chmod(0o444)
+        with (assets / 'std.inputs').open('xb') as f:
+            f.write(record)
+        (stage / 'manifest').write_text(runtime_manifest(assets))
+        if not portable:
+            pin_files(assets, stage, inputs)
+        verify_snapshot(assets, stage, inputs, record)
+        stage.rename(dest)
+
+
+def file_pin(path):
+    st = path.stat()
+    seconds, nanos = divmod(st.st_ctime_ns, 1_000_000_000)
+    return f'{st.st_dev}:{st.st_ino}:{st.st_size}:{seconds}:{nanos}'
 
 
 def reference_build(*, portable=False):
@@ -86,13 +187,16 @@ def assets(binary):
 
 
 def runtime(root, prefix):
-    bin_dir = prefix / 'bin'
+    bin_dir = (prefix / 'bin').resolve(strict=True)
     assets = bin_dir / 'kova-runtime'
+    require(not assets.is_symlink(), 'expected a concrete runtime generation')
     record = (assets / 'std.inputs').read_bytes()
     require(len(record) == 64, 'invalid std input record')
     identity = record[:32]
+    pins = (assets / 'snapshot/seal').read_text()
+    require(pins == seal(assets, assets / 'snapshot'), 'changed runtime installation')
     return dict(KOVA_SELFHOST_RUNTIME_BIN=str(bin_dir), KOVA_SELFHOST_RUNTIME_ID=identity.hex(),
-                KOVA_SELFHOST_STD_PREFIX=str(assets / 'std-prefix.image'), KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std'))
+                KOVA_SELFHOST_STD_PREFIX=str(assets / 'std-prefix.image'), KOVA_SELFHOST_STD_SNAPSHOT=pins)
 
 
 class BootstrapFailure(ValueError):
@@ -100,12 +204,13 @@ class BootstrapFailure(ValueError):
 
 
 def install_reference(root, prefix, *, portable=False, queue=(), environment=None):
+    require(not (prefix / 'bin/kova-runtime').exists(), 'runtime already published')
     snapshot = std_inputs(root)
     run(root, *PY, 'tools/shared_build.py', '--into', prefix, *queue,
         *reference_build(portable=portable), env=zig_environment(environment or os.environ))
     print('reference', digest(prefix / 'bin/kova'), flush=True)
     require(snapshot == std_inputs(root), 'std changed during install')
-    bind_std(prefix / 'bin/kova-runtime', snapshot)
+    bind_std(prefix / 'bin/kova-runtime', snapshot, portable=portable)
 
 
 def export_install(out, dest, sha):
@@ -123,11 +228,15 @@ def import_install(root, dest, sha):
     require((prefix / 'source').read_text() == sha, 'wrong reference commit')
     builder = (dest / 'builder.txt').read_text().strip()
     require(builder.endswith(' C=' + digest(binary)), 'wrong development compiler')
-    binary.with_name('kova-runtime').symlink_to(prefix / 'bin/kova-runtime')
+    assets = prefix / 'bin/kova-runtime'
+    inputs = std_inputs(root)
+    verify_snapshot(assets, assets / 'snapshot', inputs, binding(assets, inputs))
+    pin_files(assets, assets / 'snapshot', inputs)
+    binary.with_name('kova-runtime').symlink_to(assets)
     return binary, runtime(root, prefix)
 
 
-def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portable=False,
+def bootstrap(root, out, source, *, mode, compare=False, queue_log=None,
               compiler_mode='development'):
     """Keep all inputs fixed across the system-linked development builds."""
     require(mode in ('fast', 'main', 'hosted', 'reference'), f'unknown bootstrap mode: {mode}')
@@ -208,7 +317,7 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portabl
         require(snapshot == std_inputs(root), 'std changed during install')
         bind_std(prefix / 'bin/kova-runtime', snapshot)
     else:
-        install_reference(root, prefix, portable=portable, queue=queue('build'), environment=environment)
+        install_reference(root, prefix, queue=queue('build'), environment=environment)
     inputs = runtime(root, prefix)
     if mode in ('main', 'hosted'):
         env = dict(inputs, **deps, PATH=f'{out}/work:/usr/bin', LC_ALL='C')
@@ -371,7 +480,9 @@ def write_environment(out, binary, runtime_env):
     if env.pop('PATH', None):
         search.append(shlex.quote(str(Path(os.environ['KOVA_TOOL_LINKER_DIR']).absolute())))
     exports = ''.join(f'export {k}={shlex.quote(v)}\n' for k, v in env.items())
-    (out / 'env.sh').write_text(exports + 'export PATH=' + ':'.join(search) + ':"$PATH"\n')
+    staged = out / 'env.sh.new'
+    staged.write_text('unset KOVA_SELFHOST_STD_SOURCE\n' + exports + 'export PATH=' + ':'.join(search) + ':"$PATH"\n')
+    staged.replace(out / 'env.sh')
 
 
 def main():

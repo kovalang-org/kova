@@ -5,7 +5,8 @@ set -eu
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 test -s "$KOVA_SELFHOST_STD_PREFIX"
-cp -R "$KOVA_SELFHOST_STD_SOURCE" "$work/std"
+cp -R "${KOVA_SELFHOST_STD_SOURCE:-${KOVA_SELFHOST_STD_PREFIX%/*}/snapshot/lib/std}" "$work/std"
+chmod -R u+w "$work/std"
 export KOVA_SELFHOST_STD_SOURCE="$work/std"
 cp tests/cases/tooling/dev_std_panic_lines/main.kova "$work/main.kova"
 if ! "$KOVA" check "$work/main.kova" 2>"$work/clean" || test -s "$work/clean"; then

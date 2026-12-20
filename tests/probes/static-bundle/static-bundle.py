@@ -15,6 +15,10 @@ copy_bin = scratch / 'copy'
 shutil.copytree(kova.parent / bundle, copy_bin / bundle)
 # Keep the install's source binding so a restored index is eligible again.
 binding = kova.parent / 'kova-runtime/std.inputs'
+copy_env = os.environ.copy()
+if 'KOVA_SELFHOST_STD_SNAPSHOT' in copy_env:
+    # The deliberately incomplete copy exercises a mutable sibling bundle.
+    copy_env['KOVA_SELFHOST_STD_SOURCE'] = str(binding.parent / 'snapshot/lib/std')
 if binding.is_file():
     shutil.copy2(binding, copy_bin / 'kova-runtime')
 copy_kova = copy_bin / kova.name
@@ -34,9 +38,10 @@ product = out / package.name
 
 
 def build(compiler, *flags):
+    env = dict(copy_env if compiler == copy_kova else os.environ, CC='/dev/null',
+               XDG_CACHE_HOME=str(scratch / 'cache'), KOVA_CACHE_MIB='5120')
     return subprocess.run([compiler, 'build', '--out-dir=.', *flags, source], cwd=out,
-                          env=dict(os.environ, CC='/dev/null', XDG_CACHE_HOME=str(scratch / 'cache'),
-                                   KOVA_CACHE_MIB='5120'), capture_output=True, timeout=30)
+                          env=env, capture_output=True, timeout=30)
 
 
 def closures():
@@ -141,7 +146,7 @@ test "needs an executable on disk" (io: std::Io) {
     testing::expect(file.ends_with("/tests"))
 }
 ''')
-result = subprocess.run([copy_kova, 'test', written_test], cwd=out, capture_output=True, timeout=30)
+result = subprocess.run([copy_kova, 'test', written_test], cwd=out, env=copy_env, capture_output=True, timeout=30)
 assert (result.returncode, result.stdout) == (125, b''), result
 assert b'native test blocked: the installed static runtime bundle is missing' in result.stderr, result
 

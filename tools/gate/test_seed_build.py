@@ -56,6 +56,10 @@ class NativeBuild(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         (self.root / 'compiler').mkdir()
+        for name in ('lib/std/main.kova', 'lib/runtime/object.c', 'docs/guide.md'):
+            path = self.root / name
+            path.parent.mkdir(parents=True)
+            path.write_text('original')
         (self.root / 'vendor').symlink_to(verify_switch.ROOT / 'vendor')
         self.input = self.root / 'compiler/new.kova'
         self.input.write_text('original')
@@ -90,6 +94,7 @@ class NativeBuild(unittest.TestCase):
             (prefix / seed.MUSL).mkdir(parents=True)
             (prefix / seed.MUSL / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + b'x' * 32)
             (prefix / 'bin/kova').write_text('reference')
+            self.assets(prefix / seed.ASSETS)
         elif '--internal-finish-compiler' in args:
             self.assertEqual(args[-3].read_text(), 'unfilled')
             args[-1].write_text(self.product)
@@ -108,17 +113,53 @@ class NativeBuild(unittest.TestCase):
     def request(self, name, mode='fast', **options):
         return verify_switch.bootstrap(self.root, self.root / name, 'source', mode=mode, **options)
 
+    def assets(self, assets):
+        for name in verify_switch.STD_ASSETS:
+            (assets / name).write_bytes(b'generated')
+
     def install(self, root, prefix, binary, metadata, env, queue, environment):
         self.assertEqual(binary.read_text(), self.product)
         self.assertEqual(env['KOVA'], str(self.builder / 'bin/kova'))
         (prefix / seed.MUSL).mkdir(parents=True)
         (prefix / seed.MUSL / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + b'y' * 32)
+        self.assets(prefix / seed.ASSETS)
 
     def test_fast_bootstrap_uses_the_current_compiler_for_std_without_a_reference(self):
         binary, env = self.request('local')
         self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '79' * 32)
         self.assertFalse((self.root / 'local/reference/bin/kova').exists())
         self.assertTrue((binary.with_name('kova-runtime') / 'std.inputs').is_file())
+
+    def test_publication_is_independent_of_checkout_and_refuses_a_mixed_copy(self):
+        binary, env = self.request('local')
+        self.assertNotIn('KOVA_SELFHOST_STD_SOURCE', env)
+        assets = binary.with_name('kova-runtime')
+        snapshot = assets / 'snapshot'
+        source = self.root / 'lib/std/main.kova'
+        original = verify_switch.std_inputs(self.root)
+        source.write_text('modified')
+        self.assertEqual(verify_switch.std_inputs(snapshot), original)
+        self.assertEqual(verify_switch.runtime(self.root, self.root / 'local/reference'), env)
+        with self.assertRaisesRegex(ValueError, 'already published'):
+            verify_switch.bind_std(assets, original)
+        current = self.root / 'current'
+        current.symlink_to(self.root / 'local/reference')
+        self.assertEqual(verify_switch.runtime(self.root, current), env)
+        with self.assertRaisesRegex(ValueError, 'already published'):
+            verify_switch.install_reference(self.root, current)
+        for name in verify_switch.STD_ASSETS:
+            asset = assets / name
+            saved = asset.read_bytes()
+            asset.write_bytes(b'foreign')
+            with self.assertRaisesRegex(ValueError, 'changed runtime'):
+                verify_switch.runtime(self.root, current)
+            with self.assertRaisesRegex(ValueError, 'inventory mismatch'):
+                verify_switch.verify_snapshot(assets, snapshot, original, verify_switch.binding(assets, original))
+            asset.write_bytes(saved)
+        (snapshot / 'lib/std/main.kova').chmod(0o644)
+        (snapshot / 'lib/std/main.kova').write_text('modified')
+        with self.assertRaisesRegex(ValueError, 'source mismatch'):
+            verify_switch.verify_snapshot(assets, snapshot, original, verify_switch.binding(assets, original))
 
     def test_runtime_build_covers_each_local_tier_and_backend(self):
         runtime = native_assets.runtime
@@ -227,7 +268,10 @@ class NativeBuild(unittest.TestCase):
         producer, consumer = self.root / 'producer', self.root / 'consumer'
         runtime = self.root / 'zig-reference/bin/kova-runtime'
         runtime.mkdir(parents=True)
-        (runtime / 'std.inputs').write_bytes(b'x' * 64)
+        self.assets(runtime)
+        (runtime / 'target').mkdir()
+        (runtime / 'target/runtime-dev.idx').write_bytes(b'KOVARIX\x03' + b'x' * 32)
+        verify_switch.bind_std(runtime, verify_switch.std_inputs(self.root), portable=True)
         binary = producer / 'rebuild/bin/kova'
         binary.parent.mkdir(parents=True)
         binary.write_bytes(b'compiler')
@@ -241,6 +285,11 @@ class NativeBuild(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'reference commit'):
             verify_switch.import_install(self.root, consumer, 'commit')
         source.write_text('commit')
+        archive = runtime / 'target/libkova-std.a'
+        archive.write_bytes(b'foreign')
+        with self.assertRaisesRegex(ValueError, 'runtime mismatch'):
+            verify_switch.import_install(self.root, consumer, 'commit')
+        archive.unlink()
         moved, env = verify_switch.import_install(self.root, consumer, 'commit')
         self.assertEqual(moved.with_name('kova-runtime').resolve(strict=True), runtime)
         self.assertEqual(env['KOVA_SELFHOST_RUNTIME_BIN'], str(runtime.parent))
