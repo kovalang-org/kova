@@ -2076,8 +2076,10 @@ class FastSelection(FastCheckout):
                 self.assertIn(str(self.root / 'tools/selfhost/routing.py'), self.commands['compiler-tests'])
                 for lane in {'core', 'cli-smoke'}.intersection(extra):
                     argv = self.commands[lane]
-                    self.assertEqual(argv[argv.index('--llvm-oracle') + 1], 'zig-out/bin/kova')
-                    if lane == 'cli-smoke':
+                    if lane == 'core':
+                        self.assertEqual(argv[argv.index('--llvm-oracle') + 1], 'zig-out/bin/kova')
+                    else:
+                        self.assertNotIn('--llvm-oracle', argv)
                         self.assertEqual(argv[argv.index('--recorder') + 1], 'zig-out/bin/kova')
                 if 'selfhost' in extra:
                     self.assertIn(str(self.package / 'compiler-out/kova_format'), self.commands['selfhost'])

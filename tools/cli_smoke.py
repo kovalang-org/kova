@@ -14,7 +14,7 @@ from checked_bodies import describe, differences, read, read_all
 import core_check
 import core_graphs
 import target_cases
-from kova_output import build_output_flags, built_targets, replay_commands, test_report
+from kova_output import Summary, TestRow, build_output_flags, built_targets, replay_commands, test_report
 from no_core_dumps import no_core_dumps
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,7 +30,7 @@ def package(path, source):
     return path
 
 
-def core(kova, work):
+def scoped_failure(kova, work):
     source = package(work / 'fixture', '''import std
 
 enum Failure implements std::Error {
@@ -52,17 +52,27 @@ test "fails" {
 test "not selected" {}
 ''')
     check = core_check.Check(kova, work / 'core')
-    flags = ['--name=fails']
-    tested = core_check.run_kova([kova, 'test', *flags, source], cwd=work, env=check.env,
-                                 capture_output=True, timeout=30)
-    assert tested.returncode == 1 and not tested.stderr and len(replay_commands(tested.stdout)) == 1, tested
-    # The real development trace belongs to the failure body, before replay, not to the verdict.
-    report = test_report(tested.stdout)
-    assert report and len(report[1]) == 1, tested
-    row, = report[1]
-    assert '      error trace:' in row.details and any(' in middle (try)' in line for line in row.details), tested
-    check.test_agreement(source, work / 'oracle', tested, flags)
+    argv = [kova, 'test', '--name=fails', source]
+    print('CLI smoke:', *argv, flush=True)
+    tested = core_check.run_kova(argv, cwd=work, env=check.env, capture_output=True, timeout=30)
+    check_failure(tested)
     return tested
+
+
+def check_failure(tested):
+    # Only the scope path and replay command vary. test_report accepts replay
+    # only after the failure details, never between trace sites.
+    expected = TestRow('FAIL', 'src/smoke.test.kova', 'fails', (
+        '      an error left the test through the `try` at src/smoke.test.kova:16:5: Failure.Boom',
+        '      error trace:',
+        '        src/smoke.test.kova:8:12 in leaf (returned)',
+        '        src/smoke.test.kova:12:5 in middle (try)',
+        '        src/smoke.test.kova:16:5 in fails (try)',
+    ))
+    assert tested.returncode == 1 and tested.stderr == b'', tested
+    assert tested.stdout.startswith(b'FAIL  ') and len(replay_commands(tested.stdout)) == 1, tested
+    counts = Summary(total=1, passed=0, failed=1, cached=0, eligible=2)
+    assert test_report(tested.stdout) == (counts, [expected]), tested
 
 
 def measurement_layout(kova, work, env):
@@ -1478,12 +1488,12 @@ fn main() {
     assert sum(kind == 'inline-admission' and '"admitted"' in row for kind, _, row in tape) == 2, tape
 
 
-def main(kova, work, llvm_oracle, recorder):
+def main(kova, work, recorder):
     # Only these internal receipts still need the reference compiler.
     recordings = ((checked_bodies, work), (dump_cache_controls, work), (dump_test_cache, work),
                   (recorder_environment, work / 'recorder-env'), (core_graph_receipts, work / 'core-graphs'))
     names = ', '.join(check.__name__ for check, _ in recordings)
-    roles = f'CLI smoke: candidate={kova} LLVM oracle={llvm_oracle} recorder={recorder} ({names})'
+    roles = f'CLI smoke: candidate={kova} recorder={recorder} ({names})'
     print(roles, flush=True)
     no_core_dumps()
     work.mkdir()
@@ -1491,7 +1501,7 @@ def main(kova, work, llvm_oracle, recorder):
     env = dict(os.environ, XDG_CACHE_HOME=str(work / 'cache'), KOVA_TEST_FRESH='1')
     subprocess.run([sys.executable, '-B', ROOT / 'tools/difftest.py', kova,
                     '--seeds=0..0', '--output', work / 'difftest'], check=True, env=env, timeout=60)
-    tested = core(core_check.Compilers(kova, llvm_oracle), work)
+    tested = scoped_failure(kova, work)
     test_selection(kova, work, env)
     measurement_layout(kova, work, env)
     first_written_type(kova, work, env)
@@ -1523,8 +1533,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kova', type=Path)
     parser.add_argument('work', type=Path)
-    parser.add_argument('--llvm-oracle', type=Path, help='reference compiler for --internal-llvm-tests')
     parser.add_argument('--recorder', type=Path, help='reference compiler for internal receipts')
     args = parser.parse_args()
-    main(args.kova.resolve(), args.work.resolve(), (args.llvm_oracle or args.kova).resolve(),
-         (args.recorder or args.kova).resolve())
+    main(args.kova.resolve(), args.work.resolve(), (args.recorder or args.kova).resolve())

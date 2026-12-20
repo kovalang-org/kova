@@ -445,7 +445,7 @@ X86_LINUX = host_target() == 'linux-x86_64'
 # The steps that check what x86-64 Linux alone has: on another machine they don't run, and say why.
 X86_LINUX_STEPS = {
     'core': "x86-64 Linux's core route, against its LLVM oracle",
-    'cli-smoke': 'what the lanes read of the command line, through the core oracle',
+    'cli-smoke': 'what the lanes read of the command line, including internal recorder output',
     'heavy-queue': "heavy.sh, a shared x86-64 Linux host's queue",
     'python': "the tools' unit tests, written for the x86-64 Linux host most of the tools serve",
     'probes': "the native probes, x86-64 Linux's programs and expectations (`zig build native-probes` skips them "
@@ -1161,8 +1161,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         def current_api():
             return check_api(Path(dev), verify_switch.runtime(ROOT, scratch / 'bootstrap/reference'))
         add('api', extra['api'], run=current_api if dev else check_api)
-    llvm_oracle = ['--llvm-oracle', 'zig-out/bin/kova'] if dev else []
     if core_sections:
+        llvm_oracle = ['--llvm-oracle', 'zig-out/bin/kova'] if dev else []
         add('core', 'sections: ' + ', '.join(core_sections),
             [*heavy, sys.executable, '-B', 'tools/core_check.py', native, str(scratch / 'core'),
              *llvm_oracle,
@@ -1177,8 +1177,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if wants_cli:
         recorder = ['--recorder', 'zig-out/bin/kova'] if dev else []
         add('cli-smoke', extra.get('cli-smoke', '--only=cli-smoke'),
-            [*heavy, sys.executable, '-B', 'tools/cli_smoke.py', native, str(scratch / 'cli-smoke'),
-             *llvm_oracle, *recorder])
+            [*heavy, sys.executable, '-B', 'tools/cli_smoke.py', native, str(scratch / 'cli-smoke'), *recorder])
     if 'difftest' in extra or only == 'difftest':
         argv = ([sys.executable, '-B', 'tools/difftest.py', dev, '--seeds=0..127',
                  f'--output={scratch / "difftest/failures"}'] if dev else
