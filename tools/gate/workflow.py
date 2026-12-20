@@ -193,7 +193,7 @@ def setup(directory, *, archive=False):
         output('GITHUB_ENV', f'XDG_RUNTIME_DIR=/run/user/{uid}')
         output('GITHUB_ENV', f'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus')
 
-    from preflight import WORKER_EXTRA, native_only, shard_needs_zig
+    from preflight import WORKER_EXTRA, needs_zig, shard_needs_zig
 
     directory = Path(directory)
     if archive and host_target() in ('linux-x86_64', 'linux-arm64'):
@@ -209,12 +209,9 @@ def setup(directory, *, archive=False):
         from batch import development_roles
         if roles := development_roles(os.environ.get('TIER'), only):
             install_seed()
-            if native_only(dict(roles, only=only, shard=shard)):
+            if not needs_zig(dict(roles, only=only, shard=shard)):
                 output('GITHUB_OUTPUT', 'no_zig=true')
                 return install_go(directory) if only == 'tls-suites' else 0
-        elif os.environ.get('TIER') == 'full' and only in ('native-probes', 'facts-probes'):
-            # The static bundle probe rebuilds the compiler even on the reference tier.
-            install_seed()
     if extra := WORKER_EXTRA.get(shard):
         output('GITHUB_OUTPUT', f'extra={extra}')
     if not shard_needs_zig(shard):

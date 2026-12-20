@@ -380,7 +380,6 @@ LANE_PATHS = {
     'std-prefix-diff': RUNNER_CODE,
     'release-build': BUILD_CODE,
     'case-containment': r'(?:src/(?:cases(?:\.zig|/pool\.zig)|host/case_group\.zig)$|tools/(?:heavy\.sh|gate/check_containment\.py)$)',
-    'threaded-fixture': BUILD_CODE,
     'case-classes': RUNNER_CODE,
     **dict.fromkeys(('cases', 'cases-diagnostics', 'checking-heap', 'sanitized-runtime',
                      'written-static', 'release-compile'), RUNNER_CODE),
@@ -422,7 +421,7 @@ sys.path[:0] = [str(GATE), str(ROOT / 'tools')]
 from core_check import routed_sections  # noqa: E402
 from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, case_rows, check_rows, diagnostic_only, select, stage_cases  # noqa: E402
 from verdicts import (DIFFTEST, SUMMARY, UNITS, build as build_verdict, c_table as table_verdict,  # noqa: E402
-                      cases as case_verdict, completed, excerpt, require, target_skips)
+                      cases as case_verdict, completed, excerpt, probe_receipts, require, target_skips)
 import cread  # noqa: E402
 import verify_switch  # noqa: E402
 import native_assets  # noqa: E402
@@ -657,6 +656,7 @@ class Step:
     validate: object = None
     after: tuple = ()  # the steps that must pass before this one starts, where the plan has them
     env: dict | None = None  # added to the environment
+    threaded: bool = False
 
 
 # The steps that run the compiler or the case runner `build` installs: they start once `build` passed.
@@ -782,7 +782,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     def selected(name):
         return only == name or (only is None and name in extra)
 
-    def add(name, why, argv=None, run=None, cwd=ROOT, passing=(0,), prepare=None, validate=None, env=None, after=()):
+    def add(name, why, argv=None, run=None, cwd=ROOT, passing=(0,), prepare=None, validate=None, env=None, after=(), threaded=False):
         # Prerequisites are planned from the selected checks below.
         if (only in (None, name) or name in ('build', 'release-build', 'compiler-build')
                 or (only == 'cases' and not update and name == 'selfhost-units')
@@ -790,7 +790,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             # A host pass runs the installed runner.
             if name in AFTER_BUILD or name in HOST_PASSES or (dev and name in ('cases', 'probes')):
                 after = ('build', *after)
-            steps.append(Step(name, why, argv, run, cwd, passing, prepare, validate, after=after, env=env))
+            steps.append(Step(name, why, argv, run, cwd, passing, prepare, validate, after=after, env=env, threaded=threaded))
 
     def host_pass(name, why, case_pass, where, names, report, *flags, prepare=None):
         """The step `name`: `case_pass` of this machine's lane over `names` in `where`, judged by its ratchet."""
@@ -958,15 +958,12 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     runner = (health or (needs_pair and not release) or zig_check or
               (not python_check and (ordinary_cases or scoped_paths or targets)))
     host_compiler = not dev and (c_table or wants_fuzz or selected('api') or wants_std)
-    install = (runner or host_compiler or (reference and not release) or core_sections or wants_cli or seam
-               or probe_fixture)
+    install = (runner or host_compiler or (reference and not release) or core_sections or wants_cli or seam)
     tools = ['install'] if install else []
     if runner:
         tools.append('cases-runner')
     if c_table and not X86_LINUX:
         tools.append('c-table-fixture')
-    if probe_fixture:
-        tools.append('kova-threads')
     if tools:
         why = 'kova' + (' and the case runner' if runner else '') + ' for the checks below'
         if not install:
@@ -1195,10 +1192,12 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
              '--seeds', FAST_VALUE_SEEDS, '-j', str(FAST_VALUE_JOBS), '--kova', dev or str(ROOT / 'zig-out/bin/kova'),
              '--out', str(scratch / 'value-fuzz')], passing=(0, 2))
     if probes and dev:
+        timings = scratch / 'probes.tsv'
         add('probes', 'probes: ' + ', '.join(probes),
-            [*heavy, sys.executable, '-B', 'tests/probes/run.py', probe_compiler,
+            [*heavy, sys.executable, '-B', 'tests/probes/run.py', f'--timings={timings}', probe_compiler,
              *([shutil.which('zig') or 'zig'] if 'zig' in probe_tools else []),
-             '--filter=' + ','.join(probes), '--tier=full'])
+             '--filter=' + ','.join(probes), '--tier=full'], threaded=probe_fixture,
+            validate=partial(probe_receipts, timings=timings, names=[p.name for p in expanded]))
     elif probes and X86_LINUX:
         add('probes', 'probes: ' + ', '.join(probes),
             [*heavy, 'zig', 'build', 'native-probes', VERIFY, '-Dfilter=' + ','.join(probes), '--summary', 'line'])
@@ -1623,11 +1622,15 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
         head = commit('HEAD')
         identity = head if git('rev-parse', head + '^{tree}').strip() == source else f'tree:{source} (HEAD={head})'
         before = time.monotonic()
+        threaded = any(step.threaded for step in steps)
         binary, env = verify_switch.bootstrap(ROOT, out, identity, mode='fast', queue_log=queue_log,
-                                              compiler_mode=compiler_mode)
+                                              compiler_mode=compiler_mode, threaded=threaded)
         bootstrap_seconds = time.monotonic() - before
         expected = verify_switch.digest(binary)
         assets = verify_switch.assets(binary)
+        if threaded:
+            fixture_digest = verify_switch.threaded_digest(binary)
+            notes.append(f'threaded compiler: kova-threads sha256={fixture_digest} source={identity}')
 
         def check_runtime():
             if (not binary.with_name('kova-runtime').samefile(out / 'reference/bin/kova-runtime')
@@ -1643,6 +1646,8 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
             # executable a second path for the complete target and probe install.
             target_binary.parent.mkdir(parents=True)
             target_binary.hardlink_to(binary)
+            if any(step.threaded for step in cross):
+                target_binary.with_name('kova-threads').hardlink_to(binary.with_name('kova-threads'))
             target_env = verify_switch.cross_install(ROOT, out / 'reference', out / 'target', darwin)
             target_digest = verify_switch.assets(target_binary)
             notes.append(f'target runtime={target_env["KOVA_SELFHOST_RUNTIME_ID"]} assets={target_digest}')
@@ -1650,7 +1655,7 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
             raise ValueError('source changed during compiler bootstrap')
         # Don't expose stale fixtures from another selection in either install.
         build = next((step.argv for step in steps if step.name == 'build'), ())
-        for tool in ('cases-runner', 'c-table-fixture', 'kova-threads'):
+        for tool in ('cases-runner', 'c-table-fixture'):
             if tool in build:
                 name = 'cases' if tool == 'cases-runner' else tool
                 for compiler in ([binary, target_binary] if cross else [binary]):
@@ -1658,6 +1663,9 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
         for step in steps:
             if step.name in NATIVE_STEPS or step.name == 'command-ratchet':
                 step.env = (step.env or {}) | (target_env if step in cross else env)
+                if step.name == 'probes':
+                    step.env.update(KOVA_PROBE_RELEASE=str(target_binary if step in cross else binary), KOVA_PROBE_ZIG_SHA256='',
+                                    KOVA_PROBE_COMPILER=expected, KOVA_PROBE_THREADS=fixture_digest if threaded else '')
         notes.append((out / 'builder.txt').read_text().strip())
         notes.append((out / 'compiler.txt').read_text().strip() + f' runtime={env["KOVA_SELFHOST_RUNTIME_ID"]} assets={assets}')
     if SHARED_HOST:
@@ -1701,6 +1709,9 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
         if verify_switch.digest(binary) != expected:
             raise ValueError('compiler changed during fast')
         check_runtime()
+        for step in steps:
+            if step.threaded and verify_switch.threaded_digest(target_binary if step in cross else binary) != fixture_digest:
+                raise ValueError('threaded compiler changed during fast')
         if target_digest and (not target_binary.samefile(binary) or verify_switch.assets(target_binary) != target_digest):
             raise ValueError('target compiler or runtime changed during fast')
     elapsed = cost(start, scratch)

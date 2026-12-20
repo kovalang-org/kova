@@ -2,6 +2,7 @@
 """Run independent native regression probes on Linux."""
 
 import argparse
+import hashlib
 from collections import Counter, deque
 from contextlib import suppress
 from dataclasses import dataclass
@@ -289,6 +290,26 @@ def print_result(probe, result):
         print(f'{probe.name}: {result.verdict} ({result.detail})', flush=True)
 
 
+def verify_install(kova, tools):
+    # facts_check pins its own copy. Check the paths the probes actually use,
+    # not only the originals measured by the caller.
+    if not (expected := os.environ.get('KOVA_PROBE_COMPILER')):
+        return
+    binaries = {kova: expected}
+    if 'kova-threads' in tools:
+        binaries[kova.with_name('kova-threads')] = os.environ['KOVA_PROBE_THREADS']
+    for binary, digest in binaries.items():
+        with binary.open('rb') as f:
+            if binary.is_symlink() or hashlib.file_digest(f, 'sha256').hexdigest() != digest:
+                raise ValueError(f'wrong probe compiler: {binary}')
+    if release := os.environ.get('KOVA_PROBE_RELEASE'):
+        if not kova.samefile(release):
+            raise ValueError(f'wrong release probe compiler: {release}')
+    if runtime := os.environ.get('KOVA_SELFHOST_RUNTIME_BIN'):
+        if not kova.with_name('kova-runtime').samefile(Path(runtime) / 'kova-runtime'):
+            raise ValueError('wrong adjacent probe runtime')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kova', nargs='?', type=Path, help='installed kova')
@@ -319,10 +340,12 @@ def main():
     if args.kova is None:
         parser.error('kova is required unless listing')
     kova = args.kova.resolve(strict=True)
-    for name in sorted(required_tools(probes, skipped)):
+    tools = required_tools(probes, skipped)
+    for name in sorted(tools):
         path = args.zig if name == 'zig' else kova.with_name(name)
         if not path or not path.is_file() or not os.access(path, os.X_OK):
             parser.error(f'selected probes require executable {name}: {path or "not supplied"}')
+    verify_install(kova, tools)
     no_core_dumps()
     stop = 0
 
@@ -346,6 +369,7 @@ def main():
                               Path(scratch).resolve(), print_result, lambda: stop, skipped)
         except Interrupted:
             return 128 + stop
+    verify_install(kova, tools)
     wall = time.monotonic() - start
     args.timings.parent.mkdir(parents=True, exist_ok=True)
     with args.timings.open('w') as tsv:

@@ -2,6 +2,7 @@
 
 from collections import deque
 from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -74,6 +75,30 @@ class RunnerTests(unittest.TestCase):
         self.assertIn('plain\tpassed', (self.root / 'times').read_text())
         self.assertEqual(invoke(consumer, shutil.which('false')), 1)
         self.assertIn('consumer\tfailed', (self.root / 'times').read_text())
+
+    def test_pinned_pair_and_adjacent_runtime_must_survive_nested_launches(self):
+        install = self.root / 'original'
+        install.mkdir()
+        (install / 'kova-runtime').mkdir()
+        kova = self.root / 'kova'
+        fixture = self.root / 'kova-threads'
+        kova.write_bytes(b'normal')
+        fixture.write_bytes(b'threads')
+        runtime = self.root / 'kova-runtime'
+        runtime.symlink_to(install / 'kova-runtime')
+        tools = {'kova-threads'}
+        with patch.dict(os.environ, KOVA_PROBE_COMPILER=hashlib.sha256(b'normal').hexdigest(),
+                        KOVA_PROBE_THREADS=hashlib.sha256(b'threads').hexdigest(),
+                        KOVA_SELFHOST_RUNTIME_BIN=str(install), KOVA_PROBE_RELEASE=str(kova)):
+            run.verify_install(kova, tools)
+            fixture.write_bytes(kova.read_bytes())
+            with self.assertRaisesRegex(ValueError, 'wrong probe compiler'):
+                run.verify_install(kova, tools)
+            fixture.write_bytes(b'threads')
+            runtime.unlink()
+            runtime.mkdir()
+            with self.assertRaisesRegex(ValueError, 'wrong adjacent'):
+                run.verify_install(kova, tools)
 
     def test_parallel_with_serial_barrier_and_ordered_results(self):
         probes = [self.probe(name, header) for name, header in (

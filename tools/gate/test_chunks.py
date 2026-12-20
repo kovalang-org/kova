@@ -182,8 +182,7 @@ class Chunks(unittest.TestCase):
             self.assertEqual(release.kwargs['kind'], 'build')
             self.assertIsNone(release.kwargs.get('suite_cap'))
             skipped = {c.args[0] for c in gate.skip.call_args_list}
-            # No threaded probe runs, so neither does the build of `kova-threads`.
-            self.assertEqual(skipped, {'threaded-fixture', 'sanitized-runtime', 'written-static', 'test-slow',
+            self.assertEqual(skipped, {'sanitized-runtime', 'written-static', 'test-slow',
                                        'native-probes', 'release-units', 'native-accept', 'bench', 'tls-suites',
                                        'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz', 'value-fuzz', 'matrix', 'release-compile', 'facts',
                                        'facts-probes', 'facts-matrix', 'facts-value', 'core-acceptance', 'core-lox',

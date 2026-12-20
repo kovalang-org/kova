@@ -198,7 +198,7 @@ def assets(binary):
     return seed_build.sources(binary.with_name('kova-runtime').resolve(strict=True))
 
 
-def bind_driver(binary, assets, name='driver'):
+def driver_id(binary):
     # Match running_compiler: a filled, page-aligned compiler ID slot, or
     # the whole executable for a builder without a linked ID.
     image = binary.read_bytes()
@@ -206,7 +206,24 @@ def bind_driver(binary, assets, name='driver'):
     ids = [image[i + 32:i + 64] for i in range(0, len(image) - 95, 4096)
            if image.startswith(tag, i) and image[i + 32:i + 64] == image[i + 64:i + 96]]
     require(len(ids) <= 1, 'ambiguous compiler identity')
-    identity = ids[0] if ids and any(ids[0]) else hashlib.sha256(image).digest()
+    return ids[0] if ids and any(ids[0]) else hashlib.sha256(image).digest()
+
+
+def threaded_digest(binary, fixture=None):
+    fixture = fixture or binary.with_name('kova-threads')
+    require(not fixture.is_symlink() and fixture.is_file() and os.access(fixture, os.X_OK),
+            f'missing or invalid threaded fixture: {fixture}')
+    assets = fixture.with_name('kova-runtime')
+    std = (assets / 'std.inputs').read_bytes()[:32]
+    normal, threaded = driver_id(binary), driver_id(fixture)
+    require(normal != threaded, 'threaded fixture duplicates the compiler')
+    for name, identity in [('driver', normal), ('driver-threads', threaded)]:
+        require((assets / 'snapshot' / name).read_bytes() == identity + std, f'wrong {name} binding')
+    return digest(fixture)
+
+
+def bind_driver(binary, assets, name='driver'):
+    identity = driver_id(binary)
     with (assets / 'snapshot' / name).open('xb') as f:
         f.write(identity + (assets / 'std.inputs').read_bytes()[:32])
     return identity
@@ -269,6 +286,9 @@ def cross_install(root, linux, target, darwin, *, distribution=False):
     binary = target / 'bin/kova'
     if binary.exists():
         bind_driver(binary, dest)
+        fixture = binary.with_name('kova-threads')
+        if fixture.exists():
+            bind_driver(fixture, dest, 'driver-threads')
     if distribution:
         # Seal only after pairing the final driver. No launcher environment.
         pin_files(dest, dest / 'snapshot', inputs, distribution=True)
@@ -283,6 +303,10 @@ def export_install(out, dest, sha):
     (out / 'rebuild/bin/kova').rename(dest / 'dev/bin/kova')
     (out / 'builder.txt').rename(dest / 'builder.txt')
     (out / 'reference').rename(dest / 'linux')
+    # Include the optional sibling in the transferred generation's checksum.
+    fixture = out / 'rebuild/bin/kova-threads'
+    if fixture.exists():
+        fixture.rename(dest / 'linux/bin/kova-threads')
     # Only the pinned entry, never the builder's other caches.
     seed.compiler_deps(out, {'XDG_CACHE_HOME': str(dest / 'cache')})
     (dest / 'linux.sha256').write_text(seed_build.sources(dest / 'linux'))
@@ -322,6 +346,10 @@ def import_install(root, dest, sha):
     builder = (dest / 'builder.txt').read_text().strip()
     require(builder.endswith(' C=' + digest(binary)), 'wrong development compiler')
     require(seed_build.sources(dest / 'linux') == (dest / 'linux.sha256').read_text(), 'Linux runtime mismatch')
+    fixture = dest / 'linux/bin/kova-threads'
+    if fixture.exists():
+        threaded_digest(binary, fixture)
+        binary.with_name('kova-threads').hardlink_to(fixture)
     return binary, cross_install(root, dest / 'linux', dest / 'dev', native_assets.darwin(root, dest))
 
 

@@ -19,7 +19,7 @@ from test_test_cli import FastCheckout
 
 
 CANDIDATE = batch.CANDIDATE_LANES
-REFERENCE = {'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value'}
+REFERENCE = {'core-lox', 'facts', 'facts-matrix', 'facts-value'}
 
 
 def executable(path, name, rc):
@@ -31,7 +31,7 @@ def executable(path, name, rc):
 class Candidate(unittest.TestCase):
     def test_every_lane_has_a_role(self):
         other = {'zig-fmt', 'debug-units', 'release-units', 'test-slow', 'python-tests', 'runtime-conformance',
-                 'release-build', 'std-pack-build', 'threaded-fixture', 'case-containment', 'case-classes',
+                 'release-build', 'std-pack-build', 'case-containment', 'case-classes',
                  'linux-arm64', 'linux-arm64-16k', 'macos-arm64'}
         self.assertEqual(set(batch.available_lanes('full')), CANDIDATE | REFERENCE | other)
         self.assertFalse(CANDIDATE & (REFERENCE | other))
@@ -65,6 +65,8 @@ class Candidate(unittest.TestCase):
             executable(reference, 'release', 0)
             executable(reference.with_name('kova-threads'), 'threads', 0)
             executable(g.candidate, 'candidate', 0)
+            executable(g.candidate.with_name('kova-threads'), 'native threads', 0)
+            g.threaded = batch.verify_switch.digest(g.candidate.with_name('kova-threads'))
             digest = hashlib.sha256(reference.read_bytes()).hexdigest()
             check = 'import os, sys; assert os.environ.get("KOVA_PROBE_ZIG_SHA256", "") == sys.argv[2]'
             for lane, label, compiler, expected in (
@@ -75,6 +77,26 @@ class Candidate(unittest.TestCase):
                 with self.subTest(lane=lane, label=label, compiler=compiler):
                     step = g.run(lane, label, [sys.executable, '-c', check, compiler, expected])
                     self.assertEqual(step.rc, 0)
+
+    def test_native_and_nested_facts_probes_inherit_the_same_verified_pair(self):
+        with TemporaryDirectory() as tmp, patch.object(batch.target_cases(), 'DELEGATED', []):
+            g = batch.Gate(Path(tmp), batch.development_roles('full', None), 'commit')
+            executable(g.candidate, 'candidate', 0)
+            fixture = g.candidate.with_name('kova-threads')
+            executable(fixture, 'threads', 0)
+            g.threaded = batch.verify_switch.digest(fixture)
+            check = ('import hashlib, os, sys; from pathlib import Path; '
+                     'assert os.environ["KOVA_INTERNAL_VERIFY_LOWERED"] == "1"; '
+                     'assert os.environ["KOVA_PROBE_THREADS"] == hashlib.sha256(Path(sys.argv[1]).with_name("kova-threads").read_bytes()).hexdigest()')
+            for lane, label in [('native-probes', 'run'), ('facts-probes', 'native')]:
+                step = g.run(lane, label, [sys.executable, '-c', check, g.candidate])
+                self.assertEqual(step.rc, 0)
+                self.assertIn(g.threaded, g.compilers[lane][1])
+                self.assertIn('source=commit', g.compilers[lane][1])
+            self.assertNotIn('KOVA_INTERNAL_VERIFY_LOWERED', g.env)
+            fixture.write_bytes(g.candidate.read_bytes())
+            with self.assertRaisesRegex(ValueError, 'compiler changed'):
+                g.verify_compilers()
 
     def test_missing_or_changed_candidate_cannot_pass(self):
         with TemporaryDirectory() as tmp:
@@ -111,7 +133,8 @@ class Candidate(unittest.TestCase):
         support = batch.Support(False, False)
         self.enterContext(patch.object(batch.target_cases(), 'host_target', return_value='linux-x86_64'))
 
-        def bootstrap(checkout, out, sha, *, mode, cross, reference):
+        def bootstrap(checkout, out, sha, *, mode, cross, reference, threaded):
+            self.assertFalse(threaded)
             self.assertEqual((mode, cross, reference), ('hosted', True, only == 'compiler-package'))
             out.mkdir()
             (out / 'builder.txt').write_text('seed')
@@ -210,6 +233,12 @@ class Candidate(unittest.TestCase):
                 runtime.mkdir(parents=True)
                 binary = runtime.with_name('kova')
                 binary.write_bytes(b'\x7fELF')
+                if shard == 'probes':
+                    executable(binary.with_name('kova-threads'), 'threads', 0)
+                    (runtime / 'std.inputs').write_bytes(bytes(64))
+                    (runtime / 'snapshot').mkdir()
+                    batch.verify_switch.bind_driver(binary, runtime)
+                    batch.verify_switch.bind_driver(binary.with_name('kova-threads'), runtime, 'driver-threads')
                 (bootstrap / 'builder.txt').write_text('seed')
                 fixtures = shard in ('checks', 'probes', 'suites')
                 if fixtures:
@@ -348,21 +377,23 @@ class Candidate(unittest.TestCase):
                 self.assertEqual(binary == g.candidate, candidate, lane)
                 if lane == 'core':
                     self.assertIn('release-build', g.needs[lane])
-                elif candidate and lane != 'release-compile':
+                elif candidate and lane not in ('release-compile', 'facts-probes'):
                     self.assertNotIn('release-build', g.needs[lane])
-            self.assertIn('threaded-fixture', g.needs['native-probes'])
+            self.assertNotIn('threaded-fixture', g.needs['native-probes'])
             self.assertIn('std-pack-build', g.needs['std-pack'])
             for only in groups - {'release-compile'}:
                 roles = batch.development_roles('full', only)
                 self.assertEqual(roles, {'development_groups': [only]})
                 rows = batch.plan(dict(cfg, only=only, **roles), batch.Support(False, False))
                 expected = {only, 'release-build'} if only == 'core' else {only}
+                if only == 'facts-probes':
+                    expected.add('case-containment')
                 self.assertEqual({name for name, (run, _) in rows.items() if run}, expected)
             self.assertEqual(batch.development_roles('full', 'cases'), {})
             self.assertEqual(batch.development_roles('main', 'cases'), {'compiler': 'development'})
 
     def test_full_groups_do_not_admit_reference_fixtures_or_external_overrides(self):
-        for lane in ('facts', 'std-pack', 'native-probes'):
+        for lane in ('facts', 'std-pack'):
             with patch.object(batch, 'FULL_NATIVE', {lane}), self.assertRaisesRegex(ValueError, 'unsupported'):
                 batch.development_roles('full', lane)
         with TemporaryDirectory() as tmp:
@@ -460,7 +491,9 @@ class Candidate(unittest.TestCase):
                 g = batch.Gate(folder, cfg, 'commit')
                 g.tools = {'zig': Path('zig')}
                 if external:
-                    g.stage_compiler(broken)
+                    executable(broken.with_name('kova-threads'), 'native threads', 0)
+                    with patch.object(batch.verify_switch, 'threaded_digest', return_value=batch.verify_switch.digest(broken.with_name('kova-threads'))):
+                        g.stage_compiler(broken)
                     broken.unlink()  # the original path no longer identifies the executable
                 commands = self.commands(g)
                 # Stand in for each consumer with a single check. Use the real
@@ -486,7 +519,7 @@ class Candidate(unittest.TestCase):
                         self.assertIn('compiler: zig-', line)
                 if external:
                     self.assertIn('zig-release kova ', saved['compilers']['core'][1])
-                self.assertIn('zig-release kova-threads', saved['compilers']['native-probes'][1])
+                self.assertIn(('candidate-threaded' if external else 'zig-release') + ' kova-threads', saved['compilers']['native-probes'][1])
 
 
 class CompilerPackage(unittest.TestCase):

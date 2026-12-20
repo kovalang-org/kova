@@ -278,28 +278,50 @@ def cases(lines, route, count, failed=0):
 
 
 # Pin the gate's coverage independently of the probe inventory.
-EPOLL_PASSES = Counter(
+EPOLL_RECEIPTS = {
+    f'epoll-{fixture}-{tier}-' + ('' if workers == 'default' else workers + '-') + mode:
     f'epoll: {fixture} {tier} {workers} workers {mode}: pass'
     for fixture, counts in (('multi', ('2', '4')), ('lookup', ('default',)))
     for tier in ('dev', 'release')
     for workers in counts
     for mode in ('plain', 'heap', 'asan', 'tsan') + (('threaded',) if fixture == 'lookup' else ())
-)
+}
+EPOLL_PASSES = Counter(EPOLL_RECEIPTS.values())
 
 
-def probes(lines, *, every=True):
+def probe_receipts(lines, timings, names, *, every=False):
+    """Match the selected variants, not just a positive pass count."""
+    if not timings.is_file() or timings.is_symlink():
+        return [f'missing probe timings: {timings}']
+    rows = timings.read_text().splitlines()
+    if not names or not rows or rows[0] != 'probe\tstatus\twall_s\tcpu_s' or len(rows) != len(names) + 1:
+        return [f'expected timings for {len(names)} probes: {timings}']
+    for name, row in zip(names, rows[1:]):
+        if not re.fullmatch(re.escape(name) + r'\tpassed\t\d+\.\d{3}\t\d+\.\d{3}', row):
+            return [f'expected passing timings for {name}, got {row!r}']
+    timing = rf'native-probes: \d+\.\d+ s wall, \d+\.\d+ s CPU; timings: {re.escape(str(timings))}'
+    if error := require(lines, timing):
+        return [error]
+    error = probes(lines, every=every, names=names)
+    return [error] if error else []
+
+
+def probes(lines, *, every=True, names=None):
     # The probe runner writes a timing line as well as a verdict.
     verdicts = [line for line in lines if not re.fullmatch(
         r'native-probes: \d+\.\d+ s wall, \d+\.\d+ s CPU; timings: .+', line.strip())]
-    if error := require(verdicts, r'native-probes: [1-9]\d* passed, 0 failed, 0 skipped',
-                        candidates='native-probes:'):
+    if error := require(verdicts, r'native-probes: ([1-9]\d*) passed, 0 failed, 0 skipped',
+                        lambda m: names is None or int(m[1]) == len(names), candidates='native-probes:'):
         return error
-    if not every:  # a filter or the fast tier runs part of the epoll matrix
-        return None
+    expected = EPOLL_PASSES
+    if not every:
+        if names is None:
+            return None
+        expected = Counter(EPOLL_RECEIPTS[name] for name in names if name in EPOLL_RECEIPTS)
     actual = Counter(line for line in lines if line.lstrip().startswith('epoll:'))
-    if actual != EPOLL_PASSES:
-        return (f'epoll receipts: missing {sorted(EPOLL_PASSES - actual)}; '
-                f'unexpected or duplicate {sorted(actual - EPOLL_PASSES)}')
+    if actual != expected:
+        return (f'epoll receipts: missing {sorted(expected - actual)}; '
+                f'unexpected or duplicate {sorted(actual - expected)}')
     return None
 
 

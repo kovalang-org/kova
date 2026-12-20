@@ -116,7 +116,7 @@ class Reuse(unittest.TestCase):
         reused = self.reused()
         # kova-check sweeps on the Debug install; the ordinary pass writes one file and checks the inventory.
         for lane in ('kova-check', 'debug-units', 'cases', 'cases-diagnostics', 'case-classes', 'case-containment',
-                     'threaded-fixture', 'release-build'):
+                     'release-build'):
             self.assertNotIn(lane, reused)
         self.assertEqual(reused, {'zig-fmt', 'difftest', 'test-slow', 'check-docs', 'core', 'linux-arm64', 'c-table-parity'})
 

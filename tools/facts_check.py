@@ -173,7 +173,7 @@ def qualify(kova, scratch, kind):
         # On a shared host, its queue; elsewhere the command this one runs in has a delegated scope already.
         return [ROOT / 'tools' / 'heavy.sh', token, '--'] if SHARED_HOST else []
 
-    kova = pin_compiler(kova, scratch, ('kova-threads', 'cases') if kind == 'native' else ())
+    kova = pin_compiler(kova, scratch, ('kova-threads',) if kind == 'native' else ())
     if kind == 'value':
         status = subprocess.run([*queued('test'), sys.executable, '-B', tools / 'value_fuzz.py',
                                  'run', '--seeds', '0..199', '-j', '2', '--kova', kova,

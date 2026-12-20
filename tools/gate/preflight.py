@@ -44,9 +44,9 @@ def shard_needs_zig(shard):
     return shard != 'bootstrap'
 
 
-# These single lanes need no Zig install or reference compiler.
+# These single lanes need no reference compiler.
 NATIVE_ONLY = {'cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity',
-               'check-docs', 'ownership-fuzz', 'value-fuzz', 'tls-suites'}
+               'check-docs', 'ownership-fuzz', 'value-fuzz', 'tls-suites', 'native-probes'}
 
 
 def native_only(config):
@@ -56,11 +56,17 @@ def native_only(config):
             and config.get('only') in NATIVE_ONLY)
 
 
+def needs_zig(config):
+    # The library linker probe still compiles a Zig consumer, not a compiler.
+    return shard_needs_zig(config.get('shard')) and (
+        not native_only(config) or config.get('only') in ('native-probes', 'facts-probes'))
+
+
 def required_tools(config, env):
     if config.get('only') in ALONE:
         return found_tools([sys.executable, TIME, TIMEOUT, 'git', 'nice'], env)
     names = [sys.executable, TIME, *BASE_TOOLS]
-    if shard_needs_zig(config.get('shard')) and not native_only(config):
+    if needs_zig(config):
         names.append('zig')
     if config.get('only') not in BUILD_CHECKS:
         names += PROBE_TOOLS

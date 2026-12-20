@@ -211,6 +211,23 @@ class Verdicts(unittest.TestCase):
             with self.subTest(count=len(lines), first=lines[:1]):
                 self.assertIsNotNone(verdicts.probes([*lines, PROBE_PASS]))
 
+    def test_probe_timings_and_partial_epoll_receipts_follow_the_exact_selection(self):
+        timings = Path(self.enterContext(TemporaryDirectory())) / 'times.tsv'
+        names = ['epoll-lookup-release-threaded', 'main-parameters']
+        lines = ['epoll: lookup release default workers threaded: pass',
+                 f'native-probes: 1.00 s wall, 1.23 s CPU; timings: {timings}',
+                 'native-probes: 2 passed, 0 failed, 0 skipped']
+        header = 'probe\tstatus\twall_s\tcpu_s\n'
+        rows = [f'{name}\tpassed\t1.000\t0.500\n' for name in names]
+        self.assertTrue(verdicts.probe_receipts(lines, timings, names))
+        timings.write_text(header + ''.join(rows))
+        self.assertFalse(verdicts.probe_receipts(lines, timings, names))
+        for bad in (lines[1:], lines + lines[:1], lines[::2], lines[:-1] + [PROBE_PASS]):
+            self.assertTrue(verdicts.probe_receipts(bad, timings, names))
+        for bad in (rows[:1], rows[:1] * 2, rows[::-1], [rows[0], rows[1].replace('passed', 'skipped')]):
+            timings.write_text(header + ''.join(bad))
+            self.assertTrue(verdicts.probe_receipts(lines, timings, names))
+
     def test_unittest_and_check_sweep(self):
         self.assertIsNone(verdicts.unittest(['Ran 56 tests in 0.4s', 'OK']))
         self.assertIsNone(verdicts.unittest(['Ran 3 tests in 0.1s', 'OK (skipped=1)']))
@@ -561,8 +578,6 @@ class Receipts(unittest.TestCase):
                                  '-p', debug, '-Doptimize=Debug'],
                  'std-pack-build': ['zig', 'build', 'install', 'cases-runner', '--summary', 'all',
                                     '-p', g.tmp / 'std-pack', '-Doptimize=ReleaseFast'],
-                 'threaded-fixture': ['zig', 'build', 'kova-threads', '--summary', 'all', '-p', g.prefix,
-                                      '-Doptimize=ReleaseSafe', '-Dverify-lowered=true'],
                  'release-units': ['zig', 'build', 'test-units', '--summary', 'all', '-p', g.prefix,
                                    '-Doptimize=ReleaseSafe', '-Dverify-lowered=true']}
         kova = g.prefix / 'bin/kova'
@@ -610,7 +625,12 @@ class Receipts(unittest.TestCase):
         self.assertEqual(probe.kwargs['evidence'], (timings,))
         green = 'Build Summary: 1/1 steps succeeded'
         validate = probe.kwargs['validate']
-        self.assertFalse(any(validate([green, PROBE_PASS, *EPOLL_PASSES])))
+        self.assertTrue(any(validate([green, PROBE_PASS, *EPOLL_PASSES])))  # no timings
+        names = [p.name for p in target_cases().load_probe_runner().discover(ROOT / 'tests/probes', None)]
+        timings.parent.mkdir(exist_ok=True)
+        timings.write_text('probe\tstatus\twall_s\tcpu_s\n' + ''.join(f'{n}\tpassed\t1.000\t0.300\n' for n in names))
+        self.assertFalse(any(validate([f'native-probes: 1.00 s wall, 1.23 s CPU; timings: {timings}',
+                                       f'native-probes: {len(names)} passed, 0 failed, 0 skipped', *EPOLL_PASSES])))
         self.assertTrue(any(validate([green, PROBE_PASS])))
 
     def test_runtime_trigger_runs_the_fast_runtime_probes_and_slow_units_where_offered(self):
@@ -619,7 +639,7 @@ class Receipts(unittest.TestCase):
         checks, _, _ = self.run_batch(g, Support(test_slow=True, probe_tier=True), lambda *a, **k: True)
         (probe,) = [call for call in checks.call_args_list if call.args[0] == 'native-probes']
         self.assertEqual(probe.args[1][-2:], ['--tier=fast', '--filter=' + ','.join(routing().RUNTIME_PROBES)])
-        self.assertFalse(any(probe.kwargs['validate'](['Build Summary: 1/1 steps succeeded', PROBE_PASS])))
+        self.assertTrue(any(probe.kwargs['validate'](['Build Summary: 1/1 steps succeeded', PROBE_PASS])))
         (slow,) = [call for call in checks.call_args_list if call.args[0] == 'test-slow']
         self.assertEqual(slow.args[1][:3], ['zig', 'build', 'test-slow'])
         self.assertEqual(slow.kwargs['kind'], 'test')

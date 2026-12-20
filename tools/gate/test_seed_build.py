@@ -168,6 +168,7 @@ class NativeBuild(unittest.TestCase):
             if binary.name == 'kova_threads':
                 if self.threaded_product is not None:
                     binary.write_text(self.threaded_product)
+                    binary.chmod(0o755)
                 return
             products = {'builder': 'unfilled', 'A': 'B', 'B': 'B' if self.deterministic else 'C'}
             binary.write_text(products[driver.read_text()])
@@ -584,11 +585,11 @@ class NativeBuild(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing Darwin'):
             build_darwin.install(self.root, self.root / 'other', bundle, expected)
 
-    def transfer(self):
+    def transfer(self, *, threaded=False):
         self.darwin_bundle()
         producer, consumer = self.root / 'producer', self.root / 'bootstrap'
         with patch.object(seed_build, 'PUBLIC_PIN', seed_build.PIN):
-            _, original = self.request('producer', 'hosted')
+            _, original = self.request('producer', 'hosted', threaded=threaded)
         verify_switch.export_install(producer, consumer, 'commit')
         return consumer, original
 
@@ -710,6 +711,26 @@ class NativeBuild(unittest.TestCase):
                 binding = binary.with_name('kova-runtime') / 'snapshot/driver-threads'
                 self.assertEqual(fixture.read_text(), 'threads')
                 self.assertEqual(binding.read_bytes(), bytes.fromhex(verify_switch.digest(fixture)) + b'y' * 32)
+
+    def test_transfer_authenticates_and_rebinds_the_threaded_fixture(self):
+        self.threaded_product = 'threads'
+        consumer, _ = self.transfer(threaded=True)
+        fixture = consumer / 'linux/bin/kova-threads'
+        fixture.write_text('wrong')
+        with self.assertRaisesRegex(ValueError, 'runtime mismatch'):
+            verify_switch.import_install(self.root, consumer, 'commit')
+        fixture.write_text('threads')
+        binary, _ = verify_switch.import_install(self.root, consumer, 'commit')
+        self.assertEqual(verify_switch.threaded_digest(binary), verify_switch.digest(fixture))
+        fixture.write_text(binary.read_text())
+        with self.assertRaisesRegex(ValueError, 'duplicates'):
+            verify_switch.threaded_digest(binary)
+        fixture.write_text('foreign')
+        with self.assertRaisesRegex(ValueError, 'wrong driver-threads'):
+            verify_switch.threaded_digest(binary)
+        binary.with_name('kova-threads').unlink()
+        with self.assertRaisesRegex(ValueError, 'missing'):
+            verify_switch.threaded_digest(binary)
 
     def test_threaded_fixture_rejects_missing_or_duplicate_output(self):
         for name, product, error in [('missing', None, 'missing product'), ('copy', 'A', 'duplicates')]:

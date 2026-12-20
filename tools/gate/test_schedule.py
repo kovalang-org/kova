@@ -107,7 +107,6 @@ class Schedule(unittest.TestCase):
         self.assertEqual(slots.free, 4)
 
     def test_one_build_slot_builds_the_compiler_lanes_need_first(self):
-        # Whichever build asked first took the one slot; threaded-fixture first left every lane waiting.
-        self.assertEqual(needs('threaded-fixture', cfg={}, release=True, builds=1), {'release-build'})
-        self.assertEqual(needs('threaded-fixture', cfg={}, release=True, builds=2), set())
+        self.assertEqual(needs('std-pack-build', cfg={}, release=True, builds=1), {'release-build'})
+        self.assertEqual(needs('std-pack-build', cfg={}, release=True, builds=2), set())
         self.assertEqual(needs('release-build', cfg={}, release=True, builds=1), set())

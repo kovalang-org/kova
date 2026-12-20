@@ -239,7 +239,7 @@ def table_fixture():
 
 
 def link_reference_tools(target, prefix):
-    for name in ('cases', 'kova-threads', *table_fixture()):
+    for name in ('cases', *table_fixture()):
         target.with_name(name).symlink_to(prefix / 'bin' / name)
 
 
@@ -262,7 +262,8 @@ class Gate:
         self.rank = lane_rank(config)
         self.sha = sha
         self.env = {k: v for k, v in os.environ.items()
-                    if k not in {'CC', 'KOVA_HEAVY_DIR', 'KOVA_PROBE_RELEASE', 'KOVA_PROBE_ZIG_SHA256'}
+                    if k not in {'CC', 'KOVA_HEAVY_DIR', 'KOVA_PROBE_RELEASE', 'KOVA_PROBE_ZIG_SHA256',
+                                 'KOVA_PROBE_COMPILER', 'KOVA_PROBE_THREADS'}
                     and not k.startswith('KOVA_INTERNAL_')}
         self.env.update(TMPDIR=str(self.tmp), PYTHONDONTWRITEBYTECODE='1', LC_ALL='C',
                         NO_COLOR='1', GOMAXPROCS='2', GOFLAGS='-p=2')
@@ -276,6 +277,7 @@ class Gate:
         self.compiler_roles[self.prefix / 'bin/kova-threads'] = 'zig-release'
         self.candidate = self.tmp / 'candidate/bin/kova'
         self.compiler_roles[self.candidate] = 'candidate'
+        self.compiler_roles[self.candidate.with_name('kova-threads')] = 'candidate-threaded'
         self.reused = set()
         self.interrupted = None
         self.stopping = None
@@ -317,6 +319,9 @@ class Gate:
         runtime = source.with_name('kova-runtime')
         if runtime.exists():
             target.with_name('kova-runtime').symlink_to(runtime)
+        if needs_threads(self.config):
+            self.threaded = verify_switch.threaded_digest(source)
+            shutil.copy2(source.with_name('kova-threads'), target.with_name('kova-threads'))
 
     def record_compiler(self, lane, path):
         with self.lock:
@@ -327,10 +332,10 @@ class Gate:
                 else:
                     self.identities[path] = verdicts.compiler(path, self.compiler_roles[path])
             digest, line = self.identities[path]
-            if path == self.candidate and self.config.get('development_groups') and self.bootstrap:
+            if path == self.candidate and self.bootstrap and 'compiler_sha256' in self.bootstrap:
                 if digest != self.bootstrap['compiler_sha256']:
                     raise ValueError('candidate compiler differs from bootstrap')
-            if subject(self.config, lane) == 'development' and self.compiler_roles.get(path) == 'candidate':
+            if subject(self.config, lane) == 'development' and self.compiler_roles.get(path) in ('candidate', 'candidate-threaded'):
                 line += f' source={self.sha}'
             lines = self.compilers.setdefault(lane, [])
             if line not in lines:
@@ -432,6 +437,10 @@ class Gate:
                 env = (env or {}) | self.candidate_env
             elif self.config.get('development_groups') and self.candidate in argv:
                 raise ValueError(f'{lane}: unexpected candidate in reference command')
+            if lane in THREADED and subject(self.config, lane):
+                if self.candidate not in argv:
+                    raise ValueError(f'{lane}: expected the candidate')
+                env = dict(env or {}, KOVA_INTERNAL_VERIFY_LOWERED='1')
             matrix_token = lane == 'matrix' and label.startswith('token-')
             if sweep or (native and (group(lane) in ('bench', 'difftest', 'native-accept') or matrix_token)):
                 if self.candidate not in argv or '--verify-lowered' not in argv:
@@ -447,7 +456,13 @@ class Gate:
                         raise ValueError(f'{lane}: expected the candidate, got {arg}')
                     self.record_compiler(lane, arg)
                     if lane in THREADED and (lane != 'facts-probes' or label == 'native'):
-                        self.record_compiler(lane, self.prefix / 'bin/kova-threads')
+                        fixture = arg.with_name('kova-threads')
+                        self.record_compiler(lane, fixture)
+                        if arg == self.candidate:
+                            if self.identities[fixture][0] != self.threaded:
+                                raise ValueError('threaded fixture differs from staged compiler')
+                            env = dict(env or {}, KOVA_PROBE_COMPILER=self.identities[arg][0],
+                                       KOVA_PROBE_THREADS=self.threaded)
                         # Only the frozen reference lacks Kova's linked compiler ID.
                         # Match its measured bytes even when facts_check copies it.
                         if self.compiler_roles[arg].startswith('zig-'):
@@ -460,7 +475,7 @@ class Gate:
             start = time.monotonic() - self.started
             rc = self.spawn(cmd, log, cwd=cwd, env=env)
             # The install runs this compiler to generate the std packs and prefix image.
-            if argv[:2] == ['zig', 'build'] and {'install', 'kova-threads', 'check-docs'}.intersection(argv):
+            if argv[:2] == ['zig', 'build'] and {'install', 'check-docs'}.intersection(argv):
                 installed = argv[argv.index('-p') + 1] / 'bin/kova'
                 if not rc or installed.is_file():
                     self.record_compiler(lane, installed)
@@ -753,7 +768,7 @@ PREFIX_PASSES = ('release', 'check', 'build', 'build-packed',
 STAGES = (
     ('Source checks, first', ('zig-fmt',)),
     ('Stage 0, beside the builds (a red stops the run)', ('debug-units', 'python-tests', 'kova-check', 'compiler-package')),
-    ('Builds', ('release-build', 'threaded-fixture', 'std-pack-build', 'case-containment', 'case-classes')),
+    ('Builds', ('release-build', 'std-pack-build', 'case-containment', 'case-classes')),
     ('Lanes, longest first', ('matrix', 'ownership-fuzz', 'value-fuzz', 'facts-matrix', 'release-compile',
                               'core', 'native-probes', 'facts-probes', 'release-units', 'facts', 'cases',
                               'cases-diagnostics', 'sanitized-runtime', 'written-static', 'checking-heap',
@@ -882,7 +897,7 @@ def lane_shards(lane):
         return ('package',)
     if lane in ('debug-units', 'python-tests', 'kova-check', 'test-slow'):
         return ('checks',)
-    if lane in ('threaded-fixture', 'native-probes', 'difftest', 'c-table-parity'):
+    if lane in ('native-probes', 'difftest', 'c-table-parity'):
         return ('probes',)
     return ('suites',)
 
@@ -910,7 +925,6 @@ def plan(cfg, support):
         'kova-check': (True, '`kova check` of every selected case on the Debug kova'),
         'release-build': release_build,
         'case-containment': (True, 'cgroup v2 delegation'),
-        'threaded-fixture': None,  # below: only for the lanes that run it
         'case-classes': (True, 'case inventory'),
         'cases': (True, 'ordinary pass, executable cases'),
         'cases-diagnostics': (True, 'ordinary pass, diagnostic-only cases, CC=gcc'),
@@ -1000,8 +1014,6 @@ def plan(cfg, support):
             ('facts-matrix', 'soundness matrix packages'),
             ('facts-value', 'fixed value generator seeds')):
         rows[lane] = triggered(lane, why)
-    rows['threaded-fixture'] = ((True, 'ReleaseSafe -Dverify-lowered=true kova-threads')
-                                if any(rows[lane][0] for lane in THREADED) else (False, 'no threaded probes run'))
     if subject(cfg, 'kova-check'):
         rows['kova-check'] = (True, '`kova check` of every selected case on the candidate')
     if cfg.get('compiler') == 'development':
@@ -1041,12 +1053,31 @@ def conformance_targets():
 # The lanes that run `kova-threads`: the threaded probes. Cases build with `kova` alone, on the backend
 # it selects (tests/cases/README.md).
 THREADED = ('native-probes', 'facts-probes')
+
+
+def needs_threads(cfg):
+    # The prepare job builds the pair once for the probes worker. All three
+    # hosted selections (runtime subset, fast and full) use threaded variants.
+    if cfg.get('shard') not in (None, 'bootstrap', 'probes'):
+        return False
+    if only := cfg.get('only'):
+        return only in THREADED
+    return bool(set(cfg.get('lanes', ())) & {*THREADED, 'runtime-probes'})
+
+
+def probe_names(flags):
+    options = dict(flag.split('=', 1) for flag in flags)
+    probes = target_cases().load_probe_runner().discover(ROOT / 'tests/probes', options.get('--filter'),
+                                                        tier=options.get('--tier', 'full'))
+    return [probe.name for probe in probes]
+
+
 CASE_LANES = ('cases', 'sanitized-runtime', 'cases-diagnostics', 'checking-heap', 'written-static',
               'release-compile')
 # Single-lane diagnostics can consume installed fixtures instead of building them.
 INSTALLED_LANES = {'kova-check', 'difftest', 'core', 'c-table-parity', 'cases', 'cases-diagnostics', 'checking-heap'}
 CANDIDATE_LANES = {
-    *INSTALLED_LANES, 'core-acceptance', 'check-docs', 'native-probes', 'native-accept', 'bench', 'tls-suites',
+    *INSTALLED_LANES, 'core-acceptance', 'check-docs', *THREADED, 'native-accept', 'bench', 'tls-suites',
     'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
     'value-fuzz', 'matrix', *CASE_LANES, *STD_CASES,
 }
@@ -1055,7 +1086,7 @@ DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 
 
 # Full groups with a development subject. Core still needs the reference LLVM oracle.
-FULL_NATIVE = {'bench', 'core', 'core-acceptance', 'difftest', 'matrix', 'native-accept', 'release-compile', 'tls-suites'}
+FULL_NATIVE = {'bench', 'core', 'core-acceptance', 'difftest', 'matrix', 'native-accept', 'release-compile', 'tls-suites', *THREADED}
 
 
 def development_roles(tier, only):
@@ -1063,7 +1094,7 @@ def development_roles(tier, only):
     if tier == 'main' and (not only or only in DEVELOPMENT_LANES):
         return {'compiler': 'development'}
     if tier == 'full' and (not only or only in FULL_NATIVE):
-        supported = CANDIDATE_LANES - {*THREADED, *STD_CASES}
+        supported = CANDIDATE_LANES - set(STD_CASES)
         if unsupported := FULL_NATIVE - supported:
             raise ValueError(f'unsupported development groups: {sorted(unsupported)}')
         return {'development_groups': [only] if only else sorted(FULL_NATIVE)}
@@ -1171,8 +1202,6 @@ def prerequisites(lane, *, cfg):
     needed = {lane}
     if lane in (*CASE_LANES, 'facts', 'facts-probes'):
         needed.add('case-containment')
-    if lane in THREADED:
-        needed.add('threaded-fixture')
     if lane == 'sanitized-runtime' and cfg.get('full') or lane in ORDINARY:
         needed.add('case-classes')
     # Shared containment still uses the installed runner in a mixed full run.
@@ -1182,7 +1211,7 @@ def prerequisites(lane, *, cfg):
         needed.add('debug-units')
     if lane in STD_CASES:
         needed.add('std-pack-build')
-    if (needed & {'case-containment', 'threaded-fixture', 'case-classes'} or lane in (
+    if (needed & {'case-containment', 'case-classes'} or lane in (
             'difftest', 'native-probes', 'native-accept', 'bench', 'tls-suites', 'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
             'value-fuzz', 'matrix', 'c-table-parity', 'core', 'core-acceptance', 'core-lox', 'facts-matrix', 'facts-value')):
         needed.add('release-build')
@@ -1194,9 +1223,8 @@ def needs(lane, *, cfg, release, builds):
     the Debug units before what shares their install. `release`: the run builds the ReleaseSafe kova;
     `builds`: the optimised builds the machine runs at once (host_slots)."""
     lane = group(lane)
-    # With one build slot, start the compiler most lanes need first: threaded-fixture first
-    # (1,390 s on a 4-CPU runner, one CPU busy) held back all the ReleaseSafe lanes.
-    if lane in ('threaded-fixture', 'std-pack-build'):
+    # With one build slot, start the compiler most lanes need first.
+    if lane == 'std-pack-build':
         return {'release-build'} if release and builds == 1 else set()
     if lane in ('release-build', 'debug-units', 'python-tests'):
         return set()  # each builds what it uses
@@ -1423,8 +1451,6 @@ def batch(g):
 
         # An optimized unit-test run is mostly an optimized compile of the whole compiler,
         # minutes of one core: it takes a build's cap, as a suite's would fail it on a busy host.
-        # No -j: with -j2, zig 0.17's build runner compiled kova-threads only after kova (673 s
-        # instead of 347 s); the slots, not -j, bound a run's builds.
         return g.check(lane, ['zig', 'build', *args, '--summary', 'all', '-p', into, *flags],
                        validate=validate, cwd=ROOT, kind='test' if optimize == 'Debug' else 'build',
                        prepare=clear_install if clean_prefix else None)
@@ -1444,7 +1470,6 @@ def batch(g):
         # The builds share the install folder, emptied before they start.
         'release-build': partial(zig, 'release-build', 'install', *fixtures,
                                  install=('kova', 'cases', *table_fixture()) if fixtures else ('kova',)),
-        'threaded-fixture': partial(zig, 'threaded-fixture', 'kova-threads', install=('kova-threads',)),
         'case-containment': partial(g.check, 'case-containment', [*runner, '--check-cgroups'],
                                     validate=lambda lines: [None if 'cases: cgroup v2 containment ready' in lines
                                                             else 'missing cgroup v2 containment confirmation']),
@@ -1459,7 +1484,6 @@ def batch(g):
     stops = {lane: 'Stage 0 is red' for lane in STAGES[1][1]} | {
         'std-pack-build': 'native std pack build failed',
         'release-build': 'ReleaseSafe compiler/runner build with lowered verification failed',
-        'threaded-fixture': 'ReleaseSafe threaded fixture compiler build failed',
         'case-containment': f'delegated cgroup v2 containment required; see {g.artifacts / "case-containment/run.log"}'}
     probe_timings = g.artifacts / 'native-probes/probes.tsv'
     executable = scope - diag
@@ -1522,7 +1546,7 @@ def batch(g):
             g.check, 'native-probes', [sys.executable, ROOT / 'tests/probes/run.py', kova('native-probes'), g.tools['zig'],
                                        f'--jobs={CASE_JOBS}', f'--timings={probe_timings}', *flags],
             cwd=ROOT, cpus=CASE_JOBS, env={'KOVA_PROBE_RELEASE': str(kova('native-probes'))}, evidence=(probe_timings,),
-            validate=lambda lines: [verdicts.probes(lines, every=every)])
+            validate=partial(verdicts.probe_receipts, timings=probe_timings, names=probe_names(flags), every=every))
     if 'release-units' in runs:
         checks['release-units'] = partial(zig, 'release-units', 'test-units', units=True)
     if 'native-accept' in runs:
@@ -2004,9 +2028,14 @@ def route_checks(g, kova, checks, runs):
             argv = [sys.executable, '-B', ROOT / 'tools' / script, *args]
             if jobs > 1:
                 argv.extend(['--jobs', str(jobs)])
+            timings = g.tmp / 'facts-native/native-probes.tsv' if lane == 'facts-probes' and mode == 'native' else None
             evidence = (acceptance / 'acceptance.jsonl',) if lane == 'core-acceptance' else ()
-            step = g.run(lane, mode, argv, kind=kind, cpus=jobs, evidence=evidence)
+            step = g.run(lane, mode, argv, kind=kind, cpus=jobs, evidence=(timings,) if timings else evidence)
             errors = step.errors()
+            if timings:
+                errors += verdicts.probe_receipts(step.summary, timings, probe_names([]), every=True)
+                if timings.is_file():
+                    shutil.copy2(timings, g.artifacts / lane / 'probes.tsv')
             if not errors and lane == 'core' and mode == 'check':
                 errors = verdicts.core(step.summary, g.candidate, kova, g.tools['clang'])
             if not errors and lane == 'core-acceptance':
@@ -2037,7 +2066,8 @@ def route_checks(g, kova, checks, runs):
             ('facts-value', ('value',), 'test')):
         if lane in runs:
             checks[lane] = partial(scripts, lane, [
-                (mode, 'facts_check.py', [mode, kova, g.tmp / ('facts-' + mode)], kind, 1) for mode in modes])
+                (mode, 'facts_check.py', [mode, compiler(g, g.prefix, lane) if lane == 'facts-probes' else kova,
+                                          g.tmp / ('facts-' + mode)], kind, 1) for mode in modes])
 
 
 def soundness_checks(g, kova, checks, runs):
@@ -2330,7 +2360,7 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
                     mode = 'hosted' if 'archive' in config['builder'] else 'main'
                     reference = not shard and not config.get('development_groups') and not native_only(config)
                     binary, env = verify_switch.bootstrap(ROOT, bootstrap, sha, mode=mode, cross=not shard,
-                                                          reference=reference)
+                                                          reference=reference, threaded=needs_threads(config))
                     if reference:
                         g.reference = bootstrap / 'zig-reference'
                 g.bootstrap = dict(builder=(bootstrap / 'builder.txt').read_text().strip(),
@@ -2343,12 +2373,12 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
                 for log in bootstrap.glob('*.log'):
                     log.rename(logs / log.name)
                 raise
+            g.bootstrap['compiler_sha256'] = verdicts.compiler_digest(binary)
             if config.get('development_groups'):
                 # Full runs frozen siblings concurrently. Neither install should
                 # inherit an ambient std path or the other compiler's runtime.
                 g.env = {k: v for k, v in g.env.items() if not k.startswith('KOVA_SELFHOST_') and k not in env}
                 g.candidate_env = env
-                g.bootstrap['compiler_sha256'] = verdicts.compiler_digest(binary)
             else:
                 g.env.update(env)
             g.stage_compiler(binary)

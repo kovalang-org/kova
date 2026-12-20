@@ -852,10 +852,8 @@ class Fast(unittest.TestCase):
             with self.subTest(mode=mode):
                 planned, _ = steps(changed, only=mode, development=True)
                 self.assertIn('<scratch>/bootstrap/dev/bin/kova', ' '.join(map(str, planned[mode].argv)))
-                if mode == 'probes':
-                    self.assertIn('kova-threads', planned['build'].argv)
-                else:
-                    self.assertNotIn('build', planned)
+                self.assertNotIn('build', planned)
+                self.assertEqual(planned[mode].threaded, mode == 'probes')
 
     def test_table_parity_requires_a_native_fixture_only_on_arm(self):
         for host in ('linux-x86_64', 'linux-arm64', 'macos-arm64'):
@@ -1044,7 +1042,8 @@ class Fast(unittest.TestCase):
                                                        '--filter=test-pass-cache', '--tier=full'])
             mixed = plan('cli-build-outputs', 'paired-test-io', 'main-parameters')
             self.assertIn('<scratch>/bootstrap/target/bin/kova', mixed['probes'].argv)
-            self.assertIn('kova-threads', mixed['build'].argv)
+            self.assertNotIn('build', mixed)
+            self.assertTrue(mixed['probes'].threaded)
             self.assertNotIn('/bin/zig', mixed['probes'].argv)
             hosts = plan('cpu-parallelism', 'hosted-cleanup')
             self.assertEqual(list(hosts), ['probes'])
@@ -1056,7 +1055,8 @@ class Fast(unittest.TestCase):
             self.assertIn('/bin/zig', consumer['probes'].argv)
             both = plan('static-heap')  # Also matches static-heap-kept.
             self.assertNotIn('/bin/zig', both['probes'].argv)
-            self.assertIn('kova-threads', both['build'].argv)
+            self.assertNotIn('build', both)
+            self.assertTrue(both['probes'].threaded)
 
     def test_darwin_probes_and_mixed_cases_need_no_zig(self):
         diff = Diff(('tests/probes/cli-build-outputs/probe.sh', 'tests/probes/static-macho-zero-fill/probe.sh'))
@@ -1849,6 +1849,11 @@ for mode in ('dev', 'release'):
         writer.chmod(0o755)
         t.verify_switch.bind_std(out / 'reference/bin/kova-runtime', t.verify_switch.std_inputs(root))
         self.dev.with_name('kova-runtime').symlink_to(out / 'reference/bin/kova-runtime')
+        if options.get('threaded'):
+            fixture = self.write(self.dev.with_name('kova-threads'), 'native threads')
+            fixture.chmod(0o755)
+            t.verify_switch.bind_driver(self.dev, self.dev.with_name('kova-runtime'))
+            t.verify_switch.bind_driver(fixture, self.dev.with_name('kova-runtime'), 'driver-threads')
         self.runtime = t.verify_switch.runtime(root, out / 'reference')
         return self.dev, self.runtime
 
@@ -2022,7 +2027,15 @@ class FastSelection(FastCheckout):
         def command(argv, **kwargs):
             if 'tests/probes/run.py' in argv:
                 self.assertIn(str(self.target), argv)
-                siblings.append({p.name for p in self.target.parent.iterdir() if p.is_symlink()})
+                fixture = self.target.with_name('kova-threads')
+                siblings.append(fixture.read_text() if fixture.exists() else None)
+                if fixture.exists():
+                    self.assertEqual(t.verify_switch.threaded_digest(self.target), kwargs['env']['KOVA_PROBE_THREADS'])
+                names = ['cli-build-outputs'] + (['paired'] if fixture.exists() else [])
+                timings = Path(next(a.split('=', 1)[1] for a in argv if a.startswith('--timings=')))
+                timings.write_text('probe\tstatus\twall_s\tcpu_s\n' + ''.join(f'{n}\tpassed\t1.000\t0.300\n' for n in names))
+                kwargs['stdout'].write(f'native-probes: 1.00 s wall, 1.23 s CPU; timings: {timings}\n'
+                                       f'native-probes: {len(names)} passed, 0 failed, 0 skipped\n')
             return self.command(argv, **kwargs)
 
         with (patch.object(t.native_assets, 'darwin', return_value=()),
@@ -2031,7 +2044,7 @@ class FastSelection(FastCheckout):
             self.fast('--only', 'probes')
             self.write('tests/probes/paired/probe.sh', '# requires: kova-threads\ntrue\n')
             self.fast('--only', 'probes')
-        self.assertEqual(siblings, [set(), {'kova-threads'}])
+        self.assertEqual(siblings, [None, 'native threads'])
 
     def test_target_case_rejects_mixed_runtime_ids(self):
         self.write('tests/cases/programs/example/tests.txt', 'build --target=macos-arm64\n')
@@ -2255,7 +2268,7 @@ class GatePlan(unittest.TestCase):
                 ('full', 'std-prefix-diff', {'std-pack-build', 'std-prefix-diff'}),
                 ('main', 'zig-fmt', {'zig-fmt'}),
                 ('main', 'checking-heap', {'release-build', 'case-containment', 'checking-heap'}),
-                ('main', 'native-probes', {'release-build', 'threaded-fixture', 'native-probes'}),
+                ('main', 'native-probes', {'release-build', 'native-probes'}),
                 ('full', 'incremental', {'release-build', 'incremental'}),
                 ('full', 'check-cache', {'release-build', 'check-cache'}),
                 ('full', 'fragment-cache', {'release-build', 'fragment-cache'}),
@@ -2303,7 +2316,7 @@ class GatePlan(unittest.TestCase):
                                    '(1 file: compiler source, code generation or std, '
                                    'lowering, optimiser or native)')
         self.assertEqual([line.split()[1] for line in lines[1:-1]],
-                         ['zig-fmt', 'debug-units', 'python-tests', 'kova-check', 'release-build', 'threaded-fixture',
+                         ['zig-fmt', 'debug-units', 'python-tests', 'kova-check', 'release-build',
                           'case-containment', 'case-classes', 'value-fuzz', 'core', 'native-probes',
                           'cases', 'cases-diagnostics', 'checking-heap', 'test-slow', 'linux-arm64', 'macos-arm64',
                           'difftest', 'check-docs', 'c-table-parity'])
@@ -2387,11 +2400,7 @@ class GatePlan(unittest.TestCase):
         self.assertIn('Stage 0, beside the builds (a red stops the run):', lines)
         self.assertTrue(any(line.startswith('  run   checking-heap       ') and
                             line.endswith(' · after release-build, case-containment') for line in lines), lines)
-        self.assertIn('  run   threaded-fixture    ReleaseSafe -Dverify-lowered=true kova-threads · after release-build',
-                      lines)
-        # With room for two optimised builds, they build side by side.
-        self.assertIn('  run   threaded-fixture    ReleaseSafe -Dverify-lowered=true kova-threads',
-                      self.print_plan(True, slots=(16, 2)))
+        self.assertFalse(any('threaded-fixture' in line for line in lines))
         self.assertIn('  run   test-slow           Debug slow units · after debug-units', lines)
         self.assertIn('  skip  matrix              not triggered', lines)
 
@@ -2512,10 +2521,10 @@ class Dispatch(unittest.TestCase):
                 return True
             return run
 
-        jobs = {lane: job(lane, meet=True) for lane in ('debug-units', 'python-tests', 'release-build', 'threaded-fixture')}
+        jobs = {lane: job(lane, meet=True) for lane in ('debug-units', 'python-tests', 'release-build', 'std-pack-build')}
         jobs |= {lane: job(lane) for lane in ('kova-check', 'core')}
         needs = {lane: set() for lane in jobs} | {'kova-check': {'debug-units'},
-                                                 'core': {'release-build', 'threaded-fixture'}}
+                                                 'core': {'release-build', 'std-pack-build'}}
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
             dispatch(self.gate(tmp), jobs, needs, {})
         for lane, wanted in needs.items():
@@ -2597,12 +2606,12 @@ class Dispatch(unittest.TestCase):
     def test_report_shows_each_lane_s_span_and_the_critical_path(self):
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
             g = Gate(Path(tmp), {'base': 'b' * 40, 'slowest': 1}, 'commit')
-            for lane, start, end in (('release-build', 0, 337), ('threaded-fixture', 0, 300),
+            for lane, start, end in (('release-build', 0, 337), ('std-pack-build', 0, 300),
                                      ('difftest', 340, 350), ('core', 341, 700)):
                 g.start(lane)
                 g.receipts[lane] = [Step(lane, 'run', 0, end - start, 1.0, [], start, end, 2048)]
                 g.finish(lane)
-            g.needs = {'core': {'release-build', 'threaded-fixture'}, 'difftest': {'release-build'}}
+            g.needs = {'core': {'release-build', 'std-pack-build'}, 'difftest': {'release-build'}}
             g.report(elapsed=700)
             report = (Path(tmp) / 'REPORT.md').read_text()
             saved = json.loads((Path(tmp) / 'verdicts.json').read_text())
