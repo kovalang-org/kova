@@ -64,10 +64,12 @@ pub fn (audit: own DeclarationAudit).observe_reads(log: checked::ImageReads) Dec
         if c.read_scope != null {
             if scope.phase == checked::ImagePhase.Plan && scope.rows.len() != 0 {
                 planned->add(scope.slot)
-            } else if scope.phase == checked::ImagePhase.Lower {
-                lowered->add(scope.slot)
             }
+            var dependency = false
             for read in scope.rows {
+                if !read.function || read.index != scope.slot {
+                    dependency = true
+                }
                 let kind: EngineReadKind
                 if read.function {
                     kind = EngineReadKind.Function
@@ -77,6 +79,12 @@ pub fn (audit: own DeclarationAudit).observe_reads(log: checked::ImageReads) Dec
                 let result: !BodyError = c->engine_reads_record(scope.slot, kind, usize(read.index))
                 if result.error != null && c.input.audit != null {
                     c.input.audit->reject()
+                }
+            }
+            if scope.phase == checked::ImagePhase.Lower && c.input.audit != null {
+                let probe: BodyProbe = c.input.audit.keys->body(scope.slot)
+                if dependency || probe.observed_args == null {
+                    lowered->add(scope.slot)
                 }
             }
         }
@@ -92,6 +100,17 @@ pub fn (audit: own DeclarationAudit).observe_reads(log: checked::ImageReads) Dec
     finished.planned = own planned
     finished.lowered = own lowered
     return finished
+}
+
+// Plain installed declarations precede the package. Only a specialized
+// body with a witnessed substitution can enter native replay from std.
+pub fn (audit: DeclarationAudit).installed_instance(slot: u32) bool {
+    let first: u32 = audit.keys.graph.signatures.start - audit.keys.graph.types.end
+    if slot < first || usize(slot - first) >= audit.keys.bodies.len() {
+        return false
+    }
+    let probe: BodyProbe = audit.keys.bodies[usize(slot - first)]
+    return probe.instance_of != null && probe.instance_of < first && probe.observed_args != null
 }
 
 pub fn (finished: DeclarationAudit).image_keys(require_lower: bool) Map<u32, store::Key> {
@@ -111,6 +130,13 @@ pub fn (finished: DeclarationAudit).image_keys(require_lower: bool) Map<u32, sto
         }
         // The template might have lost eligibility after instantiation.
         let generic: ?u32 = probe.instance_of
+        if (
+            generic != null
+            && generic < first
+            && (!finished.keys.sealed || probe.observed_args == null)
+        ) {
+            continue
+        }
         if generic != null && generic >= first {
             if generic >= tests || !finished.keys.bodies[usize(generic - first)].publishable {
                 continue
@@ -158,7 +184,26 @@ fn (keys: mut FingerprintKeys)->image_instances(source: WitnessReplay, image: Wi
         let found: ?usize = source.instance_index(slot, args)
         let missing = BodyProbe{ key: [32]u8.filled(0), publishable: false, .. }
         if found != null {
-            probes->push(mem::replace(mut keys.bodies[source.declared + found], own missing))
+            var probe: BodyProbe = mem::replace(
+                mut keys.bodies[source.declared + found],
+                own missing,
+            )
+            if slot < image.prefix && probe.observed_args != null {
+                // Rebind the observed run to sealed constructions, not just
+                // type numbers. A changed layout must not inherit the proof.
+                let sealed: BodyProbe!BodyError = keys->instance_probe(mut c, slot, args)
+                if (
+                    !keys.sealed
+                    || probe.instance_of != slot
+                    || probe.observed_args != args
+                    || sealed.error != null
+                    || !sealed.publishable
+                    || sealed.key != probe.key
+                ) {
+                    probe.publishable = false
+                }
+            }
+            probes->push(own probe)
             continue
         }
         // Installed templates can first be instantiated by another std body
