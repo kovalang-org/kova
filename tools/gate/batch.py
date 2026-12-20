@@ -1747,6 +1747,10 @@ def receipt_inventory(source):
             if tomllib.loads(p.read_text()).get('host', host) == host]
 
 
+# Files whose declarations must be covered by both package and release tests.
+UNIT_TEST_FILES = ('src/parser/format.test.kova',)
+
+
 def compiler_package(g, candidate):
     """The staged compiler builds the package; its new compiler must reproduce the formatter."""
     lane = 'compiler-package'
@@ -1810,20 +1814,26 @@ def compiler_package(g, candidate):
     catalog = g.run(lane, 'list', [candidate, 'test', '--list', package], env=env, suite_cap=True)
     if errors := catalog.errors():
         return fail('list', errors)
+    rows = verdicts.command_output(out / 'list.log')
+    errors = routing().rewritten(source, package) or verdicts.unit_selection(source, rows, UNIT_TEST_FILES)
+    if errors:
+        return fail('list', errors)
     tests = g.run(lane, 'tests', [candidate, 'test', '--no-cache', package], env=env, suite_cap=True, cpus=4)
-    failures = tests.errors() or verdicts.package_tests(out / 'list.log', out / 'tests.log')
+    failures = tests.errors() or verdicts.package_results(rows, verdicts.command_output(out / 'tests.log'))
     failures += routing().rewritten(source, package)
     if failures:
         g.alarm(lane, 'tests', failures)
 
-    focus = 'src/parser/format.test.kova'
-    release = g.run(lane, 'format-release', [candidate, 'test', '--no-cache', '--release', package / focus],
-                    env=env, suite_cap=True, cpus=4)
-    errors = release.errors() or routing().rewritten(source, package) or verdicts.file_tests(
-        out / 'list.log', out / 'format-release.log', package, focus)
-    if errors:
-        g.alarm(lane, 'format-release', errors)
-        failures += errors
+    for focus in UNIT_TEST_FILES:
+        target = package / focus
+        label = focus.removesuffix('.test.kova').replace('/', '.') + '-release'
+        release = g.run(lane, label, [candidate, 'test', '--no-cache', '--release', target],
+                        env=env, suite_cap=True, cpus=4)
+        errors = release.errors() or routing().rewritten(source, package) or verdicts.package_results(
+            verdicts.file_listing(rows, focus), verdicts.command_output(out / f'{label}.log'), selector=target)
+        if errors:
+            g.alarm(lane, label, errors)
+            failures += errors
 
     # Keep the reference's recordings and verifier policy, but compile the drivers with the candidate.
     selected = receipt_inventory(source)

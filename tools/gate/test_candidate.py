@@ -502,6 +502,7 @@ class CompilerPackage(unittest.TestCase):
         focused = root / 'compiler/src/parser/format.test.kova'
         focused.parent.mkdir(parents=True)
         focused.write_text('test "second" {}')
+        (root / 'compiler/src/a.test.kova').write_text('test "first" {}')
         source = root / 'compiler/main.kova'
         source.write_text('original')
         g.reference = root / 'reference'
@@ -538,24 +539,33 @@ fi
 if [ "$1" = test ]; then
     if [ "$2" = --list ]; then
         echo "package kova_selfhost at $3" >&2
-        echo 'src/a.test.kova: first'
+        if [ "$FAULT" != dropped ]; then echo 'src/a.test.kova: first'; fi
         echo 'src/parser/format.test.kova: second'
         exit 0
     fi
     [ "$2" = --no-cache ]
     if [ "$3" = --release ]; then
-        case "$4" in */compiler/src/parser/format.test.kova) ;; *) exit 2 ;; esac
+        case "$4" in
+            */compiler/src/a.test.kova)
+                echo 'pass  src/a.test.kova "first"'
+                echo "1 of 1 tests ($4): 1 passed"
+                exit 0 ;;
+            */compiler/src/parser/format.test.kova) ;;
+            *) exit 2 ;;
+        esac
         if [ "$FAULT" = release-rewrite ]; then echo changed > "$4"; fi
         if [ "$FAULT" != release-missing ]; then echo 'pass  src/parser/format.test.kova "second"'; fi
         echo "1 of 1 tests ($4): 1 passed"
         exit 0
     fi
-    echo 'pass  src/a.test.kova "first"'
+    if [ "$FAULT" != dropped ]; then echo 'pass  src/a.test.kova "first"'; fi
     case "$FAULT" in
         duplicate) echo 'pass  src/a.test.kova "first"' ;;
         cached) echo 'cached  src/parser/format.test.kova "second"' ;;
         *) echo 'pass  src/parser/format.test.kova "second"' ;;
     esac
+    if [ "$FAULT" = dropped ]; then echo '1 test: 1 passed, 0 failed'; exit 0; fi
+    if [ "$FAULT" = conflicting-summary ]; then echo '2 tests: 1 passed, 1 failed'; fi
     if [ "$FAULT" != truncated ]; then echo '2 tests: 2 passed, 0 failed'; fi
     exit 0
 fi
@@ -645,7 +655,8 @@ fault = os.environ['FAULT']
 if fault != 'no-report':
     Path(sys.argv[sys.argv.index('--completed') + 1]).write_text('one\none\n' if fault == 'repeat' else 'one\ntwo\n')
 ''')
-        with patch.object(batch.target_cases(), 'DELEGATED', []), redirect_stdout(io.StringIO()):
+        with (patch.object(batch.target_cases(), 'DELEGATED', []), redirect_stdout(io.StringIO()),
+              patch.object(batch, 'UNIT_TEST_FILES', ('src/a.test.kova', 'src/parser/format.test.kova'))):
             ok = batch.compiler_package(g, reference if fault == 'wrong-compiler' else candidate)
         self.assertEqual(source.read_text(), 'original')
         self.assertEqual(ok, not fault)
@@ -673,8 +684,9 @@ if fault != 'no-report':
                 self.assertIn('exit 3' if fault == 'facts-refuse' else 'invalid facts census', ' '.join(errors))
 
     def test_missing_or_substituted_results_fail_even_with_zero_exit(self):
-        for fault, message in [('duplicate', 'second'), ('cached', 'cached'), ('truncated', 'expected one verdict'),
-                               ('release-rewrite', 'rewrites'), ('release-missing', 'second'),
+        for fault, message in [('duplicate', 'second'), ('cached', 'cached'), ('truncated', 'test summary'),
+                               ('conflicting-summary', 'test summary'),
+                               ('dropped', 'first'), ('release-rewrite', 'rewrites'), ('release-missing', 'second'),
                                ('repeat', 'two'), ('no-report', 'receipt drivers')]:
             with self.subTest(fault=fault):
                 state, errors = self.exercise(fault).verdicts['compiler-package']
@@ -694,6 +706,7 @@ if fault != 'no-report':
 
     def test_passing_artifact_identifies_the_builders_and_keeps_both_formatters(self):
         from workflow import keep
+        self.assertIn('src/parser/format.test.kova', batch.UNIT_TEST_FILES)
         g = self.exercise('')
         lane = 'compiler-package'
         self.assertEqual([line.split()[1] for line in g.compilers[lane]], ['candidate', 'package', 'cases', 'zig-reference'])
@@ -706,7 +719,8 @@ if fault != 'no-report':
         self.assertIn('check inventory: 1 cases, 0 skipped, 2 actions', report)
         self.assertIn('runner: cases sha256=', report)
         self.assertIn('2 tests: 2 passed, 0 failed', (products / 'tests.log').read_text())
-        self.assertIn('1 of 1 tests', (products / 'format-release.log').read_text())
+        for label in ('src.a-release', 'src.parser.format-release'):
+            self.assertIn('1 of 1 tests', (products / f'{label}.log').read_text())
         self.assertEqual((products / 'completed.txt').read_text().splitlines(), ['one', 'two'])
         facts = [json.loads(line) for line in (products / 'facts.jsonl').read_text().splitlines()]
         self.assertEqual([row['source'] for row in facts], ['tests/cases/memory/dev_facts_cleanup_agreement/main.kova',

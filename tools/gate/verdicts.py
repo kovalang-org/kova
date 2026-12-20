@@ -37,27 +37,43 @@ def qualified_checks(report, keys, *, scoreboard=False):
     return []
 
 
-def package_tests(catalog, report):
+def command_output(log):
     # The first line of each command log is its invocation.
-    return package_results(catalog.read_text().splitlines()[1:], report.read_text().splitlines()[1:])
+    return log.read_text().splitlines()[1:]
 
 
-def file_tests(catalog, report, package, relative):
-    # Check the package listing against the declarations too: a test missing
-    # from both discovery and execution must not silently shrink this suite.
-    target = package / relative
-    names = re.findall(r'^test "([^"\n]+)"', target.read_text(), re.MULTILINE)
-    declared = [f'{relative}: {name}' for name in names]
-    listed = [row for row in catalog.read_text().splitlines()[1:] if row.startswith(f'{relative}: ')]
-    return (completed('file test listing', declared, listed)
-            or package_results(listed, report.read_text().splitlines()[1:], selector=target))
+def file_listing(rows, relative):
+    return [row for row in rows if row.startswith(f'{relative}: ')]
+
+
+def unit_selection(source, rows, files):
+    # A test missing from both discovery and execution must not silently
+    # shrink the suite. Read the originals, not the compiler's working copy.
+    if not files or len(set(files)) != len(files):
+        return ['empty or duplicate unit test selection']
+    for relative in files:
+        path = source / relative
+        if not relative.endswith('.test.kova') or not path.is_file():
+            return [f'invalid unit test file: {relative}']
+        declared = []
+        for line in path.read_text().splitlines():
+            if re.match(r'^test\b', line):
+                match = re.match(r'^test "([^"\\]+)"', line)
+                if not match:
+                    return [f'unrecognized test declaration in {relative}: {line}']
+                declared.append(f'{relative}: {match[1]}')
+        if len(set(declared)) != len(declared):
+            return [f'duplicate test declaration in {relative}']
+        if errors := completed(f'tests in {relative}', declared, file_listing(rows, relative)):
+            return errors
+    return []
 
 
 def package_results(rows, lines, *, selector=None):
     selected = []
     # The log combines the catalog on stdout and the package banner on stderr.
     if rows and rows[0].startswith('package kova_selfhost at '):
-        rows.pop(0)
+        rows = rows[1:]
     for row in rows:
         path, sep, name = row.partition(': ')
         if not sep or not path.endswith('.test.kova'):
@@ -67,9 +83,9 @@ def package_results(rows, lines, *, selector=None):
     n = len(selected)
     if selector is not None:
         summary = f'{n} of {n} tests ({selector}): {n} passed'
-        errors += completed('file test summary', [summary], [s for s in lines if re.match(r'^\d+ (?:of |tests?:)', s)])
-    elif error := require(lines, f"{n} test{'' if n == 1 else 's'}: {n} passed, 0 failed"):
-        errors.append(error)
+    else:
+        summary = f"{n} test{'' if n == 1 else 's'}: {n} passed, 0 failed"
+    errors += completed('test summary', [summary], [s for s in lines if re.match(r'^\s*\d+ (?:of |tests?:)', s)])
     return errors
 
 

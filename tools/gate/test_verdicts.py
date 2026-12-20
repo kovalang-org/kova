@@ -58,15 +58,13 @@ class Verdicts(unittest.TestCase):
         focus = 'format.test.kova'
         target = package / focus
         target.write_text('test "a" {}\ntest "b" (io: std::Io) {}\n')
-        catalog, report = package / 'list', package / 'report'
         listing = ['other.test.kova: a', f'{focus}: a', f'{focus}: b']
         a, b = [f'pass  {focus} "{name}"' for name in 'ab']
         summary = f'2 of 2 tests ({target}): 2 passed'
 
         def check(rows, lines):
-            catalog.write_text('list command\n' + '\n'.join(rows))
-            report.write_text('test command\n' + '\n'.join(lines))
-            return verdicts.file_tests(catalog, report, package, focus)
+            return (verdicts.unit_selection(package, rows, [focus]) or verdicts.package_results(
+                verdicts.file_listing(rows, focus), lines, selector=target))
 
         self.assertEqual(check(listing, [a, b, summary]), [])
         # Discovery and execution can agree on the same omission or wrong name.
@@ -80,6 +78,25 @@ class Verdicts(unittest.TestCase):
                       [a, b.replace('pass', 'cached'), summary], [a, b, summary.replace('2 of 2', '2 of 3')],
                       [a, b, summary, '0 tests: 0 passed, 0 failed'], [a, b.replace(focus, 'other.test.kova'), summary]):
             self.assertTrue(check(listing, lines))
+
+    def test_unit_selection_requires_each_file_and_each_declaration_once(self):
+        source = Path(self.enterContext(TemporaryDirectory()))
+        files = ['a.test.kova', 'b.test.kova']
+        for name in files:
+            (source / name).write_text('test "same title" {}')
+        rows = [f'{name}: same title' for name in files]
+        self.assertEqual(verdicts.unit_selection(source, rows, files), [])
+        for selection in ([], files * 2, files + ['missing.test.kova']):
+            self.assertTrue(verdicts.unit_selection(source, rows, selection))
+        for listing in (rows[:1], rows[1:], rows * 2):
+            self.assertTrue(verdicts.unit_selection(source, listing, files))
+        target = source / files[1]
+        target.write_text('')
+        self.assertTrue(verdicts.unit_selection(source, rows[:1], files))
+        target.write_text('test "same title" {}\ntest "" {}')
+        self.assertTrue(verdicts.unit_selection(source, rows, files))
+        target.write_text('test "same title" {}\n' * 2)
+        self.assertTrue(verdicts.unit_selection(source, rows + rows[1:], files))
 
     def test_pack_diff_requires_both_forms_and_each_passing_cases_three_commands(self):
         rows = {'hello': {'status': 'pass'}, 'other': {'status': 'not-run'}}
