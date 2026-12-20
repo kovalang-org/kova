@@ -534,9 +534,9 @@ test "bindings, guards and item receipts refuse in the existing verifier's order
     var p = Payloads.new()
     g->start([WORD, Lane.Ptr])
     let index = ValueId{ index: 0 }
-    let items = ValueId{ index: 1 }
     let four: ValueId = g->emit(WORD, Op.Iconst{ bits: 4 })
     g->emit(Lane.Ptr, Op.EntryAddr{ ordinal: 0 })
+    let items: ValueId = g->storage(16, 4)
     let ok: BlockId = g->block([])
     let failed: BlockId = g->block([])
     let check: CheckId = p->add_check(Predicate.Index{ pair: [index, four] })
@@ -592,17 +592,26 @@ test "bindings, guards and item receipts refuse in the existing verifier's order
         receipt.describe(g, p, inputs.rules)
         == "item access outside its bounds witness, item bounds witness 0",
     )
+    // A missing array layout wins over a bad binding even though the
+    // address instruction precedes the item. Both pass the local walk.
+    g.lanes[usize(narrow.index)] = Lane.Int{ bits: 32, signed: false }
+    g.items[0].guard = ENTRY
+    g.items[0].backing = Backing.Array{ count: 4 }
+    inputs.entry_count = 0
+    testing::expect(g.verify(p, sig, [], inputs, NoLayouts{}, mut ix).error == receipt)
+    try g.verify_local(p, sig, [], mut ix)
+    testing::expect(g.verify_bindings(p, inputs, NoLayouts{}, mut ix).error == receipt)
     // An entry ordinal past Plan's table, which the local check can't see.
     g.items->clear()
-    inputs.entry_count = 0
     let entry = Fault{ block: ENTRY, order: 2, .. }
     testing::expect(g.verify(p, sig, [], inputs, NoLayouts{}, mut ix).error == entry)
     testing::expect(
         entry.describe(g, p, inputs.rules) == "invalid graph, block 0 instruction 2 (entry_addr)",
     )
     try g.verify_local(p, sig, [], mut ix)
+    testing::expect(g.verify_bindings(p, inputs, NoLayouts{}, mut ix).error == entry)
     // A division guard that names no check.
-    g.insts[2].op = Op.Arithmetic{
+    g.insts[usize(g.basic(ok).insts.start)].op = Op.Arithmetic{
         kind: Arithmetic.Div,
         pair: [index, four],
         checked_at: ok,
@@ -610,4 +619,70 @@ test "bindings, guards and item receipts refuse in the existing verifier's order
     }
     let guard = Fault{ kind: FaultKind.GuardWithoutCheck, block: ok, order: 1 }
     testing::expect(g.verify_local(p, sig, [], mut ix).error == guard)
+}
+
+test "binding a translation checks named calls in order and rechecks a changed result" {
+    var lower = BodyLowering.new()
+    var graph = Graph.new()
+    var index = Index.new()
+    var inputs = VerifyInputs.new()
+    inputs.shapes.rows->push(Shape{ foreign: true, .. })
+    inputs.entries->put(0, 0)
+    inputs.entry_count = 1
+    for trace in [true, false] {
+        lower->clear_job()
+        lower.graph->start([])
+        lower.graph.trace = Trace.Linked{ name: lower.payloads->add_data("f") }
+        let call: CallId = lower.payloads->add_call(CallRow{ callee: 0, .. })
+        lower.graph->effect(Op.Call{ call: call })
+        lower.graph->effect(Op.RuntimeCall{ call: call })
+        lower.graph->end(Term.Ret{ value: null })
+        try lower->verify_callable_graph(Signature{ inputs: 0, .. })
+        inputs.rules.trace_lines = trace
+        let expected: ?Fault = (
+            lower.graph.verify(
+                lower.payloads,
+                Signature{ inputs: 0, .. },
+                [],
+                inputs,
+                NoLayouts{},
+                mut index,
+            ).error
+        )
+        testing::expect(expected != null)
+        let bound: !Fault = lower->bind_translation(inputs, NoLayouts{}, 0, mut graph, mut index)
+        testing::expect(bound.error == expected)
+        testing::expect(!lower.has_graph())
+    }
+    lower->clear_job()
+    lower.graph->start([])
+    lower.graph->end(Term.Ret{ value: null })
+    try lower->verify_callable_graph(Signature{ inputs: 0, .. })
+    inputs.shapes.rows[0].result = WORD
+    let changed: !Fault = lower->bind_translation(inputs, NoLayouts{}, 0, mut graph, mut index)
+    testing::expect(changed.error == Fault{ block: ENTRY, order: 1, .. })
+}
+
+test "discard and binding both consume the local verification" {
+    var lower = BodyLowering.new()
+    var graph = Graph.new()
+    var index = Index.new()
+    var inputs = VerifyInputs.new()
+    inputs.shapes.rows->push(Shape{ foreign: true, .. })
+    for discard in [true, false, false] {
+        lower->clear_job()
+        lower.graph->start([])
+        if discard {
+            lower.graph->emit(Lane.Ptr, Op.EntryAddr{ ordinal: 0 })
+        }
+        lower.graph->end(Term.Ret{ value: null })
+        try lower->verify_callable_graph(Signature{ inputs: 0, .. })
+        if discard {
+            lower->drop_graph()
+        } else {
+            try lower->bind_translation(inputs, NoLayouts{}, 0, mut graph, mut index)
+            testing::expect(index.rpo() == [ENTRY] && graph.inst_rows().len() == 0)
+        }
+        testing::expect(!lower.has_graph())
+    }
 }

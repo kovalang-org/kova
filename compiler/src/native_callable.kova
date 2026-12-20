@@ -51,7 +51,7 @@ fn (w: mut NativePipeline)->compile_closure(
 }
 
 // zig: core/build.zig:Compile.body
-// A closure or C entry keeps its ABI, but its private callees can pass
+// A fixed entry keeps its ABI, but its private callees can pass
 // homes in lanes. Rewrite those calls before verifying the physical graph.
 fn (w: mut NativePipeline)->compile_fixed_body(
     m: checked::Module,
@@ -66,14 +66,15 @@ fn (w: mut NativePipeline)->compile_fixed_body(
     }
     let rewritten: bool = w.lower->transport_to(w.plan, null, mut w.physical)
     w.native.inputs.rules.after_pass = false
-    let graph: core::Graph
-    if rewritten {
-        graph = w.physical
-        if out.demand.recorder != null {
-            w.observe_rewrite(id, null, w.lower.call_prototypes(), mut out.demand.recorder)
-        }
-    } else {
-        graph = w.lower.verified_graph()
+    if !rewritten {
+        let layouts = core::SlotArrayLayouts.for_graph(m, w.plan, w.lower.verified_graph())
+        let mark: ShapeMark = w.native->bind_prototypes(w.lower.call_prototypes())
+        try w->compile_translation(mark, layouts, id, space, row, text, null, mut out)
+        return
+    }
+    let graph: core::Graph = w.physical
+    if out.demand.recorder != null {
+        w.observe_rewrite(id, null, w.lower.call_prototypes(), mut out.demand.recorder)
     }
     let compiled: !NativeFault = w.native->compile_body(
         graph,
@@ -87,9 +88,48 @@ fn (w: mut NativePipeline)->compile_fixed_body(
         null,
         mut out,
     )
-    if rewritten {
-        w.physical->reset()
+    w.physical->reset()
+    if compiled.error != null {
+        return compiled.error
     }
+}
+
+// Transport declined: finish checking the translation in its original
+// workspace, then pass both the graph and its index to selection.
+fn (w: mut NativePipeline)->compile_translation(
+    mark: ShapeMark,
+    layouts: core::Layouts,
+    id: u32,
+    space: core::BindingSpace,
+    row: u32,
+    key: ?[]u8,
+    pack: ?std_assets::Pack,
+    out: mut ImageBuild,
+) !NativeFault {
+    let verified: !core::Fault = w.lower->bind_translation(
+        w.native.inputs,
+        layouts,
+        id,
+        mut w.physical,
+        mut w.native.index,
+    )
+    if verified.error != null {
+        mark.restore(mut w.native.inputs)
+        return NativeFault.Verify{ row: row, fault: verified.error }
+    }
+    let compiled: !NativeFault = w.native->compile_verified(
+        w.physical,
+        w.lower.payload_rows(),
+        layouts,
+        id,
+        space,
+        row,
+        key,
+        pack,
+        mut out,
+    )
+    mark.restore(mut w.native.inputs)
+    w.physical->reset()
     if compiled.error != null {
         return compiled.error
     }
@@ -97,6 +137,15 @@ fn (w: mut NativePipeline)->compile_fixed_body(
 
 // Bind graph-local prototypes only for this body. Their ordinals can name
 // different shapes in the next one, including in the cleanup runner.
+fn (b: mut NativeBackend)->bind_prototypes(calls: core::Prototypes) ShapeMark {
+    let mark = ShapeMark.at(b.inputs)
+    for i in 0..<calls.rows.len() {
+        let proto: u32 = b.inputs.shapes->copy_shape(calls, u32(i))
+        b.inputs.prototypes->push(proto)
+    }
+    return mark
+}
+
 fn (b: mut NativeBackend)->compile_body(
     g: core::Graph,
     payloads: core::Payloads,
@@ -113,14 +162,7 @@ fn (b: mut NativeBackend)->compile_body(
         try b->compile(g, payloads, layouts, id, space, row, key, pack, mut out)
         return
     }
-    let shapes: usize = b.inputs.shapes.rows.len()
-    let lanes: usize = b.inputs.shapes.lanes.len()
-    let records: usize = b.inputs.shapes.records.len()
-    let leaves: usize = b.inputs.shapes.leaves.len()
-    for i in 0..<calls.rows.len() {
-        let proto: u32 = b.inputs.shapes->copy_shape(calls, u32(i))
-        b.inputs.prototypes->push(proto)
-    }
+    let mark: ShapeMark = b->bind_prototypes(calls)
     let compiled: !NativeFault = b->compile(
         g,
         payloads,
@@ -132,11 +174,7 @@ fn (b: mut NativeBackend)->compile_body(
         pack,
         mut out,
     )
-    b.inputs.prototypes->clear()
-    b.inputs.shapes.rows->keep_first(shapes)
-    b.inputs.shapes.lanes->keep_first(lanes)
-    b.inputs.shapes.records->keep_first(records)
-    b.inputs.shapes.leaves->keep_first(leaves)
+    mark.restore(mut b.inputs)
     if compiled.error != null {
         return compiled.error
     }

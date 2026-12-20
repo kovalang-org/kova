@@ -58,11 +58,34 @@ fn (g: Graph).walk(
         }
         for n in usize(b.insts.start)..<b.insts.end() {
             at.order = u32(n - usize(b.insts.start)) + 1
-            try g.verify_inst(p, ix, at, g.insts[n], inputs, named, bound)
+            let pending: bool = try g.verify_inst(p, ix, at, g.insts[n], inputs, named, bound)
+            if pending {
+                ix.pending->push(Def{ block: id, order: at.order })
+            }
         }
         at.order = b.insts.count + 1
         try g.verify_term(p, ix, at, term, sig, results)
     }
+}
+
+// Complete a successful local walk of this exact graph and signature.
+// Layouts can reject an item but cannot change its certified stride. Only
+// binding addresses and calls (including trace lines and result lanes) read
+// the remaining inputs. Keep the full walk's receipt and instruction order.
+fn (g: Graph).verify_bindings(
+    p: Payloads,
+    inputs: VerifyInputs,
+    layouts: Layouts,
+    ix: mut Index,
+) !Fault {
+    try ix->check_items(g, p, inputs, layouts, true)
+    let named: bool = inputs.rules.trace_lines && g.trace_named()
+    for site in ix.pending {
+        let at = Fault{ block: site.block, order: site.order, .. }
+        let n: u32 = g.basic(site.block).insts.start + (site.order - 1)
+        try g.verify_inst(p, ix, at, g.insts[usize(n)], inputs, named, true)
+    }
+    reset_column(mut ix.pending, 8)
 }
 
 pub fn (g: Graph).traced() bool {
@@ -160,6 +183,8 @@ fn (lane: Lane).promoted() Lane {
     }
 }
 
+// True only when the local rule succeeded but this instruction still
+// needs Plan's bindings. The bound walk runs the same rule at that site.
 fn (g: Graph).verify_inst(
     p: Payloads,
     ix: Index,
@@ -168,7 +193,7 @@ fn (g: Graph).verify_inst(
     inputs: VerifyInputs,
     named: bool,
     bound: bool,
-) !Fault {
+) bool!Fault {
     let out: ?Lane
     if row.result != null {
         out = g.lane(row.result)
@@ -248,12 +273,12 @@ fn (g: Graph).verify_inst(
             }
             try g.bulk_range(ix, at, row.op.dest, row.op.bytes)
         }
-        Op.SymAddr => try at.address(out, row.op.ordinal, inputs.callbacks, bound)
-        Op.ImportAddr => try at.address(out, row.op.ordinal, inputs.import_count, bound)
-        Op.WitnessAddr => try at.address(out, row.op.ordinal, inputs.witnesses, bound)
-        Op.OutlineAddr => try at.address(out, row.op.ordinal, inputs.outlines, bound)
-        Op.ClosureAddr => try at.address(out, row.op.ordinal, inputs.closures, bound)
-        Op.EntryAddr => try at.address(out, row.op.ordinal, inputs.entry_count, bound)
+        Op.SymAddr => return try at.address(out, row.op.ordinal, inputs.callbacks, bound)
+        Op.ImportAddr => return try at.address(out, row.op.ordinal, inputs.import_count, bound)
+        Op.WitnessAddr => return try at.address(out, row.op.ordinal, inputs.witnesses, bound)
+        Op.OutlineAddr => return try at.address(out, row.op.ordinal, inputs.outlines, bound)
+        Op.ClosureAddr => return try at.address(out, row.op.ordinal, inputs.closures, bound)
+        Op.EntryAddr => return try at.address(out, row.op.ordinal, inputs.entry_count, bound)
         Op.Pnull => {
             if out != Lane.Ptr {
                 return at
@@ -270,7 +295,7 @@ fn (g: Graph).verify_inst(
                     return at
                 }
                 try g.verify_call(p, ix, at, row.op.call)
-                return
+                return true
             }
             let proto: ?u32 = call.prototype
             if proto == null || usize(proto) >= inputs.prototypes.len() {
@@ -285,7 +310,7 @@ fn (g: Graph).verify_inst(
         Op.Call => {
             if !bound {
                 try g.verify_call(p, ix, at, row.op.call)
-                return
+                return true
             }
             let call: CallRow = p.call(row.op.call)
             let shape: ?u32 = inputs.entries.get(call.callee)
@@ -295,7 +320,7 @@ fn (g: Graph).verify_inst(
             if shape == null {
                 if inputs.allow_unrecorded_calls {
                     try g.verify_call(p, ix, at, row.op.call)
-                    return
+                    return false
                 }
                 return at
             }
@@ -313,7 +338,7 @@ fn (g: Graph).verify_inst(
         Op.ForeignCall => {
             if !bound {
                 try g.verify_call(p, ix, at, row.op.call)
-                return
+                return true
             }
             let call: CallRow = p.call(row.op.call)
             let imported: ?u32 = inputs.imports.get(call.callee)
@@ -342,14 +367,14 @@ fn (g: Graph).verify_inst(
         Op.RuntimeCall => {
             if !bound {
                 try g.verify_call(p, ix, at, row.op.call)
-                return
+                return true
             }
             let call: CallRow = p.call(row.op.call)
             let id: ?u32 = inputs.runtime.get(call.callee)
             if id == null {
                 if inputs.allow_unrecorded_calls {
                     try g.verify_call(p, ix, at, row.op.call)
-                    return
+                    return false
                 }
                 return Fault{ kind: FaultKind.UnboundRuntimeCall, block: at.block, order: at.order }
             }
@@ -380,15 +405,16 @@ fn (g: Graph).verify_inst(
             if row.op.lane == 0 {
                 return at
             }
-            if bound {
-                let shape: ?u32 = inputs.entries.get(callee)
-                if shape == null {
-                    return at
-                }
-                let lanes: []Lane = inputs.shapes.result_lanes(inputs.shapes.shape(shape))
-                if usize(row.op.lane) > lanes.len() || lanes[usize(row.op.lane) - 1] != out {
-                    return at
-                }
+            if !bound {
+                return true
+            }
+            let shape: ?u32 = inputs.entries.get(callee)
+            if shape == null {
+                return at
+            }
+            let lanes: []Lane = inputs.shapes.result_lanes(inputs.shapes.shape(shape))
+            if usize(row.op.lane) > lanes.len() || lanes[usize(row.op.lane) - 1] != out {
+                return at
             }
         }
         Op.Select => {
@@ -487,7 +513,7 @@ fn (g: Graph).verify_inst(
                 if g.checked && needed {
                     return at
                 }
-                return
+                return false
             }
             if !needed {
                 return at
@@ -550,14 +576,16 @@ fn (g: Graph).verify_inst(
             }
         }
     }
+    return false
 }
 
 // A binding's address: a pointer, and given Plan's bindings, an ordinal
 // within its table.
-fn (at: Fault).address(out: ?Lane, ordinal: u32, count: u32, bound: bool) !Fault {
+fn (at: Fault).address(out: ?Lane, ordinal: u32, count: u32, bound: bool) bool!Fault {
     if out != Lane.Ptr || (bound && ordinal >= count) {
         return at
     }
+    return !bound
 }
 
 fn (g: Graph).verify_arithmetic(

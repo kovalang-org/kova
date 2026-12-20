@@ -705,7 +705,7 @@ pub struct BodyLowering {
     producer: ?Producer = null,
     in_pass: ?checked::IteratorPass = null,
     output: ?ValueId = null,
-    verified: bool = false,
+    verified: ?Signature = null,
 }
 
 pub fn BodyLowering.new() BodyLowering {
@@ -720,11 +720,11 @@ pub fn BodyLowering.new() BodyLowering {
 }
 
 pub fn (w: BodyLowering).has_graph() bool {
-    return w.verified
+    return w.verified != null
 }
 
 pub fn (w: BodyLowering).verified_graph() Graph in w {
-    if !w.verified {
+    if !w.has_graph() {
         panic("lowering has no verified graph")
     }
     return w.graph
@@ -734,12 +734,62 @@ pub fn (w: BodyLowering).payload_rows() Payloads in w {
     return w.payloads
 }
 
-#also_mut
 pub fn (w: BodyLowering).verified_index() Index in w {
-    if !w.verified {
+    if !w.has_graph() {
         panic("lowering has no verified graph")
     }
     return w.index
+}
+
+// Consume the frozen translation and its index together. A rewrite has a
+// separate graph and cannot inherit this proof. Payloads stay here until
+// the next job, as they do for a transported graph.
+pub fn (w: mut BodyLowering)->bind_translation(
+    inputs: VerifyInputs,
+    layouts: Layouts,
+    id: u32,
+    graph: mut Graph,
+    index: mut Index,
+) !Fault {
+    try bind_frozen(
+        mut w.verified,
+        mut w.graph,
+        w.payloads,
+        mut w.index,
+        inputs,
+        layouts,
+        id,
+        mut graph,
+        mut index,
+    )
+}
+
+fn bind_frozen(
+    verified: mut ?Signature,
+    source: mut Graph,
+    p: Payloads,
+    ix: mut Index,
+    inputs: VerifyInputs,
+    layouts: Layouts,
+    id: u32,
+    graph: mut Graph,
+    index: mut Index,
+) !Fault {
+    let local: ?Signature = verified
+    if local == null {
+        panic("lowering has no verified graph")
+    }
+    let shape: Shape = inputs.shapes.shape(id)
+    let sig = Signature{ inputs: u32(shape.inputs()), result: shape.result }
+    let results: []Lane = inputs.shapes.result_lanes(shape)
+    verified.* = null
+    if local.inputs == sig.inputs && local.result == sig.result && results.len() == 0 {
+        try source.verify_bindings(p, inputs, layouts, mut ix)
+    } else {
+        try source.verify(p, sig, results, inputs, layouts, mut ix)
+    }
+    mem::swap(mut graph, mut source)
+    mem::swap(mut index, mut ix)
 }
 
 // The last job's deepest frame stack.
@@ -846,7 +896,6 @@ fn (w: mut BodyLowering)->lower_prepared(
         w->drop_graph()
         return lowered.error
     }
-    w.verified = true
 }
 
 // Forget the last job: its graph, payloads and walk state.
@@ -855,11 +904,9 @@ fn (w: mut BodyLowering)->clear_job() {
         w.audit = null
     }
     w.reader_buffer = null
-    w.verified = false
+    w->drop_graph()
     w.lexical = null
-    w.payloads->reset()
     w.prototypes->clear()
-    w.index->reset()
     w.frames->reset(FRAME_BYTES, KEEP_BYTES)
     if w.cells.len() > KEEP_BYTES / CELL_BYTES {
         w.cells = List<Cell>.new()
@@ -886,11 +933,11 @@ fn (w: mut BodyLowering)->clear_job() {
     w.producer = null
     w.in_pass = null
     w.output = null
-    w.graph->reset()
 }
 
-// Discard a graph that failed part way.
+// Discard a completed or partially lowered graph and its verification.
 fn (w: mut BodyLowering)->drop_graph() {
+    w.verified = null
     w.graph->reset()
     w.payloads->reset()
     w.index->reset()
@@ -1004,6 +1051,7 @@ fn (w: mut BodyLowering)->verify_callable_graph(sig: Signature) !LowerFault {
     if verification.error != null {
         return LowerFault.InvalidGraph{ fault: verification.error }
     }
+    w.verified = sig
 }
 
 // Run a frame that waits for no value; an expression that finishes gives
