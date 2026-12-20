@@ -142,7 +142,11 @@ class NativeBuild(unittest.TestCase):
             self.build_envs.append(dict(arg.split('=', 1) for arg in args[args.index('-i') + 1:args.index('build') - 1]))
             self.assertIn(f'CC=cc -L{self.root}/vendor/cread/linux-x86_64', args)
             self.assertFalse(any(str(a).startswith('LIBRARY_PATH=') for a in args))
-            binary = Path(args[-2].removeprefix('--out-dir=')) / 'kova'
+            binary = Path(args[-2].removeprefix('--out-dir=')) / Path(args[-1]).name
+            if binary.name == 'kova_threads':
+                if self.threaded_product is not None:
+                    binary.write_text(self.threaded_product)
+                return
             products = {'builder': 'unfilled', 'A': 'B', 'B': 'B' if self.deterministic else 'C'}
             binary.write_text(products[driver.read_text()])
 
@@ -568,6 +572,24 @@ class NativeBuild(unittest.TestCase):
     def check_driver(self, binary):
         driver = binary.with_name('kova-runtime') / 'snapshot/driver'
         self.assertEqual(driver.read_bytes(), bytes.fromhex(verify_switch.digest(binary)) + b'y' * 32)
+
+    def test_threaded_fixture_uses_the_selected_candidate_and_its_own_binding(self):
+        self.threaded_product = 'threads'
+        with patch.object(seed_build, 'PUBLIC_PIN', seed_build.PIN):
+            for mode, selected in [('fast', 'A'), ('hosted', 'B')]:
+                binary, _ = self.request(mode, mode, threaded=True)
+                self.assertEqual(self.drivers[-1], selected)
+                self.check_driver(binary)
+                fixture = binary.with_name('kova-threads')
+                binding = binary.with_name('kova-runtime') / 'snapshot/driver-threads'
+                self.assertEqual(fixture.read_text(), 'threads')
+                self.assertEqual(binding.read_bytes(), bytes.fromhex(verify_switch.digest(fixture)) + b'y' * 32)
+
+    def test_threaded_fixture_rejects_missing_or_duplicate_output(self):
+        for name, product, error in [('missing', None, 'missing product'), ('copy', 'A', 'duplicates')]:
+            self.threaded_product = product
+            with self.assertRaisesRegex(ValueError, error):
+                self.request(name, threaded=True)
 
     def test_unsharded_and_persistent_installs_keep_native_assets_beside_the_selected_compiler(self):
         self.darwin_bundle()

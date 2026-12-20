@@ -120,6 +120,7 @@ fn exec_qemu(args: []String) String {
 pub struct Started {
     pub launch: ?host::LaunchState,
     pub program_env: List<String>,
+    force_threaded: bool = false,
 }
 
 // Sets the process up for a command: its malloc thresholds pinned, its open-file limit as it
@@ -130,9 +131,34 @@ pub fn start() Started!host::LaunchError {
     host::restore_open_files()
     let launch: ?host::LaunchState = try host::LaunchState.taken()
     if launch != null {
-        return Started{ launch: own launch, program_env: host::program_env() }
+        return Started{ launch: own launch, program_env: host::program_env(), .. }
     }
-    return Started{ launch: null, program_env: host::environment() }
+    return Started{ launch: null, program_env: host::environment(), .. }
+}
+
+// Only the private threaded fixture forces the backend, never an argument or environment value.
+pub fn driver_main(args: []String, force_threaded: bool, io: std::Io) u8 {
+    let helped: ?u8 = helper(args)
+    if helped != null {
+        return helped
+    }
+    var started: Started!host::LaunchError = start()
+    if started.error != null {
+        stderr::print("error: ${started.error.name()}\n", io)
+        return 1
+    }
+    started.force_threaded = force_threaded
+    // A task has its own stack. Don't raise the process limit: helpers and
+    // written programs must still start with the caller's stack size.
+    let limits: [7]u64!host::SystemError = host::inherited_limits()
+    if limits.error == null && limits[0] < (8 << 20) {
+        let status: u8
+        taskgroup (io) {
+            status = spawn run_cli(args, started, io)
+        }
+        return status
+    }
+    return run_cli(args, started, io)
 }
 
 // zig: main.zig:isCheckBatch
@@ -140,7 +166,7 @@ fn is_check_batch(args: []String) bool {
     return args.len() >= 3 && args[1] == "check" && args[2] == "--internal-check-batch"
 }
 
-fn valid_install(io: std::Io) bool!std::IoError {
+fn valid_install(force_threaded: bool, io: std::Io) bool!std::IoError {
     if !std_assets::uses_snapshot(io) {
         return true
     }
@@ -168,7 +194,7 @@ fn valid_install(io: std::Io) bool!std::IoError {
         }
     }
     let compiler: ?CompilerIdentity = running_compiler(host::self_path(), null)
-    let pair: String = try installed_pair(dir, io)
+    let pair: String = try installed_pair(dir, force_threaded, io)
     return (
         compiler != null
         && pair.bytes()[..<32] == compiler.digest
@@ -178,7 +204,7 @@ fn valid_install(io: std::Io) bool!std::IoError {
 
 // zig: main.zig:runCli
 pub fn run_cli(args: []String, started: Started, io: std::Io) u8 {
-    let valid: bool!std::IoError = valid_install(io)
+    let valid: bool!std::IoError = valid_install(started.force_threaded, io)
     if valid.error != null || !valid {
         stderr::print(
             "error: damaged or mixed standard library installation or runtime; reinstall Kova\n",

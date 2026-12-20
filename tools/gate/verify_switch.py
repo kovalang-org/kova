@@ -190,7 +190,7 @@ def assets(binary):
     return seed_build.sources(binary.with_name('kova-runtime').resolve(strict=True))
 
 
-def bind_driver(binary, assets):
+def bind_driver(binary, assets, name='driver'):
     # Match running_compiler: a filled, page-aligned compiler ID slot, or
     # the whole executable for a builder without a linked ID.
     image = binary.read_bytes()
@@ -199,8 +199,9 @@ def bind_driver(binary, assets):
            if image.startswith(tag, i) and image[i + 32:i + 64] == image[i + 64:i + 96]]
     require(len(ids) <= 1, 'ambiguous compiler identity')
     identity = ids[0] if ids and any(ids[0]) else hashlib.sha256(image).digest()
-    with (assets / 'snapshot/driver').open('xb') as f:
+    with (assets / 'snapshot' / name).open('xb') as f:
         f.write(identity + (assets / 'std.inputs').read_bytes()[:32])
+    return identity
 
 
 def runtime(root, prefix):
@@ -323,8 +324,9 @@ def require_switch(source, mode):
 
 
 def bootstrap(root, out, source, *, mode, compare=False, cross=False, reference=False, queue_log=None,
-              compiler_mode='development'):
+              compiler_mode='development', threaded=False):
     """Keep all inputs fixed across the system-linked development builds."""
+    require(not threaded or not compare, 'threaded fixture requires a native bootstrap')
     if compare:
         require_switch(source, mode)
     else:
@@ -365,7 +367,7 @@ def bootstrap(root, out, source, *, mode, compare=False, cross=False, reference=
     def build(driver, name, env, command='kova', **options):
         dest = out / name / 'bin'
         dest.mkdir(parents=True)
-        if not compare and name in ('self', 'rebuild'):
+        if not compare and name in ('self', 'rebuild', 'threads'):
             work = dest.parent / 'work'
             work.mkdir()
             # HOME is part of the C driver key. Give both builds the same empty
@@ -432,14 +434,14 @@ def bootstrap(root, out, source, *, mode, compare=False, cross=False, reference=
     else:
         env = dict(inputs, **deps, PATH=f'{out}/work:/usr/bin', LC_ALL='C')
     generations = f'A={digest(binary)}'
+    if not compare and (mode != 'fast' or threaded):
+        (out / 'home').mkdir()
+        (out / 'std-c').mkdir()
     if mode != 'fast':
         if compare:
             fmt = build(binary, 'formatter', env, 'kova_format')
             ref = build(zig, 'reference-formatter', env, 'kova_format', KOVA_INTERNAL_NO_STD_PACK='1')
             run(out, 'cmp', fmt, ref)
-        if not compare:
-            (out / 'home').mkdir()
-            (out / 'std-c').mkdir()
         first = build(binary, 'self', env)
         if compare:
             ref = build(zig, 'reference-compiler', env, KOVA_INTERNAL_NO_STD_PACK='1')
@@ -451,7 +453,15 @@ def bootstrap(root, out, source, *, mode, compare=False, cross=False, reference=
             binary = last
     assets_dir = prefix / 'bin/kova-runtime'
     if not compare:
-        bind_driver(binary, assets_dir)
+        driver_id = bind_driver(binary, assets_dir)
+        if threaded:
+            # Build with the selected candidate before attaching its runtime. Both
+            # entry points use the same sealed assets but require distinct IDs.
+            fixture = build(binary, 'threads', env, 'kova_threads')
+            fixture = fixture.rename(binary.with_name('kova-threads'))
+            fixture_id = bind_driver(fixture, assets_dir, 'driver-threads')
+            require(fixture_id != driver_id, 'threaded fixture duplicates the compiler')
+            print(f'threaded compiler: {fixture} sha256={digest(fixture)} source={source}', flush=True)
     binary.with_name('kova-runtime').symlink_to(os.path.relpath(assets_dir, binary.parent))
     if compare:
         run(root, *queue('test'), 'bash', 'compiler/tests/std_assets/stale.sh',
