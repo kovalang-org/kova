@@ -176,9 +176,19 @@ test "C object records recheck negative probes, relocation and include identity"
     }
 }
 
+test "C object caching allows link search paths but not arbitrary driver options" {
+    testing::expect(cacheable_command(["cc", "-L/reader", "-L/stash"]))
+    testing::expect(cacheable_command(["cc", "-L/reader", "-L/stash", "-fuse-ld=lld"]))
+    testing::expect(!cacheable_command(["cc", "-fuse-ld=/custom"]))
+    testing::expect(cacheable_command(["/usr/bin/clang-20"]))
+    testing::expect(!cacheable_command(["gcc", "-L/reader", "-save-temps"]))
+    testing::expect(!cacheable_command(["clang", "@options"]))
+    testing::expect(!cacheable_command(["wrapper", "cc"]))
+}
+
 // Tests run undumpable: feed the publisher observations directly instead of
 // relying on permission to trace a child compiler.
-fn support_fixture(root: String, io: std::Io) !std::IoError {
+fn publication_fixture(root: String, io: std::Io) !std::IoError {
     let dir = try fs::Dir.open(root, io)
     try dir.create_dir("build", io)
     try dir.create_dir("cache", io)
@@ -191,14 +201,14 @@ fn support_fixture(root: String, io: std::Io) !std::IoError {
     if primary == null {
         panic("missing primary")
     }
-    let names = "v.hextra.hsupport.c"
+    let names = "./v.hextra.hsupport.c"
     try dir.hard_link("v.h", dir, "alias.h", io)
     let traced = ObjectClosure{
         names: names.bytes().clone(),
         observations: List<c_table::Observation>.from([
-            observed(root, names, 0, 3),
-            observed(root, names, 3, 7),
-            observed(root, names, 10, 9),
+            observed(root, names, 0, 5),
+            observed(root, names, 5, 7),
+            observed(root, names, 12, 9),
         ]),
     }
     let build = "${root}/build"
@@ -211,22 +221,30 @@ fn support_fixture(root: String, io: std::Io) !std::IoError {
         ..
     }
     let words: List<String> = source.words(flags.object_words(Flavor.Std))
-    let key: ?String = support_key(env, words, primary.digest, false, io)
+    let key: ?String = object_key(env, words, primary.digest, false, io)
     if key == null {
         panic("missing key")
     }
-    testing::expect(support_key(["CPATH=two"], words, primary.digest, false, io) != key)
+    testing::expect(object_key(["CPATH=two"], words, primary.digest, false, io) != key)
+    var linked = List<String>.from([words[0].clone(), "-L/lib", "-fuse-ld=lld"])
+    for word in words[1..] {
+        linked->push(word.clone())
+    }
+    let link_env: [2]String = ["CPATH=one", "CC=cc -L/lib -fuse-ld=lld"]
+    testing::expect(object_key(link_env, linked, primary.digest, false, io) == key)
+    linked[3] = "-DOFFSET=1"
+    testing::expect(object_key(link_env, linked, primary.digest, false, io) != key)
     var changed: List<String> = words.clone()
     changed[1] = "-O0"
-    testing::expect(support_key(env, changed, primary.digest, false, io) != key)
+    testing::expect(object_key(env, changed, primary.digest, false, io) != key)
     testing::expect(
-        support_key(["CLANG_CONFIG_FILE_USER_DIR=two"], words, primary.digest, false, io)
-        != support_key([], words, primary.digest, false, io),
+        object_key(["CLANG_CONFIG_FILE_USER_DIR=two"], words, primary.digest, false, io)
+        != object_key([], words, primary.digest, false, io),
     )
     try dir.remove_file("driver", io)
     try cache_write(dir, "driver", "replacement", io)
-    testing::expect(support_key(env, words, primary.digest, false, io) != key)
-    let support = SupportInput{ primary: own primary, generated: false, record: key.clone() }
+    testing::expect(object_key(env, words, primary.digest, false, io) != key)
+    let support = ObjectInput{ primary: own primary, generated: false, record: key.clone(), .. }
     try support.publish(
         cache,
         root,
@@ -254,9 +272,9 @@ fn support_fixture(root: String, io: std::Io) !std::IoError {
     testing::expect(try lookup(cache, build, "${build}/stale.o", root, source, key, io) == null)
 }
 
-test "sanitized C support reuses only the same flags and header searches" (io: std::Io) {
+test "C object cache reuses only the same flags and header searches" (io: std::Io) {
     let root: String = try fs::mkdtemp(io)
-    let status: !std::IoError = support_fixture(root, io)
+    let status: !std::IoError = publication_fixture(root, io)
     try fs::remove_tree(root, io)
     if status.error != null {
         panic("${status.error}")

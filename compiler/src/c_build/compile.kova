@@ -23,6 +23,7 @@ pub struct SourceJob {
     pub path: String,
     pub shown: ?String = null,
     pub generated: bool = false,
+    pub in_std: bool = false,
     pub flags: List<String> = List<String>.new(),
 }
 
@@ -192,16 +193,22 @@ pub fn (batch: mut Objects)->one(
     return made
 }
 
-// Only the compiler's own sanitizer support units use this cache. Call after
-// package C: a user command may have unobserved inputs or extra outputs.
-pub fn (batch: mut Objects)->begin_support(flags: Flags, io: std::Io) {
-    if (
-        flags.sanitizer == core::Sanitizer.None
-        || flags.cc.len() != 1
-        || flags.cross != null
-        || !host::include_trace_supported()
-        || !host::is_clang_driver(flags.cc[0])
-    ) {
+// The compiler build passes absolute library search paths and selects LLD
+// in CC. Other arguments may add unobserved inputs or extra outputs.
+fn compile_start(words: []String) usize {
+    var at: usize = 1
+    for at < words.len() && (words[at].starts_with("-L/") || words[at] == "-fuse-ld=lld") {
+        at += 1
+    }
+    return at
+}
+
+fn cacheable_command(cc: []String) bool {
+    return cc.len() != 0 && virtual_cwd_driver(cc[0]) && compile_start(cc) == cc.len()
+}
+
+pub fn (batch: mut Objects)->begin_cache(flags: Flags, io: std::Io) {
+    if !host::include_trace_supported() || !cacheable_command(flags.cc) {
         return
     }
     let root: ?String = store::cache_path("obj", io)
@@ -225,21 +232,21 @@ fn (batch: mut Objects)->sweep_misses(io: std::Io) {
     }
 }
 
-struct SupportInput {
+struct ObjectInput {
     primary: Primary,
     generated: bool,
+    in_std: bool = false,
     record: String,
 }
 
-fn (batch: Objects).support_input(
+fn (batch: Objects).object_input(
     cwd: String,
     source: SourceJob,
     words: mut []String,
     io: std::Io,
-) ?SupportInput {
+) ?ObjectInput {
     if (
         batch.cache == null
-        || source.shown != null
         || !source.path.ends_with(".c")
         || source.path.starts_with("@")
         || source.path.starts_with("-")
@@ -249,7 +256,7 @@ fn (batch: Objects).support_input(
     // Resolve once, before changing cwd. The key, compile and clock check
     // must all use the same executable, even on a changing PATH.
     let exe: ?String = host::find_program(batch.env, words[0], io)
-    if exe == null || !trusted_clang(batch.env, exe, io) {
+    if exe == null || !trusted_driver(batch.env, exe, io) {
         return null
     }
     words[0] = own exe
@@ -257,11 +264,16 @@ fn (batch: Objects).support_input(
     if primary == null {
         return null
     }
-    let record: ?String = support_key(batch.env, words, primary.digest, source.generated, io)
+    let record: ?String = object_key(batch.env, words, primary.digest, source.generated, io)
     if record == null {
         return null
     }
-    return SupportInput{ primary: own primary, generated: source.generated, record: own record }
+    return ObjectInput{
+        primary: own primary,
+        generated: source.generated,
+        in_std: source.in_std,
+        record: own record,
+    }
 }
 
 struct Primary {
@@ -303,7 +315,7 @@ fn (batch: mut Objects)->object_one(
     let cwd: String = own prepared
     var out = "${batch.dir}/.loose-${batch.next}.o"
     batch.next += 1
-    var input: ?SupportInput = batch.support_input(cwd, source, mut words, io)
+    var input: ?ObjectInput = batch.object_input(cwd, source, mut words, io)
     if input != null && batch.cache != null {
         let hit: ?CompiledObject!std::IoError = lookup(
             batch.cache,
@@ -346,7 +358,7 @@ fn (batch: mut Objects)->object_one(
         input != null
         && batch.cache != null
         && run.trace != null
-        && support_key(batch.env, words, input.primary.digest, source.generated, io) == input.record
+        && object_key(batch.env, words, input.primary.digest, source.generated, io) == input.record
     ) {
         let kept: !std::IoError = input.keep(batch.cache, cwd, run.trace, inputs, out, io)
         if kept.error != null {}
@@ -566,7 +578,7 @@ fn virtual_cwd_driver(program: String) bool {
     return name == "cc" || name == "gcc" || host::is_clang_driver(program)
 }
 
-fn trusted_clang(env: []String, program: String, io: std::Io) bool {
+fn trusted_driver(env: []String, program: String, io: std::Io) bool {
     for key in [
         "CCC_OVERRIDE_OPTIONS",
         "DEPENDENCIES_OUTPUT",
@@ -581,7 +593,7 @@ fn trusted_clang(env: []String, program: String, io: std::Io) bool {
             return false
         }
     }
-    if !program.starts_with("/") || !host::is_clang_driver(program) || !host::executable(program) {
+    if !program.starts_with("/") || !virtual_cwd_driver(program) || !host::executable(program) {
         return false
     }
     let resolved: ?String!std::IoError = fs::realpath(program, io)
@@ -589,9 +601,9 @@ fn trusted_clang(env: []String, program: String, io: std::Io) bool {
         return false
     }
     let real: String = own resolved
-    let system = "/usr/bin/clang"
-    let installed: ?String!std::IoError = fs::realpath(system, io)
-    if installed.error != null || installed != real {
+    let clang: ?String!std::IoError = fs::realpath("/usr/bin/clang", io)
+    let gcc: ?String!std::IoError = fs::realpath("/usr/bin/gcc", io)
+    if (clang.error != null || clang != real) && (gcc.error != null || gcc != real) {
         return false
     }
     let file: fs::FileReader!std::IoError = fs::FileReader.open(real, io)
@@ -604,7 +616,7 @@ fn trusted_clang(env: []String, program: String, io: std::Io) bool {
 
 // The primary is keyed by content; all other input paths are rechecked
 // against the observed reads and searches before an object can be pinned.
-fn support_key(
+fn object_key(
     env: []String,
     words: []String,
     digest: store::Key,
@@ -620,7 +632,7 @@ fn support_key(
     if stamp.error != null {
         return null
     }
-    var key = store::KeyBuilder.new(digest, "C support", "2")
+    var key = store::KeyBuilder.new(digest, "C object", "1")
     key->add([u8(generated)])
     key->add(real)
     key->add(u64.to_little_endian(stamp.inode))
@@ -635,7 +647,8 @@ fn support_key(
     var settings = List<String>.new()
     for entry in env {
         if (
-            entry.starts_with("PWD=")
+            entry.starts_with("CC=")
+            || entry.starts_with("PWD=")
             || entry.starts_with("TMPDIR=")
             || entry.starts_with("KOVA_")
             || entry.starts_with("GIT_")
@@ -650,7 +663,10 @@ fn support_key(
     for entry in settings {
         key->add(entry)
     }
-    for word in words {
+    // CC is represented by the resolved command. Skip only its leading
+    // link options, never a similarly spelled operand of a compile flag.
+    key->add(exe)
+    for word in words[compile_start(words)..] {
         key->add(word)
     }
     return "${hex::encode(key.finish())}.deps"

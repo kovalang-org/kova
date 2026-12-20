@@ -148,6 +148,13 @@ fn write_record_bytes(file: own fs::FileWriter, bytes: []u8, io: std::Io) !std::
     try out->write(bytes, io)
 }
 
+fn object_file(name: String, in_std: bool) String {
+    if in_std {
+        return "std-${name}.o"
+    }
+    return "${name}.o"
+}
+
 fn lookup(
     dir: fs::Dir,
     build: String,
@@ -167,7 +174,7 @@ fn lookup(
         if check == ObjectCheck.Stale {
             return null
         }
-        let name = "${m.object_name()}.o"
+        let name: String = object_file(m.object_name(), source.in_std)
         var inputs = List<String>.new()
         for r in m.read {
             let expanded: ?List<u8> = expand(root, r.local, path_name(m.names(), r))
@@ -197,7 +204,7 @@ fn lookup(
 }
 
 // A depfile omits negative lookups, but every listed input must be present in the trace.
-fn (input: SupportInput).keep(
+fn (input: ObjectInput).keep(
     dir: fs::Dir,
     cwd: String,
     trace: host::IncludeTrace,
@@ -224,7 +231,7 @@ fn (input: SupportInput).keep(
     try input.publish(dir, cwd, own traced, read, out, io)
 }
 
-fn (support: SupportInput).publish(
+fn (input: ObjectInput).publish(
     dir: fs::Dir,
     cwd: String,
     traced: own ObjectClosure,
@@ -232,7 +239,7 @@ fn (support: SupportInput).publish(
     out: String,
     io: std::Io,
 ) !std::IoError {
-    if !read.contains(support.primary.path) {
+    if !read.contains(input.primary.path) {
         return
     }
     var closure: ObjectClosure = own traced
@@ -248,7 +255,7 @@ fn (support: SupportInput).publish(
     }
     var paths = List<c_table::FilePath>.new()
     for p in read {
-        if support.generated && p == support.primary.path {
+        if input.generated && p == input.primary.path {
             continue
         }
         // A hard link with the same stamp is not an observation of this
@@ -256,11 +263,14 @@ fn (support: SupportInput).publish(
         let relative: ?[]u8 = local_name(cwd, p)
         var found = false
         for obs in closure.observations {
+            // Clang opens ./header but drops the leading ./ in its depfile.
+            // Keep the traced spelling for replay; never fold .. across links.
+            let seen = String.over(path_name(closure.names, obs.path))
             if (
                 obs.source != null
                 && obs.source.kind == KIND_FILE
                 && obs.path.local == (relative != null)
-                && path_name(closure.names, obs.path) == (relative ?? p)
+                && seen.trim_prefix("./") == String.over(relative ?? p).trim_prefix("./")
             ) {
                 paths->push(obs.path)
                 found = true
@@ -285,8 +295,8 @@ fn (support: SupportInput).publish(
         }
         obs.source.digest = digest
     }
-    let now: Stamp!StatError = stat_path(support.primary.path)
-    if now.error != null || now != support.primary.stamp {
+    let now: Stamp!StatError = stat_path(input.primary.path)
+    if now.error != null || now != input.primary.stamp {
         return
     }
     if !validate(cwd, closure.names, mut closure.observations, false) {
@@ -294,9 +304,9 @@ fn (support: SupportInput).publish(
     }
     hold try dir.open_lock(".", fs::LockMode.Shared, io) {
         let name: String = object_token(io)
-        let file = "${name}.o"
-        let input: fs::FileReader = try fs::FileReader.open(out, io)
-        try copy_new_object(input, dir, file, io)
+        let file: String = object_file(name, input.in_std)
+        let object: fs::FileReader = try fs::FileReader.open(out, io)
+        try copy_new_object(object, dir, file, io)
         let bytes: List<u8> = encode_object_record(
             name,
             cwd,
@@ -304,7 +314,7 @@ fn (support: SupportInput).publish(
             closure.observations,
             paths,
         )
-        let wrote: !std::IoError = write_object_record(dir, support.record, bytes, io)
+        let wrote: !std::IoError = write_object_record(dir, input.record, bytes, io)
         if wrote.error != null {
             if dir.remove_file(file, io).error != null {}
             return wrote.error
