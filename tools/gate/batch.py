@@ -1856,8 +1856,12 @@ UNIT_TEST_FILES = (
     'src/host/run.test.kova',
     'src/image/vectors.test.kova',
     'src/image/wire.test.kova',
+    'src/link/elf_relocatable.test.kova',
     'src/link/link.test.kova',
     'src/link/load.test.kova',
+    'src/link/macho.test.kova',
+    'src/link/macho_relocatable.test.kova',
+    'src/native_report.test.kova',
     'src/package/package.test.kova',
     'src/parser/format.test.kova',
     'src/store/blake3.test.kova',
@@ -1865,6 +1869,7 @@ UNIT_TEST_FILES = (
     'src/store/body.test.kova',
     'src/store/body_hash.test.kova',
     'src/store/package.test.kova',
+    'src/target_route.test.kova',
 )
 
 

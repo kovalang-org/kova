@@ -1,5 +1,7 @@
+import std
 import std::testing
 import kova_selfhost::abi
+import kova_selfhost::host
 import kova_selfhost::image
 import kova_selfhost::target
 
@@ -97,7 +99,7 @@ fn arm(k: abi::ArmFixup) u16 {
 // The two fragments of the arm64 trampoline test: the entry calls `far`
 // (imported) and `near` (the other fragment's), takes `far`'s address with
 // `adrp` + `add` and holds it in a doubleword; `near` branches to `far`.
-fn trampoline_image() image::Packet<image::Image> {
+fn trampoline_image(addend: i64) image::Packet<image::Image> {
     var p = image::Packet<image::Image>.new(image::Image.new())
     let far: image::Name = test_name(mut p, "unit test", "far")
     let near: image::Name = test_name(mut p, "unit test", "near")
@@ -136,7 +138,7 @@ fn trampoline_image() image::Packet<image::Image> {
             image::Symbol{ linkage: image::Linkage.Imported{ name: near }, .. },
         ],
         [
-            code_fixup(8, 1, arm(abi::ArmFixup.Call26), 0),
+            code_fixup(8, 1, arm(abi::ArmFixup.Call26), addend),
             code_fixup(12, 2, arm(abi::ArmFixup.Call26), 0),
             code_fixup(16, 1, arm(abi::ArmFixup.AdrPrelPgHi21), 0),
             code_fixup(20, 1, arm(abi::ArmFixup.AddAbsLo12Nc), 0),
@@ -177,7 +179,7 @@ test "only arm64 absolute doublewords bypass the import trampoline" {
 }
 
 test "arm64 fixups reach an external function through one trampoline after the code" {
-    let p: image::Packet<image::Image> = trampoline_image()
+    let p: image::Packet<image::Image> = trampoline_image(0)
     var memory = ListMemory.at(0x10000)
     var far = OneName{ spelling: "far", address: 0x7f00_1234_5678, .. }
     let loaded: Loaded = try load_image(
@@ -194,7 +196,9 @@ test "arm64 fixups reach an external function through one trampoline after the c
     // The trampoline is looked up once, and the doubleword binds the definition itself.
     testing::expect(far.looked == 2)
     // The code, the near definition at 32, then one trampoline for `far`, 16-byte aligned.
-    testing::expect(memory.bytes[48..<64] == abi::arm_trampoline(0x7f00_1234_5678))
+    testing::expect(loaded.base == 0x10000 && memory.alignment == 4096)
+    testing::expect(memory.word(48) == 0x58000050 && memory.word(52) == 0xd61f0200)  // ldr x16, .+8; br x16
+    testing::expect(u64.from_little_endian(memory.bytes[56..<64]) == 0x7f00_1234_5678)
     testing::expect(memory.bytes[64..<80] == [16]u8.filled(0))
     testing::expect(memory.word(8) == (0x94000000 | ((48 - 8) / 4)))  // bl far: its trampoline
     testing::expect(memory.word(12) == (0x94000000 | ((32 - 12) / 4)))  // bl near: the image's own
@@ -214,6 +218,86 @@ test "arm64 fixups reach an external function through one trampoline after the c
     testing::expect(rows.contains("\npc-table\t4104\t0\n"))
     testing::expect(rows.contains("\nsection\t0\t1\tread_only\t4096\t0\t8\nfragment\t1\t"))
     testing::expect(rows.ends_with("\ntrampoline\t48\t16\t[\"unit test\",\"far\"]\ncomplete\n"))
+}
+
+// Run the loader's actual code bytes on arm64 Linux. An ELF maps them at
+// the address given to load_image, so no raw function pointer or writable
+// executable mapping is needed in the test process.
+test "the published arm64 entry calls far twice, once through near" (io: std::Io) {
+    var body = List<u8>.filled(64, 0)
+    body->append(
+        code_words([
+            // far: add x0, x0, #0x1000; add x0, x0, #0x234; ret
+            0x91400400,
+            0x9108d000,
+            0xd65f03c0,
+            // _start: mov x0, #1; bl entry; mov x1, #0x2469; cmp x0, x1
+            0xd2800020,
+            0x97ffffec,
+            0xd2848d21,
+            0xeb01001f,
+            // cset w0, ne; mov x8, #93; svc #0 (exit)
+            0x1a9f07e0,
+            0xd2800ba8,
+            0xd4000001,
+        ]),
+    )
+    var elf = image::Packet<image::Image>.new(image::Image.new())
+    let code: image::Span = packet_bytes(mut elf, body)
+    push_fragment(
+        mut elf,
+        [
+            image::Section{
+                permissions: image::Permissions.Code,
+                alignment_log: 12,
+                bytes: code,
+                ..
+            },
+        ],
+        [local_symbol(0, 76, 28)],
+        [],
+    )
+    var file: List<u8> = try ARM64_LINUX_MUSL.generated_elf(own elf, false)
+    let text = usize(object_wide(file, 32)) + 56  // second program header
+    let at = usize(object_wide(file, text + 8))
+    let base: u64 = object_wide(file, text + 16)
+    testing::expect(base % 4096 == 0 && object_wide(file, 24) == base + 76)
+    let p: image::Packet<image::Image> = trampoline_image(0)
+    var memory = ListMemory.at(base)
+    var far = OneName{ spelling: "far", address: base + 64, .. }
+    let loaded: Loaded = try load_image(
+        p.pool(),
+        p.rows,
+        ENTRY,
+        target::Arch.Arm64,
+        [],
+        mut memory,
+        mut far,
+        false,
+    )
+    testing::expect(loaded.entry_offset == 0 && memory.published == 1)
+    file[at..<(at + 64)] = memory.bytes[0..<64]
+    if host::running_target() == target::LINUX_ARM64 {
+        try check_executable(file, 0, io)
+    }
+}
+
+test "an offset into an imported function cannot be applied to its trampoline" {
+    let p: image::Packet<image::Image> = trampoline_image(4)
+    var memory = ListMemory.at(0x10000)
+    var far = OneName{ spelling: "far", address: 0x7f00_1234_5678, .. }
+    let loaded: Loaded!LoadError = load_image(
+        p.pool(),
+        p.rows,
+        ENTRY,
+        target::Arch.Arm64,
+        [],
+        mut memory,
+        mut far,
+        false,
+    )
+    testing::expect(loaded.error == LoadError.Unsupported)
+    testing::expect(memory.opened == 1 && memory.closed == 1 && memory.published == 0)
 }
 
 // The x86-64 image of the data test: code that reads a byte through a slot
@@ -392,7 +476,7 @@ test "two definitions of one name are refused before anything is mapped" {
 }
 
 test "an unresolved import, a refused mapping or publication and a bad entry roll the mapping back" {
-    let p: image::Packet<image::Image> = trampoline_image()
+    let p: image::Packet<image::Image> = trampoline_image(0)
     // `far` binds nowhere: the first lookup, a trampoline's, fails.
     var memory = ListMemory.at(0x10000)
     var none = NoNames{ .. }
@@ -459,7 +543,7 @@ test "an unresolved import, a refused mapping or publication and a bad entry rol
 }
 
 test "roots are offsets of code, in the order asked" {
-    let p: image::Packet<image::Image> = trampoline_image()
+    let p: image::Packet<image::Image> = trampoline_image(0)
     var memory = ListMemory.at(0x10000)
     var far = OneName{ spelling: "far", address: 0x1000, .. }
     let near = image::Ref{ fragment: 1, symbol: 0 }

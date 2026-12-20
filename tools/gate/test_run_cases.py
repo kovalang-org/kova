@@ -195,6 +195,36 @@ class RunCases(unittest.TestCase):
             if status == 'fail':
                 self.assertIn('+wrong', message)
 
+    def test_program_fault_requires_a_hard_signal_or_its_marked_exit(self):
+        case = run_cases.Case('kova', self.case, self.root, {'TMPDIR': str(self.root)}, [])
+        marker = b'no final newline\nnative program crashed\n'
+
+        def run(code, err):
+            with patch.object(program, 'command', return_value=(code, b'', err)):
+                return program.program(case, self.case, 'main', [], ['main'])
+
+        for code, err in [(-signal.SIGSEGV, b''), (139, marker)]:
+            with self.assertRaisesRegex(ValueError, '^native program crashed$'):
+                run(code, err)
+        with self.assertRaisesRegex(ValueError, 'run interrupted'):
+            run(-signal.SIGINT, b'')
+        for code, err in [(139, b'ordinary exit'), (139, marker + b'more'), (0, marker)]:
+            self.assertTrue(run(code, err).endswith(f'exit: {code}\n'.encode()))
+
+    def test_decline_requires_status_and_first_complete_blocker_line(self):
+        first = b'native test blocked: first\tlabel'
+        text = b'earlier diagnostics\n' + first + b'\nnative test blocked: next\tlabel\n'
+        located = b'source:part.kova:21:6: native build blocked in first: cannot call this function (native build blocked)'
+        reject = run_cases.Case.reject_blocked
+        for kind, err, want in [('test', text, first), ('build', located + b'\n', located)]:
+            with self.assertRaises(run_cases.NativeDecline) as caught:
+                reject(kind, 125, err)
+            self.assertEqual(caught.exception.blocker, want.decode())
+            reject(kind, 1, err)
+        reject('run', 125, b'nothing blocked\n')
+        reject('run', 125, b'native run blocked: \n')
+        reject('build', 125, b'note: native build blocked in first: nope')
+
     def test_release_verification_reaches_test_and_build(self):
         (self.case / 'runs.txt').write_text('main\n')
         _, argv = self.sweep((0, b'1 test: 1 passed, 0 failed\n', b''), (0, b'', b''), verify_lowered=True)

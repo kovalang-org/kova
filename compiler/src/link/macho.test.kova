@@ -1,0 +1,166 @@
+import std
+import std::crypto
+import std::fs
+import std::math
+import std::process
+import std::testing
+import kova_selfhost::abi
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::target
+
+// main returns abs(-42) plus the first word of the data. The remaining
+// words point at main, the image header and a read-only pointer to abs.
+fn macho_answer(import_name: String) List<u8>!LinkError {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let main_name: image::Name = c_name(mut p, "main")
+    let external: image::Name = c_name(mut p, import_name)
+    let header: image::Name = c_name(mut p, "__dso_handle")
+    let code: List<u8> = arm_code([
+        0xa9bf7bfd,
+        0x910003fd,
+        0x12800520,
+        0x94000000,
+        0x90000008,
+        0xb9400109,
+        0x0b090000,
+        0xa8c17bfd,
+        0xd65f03c0,
+    ])
+    let text: image::Span = packet_bytes(mut p, code)
+    let data: image::Span = packet_bytes(mut p, [32]u8.filled(0))
+    let pointer: image::Span = packet_bytes(mut p, [8]u8.filled(0))
+    push_fragment(
+        mut p,
+        [
+            image::Section{
+                permissions: image::Permissions.Code,
+                alignment_log: 2,
+                bytes: text,
+                ..
+            },
+            image::Section{
+                permissions: image::Permissions.Writable,
+                alignment_log: 3,
+                bytes: data,
+                ..
+            },
+            image::Section{
+                permissions: image::Permissions.ReadOnly,
+                alignment_log: 3,
+                bytes: pointer,
+                ..
+            },
+        ],
+        [
+            exported(main_name, 0, 36),
+            image::Symbol{ linkage: image::Linkage.Imported{ name: external }, .. },
+            local_symbol(1, 0, 32),
+            local_symbol(2, 0, 8),
+            image::Symbol{ linkage: image::Linkage.Imported{ name: header }, .. },
+        ],
+        [
+            arm_fixup(0, 12, 1, abi::ArmFixup.Call26, 0),
+            arm_fixup(0, 16, 2, abi::ArmFixup.AdrPrelPgHi21, 0),
+            arm_fixup(0, 20, 2, abi::ArmFixup.Ldst32AbsLo12Nc, 0),
+            arm_fixup(1, 8, 0, abi::ArmFixup.Abs64, 0),
+            arm_fixup(1, 16, 4, abi::ArmFixup.Abs64, 0),
+            arm_fixup(1, 24, 3, abi::ArmFixup.Abs64, 0),
+            arm_fixup(2, 0, 1, abi::ArmFixup.Abs64, 0),
+        ],
+    )
+    var l = Link.new(Machine{ target: target::MACOS_ARM64, libc: target::Libc.System })
+    let source: u32 = l->add_source(Source.of(own p))
+    l->add_generated(source)
+    var rows = Placement.off()
+    return try l->write_macho(mut rows, "answer", false)
+}
+
+fn check_signature(code: []u8, blob: []u8) {
+    testing::expect(u32.from_big_endian(blob[0..<4]) == 0xfade0cc0)
+    testing::expect(u32.from_big_endian(blob[8..<12]) == 1)
+    testing::expect(u32.from_big_endian(blob[16..<20]) == 20)
+    let directory: []u8 = blob[20..]
+    testing::expect(u32.from_big_endian(directory[0..<4]) == 0xfade0c02)
+    testing::expect(u32.from_big_endian(directory[20..<24]) == 88)
+    testing::expect(directory[36..<40] == [u8(32), 2, 0, 12])  // SHA-256, 4 KiB pages
+    testing::expect(String.over(directory[88..<95]) == "answer\x00")
+    let pages = usize(u32.from_big_endian(directory[28..<32]))
+    testing::expect(pages == (code.len() + 4095) / 4096)
+    let hashes: []u8 = directory[usize(u32.from_big_endian(directory[16..<20]))..]
+    for i in 0..<pages {
+        let page: []u8 = code[(4096 * i)..<math::min(code.len(), 4096 * (i + 1))]
+        testing::expect(hashes[(32 * i)..<(32 * (i + 1))] == crypto::sha256(page))
+    }
+}
+
+fn write_answer(path: String, bytes: []u8, io: std::Io) !std::IoError {
+    var file = try fs::FileWriter.open_mode(path, fs::IfExists.Fail, 0o700, io)
+    try file->write(bytes, io)
+}
+
+fn run_answer(path: String, bytes: []u8, io: std::Io) process::Exit!std::IoError {
+    try write_answer(path, bytes, io)
+    let result: process::Output = try process::Command.new(path, []).run(process::Stdin.Empty, io)
+    return result.exit
+}
+
+fn check_executable(b: []u8, expected: u32, io: std::Io) !std::IoError {
+    let dir: String = try fs::mkdtemp(io)
+    let result: process::Exit!std::IoError = run_answer("${dir}/answer", b, io)
+    try fs::remove_tree(dir, io)
+    testing::expect(result.error == null && result == process::Exit.Exited{ code: expected })
+}
+
+test "Mach-O binds libSystem through a stub and a pointer, rebases and signs every page" (
+    io: std::Io,
+) {
+    let missing: List<u8>!LinkError = macho_answer("kova_abs")
+    testing::expect(missing.error == LinkError.UndefinedSymbol{ scope: "C", spelling: "kova_abs" })
+    let b: List<u8> = try macho_answer("abs")
+    testing::expect(mo32(b, 0) == 0xfeedfacf && mo32(b, 12) == 2 && mo32(b, 24) == 0x200085)
+    let segments: [_]String = ["__PAGEZERO", "__TEXT", "__DATA_CONST", "__DATA", "__LINKEDIT"]
+    var offsets = List<usize>.new()
+    var entry: usize = 0
+    var signature: usize = 0
+    var fixups: usize = 0
+    var fixups_size: usize = 0
+    var at: usize = 32
+    for _ in 0..<mo32(b, 16) {
+        let cmd: u32 = mo32(b, at)
+        if cmd == 0x19 {
+            let name = String.over(b[(at + 8)..<cstring_end(b, at + 8, at + 24)])
+            testing::expect(name == segments[offsets.len()])
+            offsets->push(usize(mo64(b, at + 40)))
+        } else if cmd == 0x80000028 {
+            entry = usize(mo64(b, at + 8))
+        } else if cmd == 0x80000034 {
+            fixups = usize(mo32(b, at + 8))
+            fixups_size = usize(mo32(b, at + 12))
+        } else if cmd == 0x1d {
+            signature = usize(mo32(b, at + 8))
+            testing::expect(signature + usize(mo32(b, at + 12)) == b.len())
+        }
+        at += usize(mo32(b, at + 4))
+    }
+    testing::expect(offsets.len() == segments.len())
+    testing::expect(b[entry..<(entry + 12)] == arm_code([0xa9bf7bfd, 0x910003fd, 0x12800520])[0..])
+    testing::expect(mo32(b, entry + 12) == 0x94000006)  // bl stub, just past ret
+    testing::expect(mo32(b, entry + 44) == 0xd61f0200)  // br x16
+    let chain: []u8 = b[fixups..<(fixups + fixups_size)]
+    let names = usize(mo32(chain, 12))
+    testing::expect(mo32(chain, 16) == 1 && String.over(chain[names..<(names + 5)]) == "_abs\x00")
+    // Chained pointers: bind import zero twice, then three rebases.
+    // A next field of two advances eight bytes; the last has no successor.
+    let next: u64 = 2 << 51
+    let bind: u64 = 1 << 63
+    testing::expect(mo64(b, offsets[2]) == (bind | next))
+    testing::expect(mo64(b, offsets[2] + 8) == bind)
+    testing::expect(mo64(b, offsets[3] + 8) == (u64(entry) | next))
+    testing::expect(mo64(b, offsets[3] + 16) == next)
+    testing::expect(mo64(b, offsets[3] + 24) == u64(offsets[2]))
+    check_signature(b[0..<signature], b[signature..])
+    if host::running_target() == target::MACOS_ARM64 {
+        try check_executable(b, 42, io)
+    }
+}
