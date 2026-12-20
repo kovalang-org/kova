@@ -10,7 +10,11 @@ int main(void) {
     _Static_assert(KOVA_CREAD_ABI_VERSION == 1, "reader ABI changed");
     kova_cread_request request = {
         .abi_version = KOVA_CREAD_ABI_VERSION,
+#if defined(__aarch64__)
+        .target = SPAN("linux-arm64"),
+#else
         .target = SPAN("linux-x86_64"),
+#endif
         .path = SPAN("unit.h"),
     };
     kova_cread_buffer out;

@@ -8,7 +8,9 @@ import sys
 from bootstrap import seed
 
 HEADER = '5277619042b82f1488ef37b1e6c0823176ccd4647420de8ed222cbb8bccdd04d'
+LOCAL = ('linux-arm64', 'macos-arm64')
 ARCHIVES = {
+    'linux-arm64': 'a56b35e2870320101e44d9479f74523bd813a75bae67eece9c8f1d8c0f8b9ea4',
     'linux-x86_64': '166a66d29a941458283940fd3a2b031f4db3dc28ce89c876e24eef5e283c7885',
     'linux-x86_64-native': 'e619ceb8c3dc0f94c2f5f154b0814a371dc0ccc9bb3c3bdb11cf9af2c06b5026',
 }
@@ -27,8 +29,8 @@ def verified(root, variant):
 
 
 def reader_dirs(root, host, prefix):
-    if host in ('linux-arm64', 'macos-arm64'):
-        # These hosts still build the reader locally until native archives are available.
+    if host in LOCAL:
+        # Ordinary arm64 builds still use the local prefix.
         return prefix / 'include', prefix / 'lib'
     directory = verified(root, host)
     return directory, directory
@@ -37,9 +39,15 @@ def reader_dirs(root, host, prefix):
 def driver(host, env, library):
     cc = env.get('CC', 'cc')
     # An earlier -L or -I can silently substitute an unverified reader.
-    if host in ARCHIVES and cc.split() != [cc]:
+    if host not in LOCAL and cc.split() != [cc]:
         raise SystemExit('C reader: set CC to a compiler executable without arguments')
     return cc + ' ' + shlex.quote(f'-L{library}')
+
+
+def release_env(root, host):
+    # No prefix, inherited flags or search paths from the bootstrap kit.
+    pair = verified(root, host)
+    return {'CC': driver(host, {}, pair), 'CPATH': str(pair)}
 
 
 def compiler_env(root, host, prefix, env=None):

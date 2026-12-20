@@ -27,9 +27,14 @@ def rebuild(work, variant):
     return copies[0]
 
 
-def probe(work, reader):
-    subprocess.run(['cc', '-I', reader, VENDOR / 'probe.c', reader / 'libkova_cread.a', '-lm', '-o', 'probe'],
+def probe(work, reader, *, cross=False):
+    # A cross rebuild must link against the floor, but only the native check
+    # runs the consumer. No Zig installation is needed for the latter.
+    cc = ['zig', 'cc', '-target', 'aarch64-linux-gnu.2.34', '-mcpu=baseline'] if cross else ['cc']
+    subprocess.run([*cc, '-I', reader, VENDOR / 'probe.c', reader / 'libkova_cread.a', '-lm', '-o', 'probe'],
                    cwd=work, check=True)
+    if cross:
+        return
     (work / 'unit.h').write_text('#include "nested.h"\n')
     (work / 'nested.h').write_text('#include <stddef.h>\nsize_t example_func(void);\n')
     subprocess.run(['./probe'], cwd=work, check=True)
@@ -48,13 +53,14 @@ def main():
         for header in (ROOT / 'vendor/aro/include').glob('*.h'):
             if header.read_bytes() not in archive:
                 raise SystemExit(f'C reader: {header.name} not embedded in {variant}')
-    if platform.system() == 'Linux' and platform.machine() == 'x86_64':
-        probe(work, cread.verified(ROOT, 'linux-x86_64'))
-    elif args.rebuild:
-        parser.error('rebuild on x86-64 Linux')
+    native = {'x86_64': 'linux-x86_64', 'aarch64': 'linux-arm64'}.get(platform.machine())
+    if platform.system() == 'Linux' and native:
+        probe(work, cread.verified(ROOT, native))
     if args.rebuild:
+        if platform.system() != 'Linux' or native != 'linux-x86_64':
+            parser.error('rebuild on x86-64 Linux')
         built = rebuild(work, args.rebuild)
-        probe(work, built)
+        probe(work, built, cross=args.rebuild == 'linux-arm64')
         for name in ('libkova_cread.a', 'kova_cread.h'):
             if not filecmp.cmp(built / name, VENDOR / args.rebuild / name, shallow=False):
                 raise SystemExit(f'C reader: rebuilt {name} differs from the pin')

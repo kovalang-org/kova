@@ -66,29 +66,35 @@ class Routing(unittest.TestCase):
                 self.assertIn('cread-archive', steps(Diff((path,)))[0])
 
     def test_compiler_refuses_missing_mixed_or_shadowed_reader(self):
+        for host in ('linux-x86_64', 'linux-arm64'):
+            self.check_reader(host)
+
+    def check_reader(self, host):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            host = 'linux-x86_64'
+            load = (partial(t.cread.compiler_env, root, host, root) if host == 'linux-x86_64'
+                    else partial(t.cread.release_env, root, host))
             source = t.ROOT / 'vendor/cread' / host
             reader = root / 'vendor/cread' / host
             reader.mkdir(parents=True)
             for name in ('kova_cread.h', 'libkova_cread.a'):
                 with self.assertRaisesRegex(SystemExit, name):
-                    t.cread.compiler_env(root, host, root)
+                    load()
                 (reader / name).write_bytes(b'not the pinned version')
                 with self.assertRaisesRegex(SystemExit, name):
-                    t.cread.compiler_env(root, host, root)
+                    load()
                 shutil.copyfile(source / name, reader / name)
-            env = t.cread.compiler_env(root, host, root)
+            env = load()
             self.assertEqual(env['CPATH'], str(reader))
             self.assertEqual(env['CC'], f'cc -L{reader}')
-            inherited = t.cread.compiler_env(root, host, root, {'CPATH': '/other'})
-            self.assertEqual(inherited['CPATH'], f'{reader}:/other')
-            with self.assertRaisesRegex(SystemExit, 'CC'):
-                t.cread.compiler_env(root, host, root, {'CC': 'cc -L/other'})
+            if host == 'linux-x86_64':
+                inherited = t.cread.compiler_env(root, host, root, {'CPATH': '/other'})
+                self.assertEqual(inherited['CPATH'], f'{reader}:/other')
+                with self.assertRaisesRegex(SystemExit, 'CC'):
+                    t.cread.compiler_env(root, host, root, {'CC': 'cc -L/other'})
             (reader / 'libkova_cread.so').touch()
             with self.assertRaisesRegex(SystemExit, 'shadowing'):
-                t.cread.compiler_env(root, host, root)
+                load()
 
     def test_seam_fixture_smoke_tracks_the_fixture_codec_and_checked_rows(self):
         for path in ('src/checked.zig', 'src/seam_wire.zig', 'src/checker/std_prefix_wire.zig',

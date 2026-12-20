@@ -77,11 +77,11 @@ def toolchain():
     return dict(linker=ld, tools=baseline.tool_files(tools), system=list(os.uname()), cpu=baseline.cpu_identity())
 
 
-def inputs(root, builder, compiler_mode='development', pin=None):
+def inputs(root, builder, compiler_mode='development', pin=None, *, reader_host='linux-x86_64'):
     recipe = [Path(__file__), Path(seed.__file__), Path(__file__).with_name('verify_switch.py'),
               Path(__file__).parents[1] / 'cread.py']
     return dict(seed=pin or PIN, mode=compiler_mode, path=str(builder), compiler=sources(root / 'compiler'), toolchain=toolchain(),
-                reader=sources(root / 'vendor/cread/linux-x86_64'),
+                reader=sources(root / 'vendor/cread' / reader_host),
                 recipe=[baseline.file_digest(path) for path in recipe])
 
 

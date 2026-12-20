@@ -119,13 +119,13 @@ def generate(source, proof, *, public):
     seed.require(package.get('release', {}).get('checks', True) is True, 'compiler disables release checks')
     std = verify_switch.std_inputs(root)
     reference = proof / 'reference'
-    deps = cread.compiler_env(root, TARGET, reference)
+    deps = cread.release_env(root, TARGET)
     if public:
         # Enterprise Linux 9 defaults to x86-64-v2, above the release baseline.
         deps['CC'] += ' -march=x86-64 -mtune=generic'
     results = {}
     products = {parent / 'bin/kova': seed.digest(parent / 'bin/kova')}
-    metadata = seed_build.inputs(root, parent, pin=pin)
+    metadata = seed_build.inputs(root, parent, pin=pin, reader_host=TARGET)
 
     if public:
         seed.require(package.get('deps') == {'kstash': seed.KSTASH}, 'unexpected release dependencies')
@@ -197,7 +197,7 @@ def generate(source, proof, *, public):
         seed.require(native_assets.asset_stamp(root, metadata) == stamp, 'release asset inputs changed')
         seed.require(seed.digest(reference / 'runtime_index') == writer, 'index writer changed')
         seed.require(seed.inventory(assets) == inventory, 'release assets changed')
-        seed.require(seed_build.inputs(root, parent, pin=pin) == metadata, 'release inputs changed')
+        seed.require(seed_build.inputs(root, parent, pin=pin, reader_host=TARGET) == metadata, 'release inputs changed')
     else:
         check_package(run, proof, c, environment(proof / 'tests', c))
     for name, record in results.items():
