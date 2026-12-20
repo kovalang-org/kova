@@ -46,19 +46,13 @@ test "sibling reads cannot fill skipped constant declarations" (io: std::Io) {
     )
     testing::expect(refused.len() == 0 && c.diags.items.len() == 0)
     folded->put(1, own workspace.constants)
-    let files = List<Unit>.from([
+    var files = List<Unit>.from([
         Unit{ src: own src, file: own reader, .. },
         Unit{ src: own sibling, file: own file, .. },
     ])
     var reads = List<CrossConstant>.new()
-    for d in files[1].file.decls {
-        match d {
-            ast::Decl.Const => {
-                testing::expect(sibling_constant_reads(files, 1, d.value, mut reads) == null)
-            }
-            _ => {}
-        }
-    }
+    var inventory = CheckInventory{ .. }
+    testing::expect(try declaration_gap(mut files, mut c.diags, mut reads, mut inventory) == null)
     share_body_constants(files, reads, mut folded)
     testing::expect(folded.get(0) != null)
     try c.input->index_constants(files, folded)
@@ -308,4 +302,33 @@ test "array lengths follow qualified constants in the declaring scope" (io: std:
     testing::expect(gap == null && diags.items.len() == 0)
     let field: Field = types.row(0).fields[0]
     testing::expect(types.row(field.type.named_index() ?? 0).array == 7)
+}
+
+test "sibling reads prefer retained initializers in declaration order" (io: std::Io) {
+    var diags = diag::DiagnosticList{ .. }
+    var reader = diag::Source.init(
+        "reader.kova",
+        "const REFUSED = REMOVED\nconst KEPT: u8 = VALUE\nfn read() u8 { return VALUE + OTHER + pkg::QUALIFIED }\n",
+    )
+    var sibling = diag::Source.init(
+        "sibling.kova",
+        "const OTHER: u8 = 1\nconst VALUE: u8 = 2\nconst REMOVED: u8 = 3\nconst QUALIFIED: u8 = 4\nfn use_it() u8 { return REFUSED }\n",
+    )
+    let first: ast::File = try parser::parse(mut reader, mut diags, io)
+    let second: ast::File = try parser::parse(mut sibling, mut diags, io)
+    var files = List<Unit>.from([
+        Unit{ src: own reader, file: own first, .. },
+        Unit{ src: own sibling, file: own second, .. },
+    ])
+    var reads = List<CrossConstant>.new()
+    var inventory = CheckInventory{ .. }
+    let gap: ?CheckGap = try declaration_gap(mut files, mut diags, mut reads, mut inventory)
+    testing::expect(gap != null && gap.reason == "zig:exprs.zig:missingType")
+    testing::expect(reads.len() == 0)
+    inventory.enabled = true
+    testing::expect(try declaration_gap(mut files, mut diags, mut reads, mut inventory) == null)
+    testing::expect(inventory.incomplete && files[0].file.decls.len() == 2)
+    testing::expect(reads.len() == 2)
+    testing::expect(reads[0].name.text(files[0].src) == "OTHER" && !reads[0].initializer)
+    testing::expect(reads[1].name.text(files[0].src) == "VALUE" && reads[1].initializer)
 }
