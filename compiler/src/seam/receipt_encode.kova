@@ -1,6 +1,7 @@
 //! The receipt hashes the checked schema, not the image's object numbers.
 
 import std::hex
+import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::checker
@@ -11,8 +12,14 @@ import std
 // Keep each node's run of decisions so another edge can replay the whole
 // subtree without adding a second node or visiting its edges again.
 enum ResolutionStep {
+    Witness {
+        iface: u32,
+        impl: checked::Type,
+        table: u32,
+    },
     Substitute {
         type: checked::Type,
+        symbol: ?String,
     },
     Direct {
         target: ReceiptTarget,
@@ -21,6 +28,7 @@ enum ResolutionStep {
         args: List<checked::Type>,
         value: bool,
     },
+    Body,
     Hashed,
     Indirect,
     Deferred {
@@ -44,6 +52,9 @@ struct ReceiptEncode {
     seen: Map<u32, usize> = Map<u32, usize>.new(),
     hashes: List<String> = List<String>.new(),
     refs: List<usize> = List<usize>.new(),
+    witnesses: WitnessView = WitnessView{ .. },
+    waiting: bool = false,
+    anons: u32 = 0,
     materialize: bool = false,
     has_copy_run: bool = false,
     active_stmts: Set<u32> = Set<u32>.new(),
@@ -273,7 +284,7 @@ fn (e: mut ReceiptEncode)->type_ref(
         if !e.held_instance && needs_instance(types, t, false) {
             e.held_instance = true
         }
-        e.steps->push(ResolutionStep.Substitute{ type: t })
+        e.steps->push(ResolutionStep.Substitute{ type: t, symbol: own text })
     }
 }
 
@@ -623,6 +634,27 @@ fn (e: mut ReceiptEncode)->binary(
         let k: checked::ExprKind = x.kind
         var node = store::Blake3.new()
         if frame.turn == 0 {
+            // The erasure symbol precedes even the type marker. The table
+            // number itself is not a field of the symbolic node.
+            match k {
+                checked::ExprKind.Dyn => {
+                    if (
+                        k.operand.index >= b.expr_count()
+                        || !e.witnesses->erasure(
+                            l,
+                            types,
+                            mut node,
+                            x.type,
+                            b.expr(k.operand).type,
+                            k.table,
+                        )
+                    ) {
+                        e.complete = false
+                        return
+                    }
+                }
+                _ => {}
+            }
             e->type_ref(l, types, mut node, x.type, true)
         } else {
             receipt_bytes(mut node, "type")
@@ -891,6 +923,32 @@ fn (e: mut ReceiptEncode)->binary(
                 e->expression(l, types, b, mut node, k.operand)
                 l.loc(mut node, b, k.loc)
             }
+            checked::ExprKind.Dyn => {
+                let iface: ?u32 = x.type.named_index()
+                if iface == null {
+                    e.complete = false
+                    return
+                }
+                receipt_bytes(mut node, "dyn")
+                e->expression(l, types, b, mut node, k.operand)
+                receipt_flag(mut node, k.borrowed)
+                e.steps->push(
+                    ResolutionStep.Witness{
+                        iface: iface,
+                        impl: b.expr(k.operand).type,
+                        table: k.table,
+                    },
+                )
+                e.waiting = !e.witnesses.ready
+            }
+            checked::ExprKind.Anon => {
+                if k.anon >= e.anons {
+                    e.complete = false
+                    return
+                }
+                receipt_bytes(mut node, "anon")
+                receipt_integer(mut node, k.anon)
+            }
             checked::ExprKind.Func => {
                 receipt_bytes(mut node, "func")
                 let decision: usize = e.steps.len()
@@ -1034,7 +1092,9 @@ fn (e: mut ReceiptEncode)->statement_rows(
                 // materialized assignment has already consumed it.
                 if !e.materialize && e.complete {
                     for t in b.type_run(a.type_args) {
-                        e.steps->push(ResolutionStep.Substitute{ type: t })
+                        e.steps->push(
+                            ResolutionStep.Substitute{ type: t, symbol: l.receipt_type(types, t) },
+                        )
                     }
                 }
             }
@@ -1280,7 +1340,15 @@ enum PayloadMode implements std::Equality {
     Copied,
 }
 
+struct ChildPayload {
+    body: checked::BodyId,
+    key: String,
+    fields: String,
+}
+
 struct BodyPayload {
+    delayed: List<ResolutionStep> = List<ResolutionStep>.new(),
+    children: List<ChildPayload>,
     has_copy_run: bool,
     direct: List<u32>,
     instance: bool,
@@ -1290,19 +1358,35 @@ struct BodyPayload {
     demands: List<ReceiptDemand>,
 }
 
-// zig: checker/body_receipt.zig:payload
-fn (l: ReceiptLane).payload(
-    types: mut checker::TypeStore,
+// A body owns its graph and facts. The ordered resolution stream, including
+// replay run offsets, belongs to the whole tree. Suspend the enclosing graph
+// while walking a child rather than recursively using the host stack.
+struct ReceiptFrame {
+    origin: ?ReceiptOrigin,
+    body: checked::Body,
+    graph: ReceiptEncode,
+    nodes: store::Blake3,
+    next: usize = 0,
+}
+
+fn ReceiptFrame.start(
+    l: ReceiptLane,
+    types: checker::TypeStore,
     b: checked::Bodies,
     body: checked::Body,
     mode: PayloadMode,
     startup: ?checked::Type,
-    from: []checked::Type,
-    to: []checked::Type,
-) ?BodyPayload {
+    origin: own ?ReceiptOrigin,
+    steps: own List<ResolutionStep>,
+) ?ReceiptFrame {
+    if !b.has_body_inputs(body) {
+        return null
+    }
     var e = ReceiptEncode{
         types: store::Blake3.new(),
         edges: store::Blake3.new(),
+        steps: own steps,
+        anons: body.anons.count,
         materialize: mode == PayloadMode.Copied,
         ..
     }
@@ -1326,7 +1410,9 @@ fn (l: ReceiptLane).payload(
         e->type_ref(l, types, mut nodes, t, true)
     }
     if startup != null {
-        e.steps->push(ResolutionStep.Substitute{ type: startup })
+        e.steps->push(
+            ResolutionStep.Substitute{ type: startup, symbol: l.receipt_type(types, startup) },
+        )
     }
     l.maybe_loc(mut nodes, b, body.end)
     receipt_flag(mut nodes, body.calls_c)
@@ -1341,24 +1427,266 @@ fn (l: ReceiptLane).payload(
         }
     }
     receipt_count(mut nodes, usize(body.anons.count))
-    if body.anons.count != 0 {
-        return null
-    }
+    return ReceiptFrame{ origin: own origin, body: body, graph: own e, nodes: own nodes, .. }
+}
+
+fn (e: mut ReceiptEncode)->fields(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    body: checked::Body,
+    mode: PayloadMode,
+    nodes: mut store::Blake3,
+) ?String {
     e->statements(l, types, b, mut nodes, body.stmts)
     if !e.complete {
         return null
     }
+    let occ: String
+    let facts: String
+    let id: ?checked::FactsId = body.facts
+    if mode != PayloadMode.Initial && id != null {
+        let f: checked::FactRows = b.fact_rows()
+        let packet: checked::Facts = f.facts(id)
+        let t: checked::Template = f.template(packet.template)
+        var occurrences = store::Blake3.new()
+        var values = store::Blake3.new()
+        receipt_occurrences(mut occurrences, f, t, packet)
+        e->fact_values(l, types, mut values, f, t, packet)
+        if !e.complete {
+            return null
+        }
+        occ = receipt_digest(occurrences)
+        facts = receipt_digest(values)
+    } else {
+        occ = "-"
+        facts = "-"
+    }
+    e->finish_graph(mut nodes)
+    return "${receipt_digest(e.types)}\t${receipt_digest(nodes)}\t${occ}\t${receipt_digest(e.edges)}\t${facts}"
+}
+
+// zig: checker/body_receipt.zig:payload
+fn (l: ReceiptLane).payload(
+    types: mut checker::TypeStore,
+    b: checked::Bodies,
+    body: checked::Body,
+    mode: PayloadMode,
+    startup: ?checked::Type,
+    from: []checked::Type,
+    to: []checked::Type,
+) ?BodyPayload {
+    return l.tree_payload(mut types, b, body, mode, startup, from, to, null)
+}
+
+// zig: checker/body_receipt.zig:payload
+fn (l: ReceiptLane).tree_payload(
+    types: mut checker::TypeStore,
+    b: checked::Bodies,
+    body: checked::Body,
+    mode: PayloadMode,
+    startup: ?checked::Type,
+    from: []checked::Type,
+    to: []checked::Type,
+    origin: ?ReceiptOrigin,
+) ?BodyPayload {
+    return l.observed_payload(
+        mut types,
+        b,
+        body,
+        mode,
+        startup,
+        from,
+        to,
+        origin,
+        WitnessView{ .. },
+    )
+}
+
+fn (l: ReceiptLane).observed_payload(
+    types: mut checker::TypeStore,
+    b: checked::Bodies,
+    body: checked::Body,
+    mode: PayloadMode,
+    startup: ?checked::Type,
+    from: []checked::Type,
+    to: []checked::Type,
+    origin: ?ReceiptOrigin,
+    witnesses: own WitnessView,
+) ?BodyPayload {
+    var frame: ?ReceiptFrame = ReceiptFrame.start(
+        l,
+        types,
+        b,
+        body,
+        mode,
+        startup,
+        origin.clone(),
+        List<ResolutionStep>.new(),
+    )
+    if frame == null {
+        return null
+    }
+    frame.graph.witnesses = own witnesses
+    var stack = List<ReceiptFrame>.new()
+    var children = List<ChildPayload>.new()
+    var seen = Set<u32>.new()
+    for {
+        let siblings: []checked::Anon = b.anon_run(frame.body.anons)
+        if frame.next < siblings.len() {
+            let i: usize = frame.next
+            let a: checked::Anon = siblings[i]
+            let parent: ?ReceiptOrigin = frame.origin
+            if (
+                parent == null
+                || !b.has_anon_inputs(a)
+                || a.first_param > frame.body.locals.count
+                || seen.contains(a.body.index)
+                || a.span.end < a.span.start
+            ) {
+                return null
+            }
+            seen->add(a.body.index)
+            let nested: ReceiptOrigin = parent.nested(siblings[..<i], a.span)
+            var child: ?ReceiptFrame = ReceiptFrame.start(
+                l,
+                types,
+                b,
+                b.body(a.body),
+                mode,
+                null,
+                own nested,
+                mem::replace(mut frame.graph.steps, List<ResolutionStep>.new()),
+            )
+            if (
+                child == null
+                || a.first_param > child.body.locals.count
+                || a.params > child.body.locals.count - a.first_param
+            ) {
+                return null
+            }
+            mem::swap(mut frame.graph.direct, mut child.graph.direct)
+            stack->push(own frame)
+            frame = own child
+            continue
+        }
+        let fields: ?String = frame.graph->fields(l, types, b, frame.body, mode, mut frame.nodes)
+        if fields == null {
+            return null
+        }
+        var outer: ?ReceiptFrame = stack->pop()
+        if outer == null {
+            if frame.graph.waiting {
+                // Validation selects the methods after the body store can
+                // already have been reused. Retain only the symbolic tape.
+                if (
+                    mode != PayloadMode.Initial
+                    || origin == null
+                    || children.len() != 0
+                    || from.len() != 0
+                ) {
+                    return null
+                }
+                for step in frame.graph.steps {
+                    match step {
+                        ResolutionStep.Direct => {
+                            if step.args.len() != 0 {
+                                return null
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return BodyPayload{
+                    delayed: own frame.graph.steps,
+                    children: own children,
+                    has_copy_run: frame.graph.has_copy_run,
+                    direct: own frame.graph.direct,
+                    instance: frame.graph.instance,
+                    held_instance: frame.graph.held_instance,
+                    fields: own fields,
+                    resolution: "",
+                    demands: List<ReceiptDemand>.new(),
+                }
+            }
+            return frame.graph->resolved(l, mut types, from, to, own fields, own children)
+        }
+        let child_origin: ?ReceiptOrigin = frame.origin
+        if child_origin == null || frame.graph.waiting {
+            return null
+        }
+        let a: checked::Anon = b.anon_run(outer.body.anons)[outer.next]
+        children->push(
+            ChildPayload{ body: a.body, key: child_origin.key(null), fields: own fields },
+        )
+        mem::swap(mut outer.graph.steps, mut frame.graph.steps)
+        mem::swap(mut outer.graph.direct, mut frame.graph.direct)
+        outer.graph.instance = outer.graph.instance || frame.graph.instance
+        outer.graph.held_instance = outer.graph.held_instance || frame.graph.held_instance
+        outer.graph.has_copy_run = outer.graph.has_copy_run || frame.graph.has_copy_run
+        outer.graph.steps->push(ResolutionStep.Body)
+        receipt_integer(mut outer.nodes, a.span.start)
+        receipt_integer(mut outer.nodes, a.span.end)
+        receipt_integer(mut outer.nodes, a.first_param)
+        receipt_integer(mut outer.nodes, a.params)
+        receipt_flag(mut outer.nodes, a.ret != null)
+        if a.ret != null {
+            outer.graph->type_ref(l, types, mut outer.nodes, a.ret, true)
+        }
+        receipt_count(mut outer.nodes, usize(a.captures.count))
+        for capture in b.anon_capture_run(a.captures) {
+            if capture.local >= a.first_param {
+                return null
+            }
+            receipt_integer(mut outer.nodes, capture.local)
+            outer.graph->expression(l, types, b, mut outer.nodes, capture.value)
+        }
+        outer.next += 1
+        frame = own outer
+    }
+}
+
+fn (e: mut ReceiptEncode)->resolved(
+    l: ReceiptLane,
+    types: mut checker::TypeStore,
+    from: []checked::Type,
+    to: []checked::Type,
+    fields: own String,
+    children: own List<ChildPayload>,
+) ?BodyPayload {
     var demands = List<ReceiptDemand>.new()
     var resolution = store::Blake3.new()
+    var pick: usize = 0
     var pending = List<ResolutionRun>.new()
     pending->push(ResolutionRun{ start: 0, end: e.steps.len() })
     for let run = pending->pop() {
         for i in run.start..<run.end {
             let step: ResolutionStep = e.steps[i]
             match step {
+                ResolutionStep.Witness => {
+                    if (
+                        !e.witnesses->decision(
+                            l,
+                            types,
+                            mut resolution,
+                            step.impl,
+                            step.iface,
+                            step.table,
+                            pick,
+                        )
+                    ) {
+                        return null
+                    }
+                    pick += 1
+                }
                 ResolutionStep.Substitute => {
-                    let t: checked::Type = types->subst(step.type, from, to)
-                    let text: ?String = l.receipt_type(types, t)
+                    let text: ?String
+                    if from.len() == 0 {
+                        text = step.symbol.clone()
+                    } else {
+                        let t: checked::Type = types->subst(step.type, from, to)
+                        text = l.receipt_type(types, t)
+                    }
                     if text == null {
                         return null
                     }
@@ -1398,6 +1726,7 @@ fn (l: ReceiptLane).payload(
                         )
                     }
                 }
+                ResolutionStep.Body => receipt_bytes(mut resolution, "body")
                 ResolutionStep.Hashed => receipt_bytes(mut resolution, "hash")
                 ResolutionStep.Indirect => receipt_bytes(mut resolution, "indirect")
                 ResolutionStep.Deferred => {
@@ -1412,36 +1741,20 @@ fn (l: ReceiptLane).payload(
             }
         }
     }
-    receipt_bytes(mut resolution, "body")
-    let occ: String
-    let facts: String
-    let id: ?checked::FactsId = body.facts
-    if mode != PayloadMode.Initial && id != null {
-        let f: checked::FactRows = b.fact_rows()
-        let packet: checked::Facts = f.facts(id)
-        let t: checked::Template = f.template(packet.template)
-        var occurrences = store::Blake3.new()
-        var values = store::Blake3.new()
-        receipt_occurrences(mut occurrences, f, t, packet)
-        e->fact_values(l, types, mut values, f, t, packet)
-        if !e.complete {
-            return null
-        }
-        occ = receipt_digest(occurrences)
-        facts = receipt_digest(values)
-    } else {
-        occ = "-"
-        facts = "-"
+    if pick != e.witnesses.visits.len() {
+        return null
     }
-    e->finish_graph(mut nodes)
+    receipt_bytes(mut resolution, "body")
     return BodyPayload{
+        children: own children,
         has_copy_run: e.has_copy_run,
-        direct: own e.direct,
+        direct: mem::replace(mut e.direct, List<u32>.new()),
         instance: e.instance,
         held_instance: e.held_instance,
-        fields: "${receipt_digest(e.types)}\t${receipt_digest(nodes)}\t${occ}\t${receipt_digest(e.edges)}\t${facts}",
+        fields: own fields,
         resolution: receipt_digest(resolution),
         demands: own demands,
+        ..
     }
 }
 

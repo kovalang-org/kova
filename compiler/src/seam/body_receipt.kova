@@ -124,6 +124,21 @@ fn ReceiptOrigin.function(
     }
 }
 
+// zig: checker/body_receipt.zig:Origin.nested
+fn (o: ReceiptOrigin).nested(prior: []checked::Anon, span: checked::Span) ReceiptOrigin {
+    var role = "closure/${o.role}/${o.span.start}:${o.span.end}"
+    var sibling: usize = 0
+    for a in prior {
+        if a.span == span {
+            sibling += 1
+        }
+    }
+    if sibling != 0 {
+        role->append("/${sibling}")
+    }
+    return ReceiptOrigin{ file: o.file.clone(), span: span, role: own role, template: o.template }
+}
+
 // zig: checker/body_receipt.zig:Origin.key
 fn (o: ReceiptOrigin).key(arguments: ?String) String {
     let s: checked::Span = o.span
@@ -171,6 +186,8 @@ fn receipt_bytes(h: mut store::Blake3, text: []u8) {
 }
 
 struct ReceiptRow {
+    origin: ?ReceiptOrigin = null,
+    children: List<String> = List<String>.new(),
     status: String = "deferred",
     data: ?String = null,
     edits: ?String = null,
@@ -180,6 +197,8 @@ struct ReceiptRow {
 
 struct ReceiptCopy {
     body: checked::BodyId,
+    delayed: List<ResolutionStep> = List<ResolutionStep>.new(),
+    visits: List<checker::ValidatedBorrow> = List<checker::ValidatedBorrow>.new(),
     fields: ?String = null,
 }
 
@@ -225,7 +244,7 @@ fn (l: mut ReceiptLane)->expect(o: ReceiptOrigin, bodyless: bool, incomplete: bo
         l.duplicates += 1
         return
     }
-    var row = ReceiptRow{ .. }
+    var row = ReceiptRow{ origin: o.clone(), .. }
     if bodyless {
         row.status = "bodyless"
     } else if incomplete {
@@ -460,6 +479,48 @@ fn (l: ReceiptLane).write(rows: mut String, i: usize, mode: String, retry: bool)
     }
 }
 
+// The checker commits a child after its children and before the root publishes
+// types. Join the two postorder streams by checked ID, never by source span.
+fn (l: mut ReceiptLane)->record_children(
+    children: []ChildPayload,
+    edits: []checker::ClosureEdits,
+    copies: []ChildPayload,
+    file: String,
+    fast: bool,
+) bool {
+    if children.len() != edits.len() || (copies.len() != 0 && copies.len() != children.len()) {
+        return false
+    }
+    for i, child in children {
+        if (
+            child.body != edits[i].body
+            || l.rows.contains(child.key)
+            || (copies.len() != 0 && copies[i].key != child.key)
+        ) {
+            return false
+        }
+    }
+    for i, child in children {
+        let capture: checker::ClosureEdits = edits[i]
+        var row = ReceiptRow{
+            status: "checked",
+            data: child.fields.clone(),
+            edits: l.edit_digest(capture.edits, [], file, capture.typed),
+            ..
+        }
+        if fast && capture.typed.len() != 0 {
+            row.retry_edits = l.edit_digest(capture.edits, [], file, [])
+        }
+        if copies.len() != 0 {
+            row.emitted = copies[i].fields.clone()
+        }
+        l.keys->push(child.key.clone())
+        l.rows->put(child.key.clone(), own row)
+        l->observe(child.key, "publish", "published", null)
+    }
+    return true
+}
+
 // zig: checker/body_receipt.zig:Lane.recordTree
 fn (l: mut ReceiptLane)->record_tree(
     key: String,
@@ -488,14 +549,20 @@ fn (l: mut ReceiptLane)->record_tree(
         status = "checked"
         l->observe(key, "types_published", "published", null)
     }
+    var children = List<String>.new()
+    for child in data.children {
+        children->push(child.key.clone())
+    }
     l.rows->put(
         key.clone(),
         ReceiptRow{
+            children: own children,
             status: own status,
             data: data.fields.clone(),
             edits: own hash,
             emitted: own emitted,
             retry_edits: own retry,
+            ..
         },
     )
 }
@@ -659,8 +726,35 @@ pub fn (d: mut CheckedDump)->declarations(
     for callee in input.attached {
         if callee.kind == checker::SignatureKind.Dispatch {
             d.dispatch_slots += 1
+            // Generated dispatch slots have signatures but no function jobs.
+            let sig: ?checker::SignatureRow = input.written_signature(callee.slot)
+            if (
+                sig == null
+                || sig.name_start == 0
+                || sig.callee.kind != checker::SignatureKind.Dispatch
+            ) {
+                continue
+            }
+            let owner: ?u32 = sig.callee.owner
+            let file: ?u32 = sig.callee.access.src.declaration_unit()
+            if owner != null && file != null && usize(file) < units.len() {
+                d.lane.targets->put(
+                    callee.slot,
+                    ReceiptTarget{
+                        file: LogicalFile.logical(units[usize(file)].src, input.packages),
+                        start: sig.name_start,
+                        name: sig.callee.short.clone(),
+                        twin: sig.callee.twin,
+                        attached: true,
+                        kind: "dispatch",
+                        receiver: checked::Type.of_named(owner),
+                        ..
+                    },
+                )
+            }
         }
     }
+    input->observe_receipts()
     d.lane->seed(units, jobs, input.packages, diags[..<d.before])
     // Earlier errors suppress specialization payloads for every body, but
     // only new errors cause the fast lane to retry.
@@ -828,7 +922,14 @@ pub fn (d: mut CheckedDump)->publish_body(
                     input.types->demand_type(v.type)
                 }
             }
-            let data: ?BodyPayload = d.lane.payload(
+            let root: ?ReceiptRow = d.lane.rows.get(key)
+            let origin: ?ReceiptOrigin
+            if root != null {
+                origin = root.origin.clone()
+            } else {
+                origin = null
+            }
+            let data: ?BodyPayload = d.lane.tree_payload(
                 mut input.types,
                 b,
                 body,
@@ -836,6 +937,7 @@ pub fn (d: mut CheckedDump)->publish_body(
                 startup,
                 [],
                 [],
+                origin,
             )
             if data == null {
                 d->unported("zig:checker/body_receipt.zig:payload")
@@ -852,7 +954,18 @@ pub fn (d: mut CheckedDump)->publish_body(
                 return
             }
             let emitted: ?String
-            if d.emit && d.rows == "" && body.facts != null {
+            var copies = List<ChildPayload>.new()
+            if data.delayed.len() != 0 {
+                if input.type_parameters.len() != 0 || route == checker::SummaryRoute.Hit {
+                    d->unported("zig:checker/body_receipt.zig:Encode.witness")
+                    return
+                }
+                d.copies->put(
+                    i,
+                    ReceiptCopy{ body: outcome.body, delayed: data.delayed.clone(), .. },
+                )
+                emitted = null
+            } else if d.emit && d.rows == "" && body.facts != null {
                 if (
                     data.demands.len() != 0
                     && input.type_parameters.len() == 0
@@ -860,7 +973,7 @@ pub fn (d: mut CheckedDump)->publish_body(
                 ) {
                     d.copies->put(i, ReceiptCopy{ body: outcome.body, .. })
                 }
-                let full: ?BodyPayload = d.lane.payload(
+                let full: ?BodyPayload = d.lane.tree_payload(
                     mut input.types,
                     b,
                     body,
@@ -868,6 +981,7 @@ pub fn (d: mut CheckedDump)->publish_body(
                     null,
                     [],
                     [],
+                    origin,
                 )
                 if full == null {
                     d->unported("zig:checker/body_receipt.zig:payload")
@@ -876,9 +990,22 @@ pub fn (d: mut CheckedDump)->publish_body(
                 if full.resolution != data.resolution {
                     d.copied_resolutions->put(i, own full.resolution)
                 }
+                copies = own full.children
                 emitted = own full.fields
             } else {
                 emitted = null
+            }
+            if (
+                !d.lane->record_children(
+                    data.children,
+                    input.closure_edits(),
+                    copies,
+                    unit.src.name,
+                    d.rows == "",
+                )
+            ) {
+                d->unported("zig:checker/body_receipt.zig:Lane.closureEdits")
+                return
             }
             // Zig records warning edits before suppressing warnings in a
             // body with errors. Published warnings are already in edits.
@@ -964,6 +1091,10 @@ fn (d: mut CheckedDump)->finish(i: usize, specialized: bool, reached: bool) {
     if hash == null {
         return
     }
+    if hash == "" {
+        d->unported("zig:checker/body_receipt.zig:Resolution.witness")
+        return
+    }
     if (reached || d.every) && d.held_instances.contains(i) {
         d->unported("zig:checker/generics.zig:instantiateMode")
         return
@@ -1001,6 +1132,13 @@ fn (d: mut CheckedDump)->finish(i: usize, specialized: bool, reached: bool) {
                 }
                 if !replayed {
                     row.status = "specialized"
+                    for child in row.children {
+                        var nested: ?ReceiptRow = d.lane.rows->remove(child)
+                        if nested != null {
+                            nested.status = "specialized"
+                            d.lane.rows->put(child.clone(), own nested)
+                        }
+                    }
                 }
             }
             d.lane.rows->put(key.clone(), own row)

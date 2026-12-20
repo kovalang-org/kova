@@ -402,6 +402,24 @@ fn example_visit(
     mode: PayloadMode,
 ) ?BodyPayload {
     var types = checker::TypeStore.new(null)
+    return example_typed_visit(mut b, lane, rows, mode, mut types)
+}
+
+fn example_typed_visit(
+    b: mut checked::Bodies,
+    lane: ReceiptLane,
+    rows: []checked::Stmt,
+    mode: PayloadMode,
+    types: mut checker::TypeStore,
+) ?BodyPayload {
+    let body: checked::BodyId = b->add_body(
+        checked::Body{ locals: checked::Run<checked::Local>{ .. }, stmts: b->add_stmts(rows), .. },
+    )
+    seal_example(mut b, body)
+    return lane.payload(mut types, b, b.body(body), mode, null, [], [])
+}
+
+fn seal_example(b: mut checked::Bodies, body: checked::BodyId) {
     let mark: checked::FactMark = b.fact_rows().mark()
     b->fact_rows()->push_occurrence(
         checked::Occurrence{
@@ -410,9 +428,6 @@ fn example_visit(
             role: checked::Role.Root,
             value: null,
         },
-    )
-    let body: checked::BodyId = b->add_body(
-        checked::Body{ locals: checked::Run<checked::Local>{ .. }, stmts: b->add_stmts(rows), .. },
     )
     b->store_facts(
         body,
@@ -424,7 +439,6 @@ fn example_visit(
         },
         checked::FactKey{ ordinal: 0, .. },
     )
-    return lane.payload(mut types, b, b.body(body), mode, null, [], [])
 }
 
 fn example_node(tag: String) store::Blake3 {
@@ -527,6 +541,18 @@ fn expect_projections(
     parents: []usize,
     links: []usize,
 ) {
+    expect_bound_projections(actual, mut nodes, hashes, names, parents, links, 0)
+}
+
+fn expect_bound_projections(
+    actual: ?BodyPayload,
+    nodes: mut store::Blake3,
+    hashes: []String,
+    names: []String,
+    parents: []usize,
+    links: []usize,
+    bindings: u32,
+) {
     testing::expect(actual != null)
     if actual == null {
         return
@@ -544,9 +570,10 @@ fn expect_projections(
     receipt_integer(mut occurrences, 0x1fff_ffff)
     receipt_count(mut occurrences, 0)
     var facts = store::Blake3.new()
-    // No values, bindings or formals. Nineteen empty columns after the signature.
+    // No values or formals. Nineteen empty columns after the signature.
     receipt_count(mut facts, 0)
-    for _ in 0..<3 {
+    receipt_integer(mut facts, bindings)
+    for _ in 0..<2 {
         receipt_integer(mut facts, 0)
     }
     for field in ["type", "value", "returned"] {
@@ -2175,4 +2202,560 @@ test "a foreign callback names its function and rejects missing or recursive tar
     )
     lane.foreign[0]->put(1, checker::ForeignIdentity.Export{ func: recursive })
     testing::expect(lane.receipt_type(types, record) == null)
+}
+
+fn dispatch_source() checker::Unit {
+    return checker::Unit{
+        src: diag::Source.init("api.kova", "interface Source { fn (s: Self).bias() usize }"),
+        file: ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
+        ..
+    }
+}
+
+fn expected_dispatch(h: mut store::Blake3, resolving: bool) {
+    receipt_bytes(mut h, "root")
+    receipt_bytes(mut h, "api.kova")
+    receipt_integer(mut h, 32)
+    receipt_bytes(mut h, "dispatch")
+    receipt_bytes(mut h, "bias")
+    h->update([0, 1])
+    receipt_bytes(mut h, "type")
+    if resolving {
+        receipt_bytes(mut h, "NA0:L6:Source0:")
+    }
+    h->update([0])
+}
+
+test "a dispatch call names the admitted interface signature and its receiver" (io: std::Io) {
+    var input = checker::BodyInput.new(checker::TypeStore.new(null))
+    let owner: checked::Type = input.types->append(
+        checker::TypeRow{ name: "Source", src: checker::SourceRef.File{ index: 0 }, .. },
+    )
+    input->replay_sources(List<checker::Unit>.from([dispatch_source()]), 7)
+    let sig = checker::Callee{
+        slot: 7,
+        types: checker::SignatureTypes{ ret: checked::USIZE, .. },
+        short: "bias",
+        owner: 0,
+        on_value: true,
+        kind: checker::SignatureKind.Dispatch,
+        ..
+    }
+    input.attached->push(sig.clone())
+    input->replay_signature(own sig, checker::ReplaySignature{ name: "Source.bias", at: 32, .. })
+    var dump = CheckedDump.disabled()
+    let units: [_]checker::Unit = [dispatch_source()]
+    testing::expect(
+        dump->declarations(checker::Request{ .. }, units, [], [], mut input, [], io) == null,
+    )
+    testing::expect(dump.lane.targets.len() == 0)
+    dump.dest = "observed"
+    testing::expect(
+        dump->declarations(checker::Request{ .. }, units, [], [], mut input, [], io) == null,
+    )
+    var b = checked::Bodies.new()
+    let arg: checked::ExprId = example_local(mut b, 2, owner)
+    var call = checked::Call{ func: 7, args: b->add_items([arg]), .. }
+    let data: ?BodyPayload = example_typed_visit(
+        mut b,
+        dump.lane,
+        [checked::Stmt.Call{ call: call }],
+        PayloadMode.Copied,
+        mut input.types,
+    )
+    var nodes: store::Blake3 = example_statements()
+    receipt_bytes(mut nodes, "call")
+    expected_dispatch(mut nodes, false)
+    receipt_count(mut nodes, 1)
+    receipt_bytes(mut nodes, "expr")
+    receipt_count(mut nodes, 0)
+    nodes->update([0, 0, 0, 0])
+    expect_projections(
+        data,
+        mut nodes,
+        [example_leaf(2)],
+        ["NA0:L6:Source0:", "NA0:L6:Source0:"],
+        [0],
+        [0],
+    )
+    var walk = store::Blake3.new()
+    receipt_bytes(mut walk, "direct")
+    expected_dispatch(mut walk, true)
+    receipt_substitute(mut walk, "NA0:L6:Source0:")
+    receipt_bytes(mut walk, "body")
+    testing::expect(data != null && data.resolution == receipt_digest(walk))
+    call.func = 8
+    testing::expect(
+        example_typed_visit(
+            mut b,
+            dump.lane,
+            [checked::Stmt.Call{ call: call }],
+            PayloadMode.Copied,
+            mut input.types,
+        )
+        == null,
+    )
+}
+
+test "closure ancestry separates sibling spans and hashes captures after the child walk" {
+    var lane: ReceiptLane = example_lane()
+    var types = checker::TypeStore.new(null)
+    let callback: checked::Type = types->append(
+        checker::TypeRow{
+            name: "fn() bool",
+            src: checker::SourceRef.File{ index: 0 },
+            args: List<checked::Type>.from([checked::BOOL]),
+            func: checker::FuncShape{ modes: List<checker::ParamMode>.new(), ret: true },
+            ..
+        },
+    )
+    var b = checked::Bodies.new()
+    let origin = ReceiptOrigin{
+        file: LogicalFile{ package: "p", path: "a" },
+        span: checked::Span{ start: 1, end: 40 },
+        role: "function",
+        ..
+    }
+    b->add_local(checked::Local{ name: checked::EMPTY_TEXT, type: checked::TYPE_U32, .. })
+    let locals = checked::Run<checked::Local>{ count: 1, .. }
+    let child: checked::BodyId = b->add_body(
+        checked::Body{ locals: locals, stmts: checked::Run<checked::Stmt>{ .. }, .. },
+    )
+    let x: checked::ExprId = example_local(mut b, 0, checked::TYPE_U32)
+    let callback_expr: checked::ExprId = b->add_expr(
+        checked::Expr{ type: callback, kind: checked::ExprKind.Anon{ anon: 0 }, .. },
+    )
+    let children: checked::Run<checked::Anon> = b->reserve_anons(1)
+    var a = checked::Anon{
+        body: child,
+        span: checked::Span{ start: 4, end: 30 },
+        first_param: 1,
+        params: 0,
+        ret: checked::BOOL,
+        captures: b->add_anon_captures([checked::AnonCapture{ local: 0, value: x }]),
+        file: checked::EMPTY_TEXT,
+        in_std: false,
+        ..
+    }
+    b->set_anon(children.start, a)
+    let parent: checked::BodyId = b->add_body(
+        checked::Body{
+            locals: locals,
+            stmts: b->add_stmts([checked::Stmt.Eval{ value: callback_expr }]),
+            anons: children,
+            ..
+        },
+    )
+    seal_example(mut b, parent)
+    let row: checked::Body = b.body(parent)
+    let data: ?BodyPayload = lane.tree_payload(
+        mut types,
+        b,
+        row,
+        PayloadMode.Copied,
+        null,
+        [],
+        [],
+        origin,
+    )
+    var nodes = store::Blake3.new()
+    receipt_count(mut nodes, 1)
+    receipt_bytes(mut nodes, "")
+    receipt_bytes(mut nodes, "type")
+    nodes->update([0, 0, 0, 0, 0])
+    receipt_count(mut nodes, 0)
+    nodes->update([0, 0, 0])
+    receipt_count(mut nodes, 0)
+    nodes->update([0, 0, 0])
+    receipt_count(mut nodes, 1)
+    receipt_integer(mut nodes, 4)
+    receipt_integer(mut nodes, 30)
+    receipt_integer(mut nodes, 1)
+    receipt_integer(mut nodes, 0)
+    nodes->update([1])
+    receipt_bytes(mut nodes, "type")
+    receipt_count(mut nodes, 1)
+    receipt_integer(mut nodes, 0)
+    receipt_bytes(mut nodes, "expr")
+    receipt_count(mut nodes, 1)
+    receipt_bytes(mut nodes, "eval")
+    receipt_bytes(mut nodes, "expr")
+    var leaf: store::Blake3 = example_node("anon")
+    receipt_integer(mut leaf, 0)
+    expect_bound_projections(
+        data,
+        mut nodes,
+        [example_leaf(0), default_intent(mut leaf)],
+        ["B3:u32", "B4:bool", "B3:u32", "F0:R1:B4:bool"],
+        [0, 0],
+        [0, 1],
+        1,
+    )
+    if data == null {
+        panic("missing child")
+    }
+    var walk = store::Blake3.new()
+    receipt_substitute(mut walk, "B3:u32")
+    receipt_substitute(mut walk, "B3:u32")
+    receipt_bytes(mut walk, "body")
+    receipt_substitute(mut walk, "B4:bool")
+    receipt_substitute(mut walk, "B3:u32")
+    receipt_substitute(mut walk, "F0:R1:B4:bool")
+    receipt_bytes(mut walk, "body")
+    testing::expect(data.resolution == receipt_digest(walk))
+    let key = "70\t61\t4\t30\tclosure/function/1:40\tordinary"
+    testing::expect(data.children.len() == 1 && data.children[0].key == key)
+    let sibling: ReceiptOrigin = origin.nested([a], a.span)
+    testing::expect(sibling.key(null) == "70\t61\t4\t30\tclosure/function/1:40/1\tordinary")
+    testing::expect(
+        sibling.nested([], checked::Span{ start: 7, end: 15 }).key(null)
+        == "70\t61\t7\t15\tclosure/closure/function/1:40/1/4:30\tordinary",
+    )
+    testing::expect(!lane->record_children(data.children, [], [], "a", true))
+    let typed = checker::TypedEntry{
+        file: 0,
+        start: 9,
+        mutable: false,
+        insertion: diag::Piece{ start: 10, end: 10, text: ": u32", .. },
+        last_import: null,
+        ..
+    }
+    var capture = checker::ClosureEdits{
+        body: parent,
+        edits: List<diag::Diagnostic>.new(),
+        typed: List<checker::TypedEntry>.from([own typed]),
+    }
+    testing::expect(!lane->record_children(data.children, [capture], [], "a", true))
+    capture.body = child
+    testing::expect(lane->record_children(data.children, [capture], [], "a", true))
+    var edits = store::Blake3.new()
+    receipt_bytes(mut edits, "typed-local")
+    receipt_bytes(mut edits, "external")
+    receipt_bytes(mut edits, "a")
+    receipt_integer(mut edits, 9)
+    receipt_bytes(mut edits, ": u32")
+    receipt_count(mut edits, 0)
+    edits->update([0])
+    let observed: ?ReceiptRow = lane.rows.get(key)
+    testing::expect(
+        observed != null
+        && observed.edits == receipt_digest(edits)
+        && observed.retry_edits == "af1349b9f5f9a1a6a0404dea36dcc949",
+    )
+    testing::expect(lane.events.len() == 1 && lane.events[0] == "${key}\tpublish\tpublished\t-")
+    a.body = parent
+    b->set_anon(children.start, a)
+    testing::expect(
+        lane.tree_payload(mut types, b, row, PayloadMode.Copied, null, [], [], origin) == null,
+    )
+    a.body = child
+    a.captures.count = 2
+    b->set_anon(children.start, a)
+    testing::expect(
+        lane.tree_payload(mut types, b, row, PayloadMode.Copied, null, [], [], origin) == null,
+    )
+}
+
+fn example_witness_type(h: mut store::Blake3, name: String) {
+    receipt_bytes(mut h, "type")
+    receipt_bytes(mut h, name)
+}
+
+fn example_slots(h: mut store::Blake3) {
+    receipt_count(mut h, 2)
+    receipt_bytes(mut h, "function")
+    example_target(mut h)
+    receipt_bytes(mut h, "format")
+}
+
+test "an interface borrow records the selected table and diagnostic-only slots after the operand" {
+    var lane: ReceiptLane = example_lane()
+    lane.sources->push(ReceiptSource{ namespace: "A0:L", path: "main.kova" })
+    var types = checker::TypeStore.new(null)
+    let iface: checked::Type = types->append(
+        checker::TypeRow{ name: "Source", src: checker::SourceRef.File{ index: 0 }, .. },
+    )
+    types->append(checker::TypeRow{ name: "Base", src: checker::SourceRef.File{ index: 0 }, .. })
+    var b = checked::Bodies.new()
+    let x: checked::ExprId = example_local(mut b, 3, checked::TYPE_U32)
+    let value: checked::ExprId = b->add_expr(
+        checked::Expr{
+            type: iface,
+            kind: checked::ExprKind.Dyn{ operand: x, table: 1, borrowed: true },
+            ..
+        },
+    )
+    let body: checked::BodyId = b->add_body(
+        checked::Body{
+            locals: checked::Run<checked::Local>{ .. },
+            stmts: b->add_stmts([checked::Stmt.Eval{ value: value }]),
+            ..
+        },
+    )
+    seal_example(mut b, body)
+    let row: checked::Body = b.body(body)
+    let slots = List<?u32>.from([7, null])
+    let base = checker::WitnessTable{
+        iface: 1,
+        impl: checked::TYPE_U32,
+        methods: List<?u32>.new(),
+        ..
+    }
+    let selected = checker::WitnessTable{
+        iface: 0,
+        impl: checked::TYPE_U32,
+        methods: slots.clone(),
+        ..
+    }
+    var evidence = WitnessView{
+        ready: true,
+        admitted: true,
+        tables: List<checker::WitnessTable>.from([own base, own selected]),
+        ..
+    }
+    let choices = List<checker::ValidatedWitness>.from([
+        checker::ValidatedWitness{
+            iface: 0,
+            impl: checked::TYPE_U32,
+            slots: 2,
+            methods: own slots,
+        },
+    ])
+    evidence.visits->push(
+        checker::ValidatedBorrow{
+            root: checked::FactKey{ ordinal: 4, .. },
+            reached: true,
+            selections: own choices,
+        },
+    )
+    let source = "NA0:L6:Source0:"
+    var table_hash = store::Blake3.new()
+    example_witness_type(mut table_hash, source)
+    example_witness_type(mut table_hash, "B3:u32")
+    receipt_count(mut table_hash, 0)
+    example_slots(mut table_hash)
+    let second: [32]u8 = table_hash.digest()
+    let origin = ReceiptOrigin{
+        file: LogicalFile{ package: "p", path: "a" },
+        span: checked::Span{ start: 1, end: 40 },
+        role: "function",
+        ..
+    }
+    // The last visit reuses an admitted table without emitting this body.
+    for state in 0..<4 {
+        let admitted: bool = state == 1
+        var borrow: checked::Expr = b.expr(value)
+        match borrow.kind {
+            checked::ExprKind.Dyn => {
+                borrow.kind.table = 1
+                if state == 2 {
+                    borrow.kind.table = 0
+                }
+            }
+            _ => panic("missing borrow")
+        }
+        b->set_expr(value, borrow)
+        evidence.admitted = admitted
+        evidence.visits[0].reached = admitted
+        let data: ?BodyPayload
+        if state == 0 {
+            data = lane.tree_payload(mut types, b, row, PayloadMode.Initial, null, [], [], origin)
+        } else {
+            data = lane.observed_payload(
+                mut types,
+                b,
+                row,
+                PayloadMode.Copied,
+                null,
+                [],
+                [],
+                null,
+                evidence.clone(),
+            )
+        }
+        var node = store::Blake3.new()
+        if state == 0 {
+            receipt_bytes(mut node, "pending-witness")
+        } else if admitted {
+            receipt_bytes(mut node, second[..<16])
+        } else {
+            receipt_bytes(mut node, "unadmitted-witness")
+        }
+        receipt_bytes(mut node, "type")
+        receipt_bytes(mut node, "dyn")
+        receipt_bytes(mut node, "expr")
+        node->update([1])
+        var nodes: store::Blake3 = example_statements()
+        receipt_bytes(mut nodes, "eval")
+        receipt_bytes(mut nodes, "expr")
+        let hashes = List<String>.from([default_intent(mut node), example_leaf(3)])
+        if state == 0 {
+            var edges = store::Blake3.new()
+            example_graph(mut nodes, mut edges, hashes, [0, 1], [0, 1])
+            var names = store::Blake3.new()
+            receipt_bytes(mut names, source)
+            receipt_bytes(mut names, "B3:u32")
+            let fields = "${receipt_digest(names)}\t${receipt_digest(nodes)}\t-\t${receipt_digest(edges)}\t-"
+            testing::expect(
+                data != null
+                && data.fields == fields
+                && data.resolution == ""
+                && data.delayed.len() == 3,
+            )
+            continue
+        }
+        expect_projections(data, mut nodes, hashes, [source, "B3:u32"], [0, 1], [0, 1])
+        var walk = store::Blake3.new()
+        receipt_substitute(mut walk, source)
+        receipt_substitute(mut walk, "B3:u32")
+        receipt_bytes(mut walk, "witness")
+        example_witness_type(mut walk, "B3:u32")
+        example_witness_type(mut walk, source)
+        if admitted || state == 3 {
+            receipt_bytes(mut walk, "selected")
+            receipt_bytes(mut walk, second[..<16])
+        } else {
+            receipt_bytes(mut walk, "unadmitted")
+            example_slots(mut walk)
+        }
+        receipt_bytes(mut walk, "body")
+        testing::expect(data != null && data.resolution == receipt_digest(walk))
+    }
+    // A live validation has choices, but without an image it has no table.
+    let pending: ?BodyPayload = lane.tree_payload(
+        mut types,
+        b,
+        row,
+        PayloadMode.Initial,
+        null,
+        [],
+        [],
+        origin,
+    )
+    if pending == null {
+        panic("missing pending borrow")
+    }
+    var dump = CheckedDump.disabled()
+    dump.first_slot = 4
+    dump.lane.functions->push(0)
+    dump.resolutions->put(0, own pending.resolution)
+    dump.copies->put(0, ReceiptCopy{ body: body, delayed: own pending.delayed, .. })
+    evidence.visits[0].reached = true
+    dump->validated_witnesses(mut types, evidence.visits)
+    dump->finish(0, false, true)
+    testing::expect(dump.gap == "zig:checker/body_receipt.zig:Resolution.witness")
+    evidence.visits[0].reached = false
+
+    let generic: checked::Type = types->append(
+        checker::TypeRow{
+            name: "Box",
+            src: checker::SourceRef.File{ index: 0 },
+            generic: 2,
+            args: List<checked::Type>.from([checked::TYPE_U32]),
+            ..
+        },
+    )
+    var operand: checked::Expr = b.expr(x)
+    for unsupported in [checked::TYPE_U32.optional(), generic] {
+        operand.type = unsupported
+        b->set_expr(x, operand)
+        testing::expect(
+            lane.tree_payload(mut types, b, row, PayloadMode.Initial, null, [], [], origin) == null,
+        )
+    }
+    operand.type = checked::TYPE_U32
+    b->set_expr(x, operand)
+    let enclosing = checked::Body{
+        locals: checked::Run<checked::Local>{ .. },
+        stmts: checked::Run<checked::Stmt>{ .. },
+        anons: b->reserve_anons(1),
+        ..
+    }
+    b->set_anon(
+        enclosing.anons.start,
+        checked::Anon{
+            body: body,
+            span: checked::Span{ start: 5, end: 20 },
+            first_param: 0,
+            params: 0,
+            ret: null,
+            captures: b->add_anon_captures([]),
+            file: checked::EMPTY_TEXT,
+            in_std: false,
+            ..
+        },
+    )
+    testing::expect(
+        lane.tree_payload(mut types, b, enclosing, PayloadMode.Initial, null, [], [], origin)
+        == null,
+    )
+    var missing: WitnessView = evidence.clone()
+    missing.visits->clear()
+    testing::expect(
+        lane.observed_payload(
+            mut types,
+            b,
+            row,
+            PayloadMode.Copied,
+            null,
+            [],
+            [],
+            null,
+            own missing,
+        )
+        == null,
+    )
+    var no_table: checked::Expr = b.expr(value)
+    no_table.kind = checked::ExprKind.Dyn{ operand: x, table: 0, borrowed: true }
+    b->set_expr(value, no_table)
+    evidence.visits[0].selections[0].methods->pop()
+    testing::expect(
+        lane.observed_payload(
+            mut types,
+            b,
+            row,
+            PayloadMode.Copied,
+            null,
+            [],
+            [],
+            null,
+            evidence.clone(),
+        )
+        == null,
+    )
+    evidence.admitted = true
+    evidence.visits[0].reached = true
+    no_table.kind = checked::ExprKind.Dyn{ operand: x, table: 1, borrowed: true }
+    b->set_expr(value, no_table)
+    evidence.visits[0].selections[0].methods->push(null)
+    evidence.tables[1].bases->push(0)
+    testing::expect(
+        lane.observed_payload(
+            mut types,
+            b,
+            row,
+            PayloadMode.Copied,
+            null,
+            [],
+            [],
+            null,
+            evidence.clone(),
+        )
+        == null,
+    )
+    evidence.tables->pop()
+    testing::expect(
+        lane.observed_payload(
+            mut types,
+            b,
+            row,
+            PayloadMode.Copied,
+            null,
+            [],
+            [],
+            null,
+            own evidence,
+        )
+        == null,
+    )
 }

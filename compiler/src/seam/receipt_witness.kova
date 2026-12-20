@@ -1,0 +1,284 @@
+//! The selected table belongs to the emitted copy. A validation-only
+//! borrow has ordered method choices instead, never a table at slot zero.
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::store
+
+struct WitnessView {
+    ready: bool = false,
+    admitted: bool = false,
+    visits: List<checker::ValidatedBorrow> = List<checker::ValidatedBorrow>.new(),
+    tables: List<checker::WitnessTable> = List<checker::WitnessTable>.new(),
+    hashes: Map<u32, [32]u8> = Map<u32, [32]u8>.new(),
+}
+
+fn (l: ReceiptLane).witness_type(
+    types: checker::TypeStore,
+    h: mut store::Blake3,
+    t: checked::Type,
+) bool {
+    let name: ?String = l.receipt_type(types, t)
+    if name == null {
+        return false
+    }
+    receipt_bytes(mut h, "type")
+    receipt_bytes(mut h, name)
+    return true
+}
+
+// zig: checker/body_receipt.zig:Encode.slots
+fn (l: ReceiptLane).witness_slots(
+    types: checker::TypeStore,
+    h: mut store::Blake3,
+    methods: []?u32,
+) bool {
+    receipt_count(mut h, methods.len())
+    for slot in methods {
+        if slot == null {
+            receipt_bytes(mut h, "format")
+            continue
+        }
+        receipt_bytes(mut h, "function")
+        let target: ?ReceiptTarget = l.target(types, slot)
+        if target == null {
+            return false
+        }
+        let receiver: ?String
+        if target.receiver != null {
+            receiver = l.receipt_type(types, target.receiver)
+            if receiver == null {
+                return false
+            }
+        } else if target.attached {
+            return false
+        } else {
+            receiver = null
+        }
+        var unused = store::Blake3.new()
+        target.encode(mut h, receiver, mut unused, true, target.substitutions)
+    }
+    return true
+}
+
+// zig: checker/body_receipt.zig:Encode.witness
+// The final table cannot tell whether this visit created its ancestors or
+// reused them. Without that admission stream, only flat tables are exact.
+fn (v: mut WitnessView)->symbol(l: ReceiptLane, types: checker::TypeStore, i: u32) bool {
+    if v.hashes.contains(i) {
+        return true
+    }
+    if usize(i) >= v.tables.len() {
+        return false
+    }
+    let row: checker::WitnessTable = v.tables[usize(i)]
+    let methods: ?List<?u32> = row.methods
+    if methods == null || row.bases.len() != 0 {
+        return false
+    }
+    var h = store::Blake3.new()
+    if (
+        !l.witness_type(types, mut h, checked::Type.of_named(row.iface))
+        || !l.witness_type(types, mut h, row.impl)
+    ) {
+        return false
+    }
+    receipt_count(mut h, 0)
+    if !l.witness_slots(types, mut h, methods) {
+        return false
+    }
+    v.hashes->put(i, h.digest())
+    return true
+}
+
+// zig: checker/body_receipt.zig:Encode.erasure
+fn (v: mut WitnessView)->erasure(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    h: mut store::Blake3,
+    t: checked::Type,
+    impl: checked::Type,
+    table: u32,
+) bool {
+    // The flat tape has no substitutions for generic witness methods.
+    // Refuse before retaining a pending borrow, even for a closed instance.
+    for part in [t, impl] {
+        if part.is_optional() {
+            return false
+        }
+        let i: ?u32 = part.named_index()
+        if i != null {
+            if i >= types.len() || !types.holds(i) {
+                return false
+            }
+            let row: checker::TypeRow = types.row(i)
+            if row.param || row.open || row.generic != null {
+                return false
+            }
+        }
+    }
+    if !v.ready {
+        receipt_bytes(mut h, "pending-witness")
+    } else if !v.admitted || impl == checked::ERR {
+        receipt_bytes(mut h, "unadmitted-witness")
+    } else {
+        if !v->symbol(l, types, table) {
+            return false
+        }
+        let row: checker::WitnessTable = v.tables[usize(table)]
+        if row.iface != t.named_index() || row.impl != impl {
+            return false
+        }
+        let hash: [32]u8 = v.hashes.at(table)
+        receipt_bytes(mut h, hash[..<16])
+    }
+    return true
+}
+
+fn (l: ReceiptLane).witness_header(
+    types: checker::TypeStore,
+    h: mut store::Blake3,
+    impl: checked::Type,
+    iface: u32,
+) bool {
+    receipt_bytes(mut h, "witness")
+    return (
+        l.witness_type(types, mut h, impl)
+        && l.witness_type(types, mut h, checked::Type.of_named(iface))
+    )
+}
+
+// zig: checker/body_receipt.zig:Resolution.note
+fn (v: mut WitnessView)->decision(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    h: mut store::Blake3,
+    impl: checked::Type,
+    iface: u32,
+    table: u32,
+    at: usize,
+) bool {
+    if at >= v.visits.len() {
+        return false
+    }
+    let visit: checker::ValidatedBorrow = v.visits[at]
+    let choices: List<checker::ValidatedWitness> = visit.selections
+    if impl == checked::ERR {
+        if choices.len() != 0 || !l.witness_header(types, mut h, impl, iface) {
+            return false
+        }
+        receipt_bytes(mut h, "unadmitted")
+        receipt_count(mut h, 0)
+        return true
+    }
+    if choices.len() == 0 {
+        return false
+    }
+    let last: checker::ValidatedWitness = choices[choices.len() - 1]
+    if last.iface != iface || last.impl != impl {
+        return false
+    }
+    // resolve_rest writes the actual table into the copied expression even
+    // on a diagnostic visit that reuses a live table. Zero is also the
+    // no-table sentinel, so require the identity of the indexed row.
+    let selected: bool = (
+        usize(table) < v.tables.len()
+        && v.tables[usize(table)].iface == iface
+        && v.tables[usize(table)].impl == impl
+    )
+    if visit.reached != v.admitted {
+        return false
+    }
+    if !selected {
+        if v.admitted || table != 0 || (choices.len() > 1 && v.tables.len() != 0) {
+            return false
+        }
+        for choice in choices {
+            if (
+                choice.impl != impl
+                || choice.slots != choice.methods.len()
+                || !l.witness_header(types, mut h, impl, choice.iface)
+            ) {
+                return false
+            }
+            receipt_bytes(mut h, "unadmitted")
+            if !l.witness_slots(types, mut h, choice.methods) {
+                return false
+            }
+        }
+        return true
+    }
+    let count: usize = last.slots
+    if choices.len() != 1 || !v->symbol(l, types, table) {
+        return false
+    }
+    let methods: ?List<?u32> = v.tables[usize(table)].methods
+    if methods == null || methods.len() != count || !l.witness_header(types, mut h, impl, iface) {
+        return false
+    }
+    receipt_bytes(mut h, "selected")
+    let hash: [32]u8 = v.hashes.at(table)
+    receipt_bytes(mut h, hash[..<16])
+    return true
+}
+
+// The validation walk publishes method choices, not table numbers. Live
+// selections need the actual admitted tables and arrive with the image.
+fn (d: mut CheckedDump)->validated_witnesses(
+    types: mut checker::TypeStore,
+    visits: []checker::ValidatedBorrow,
+) {
+    if d.gap != null || d.copies.len() == 0 {
+        return
+    }
+    var roots = Set<usize>.new()
+    for visit in visits {
+        let slot: u32 = visit.root.ordinal
+        let i: usize
+        if visit.root.test_ {
+            if usize(slot) >= d.lane.tests.len() {
+                continue
+            }
+            i = d.lane.tests[usize(slot)]
+        } else {
+            if slot < d.first_slot || usize(slot - d.first_slot) >= d.lane.functions.len() {
+                continue
+            }
+            i = d.lane.functions[usize(slot - d.first_slot)]
+        }
+        var projection: ?ReceiptCopy = d.copies->remove(i)
+        if projection == null {
+            continue
+        }
+        if projection.delayed.len() != 0 {
+            roots->add(i)
+            projection.visits->push(visit.clone())
+        }
+        d.copies->put(i, own projection)
+    }
+    for i in roots.items() {
+        let projection: ReceiptCopy = d.copies.at(i)
+        if projection.visits[0].reached || d.emit {
+            continue
+        }
+        var e = ReceiptEncode{
+            types: store::Blake3.new(),
+            edges: store::Blake3.new(),
+            steps: projection.delayed.clone(),
+            witnesses: WitnessView{ ready: true, visits: projection.visits.clone(), .. },
+            ..
+        }
+        let data: ?BodyPayload = e->resolved(
+            d.lane,
+            mut types,
+            [],
+            [],
+            "",
+            List<ChildPayload>.new(),
+        )
+        if data == null || data.demands.len() != 0 {
+            d->unported("zig:checker/body_receipt.zig:Resolution.witness")
+            return
+        }
+        d.resolutions->put(i, own data.resolution)
+    }
+}
