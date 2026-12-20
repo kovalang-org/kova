@@ -5,8 +5,10 @@ import std
 import std::env
 import std::fs
 import std::hex
+import std::mem
 import std::stderr
 import kova_selfhost::checked
+import kova_selfhost::checker
 import kova_selfhost::core
 import kova_selfhost::image
 import kova_selfhost::std_assets
@@ -106,6 +108,8 @@ fn (p: FragmentPlan).image_form() String {
 }
 
 pub struct FragmentHashes {
+    pub image_audit: ?checker::DeclarationAudit = null,
+    functions: Map<String, store::Key> = Map<String, store::Key>.new(),
     pub audit: Containment = Containment{ .. },
     dest: ?String = null,
     pub only: bool = false,
@@ -290,21 +294,23 @@ pub fn (s: mut FragmentHashes)->note_fragments(
         if name == null {
             continue
         }
-        // All-fragment comparisons discard keys. A selective dump needs
-        // observed keys to know which non-pack symbols to include.
-        let source: String
-        if f.from_pack {
-            source = "pack"
-        } else if s.prefix_diff && !s.all_fragments {
-            continue
-        } else if !s.all_fragments {
-            return s->unported("zig:driver/fragment_hashes.zig:observedFragmentKey")
-        } else {
-            source = "raw"
-        }
         let label: String = symbol_name(packet, name)
+        let key: String
+        let body: ?store::Key = s.functions.get(label)
+        if f.from_pack {
+            key = "pack:${form}:${label}"
+        } else if body != null && !s.prefix_diff {
+            var fragment = store::BodyKeyBuilder.new(body, "native function", "1")
+            fragment->add(form)
+            fragment->add(label)
+            key = hex::encode(fragment.finish())
+        } else if s.all_fragments {
+            key = "raw:${form}:${label}"
+        } else {
+            continue
+        }
         let hashes = "${payload}\t${hex::encode(hc)}\t${hex::encode(hd)}\t${hex::encode(hf)}\t${hex::encode(hp)}"
-        s.lines->push("frag\t${form}\t${prefix}${label}\t${source}:${form}:${label}\t${hashes}")
+        s.lines->push("frag\t${form}\t${prefix}${label}\t${key}\t${hashes}")
     }
     return null
 }
@@ -323,7 +329,7 @@ fn fragment_less(a: String, b: String) bool {
 // zig: result_hashes.zig:State.write
 fn (s: mut FragmentHashes)->write(dest: String, io: std::Io) !std::IoError {
     if (s.audit.explicit || s.audit.contain) && !s.prefix_diff {
-        s.lines->push("contain\t${s.audit.reads}\t${s.audit.outside}")
+        s.lines->push("contain\t${s.audit.reads}\t${s.audit.outside + s.audit.image_misses}")
     }
     s.lines[0..]->sort_by(fragment_less)
     var rows = ""
@@ -342,12 +348,127 @@ pub fn (s: mut FragmentHashes)->finish(status: u8, io: std::Io) u8 {
         stderr::print("error: could not write ${dest}\n", io)
         code = 1
     }
-    if s.audit.explicit && s.audit.outside != 0 {
+    if s.audit.failed() {
         stderr::print(
-            "body keys: ${s.audit.outside} of ${s.audit.reads} declaration reads outside the key\n",
+            "body keys: ${s.audit.outside + s.audit.image_misses} of ${s.audit.reads} declaration reads outside the key\n",
             io,
         )
         code = 2
     }
     return code
+}
+
+pub fn (s: mut FragmentHashes)->observe_image(m: checked::Module, plan: core::Plan, io: std::Io) {
+    s.functions->clear()
+    let audit: ?checker::DeclarationAudit = mem::replace(mut s.image_audit, null)
+    if audit == null {
+        return
+    }
+    let log: checked::ImageReads = m.take_reads()
+    let verdict: checker::ImageVerdict = (own audit).image_reads(log)
+    let strict: bool = s.audit.explicit && (!s.audit.verifying || s.audit.no_roots)
+    for reads in verdict.outcomes {
+        s.audit.reads += reads.count
+        if reads.missed != 0 {
+            if strict && s.audit.outside + s.audit.image_misses < 100 {
+                let subject: String
+                if reads.phase == "recipe" {
+                    subject = "recipe"
+                } else {
+                    subject = "function"
+                }
+                stderr::print(
+                    "outside ${reads.phase} ${subject}: ${reads.first_kind} ${reads.first_index ?? 0} (${reads.missed} reads)\n",
+                    io,
+                )
+            }
+            s.audit.image_misses += reads.missed
+            if reads.label != null {
+                s->withdraw(reads.label)
+            }
+        }
+    }
+    if s.dest != null && !s.prefix_diff {
+        // Preserve the evidence separately from publishable rows. The label
+        // names the withdrawn checker result, if the subject had one.
+        for reads in verdict.outcomes {
+            if reads.missed != 0 {
+                let label: String = reads.label ?? ""
+                s.lines->push(
+                    "image-miss\t${reads.phase}\t${reads.missed}\t${reads.first_kind}\t${reads.first_index ?? 0}\t${label}",
+                )
+            }
+        }
+        s->name_functions(m, plan, verdict.admitted)
+    }
+}
+
+// A later phase can invalidate the checker result already staged for the dump.
+fn (s: mut FragmentHashes)->withdraw(label: String) {
+    let prefix = "check\t${label}\t"
+    var keep: usize = 0
+    for i in 0..<s.lines.len() {
+        if !s.lines[i].starts_with(prefix) {
+            if i != keep {
+                s.lines[keep] = mem::replace(mut s.lines[i], "")
+            }
+            keep += 1
+        }
+    }
+    s.lines->keep_first(keep)
+}
+
+// Private development code depends on the body, its mode and the bodies of
+// any operators it can inline. Generated and whole-image code stay unkeyed.
+fn (s: mut FragmentHashes)->name_functions(
+    m: checked::Module,
+    plan: core::Plan,
+    admitted: Map<u32, store::Key>,
+) {
+    let mode: core::PlanSettings = plan.settings
+    if mode.release || mode.sanitizer != core::Sanitizer.None || mode.transport {
+        return
+    }
+    var keys = Map<u32, store::Key>.new()
+    for item in admitted.entries() {
+        var b = store::BodyKeyBuilder.new(item.value, "private code", "1")
+        b->add(
+            "${mode.trace}:${mode.checks}:${mode.dev_operators}:${mode.loop_text}:${mode.library}",
+        )
+        keys->put(item.key, b.finish())
+    }
+    let entries: []core::PlanEntry = plan.entry_rows()
+    for edge in plan.edge_rows() {
+        let callee: core::PlanEntry = entries[usize(edge[1])]
+        if !callee.dev_operator {
+            continue
+        }
+        let caller: u32 = entries[usize(edge[0])].function
+        let key: ?store::Key = keys.get(caller)
+        let operator: ?store::Key = admitted.get(callee.function)
+        if operator == null {
+            keys->remove(caller)
+        } else if key != null {
+            var mixed = store::BodyKeyBuilder.new(key, "operator", "1")
+            mixed->add(operator)
+            keys->put(caller, mixed.finish())
+        }
+    }
+    var seen = Set<String>.new()
+    for entry in entries {
+        let f: checked::Function!core::PlanFault = plan.function_row(m, entry.function)
+        if f.error != null || f.identity == null {
+            continue
+        }
+        let name = "kova|${String.over(m.text(f.identity))}"
+        if seen.contains(name) {
+            s.functions->remove(name)
+            continue
+        }
+        seen->add(name.clone())
+        let key: ?store::Key = keys.get(entry.function)
+        if key != null {
+            s.functions->put(own name, key)
+        }
+    }
 }

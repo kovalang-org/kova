@@ -1,0 +1,124 @@
+//! The planner and lowerer borrow the same immutable module. Keep their
+//! reads on that module, separate from the declaration rows themselves.
+
+import std
+import std::mem
+
+pub enum ImagePhase implements std::Equality {
+    Plan,
+    Lower,
+    Export,
+    Callback,
+    Adapter,
+    Closure,
+    Outline,
+    Task,
+    Recipe,
+}
+
+pub struct ImageRead {
+    pub function: bool,
+    pub index: u32,
+}
+
+pub struct ImageScope {
+    pub slot: u32,
+    pub phase: ImagePhase,
+    pub recipe: ?RecipeInputs = null,
+    pub rows: List<ImageRead> = List<ImageRead>.new(),
+    previous: ?usize = null,
+}
+
+pub struct ImageReads {
+    pub scopes: List<ImageScope> = List<ImageScope>.new(),
+    active: ?usize = null,
+}
+
+pub struct RecipeInputs {
+    pub type: Type,
+    pub iface: ?u32 = null,
+}
+
+// A copy of a declaration workspace is a separate consumer, never a
+// second writer on the original image's observation.
+struct ImageObserver implements std::Cleanup, std::Clone {
+    log: ?std::Mutex<ImageReads> = null,
+}
+
+fn (_: mut ImageObserver)->cleanup() {}
+
+fn (s: ImageObserver).clone() ImageObserver {
+    if s.log == null {
+        return ImageObserver{ .. }
+    }
+    return ImageObserver{ log: std::Mutex<ImageReads>.new(ImageReads{ .. }) }
+}
+
+pub fn (m: mut Module)->observe_image() {
+    m.reads.log = std::Mutex<ImageReads>.new(ImageReads{ .. })
+}
+
+pub fn (m: Module).begin_reads(slot: u32, phase: ImagePhase) {
+    let log: ?std::Mutex<ImageReads> = m.reads.log
+    if log != null {
+        lock mut log {
+            log.active = log.scopes.len()
+            log.scopes->push(ImageScope{ slot: slot, phase: phase, .. })
+        }
+    }
+}
+
+// Display planning for a witness interrupts the body that requested it.
+pub fn (m: Module).begin_recipe(type: Type, iface: ?u32) {
+    let log: ?std::Mutex<ImageReads> = m.reads.log
+    if log != null {
+        lock mut log {
+            let previous: ?usize = log.active
+            log.active = log.scopes.len()
+            log.scopes->push(
+                ImageScope{
+                    slot: u32.MAX,
+                    phase: ImagePhase.Recipe,
+                    recipe: RecipeInputs{ type: type, iface: iface },
+                    previous: previous,
+                    ..
+                },
+            )
+        }
+    }
+}
+
+pub fn (m: Module).end_reads() {
+    let log: ?std::Mutex<ImageReads> = m.reads.log
+    if log != null {
+        lock mut log {
+            let active: ?usize = log.active
+            if active != null {
+                log.active = log.scopes[active].previous
+            }
+        }
+    }
+}
+
+pub fn (m: Module).note_read(function: bool, index: u32) {
+    let log: ?std::Mutex<ImageReads> = m.reads.log
+    if log != null {
+        lock mut log {
+            let active: ?usize = log.active
+            if active != null {
+                log.scopes[active].rows->push(ImageRead{ function: function, index: index })
+            }
+        }
+    }
+}
+
+pub fn (m: Module).take_reads() ImageReads {
+    let log: ?std::Mutex<ImageReads> = m.reads.log
+    var result = ImageReads{ .. }
+    if log != null {
+        lock mut log {
+            mem::swap(mut result, mut log)
+        }
+    }
+    return result
+}

@@ -6,6 +6,7 @@ import std::env
 import std::fs
 import std::mem
 import std::path
+import std::process
 import std::stderr
 import std::stdout
 import kova_selfhost::ast
@@ -591,6 +592,7 @@ enum CheckAttempt {
         snapshot: FixSnapshot,
         unparsed: List<String>,
         rewrites: List<SourceRewrite>,
+        audit: ?checker::DeclarationAudit,
         module: ?checked::Module,
         has_main: bool,
         origins: c_build::LinkOrigins,
@@ -921,6 +923,7 @@ fn (input: CheckInput).attempt(
                 snapshot: FixSnapshot{ diags: own reports.items, sources: own sources, .. },
                 unparsed: own unparsed,
                 rewrites: own rewrites,
+                audit: null,
                 module: null,
                 has_main: false,
                 origins: c_build::LinkOrigins{
@@ -1045,6 +1048,7 @@ fn (input: CheckInput).attempt(
             snapshot: FixSnapshot{ diags: own reports.items, sources: own sources, .. },
             unparsed: own unparsed,
             rewrites: own rewrites,
+            audit: null,
             module: null,
             has_main: false,
             origins: c_build::LinkOrigins{ packages: own request.packages, c: own c, .. },
@@ -1081,8 +1085,21 @@ fn (input: CheckInput).attempt(
         if build == null {
             return check_refusal(input.dir, "bootstrap runtime; set KOVA_SELFHOST_RUNTIME_ID")
         }
+        // The runtime stamp binds the installed std inputs and their assets,
+        // but two compiler executables can share that same installation.
+        let exe: String!std::IoError = process::executable(io)
+        if exe.error != null {
+            return check_refusal(input.dir, "compiler executable for body keys")
+        }
+        let bytes: String!std::IoError = package::read_file(exe, io)
+        if bytes.error != null {
+            return check_refusal(input.dir, "compiler contents for body keys")
+        }
+        var identity = store::BodyKeyBuilder.new(build, "compiler", "1")
+        identity->add(store::bytes_digest(bytes))
+        identity->add("${input.release}:${input.program}:${input.tests}:${input.checked_heap}")
         receipt.world = checker::WorldOptions{
-            compiler: build,
+            compiler: identity.finish(),
             target: input.build_for.name(),
             stale_exterior: input.audit.store && env::get("KOVA_INTERNAL_STALE_WORLD", io) != null,
             facts_census: census != null,
@@ -1287,6 +1304,7 @@ fn (input: CheckInput).attempt(
     ) {
         return CheckAttempt.Refused{ gap: emission_gap.clone() }
     }
+    let audit: ?checker::DeclarationAudit = mem::replace(mut image.audit, null)
     let has_main: bool = image.main != null
     var pack: ?std_assets::Pack = null
     let module: ?checked::Module
@@ -1334,6 +1352,7 @@ fn (input: CheckInput).attempt(
         },
         unparsed: own unparsed,
         rewrites: own rewrites,
+        audit: own audit,
         module: own module,
         has_main: has_main,
         origins: c_build::LinkOrigins{ packages: own request.packages, c: own c, .. },

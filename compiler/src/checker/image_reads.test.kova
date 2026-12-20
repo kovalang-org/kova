@@ -1,0 +1,42 @@
+import std::testing
+import kova_selfhost::checked
+
+test "a late read outside the key vetoes an otherwise publishable body" {
+    for planted in [false, true] {
+        var keys = FingerprintKeys.init(cycle_graph(false), [32]u8.filled(1), 0)
+        keys.sealed = true
+        // Signature 5 reaches type 2, but not the independent local type 3.
+        keys.graph.edges[2]->clear()
+        keys.type_keys->put(3, BodyProbe{ key: [32]u8.filled(3), roots: List<u32>.from([3]), .. })
+        keys.bodies->push(BodyProbe{ key: [32]u8.filled(2), roots: List<u32>.from([5]), .. })
+        let audit = DeclarationAudit{
+            keys: own keys,
+            sampling: ReadSampling{ .. },
+            no_roots: false,
+            diagnostic_dump: false,
+            ..
+        }
+        var m = checked::Module.new()
+        m->observe_image()
+        m.begin_reads(1, checked::ImagePhase.Plan)
+        // Planning the display for type 3 must neither poison the caller
+        // nor lend it permission to read the same type during lowering.
+        m.begin_recipe(checked::Type.of_named(3), null)
+        m.note_read(false, 3)
+        m.end_reads()
+        m.note_read(true, 1)
+        m.end_reads()
+        m.begin_reads(1, checked::ImagePhase.Lower)
+        m.note_read(false, 2)
+        if planted {
+            m.note_read(false, 3)
+        }
+        m.end_reads()
+        let result: ImageVerdict = (own audit).image_reads(m.take_reads())
+        testing::expect(result.outcomes.len() == 3 && result.outcomes[0].count == 1)
+        testing::expect(result.outcomes[1].phase == "recipe" && result.outcomes[1].missed == 0)
+        testing::expect(result.outcomes[2].phase == "lower")
+        testing::expect((result.outcomes[2].missed == 1) == planted)
+        testing::expect(result.admitted.contains(1) != planted)
+    }
+}

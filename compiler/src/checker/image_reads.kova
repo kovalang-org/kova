@@ -1,0 +1,116 @@
+//! Image consumers borrow checked rows, not the checker's working table.
+//! Replay their access log against the sealed constructions and the very
+//! same probes the checker used, before admitting any image result.
+
+import std::mem
+import kova_selfhost::checked
+import kova_selfhost::store
+
+fn phase_name(phase: checked::ImagePhase) String {
+    match phase {
+        checked::ImagePhase.Plan => return "plan"
+        checked::ImagePhase.Lower => return "lower"
+        checked::ImagePhase.Export => return "export"
+        checked::ImagePhase.Callback => return "callback"
+        checked::ImagePhase.Adapter => return "adapter"
+        checked::ImagePhase.Closure => return "closure"
+        checked::ImagePhase.Outline => return "outline"
+        checked::ImagePhase.Task => return "task"
+        checked::ImagePhase.Recipe => return "recipe"
+    }
+}
+
+pub struct ImageVerdict {
+    pub outcomes: List<ReadOutcome>,
+    pub admitted: Map<u32, store::Key> = Map<u32, store::Key>.new(),
+}
+
+pub fn (audit: own DeclarationAudit).image_reads(log: checked::ImageReads) ImageVerdict {
+    var input = BodyInput.new(TypeStore.new(null))
+    let first: u32 = audit.keys.graph.signatures.start - audit.keys.graph.types.end
+    let tests: u32 = first + u32(audit.keys.bodies.len())
+    input.audit = own audit
+    var c: Engine = input->take_table()
+    var planned = Set<u32>.new()
+    var lowered = Set<u32>.new()
+    for scope in log.scopes {
+        if scope.recipe != null {
+            var active: ?DeclarationAudit = mem::replace(mut c.input.audit, null)
+            if active == null {
+                panic("lost recipe audit")
+            }
+            let probe: BodyProbe!BodyError = active.keys->recipe_probe(mut c, scope.recipe)
+            if probe.error != null {
+                active.keys.recipe = BodyProbe{ key: [32]u8.filled(0), publishable: false, .. }
+            } else {
+                active.keys.recipe = own probe
+            }
+            c.input.audit = own active
+        }
+        c->watch_phase(false, scope.slot, phase_name(scope.phase))
+        if c.read_scope != null {
+            if scope.phase == checked::ImagePhase.Plan && scope.rows.len() != 0 {
+                planned->add(scope.slot)
+            } else if scope.phase == checked::ImagePhase.Lower {
+                lowered->add(scope.slot)
+            }
+            for read in scope.rows {
+                let kind: EngineReadKind
+                if read.function {
+                    kind = EngineReadKind.Function
+                } else {
+                    kind = EngineReadKind.Decl
+                }
+                let result: !BodyError = c->engine_reads_record(scope.slot, kind, usize(read.index))
+                if result.error != null && c.input.audit != null {
+                    c.input.audit->reject()
+                }
+            }
+        }
+        c->end_phase(false)
+        if c.input.audit != null {
+            c.input.audit.keys.recipe = null
+        }
+    }
+    let finished: ?DeclarationAudit = mem::replace(mut c.input.audit, null)
+    if finished == null {
+        panic("lost image audit")
+    }
+    var verdict = ImageVerdict{ outcomes: own finished.later, .. }
+    for slot in lowered.items() {
+        if slot < first || slot >= tests || !planned.contains(slot) || finished.keys.lazy {
+            continue
+        }
+        let probe: BodyProbe = finished.keys.bodies[usize(slot - first)]
+        if !probe.publishable || probe.pending {
+            continue
+        }
+        // The template might have lost eligibility after instantiation.
+        let generic: ?u32 = probe.instance_of
+        if generic != null && generic >= first {
+            if generic >= tests || !finished.keys.bodies[usize(generic - first)].publishable {
+                continue
+            }
+        }
+        verdict.admitted->put(slot, probe.key)
+    }
+    return verdict
+}
+
+// Generated bodies are audited independently of the function that first
+// requested them. Their inputs are the implementing types, not that caller.
+fn (keys: mut FingerprintKeys)->recipe_probe(
+    c: mut Engine,
+    args: checked::RecipeInputs,
+) BodyProbe!BodyError {
+    var b: ?store::BodyKeyBuilder = store::BodyKeyBuilder.new(keys.base, "recipe", "1")
+    var roots = List<u32>.new()
+    if args.iface != null {
+        try keys->key_argument(mut c, mut b, checked::Type.of_named(args.iface), mut roots)
+    }
+    try keys->key_argument(mut c, mut b, args.type, mut roots)
+    if b == null {
+        return BodyError.PrefixDamage
+    }
+    return BodyProbe{ key: b.finish(), roots: own roots, .. }
+}
