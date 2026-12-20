@@ -97,7 +97,8 @@ def capture(source, proof):
 
 
 def generate(source, proof, *, public):
-    seed.require(seed.host()['arch'] == 'x86_64', 'release capture requires Linux x86-64')
+    host = seed.host(minimum=(2, 34)) if public else seed.host()
+    seed.require(host['arch'] == 'x86_64', 'release capture requires Linux x86-64')
     seed.require(re.fullmatch('[0-9a-f]{40}', source), 'expected a full commit ID')
     seed.require(not os.environ.get('KOVA_TOOL_LINKER_DIR'), 'remove linker override for capture')
     expected = seed_build.PUBLIC[TARGET] if public else None
@@ -119,6 +120,9 @@ def generate(source, proof, *, public):
     std = verify_switch.std_inputs(root)
     reference = proof / 'reference'
     deps = cread.compiler_env(root, TARGET, reference)
+    if public:
+        # Enterprise Linux 9 defaults to x86-64-v2, above the release baseline.
+        deps['CC'] += ' -march=x86-64 -mtune=generic'
     results = {}
     products = {parent / 'bin/kova': seed.digest(parent / 'bin/kova')}
     metadata = seed_build.inputs(root, parent, pin=pin)
@@ -201,7 +205,7 @@ def generate(source, proof, *, public):
     seed.require(std == verify_switch.std_inputs(root) and binding == (assets / 'std.inputs').read_bytes(),
                  'std inputs changed during capture')
     seed.verify(parent, pin)
-    manifest = dict(source=source, tree=tree, host=seed.host(), tools=seed.tools(),
+    manifest = dict(source=source, tree=tree, host=host, tools=seed.tools(),
                     origin='native checked release via development bridge', parent=pin,
                     parent_source=origin['source'], builds=results,
                     std_writer=seed.digest(bridge))

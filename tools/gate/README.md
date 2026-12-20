@@ -140,6 +140,17 @@ The installer verifies the compiler, runtime, index writer and SDK transfer, bui
 
 You can rename the directory, mount it read-only and launch `kova` through a symlink. This is not an archive format: the runtime checks local file identities, so copying the tree, extracting it or changing file modes invalidates the install. Run `install-release` again to install on another filesystem.
 
+### Checking the Linux x86-64 release floor
+
+A successful install on a new Linux distribution does not prove compatibility with glibc 2.34. From a clean checkout, use the **public** seed's `pin`, the verified `entry` from [Compiler Git dependency](#compiler-git-dependency) and the same `darwin` directory and independent `darwin_sha256` as above. With rootless Podman, choose an empty output directory outside the checkout. Queue the shell script with `tools/heavy.sh build --` on a shared development host.
+
+```sh
+podman build -t localhost/kova-linux-x86_64 -f tools/release/Containerfile.linux-x86_64 tools/release
+bash tools/release/linux-x86_64.sh "$out" "$pin" "$entry" "$darwin" "$darwin_sha256"
+```
+
+This runs `shadow-release` and `install-release` offline with the pinned AlmaLinux 9 sysroot and C tools. It checks the static C reader and Linux objects, rejects newer glibc imports and unexpected libraries, and resolves the compiler and shared libraries against glibc 2.34. See `build.log`, `proof/release.json` and `elf.log` under `out`. Two fresh containers (AlmaLinux 9 and Ubuntu 22.04) then run the same read-only install with no seed or build tools. This does not build or publish a distribution archive.
+
 ### Checking a release builder (Linux x86-64)
 
 Run from the repository with the currently pinned seed installed. Use a full landed commit ID and a new output directory outside the checkout. On a shared development host queue the whole command with `tools/heavy.sh build --`.

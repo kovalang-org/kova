@@ -1,10 +1,39 @@
 from pathlib import Path
+import platform
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from macos_target import MACOS_MIN, read_minimum
-from release import archive
+from release import archive, linux_x86
+
+
+@unittest.skipUnless(platform.system() == 'Linux' and platform.machine() == 'x86_64', 'Linux x86-64 ELF')
+class LinuxFloor(unittest.TestCase):
+    def test_versioned_import_in_second_archive_member(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        cc = ['cc', '-c', '-x', 'c', '-', '-o']
+        subprocess.run([*cc, 'first.o'], input=b'int first;', cwd=root, check=True)
+        for version in ('GLIBC_2.38', 'OTHER_1'):
+            source = f'__asm__(".symver future, future@{version}"); extern int future; int *p = &future;'
+            subprocess.run([*cc, 'second.o'], input=source.encode(), cwd=root, check=True)
+            subprocess.run(['ar', 'rcs', 'reader.a', 'first.o', 'second.o'], cwd=root, check=True)
+            with self.assertRaisesRegex(ValueError, f'reader.a: unsupported symbol version {version}'):
+                linux_x86.inspect(root / 'reader.a')
+
+    def test_new_symbol_in_renamed_library(self):
+        # Give the linker a newer libc export without needing a newer host.
+        root = Path(self.enterContext(TemporaryDirectory()))
+        script = root / 'exports'
+        script.write_text('GLIBC_2.35 { global: future; };')
+        cc = ['cc', '-nostdlib', '-fPIC', '-shared', '-x', 'c', '-']
+        subprocess.run([*cc, '-Wl,-soname,libc.so.6', '-Wl,--version-script=exports', '-o', 'libfuture.so'],
+                       input=b'void future(void) {}', cwd=root, check=True)
+        subprocess.run([*cc, '-L.', '-lfuture', '-o', 'plugin'], cwd=root, check=True,
+                       input=b'extern void future(void); void use(void) { future(); }')
+        with self.assertRaisesRegex(ValueError, 'plugin: unsupported symbol version GLIBC_2.35'):
+            linux_x86.inspect(root / 'plugin')
 
 
 class MacosTarget(unittest.TestCase):
