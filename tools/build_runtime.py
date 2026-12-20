@@ -231,7 +231,7 @@ def build_host(runtime, obj, base, std, sources, flags, host_linker):
               f'-Wl,--version-script={exports}', '-o', runtime / 'std' / f'{module}.so')
 
 
-def write_index(work, kova, stage, stamp, *, full=False):
+def build_index_writer(work, kova, env):
     # Compile a command in the compiler package without modifying the checkout.
     for path in writer_inputs():
         dest = work / path
@@ -240,11 +240,13 @@ def write_index(work, kova, stage, stamp, *, full=False):
     command = work / 'compiler/cmd/runtime_index'
     command.mkdir(parents=True)
     shutil.copyfile(WRITER, command / 'main.kova')
-    env = os.environ.copy()
     seed.compiler_deps(work, env, stage=False)
     subprocess.run([kova, 'build', f'--out-dir={work}', 'compiler/cmd/runtime_index'],
                    cwd=work, env=env, check=True, stdout=sys.stderr)
 
+
+def write_index(work, kova, stage, stamp, *, full=False):
+    build_index_writer(work, kova, os.environ.copy())
     subprocess.run([work / 'runtime_index', stage, stamp, 'full' if full else 'dev'], check=True)
     verify_indexes(stage, stamp, full)
 
@@ -252,10 +254,13 @@ def write_index(work, kova, stage, stamp, *, full=False):
 def verify_indexes(stage, stamp, full):
     for triple in PINS if full else (TARGET,):
         for name, _ in variants(full):
-            index = stage / 'kova-runtime' / triple / f'{name}.idx'
-            with index.open('rb') as f:
-                if f.read(8) != b'KOVARIX\x03' or f.read(32).hex() != stamp:
-                    raise SystemExit(f'wrong runtime identity in {index}')
+            verify_index(stage / 'kova-runtime' / triple / f'{name}.idx', stamp)
+
+
+def verify_index(index, stamp):
+    with index.open('rb') as f:
+        if f.read(8) != b'KOVARIX\x03' or f.read(32).hex() != stamp:
+            raise SystemExit(f'wrong runtime identity in {index}')
 
 
 def build(out, kova, headers, stamp):

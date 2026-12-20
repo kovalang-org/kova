@@ -500,6 +500,76 @@ class NativeBuild(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'damaged'):
             install('mixed')
 
+    def test_native_darwin_variants_share_the_cross_objects_and_deployment_target(self):
+        from macos_target import MACOS_MIN
+
+        self.enterContext(chdir(self.root))
+        Path('lib/std/kova.toml').write_text('[c]\nsources = ["math/a.c", "math/b.c", "crypto/a.c"]')
+        sdk = build_darwin.SDK(dict(clang='cc', libtool='ar'), 'sdk', dict(sources=build_darwin.inputs(self.root)))
+        dest = self.root / 'assets'
+        with patch.object(subprocess, 'run') as run:
+            build_darwin.build(self.root / 'work', dest, native_sdk=sdk)
+        variants = {}
+        shared = {}
+        for call in run.call_args_list:
+            args = call.args[0]
+            self.assertEqual(call.kwargs['env'], build_darwin.ENV)
+            if args[0] == 'cc':
+                self.assertIn(f'arm64-apple-macos{MACOS_MIN}', args)
+                if '-dynamiclib' in args:
+                    shared[args[args.index('-install_name') + 1]] = args[args.index('-o') + 2:]
+                elif 'lib/runtime/object.c' in args:
+                    runtime = args
+            else:
+                self.assertIn('-D', args)
+                name = args[args.index('-o') + 1].name
+                if name != 'libkova-std.a':
+                    variants[name] = runtime
+        self.assertEqual(len(variants), 6)
+        self.assertEqual(shared.pop('@rpath/std/math.dylib'), ['std0.o', 'std1.o'])
+        self.assertEqual(shared.pop('@rpath/std/crypto.dylib'), ['std2.o'])
+        for mode in ('dev', 'release'):
+            stem = f'libkova-runtime-{mode}-threads'
+            self.assertEqual(shared.pop(f'@rpath/{stem}.dylib'), ['object.o', 'heap.o'])
+            for suffix in ('', '-checked', '-library'):
+                flags = variants[stem + suffix + '.a']
+                self.assertEqual('-DKOVA_TRACE=1' in flags, mode == 'dev' and suffix != '-library')
+                self.assertEqual('-DKOVA_LIBRARY=1' in flags, suffix == '-library')
+                self.assertEqual('-DKOVA_LINK_CHECKED_HEAP=1' in flags, suffix == '-checked')
+        self.assertFalse(shared)
+
+    def test_darwin_install_rechecks_pack_roots_before_publishing(self):
+        self.enterContext(chdir(self.root))
+        roots = Path('src/std_demand.txt')
+        roots.parent.mkdir()
+        roots.write_text('original')
+        writer = native_assets.runtime.WRITER
+        writer.parent.mkdir()
+        writer.write_text('writer')
+        sdk = build_darwin.SDK({}, 'sdk', {})
+        prefix = self.root / 'install'
+
+        def index(args, **kwargs):
+            _, directory, stamp, mode = args
+            self.assertEqual(mode, 'darwin')
+            mac = directory / 'kova-runtime/aarch64-macos'
+            mac.mkdir(parents=True)
+            for name in ('runtime-dev.idx', 'runtime-release.idx'):
+                (mac / name).write_bytes(b'KOVARIX\x03' + bytes.fromhex(stamp))
+
+        def compile_writer(work, *args):
+            (work / 'install').mkdir()
+            (work / 'runtime_index').touch()
+
+        with (patch.object(build_darwin, 'sdk_inputs', return_value=sdk), patch.object(build_darwin, 'build'),
+              patch.object(seed_build, 'PUBLIC', {'macos-arm64': seed_build.PublicSeed('', seed_build.PIN, '')}),
+              patch.object(native_assets.runtime, 'build_index_writer', compile_writer),
+              patch.object(subprocess, 'run', index),
+              patch.object(native_assets, 'write_std', side_effect=lambda *args: roots.write_text('modified')),
+              self.assertRaisesRegex(ValueError, 'asset inputs changed')):
+            native_assets.install_darwin(prefix, self.input, self.builder)
+        self.assertFalse(prefix.exists())
+
     def darwin_bundle(self):
         (self.root / 'lib/std/kova.toml').write_text('')
         bundle = self.root / 'darwin'

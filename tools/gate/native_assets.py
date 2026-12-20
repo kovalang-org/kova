@@ -1,4 +1,4 @@
-"""Linux compiler builds: share C builds across compiler edits, not generated images."""
+"""Build native runtime and std assets. Linux tests share C builds, not generated images."""
 import fcntl
 import os
 from pathlib import Path
@@ -183,6 +183,45 @@ def produce(dest, stamp, binary, sdk, linker, mode=None):
         env = dict(PATH='/usr/bin', LC_ALL='C', HOME=tmp, TMPDIR=tmp, KOVA_SELFHOST_RUNTIME_ID=stamp,
                    KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std'))
         write_std(binary, dest / 'bin/kova-runtime', env)
+
+
+def darwin_stamp(sdk):
+    return baseline.digest(dict(sdk=sdk.record, seed=seed_build.PUBLIC['macos-arm64'].manifest,
+                                compiler=seed_build.sources(Path('compiler')), std=runtime.tree(Path('lib/std')),
+                                pack_roots=runtime.digest(Path('src/std_demand.txt')),
+                                recipes=[runtime.digest(Path(p)) for p in (__file__, runtime.__file__, runtime.WRITER)]))
+
+
+def install_darwin(prefix, binary, builder):
+    """Cold native assets from the checkout. Leave binding and cross kits to the installer."""
+    if prefix.exists() or prefix.is_symlink():
+        raise ValueError(f'expected a new Darwin prefix: {prefix}')
+    pin = seed_build.PUBLIC['macos-arm64'].manifest
+    sdk = build_darwin.sdk_inputs()
+    stamp = darwin_stamp(sdk)
+    bridge = runtime.digest(binary)
+    with tempfile.TemporaryDirectory(dir=prefix.parent) as tmp:
+        work = Path(tmp)
+        stage = work / 'install'
+        assets = stage / 'bin/kova-runtime'
+        build_darwin.build(work / 'c', assets, native_sdk=sdk)
+        # Only the index writer builds against the seed kit, in a fresh dependency cache.
+        seed_env = seed_build.seed.environment(builder, pin, work)
+        seed_build.seed.compiler_deps(Path.cwd(), seed_env)
+        runtime.build_index_writer(work, seed_env['KOVA'], seed_env)
+        writer = stage / 'runtime_index'
+        (work / 'runtime_index').rename(writer)
+        env = dict(build_darwin.ENV, HOME=tmp, TMPDIR=tmp, KOVA_SELFHOST_RUNTIME_ID=stamp,
+                   KOVA_SELFHOST_STD_SOURCE=str(Path.cwd() / 'lib/std'))
+        subprocess.run([writer, stage / 'bin', stamp, 'darwin'], env=env, check=True)
+        for mode in runtime.MODES:
+            runtime.verify_index(assets / 'aarch64-macos' / f'runtime-{mode}.idx', stamp)
+        write_std(binary, assets, env)
+        seed_build.seed.verify(builder, pin)
+        if darwin_stamp(build_darwin.sdk_inputs()) != stamp or runtime.digest(binary) != bridge:
+            raise ValueError('Darwin asset inputs changed during build')
+        stage.rename(prefix)
+    return stamp
 
 
 def write_std(binary, directory, env):

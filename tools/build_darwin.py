@@ -1,4 +1,4 @@
-"""Build or install the three static C archives for arm64 macOS cross links."""
+"""Build arm64 macOS runtime support. The CLI exports only the three cross archives."""
 import argparse
 import hashlib
 import json
@@ -8,8 +8,8 @@ import shutil
 import subprocess
 import tempfile
 import tomllib
+from typing import NamedTuple
 
-ROOT = Path.cwd()
 ARCHIVES = ('libkova-std.a', 'libkova-runtime-dev-threads.a', 'libkova-runtime-release-threads.a')
 ENV = dict(PATH='/usr/bin:/bin', LC_ALL='C', SOURCE_DATE_EPOCH='0', ZERO_AR_DATE='1')
 
@@ -61,23 +61,42 @@ def install(root, dest, bundle, expected):
         (dest / name).write_bytes(data)
 
 
-def build(work, dest):
+class SDK(NamedTuple):
+    tools: dict
+    sysroot: str
+    record: dict
+
+
+def sdk_inputs():
+    if platform.system() != 'Darwin' or platform.machine() != 'arm64':
+        raise ValueError('expected an arm64 Mac')
+
     def query(*args):
         return subprocess.check_output(args, env=ENV, text=True).strip()
 
     def sdk(*args):
         return query('xcrun', '--sdk', 'macosx', *args)
 
-    tools = {name: Path(sdk('--find', name)) for name in ('clang', 'libtool')}
+    tools = {name: Path(sdk('--find', name)) for name in ('clang', 'libtool', 'ld')}
     sysroot = sdk('--show-sdk-path')
     record = dict(host='macos-arm64',
-                  recipe=digest(Path(__file__)), sources=inputs(ROOT), env=ENV,
+                  recipe=digest(Path(__file__)), sources=inputs(Path.cwd()), env=ENV,
                   sdk=sdk('--show-sdk-version'), sdk_build=sdk('--show-sdk-build-version'),
                   clang=query(tools['clang'], '--version').splitlines()[0],
                   tools={name: digest(path) for name, path in tools.items()})
+    return SDK(tools, sysroot, record)
+
+
+def build(work, dest, *, native_sdk=None):
+    tools, sysroot, record = native_sdk or sdk_inputs()
+    archives = dest
+    if native_sdk:
+        archives = dest / 'aarch64-macos'
+        archives.mkdir(parents=True)
+        (dest / 'std').mkdir()
     for name in record['sources']:
         (work / name).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / name, work / name)
+        shutil.copyfile(name, work / name)
     if inputs(work) != record['sources']:
         raise ValueError('Darwin sources changed during snapshot')
 
@@ -87,7 +106,13 @@ def build(work, dest):
         return obj
 
     def archive(name, objects):
-        subprocess.run([tools['libtool'], *archive_flags, '-o', dest / name, *objects],
+        subprocess.run([tools['libtool'], *archive_flags, '-o', archives / name, *objects],
+                       cwd=work, env=ENV, check=True)
+
+    def shared(name, objects):
+        # Neither the install name nor the linker's UUID should depend on the staging path.
+        subprocess.run([tools['clang'], *common, '-isysroot', sysroot, '-dynamiclib',
+                        '-install_name', f'@rpath/{name}', '-o', dest / name, *objects],
                        cwd=work, env=ENV, check=True)
 
     common = ['--no-default-config', '-target', 'arm64-apple-macos15.0', '-Werror=unguarded-availability',
@@ -99,14 +124,32 @@ def build(work, dest):
     sources = [Path(s) for s in tomllib.loads((work / std / 'kova.toml').read_text())['c']['sources']]
     dirs = dict.fromkeys(f'-I{std / d}' for s in sources for d in (s.parent, s.parts[0]))
     std_flags = [*release, *dirs, '-include']
-    archive(ARCHIVES[0], [compile_one(std / s, f'std{i}.o', [*std_flags, std / s.parts[0] / f'{s.parts[0]}_names.h'])
-                          for i, s in enumerate(sources)])
+    objects = [compile_one(std / s, f'std{i}.o', [*std_flags, std / s.parts[0] / f'{s.parts[0]}_names.h'])
+               for i, s in enumerate(sources)]
+    archive(ARCHIVES[0], objects)
+    if native_sdk:
+        for module in dict.fromkeys(s.parts[0] for s in sources):
+            shared(f'std/{module}.dylib', [o for s, o in zip(sources, objects) if s.parts[0] == module])
     heap_flags = ['-O2', '-DNDEBUG', '-Ivendor/mimalloc/include', '-include', 'vendor/mimalloc/kova_names.h']
     heap = compile_one('vendor/mimalloc/src/static.c', 'heap.o', heap_flags)
     runtime = ['-std=gnu11', '-Wno-psabi']
-    dev = ['-O0', '-fno-omit-frame-pointer', '-DKOVA_TRACE=1']
-    for name, flags in zip(ARCHIVES[1:], (dev, release), strict=True):
-        archive(name, [compile_one('lib/runtime/object.c', 'object.o', runtime + flags), heap])
+    debug = ['-O0', '-fno-omit-frame-pointer']
+    dev = [*debug, '-DKOVA_TRACE=1']
+
+    def runtime_objects(options):
+        return [compile_one('lib/runtime/object.c', 'object.o', runtime + options), heap]
+
+    for name, flags, library in zip(ARCHIVES[1:], (dev, release), (debug, release), strict=True):
+        program = runtime_objects(flags)
+        archive(name, program)
+        if native_sdk:
+            stem = name.removesuffix('.a')
+            shared(stem + '.dylib', program)
+            archive(stem + '-checked.a', runtime_objects([*flags, '-DKOVA_LINK_CHECKED_HEAP=1']))
+            # A library has no start-up and never traces frames, even in development.
+            archive(stem + '-library.a', runtime_objects([*library, '-DKOVA_LIBRARY=1']))
+    if native_sdk:
+        return
     record['flags'] = dict(common=common, archive=archive_flags, std=std_flags, heap=heap_flags,
                            runtime=runtime, dev=dev, release=release)
     record['archives'] = {name: digest(dest / name) for name in ARCHIVES}
