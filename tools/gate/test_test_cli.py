@@ -1049,7 +1049,7 @@ class Fast(unittest.TestCase):
             self.assertNotIn('build', consumer)
             self.assertIn('/bin/zig', consumer['probes'].argv)
             both = plan('static-heap')  # Also matches static-heap-kept.
-            self.assertIn('/bin/zig', both['probes'].argv)
+            self.assertNotIn('/bin/zig', both['probes'].argv)
             self.assertIn('kova-threads', both['build'].argv)
 
     def test_darwin_probes_and_mixed_cases_need_no_zig(self):

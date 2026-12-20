@@ -383,7 +383,8 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(tools('epoll-lookup-races-threaded'), set())
             self.assertEqual(tools('epoll-lookup', 'fast'), set())
             self.assertEqual(tools('epoll-lookup'), {'kova-threads'})
-            self.assertEqual(tools('overaligned'), {'zig', 'kova-threads'})
+            self.assertEqual(tools('heap-pages,static-heap-kept'), set())
+            self.assertEqual(tools('overaligned'), {'kova-threads'})
         with patch.object(sys, 'platform', 'darwin'):
             self.assertEqual(tools('epoll-lookup,static-io,heap-pages'), set())
             self.assertEqual(tools('overaligned'), {'kova-threads'})
