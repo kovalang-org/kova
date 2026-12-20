@@ -1,9 +1,8 @@
 import std::testing
 
-// The Zig encoder's canonical fields and refusals, in element/run/rotation
-// order. The adjacent vectors identify a disagreement in the byte encoders.
-test "arm64 logical immediates and every one-bit neighbour match Zig" {
-    var hash: u64 = 0xcbf2_9ce4_8422_2325
+// Enumerate each distinct replicated, rotated run and its canonical N:immr:imms.
+test "arm64 logical immediates and every one-bit neighbour" {
+    var fields = Map<u64, u32>.new()
     for size in [u64(2), 4, 8, 16, 32, 64] {
         let mask = u64.MAX >> (64 - size)
         for ones in 1..<size {
@@ -21,16 +20,20 @@ test "arm64 logical immediates and every one-bit neighbour match Zig" {
                     value |= element << at
                     at += size
                 }
-                let field: ?u32 = arm_bitmask(value)
-                testing::expect(field != null)
-                hash = fold_mask(hash, field)
-                for k in 0..<64 {
-                    hash = fold_mask(hash, arm_bitmask(value ^ (u64(1) << u64(k))))
-                }
+                let n: u64 = u64(size == 64)
+                let imms: u64 = (128 - 2 * size + ones - 1) & 63
+                fields->put(value, u32((n << 12) | (rotation << 6) | imms))
             }
         }
     }
-    testing::expect(hash == 0x0b54_149b_fffa_90b9)
+    testing::expect(fields.len() == 5334)
+    for entry in fields.entries() {
+        testing::expect(arm_bitmask(entry.key) == entry.value)
+        for k in 0..<64 {
+            let near: u64 = entry.key ^ (u64(1) << u64(k))
+            testing::expect(arm_bitmask(near) == fields.get(near))
+        }
+    }
     for value in [
         u64(0),
         u64.MAX,
@@ -41,13 +44,6 @@ test "arm64 logical immediates and every one-bit neighbour match Zig" {
     ] {
         testing::expect(arm_bitmask(value) == null)
     }
-}
-
-fn fold_mask(hash: u64, field: ?u32) u64 {
-    if field == null {
-        return (hash ^ u64.MAX) *% 0x0100_0000_01b3
-    }
-    return (hash ^ u64(field)) *% 0x0100_0000_01b3
 }
 
 // Architectural VFPExpandImm, independent of the encoder's validity checks.
@@ -67,6 +63,17 @@ test "arm64 scalar FMOV accepts exactly its 256 immediates at each width" {
         let bits: u64 = 32 + (u64(width == ArmFloat.Double) << 5)
         for imm8 in u64(0)..<256 {
             let value: u64 = width.expand_imm(imm8)
+            // Independently check the numerical value: ±(16 + m)/16 × 2^e.
+            let scale: u64 = u64(1) << (((imm8 >> 4) & 7) ^ 4)
+            var want: f64 = f64((16 + (imm8 & 15)) * scale) / 128.0
+            if imm8 >= 128 {
+                want = -want
+            }
+            if width == ArmFloat.Single {
+                testing::expect(f64(f32.from_bits(u32(value))) == want)
+            } else {
+                testing::expect(f64.from_bits(value) == want)
+            }
             testing::expect(width.immediate(value) == u8(imm8))
             for k in 0..<bits {
                 let near: u64 = value ^ (u64(1) << k)
@@ -76,12 +83,27 @@ test "arm64 scalar FMOV accepts exactly its 256 immediates at each width" {
                 }
             }
         }
-        testing::expect(width.immediate(0) == null)
-        testing::expect(width.immediate(1) == null)
+        let sign: u64 = u64(1) << (bits - 1)
+        let infinity: u64
+        if width == ArmFloat.Single {
+            testing::expect(width.immediate(0x103f80_0000) == null)
+            infinity = 0x7f80_0000
+        } else {
+            infinity = 0x7ff0_0000_0000_0000
+        }
+        let one: u64 = width.expand_imm(0x70)
+        for invalid in [
+            u64(0),
+            sign,
+            infinity,
+            infinity | sign,
+            infinity | (1 << 22),
+            1,
+            one | (1 << 40),
+        ] {
+            testing::expect(width.immediate(invalid) == null)
+        }
     }
-    testing::expect(ArmFloat.Single.immediate(0x103f80_0000) == null)
-    testing::expect(ArmFloat.Single.immediate(0x7f80_0000) == null)
-    testing::expect(ArmFloat.Double.immediate(0x7ff0_0000_0000_0000) == null)
 }
 
 test "arm64 wide constants and wide memory offset match Zig" {

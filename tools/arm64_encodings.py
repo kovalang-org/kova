@@ -1,25 +1,24 @@
 #!/usr/bin/env python3
-"""Writes the word of each row of the arm64 encoder's test table (`table` in
-src/native/arm64/encode.zig) as the pinned Zig's assembler gives it: every row's text is
-assembled in one file with `zig cc -target aarch64-linux -c`, and the word at the row's place in
-`.text` replaces the row's hex word. The unit test there checks the encoder against the words.
+"""Compare arm64 instruction words with LLVM's integrated assembler.
 
-Run from anywhere: `python3 tools/arm64_encodings.py` rewrites the words in place; `--check` only
-compares and exits 1 on a difference. It needs the pinned Zig on PATH. Add a row by writing its
-text with any word (`0x0`) and its case in `encodeRow`, then run this.
+Run with --check to verify the Kova vectors and the frozen Zig table. Without
+--check, update only the words in the Kova expect_word calls.
 """
 
 import argparse
-import os
+from collections import Counter
+from pathlib import Path
+import platform
 import re
 import struct
 import subprocess
 import sys
 import tempfile
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SOURCE = os.path.join(ROOT, 'src', 'native', 'arm64', 'encode.zig')
-ROW = re.compile(r'^(\s*\.\{ ")([^"]+)(", )(0x[0-9a-f]+)( \},)$')
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / 'compiler/src/abi/arm_encode.test.kova'
+REFERENCE = ROOT / 'src/native/arm64/encode.zig'
+ROW = re.compile(r'    e\.expect_word\((0x[0-9a-f]+), "([^"]+)"\)')
 
 
 def text_section(obj):
@@ -39,41 +38,57 @@ def text_section(obj):
 
 def assemble(rows):
     with tempfile.TemporaryDirectory() as tmp:
-        src, obj = os.path.join(tmp, 't.s'), os.path.join(tmp, 't.o')
-        with open(src, 'w') as f:
-            f.write('.text\n' + ''.join(text + '\n' for text in rows))
-        subprocess.run(['zig', 'cc', '-target', 'aarch64-linux', '-c', src, '-o', obj], check=True)
-        with open(obj, 'rb') as f:
-            code = text_section(f.read())
+        src, obj = Path(tmp) / 't.s', Path(tmp) / 't.o'
+        src.write_text('.text\n' + ''.join(text + '\n' for text in rows))
+        # Pin the LLVM major by toolchain, never fall back to a different assembler.
+        ubuntu = sys.platform == 'linux' and platform.freedesktop_os_release()['ID'] == 'ubuntu'
+        clang = 'clang-18' if ubuntu else 'clang-21'
+        subprocess.run([clang, '-target', 'aarch64-linux', '-fintegrated-as', '-c', src, '-o', obj], check=True)
+        code = text_section(obj.read_bytes())
     if len(code) != 4 * len(rows):
         sys.exit(f'arm64_encodings: {len(rows)} rows assembled to {len(code)} bytes, not one word each')
     return [struct.unpack_from('<I', code, 4 * i)[0] for i in range(len(rows))]
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+def reference_rows():
+    lines = REFERENCE.read_text().splitlines()
+    start = lines.index('pub const table = [_]struct { []const u8, u32 }{') + 1
+    for line in lines[start:lines.index('};', start)]:
+        match = re.fullmatch(r'    \.\{ "([^"]+)", (0x[0-9a-f]+) \},', line)
+        if not match:
+            sys.exit('arm64_encodings: not a table row: ' + line)
+        yield match[1], int(match[2], 16)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true', help='compare only; exit 1 on a difference')
-    args = parser.parse_args()
-    with open(SOURCE) as f:
-        lines = f.read().split('\n')
-    start = lines.index('pub const table = [_]struct { []const u8, u32 }{')
-    end = lines.index('};', start)
-    rows = [(i, ROW.match(lines[i])) for i in range(start + 1, end)]
-    bad = [lines[i] for i, m in rows if not m]
-    if bad:
-        sys.exit('arm64_encodings: not a table row: ' + bad[0])
-    words = assemble([m.group(2) for _, m in rows])
-    differ = 0
-    for (i, m), word in zip(rows, words):
-        if int(m.group(4), 16) != word:
-            differ += 1
-            print(f'{m.group(2)}: table {m.group(4)}, assembler 0x{word:08x}')
-            lines[i] = m.group(1) + m.group(2) + m.group(3) + f'0x{word:08x}' + m.group(5)
+    args = parser.parse_args(argv)
+    lines = SOURCE.read_text().split('\n')
+    rows = {}
+    for i, line in enumerate(lines):
+        if '.expect_word(' in line and not line.startswith('fn '):
+            match = ROW.fullmatch(line)
+            if not match:
+                sys.exit(f'{SOURCE}:{i + 1}: not an instruction vector: {line}')
+            rows[i] = match
+    if not rows:
+        sys.exit('arm64_encodings: no instruction vectors')
+    words = assemble([m[2] for m in rows.values()])
+    differ = False
+    for (i, match), word in zip(rows.items(), words):
+        if int(match[1], 16) != word:
+            differ = True
+            print(f'{SOURCE}:{i + 1}: {match[2]}: expected {match[1]}, assembler 0x{word:08x}')
+            lines[i] = lines[i].replace(match[1], f'0x{word:08x}', 1)
     if args.check:
-        return 1 if differ else 0
+        # Every frozen form must still be covered. New Kova forms need no Zig changes.
+        missing = Counter(reference_rows()) - Counter((m[2], w) for m, w in zip(rows.values(), words))
+        for text, word in missing:
+            print(f'no matching assembled vector for {text}: 0x{word:08x}')
+        return int(differ or bool(missing))
     if differ:
-        with open(SOURCE, 'w') as f:
-            f.write('\n'.join(lines))
+        SOURCE.write_text('\n'.join(lines))
     return 0
 
 

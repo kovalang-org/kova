@@ -225,6 +225,7 @@ ROUTES = (
     Route('macOS runtime heap', r'(?:vendor/mimalloc/|tools/heap_names\.py$)',
           fast=frozenset({'runtime-conformance'}), hand=frozenset({'runtime-conformance targets'}),
           gate=frozenset({'runtime-conformance'})),
+    Route('arm64 instruction vectors', r'compiler/src/abi/arm_encode\.test\.kova$', python=('tools',)),
     Route('tools', r'(?:tools|tests/probes)/.*\.py$', python=GATE_PYTHON),
     # Git hooks are Python scripts without the suffix; tools/test_private_refs.py runs them.
     Route('git hooks', r'tools/hooks/', python=('tools',)),
@@ -884,7 +885,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         else:
             why = whys[0]
             if folder in ZIG_INTEGRATIONS and not zig_edit:
-                why += f'; skip {ZIG_INTEGRATIONS[folder][0]} (no Zig edit; main runs it)'
+                # The arm64 table also covers Zig edits but no longer needs Zig.
+                skipped = 'C ABI tables' if folder == 'tools' else 'zig fmt'
+                why += f'; skip {skipped} (no Zig edit; main runs it)'
         if folder in ZIG_INTEGRATIONS:
             env['KOVA_TEST_ZIG'] = 'run' if zig_edit else 'skip'
         add('py-' + Path(folder).name, why, argv, cwd=ROOT / folder, env=env)

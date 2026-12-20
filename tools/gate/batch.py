@@ -1827,7 +1827,12 @@ def receipt_inventory(source):
 
 # Files whose declarations must be covered by both package and release tests.
 UNIT_TEST_FILES = (
+    'src/abi/arm_encode.test.kova',
+    'src/abi/arm_immediate.test.kova',
+    'src/abi/relocation.test.kova',
+    'src/abi/relocation_vectors.test.kova',
     'src/abi/x86_encode.test.kova',
+    'src/link/load.test.kova',
     'src/parser/format.test.kova',
 )
 

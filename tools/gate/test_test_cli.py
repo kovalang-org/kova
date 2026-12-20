@@ -1203,6 +1203,11 @@ class Fast(unittest.TestCase):
                 self.assertIn('value-fuzz', t.gate_lanes(Diff((path,))))
         self.assertNotIn('value-fuzz', steps(Diff(('tools/soundness/fuzz.py',)))[0])
 
+    def test_arm64_vectors_use_the_assembler_even_without_a_zig_edit(self):
+        planned, _ = steps(Diff(('compiler/src/abi/arm_encode.test.kova',)))
+        self.assertEqual(planned['py-tools'].argv, t.batch.UNITTESTS)
+        self.assertNotIn('skip arm64', planned['py-tools'].why)
+
     def test_python_zig_checks_follow_the_edit_not_the_installed_tools(self):
         for paths, action in [(('tools/test.py',), 'skip'), (('tools/test.py', 'new.zig'), 'run')]:
             planned, _ = steps(Diff(paths))
