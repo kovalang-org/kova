@@ -68,6 +68,16 @@ for flags, fault in (((), 'truncated'), (('--internal-checked-heap',), 'missing'
     mtime = closure.stat().st_mtime_ns
     os.utime(closure, ns=(mtime + 60_000_000_000, mtime))
     untouched = closure.stat().st_atime_ns
+    if not flags:
+        # An extra byte leaves the ELF runnable but changes the producer.
+        # With the same install and inputs it must still miss this closure.
+        with copy_kova.open('ab') as f:
+            f.write(b'\0')
+        result = build(copy_kova, *flags)
+        assert result.returncode == 0, result
+        assert closure.stat().st_atime_ns == untouched, 'hit a foreign runtime closure'
+        assert product.read_bytes() == expected
+        shutil.copy2(kova, copy_kova)
     result = build(copy_kova, *flags)
     assert result.returncode == 0, result
     assert closure.stat().st_atime_ns != untouched, 'expected an exact runtime closure hit'
