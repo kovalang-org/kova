@@ -90,6 +90,9 @@ class NativeBuild(unittest.TestCase):
             (prefix / seed.MUSL).mkdir(parents=True)
             (prefix / seed.MUSL / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + b'x' * 32)
             (prefix / 'bin/kova').write_text('reference')
+        elif '--internal-finish-compiler' in args:
+            self.assertEqual(args[-3].read_text(), 'unfilled')
+            args[-1].write_text(self.product)
         elif args[0] in ('cmp', 'diff'):
             subprocess.run(args, cwd=cwd, check=True)
         else:
@@ -99,7 +102,7 @@ class NativeBuild(unittest.TestCase):
             self.assertIn(f'CC=cc -L{self.root}/vendor/cread/linux-x86_64 -L{self.root / seed.STASH}', args)
             self.assertFalse(any(str(a).startswith('LIBRARY_PATH=') for a in args))
             binary = Path(args[-2].removeprefix('--out-dir=')) / 'kova'
-            products = {'builder': self.product, 'A': 'B', 'B': 'B' if self.deterministic else 'C'}
+            products = {'builder': 'unfilled', 'A': 'B', 'B': 'B' if self.deterministic else 'C'}
             binary.write_text(products[driver.read_text()])
 
     def request(self, name, mode='fast', **options):

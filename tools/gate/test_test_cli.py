@@ -2202,6 +2202,9 @@ class GateSummary(unittest.TestCase):
                 step = product.parent.name
                 if broken != 'missing':
                     (product / 'kova').write_bytes(b'' if broken == 'empty' else b'compiler')
+            elif '--internal-finish-compiler' in args:
+                step = 'finish'
+                args[-1].write_bytes(args[-3].read_bytes())
             if step == broken:
                 raise subprocess.CalledProcessError(code, args)
 
@@ -2210,7 +2213,7 @@ class GateSummary(unittest.TestCase):
         for broken, code, red in [('self', 73, True), ('dev', -signal.SIGSEGV, True), ('missing', 0, True),
                                   ('empty', 0, True), ('rebuild', 128 + signal.SIGABRT, True),
                                   ('diff', 1, True), ('cmp', 1, True), ('self', 127, False),
-                                  ('reader', 0, True),
+                                  ('reader', 0, True), ('finish', 1, True),
                                   ('cmp', 2, False), ('setup', 1, False), ('dev', -signal.SIGKILL, False),
                                   ('rebuild', -signal.SIGTERM, False), ('self', 130, False)]:
             with (self.subTest(broken=broken, code=code), TemporaryDirectory() as tmp,

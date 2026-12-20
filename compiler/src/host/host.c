@@ -246,6 +246,19 @@ int32_t kova_host_launch_fd(size_t i) {
     return i < kova_host_launch.count ? kova_host_launch.fds[i] : -1;
 }
 
+// The system linker copies this reservation verbatim. Volatile keeps C
+// from substituting the initial zeros for the post-link contents.
+// ELF and Mach-O preserve this alignment in the linked file. The driver
+// probes only these offsets, rather than searching the whole executable.
+static const volatile struct {
+    uint8_t tag[32], id[64];
+} compiler_slot __attribute__((aligned(4096))) = {"Kova:compiler:v1Kova:content-id:", {0}};
+
+void kova_host_compiler_slot(uint8_t *out) {
+    const volatile uint8_t *slot = (const volatile uint8_t *)&compiler_slot;
+    for (size_t i = 0; i < sizeof compiler_slot; i++) out[i] = slot[i];
+}
+
 // Linux: the file this process runs, even if its path names another since. macOS has no such
 // name: its real path as it started.
 size_t kova_host_self(uint8_t *out, size_t out_len) {
@@ -1594,7 +1607,7 @@ static bool local_volume(const struct statfs *fs) {
 #endif
 }
 
-bool kova_host_local(int32_t fd) {
+static bool local_file(int32_t fd) {
     struct statfs fs;
     return !fstatfs(fd, &fs) && local_volume(&fs);
 }
@@ -1611,7 +1624,7 @@ static int local_stat(const char *path, struct stat *st) {
     if (fd < 0) return errno;
     int err = 0;
     if (fstat(fd, st) != 0) err = errno;
-    else if (S_ISLNK(st->st_mode) || !kova_host_local(fd)) err = ENOTSUP;
+    else if (S_ISLNK(st->st_mode) || !local_file(fd)) err = ENOTSUP;
     close(fd);
     return err;
 }

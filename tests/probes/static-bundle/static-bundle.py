@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -18,8 +19,7 @@ if binding.is_file():
     shutil.copy2(binding, copy_bin / 'kova-runtime')
 copy_kova = copy_bin / kova.name
 shutil.copy2(kova, copy_kova)
-# Only the Zig reference built by the target runner has a baked-in compiler ID.
-# Unidentified compilers must pass the executable-digest check.
+# The target runner may instead be exercising the frozen reference.
 reference = False
 if digest := os.environ.get('KOVA_PROBE_ZIG_SHA256'):
     with copy_kova.open('rb') as binary:
@@ -43,6 +43,27 @@ def closures():
     # A hit on the installed index never publishes a per-program runtime closure.
     return {p for p in (scratch / 'cache/kova/store-v1').glob('??/*')
             if p.is_file() and b'KOVARTL' in p.read_bytes()[:64]}
+
+
+def compiler_id(binary):
+    slot, = re.finditer(rb'Kova:compiler:v1Kova:content-id:(.{32})\1', binary.read_bytes(), re.S)
+    assert slot.start() % 4096 == 0, 'misaligned compiler ID reservation'
+    assert any(slot[1]), 'missing compiler ID'
+    return slot[1]
+
+
+def other_driver():
+    # Change actual code in the compiler's C support without changing the
+    # version, installed assets or result store. Never patch an installation.
+    root = Path(__file__).resolve().parents[3]
+    sys.path.insert(0, str(root / 'tools'))
+    import cread
+    deps = cread.compiler_env(root, 'linux-x86_64', kova.parent.parent)
+    deps['CC'] += ' -fno-inline -fno-omit-frame-pointer'
+    copy_kova.unlink()
+    subprocess.run([kova, 'build', '--no-cache', f'--out-dir={copy_bin}', 'compiler/cmd/kova'],
+                   cwd=root, env=cread.tool_env(os.environ | deps), check=True, timeout=120)
+    assert compiler_id(copy_kova) != compiler_id(kova), 'same ID for different builds'
 
 
 for flags, fault in (((), 'truncated'), (('--internal-checked-heap',), 'missing'),
@@ -76,17 +97,7 @@ for flags, fault in (((), 'truncated'), (('--internal-checked-heap',), 'missing'
     os.utime(closure, ns=(mtime + 60_000_000_000, mtime))
     untouched = closure.stat().st_atime_ns
     if not flags and not reference:
-        # Change an ELF identification padding byte in place. Even with
-        # inode, size and mtime unchanged this is a different producer.
-        original = copy_kova.stat()
-        copy_kova.chmod(0o700)
-        with copy_kova.open('r+b') as f:
-            f.seek(15)
-            padding = f.read(1)
-            f.seek(15)
-            f.write(bytes([padding[0] ^ 1]))
-        shutil.copymode(kova, copy_kova)
-        os.utime(copy_kova, ns=(original.st_atime_ns, original.st_mtime_ns))
+        other_driver()
         result = build(copy_kova, *flags)
         assert result.returncode == 0, result
         assert closure.stat().st_atime_ns == untouched, 'hit a foreign runtime closure'

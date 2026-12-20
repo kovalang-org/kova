@@ -180,10 +180,19 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portabl
             check(name, *queue('candidate'), *isolate, driver, 'build', *flags, f'--out-dir={dest}',
                   f'compiler/cmd/{command}',
                   env=environment if isolate else env | options, stdout=log, stderr=subprocess.STDOUT)
+            binary = dest / command
+            if not binary.is_file() or not binary.stat().st_size:
+                raise BootstrapFailure(f'missing product: {binary}')
+            # Older builders leave the ID reservation empty. Use the
+            # newly linked driver's own post-link operation before storage.
+            if (name == 'dev' and mode != 'reference') or name in ('seed', 'reference-compiler'):
+                staged = dest / 'identified'
+                check(name, *queue('candidate'), *isolate, binary, '--internal-finish-compiler', staged,
+                      env=environment if isolate else env | options, stdout=log, stderr=subprocess.STDOUT)
+                if not staged.is_file() or not staged.stat().st_size:
+                    raise BootstrapFailure(f'missing identified product: {binary}')
+                staged.replace(binary)
         check(name, 'diff', '-qr', 'input', 'compiler')
-        binary = dest / command
-        if not binary.is_file() or not binary.stat().st_size:
-            raise BootstrapFailure(f'missing product: {binary}')
         print(name, digest(binary), flush=True)
         return binary
 

@@ -1,0 +1,136 @@
+//! Finish the system link before publishing an immutable compiler. The
+//! builder's own ID never enters the link, even when building itself.
+import std
+import std::crypto
+import std::fs
+import std::stderr
+import kova_selfhost::host
+import kova_selfhost::store
+import kova_selfhost::target
+
+// Keep the two halves separate so this check does not itself emit a tag.
+fn compiler_tag(bytes: []u8) bool {
+    return (
+        bytes[..<16] == "Kova:compiler:v1".bytes() && bytes[16..<32] == "Kova:content-id:".bytes()
+    )
+}
+
+fn embedded_id(slot: [96]u8) ?store::Key {
+    var id = [32]u8.filled(0)
+    id[..] = slot[32..<64]
+    if !compiler_tag(slot) || id == [32]u8.filled(0) || id != slot[64..] {
+        return null
+    }
+    return id
+}
+
+// The C reservation is 4 KiB aligned on every target. Only a single
+// empty slot can be patched; an older or ambiguous image is left alone.
+fn compiler_id_offset(product: String) ?usize {
+    var found: ?usize = null
+    var at: usize = 0
+    for at + 32 <= product.len() {
+        if compiler_tag(product.bytes()[at..]) {
+            if found != null || at + 96 > product.len() {
+                return null
+            }
+            if product.bytes()[(at + 32)..<(at + 96)] != [64]u8.filled(0) {
+                return null
+            }
+            found = at + 32
+        }
+        at += 4096
+    }
+    return found
+}
+
+fn fill_compiler_id(path: String, product: String, at: usize, io: std::Io) !std::IoError {
+    // Separate an identified compiler from the full-file fallback of
+    // the same binary with its slot still empty.
+    var hash = crypto::Sha256.new()
+    hash->update("Kova linked compiler v1")
+    hash->update(product)
+    let id: [32]u8 = hash.digest()
+    var file = try fs::RandomAccessFile.open(path, fs::IfMissing.Fail, io)
+    try file->write_at(u64(at), id, io)
+    try file->write_at(u64(at + 32), id, io)
+    if host::running_target() == target::MACOS_ARM64 {
+        // Replace the linker's ad hoc signature, with a stable identifier
+        // independent of the private output path.
+        let signed: host::RunResult!host::RunError = host::run_tool(
+            ["/usr/bin/codesign", "-f", "-s", "-", "-i", "kova", path],
+            host::RunOptions{ env: host::environment(), .. },
+            io,
+        )
+        if signed.error != null || signed.term != host::Term.Exited{ code: 0 } {
+            return std::IoError.Other
+        }
+    }
+    // Signing may replace the file. Check the published slot against the
+    // digest of the original, zero-filled link, without hashing it again.
+    let finished = try fs::RandomAccessFile.open(path, fs::IfMissing.Fail, io)
+    var slot = [96]u8.filled(0)
+    try finished.read_exact_at(u64(at - 32), mut slot, io)
+    if embedded_id(slot) != id {
+        return std::IoError.Other
+    }
+}
+
+// A seed predating the reservation cannot fill it. Finish a private copy
+// of its output using the new driver itself, never overwrite a live image.
+fn finish_bootstrap(args: []String, io: std::Io) u8 {
+    if args.len() != 1 {
+        return probe_output("expected --internal-finish-compiler OUTPUT\n", 2, io)
+    }
+    let file: host::PinnedFile!host::SystemError = host::PinnedFile.open(host::self_path())
+    if file.error != null || !file.is_self() || file.initial.size() > (256 << 20) {
+        return probe_output("cannot identify the running compiler\n", 1, io)
+    }
+    var bytes = List<u8>.filled(usize(file.initial.size()), 0)
+    let n: usize!host::SystemError = file.read_at(0, mut bytes)
+    if n.error != null || n != bytes.len() || !executable_stable(file) {
+        return probe_output("cannot read the running compiler\n", 1, io)
+    }
+    if stage_compiler(args[0], String.over(bytes), io).error != null {
+        return probe_output("cannot write the compiler with its build ID\n", 1, io)
+    }
+    return 0
+}
+
+fn stage_compiler(path: String, product: String, io: std::Io) !std::IoError {
+    var out = try fs::FileWriter.open_mode(path, fs::IfExists.Fail, 0o755, io)
+    try out->write(product, io)
+    if embedded_id(host::compiler_slot()) == null {
+        let at: ?usize = compiler_id_offset(product)
+        if at != null {
+            try fill_compiler_id(path, product, at, io)
+        }
+    }
+}
+
+// The ID is computed from the only read of the private link product. Move
+// that file, including its new signature, into the ordinary publication set.
+fn linked_product(
+    path: String,
+    compiler: bool,
+    outputs: ?BuildOutputs,
+    index: usize,
+    io: std::Io,
+) ?SanitizedProduct!std::IoError {
+    let product: String = try read_product(path, io)
+    // A private `run` never publishes a compiler.
+    if !compiler || outputs == null {
+        return SanitizedProduct.Made{ contents: own product }
+    }
+    let at: ?usize = compiler_id_offset(product)
+    if at == null {
+        return SanitizedProduct.Made{ contents: own product }
+    }
+    try fill_compiler_id(path, product, at, io)
+    let moved: !host::FileFailure = outputs.move_product(index, path, io)
+    if moved.error != null {
+        stderr::print(moved.error.message("build"), io)
+        return SanitizedProduct.Stopped{ status: 1 }
+    }
+    return null
+}

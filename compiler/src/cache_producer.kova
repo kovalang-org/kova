@@ -30,14 +30,9 @@ fn (p: CacheProducer).key(machine: target::Target, mode: String) store::Key {
 }
 
 // Both stages must open the running image, not just the launch path (which
-// may now name a replacement). Reuse only the bytes hashed for that image
+// may now name a replacement). Reuse only the identity of that image
 // while its stamp is unchanged, never the library or runtime binding.
-fn running_compiler(
-    path: String,
-    prior: ?CompilerIdentity,
-    fresh: bool,
-    io: std::Io,
-) ?CompilerIdentity {
+fn running_compiler(path: String, prior: ?CompilerIdentity) ?CompilerIdentity {
     let file: host::PinnedFile!host::SystemError = host::PinnedFile.open(path)
     if (
         file.error != null || !file.is_self() || !file.initial.regular() || file.initial.size() == 0
@@ -53,15 +48,12 @@ fn running_compiler(
         }
         return prior
     }
-    let key: ?store::Key = executable_memo(file, fresh, io)
-    var digest: ?store::Key = memo_read(key, io)
+    let id: ?store::Key = embedded_id(host::compiler_slot())
+    if id != null {
+        return CompilerIdentity{ digest: id, stamp: file.initial }
+    }
+    let digest: ?store::Key = executable_digest(file)
     if digest == null {
-        digest = executable_digest(file)
-        if digest == null {
-            return null
-        }
-        store::memo_write(key, digest, io)
-    } else if !executable_stable(file) {
         return null
     }
     return CompilerIdentity{ digest: digest, stamp: file.initial }
@@ -73,9 +65,6 @@ fn executable_stable(file: host::PinnedFile) bool {
 }
 
 fn executable_digest(file: host::PinnedFile) ?store::Key {
-    if !file.initial.regular() || file.initial.size() == 0 {
-        return null
-    }
     var hash = crypto::Sha256.new()
     var buffer = [65536]u8.filled(0)
     var offset: u64 = 0
@@ -99,7 +88,6 @@ fn cache_producer(
     runtime: store::Key,
     verified: ?store::Key,
     prior: ?CompilerIdentity,
-    fresh: bool,
     io: std::Io,
 ) ?CacheProducer {
     let library: store::Key
@@ -116,23 +104,11 @@ fn cache_producer(
         }
         library = inputs.digest
     }
-    let executable: ?CompilerIdentity = running_compiler(host::self_path(), prior, fresh, io)
+    let executable: ?CompilerIdentity = running_compiler(host::self_path(), prior)
     if executable == null {
         return null
     }
     return CacheProducer{ executable: executable, runtime: runtime, library: library }
-}
-
-fn executable_memo(file: host::PinnedFile, fresh: bool, io: std::Io) ?store::Key {
-    let boot: ?host::Boot = store::memo_boot(fresh, io)
-    if boot == null || !file.local_volume() {
-        return null
-    }
-    var key: store::KeyBuilder = store::memo_key(boot, "running executable")
-    if !key->add_stamp(file.initial, boot.now) {
-        return null
-    }
-    return key.finish()
 }
 
 fn memo_read(key: ?store::Key, io: std::Io) ?store::Key {

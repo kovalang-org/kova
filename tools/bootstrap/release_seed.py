@@ -65,6 +65,10 @@ def capture(source, proof):
         flags = ['--no-cache', *(['--release'] if release else [])]
         run(name, [env['KOVA'], 'build', *flags, f'--out-dir={work}', f'compiler/cmd/{command}'], env)
         product = work / command
+        if not driver and command == 'kova':
+            staged = work / 'identified'
+            run('finish', [product, '--internal-finish-compiler', staged], env)
+            staged.replace(product)
         results[name] = dict(driver=seed.digest(Path(env['KOVA'])), flags=flags, product=command,
                              sha256=seed.digest(product))
         print(name, results[name]['sha256'], flush=True)
