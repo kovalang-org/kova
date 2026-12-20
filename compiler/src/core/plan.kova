@@ -691,17 +691,25 @@ pub fn (p: Plan).function_row(m: checked::Module, slot: u32) checked::Function!P
 // The declaration of named type `index`: a local row, or a std row the
 // image carries.
 fn (p: Plan).type_row(m: checked::Module, index: u32) checked::TypeDecl!PlanFault {
+    let slot: checked::TypeSlot = try p.type_slot(m, index)
+    if slot.prefix {
+        return m.prefix_type_rows()[slot.at].row
+    }
+    return m.type_rows()[slot.at]
+}
+
+fn (p: Plan).type_slot(m: checked::Module, index: u32) checked::TypeSlot!PlanFault {
     var reads: u64 = 0
     return try p.lookup_type(m, index, mut reads)
 }
 
 // A field walk can reuse the result. Report how many image reads it
-// replaces: the layout-only fallback also reads through declaration.
+// replaces: the layout-only fallback also reads through the module.
 fn (p: Plan).lookup_type(
     m: checked::Module,
     index: u32,
     reads: mut u64,
-) checked::TypeDecl!PlanFault {
+) checked::TypeSlot!PlanFault {
     let image: ?checked::Image = m.image
     if image == null {
         return PlanFault.BadImage{ function: p.scanning_function() }
@@ -713,19 +721,19 @@ fn (p: Plan).lookup_type(
         if at >= m.type_rows().len() {
             return PlanFault.BadImage{ function: p.scanning_function() }
         }
-        return m.type_rows()[at]
+        return m.local_type_slot(at)
     }
     let row: ?u32 = p.prefix_types.get(index)
     if row != null {
-        return m.prefix_type_rows()[usize(row)].row
+        return m.prefix_type_slot(usize(row))
     }
     // A layout-only workspace has no image index.
     reads.* = 2
-    let decl: ?checked::TypeDecl = declaration(m, checked::Type.of_named(index))
-    if decl == null {
+    let slot: ?checked::TypeSlot = m.type_slot(index)
+    if slot == null {
         return p.unported(PlanForm.PrefixType)
     }
-    return decl
+    return slot
 }
 
 fn function_count(m: checked::Module) u32 {
@@ -1226,20 +1234,15 @@ fn (p: Plan).value_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayo
     if named == null {
         return p.unported(PlanForm.Layout)
     }
-    let decl: checked::TypeDecl = try p.type_row(m, named)
-    if decl.slice != null {
+    let decl: checked::TypeSlot = try p.type_slot(m, named)
+    if decl.slice {
         // A slice is its items' address and count, whatever its mode.
         return ValueLayout.Home{ size: SLICE_BYTES, alignment: 8 }
     }
-    if decl.interface_ != null {
+    if decl.interface_ {
         return ValueLayout.Home{ size: INTERFACE_BYTES, alignment: 8 }
     }
-    if (
-        decl.func != null
-        || decl.pointee != null
-        || decl.c_signature != null
-        || decl.export_fn != null
-    ) {
+    if decl.pointer || decl.foreign_fn {
         return ValueLayout.Lane{ lane: Lane.Ptr }
     }
     if decl.generic {
@@ -1369,22 +1372,17 @@ fn (p: Plan).niche(m: checked::Module, payload: checked::ValueType) Niche!PlanFa
     if named == null {
         return Niche.None
     }
-    let decl: checked::TypeDecl = try p.type_row(m, named)
-    if decl.slice != null || decl.interface_ != null {
+    let decl: checked::TypeSlot = try p.type_slot(m, named)
+    if decl.slice || decl.interface_ {
         return Niche.None
     }
-    if (
-        decl.func != null
-        || decl.pointee != null
-        || decl.c_signature != null
-        || decl.export_fn != null
-    ) {
+    if decl.pointer || decl.foreign_fn {
         return Niche.NullPtr
     }
     if view && !decl.copies_view {
         return Niche.NullPtr
     }
-    if decl.c_record != null || decl.null_field == null {
+    if decl.c_record != null || !decl.null_field {
         return Niche.None
     }
     return Niche.ZeroField
