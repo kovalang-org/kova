@@ -26,13 +26,26 @@ pub struct ImageVerdict {
 }
 
 pub fn (audit: own DeclarationAudit).image_reads(log: checked::ImageReads) ImageVerdict {
+    let finished: DeclarationAudit = (own audit).observe_reads(log)
+    let admitted: Map<u32, store::Key> = finished.image_keys(true)
+    return ImageVerdict{ outcomes: own finished.later, admitted: own admitted }
+}
+
+// A probe can use the planning proof. Only a completed lowering proof may
+// publish. Keep vetoes and nested recipe outcomes across the boundary.
+pub fn (audit: DeclarationAudit).replay_root() ?store::Key {
+    if audit.no_roots || audit.sampling.sampling() || audit.keys.lazy || !audit.keys.sealed {
+        return null
+    }
+    return audit.summary_root
+}
+
+pub fn (audit: own DeclarationAudit).observe_reads(log: checked::ImageReads) DeclarationAudit {
     var input = BodyInput.new(TypeStore.new(null))
-    let first: u32 = audit.keys.graph.signatures.start - audit.keys.graph.types.end
-    let tests: u32 = first + u32(audit.keys.bodies.len())
+    var planned: Set<u32> = mem::replace(mut audit.planned, Set<u32>.new())
+    var lowered: Set<u32> = mem::replace(mut audit.lowered, Set<u32>.new())
     input.audit = own audit
     var c: Engine = input->take_table()
-    var planned = Set<u32>.new()
-    var lowered = Set<u32>.new()
     for scope in log.scopes {
         if scope.recipe != null {
             var active: ?DeclarationAudit = mem::replace(mut c.input.audit, null)
@@ -72,13 +85,24 @@ pub fn (audit: own DeclarationAudit).image_reads(log: checked::ImageReads) Image
             c.input.audit.keys.recipe = null
         }
     }
-    let finished: ?DeclarationAudit = mem::replace(mut c.input.audit, null)
+    var finished: ?DeclarationAudit = mem::replace(mut c.input.audit, null)
     if finished == null {
         panic("lost image audit")
     }
-    var verdict = ImageVerdict{ outcomes: own finished.later, .. }
-    for slot in lowered.items() {
-        if slot < first || slot >= tests || !planned.contains(slot) || finished.keys.lazy {
+    finished.planned = own planned
+    finished.lowered = own lowered
+    return finished
+}
+
+pub fn (finished: DeclarationAudit).image_keys(require_lower: bool) Map<u32, store::Key> {
+    let first: u32 = finished.keys.graph.signatures.start - finished.keys.graph.types.end
+    let tests: u32 = first + u32(finished.keys.bodies.len())
+    var keys = Map<u32, store::Key>.new()
+    for slot in finished.planned.items() {
+        if require_lower && !finished.lowered.contains(slot) {
+            continue
+        }
+        if slot < first || slot >= tests || finished.keys.lazy {
             continue
         }
         let probe: BodyProbe = finished.keys.bodies[usize(slot - first)]
@@ -92,9 +116,9 @@ pub fn (audit: own DeclarationAudit).image_reads(log: checked::ImageReads) Image
                 continue
             }
         }
-        verdict.admitted->put(slot, probe.key)
+        keys->put(slot, probe.key)
     }
-    return verdict
+    return keys
 }
 
 // Generated bodies are audited independently of the function that first

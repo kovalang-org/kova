@@ -1,0 +1,83 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::image
+import kova_selfhost::mir
+import kova_selfhost::store
+
+fn sample_fragment(scope: String, line: u8) image::Packet<image::Image>!image::WireError {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let code: image::Span = try p->append_bytes([0, 1, 2, 3])
+    let pc: image::Span = try p->append_bytes([line])
+    let def = image::Definition{
+        name: try p->name("kova", "caller"),
+        range: image::Range{ section: 0, size: 4, .. },
+    }
+    let callee: image::Name = try p->name(scope, "callee")
+    let row: u32 = try p.rows->append_fragment(
+        [
+            image::Section{ permissions: image::Permissions.Code, bytes: code, .. },
+            image::Section{
+                permissions: image::Permissions.ReadOnly,
+                bytes: pc,
+                pc_table: true,
+                ..
+            },
+        ],
+        [
+            image::Symbol{ linkage: image::Linkage.Global{ definition: def }, .. },
+            image::Symbol{ linkage: image::Linkage.Imported{ name: callee }, .. },
+        ],
+        [image::Fixup{ section: 0, offset: 0, symbol: 1, kind: 1, addend: -4 }],
+        [],
+        false,
+    )
+    testing::expect(row == 0)
+    return p
+}
+
+fn exercise_replay(root: String, io: std::Io) !image::WireError {
+    let body = [32]u8.filled(2)
+    var r = NativeReplay{
+        audit: null,
+        db: store::Bodies.open(root, 1 << 20),
+        root: [32]u8.filled(1),
+        verify: false,
+        form: "pic",
+        ..
+    }
+    r.keys->put("kova|caller", body)
+    var hashes = FragmentHashes{ .. }
+    var out = image::Packet<image::Image>.new(image::Image.new())
+    let before: image::Span = try out->append_bytes("unrelated")
+    let packet: image::Packet<image::Image> = try sample_fragment("kova", 7)
+    testing::expect(!r->reuse(3, "caller", mut out))
+    testing::expect(r->finish(hashes, packet, io))
+    testing::expect(r.db->stats().written == 0)
+    hashes.functions->put("kova|caller", body)
+    testing::expect(!r->reuse(3, "caller", mut out))
+    r.pending[0].calls_operator = true
+    testing::expect(r->finish(hashes, packet, io))
+    testing::expect(r.db->stats().written == 0)
+    testing::expect(!r->reuse(3, "caller", mut out))
+    testing::expect(r->finish(hashes, try sample_fragment(mir::CONSTANT_SCOPE, 7), io))
+    testing::expect(r.db->stats().written == 0)
+    testing::expect(!r->reuse(3, "caller", mut out))
+    testing::expect(r->finish(hashes, packet, io))
+    testing::expect(r.db->stats().written == 1)
+    r.verify = true
+    testing::expect(!r->reuse(3, "caller", mut out))
+    testing::expect(!r->finish(hashes, try sample_fragment("kova", 8), io))
+    testing::expect(!r->reuse(3, "caller", mut out))
+    testing::expect(r->finish(hashes, packet, io))
+    r.verify = false
+    testing::expect(r->reuse(3, "caller", mut out))
+    testing::expect(out.bytes(before) == "unrelated".bytes())
+    testing::expect(try image::encode_fragment(out, 0) == try image::encode_fragment(packet, 0))
+}
+
+test "private replay needs lowering approval, rebases fixups and verifies PC bytes" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    try exercise_replay(root, io)
+    try fs::remove_tree(root, io)
+}
