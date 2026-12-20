@@ -82,17 +82,7 @@ fn (r: Reader).expect_load(table: []u8, hit: bool, io: std::Io) {
 
 test "a cached table of another version, cut short or of another target is refused" (io: std::Io) {
     let root: String = try fs::mkdtemp(io)
-    let blobs: ?store::Blobs = store::Blobs.open(root, 1 << 30, io)
-    if blobs == null {
-        panic("no cache")
-    }
-    let r = Reader{
-        build: fixture_key(0),
-        store: own blobs,
-        inputs: Inputs{ .. },
-        macos_sdk: MacosSdk.new(),
-        ..
-    }
+    let r: Reader = cached_reader(root, io)
     let table: List<u8> = empty_table()
     r.expect_load(table, true, io)
     var version: List<u8> = table.clone()
@@ -168,5 +158,189 @@ test "a closure holds while its files and its missed candidates stay as observed
     var changed = try fs::FileWriter.open(header, fs::IfExists.Truncate, io)
     try changed->write("#define A 2\n", io)
     testing::expect(!validate(root, names, mut observations, true))
+    try fs::remove_tree(root, io)
+}
+
+fn cached_reader(root: String, io: std::Io) Reader {
+    let blobs: ?store::Blobs = store::Blobs.open(root, 1 << 30, io)
+    if blobs == null {
+        panic("no cache")
+    }
+    return Reader{
+        build: fixture_key(0),
+        store: own blobs,
+        inputs: Inputs{ .. },
+        macos_sdk: MacosSdk.new(),
+        ..
+    }
+}
+
+fn (r: Reader).number(
+    p: String,
+    text: ?List<u8>,
+    names: []String,
+    hit: bool,
+    want: u64,
+    io: std::Io,
+) c_table::Table {
+    let result: HeaderRead!c_table::ReadError = r.read(linux_x86_64(), p, text, names, io)
+    if result.error != null {
+        panic("header read failed")
+    }
+    testing::expect(result.hit == hit && result.table.errors().len() == 0)
+    var found = false
+    for row in result.table.constants() {
+        if result.table.bytes(row.name) == "NUMBER".bytes() {
+            let value: c_table::Value = row.value.value
+            match value {
+                c_table::Value.Int => testing::expect(value.low == want && value.high == 0)
+                _ => panic("expected integer")
+            }
+            found = true
+        }
+    }
+    testing::expect(found)
+    return result.table
+}
+
+test "portable headers rebase locations and recheck missed and nested includes" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    let r: Reader = cached_reader(root, io)
+    for checkout in ["first", "second"] {
+        try dir.create_dir(checkout, io)
+        let d: fs::Dir = try dir.open_dir(checkout, io)
+        try d.create_dir("include", io)
+        try cache_write(d, "c.h", "#include \"include/nested.h\"\n#define OTHER 23\n", io)
+        try cache_write(
+            try d.open_dir("include", io),
+            "nested.h",
+            "#if __has_include(\"optional.h\")\n#include \"optional.h\"\n#else\n#define NUMBER 17\n#endif\nstruct node { int value; };\n",
+            io,
+        )
+    }
+    let first = "${root}/first/c.h"
+    let p = "${root}/second/c.h"
+    let names: [2]String = ["NUMBER", "OTHER"]
+    let ctx: ?Context = r.context(linux_x86_64(), first, names, io)
+    if ctx == null {
+        panic("no profile")
+    }
+    let read: c_table::Table = try (
+        r
+        .request(linux_x86_64(), first, null, names, ctx.includes.clone(), true)
+        .read()
+    )
+    testing::expect(read.profile_bytes() == ctx.profile.profile_bytes() && read.receipt() != null)
+    var wrong: Context = own ctx
+    let rooted: store::Key = wrong.rooted(r.build, first, null)
+    wrong.profile = try c_table::Request{
+        target: c_table::Target{ arch: c_table::Arch.Arm64, os: c_table::Os.Macos },
+        path: first.clone(),
+        ..
+    }.profile()
+    r.save(wrong, rooted, first, null, "${root}/first", read, io)
+    if r.store == null {
+        panic("no cache")
+    }
+    let s: store::Blobs = r.store
+    testing::expect(s.get(rooted, store::MAX_PAYLOAD, null, io) == null)
+    r.number(first, null, names, false, 17, io)
+    r.number(first, null, names, true, 17, io)
+    let moved: c_table::Table = r.number(p, null, names, true, 17, io)
+    let nested = "${root}/second/include/nested.h"
+    testing::expect(moved.path_bytes(moved.records()[0].value.at.file) == nested.bytes())
+    testing::expect(moved.path_bytes(moved.files()[1]) == nested.bytes())
+    r.number(p, null, names, true, 17, io)
+    let second: fs::Dir = try fs::Dir.open("${root}/second/include", io)
+    try cache_write(second, "optional.h", "#define NUMBER 31\n", io)
+    r.number(p, null, names, false, 31, io)
+    try second.remove_file("optional.h", io)
+    try cache_write(second, "optional.h", "#define NUMBER 41\n", io)
+    r.number(p, null, names, false, 41, io)
+    let other: HeaderRead = try r.read(linux_x86_64(), p, null, ["OTHER"], io)
+    testing::expect(!other.hit && other.table.constants().len() == 1)
+    testing::expect(other.table.bytes(other.table.constants()[0].name) == "OTHER".bytes())
+    try fs::remove_tree(root, io)
+}
+
+test "volatile time and changed include search paths cannot reuse a C table" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    var r: Reader = cached_reader(root, io)
+    try dir.create_dir("early", io)
+    try dir.create_dir("late", io)
+    try cache_write(try dir.open_dir("late", io), "item.h", "#define NUMBER 11\n", io)
+    try cache_write(dir, "c.h", "#include <item.h>\n#define DATE __DATE__\n", io)
+    let p = "${root}/c.h"
+    let names: [2]String = ["NUMBER", "DATE"]
+    r.inputs.cpath = "${root}/early:${root}/late"
+    for _ in 0..<2 {
+        r.number(p, null, names, false, 11, io)
+    }
+    r.inputs.source_date_epoch = "0"
+    r.number(p, null, names, false, 11, io)
+    r.number(p, null, names, true, 11, io)
+    try cache_write(try dir.open_dir("early", io), "item.h", "#define NUMBER 25\n", io)
+    r.number(p, null, names, false, 25, io)
+    r.inputs.cpath = "${root}/late"
+    r.number(p, null, names, false, 11, io)
+    try fs::remove_tree(root, io)
+}
+
+test "a disk header cannot borrow an embedded primary's missing stamp" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    let r: Reader = cached_reader(root, io)
+    let p = "${root}/c.h"
+    let text = List<u8>.from("#define NUMBER 12\n")
+    try cache_write(dir, "c.h", text, io)
+    for hit in [false, true] {
+        r.number(p, text, ["NUMBER"], hit, 12, io)
+    }
+    for hit in [false, true] {
+        r.number(p, null, ["NUMBER"], hit, 12, io)
+    }
+    try dir.remove_file("c.h", io)
+    try cache_write(dir, "c.h", "#define NUMBER 42\n", io)
+    r.number(p, null, ["NUMBER"], false, 42, io)
+    try fs::remove_tree(root, io)
+}
+
+test "include-next keeps a cached header tied to its original path" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    let r: Reader = cached_reader(root, io)
+    for checkout in ["first", "second"] {
+        try dir.create_dir(checkout, io)
+        let d: fs::Dir = try dir.open_dir(checkout, io)
+        try cache_write(d, "c.h", "#include \"nested.h\"\n", io)
+        try cache_write(
+            d,
+            "nested.h",
+            "#if __has_include_next(<kova_nonexistent_header.h>)\n#define NUMBER 1\n#else\n#define NUMBER 2\n#endif\n",
+            io,
+        )
+        for hit in [false, true] {
+            r.number("${root}/${checkout}/c.h", null, ["NUMBER"], hit, 2, io)
+        }
+    }
+    try fs::remove_tree(root, io)
+}
+
+test "a cached header preserves the requested alias order" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    let r: Reader = cached_reader(root, io)
+    try cache_write(dir, "c.h", "int original(void);\n#define A original\n#define B original\n", io)
+    let p = "${root}/c.h"
+    let first: HeaderRead = try r.read(linux_x86_64(), p, null, ["A", "B"], io)
+    testing::expect(!first.hit && first.table.bytes(first.table.functions()[1].name) == "A".bytes())
+    for hit in [false, true] {
+        let next: HeaderRead = try r.read(linux_x86_64(), p, null, ["B", "A"], io)
+        testing::expect(
+            next.hit == hit && next.table.bytes(next.table.functions()[1].name) == "B".bytes(),
+        )
+    }
     try fs::remove_tree(root, io)
 }

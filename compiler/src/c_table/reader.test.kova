@@ -1,0 +1,571 @@
+import c
+import std
+import std::fs
+import std::testing
+
+fn (t: Table).named<T>(rows: []Named<T>, name: String) T in rows {
+    for row in rows {
+        if t.bytes(row.name) == name.bytes() {
+            return row.value
+        }
+    }
+    panic("no C declaration for ${name}")
+}
+
+fn (t: Table).expect_int(name: String, low: u64, high: i64) {
+    let value: Value = t.named(t.constants(), name).value
+    match value {
+        Value.Int => testing::expect(value.low == low && value.high == high)
+        _ => panic("${name} is not an integer")
+    }
+}
+
+fn darwin() Target {
+    return Target{ arch: Arch.Arm64, os: Os.Macos }
+}
+
+test "Darwin max_align_t and assembler names differ from Linux even through aliases" {
+    let text = r"""
+        #include <stddef.h>
+        #define MA_SIZE sizeof(max_align_t)
+        #define MA_ALIGN _Alignof(max_align_t)
+        int my_open(const char *) __asm__("_my_open$DARWIN_EXTSN");
+        int my_plain(void);
+        #define PASTE(a, b) a ## b
+        #define my_opened (PASTE(my_, open))
+        """
+    for platform in [fixture_target(), darwin()] {
+        let t: Table = try Request{
+            target: platform,
+            path: "c.h",
+            text: List<u8>.from(text),
+            names: List<String>.from(["MA_SIZE", "MA_ALIGN", "my_opened"]),
+            ..
+        }.read()
+        testing::expect(t.errors().len() == 0)
+        let symbol: String
+        if platform.os == Os.Macos {
+            t.expect_int("MA_SIZE", 8, 0)
+            t.expect_int("MA_ALIGN", 8, 0)
+            symbol = "my_open$DARWIN_EXTSN"
+        } else {
+            t.expect_int("MA_SIZE", 32, 0)
+            t.expect_int("MA_ALIGN", 16, 0)
+            symbol = "_my_open$DARWIN_EXTSN"
+        }
+        for name in ["my_open", "my_opened"] {
+            testing::expect(t.bytes(t.named(t.functions(), name).symbol) == symbol.bytes())
+        }
+        testing::expect(t.bytes(t.named(t.functions(), "my_plain").symbol) == "my_plain".bytes())
+    }
+}
+
+test "simultaneous C reads keep separate declarations and only the traced receipt" (io: std::Io) {
+    let a = Request{
+        target: fixture_target(),
+        path: "c.h",
+        text: List<u8>.from("typedef long first;"),
+        trace: true,
+        ..
+    }
+    let b = Request{
+        target: darwin(),
+        path: "c.h",
+        text: List<u8>.from("typedef short second;"),
+        ..
+    }
+    let first: Table!ReadError
+    let second: Table!ReadError
+    taskgroup (io) {
+        first = spawn a.read()
+        second = spawn b.read()
+    }
+    if first.error != null || second.error != null {
+        panic("concurrent read failed")
+    }
+    testing::expect(first.bytes(first.typedefs()[0].name) == "first".bytes())
+    testing::expect(second.bytes(second.typedefs()[0].name) == "second".bytes())
+    testing::expect(second.receipt_bytes().len() == 0)
+    let receipt: ?Receipt = first.receipt()
+    if receipt == null || receipt.trace == null {
+        panic("missing trace")
+    }
+    testing::expect(first.bytes(receipt.triple) == "x86_64-linux-musl".bytes())
+    testing::expect(receipt.cpu == null && receipt.includes.len() == 0)
+    testing::expect(receipt.trace.observations.len() == 0)
+    let wire: []u8 = first.wire_bytes()
+    let n: usize = first.table_bytes().len()
+    expect_bad(List<u8>.from(wire[..<(wire.len() - 1)]), n)
+    var version = List<u8>.from(wire)
+    version[n + 3] = 0
+    expect_bad(own version, n)
+}
+
+test "the C reader keeps all sixty pointer levels before the integer" {
+    var text = List<u8>.from("typedef int ")
+    text->append([60]u8.filled('*'))
+    text->append("deep;")
+    let t: Table = try Request{ target: fixture_target(), path: "c.h", text: text, .. }.read()
+    testing::expect(t.errors().len() == 0)
+    var ty: Ctype = t.type_at(t.named(t.typedefs(), "deep").type_)
+    for _ in 0..<60 {
+        match ty {
+            Ctype.Pointer => ty = t.type_at(ty.to)
+            _ => panic("short pointer chain")
+        }
+    }
+    match ty {
+        Ctype.Int => testing::expect(ty.value.signed && ty.value.bits == 32)
+        _ => panic("expected int")
+    }
+}
+
+fn expect_empty(buffer: c::kova_cread_buffer) {
+    testing::expect(buffer.data == null && buffer.len == 0 && buffer.table_len == 0)
+}
+
+#c(blocks)
+fn check_free() {
+    let target = "linux-x86_64"
+    var request = c::kova_cread_request.zero()
+    request.abi_version = c::KOVA_CREAD_ABI_VERSION
+    request.mode = c::KOVA_CREAD_TABLE
+    request.target = request_span(target, target)
+    request.path = request_span("/nonexistent/kova-cread/c.h", target)
+    request.text = request_span("typedef int example;", target)
+    var buffer = c::kova_cread_buffer.zero()
+    testing::expect(c::kova_cread(request, mut buffer) == c::KOVA_CREAD_OK)
+    testing::expect(buffer.data != null && buffer.len > 0 && buffer.table_len == buffer.len)
+    c::kova_cread_free(mut buffer)
+    expect_empty(buffer)
+    c::kova_cread_free(mut buffer)
+    expect_empty(buffer)
+    request.text = c::kova_cread_span.zero()
+    buffer.len = 1
+    testing::expect(c::kova_cread(request, mut buffer) == c::KOVA_CREAD_NO_HEADER)
+    expect_empty(buffer)
+    request.abi_version += 1
+    buffer.table_len = 1
+    testing::expect(c::kova_cread(request, mut buffer) == c::KOVA_CREAD_INVALID_REQUEST)
+    expect_empty(buffer)
+}
+
+test "the C archive clears its output on failure and repeated free" {
+    check_free()
+}
+
+const DECLARATIONS: String = r"""
+    #include <stddef.h>
+    #include <stdint.h>
+    #include <stdarg.h>
+    typedef uint32_t my_u32;
+    typedef my_u32 my_id;
+    typedef int (*my_cmp)(const void *, const void *);
+    typedef void my_cb(void *ctx, int status);
+    struct flags {
+        unsigned a : 3;
+        unsigned b : 5;
+        int c;
+        unsigned long long d : 40;
+        char e;
+    };
+    union value {
+        int64_t i;
+        double f;
+        void *p;
+    };
+    struct node {
+        struct node *next;
+        my_cmp cmp;
+        my_cb *done;
+        union { int tag; float weight; };
+        struct { short x, y; } pos;
+        char name[13];
+        _Alignas(16) uint8_t blob[3];
+        double tail[];
+    };
+    enum color { RED, GREEN = 5, BLUE, NEG = -3, BIG = 0x7fffffff };
+    enum : unsigned char { SMALL_A = 1, SMALL_B = 255 };
+    #define MY_INT 42
+    #define MY_NEG (-7)
+    #define MY_HEX 0xFFFFFFFFu
+    #define MY_ULL 18446744073709551615ULL
+    #define MY_SHIFT (1 << 12 | MY_INT)
+    #define MY_CHAR 'x'
+    #define MY_STR "hello\tworld\n"
+    #define MY_CAT "a" "b"
+    #define MY_FLOAT 1.5f
+    #define MY_DOUBLE 6.02214076e23
+    #define MY_PTR ((void *)0)
+    #define MY_FN(x) ((x) + 1)
+    #define MY_EMPTY
+    #define MY_TYPE unsigned long
+    #define MY_ENUMREF BLUE
+    #define MY_SIZEOF sizeof(struct node)
+    #define MY_CALL my_add(1, 2)
+    int my_add(int a, int b);
+    int my_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+    void my_sort(void *base, size_t n, size_t size, my_cmp cmp);
+    static inline int my_twice(int x) { return 2 * x; }
+    static inline my_cmp my_pick(const my_cmp a, int (*b)(int), const char *const c) { return a; }
+    static inline int (*my_picked(void))(int) { return 0; }
+    int my_late(int x);
+    int my_late(int x) { return x; }
+    static inline uint64_t my_errno_like(void) { return MY_HEX; }
+    extern int my_global;
+    extern const int my_read_only;
+    extern char *my_names[2];
+    extern int (*my_hook)(int);
+    int my_vprintf(const char *fmt, va_list ap);
+    extern int my_stat64(const char *path) __asm__("my_stat_v2");
+    #define MY_UNNAMED 3
+    typedef int word __attribute__((mode(__word__)));
+    typedef unsigned int byte __attribute__((__mode__(__QI__)));
+    typedef float v4f __attribute__((vector_size(16)));
+    struct vec { char c; v4f v; };
+    struct own16 { int64_t a, b; } __attribute__((aligned(16)));
+    struct held16 { struct own16 x; };
+    typedef int64_t i64a16 __attribute__((aligned(16)));
+    struct typed16 { i64a16 a; int64_t b; };
+    struct __attribute__((packed, aligned(16))) packed16 { int64_t a, b; };
+    long double my_ld(void);
+    char my_char(void);
+    typedef struct { int quot; int rem; } my_div_t;
+    my_div_t my_div(int a, int b);
+    struct grid { char name[4]; short cells[2][3]; };
+    typedef const char const_text;
+    unsigned long text_len(const_text *p);
+    struct handle_s;
+    typedef struct handle_s *handle;
+    int handle_peek(const handle h);
+    static inline struct grid my_grid(struct grid g, const struct node *n, my_div_t d) { return g; }
+    int my_counter;
+    extern int my_shared;
+    int my_shared = 1;
+    inline int my_c99(int x) { return x; }
+    static int my_local(void);
+    int my_local(void) { return 0; }
+    extern int my_errno __asm__("my_errno_v2");
+    static int my_hidden;
+    extern int my_hidden;
+    #define node_x pos.x
+    #define node_text name
+    struct held {
+        long double ld;
+        __int128 big;
+        _Complex double z;
+        v4f v;
+        _Atomic int count;
+    };
+    """
+
+fn (t: Table).expect_text(span: ?Span, text: String) {
+    if span == null {
+        panic("missing ${text}")
+    }
+    testing::expect(t.bytes(span) == text.bytes())
+}
+
+fn (t: Table).integer(id: TypeId) IntType {
+    let ty: Ctype = t.type_at(id)
+    match ty {
+        Ctype.Int => return ty.value
+        _ => panic("not an integer")
+    }
+}
+
+fn (t: Table).expect_record(id: TypeId, name: String) {
+    let ty: Ctype = t.type_at(id)
+    match ty {
+        Ctype.Record => t.expect_text(ty.name, name)
+        _ => panic("not a record")
+    }
+}
+
+fn (t: Table).array_item(id: TypeId, len: u64) TypeId {
+    let ty: Ctype = t.type_at(id)
+    match ty {
+        Ctype.Array => {
+            testing::expect(ty.len == len)
+            return ty.item
+        }
+        _ => panic("not an array")
+    }
+}
+
+fn (t: Table).check_layouts() {
+    let records: []Named<Record> = t.records()
+    let node: Record = t.named(records, "struct node")
+    testing::expect(node.size == 64 && node.alignment == 16 && node.natural_alignment == 16)
+    t.expect_text(node.c_type, "struct node")
+    t.expect_record(node.fields[3].type_, "struct node.3")
+    let unnamed: Record = t.named(records, "struct node.3")
+    testing::expect(unnamed.union_ && unnamed.c_type == null)
+    t.expect_record(node.fields[4].type_, "struct node.pos")
+    t.expect_text(t.named(records, "struct node.pos").c_type, "__typeof__(((struct node *)0)->pos)")
+    t.expect_text(node.fields[5].name, "name")
+    testing::expect(node.fields[5].offset_bits == 32 * 8)
+    let blob: Field = node.fields[6]
+    t.expect_text(blob.name, "blob")
+    testing::expect(blob.offset_bits == 48 * 8 && blob.size == 3 && blob.alignment == 1)
+    let flags: Record = t.named(records, "struct flags")
+    testing::expect(
+        flags.size == 16 && flags.fields[3].bits == 40 && flags.fields[3].offset_bits == 64,
+    )
+    let vec: Record = t.named(records, "struct vec")
+    testing::expect(vec.alignment == 16 && vec.size == 32)
+    // Natural alignment excludes only the record's own alignment attribute.
+    let natural: [4]u64 = [8, 16, 16, 1]
+    for i, name in ["struct own16", "struct held16", "struct typed16", "struct packed16"] {
+        let r: Record = t.named(records, name)
+        testing::expect(r.size == 16 && r.alignment == 16 && r.natural_alignment == natural[i])
+    }
+    testing::expect(t.named(records, "union value").union_)
+    let grid: Record = t.named(records, "struct grid")
+    testing::expect(t.integer(t.array_item(grid.fields[0].type_, 4)).char)
+    let cells: Field = grid.fields[1]
+    testing::expect(cells.size == 12 && cells.alignment == 2)
+    testing::expect(t.integer(t.array_item(t.array_item(cells.type_, 2), 3)).bits == 16)
+    t.expect_record(t.named(t.functions(), "my_div").result, "my_div_t")
+    testing::expect(t.named(records, "my_div_t").size == 8)
+    let held: Record = t.named(records, "struct held")
+    if t.target().os == Os.Macos {
+        testing::expect(held.fields[0].size == 8)
+    } else {
+        testing::expect(held.fields[0].size == 16)
+    }
+    for i, text in [
+        "long double",
+        "__int128",
+        "_Complex double",
+        "float __attribute__((vector_size(16)))",
+        "int32_t",
+    ] {
+        t.expect_text(held.fields[i].plain, text)
+    }
+}
+
+fn (t: Table).check_constants() {
+    t.expect_int("GREEN", 5, 0)
+    t.expect_int("NEG", u64.MAX - 2, -1)
+    t.expect_text(t.named(t.constants(), "NEG").c_type, "int")
+    t.expect_int("SMALL_B", 255, 0)
+    t.expect_int("MY_INT", 42, 0)
+    t.expect_int("MY_NEG", u64.MAX - 6, -1)
+    t.expect_int("MY_HEX", 0xffff_ffff, 0)
+    t.expect_text(t.named(t.constants(), "MY_HEX").c_type, "unsigned int")
+    t.expect_int("MY_ULL", u64.MAX, 0)
+    t.expect_int("MY_SHIFT", 4138, 0)
+    t.expect_int("MY_CHAR", 120, 0)
+    t.expect_int("MY_ENUMREF", 6, 0)
+    t.expect_int("MY_SIZEOF", 64, 0)
+    let strings: [2]String = ["hello\tworld\n", "ab"]
+    for i, name in ["MY_STR", "MY_CAT"] {
+        let value: Value = t.named(t.constants(), name).value
+        match value {
+            Value.String => t.expect_text(value.bytes, strings[i])
+            _ => panic("not a string")
+        }
+    }
+    let floats: [2]f64 = [1.5, 6.02214076e23]
+    for i, name in ["MY_FLOAT", "MY_DOUBLE"] {
+        let value: Value = t.named(t.constants(), name).value
+        match value {
+            Value.Float => testing::expect(value.bits == f64.to_bits(floats[i]))
+            _ => panic("not a float")
+        }
+    }
+    let macros: []Named<Macro> = t.macros()
+    let reasons: [4]String = ["a pointer", "empty", "not an expression", "not a constant"]
+    for i, name in ["MY_PTR", "MY_EMPTY", "MY_TYPE", "MY_CALL"] {
+        t.expect_text(t.named(macros, name).why, reasons[i])
+    }
+    t.expect_text(t.named(macros, "MY_CALL").c_type, "int")
+    for row in t.constants() {
+        testing::expect(
+            t.bytes(row.name) != "MY_PTR".bytes() && t.bytes(row.name) != "MY_UNNAMED".bytes(),
+        )
+    }
+    let function: Macro = t.named(macros, "MY_FN")
+    testing::expect(function.function_like)
+    t.expect_text(function.params[0], "x")
+    let field: Macro = t.named(macros, "node_x")
+    testing::expect(field.path.len() == 2)
+    t.expect_text(field.path[0], "pos")
+    t.expect_text(field.path[1], "x")
+    t.expect_text(t.named(macros, "node_text").path[0], "name")
+    testing::expect(
+        t.named(macros, "MY_INT").path.len() == 0 && t.named(macros, "MY_SHIFT").path.len() == 0,
+    )
+}
+
+fn (t: Table).pointee(id: TypeId, constant: bool) Ctype {
+    let ty: Ctype = t.type_at(id)
+    match ty {
+        Ctype.Pointer => {
+            testing::expect(ty.const_ == constant)
+            return t.type_at(ty.to)
+        }
+        _ => panic("not a pointer")
+    }
+}
+
+fn (t: Table).callback(id: TypeId) Signature in t {
+    let ty: Ctype = t.pointee(id, false)
+    match ty {
+        Ctype.Function => return t.signature(ty.signature)
+        _ => panic("not a function pointer")
+    }
+}
+
+fn (t: Table).check_declarations() {
+    let aliases: []Named<Typedef> = t.typedefs()
+    let id: Typedef = t.named(aliases, "my_id")
+    t.expect_text(id.c_type, "my_u32")
+    testing::expect(t.integer(t.named(aliases, "size_t").type_).size)
+    let word: IntType = t.integer(t.named(aliases, "word").type_)
+    let byte: IntType = t.integer(t.named(aliases, "byte").type_)
+    testing::expect(word.bits == 64 && word.signed && byte.bits == 8 && !byte.signed)
+    testing::expect(!word.char && !word.size && !byte.char && !byte.size)
+    match word.rank {
+        Rank.Long => {}
+        _ => panic("expected long")
+    }
+    match byte.rank {
+        Rank.Byte => {}
+        _ => panic("expected byte")
+    }
+    let functions: []Named<Function> = t.functions()
+    let add: Function = t.named(functions, "my_add")
+    testing::expect(!add.defined && add.params.len == 2)
+    t.expect_text(add.c_type, "int (*)(int, int)")
+    t.expect_text(add.symbol, "my_add")
+    for i, ty in [id.type_, add.result, t.named(t.enums(), "enum color").type_] {
+        let n: IntType = t.integer(ty)
+        testing::expect(n.bits == 32 && n.signed == (i != 0))
+        testing::expect(!n.char && !n.size)
+        match n.rank {
+            Rank.Int => {}
+            _ => panic("expected int")
+        }
+    }
+    let cmp: Signature = t.callback(t.named(aliases, "my_cmp").type_)
+    t.expect_text(cmp.spelling, "int (*)(const void *, const void *)")
+    t.expect_text(cmp.declarator, "int \x01(const void *a0, const void *a1)")
+    let sort: Function = t.named(functions, "my_sort")
+    t.expect_text(
+        t.callback(t.parameters(sort.params)[3]).spelling,
+        "int (*)(const void *, const void *)",
+    )
+    let pick: Function = t.named(functions, "my_pick")
+    t.expect_text(
+        t.signature(pick.signature).spelling,
+        "my_cmp (*)(const my_cmp, int (*)(int), const char *const)",
+    )
+    t.expect_text(t.callback(t.parameters(pick.params)[1]).spelling, "int (*)(int)")
+    let forms: [4]String = [
+        "int \x01(int a0)",
+        "my_cmp \x01(my_cmp a0, int (*a1)(int), const char *a2)",
+        "int (*\x01(void))(int)",
+        "struct grid \x01(struct grid a0, const struct node *a1, my_div_t a2)",
+    ]
+    for i, name in ["my_twice", "my_pick", "my_picked", "my_grid"] {
+        let f: Function = t.named(functions, name)
+        testing::expect(f.defined)
+        t.expect_text(t.signature(f.signature).declarator, forms[i])
+    }
+    let text: Ctype = t.pointee(t.parameters(t.named(functions, "text_len").params)[0], true)
+    match text {
+        Ctype.Int => testing::expect(text.value.char)
+        _ => panic("expected char")
+    }
+    match t.pointee(t.parameters(t.named(functions, "handle_peek").params)[0], false) {
+        Ctype.Record => {}
+        _ => panic("expected handle")
+    }
+    testing::expect(
+        t.named(functions, "my_printf").variadic && t.named(functions, "my_late").defined,
+    )
+    t.expect_text(t.named(functions, "my_stat64").symbol, "my_stat_v2")
+    testing::expect(t.integer(t.named(functions, "my_char").result).char)
+    let ap: TypeId = t.parameters(t.named(functions, "my_vprintf").params)[1]
+    let why: [2]String = ["`va_list`", "`long double`"]
+    for i, type_id in [ap, t.named(functions, "my_ld").result] {
+        let ty: Ctype = t.type_at(type_id)
+        match ty {
+            Ctype.Unsupported => t.expect_text(ty.spelling, why[i])
+            _ => panic("unsupported type lost")
+        }
+    }
+    let globals: []Named<Global> = t.globals()
+    let global: Global = t.named(globals, "my_global")
+    t.expect_text(global.c_type, "int")
+    t.expect_text(global.symbol, "my_global")
+    testing::expect(global.fixed == null)
+    t.expect_text(t.named(globals, "my_read_only").c_type, "int")
+    t.expect_text(t.named(globals, "my_read_only").fixed, "`const`")
+    t.expect_text(t.named(globals, "my_names").c_type, "char **")
+    t.expect_text(t.named(globals, "my_names").fixed, "an array")
+    t.expect_text(t.named(globals, "my_hook").c_type, "int (*)(int)")
+    t.expect_text(t.named(globals, "my_errno").symbol, "my_errno_v2")
+    testing::expect(t.named(globals, "my_hidden").symbol == null)
+    testing::expect(t.symbols().len() == 3)
+    for i, name in ["my_late", "my_counter", "my_shared"] {
+        t.expect_text(t.symbols()[i], name)
+    }
+}
+
+fn check_header(root: String, platform: Target) !ReadError {
+    let request = Request{
+        target: platform,
+        path: "${root}/c.h",
+        names: List<String>.from([
+            "MY_INT",
+            "MY_NEG",
+            "MY_HEX",
+            "MY_ULL",
+            "MY_SHIFT",
+            "MY_CHAR",
+            "MY_STR",
+            "MY_CAT",
+            "MY_FLOAT",
+            "MY_DOUBLE",
+            "MY_PTR",
+            "MY_EMPTY",
+            "MY_TYPE",
+            "MY_ENUMREF",
+            "MY_SIZEOF",
+            "MY_CALL",
+        ]),
+        ..
+    }
+    let raw: Table = try request.read()
+    let bytes: []u8 = raw.table_bytes()
+    let t: Table = try decode(root.clone(), platform, List<u8>.from(bytes), bytes.len())
+    testing::expect(t.errors().len() == 0 && t.table_bytes() == bytes)
+    testing::expect(t.path_bytes(t.files()[0]) == request.path.bytes())
+    t.check_layouts()
+    t.check_constants()
+    t.check_declarations()
+    // expect_bad decodes as Linux; a target mismatch would mask the corruption.
+    if platform == darwin() {
+        return
+    }
+    expect_bad(List<u8>.from(bytes[..<(bytes.len() - 1)]), bytes.len() - 1)
+    var version = List<u8>.from(bytes)
+    version[3] = 0
+    expect_bad(own version, bytes.len())
+    let wrong: Table!ReadError = decode(root.clone(), darwin(), List<u8>.from(bytes), bytes.len())
+    testing::expect(wrong.error == ReadError.BadWire)
+}
+
+test "a hand-written C header retains declarations, layouts, constants and linkage on disk" (
+    io: std::Io,
+) {
+    let root: String = try fs::mkdtemp(io)
+    var file = try fs::FileWriter.open("${root}/c.h", fs::IfExists.Truncate, io)
+    try file->write(DECLARATIONS, io)
+    try check_header(root, fixture_target())
+    try check_header(root, darwin())
+    try fs::remove_tree(root, io)
+}

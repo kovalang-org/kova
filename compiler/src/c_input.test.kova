@@ -1,0 +1,80 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::c_build
+import kova_selfhost::c_table
+import kova_selfhost::target
+
+fn expect_wide(rank: c_table::Rank, wide: target::Cwide) {
+    match rank {
+        c_table::Rank.Long => testing::expect(wide == target::Cwide.Long)
+        c_table::Rank.LongLong => testing::expect(wide == target::Cwide.LongLong)
+        _ => panic("expected long or long long")
+    }
+}
+
+test "the C reader and the compiler agree on the integer model for every target" {
+    let text = r"""
+        typedef char plain;
+        typedef long wide;
+        typedef __INT64_TYPE__ sixty_four;
+        typedef __SIZE_TYPE__ size;
+        """
+    for platform in target::ALL {
+        let request = c_table::Request{
+            target: c_build::c_target(platform),
+            path: "c.h",
+            text: List<u8>.from(text),
+            ..
+        }
+        let table: c_table::Table = try request.read()
+        testing::expect(table.errors().len() == 0)
+        let model: target::CdataModel = platform.c_data_model()
+        let spellings: [4]String = ["plain", "wide", "sixty_four", "size"]
+        var seen: usize = 0
+        for row in table.typedefs() {
+            for i, name in spellings {
+                if table.bytes(row.name) != name.bytes() {
+                    continue
+                }
+                seen += 1
+                let ty: c_table::Ctype = table.type_at(row.value.type_)
+                match ty {
+                    c_table::Ctype.Int => {
+                        match i {
+                            0 => testing::expect(ty.value.signed == model.char_signed)
+                            1 => testing::expect(ty.value.bits == u16(model.long_bits))
+                            2 => expect_wide(ty.value.rank, model.int64)
+                            _ => expect_wide(ty.value.rank, model.size)
+                        }
+                    }
+                    _ => panic("expected integer typedef")
+                }
+            }
+        }
+        testing::expect(seen == spellings.len())
+    }
+}
+
+test "only a missing angle include is reported as a missing system header" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    for include in ["<nonexistent_kova_test.h>", "\"nonexistent_kova_test.h\""] {
+        let line = "#include ${include}"
+        let request = c_table::Request{ target: c_build::host_target(), path: "${root}/c.h", .. }
+        var file = try fs::FileWriter.open(request.path, fs::IfExists.Truncate, io)
+        try file->write("int ok(void);\nint broken(void)\n${line}\n", io)
+        let table: c_table::Table = try request.read()
+        let first: c_table::Diagnostic = table.errors()[0]
+        testing::expect(
+            first.at.line == 3 && table.path_bytes(first.at.file) == request.path.bytes(),
+        )
+        testing::expect(table.bytes(first.at.text) == line.bytes())
+        testing::expect(table.bytes(first.message) == "'nonexistent_kova_test.h' not found".bytes())
+        if include.starts_with("<") {
+            testing::expect(missing_system_header(table) == "nonexistent_kova_test.h")
+        } else {
+            testing::expect(missing_system_header(table) == null)
+        }
+    }
+    try fs::remove_tree(root, io)
+}

@@ -1841,11 +1841,19 @@ UNIT_TEST_FILES = (
     'src/abi/relocation.test.kova',
     'src/abi/relocation_vectors.test.kova',
     'src/abi/x86_encode.test.kova',
+    'src/c_build/exports.test.kova',
+    'src/c_build/header_cache.test.kova',
+    'src/c_build/object_cache.test.kova',
+    'src/c_build/side.test.kova',
+    'src/c_input.test.kova',
+    'src/c_table/reader.test.kova',
+    'src/c_table/wire.test.kova',
     'src/image/vectors.test.kova',
     'src/image/wire.test.kova',
     'src/link/load.test.kova',
     'src/parser/format.test.kova',
     'src/store/blake3.test.kova',
+    'src/store/body.test.kova',
 )
 
 
