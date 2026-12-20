@@ -1,9 +1,11 @@
 """Benchmark status builds; each runs under the host gate."""
 
+import argparse
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -23,6 +25,7 @@ TEST_BENCH = {'map-cases', 'heap-strings'}
 
 
 def call(argv, cwd, env, seconds=120, **kwargs):
+    print(shlex.join(map(str, argv)), flush=True)
     return subprocess.run(['timeout', '--kill-after=3s', f'{seconds}s', *argv],
                           check=True, cwd=cwd, env=env, **kwargs)
 
@@ -65,7 +68,7 @@ def benchmark_tiers(name):
     return ('release',) if name in CLASSIC else ('dev', 'release')
 
 
-def benchmark(name, kova, work):
+def benchmark(name, kova, work, verify_lowered):
     fresh(work)
     # The classic fixtures qualify the release executable; the other status
     # builds cover both program tiers. Each tier gets the same original source.
@@ -77,6 +80,8 @@ def benchmark(name, kova, work):
         env = dict(os.environ, CC='/bin/false', KOVA_TEST_FRESH='1',
                    XDG_CACHE_HOME=str(work / 'cache'))
         flags = ['--release'] if tier == 'release' else []
+        if verify_lowered:
+            flags.append('--internal-verify-lowered')
         if name in TEST_BENCH:
             call([kova, 'test', *flags, source_target(pkg)], out, env)
         else:
@@ -98,9 +103,18 @@ def benchmark(name, kova, work):
         print(f'bench: {name} {tier}: pass', flush=True)
 
 
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('name', choices=BENCHMARKS)
+    parser.add_argument('kova', type=Path)
+    parser.add_argument('work', type=Path)
+    parser.add_argument('--verify-lowered', action='store_true')
+    args = parser.parse_args(argv)
+    benchmark(args.name, args.kova, args.work, args.verify_lowered)
+
+
 if __name__ == '__main__':
-    name, kova, work = sys.argv[1:]
     try:
-        benchmark(name, Path(kova), Path(work))
+        main(sys.argv[1:])
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         sys.exit(f'bench: {exc}')

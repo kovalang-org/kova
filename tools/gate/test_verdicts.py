@@ -844,8 +844,8 @@ raise SystemExit({rc})
             self.assertEqual(step.rc, 0)
             status = g.artifacts / lane / f'{label}.status.json'
             self.assertEqual(json.loads(status.read_text())['compiler_sha256'], digest)
-        step = g.run('bench-example', 'run', [g.candidate, '-c', f'import os; assert os.environ["{key}"] == "bound"'],
-                     env={key: 'poison'})
+        step = g.run('bench-example', 'run', [g.candidate, '-c', f'import os; assert os.environ["{key}"] == "bound"',
+                                              '--verify-lowered'], env={key: 'poison'})
         self.assertEqual(step.rc, 0)
         status = g.artifacts / 'bench-example/run.status.json'
         self.assertEqual(json.loads(status.read_text())['compiler_sha256'], digest)

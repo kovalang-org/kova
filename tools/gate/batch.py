@@ -423,8 +423,6 @@ class Gate:
             if prepare:
                 prepare()
             sweep = lane == 'release-compile' and subject(self.config, lane)
-            if sweep and (self.candidate not in argv or '--verify-lowered' not in argv):
-                raise ValueError('release-compile: expected the candidate with lowered verification')
             native = development_group(self.config, lane)
             if native:
                 if self.prefix / 'bin/cases' in argv:
@@ -432,6 +430,9 @@ class Gate:
                 env = (env or {}) | self.candidate_env
             elif self.config.get('development_groups') and self.candidate in argv:
                 raise ValueError(f'{lane}: unexpected candidate in reference command')
+            if sweep or (native and group(lane) == 'bench'):
+                if self.candidate not in argv or '--verify-lowered' not in argv:
+                    raise ValueError(f'{lane}: expected the candidate with lowered verification')
             for index, arg in enumerate(argv):
                 if arg in self.compiler_roles:
                     if lane == 'core' and index and argv[index - 1] == '--llvm-oracle':
@@ -933,7 +934,8 @@ def plan(cfg, support):
                              ) if probes else (False, 'not triggered')
     rows['release-units'] = triggered('release-units', 'ReleaseSafe units')
     rows['native-accept'] = triggered('native-accept', 'traced native acceptance, both program tiers')
-    rows['bench'] = triggered('bench', f'{len(BENCHMARKS)} benchmark status builds')
+    rows['bench'] = triggered('bench', f'{len(BENCHMARKS)} benchmark status builds' +
+                              ('; development compiler with lowered verification' if development_group(cfg, 'bench') else ''))
     rows['tls-suites'] = triggered('tls-suites', 'every default suite and fuzz target')
     rows['hand-probes'] = triggered('hand-probes', 'hand-written soundness probes in all required modes')
     fuzz = cfg.get('ownership_fuzz') or 0
@@ -1043,7 +1045,7 @@ DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 
 
 # Full groups with a development subject. Core still needs the reference LLVM oracle.
-FULL_NATIVE = {'core', 'release-compile'}
+FULL_NATIVE = {'bench', 'core', 'release-compile'}
 
 
 def development_roles(tier, only):
@@ -1517,10 +1519,11 @@ def batch(g):
                 [sys.executable, ROOT / 'bench/native_accept.py', '--installed', kova(lane),
                  '--optimize=ReleaseSafe', *flags], validate=lambda lines: [verdicts.acceptance(lines)])
     if 'bench' in runs:
+        verify = ['--verify-lowered'] if development_group(cfg, 'bench') else []
         for name in BENCHMARKS:
             lane = f'bench-{name}'
             checks[lane] = partial(g.check, lane, [sys.executable, ROOT / 'tools/gate/extras.py',
-                                  name, kova(lane), g.tmp / lane],
+                                  name, kova(lane), g.tmp / lane, *verify],
                                   validate=lambda lines, n=name: [verdicts.require(lines, re.escape(f'bench: {n} {tier}: pass'))
                                                                  for tier in benchmark_tiers(n)])
     if 'tls-suites' in runs:

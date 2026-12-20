@@ -107,6 +107,15 @@ class Candidate(unittest.TestCase):
             expected = {only}
             if only in ('cases', 'cases-diagnostics'):
                 expected = {'case-containment', 'case-classes', 'case lanes'}
+            if only == 'bench':
+                expected = {f'bench-{name}' for name in batch.BENCHMARKS}
+                for lane, job in jobs.items():
+                    self.assertEqual(job.args[1][2:], [lane.removeprefix('bench-'), g.candidate,
+                                                       g.tmp / lane, '--verify-lowered'])
+                validate = jobs['bench-sieve'].keywords['validate']
+                rows = ['bench: sieve dev: pass', 'bench: sieve release: pass']
+                self.assertFalse(any(validate(rows)))
+                self.assertTrue(any(validate(rows[:1])))
             if only == 'release-compile':
                 expected = {'case-containment', 'case lanes'}
                 self.assertEqual(g.candidate_env, {'KOVA_SELFHOST_RUNTIME_ID': 'runtime'})
@@ -121,8 +130,8 @@ class Candidate(unittest.TestCase):
                 self.assertTrue(binary.with_name('kova-runtime').is_dir())
 
         for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity', 'compiler-package',
-                     'check-docs', 'ownership-fuzz', 'value-fuzz', 'release-compile'):
-            tier = 'full' if only == 'release-compile' else 'main'
+                     'check-docs', 'ownership-fuzz', 'value-fuzz', 'bench', 'release-compile'):
+            tier = 'full' if only in ('bench', 'release-compile') else 'main'
             cfg = dict(batch.development_roles(tier, only), tier=tier, only=only, builder={'archive': 'seed'},
                        base='base', lanes={only: ['--only']}, ownership_fuzz=1, all_cases=True, heap_filter=[])
             files = ['tests/cases/programs/hello/expected.txt\0'] if only in (*batch.ORDINARY, 'kova-check', 'release-compile') else []
@@ -339,6 +348,8 @@ class Candidate(unittest.TestCase):
                 g.run('facts', 'bad', [g.candidate])
             with self.assertRaisesRegex(ValueError, 'expected the candidate'):
                 g.run('bench-example', 'bad', [g.prefix / 'bin/kova'])
+            with self.assertRaisesRegex(ValueError, 'lowered verification'):
+                g.run('bench-example', 'bad', [g.candidate])
             with self.assertRaisesRegex(ValueError, 'unexpected reference runner'):
                 g.run('bench-example', 'bad', [g.prefix / 'bin/cases', g.candidate])
 
