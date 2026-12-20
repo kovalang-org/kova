@@ -14,6 +14,7 @@ import case_program as program
 import case_snapshot as snapshot
 import case_watch
 import check_cases
+import check_trace
 import run_cases
 
 
@@ -401,6 +402,74 @@ sys.stdout.buffer.write(b'one\\ntwo\\n')
         for output in (b'0 tests: 0 passed, 0 failed', b'2 tests: 1 passed, 0 failed', b''):
             with self.assertRaises(ValueError):
                 snapshot.check_kind('example', output)
+
+    def test_raw_checks_share_edits_but_format_a_fresh_copy(self):
+        self.case = self.case.rename(self.root / 'dev_example')
+        (self.case / 'tests.txt').write_text('dev --list\ncheck --apply=fix X=one\ncheck\n')
+        (self.case / 'runs.txt').write_text("main 'an arg' | head -n 1\n")
+        (self.case / 'host.c').touch()
+        reference = self.root / 'ref'
+        (reference / self.case.name).mkdir(parents=True)
+        (reference / self.case.name / 'run-eligible').write_bytes(b'1')
+        scratch = self.root / 'program'
+        scratch.mkdir()
+        (self.case / 'testdata').mkdir()
+        (self.case / 'testdata/link').symlink_to('../main.kova')
+        trace = self.root / 'trace'
+        calls = []
+
+        def raw(argv, cwd, env):
+            source = cwd / 'main.kova'
+            calls.append((argv, source.read_bytes(), env.get('X')))
+            self.assertNotIn('KOVA_SELFHOST_INVENTORY', env)
+            Path(env['KOVA_INTERNAL_CHECKED_BODIES']).write_bytes(b'body')
+            source.write_bytes(b'edited')
+            (scratch / 'empty').mkdir(mode=0o700, exist_ok=True)
+            if len(calls) == 1:
+                return 3, b'', b'unported: fixture\n'
+            return (-15 if len(calls) == 2 else -34), b'\xff', b'\0'
+
+        with patch.object(program, 'command', raw):
+            check_trace.Trace('kova', self.case, self.root / 'work', {'TMPDIR': str(scratch)}, []).capture(
+                trace, reference, False)
+        self.assertEqual([data for _, data, _ in calls], [b'', b'edited', b'', b'edited'])
+        self.assertEqual(calls[0], (['kova', 'check', '--apply=fix', 'main.kova'], b'', 'one'))
+        self.assertEqual((trace / 'complete').read_text(), '8')
+        self.assertEqual([(trace / str(i) / 'label').read_text() for i in range(8)], [
+            'test_default', 'dev --list', 'check --apply=fix X=one', 'check', "main 'an arg' | head -n 1",
+            'host', 'format check', 'format check'])
+        for i in (0, 1, 4, 5):
+            self.assertEqual((trace / str(i) / 'skip').read_text(), 'candidate lacks command')
+        self.assertEqual(json.loads((trace / '4/argv').read_text())[-2:], ['--', 'an arg'])
+        self.assertEqual(list((trace / '5/files').iterdir()), [])
+        self.assertEqual((trace / '5/workspace/main.kova').read_bytes(), b'edited')
+        self.assertTrue((trace / '5/scratch/empty').is_dir())
+        self.assertEqual((trace / '2/exit').read_text(), '3')
+        self.assertEqual((trace / '3/exit').read_text(), 'SIGTERM')
+        self.assertEqual((trace / '3/stdout').read_bytes(), b'\xff')
+        self.assertEqual((trace / '3/stderr').read_bytes(), b'\0')
+        self.assertTrue((trace / '3/workspace/testdata/link').is_symlink())
+        self.assertEqual((trace / '3/scratch/empty').stat().st_mode, trace.stat().st_mode)
+        self.assertEqual((trace / '6/exit').read_text(), 'signal 34')
+        self.assertEqual((trace / '7/bodies.tsv').read_bytes(), b'body')
+        self.assertEqual((self.case / 'main.kova').read_bytes(), b'')
+
+    def test_inventory_continues_after_refusal_without_recording_bodies(self):
+        (self.case / 'runs.txt').write_text('main\n')
+        scratch = self.root / 'program'
+        scratch.mkdir()
+        trace = self.root / 'trace'
+        with patch.object(program, 'command', side_effect=[(3, b'', b'unported: fixture\n'), (0, b'', b'inventory')]) as run:
+            check_trace.Trace('kova', self.case, self.root / 'work', {'TMPDIR': str(scratch)}, []).capture(
+                trace, None, True)
+        self.assertEqual((trace / 'complete').read_text(), '3')
+        self.assertEqual((trace / 'run-eligible').read_bytes(), b'0')
+        self.assertEqual((trace / '2/stderr').read_bytes(), b'inventory')
+        for call, flag in zip(run.call_args_list, ('--release', '--internal-format-probe'), strict=True):
+            argv, _, env = call.args
+            self.assertEqual(argv, ['kova', 'check', flag, 'main.kova'])
+            self.assertEqual(env['KOVA_SELFHOST_INVENTORY'], '/dev/stderr')
+            self.assertNotIn('KOVA_INTERNAL_CHECKED_BODIES', env)
 
     def test_terminal_input_and_escapes(self):
         path = self.case / 'input'

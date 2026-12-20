@@ -127,6 +127,38 @@ class CasesRunner(unittest.TestCase):
                 self.assertTrue((action / 'bodies.tsv').is_file())
                 self.assertEqual((action / 'hashes').exists(), image)
 
+    def test_check_capture_rejects_uncontained_or_truncated_results(self):
+        import oracle
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            case = root / 'fixtures/example'
+            case.mkdir(parents=True)
+            source = case / 'main.kova'
+            source.write_bytes(b'original')
+            receipt = root / 'receipt'
+            observer = oracle.check_observer([case], 1, inventory=True)
+            with patch('case_watch.guarded', return_value=[(case, None)]), self.assertRaisesRegex(
+                    ValueError, 'incomplete check capture: .*example'):
+                oracle.collect(root / 'kova', root, observer, receipt)
+            self.assertFalse(receipt.exists())
+            (case / 'external').symlink_to(source)
+            with self.assertRaisesRegex(ValueError, 'symlink leaves'):
+                oracle.collect(root / 'kova', root, observer, receipt)
+            (case / 'external').unlink()
+
+            def truncated(jobs, cases, run):
+                self.assertEqual((cases[0] / source.name).stat().st_mtime, int(oracle.EPOCH))
+                path = root / 'active/receipts/example'
+                (path / '0').mkdir(parents=True)
+                (path / 'complete').write_text('2')
+                yield cases[0], (None, {})
+
+            with patch('case_watch.guarded', truncated):
+                oracle.collect(root / 'kova', root, observer, receipt)
+            with self.assertRaisesRegex(ValueError, 'incomplete action trace'):
+                actions(receipt / case.name, checks_only=True)
+
     def test_silent_candidate_changes_fail_the_case(self):
         # Two encodings of mov %rdi,%rcx in the same emitted body. Neither
         # changes the program's result, nor does changing just the node digest.

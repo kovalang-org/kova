@@ -272,13 +272,61 @@ def read_trace(path, status, boundary):
     return rows
 
 
-def case_observer(runner, case_paths, jobs, boundary, extra=None):
+def stage_cases(side, case_paths):
+    cases = [shutil.copytree(path, side.cwd / path.parent.name / path.name, symlinks=True)
+             for path in case_paths]
+    pin_times(side.cwd)
+    receipts = side.runtime / 'receipts'
+    receipts.mkdir()
+    return cases, receipts
+
+
+def check_observer(case_paths, jobs, *, reference=None, inventory=False, candidate_inputs=None):
+    """Opt-in Linux check capture for collect(), using the compiler directly, not record_case.sh."""
+    sys.path.insert(0, str(ROOT / 'tools/gate'))
+    try:
+        import case_watch
+        import check_trace
+    finally:
+        sys.path.pop(0)
+    if inventory != (reference is None):
+        raise ValueError('choose reference-guided parity or standalone inventory')
+    if jobs < 1 or len({p.name for p in case_paths}) != len(case_paths):
+        raise ValueError('need positive jobs and unique case names')
+
     def observe(side, _):
         for path in case_paths:
-            shutil.copytree(path, side.cwd / path.parent.name / path.name, symlinks=True)
-        pin_times(side.cwd)
-        receipts = side.runtime / 'receipts'
-        receipts.mkdir()
+            require_local_links(path)
+        cases, receipts = stage_cases(side, sorted(case_paths, key=lambda p: p.name))
+        slots = {case: i for i, case in enumerate(cases)}
+        env = side.env | (candidate_inputs or {})
+
+        def run(case, watchdog):
+            work = side.runtime / 'tmpdir/cases' / f'cases-{slots[case]}' / 'tmp'
+            (watchdog / 'active').symlink_to(work / 'active')
+            return check_trace.worker(case, work, side.exe, env, receipts, reference, inventory, deadline)
+
+        start = int(time.time())
+        deadline = time.monotonic() + 3600
+        statuses, skips = {}, {}
+        for case, result in case_watch.guarded(jobs, cases, run):
+            if result is None:
+                statuses[case.name] = 'fail'
+            elif reason := result[0]:
+                statuses[case.name] = 'not-run'
+                skips[case.name] = reason
+            else:
+                statuses[case.name] = 'pass'
+        failed = [c.name for c in cases if statuses.get(c.name) not in ('pass', 'not-run')]
+        if failed:
+            raise ValueError(f'incomplete check capture: {failed}')
+        (receipts / 'summary.json').write_text(json.dumps([statuses, skips, [start, int(time.time())]]))
+    return observe
+
+
+def case_observer(runner, case_paths, jobs, boundary, extra=None):
+    def observe(side, _):
+        _, receipts = stage_cases(side, case_paths)
         report = receipts / 'cases.jsonl'
         flags = {'KOVA_CASE_TRACE': str(receipts), **(extra or {})}
         if boundary == 'emission':
