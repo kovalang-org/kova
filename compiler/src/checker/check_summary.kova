@@ -1,5 +1,6 @@
-//! A diagnostic check drops each body's arena. Cache exactly the inputs
-//! still needed after that point, not reachability or warning decisions.
+//! Replay inputs to reachability and warning decisions, not the decisions.
+//! A diagnostic check drops the arena. A build also needs the checked body
+//! and its facts, with fresh arena references for specialization.
 //! Slots are relative to the exact declaration world. Body-created rows,
 //! templates and callback inference still need a real walk.
 
@@ -44,6 +45,7 @@ struct CheckSummaries {
     types: u32,
     slots: u32,
     verify: bool,
+    image: bool = false,
     buffer: List<u8> = List<u8>.new(),
     pending: List<PendingSummary> = List<PendingSummary>.new(),
     size: usize = 0,
@@ -52,14 +54,15 @@ struct CheckSummaries {
 
 // Only the full audit that scanned this exact producer-bound world may
 // authorize reuse. No second declaration scan or store identity is needed.
-pub fn (input: mut BodyInput)->allow_summaries(root: store::Key, verify: bool) {
+pub fn (input: mut BodyInput)->allow_summaries(root: store::Key, verify: bool, explicit: bool) {
     if input.audit != null {
         input.audit.summary_root = root
         input.audit.verify_summaries = verify
+        input.audit.check_only = !explicit
     }
 }
 
-fn CheckSummaries.open(input: BodyInput, io: std::Io) ?CheckSummaries {
+fn CheckSummaries.open(input: BodyInput, image: bool, io: std::Io) ?CheckSummaries {
     if (
         input.audit == null
         || input.audit.summary_root == null
@@ -78,6 +81,7 @@ fn CheckSummaries.open(input: BodyInput, io: std::Io) ?CheckSummaries {
         types: input.types.len(),
         slots: input.written.start + u32(input.sigs.len()),
         verify: input.audit.verify_summaries,
+        image: image,
         ..
     }
 }
@@ -101,10 +105,17 @@ struct SummaryLookup {
     key: store::Key,
     expected: ?List<u8> = null,
     hit: ?CleanBody = null,
+    image: String = "",
 }
 
 fn (s: mut CheckSummaries)->lookup(job: PackageJob, probe: store::Key) SummaryLookup {
-    var key = store::BodyKeyBuilder.new(s.root, "diagnostic body", "1")
+    let domain: String
+    if s.image {
+        domain = "checked body"
+    } else {
+        domain = "diagnostic body"
+    }
+    var key = store::BodyKeyBuilder.new(s.root, domain, "1")
     key->add(probe)
     key->add(u64.to_little_endian(job.read_subject()))
     key->add(u32.to_little_endian(job.span.start))
@@ -119,7 +130,17 @@ fn (s: mut CheckSummaries)->lookup(job: PackageJob, probe: store::Key) SummaryLo
         return result
     }
     let bytes: []u8 = s.buffer[..<usize(lengths[0])]
-    let body: CleanBody!RowError = decode_summary(bytes, job, s.types, s.slots)
+    var reader = In{ .. }
+    if s.image {
+        let image: []u8!RowError = reader->bytes(bytes)
+        if image.error != null || image.len() == 0 {
+            return result
+        }
+        if !s.verify {
+            result.image = String.over(image).clone()
+        }
+    }
+    let body: CleanBody!RowError = decode_summary(bytes[reader.at..], job, s.types, s.slots)
     if body.error == null {
         if s.verify {
             result.expected = List<u8>.from(bytes)
@@ -128,6 +149,15 @@ fn (s: mut CheckSummaries)->lookup(job: PackageJob, probe: store::Key) SummaryLo
         }
     }
     return result
+}
+
+// Bound memory until the late publication check. A checked tree and its
+// facts are much larger than a diagnostic summary.
+fn (s: CheckSummaries).pending_limit() usize {
+    if s.image {
+        return 128 << 20
+    }
+    return 32 << 20
 }
 
 // Do not stage in Bodies until package success: it flushes full batches.
@@ -142,11 +172,17 @@ fn (s: mut CheckSummaries)->record(
         }
         s.stats.verified += 1
     } else if (
-        bytes != null && bytes.len() <= store::MAX_VALUE && s.size + bytes.len() <= (32 << 20)
+        bytes != null
+        && bytes.len() <= store::MAX_VALUE
+        && s.size + bytes.len() <= s.pending_limit()
     ) {
         // A reused construction from an earlier body has no meaning in a
         // fresh check, even if this body added no new row itself.
-        if decode_summary(bytes, job, s.types, s.slots).error != null {
+        var reader = In{ .. }
+        if s.image && reader->bytes(bytes).error != null {
+            return true
+        }
+        if decode_summary(bytes[reader.at..], job, s.types, s.slots).error != null {
             return true
         }
         s.size += bytes.len()
@@ -192,6 +228,7 @@ fn (body: own CleanBody).replay(
     authority: mut PackageAuthority,
     walk: mut WitnessReplay,
     marks: mut ForeignReachGraph,
+    kept: ?checked::BodyId,
 ) {
     workspace->reset()
     workspace.called = own body.called
@@ -200,7 +237,12 @@ fn (body: own CleanBody).replay(
     workspace.warned = true
     authority.candidates->append(own body.candidates)
     if body.foreign != null {
-        marks.functions->put(job.slot, own body.foreign)
+        var foreign: ForeignReachBody = own body.foreign
+        foreign.body = kept
+        marks.functions->put(job.slot, own foreign)
+    }
+    if kept != null {
+        return
     }
     let start = u32(walk.demands.len())
     let run = checked::Range{ start: start, len: u32(body.demands.len()) }
@@ -322,19 +364,23 @@ fn (r: mut In)->summary_slots(row: []u8, limit: u32) List<u32>!RowError {
 
 fn (r: mut In)->summary_type(row: []u8, types: u32) checked::Type!RowError {
     let t: checked::Type = try r->type(row)
+    if !summary_type_allowed(t, types) {
+        return RowError.Malformed
+    }
+    return t
+}
+
+pub fn summary_type_allowed(t: checked::Type, types: u32) bool {
     // Check the packed error ordinal before union_error constructs its type.
     if ((t.word() >> 32) & 0xff_ffff) > u64(types) {
-        return RowError.Malformed
+        return false
     }
     var base: checked::Type = t.base()
     if base.is_union() {
         base = base.union_value().base()
     }
     let named: ?u32 = base.named_index()
-    if base == checked::ERR || (named != null && named >= types) {
-        return RowError.Malformed
-    }
-    return t
+    return base != checked::ERR && (named == null || named < types)
 }
 
 // Decode into private lists. A malformed tail cannot leave half a hit in

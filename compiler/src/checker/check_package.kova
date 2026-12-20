@@ -472,14 +472,13 @@ pub fn check_package<Observer: MarkVisitor>(
     var summaries: ?CheckSummaries = null
     if (
         !inventory.enabled
-        && !image.keep
         && !shared_arena
         && !release
         && !producing
         && !annotations.rechecked
         && diags.items.len() == 0
     ) {
-        summaries = CheckSummaries.open(input, io)
+        summaries = CheckSummaries.open(input, image.keep, io)
     }
     for job in functions.jobs {
         let k: usize = job.unit
@@ -567,11 +566,33 @@ pub fn check_package<Observer: MarkVisitor>(
             if probe != null {
                 lookup = summaries->lookup(job, probe)
             }
-            if lookup != null && lookup.hit != null {
+            let kept: ?checked::BodyId
+            if image.keep && lookup != null && lookup.hit != null {
+                kept = observer.restore_checked(
+                    mut image.module.bodies,
+                    mem::replace(mut lookup.image, ""),
+                )
+            } else {
+                kept = null
+            }
+            if lookup != null && lookup.hit != null && (!image.keep || kept != null) {
                 let hit: CleanBody = own lookup.hit
                 reach->record(job, input.name, root, hit.reach.clone(), before, before)
                 mono.walk->note_c_addresses(input.types)
-                (own hit).replay(job, mut workspace, mut authority, mut mono.walk, mut marks)
+                (own hit).replay(job, mut workspace, mut authority, mut mono.walk, mut marks, kept)
+                if kept != null {
+                    // Recollect demands: their locations, operands and expression
+                    // references must name rows of the new body arena.
+                    mono.walk->collect_job(job, image.module.bodies, kept)
+                    image->publish(
+                        units[k].src,
+                        input,
+                        kept,
+                        units[k].file.decls[job.decl],
+                        callee,
+                        job,
+                    )
+                }
                 if job.is_main {
                     image.main = job.slot
                 }
@@ -723,17 +744,7 @@ pub fn check_package<Observer: MarkVisitor>(
                     mono.walk.c_edges = mem::replace(mut workspace.seal.c_edges, null)
                 }
                 mono.walk->note_c_addresses(input.types)
-                mono.walk.source_unit = k
-                if job.test_ {
-                    mono.walk->add_test(image.module.bodies, outcome.body)
-                } else {
-                    mono.walk->add_body(
-                        usize(job.slot - first_slot),
-                        image.module.bodies,
-                        outcome.body,
-                        false,
-                    )
-                }
+                mono.walk->collect_job(job, image.module.bodies, outcome.body)
                 if workspace.sealed != null {
                     workspace.seal.c_edges = mem::replace(mut mono.walk.c_edges, null)
                 }
@@ -863,7 +874,7 @@ pub fn check_package<Observer: MarkVisitor>(
             before,
             errors_end,
         )
-        input.noted_callback_hint = false
+        input.needs_callback_check = false
         mark_calls(
             image.module.bodies,
             first_expr,
@@ -872,13 +883,14 @@ pub fn check_package<Observer: MarkVisitor>(
             mut input,
         )
         if summaries != null && lookup != null {
-            let packet: ?List<u8>
+            var packet: ?List<u8> = null
             if (
                 workspace.warned
                 && !workspace.calls_c
                 && workspace.fact_gap == null
                 && workspace.defaults.uses.len() == 0
-                && !input.noted_callback_hint
+                && !input.needs_callback_check
+                && (lookup.expected != null || summaries.size < summaries.pending_limit())
                 && workspace.unchanged_types
                 && diags.items.len() == before
                 && annotations.entries.len() == first_type
@@ -900,8 +912,27 @@ pub fn check_package<Observer: MarkVisitor>(
                     mono.walk,
                     first_demand,
                 )
-            } else {
-                packet = null
+                if image.keep && packet != null {
+                    match outcome {
+                        BodyOutcome.Published => {
+                            let bytes: ?List<u8> = observer.encode_checked(
+                                image.module,
+                                outcome.body,
+                                summaries.types,
+                            )
+                            if bytes == null {
+                                packet = null
+                            } else {
+                                var row = Out{ .. }
+                                row->word(u32(bytes.len()))
+                                row.bytes->append(own bytes)
+                                row.bytes->append(own packet)
+                                packet = own row.bytes
+                            }
+                        }
+                        BodyOutcome.Unparsed => packet = null
+                    }
+                }
             }
             if !summaries->record(job, lookup, own packet) {
                 inventory.summaries = summaries.stats
@@ -1101,7 +1132,14 @@ pub fn check_package<Observer: MarkVisitor>(
         }
     }
     input->bind_header(null)
-    if image.keep && input.audit != null && !has_check_error(diags.items) {
+    // Ordinary builds reuse only the checker result. Planning, lowering and
+    // emission always run; keep their separate read audit for explicit runs.
+    if (
+        image.keep
+        && input.audit != null
+        && !input.audit.check_only
+        && !has_check_error(diags.items)
+    ) {
         // Freeze constructions while their type arguments are still available.
         var audit: ?DeclarationAudit = mem::replace(mut input.audit, null)
         if audit != null {
@@ -1178,7 +1216,11 @@ pub fn check_package<Observer: MarkVisitor>(
     }
     if summaries != null {
         if image_gap == null {
-            summaries->publish(mut input.audit, annotations, diags.items)
+            if image.audit != null {
+                summaries->publish(mut image.audit, annotations, diags.items)
+            } else {
+                summaries->publish(mut input.audit, annotations, diags.items)
+            }
         }
         inventory.summaries = summaries.stats
     }
@@ -1398,6 +1440,19 @@ fn (input: mut BodyInput)->test_parameters(t: ast::Test, first: ?checked::Type) 
                 input.params->push(checked::ERR)
             }
         }
+    }
+}
+
+fn (walk: mut WitnessReplay)->collect_job(
+    job: PackageJob,
+    bodies: checked::Bodies,
+    id: checked::BodyId,
+) {
+    walk.source_unit = job.unit
+    if job.test_ {
+        walk->add_test(bodies, id)
+    } else {
+        walk->add_body(usize(job.slot - walk.prefix), bodies, id, false)
     }
 }
 

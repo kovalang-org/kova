@@ -11,6 +11,7 @@
 import std::path
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::checker
 import kova_selfhost::image
 import kova_selfhost::std_assets
 
@@ -27,6 +28,9 @@ struct Section {
 }
 
 struct Writer {
+    // A single cached body may only name types in the declaration world.
+    declared: ?u32 = null,
+    outside: bool = false,
     // Checked fixtures refer to objects by ordinal. The installed library
     // uses byte offsets. Remember which words need resolving.
     prefix: bool = false,
@@ -104,15 +108,7 @@ pub fn (image: CheckedImage).write() String {
     sections->push(own files)
     w->drain(m)
 
-    var file = List<u8>.new()
-    let magic: []u8 = KSC_MAGIC
-    file->append(magic)
-    put_word(mut file, u32(4 * w.offsets.len()))
-    for offset in w.offsets {
-        put_word(mut file, offset)
-    }
-    put_word(mut file, u32(w.objects.len()))
-    file->append(w.objects[0..])
+    var file: List<u8> = w.object_file()
     let passed: []String = image.passed[0..]
     put_passed(mut file, passed[0])
     put_section(mut file, sections[0])
@@ -123,6 +119,34 @@ pub fn (image: CheckedImage).write() String {
     }
     put_passed(mut file, passed[3])
     return String.from(own file)
+}
+
+fn (w: Writer).object_file() List<u8> {
+    var file = List<u8>.new()
+    let magic: []u8 = KSC_MAGIC
+    file->append(magic)
+    put_word(mut file, u32(4 * w.offsets.len()))
+    for offset in w.offsets {
+        put_word(mut file, offset)
+    }
+    put_word(mut file, u32(w.objects.len()))
+    file->append(w.objects[0..])
+    return file
+}
+
+// Reuse the image object graph, with a single body as its only root.
+fn (_: CheckedDump).encode_checked(m: checked::Module, id: checked::BodyId, types: u32) ?List<u8> {
+    var w = Writer{ declared: types, .. }
+    var rows = Section{ .. }
+    w->body(m, id)
+    w->finish(mut rows, checker::row_kind("checked.Body"))
+    w->drain(m)
+    if w.outside {
+        return null
+    }
+    var file: List<u8> = w.object_file()
+    put_section(mut file, rows)
+    return file
 }
 
 // A dispatch row has an ABI boundary but no body key or object references.
@@ -228,6 +252,11 @@ fn (w: mut Writer)->drain(m: checked::Module) {
         let next: Owed = w.queue[i]
         i += 1
         w.out->clear()
+        if w.declared != null && next.kind.rank() > ObjectKind.Frame.rank() {
+            // Module-owned foreign and source rows are not body objects.
+            w.outside = true
+            return
+        }
         w->write_object(m, next)
         w.offsets->push(u32(w.objects.len()))
         w->append_object(next.kind)
@@ -477,6 +506,9 @@ fn (w: mut Writer)->maybe_word(v: ?u32) {
 }
 
 fn (w: mut Writer)->ty(t: checked::Type) {
+    if w.declared != null && !checker::summary_type_allowed(t, w.declared) {
+        w.outside = true
+    }
     w->wide(t.word())
 }
 

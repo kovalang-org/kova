@@ -33,6 +33,7 @@ pub fn (s: ReadSampling).sampled(n: u64) bool {
 pub struct DeclarationAudit {
     summary_root: ?store::Key = null,
     verify_summaries: bool = false,
+    check_only: bool = false,
     keys: FingerprintKeys,
     sampling: ReadSampling,
     previous: List<?ReadScope> = List<?ReadScope>.new(),
@@ -164,7 +165,7 @@ fn (a: mut DeclarationAudit)->watch_reads(test_: bool, slot: u32, phase: String)
     } else {
         roots = probe.roots
     }
-    let body = ReadSet{ reached: Set<u32>.from(roots), .. }
+    let body = ReadSet.from_roots(roots, a.keys.graph)
     let eager: ?Set<u32>
     if a.diagnostic_dump {
         eager = eager_set(a.keys.common, roots, a.keys.graph)
@@ -189,11 +190,9 @@ fn (c: mut Engine)->engine_reads_record(current: u32, kind: EngineReadKind, idx:
         return c->unported("zig:checked.zig:Reads.record")
     }
     c.input.audit.current.count += 1
-    if idx != usize.MAX && c.input.audit.current.covers(c.input.audit.keys.common, kind, idx) {
-        if (
-            c.input.audit.current.eager != null
-            && !c.input.audit.current.covered_by(c.input.audit.current.eager, kind, idx)
-        ) {
+    let v: ?u32 = c.input.audit.current.read_vertex(kind, idx)
+    if v != null && c.input.audit.current.body.contains(c.input.audit.keys.common, v) {
+        if c.input.audit.current.eager != null && !c.input.audit.current.eager.contains(v) {
             panic("direct read absent from eager closure")
         }
         return
@@ -226,19 +225,26 @@ fn (r: ReadScope).proved(kind: EngineReadKind, idx: usize) bool {
     }
 }
 
-// zig: checked.zig:Reads.covers
-fn (r: ReadScope).covers(common: Set<u32>, kind: EngineReadKind, idx: usize) bool {
-    return r.covered_by(common, kind, idx) || r.covered_by(r.body.reached, kind, idx)
-}
-
 // zig: checked.zig:Reads.coveredBy
-fn (r: ReadScope).covered_by(set: Set<u32>, kind: EngineReadKind, idx: usize) bool {
-    match kind {
-        EngineReadKind.Info, EngineReadKind.Decl => return idx < r.n_types && set.contains(u32(idx))
-        EngineReadKind.Sig => return set.contains(u32(r.n_types + idx))
-        EngineReadKind.Function => return idx < r.n_sigs && set.contains(u32(r.n_types + idx))
-        EngineReadKind.Constant => return set.contains(u32(r.n_types + r.n_sigs + idx))
+fn (r: ReadScope).read_vertex(kind: EngineReadKind, idx: usize) ?u32 {
+    if idx == usize.MAX {
+        return null
     }
+    match kind {
+        EngineReadKind.Info, EngineReadKind.Decl => {
+            if idx < r.n_types {
+                return u32(idx)
+            }
+        }
+        EngineReadKind.Function => {
+            if idx < r.n_sigs {
+                return u32(r.n_types + idx)
+            }
+        }
+        EngineReadKind.Sig => return u32(r.n_types + idx)
+        EngineReadKind.Constant => return u32(r.n_types + r.n_sigs + idx)
+    }
+    return null
 }
 
 // zig: result_hashes.zig:Scope.fallback
@@ -272,7 +278,11 @@ fn (r: mut ReadScope)->accepts(c: mut Engine, kind: EngineReadKind, idx: usize) 
     }
     let probe: BodyProbe = c.input.audit.keys->subject_probe(r.test_, r.slot)
     r.body->expand(probe.roots, c.input.audit.keys.graph)
-    return r.covers(c.input.audit.keys.common, kind, idx) || try r->constructed(mut c, kind, idx)
+    let v: ?u32 = r.read_vertex(kind, idx)
+    return (
+        (v != null && r.body.contains(c.input.audit.keys.common, v))
+        || try r->constructed(mut c, kind, idx)
+    )
 }
 
 // zig: result_hashes.zig:Scope.constructed

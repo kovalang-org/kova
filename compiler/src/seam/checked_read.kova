@@ -116,6 +116,56 @@ struct Named {
     id: u32,
 }
 
+// Only the body columns are lent to the reader. An invalid row, object or
+// overlay discards the entire suffix before the ordinary walk starts.
+fn (_: CheckedDump).restore_checked(
+    bodies: mut checked::Bodies,
+    bytes: own String,
+) ?checked::BodyId {
+    let f: Fixture!WireError = Fixture.open(own bytes, KSC_MAGIC)
+    if f.error != null {
+        return null
+    }
+    let before: checked::BodyMark = bodies.extent()
+    var r = Reader{ m: checked::Module.new(), .. }
+    r.m.bodies = mem::replace(mut bodies, checked::Bodies.new())
+    let result: checked::BodyId!WireError = r->cached_body(f)
+    bodies.* = own r.m.bodies
+    if result.error != null {
+        bodies->rewind_to(before)
+        return null
+    }
+    return result
+}
+
+fn (r: mut Reader)->cached_body(f: Fixture) checked::BodyId!WireError {
+    if f.section_count() != 1 || try f.rows(0) != 1 {
+        return WireError.BadFixture
+    }
+    r.ids = List<u32>.filled(f.object_count(), NO_ID)
+    r.kinds = List<?ObjectKind>.filled(f.object_count(), null)
+    let b: []u8 = try f.row(0, checker::row_kind("checked.Body"), 0)
+    var c = Cursor{ .. }
+    let id: checked::BodyId = try r->body(f, mut c, b)
+    try c.done(b)
+    try r->drain(f)
+    try r.validate_overlays()
+    return id
+}
+
+fn (r: Reader).validate_overlays() !WireError {
+    for id in r.facts {
+        let checked_: !checked::FactError = (
+            r.m.bodies
+            .fact_rows()
+            .check_overlay(r.m.bodies.fact_rows().facts(id))
+        )
+        if checked_.error != null {
+            return WireError.BadFixture
+        }
+    }
+}
+
 struct Reader {
     m: checked::Module,
     // The store row of each object ordinal, and the kind it was read as.
@@ -204,16 +254,7 @@ pub fn (f: Fixture).read_checked() CheckedImage!WireError {
             try r->drain(f)
         }
     }
-    for id in r.facts {
-        let checked_: !checked::FactError = (
-            r.m.bodies
-            .fact_rows()
-            .check_overlay(r.m.bodies.fact_rows().facts(id))
-        )
-        if checked_.error != null {
-            return WireError.BadFixture
-        }
-    }
+    try r.validate_overlays()
     return CheckedImage{ module: own r.m, passed: own passed }
 }
 
@@ -384,16 +425,7 @@ fn (r: mut Reader)->prefix_function(f: Fixture, stub: []u8, template: []u8) Pref
     }
     try t.done(template)
     try r->drain(f)
-    for id in r.facts {
-        let checked_: !checked::FactError = (
-            r.m.bodies
-            .fact_rows()
-            .check_overlay(r.m.bodies.fact_rows().facts(id))
-        )
-        if checked_.error != null {
-            return WireError.BadFixture
-        }
-    }
+    try r.validate_overlays()
     for k in first..<r.m.bodies.expr_count() {
         let e: checked::Expr = r.m.bodies.expr(checked::ExprId{ index: k })
         match e.kind {
