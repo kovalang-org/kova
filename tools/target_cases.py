@@ -648,7 +648,8 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False):
                 ok &= ran.returncode in (0, 1, 125)
         if probe_words or not filtered:
             with part('probes'):
-                ok &= native_probes(target, native, scope, kova, zig, Path(scratch), probe_words)
+                ok &= native_probes(target, native, scope, kova, zig, Path(scratch), probe_words,
+                                    reference_sha256=identities[Path(kova)][0])
         if not filtered:
             with part('difftest'):
                 ok &= subprocess.run([sys.executable, str(ROOT / 'tools/difftest.py'), kova,
@@ -687,7 +688,7 @@ def in_place_lane(target, page_size):
 IN_PLACE_LANE = in_place_lane(host_target(), os.sysconf('SC_PAGE_SIZE'))
 
 
-def native_probes(target, native, scope, kova, zig, scratch, words=None):
+def native_probes(target, native, scope, kova, zig, scratch, words=None, *, reference_sha256):
     """Run every native probe but those the runner skips on this machine by their headers (`# x86-64-only`, and on
     macOS `# linux-only`), or those whose name starts with one of `words`; print the verdict; whether it passes."""
     timings = scratch / 'probes.tsv'
@@ -695,7 +696,8 @@ def native_probes(target, native, scope, kova, zig, scratch, words=None):
     by_design = {p.name for p in runner.platform_skips(runner.discover(PROBES, None, listing=True))}
     ran = subprocess.run([*scope, sys.executable, str(ROOT / 'tests/probes/run.py'), kova, zig, f'--jobs={CASE_JOBS}',
                           f'--timings={timings}', *([f'--filter={",".join(words)}'] if words else [])],
-                         cwd=ROOT, env=dict(os.environ, KOVA_PROBE_RELEASE=kova))
+                         cwd=ROOT, env=dict(os.environ, KOVA_PROBE_RELEASE=kova,
+                                            KOVA_PROBE_ZIG_SHA256=reference_sha256))
     if not timings.is_file():
         print(f'target probes: {target}: FAIL: the probe runner wrote no timings (exit {ran.returncode})')
         return False

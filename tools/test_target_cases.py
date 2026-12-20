@@ -233,6 +233,7 @@ class NativeProbes(unittest.TestCase):
     def verdict(self, statuses, code=1, target='linux-arm64', machine='aarch64'):
         def run(argv, *, env, **_):
             self.assertEqual(env['KOVA_PROBE_RELEASE'], 'kova')
+            self.assertEqual(env['KOVA_PROBE_ZIG_SHA256'], 'digest')
             timings = Path(next(a for a in argv if a.startswith('--timings='))[len('--timings='):])
             timings.write_text('probe\tstatus\twall_s\tcpu_s\n' + ''.join(f'{n}\t{s}\t1\t1\n' for n, s in statuses.items()))
             # The runner skips what the probes' headers keep from this machine itself: nothing is named here.
@@ -242,7 +243,8 @@ class NativeProbes(unittest.TestCase):
         out = io.StringIO()
         with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp, patch.object(tc.subprocess, 'run', run), \
                 patch.object(platform, 'machine', return_value=machine), patch('sys.stdout', out):
-            return tc.native_probes(target, tc.NATIVE[target], [], 'kova', 'zig', Path(tmp)), out.getvalue()
+            ok = tc.native_probes(target, tc.NATIVE[target], [], 'kova', 'zig', Path(tmp), reference_sha256='digest')
+            return ok, out.getvalue()
 
     def test_an_unknown_failure_or_a_missing_tool_fails_and_a_known_failure_shows(self):
         statuses = {'paired-c-abi': 'passed', 'frame-sharing': 'skipped', 'broken': 'failed', 'old-bug': 'failed'}
@@ -485,6 +487,7 @@ class Native(unittest.TestCase):
         runs = [argv for argv in argvs if '--filter=a' in argv]
         self.assertEqual(len(runs), len(tc.NATIVE['macos-arm64'].passes))
         self.assertEqual(probes.call_args.args[-1], ['p'])
+        self.assertEqual(probes.call_args.kwargs['reference_sha256'], 'digest')
         self.assertFalse([argv for argv in argvs if 'test-units' in argv or any(Path(a).stem == 'difftest' for a in argv)])
 
     def test_a_sampled_run_gives_each_pass_exactly_its_sample_and_runs_the_rest_whole(self):

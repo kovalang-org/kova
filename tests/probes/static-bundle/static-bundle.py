@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Link against the install and an unsealed copy; diagnose damaged link inputs."""
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -16,8 +17,13 @@ binding = kova.parent / 'kova-runtime/std.inputs'
 if binding.is_file():
     shutil.copy2(binding, copy_bin / 'kova-runtime')
 copy_kova = copy_bin / kova.name
-shutil.copyfile(kova, copy_kova)
-copy_kova.chmod(0o700)  # The probe edits the copy even when the install is read-only.
+shutil.copy2(kova, copy_kova)
+# Only the Zig reference built by the target runner has a baked-in compiler ID.
+# Unidentified compilers must pass the executable-digest check.
+reference = False
+if digest := os.environ.get('KOVA_PROBE_ZIG_SHA256'):
+    with copy_kova.open('rb') as binary:
+        reference = hashlib.file_digest(binary, 'sha256').hexdigest() == digest
 package = scratch / 'program'
 package.mkdir()
 source = package / 'program.kova'
@@ -69,17 +75,18 @@ for flags, fault in (((), 'truncated'), (('--internal-checked-heap',), 'missing'
     mtime = closure.stat().st_mtime_ns
     os.utime(closure, ns=(mtime + 60_000_000_000, mtime))
     untouched = closure.stat().st_atime_ns
-    # The self-hosted compiler requires a runtime ID to link and keys closures
-    # by executable digest. The Zig reference uses a baked-in compiler ID.
-    if not flags and 'KOVA_SELFHOST_RUNTIME_ID' in os.environ:
+    if not flags and not reference:
         # An extra byte leaves the ELF runnable but changes the producer.
+        copy_kova.chmod(0o700)
         with copy_kova.open('ab') as f:
             f.write(b'\0')
+        shutil.copymode(kova, copy_kova)
         result = build(copy_kova, *flags)
         assert result.returncode == 0, result
         assert closure.stat().st_atime_ns == untouched, 'hit a foreign runtime closure'
         assert product.read_bytes() == expected
-        shutil.copyfile(kova, copy_kova)
+        copy_kova.unlink()
+        shutil.copy2(kova, copy_kova)
     result = build(copy_kova, *flags)
     assert result.returncode == 0, result
     assert closure.stat().st_atime_ns != untouched, 'expected an exact runtime closure hit'
