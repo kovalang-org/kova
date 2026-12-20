@@ -33,6 +33,26 @@ def sequential(g, jobs, needs, stops):
 
 
 class Verdicts(unittest.TestCase):
+    def test_core_requires_both_roles_and_every_section_once(self):
+        from core_check import SECTIONS
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            native, llvm, log = (root / name for name in ('native', 'llvm', 'log'))
+            native.write_text('native')
+            llvm.write_text('reference')
+            roles = (f'core compilers: native={verdicts.compiler_digest(native)} llvm={verdicts.compiler_digest(llvm)} '
+                     f'clang=/bin/clang assets={root / "kova-runtime"}')
+            sections = [f'core: {name} pass in 1.0s' for name in SECTIONS]
+            summary = f'core: {len(SECTIONS)}/{len(SECTIONS)} sections passed'
+            log.write_text('\n'.join([roles, *sections, summary]))
+            lines = summary_lines(log)
+            self.assertEqual(verdicts.core(lines, native, llvm, '/bin/clang'), [])
+            for bad in ([], lines[1:], lines[:-1], [roles, *sections[1:], summary], [*lines, sections[0]]):
+                self.assertTrue(verdicts.core(bad, native, llvm, '/bin/clang'))
+            self.assertTrue(verdicts.core(lines, llvm, native, '/bin/clang'))
+            self.assertTrue(verdicts.core(lines, native, llvm, '/other/clang'))
+
     def test_release_file_needs_each_declared_test_listed_and_passed_uncached(self):
         package = Path(self.enterContext(TemporaryDirectory()))
         focus = 'format.test.kova'

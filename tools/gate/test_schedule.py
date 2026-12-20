@@ -64,13 +64,16 @@ class Schedule(unittest.TestCase):
                 self.assertEqual(gate.builds.free, builds - 1)
 
     def test_core_reserves_a_slot_per_concurrent_section(self):
-        gate = Gate(self.root, {}, 'a' * 40)
+        gate = Gate(self.root, {'development_groups': ['core']}, 'a' * 40)
+        gate.tools = {'clang': Path('clang')}
         checks = {}
         route_checks(gate, 'kova', checks, {'core'})
-        with patch.object(gate, 'run') as run:
+        with patch.object(gate, 'run') as run, patch('batch.verdicts.core', return_value=[]) as validate:
             run.return_value.errors.return_value = []
             self.assertTrue(checks['core']())
+        validate.assert_called_once_with(run.return_value.summary, gate.candidate, 'kova', gate.tools['clang'])
         lint, check = run.call_args_list
+        self.assertEqual(check.args[2][3:7], [gate.candidate, gate.tmp / 'core', '--llvm-oracle', 'kova'])
         self.assertEqual(lint.kwargs.get('cpus', 1), 1)
         self.assertEqual(check.args[2][-2:], ['--jobs', '3'])
         self.assertEqual(check.kwargs['cpus'], 3)

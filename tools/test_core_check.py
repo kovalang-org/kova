@@ -33,32 +33,94 @@ class Sections(unittest.TestCase):
             for path in spec.paths:
                 self.assertTrue((core_check.ROOT / path).exists(), (name, path))
 
-    def test_cli_selects_sections_and_bounds_worker_count(self):
-        with patch.object(core_check, 'run_sections', return_value=0) as run:
-            self.assertEqual(core_check.main(['kova', 'out', '--sections', 'scalar,text,scalar', '--jobs', '2']), 0)
-            run.assert_called_once_with(Path('kova').resolve(), Path('out').resolve(), ('text', 'scalar'), 2)
+    def pair(self, root):
+        native, llvm = (root / role / 'kova' for role in ('native', 'reference'))
+        for binary in (native, llvm):
+            assets = binary.with_name('kova-runtime')
+            assets.mkdir(parents=True)
+            (assets / 'std-prefix.image').write_text('image')
+            binary.write_text(binary.parent.name)
+        self.enterContext(patch.dict(os.environ, KOVA_SELFHOST_RUNTIME_BIN=str(native.parent)))
+        return core_check.Compilers(native, llvm, verify_lowered=True)
 
-    def test_cli_without_a_filter_selects_every_section(self):
-        with patch.object(core_check, 'run_sections', return_value=0) as run:
-            self.assertEqual(core_check.main(['kova', 'out', '--jobs', '3', '--llvm-oracle', 'zig-kova']), 0)
-            pair = core_check.Compilers(Path('kova').resolve(), Path('zig-kova').resolve())
+    def test_cli_selects_sections_and_bounds_worker_count(self):
+        with (TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()),
+              patch.object(core_check, 'run_sections', return_value=0) as run):
+            pair = self.pair(Path(tmp).resolve())
+            args = [str(pair.native), 'out', '--llvm-oracle', str(pair.llvm)]
+            self.assertEqual(core_check.main([*args, '--sections', 'scalar,text,scalar', '--jobs', '2']), 0)
+            run.assert_called_once_with(pair, Path('out').resolve(), ('text', 'scalar'), 2)
+            run.reset_mock()
+            self.assertEqual(core_check.main([*args, '--jobs', '3']), 0)
             run.assert_called_once_with(pair, Path('out').resolve(), tuple(core_check.SECTIONS), 3)
 
-    def test_reference_only_builds_llvm_images(self):
-        with TemporaryDirectory() as tmp, patch.object(core_check, 'run_kova') as run:
+    def test_cli_requires_independent_compilers_and_assets(self):
+        with TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()), patch.object(core_check, 'run_sections') as run:
+            pair = self.pair(Path(tmp))
+            args = [str(pair.native), 'out']
+            with self.assertRaises(SystemExit):
+                core_check.main(args)
+            alias = pair.llvm.with_name('alias')
+            alias.hardlink_to(pair.native)
+            pair.llvm.write_bytes(pair.native.read_bytes())
+            for other in (alias, pair.llvm):
+                with self.assertRaises(SystemExit):
+                    core_check.main([*args, '--llvm-oracle', str(other)])
+            pair.llvm.write_text('reference')
+            with patch.dict(os.environ, KOVA_SELFHOST_RUNTIME_BIN=str(pair.llvm.parent)), self.assertRaises(SystemExit):
+                core_check.main([*args, '--llvm-oracle', str(pair.llvm)])
+            pair.llvm.with_name('kova-runtime').joinpath('std-prefix.image').write_bytes(b'')
+            with self.assertRaises(SystemExit):
+                core_check.main([*args, '--llvm-oracle', str(pair.llvm)])
+            run.assert_not_called()
+
+    def test_reference_only_builds_fresh_llvm_images(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             root = Path(tmp)
-            pair = core_check.Compilers(Path('native'), Path('reference'))
-            self.assertEqual(os.fspath(pair), 'native')
-            (root / core_check.IR_NAME).write_text('module')
-            for tests, command in ((False, '--internal-llvm'), (True, '--internal-llvm-tests')):
-                core_check.oracle(pair, root, 'program', {'KOVA_INTERNAL_BACKEND_REPORT': 'out'}, tests=tests)
-                self.assertEqual(run.call_args.args[0][:2], [Path('reference'), command])
-                self.assertNotIn('KOVA_INTERNAL_BACKEND_REPORT', run.call_args.kwargs['env'])
+            pair = self.pair(root)
+            ir = root / core_check.IR_NAME
+            env = dict(KOVA_INTERNAL_BACKEND_REPORT='out', KOVA_SELFHOST_RUNTIME_BIN='native',
+                       KOVA_SELFHOST_STD_PREFIX='native', KOVA_INTERNAL_LLVM_CLANG='trap',
+                       XDG_CACHE_HOME='native', ASAN_OPTIONS='detect_stack_use_after_return=1')
+
+            def compile(argv, **kwargs):
+                self.assertFalse(ir.exists())
+                ir.write_text('module')
+                return subprocess.CompletedProcess(argv, 0, b'', b'')
+
+            with patch.object(subprocess, 'run', side_effect=compile) as run:
+                for tests, command in ((False, '--internal-llvm'), (True, '--internal-llvm-tests')):
+                    core_check.oracle(pair, root, 'program', env, tests=tests)
+                    argv, = run.call_args.args
+                    self.assertEqual(argv[:2], [pair.llvm, command])
+                    self.assertNotIn('--internal-verify-lowered', argv)
+                    self.assertEqual(run.call_args.kwargs['env'], dict(
+                        KOVA_INTERNAL_LLVM_IR=ir.name, KOVA_INTERNAL_LLVM_CLANG=core_check.oracle_clang(),
+                        XDG_CACHE_HOME=str(root / 'llvm-cache'), ASAN_OPTIONS=env['ASAN_OPTIONS']))
+            with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'', b'')):
+                with self.assertRaises(AssertionError):  # Last invocation's IR is not evidence.
+                    core_check.oracle(pair, root, 'program', env)
+
+    def test_dispatch_checks_command_and_refusals_even_on_zero_exit(self):
+        pair = core_check.Compilers(Path('native'), Path('reference'), verify_lowered=True)
+        result = subprocess.CompletedProcess([], 0, b'', b'')
+        with patch.object(subprocess, 'run', return_value=result) as run, redirect_stdout(io.StringIO()):
+            for command, llvm in (('build', True), ('--internal-llvm', False)):
+                with self.assertRaisesRegex(ValueError, 'wrong compiler role'):
+                    core_check.invoke([pair, command], cwd='.', llvm=llvm)
+            run.assert_not_called()
+            for command in ('build', 'run', 'test'):
+                core_check.invoke([pair, command, 'program'], cwd='.')
+                self.assertEqual(run.call_args.args[0], [pair.native, command, '--internal-verify-lowered', 'program'])
+            result.stderr = b'package demo\nunported: missing command'
+            for command, llvm in (('test', False), ('--internal-llvm-tests', True)):
+                with self.assertRaisesRegex(AssertionError, 'unported:'):
+                    core_check.invoke([pair, command], cwd='.', llvm=llvm)
 
     def test_cli_rejects_unknown_sections_before_starting(self):
         stderr = io.StringIO()
         with redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
-            core_check.main(['kova', 'out', '--sections', 'unknown'])
+            core_check.main(['kova', 'out', '--llvm-oracle', 'reference', '--sections', 'unknown'])
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("unknown section(s): 'unknown'", stderr.getvalue())
         self.assertIn(', '.join(core_check.SECTIONS), stderr.getvalue())
@@ -143,7 +205,7 @@ class CoreDeadlineTests(unittest.TestCase):
     def test_oracle_deadline_tracks_load_without_retry(self):
         # Stop before the oracle reads an IR file. A timed-out command is still
         # a failure, and must not be run again even if the host was busy.
-        path = Path.cwd()
+        path = Path(self.enterContext(TemporaryDirectory()))
         for base, load, deadline in ((15, 5, 15), (15, 25, 37.5), (60, 25, 150), (180, 25, 300)):
             with (self.subTest(base=base, load=load),
                   patch.object(core_check.os, 'getloadavg', return_value=(load, 0, 0)),

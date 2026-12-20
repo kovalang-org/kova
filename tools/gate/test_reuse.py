@@ -195,9 +195,11 @@ class DryRun(unittest.TestCase):
                         self.assertEqual(t.main([*argv, '--dry-run']), 0)
                     outputs[' '.join(argv)] = out.getvalue().splitlines()
         lines = outputs['full']
-        self.assertIn('  reuse core                reused from main cccccccccccc (2 CPU-s)', lines)
+        self.assertIn('  reuse difftest            reused from main cccccccccccc (2 CPU-s)', lines)
+        # A reference-only core receipt cannot cover the development compiler.
+        self.assertTrue(any(line.startswith('  run   core ') for line in lines))
         self.assertIn('  run   release-build       ReleaseSafe -Dverify-lowered=true kova, case runner', lines)
-        self.assertEqual(lines[-1], '  reused: 11 lanes passed in main cccccccccccc, 22 CPU-s of its run')
+        self.assertEqual(lines[-1], '  reused: 10 lanes passed in main cccccccccccc, 20 CPU-s of its run')
         for argv in ('main', 'full --only core'):
             self.assertFalse([line for line in outputs[argv] if 'reuse' in line], argv)
 

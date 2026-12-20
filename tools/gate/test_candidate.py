@@ -77,6 +77,15 @@ class Candidate(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'expected the candidate'):
                     g.run(lane, 'run', [g.prefix / 'bin/kova', 'check'])
 
+    def test_core_refuses_swapped_roles_before_launch(self):
+        for tier in ('main', 'full'):
+            with self.subTest(tier=tier), TemporaryDirectory() as tmp:
+                g = batch.Gate(Path(tmp), batch.development_roles(tier, 'core'), 'commit')
+                with self.assertRaisesRegex(ValueError, 'expected the candidate'):
+                    g.run('core', 'check', [g.prefix / 'bin/kova', '--llvm-oracle', g.candidate])
+                with self.assertRaisesRegex(ValueError, 'expected the Zig LLVM oracle'):
+                    g.run('core', 'check', ['--llvm-oracle', g.candidate])
+
     def test_single_development_lanes_dispatch_without_reference_installs(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         (root / 'expected.txt').touch()
@@ -248,8 +257,9 @@ class Candidate(unittest.TestCase):
         def capture(lane, label, argv, **kwargs):
             binaries = [arg for arg in argv if isinstance(arg, Path) and arg.name == 'kova']
             if binaries:
-                if lane == 'core' and g.config.get('compiler'):
-                    self.assertEqual(binaries, [g.candidate, g.prefix / 'bin/kova'])
+                if lane == 'core':
+                    if batch.subject(g.config, lane):
+                        self.assertEqual(binaries, [g.candidate, g.prefix / 'bin/kova'])
                     self.assertEqual(argv[argv.index('--llvm-oracle') + 1], binaries.pop())
                 binary, = binaries
                 self.assertEqual(commands.setdefault(lane, binary), binary)
@@ -290,7 +300,7 @@ class Candidate(unittest.TestCase):
         return commands
 
     def test_full_groups_select_expanded_commands_without_switching_siblings(self):
-        groups = {'release-compile', 'bench', 'tls-suites', 'native-accept', 'hand-probes', 'check-cache'}
+        groups = {'core', 'release-compile', 'bench', 'tls-suites', 'native-accept', 'hand-probes', 'check-cache'}
         with TemporaryDirectory() as tmp, patch.object(batch, 'FULL_NATIVE', groups), redirect_stdout(io.StringIO()):
             cfg = dict(batch.development_roles('full', None), tier='full', full=True, base='base',
                        lanes=batch.routing().gate_lanes(None, full=True), heap_filter=['hello'],
@@ -301,7 +311,9 @@ class Candidate(unittest.TestCase):
             for lane, binary in commands.items():
                 candidate = lane.startswith(('bench-', 'tls-', 'native-accept-')) or lane in groups
                 self.assertEqual(binary == g.candidate, candidate, lane)
-                if candidate and lane != 'release-compile':
+                if lane == 'core':
+                    self.assertIn('release-build', g.needs[lane])
+                elif candidate and lane != 'release-compile':
                     self.assertNotIn('release-build', g.needs[lane])
             self.assertIn('threaded-fixture', g.needs['native-probes'])
             self.assertIn('std-pack-build', g.needs['std-pack'])
@@ -309,12 +321,13 @@ class Candidate(unittest.TestCase):
                 roles = batch.development_roles('full', only)
                 self.assertEqual(roles, {'development_groups': [only]})
                 rows = batch.plan(dict(cfg, only=only, **roles), batch.Support(False, False))
-                self.assertEqual({name for name, (run, _) in rows.items() if run}, {only})
+                expected = {only, 'release-build'} if only == 'core' else {only}
+                self.assertEqual({name for name, (run, _) in rows.items() if run}, expected)
             self.assertEqual(batch.development_roles('full', 'cases'), {})
             self.assertEqual(batch.development_roles('main', 'cases'), {'compiler': 'development'})
 
     def test_full_groups_do_not_admit_reference_fixtures_or_external_overrides(self):
-        for lane in ('facts', 'core', 'std-pack', 'native-probes'):
+        for lane in ('facts', 'std-pack', 'native-probes'):
             with patch.object(batch, 'FULL_NATIVE', {lane}), self.assertRaisesRegex(ValueError, 'unsupported'):
                 batch.development_roles('full', lane)
         with TemporaryDirectory() as tmp:

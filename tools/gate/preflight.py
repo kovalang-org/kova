@@ -51,7 +51,7 @@ NATIVE_ONLY = {'cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-
 
 def native_only(config):
     if config.get('development_groups'):
-        return bool(config.get('only')) and development_group(config, config['only'])
+        return bool(config.get('only')) and config['only'] != 'core' and development_group(config, config['only'])
     return (config.get('compiler') == 'development' and not config.get('shard')
             and config.get('only') in NATIVE_ONLY)
 

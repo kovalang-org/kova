@@ -206,7 +206,7 @@ class Setup(unittest.TestCase):
                 zig.assert_called_once()
 
     def test_full_installs_the_seed_for_the_sweep_and_static_bundle_probes(self):
-        for only in ('', 'release-compile', 'native-probes', 'facts-probes', 'cases'):
+        for only in ('', 'core', 'release-compile', 'native-probes', 'facts-probes', 'cases'):
             with (self.subTest(only=only), patch.dict('os.environ', TIER='full', ONLY=only, SHARD='', GREEN='', USER='runner'),
                   patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
                   patch.object(workflow, 'output') as output, patch('subprocess.run'), patch.object(workflow, 'zig') as zig,

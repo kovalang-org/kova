@@ -8,12 +8,15 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import cache
+import hashlib
 import importlib.util
 import itertools
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -89,10 +92,10 @@ def launch(kova, directory, name):
     routes.mkdir()
     env = dict(os.environ, KOVA_INTERNAL_BACKEND_REPORT=str(routes), XDG_CACHE_HOME=str(work / 'cache'))
     try:
-        result = subprocess.run([str(kova), 'build' if artifact else 'test',
-                                 *(['--out-dir=.'] if artifact else []),
-                                 *(['--release'] if tier == 'release' else []), '--internal-checked-heap', str(source_target(copy))],
-                                cwd=work, env=env, capture_output=True, text=True, timeout=60)
+        result = invoke([kova, 'build' if artifact else 'test',
+                         *(['--out-dir=.'] if artifact else []), *(['--release'] if tier == 'release' else []),
+                         '--internal-checked-heap', str(source_target(copy))],
+                        cwd=work, env=env, capture_output=True, text=True, timeout=60)
         reports = list(routes.glob('*.jsonl'))
         image = json.loads(reports[0].read_text()) if len(reports) == 1 else None
         if image is None or image['gaps'] or result.returncode:
@@ -121,6 +124,25 @@ def launch(kova, directory, name):
         return dict(verdict='timed_out', image=None)
 
 
+def invoke(argv, *, llvm=False, **kwargs):
+    pair = argv[0]
+    if isinstance(pair, Compilers):
+        commands = ('--internal-llvm', '--internal-llvm-tests') if llvm else ('build', 'run', 'test')
+        if argv[1] not in commands or kwargs.get('executable'):
+            raise ValueError(f'wrong compiler role for {argv[1]}')
+        flags = ['--internal-verify-lowered'] if pair.verify_lowered and not llvm else []
+        argv = [pair.llvm if llvm else pair.native, argv[1], *flags, *argv[2:]]
+        print(f'core command: {kwargs["cwd"]} {shlex.join(map(str, argv))}', flush=True)
+    result = subprocess.run(argv, **kwargs)
+    if isinstance(pair, Compilers):
+        stderr = result.stderr or ''
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode(errors='replace')
+        if re.search(r'^unported:', stderr, re.M):
+            raise AssertionError(stderr.strip())
+    return result
+
+
 def run_command(argv, *, cwd, timeout, **kwargs):
     # heavy.sh caps affinity but scoped tests still share CPUs and I/O. Keep
     # the quiet-host budget, allowing for oversubscription up to the case wall cap.
@@ -128,11 +150,7 @@ def run_command(argv, *, cwd, timeout, **kwargs):
     cpus = len(os.sched_getaffinity(0))
     deadline = min(300, timeout * max(1, load / cpus))
     try:
-        result = subprocess.run(argv, cwd=cwd, timeout=deadline, **kwargs)
-        if isinstance(argv[0], Compilers) and (result.stderr or b'').startswith(b'unported:'):
-            # Report the refusal before an assertion tries to read a missing artifact.
-            raise AssertionError(result.stderr.decode(errors='replace').strip())
-        return result
+        return invoke(argv, cwd=cwd, timeout=deadline, **kwargs)
     except subprocess.TimeoutExpired as exc:
         exc.add_note(f'cwd: {cwd}; base timeout: {timeout}s; 1-min load: {load:.2f}; allowed CPUs: {cpus}')
         raise
@@ -465,6 +483,7 @@ class Compilers(os.PathLike):
     """A native executable everywhere except the two explicit LLVM probes."""
     native: Path
     llvm: Path
+    verify_lowered: bool = False
 
     def __fspath__(self):
         return str(self.native)
@@ -472,18 +491,28 @@ class Compilers(os.PathLike):
     __str__ = __fspath__
 
 
+@cache
+def oracle_clang():
+    clang = shutil.which('clang')
+    if not clang:
+        raise ValueError('core: clang not found')
+    return str(Path(clang).absolute())
+
+
 def oracle(kova, path, source, env, *, tests=False, flags=(), timeout=60):
     """Only the compiler's probe command can produce/use the LLVM module."""
     path.mkdir(exist_ok=True)
     ir = path / IR_NAME
-    options = dict(env, KOVA_INTERNAL_LLVM_IR=ir.name)
-    options.pop('KOVA_INTERNAL_BACKEND_REPORT', None)
+    ir.unlink(missing_ok=True)
+    # The reference uses its own sibling runtime and std, never the native
+    # compiler's snapshot, cache, report directory or LLVM trap settings.
+    options = {k: v for k, v in env.items() if k != 'KOVA' and not k.startswith('KOVA_')}
+    options.update(KOVA_INTERNAL_LLVM_IR=ir.name, KOVA_INTERNAL_LLVM_CLANG=oracle_clang(),
+                   XDG_CACHE_HOME=str(path / 'llvm-cache'))
     command = '--internal-llvm-tests' if tests else '--internal-llvm'
-    if isinstance(kova, Compilers):
-        kova = kova.llvm
     made = run_kova([kova, command, *flags, str(source)], cwd=path, env=options,
-                       capture_output=True, timeout=timeout)
-    assert ir.is_file() and ir.stat().st_size, (source, made)
+                    llvm=True, capture_output=True, timeout=timeout)
+    assert not ir.is_symlink() and ir.is_file() and ir.stat().st_size, (source, made)
     return made
 
 
@@ -2412,7 +2441,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kova', type=Path)
     parser.add_argument('out', type=Path)
-    parser.add_argument('--llvm-oracle', type=Path, help='reference compiler for the two LLVM probe commands')
+    parser.add_argument('--llvm-oracle', required=True, type=Path, help='reference compiler for the two LLVM probe commands')
     parser.add_argument('--sections', help='comma-separated section names (default: all)')
     parser.add_argument('--jobs', type=int, default=1, help='maximum concurrent sections (default: 1)')
     args = parser.parse_args(argv)
@@ -2421,9 +2450,21 @@ def main(argv=None):
     names = set(args.sections.split(',')) if args.sections is not None else SECTIONS.keys()
     if unknown := names - SECTIONS.keys():
         parser.error(f'unknown section(s): {", ".join(sorted(map(repr, unknown)))}; choose from: {", ".join(SECTIONS)}')
-    kova = args.kova.resolve()
-    if args.llvm_oracle:
-        kova = Compilers(kova, args.llvm_oracle.resolve())
+    kova = Compilers(args.kova.resolve(strict=True), args.llvm_oracle.resolve(strict=True), verify_lowered=True)
+    with kova.native.open('rb') as native, kova.llvm.open('rb') as reference:
+        candidate = hashlib.file_digest(native, 'sha256').hexdigest()
+        oracle = hashlib.file_digest(reference, 'sha256').hexdigest()
+    if kova.native.samefile(kova.llvm) or candidate == oracle:
+        parser.error('native and LLVM compilers must be distinct')
+    assets = kova.llvm.with_name('kova-runtime').resolve(strict=True)
+    native_assets = kova.native.with_name('kova-runtime').resolve()
+    runtime = Path(os.environ.get('KOVA_SELFHOST_RUNTIME_BIN', kova.native.parent)) / 'kova-runtime'
+    if native_assets.exists() and runtime.resolve() != native_assets:
+        parser.error('native runtime does not match the candidate install')
+    image = assets / 'std-prefix.image'
+    if assets == runtime.resolve() or not image.is_file() or not image.stat().st_size:
+        parser.error('expected an independent LLVM runtime and std image')
+    print(f'core compilers: native={candidate} llvm={oracle} clang={oracle_clang()} assets={assets}', flush=True)
     return run_sections(kova, args.out.resolve(), tuple(name for name in SECTIONS if name in names), args.jobs)
 
 

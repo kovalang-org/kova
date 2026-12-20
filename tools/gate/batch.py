@@ -1042,8 +1042,8 @@ CANDIDATE_LANES = {
 DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 
 
-# Full groups whose subject and fixtures can run without a reference install.
-FULL_NATIVE = {'release-compile'}
+# Full groups with a development subject. Core still needs the reference LLVM oracle.
+FULL_NATIVE = {'core', 'release-compile'}
 
 
 def development_roles(tier, only):
@@ -1051,7 +1051,7 @@ def development_roles(tier, only):
     if tier == 'main' and (not only or only in DEVELOPMENT_LANES):
         return {'compiler': 'development'}
     if tier == 'full' and (not only or only in FULL_NATIVE):
-        supported = CANDIDATE_LANES - {*THREADED, *STD_CASES, 'core'}
+        supported = CANDIDATE_LANES - {*THREADED, *STD_CASES}
         if unsupported := FULL_NATIVE - supported:
             raise ValueError(f'unsupported development groups: {sorted(unsupported)}')
         return {'development_groups': [only] if only else sorted(FULL_NATIVE)}
@@ -1164,7 +1164,7 @@ def prerequisites(lane, *, cfg):
     if lane == 'sanitized-runtime' and cfg.get('full') or lane in ORDINARY:
         needed.add('case-classes')
     # Shared containment still uses the installed runner in a mixed full run.
-    if native_only(cfg) or (development_group(cfg, lane) and 'case-containment' not in needed):
+    if native_only(cfg) or (development_group(cfg, lane) and lane != 'core' and 'case-containment' not in needed):
         return needed
     if lane == 'kova-check':
         needed.add('debug-units')
@@ -1953,7 +1953,10 @@ def route_checks(g, kova, checks, runs):
             if jobs > 1:
                 argv.extend(['--jobs', str(jobs)])
             step = g.run(lane, mode, argv, kind=kind, cpus=jobs)
-            if errors := step.errors():
+            errors = step.errors()
+            if not errors and lane == 'core' and mode == 'check':
+                errors = verdicts.core(step.summary, g.candidate, kova, g.tools['clang'])
+            if errors:
                 g.alarm(lane, mode, errors)
                 g.finish(lane, errors)
                 return False
@@ -1962,9 +1965,7 @@ def route_checks(g, kova, checks, runs):
 
     if 'core' in runs:
         # Like native probes, the LLVM scale check needs a slot per worker to meet its wall limit.
-        args = [compiler(g, g.prefix, 'core'), g.tmp / 'core']
-        if subject(g.config, 'core'):
-            args.extend(['--llvm-oracle', kova])
+        args = [compiler(g, g.prefix, 'core'), g.tmp / 'core', '--llvm-oracle', kova]
         checks['core'] = partial(scripts, 'core', [
             ('lint', 'core_lint.py', [], 'test', 1),
             ('check', 'core_check.py', args, 'cases', CASE_JOBS)])
