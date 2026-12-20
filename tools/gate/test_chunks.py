@@ -34,6 +34,16 @@ class Chunks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'duplicate case example'):
             case_paths(root)
 
+    def test_streaming_hash_variants_stage_the_same_sources(self):
+        # Each sanitizer build gets its own case and may run without its sibling.
+        security = Path(__file__).resolve().parents[2] / 'tests/cases/security'
+
+        def sources(case):
+            src = security / case / 'src'
+            return {p.relative_to(src): p.read_bytes() for p in src.rglob('*') if p.is_file()}
+
+        self.assertEqual(sources('crypto_streaming'), sources('crypto_streaming_portable'))
+
     def test_scope_then_exact_chunks(self):
         names = ['tasks', 'simulated_tasks', 'hello', 'err_hello', 'cabi', 'unrelated']
         scope = select(names, ['hello', 'tasks'])
