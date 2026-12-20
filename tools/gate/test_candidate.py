@@ -152,6 +152,35 @@ class Candidate(unittest.TestCase):
 
 
 class CompilerPackage(unittest.TestCase):
+    def facts_inputs(self, g, fault):
+        for case, checked, concrete, rows, actions, edges, transitions in (
+                ('memory/dev_facts_cleanup_agreement', 4, 0, 48, 12, 22, 6),
+                ('concurrency/dev_facts_task_list', 2, 21, 43, 33, 18, 16)):
+            source = g.root / 'tests/cases' / case / 'main.kova'
+            source.parent.mkdir(parents=True)
+            # The fake compiler copies its input to the requested report directory.
+            if concrete and fault == 'omit-specialization':
+                concrete = 20
+            counts = dict(checked=dict(expected=checked, exported=checked, validated=checked, rows=rows, actions=actions),
+                          specialized=dict(expected=concrete, exported=concrete, validated=concrete, rows=0, actions=0))
+            profile = dict(check_cpu_ns=1, obligation_bodies=checked, obligation_edges=edges,
+                           obligation_transitions=transitions)
+            if fault == 'facts-mismatch':
+                counts['checked']['exported'] -= 1
+            if fault == 'facts-profile':
+                profile['obligation_bodies'] += 1
+            if fault == 'facts-empty':
+                profile['obligation_edges'] = 0
+            if fault == 'facts-type':
+                profile['obligation_transitions'] = float(transitions)
+            work = g.tmp / 'compiler-package/facts' / case
+            if fault == 'facts-input':
+                work = g.root
+            report = json.dumps(dict(input=str(work.resolve()), counts=counts, profile=profile))
+            if fault == 'facts-duplicate':
+                report = '{"counts": {}, ' + report[1:]
+            source.write_text(report)
+
     def exercise(self, fault):
         root = Path(self.enterContext(TemporaryDirectory()))
         lane = 'compiler-package'
@@ -166,11 +195,23 @@ class CompilerPackage(unittest.TestCase):
         executable(reference.with_name('cases'), 'runner', 1)
         g.env.update(KOVA_SELFHOST_RUNTIME_BIN=str(reference.parent), KOVA_SELFHOST_RUNTIME_ID='runtime',
                      KOVA_SELFHOST_STD_SOURCE='source', KOVA_SELFHOST_STD_PREFIX='prefix', FAULT=fault)
+        self.facts_inputs(g, fault)
         candidate = batch.compiler(g, g.prefix)
         candidate.parent.mkdir(parents=True)
         candidate.write_text('''#!/bin/sh
 set -eu
 if [ "$1" = --version ]; then echo compiler; exit; fi
+if [ -n "${KOVA_INTERNAL_FACTS_CENSUS:-}" ]; then
+    case "$0" in */candidate/bin/kova) ;; *) exit 2 ;; esac
+    case "$1:$3" in check:*/dev_facts_cleanup_agreement/main.kova|build:*/dev_facts_task_list/main.kova) ;; *) exit 2 ;; esac
+    [ "$2" = --no-cache ]
+    if [ "$FAULT" = facts-refuse ]; then exit 3; fi
+    if [ "$FAULT:$1" = facts-missing:build ]; then exit 0; fi
+    cp "$3" "$KOVA_INTERNAL_FACTS_CENSUS/report.json"
+    if [ "$FAULT" = facts-extra ]; then cp "$3" "$KOVA_INTERNAL_FACTS_CENSUS/extra.json"; fi
+    if [ "$FAULT" = facts-malformed ]; then echo '{' > "$KOVA_INTERNAL_FACTS_CENSUS/report.json"; fi
+    exit 0
+fi
 if [ "$1" = test ]; then
     if [ "$2" = --list ]; then
         echo "package kova_selfhost at $3" >&2
@@ -257,11 +298,19 @@ if fault != 'no-report':
     Path(sys.argv[sys.argv.index('--completed') + 1]).write_text('one\none\n' if fault == 'repeat' else 'one\ntwo\n')
 ''')
         with patch.object(batch.target_cases(), 'DELEGATED', []), redirect_stdout(io.StringIO()):
-            ok = batch.compiler_package(g, candidate)
+            ok = batch.compiler_package(g, reference if fault == 'wrong-compiler' else candidate)
         self.assertEqual(source.read_text(), 'original')
         self.assertEqual(ok, not fault)
         g.verify_compilers()
         return g
+
+    def test_facts_require_both_complete_inventories(self):
+        for fault in ('facts-refuse', 'facts-input', 'facts-missing', 'facts-extra', 'facts-malformed', 'facts-type',
+                      'facts-duplicate', 'facts-empty', 'facts-profile', 'facts-mismatch', 'omit-specialization'):
+            with self.subTest(fault=fault):
+                state, errors = self.exercise(fault).verdicts['compiler-package']
+                self.assertEqual(state, 'FAIL')
+                self.assertIn('exit 3' if fault == 'facts-refuse' else 'invalid facts census', ' '.join(errors))
 
     def test_missing_or_substituted_results_fail_even_with_zero_exit(self):
         for fault, message in [('duplicate', 'second'), ('cached', 'cached'), ('truncated', 'expected one verdict'),
@@ -272,7 +321,7 @@ if fault != 'no-report':
                 self.assertIn(message, ' '.join(errors))
 
     def test_bad_build_or_missing_smoke_receipt_fails_the_lane(self):
-        for fault, message in [('missing', 'invalid product'), ('empty', 'invalid product'),
+        for fault, message in [('wrong-compiler', 'requires the candidate'), ('missing', 'invalid product'), ('empty', 'invalid product'),
                                ('rewrite', 'rewrites'), ('mismatch', 'formatter builds differ'),
                                ('touch', 'rewrites'), ('silent', 'got 0'), ('conflict', 'got 2'),
                                ('floor', 'at least 777'), ('short', 'command ratchet:'),
@@ -297,6 +346,11 @@ if fault != 'no-report':
         self.assertIn('runner: cases sha256=', report)
         self.assertIn('2 tests: 2 passed, 0 failed', (products / 'tests.log').read_text())
         self.assertEqual((products / 'completed.txt').read_text().splitlines(), ['one', 'two'])
+        facts = [json.loads(line) for line in (products / 'facts.jsonl').read_text().splitlines()]
+        self.assertEqual([row['source'] for row in facts], ['tests/cases/memory/dev_facts_cleanup_agreement/main.kova',
+                                                           'tests/cases/concurrency/dev_facts_task_list/main.kova'])
+        digest = hashlib.sha256(batch.compiler(g, g.prefix).read_bytes()).hexdigest()
+        self.assertEqual([row['candidate_sha256'] for row in facts], [digest, digest])
         sums = (products / 'SHA256SUMS').read_text().splitlines()
         self.assertEqual([line.split()[1] for line in sums], ['build/kova', 'build/kova_format', 'rebuild/kova_format'])
         for line in sums:

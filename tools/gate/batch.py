@@ -33,6 +33,7 @@ from extras import BENCHMARKS, benchmark_tiers
 from preflight import EVERY_MACHINE, TIME, TIMEOUT, check_tool_capabilities, required_tools
 import verdicts
 import verify_switch
+import facts_check
 from verdicts import SUMMARY
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
@@ -45,7 +46,8 @@ def driver_digest():
     """The sources of this driver, which plans the lanes, writes their commands and judges their output."""
     digest = hashlib.sha256()
     sources = (SOURCE_ROOT / 'tools/gate').glob('*.py')
-    for path in [SOURCE_ROOT / 'tools/test.py', SOURCE_ROOT / 'tools/bootstrap/seed.py', SOURCE_ROOT / 'tools/kova_output.py',
+    for path in [SOURCE_ROOT / 'tools/test.py', SOURCE_ROOT / 'tools/facts_check.py',
+                 SOURCE_ROOT / 'tools/bootstrap/seed.py', SOURCE_ROOT / 'tools/kova_output.py',
                  *sorted(p for p in sources if not p.name.startswith('test_'))]:
         digest.update(f'{path.relative_to(SOURCE_ROOT)}\0'.encode() + path.read_bytes() + b'\0')
     return digest.hexdigest()
@@ -947,7 +949,7 @@ def plan(cfg, support):
     if cfg.get('compiler'):
         rows['kova-check'] = (True, '`kova check` of every selected case on the candidate')
     if cfg.get('compiler') == 'development':
-        rows['compiler-package'] = (True, 'development bootstrap: build and test compiler/, verify the formatter, command ratchet, check inventories and receipts')
+        rows['compiler-package'] = (True, 'development bootstrap: build and test compiler/, verify candidate facts census, formatter, command ratchet, check inventories and receipts')
     if only := cfg.get('only'):
         needed = prerequisites(only, full=full)
         if only == target_cases().IN_PLACE_LANE:  # a target's machine: its lane, and what every machine runs
@@ -1629,6 +1631,31 @@ def std_case_pass(g, prefix, scope, lane, label):
     return failures
 
 
+def package_facts(g, lane, candidate):
+    if g.compiler_roles.get(candidate) != 'candidate':
+        return ['facts census requires the candidate compiler']
+    receipts = []
+    for case, command, *inventory in facts_check.WITNESSES:
+        path = Path('tests/cases') / case / 'main.kova'
+        work = g.tmp / lane / 'facts' / case
+        reports, env = facts_check.census_env(work, {'XDG_CACHE_HOME': str(work / 'cache')})
+        source = work / path.name
+        shutil.copyfile(g.root / path, source)
+        step = g.run(lane, 'facts-' + work.name, [candidate, command, '--no-cache', source],
+                     cwd=work, env=env, cap='300s')
+        if errors := step.errors():
+            return [f'{case}: {error}' for error in errors]
+        if source.read_bytes() != (g.root / path).read_bytes():
+            return [f'{case}: compiler rewrote facts input']
+        try:
+            report = facts_check.witness_report(reports, source, *inventory)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return [f'{case}: invalid facts census: {error}']
+        receipts.append(dict(candidate_sha256=g.identities[candidate][0], source=str(path), command=command, report=report))
+    g.write_jsonl(g.artifacts / lane / 'facts.jsonl', receipts)
+    return []
+
+
 def compiler_package(g, candidate):
     """The staged compiler builds the package; its new compiler must reproduce the formatter."""
     lane = 'compiler-package'
@@ -1645,6 +1672,9 @@ def compiler_package(g, candidate):
         g.alarm(lane, label, errors)
         g.finish(lane, errors)
         return False
+
+    if errors := package_facts(g, lane, candidate):
+        return fail(g.receipts[lane][-1].label if g.receipts.get(lane) else 'facts', errors)
 
     rebuilt = out / 'build/kova'
     g.compiler_roles[rebuilt] = 'package'

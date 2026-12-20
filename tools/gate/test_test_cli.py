@@ -1829,6 +1829,10 @@ class GatePlan(unittest.TestCase):
             cfg = self.config(lanes=lanes, compiler='development')
             def selected(options):
                 return {name for name, (run, _) in plan(options, support).items() if run}
+            for options in (cfg, dict(cfg, shard='package')):
+                run, reason = plan(options, support)['compiler-package']
+                self.assertTrue(run)
+                self.assertIn('candidate facts census', reason)
             parts = [selected(dict(cfg, shard=shard)) for shard in t.batch.SHARDS]
             self.assertEqual(set.union(*parts), selected(cfg))
             for lane in selected(cfg):

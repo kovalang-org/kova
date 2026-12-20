@@ -16,13 +16,14 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'bench'))
-import build_cost
-from scoreboard_inputs import packages
 from shared_host import SHARED_HOST
 
 
 def inputs(scratch, measurements=False, selected=()):
+    sys.path.insert(0, str(ROOT / 'bench'))
+    import build_cost
+    from scoreboard_inputs import packages
+
     rows = [(name, src, actions) for src, name, actions in packages()
             if not measurements or name in ('sort', 'json')]
     rows += [(name, None, [name]) for name in build_cost.ONLY
@@ -78,10 +79,47 @@ def audit_cases(kova, scratch):
     return [str(kova.with_name('cases')), str(pinned), 'tests/cases', '--jobs=3']
 
 
-def census_env(scratch):
+def census_env(scratch, environ=os.environ):
     reports = scratch / 'reports'
     reports.mkdir(parents=True)
-    return reports, {**os.environ, 'KOVA_INTERNAL_FACTS_CENSUS': str(reports)}
+    return reports, {**environ, 'KOVA_INTERNAL_FACTS_CENSUS': str(reports)}
+
+
+# Independent inventories from the reference checker with the whole image
+# visible. Diagnostic checks discard concrete copies; build retains them,
+# including collect<String> and the list and task helpers it reaches.
+# case, command, checked, specialized, occurrences, actions, edges, transitions
+WITNESSES = (
+    ('memory/dev_facts_cleanup_agreement', 'check', 4, 0, 48, 12, 22, 6),
+    ('concurrency/dev_facts_task_list', 'build', 2, 21, 43, 33, 18, 16),
+)
+
+
+def witness_report(reports, source, checked, specialized, rows, actions, edges, transitions):
+    paths = list(reports.iterdir())
+    if len(paths) != 1 or paths[0].suffix != '.json' or not paths[0].is_file() or paths[0].is_symlink():
+        raise ValueError(f'expected one facts report, got {paths}')
+
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError('duplicate facts field')
+        return fields
+
+    report = json.loads(paths[0].read_text(), object_pairs_hook=unique)
+
+    def counts(n, rows=0, actions=0):
+        return dict(expected=n, exported=n, validated=n, rows=rows, actions=actions)
+
+    cpu = report['profile']['check_cpu_ns']
+    expected = dict(input=str(source.parent.resolve()),
+                    counts=dict(checked=counts(checked, rows, actions), specialized=counts(specialized)),
+                    profile=dict(check_cpu_ns=cpu, obligation_bodies=checked, obligation_edges=edges,
+                                 obligation_transitions=transitions))
+    # JSON distinguishes true, 1 and 1.0; Python equality does not.
+    if type(cpu) is not int or cpu < 0 or json.dumps(report, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError(f'expected facts {expected}, got {report}')
+    return report
 
 
 def census(kova, scratch, filters):
