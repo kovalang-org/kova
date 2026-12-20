@@ -10,7 +10,9 @@ int main(void) {
     _Static_assert(KOVA_CREAD_ABI_VERSION == 1, "reader ABI changed");
     kova_cread_request request = {
         .abi_version = KOVA_CREAD_ABI_VERSION,
-#if defined(__aarch64__)
+#if defined(__APPLE__)
+        .target = SPAN("macos-arm64"),
+#elif defined(__aarch64__)
         .target = SPAN("linux-arm64"),
 #else
         .target = SPAN("linux-x86_64"),

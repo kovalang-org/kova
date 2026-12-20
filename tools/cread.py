@@ -10,6 +10,7 @@ from bootstrap import seed
 HEADER = '5277619042b82f1488ef37b1e6c0823176ccd4647420de8ed222cbb8bccdd04d'
 LOCAL = ('linux-arm64', 'macos-arm64')
 ARCHIVES = {
+    'macos-arm64': '194fdaf5f8aee23f48f59e9b27b3cf81d3a70ed0ceb75270c0b4be41886866f9',
     'linux-arm64': 'a56b35e2870320101e44d9479f74523bd813a75bae67eece9c8f1d8c0f8b9ea4',
     'linux-x86_64': '166a66d29a941458283940fd3a2b031f4db3dc28ce89c876e24eef5e283c7885',
     'linux-x86_64-native': 'e619ceb8c3dc0f94c2f5f154b0814a371dc0ccc9bb3c3bdb11cf9af2c06b5026',
@@ -23,8 +24,9 @@ def verified(root, variant):
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             raise SystemExit(f'C reader: missing or wrong SHA-256 for {path}; restore the pinned header and archive')
     # -lkova_cread prefers a shared library in the same directory.
-    if (directory / 'libkova_cread.so').exists():
-        raise SystemExit(f'C reader: remove libkova_cread.so shadowing the pinned archive in {directory}')
+    for name in ('libkova_cread.so', 'libkova_cread.dylib', 'libkova_cread.tbd'):
+        if (directory / name).exists():
+            raise SystemExit(f'C reader: remove {name} shadowing the pinned archive in {directory}')
     return directory
 
 

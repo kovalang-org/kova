@@ -130,15 +130,15 @@ class NativeBuild(unittest.TestCase):
         self.deterministic = True
 
     def test_arm_release_reader_is_independent_of_seed_and_local_prefix(self):
-        host = 'linux-arm64'
-        reader = self.root / 'vendor/cread' / host
-        cread = release_seed.cread
-        self.assertEqual(cread.reader_dirs(self.root, host, self.builder),
-                         (self.builder / 'include', self.builder / 'lib'))
-        self.assertEqual(cread.release_env(self.root, host), {'CC': f'cc -L{reader}', 'CPATH': str(reader)})
-        metadata = seed_build.inputs(self.root, self.builder, reader_host=host)
-        self.assertEqual(metadata['reader'], seed_build.sources(reader))
-        self.assertNotEqual(metadata['reader'], seed_build.inputs(self.root, self.builder)['reader'])
+        for host in ('linux-arm64', 'macos-arm64'):
+            reader = self.root / 'vendor/cread' / host
+            cread = release_seed.cread
+            self.assertEqual(cread.reader_dirs(self.root, host, self.builder),
+                             (self.builder / 'include', self.builder / 'lib'))
+            self.assertEqual(cread.release_env(self.root, host), {'CC': f'cc -L{reader}', 'CPATH': str(reader)})
+            metadata = seed_build.inputs(self.root, self.builder, reader_host=host)
+            self.assertEqual(metadata['reader'], seed_build.sources(reader))
+            self.assertNotEqual(metadata['reader'], seed_build.inputs(self.root, self.builder)['reader'])
 
     def reference_assets(self, reference):
         # The recording compiler need not supply any Darwin inputs.

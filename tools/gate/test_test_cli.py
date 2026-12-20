@@ -66,7 +66,7 @@ class Routing(unittest.TestCase):
                 self.assertIn('cread-archive', steps(Diff((path,)))[0])
 
     def test_compiler_refuses_missing_mixed_or_shadowed_reader(self):
-        for host in ('linux-x86_64', 'linux-arm64'):
+        for host in ('linux-x86_64', 'linux-arm64', 'macos-arm64'):
             self.check_reader(host)
 
     def check_reader(self, host):
@@ -92,9 +92,12 @@ class Routing(unittest.TestCase):
                 self.assertEqual(inherited['CPATH'], f'{reader}:/other')
                 with self.assertRaisesRegex(SystemExit, 'CC'):
                     t.cread.compiler_env(root, host, root, {'CC': 'cc -L/other'})
-            (reader / 'libkova_cread.so').touch()
-            with self.assertRaisesRegex(SystemExit, 'shadowing'):
-                load()
+            for suffix in ('so', 'dylib', 'tbd'):
+                shadow = reader / f'libkova_cread.{suffix}'
+                shadow.touch()
+                with self.assertRaisesRegex(SystemExit, 'shadowing'):
+                    load()
+                shadow.unlink()
 
     def test_seam_fixture_smoke_tracks_the_fixture_codec_and_checked_rows(self):
         for path in ('src/checked.zig', 'src/seam_wire.zig', 'src/checker/std_prefix_wire.zig',
