@@ -105,3 +105,40 @@ class Selection(unittest.TestCase):
         self.write('src/new_module/read.kova')
         changed = ['compiler/src/input/linux.kova', 'compiler/src/new_module/read.kova']
         self.assertIsNone(routing.receipt_selection(self.root, changed))
+
+
+class CheckPlan(unittest.TestCase):
+    def test_every_ratchet_key_has_a_fixture_action(self):
+        from check_contract import plan
+        import oracle
+
+        cases = {}
+        for key in routing.command_ratchet(oracle.ROOT):
+            cases.setdefault(key[0], set()).add(key)
+        for name, required in cases.items():
+            steps = plan(oracle.CASES / name, required)
+            self.assertEqual({s.key for s in steps if s.obligation == 'equal'},
+                             {('absent', *key) for key in required})
+
+    def test_schedule_uses_original_lines_and_distinct_formatter_copy(self):
+        from check_contract import plan
+
+        case = Path(self.enterContext(TemporaryDirectory())) / 'subject/fmt_edit'
+        case.mkdir(parents=True)
+        (case / 'main.kova').touch()
+        line = "CC='cc -g' check --apply=unused-import src/item"
+        (case / 'tests.txt').write_text(f'# ignored\ndev\n{line}\ncheck\ncheck\n')
+        required = {('subject/fmt_edit', 'check', 'check', 2)}
+        steps = plan(case, required)
+        self.assertEqual([(s.key[3:], s.argv[2:], s.obligation) for s in steps], [
+            ((line, 1), ['--release', '--apply=unused-import', 'src/item'], 'state'),
+            (('check', 1), ['--release', 'main.kova'], 'state'),
+            (('check', 2), ['--release', 'main.kova'], 'equal'),
+            (('default check', 1), ['--release', 'main.kova'], 'health'),
+            (('format check', 1), ['main.kova'], 'health'),
+            (('format check', 2), ['main.kova'], 'health'),
+        ])
+        (case / 'internals.txt').touch()
+        self.assertEqual([s.key[3] for s in plan(case, set())], [line, 'check', 'check', 'format check', 'format check'])
+        with self.assertRaisesRegex(ValueError, 'unscheduled'):
+            plan(case, {('subject/fmt_edit', 'check', 'check', 3)})

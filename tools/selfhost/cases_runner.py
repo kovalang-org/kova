@@ -59,6 +59,8 @@ def actions(path, lane_root=None, *, checks_only=False):
     result = {}
     for action in found:
         argv = json.loads((action / 'argv').read_bytes())
+        if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
+            raise ValueError('expected argv array of strings')
         argv = [os.fsdecode(portable(os.fsencode(arg))) for arg in argv]
         if len(argv) < 2 or argv[0] != '<kova>' or argv[1] not in COMMANDS:
             raise ValueError('not a compiler action')
@@ -124,6 +126,10 @@ def dev_image(argv):
         arg in ('--release', '--sanitize') or arg.startswith(('--sanitize=', '--target=')) for arg in options)
 
 
+def missing_rows(data):
+    return re.fullmatch(rb'receipt unported: zig:[\w./-]+\.zig:[\w.]+\n', data)
+
+
 def evidence(reference, candidate):
     left, right = reference.trace, candidate.trace
     if left is None and right is None:
@@ -148,7 +154,7 @@ def evidence(reference, candidate):
                 return 'unported', 'bytes', 'candidate lacks fragment and checked-body dumps'
             return 'unported', 'rows', 'candidate lacks checked-body dump'
         data = (right / 'bodies.tsv').read_bytes()
-        if re.fullmatch(rb'receipt unported: zig:[\w./-]+\.zig:[\w.]+\n', data):
+        if missing_rows(data):
             return 'unported', 'bytes' if gap else 'rows', data.decode().rstrip()
         if delta := difference(rows, checked_rows(data)):
             return 'differs', 'rows', delta
@@ -163,12 +169,16 @@ def evidence(reference, candidate):
 WARM_ARRAY = ('absent', 'memory/dev_array_init_stack', 'check', 'format check', 2)
 
 
+def warm_array_pin(side):
+    return Path(__file__).with_name(f'dev_array_init_stack.{side}.tsv').read_bytes()
+
+
 def warm_array_rows(reference, candidate):
     for side, action in (('zig', reference), ('kova', candidate)):
         if action.trace is None:
             return 'differs', 'rows', f'{side}: missing trace'
         try:
-            expected = Path(__file__).with_name(f'dev_array_init_stack.{side}.tsv').read_bytes()
+            expected = warm_array_pin(side)
             actual = checked_rows((action.trace / 'bodies.tsv').read_bytes())
         except (OSError, ValueError) as error:
             return 'differs', 'rows', f'{side}: {error}'

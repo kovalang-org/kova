@@ -1,0 +1,201 @@
+"""Read-only expectations for the Linux x86-64, absent-sidecar check projection.
+
+The fixture determines the schedule, the ratchet determines which comparisons
+are mandatory, and reviewed vectors supply results. None comes from the trace.
+"""
+
+from collections import Counter
+from dataclasses import dataclass, field
+import stat
+import sys
+
+import baseline
+import cases_runner as runner
+from compare import difference, first_difference
+import oracle
+import reference_cache
+
+sys.path.append(str(oracle.ROOT / 'tools/gate'))
+import case_files
+from run_cases import lines, variant
+
+
+@dataclass(frozen=True)
+class Step:
+    key: tuple
+    argv: list
+    obligation: str
+
+
+def schedule(case):
+    target = case_files.target(case)
+    dev = case.name.startswith('dev_')
+    for line in lines(case / 'tests.txt'):
+        kind, flags, _, _ = variant(line)
+        if kind == 'check':
+            if not any(not flag.startswith('-') for flag in flags):
+                flags.append(target)
+            yield line, flags if dev else ['--release', *flags]
+    # A fresh copy for the formatter, but the same program TMPDIR and cache.
+    if not dev and not (case / 'internals.txt').is_file():
+        yield 'default check', ['--release', target]
+    if dev or case.name.startswith('fmt_'):
+        yield 'format check', [target]
+        yield 'format check', [target]
+    else:
+        yield 'format probe', ['--internal-format-probe', target]
+
+
+def plan(case, required):
+    """required is this case's subset of command_ratchet, without the lane."""
+    name = f'{case.parent.name}/{case.name}'
+    seen = Counter()
+    pending = set(required)
+    steps = []
+    for label, flags in schedule(case):
+        seen[label] += 1
+        key = (name, 'check', label, seen[label])
+        if key in pending:
+            pending.remove(key)
+            obligation = 'equal'
+        else:
+            obligation = 'state' if pending else 'health'
+        steps.append(Step(('absent', *key), ['<kova>', 'check', *flags], obligation))
+    if pending:
+        raise ValueError(f'unscheduled ratchet keys: {sorted(pending)}')
+    return steps
+
+
+@dataclass(frozen=True)
+class Expectation:
+    label: str
+    occurrence: int
+    rows: bytes
+    exit: bytes = b'0'
+    stdout: bytes = b''
+    stderr: bytes = b''
+    # Absolute delta from the original workspace and empty scratch, not the
+    # previous action. Path = file (including mode), bytes = link target,
+    # int = directory mode, None = removal. Names include workspace/ or scratch/.
+    changes: dict = field(default_factory=dict)
+
+
+def inputs(case, setup, sidecars):
+    """Bind the original fixture, producer manifest and inventory schema, not a candidate install."""
+    oracle.require_local_links(case)
+    return {
+        'fixture': baseline.digest([case.parent.name, case.name, list(reference_cache.tree_inputs(case))]),
+        'setup': baseline.digest([case_files.HOST, oracle.EPOCH, setup]),
+        'sidecars': baseline.digest([oracle.SIDECARS, sidecars]),
+        'schema': baseline.digest(['check-v1', 'checked-bodies-3', 'workspace+scratch-v1',
+                                   list(Step.__annotations__), list(Expectation.__annotations__)]),
+    }
+
+
+def check_entries(root, files, directories):
+    for path in root.iterdir():
+        if not path.is_symlink():
+            if path.name in files and path.is_file():
+                continue
+            if directories(path.name) and path.is_dir():
+                continue
+        raise ValueError(f'unexpected trace entry: {path}')
+
+
+def inventory(root, prefix):
+    for name, value in oracle.inventory(root):
+        if value == 'directory':
+            value = stat.S_IMODE((root / name).stat().st_mode)
+        yield f'{prefix}/{name}', value
+
+
+def expected_files(original, changes):
+    files = original.copy()
+    for name, value in changes.items():
+        if value is None:
+            if name not in files:
+                raise ValueError(f'cannot remove absent input: {name}')
+            del files[name]
+        else:
+            files[name] = value
+    return files
+
+
+def check_rows(step, expected, trace, reference):
+    path = trace / 'bodies.tsv'
+    if runner.checked_rows(expected) != expected:
+        raise ValueError('expected rows include cache observations')
+    warm = step.key == runner.WARM_ARRAY
+    if warm:
+        # No recorder gap here, even if the two implementations converge.
+        if expected != runner.warm_array_pin('zig'):
+            raise ValueError('warm array reference rows changed')
+        if not reference:
+            expected = runner.warm_array_pin('kova')
+    allow_gap = not reference and not warm
+    if allow_gap and not path.exists():
+        return
+    data = path.read_bytes()
+    if allow_gap and runner.missing_rows(data):
+        return
+    if delta := difference(expected, runner.checked_rows(data)):
+        raise ValueError(f'rows: {delta}')
+
+
+def validate(case, required, trace, bindings, expectations, *, setup, sidecars, reference=False,
+             lane_root=None, windows=None):
+    """Check a completed trace. Reference vectors include prerequisite results;
+    candidates owe only the resulting state at those steps, not stream parity.
+    Health-only cases need no result vectors. windows are reference, observed.
+    """
+    if sidecars:
+        raise ValueError('check contract requires absent sidecars')
+    if trace.name != case.name:
+        raise ValueError(f'wrong trace for {case}: {trace}')
+    steps = plan(case, required)
+    if required:
+        actual = inputs(case, setup, sidecars)
+        if bindings != actual:
+            stale = sorted(k for k in bindings.keys() | actual.keys() if bindings.get(k) != actual.get(k))
+            raise ValueError(f'stale check inputs: {stale}')
+    expected_keys = [step.key[3:] for step in steps if step.obligation != 'health']
+    if [(e.label, e.occurrence) for e in expectations] != expected_keys:
+        raise ValueError(f'expected ordered vectors for {expected_keys}')
+    check_entries(trace, {'complete', 'run-eligible'}, str.isdecimal)
+    actions = runner.actions(trace, lane_root, checks_only=True)
+    keys = [step.key[2:] for step in steps]
+    if list(actions) != keys:
+        raise ValueError(f'{case}: ordered checks: expected {keys}, got {list(actions)}')
+    original = dict(inventory(case, 'workspace')) if required else {}
+    failures = []
+    for index, (step, action) in enumerate(zip(steps, actions.values(), strict=True)):
+        try:
+            check_entries(action.trace, {'argv', 'label', 'exit', 'stdout', 'stderr', 'bodies.tsv'},
+                          lambda name: name in ('workspace', 'scratch'))
+            for name in ('workspace', 'scratch'):
+                if not (action.trace / name).is_dir():
+                    raise ValueError(f'missing {name} inventory')
+            if (action.trace / 'label').read_bytes() != step.key[3].encode():
+                raise ValueError('nonliteral fixture label')
+            if step.argv != action.argv:
+                raise ValueError(f'argv: expected {step.argv}, got {action.argv}')
+            if problem := action.skip or runner.check_health(action.fields):
+                raise ValueError(problem)
+            if step.obligation == 'health':
+                continue
+            expected = expectations[index]
+            files = expected_files(original, expected.changes)
+            observed = dict(inventory(action.trace / 'workspace', 'workspace'))
+            observed.update(inventory(action.trace / 'scratch', 'scratch'))
+            if reference or step.obligation == 'equal':
+                files.update(exit=expected.exit, stdout=expected.stdout, stderr=expected.stderr)
+                observed.update(action.fields)
+            key, delta = first_difference(files, observed, windows)
+            if key:
+                raise ValueError(f'{key}: {delta}')
+            if reference or step.obligation == 'equal':
+                check_rows(step, expected.rows, action.trace, reference)
+        except (ValueError, OSError) as error:
+            failures.append(f'{step.key}: {error}')
+    if failures:
+        raise ValueError('\n'.join(failures))

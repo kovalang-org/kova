@@ -11,6 +11,9 @@ from unittest.mock import patch
 
 from cases_runner import (Action, actions, case_rows, check_health, classify, compare_cases, inventory_reader, main,
                           ratchet_failures, sweep, write_reports)
+import check_contract as contract
+import check_vectors as vectors
+import oracle
 import reference_cache
 from routing import command_ratchet
 
@@ -475,6 +478,179 @@ class CasesRunner(unittest.TestCase):
             file.write_text(file.read_text() + file.read_text())
             with self.assertRaisesRegex(ValueError, 'duplicate'):
                 command_ratchet(root)
+
+
+class CheckContract(unittest.TestCase):
+    def prepare(self, name='modules/dev_unused_imports'):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.case = shutil.copytree(oracle.CASES / name, root / 'input' / name)
+        self.trace = root / self.case.name
+        self.keys = {k for k in command_ratchet(oracle.ROOT) if k[0] == name}
+        self.expected = vectors.examples()[name]
+        self.bindings = vectors.BINDINGS | {'fixture': vectors.FIXTURES[name]}
+        # Synthetic traces for mutation tests. Spell the arguments independently
+        # of the planner, including the two identical release invocations.
+        args = {
+            'modules/dev_unused_imports': [['.'], ['--release', '.'], ['.'], ['.']],
+            'modules/check_declarations': [['--release', '.'], ['--release', '.'], ['--internal-format-probe', '.']],
+            'memory/dev_array_init_stack': [['main.kova'], ['main.kova']],
+            'expressions/vector_in_interpolation': [['--release', 'shown.test.kova'],
+                                                    ['--internal-format-probe', 'shown.test.kova']],
+        }
+        for i, (expected, argv) in enumerate(zip(self.expected, args[name], strict=True)):
+            action = self.trace / str(i)
+            shutil.copytree(self.case, action / 'workspace')
+            (action / 'scratch').mkdir()
+            (action / 'argv').write_text(json.dumps(['<kova>', 'check', *argv]))
+            (action / 'label').write_text(expected.label)
+            for field in ('exit', 'stdout', 'stderr'):
+                (action / field).write_bytes(getattr(expected, field))
+            (action / 'bodies.tsv').write_bytes(expected.rows)
+        (self.trace / 'complete').write_text(str(len(self.expected)))
+
+    def validate(self, **options):
+        contract.validate(self.case, self.keys, self.trace, self.bindings, self.expected,
+                          **({'setup': vectors.SOURCE, 'sidecars': []} | options))
+
+    def test_reviewed_vectors_and_warm_exception(self):
+        for name in vectors.FIXTURES:
+            with self.subTest(name=name):
+                self.prepare(name)
+                self.validate(reference=True)
+                if name == 'memory/dev_array_init_stack':
+                    with self.assertRaisesRegex(ValueError, 'rows'):
+                        self.validate()
+                    path = self.trace / '1/bodies.tsv'
+                    path.unlink()
+                    with self.assertRaisesRegex(ValueError, 'bodies.tsv'):
+                        self.validate()
+                    path.write_bytes((vectors.HERE / 'dev_array_init_stack.kova.tsv').read_bytes())
+                    with self.assertRaisesRegex(ValueError, 'rows'):
+                        self.validate(reference=True)
+                self.validate()
+
+    def test_prerequisite_state_not_stream_equality(self):
+        self.prepare('expressions/vector_in_interpolation')
+        (self.trace / '0/stdout').write_bytes(b'not ratcheted')
+        self.validate()
+        with self.assertRaisesRegex(ValueError, 'stdout'):
+            self.validate(reference=True)
+        (self.trace / '0/scratch/leftover').mkdir()
+        with self.assertRaisesRegex(ValueError, 'scratch/leftover'):
+            self.validate()
+        self.keys = set()
+        self.expected = []
+        self.validate()
+        (self.trace / '0/exit').write_bytes(b'3')
+        (self.trace / '0/stderr').write_bytes(b'unported: call at a:1:1\n')
+        with self.assertRaisesRegex(ValueError, 'malformed check refusal'):
+            self.validate()
+
+    def test_only_missing_candidate_rows_can_pass(self):
+        self.prepare()
+        path = self.trace / '3/bodies.tsv'
+        path.unlink()
+        self.validate()
+        with self.assertRaisesRegex(ValueError, 'bodies.tsv'):
+            self.validate(reference=True)
+        path.write_bytes(b'receipt unported: zig:check.zig:call\n')
+        self.validate()
+        (self.trace / '3/stderr').write_bytes(b'\x00')
+        with self.assertRaisesRegex(ValueError, 'stderr'):
+            self.validate()
+        (self.trace / '3/stderr').write_bytes(b'')
+        for data in (b'checked-bodies\t3\n', b'receipt unported: zig:check.zig:call\npartial\n'):
+            path.write_bytes(data)
+            with self.assertRaises(ValueError):
+                self.validate()
+
+    def test_reject_malformed_or_extra_trace_entries(self):
+        self.prepare()
+        action = self.trace / '0'
+        for path in (self.trace / '4', action / 'skip', action / 'redirect'):
+            path.touch()
+            with self.assertRaisesRegex(ValueError, 'unexpected trace entry'):
+                self.validate()
+            path.unlink()
+        rows = action / 'bodies.tsv'
+        rows.unlink()
+        rows.symlink_to(vectors.HERE / 'check_vectors/unused-dev.tsv')
+        with self.assertRaisesRegex(ValueError, 'unexpected trace entry'):
+            self.validate()
+        rows.unlink()
+        (action / 'argv').write_text('{"<kova>": 0, "check": 0, ".": 0}')
+        with self.assertRaisesRegex(ValueError, 'argv array'):
+            self.validate()
+
+    def test_reject_missing_extra_or_reordered_vectors(self):
+        self.prepare()
+        expected = self.expected
+        for self.expected in (expected[:-1], expected + expected[-1:], expected[::-1]):
+            with self.assertRaisesRegex(ValueError, 'ordered vectors'):
+                self.validate()
+
+    def test_order_multiplicity_and_exact_argv(self):
+        self.prepare('modules/check_declarations')
+        first, second = self.trace / '0/label', self.trace / '1/label'
+        first.write_text('default check')
+        second.write_text('check')
+        with self.assertRaisesRegex(ValueError, 'ordered checks'):
+            self.validate()
+        first.write_text('check')
+        with self.assertRaisesRegex(ValueError, 'ordered checks'):
+            self.validate()
+        second.write_text('default check')
+        (self.trace / '1/argv').write_text('["<kova>","check","."]')
+        with self.assertRaisesRegex(ValueError, 'argv'):
+            self.validate()
+        shutil.rmtree(self.trace / '2')
+        (self.trace / 'complete').write_text('2')
+        with self.assertRaisesRegex(ValueError, 'ordered checks'):
+            self.validate()
+
+    def test_stale_inputs(self):
+        self.prepare()
+        with self.assertRaisesRegex(ValueError, 'sidecars'):
+            self.validate(sidecars=['std-prefix.image'])
+        with self.assertRaisesRegex(ValueError, 'setup'):
+            self.validate(setup=vectors.SOURCE | {'runner': 'other'})
+        with patch.dict(self.bindings, schema='other'), self.assertRaisesRegex(ValueError, 'schema'):
+            self.validate()
+        (self.case / 'expected.txt').write_bytes(b'')
+        with self.assertRaisesRegex(ValueError, 'fixture'):
+            self.validate()
+
+    def test_second_edit_mode_link_empty_directory_and_removal(self):
+        from dataclasses import replace
+
+        self.prepare()
+        workspace = self.trace / '3/workspace'
+        file = workspace / 'src/answer.kova'
+        file.write_bytes(b'second rewrite')
+        with self.assertRaisesRegex(ValueError, 'format check.*2.*answer.kova'):
+            self.validate()
+        edited = self.trace.parent / 'edited'
+        shutil.copy2(file, edited)
+        (workspace / 'tests.txt').unlink()
+        (workspace / 'empty').mkdir(mode=0o755)
+        (workspace / 'link').symlink_to('src/answer.kova')
+        self.expected[-1] = replace(self.expected[-1], changes={
+            'workspace/src/answer.kova': edited, 'workspace/tests.txt': None,
+            'workspace/empty': 0o755, 'workspace/link': b'src/answer.kova',
+        })
+        self.validate()
+        file.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, 'mode'):
+            self.validate()
+        file.chmod(0o644)
+        (workspace / 'empty').chmod(0o700)
+        with self.assertRaisesRegex(ValueError, 'workspace/empty'):
+            self.validate()
+        (workspace / 'empty').chmod(0o755)
+        (workspace / 'link').unlink()
+        (workspace / 'link').symlink_to('src/answer.test.kova')
+        with self.assertRaisesRegex(ValueError, 'workspace/link'):
+            self.validate()
 
 
 if __name__ == '__main__':
