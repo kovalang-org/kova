@@ -10,9 +10,7 @@
 # compare with. Without BEFORE (a run by hand), the missing tag alone decides. Any error (the remote
 # or BEFORE unreadable) exits non-zero: it never reads as a release.
 set -eu
-version_of() { sed -n 's/^ *\.version = "\(.*\)",$/\1/p'; }
-version=$(version_of <build.zig.zon)
-[ -n "$version" ] || { echo "version: no .version in build.zig.zon" >&2; exit 1; }
+version=$(python3 tools/release/version.py)
 echo "version=$version"
 
 status=0
@@ -31,6 +29,10 @@ if [ "$before" = 0000000000000000000000000000000000000000 ]; then
     exit 0
 fi
 if [ -n "$before" ]; then
+    case "$before" in
+        *[!0-9a-f]*) echo 'version: expected a commit ID' >&2; exit 1 ;;
+    esac
+    [ "${#before}" -eq 40 ] || { echo 'version: expected a full commit ID' >&2; exit 1; }
     # Fetch BEFORE only if it is missing, as from the release workflow's shallow checkout, and only there
     # with --depth: a --depth fetch in a full clone makes the whole clone shallow.
     if ! git cat-file -e "$before^{commit}" 2>/dev/null; then
@@ -40,8 +42,8 @@ if [ -n "$before" ]; then
             git fetch --quiet origin "$before"
         fi
     fi
-    old=$(git show "$before:build.zig.zon")
-    if [ "$(echo "$old" | version_of)" = "$version" ]; then
+    previous=$(python3 tools/release/version.py "$before")
+    if [ "$previous" = "$version" ]; then
         echo "version: $version unchanged since $before" >&2
         echo release=false
         exit 0

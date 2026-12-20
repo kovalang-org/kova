@@ -39,6 +39,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
 import build_runtime  # noqa: E402
 from macos_target import MACOS_MIN  # noqa: E402
+from release import version  # noqa: E402
 from target_cases import host_target  # noqa: E402
 
 # The Zig target each archive's `kova` is built for. Linux: GNU's C library, dynamically linked, from 2.34
@@ -210,10 +211,12 @@ def main():
     if host not in PLATFORMS or args.platform != host:
         p.error(f'the compiler must run here to build its std packs and image: requested {args.platform}, host {host}')
     args.out.mkdir(parents=True, exist_ok=True)
+    release, commit = version.checkout(ROOT)
     mtime = commit_time()
     with tempfile.TemporaryDirectory(prefix='kova-release-') as scratch:
         prefix = Path(scratch)
         build(host, args.optimize, prefix)
+        version.check_install(prefix, release, commit)
         if host == 'macos-arm64':
             compiler = prefix / 'bin/kova'
             check_macos_link(compiler, native=False)
@@ -223,13 +226,12 @@ def main():
         entries = list(files(host, prefix))
         archive = args.out / f'{top}.tar.gz'
         write(archive, top, entries, mtime)
-        commit = (prefix / 'bin/kova-runtime/commit').read_text().split() or ['(none)']
         installed = sum(path.stat().st_size for _, path in entries)
         runtime = prefix / 'bin/kova-runtime'
         packs = sum(path.stat().st_size for path in runtime.glob('std-*.pack'))
         image = runtime / 'std-prefix.image'
         print(f'{archive.name}: {archive.stat().st_size / 2**20:.1f} MiB, {len(entries)} files, '
-              f'kova {(prefix / "bin/kova").stat().st_size / 2**20:.1f} MiB, commit {" ".join(commit)}; '
+              f'kova {(prefix / "bin/kova").stat().st_size / 2**20:.1f} MiB, commit {commit}; '
               f'installed {installed} bytes including {packs} bytes of std packs and '
               f'{image.stat().st_size if image.is_file() else "no"} bytes of std declarations')
     sums(args.out)
