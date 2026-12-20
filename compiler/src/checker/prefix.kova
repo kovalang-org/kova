@@ -7,10 +7,12 @@
 //! produces the library instead. A row is checked when it is first read; a
 //! row that fails returns `RowError`, so the check can retry from source.
 
+import std
 import kova_selfhost::image
 import kova_selfhost::std_assets
 import kova_selfhost::store
 
+const SIGNATURE_KEY: u64 = 0xd232a37f23ec0e29
 const TYPE_INFO: String = "checker.types.TypeInfo"
 
 // Wyhash of the writer's wire type names for the closed buckets:
@@ -21,16 +23,36 @@ const NAME_BUCKET: u64 = 0xeab47c2083fd35f6
 
 // The frozen prefix over the files of `std` it was written from. Each row is
 // decoded where it is read, its check with it; the type store keeps the
-// type rows it decodes. Nothing writes to it after it is opened.
+// type rows it decodes. Only the record of successful checks changes.
 pub struct Prefix {
     pub source_digest: ?store::Key = null,
     pub pack_stamps: ?std_assets::PackStamps = null,
     pub written_digest: ?store::Key = null,
     header_fingerprints: List<?[16]u8> = List<?[16]u8>.new(),
     image: ?std_assets::PrefixImage = null,
+    // Per section and row, the verified wire key. Zero never grants trust.
+    verified: List<RowChecks> = List<RowChecks>.new(),
     live: List<LivePrefix> = List<LivePrefix>.new(),
     files: StdFiles,
     n_types: u32 = 0,
+}
+
+// A copy of the image gets its own verification state, not a shared lock.
+struct RowChecks implements std::Cleanup, std::Clone {
+    keys: std::Mutex<List<u64>>,
+}
+
+fn RowChecks.new(count: usize) RowChecks {
+    return RowChecks{ keys: std::Mutex<List<u64>>.new(List<u64>.filled(count, 0)) }
+}
+
+fn (_: mut RowChecks)->cleanup() {}
+
+fn (r: RowChecks).clone() RowChecks {
+    let keys: std::Mutex<List<u64>> = r.keys
+    lock keys {
+        return RowChecks.new(keys.len())
+    }
 }
 
 fn le(bytes: []u8, at: usize) usize!RowError {
@@ -75,9 +97,13 @@ pub fn Prefix.open(image: own std_assets::PrefixImage, files: own StdFiles) Pref
     }
     // Every section but the objects is a counted row section.
     for s in std_assets::PREFIX_SECTIONS {
+        let count: usize
         if s != std_assets::PrefixSection.Objects {
-            try row_section(p.section(s))
+            count = try row_section(p.section(s))
+        } else {
+            count = 0
         }
+        p.verified->push(RowChecks.new(count))
     }
     let n_files: usize = p.files.len()
     let signatures: usize = try p.count(std_assets::PrefixSection.Signatures)
@@ -157,8 +183,8 @@ pub fn (p: Prefix).count(s: std_assets::PrefixSection) usize!RowError {
 // Row `i` of section `s`, past its check, which must name `key` when it isn't 0.
 pub fn (p: Prefix).row(s: std_assets::PrefixSection, i: usize, key: u64) []u8!RowError in p {
     let data: []u8 = p.section(s)
-    let n: usize = try p.count(s)
-    if i >= n {
+    let n: usize = try le(data, 0)
+    if i >= n || s == std_assets::PrefixSection.Objects {
         return RowError.Malformed
     }
     let base: usize = 4 + 4 * n
@@ -174,9 +200,15 @@ pub fn (p: Prefix).row(s: std_assets::PrefixSection, i: usize, key: u64) []u8!Ro
     }
     let body: []u8 = data[(start + 8)..<end]
     if key != 0 {
-        var c = In{ at: start, .. }
-        if try c->wide(data) != image::wyhash(key ^ u64(i), body) {
-            return RowError.Malformed
+        let verified: std::Mutex<List<u64>> = p.verified[s.index()].keys
+        lock mut verified {
+            if verified[i] != key {
+                var c = In{ at: start, .. }
+                if try c->wide(data) != image::wyhash(key ^ u64(i), body) {
+                    return RowError.Malformed
+                }
+                verified[i] = key
+            }
         }
     }
     return body
@@ -285,8 +317,7 @@ fn (p: Prefix).attached_slot(owner: u32, name: String) ?u32!RowError {
         return null
     }
     let hash: u64 = image::wyhash(u64(owner), name)
-    let key: u64 = row_kind(ATTACHED_BUCKET)
-    let bucket: []u8 = try p.row(section, usize(hash % u64(n)), key)
+    let bucket: []u8 = try p.row(section, usize(hash % u64(n)), ATTACHED_BUCKET)
     var c = In{ .. }
     var slot: ?u32 = null
     for _ in 0..<try c->count(bucket) {
@@ -307,11 +338,7 @@ fn (p: Prefix).attached_slot(owner: u32, name: String) ?u32!RowError {
 }
 
 fn (p: Prefix).signature_bytes(slot: u32) []u8!RowError in p {
-    return try p.row(
-        std_assets::PrefixSection.Signatures,
-        usize(slot),
-        row_kind("checker.tables.Signature"),
-    )
+    return try p.row(std_assets::PrefixSection.Signatures, usize(slot), SIGNATURE_KEY)
 }
 
 // The parameter the result of installed function `slot` is a view into, as
