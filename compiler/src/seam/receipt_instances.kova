@@ -215,16 +215,88 @@ fn (d: mut CheckedDump)->installed_origin(
     return d.origins.get(slot).clone()
 }
 
+struct HeldCall {
+    order: u32,
+    ids: List<String>,
+}
+
+// Resolve type indices while the body's job still owns them. Keep only the
+// ordering key and symbolic calls until the reach walk selects the body.
+fn (d: mut CheckedDump)->prepare_held(
+    i: usize,
+    types: mut checker::TypeStore,
+    bodies: checked::Bodies,
+    templates: mut checker::StdTemplates,
+    held: HeldTypes,
+    io: std::Io,
+) {
+    if held.gap {
+        d.held_gaps->add(i)
+        return
+    }
+    var calls = List<HeldCall>.new()
+    var open = List<ReceiptDemand>.new()
+    for k in held.slots.items() {
+        let fns: ?checker::TypeFunctions = types.comparison_templates(k)
+        if fns == null {
+            d.held_gaps->add(i)
+            return
+        }
+        let args: []checked::Type = types.row(k).args
+        var names = List<String>.new()
+        for arg in args {
+            let name: ?String = d.lane.receipt_type(types, arg)
+            if name == null {
+                d.held_gaps->add(i)
+                return
+            }
+            names->push(own name)
+        }
+        let start: usize = open.len()
+        for slot in [fns.eq, fns.lt, fns.hash] {
+            if slot != null {
+                open->push(
+                    ReceiptDemand{
+                        slot: slot,
+                        args: List<checked::Type>.from(args),
+                        arguments: receipt_arguments(names),
+                    },
+                )
+            }
+        }
+        calls->push(HeldCall{ order: k, ids: demand_ids(open[start..]) })
+    }
+    let mark: checker::JobMark = types->begin()
+    d->prepare_instances(mut types, bodies, mut templates, own open, io)
+    types->abort(mark)
+    d.held_calls->put(i, own calls)
+}
+
+// zig: checker/generics.zig:instantiateMode
+// After the declared bodies, visit types in table order. Drain each operation
+// before discovering the next, including when a type occurs in several bodies.
+fn (d: mut CheckedDump)->visit_held() {
+    d.pending_held->sort_by(fn(a: HeldCall, b: HeldCall) bool {
+        return a.order < b.order
+    })
+    var pending = List<String>.new()
+    for call in d.pending_held {
+        for id in call.ids {
+            d.lane->enqueue(d.instances, [id.clone()], mut pending)
+            d.lane->drain(d.instances, mut pending)
+        }
+    }
+    d.pending_held->clear()
+}
+
 // zig: checker/generics.zig:Mono.callVia
 fn (d: mut CheckedDump)->prepare_instances(
-    i: usize,
     types: mut checker::TypeStore,
     bodies: checked::Bodies,
     templates: mut checker::StdTemplates,
     demands: own List<ReceiptDemand>,
     io: std::Io,
 ) {
-    d.demands->put(i, demand_ids(demands))
     var open: List<ReceiptDemand> = own demands
     for let demand = open->pop() {
         let id: String = demand.id()
@@ -488,7 +560,7 @@ fn (d: mut CheckedDump)->installed_visit(
     types->abort(mark)
     if data == null {
         d->unported("zig:checker/body_receipt.zig:payload")
-    } else if data.instance || data.demands.len() != 0 || data.held_instance {
+    } else if data.instance || data.demands.len() != 0 || data.held.needed() {
         d->unported("zig:checker/generics.zig:Mono.walkBody")
     } else {
         return ReceiptVisit{

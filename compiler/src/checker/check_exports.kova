@@ -22,6 +22,7 @@ fn check_export_signature(
     types: TypeStore,
     packages: package::Packages,
     names: mut Map<String, ExportSite>,
+    admitted: mut bool,
     diags: mut diag::DiagnosticList,
 ) ?String {
     let src: diag::Source = units[file].src
@@ -29,6 +30,9 @@ fn check_export_signature(
     let testing: bool = is_test_file(src.name) || src.in_std
     let header: bool = !testing && (pkg == null || pkg.exports(src.module))
     let name: String = f.name.text(src)
+    // A recovered signature can still have a C entry. Only name and ABI
+    // checks decide admission, not diagnostics about spelling a C typedef.
+    let before: usize = diags.items.len()
     if !testing {
         report_export_names(f, src, pkg, header, mut diags)
         let scope: String = export_scope(src, pkg)
@@ -46,9 +50,10 @@ fn check_export_signature(
             names->put(own key, ExportSite{ file: file, line: src.line_col(f.name.start).line, .. })
         }
     }
+    var ok: bool = diags.items.len() == before
     let gives_io: bool = sig.takes_io(types)
-    if gives_io {
-        export_io_ok(src, pkg, f, header, mut diags)
+    if gives_io && !export_io_ok(src, pkg, f, header, mut diags) {
+        ok = false
     }
     for i, p in sig.params {
         if gives_io && i + 1 == sig.params.len() {
@@ -61,8 +66,11 @@ fn check_export_signature(
             return unported_c("zig:declarations.zig:signature")
         }
         let kind: ?checked::ExportKind = types.param_kind(units, src, written, p, mut diags)
-        if kind != null && header {
-            types.shown_in_header(
+        if kind == null {
+            ok = false
+        } else if (
+            header
+            && !types.shown_in_header(
                 units,
                 packages,
                 src,
@@ -71,14 +79,32 @@ fn check_export_signature(
                 mut names,
                 mut diags,
             )
+        ) {
+            ok = false
         }
     }
-    types.result_kind(units, src, f, sig, mut diags)
+    if types.result_kind(units, src, f, sig, mut diags) == null {
+        ok = false
+    }
     let ret: ?checked::Type = sig.ret
     let written_ret: ?ast::Name = f.ret
-    if header && ret != null && written_ret != null {
-        types.shown_in_header(units, packages, src, written_ret.start, ret, mut names, mut diags)
+    if (
+        header
+        && ret != null
+        && written_ret != null
+        && !types.shown_in_header(
+            units,
+            packages,
+            src,
+            written_ret.start,
+            ret,
+            mut names,
+            mut diags,
+        )
+    ) {
+        ok = false
     }
+    admitted.* = ok
     return null
 }
 
@@ -242,13 +268,13 @@ fn (types: TypeStore).shown_in_header(
     t: checked::Type,
     names: mut Map<String, ExportSite>,
     diags: mut diag::DiagnosticList,
-) {
+) bool {
     let i: ?u32 = t.base().named_index()
     if i != null && (types.callback_handle(t) || types.export_struct(t)) {
-        if (
-            types.header_name(units, packages, src, at, i, mut names, mut diags)
-            && types.row(i).exported
-        ) {
+        if !types.header_name(units, packages, src, at, i, mut names, mut diags) {
+            return false
+        }
+        if types.row(i).exported {
             let file: ?u32 = types.row(i).src.declaration_unit()
             if file != null {
                 types.nested_names(
@@ -262,6 +288,7 @@ fn (types: TypeStore).shown_in_header(
             }
         }
     }
+    return true
 }
 
 // zig: src/checker/exports.zig:headerName

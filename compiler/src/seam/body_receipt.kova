@@ -574,7 +574,9 @@ pub struct CheckedDump implements checker::MarkVisitor {
     pub world: ?checker::WorldOptions = null,
     pub audit: Containment = NO_AUDIT,
     gap: ?String = null,
-    held_instances: Set<usize> = Set<usize>.new(),
+    held_gaps: Set<usize> = Set<usize>.new(),
+    held_calls: Map<usize, List<HeldCall>> = Map<usize, List<HeldCall>>.new(),
+    pending_held: List<HeldCall> = List<HeldCall>.new(),
     rejected: Set<u32> = Set<u32>.new(),
     first_slot: u32 = 0,
     prior: usize = 0,
@@ -908,8 +910,9 @@ pub fn (d: mut CheckedDump)->publish_body(
         d->note_containment(i, "not-sampled")
     }
     let startup: ?checked::Type = input.startup_format()
-    if input.result != null && needs_instance(input.types, input.result, startup != null) {
-        d.held_instances->add(i)
+    var held = HeldTypes{ .. }
+    if input.result != null {
+        held->collect(input.types, input.result, startup != null)
     }
     var edges = List<u32>.from(calls)
     match outcome {
@@ -946,9 +949,7 @@ pub fn (d: mut CheckedDump)->publish_body(
             // Implicit calls such as overloaded operators need not appear
             // in the workspace's list of explicit calls.
             edges->append(data.direct[0..])
-            if data.held_instance {
-                d.held_instances->add(i)
-            }
+            held->merge(data.held)
             if data.instance {
                 d->unported("zig:checker/generics.zig:instantiateMode")
                 return
@@ -1025,7 +1026,8 @@ pub fn (d: mut CheckedDump)->publish_body(
             if input.type_parameters.len() == 0 {
                 if data.demands.len() != 0 {
                     let mark: checker::JobMark = input.types->begin()
-                    d->prepare_instances(i, mut input.types, b, mut templates, own data.demands, io)
+                    d.demands->put(i, demand_ids(data.demands))
+                    d->prepare_instances(mut input.types, b, mut templates, own data.demands, io)
                     input.types->abort(mark)
                 }
                 d.resolutions->put(i, own data.resolution)
@@ -1036,9 +1038,7 @@ pub fn (d: mut CheckedDump)->publish_body(
             // zig: checker.zig:paramLocals
             if !input.fact_key.test_ {
                 for param in input.params {
-                    if needs_instance(input.types, param, false) {
-                        d.held_instances->add(i)
-                    }
+                    held->collect(input.types, param, false)
                     let text: ?String = d.lane.receipt_type(input.types, param)
                     if text == null {
                         d->unported("zig:checker/body_identity.zig:writeType")
@@ -1069,6 +1069,9 @@ pub fn (d: mut CheckedDump)->publish_body(
             d.lane.rows->put(key.clone(), own row)
         }
     }
+    if input.type_parameters.len() == 0 && held.needed() {
+        d->prepare_held(i, mut input.types, b, mut templates, held, io)
+    }
     if input.fact_key.test_ {
         d.roots->append(edges[0..])
     } else {
@@ -1095,9 +1098,15 @@ fn (d: mut CheckedDump)->finish(i: usize, specialized: bool, reached: bool) {
         d->unported("zig:checker/body_receipt.zig:Resolution.witness")
         return
     }
-    if (reached || d.every) && d.held_instances.contains(i) {
-        d->unported("zig:checker/generics.zig:instantiateMode")
-        return
+    if reached || d.every {
+        if d.held_gaps.contains(i) || (specialized && reached && d.held_calls.contains(i)) {
+            d->unported("zig:checker/generics.zig:instantiateMode")
+            return
+        }
+        let calls: ?List<HeldCall> = d.held_calls->remove(i)
+        if calls != null {
+            d.pending_held->append(own calls)
+        }
     }
     let key: String = d.lane.keys[i].clone()
     var pending = List<String>.new()
@@ -1153,9 +1162,25 @@ fn (d: mut CheckedDump)->finish(i: usize, specialized: bool, reached: bool) {
 // zig: checker/generics.zig:Mono.holdAll
 // A return type is held even when parsing left the body empty. Follow its
 // fields to the concrete operations instantiated for equality, order and hash.
-fn needs_instance(types: checker::TypeStore, result: checked::Type, startup: bool) bool {
+struct HeldTypes {
+    gap: bool = false,
+    slots: Set<u32> = Set<u32>.new(),
+}
+
+fn (held: HeldTypes).needed() bool {
+    return held.gap || held.slots.len() != 0
+}
+
+fn (held: mut HeldTypes)->merge(other: HeldTypes) {
+    held.gap = held.gap || other.gap
+    for k in other.slots.items() {
+        held.slots->add(k)
+    }
+}
+
+fn (held: mut HeldTypes)->collect(types: checker::TypeStore, result: checked::Type, startup: bool) {
     if !result.base().is_union() && result.base().named_index() == null {
-        return false
+        return
     }
     var open = List<checked::Type>.new()
     var seen = Set<u32>.new()
@@ -1180,16 +1205,20 @@ fn needs_instance(types: checker::TypeStore, result: checked::Type, startup: boo
         let decl: checker::TypeRow = types.row(row.decl(i))
         // A custom formatter can demand methods outside the written call graph.
         if startup && decl.formats_itself() {
-            return true
+            held.gap = true
+            return
         }
         if decl.drops {
             match decl.src {
-                checker::SourceRef.Std => return true
+                checker::SourceRef.Std => {
+                    held.gap = true
+                    return
+                }
                 _ => {}
             }
         }
         if row.is_instance(i) && (decl.std_ifaces & 7) != 0 {
-            return true
+            held.slots->add(i)
         }
         open->append(row.args[0..])
         for field in row.fields {
@@ -1203,7 +1232,6 @@ fn needs_instance(types: checker::TypeStore, result: checked::Type, startup: boo
             }
         }
     }
-    return false
 }
 
 fn (d: mut CheckedDump)->unported(reason: own String) {
@@ -1277,11 +1305,15 @@ fn (d: mut CheckedDump)->instantiate(specialized: bool) {
         let i: usize = d.lane.tests[j]
         d->finish(i, specialized, true)
     }
+    d->visit_held()
     for j in 0..<d.lane.functions.len() {
         if !d.reached.contains(d.first_slot + u32(j)) {
             let i: usize = d.lane.functions[j]
             d->finish(i, specialized, false)
         }
+    }
+    if d.every {
+        d->visit_held()
     }
     for visit in d.marked {
         d.lane->publish_loaded(visit.key, visit.fields.clone())
