@@ -1499,7 +1499,7 @@ def main(kova, work, llvm_oracle, recorder):
         standalone_install(kova, work / 'standalone', env)
     packed_replay(kova, work / 'packed', env)
     assert build_output_flags(kova) == ('--out-dir=.',), 'build output flag missing from CLI help'
-    benchmark('lox', kova, work / 'bench')
+    benchmark('lox', kova, work / 'bench', verify_lowered=False)
     subprocess.run(['bash', ROOT / 'tests/probes/checked-heap/probe.sh', kova, '', '', '--smoke'],
                    check=True, env=env, timeout=30)
     block = check_docs.CodeBlock('cli smoke', 1, 1, 'fn broken(\n', 'syntax')

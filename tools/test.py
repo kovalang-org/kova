@@ -251,7 +251,7 @@ ROUTES = (
     Route('doc lookup and search', r'(?s)(?:compiler/src/doc_(?:api|command|search|topics)(?:\.test)?\.kova|'
           r'src/(?:api|doc_index_gen|driver/doc(?:_search|_topics)?)\.zig'
           r'|docs/[^/]*\.md|lib/std/.*\.kova)\Z', case_globs=('*/*/docs.txt', '*/*/expected-doc.txt')),
-    Route('CLI output contract', KOVA_CLI + '|' + CLI_OUTPUT + r'|tools/(?:kova_output|cli_smoke)\.py$',
+    Route('CLI output contract', KOVA_CLI + '|' + CLI_OUTPUT + r'|tools/(?:kova_output|cli_smoke|gate/extras)\.py$',
           fast=frozenset({'cli-smoke'})),
     Route('build outputs', r'compiler/src/(?:build_outputs|library_outputs|output_products)|'
           r'src/driver/(?:build_outputs|library)\.zig$', gate=frozenset({'native-probes'})),

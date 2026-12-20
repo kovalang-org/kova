@@ -720,7 +720,7 @@ class Fast(unittest.TestCase):
     def test_cli_output_routes_one_smoke_not_the_heavy_lanes(self):
         for path in ('src/main.zig', 'src/diag.zig', 'src/native/report.zig',
                      'src/driver/test_replay.zig', 'src/driver/build_outputs.zig', 'src/driver/route.zig',
-                     'tools/kova_output.py'):
+                     'tools/kova_output.py', 'tools/gate/extras.py'):
             with self.subTest(path=path):
                 planned, _ = steps(Diff((path,)))
                 self.assertEqual(planned['cli-smoke'].after, ('build',))
