@@ -27,14 +27,15 @@ class NativeBuild(unittest.TestCase):
         self.index = self.builder / seed.MUSL / 'runtime-dev.idx'
         self.index.write_bytes(b'KOVARIX\x03' + bytes(32))
         manifest = self.builder / 'manifest.json'
+        host = {'os': 'Linux', 'arch': 'x86_64'}
         manifest.write_text(json.dumps(dict(files=seed.inventory(self.builder), runtime_id='00' * 32,
-                                            tools={}, host={})))
+                                            tools={}, host=host)))
         self.store = self.root / 'store'
         self.enterContext(patch.multiple(seed_build, PIN=seed.digest(manifest), STORE=self.store))
         self.enterContext(patch.object(seed_build, 'location', return_value=self.builder))
         self.enterContext(patch.object(seed_build.baseline, 'tool_files', return_value='sdk'))
         self.enterContext(patch.object(seed, 'tools', return_value={}))
-        self.enterContext(patch.object(seed, 'host', return_value={}))
+        self.enterContext(patch.object(seed, 'host', return_value=host))
         self.enterContext(patch.object(verify_switch, 'SHARED_HOST', False))
         self.enterContext(patch.object(verify_switch, 'run', self.run_command))
         (self.root / 'ld').symlink_to('/bin/sh')

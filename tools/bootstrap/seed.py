@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture a verified Linux development install; run it without the original build tree."""
+"""Capture a Linux x86-64 proof or run a native development seed without its build tree."""
 import argparse
 from functools import cache
 import hashlib
@@ -18,6 +18,7 @@ import tempfile
 
 ASSETS = Path('bin/kova-runtime')
 MUSL = ASSETS / 'x86_64-linux-musl'
+RUNTIMES = {'x86_64': MUSL, 'aarch64': ASSETS / 'aarch64-linux-musl', 'arm64': ASSETS / 'aarch64-macos'}
 STASH = Path('vendor/kstash/linux-x86_64')
 SYSTEM = {'PATH': '/usr/bin', 'LC_ALL': 'C'}
 
@@ -33,7 +34,9 @@ def digest(path):
 
 def host():
     system = platform.system(), platform.machine()
-    require(system == ('Linux', 'x86_64'), f'unsupported seed host: {system}')
+    if system == ('Darwin', 'arm64'):
+        return {'os': system[0], 'arch': system[1], 'macos': platform.mac_ver()[0]}
+    require(system in (('Linux', 'x86_64'), ('Linux', 'aarch64')), f'unsupported seed host: {system}')
     libc = os.confstr('CS_GNU_LIBC_VERSION')
     require(libc and libc.startswith('glibc ') and tuple(map(int, libc.split()[1].split('.'))) >= (2, 38),
             f'seed requires glibc >= 2.38, found {libc}')
@@ -59,11 +62,17 @@ def linker(search=SYSTEM['PATH']):
     return None
 
 
-def tools():
-    names = ['cc', 'as']
-    if shutil.which('ld.lld', path=SYSTEM['PATH']):
-        names.append('ld.lld')
-    return {name: subprocess.check_output([name, '--version'], env=SYSTEM, text=True).splitlines()[0]
+def tools(*, system_ld=False):
+    if sys.platform == 'darwin':
+        names = ['cc', 'ld']
+    else:
+        names = ['cc', 'as']
+        if system_ld:
+            names.append('ld')
+        elif shutil.which('ld.lld', path=SYSTEM['PATH']):
+            names.append('ld.lld')
+    return {name: subprocess.check_output([name, '-v' if name == 'ld' else '--version'], env=SYSTEM,
+                                          stderr=subprocess.STDOUT, text=True).splitlines()[0]
             for name in names}
 
 
@@ -78,9 +87,9 @@ def inventory(root):
     return files
 
 
-def runtime_id(root):
+def runtime_id(root, arch='x86_64'):
     # The static linker falls back to reading archives when even one input is newer.
-    directory = root / MUSL
+    directory = root / RUNTIMES[arch]
     inputs = [p for p in directory.iterdir() if p.suffix in ('.a', '.o')]
     for index in directory.glob('*.idx'):
         stamp = index.stat()
@@ -126,6 +135,7 @@ def reader(source):
 def capture(proof, root):
     # Trust the supplied verification run, not any paths recorded in it (including
     # dev/bin/kova-runtime, an absolute link which can outlive its destination).
+    require(host()['arch'] == 'x86_64', 'capture requires a Linux x86-64 proof')
     receipt = (proof / 'compiler.txt').read_text().strip()
     match = re.fullmatch(r'compiler: .+ sha256=([0-9a-f]{64}) source=([0-9a-f]{40})', receipt)
     require(match, 'invalid compiler.txt')
@@ -183,8 +193,8 @@ def verify(root, pin):
     require(not path.is_symlink() and digest(path) == pin, 'seed manifest digest mismatch')
     manifest = json.loads(path.read_text())
     require(host() == manifest['host'], f"wrong seed host: expected {manifest['host']}")
-    installed = tools()
     expected_tools = manifest['tools'].copy()
+    installed = tools(system_ld='ld' in expected_tools)
     if 'ld.lld' not in installed:
         expected_tools.pop('ld.lld', None)
     require(installed == expected_tools, f"wrong system tools: expected {manifest['tools']}")
@@ -192,20 +202,26 @@ def verify(root, pin):
     expected = manifest['files']
     for name in files.keys() | expected.keys():
         require(files.get(name) == expected.get(name), f'missing, unexpected or changed seed file: {name}')
-    require(runtime_id(root) == manifest['runtime_id'], 'runtime identity mismatch')
+    require(runtime_id(root, manifest['host']['arch']) == manifest['runtime_id'], 'runtime identity mismatch')
     return manifest
 
 
 def environment(root, pin, work):
     root = root.resolve(strict=True)
     manifest = verify(root, pin)
-    # GCC looks for ld on PATH. Never depend on a pre-existing user linker shim.
-    if ld := linker():
-        (work / 'ld').symlink_to(ld)
+    # Reproduce seeds that explicitly pin system ld. Otherwise use the usual
+    # Linux development linker; GCC looks for ld on PATH.
+    system = SYSTEM.copy()
+    pinned_ld = 'ld' in manifest['tools'] and not os.environ.get('KOVA_TOOL_LINKER_DIR')
+    if manifest['host']['os'] == 'Linux' and not pinned_ld:
+        if ld := linker():
+            (work / 'ld').symlink_to(ld)
+    if manifest['host']['arch'] != 'x86_64':
+        system['ZERO_AR_DATE'] = '1'
     kit = root / 'kit'
     # CC splits on spaces. Use the temporary directory even if the seed path contains spaces.
     (work / 'kit').symlink_to(kit)
-    return dict(SYSTEM, PATH=f'{work}:/usr/bin', HOME=str(work), TMPDIR=str(work),
+    return dict(system, PATH=f'{work}:/usr/bin', HOME=str(work), TMPDIR=str(work),
                 CC=f'cc -L{work}/kit/lib -L{work}/kit/kstash', CPATH=f'{kit}/include:{kit}/kstash',
                 LIBRARY_PATH=f'{kit}/lib:{kit}/kstash',
                 KOVA=str(root / 'bin/kova'), KOVA_SELFHOST_RUNTIME_BIN=str(root / 'bin'),

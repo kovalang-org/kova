@@ -42,7 +42,7 @@ class Seed(unittest.TestCase):
             for name in ['docs/cli.md', 'lib/std/kova.toml', 'lib/runtime/a',
                          str(seed.STASH / 'kstash.h'), str(seed.STASH / 'libkstash.a')]:
                 tar.addfile(tarfile.TarInfo(name))
-        self.enterContext(patch.object(seed, 'host', return_value={'arch': 'x86_64'}))
+        self.enterContext(patch.object(seed, 'host', return_value={'os': 'Linux', 'arch': 'x86_64'}))
         self.enterContext(patch.object(seed, 'tools', return_value={}))
         original = base / 'original'
         with patch.object(seed.subprocess, 'check_output', side_effect=['b' * 40, data.getvalue()]):
@@ -107,6 +107,29 @@ class Seed(unittest.TestCase):
         path.chmod(0o444)
         with self.assertRaisesRegex(ValueError, 'std-written.pack'):
             self.launch()
+
+    def test_arm64_runtime_and_linker(self):
+        path = self.root / 'manifest.json'
+        manifest = json.loads(path.read_text())
+        directory = self.root / seed.MUSL
+        for system, arch, runtime, ld in [('Darwin', 'arm64', 'aarch64-macos', 'ld'),
+                                          ('Linux', 'aarch64', 'aarch64-linux-musl', 'ld'),
+                                          ('Linux', 'aarch64', 'aarch64-linux-musl', 'ld.lld')]:
+            directory = directory.rename(self.root / seed.ASSETS / runtime)
+            manifest.update(host={'os': system, 'arch': arch}, tools={ld: 'version'}, files=seed.inventory(self.root))
+            path.unlink()
+            path.write_text(json.dumps(manifest))
+            self.pin = seed.digest(path)
+            with (patch.object(seed, 'host', return_value=manifest['host']),
+                  patch.object(seed, 'tools', return_value=manifest['tools']) as tools,
+                  patch.dict(os.environ, KOVA_TOOL_LINKER_DIR=''),
+                  patch.object(seed, 'linker', return_value=Path('/usr/bin/ld.lld')),
+                  tempfile.TemporaryDirectory() as work):
+                env = seed.environment(self.root, self.pin, Path(work))
+                tools.assert_called_once_with(system_ld=ld == 'ld')
+                self.assertEqual((Path(work) / 'ld').is_symlink(), ld == 'ld.lld')
+                self.assertEqual(env['ZERO_AR_DATE'], '1')
+                self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '00' * 32)
 
     def test_wrong_host(self):
         with patch.object(seed, 'host', return_value={'arch': 'aarch64'}), self.assertRaisesRegex(ValueError, 'host'):
