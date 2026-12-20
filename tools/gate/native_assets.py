@@ -120,32 +120,44 @@ def headers():
     return Path(resource.strip()) / 'include'
 
 
-def install(root, prefix, binary, metadata, seed_env, queue, environment):
+def asset_stamp(root, metadata):
+    # The host SDK fingerprint and the seed's location constrain local reuse,
+    # but neither a checkout path nor inode numbers belong in installed data.
+    sources = {name: metadata[name] for name in ('compiler', 'reader', 'seed', 'recipe')}
+    return baseline.digest(dict(c=c_inputs(root, metadata['toolchain']['linker']), sources=sources,
+                                 writer=runtime.digest(root / runtime.WRITER),
+                                 pack_roots=runtime.digest(root / 'src/std_demand.txt')))
+
+
+def install(root, prefix, binary, metadata, seed_env, queue, environment, *, cold=False):
     sdk = metadata['toolchain']['tools']
     linker = metadata['toolchain']['linker']
 
     def inputs():
-        # The host SDK fingerprint and the seed's location constrain local reuse,
-        # but neither a checkout path nor inode numbers belong in installed data.
-        sources = {name: metadata[name] for name in ('compiler', 'reader', 'seed', 'recipe')}
-        stamp = baseline.digest(dict(c=c_inputs(root, linker), sources=sources,
-                                     writer=runtime.digest(root / runtime.WRITER),
-                                     pack_roots=runtime.digest(root / 'src/std_demand.txt')))
+        stamp = asset_stamp(root, metadata)
         return dict(stamp=stamp, builder=baseline.digest(metadata), std_writer=runtime.digest(binary))
 
     def build(dest, record):
         subprocess.run([*queue, '/usr/bin/env', '-i', *(f'{k}={v}' for k, v in seed_env.items()),
-                        sys.executable, '-B', __file__, dest, record['stamp'], binary, sdk, linker],
+                        sys.executable, '-B', __file__, dest, record['stamp'], binary, sdk, linker,
+                        *(['--cold'] if cold else [])],
                        cwd=root, env=environment, check=True)
         builder = Path(metadata['path'])
         seed_build.seed.verify(builder, metadata['seed'])
         if seed_build.inputs(root, builder, metadata['mode'], metadata['seed']) != metadata:
             raise ValueError('compiler inputs changed while generating assets')
 
-    cached('compiler-assets', root, prefix, inputs, build)
+    if cold:
+        prefix.mkdir()
+        record = inputs()
+        build(prefix, record)
+        if inputs() != record:
+            raise ValueError('compiler asset inputs changed during build')
+    else:
+        cached('compiler-assets', root, prefix, inputs, build)
 
 
-def produce(dest, stamp, binary, sdk, linker):
+def produce(dest, stamp, binary, sdk, linker, mode=None):
     root = Path.cwd()
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         work = Path(tmp)
@@ -158,7 +170,10 @@ def produce(dest, stamp, binary, sdk, linker):
                 if path.suffix in ('.a', '.o'):
                     shared_build.seal(path)
 
-        cached('compiler-c', root, dest, lambda: dict(c=c_inputs(root, linker), sdk=sdk), compile_c)
+        if mode == '--cold':
+            compile_c(dest, None)
+        else:
+            cached('compiler-c', root, dest, lambda: dict(c=c_inputs(root, linker), sdk=sdk), compile_c)
         # Only the index writer builds against the seed kit. A checks today's std
         # without a prefix, packs, or a runtime directory beside its executable.
         runtime.write_index(work, os.environ['KOVA'], dest / 'bin', stamp, full=True)

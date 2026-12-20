@@ -309,8 +309,10 @@ def main():
     export.add_argument('proof', type=Path)
     export.add_argument('seed', type=Path)
     release = commands.add_parser('capture-release', help='build and check a native release seed from Git')
-    release.add_argument('source', help='full Git commit ID')
-    release.add_argument('proof', type=Path, help='new output directory, including seed/')
+    shadow = commands.add_parser('shadow-release', help='check a release build from the public Linux x86-64 seed')
+    for command in (release, shadow):
+        command.add_argument('source', help='full Git commit ID')
+        command.add_argument('proof', type=Path, help='new output directory')
     deps = commands.add_parser('deps', help='fetch and verify the compiler Git dependency')
     run = commands.add_parser('run')
     for command in (deps, run):
@@ -318,11 +320,12 @@ def main():
         command.add_argument('sha256')
     run.add_argument('args', nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if args.command == 'capture-release':
+    if args.command in ('capture-release', 'shadow-release'):
         tools_dir = Path(__file__).resolve().parents[1]
         sys.path[:0] = [str(tools_dir), str(tools_dir / 'gate')]
         from bootstrap import release_seed
-        print(release_seed.capture(args.source, args.proof.resolve()))
+        action = release_seed.capture if args.command == 'capture-release' else release_seed.shadow
+        print(action(args.source, args.proof.resolve()))
         return 0
     if args.command == 'capture':
         print(capture(args.proof, args.seed))

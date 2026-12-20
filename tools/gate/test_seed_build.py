@@ -20,6 +20,20 @@ from bootstrap import release_seed, seed
 
 
 class ReleaseBuild(unittest.TestCase):
+    def test_linked_id_requires_one_filled_slot_bound_to_the_binary(self):
+        binary = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'kova'
+        tag = b'Kova:compiler:v1Kova:content-id:'
+        empty = tag + bytes(64) + b'code'
+        identity = hashlib.sha256(b'Kova linked compiler v1' + empty).digest()
+        valid = tag + identity * 2 + b'code'
+        binary.write_bytes(valid)
+        self.assertEqual(release_seed.linked_id(binary), identity.hex())
+        for invalid in (b'code', empty, valid[:-1], tag + identity + bytes(32) + b'code',
+                        valid.ljust(4096, b'\0') + valid):
+            binary.write_bytes(invalid)
+            with self.assertRaisesRegex(ValueError, 'compiler ID'):
+                release_seed.linked_id(binary)
+
     def test_successful_exit_does_not_prove_all_tests_ran(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
@@ -52,7 +66,9 @@ class ReleaseBuild(unittest.TestCase):
             self.assertEqual(command, 'kova_format' if name.endswith('-format') else 'kova')
             product = root / name
             mode = 'release ' if release and command != mismatch else 'dev '
-            if release and mismatch == 'old ' + command:
+            if name == 'A' and mismatch == 'dev A':
+                mode = 'dev '
+            if release and mismatch == 'old ' + ('A' if name == 'A' else command):
                 mode = 'old dev '
             product.write_text('changed' if name == mismatch else mode + command)
             return product
@@ -65,6 +81,8 @@ class ReleaseBuild(unittest.TestCase):
                                 ('candidate-development', 'development compiler mismatch'),
                                 ('bridge-format', 'development formatter mismatch'),
                                 ('candidate-format', 'development formatter mismatch'),
+                                ('old A', 'release A matches development bridge'),
+                                ('dev A', 'release A matches development compiler'),
                                 ('old kova', 'release product matches development bridge'),
                                 ('old kova_format', 'release formatter matches development formatter'),
                                 ('kova', 'release compiler matches development compiler'),
@@ -372,6 +390,27 @@ class NativeBuild(unittest.TestCase):
         self.assertNotEqual(rebuilt['builder'], changed['builder'])
         self.input.write_text('original')
         self.assertEqual(rebuilt, inputs())
+
+    def test_cold_install_skips_reuse_and_rechecks_asset_inputs(self):
+        writer = self.root / native_assets.runtime.WRITER
+        writer.parent.mkdir()
+        writer.write_text('index writer')
+        hints = self.root / 'src/std_demand.txt'
+        hints.parent.mkdir(exist_ok=True)
+        hints.write_text('roots')
+        binary = self.root / 'kova'
+        binary.write_text('bridge')
+        metadata = seed_build.inputs(self.root, self.builder)
+
+        def build(argv, **kwargs):
+            self.assertEqual(argv[-1], '--cold')
+            hints.write_text('changed')
+
+        with (patch.object(native_assets, 'c_inputs', return_value='c'),
+              patch.object(native_assets, 'cached', side_effect=AssertionError('unexpected reuse')),
+              patch.object(subprocess, 'run', build),
+              self.assertRaisesRegex(ValueError, 'asset inputs changed')):
+            native_assets.install(self.root, self.root / 'prefix', binary, metadata, {}, [], {}, cold=True)
 
     def test_successful_writer_must_produce_both_pack_forms(self):
         def produce(args, *, env, check):

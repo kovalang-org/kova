@@ -117,6 +117,16 @@ cmp "$out/kova" "$seed/bin/kova"
 
 `launcher` is the saved `seed.py`. Use Python 3.12 or newer. Each invocation checks the pin, files, host and tools, then runs only the seed compiler with a fresh home, cache and temporary linker path. It requires the matching system SDK and `/usr/bin/{cc,as,ld.lld}`. The compiler's package manifest drives the development build. The seed's standard library and runtime are inputs to that compiler, **not** an install for a new compiler built from changed sources.
 
+### Checking a release build without packing a seed (Linux x86-64)
+
+Provision the [public seed and compiler Git dependency](#relocatable-development-seed-linux-x86-64) first. From the checkout, choose a new output directory outside it. Queue the whole command with `tools/heavy.sh build --` on a shared development host.
+
+```sh
+env -u KOVA_TOOL_LINKER_DIR python3 -I -S tools/bootstrap/seed.py shadow-release "$(git rev-parse HEAD)" "$out"
+```
+
+This offline build uses the committed sources, not local edits. It follows the bridge and compiler/formatter comparisons below, bypasses both runtime and compiler caches, and verifies the linked compiler IDs. The final line is the SHA-256 of `release.json`, which records the inputs, drivers, products, options and generated asset digests. `C/kova` and `reference/bin/kova-runtime` are separate build outputs, not a relocatable install. This command does not run the seed qualification package tests, pack a seed or build a distribution archive.
+
 ### Checking a release builder (Linux x86-64)
 
 Run from the repository with the currently pinned seed installed. Use a full landed commit ID and a new output directory outside the checkout. On a shared development host queue the whole command with `tools/heavy.sh build --`.
