@@ -251,7 +251,9 @@ class Fast(unittest.TestCase):
         self.assertEqual(planned['compiler-build'].after, ('release-build',))
         self.assertEqual(planned['compiler-tests'].after, ('compiler-build',))
         self.assertEqual(planned['selfhost'].after, ('compiler-build',))
-        self.assertIn('--formatter', planned['selfhost'].argv)
+        argv = planned['selfhost'].argv
+        self.assertTrue(argv[2].endswith('/tools/selfhost/formatter_smoke.py'))
+        self.assertEqual(argv[3::2], ['--formatter', '--scratch'])
         harness, _ = steps(Diff(('tools/selfhost/oracle.py',)), only='selfhost')
         self.assertIn('selfhost-units', harness)
         self.assertNotIn('compiler-tests', harness)
@@ -371,7 +373,8 @@ class Fast(unittest.TestCase):
         parser = Diff(('compiler/src/parser/expr.kova',))
         planned, _ = steps(parser, development=True)
         self.assertIn('selfhost', planned)
-        self.assertEqual(planned['compiler-build'].after, ('release-build',))
+        self.assertTrue({'build', 'release-build'}.isdisjoint(planned))
+        self.assertEqual(planned['compiler-build'].after, ())
         focused, _ = steps(parser, only='compiler-tests', development=True)
         self.assertEqual(set(focused), {'compiler-build', 'compiler-tests'})
 
@@ -1648,7 +1651,7 @@ class FastSelection(FastCheckout):
         self.enterContext(patch.dict('os.environ', KOVA_TOOL_LINKER_DIR='/test/linker'))
         package = {'compiler-build', 'compiler-tests'}
         for path, extra, dev in (
-            ('checker/engine_moves.kova', [], []), ('parser/new.kova', ['selfhost', 'release-build'], []),
+            ('checker/engine_moves.kova', [], []), ('parser/new.kova', ['selfhost'], []),
             ('mir/allocate.kova', ['build', 'core'], ['core']), ('target/target.kova', [], []),
             ('native_link.kova', ['build', 'core', 'cli-smoke'], ['core', 'cli-smoke']),
             ('check_report.kova', ['build', 'core', 'cli-smoke'], ['core', 'cli-smoke']),
@@ -1670,7 +1673,7 @@ class FastSelection(FastCheckout):
         (self.root / 'compiler/src/parser/expr.kova').unlink()
         (self.root / 'compiler/src/add.kova').rename(self.root / 'compiler/src/init.kova')
         self.write('tests/cases/programs/example/main.kova')
-        dry = self.check_run(package | {'build', 'cases', 'check', 'checked-heap', 'linux-arm64', 'selfhost', 'release-build'},
+        dry = self.check_run(package | {'build', 'cases', 'check', 'checked-heap', 'linux-arm64', 'selfhost'},
                              ['compiler-build', 'compiler-tests', 'cases', 'check', 'checked-heap', 'linux-arm64'])
         self.assertEqual(self.commands['compiler-tests'][-3:], ['src', 'src/parser', '--no-cache'])
         self.assertIn('package initialization', dry)

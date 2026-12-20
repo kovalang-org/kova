@@ -20,10 +20,13 @@ One store lock protects the fixed input paths and prevents eviction while a comp
 
 ## Compare two installs directly
 
-Build and install `kova` and the case runner with `zig build install cases-runner`. The paths may name the same install: the harness runs copies from different paths. The `fast` smoke builds the formatter in `compiler/` in a disposable development copy, compares it with the Zig front end, and runs the package tests when `compiler/` changes.
+Build and install `kova` and the case runner with `zig build install cases-runner`. The paths may name the same install: the harness runs copies from different paths. The `fast` smoke builds the formatter in `compiler/` in a disposable development copy, checks it against [fixed examples](formatter_smoke.py), and runs the package tests when `compiler/` changes.
 
 ```sh
-# Small front-end check through the working-tree tests
+# Standalone examples, without a compiler install or case runner
+python3 -B tools/selfhost/formatter_smoke.py --formatter PATH_TO_KOVA_FORMAT
+
+# Build the formatter and check the same examples
 python3 tools/test.py fast --only selfhost
 
 # Full case corpus and scoreboard packages on x86-64 Linux

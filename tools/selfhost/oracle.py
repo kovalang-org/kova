@@ -16,6 +16,7 @@ import time
 import baseline
 from compare import Report, ROW_READERS, Skip, asan_report, has_fragments
 import frontend
+from formatter_smoke import SMOKE
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ROOT / 'tests/cases'
@@ -26,13 +27,6 @@ STD_PROBE = Path('bench/startup/hello/kova/src/main.kova')
 COLD = {'serde_json': 'tests/cases/encoding/serde_json', 'anonymous': 'tests/cases/generics/anonymous',
         'frontend': 'bench/frontend/kova', 'lox': 'bench/lox/kova'}
 SIDECARS = ('std-prefix.image', 'std-hosted.pack', 'std-written.pack')
-SMOKE = (
-    b'fn main() {}\n',
-    b'  fn  main() { }\n',
-    b'fn main( {\n',
-    b'fn main() { missing() }\n',
-    b'import c\n\nfn main() { c::foo() }\n',
-)
 EPOCH = '946684800'
 # The capture worker inherits the store lease and passes it to its commands.
 CAPTURE_FDS = ()

@@ -178,7 +178,7 @@ ROUTES = (
     Route('receipt driver', r'compiler/tests/([^/]+)/'),
     Route('compiler receipts', r'tools/selfhost/(?:(?:test_receipts|receipts|routing|seam_fixtures)\.py|seam_smoke\.kova)$',
           fast=frozenset({'compiler-receipts'})),
-    # The formatter against the Zig one: what it reads (lexer, parser, syntax tree, doc comments) and the command.
+    # Standalone formatter examples: what it reads (lexer, parser, syntax tree, doc comments) and the command.
     Route('compiler comparison', r'(?:tools/selfhost/|compiler/(?:src/(?:lexer|parser|ast|doc)|cmd/kova_format)/)',
           fast=frozenset({'selfhost'})),
     Route('self-host tools', r'tools/selfhost/', python=('tools/selfhost',)),
@@ -352,7 +352,7 @@ LANE_PATHS = {
     'c-table-parity': rf'(?:{BUILD_CODE}|tools/selfhost/c_table_parity\.py$|src/c_table_fixture\.zig$)',
     'python-tests': r'(?:tools/.*\.py$|bench/test_.*\.py$|tests/probes/test_.*\.py$)',
     'kova-check': RUNNER_CODE,
-    'compiler-package': r'tools/(?:gate/batch|test|selfhost/oracle)\.py$',
+    'compiler-package': r'tools/(?:gate/batch|test|selfhost/(?:oracle|formatter_smoke|frontend|compare))\.py$',
     'check-cache': RUNNER_CODE,
     'fragment-cache': RUNNER_CODE,
     'std-pack-build': BUILD_CODE,
@@ -848,7 +848,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     compare = only == 'selfhost' or (only is None and 'selfhost' in extra)
     package_tests = only == 'compiler-tests' or (only in (None, 'selfhost') and 'compiler-tests' in extra)
     kova_steps = package_tests or compare or receipts or auto_candidate
-    reference = kova_steps and (not dev or compare or receipts or auto_candidate)
+    reference = kova_steps and (not dev or receipts or auto_candidate)
     release = reference and not any(shared_build.is_input(path) for path in changed.paths)
     needs_build = needs_build or (wants_ratchet and not (auto_candidate and release))
     c_table = 'c-table-parity' in extra or only == 'c-table-parity'
@@ -929,7 +929,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                 after=('compiler-build',), env=tool_env, validate=lambda _: rewritten(ROOT / 'compiler', package))
         if compare:
             add('selfhost', extra.get('selfhost', '--only=selfhost'),
-                [sys.executable, '-B', str(ROOT / 'tools/selfhost/oracle.py'), binary, binary, '--smoke',
+                [sys.executable, '-B', str(ROOT / 'tools/selfhost/formatter_smoke.py'),
                  '--formatter', str(output / 'kova_format'), '--scratch', str(scratch)], after=('compiler-build',))
         if receipts:
             if release and only == 'compiler-receipts' and not receipt_drivers:

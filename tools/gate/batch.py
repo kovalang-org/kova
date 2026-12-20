@@ -1701,8 +1701,8 @@ def compiler_package(g, candidate):
     formatter = out / 'build/kova_format'
     if products[formatter] != products[out / 'rebuild/kova_format']:
         return fail('rebuild', ['formatter builds differ; see SHA256SUMS'])
-    step = g.run(lane, 'smoke', [sys.executable, '-B', g.root / 'tools/selfhost/oracle.py', reference, reference,
-                                 '--smoke', '--formatter', formatter, '--scratch', g.tmp], suite_cap=True)
+    step = g.run(lane, 'smoke', [sys.executable, '-B', g.root / 'tools/selfhost/formatter_smoke.py',
+                                 '--formatter', formatter, '--scratch', g.tmp], suite_cap=True)
     errors = step.errors()
     # The malformed sample has no untidy or second pass.
     if error := verdicts.require(step.summary, 'front-end: 13 compared, 0 different, 0 unmatched, 2 skipped',

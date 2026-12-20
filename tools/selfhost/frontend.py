@@ -92,7 +92,7 @@ def observe(run, workspace, entries, formatter=None):
         for i, path in zip(inputs, paths):
             done = run(SOURCE, cwd=path.parent, program=formatter)
             results[i] = {'exit': done.returncode, 'diagnostics': done.stderr,
-                          'source': done.stdout if done.returncode == 0 else inputs[i]}
+                          'source': done.stdout if done.returncode == 0 else path.read_bytes()}
             if done.returncode != 0 and done.stdout:
                 results[i]['unexpected stdout'] = done.stdout
         return results

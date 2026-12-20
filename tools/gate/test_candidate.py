@@ -251,14 +251,14 @@ chmod +x "$out/kova_format"
 if [ "$FAULT" = empty ]; then : > "$out/kova_format"; fi
 ''')
         candidate.chmod(0o755)
-        oracle = root / 'tools/selfhost/oracle.py'
-        oracle.parent.mkdir(parents=True)
+        smoke = root / 'tools/selfhost/formatter_smoke.py'
+        smoke.parent.mkdir(parents=True)
         case = root / 'tests/cases/subject/example'
         case.mkdir(parents=True)
         (case / 'expected.txt').touch()
-        oracle.with_name('cases-ratchet.tsv').write_text(''.join(
+        smoke.with_name('cases-ratchet.tsv').write_text(''.join(
             f'subject/example\tcheck\tprobe\t{i + 1}\n' for i in range(776 if fault == 'floor' else 777)))
-        oracle.with_name('cases_runner.py').write_text("""
+        smoke.with_name('cases_runner.py').write_text("""
 import os, sys
 from pathlib import Path
 assert sys.argv[1].endswith('/reference/bin/kova')
@@ -280,14 +280,19 @@ if fault == 'crash':
     print('FAIL example: check crashed')
     sys.exit(1)
 """)
-        oracle.write_text('import os\nif os.environ["FAULT"] != "silent":\n'
-                          '    print("front-end: 13 compared, 0 different, 0 unmatched, 2 skipped")\n'
-                          'if os.environ["FAULT"] == "conflict": print("front-end: 1 different")\n')
+        smoke.write_text('import os, sys\n'
+                         'assert sys.argv[1::2] == ["--formatter", "--scratch"]\n'
+                         'assert sys.argv[2].endswith("/compiler-package/build/kova_format")\n'
+                         'if os.environ["FAULT"] == "extra-skip":\n'
+                         '    print("front-end: 12 compared, 0 different, 0 unmatched, 3 skipped")\n'
+                         'elif os.environ["FAULT"] != "silent":\n'
+                         '    print("front-end: 13 compared, 0 different, 0 unmatched, 2 skipped")\n'
+                         'if os.environ["FAULT"] == "conflict": print("front-end: 1 different")\n')
         for name, spec in [('one', ''), ('two', ''), ('elsewhere', 'host = "other"')]:
             declaration = root / 'compiler/tests' / name / 'receipt.toml'
             declaration.parent.mkdir(parents=True)
             declaration.write_text(spec)
-        oracle.with_name('receipts.py').write_text(r'''
+        smoke.with_name('receipts.py').write_text(r'''
 import os, sys
 from pathlib import Path
 assert sys.argv[1] == os.environ['KOVA_SELFHOST_RUNTIME_BIN'] + '/kova'
@@ -324,7 +329,7 @@ if fault != 'no-report':
         for fault, message in [('wrong-compiler', 'requires the candidate'), ('missing', 'invalid product'), ('empty', 'invalid product'),
                                ('rewrite', 'rewrites'), ('mismatch', 'formatter builds differ'),
                                ('touch', 'rewrites'), ('silent', 'got 0'), ('conflict', 'got 2'),
-                               ('floor', 'at least 777'), ('short', 'command ratchet:'),
+                               ('extra-skip', '13 compared'), ('floor', 'at least 777'), ('short', 'command ratchet:'),
                                ('inventory', 'check inventory:'), ('skip', 'check inventory:'), ('crash', 'exit 1')]:
             with self.subTest(fault=fault):
                 state, errors = self.exercise(fault).verdicts['compiler-package']
@@ -335,7 +340,7 @@ if fault != 'no-report':
         from workflow import keep
         g = self.exercise('')
         lane = 'compiler-package'
-        self.assertEqual([line.split()[1] for line in g.compilers[lane]], ['candidate', 'package', 'zig-reference', 'cases'])
+        self.assertEqual([line.split()[1] for line in g.compilers[lane]], ['candidate', 'package', 'cases', 'zig-reference'])
         g.report()
         artifact = g.directory / 'report'
         self.assertEqual(keep(g.directory, artifact), [])
