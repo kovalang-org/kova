@@ -260,7 +260,7 @@ fn (t: CheckTarget).discover(
     }
     var read: ?Read = null
     if roots != null {
-        read = try read_selected(dir, local.files, local, roots, mut layout, t.internals, io)
+        read = try prepare_selected(dir, local, roots, mut layout, t.internals, io)
     }
     if (
         local.manifest != null
@@ -281,7 +281,17 @@ fn (t: CheckTarget).discover(
             }
         }
         if read != null && read.needs_deps && roots != null {
-            read = try read_selected(dir, local.files, local, roots, mut layout, t.internals, io)
+            read = try read_selected_with(
+                dir,
+                local.files,
+                local,
+                roots,
+                mut layout,
+                t.internals,
+                SourceInputs{ .. },
+                own read,
+                io,
+            )
         }
     }
     if scope != null {
@@ -757,7 +767,7 @@ fn (input: CheckInput).attempt(
 ) CheckAttempt!checker::RowError {
     let read: Read!std::IoError
     var layout: package::Layout = input.layout.clone() ?? package::Layout.new()
-    if prepared != null {
+    if prepared != null && !prepared.needs_deps {
         read = own prepared
     } else if input.roots != null {
         read = read_selected_with(
@@ -768,6 +778,7 @@ fn (input: CheckInput).attempt(
             mut layout,
             input.internals,
             input.inputs,
+            own prepared ?? Read{ .. },
             io,
         )
     } else {
@@ -788,6 +799,7 @@ fn (input: CheckInput).attempt(
         return check_refusal(input.dir, "zig:driver/test_selection.zig:parseProjected")
     }
     var sources: List<diag::Source> = own read.sources
+    var lexed: List<lexer::Lexed> = own read.lexed
     for i in 0..<sources.len() {
         sources[i].source_index = i
         // zig: driver/package_io.zig:readUnit
@@ -800,6 +812,7 @@ fn (input: CheckInput).attempt(
     var declared = parser::Habits.new()
     let parsed: List<checker::Unit>!parser::Error = checker::read_units_declared(
         mut sources,
+        mut lexed,
         checker::Reading{ identifiers: input.audit.full(), .. },
         mut declared,
         mut reports,
@@ -827,7 +840,7 @@ fn (input: CheckInput).attempt(
     var rewrites = List<SourceRewrite>.new()
     var formatter = parser::FormatWorkspace.new()
     formatter.identifiers = input.audit.full()
-    for u in mut units {
+    for i, u in mut units {
         if (
             input.skip_format
             || !declared.is_empty()
@@ -836,8 +849,7 @@ fn (input: CheckInput).attempt(
         ) {
             continue
         }
-        var lexed: lexer::Lexed = lexer::tokenize(u.src.text)
-        let formatted: parser::Outcome = formatter->checked(mut u.src, u.file, mut lexed, io)
+        let formatted: parser::Outcome = formatter->checked(mut u.src, u.file, mut lexed[i], io)
         match formatted {
             parser::Outcome.Unchanged => {}
             parser::Outcome.Changed => {
@@ -855,6 +867,7 @@ fn (input: CheckInput).attempt(
                     )
                     // Only text and its dependent spans change; package metadata
                     // still belongs to the selected unit.
+                    lexed[i] = own formatted.lexed
                     var updated: diag::Source = own formatted.src
                     updated.module = u.src.module.clone()
                     updated.root = u.src.root
@@ -883,14 +896,11 @@ fn (input: CheckInput).attempt(
     // diagnostics, imports and declarations to a focused test build.
     let selection: ?CheckedTestSelection = input.selected_tests()
     if selection != null {
-        for u in mut units {
+        for i, u in mut units {
             if !target::is_test(u.src.name) {
                 continue
             }
-            var selected: ?List<lexer::Token> = selection.project(
-                u.src,
-                lexer::tokenize(u.src.text).tokens,
-            )
+            var selected: ?List<lexer::Token> = selection.project(u.src, lexed[i].tokens)
             if selected == null {
                 continue
             }
@@ -926,6 +936,7 @@ fn (input: CheckInput).attempt(
         }
         project_tests(mut units, selection)
     }
+    checker::retain_code(mut units, own lexed)
     if input.release {
         for u in units {
             for at in u.file.debug_prints {

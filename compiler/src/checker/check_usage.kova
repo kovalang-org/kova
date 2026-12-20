@@ -138,8 +138,13 @@ fn (scope: FileScope).decl_modules(u: Unit, modules: Modules, used: mut Set<u32>
 
 // The body checker still uses code tokens for body references. Do not
 // reinterpret declaration paths here: a declaration uses the first segment.
-fn body_imports(text: String, scope: FileScope, modules: Modules, used: mut Set<u32>) {
-    let tokens: List<lexer::Token> = lexer::code_tokens(text)
+fn body_imports(
+    text: String,
+    tokens: []lexer::Token,
+    scope: FileScope,
+    modules: Modules,
+    used: mut Set<u32>,
+) {
     var prev: lexer::Tag = lexer::Tag.Eof
     for i, t in tokens {
         if t.tag == lexer::Tag.Newline {
@@ -187,21 +192,20 @@ fn next_import_token(tokens: []lexer::Token, from: usize) usize {
     return i
 }
 
-fn check_import_usage(
-    units: []Unit,
-    files: []FileScope,
-    modules: Modules,
-    diags: mut diag::DiagnosticList,
-) {
-    var warnings = diag::DiagnosticList{ .. }
+// Read the bodies while the parser runs are available. Reporting waits for
+// body errors: those can suppress warnings or change the suggested edit.
+fn import_uses(units: []Unit, files: []FileScope, modules: Modules) List<Set<u32>> {
+    var uses = List<Set<u32>>.new()
+    uses->reserve(units.len())
     for k, u in units {
         let scope: FileScope = files[k]
-        let last: ?u32 = scope.last_import
-        if last == null || u.src.in_std {
+        uses->push(Set<u32>.new())
+        if scope.last_import == null || u.src.in_std {
             continue
         }
-        var used = Set<u32>.new()
+        let used: mut Set<u32> = mut uses[k]
         scope.decl_modules(u, modules, mut used)
+        var cursor: usize = 0
         for d in u.file.decls {
             let start: u32
             let end: u32
@@ -219,8 +223,35 @@ fn check_import_usage(
                 }
                 _ => continue
             }
-            body_imports(u.src.text[usize(start)..<usize(end)], scope, modules, mut used)
+            // Bodies are in source order. Keep the closing brace in the
+            // slice so lookahead cannot cross into another declaration.
+            for cursor < u.code.len() && u.code[cursor].start < start {
+                cursor += 1
+            }
+            let first: usize = cursor
+            for cursor < u.code.len() && u.code[cursor].start <= end {
+                cursor += 1
+            }
+            body_imports(u.src.text, u.code[first..<cursor], scope, modules, mut used)
         }
+    }
+    return uses
+}
+
+fn check_import_usage(
+    units: []Unit,
+    files: []FileScope,
+    modules: Modules,
+    uses: []Set<u32>,
+    diags: mut diag::DiagnosticList,
+) {
+    var warnings = diag::DiagnosticList{ .. }
+    for k, u in units {
+        let scope: FileScope = files[k]
+        if scope.last_import == null || u.src.in_std {
+            continue
+        }
+        let used: Set<u32> = uses[k]
         for i in scope.lone_aliases {
             let imp: ast::Import = u.file.imports[usize(i)]
             let m: ?u32 = modules.find(imp.path)

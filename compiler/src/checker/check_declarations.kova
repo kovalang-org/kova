@@ -17,7 +17,7 @@ fn declaration_gap(
     cross_constants: mut List<CrossConstant>,
     inventory: mut CheckInventory,
 ) ?CheckGap!RowError {
-    let reads: List<SiblingReads> = sibling_reads(units)
+    let reads: List<SiblingReads> = sibling_reads(mut units)
     var constants = Map<String, ExportSite>.new()
     for k in 0..<units.len() {
         let u: Unit = units[k]
@@ -66,9 +66,6 @@ struct UsageDecl {
 }
 
 fn check_declaration_usage(units: []Unit, scopes: []FileScope, diags: mut diag::DiagnosticList) {
-    if has_check_error(diags.items) {
-        return
-    }
     var candidates = Map<String, usize>.new()
     var declarations = List<UsageDecl>.new()
     var ignored = List<Set<u32>>.new()
@@ -133,16 +130,16 @@ fn check_declaration_usage(units: []Unit, scopes: []FileScope, diags: mut diag::
         } else {
             start = after_import(u.src.text, last)
         }
-        let text: String = u.src.text[usize(start)..]
-        let tokens: List<lexer::Token> = declaration_code_tokens(text)
+        let text: String = u.src.text
+        let tokens: []lexer::Token = u.code
         var prev: lexer::Tag = lexer::Tag.Eof
         for i, t in tokens {
-            if t.tag == lexer::Tag.Newline {
+            if t.start < start || t.tag == lexer::Tag.Newline {
                 continue
             }
             let bare: bool = prev != lexer::Tag.ColonColon && prev != lexer::Tag.Dot
             prev = t.tag
-            let at: u32 = start + t.start
+            let at: u32 = t.start
             if (
                 !bare
                 || t.tag != lexer::Tag.Ident
@@ -302,8 +299,8 @@ struct SiblingReads {
     names: Map<String, List<ast::Name>> = Map<String, List<ast::Name>>.new(),
 }
 
-// Keep the cheap substring filter, but tokenize each candidate reader only once.
-fn sibling_reads(units: []Unit) List<SiblingReads> {
+// Scan only readers that might mention a sibling constant.
+fn sibling_reads(units: mut List<Unit>) List<SiblingReads> {
     var reads = List<SiblingReads>.new()
     for _ in units {
         reads->push(SiblingReads{ .. })
@@ -327,17 +324,21 @@ fn sibling_reads(units: []Unit) List<SiblingReads> {
             }
         }
     }
-    for k, u in units {
+    for k, u in mut units {
+        // Indexed std bodies have no complete parser run. Only sibling
+        // constants need their tokens; std has no unused-name warnings.
+        if !u.src.in_std || reads[k].names.len() != 0 {
+            u->ensure_code()
+        }
         if reads[k].names.len() != 0 {
-            reads[k]->scan(u.src.text)
+            reads[k]->scan(u.src.text, u.code)
         }
     }
     return reads
 }
 
 // Qualified reads belong to moduleConst at the use, not the bare-name table.
-fn (reads: mut SiblingReads)->scan(text: String) {
-    let tokens: List<lexer::Token> = declaration_code_tokens(text)
+fn (reads: mut SiblingReads)->scan(text: String, tokens: []lexer::Token) {
     var prev: ?lexer::Token = null
     for i, token in tokens {
         if token.tag == lexer::Tag.Newline {
@@ -418,11 +419,31 @@ fn sibling_constant_reads(
     return null
 }
 
+// Units built directly from a syntax tree have no retained parser run.
+fn (u: mut Unit)->ensure_code() {
+    if u.code.len() == 0 {
+        u.code = declaration_code_tokens(u.src.text, lexer::tokenize(u.src.text).tokens)
+    }
+}
+
+// Formatting and test projection use the original tokens. After that all
+// name scans share the same expanded run, with offsets in the full source.
+pub fn retain_code(units: mut List<Unit>, lexed: own List<lexer::Lexed>) {
+    var runs: List<lexer::Lexed> = own lexed
+    for i, u in mut units {
+        let run: lexer::Lexed = mem::replace(mut runs[i], lexer::Lexed.empty())
+        u.code = declaration_code_tokens(u.src.text, own run.tokens)
+    }
+}
+
 // Interpolation counts (`WIDTH$` and `.PLACES$`) are references too. The
 // lexer scans the expression before the colon; add the names after it as
 // separate token runs so they never inherit a qualifier from surrounding code.
-fn declaration_code_tokens(text: String) List<lexer::Token> {
-    var tokens: List<lexer::Token> = lexer::code_tokens(text)
+fn declaration_code_tokens(text: String, raw: own List<lexer::Token>) List<lexer::Token> {
+    var tokens: List<lexer::Token> = lexer::expand_code(text, own raw)
+    if !text.contains("$") {
+        return tokens
+    }
     var counts = List<lexer::Token>.new()
     for token in tokens {
         if token.tag != lexer::Tag.String {

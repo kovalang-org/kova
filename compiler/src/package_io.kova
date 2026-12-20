@@ -73,6 +73,10 @@ pub fn (inputs: mut SourceInputs)->second_check() {
 // The sources read, in the order of the files they were read from, and the
 // rows of the packages they are in.
 pub struct Read {
+    // Dependency discovery appends to the catalog, preserving these file indexes.
+    selected: List<?SelectedFile> = List<?SelectedFile>.new(),
+    // Selection has already scanned imports. Keep those runs in source order.
+    lexed: List<lexer::Lexed> = List<lexer::Lexed>.new(),
     pub sources: List<diag::Source> = List<diag::Source>.new(),
     pub packages: package::Packages = package::Packages{ .. },
     // A file read imports a module that isn't the package's own, of a package
@@ -199,14 +203,17 @@ struct Module {
     seen: bool = false,
 }
 
-// Reads only the selected modules and their transitive imports, keeping the
-// files' order. Test helpers are in scope in the modules with selected tests,
-// not in imported modules. A module of the package left unread, or read
-// without its tests, marks every source read as of a partial package, as a
-// module unread may call a `pub` function.
-pub fn read_selected(
+struct SelectedFile {
+    src: diag::Source,
+    run: lexer::Lexed,
+    imports: List<ast::Import>,
+    omit: bool,
+}
+
+// A focused command can skip dependency loading if its selected sources
+// are complete. Otherwise keep their imports for the expanded catalog.
+fn prepare_selected(
     dir: String,
-    files: []package::File,
     local: package::Local,
     roots: SelectedRoots,
     layout: mut package::Layout,
@@ -215,32 +222,15 @@ pub fn read_selected(
 ) Read!std::IoError {
     return try read_selected_with(
         dir,
-        files,
+        local.files,
         local,
         roots,
         mut layout,
         internals,
         SourceInputs{ .. },
+        null,
         io,
     )
-}
-
-// A focused command can skip dependency loading if its selected sources
-// are complete. Otherwise discard the partial read before expanding the
-// catalog. A failed projection must be reported before trying dependencies.
-fn prepare_selected(
-    dir: String,
-    local: package::Local,
-    roots: SelectedRoots,
-    layout: mut package::Layout,
-    internals: []String,
-    io: std::Io,
-) ?Read!std::IoError {
-    let first: Read = try read_selected(dir, local.files, local, roots, mut layout, internals, io)
-    if first.needs_deps && !first.projection_failed {
-        return null
-    }
-    return first
 }
 
 // Token offsets always refer to the whole file, including when the selected
@@ -450,6 +440,7 @@ pub fn read_selected_with(
     layout: mut package::Layout,
     internals: []String,
     inputs: SourceInputs,
+    prior: own ?Read,
     io: std::Io,
 ) Read!std::IoError {
     let selection: ?CheckedTestSelection = roots.tests
@@ -503,9 +494,13 @@ pub fn read_selected_with(
         }
         first = end
     }
-    var r = Read{ .. }
-    var kept = List<?diag::Source>.new()
-    for _ in 0..<files.len() {
+    // A null input is the local-only discovery pass. Revisit imports in
+    // traversal order once dependencies are known, without rereading files.
+    let discovering: bool = prior == null
+    var r: Read = own prior ?? Read{ .. }
+    r.needs_deps = false
+    var kept: List<?SelectedFile> = mem::replace(mut r.selected, List<?SelectedFile>.new())
+    for kept.len() < files.len() {
         kept->push(null)
     }
     for pending.len() > 0 {
@@ -522,37 +517,49 @@ pub fn read_selected_with(
             if !m.with_tests && target::is_test(f.path) {
                 continue
             }
-            var src: diag::Source = try r->source(dir, f, local, internals, false, inputs, io)
-            src.partial_module = selection != null || (m.has_tests && !m.with_tests)
-            let tokens: List<lexer::Token> = lexer::tokenize(src.text).tokens
-            let habits: parser::Habits = parser::declared_habits(src.text, tokens)
-            var projected: ?List<lexer::Token> = null
-            if selection != null {
-                projected = selection.project(src, tokens)
-            }
-            let imports: List<ast::Import>
-            if projected != null {
-                var quiet = diag::DiagnosticList{ .. }
-                let parsed: ast::File!parser::Error = parse_projected(
-                    mut src,
-                    mut projected,
-                    mut quiet,
-                    habits,
-                    false,
-                    io,
-                )
-                if parsed.error != null {
-                    r.projection_failed = true
-                    return r
+            if kept[i] == null {
+                var src: diag::Source = try r->source(dir, f, local, internals, false, inputs, io)
+                src.partial_module = selection != null || (m.has_tests && !m.with_tests)
+                var run: lexer::Lexed = lexer::tokenize(src.text)
+                var projected: ?List<lexer::Token> = null
+                if selection != null {
+                    projected = selection.project(src, run.tokens)
                 }
-                if parsed.decls.len() == 0 && quiet.items.len() == 0 {
-                    continue
+                let imports: List<ast::Import>
+                var omit = false
+                if projected != null {
+                    var quiet = diag::DiagnosticList{ .. }
+                    let habits: parser::Habits = parser::declared_habits(src.text, run.tokens)
+                    let parsed: ast::File!parser::Error = parse_projected(
+                        mut src,
+                        mut projected,
+                        mut quiet,
+                        habits,
+                        false,
+                        io,
+                    )
+                    if parsed.error != null {
+                        r.needs_deps = false
+                        r.projection_failed = true
+                        return r
+                    }
+                    omit = parsed.decls.len() == 0 && quiet.items.len() == 0
+                    imports = own parsed.imports
+                } else {
+                    imports = parser::explicit_imports(mut src, mut run.tokens)
                 }
-                imports = own parsed.imports
-            } else {
-                imports = parser::explicit_imports(mut src, own tokens)
+                kept[i] = SelectedFile{
+                    src: own src,
+                    run: own run,
+                    imports: own imports,
+                    omit: omit,
+                }
             }
-            for imp in imports {
+            let file: ?SelectedFile = kept[i]
+            if file == null || file.omit {
+                continue
+            }
+            for imp in file.imports {
                 let to: ?usize = by_name.get(imp.path)
                 if to != null {
                     if !modules[to].seen {
@@ -562,13 +569,16 @@ pub fn read_selected_with(
                 }
                 layout->reach(imp.path)
                 let p: ?package::Package = local.package_of(f.package)
-                if p != null {
+                if discovering && p != null {
                     let cut: usize = imp.path.index_of("::") ?? imp.path.len()
                     r.needs_deps = r.needs_deps || p.needs(imp.path[..<cut])
                 }
             }
-            kept[i] = own src
         }
+    }
+    if r.needs_deps {
+        r.selected = own kept
+        return r
     }
     // A module of the package left unread, or read without its tests, may
     // call a `pub` function.
@@ -577,10 +587,11 @@ pub fn read_selected_with(
         partial = partial || (m.of_package && (!m.seen || (m.has_tests && !m.with_tests)))
     }
     for i in 0..<kept.len() {
-        let taken: ?diag::Source = mem::replace(mut kept[i], null)
-        if taken != null {
-            var src: diag::Source = own taken
+        let taken: ?SelectedFile = mem::replace(mut kept[i], null)
+        if taken != null && !taken.omit {
+            var src: diag::Source = own taken.src
             src.partial_package = partial
+            r.lexed->push(own taken.run)
             r.sources->push(own src)
         }
     }

@@ -6,6 +6,7 @@ import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::lexer
 import kova_selfhost::std_assets
 import kova_selfhost::store
 
@@ -35,6 +36,8 @@ struct Collected {
     functions: PackageFunctions = PackageFunctions{ .. },
     interfaces: CheckedInterfaces = CheckedInterfaces{ .. },
     hashing: ?checked::Hashing = null,
+    imports_used: List<Set<u32>> = List<Set<u32>>.new(),
+    unused_decls: diag::DiagnosticList = diag::DiagnosticList{ .. },
 }
 
 // Stop before body checking so documentation can inspect even unreached methods.
@@ -74,6 +77,13 @@ fn pass_one(
     )
     if decl_gap != null {
         return Pass.Refused{ gap: own decl_gap }
+    }
+    // Finish token scans before the type reader copies the units. Only the
+    // usage results need to survive until body diagnostics are known.
+    table.imports_used = import_uses(units, declared.files, declared.modules)
+    check_declaration_usage(units, declared.files, mut table.unused_decls)
+    for u in mut units {
+        u.code = List<lexer::Token>.new()
     }
     bind_check_c(mut units, declared.files, headers, mut types)
     declared.headers = own headers
@@ -1176,11 +1186,13 @@ pub fn check_package<Observer: MarkVisitor>(
     input.fix_callback_type_parameters(units, mut diags)
     authority.warn(units, mut diags)
     refine_parse_errors(units, first_diag, mut diags.items)
-    check_import_usage(units, files, input.modules, mut diags)
+    check_import_usage(units, files, input.modules, declared.imports_used, mut diags)
     if !has_check_error(diags.items) {
         warn_unused_functions(units, functions.jobs, called, calls_itself, mut diags)
     }
-    check_declaration_usage(units, files, mut diags)
+    if !has_check_error(diags.items) {
+        diags.items->append(own declared.unused_decls.items)
+    }
     once_each_import(mut diags.items)
     let slot_gap: ?CheckGap = try image->publish_interface_slots(
         mut input,

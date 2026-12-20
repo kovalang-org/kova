@@ -66,6 +66,8 @@ pub struct Request {
 pub struct Unit {
     pub src: diag::Source,
     pub file: ast::File,
+    // Whole-file spans, including interpolation expressions, after formatting.
+    pub code: List<lexer::Token> = List<lexer::Token>.new(),
     // The package's C header, by its row in the request's header list.
     pub header: ?u32 = null,
     // The file's `let`s and `var`s without a written type are reported for the
@@ -95,31 +97,44 @@ pub fn read_units(
     io: std::Io,
 ) List<Unit>!parser::Error {
     var declared = parser::Habits.new()
-    return try read_units_declared(mut sources, how, mut declared, mut diags, io)
+    var lexed = List<lexer::Lexed>.new()
+    var units: List<Unit> = try read_units_declared(
+        mut sources,
+        mut lexed,
+        how,
+        mut declared,
+        mut diags,
+        io,
+    )
+    retain_code(mut units, own lexed)
+    return units
 }
 
 // Return the same package-wide set that governed parsing. A declared
 // habit disables both formatting and inferred local annotations.
 pub fn read_units_declared(
     sources: mut List<diag::Source>,
+    lexed: mut List<lexer::Lexed>,
     how: Reading,
     declared: mut parser::Habits,
     diags: mut diag::DiagnosticList,
     io: std::Io,
 ) List<Unit>!parser::Error {
-    var lexed = List<List<lexer::Token>>.new()
+    if lexed.len() == 0 {
+        lexed->reserve(sources.len())
+        for s in sources {
+            lexed->push(lexer::tokenize(s.text))
+        }
+    }
     declared.* = parser::Habits.new()
-    for s in sources {
-        let tokens: List<lexer::Token> = lexer::tokenize(s.text).tokens
-        let found: parser::Habits = parser::declared_habits(s.text, tokens)
-        declared->merge(found)
-        lexed->push(own tokens)
+    for i, s in sources {
+        declared->merge(parser::declared_habits(s.text, lexed[i].tokens))
     }
     var units = List<Unit>.new()
     var k: usize = 0
     for k < sources.len() {
         var src: diag::Source = mem::replace(mut sources[k], diag::Source.empty())
-        var tokens: List<lexer::Token> = mem::replace(mut lexed[k], List<lexer::Token>.new())
+        let tokens: mut List<lexer::Token> = mut lexed[k].tokens
         k += 1
         let before: usize = diags.items.len()
         let whole: ast::File = try parser::parse_in(
@@ -184,6 +199,7 @@ pub fn attach_headers(units: mut List<Unit>) usize {
         if !imports_c(u.file) {
             continue
         }
+        u->ensure_code()
         var found: ?u32 = null
         for k in 0..<modules.len() {
             let module: ?String = modules[k]

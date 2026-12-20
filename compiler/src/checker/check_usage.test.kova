@@ -3,6 +3,7 @@ import std::testing
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::lexer
 import kova_selfhost::parser
 
 test "unused functions keep declaration order, recursion, iterator fixes and paired uses" (
@@ -84,11 +85,14 @@ test "only an unused C import gets the line removal" (io: std::Io) {
         var src = diag::Source.init("file.kova", text.clone())
         var diags = diag::DiagnosticList{ .. }
         let file: ast::File = try parser::parse(mut src, mut diags, io)
-        let units: [_]Unit = [Unit{ src: own src, file: own file, header: 0, .. }]
+        let units: [_]Unit = [
+            Unit{ src: own src, file: own file, code: lexer::code_tokens(text), header: 0, .. },
+        ]
         let modules = Modules.of([], units)
         let request = Request{ c_tables: List<bool>.from([true]), .. }
         let scope: FileScope = try check_imports(units, 0, modules, request, null, mut diags)
-        check_import_usage(units, [scope], modules, mut diags)
+        let uses: List<Set<u32>> = import_uses(units, [scope], modules)
+        check_import_usage(units, [scope], modules, uses, mut diags)
         if text.contains("c::") {
             testing::expect(diags.items.len() == 0)
         } else {
@@ -96,5 +100,28 @@ test "only an unused C import gets the line removal" (io: std::Io) {
             let edit: diag::Piece = diags.items[0].edit[0]
             testing::expect(edit.start == 0 && edit.end == 10 && edit.text == "")
         }
+    }
+}
+
+test "body and count references keep file offsets across indexed and full reads" (io: std::Io) {
+    let text = "import std::ascii\nconst WIDTH: usize = 4\nconst UNUSED: usize = 5\nfn first() String { return r\"\${UNUSED}\" }\nfn second() String { return \"\${\"\${ascii::is_digit('0')}\":>WIDTH$}\" }\n"
+    for warm in [false, true] {
+        var sources = List<diag::Source>.from([diag::Source.init("a.kova", text.clone())])
+        var diags = diag::DiagnosticList{ .. }
+        let units: List<Unit> = try read_units(
+            mut sources,
+            Reading{ indexed: warm, warm: warm, .. },
+            mut diags,
+            io,
+        )
+        let request = Request{ std_modules: List<String>.from(["std::ascii"]), .. }
+        let scopes: Declared = try collect_scopes(units, request, null, mut diags)
+        let uses: List<Set<u32>> = import_uses(units, scopes.files, scopes.modules)
+        check_import_usage(units, scopes.files, scopes.modules, uses, mut diags)
+        testing::expect(diags.items.len() == 0)
+        check_declaration_usage(units, scopes.files, mut diags)
+        testing::expect(diags.items.len() == 1)
+        let d: diag::Diagnostic = diags.items[0]
+        testing::expect(d.name == "unused-constant" && d.line == 3 && d.col == 7)
     }
 }
