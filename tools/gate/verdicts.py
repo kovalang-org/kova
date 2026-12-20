@@ -18,15 +18,13 @@ def completed(label, expected, actual):
     return []
 
 
-def qualified_checks(report, keys, *, scoreboard=False):
+def qualified_checks(report, keys):
     """Require the individual parity results, not just the totals in the log."""
     actual = []
     try:
         with report.open(newline='', encoding='utf-8') as file:
             for row in csv.DictReader(file, delimiter='\t', strict=True):
                 key = row['case'], row['command'], row['fixture'], int(row['occurrence'])
-                if scoreboard and key not in keys:
-                    continue
                 if (row['sidecars'] != 'absent' or row['streams_equal'] != 'True'
                         or (row['verdict'], row['stream']) not in (('equal', ''), ('unported', 'rows'))):
                     return [f'failed qualified check: {key}']

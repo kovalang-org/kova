@@ -289,7 +289,7 @@ class Fast(unittest.TestCase):
         cli, _ = steps(diff, only='cli-smoke', development=True)
         self.assertIn('install', cli['build'].argv)
         self.assertIn('--recorder', cli['cli-smoke'].argv)
-        with patch.dict(t.os.environ, KOVA_COMMAND_CANDIDATE=''):
+        with patch.dict(t.os.environ, KOVA_COMMAND_CANDIDATE='', KOVA_COMMAND_QUALIFY='live-python'):
             for mode in ('compiler-receipts', 'command-ratchet'):
                 with self.subTest(mode=mode):
                     planned, _ = steps(diff, only=mode, filters=['=hello'], development=True)
@@ -326,7 +326,8 @@ class Fast(unittest.TestCase):
 
     def test_independent_command_comparison_has_no_reference_build(self):
         diff = Diff(('tools/selfhost/check_qualification.py',))
-        with patch.dict(t.os.environ, KOVA_COMMAND_CANDIDATE='', KOVA_COMMAND_QUALIFY='baseline-python'):
+        with patch.dict(t.os.environ, KOVA_COMMAND_CANDIDATE=''):
+            t.os.environ.pop('KOVA_COMMAND_QUALIFY', None)
             planned, _ = steps(diff, only='command-ratchet', development=True)
             self.assertEqual(set(planned), {'compiler-build', 'command-ratchet'})
             argv = planned['command-ratchet'].argv
@@ -1967,8 +1968,8 @@ class FastSelection(FastCheckout):
         self.write('guide.md')
         self.fast('--only', 'command-ratchet')
         ratchet = self.commands['command-ratchet']
-        self.assertEqual(ratchet[3:7], [str(self.release / 'bin/kova'), str(self.dev),
-                                        '--runner', str(self.release / 'bin/cases')])
+        self.assertEqual(ratchet[3:5], [str(self.dev), '--qualify=baseline-python'])
+        self.assertNotIn('release-build', self.commands)
         self.assertIn('--no-crash', ratchet)
         self.commands.clear()
         self.fast('--only', 'compiler-tests', '--no-cache')

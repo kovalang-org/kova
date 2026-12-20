@@ -773,7 +773,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     wants_ratchet = only == 'command-ratchet'
     auto_candidate = wants_ratchet and not os.environ.get('KOVA_COMMAND_CANDIDATE')
     qualification = command_qualification() if wants_ratchet else None
-    if qualification and not (auto_candidate and dev and X86_LINUX):
+    if auto_candidate and dev and X86_LINUX:
+        qualification = qualification or batch.DEFAULT_COMMAND_MODE
+    elif qualification:
         raise ValueError('KOVA_COMMAND_QUALIFY requires the Linux x86-64 development compiler and automatic candidate')
     needs_pair = wants_ratchet and qualification != 'baseline-python'
 

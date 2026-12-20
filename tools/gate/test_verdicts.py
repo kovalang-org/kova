@@ -140,8 +140,9 @@ class Verdicts(unittest.TestCase):
             report.write_text(header + first + second)
             self.assertEqual(verdicts.qualified_checks(report, keys), [])
             report.write_text(header + second + first)
-            for scoreboard in (False, True):
-                self.assertTrue(verdicts.qualified_checks(report, keys, scoreboard=scoreboard))
+            self.assertTrue(verdicts.qualified_checks(report, keys))
+            report.write_text(header + first + second + second.replace('a/b', 'a/c'))
+            self.assertTrue(verdicts.qualified_checks(report, keys))
             for bad in ('', first, second.replace('rows', 'bytes'), second.replace('True', 'False')):
                 report.write_text(header + first + bad)
                 self.assertTrue(verdicts.qualified_checks(report, keys))

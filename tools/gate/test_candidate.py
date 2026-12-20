@@ -537,7 +537,7 @@ class CompilerPackage(unittest.TestCase):
         if qualification:
             g.config['command_qualification'] = qualification
             g.env['KOVA_COMMAND_QUALIFY'] = qualification
-        if qualification != 'baseline-python':
+        if qualification in ('live-python', 'baseline-runner'):
             executable(reference.with_name('cases'), 'runner', 1)
         g.env.update(KOVA_SELFHOST_RUNTIME_BIN=str(root / 'native/bin'), KOVA_SELFHOST_RUNTIME_ID='runtime',
                      KOVA_SELFHOST_STD_SOURCE='source', KOVA_SELFHOST_STD_PREFIX='prefix', FAULT=fault)
@@ -626,15 +626,14 @@ if [ "$FAULT" = empty ]; then : > "$out/kova_format"; fi
         smoke.with_name('cases_runner.py').write_text("""
 import os, sys
 from pathlib import Path
-mode = os.getenv('KOVA_COMMAND_QUALIFY')
+mode = os.getenv('KOVA_COMMAND_QUALIFY', 'baseline-python')
 args = sys.argv[1:]
-if mode in (None, 'live-python'):
+if mode == 'live-python':
     assert args.pop(0).endswith('/reference/bin/kova')
 assert args.pop(0).endswith('/compiler-package/build/kova')
 if mode != 'baseline-python':
     assert args.pop(0) == '--runner' and args.pop(0).endswith('/reference/bin/cases')
-if mode:
-    assert args.pop(0) == f'--qualify={mode}'
+assert args.pop(0) == f'--qualify={mode}'
 assert args[:3] == ['--candidate-commands=check', '--ratchet', '--no-crash']
 assert args[-2] == '--output' and args[-1].endswith('/commands.md')
 with Path(args[-1]).with_suffix('.tsv').open('w') as report:
@@ -735,7 +734,7 @@ if fault != 'no-report':
         self.assertIn('src/parser/format.test.kova', batch.UNIT_TEST_FILES)
         g = self.exercise('')
         lane = 'compiler-package'
-        self.assertEqual([line.split()[1] for line in g.compilers[lane]], ['candidate', 'package', 'cases', 'zig-reference'])
+        self.assertEqual([line.split()[1] for line in g.compilers[lane]], ['candidate', 'package', 'zig-reference'])
         g.report()
         artifact = g.directory / 'report'
         self.assertEqual(keep(g.directory, artifact), [])
@@ -743,7 +742,7 @@ if fault != 'no-report':
         report = (artifact / 'REPORT.md').read_text()
         self.assertIn('command ratchet: 777 keys, 0 failures', report)
         self.assertIn('check inventory: 1 cases, 0 skipped, 2 actions', report)
-        self.assertIn('runner: cases sha256=', report)
+        self.assertNotIn('runner: cases sha256=', report)
         self.assertIn('2 tests: 2 passed, 0 failed', (products / 'tests.log').read_text())
         for label in ('src.a-release', 'src.parser.format-release'):
             self.assertIn('1 of 1 tests', (products / f'{label}.log').read_text())

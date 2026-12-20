@@ -1003,7 +1003,9 @@ def plan(cfg, support):
     if subject(cfg, 'kova-check'):
         rows['kova-check'] = (True, '`kova check` of every selected case on the candidate')
     if cfg.get('compiler') == 'development':
-        rows['compiler-package'] = (True, 'development bootstrap: build and test compiler/, verify candidate facts census, formatter, command ratchet, check inventories and receipts')
+        mode = cfg.get('command_qualification', DEFAULT_COMMAND_MODE)
+        rows['compiler-package'] = (True, 'development bootstrap: build and test compiler/, verify candidate facts census, '
+                                    f'formatter, command ratchet ({mode}), check inventories and receipts')
     required = partial(prerequisites, cfg=cfg)
     if only := cfg.get('only'):
         needed = required(only)
@@ -1874,11 +1876,13 @@ def compiler_package(g, candidate):
     return not (failures or errors)
 
 
+DEFAULT_COMMAND_MODE = 'baseline-python'
+
+
 def package_commands(g, lane, reference, rebuilt):
-    # Use bootstrap's ReleaseFast pair, not the snapshot lanes' ReleaseSafe install.
     # Keep the verified runtime identity for candidate summary probes, as in
     # fast. The reference uses its own install, never the candidate's runtime.
-    qualification = g.config.get('command_qualification')
+    qualification = g.config.get('command_qualification', DEFAULT_COMMAND_MODE)
     argv = routing().check_arguments(reference, rebuilt, qualification, g.tmp)
     if qualification != 'baseline-python':
         g.record_compiler(lane, reference.with_name('cases'))
@@ -1892,7 +1896,7 @@ def package_commands(g, lane, reference, rebuilt):
     cases = case_paths(g.root)
     skips = verdicts.target_skips(step.summary)
     errors = step.errors()
-    errors += verdicts.qualified_checks(report.with_suffix('.tsv'), keys, scoreboard=not qualification)
+    errors += verdicts.qualified_checks(report.with_suffix('.tsv'), keys)
     if len(keys) < 777 or any(key[1] != 'check' for key in keys):
         errors.append('expected at least 777 check keys')
     for prefix, pattern in (
