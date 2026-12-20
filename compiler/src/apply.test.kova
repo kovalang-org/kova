@@ -77,6 +77,9 @@ test "apply counts each accepted edit once in each file and in first-written ord
         ApplyStep.Done => {
             testing::expect(next.outcome.failed() && next.outcome.errors == 1)
             testing::expect(
+                next.outcome.passes == 2 && next.outcome.applied == 1 && next.outcome.left == 1,
+            )
+            testing::expect(
                 next.outcome.report
                 == "applied 1 z.kova\napplied 1 a.kova\nleft z.kova:1:3 [both] not a file the edits may change: m\npasses 2, applied 1, left 1\n",
             )
@@ -85,7 +88,7 @@ test "apply counts each accepted edit once in each file and in first-written ord
     }
 }
 
-test "an edit inside kept code waits and a contested site can be edited again" {
+test "an edit inside kept code waits even when the pieces do not meet" {
     var passes = ApplyPasses.new(List<String>.from(["n"]))
     let files: [1]diag::Source = [diag::Source.init("f.kova", "atoi(atoi(s))")]
     var outer: diag::Diagnostic = apply_diagnostic(
@@ -95,13 +98,21 @@ test "an edit inside kept code waits and a contested site can be edited again" {
         [applied_piece(0, 5, "i64.parse("), applied_piece(12, 13, ")")],
     )
     outer.kept = [5, 12]
-    let inner: diag::Diagnostic = apply_diagnostic(
+    var inner: diag::Diagnostic = apply_diagnostic(
         "n",
         "f.kova",
         5,
         [applied_piece(5, 10, "i64.parse("), applied_piece(11, 12, ")")],
     )
+    inner.kept = [10, 11]
     testing::expect(edits_overlap(outer, inner) && edits_overlap(inner, outer))
+    let insert: diag::Diagnostic = apply_diagnostic("n", "f.kova", 5, [applied_piece(5, 5, "x")])
+    let elsewhere: diag::Diagnostic = apply_diagnostic("n", "g.kova", 5, [applied_piece(6, 7, "x")])
+    testing::expect(edits_overlap(outer, insert) && !edits_overlap(outer, elsewhere))
+    outer.kept = null
+    inner.kept = null
+    testing::expect(!edits_overlap(outer, inner))
+    outer.kept = [5, 12]
     let first: ApplyStep = passes->advance(
         List<diag::Diagnostic>.from([own outer, own inner]),
         files,
@@ -111,32 +122,114 @@ test "an edit inside kept code waits and a contested site can be edited again" {
         ApplyStep.Write => testing::expect(first.files[0].text == "i64.parse(atoi(s))")
         _ => panic("no writes")
     }
-    let pair: [1]diag::Source = [diag::Source.init("g.kova", "aaa")]
-    var repeated = ApplyPasses.new(List<String>.from(["pair"]))
-    let step: ApplyStep = repeated->advance(
-        List<diag::Diagnostic>.from([
-            apply_diagnostic("pair", "g.kova", 0, [applied_piece(0, 2, "a")]),
-            apply_diagnostic("pair", "g.kova", 1, [applied_piece(1, 3, "a")]),
-        ]),
-        pair,
-        List<String>.new(),
-    )
+}
+
+fn (step: ApplyStep).expect_writes(expected: [][2]String) {
     match step {
-        ApplyStep.Write => testing::expect(step.files[0].text == "aa")
+        ApplyStep.Write => {
+            testing::expect(step.files.len() == expected.len())
+            for i, file in step.files {
+                testing::expect(file.file == expected[i][0] && file.text == expected[i][1])
+            }
+        }
         _ => panic("no writes")
     }
-    let after: [1]diag::Source = [diag::Source.init("g.kova", "aa")]
-    let next: ApplyStep = repeated->advance(
+}
+
+fn (step: ApplyStep).expect_success(applied: usize, report: String) {
+    match step {
+        ApplyStep.Done => {
+            let out: ApplyOutcome = step.outcome
+            testing::expect(!out.failed() && out.left == 0 && out.other == 0)
+            testing::expect(out.passes == 3 && out.applied == applied && out.report == report)
+        }
+        _ => panic("unexpected writes")
+    }
+}
+
+fn pair_edit(file: own String, at: u32) diag::Diagnostic {
+    return apply_diagnostic("pair", own file, at, [applied_piece(at, at + 2, "a")])
+}
+
+test "a contested site can be edited again without delaying independent edits" {
+    var passes = ApplyPasses.new(List<String>.from(["pair"]))
+    var files: [2]diag::Source = [
+        diag::Source.init("x.kova", "aaa aa"),
+        diag::Source.init("y.kova", "aa b"),
+    ]
+    let first: ApplyStep = passes->advance(
         List<diag::Diagnostic>.from([
-            apply_diagnostic("pair", "g.kova", 0, [applied_piece(0, 2, "a")]),
+            pair_edit("x.kova", 0),
+            pair_edit("x.kova", 1),
+            pair_edit("x.kova", 4),
+            pair_edit("y.kova", 0),
         ]),
-        after,
+        files,
         List<String>.new(),
     )
-    match next {
-        ApplyStep.Write => testing::expect(next.files[0].text == "a")
-        _ => panic("the overlapping edit still needs to run")
-    }
+    first.expect_writes([["x.kova", "aa a"], ["y.kova", "a b"]])
+    files[0].text = "aa a"
+    files[1].text = "a b"
+    let next: ApplyStep = passes->advance(
+        List<diag::Diagnostic>.from([pair_edit("x.kova", 0)]),
+        files,
+        List<String>.new(),
+    )
+    next.expect_writes([["x.kova", "a a"]])
+    files[0].text = "a a"
+    let done: ApplyStep = passes->advance(List<diag::Diagnostic>.new(), files, List<String>.new())
+    done.expect_success(4, "applied 3 x.kova\napplied 1 y.kova\npasses 3, applied 4, left 0\n")
+}
+
+test "edits in different files that meet in a third wait for a fresh check" {
+    var passes = ApplyPasses.new(List<String>.from(["one", "two"]))
+    var files: [3]diag::Source = [
+        diag::Source.init("x.kova", "a"),
+        diag::Source.init("y.kova", "c"),
+        diag::Source.init("z.kova", "d"),
+    ]
+    let first: ApplyStep = passes->advance(
+        List<diag::Diagnostic>.from([
+            apply_diagnostic(
+                "one",
+                "x.kova",
+                0,
+                [
+                    applied_piece(0, 1, "b"),
+                    diag::Piece{ start: 0, end: 1, text: "b", file: "y.kova" },
+                ],
+            ),
+            apply_diagnostic(
+                "two",
+                "z.kova",
+                0,
+                [
+                    applied_piece(0, 1, "e"),
+                    diag::Piece{ start: 0, end: 1, text: "e", file: "y.kova" },
+                ],
+            ),
+        ]),
+        files,
+        List<String>.new(),
+    )
+    first.expect_writes([["x.kova", "b"], ["y.kova", "b"]])
+    files[0].text = "b"
+    files[1].text = "b"
+    // The shared site no longer needs an edit. Do not replay its stale piece.
+    let next: ApplyStep = passes->advance(
+        List<diag::Diagnostic>.from([
+            apply_diagnostic("two", "z.kova", 0, [applied_piece(0, 1, "e")]),
+        ]),
+        files,
+        List<String>.new(),
+    )
+    next.expect_writes([["z.kova", "e"]])
+    files[2].text = "e"
+    let done: ApplyStep = passes->advance(List<diag::Diagnostic>.new(), files, List<String>.new())
+    done.expect_success(
+        2,
+        "applied 1 x.kova\napplied 1 y.kova\napplied 1 z.kova\npasses 3, applied 2, left 0\n",
+    )
 }
 
 test "a fix that persists at a rebased site is reported once, with other errors and broken files" {
@@ -145,6 +238,7 @@ test "a fix that persists at a rebased site is reported once, with other errors 
     let first: ApplyStep = passes->advance(
         List<diag::Diagnostic>.from([
             apply_diagnostic("same", "f.kova", 0, [applied_piece(0, 1, "qq")]),
+            apply_diagnostic("other", "f.kova", 2, [applied_piece(2, 3, "w")]),
         ]),
         files,
         List<String>.from(["g.kova"]),
@@ -160,7 +254,7 @@ test "a fix that persists at a rebased site is reported once, with other errors 
         List<diag::Diagnostic>.from([
             apply_diagnostic("same", "f.kova", 1, [applied_piece(1, 2, "q")]),
             own bare,
-            apply_diagnostic("other", "f.kova", 3, []),
+            apply_diagnostic("other", "f.kova", 3, [applied_piece(3, 4, "w")]),
         ]),
         after,
         List<String>.from(["f.kova", "g.kova"]),
@@ -170,6 +264,8 @@ test "a fix that persists at a rebased site is reported once, with other errors 
             testing::expect(
                 stop.outcome.failed() && stop.outcome.errors == 2 && stop.outcome.broken == 1,
             )
+            testing::expect(stop.outcome.other == 1 && stop.outcome.left == 2)
+            testing::expect(stop.outcome.passes == 2 && stop.outcome.applied == 1)
             testing::expect(
                 stop.outcome.report
                 == "applied 1 f.kova\nleft f.kova:1:2 [same] still there after its edit: m\nleft f.kova:1:4 [bare] no edit: m\nbroken f.kova\nunparsed g.kova\npasses 2, applied 1, left 2, 1 other error\n",
@@ -181,7 +277,7 @@ test "a fix that persists at a rebased site is reported once, with other errors 
 
 test "fixes that make each other's errors stop after fifty writes" {
     var passes = ApplyPasses.new(List<String>.from(["to_a", "to_b"]))
-    for i in 0..=APPLY_CAP {
+    for i in 0..=50 {
         let source_text: String
         let d: diag::Diagnostic
         if i % 2 == 0 {
@@ -198,14 +294,88 @@ test "fixes that make each other's errors stop after fifty writes" {
             List<String>.new(),
         )
         match step {
-            ApplyStep.Write => testing::expect(i < APPLY_CAP && step.files[0].text != files[0].text)
+            ApplyStep.Write => {
+                testing::expect(i < 50)
+                if i % 2 == 0 {
+                    step.expect_writes([["f.kova", "b"]])
+                } else {
+                    step.expect_writes([["f.kova", "a"]])
+                }
+            }
             ApplyStep.Done => {
-                testing::expect(i == APPLY_CAP && step.outcome.failed())
+                testing::expect(i == 50 && step.outcome.failed())
+                testing::expect(step.outcome.passes == 51 && step.outcome.applied == 50)
+                testing::expect(step.outcome.errors == 1 && step.outcome.left == 1)
                 testing::expect(
                     step.outcome.report
                     == "applied 50 f.kova\nleft f.kova:1:1 [to_b] still there after 50 passes: m\npasses 51, applied 50, left 1\n",
                 )
             }
         }
+    }
+}
+
+test "an unchanged edit stops after one write and one recheck" {
+    var passes = ApplyPasses.new(List<String>.from(["same"]))
+    let files: [1]diag::Source = [diag::Source.init("f.kova", "q r")]
+    for i in 0..<2 {
+        let step: ApplyStep = passes->advance(
+            List<diag::Diagnostic>.from([
+                apply_diagnostic("same", "f.kova", 0, [applied_piece(0, 1, "q")]),
+            ]),
+            files,
+            List<String>.new(),
+        )
+        if i == 0 {
+            step.expect_writes([["f.kova", "q r"]])
+        } else {
+            match step {
+                ApplyStep.Done => {
+                    let out: ApplyOutcome = step.outcome
+                    testing::expect(
+                        out.passes == 2 && out.applied == 1 && out.left == 1 && out.errors == 1,
+                    )
+                    testing::expect(
+                        out.report
+                        == "applied 1 f.kova\nleft f.kova:1:1 [same] still there after its edit: m\npasses 2, applied 1, left 1\n",
+                    )
+                }
+                _ => panic("repeated unchanged edit")
+            }
+        }
+    }
+}
+
+test "only a new parse failure makes an otherwise clean recheck fail" {
+    var passes = ApplyPasses.new(List<String>.from(["bad"]))
+    var files: [2]diag::Source = [
+        diag::Source.init("f.kova", "x"),
+        diag::Source.init("g.kova", "@"),
+    ]
+    let first: ApplyStep = passes->advance(
+        List<diag::Diagnostic>.from([
+            apply_diagnostic("bad", "f.kova", 0, [applied_piece(0, 1, "@")]),
+        ]),
+        files,
+        List<String>.from(["g.kova"]),
+    )
+    first.expect_writes([["f.kova", "@"]])
+    files[0].text = "@"
+    let done: ApplyStep = passes->advance(
+        List<diag::Diagnostic>.new(),
+        files,
+        List<String>.from(["f.kova", "g.kova"]),
+    )
+    match done {
+        ApplyStep.Done => {
+            let out: ApplyOutcome = done.outcome
+            testing::expect(out.failed() && out.errors == 0 && out.broken == 1)
+            testing::expect(out.passes == 2 && out.applied == 1 && out.left == 0)
+            testing::expect(
+                out.report
+                == "applied 1 f.kova\nbroken f.kova\nunparsed g.kova\npasses 2, applied 1, left 0\n",
+            )
+        }
+        _ => panic("unexpected writes")
     }
 }
