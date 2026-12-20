@@ -34,7 +34,7 @@ test "nested trials restore flow identities, prepared arguments and diagnostic o
     let packet = EnginePrepared{ expr: ast::ExprRef{ index: 1 }, errors: 0, .. }
     c.rows.prepared.rows->push(packet)
     c.rows.flows->push(EngineFlow{ .. })
-    c.rows.locals.rows->push(
+    c->push_local(
         EngineLocal{
             local: checked::LocalId.of(0),
             name: null,
@@ -656,4 +656,81 @@ test "a discarded local mode still demands its prefix row before abort" {
     testing::expect(result.error != null && modes.len() == 0)
     c.input->abort_body_types(job)
     testing::expect(c.input.types.damaged() == 0 && c.input.qualified.get(3) == null)
+}
+
+test "package name chains preserve spelling identity across growth" {
+    var names = PackageNames{ .. }
+    for i in 0..<128 {
+        let id: NameId = names->identify("item${i}")
+        testing::expect(id.index == u32(i + 1))
+    }
+    for i in 0..<128 {
+        testing::expect(names.find("item${i}").index == u32(i + 1))
+    }
+    testing::expect(names.find("item").index == 0)
+}
+
+test "binding tops follow trial visibility and reused local slots" {
+    var c: Engine = trial_engine()
+    var local = EngineLocal{
+        local: checked::LocalId.of(0),
+        name: diag::Spelling.span(0, 1),
+        type: checked::TYPE_I32,
+        start: 0,
+        line: 1,
+        ..
+    }
+    c->push_local(local)
+    let outer: EngineSnapshot = c->snapshot()
+    local.name = c.src->synthesize_spelling("x")
+    c->push_local(local)
+    testing::expect(c.engine_find_local("x") == 1)
+    // Closing in declaration order hides a non-top link before its shadow.
+    let inner: EngineSnapshot = c->snapshot()
+    c->push_local(local)
+    try c->engine_close_scope(1)
+    testing::expect(c.engine_find_local("x") == 0)
+    try c->rollback(inner)
+    testing::expect(c.engine_find_local("x") == 1)
+    try c->engine_close_scope(1)
+    testing::expect(c.engine_find_local("x") == 0)
+    try c->engine_close_scope(0)
+    testing::expect(c.engine_find_local("x") == null)
+    try c->rollback(outer)
+    testing::expect(c.engine_find_local("x") == 0)
+    local.name = c.src->synthesize_spelling("y")
+    c->push_local(local)
+    testing::expect(c.engine_find_local("y") == 1)
+    try c->engine_close_scope(1)
+    let before: EngineSnapshot = c->snapshot()
+    let sites: List<?EngineTypingKey> = try c->engine_trial_scoped([], [], true)
+    testing::expect(sites.len() == 0 && c.engine_find_local("y") == 1)
+    try c->rollback(before)
+    testing::expect(c.engine_find_local("y") == null && c.engine_find_local("x") == 0)
+}
+
+test "a trial can replace a name token and then restore its spelling" {
+    var c: Engine = trial_engine()
+    let name = diag::Spelling.span(0, 1)
+    let e: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Name{ text: name } },
+    )
+    c.tokens->read(mut c.input.names, c.src, c.file.arena, c.file.arena.exprs_since(0))
+    c->push_local(
+        EngineLocal{
+            local: checked::LocalId.of(0),
+            name: c.src->synthesize_spelling("x"),
+            type: checked::TYPE_I32,
+            start: 0,
+            line: 1,
+            ..
+        },
+    )
+    testing::expect(c.local_token(e) == 0)
+    let before: EngineSnapshot = c->snapshot()
+    let other: diag::Spelling = c.src->synthesize_spelling("other")
+    c->patch_ast_expr(e, ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Name{ text: other } })
+    testing::expect(c.local_token(e) == null)
+    try c->rollback(before)
+    testing::expect(c.local_token(e) == 0)
 }
