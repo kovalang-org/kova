@@ -110,8 +110,11 @@ def build(lines, units=False):
 # Every build of tools/runtime_conformance.py ran here and passed: none only built, failed or not run.
 RUNTIME_CONFORMANCE = r'runtime conformance: [1-9]\d* passed, 0 built only, 0 failed, 0 not run'
 
-# tools/selfhost/c_table_parity.py: the Zig and Kova table consumers wrote the same wire for every fixture.
-C_TABLE_PARITY = r'c-table-parity: \S+: [1-9]\d* tables, 0 different; target check matched'
+
+def c_table(target, lines):
+    expected = f'c-table-parity: {target}: 2 tables, 0 different; target check matched'
+    error = require(lines, re.escape(expected), candidates='c-table-parity:')
+    return [error] if error else []
 
 
 def hand_probes(lines):

@@ -409,7 +409,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [str(GATE), str(ROOT / 'tools')]
 from core_check import routed_sections  # noqa: E402
 from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, case_rows, check_rows, diagnostic_only, select, stage_cases  # noqa: E402
-from verdicts import DIFFTEST, SUMMARY, UNITS, build as build_verdict, cases as case_verdict, excerpt, require, target_skips  # noqa: E402
+from verdicts import DIFFTEST, SUMMARY, UNITS, build as build_verdict, c_table as table_verdict, cases as case_verdict, excerpt, require, target_skips  # noqa: E402
 import cread  # noqa: E402
 import verify_switch  # noqa: E402
 import native_assets  # noqa: E402
@@ -942,7 +942,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     tools = ['install'] if install else []
     if runner:
         tools.append('cases-runner')
-    if c_table:
+    if c_table and not X86_LINUX:
         tools.append('c-table-fixture')
     if probe_fixture:
         tools.append('kova-threads')
@@ -963,8 +963,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             [*ratchet_argv, 'zig-out/bin/kova', '--ratchet', '--scratch', str(scratch)],
             after=('build',))
     if c_table:
-        add('c-table-parity', 'Zig and Kova C table readers on their host archives',
-            [*heavy, sys.executable, '-B', 'tools/selfhost/c_table_parity.py', str(scratch / 'c-table'), *([dev] if dev else [])])
+        add('c-table-parity', 'C tables, include receipts and target check against ' +
+            ('reviewed vectors' if X86_LINUX else 'the native Zig fixture'),
+            [*heavy, sys.executable, '-B', 'tools/selfhost/c_table_parity.py', str(scratch / 'c-table'), *([dev] if dev else [])],
+            validate=partial(table_verdict, host_target()))
     if seam:
         add('seam-fixtures', extra.get('seam-fixtures', '--only=seam-fixtures'),
             [sys.executable, '-B', 'tools/selfhost/seam_corpus.py', 'zig-out/bin/kova', str(scratch / 'seam-fixtures'),

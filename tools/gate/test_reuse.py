@@ -189,7 +189,7 @@ class DryRun(unittest.TestCase):
                     outputs[' '.join(argv)] = out.getvalue().splitlines()
         lines = outputs['full']
         self.assertIn('  reuse core                reused from main cccccccccccc (2 CPU-s)', lines)
-        self.assertIn('  run   release-build       ReleaseSafe -Dverify-lowered=true kova, case runner and C table fixture', lines)
+        self.assertIn('  run   release-build       ReleaseSafe -Dverify-lowered=true kova, case runner', lines)
         self.assertEqual(lines[-1], '  reused: 11 lanes passed in main cccccccccccc, 22 CPU-s of its run')
         for argv in ('main', 'full --only core'):
             self.assertFalse([line for line in outputs[argv] if 'reuse' in line], argv)

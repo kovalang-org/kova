@@ -150,7 +150,7 @@ class Setup(unittest.TestCase):
               patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
               patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
               patch.object(workflow, 'fetch'), patch.object(workflow, 'install_seed') as install):
-            for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest'):
+            for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity'):
                 with self.subTest(only=only), patch.dict('os.environ', ONLY=only):
                     workflow.setup('/tools')
                     install.assert_called_once_with()

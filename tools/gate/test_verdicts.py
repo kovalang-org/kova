@@ -355,7 +355,7 @@ class Receipts(unittest.TestCase):
 
         self.assertEqual(checks.call_args_list[0].args, ('zig-fmt', ['zig', 'fmt', '--check', './src/main.zig']))
         (install,) = [call for call in checks.call_args_list if call.args[0] == 'release-build']
-        self.assertEqual(install.args, ('release-build', ['zig', 'build', 'install', 'cases-runner', 'c-table-fixture',
+        self.assertEqual(install.args, ('release-build', ['zig', 'build', 'install', 'cases-runner',
                          '--summary', 'all', '-p', g.prefix, '-Doptimize=ReleaseSafe',
                          '-Dverify-lowered=true']))
         self.assertIsNone(install.kwargs['prepare'])
@@ -394,8 +394,13 @@ class Receipts(unittest.TestCase):
 
         (parity,) = [call for call in checks.call_args_list if call.args[0] == 'c-table-parity']
         judge = parity.kwargs['validate']
-        self.assertEqual(judge(['c-table-parity: linux-x86_64: 2 tables, 0 different; target check matched']), [None])
-        self.assertTrue(judge(['linux-x86_64 c: 10 bytes, SHA256 00'])[0])
+        green = 'c-table-parity: linux-x86_64: 2 tables, 0 different; target check matched'
+        self.assertEqual(judge([green]), [])
+        for red in (green.replace('x86_64', 'arm64'), green.replace('2 tables', '1 tables'),
+                    green.replace('0 different', '1 different'), green.replace('matched', 'failed')):
+            self.assertTrue(judge([red]))
+            self.assertTrue(judge([green, red]))
+        self.assertTrue(judge(['linux-x86_64 c: 10 bytes, SHA256 00']))
 
         (probe,) = [call for call in checks.call_args_list if call.args[0] == 'native-probes']
         timings = g.artifacts / 'native-probes/probes.tsv'

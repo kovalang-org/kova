@@ -32,8 +32,8 @@ ALONE = TARGET_CHECKS | EVERY_MACHINE
 TIME, TIMEOUT = ('/usr/bin/time', 'timeout') if sys.platform == 'linux' else ('gtime', 'gtimeout')
 
 
-# These single lanes use the development compiler and Python drivers only.
-NATIVE_ONLY = {'cases', 'cases-diagnostics', 'kova-check', 'difftest'}
+# These single lanes need no Zig install or reference compiler.
+NATIVE_ONLY = {'cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity'}
 
 
 def native_only(config):

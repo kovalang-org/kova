@@ -231,8 +231,12 @@ class Slots:
                 self.cond.notify_all()
 
 
+def table_fixture():
+    return () if target_cases().host_target() == 'linux-x86_64' else ('c-table-fixture',)
+
+
 def link_reference_tools(target, prefix):
-    for name in ('cases', 'kova-threads', 'c-table-fixture'):
+    for name in ('cases', 'kova-threads', *table_fixture()):
         target.with_name(name).symlink_to(prefix / 'bin' / name)
 
 
@@ -862,7 +866,9 @@ def plan(cfg, support):
     besides the commit and the baselines they compare with: `full` reuses a lane `main` passed with an
     equal row (`lane_rows`)."""
     lanes, full = cfg['lanes'], cfg.get('full')
-    fixtures = '' if cfg.get('only') == 'release-compile' else ', case runner and C table fixture'
+    fixtures = '' if cfg.get('only') == 'release-compile' else ', case runner'
+    if fixtures and table_fixture():
+        fixtures += ' and C table fixture'
     release_build = (True, 'ReleaseSafe -Dverify-lowered=true kova' + fixtures)
     rows = {
         'zig-fmt': (True, 'zig fmt --check on tracked Zig files outside vendor/'),
@@ -918,7 +924,8 @@ def plan(cfg, support):
     rows['matrix'] = triggered('matrix', 'every row soundness/gen.py writes, in all required modes')
     rows['runtime-conformance'] = triggered('runtime-conformance', "the runtime's C suite built and run on this "
                                             'machine, for ' + ', '.join(conformance_targets()))
-    rows['c-table-parity'] = (True, 'native Zig and Kova C declaration and include receipt bytes')
+    rows['c-table-parity'] = (True, 'C declaration and include receipt bytes against ' +
+                              ('native Zig fixture' if table_fixture() else 'reviewed vectors'))
     rows['core'] = (True, 'core route lint and executable agreement checks')
     # On the lane's own machine it runs in place: nothing to reach.
     here = target_cases().IN_PLACE_LANE
@@ -1363,7 +1370,7 @@ def batch(g):
 
     sweep_only = cfg.get('only') == 'release-compile'
     runner = case_runner(g, 'release-compile' if sweep_only else None)
-    fixtures = () if sweep_only else ('cases-runner', 'c-table-fixture')
+    fixtures = () if sweep_only else ('cases-runner', *table_fixture())
     jobs = {
         'debug-units': partial(zig, 'debug-units', 'test-units', 'install', into=debug, optimize='Debug',
                                install=('kova',), clean_prefix=True, units=True),
@@ -1376,7 +1383,7 @@ def batch(g):
         'fragment-cache': partial(kova_check, g, prefix, check_paths, 'fragment-cache'),
         # The builds share the install folder, emptied before they start.
         'release-build': partial(zig, 'release-build', 'install', *fixtures,
-                                 install=('kova',) if sweep_only else ('kova', 'cases', 'c-table-fixture')),
+                                 install=('kova',) if sweep_only else ('kova', 'cases', *table_fixture())),
         'threaded-fixture': partial(zig, 'threaded-fixture', 'kova-threads', install=('kova-threads',)),
         'case-containment': partial(g.check, 'case-containment', [*runner, '--check-cgroups'],
                                     validate=lambda lines: [None if 'cases: cgroup v2 containment ready' in lines
@@ -1493,7 +1500,7 @@ def batch(g):
         checks['c-table-parity'] = partial(
             g.check, 'c-table-parity', [sys.executable, '-B', ROOT / 'tools/selfhost/c_table_parity.py',
                                        g.artifacts / 'c-table-parity/fixture', kova], cwd=ROOT,
-            validate=lambda lines: [verdicts.require(lines, verdicts.C_TABLE_PARITY)])
+            validate=partial(verdicts.c_table, target_cases().host_target()))
     soundness_checks(g, kova, checks, runs)
     route_checks(g, prefix / 'bin/kova', checks, runs)
     for lane in (*REMOTE_TARGET_LANES, 'macos-arm64'):

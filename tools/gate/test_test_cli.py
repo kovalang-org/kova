@@ -804,12 +804,21 @@ class Fast(unittest.TestCase):
                 self.assertIn('<scratch>/bootstrap/dev/bin/kova', ' '.join(map(str, planned[mode].argv)))
                 if mode == 'probes':
                     self.assertIn('kova-threads', planned['build'].argv)
-                elif mode == 'c-table-parity':
-                    self.assertIn('c-table-fixture', planned['build'].argv)
-                    self.assertNotIn('install', planned['build'].argv)
-                    self.assertNotIn('cases-runner', planned['build'].argv)
                 else:
                     self.assertNotIn('build', planned)
+
+    def test_table_parity_requires_a_native_fixture_only_on_arm(self):
+        for host in ('linux-x86_64', 'linux-arm64', 'macos-arm64'):
+            x86 = host == 'linux-x86_64'
+            with self.subTest(host=host), patch.multiple(t, X86_LINUX=x86, host_target=lambda: host):
+                plan, _ = steps(Diff(()), only='c-table-parity', development=x86)
+                if x86:
+                    self.assertNotIn('build', plan)
+                else:
+                    self.assertIn('c-table-fixture', plan['build'].argv)
+                validate = plan['c-table-parity'].validate
+                self.assertFalse(validate([f'c-table-parity: {host}: 2 tables, 0 different; target check matched']))
+                self.assertTrue(validate([]))
 
     def test_difftest_runs_the_development_compiler_directly(self):
         planned, _ = steps(Diff(()), only='difftest', development=True)

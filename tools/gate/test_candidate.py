@@ -36,6 +36,14 @@ class Candidate(unittest.TestCase):
         self.assertEqual(set(batch.available_lanes('full')), CANDIDATE | REFERENCE | other)
         self.assertFalse(CANDIDATE & (REFERENCE | other))
 
+    def test_only_arm_stages_the_native_table_fixture(self):
+        for host in ('linux-x86_64', 'linux-arm64', 'macos-arm64'):
+            with (self.subTest(host=host), TemporaryDirectory() as tmp,
+                  patch.object(batch.target_cases(), 'host_target', return_value=host)):
+                target = Path(tmp) / 'kova'
+                batch.link_reference_tools(target, Path(tmp) / 'prefix')
+                self.assertEqual(target.with_name('c-table-fixture').is_symlink(), host != 'linux-x86_64')
+
     def test_install_records_the_compiler_that_builds_the_std_files(self):
         with TemporaryDirectory() as tmp:
             g = batch.Gate(Path(tmp), {}, 'commit')
@@ -91,7 +99,7 @@ class Candidate(unittest.TestCase):
                 self.assertEqual({p.name for p in binary.parent.iterdir()}, {'kova', 'kova-runtime'})
                 self.assertTrue(binary.with_name('kova-runtime').is_dir())
 
-        for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest', 'compiler-package'):
+        for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity', 'compiler-package'):
             cfg = dict(tier='main', only=only, compiler='development', builder={'archive': 'seed'},
                        base='base', lanes={}, all_cases=True, heap_filter=[])
             files = ['tests/cases/programs/hello/expected.txt\0'] if only in (*batch.ORDINARY, 'kova-check') else []
