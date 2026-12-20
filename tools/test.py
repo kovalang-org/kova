@@ -1971,14 +1971,19 @@ def integrated(args):
     report = directory / 'REPORT.md'
     saved = directory / 'result'
 
-    development = X86_LINUX and tier == 'main' and not args.candidate and (not only or only in batch.DEVELOPMENT_LANES)
+    roles = batch.development_roles(tier, only) if X86_LINUX and not args.candidate else {}
+    builder = seed_build.main_builder() if roles else None
+    if 'sweep_compiler' in roles and 'archive' in builder:
+        builder['darwin'] = os.environ.get('DARWIN_MANIFEST')
 
-    builder = seed_build.main_builder() if development else None
+    def same_inputs(config):
+        return (config.get('builder') == builder and all(config.get(key) == roles.get(key)
+                for key in ('compiler', 'sweep_compiler')))
 
     def prepare():
         if (directory / 'plan.json').is_file():
             config = batch.read_plan(directory, sha)
-            if development != (config.get('compiler') == 'development') or config.get('builder') != builder:
+            if not same_inputs(config):
                 raise ValueError(f'{directory}: incompatible compiler in interrupted plan')
             changed = changes(config['base'], worktree=False, end=sha)
         else:
@@ -1988,9 +1993,8 @@ def integrated(args):
             config = batch.configure(tier, only, changed, previous, branch=bool(args.branch))
             if shard:
                 config['shard'] = shard
-            if development:
-                config['compiler'] = 'development'
-                config['builder'] = builder
+            if roles:
+                config.update(roles, builder=builder)
             if args.candidate:
                 config['compiler'] = str(candidate)
                 if args.reference_prefix:
@@ -2016,8 +2020,8 @@ def integrated(args):
         # A run that waited may find this commit already judged.
         if saved.is_file():
             if (batch.compatible_verdicts(directory) is not None
-                    and batch.read_plan(directory, sha).get('builder') == builder):
-                if development and not shard:
+                    and same_inputs(batch.read_plan(directory, sha))):
+                if roles and not shard:
                     seed_build.seed.verify(seed_build.location(builder['manifest']), builder['manifest'])
                 verdict = saved.read_text().strip()
                 print(f'{verdict.upper()} · saved; report: {report}')

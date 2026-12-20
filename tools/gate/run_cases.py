@@ -173,9 +173,15 @@ class Case:
             if match := re.search(pattern, err, re.M):
                 raise NativeDecline(err, match[0])
 
+    def compile_command(self, argv, cwd, env):
+        if self.mode == 'release-compile':
+            # Record the actual command, not the options requested by the caller.
+            self.actions[-1]['compiler_flags'] = [arg for arg in argv if str(arg).startswith('--')]
+        return program.command(argv, cwd, env)
+
     def build(self, dest, source, package, flags, release, env):
         argv = [self.kova, 'build', '--out-dir=.', *(['--release'] if release else []), *flags, source]
-        code, out, err = program.command(argv, dest, env)
+        code, out, err = self.compile_command(argv, dest, env)
         banner, newline, rest = err.partition(b'\n')
         if newline and banner.startswith(b'package ') and banner.endswith(b' at ' + os.fsencode(package)):
             err = rest
@@ -197,7 +203,7 @@ class Case:
         times = self.work / f'fix-{len(self.actions)}'
         if '--fixes' in flags:
             argv.insert(-1, f'--internal-fix-times={times}')
-        code, out, err = program.command(argv, self.copy if kind == 'dev' else self.cwd, env)
+        code, out, err = self.compile_command(argv, self.copy if kind == 'dev' else self.cwd, env)
         if times.is_file():
             self.actions[-1]['fix_rechecks'] = json.loads(times.read_bytes())
         self.reject_blocked('test', code, err)

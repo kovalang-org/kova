@@ -114,25 +114,7 @@ class Setup(unittest.TestCase):
                 workflow.install_seed(archive)
             self.assertFalse((Path(tmp) / '.local/share/kova/seeds' / seed_build.PUBLIC_PIN).exists())
 
-    def test_only_online_setup_provisions_the_compiler_dependency(self):
-        import seed_build
-
-        def unpack(url, pin, dest):
-            dest.mkdir()
-            return True
-
-        for archive in (None, 'seed.tar.gz'):
-            with (self.subTest(archive=archive), TemporaryDirectory() as tmp, patch.dict('os.environ', HOME=tmp),
-                  patch.object(workflow, 'fetch', unpack), patch.object(seed_build.seed, 'verify',
-                  return_value={'source': seed_build.PUBLIC_SOURCE}), patch('subprocess.run') as run):
-                workflow.install_seed(archive)
-                if archive:
-                    run.assert_not_called()
-                else:
-                    dest = Path(tmp) / '.local/share/kova/seeds' / seed_build.PUBLIC_PIN
-                    self.assertEqual(run.call_args.args[0][-3:], ['deps', dest, seed_build.PUBLIC_PIN])
-
-    def test_bootstrap_installs_the_seed_without_zig(self):
+    def test_bootstrap_installs_only_the_seed(self):
         with (patch.dict('os.environ', TIER='main', SHARD='bootstrap', GREEN='', ONLY='', USER='runner'),
               patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
               patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
@@ -181,11 +163,20 @@ class Setup(unittest.TestCase):
                 install.assert_called_once_with()
                 zig.assert_called_once()
 
-            for only in ('native-probes', 'facts-probes'):
-                with self.subTest(only=only), patch.dict('os.environ', TIER='full', ONLY=only):
-                    install.reset_mock()
-                    workflow.setup('/tools')
-                    install.assert_called_once_with()
+    def test_full_installs_the_seed_for_the_sweep_and_static_bundle_probes(self):
+        for only in ('', 'release-compile', 'native-probes', 'facts-probes', 'cases'):
+            with (self.subTest(only=only), patch.dict('os.environ', TIER='full', ONLY=only, SHARD='', GREEN='', USER='runner'),
+                  patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
+                  patch.object(workflow, 'output') as output, patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
+                  patch.object(workflow, 'fetch'), patch.object(workflow, 'install_seed') as install):
+                workflow.setup('/tools')
+                self.assertEqual(install.call_count, 0 if only == 'cases' else 1)
+                self.assertEqual(zig.called, only != 'release-compile')
+                if not zig.called:
+                    output.assert_any_call('GITHUB_OUTPUT', 'no_zig=true')
+        text = (WORKFLOWS / 'tests.yml').read_text()
+        self.assertIn("inputs.tier == 'full' && (!inputs.only || inputs.only == 'release-compile')", text)
+        self.assertIn("github.job != 'prepare' && needs.darwin.result == 'success'", text)
 
     def test_a_run_of_a_lane_no_job_runs_fails_every_job_before_it_installs_anything(self):
         with (patch.dict('os.environ', {'ONLY': 'linux-arm64-16k'}), patch('subprocess.run') as run,
@@ -296,16 +287,18 @@ class Summary(unittest.TestCase):
     def test_the_artifact_keeps_the_report_and_the_logs_of_the_lanes_that_did_not_pass(self):
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
             folder, out = Path(tmp) / 'sha', Path(tmp) / 'out'
-            for lane in ('cases', 'difftest'):
+            for lane in ('cases', 'difftest', 'release-compile'):
                 (folder / 'runs/run-1' / lane).mkdir(parents=True)
                 (folder / 'runs/run-1' / lane / 'run.log').write_text(lane)
             (folder / 'verdicts.json').write_text(json.dumps(
-                {'receipts': 'runs/run-1', 'lanes': {'cases': ['FAIL', 1.0], 'difftest': ['pass', 1.0]}}))
+                {'receipts': 'runs/run-1', 'lanes': {'cases': ['FAIL', 1.0], 'difftest': ['pass', 1.0],
+                                                    'release-compile': ['pass', 1.0]}}))
             for name in ('REPORT.md', 'plan.json', 'result'):
                 (folder / name).write_text(name)
             self.assertEqual(keep(folder, out), ['cases'])
             self.assertEqual(sorted(str(p.relative_to(out)) for p in out.rglob('*') if p.is_file()),
-                             ['REPORT.md', 'plan.json', 'result', 'runs/run-1/cases/run.log', 'verdicts.json'])
+                             ['REPORT.md', 'plan.json', 'result', 'runs/run-1/cases/run.log',
+                              'runs/run-1/release-compile/run.log', 'verdicts.json'])
 
     def test_no_two_jobs_of_a_run_name_their_reports_alike(self):
         sha = 'a' * 40

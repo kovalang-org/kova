@@ -32,7 +32,10 @@ class Preflight(unittest.TestCase):
             for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest',
                          'check-docs', 'ownership-fuzz', 'value-fuzz'):
                 self.assertIn('gcc', required_tools(dict(cfg, only=only), {}))
+            sweep = dict(tier='full', sweep_compiler='development', tls_suites=False)
+            self.assertIn('gcc', required_tools(dict(sweep, only='release-compile'), {}))
         with patch('preflight.shutil.which', return_value='/bin/tool'):
+            self.assertIn('zig', required_tools(sweep, {}))
             for control in ({}, {'only': 'compiler-package'}, {'only': 'core'},
                             {'only': 'value-fuzz', 'compiler': 'external'}, {'only': 'cases', 'compiler': 'external'},
                             {'only': 'release-compile', 'tier': 'full', 'compiler': None}):

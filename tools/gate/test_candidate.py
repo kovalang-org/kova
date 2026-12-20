@@ -98,20 +98,27 @@ class Candidate(unittest.TestCase):
             expected = {only}
             if only in ('cases', 'cases-diagnostics'):
                 expected = {'case-containment', 'case-classes', 'case lanes'}
+            if only == 'release-compile':
+                expected = {'case-containment', 'case lanes'}
+                self.assertEqual(g.sweep_env, {'KOVA_SELFHOST_RUNTIME_ID': 'runtime'})
+                self.assertNotIn('KOVA_SELFHOST_RUNTIME_ID', g.env)
+                self.assertNotIn('KOVA_SELFHOST_STD_SOURCE', g.env)
             self.assertEqual(set(jobs), expected)
             if only == 'compiler-package':
                 self.assertEqual(g.reference, g.tmp / 'bootstrap/zig-reference')
             else:
-                binary = batch.compiler(g, g.prefix)
+                binary = batch.compiler(g, g.prefix, only)
                 self.assertEqual({p.name for p in binary.parent.iterdir()}, {'kova', 'kova-runtime'})
                 self.assertTrue(binary.with_name('kova-runtime').is_dir())
 
         for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity', 'compiler-package',
-                     'check-docs', 'ownership-fuzz', 'value-fuzz'):
-            cfg = dict(tier='main', only=only, compiler='development', builder={'archive': 'seed'},
+                     'check-docs', 'ownership-fuzz', 'value-fuzz', 'release-compile'):
+            tier = 'full' if only == 'release-compile' else 'main'
+            cfg = dict(batch.development_roles(tier, only), tier=tier, only=only, builder={'archive': 'seed'},
                        base='base', lanes={only: ['--only']}, ownership_fuzz=1, all_cases=True, heap_filter=[])
-            files = ['tests/cases/programs/hello/expected.txt\0'] if only in (*batch.ORDINARY, 'kova-check') else []
+            files = ['tests/cases/programs/hello/expected.txt\0'] if only in (*batch.ORDINARY, 'kova-check', 'release-compile') else []
             with (self.subTest(only=only), redirect_stdout(io.StringIO()), patch('batch.headline'),
+                  patch.dict(os.environ, KOVA_SELFHOST_STD_SOURCE='other', KOVA_SELFHOST_RUNTIME_ID='other'),
                   patch('batch.verify_switch.bootstrap', bootstrap), patch.object(batch.Gate, 'preflight'),
                   patch('batch.Support.at', return_value=support), patch('batch.case_paths', return_value={'hello': root}),
                   patch('batch.git', side_effect=[*files, 'commit', '']), patch('batch.dispatch', wraps=dispatch) as run):
@@ -183,6 +190,38 @@ class Candidate(unittest.TestCase):
                     load.assert_called_once_with(batch.ROOT, bootstrap, 'commit')
                     run.assert_called_once()
 
+    def test_full_sweep_requires_the_bootstrapped_compiler_assets_and_flag(self):
+        with TemporaryDirectory() as tmp, patch.object(batch.target_cases(), 'DELEGATED', []):
+            g = batch.Gate(Path(tmp), batch.development_roles('full', None), 'commit')
+            lane = 'release-compile'
+            self.assertEqual(batch.compiler(g, g.prefix, 'cases'), g.prefix / 'bin/kova')
+            executable(g.candidate, 'verified', 0)
+            runtime = g.candidate.with_name('kova-runtime')
+            runtime.mkdir()
+            digest = batch.verdicts.compiler_digest(g.candidate)
+            g.bootstrap = dict(assets=batch.verify_switch.assets(g.candidate), compiler_sha256=digest)
+            g.finish(lane)
+            with self.assertRaisesRegex(ValueError, 'no candidate'):
+                g.verify_compilers()
+            for argv in ([g.candidate], [g.prefix / 'bin/kova', '--verify-lowered']):
+                with self.assertRaisesRegex(ValueError, 'expected the candidate'):
+                    g.run(lane, 'bad', argv)
+            g.bootstrap['compiler_sha256'] = 'wrong'
+            with self.assertRaisesRegex(ValueError, 'differs from bootstrap'):
+                g.run(lane, 'bad', [g.candidate, '--verify-lowered'])
+            g.bootstrap['compiler_sha256'] = digest
+            g.run(lane, 'verified', [g.candidate, '--verify-lowered'])
+            g.verify_compilers()
+            (runtime / 'std.inputs').touch()
+            with self.assertRaisesRegex(ValueError, 'runtime changed'):
+                g.verify_compilers()
+            executable(g.candidate, 'different', 0)
+            with self.assertRaisesRegex(ValueError, 'compiler changed'):
+                g.verify_compilers()
+            g.candidate.unlink()
+            with self.assertRaises(FileNotFoundError):
+                g.verify_compilers()
+
     def test_main_case_inventory_and_chunks_do_not_use_the_reference(self):
         for config in ({'shard': 'cases-1'}, {}, {'compiler': 'external', 'only': 'cases'}):
             with (self.subTest(config=config), TemporaryDirectory() as tmp,
@@ -219,6 +258,9 @@ class Candidate(unittest.TestCase):
                 if g.config.get('compiler') and batch.group(lane) in CANDIDATE:
                     # Feed the real refusal back through each suite's own verdict logic.
                     probe = [binary, 'check']
+                    if lane == 'release-compile':
+                        self.assertIn('--verify-lowered', argv)
+                        probe.append('--verify-lowered')
                     if lane == 'core':
                         probe.extend(['--llvm-oracle', g.prefix / 'bin/kova'])
                     step = run(lane, label, probe)

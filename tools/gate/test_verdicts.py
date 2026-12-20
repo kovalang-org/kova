@@ -791,6 +791,25 @@ raise SystemExit({rc})
         self.assertIn('no new matrix receipts in two consecutive incomplete tokens',
                       (self.root / 'matrix/failed').read_text())
 
+    def test_full_sweep_records_each_chunk_and_scopes_its_runtime(self):
+        g = self.driver()
+        g.config.update(tier='full', sweep_compiler='development')
+        g.candidate.parent.mkdir(parents=True)
+        g.candidate.symlink_to(sys.executable)
+        key = 'KOVA_SELFHOST_RUNTIME_ID'
+        g.env.pop(key, None)
+        g.sweep_env = {key: 'bound'}
+        lane = 'release-compile'
+        digest = verdicts.compiler_digest(g.candidate)
+        for label in ('retry', 'next'):
+            step = g.run(lane, label, [g.candidate, '-c', f'import os; assert os.environ["{key}"] == "bound"',
+                                      '--verify-lowered'])
+            self.assertEqual(step.rc, 0)
+            status = g.artifacts / lane / f'{label}.status.json'
+            self.assertEqual(json.loads(status.read_text())['compiler_sha256'], digest)
+        step = g.run('cases', 'ordinary', [sys.executable, '-c', f'import os; assert "{key}" not in os.environ'])
+        self.assertEqual(step.rc, 0)
+
     def test_previous_pass_never_supplies_a_verdict(self):
         flag = self.root / 'flag'
         flag.touch()

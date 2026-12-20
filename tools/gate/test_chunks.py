@@ -197,7 +197,7 @@ class Chunks(unittest.TestCase):
             (case / 'expected.txt').write_text('pass  main.test.kova "test"\n')
             g = Mock(root=root, directory=root, artifacts=root / 'run', prefix=root / 'release',
                      tmp=root, commands=COMMANDS, config={'base': 'base', 'only': 'release-compile',
-                             'full': True, 'lanes': {'release-compile': ['full']}, 'heap_filter': []})
+                             'full': True, 'sweep_compiler': 'development', 'lanes': {'release-compile': ['full']}, 'heap_filter': []})
             g.failed.return_value = False
             with (patch('batch.git', side_effect=['tests/cases/programs/hello/expected.txt\0', '']),
                   patch('batch.Support.at', return_value=Support(False, False)),
@@ -206,10 +206,8 @@ class Chunks(unittest.TestCase):
                 g.needs = {}
                 batch(g)
             self.assertEqual(run.call_args.args[1], [Lane('release-compile', {'hello'}, 24, 'release-compile')])
-            self.assertEqual([c.args[0] for c in g.check.call_args_list], ['release-build', 'case-containment'])
-            build, containment = g.check.call_args_list
-            self.assertIn('install', build.args[1])
-            self.assertNotIn('cases-runner', build.args[1])
+            containment, = g.check.call_args_list
+            self.assertEqual(containment.args[0], 'case-containment')
             self.assertIn(PYTHON_RUNNER, containment.args[1])
 
     def test_case_classes_accept_previous_inventory_rows(self):
@@ -260,14 +258,17 @@ class Chunks(unittest.TestCase):
     def test_only_candidate_release_chunks_request_lowering_checks(self):
         with TemporaryDirectory() as tmp:
             gate = Gate(Path(tmp), {'tier': 'main'}, 'commit')
-            for compiler in (None, 'development'):
-                gate.config['compiler'] = compiler
+            for cfg in ({}, {'compiler': 'development'}, {'tier': 'full', 'sweep_compiler': 'development'}):
+                gate.config = cfg
                 for route in (None, 'checked-heap', 'release-compile'):
                     lane = Lane(route or 'cases', {'hello'}, 1, route)
                     with patch.object(gate, 'run', side_effect=InterruptedError) as run, self.assertRaises(InterruptedError):
                         run_chunk(gate, lane, '001', ['hello'], 1)
                     self.assertEqual('--verify-lowered' in run.call_args.args[2],
-                                     compiler is not None and route == 'release-compile')
+                                     bool(cfg) and route == 'release-compile')
+                    if cfg.get('sweep_compiler'):
+                        binary = gate.candidate if route == 'release-compile' else gate.prefix / 'bin/kova'
+                        self.assertIn(binary, run.call_args.args[2])
 
     def test_release_sweep_uses_python_on_main_branch_and_full(self):
         gate = Mock(config=dict(tier='main', full=True, branch=True), prefix=Path('release'))

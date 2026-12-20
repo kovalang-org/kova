@@ -50,7 +50,8 @@ NATIVE_ONLY = {'cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-
 
 
 def native_only(config):
-    # Only Linux x86-64 main selects the development bootstrap.
+    if config.get('sweep_compiler'):
+        return config.get('only') == 'release-compile'
     return (config.get('compiler') == 'development' and not config.get('shard')
             and config.get('only') in NATIVE_ONLY)
 

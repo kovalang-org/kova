@@ -2923,7 +2923,28 @@ class IntegratedRun(unittest.TestCase):
             self.assertEqual(engine.call_args.args[1]['compiler'], 'development')
             self.assertEqual(t.main(['full']), 0)
             self.assertNotIn('compiler', engine.call_args.args[1])
+            self.assertEqual(engine.call_args.args[1]['sweep_compiler'], 'development')
             self.assertNotIn('reuse', engine.call_args.args[1])
+
+    def test_release_sweep_never_resumes_a_frozen_pass_or_different_assets(self):
+        self.outcomes = ['pass'] * 3
+        args = ['full', '--only', 'release-compile']
+        with (patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine,
+              patch.dict(os.environ, DARWIN_MANIFEST='first')):
+            self.assertEqual(t.main(args), 0)
+            directory, cfg = engine.call_args.args[:2]
+            self.assertEqual(cfg['sweep_compiler'], 'development')
+            path = directory / 'plan.json'
+            saved = json.loads(path.read_text())
+            del saved['options']['sweep_compiler']
+            path.write_text(json.dumps(saved))
+            with self.assertRaisesRegex(ValueError, 'incompatible compiler'):
+                t.main([*args, '--dry-run'])
+            self.assertEqual(t.main(args), 0)
+            os.environ['DARWIN_MANIFEST'] = 'second'
+            self.assertEqual(t.main(args), 0)
+            self.assertEqual(t.main(args), 0)
+            self.assertEqual(engine.call_count, 3)
 
     def test_a_shard_never_publishes_a_whole_pass(self):
         self.outcomes = ['pass', 'FAIL']

@@ -106,8 +106,14 @@ class Lane:
     env: dict | None = None
 
 
-def compiler(gate, prefix):
-    return (gate.tmp / 'candidate' if gate.config.get('compiler') else prefix) / 'bin/kova'
+def subject(config, lane):
+    if lane == 'release-compile' and config.get('sweep_compiler'):
+        return config['sweep_compiler']
+    return config.get('compiler')
+
+
+def compiler(gate, prefix, lane=None):
+    return gate.candidate if subject(gate.config, lane) else prefix / 'bin/kova'
 
 
 def case_runner(gate, route=None):
@@ -127,13 +133,14 @@ def run_chunk(gate, lane, label, targets, jobs):
     # longer name in another chunk or a different lane partition.
     with TemporaryDirectory(prefix='chunk-', dir=gate.tmp) as scratch:
         cases = Path(scratch) / 'cases'
-        argv = [*runner, compiler(gate, gate.prefix), cases, f'--jobs={min(jobs, len(targets))}',
+        argv = [*runner, compiler(gate, gate.prefix, lane.name), cases, f'--jobs={min(jobs, len(targets))}',
                 f'--report={receipt}']
         if python or lane.route:
             argv.append(f'--mode={mode}')
         # The reference has these checks compiled in. The development
         # compiler selects them per invocation, for this sweep only.
-        if mode == 'release-compile' and gate.config.get('compiler'):
+        verify_lowered = mode == 'release-compile' and bool(subject(gate.config, lane.name))
+        if verify_lowered:
             argv.append('--verify-lowered')
 
         selected = {}
@@ -158,7 +165,8 @@ def run_chunk(gate, lane, label, targets, jobs):
     # makes the whole chunk red.
     if python:
         import check_cases
-        failures += check_cases.validate(receipt, selected, step.summary, mode, retry=rejected)
+        failures += check_cases.validate(receipt, selected, step.summary, mode, retry=rejected,
+                                         verify_lowered=verify_lowered)
     else:
         failures += verdicts.cases(step.summary, lane.route, len(targets), len(rejected))
     if step.rc != int(bool(rejected)):

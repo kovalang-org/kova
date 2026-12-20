@@ -1,5 +1,7 @@
 """The focused check pass must account for every staged case and every expected action."""
 
+from contextlib import redirect_stdout
+import io
 import json
 import os
 import sys
@@ -8,11 +10,13 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import batch
 import case_cache
 import case_darwin
 import case_files
 import case_watch
 import check_cases
+import chunks
 
 
 class CheckCases(unittest.TestCase):
@@ -32,6 +36,62 @@ class CheckCases(unittest.TestCase):
         if rows:
             self.report.write_text(''.join(json.dumps(row) + '\n' for row in rows))
         return check_cases.validate(self.report, {'example': self.case}, self.lines)
+
+    def test_full_release_chunk_needs_verification_on_both_compiler_commands(self):
+        # Run the actual chunk and CLI in process. The stand-in compiler declines
+        # unchecked compilations; drop the runner option as a negative control.
+        root = self.root / 'checkout'
+        case = root / 'tests/cases/programs/example'
+        case.mkdir(parents=True)
+        (case / 'main.kova').touch()
+        (case / 'expected.txt').write_text('1 test: 1 passed, 0 failed\nexit: 0\n')
+        (case / 'runs.txt').write_text('main\n')
+        lane = chunks.Lane('release-compile', {'example'}, 24, 'release-compile')
+        gate = batch.Gate(self.root, batch.development_roles('full', None), 'commit')
+        gate.root = root
+        gate.candidate.parent.mkdir(parents=True)
+        gate.candidate.touch()
+        (gate.artifacts / lane.name).mkdir()
+
+        def guarded(jobs, cases, run):
+            with TemporaryDirectory() as work:
+                yield cases[0], (run(cases[0], Path(work)), self.cost)
+
+        def invoke(argv, cwd, env):
+            self.assertEqual(argv[0], gate.candidate.resolve())
+            self.assertIn('--release', argv)
+            if '--internal-verify-lowered' not in argv:
+                return 125, b'', f'native {argv[1]} blocked: unchecked'.encode()
+            return 0, b'1 test: 1 passed, 0 failed\n' if argv[1] == 'test' else b'', b''
+
+        def launch(name, label, argv, **kwargs):
+            kwargs['prepare']()
+            if label == 'unchecked':
+                argv.remove('--verify-lowered')
+            with patch.object(sys, 'argv', list(map(str, argv[2:]))), redirect_stdout(io.StringIO()) as log:
+                rc = check_cases.main()
+            return batch.Step(name, label, rc, 1, 1, log.getvalue().splitlines())
+
+        with (patch.object(gate, 'run', launch), patch.object(case_watch, 'guarded', guarded),
+              patch('case_program.command', invoke), patch('resource.setrlimit'),
+              patch.object(case_cache, 'warm', return_value=self.root)):
+            rows, bad, errors = chunks.run_chunk(gate, lane, 'checked', ['example'], 1)
+            self.assertEqual((bad, errors), (set(), []))
+            self.assertEqual([a['kind'] for a in rows['example']['timing']['actions']], ['test_default', 'build'])
+            for action in rows['example']['timing']['actions']:
+                with self.subTest(action=action['kind']):
+                    flags = action['compiler_flags']
+                    self.assertIn('--internal-verify-lowered', flags)
+                    action['compiler_flags'] = ['--release']
+                    self.report.write_text(json.dumps(rows['example']) + '\n')
+                    errors = check_cases.validate(self.report, {'example': case},
+                                                  ['release-compile cases: 1 cases, 0 failed'], 'release-compile',
+                                                  verify_lowered=True)
+                    self.assertEqual(errors, ['example: missing verified release flags'])
+                    action['compiler_flags'] = flags
+            rows, bad, errors = chunks.run_chunk(gate, lane, 'unchecked', ['example'], 1)
+            self.assertEqual((bad, rows['example']['status']), ({'example'}, 'decline'))
+            self.assertTrue(errors)
 
     def test_fresh_case_and_warmup_entries(self):
         (self.case / 'main.kova').touch()

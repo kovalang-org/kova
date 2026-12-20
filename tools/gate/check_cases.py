@@ -157,7 +157,8 @@ def action_key(action):
     return kind, action.get('variant')
 
 
-def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset(), native_only=(), cache=None):
+def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset(), native_only=(), cache=None,
+             verify_lowered=False):
     """Judge against the selection before staging, not the runner's discovery or its total."""
     try:
         if not paths or not report.read_bytes().endswith(b'\n'):
@@ -197,6 +198,11 @@ def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset
                 continue
             if mode == 'release-compile' and (row.get('first_blocker') or any('fix_rechecks' in a for a in actions)):
                 failures.append(f'{name}: unexpected blocker or fixes in release sweep')
+            if verify_lowered:
+                for action in actions:
+                    flags = action.get('compiler_flags')
+                    if not isinstance(flags, list) or '--release' not in flags or '--internal-verify-lowered' not in flags:
+                        failures.append(f'{name}: missing verified release flags')
             expected = check_actions(cache) if mode == 'check' else run_cases.expected_actions(case, mode)
             if (row['status'] != ('not-run' if skipped else 'pass')
                     or [action_key(a) for a in actions] != ([] if skipped else list(expected))):

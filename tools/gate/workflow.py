@@ -189,22 +189,22 @@ def setup(directory, *, archive=False):
         output('GITHUB_ENV', f'XDG_RUNTIME_DIR=/run/user/{uid}')
         output('GITHUB_ENV', f'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus')
 
-    from preflight import NATIVE_ONLY, WORKER_EXTRA, shard_needs_zig
+    from preflight import WORKER_EXTRA, native_only, shard_needs_zig
 
     directory = Path(directory)
     if archive and host_target() in ('linux-x86_64', 'linux-arm64'):
         return install_go(directory)
     shard = os.environ.get('SHARD')
-    if host_target() == 'linux-x86_64' and os.environ.get('TIER') == 'main' and (not shard or shard == 'bootstrap'):
-        from batch import DEVELOPMENT_LANES
-        if not only or only in DEVELOPMENT_LANES:
+    if host_target() == 'linux-x86_64' and (not shard or shard == 'bootstrap'):
+        from batch import development_roles
+        if roles := development_roles(os.environ.get('TIER'), only):
             install_seed()
-            if not shard and only in NATIVE_ONLY:
+            if native_only(dict(roles, only=only, shard=shard)):
+                output('GITHUB_OUTPUT', 'no_zig=true')
                 return 0
-    elif host_target() == 'linux-x86_64' and os.environ.get('TIER') == 'full' and (
-            not only or only in ('native-probes', 'facts-probes')):
-        # The static bundle probe rebuilds the compiler even on the reference tier.
-        install_seed()
+        elif os.environ.get('TIER') == 'full' and only in ('native-probes', 'facts-probes'):
+            # The static bundle probe rebuilds the compiler even on the reference tier.
+            install_seed()
     if extra := WORKER_EXTRA.get(shard):
         output('GITHUB_OUTPUT', f'extra={extra}')
     if not shard_needs_zig(shard):
@@ -263,14 +263,14 @@ def summary(report, red):
 
 def keep(folder, out):
     """Copy the artifact's files from the receipt `folder` into `out`: the report, verdicts, plan and result, and
-    the package products and logs of the lanes that didn't pass. Return the names of the latter."""
+    the package products, release sweep receipts and logs of the lanes that didn't pass. Return the names of the latter."""
     red = []
     if (folder / 'verdicts.json').is_file():
         verdicts = json.loads((folder / 'verdicts.json').read_text())
         red = red_lanes(verdicts)
         receipts = verdicts['receipts']  # relative to the folder
-        # Keep both formatter builds and their compiler even on success.
-        for lane in set(red) | {'compiler-package'}:
+        # Keep the formatter builds and per-chunk sweep evidence even on success.
+        for lane in set(red) | {'compiler-package', 'release-compile'}:
             if (folder / receipts / lane).is_dir():
                 shutil.copytree(folder / receipts / lane, out / receipts / lane)
     for name in ('REPORT.md', 'verdicts.json', 'plan.json', 'result'):

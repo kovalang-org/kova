@@ -29,7 +29,7 @@ import tomllib
 
 sys.dont_write_bytecode = True
 from chunks import (CASE_JOBS, CASE_SHARDS, CLASSES, PYTHON_RUNNER, CaseLanes, Lane, case_paths, case_rows,
-                    case_runner, check_rows, class_counts, compiler, diagnostic_only, select)
+                    case_runner, check_rows, class_counts, compiler, diagnostic_only, select, subject)
 from extras import BENCHMARKS, benchmark_tiers
 from preflight import (EVERY_MACHINE, TIME, TIMEOUT, WORKER_EXTRA, check_tool_capabilities, native_only,
                        required_tools, shard_needs_zig)
@@ -266,10 +266,12 @@ class Gate:
         self.receipts = {}
         self.compilers = {}
         self.bootstrap = None
+        self.sweep_env = {}
         self.identities = {}
         self.compiler_roles = {self.tmp / name / 'bin/kova': 'zig-' + name for name in ('debug', 'release', 'std-pack')}
         self.compiler_roles[self.prefix / 'bin/kova-threads'] = 'zig-release'
-        self.compiler_roles[self.tmp / 'candidate/bin/kova'] = 'candidate'
+        self.candidate = self.tmp / 'candidate/bin/kova'
+        self.compiler_roles[self.candidate] = 'candidate'
         self.reused = set()
         self.interrupted = None
         self.stopping = None
@@ -300,13 +302,13 @@ class Gate:
         if reference := self.config.get('reference_prefix'):
             self.prefix.symlink_to(reference, target_is_directory=True)
             self.compiler_roles[self.prefix / 'bin/kova'] = 'zig-reference'
-        target = compiler(self, self.prefix)
+        target = self.candidate
         target.parent.mkdir(parents=True)
         shutil.copy2(source, target)
         with target.open('rb') as binary:
             if binary.read(4) != b'\x7fELF':
                 raise ValueError(f'--candidate needs the compiler binary, not a script: {source}')
-        if shard_needs_zig(self.config.get('shard')) and not native_only(self.config):
+        if self.config.get('compiler') and shard_needs_zig(self.config.get('shard')) and not native_only(self.config):
             link_reference_tools(target, self.prefix)
         runtime = source.with_name('kova-runtime')
         if runtime.exists():
@@ -320,8 +322,11 @@ class Gate:
                     self.identities[path] = digest, f'runner: {path.name} sha256={digest}'
                 else:
                     self.identities[path] = verdicts.compiler(path, self.compiler_roles[path])
-            _, line = self.identities[path]
-            if self.config.get('compiler') == 'development' and self.compiler_roles.get(path) == 'candidate':
+            digest, line = self.identities[path]
+            if path == self.candidate and self.config.get('sweep_compiler') and self.bootstrap:
+                if digest != self.bootstrap['compiler_sha256']:
+                    raise ValueError('sweep compiler differs from bootstrap')
+            if subject(self.config, lane) == 'development' and self.compiler_roles.get(path) == 'candidate':
                 line += f' source={self.sha}'
             lines = self.compilers.setdefault(lane, [])
             if line not in lines:
@@ -332,12 +337,12 @@ class Gate:
 
     def verify_compilers(self):
         verdicts.verify_compilers(self.identities)
-        if self.bootstrap and verify_switch.assets(compiler(self, self.prefix)) != self.bootstrap['assets']:
-            raise ValueError('development runtime changed during main')
-        if self.config.get('compiler'):
-            for lane, (state, _) in self.verdicts.items():
-                if state == 'pass' and group(lane) in DEVELOPMENT_LANES and not self.used_candidate(lane):
-                    raise ValueError(f'{lane}: no candidate compiler recorded')
+        if self.bootstrap and verify_switch.assets(self.candidate) != self.bootstrap['assets']:
+            raise ValueError('development runtime changed during the run')
+        for lane, (state, _) in self.verdicts.items():
+            if (state == 'pass' and group(lane) in DEVELOPMENT_LANES and subject(self.config, lane)
+                    and not self.used_candidate(lane)):
+                raise ValueError(f'{lane}: no candidate compiler recorded')
 
     def preflight(self):
         # tls_suites describes the whole plan, not the worker partition.
@@ -415,6 +420,11 @@ class Gate:
         with self.admitted(lane, kind, cpus):
             if prepare:
                 prepare()
+            sweep = lane == 'release-compile' and subject(self.config, lane)
+            if sweep:
+                if self.candidate not in argv or '--verify-lowered' not in argv:
+                    raise ValueError('release-compile: expected the candidate with lowered verification')
+                env = (env or {}) | self.sweep_env
             for index, arg in enumerate(argv):
                 if arg in self.compiler_roles:
                     if lane == 'core' and index and argv[index - 1] == '--llvm-oracle':
@@ -422,7 +432,7 @@ class Gate:
                             raise ValueError('core: expected the Zig LLVM oracle')
                         self.record_compiler(lane, arg)
                         continue
-                    if self.config.get('compiler') and group(lane) in CANDIDATE_LANES and self.compiler_roles[arg] != 'candidate':
+                    if subject(self.config, lane) and group(lane) in CANDIDATE_LANES and self.compiler_roles[arg] != 'candidate':
                         raise ValueError(f'{lane}: expected the candidate, got {arg}')
                     self.record_compiler(lane, arg)
                     if lane in THREADED and (lane != 'facts-probes' or label == 'native'):
@@ -450,7 +460,10 @@ class Gate:
             wall, user, system, rss = times
             cpu, rss = user + system, int(rss)
         result = Step(lane, label, rc, wall, cpu, summary_lines(log), round(start, 1), round(end, 1), rss)
-        write(status, json.dumps(asdict(result)))
+        record = asdict(result)
+        if sweep:
+            record['compiler_sha256'] = self.identities[self.candidate][0]
+        write(status, json.dumps(record))
         self.receipts.setdefault(lane, []).append(result)
         if self.verbose:
             print(f'{lane}/{label}: exit {rc}', flush=True)
@@ -546,7 +559,7 @@ class Gate:
         cpu = sum(s.cpu or 0 for steps in self.receipts.values() for s in steps)
         lines = [f'{state.upper()} {elapsed:.0f}s wall · {cpu:.0f}s CPU · ' + ', '.join(counts)]
         walls = {lane: sum(s.wall or 0 for s in steps) for lane, steps in self.receipts.items()}
-        if self.config.get('compiler'):
+        if self.config.get('compiler') or self.config.get('sweep_compiler'):
             tested = sorted(lane for lane in self.verdicts if self.used_candidate(lane))
             lines.append('  candidate compiler: ' + (', '.join(tested) or 'not exercised'))
         if state == 'pass' and walls:
@@ -596,7 +609,7 @@ class Gate:
                  '', '| Lane | Verdict | Start | End | Wall | CPU | Peak RSS |', '|---|---|---:|---:|---:|---:|---:|']
         for lane, (verdict, _) in sorted(self.verdicts.items()):
             steps = self.receipts.get(lane, [])
-            if cfg.get('compiler') and verdict == 'pass':
+            if subject(cfg, lane) and verdict == 'pass':
                 verdict += ' (candidate)' if self.used_candidate(lane) else ' (reference only)'
             verdict += ' (reused from main)' if lane in self.reused else ''
             lines.append(f'| {lane} | {verdict} | {at(lane, 0)} | {at(lane, 1)} | {cost(steps, "wall")} | '
@@ -967,7 +980,8 @@ def plan(cfg, support):
             ('std-pack', 'native case pass with the std packs installed'),
             ('std-pack-diff', 'every packed development fragment against source, by form and symbol'),
             ('std-prefix-diff', 'installed std declarations image vs the same rows produced without it, in both tiers, with and without packs and caching'),
-            ('release-compile', 'Python runner: ordinary release compilations, chunks of 24'),
+            ('release-compile', 'Python runner: ordinary release compilations, chunks of 24' +
+             ('; development compiler with lowered verification' if cfg.get('sweep_compiler') else '')),
             ('core-acceptance', 'executed shape probes in both tiers'),
             ('core-lox', 'frozen Lox inputs on core and LLVM'),
             ('facts', 'checked-body census of the corpus and the benchmark builds'),
@@ -1025,6 +1039,16 @@ CANDIDATE_LANES = {
 }
 
 DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
+
+
+def development_roles(tier, only):
+    """Default x86-64 Linux subjects. Full still uses the reference outside the sweep."""
+    if tier == 'main' and (not only or only in DEVELOPMENT_LANES):
+        return {'compiler': 'development'}
+    if tier == 'full' and (not only or only == 'release-compile'):
+        return {'sweep_compiler': 'development'}
+    return {}
+
 
 # The ordinary pass: together these lanes write ordinary-cases.jsonl, checked against the case inventory.
 ORDINARY = ('cases', 'cases-diagnostics')
@@ -1200,6 +1224,8 @@ def reuse(cfg, support, main):
     ours = lane_rows(cfg, support)
     reused = {lane for lane, row in ours.items()
               if row[0] and theirs.get(lane) == row and verdicts.get(lane, (None,))[0] == 'pass'}
+    if previous.get('builder') != cfg.get('builder') or previous.get('sweep_compiler') != cfg.get('sweep_compiler'):
+        reused.discard('release-compile')
     while True:
         runs = {lane for lane, (run, _) in ours.items() if run} - reused
         if runs & set(ORDINARY):
@@ -1270,6 +1296,8 @@ def headline(cfg, changed, head, *, dry=False):
     line = routing().headline(title, changed, routing().matches(changed), head[:12])
     if cfg.get('compiler'):
         line += f" · compiler {cfg['compiler']}"
+    if cfg.get('sweep_compiler'):
+        line += ' · release-compile: development compiler'
     if reference := cfg.get('reference_prefix'):
         line += f' · reference tools {reference}'
     return line + (f' · only {cfg["only"]}' if cfg.get('only') else '')
@@ -2142,7 +2170,7 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
             reference = installs / shard
             verify_switch.install_reference(ROOT, reference, portable=True)
             verify_switch.export_pair(reference, sha)
-        elif config.get('compiler') == 'development' and shard != 'fixtures':
+        elif (config.get('compiler') == 'development' or config.get('sweep_compiler')) and shard != 'fixtures':
             bootstrap = g.tmp / 'bootstrap'
             try:
                 if shard and shard != 'bootstrap':
@@ -2150,7 +2178,7 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
                     binary, env = g.import_worker(bootstrap)
                 else:
                     mode = 'hosted' if 'archive' in config['builder'] else 'main'
-                    reference = not shard and not native_only(config)
+                    reference = not shard and not config.get('sweep_compiler') and not native_only(config)
                     binary, env = verify_switch.bootstrap(ROOT, bootstrap, sha, mode=mode, cross=not shard,
                                                           reference=reference)
                     if reference:
@@ -2165,7 +2193,15 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
                 for log in bootstrap.glob('*.log'):
                     log.rename(logs / log.name)
                 raise
-            g.env.update(env)
+            if config.get('sweep_compiler'):
+                # Full runs frozen siblings concurrently. Neither install should
+                # inherit an ambient std path or the other compiler's runtime.
+                for key in (*env, 'KOVA_SELFHOST_STD_SOURCE'):
+                    g.env.pop(key, None)
+                g.sweep_env = env
+                g.bootstrap['compiler_sha256'] = verdicts.compiler_digest(binary)
+            else:
+                g.env.update(env)
             g.stage_compiler(binary)
         elif shard != 'fixtures' and config.get('compiler'):
             g.stage_compiler(Path(config['compiler']))
