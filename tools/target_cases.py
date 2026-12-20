@@ -27,7 +27,8 @@ lane's report (the case runner's `--report` rows) and fails when a case it names
 doesn't pass, when a case it doesn't name as failing fails, or when a case passes that it doesn't
 name as passing; a report cut off mid-row (its writer stopped) fails it in one line. A `qemu`
 line is a pass on the target's machine and, for a report whose programs ran under qemu-user
-(`--qemu`), a known failure. `--record` adds new passes (a known failure that
+(`--qemu`), a known failure. The local Python runner reports these cases as not run with their
+reasons, except on an update, which tries them too. `--record` adds new passes (a known failure that
 passes moves up) and drops names of cases that no longer exist; `drop-removed` drops those alone, from every
 ratchet, with no lane run (the tree says which they are); nothing else removes a name, so a
 case that stops passing is fixed or taken out by an edit a reviewer sees. A target with a lane

@@ -815,7 +815,7 @@ class Fast(unittest.TestCase):
                 path.mkdir()
                 (path / 'expected.txt').write_text('run: main\nexit: 0\n')
             with patch.object(t, 'case_paths', return_value=paths), \
-                    patch.object(t, 'read_ratchet', return_value=Ratchet({'main_plain'}, {'known': 'why'})), \
+                    patch.object(t, 'read_ratchet', return_value=Ratchet({'main_plain'}, {'known': 'why'}, {'other': 'native C'})), \
                     patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'):
                 codegen = Diff(('src/core/a.zig', 'tests/cases/programs/touched/main.kova'))
                 planned, notes = steps(codegen, filters=['oth'], scratch=root)
@@ -859,6 +859,10 @@ class Fast(unittest.TestCase):
                 recorded, _ = steps(Diff(('docs/x.md',)), only='linux-arm64', update=True, filters=['oth'], scratch=root)
                 self.assertEqual(list(recorded), ['build', 'linux-arm64'])
                 self.assertTrue(recorded['linux-arm64'].why.endswith(': other'))
+                local, _ = steps(Diff(()), only='linux-arm64', filters=['oth'], development=True)
+                argv = local['linux-arm64'].argv
+                i = argv.index('--native-only')
+                self.assertEqual(argv[i + 1:i + 3], ['other', 'not run: other (checked on native linux-arm64): native C'])
                 native, _ = steps(Diff(()), only='linux-arm64', update=True, filters=['oth'], development=True)
                 self.assertEqual(list(native), ['linux-arm64'])
                 self.assertEqual(native['linux-arm64'].argv, [

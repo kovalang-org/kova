@@ -235,10 +235,12 @@ def detail(status='not-run'):
     return dict(status=status, actions=dict(passed=0, declined=0, failed=0, skipped=0, musl=0, glibc_linked=0))
 
 
-def run(kova, case, work, shared, target=None):
+def run(kova, case, work, shared, target=None, native_notice=None):
     lane = detail()
     row = {'case': case.name, 'class': case_files.case_class(case), 'status': 'not-run', 'written_static': lane}
     actions = []
+    if native_notice:
+        return row, actions, native_notice
     tmp = work / 'tmp'
     tmp.mkdir()
     cc = os.environ.get('CC', '').split() or ['cc']

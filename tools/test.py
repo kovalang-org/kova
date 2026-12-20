@@ -1100,12 +1100,19 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                 stage_cases(case_paths(ROOT), where, names)
 
         runner = [sys.executable, '-B', CHECK_RUNNER] if python_check else ['zig-out/bin/cases']
+        # An update probes native-only cases too: a new pass promotes the case in the ratchet.
+        native_only = {}
+        if python_check and not update:
+            for name, why_not in read_ratchet(target).qemu.items():
+                if names is None or name in names:
+                    native_only[name] = f'not run: {name} (checked on native {target}): {why_not}'
         add(target, why, [*queued('cases'), *runner,
+                          *(arg for name, notice in native_only.items() for arg in ('--native-only', name, notice)),
                           native, str(where), '--mode=written-static', f'--target={target}',
                           f'--jobs={CASE_JOBS}', f'--report={report}'],
             passing=(0, 1), prepare=stage, env={target_runner: TARGETS[target]},
             validate=partial(target_verdict, target, report, update, names, missing_cross_c_tools(),
-                             python_runner=python_check))
+                             python_runner=python_check, native_only=native_only))
     if 'api' in extra:
         def current_api():
             return check_api(Path(dev), verify_switch.runtime(ROOT, scratch / 'bootstrap/reference'))
@@ -1297,7 +1304,7 @@ def supplemental_verdict(mode, report, paths, lines):
     return case_verdict(lines, mode, len(paths)) + check_rows(rows, mode, target_skips(lines))
 
 
-def target_verdict(target, report, record, names, missing, lines, qemu=True, python_runner=False):
+def target_verdict(target, report, record, names, missing, lines, qemu=True, python_runner=False, native_only=()):
     """A target lane's verdict, under qemu-user (else on the target's machine, `qemu` false), against its ratchet
     (target_cases.py) over the cases it ran, `names` (None: every case); with `record`, its new passes are written
     down. `missing`: the tools to build a program with C for the target this host lacks; a case refused for one is
@@ -1308,8 +1315,10 @@ def target_verdict(target, report, record, names, missing, lines, qemu=True, pyt
         import check_cases
         paths = case_paths(ROOT)
         selected = paths if names is None else {name: paths[name] for name in names}
-        if errors := check_cases.validate(report, selected, lines, 'written-static', target):
+        if errors := check_cases.validate(report, selected, lines, 'written-static', target, native_only=native_only):
             return errors
+        for name in native_only:
+            print('  ' + native_only[name], flush=True)
     judged = io.StringIO()
     failed = target_check(target, report, qemu=qemu, record=record, scope=names, missing=missing, out=judged)
     lines = judged.getvalue().splitlines()

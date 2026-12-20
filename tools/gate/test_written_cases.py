@@ -114,6 +114,25 @@ class WrittenCases(unittest.TestCase):
         actions.pop()
         self.assertTrue(errors())
 
+    def test_native_only_still_needs_a_complete_not_run_row(self):
+        self.fixture(('main', 'exit: 0\n'))
+        target = 'linux-arm64'
+        (self.case / 'needs.txt').write_text('missing.h\n')
+        notice = 'not run: example (checked on native linux-arm64): needs a target library'
+        row, actions, message = written.run('unused', self.case, self.work, self.root, target, notice)
+        self.assertEqual(message, notice)
+        self.assertEqual(actions, [])
+        row['timing'] = dict(cpu_us=1, wall_us=2, actions=actions)
+        report = self.root / 'report'
+        report.write_text(json.dumps(row) + '\n')
+        lines = ['linux-arm64 cases: 1 cases, 0 failed', *written.summary([row['written_static']], target)]
+        args = report, {'example': self.case}, lines, 'written-static', target
+        self.assertEqual(check_cases.validate(*args, native_only={'example'}), [])
+        self.assertTrue(check_cases.validate(*args))
+        row['status'] = 'pass'
+        report.write_text(json.dumps(row) + '\n')
+        self.assertTrue(check_cases.validate(*args, native_only={'example'}))
+
     def test_only_the_first_error_can_excuse_a_target_refusal(self):
         gap = b"c.h:1:1: error[c-header]: 'header.h' not found\n"
         with self.assertRaises(written.Decline):

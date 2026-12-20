@@ -112,7 +112,7 @@ def action_key(action):
     return kind, action.get('variant')
 
 
-def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset()):
+def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset(), native_only=()):
     """Judge against the selection before staging, not the runner's discovery or its total."""
     try:
         if not paths or not report.read_bytes().endswith(b'\n'):
@@ -146,7 +146,7 @@ def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset
             if not within_budget(row['timing']):
                 failures.append(f'{name}: invalid case timing or case over budget')
             if mode == 'written-static':
-                written_cases.validate(case, row, skipped, [action_key(a) for a in actions], target)
+                written_cases.validate(case, row, skipped or name in native_only, [action_key(a) for a in actions], target)
                 continue
             expected = [('check', None)] if mode == 'check' else run_cases.expected_actions(case, mode)
             if (row['status'] != ('not-run' if skipped else 'pass')
@@ -222,7 +222,11 @@ def main():
     parser.add_argument('--filter')
     parser.add_argument('--update', action='store_true')
     parser.add_argument('--target', choices=['linux-arm64'])
+    parser.add_argument('--native-only', nargs=2, action='append', default=[], metavar=('CASE', 'REASON'))
     args = parser.parse_args()
+    if args.native_only and not args.target:
+        parser.error('--native-only requires --target')
+    native_only = dict(args.native_only)
     if args.update and args.mode != 'ordinary':
         parser.error('--update requires ordinary mode')
     if args.target and (args.mode != 'written-static' or not os.environ.get('KOVA_INTERNAL_RUNNER')):
@@ -270,7 +274,7 @@ def main():
             if args.mode == 'check':
                 return check(kova, case, work)
             if written:
-                return written_cases.run(kova, case, work, shared, args.target)
+                return written_cases.run(kova, case, work, shared, args.target, native_only.get(case.name))
             return run_cases.execute(kova, case, work, shared, args.mode, args.update)
 
         for case, result in case_watch.guarded(args.jobs, cases, run):
