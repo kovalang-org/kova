@@ -11,7 +11,44 @@ from unittest.mock import patch
 
 import verify_switch
 import seed_build
-from bootstrap import seed
+from bootstrap import release_seed, seed
+
+
+class ReleaseBuild(unittest.TestCase):
+    def test_successful_exit_does_not_prove_all_tests_ran(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def run(name, args, env):
+            flag = '--list' if name == 'list' else '--no-cache'
+            self.assertEqual(args, ['C', 'test', flag, 'compiler'])
+            (root / f'{name}.log').write_text(logs[name])
+
+        logs = {'list': 'package kova_selfhost at compiler\na.test.kova: first\n',
+                'tests': 'pass  a.test.kova "first"\n1 test: 1 passed, 0 failed\n'}
+        release_seed.check_package(run, root, 'C', {})
+        logs['list'] += 'b.test.kova: second\n'
+        with self.assertRaisesRegex(ValueError, 'missing.*second'):
+            release_seed.check_package(run, root, 'C', {})
+
+    def test_checked_chain_and_product_comparisons(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        bridge, fmt = root / 'bridge', root / 'old-format'
+        bridge.write_text('dev kova')
+        fmt.write_text('dev kova_format')
+
+        def build(name, driver, *, release=False, command='kova'):
+            self.assertEqual(driver.name, {'A': 'bridge', 'B': 'A', 'C': 'B', 'release-format': 'B'}.get(name, 'C'))
+            self.assertEqual(release, not name.startswith('candidate-'))
+            product = root / name
+            mode = 'release ' if release and command != mismatch else 'dev '
+            product.write_text('changed' if name == mismatch else mode + command)
+            return product
+
+        mismatch = None
+        self.assertEqual(release_seed.qualify(build, bridge, fmt), root / 'C')
+        for mismatch in ('C', 'rebuilt-format', 'candidate-development', 'candidate-format', 'kova', 'kova_format'):
+            with self.subTest(mismatch=mismatch), self.assertRaisesRegex(ValueError, 'mismatch|changed|matches development'):
+                release_seed.qualify(build, bridge, fmt)
 
 
 class NativeBuild(unittest.TestCase):
@@ -54,6 +91,7 @@ class NativeBuild(unittest.TestCase):
         elif args[0] in ('cmp', 'diff'):
             subprocess.run(args, cwd=cwd, check=True)
         else:
+            self.assertNotIn('--release', args)  # The shared candidate store is development-only.
             driver = args[args.index('build') - 1]
             self.drivers.append(driver.read_text())
             self.assertIn(f'CC=cc -L{self.root}/vendor/cread/linux-x86_64 -L{self.root / seed.STASH}', args)

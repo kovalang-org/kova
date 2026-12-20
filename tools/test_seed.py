@@ -108,6 +108,14 @@ class Seed(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'std-written.pack'):
             self.launch()
 
+    def test_corrupt_std_binding(self):
+        path = self.root / seed.ASSETS / 'std.inputs'
+        path.unlink()
+        path.write_bytes(bytes(63) + b'\x01')
+        path.chmod(0o444)
+        with self.assertRaisesRegex(ValueError, 'std.inputs'):
+            self.launch()
+
     def test_arm64_runtime_and_linker(self):
         path = self.root / 'manifest.json'
         manifest = json.loads(path.read_text())

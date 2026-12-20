@@ -147,7 +147,11 @@ def capture(proof, root):
     manifest = dict(source=source, tree=tree, host=host(), tools=tools(),
                     origin='verify_switch.py dev/bin/kova; ReleaseFast reference; native development build',
                     receipt=digest(proof / 'compiler.txt'))
-    archive = subprocess.check_output(['git', 'archive', source, 'lib/std', 'lib/runtime', 'docs', STASH])
+    return pack(root, manifest, proof / 'dev/bin/kova', expected, reference, reader(source))
+
+
+def pack(root, manifest, binary, expected, reference, pair):
+    archive = subprocess.check_output(['git', 'archive', manifest['source'], 'lib/std', 'lib/runtime', 'docs', STASH])
     root.mkdir()
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         tar.extractall(root, filter='data')
@@ -162,9 +166,8 @@ def capture(proof, root):
         shutil.copyfile(path, dest)
         dest.chmod(0o555 if name == 'bin/kova' else 0o444)
 
-    copy(proof / 'dev/bin/kova', 'bin/kova')
-    require(digest(root / 'bin/kova') == expected, 'development compiler digest mismatch')
-    pair = reader(source)
+    copy(binary, 'bin/kova')
+    require(digest(root / 'bin/kova') == expected, 'compiler digest mismatch')
     copy(pair / 'kova_cread.h', 'kit/include/kova_cread.h')
     copy(pair / 'libkova_cread.a', 'kit/lib/libkova_cread.a')
     # Older verified installs predate the external std source binding.
@@ -236,11 +239,20 @@ def main():
     export = commands.add_parser('capture')
     export.add_argument('proof', type=Path)
     export.add_argument('seed', type=Path)
+    release = commands.add_parser('capture-release', help='build and check a native release seed from Git')
+    release.add_argument('source', help='full Git commit ID')
+    release.add_argument('proof', type=Path, help='new output directory, including seed/')
     run = commands.add_parser('run')
     run.add_argument('seed', type=Path)
     run.add_argument('sha256')
     run.add_argument('args', nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.command == 'capture-release':
+        tools_dir = Path(__file__).resolve().parents[1]
+        sys.path[:0] = [str(tools_dir), str(tools_dir / 'gate')]
+        from bootstrap import release_seed
+        print(release_seed.capture(args.source, args.proof.resolve()))
+        return 0
     if args.command == 'capture':
         print(capture(args.proof, args.seed))
         return 0

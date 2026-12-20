@@ -62,6 +62,20 @@ cmp "$out/kova" "$seed/bin/kova"
 
 `launcher` is the saved `seed.py`. Use Python 3.12 or newer. Each invocation checks the pin, files, host and tools, then runs only the seed compiler with a fresh home, cache and temporary linker path. It requires the matching system SDK and `/usr/bin/{cc,as,ld.lld}`. The compiler's package manifest drives the development build. The seed's standard library and runtime are inputs to that compiler, **not** an install for a new compiler built from changed sources.
 
+### Checking a release builder (Linux x86-64)
+
+Run from the repository with the pinned development seed installed. Use a full landed commit ID and a new output directory outside the checkout. On a shared development host queue the whole command with `tools/heavy.sh build --`.
+
+```sh
+python3 -I -S tools/bootstrap/seed.py capture-release "$commit" "$out"
+```
+
+This builds the proof rather than importing binaries. The pinned compiler builds a development bridge from the selected Git sources. That bridge builds a checked release compiler A, then A builds B and B builds C. All three use `--release --no-cache`. The reference build supplies runtime and standard library assets only. B and C must match, as must their release formatters. C must also reproduce the development compiler and formatter made by the original seed and pass every listed compiler package test exactly once.
+
+The last line is the SHA-256 of `seed/manifest.json` under the output directory. Keep the logs alongside it. To verify recovery, move `seed/` as a unit and use the standalone launcher above with `build --no-cache --release` on the same Git sources. Compare both `kova` and `kova_format` with the recorded release products. A successful capture does not change the local builder, replace the independent hosted development bootstrap and suites, or change the mode used for ordinary edits.
+
+For rollback, retain the original seed and this compatible source commit. Restore the previous pin and use the development bootstrap on that commit. To check recovery, repeat `capture-release` with the previous pin and a fresh directory. Its first two builds must reproduce the `development` and `development-format` digests. They use the **selected source commit's** verified C reader and kstash, not the historical libraries that `seed.py run` supplies for reproducing the original seed. Never use the old seed to build the release compiler directly.
+
 ### Compiler package on x86-64 Linux
 
 `python3 tools/test.py main --only compiler-package` runs the development bootstrap and checks the package without a second reference install. The development compiler first checks `dev_facts_cleanup_agreement` and builds `dev_facts_task_list` in separate scratch directories. The check exercises early return and replacement; the build also retains concrete bodies for `collect<String>` and its helpers. Each must match its reviewed facts and ownership inventory. `compiler-package/facts.jsonl` records the candidate digest, inputs and both reports. These two witnesses do not replace the four full-only reference suites.

@@ -18,8 +18,11 @@ def completed(label, expected, actual):
 
 def package_tests(catalog, report):
     # The first line of each command log is its invocation.
+    return package_results(catalog.read_text().splitlines()[1:], report.read_text().splitlines()[1:])
+
+
+def package_results(rows, lines):
     selected = []
-    rows = catalog.read_text().splitlines()[1:]
     # The log combines the catalog on stdout and the package banner on stderr.
     if rows and rows[0].startswith('package kova_selfhost at '):
         rows.pop(0)
@@ -28,7 +31,6 @@ def package_tests(catalog, report):
         if not sep or not path.endswith('.test.kova'):
             return [f'invalid test listing: {row}']
         selected.append(f'pass  {path} "{name}"')
-    lines = report.read_text().splitlines()[1:]
     errors = completed('package tests', selected, [s for s in lines if s.startswith(('pass  ', 'cached  ', 'FAIL  '))])
     n = len(selected)
     if error := require(lines, f"{n} test{'' if n == 1 else 's'}: {n} passed, 0 failed"):
