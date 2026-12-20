@@ -272,13 +272,22 @@ fn (e: mut ReceiptEncode)->local(
 }
 
 // zig: checker/body_receipt.zig:Encode.link
-fn (e: mut ReceiptEncode)->link(id: checked::ExprId) ?usize {
+fn (e: mut ReceiptEncode)->link(b: checked::Bodies, id: checked::ExprId) ?usize {
+    if id.index >= b.expr_count() {
+        e.complete = false
+        return null
+    }
     let prior: ?usize = e.seen.get(id.index)
     let ordinal: usize = prior ?? e.hashes.len()
     receipt_count(mut e.edges, e.parent)
     receipt_count(mut e.edges, ordinal)
     e.refs->push(ordinal)
     if prior != null {
+        // A link to a node still being hashed is a cycle, not a shared subtree.
+        if e.hashes[prior] == "" {
+            e.complete = false
+            return null
+        }
         e.steps->push(ResolutionStep.Replay{ run: e.runs[prior] })
         return null
     }
@@ -385,11 +394,82 @@ fn (e: mut ReceiptEncode)->expression(
     id: checked::ExprId,
 ) {
     receipt_bytes(mut h, "expr")
-    let ordinal: ?usize = e->link(id)
+    let ordinal: ?usize = e->link(b, id)
     if ordinal == null {
         return
     }
     e->binary(l, types, b, id, ordinal)
+}
+
+// The name is the syntax expression in the format spec, not the checked
+// expression for its value that follows the spec in the piece.
+// zig: checker/body_receipt.zig:Encode.value
+fn (e: mut ReceiptEncode)->receipt_spec_name(
+    h: mut store::Blake3,
+    b: checked::Bodies,
+    id: ?checked::SpecNameId,
+) {
+    receipt_flag(mut h, id != null)
+    if id != null {
+        if id.index >= b.spec_name_count() {
+            e.complete = false
+            return
+        }
+        let name: checked::SpecName = b.spec_name(id)
+        receipt_integer(mut h, name.start)
+        receipt_integer(mut h, name.end)
+        receipt_bytes(mut h, "name")
+        receipt_bytes(mut h, b.text(name.name))
+    }
+}
+
+const ALIGN_NAMES: [4]String = ["none", "left", "center", "right"]
+const FORM_NAMES: [9]String = [
+    "plain",
+    "hex",
+    "upper_hex",
+    "octal",
+    "bin",
+    "exp",
+    "upper_exp",
+    "pointer",
+    "no_dot_zero",
+]
+
+// zig: checker/body_receipt.zig:Encode.value
+fn (e: mut ReceiptEncode)->receipt_spec(
+    h: mut store::Blake3,
+    b: checked::Bodies,
+    spec: checked::Spec,
+) {
+    // A fill code point occupies three bytes on the wire.
+    let fill: [4]u8 = u32.to_little_endian(spec.fill)
+    h->update(fill[0..<3])
+    receipt_bytes(mut h, ALIGN_NAMES[usize(checked::tag_of(ALIGNS, spec.align))])
+    receipt_flag(mut h, spec.plus)
+    receipt_flag(mut h, spec.alt)
+    receipt_flag(mut h, spec.zero)
+    receipt_integer(mut h, spec.width)
+    e->receipt_spec_name(mut h, b, spec.width_name)
+    optional_word(mut h, spec.places)
+    e->receipt_spec_name(mut h, b, spec.places_name)
+    receipt_bytes(mut h, FORM_NAMES[usize(checked::tag_of(SPEC_FORMS, spec.form))])
+    receipt_flag(mut h, spec.literal)
+}
+
+// zig: checker/body_receipt.zig:Encode.value
+fn (e: mut ReceiptEncode)->slicing(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    h: mut store::Blake3,
+    slice: checked::Slicing,
+) {
+    e->expression(l, types, b, mut h, slice.object)
+    e->maybe_expr(l, types, b, mut h, slice.start)
+    e->maybe_expr(l, types, b, mut h, slice.end)
+    receipt_flag(mut h, slice.inclusive)
+    l.loc(mut h, b, slice.loc)
 }
 
 struct NodeFrame {
@@ -432,7 +512,7 @@ fn (e: mut ReceiptEncode)->binary(
                         child = k.rhs
                     }
                     stack->push(NodeFrame{ id: frame.id, ordinal: ordinal, turn: frame.turn + 1 })
-                    let next: ?usize = e->link(child)
+                    let next: ?usize = e->link(b, child)
                     if next != null {
                         stack->push(NodeFrame{ id: child, ordinal: next, .. })
                     }
@@ -442,6 +522,63 @@ fn (e: mut ReceiptEncode)->binary(
                 receipt_bytes(mut node, OP_NAMES[usize(checked::tag_of(checked::BIN_OPS, k.op))])
                 receipt_bytes(mut node, "expr")
                 receipt_bytes(mut node, "expr")
+                l.loc(mut node, b, k.loc)
+            }
+            checked::ExprKind.Interp => {
+                if (
+                    k.pieces.start > b.piece_count()
+                    || k.pieces.count > b.piece_count() - k.pieces.start
+                ) {
+                    e.complete = false
+                    continue
+                }
+                receipt_bytes(mut node, "interp")
+                e->maybe_expr(l, types, b, mut node, k.out)
+                receipt_count(mut node, usize(k.pieces.count))
+                for piece in b.piece_run(k.pieces) {
+                    match piece {
+                        checked::Piece.Bytes => {
+                            receipt_bytes(mut node, "bytes")
+                            receipt_bytes(mut node, b.text(piece.text))
+                        }
+                        checked::Piece.Value => {
+                            receipt_bytes(mut node, "value")
+                            e->expression(l, types, b, mut node, piece.expr)
+                            e->receipt_spec(mut node, b, piece.spec)
+                            e->maybe_expr(l, types, b, mut node, piece.width)
+                            e->maybe_expr(l, types, b, mut node, piece.places)
+                            l.maybe_loc(mut node, b, piece.loc)
+                        }
+                    }
+                }
+            }
+            checked::ExprKind.StrSlice => {
+                receipt_bytes(mut node, "str_slice")
+                e->slicing(l, types, b, mut node, k.slice)
+            }
+            checked::ExprKind.ListSlice => {
+                receipt_bytes(mut node, "list_slice")
+                e->slicing(l, types, b, mut node, k.slice)
+            }
+            checked::ExprKind.AsSlice => {
+                receipt_bytes(mut node, "as_slice")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.ArraySlice => {
+                receipt_bytes(mut node, "array_slice")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.StrBytes => {
+                receipt_bytes(mut node, "str_bytes")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.BorrowedSlice => {
+                receipt_bytes(mut node, "borrowed_slice")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.ArrayFilled => {
+                receipt_bytes(mut node, "array_filled")
+                e->expression(l, types, b, mut node, k.value)
                 l.loc(mut node, b, k.loc)
             }
             checked::ExprKind.ListIndex => {

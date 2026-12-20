@@ -1,4 +1,5 @@
 import std
+import std::hex
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -120,4 +121,404 @@ test "installed templates publish once and their distinct instances drain after 
     testing::expect(events[5] == "${first}\tresolve\twalked\tB6:string")
     let row: ?ReceiptRow = dump.lane.rows.get(first)
     testing::expect(row != null && row.status == "validated" && row.data == null)
+}
+
+// Small wire examples. One eval, one root occurrence and a void signature.
+// The expected graph is flat: the root and the numbered local leaves below it.
+fn example_payload(b: mut checked::Bodies, root: checked::ExprId) ?BodyPayload {
+    let lane = ReceiptLane{ snapshot: store::Blake3.new(), .. }
+    var types = checker::TypeStore.new(null)
+    let mark: checked::FactMark = b.fact_rows().mark()
+    b->fact_rows()->push_occurrence(
+        checked::Occurrence{
+            parent: checked::OccId{ index: 0 },
+            end: 1,
+            role: checked::Role.Root,
+            value: null,
+        },
+    )
+    let body: checked::BodyId = b->add_body(
+        checked::Body{
+            locals: checked::Run<checked::Local>{ .. },
+            stmts: b->add_stmts([checked::Stmt.Eval{ value: root }]),
+            ..
+        },
+    )
+    b->store_facts(
+        body,
+        mark,
+        checked::Signature{
+            formals: checked::Range{ .. },
+            result: checked::ValueType{ source: checked::VOID, .. },
+            ..
+        },
+        checked::FactKey{ ordinal: 0, .. },
+    )
+    return lane.payload(mut types, b, b.body(body), true, [], [])
+}
+
+fn example_node(tag: String) store::Blake3 {
+    var h: store::Blake3 = store::Blake3.new()
+    receipt_bytes(mut h, "type")
+    receipt_bytes(mut h, tag)
+    return h
+}
+
+fn default_intent(h: mut store::Blake3) String {
+    h->update([0, 0])
+    receipt_bytes(mut h, "snapshot")
+    receipt_bytes(mut h, "by_value")
+    h->update([0, 0, 0, 0, 0, 0, 0])
+    return receipt_digest(h)
+}
+
+fn example_site(h: mut store::Blake3, col: u32) {
+    receipt_bytes(mut h, "external")
+    receipt_bytes(mut h, "")
+    receipt_integer(mut h, 1)
+    receipt_integer(mut h, col)
+    h->update([0])
+}
+
+fn example_local(b: mut checked::Bodies, local: u32, t: checked::Type) checked::ExprId {
+    return b->add_expr(checked::Expr{ type: t, kind: checked::ExprKind.Local{ local: local }, .. })
+}
+
+// Local numbers and symbolic types are in first-visit order. Links name
+// encounter numbers, not local numbers (equal leaves can be distinct).
+fn expect_example(
+    actual: ?BodyPayload,
+    root: String,
+    locals: []u32,
+    names: []String,
+    links: []usize,
+) {
+    testing::expect(actual != null)
+    if actual == null {
+        return
+    }
+    var types = store::Blake3.new()
+    for name in names {
+        receipt_bytes(mut types, name)
+    }
+    receipt_bytes(mut types, "B4:void")
+    var occurrences = store::Blake3.new()
+    receipt_count(mut occurrences, 1)
+    receipt_integer(mut occurrences, 0)
+    receipt_integer(mut occurrences, 1)
+    receipt_bytes(mut occurrences, "root")
+    receipt_integer(mut occurrences, 0x1fff_ffff)
+    receipt_count(mut occurrences, 0)
+    var facts = store::Blake3.new()
+    // No values, bindings or formals. Nineteen empty columns after the signature.
+    receipt_count(mut facts, 0)
+    for _ in 0..<3 {
+        receipt_integer(mut facts, 0)
+    }
+    for field in ["type", "value", "returned"] {
+        receipt_bytes(mut facts, field)
+    }
+    facts->update([0])
+    receipt_bytes(mut facts, "kova")
+    for _ in 0..<19 {
+        receipt_count(mut facts, 0)
+    }
+    var nodes = store::Blake3.new()
+    receipt_count(mut nodes, 0)
+    receipt_count(mut nodes, 0)
+    nodes->update([0, 0, 0])
+    receipt_count(mut nodes, 0)
+    receipt_count(mut nodes, 1)
+    receipt_bytes(mut nodes, "eval")
+    receipt_bytes(mut nodes, "expr")
+    var hashes = List<String>.new()
+    hashes->push(root.clone())
+    for local in locals {
+        var leaf: store::Blake3 = example_node("local")
+        receipt_integer(mut leaf, local)
+        hashes->push(default_intent(mut leaf))
+    }
+    var sorted: List<String> = hashes.clone()
+    sorted->sort()
+    receipt_count(mut nodes, sorted.len())
+    for hash in sorted {
+        let raw: List<u8>!std::DecodeError = hex::decode(hash)
+        if raw.error != null {
+            panic("bad example digest")
+        }
+        nodes->update(raw)
+    }
+    var edges = store::Blake3.new()
+    var resolution = store::Blake3.new()
+    for i, link in links {
+        receipt_count(mut edges, usize(i != 0))
+        receipt_count(mut edges, link)
+        receipt_bytes(mut resolution, "substitute")
+        receipt_bytes(mut resolution, "type")
+        receipt_bytes(mut resolution, names[link])
+    }
+    receipt_bytes(mut resolution, "body")
+    for link in links {
+        var lower = Set<String>.new()
+        for hash in sorted {
+            if hash == hashes[link] {
+                break
+            }
+            lower->add(hash.clone())
+        }
+        receipt_count(mut edges, lower.len())
+    }
+    let fields = "${receipt_digest(types)}\t${receipt_digest(nodes)}\t${receipt_digest(occurrences)}\t${receipt_digest(edges)}\t${receipt_digest(facts)}"
+    testing::expect(actual.fields == fields)
+    testing::expect(actual.resolution == receipt_digest(resolution))
+    testing::expect(actual.demands.len() == 0)
+}
+
+test "interpolation distinguishes a reused width from two equal values" {
+    var b = checked::Bodies.new()
+    let value: checked::ExprId = example_local(mut b, 1, checked::USIZE)
+    let out: checked::ExprId = example_local(mut b, 2, checked::STRING)
+    let other: checked::ExprId = example_local(mut b, 1, checked::USIZE)
+    let name: checked::Text = b->intern("w")
+    let id: checked::SpecNameId = b->add_spec_name(
+        checked::SpecName{ start: 7, end: 8, name: name },
+    )
+    let places: checked::SpecNameId = b->add_spec_name(
+        checked::SpecName{ start: 10, end: 11, name: name },
+    )
+    let spec = checked::Spec{
+        fill: 0x1f332,
+        align: ast::Align.Right,
+        form: ast::SpecForm.UpperHex,
+        width_name: id,
+        places_name: places,
+        ..
+    }
+    var h: store::Blake3 = example_node("interp")
+    h->update([1])
+    receipt_bytes(mut h, "expr")
+    receipt_count(mut h, 2)
+    for text in ["bytes", "w", "value", "expr"] {
+        receipt_bytes(mut h, text)
+    }
+    h->update([0x32, 0xf3, 0x01])
+    receipt_bytes(mut h, "right")
+    h->update([0, 0, 0, 0, 0, 0, 0, 1])
+    receipt_integer(mut h, 7)
+    receipt_integer(mut h, 8)
+    receipt_bytes(mut h, "name")
+    receipt_bytes(mut h, "w")
+    h->update([0, 1])
+    receipt_integer(mut h, 10)
+    receipt_integer(mut h, 11)
+    receipt_bytes(mut h, "name")
+    receipt_bytes(mut h, "w")
+    receipt_bytes(mut h, "upper_hex")
+    h->update([0, 1])
+    receipt_bytes(mut h, "expr")
+    h->update([1])
+    receipt_bytes(mut h, "expr")
+    h->update([1])
+    example_site(mut h, 8)
+    let root: String = default_intent(mut h)
+    for width in [value, other] {
+        let pieces: checked::Run<checked::Piece> = b->add_pieces([
+            checked::Piece.Bytes{ text: name },
+            checked::Piece.Value{
+                expr: value,
+                spec: spec,
+                width: width,
+                places: value,
+                loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 8, .. },
+            },
+        ])
+        let expr: checked::ExprId = b->add_expr(
+            checked::Expr{
+                type: checked::STRING,
+                kind: checked::ExprKind.Interp{ out: out, pieces: pieces },
+                ..
+            },
+        )
+        let payload: ?BodyPayload = example_payload(mut b, expr)
+        if width == value {
+            expect_example(
+                payload,
+                root,
+                [2, 1],
+                ["B6:string", "B6:string", "B5:usize"],
+                [0, 1, 2, 2, 2],
+            )
+        } else {
+            expect_example(
+                payload,
+                root,
+                [2, 1, 1],
+                ["B6:string", "B6:string", "B5:usize", "B5:usize"],
+                [0, 1, 2, 3, 2],
+            )
+        }
+    }
+    let lane = ReceiptLane{ snapshot: store::Blake3.new(), .. }
+    var d = diag::Diagnostic{
+        name: "width",
+        file: "x",
+        line: 1,
+        col: 8,
+        message: "width",
+        fix: null,
+        ..
+    }
+    d.edit->push(diag::Piece{ start: 7, end: 8, text: "w", .. })
+    var edits = store::Blake3.new()
+    receipt_bytes(mut edits, "width")
+    receipt_count(mut edits, 1)
+    receipt_bytes(mut edits, "external")
+    receipt_bytes(mut edits, "x")
+    receipt_integer(mut edits, 7)
+    receipt_integer(mut edits, 8)
+    receipt_bytes(mut edits, "w")
+    testing::expect(lane.edit_digest([d], [], "x", []) == receipt_digest(edits))
+}
+
+test "bounded slices preserve operand order and inclusive ends" {
+    var b = checked::Bodies.new()
+    let obj: checked::ExprId = example_local(mut b, 1, checked::STRING)
+    let lo: checked::ExprId = example_local(mut b, 2, checked::USIZE)
+    let hi: checked::ExprId = example_local(mut b, 3, checked::USIZE)
+    for i in 0..<5 {
+        var slice = checked::Slicing{
+            object: obj,
+            start: lo,
+            end: hi,
+            inclusive: i == 1,
+            loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 4, .. },
+        }
+        if i == 2 {
+            slice.start = hi
+            slice.end = lo
+        } else if i == 3 {
+            slice.start = null
+        } else if i == 4 {
+            slice.end = null
+        }
+        for j, kind in [
+            checked::ExprKind.StrSlice{ slice: slice },
+            checked::ExprKind.ListSlice{ slice: slice },
+        ] {
+            let tags: [_]String = ["str_slice", "list_slice"]
+            var h: store::Blake3 = example_node(tags[j])
+            receipt_bytes(mut h, "expr")
+            for present in [i != 3, i != 4] {
+                h->update([u8(present)])
+                if present {
+                    receipt_bytes(mut h, "expr")
+                }
+            }
+            h->update([u8(i == 1)])
+            example_site(mut h, 4)
+            let expr: checked::ExprId = b->add_expr(
+                checked::Expr{ type: checked::STRING, kind: kind, .. },
+            )
+            let payload: ?BodyPayload = example_payload(mut b, expr)
+            let names: [_]String = ["B6:string", "B6:string", "B5:usize", "B5:usize"]
+            let root: String = default_intent(mut h)
+            if i == 2 {
+                expect_example(payload, root, [1, 3, 2], names, [0, 1, 2, 3])
+            } else if i == 3 {
+                expect_example(payload, root, [1, 3], names[0..<3], [0, 1, 2])
+            } else if i == 4 {
+                expect_example(payload, root, [1, 2], names[0..<3], [0, 1, 2])
+            } else {
+                expect_example(payload, root, [1, 2, 3], names, [0, 1, 2, 3])
+            }
+        }
+    }
+}
+
+test "whole views keep their tags and filled arrays keep their clone site" {
+    var b = checked::Bodies.new()
+    let x: checked::ExprId = example_local(mut b, 1, checked::STRING)
+    let tags: [_]String = [
+        "array_slice",
+        "as_slice",
+        "borrowed_slice",
+        "str_bytes",
+        "array_filled",
+        "array_filled",
+    ]
+    let kinds: [_]checked::ExprKind = [
+        checked::ExprKind.ArraySlice{ operand: x },
+        checked::ExprKind.AsSlice{ operand: x },
+        checked::ExprKind.BorrowedSlice{ operand: x },
+        checked::ExprKind.StrBytes{ operand: x },
+        checked::ExprKind.ArrayFilled{
+            value: x,
+            loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 4, .. },
+        },
+        checked::ExprKind.ArrayFilled{
+            value: x,
+            loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 5, .. },
+        },
+    ]
+    for i, kind in kinds {
+        var h: store::Blake3 = example_node(tags[i])
+        receipt_bytes(mut h, "expr")
+        if i >= 4 {
+            example_site(mut h, u32(i))
+        }
+        let expr: checked::ExprId = b->add_expr(
+            checked::Expr{ type: checked::USIZE, kind: kind, .. },
+        )
+        expect_example(
+            example_payload(mut b, expr),
+            default_intent(mut h),
+            [1],
+            ["B5:usize", "B6:string"],
+            [0, 1],
+        )
+    }
+}
+
+test "a view cannot certify a cycle, missing operand or unknown type" {
+    var b = checked::Bodies.new()
+    let x: checked::ExprId = example_local(mut b, 1, checked::Type.of_named(42))
+    let view: checked::ExprId = b->add_expr(
+        checked::Expr{ type: checked::STRING, kind: checked::ExprKind.StrBytes{ operand: x }, .. },
+    )
+    testing::expect(example_payload(mut b, view) == null)
+    for bad in [view, checked::ExprId{ index: 99 }] {
+        b->set_expr(
+            view,
+            checked::Expr{
+                type: checked::STRING,
+                kind: checked::ExprKind.StrBytes{ operand: bad },
+                ..
+            },
+        )
+        testing::expect(example_payload(mut b, view) == null)
+    }
+}
+
+test "interpolation refuses missing pieces and missing syntax names" {
+    var b = checked::Bodies.new()
+    let value: checked::ExprId = example_local(mut b, 1, checked::USIZE)
+    let pieces: checked::Run<checked::Piece> = b->add_pieces([
+        checked::Piece.Value{
+            expr: value,
+            spec: checked::Spec{ places_name: checked::SpecNameId{ index: 0 }, .. },
+            width: null,
+            places: value,
+            loc: null,
+        },
+    ])
+    for run in [pieces, checked::Run<checked::Piece>{ start: 1, count: 1 }] {
+        let expr: checked::ExprId = b->add_expr(
+            checked::Expr{
+                type: checked::STRING,
+                kind: checked::ExprKind.Interp{ out: null, pieces: run },
+                ..
+            },
+        )
+        testing::expect(example_payload(mut b, expr) == null)
+    }
 }
