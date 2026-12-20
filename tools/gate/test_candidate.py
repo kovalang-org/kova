@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import batch
+import chunks
 from test_test_cli import FastCheckout
 
 
@@ -57,6 +58,23 @@ class Candidate(unittest.TestCase):
             executable(path, 'second', 0)
             with self.assertRaisesRegex(ValueError, 'compiler changed'):
                 g.verify_compilers()
+
+    def test_main_case_inventory_and_chunks_do_not_use_the_reference(self):
+        for config in ({'shard': 'cases-1'}, {}, {'compiler': 'external', 'only': 'cases'}):
+            with (self.subTest(config=config), TemporaryDirectory() as tmp,
+                  patch.object(batch.target_cases(), 'DELEGATED', [])):
+                g = batch.Gate(Path(tmp), dict(tier='main', compiler='development') | config, 'commit')
+                g.root = Path(tmp)
+                case = g.root / 'tests/cases/programs/example'
+                case.mkdir(parents=True)
+                (case / 'expected.txt').touch()
+                executable(g.prefix / 'bin/cases', 'poison', 99)
+                lane = chunks.Lane('cases', {'example'}, 1)
+                self.assertEqual(set(batch.case_classes(g, lane.names)), lane.names)
+                self.assertEqual(set(g.identities), {chunks.PYTHON_RUNNER})
+                with (patch('chunks.compiler', return_value=g.prefix / 'bin/kova'),
+                      self.assertRaisesRegex(ValueError, 'expected the candidate')):
+                    chunks.run_chunk(g, lane, '001', ['example'], 1)
 
     def commands(self, g):
         # Stop each suite at its first compiler command, but still dispatch the

@@ -110,15 +110,18 @@ def compiler(gate, prefix):
     return (gate.tmp / 'candidate' if gate.config.get('compiler') else prefix) / 'bin/kova'
 
 
-def case_runner(gate):
-    if gate.config.get('shard') in CASE_SHARDS:
+def case_runner(gate, route=None):
+    # Only x86-64 Linux runs these lanes. main --branch also schedules the
+    # full release sweep, which has no Python mode.
+    tier = gate.config.get('tier', 'full' if gate.config.get('full') else 'main')
+    if tier == 'main' and route != 'release-compile':
         return [sys.executable, '-B', PYTHON_RUNNER]
     return [gate.prefix / 'bin/cases']
 
 
 def run_chunk(gate, lane, label, targets, jobs):
     receipt = gate.artifacts / lane.name / f'{label}.jsonl'
-    runner = case_runner(gate)
+    runner = case_runner(gate, lane.route)
     python = PYTHON_RUNNER in runner
     mode = lane.route or 'ordinary'
     # --filter matches substrings. Stage exact copies so no chunk can run a

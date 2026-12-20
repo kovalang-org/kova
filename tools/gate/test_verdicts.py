@@ -360,7 +360,7 @@ class Receipts(unittest.TestCase):
 
     def test_batch_refuses_to_dispatch_without_cgroup_v2(self):
         g = self.driver()
-        g.config.update(base='base', lanes={}, heap_filter=[], sanitized_filter=[])
+        g.config.update(tier='main', base='base', lanes={}, heap_filter=[], sanitized_filter=[])
         with (patch('batch.git', side_effect=[f'100644 {"a" * 40} 0\tsrc/main.zig\0', 'tests/cases/programs/hello/expected.txt\0', '']),
               patch('batch.Support.at', return_value=Support(test_slow=False, probe_tier=False)),
               patch('batch.dispatch', side_effect=sequential),
@@ -370,6 +370,7 @@ class Receipts(unittest.TestCase):
             batch(g)
         self.assertEqual([call.args[0] for call in checks.call_args_list],
                          ['zig-fmt', 'debug-units', 'release-build', 'case-containment'])
+        self.assertEqual(checks.call_args.args[1], [sys.executable, '-B', ROOT / 'tools/gate/check_cases.py', '--check-cgroups'])
         validate = checks.call_args.kwargs['validate']
         self.assertFalse(any(validate(['cases: cgroup v2 containment ready'])))
         self.assertTrue(any(validate(['cases: delegated cgroup v2 required'])))
