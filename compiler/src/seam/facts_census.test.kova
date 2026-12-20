@@ -1,0 +1,91 @@
+import std::testing
+import kova_selfhost::checked
+import kova_selfhost::checker
+
+fn census_body(b: mut checked::Bodies, child: ?checked::BodyId, erred: bool) checked::BodyId {
+    var row = checked::Body{
+        locals: checked::Run<checked::Local>{ .. },
+        stmts: checked::Run<checked::Stmt>{ .. },
+        erred: erred,
+        ..
+    }
+    if child != null {
+        row.anons = b->reserve_anons(1)
+        let file: checked::Text = b->intern("test.kova")
+        b->set_anon(
+            row.anons.start,
+            checked::Anon{
+                body: child,
+                span: checked::Span{ start: 0, end: 0 },
+                first_param: 0,
+                params: 0,
+                ret: null,
+                captures: checked::Run<checked::AnonCapture>{ .. },
+                file: file,
+                in_std: false,
+                ..
+            },
+        )
+    }
+    let id: checked::BodyId = b->add_body(row)
+    if !erred {
+        let mark: checked::FactMark = b.fact_rows().mark()
+        b->fact_rows()->push_occurrence(
+            checked::Occurrence{
+                parent: checked::ROOT,
+                end: 1,
+                role: checked::Role.Root,
+                value: null,
+            },
+        )
+        b->store_facts(
+            id,
+            mark,
+            checked::Signature{
+                formals: checked::Range{ start: 0, len: 0 },
+                result: checked::ValueType{ source: checked::VOID, .. },
+                ..
+            },
+            checked::FactKey{ ordinal: 0, .. },
+        )
+    }
+    return id
+}
+
+test "only the published tree contributes ownership checks" {
+    var b = checked::Bodies.new()
+    var verified = Map<u32, checker::ObligationCounts>.new()
+    var report = FactsCensus{ input: "", profile: FactProfile{ check_cpu_ns: 0, .. }, .. }
+    let child: checked::BodyId = census_body(mut b, null, false)
+    verified->put(child.index, checker::ObligationCounts{ edges: 7, transitions: 9 })
+    let erred: checked::BodyId = census_body(mut b, child, true)
+    report->inspect_template(b, erred, mut verified)
+    testing::expect(report.counts.checked.expected == 0 && report.profile.obligation_bodies == 0)
+
+    let mark: checked::BodyMark = b.extent()
+    let trial: checked::BodyId = census_body(mut b, null, false)
+    let discarded: checked::BodyId = census_body(mut b, trial, false)
+    verified->put(trial.index, checker::ObligationCounts{ edges: 30, transitions: 40 })
+    verified->put(discarded.index, checker::ObligationCounts{ edges: 50, transitions: 60 })
+    b->rewind_to(mark)
+    let root: checked::BodyId = census_body(mut b, child, false)
+    testing::expect(root == trial)
+    verified->put(root.index, checker::ObligationCounts{ edges: 2, transitions: 3 })
+    report->inspect_template(b, root, mut verified)
+    testing::expect(report.counts.checked.validated == 2 && report.profile.obligation_bodies == 2)
+    testing::expect(
+        report.profile.obligation_edges == 9 && report.profile.obligation_transitions == 12,
+    )
+}
+
+test "an unrelated verification cannot cover a missing anonymous check" panics "published facts without ownership verification" {
+    var b = checked::Bodies.new()
+    let unrelated: checked::BodyId = census_body(mut b, null, false)
+    let child: checked::BodyId = census_body(mut b, null, false)
+    let root: checked::BodyId = census_body(mut b, child, false)
+    var verified = Map<u32, checker::ObligationCounts>.new()
+    verified->put(unrelated.index, checker::ObligationCounts{ edges: 1, transitions: 0 })
+    verified->put(root.index, checker::ObligationCounts{ edges: 1, transitions: 0 })
+    var report = FactsCensus{ input: "", profile: FactProfile{ check_cpu_ns: 0, .. }, .. }
+    report->inspect_template(b, root, mut verified)
+}

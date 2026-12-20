@@ -137,15 +137,15 @@ assert test_counts(out, 10, cached=8) and ': not cached\n' in out, out
 verdicts(run(KOVA_INTERNAL_FACTS_CENSUS=str(work / 'census')), **warm)
 reports = [json.loads(path.read_text()) for path in (work / 'census').glob('*.json')]
 assert any(row['counts']['checked']['rows'] > 0 for row in reports), reports
+assert any(row['profile']['obligation_transitions'] > 0 for row in reports), reports
 for row in reports:
     for counts in row['counts'].values():
         assert counts['expected'] == counts['exported'] == counts['validated'], row
     # Structural validation alone cannot certify ownership obligations.
     profile = row['profile']
-    if profile.get('ownership_inventory_verified') is False:
-        assert not any(key.startswith('obligation_') for key in profile), row
-    else:
-        assert profile['obligation_bodies'] == row['counts']['checked']['validated'], row
+    assert profile['obligation_bodies'] == row['counts']['checked']['validated'], row
+    assert profile['obligation_edges'] >= profile['obligation_bodies'], row
+    assert profile['obligation_transitions'] >= 0, row
 verdicts(run(KOVA_INTERNAL_WALK_GROWTH_OOM='off'), **cold)  # One the runtime reads.
 verdicts(run(LD_BIND_NOW='1'), **cold)
 verdicts(run('--seed=17'), **cold)

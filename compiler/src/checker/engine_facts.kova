@@ -570,6 +570,9 @@ fn (c: mut Engine)->engine_builder_expression_inner(slot: usize, ptr: checked::E
                 checked::Extent.Expression,
                 EnginePending.Borrowed,
             )
+            // The temporary stays live across acquisition and the member take.
+            // Its duty is already on the path, though its cleanup follows below.
+            let acquired_tail: CleanupPath = c.fact_builders[slot].tail
             let paths: checked::Run<checked::Run<checked::Part>> = c.out->add_part_paths([
                 kind.path,
             ])
@@ -586,7 +589,7 @@ fn (c: mut Engine)->engine_builder_expression_inner(slot: usize, ptr: checked::E
                 checked::PointRole.Acquisition,
                 0,
                 acquired,
-                tail,
+                acquired_tail,
                 checked::Range{ .. },
             )
             let ty: checked::Type = c.out.expr(kind.object).type
@@ -611,7 +614,7 @@ fn (c: mut Engine)->engine_builder_expression_inner(slot: usize, ptr: checked::E
                 checked::PointRole.Take,
                 0,
                 steps[begin..],
-                tail,
+                acquired_tail,
                 checked::Range{ .. },
             )
             c.fact_builders[slot]->engine_builder_keep_expression_owner(mut c.out, owner)
@@ -1266,9 +1269,13 @@ fn (c: mut Engine)->engine_builder_finish_body(slot: usize, body: checked::BodyI
         if failure != null {
             panic("invalid ownership obligations in ${c.input.name} at ${failure.point.site.index}:${failure.point.role.rank()}:${failure.point.ordinal}: ${failure.reason}")
         }
-        c.input.facts_census.bodies += 1
-        c.input.facts_census.edges += b.inventory.edges.len()
-        c.input.facts_census.transitions += b.inventory.direct.len()
+        c.input.facts_census.verified->put(
+            body.index,
+            ObligationCounts{
+                edges: b.inventory.edges.len(),
+                transitions: b.inventory.direct.len(),
+            },
+        )
     }
 }
 
@@ -1277,6 +1284,11 @@ fn (c: mut Engine)->engine_store_facts(slot: usize, body: checked::BodyId) {
     let b: EngineFactBuilder = c.fact_builders[slot]
     b.engine_packet_pack(mut c.out->fact_rows())
     c.out->store_facts(body, b.mark, b.signature, c.input.fact_key)
+    // Reusing a speculative body's index must not certify the new packet
+    // if its verification is skipped.
+    if c.input.facts_census != null {
+        c.input.facts_census.verified->remove(body.index)
+    }
 }
 
 // Mark-relative runs already own all other columns. Copy just the deferred

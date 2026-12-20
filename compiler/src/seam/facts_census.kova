@@ -1,6 +1,6 @@
 //! Inspect the published fact packets without changing the image or the
-//! program's environment. Structural validation is not an independent
-//! inventory of ownership obligations.
+//! program's environment. Count the checker's independent ownership
+//! inventory separately from structural validation of the published rows.
 import std
 import std::fs
 import std::json
@@ -9,6 +9,7 @@ import std::process
 import std::random
 import std::serde
 import kova_selfhost::checked
+import kova_selfhost::checker
 import kova_selfhost::host
 
 struct FactCounts implements serde::Serialize {
@@ -26,7 +27,9 @@ struct FactGroups implements serde::Serialize {
 
 struct FactProfile implements serde::Serialize {
     check_cpu_ns: u64 #key("check_cpu_ns"),
-    ownership_inventory_verified: bool = false #key("ownership_inventory_verified"),
+    obligation_bodies: usize = 0 #key("obligation_bodies"),
+    obligation_edges: usize = 0 #key("obligation_edges"),
+    obligation_transitions: usize = 0 #key("obligation_transitions"),
 }
 
 struct FactsCensus implements serde::Serialize {
@@ -42,15 +45,15 @@ fn (counts: mut FactCounts)->inspect(
     bodies: checked::Bodies,
     body_id: checked::BodyId,
     concrete: bool,
-) {
+) bool {
     let body: checked::Body = bodies.body(body_id)
     if body.erred {
-        return
+        return false
     }
     counts.expected += 1
     let id: ?checked::FactsId = body.facts
     if id == null {
-        return
+        return false
     }
     counts.exported += 1
     let rows: checked::FactRows = bodies.fact_rows()
@@ -68,11 +71,29 @@ fn (counts: mut FactCounts)->inspect(
         }
         counts.rows += usize(template.occurrences.count)
         counts.actions += usize(template.actions.count)
-        for anon in bodies.anon_run(body.anons) {
-            counts->inspect(bodies, anon.body, false)
-        }
     }
     counts.validated += 1
+    return true
+}
+
+fn (report: mut FactsCensus)->inspect_template(
+    bodies: checked::Bodies,
+    id: checked::BodyId,
+    verified: mut Map<u32, checker::ObligationCounts>,
+) {
+    if !report.counts.checked->inspect(bodies, id, false) {
+        return
+    }
+    let counts: ?checker::ObligationCounts = verified->remove(id.index)
+    if counts == null {
+        panic("published facts without ownership verification")
+    }
+    report.profile.obligation_bodies += 1
+    report.profile.obligation_edges += counts.edges
+    report.profile.obligation_transitions += counts.transitions
+    for anon in bodies.anon_run(bodies.body(id).anons) {
+        report->inspect_template(bodies, anon.body, mut verified)
+    }
 }
 
 pub fn (d: mut CheckedDump)->begin_census(input: String) {
