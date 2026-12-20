@@ -68,9 +68,10 @@ for flags, fault in (((), 'truncated'), (('--internal-checked-heap',), 'missing'
     mtime = closure.stat().st_mtime_ns
     os.utime(closure, ns=(mtime + 60_000_000_000, mtime))
     untouched = closure.stat().st_atime_ns
-    if not flags:
+    # The self-hosted compiler requires a runtime ID to link and keys closures
+    # by executable digest. The Zig reference uses a baked-in compiler ID.
+    if not flags and 'KOVA_SELFHOST_RUNTIME_ID' in os.environ:
         # An extra byte leaves the ELF runnable but changes the producer.
-        # With the same install and inputs it must still miss this closure.
         with copy_kova.open('ab') as f:
             f.write(b'\0')
         result = build(copy_kova, *flags)
