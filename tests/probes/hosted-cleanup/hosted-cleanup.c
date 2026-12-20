@@ -1,4 +1,17 @@
 // Check channel-ring cleanup and tty close through the runtime ABI.
+// Keep the private header definitions distinct from the runtime symbols named by ENTRY,
+// even when the compiler emits unused static functions or inlines their bodies.
+#define kova_os_chan_new local_os_chan_new
+#define kova_os_chan_send local_os_chan_send
+#define kova_os_chan_sent local_os_chan_sent
+#define kova_os_chan_receive local_os_chan_receive
+#define kova_os_chan_received local_os_chan_received
+#define kova_os_chan_clone local_os_chan_clone
+#define kova_os_chan_drop local_os_chan_drop
+#define kova_os_chan_queued local_os_chan_queued
+#define kova_os_chan_slot local_os_chan_slot
+#define kova_os_chan_free local_os_chan_free
+#define kova_os_tty_close local_os_tty_close
 #include "../static-runtime/layout.h"
 #include <assert.h>
 

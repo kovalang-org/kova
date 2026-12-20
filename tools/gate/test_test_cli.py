@@ -1040,11 +1040,14 @@ class Fast(unittest.TestCase):
             self.assertIn('<scratch>/bootstrap/target/bin/kova', mixed['probes'].argv)
             self.assertIn('kova-threads', mixed['build'].argv)
             self.assertNotIn('/bin/zig', mixed['probes'].argv)
+            hosts = plan('cpu-parallelism', 'hosted-cleanup')
+            self.assertEqual(list(hosts), ['probes'])
+            self.assertEqual(hosts['probes'].argv[-3:], ['<scratch>/bootstrap/dev/bin/kova',
+                                                       '--filter=cpu-parallelism,hosted-cleanup', '--tier=full'])
             self.assertNotIn('zig', [call.args[0] for call in which.call_args_list])
-            for name in ('c-library-linkers', 'cpu-parallelism'):
-                consumer = plan(name)
-                self.assertNotIn('build', consumer)
-                self.assertIn('/bin/zig', consumer['probes'].argv)
+            consumer = plan('c-library-linkers', 'cpu-parallelism')
+            self.assertNotIn('build', consumer)
+            self.assertIn('/bin/zig', consumer['probes'].argv)
             both = plan('static-heap')  # Also matches static-heap-kept.
             self.assertIn('/bin/zig', both['probes'].argv)
             self.assertIn('kova-threads', both['build'].argv)
