@@ -127,6 +127,24 @@ class Setup(unittest.TestCase):
             zig.assert_not_called()
             fetch.assert_not_called()
 
+    def test_archive_cases_need_delegation_and_go_but_only_arm_needs_zig(self):
+        self.assertIn('workflow.py archive-setup', (WORKFLOWS / 'release.yml').read_text())
+        with (patch.dict('os.environ', clear=True, USER='runner'), patch.object(workflow, 'as_main'),
+              patch.object(workflow.sys, 'platform', 'linux'),
+              patch.object(workflow, 'host_target') as host, patch.object(workflow, 'output') as output,
+              patch('subprocess.run'), patch.object(workflow, 'zig') as zig, patch.object(workflow, 'fetch') as fetch,
+              patch.object(workflow, 'install_seed') as install):
+            host.return_value = 'linux-x86_64'
+            self.assertEqual(workflow.main(['archive-setup', '/tools']), 0)
+            zig.assert_not_called()
+            install.assert_not_called()
+            fetch.assert_called_once()
+            self.assertIn('DBUS_SESSION_BUS_ADDRESS=', str(output.call_args_list))
+            for platform in ('linux-arm64', 'macos-arm64'):
+                host.return_value = platform
+                workflow.main(['archive-setup', '/tools'])
+            self.assertEqual(zig.call_count, 2)
+
     def test_single_native_lanes_install_the_seed_but_not_zig(self):
         with (patch.dict('os.environ', TIER='main', SHARD='', GREEN='', USER='runner'),
               patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),

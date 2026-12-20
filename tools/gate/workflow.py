@@ -4,6 +4,7 @@ around tools/test.py, which plans, runs and judges it.
 
   tools/gate/workflow.py setup DIR      the host's packages (and on Linux its user manager); Zig and Go in DIR when needed;
                                         on another branch, its commit as main (in a GitHub Actions job only)
+  tools/gate/workflow.py archive-setup DIR   host tools for archive cases (Zig only on arm64)
   tools/gate/workflow.py seed FILE      verify and install a previously downloaded Linux x86-64 bootstrap seed
   tools/gate/workflow.py zig DIR        Zig alone, as setup installs it (the release workflow's build)
   tools/gate/workflow.py report OUT     the job summary, and the artifact's files in OUT
@@ -158,7 +159,7 @@ def install_seed(archive=None):
     print(f'bootstrap seed: {dest}')
 
 
-def setup(directory):
+def setup(directory, *, archive=False):
     if (only := os.environ.get('ONLY')) in NO_JOB:
         raise SystemExit(f'workflow.py: no job of this workflow runs {only} (no hosted runner has its kernel): it '
                          'runs only in the arm64 Linux VM, through tools/remote_run.py from a machine with a route '
@@ -188,6 +189,8 @@ def setup(directory):
     from chunks import CASE_SHARDS
 
     directory = Path(directory)
+    if archive and host_target() == 'linux-x86_64':
+        return install_go(directory)
     shard = os.environ.get('SHARD')
     if host_target() == 'linux-x86_64' and os.environ.get('TIER') == 'main' and (not shard or shard == 'bootstrap'):
         from batch import DEVELOPMENT_LANES
@@ -199,6 +202,10 @@ def setup(directory):
     if shard == 'bootstrap' or shard in CASE_SHARDS:
         return 0  # Native compiler fixpoint or Python cases using the imported runtime.
     zig(directory)
+    return install_go(directory)
+
+
+def install_go(directory):
     _, _, go_platform, go_sha256 = PLATFORMS[host_target()]
     go = directory / f'go-{GO}'
     if not fetch(f'https://go.dev/dl/go{GO}.{go_platform}.tar.gz', go_sha256, go):
@@ -398,6 +405,8 @@ def status(phase):
 
 
 def main(argv):
+    if argv[:1] == ['archive-setup'] and len(argv) == 2:
+        return setup(argv[1], archive=True)
     if argv[:1] in (['setup'], ['seed'], ['zig'], ['report'], ['status']) and len(argv) == 2:
         return {'setup': setup, 'seed': install_seed, 'zig': zig, 'report': report, 'status': status}[argv[0]](argv[1])
     raise SystemExit(__doc__)

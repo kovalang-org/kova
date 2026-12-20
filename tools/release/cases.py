@@ -9,31 +9,32 @@ tiers test a ReleaseSafe compiler that also verifies its lowered code; an archiv
 correct compiler, so a case that passes in the tiers and fails here is the released compiler's own: miscompiled by
 the optimiser, or undefined behaviour that the safety checks would have stopped.
 
-It unpacks ARCHIVE, builds the case runner from this checkout (`zig build cases-runner`, with the Zig on the PATH)
-and runs, on all the machine's CPUs (on Linux in a delegated cgroup scope, as the tiers' case lanes do; on a runner
-tools/gate/workflow.py's setup makes one possible), the pass the tiers judge on this platform:
+It unpacks ARCHIVE and runs on all the machine's CPUs (on Linux in a delegated cgroup scope, as the tiers' case
+lanes do; tools/gate/workflow.py's archive-setup prepares the runner):
 
-- x86-64 Linux: the ordinary pass of every case, judged as `main`'s case lanes judge it: each case passes, or doesn't
-  run because its `needs.txt` names other targets.
-- arm64 Linux and macOS: the first pass of the platform's target lane (tools/target_cases.py's NATIVE), judged
-  against its ratchet as the lane judges it; new passes are noted, not failed.
+- x86-64 Linux: the Python runner's ordinary pass of every case, judged as `main`'s case lanes judge it: each
+  case passes, or doesn't run because its `needs.txt` names other targets.
+- arm64 Linux and macOS: build the runner with Zig for the first pass of the platform's target lane
+  (tools/target_cases.py's NATIVE), judged against its ratchet; new passes are noted, not failed.
 
 Then it prints the pass's wall and CPU time. `--filter` runs only the cases whose name contains one of its words.
 """
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import resource
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools/gate')]
 import target_cases  # noqa: E402
-from chunks import check_rows  # noqa: E402
+import chunks  # noqa: E402
 import verdicts  # noqa: E402
 
 
@@ -42,10 +43,10 @@ def children_cpu():
     return usage.ru_utime + usage.ru_stime
 
 
-def run(argv):
+def run(argv, *, env=None):
     """Run `argv`, printing its output as it comes; its exit status and output lines."""
     lines = []
-    with subprocess.Popen(argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    with subprocess.Popen(argv, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                           errors='replace') as child:
         for line in child.stdout:
             sys.stdout.write(line)
@@ -53,16 +54,47 @@ def run(argv):
     return child.returncode, lines
 
 
-def judge_ordinary(status, lines, report, names):
-    """Why the ordinary pass of `names` failed, as `main`'s case lanes judge it: none when every case passed or didn't
-    run by its `needs.txt` (a skip for a prerequisite this machine lacks fails)."""
-    problems = [] if status == 0 else [f'the case runner exited {status}']
-    try:
-        rows = target_cases.read_rows(report)
-    except (OSError, target_cases.CutReport) as e:
-        return problems + [str(e)]
-    problems += [f'{name}: no row in the report' for name in sorted(names - rows.keys())]
-    return problems + check_rows(rows, None, verdicts.target_skips(lines))
+def identity(archive, kova):
+    runtime = kova.with_name('kova-runtime')
+    if not kova.is_file() or not os.access(kova, os.X_OK) or not (runtime / 'libkova-runtime-dev.so').is_file():
+        raise ValueError('expected executable kova and adjacent Linux kova-runtime')
+    tree = hashlib.sha256()
+    for path in (kova.parent, kova, runtime, *sorted(runtime.rglob('*'))):
+        if path.is_symlink():
+            raise ValueError(f'unexpected symlink: {path}')
+        if path.is_file() and path != kova:
+            tree.update(os.fsencode(path.relative_to(runtime)) + b'\0' + bytes.fromhex(verdicts.compiler_digest(path)))
+    return (f'archive sha256={verdicts.compiler_digest(archive)} kova sha256={verdicts.compiler_digest(kova)} '
+            f'kova-runtime sha256={tree.hexdigest()}')
+
+
+def unpack(archive, scratch):
+    top = 'kova-linux-x86_64'
+    with tarfile.open(archive, 'r:gz') as packed:
+        for member in packed:
+            if not (member.isfile() or member.isdir()) or member.name.split('/')[0] != top:
+                raise ValueError(f'unexpected archive member: {member.name}')
+            packed.extract(member, scratch, filter='data')
+    return scratch / top / 'kova'
+
+
+def ordinary(archive, kova, scratch, paths, jobs):
+    import check_cases
+
+    before = identity(archive, kova)
+    print(f'release cases: {before}', flush=True)
+    # Stage only the selected cases. Judge against the original files, not the worker's copies.
+    cases, report = scratch / 'cases', scratch / 'report.jsonl'
+    chunks.stage_cases(paths, cases, paths)
+    env = {k: v for k, v in os.environ.items() if k != 'KOVA' and not k.startswith('KOVA_')}
+    status, lines = run([*target_cases.DELEGATED, sys.executable, chunks.PYTHON_RUNNER, kova, cases,
+                         '--mode=ordinary', f'--jobs={jobs}', f'--report={report}'], env=env)
+    problems = check_cases.validate(report, paths, lines, mode='ordinary')
+    if status:
+        problems.append(f'the case runner exited {status}')
+    if identity(archive, kova) != before:
+        problems.append('archive, compiler or runtime changed during cases')
+    return problems
 
 
 def main():
@@ -76,7 +108,8 @@ def main():
     if native is None and platform != 'linux-x86_64':
         p.error(f'no case pass for {platform}')
     case_pass = native.passes[0] if native else None
-    names = target_cases.corpus()
+    paths = chunks.case_paths(ROOT)
+    names = set(paths)
     if args.filter:
         names = {name for name in names if any(word in name for word in args.filter)}
         if not names:
@@ -84,21 +117,27 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix='kova-release-cases-') as scratch:
         scratch = Path(scratch)
-        subprocess.run(['tar', 'xzf', args.archive.resolve(), '-C', scratch], check=True)
-        kova = next(scratch.glob('kova-*/kova'), None)
-        if kova is None:
-            print(f'FAIL: {args.archive} holds no kova-<platform>/kova')
-            return 1
-        subprocess.run(['zig', 'build', 'cases-runner', '--prefix', scratch / 'runner', '--summary', 'line'],
-                       cwd=ROOT, check=True)
-        report = scratch / 'report.jsonl'
-        start, cpu = time.monotonic(), children_cpu()
-        status, lines = run([*target_cases.DELEGATED, scratch / 'runner/bin/cases', kova, target_cases.CASES,
-                             *(case_pass.flags if case_pass else ()),
-                             *([f'--filter={",".join(args.filter)}'] if args.filter else []),
-                             f'--jobs={args.jobs}', f'--report={report}'])
-        wall, cpu = time.monotonic() - start, children_cpu() - cpu
         if case_pass:
+            subprocess.run(['tar', 'xzf', args.archive.resolve(), '-C', scratch], check=True)
+            kova = next(scratch.glob('kova-*/kova'), None)
+            if kova is None:
+                print(f'FAIL: {args.archive} holds no kova-<platform>/kova')
+                return 1
+            subprocess.run(['zig', 'build', 'cases-runner', '--prefix', scratch / 'runner', '--summary', 'line'],
+                           cwd=ROOT, check=True)
+        else:
+            try:
+                kova = unpack(args.archive, scratch)
+            except (OSError, ValueError, tarfile.TarError) as exc:
+                print(f'FAIL: {exc}')
+                return 1
+        start, cpu = time.monotonic(), children_cpu()
+        if case_pass:
+            report = scratch / 'report.jsonl'
+            status, lines = run([*target_cases.DELEGATED, scratch / 'runner/bin/cases', kova, target_cases.CASES,
+                                 *case_pass.flags,
+                                 *([f'--filter={",".join(args.filter)}'] if args.filter else []),
+                                 f'--jobs={args.jobs}', f'--report={report}'])
             # As the target lane: a failed (1) or declined (125) case is the ratchet's to judge, anything else the
             # runner's.
             failed = int(status not in (0, 1, 125) or not report.is_file())
@@ -108,10 +147,14 @@ def main():
                 failed |= target_cases.check(case_pass.ratchet, report, new_ok=True,
                                              scope=names if args.filter else None)
         else:
-            problems = judge_ordinary(status, lines, report, names)
+            try:
+                problems = ordinary(args.archive, kova, scratch, {name: paths[name] for name in names}, args.jobs)
+            except (OSError, ValueError) as exc:
+                problems = [str(exc)]
             for line in problems:
                 print(f'FAIL {line}')
             failed = bool(problems)
+        wall, cpu = time.monotonic() - start, children_cpu() - cpu
     print(f'release cases: {platform}: {len(names)} cases, {"FAIL" if failed else "pass"}; '
           f'{wall:.0f} s wall, {cpu:.0f} s CPU, {args.jobs} jobs')
     return int(bool(failed))
