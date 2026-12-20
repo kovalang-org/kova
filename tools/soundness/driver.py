@@ -134,7 +134,7 @@ def execute(rows, jobs, stop, work, record):
 
 
 @contextmanager
-def staged_census(env):
+def staged_census(env, census):
     # A slice can kill a check mid-write. Publish its reports only with its verdict,
     # before permitting the next row; interrupted attempts leave nothing for resume.
     key = 'KOVA_INTERNAL_FACTS_CENSUS'
@@ -155,12 +155,14 @@ def staged_census(env):
                     raise ValueError(f'incomplete facts census: {report.name}: {exc}') from exc
             for report in files:
                 report.rename(reports / report.name)
+            if census is not None:
+                census.append([report.name for report in files])
 
         yield {**env, key: pending}, publish
 
 
-def single_check(kova, pkg, env, timeout, stop):
-    with staged_census(env) as (child_env, publish):
+def single_check(kova, pkg, env, timeout, stop, census=None):
+    with staged_census(env, census) as (child_env, publish):
         checked = call([kova, 'check', source_target(pkg).relative_to(pkg)], pkg, child_env, timeout, stop)
         if checked is not None and checked[0] in (0, 1):
             publish()
@@ -196,14 +198,14 @@ class BatchEnd(Enum):
     INTERRUPTED = auto()  # Slice ended during this row, not a verdict.
 
 
-def batch_check(kova, paths, cwd, env, timeout, stop, prepare=None):
+def batch_check(kova, paths, cwd, env, timeout, stop, prepare=None, census=None):
     """Return committed records and any recovery needed for the first uncommitted row.
 
     The child checks nothing until a permit byte arrives, then sends one line and
     waits again. Only the permitted row can be interrupted or time out.
     Prepare each copy outside its check cap; a stopped copy has not started a check.
     """
-    with staged_census(env) as (child_env, publish):
+    with staged_census(env, census) as (child_env, publish):
         return _batch_check(kova, paths, cwd, child_env, timeout, stop, prepare, publish)
 
 

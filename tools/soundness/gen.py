@@ -336,7 +336,7 @@ def main():
                 expected = verdict.partition('[')[0]
                 key = shape(pid, expected, src.encode())
                 inventory[pid] = dict(digest=slices.row_digest(Path(a.out) / pid, lambda: False),
-                                      expected=expected, group=key.group, modes=key.modes)
+                                      expected=expected, expect=verdict, group=key.group, modes=key.modes)
             n += 1
     if a.inventory:
         slices.atomic_write(a.inventory, slices.json_text(inventory))

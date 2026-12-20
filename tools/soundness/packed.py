@@ -111,6 +111,14 @@ class Runner:
             targets = [path / source_target(self.root / row).relative_to(self.root / row)
                        for row, path in zip(rows, paths, strict=True)]
             items = {}
+            census = []
+
+            def finish(i, checked):
+                row, expect, src = items[i]
+                receipt = self.check_result(row, expect, src, checked)
+                if census:
+                    receipt.append([str(paths[i]), census.pop(0)])
+                results[row] = receipt
 
             def prepare(i):
                 row, pkg = rows[i], paths[i]
@@ -128,25 +136,23 @@ class Runner:
             if standalone:
                 if not prepare(0):
                     return None
-                row, expect, src = items[0]
-                checked = single_check(self.kova, paths[0], self.env, timeout, self.stop)
+                checked = single_check(self.kova, paths[0], self.env, timeout, self.stop, census)
                 if checked is None:
-                    return results, row  # Rotate another interrupted check to the tail.
-                results[row] = self.check_result(row, expect, src, checked)
+                    return results, rows[0]  # Rotate another interrupted check to the tail.
+                finish(0, checked)
                 return results, None
 
             index = 0
             while index < len(rows) and not self.stop.requested():
                 start = index
                 records, recover = batch_check(self.kova, targets[start:], self.scratch, self.env, timeout, self.stop,
-                                               prepare=lambda i: prepare(start + i))
+                                               prepare=lambda i: prepare(start + i), census=census)
                 for checked in records:
-                    row, expect, src = items[index]
-                    results[row] = self.check_result(row, expect, src, checked)
+                    finish(index, checked)
                     index += 1
                 if recover is None:
                     continue  # Complete, or a row timed out and its untouched suffix gets a new child.
-                row, expect, src = items[index]
+                row = rows[index]
                 if recover == BatchEnd.INTERRUPTED:
                     return results, row
                 # Only the row without a valid frame needs replay. Restore what
@@ -158,10 +164,10 @@ class Runner:
                     self.copy_row(row, pkg)
                 except slices.Stopped:
                     return results, row
-                checked = single_check(self.kova, pkg, self.env, timeout, self.stop)
+                checked = single_check(self.kova, pkg, self.env, timeout, self.stop, census)
                 if checked is None:
                     return results, row
-                results[row] = self.check_result(row, expect, src, checked)
+                finish(index, checked)
                 index += 1
             return results, None
 
@@ -228,7 +234,7 @@ def batches(rows, checks, runs, size, selected):
     pending = {mode: [] for mode in MODES}
     seen = set()
     for row in rows:
-        result, fields = checks[row]
+        result, fields = checks[row][:2]
         if fields is None:
             continue
         key = Shape(*fields)
@@ -311,7 +317,7 @@ def coverage(plan, checks, runs):
             rows[row] = {'group': None, 'outcome': 'missing-verdict'}
             results.append((row, '-', '-', '', '-', 'missing-verdict', 'INCOMPLETE'))
             continue
-        result, fields = checks[row]
+        result, fields = checks[row][:2]
         if (len(result) != len(COLUMNS) or result[0] != row or
                 result[5] not in ('accepted', 'expected-reject', 'fail') or
                 (fields is not None) != (result[5] == 'accepted')):

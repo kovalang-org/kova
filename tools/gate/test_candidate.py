@@ -19,7 +19,7 @@ from test_test_cli import FastCheckout
 
 
 CANDIDATE = batch.CANDIDATE_LANES
-REFERENCE = {'facts', 'facts-matrix'}
+REFERENCE = {'facts'}
 
 
 def executable(path, name, rc):
@@ -220,7 +220,7 @@ class Candidate(unittest.TestCase):
 
         main = (*batch.ORDINARY, 'kova-check', 'c-table-parity', 'compiler-package', 'check-docs',
                 'ownership-fuzz', 'value-fuzz')
-        full = (*batch.ORDINARY, 'difftest', 'facts-value', 'bench', 'hand-probes', 'matrix',
+        full = (*batch.ORDINARY, 'difftest', 'facts-matrix', 'facts-value', 'bench', 'hand-probes', 'matrix',
                 'native-accept', 'release-compile', 'core-acceptance', 'core-lox')
         for tier, only in [('main', lane) for lane in main] + [('full', lane) for lane in full]:
             cfg = dict(batch.development_roles(tier, only), tier=tier, only=only, builder={'archive': 'seed'},
@@ -323,6 +323,8 @@ class Candidate(unittest.TestCase):
                     g.run(lane, 'bad', argv)
                 with self.assertRaisesRegex(ValueError, 'expected the candidate'):
                     g.run('matrix', 'token-0', argv)
+                with self.assertRaisesRegex(ValueError, 'expected the candidate'):
+                    g.run('facts-matrix', 'token-0', argv)
                 with self.assertRaisesRegex(ValueError, 'expected the candidate'):
                     g.run('hand-probes', 'run', argv)
             g.bootstrap['compiler_sha256'] = 'wrong'

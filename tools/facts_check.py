@@ -116,8 +116,10 @@ def invocation_report(reports, source):
     paths = list(reports.iterdir())
     if reports.is_symlink() or len(paths) != 1 or paths[0].suffix != '.json':
         raise ValueError(f'expected one facts report in {reports}, got {paths}')
-    report = read_json(paths[0])
+    return validate_report(read_json(paths[0]), source)
 
+
+def validate_report(report, source):
     def counters(row, fields):
         if (not isinstance(row, dict) or row.keys() != set(fields.split())
                 or any(type(n) is not int or n < 0 for n in row.values())):
@@ -210,6 +212,50 @@ def summarize_rows(rows, label, *, specialized=False, details=False):
 def queued(token):
     # On other hosts the enclosing command already has a delegated scope.
     return [ROOT / 'tools' / 'heavy.sh', token, '--'] if SHARED_HOST else []
+
+
+def matrix_reports(db, generated, reports, completion):
+    """Each verdict commits all the files published before the next check was permitted."""
+    from soundness.driver import verdict
+
+    files = {path.name for path in reports.iterdir()}
+    missing = set(generated)
+    accepted = 0
+    for kind, row, data in db.execute('SELECT kind, id, data FROM receipt'):
+        if kind != 'check' or row not in missing:
+            raise ValueError(f'unexpected matrix receipt: {kind} {row}')
+        missing.remove(row)
+        result, fields, (source, names) = json.loads(data)
+        entry = generated[row]
+        # A resumed row skips the compiler. Reapply the generated diagnostic
+        # requirements rather than trusting the saved outcome alone.
+        rejected = fields is None
+        codes = set(result[3].split(',')) if rejected else set()
+        wanted, _ = verdict(row, [entry['expect']], (int(rejected), codes, ''))
+        if (wanted[5] == 'fail' or result != list(wanted) or wanted[1] != entry['expected']
+                or (not rejected and fields[0] != entry['group'])):
+            raise ValueError(f'{row}: wrong matrix verdict')
+        accepted += not rejected
+        if not Path(source).is_absolute() or not isinstance(names, list) or not names:
+            raise ValueError(f'{row}: missing facts census')
+        checked = 0
+        for name in names:
+            if name not in files or not name.endswith('.json'):
+                raise ValueError(f'{row}: missing or repeated facts report: {name}')
+            files.remove(name)
+            report = validate_report(read_json(reports / name), source)
+            checked += report['counts']['checked']['validated']
+            yield report
+        # A successful generated test always contributes a body. A rejected
+        # package can have only erred bodies, which do not export facts.
+        if fields is not None and not checked:
+            raise ValueError(f'{row}: empty census for accepted test')
+    if missing or files or db.execute('SELECT 1 FROM check_retry LIMIT 1').fetchone():
+        raise ValueError(f'incomplete matrix: {len(missing)} missing rows, {len(files)} unclaimed reports or pending retries')
+    total = len(generated)
+    summary = f'{total} verdicts: {accepted} accepted, {total - accepted} expected rejects, 0 failed'
+    if [line for line in completion if ' verdicts:' in line] != [summary]:
+        raise ValueError(f'expected {summary}')
 
 
 def value_command(kova, scratch, root=ROOT):

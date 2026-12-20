@@ -365,6 +365,7 @@ RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'chil
 # A detached branch commit can run a single lane only for changes to that lane's own tooling.
 # Routine inputs (compiler and runtime sources, case packages) don't authorize a whole lane.
 RUNNER_CODE = r'(?:src/cases(?:/[^/]+)?\.zig$|tools/gate/chunks\.py$)'
+MATRIX_CODE = r'tools/soundness/(?:gen|run|driver|packs|packed|slices|kinds|views|moves|drops|same_call)\.py$'
 BUILD_CODE = r'build(?:_runtime)?\.zig(?:\.zon)?$'
 LANE_PATHS = {
     'debug-units': BUILD_CODE,
@@ -398,11 +399,12 @@ LANE_PATHS = {
     'hand-probes': r'tools/soundness/(?:(?:driver|run|packs|packed|slices)\.py$|probes/)',
     'ownership-fuzz': r'tools/soundness/(?:fuzz|driver)\.py$',
     'value-fuzz': r'tools/soundness/(?:value_fuzz\.py$|declines/)',
-    'matrix': r'tools/soundness/(?:gen|run|driver|packs|packed|slices|kinds|views|moves|drops|same_call)\.py$',
+    'matrix': MATRIX_CODE,
+    'facts-matrix': rf'(?:{MATRIX_CODE}|tools/facts_check\.py$)',
     'core': r'tools/core_(?:(?:lint|check)\.py$|cases/)',
     'core-acceptance': r'tools/core_acceptance\.(?:py|json)$',
     'core-lox': r'(?:tools/core_lox\.py$|bench/scoreboard_inputs\.py$|bench/frozen/oracle/)',
-    **dict.fromkeys(('facts', 'facts-probes', 'facts-matrix', 'facts-value'), r'tools/facts_check\.py$'),
+    **dict.fromkeys(('facts', 'facts-probes', 'facts-value'), r'tools/facts_check\.py$'),
     **dict.fromkeys(('linux-arm64', 'linux-arm64-16k', 'macos-arm64'),
                     r'(?:tools/(?:target_cases|remote_run)\.py$|tests/targets/)'),
 }

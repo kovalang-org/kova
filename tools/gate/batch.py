@@ -444,6 +444,10 @@ class Gate:
                 if self.candidate not in argv:
                     raise ValueError(f'{lane}: expected the candidate')
                 env = dict(env or {}, KOVA_INTERNAL_VERIFY_LOWERED='1')
+            if native and lane == 'facts-matrix' and label.startswith('token-'):
+                if (self.candidate not in argv or '--verdict-only' not in argv
+                        or env.get('KOVA_INTERNAL_FACTS_CENSUS') != str(folder / 'reports')):
+                    raise ValueError(f'{lane}: expected the candidate with a verdict-only census')
             matrix_token = lane == 'matrix' and label.startswith('token-')
             if sweep or (native and (group(lane) in (*ORDINARY, 'bench', 'difftest', 'hand-probes', 'native-accept')
                                      or matrix_token)):
@@ -1018,7 +1022,7 @@ def plan(cfg, support):
             ('core-lox', 'native Lox interpreter against frozen outputs with heap checks and ASan'),
             ('facts', 'checked-body census of the corpus and the benchmark builds'),
             ('facts-probes', 'ownership and native probes'),
-            ('facts-matrix', 'soundness matrix packages'),
+            ('facts-matrix', 'facts census for every generated soundness verdict'),
             ('facts-value', 'fixed value generator seeds')):
         rows[lane] = triggered(lane, why)
     if subject(cfg, 'kova-check'):
@@ -1086,7 +1090,7 @@ INSTALLED_LANES = {'kova-check', 'difftest', 'core', 'c-table-parity', 'cases', 
 CANDIDATE_LANES = {
     *INSTALLED_LANES, 'core-acceptance', 'core-lox', 'check-docs', *THREADED, 'native-accept', 'bench', 'tls-suites',
     'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
-    'value-fuzz', 'matrix', 'facts-value', *CASE_LANES, *STD_CASES,
+    'value-fuzz', 'matrix', 'facts-matrix', 'facts-value', *CASE_LANES, *STD_CASES,
 }
 
 DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
@@ -1095,7 +1099,7 @@ DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 ORDINARY = ('cases', 'cases-diagnostics')
 
 # Full groups with a development subject. Core still needs the reference LLVM oracle.
-FULL_NATIVE = {*ORDINARY, 'bench', 'core', 'core-acceptance', 'core-lox', 'difftest', 'facts-value', 'hand-probes',
+FULL_NATIVE = {*ORDINARY, 'bench', 'core', 'core-acceptance', 'core-lox', 'difftest', 'facts-matrix', 'facts-value', 'hand-probes',
                'matrix', 'native-accept', 'release-compile', 'tls-suites', *THREADED}
 
 
@@ -2128,7 +2132,7 @@ def route_checks(g, kova, checks, runs):
     for lane, modes, kind in (
             ('facts', ('census',), 'cases'),
             # These modes take their own tokens. An outer cases token would consume a slot while they wait.
-            ('facts-probes', ('probes', 'native'), 'test'), ('facts-matrix', ('matrix',), 'test')):
+            ('facts-probes', ('probes', 'native'), 'test')):
         if lane in runs:
             checks[lane] = partial(scripts, lane, [
                 (mode, 'facts_check.py', [mode, compiler(g, g.prefix, lane) if lane == 'facts-probes' else kova,
@@ -2148,8 +2152,9 @@ def soundness_checks(g, kova, checks, runs):
     if 'value-fuzz' in runs:
         checks['value-fuzz'] = partial(value_fuzz, g, kova('value-fuzz'), tools, VALUE_FUZZ_CHUNKS if g.config.get('full') else 0,
                                        g.config.get('value_fuzz_start', 0))
-    if 'matrix' in runs:
-        checks['matrix'] = partial(matrix, g, kova('matrix'), tools)
+    for lane in ('matrix', 'facts-matrix'):
+        if lane in runs:
+            checks[lane] = partial(matrix, g, kova(lane), tools, lane)
 
 
 def hand_probes(g, kova, tools):
@@ -2248,7 +2253,7 @@ def value_fuzz(g, kova, tools, chunks, start=0):
     return not failures
 
 
-def matrix_window(receipts, step, previous):
+def matrix_window(receipts, step, previous, facts=False):
     # Only committed receipts survive a window. A claim of progress on stdout
     # must not keep a stuck runner alive or substitute for the last window.
     counts = (0, 0)
@@ -2259,6 +2264,10 @@ def matrix_window(receipts, step, previous):
             counts = totals.get('check', 0), totals.get('run', 0)
     for phase, unit, old, new in zip(('verdict', 'execution'), ('rows', 'group-mode receipts'), previous, counts):
         lines = [line for line in step.summary if line.startswith(phase + ':')]
+        if facts and phase == 'execution':
+            if new or lines:
+                raise ValueError('unexpected execution in verdict-only window')
+            continue
         if not lines and new == old and step.rc == 75:
             continue  # The budget can expire before this phase starts.
         if new < old or len(lines) != 1 or not lines[0].startswith(f'{phase}: {new - old} {unit};'):
@@ -2268,22 +2277,22 @@ def matrix_window(receipts, step, previous):
     return counts
 
 
-def soundness_coverage(receipts, inventory, kova, verify, *, probes=None):
+def soundness_coverage(receipts, inventory, kova, verify, *, probes=None, facts=None):
     try:
-        return check_soundness(receipts, inventory, kova, verify, probes)
-    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, sqlite3.Error) as exc:
+        return check_soundness(receipts, inventory, kova, verify, probes, facts)
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, RuntimeError, sqlite3.Error) as exc:
         return [f'invalid soundness coverage: {exc}']
 
 
-def check_soundness(receipts, inventory, kova, verify, probes):
-    generated = json.loads(inventory.read_text())
+def check_soundness(receipts, inventory, kova, verify, probes, facts):
+    generated = facts_check.read_json(inventory)
     if probes is not None:
         rows = {p.stem if p.suffix == '.kova' else p.name for p in probes.iterdir()
                 if p.suffix == '.kova' or (p / 'expect').is_file()}
         if rows != generated.keys():
             return ['missing or unexpected hand probes']
     plan_path = receipts / 'plan.json'
-    plan = json.loads(plan_path.read_text())
+    plan = facts_check.read_json(plan_path)
     if not generated or plan['rows'] != sorted(generated) or plan['inputs_sha256'] != {
             row: entry['digest'] for row, entry in generated.items()}:
         return ['soundness plan differs from inventory']
@@ -2298,6 +2307,17 @@ def check_soundness(receipts, inventory, kova, verify, probes):
     if plan['harness_sha256'] != {name: verdicts.compiler_digest(harness / name)
                                   for name in ('run.py', 'slices.py', 'driver.py', 'packs.py', 'packed.py')}:
         return ['wrong soundness runner']
+    if facts:
+        reports, generation, completion = facts
+        if (plan['environment'].get('KOVA_INTERNAL_FACTS_CENSUS') != str(reports) or plan['timeout'] != 120
+                or len(generation) != 1 or not generation[0].startswith(f'{len(generated)} programs in ')):
+            return ['wrong matrix generation or census plan']
+        with closing(sqlite3.connect(receipts / 'packed.sqlite3')) as db:
+            if db.execute('SELECT id FROM plan').fetchall() != [(verdicts.compiler_digest(plan_path),)]:
+                return ['stale soundness receipts']
+            rows = facts_check.matrix_reports(db, generated, reports, completion)
+            facts_check.summarize_rows(rows, 'matrix')
+        return []
     reports = receipts if probes is None else inventory.parent
     coverage = json.loads((reports / 'coverage.json').read_text())
     if (coverage['plan'] != verdicts.compiler_digest(plan_path) or coverage['covered'] != plan['rows'] or
@@ -2351,30 +2371,39 @@ def check_soundness(receipts, inventory, kova, verify, probes):
     return []
 
 
-def matrix(g, kova, tools):
-    lane = 'matrix'
-    receipts = g.artifacts / 'matrix/receipts'
+def matrix(g, kova, tools, lane='matrix'):
+    facts = lane == 'facts-matrix'
+    work = g.artifacts / lane
+    receipts = work / 'receipts'
     g.start(lane)
     script = tools / 'run.py'
     programs = g.tmp / lane
-    inventory = g.artifacts / 'matrix/inventory.json'
-    verify = development_group(g.config, lane)
+    inventory = work / 'inventory.json'
+    verify = not facts and development_group(g.config, lane)
     flags = ['--verify-lowered'] if verify else []
+    options = {}
+    if facts:
+        reports = work / 'reports'
+        reports.mkdir(parents=True)
+        options = dict(env={'KOVA_INTERNAL_FACTS_CENSUS': str(reports)}, prepare=partial(checked_runtime, g, lane, kova))
+        flags = ['--verdict-only']
     step = g.run(lane, 'generate', [sys.executable, '-B', tools / 'gen.py', programs, '--inventory', inventory],
                  evidence=(inventory,))
+    generation = [line for line in step.summary if line.endswith(f' programs in {programs}')]
     counts = (0, 0)
     failures = step.errors()
     stalled = 0
     for attempt in [] if failures else count():
         step = g.run(lane, f'token-{attempt}', [sys.executable, script, programs,
                      '--receipts', receipts, '--slice', 'next',
-                     '--seconds', '560', '-j', '4', '--kova', kova, *flags], kind='cases', suite_cap=True)
+                     '--seconds', '520' if facts else '560', '-j', '3' if facts else '4', '--kova', kova, *flags],
+                     kind='cases', suite_cap=True, **options)
         failures = step.errors(allowed=(0, 75))
         if failures:
             break
         try:
             previous = counts
-            counts = matrix_window(receipts, step, previous)
+            counts = matrix_window(receipts, step, previous, facts)
         except (ValueError, sqlite3.Error) as exc:
             failures = [f'invalid matrix window: {exc}']
             break
@@ -2386,7 +2415,10 @@ def matrix(g, kova, tools):
         if stalled == 2:
             failures = ['no new matrix receipts in two consecutive incomplete tokens']
             break
-    if not failures:
+    if not failures and facts:
+        checked_runtime(g, lane, kova)
+        failures = soundness_coverage(receipts, inventory, kova, verify, facts=(reports, generation, step.summary))
+    elif not failures:
         step = g.run(lane, 'merge', [sys.executable, script, 'merge', receipts],
                      evidence=(receipts / 'coverage.json',))
         failures = step.errors(allowed=(0, 1))  # Exit 1 carries details in the coverage receipt.

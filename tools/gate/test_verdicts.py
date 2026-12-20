@@ -718,13 +718,11 @@ class Receipts(unittest.TestCase):
         self.assertFalse(retry.check('test', ['true'], validate=lambda _: [], evidence=(evidence,)))
         self.assertTrue(retry.failed('test'))
 
-    def test_whole_matrix_checks_generated_keys_modes_and_resumed_receipts(self):
-        g = self.driver()
-        g.config.update(development_groups=['matrix'])
+    def matrix_compiler(self, g):
         kova = g.candidate
         kova.parent.mkdir(parents=True)
         kova.write_text(r'''#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 from pathlib import Path
 if sys.argv[1] == '--version':
     print('kova')
@@ -733,6 +731,13 @@ elif sys.argv[1] == 'check':
     for i, path in enumerate(sys.argv[3:]):
         assert sys.stdin.readline() == '\n'
         codes = [] if 'spawn e->observe(text_copy)' in Path(path).read_text() else ['same-value']
+        if reports := os.environ.get('KOVA_INTERNAL_FACTS_CENSUS'):
+            checked = dict(expected=1, exported=1, validated=1, rows=2, actions=1)
+            profile = dict(check_cpu_ns=10, obligation_bodies=1, obligation_edges=2, obligation_transitions=3)
+            report = dict(input=str(Path(path).parent), profile=profile,
+                          counts=dict(checked=checked, specialized=dict.fromkeys(checked, 0)))
+            for n in range(2):  # Include a recheck before publishing the verdict.
+                (Path(reports) / f'{i}-{n}.json').write_text(json.dumps(report))
         print(json.dumps(dict(index=i, status=len(codes), codes=codes, output='')), flush=True)
 else:
     assert sys.argv[1] == 'test' and '--internal-verify-lowered' in sys.argv
@@ -742,6 +747,68 @@ else:
     print(f'{len(files)} tests: {len(files)} passed, 0 failed')
 ''')
         kova.chmod(0o755)
+        return kova
+
+    def test_matrix_census_binds_each_verdict_to_all_its_reports(self):
+        lane = 'facts-matrix'
+        g = self.driver()
+        g.config.update(development_roles('full', lane))
+        kova = self.matrix_compiler(g)
+        kova.with_name('kova-runtime').mkdir()
+        g.candidate_env = {'KOVA_SELFHOST_RUNTIME_BIN': str(kova.parent)}
+        run = g.run
+
+        def small(lane, label, argv, **kwargs):
+            if label == 'generate':
+                argv = [*argv, '--matrix', 'same-call', '--only', 'same_call_route_spawn']
+            else:
+                self.assertIn('--verdict-only', argv)
+                self.assertEqual(argv[argv.index('--seconds') + 1], '520')
+                self.assertEqual(argv[argv.index('-j') + 1], '3')
+                self.assertEqual(argv[argv.index('--kova') + 1], kova)
+                if label == 'token-0':
+                    return Step(lane, label, 75, 1, 1, [])
+            return run(lane, label, argv, **kwargs)
+
+        checks = {}
+        with patch.object(g, 'run', side_effect=small), patch('batch.verify_switch.runtime', return_value=g.candidate_env):
+            soundness_checks(g, lambda lane: kova, checks, {lane})
+            self.assertTrue(checks[lane](), self.out.getvalue())
+        work = g.artifacts / lane
+        reports = work / 'reports'
+        generation, completion = (step.summary for step in g.receipts[lane])
+
+        def errors():
+            return soundness_coverage(work / 'receipts', work / 'inventory.json', kova, False,
+                                      facts=(reports, generation, completion))
+
+        self.assertFalse(errors())
+        self.assertEqual(len(list(reports.iterdir())), 4)
+        report = reports / '0-0.json'
+        text = report.read_text()
+        report.unlink()
+        self.assertTrue(errors())
+        report.write_text((reports / '1-0.json').read_text())
+        self.assertTrue(errors())
+        report.write_text(text.replace('"validated": 1', '"validated": 0'))
+        self.assertTrue(errors())
+        report.write_text(text)
+        with sqlite3.connect(work / 'receipts/packed.sqlite3') as db:
+            db.execute("UPDATE receipt SET data = replace(data, 'same-value', 'moved')")
+            db.commit()
+            self.assertIn('wrong matrix verdict', str(errors()))
+            db.execute("UPDATE receipt SET data = replace(data, 'moved', 'same-value')")
+        self.assertFalse(errors())
+        completion.pop()
+        self.assertTrue(errors())
+        with sqlite3.connect(work / 'receipts/packed.sqlite3') as db:
+            db.execute('DELETE FROM receipt WHERE id = (SELECT id FROM receipt LIMIT 1)')
+        self.assertIn('missing rows', str(errors()))
+
+    def test_whole_matrix_checks_generated_keys_modes_and_resumed_receipts(self):
+        g = self.driver()
+        g.config.update(development_groups=['matrix'])
+        kova = self.matrix_compiler(g)
         run = g.run
 
         def small(lane, label, argv, **kwargs):

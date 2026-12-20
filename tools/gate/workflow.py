@@ -279,7 +279,7 @@ def keep(folder, out):
         receipts = verdicts['receipts']  # relative to the folder
         # Keep the formatter builds, ordinary cases, sweep and soundness receipts, value reports and exec traces even on success.
         traces = {lane for lane in verdicts['lanes'] if lane.startswith('native-accept-')}
-        for lane in set(red) | traces | {'compiler-package', 'cases', 'cases-diagnostics', 'core-lox', 'facts-value', 'hand-probes', 'matrix', 'release-compile'}:
+        for lane in set(red) | traces | {'compiler-package', 'cases', 'cases-diagnostics', 'core-lox', 'facts-matrix', 'facts-value', 'hand-probes', 'matrix', 'release-compile'}:
             if (folder / receipts / lane).is_dir():
                 shutil.copytree(folder / receipts / lane, out / receipts / lane)
         # Keep the shape reports without uploading every temporary build and cache.
