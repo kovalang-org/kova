@@ -20,6 +20,7 @@ import case_watch
 import chunks
 import run_cases
 import verdicts
+import written_cases
 
 
 BUILD_ONLY = {b'c-header', b'c-source', b'c-lib', b'c-link', b'c-left-out', b'c-disagree', b'c-name'}
@@ -129,14 +130,23 @@ def validate(report, paths, lines, mode='check'):
                 skipped = not case_snapshot.executable(case)
             row = rows[name]
             actions = row['timing']['actions']
+            if not isinstance(actions, list):
+                raise ValueError(f'{name}: expected an action list')
             if row['class'] != case_files.case_class(case):
                 failures.append(f'{name}: wrong case class')
             if not within_budget(row['timing']):
                 failures.append(f'{name}: invalid case timing or case over budget')
+            if mode == 'written-static':
+                written_cases.validate(case, row, skipped, [action_key(a) for a in actions])
+                continue
             expected = [('check', None)] if mode == 'check' else run_cases.expected_actions(case, mode)
-            if (row['status'] != ('not-run' if skipped else 'pass') or not isinstance(actions, list)
+            if (row['status'] != ('not-run' if skipped else 'pass')
                     or [action_key(a) for a in actions] != ([] if skipped else list(expected))):
                 failures.append(f'{name}: wrong {mode} actions or status')
+        if mode == 'written-static':
+            for total in written_cases.summary([row['written_static'] for row in rows.values()]):
+                if total not in lines:
+                    failures.append('expected ' + total)
         if skips != targets:
             failures.append('case skips disagree with needs.txt')
         return failures
@@ -149,7 +159,7 @@ def main():
     parser.add_argument('kova', type=Path)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--jobs', type=int, default=1)
-    parser.add_argument('--mode', required=True, choices=['check', 'ordinary', 'checked-heap'])
+    parser.add_argument('--mode', required=True, choices=['check', 'ordinary', 'checked-heap', 'written-static'])
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--filter')
     args = parser.parse_args()
@@ -175,6 +185,8 @@ def main():
         resource.setrlimit(resource.RLIMIT_STACK, (8 << 20, hard))
     failed = skipped = 0
     with args.report.open('x', buffering=1) as report, TemporaryDirectory(prefix='kova-warm-') as scratch:
+        written = args.mode == 'written-static'
+        details = []
         if args.mode != 'check':
             resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
             shared = case_cache.warm(kova, cases if args.mode == 'ordinary' else (), Path(scratch))
@@ -182,6 +194,8 @@ def main():
         def run(case, work):
             if args.mode == 'check':
                 return check(kova, case, work)
+            if written:
+                return written_cases.run(kova, case, work, shared)
             return run_cases.execute(kova, case, work, shared, args.mode)
 
         for case, result in case_watch.guarded(args.jobs, cases, run):
@@ -191,6 +205,8 @@ def main():
             else:
                 (row, actions, message), timing = result
                 row['timing'] = dict(timing, actions=actions)
+            if written:
+                details.append(row.setdefault('written_static', written_cases.detail('failed')))
             if message:
                 print(message, flush=True)
             skipped += message.startswith('skip ')
@@ -201,6 +217,8 @@ def main():
     scope = f'{len(names)} of {len(paths)} cases (filter: {args.filter})' if args.filter else f'{len(names)} cases'
     prefix = '' if args.mode == 'ordinary' else args.mode + ' '
     print(f'{prefix}cases: {scope}, {failed} failed')
+    if written:
+        print(*written_cases.summary(details), sep='\n')
     return int(bool(failed))
 
 

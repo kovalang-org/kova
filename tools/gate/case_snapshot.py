@@ -78,15 +78,18 @@ def sections(text):
     return re.split(rb'(?=\n(?:test: |run: |library: |fix of ))', text)
 
 
+def rejected_run(section):
+    return section.endswith(b'\nexit: 1\n') and any(
+        line.startswith(b'| ') and (line.startswith(b'| error: ') or ERROR.match(line[2:]))
+        for line in section.split(b'\n'))
+
+
 def executable(case):
     # Decide from the base snapshot, before selecting an override. A rejected run
     # shows compiler diagnostics, not program execution.
     for section in sections(runtime_snapshot((case / 'expected.txt').read_bytes())):
         if section.startswith(b'\nrun: '):
-            rejected = section.endswith(b'\nexit: 1\n') and any(
-                line.startswith(b'| ') and (line.startswith(b'| error: ') or ERROR.match(line[2:]))
-                for line in section.split(b'\n'))
-            if not rejected:
+            if not rejected_run(section):
                 return True
         elif section.startswith(b'\nlibrary: '):
             if b'\nhost:\n' in section:

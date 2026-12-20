@@ -228,6 +228,19 @@ class Case:
         return b''.join(b'\nformat: ' + name + b'\n' + snapshot.hunks(sources[name], changed[name])
                         for name in sorted(changed))
 
+    def run_lines(self):
+        runs = self.case / 'runs.txt'
+        for line in runs.read_bytes().decode().split('\n') if runs.exists() else ():
+            if line.startswith('# cwd-symlink: '):
+                name = line.removeprefix('# cwd-symlink: ')
+                if not re.fullmatch(r'[a-zA-Z0-9_.-]+', name) or name in ('.', '..'):
+                    raise ValueError(f'bad cwd link: {name}')
+                link = Path(self.env['TMPDIR']) / name
+                if not link.exists() or link.resolve() != self.cwd.resolve():
+                    link.symlink_to(self.cwd)
+            if line and not line.startswith('#'):
+                yield line
+
     def run(self):
         wanted = case_files.snapshot(self.case)
         ordinary = self.mode == 'ordinary'
@@ -266,21 +279,12 @@ class Case:
                 actual.extend(f'\ntest: {line}\n'.encode() + snapshot.diagnostics(self.name, self.io_notes(out), False)
                               + err + status(result))
         if code == 0:
-            runs = self.case / 'runs.txt'
-            for line in runs.read_bytes().decode().split('\n') if runs.exists() else ():
-                if line.startswith('# cwd-symlink: '):
-                    name = line.removeprefix('# cwd-symlink: ')
-                    if not re.fullmatch(r'[a-zA-Z0-9_.-]+', name) or name in ('.', '..'):
-                        raise ValueError(f'bad cwd link: {name}')
-                    link = Path(self.env['TMPDIR']) / name
-                    if not link.exists() or link.resolve() != self.cwd.resolve():
-                        link.symlink_to(self.cwd)
-                if line and not line.startswith('#'):
-                    flags, args = program.run_args(line)
-                    if retained('run', line, flags):
-                        continue
-                    with self.action('run', line):
-                        actual.extend(f'\nrun: {line}\n'.encode() + program.program(self, self.cwd, line, flags, args))
+            for line in self.run_lines():
+                flags, args = program.run_args(line)
+                if retained('run', line, flags):
+                    continue
+                with self.action('run', line):
+                    actual.extend(f'\nrun: {line}\n'.encode() + program.program(self, self.cwd, line, flags, args))
             if ordinary:
                 for flag in hosts(self.case):
                     with self.action('host', None if flag == '--sanitize' else flag):

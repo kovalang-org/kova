@@ -738,7 +738,7 @@ class Fast(unittest.TestCase):
         for mode in t.SUPPLEMENTAL:
             with self.subTest(mode=mode):
                 planned, _ = steps(Diff(()), filters=['=hello'], only=mode, development=True)
-                if mode == 'checked-heap':
+                if mode in ('written-static', 'checked-heap'):
                     self.assertNotIn('build', planned)
                     self.assertIn(t.CHECK_RUNNER, planned[mode].argv)
                 else:

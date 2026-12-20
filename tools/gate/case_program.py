@@ -189,20 +189,24 @@ def run_args(line):
     return flags, args
 
 
-def program(case, cwd, line, flags, args):
+class MissingInput(FileNotFoundError):
+    pass
+
+
+def program(case, cwd, line, flags, args, *, build=None):
     env = case.env.copy()
     while args and variable(args[0]):
         key, value = plain(args.pop(0)).split('=', 1)
         env[key] = value.replace('$TMPDIR', case.env['TMPDIR'])
     args = [plain(arg).replace('$TMPDIR', case.env['TMPDIR']) for arg in args]
     steps = None
+    signals = []
     redirects = {}
     with ExitStack() as files:
         if args[-3:-1] == ['&', 'tty']:
             steps = list(tty_steps(cwd / args[-1]))
             del args[-3:]
         elif args[-3:-1] == ['&', 'kill']:
-            signals = []
             while args[-3:-1] == ['&', 'kill']:
                 signals.insert(0, {'-INT': signal.SIGINT, '-TERM': signal.SIGTERM, '-HUP': signal.SIGHUP}[args[-1]])
                 del args[-3:]
@@ -214,23 +218,35 @@ def program(case, cwd, line, flags, args):
             redirects['stdout'] = files.enter_context(open(args[-1], 'wb', opener=lambda p, f: os.open(p, f & ~os.O_TRUNC)))
             del args[-2:]
         if steps is None and args[-2:-1] == ['<']:
-            redirects['stdin'] = files.enter_context((cwd / args[-1]).open('rb'))
+            try:
+                redirects['stdin'] = files.enter_context((cwd / args[-1]).open('rb'))
+            except FileNotFoundError as exc:
+                raise MissingInput(exc.errno, exc.strerror, exc.filename) from exc
             del args[-2:]
         if set(args) & {'<', '>', '|', '&'}:
             raise ValueError(f'invalid redirect: {line}')
-        argv = [case.kova, 'run', *case.release(flags), *case.runtime(flags),
-                '--internal-report-run-fault', *flags, case.target]
-        if len(args) > 1:
-            argv += ['--', *args[1:]]
+        if build:
+            argv = [*build(flags, env), *args[1:]]
+        else:
+            argv = [case.kova, 'run', *case.release(flags), *case.runtime(flags),
+                    '--internal-report-run-fault', *flags, case.target]
+            if len(args) > 1:
+                argv += ['--', *args[1:]]
         if steps is not None:
             (code, shown, _), tail = terminal(argv, cwd, env, steps)
             shown = shown.replace(b'\r\n', b'\n')
         else:
             code, out, shown = command(argv, cwd, env, **redirects)
     hard = (signal.SIGSEGV, signal.SIGILL, signal.SIGBUS, signal.SIGFPE, signal.SIGTRAP)
-    if -code in hard or (code - 128 in hard and shown.endswith(b'\nnative program crashed\n')):
+    if -code in hard or (not build and code - 128 in hard and shown.endswith(b'\nnative program crashed\n')):
         raise ValueError('native program crashed')
-    case.reject_blocked('run', code, shown)
+    if build:
+        if code < 0:
+            # A supervisor re-raises the first scripted signal on abnormal exit.
+            # A signal from the program itself instead becomes a shell status.
+            code = -signals[0] if signals and b'\n' in out else 128 - code
+    else:
+        case.reject_blocked('run', code, shown)
     shown = case.io_notes(shown)
     if steps is not None:
         return (b'terminal:\n' + quoted(shown, case.env) if shown else b'') + tail + status(code)
