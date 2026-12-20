@@ -66,12 +66,17 @@ static inline const void *kova_lock_root_id(const struct kova_turns *s) {
 // The simulated world whose turns a `lock` at `at` runs in, NULL for none: there, which
 // it is when the world's `kova_sim_now` here and its turn is this task's, the `lock` is a
 // switch point, taken here.
-static struct kova_world *kova_lock_turn(const char *at) {
+__attribute__((noinline)) static bool kova_lock_sim_turn(struct kova_world *w, const char *at) {
+    if (w->turns == NULL || __atomic_load_n(&w->holder, __ATOMIC_RELAXED) != kova_task_id(kova_task_now)) return false;
+    kova_sim_turn(w, at);
+    return true;
+}
+
+static inline struct kova_world *kova_lock_turn(const char *at) {
     struct kova_world *w = kova_sim_now;
-    if (w != NULL && (w->turns == NULL || __atomic_load_n(&w->holder, __ATOMIC_RELAXED) != kova_task_id(kova_task_now))) w = NULL;
-    if (w != NULL) kova_sim_turn(w, at);
-    else kova_cpu_switch();
-    return w;
+    if (w != NULL && kova_lock_sim_turn(w, at)) return w;
+    kova_cpu_switch();
+    return NULL;
 }
 
 // Before a wait in world `w`'s turns (NULL for none) for a lock of type `type`, held in
@@ -155,7 +160,7 @@ static void kova_mutex_check_world(const struct kova_mutex *m, struct kova_world
 // The wait of a `lock` that found `m` held, in world `w`'s turns (NULL for none): returns
 // once it holds it. In a world's turns the wait gives up the turn, through the world's
 // hook, and never sleeps on the word, so tasks that wait on each other panic as a deadlock.
-static void kova_mutex_wait(struct kova_mutex *m, struct kova_world *w, const char *at) {
+__attribute__((noinline)) static void kova_mutex_wait(struct kova_mutex *m, struct kova_world *w, const char *at) {
     const void *owner = __atomic_load_n(&m->owner, __ATOMIC_RELAXED);
     if (owner == kova_lock_id(kova_task_now)) kova_lock_held("std::Mutex", at);
 #ifdef KOVA_INTERNAL_IO_EPOLL
@@ -417,11 +422,14 @@ static void kova_rwmutex_writer_wait(struct kova_rwmutex *m, struct kova_world *
     kova_lock_word_wait(&m->writer, &m->world, "std::ReadWriteMutex", at);
 }
 
+// Keep the four reader/writer operations out of line: they share the native
+// entry points with Mutex, which needs no frame for a reader list or writer gate.
+
 // A bare `lock`, at `at`, which keeps hold `h`, its mutex's state set: waits until no
 // writer is pending or writes, or until the writer that turned it away unlocks, then reads
 // beside any other readers. In a simulated world's turns it is a switch point, and a wait
 // gives up the turn. A task that holds the mutex already would wait for itself, and panics.
-KOVA_FN void kova_rwmutex_lock_shared(struct kova_rw_hold *h, const char *at) {
+static __attribute__((unused, noinline)) void kova_rwmutex_lock_shared(struct kova_rw_hold *h, const char *at) {
     struct kova_rwmutex *m = h->state;
     struct kova_world *w = kova_lock_turn(at);
     kova_rwmutex_check_held(m, at);
@@ -446,7 +454,7 @@ KOVA_FN void kova_rwmutex_lock_shared(struct kova_rw_hold *h, const char *at) {
 
 // The end of a bare `lock`'s block, by any way out: the last reader that a pending writer
 // waits for lets it in, and every task of a world that waits looks again.
-KOVA_FN void kova_rwmutex_unlock_shared(struct kova_rw_hold *h) {
+static __attribute__((unused, noinline)) void kova_rwmutex_unlock_shared(struct kova_rw_hold *h) {
     struct kova_rwmutex *m = h->state;
     kova_rw_holds = h->next;
     const int32_t n = kova_rw_count(__atomic_load_n(&m->readers, __ATOMIC_RELAXED));
@@ -457,7 +465,7 @@ KOVA_FN void kova_rwmutex_unlock_shared(struct kova_rw_hold *h) {
 
 // A `lock mut`, at `at`: waits for the writers before it, turns new readers away, then
 // waits for the readers in their blocks to leave, and holds it alone.
-KOVA_FN void kova_rwmutex_lock(void *state, const char *at) {
+static __attribute__((unused, noinline)) void kova_rwmutex_lock(void *state, const char *at) {
     struct kova_rwmutex *m = state;
     struct kova_world *w = kova_lock_turn(at);
     kova_rwmutex_check_held(m, at);
@@ -471,7 +479,7 @@ KOVA_FN void kova_rwmutex_lock(void *state, const char *at) {
 
 // The end of a `lock mut`'s block, by any way out: the readers it turned away come in,
 // then the next writer, and every task of a world that waits looks again.
-KOVA_FN void kova_rwmutex_unlock(void *state) {
+static __attribute__((unused, noinline)) void kova_rwmutex_unlock(void *state) {
     struct kova_rwmutex *m = state;
     __atomic_store_n(&m->owner, NULL, __ATOMIC_RELAXED);
     __atomic_store_n(&m->world, NULL, __ATOMIC_RELAXED);

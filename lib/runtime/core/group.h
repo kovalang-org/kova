@@ -740,11 +740,9 @@ KOVA_FN void kova_cpu_resume(struct kova_cpu_slots *cpu) {
     errno = saved;
 }
 
-KOVA_FN void kova_cpu_switch(void) {
-    struct kova_cpu_slots *cpu = kova_cpu_slot;
-    if (cpu == NULL) return;
-    const uint64_t at = __atomic_load_n(&cpu->switch_at, __ATOMIC_RELAXED);
-    if (at == 0 || kova_mono() < at) return;
+// Keep the handoff frame off the common switch point with no queued work.
+__attribute__((noinline)) static void kova_cpu_switch_due(struct kova_cpu_slots *cpu, uint64_t at) {
+    if (kova_mono() < at) return;
     const int saved = errno;
     pthread_mutex_lock(&cpu->lock);
     // Recheck under the lock: only one contender yields per quantum, and only
@@ -764,6 +762,13 @@ KOVA_FN void kova_cpu_switch(void) {
     }
     pthread_mutex_unlock(&cpu->lock);
     errno = saved;
+}
+
+KOVA_FN void kova_cpu_switch(void) {
+    struct kova_cpu_slots *cpu = kova_cpu_slot;
+    if (cpu == NULL) return;
+    const uint64_t at = __atomic_load_n(&cpu->switch_at, __ATOMIC_RELAXED);
+    if (at != 0) kova_cpu_switch_due(cpu, at);
 }
 
 static struct kova_task *kova_cpu_help(struct kova_cpu_slots *cpu, struct kova_group *g) {
