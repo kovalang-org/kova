@@ -442,7 +442,7 @@ class Gate:
                     raise ValueError(f'{lane}: expected the candidate')
                 env = dict(env or {}, KOVA_INTERNAL_VERIFY_LOWERED='1')
             matrix_token = lane == 'matrix' and label.startswith('token-')
-            if sweep or (native and (group(lane) in ('bench', 'difftest', 'native-accept') or matrix_token)):
+            if sweep or (native and (group(lane) in ('bench', 'difftest', 'hand-probes', 'native-accept') or matrix_token)):
                 if self.candidate not in argv or '--verify-lowered' not in argv:
                     raise ValueError(f'{lane}: expected the candidate with lowered verification')
             for index, arg in enumerate(argv):
@@ -1086,7 +1086,7 @@ DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 
 
 # Full groups with a development subject. Core still needs the reference LLVM oracle.
-FULL_NATIVE = {'bench', 'core', 'core-acceptance', 'difftest', 'matrix', 'native-accept', 'release-compile', 'tls-suites', *THREADED}
+FULL_NATIVE = {'bench', 'core', 'core-acceptance', 'difftest', 'hand-probes', 'matrix', 'native-accept', 'release-compile', 'tls-suites', *THREADED}
 
 
 def development_roles(tier, only):
@@ -2091,15 +2091,24 @@ def hand_probes(g, kova, tools):
     lane = 'hand-probes'
     work = g.tmp / lane
     coverage, results = work / 'coverage.json', work / 'results.tsv'
+    receipts, inventory = work / '.receipts', work / 'inventory.json'
+    verify = development_group(g.config, lane)
+    flags = ['--verify-lowered'] if verify else []
+
+    def validate(lines):
+        error = verdicts.hand_probes(lines)
+        if error:
+            return [error]
+        return soundness_coverage(receipts, inventory, kova, verify, probes=tools / 'probes')
+
     try:
         # Without --receipts, run.py merges and scores the whole set before it exits.
         return g.check(lane, [sys.executable, '-B', tools / 'run.py', tools / 'probes',
-                              '--work', work, '--kova', kova, '--seconds', '560', '-j', '2'],
-                       kind='cases', suite_cap=True, evidence=(coverage, results),
-                       validate=lambda lines: [verdicts.hand_probes(lines)])
+                              '--work', work, '--kova', kova, '--seconds', '560', '-j', '2', *flags],
+                       kind='cases', suite_cap=True, evidence=(coverage, results, inventory), validate=validate)
     finally:
         # Keep verdicts and failure logs, not the materialized packages.
-        for path in (coverage, results, work / '.receipts/logs'):
+        for path in (coverage, results, inventory, receipts / 'logs', receipts / 'plan.json', receipts / 'packed.sqlite3'):
             if path.exists():
                 shutil.move(path, g.artifacts / lane / path.name)
 
@@ -2194,29 +2203,42 @@ def matrix_window(receipts, step, previous):
     return counts
 
 
-def matrix_coverage(receipts, inventory, kova, verify):
+def soundness_coverage(receipts, inventory, kova, verify, *, probes=None):
+    try:
+        return check_soundness(receipts, inventory, kova, verify, probes)
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, sqlite3.Error) as exc:
+        return [f'invalid soundness coverage: {exc}']
+
+
+def check_soundness(receipts, inventory, kova, verify, probes):
     generated = json.loads(inventory.read_text())
+    if probes is not None:
+        rows = {p.stem if p.suffix == '.kova' else p.name for p in probes.iterdir()
+                if p.suffix == '.kova' or (p / 'expect').is_file()}
+        if rows != generated.keys():
+            return ['missing or unexpected hand probes']
     plan_path = receipts / 'plan.json'
     plan = json.loads(plan_path.read_text())
     if not generated or plan['rows'] != sorted(generated) or plan['inputs_sha256'] != {
             row: entry['digest'] for row, entry in generated.items()}:
-        return ['matrix plan differs from generated rows']
-    if (plan['mode'] is not None or not plan['pack'] or plan['verify_lowered'] != verify or
+        return ['soundness plan differs from inventory']
+    if (plan['mode'] is not None or plan['pack'] != (probes is None) or plan['verify_lowered'] != verify or
             plan['kova_sha256'] != verdicts.compiler_digest(kova)):
-        return ['wrong matrix compiler or recipe']
+        return ['wrong soundness compiler or recipe']
     runtime = kova.resolve().with_name('kova-runtime')
     if plan['runtime_sha256'] != {p.relative_to(runtime).as_posix(): verdicts.compiler_digest(p)
                                   for p in runtime.rglob('*') if p.is_file()}:
-        return ['wrong matrix runtime']
+        return ['wrong soundness runtime']
     harness = SOURCE_ROOT / 'tools/soundness'
     if plan['harness_sha256'] != {name: verdicts.compiler_digest(harness / name)
                                   for name in ('run.py', 'slices.py', 'driver.py', 'packs.py', 'packed.py')}:
-        return ['wrong matrix runner']
-    coverage = json.loads((receipts / 'coverage.json').read_text())
+        return ['wrong soundness runner']
+    reports = receipts if probes is None else inventory.parent
+    coverage = json.loads((reports / 'coverage.json').read_text())
     if (coverage['plan'] != verdicts.compiler_digest(plan_path) or coverage['covered'] != plan['rows'] or
             coverage['missing'] or coverage['unexpected'] or coverage['unexpected_runs'] or
             coverage['rows'].keys() != generated.keys()):
-        return ['incomplete, duplicate or unexpected matrix coverage']
+        return ['incomplete, duplicate or unexpected soundness coverage']
     modes = {'heap': '--internal-checked-heap', 'address': '--sanitize', 'thread': '--sanitize=thread'}
     wanted = {}
     for row, entry in generated.items():
@@ -2225,15 +2247,15 @@ def matrix_coverage(receipts, inventory, kova, verify):
             continue
         group = entry['group']
         if result != {'outcome': 'pass', 'group': group} or entry['expected'] == 'reject':
-            return [f'{row}: wrong matrix outcome or execution group']
+            return [f'{row}: wrong soundness outcome or execution group']
         wanted[group] = entry['modes']
     if coverage['groups'].keys() != wanted.keys():
-        return ['missing or unexpected matrix execution groups']
+        return ['missing or unexpected soundness execution groups']
     runs = {}
     for group, required in wanted.items():
         got = coverage['groups'][group]['runs']
         if sorted(got) != sorted(required):
-            return [f'{group}: wrong matrix modes']
+            return [f'{group}: wrong soundness modes']
         for mode, run in got.items():
             flags = [modes[mode], '--internal-test-timeout=120']
             if verify:
@@ -2244,7 +2266,7 @@ def matrix_coverage(receipts, inventory, kova, verify):
             runs[mode + ':' + group] = run
     with closing(sqlite3.connect(receipts / 'packed.sqlite3')) as db:
         if db.execute('SELECT id FROM plan').fetchall() != [(coverage['plan'],)]:
-            return ['stale matrix receipts']
+            return ['stale soundness receipts']
         checks = set(generated)
         for kind, key, data in db.execute('SELECT kind, id, data FROM receipt'):
             if kind == 'check':
@@ -2260,7 +2282,7 @@ def matrix_coverage(receipts, inventory, kova, verify):
             elif kind != 'run' or runs.pop(key) != json.loads(data):
                 return [f'{key}: invalid execution receipt']
         if checks or runs:
-            return ['missing matrix receipts']
+            return ['missing soundness receipts']
     return []
 
 
@@ -2304,10 +2326,7 @@ def matrix(g, kova, tools):
                      evidence=(receipts / 'coverage.json',))
         failures = step.errors(allowed=(0, 1))  # Exit 1 carries details in the coverage receipt.
         if not failures:
-            try:
-                failures = matrix_coverage(receipts, inventory, kova, verify) or step.errors()
-            except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, sqlite3.Error) as exc:
-                failures = [f'invalid matrix coverage: {exc}']
+            failures = soundness_coverage(receipts, inventory, kova, verify) or step.errors()
     if failures:
         g.alarm(lane, step.label, failures)
     g.finish(lane, failures)

@@ -177,7 +177,7 @@ class Candidate(unittest.TestCase):
                 self.assertTrue(binary.with_name('kova-runtime').is_dir())
 
         for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity', 'compiler-package',
-                     'check-docs', 'ownership-fuzz', 'value-fuzz', 'bench', 'matrix', 'native-accept', 'release-compile', 'core-acceptance'):
+                     'check-docs', 'ownership-fuzz', 'value-fuzz', 'bench', 'hand-probes', 'matrix', 'native-accept', 'release-compile', 'core-acceptance'):
             tier = 'full' if only in batch.FULL_NATIVE else 'main'
             cfg = dict(batch.development_roles(tier, only), tier=tier, only=only, builder={'archive': 'seed'},
                        base='base', lanes={only: ['--only']}, ownership_fuzz=1, all_cases=True, heap_filter=[])
@@ -279,6 +279,8 @@ class Candidate(unittest.TestCase):
                     g.run(lane, 'bad', argv)
                 with self.assertRaisesRegex(ValueError, 'expected the candidate'):
                     g.run('matrix', 'token-0', argv)
+                with self.assertRaisesRegex(ValueError, 'expected the candidate'):
+                    g.run('hand-probes', 'run', argv)
             g.bootstrap['compiler_sha256'] = 'wrong'
             with self.assertRaisesRegex(ValueError, 'differs from bootstrap'):
                 g.run(lane, 'bad', [g.candidate, '--verify-lowered'])
@@ -364,7 +366,7 @@ class Candidate(unittest.TestCase):
         return commands
 
     def test_full_groups_select_expanded_commands_without_switching_siblings(self):
-        groups = batch.FULL_NATIVE | {'native-accept', 'hand-probes', 'check-cache'}
+        groups = batch.FULL_NATIVE | {'check-cache'}
         with TemporaryDirectory() as tmp, patch.object(batch, 'FULL_NATIVE', groups), redirect_stdout(io.StringIO()):
             cfg = dict(batch.development_roles('full', None), tier='full', full=True, base='base',
                        lanes=batch.routing().gate_lanes(None, full=True), heap_filter=['hello'],

@@ -16,33 +16,41 @@ import sys
 sys.dont_write_bytecode = True
 
 from driver import KOVA, MAX_SECONDS, Stop
-from packs import MODES
+from packs import MODES, THREAD, Shape
 import packed
 import slices
 
 
 def materialize(probes, work, stopped):
     """A program directory per hand probe `.kova` file (a directory probe is copied whole)."""
-    if os.path.isdir(work):
+    if work.is_dir():
         shutil.rmtree(work)
-    os.makedirs(work)
-    for name in sorted(os.listdir(probes)):
+    work.mkdir(parents=True)
+    inventory = {}
+    for src in sorted(probes.iterdir()):
         slices.checkpoint(stopped)
-        src = os.path.join(probes, name)
-        if name.endswith(".kova"):
-            pid = name[: -len(".kova")]
-            d = os.path.join(work, pid)
-            os.makedirs(d)
-            text = Path(src).read_text()
-            first = text.split("\n", 1)[0]
+        if src.suffix == '.kova':
+            row = work / src.stem
+            row.mkdir()
+            source = src.read_bytes()
+            first = source.decode().split('\n', 1)[0]
             m = re.match(r"//\s*expect:\s*((?:accept|reject|either|panic)(?:\[[a-z0-9,|-]+\])?)\s*(.*)", first)
             if not m:
                 sys.exit(f"{src}: first line is not `// expect: accept|reject|either|panic …`")
-            shutil.copy(src, os.path.join(d, "p.test.kova"))
-            with open(os.path.join(d, "expect"), "w") as f:
-                f.write(f"{m.group(1)} {m.group(2)}\nprobe={pid}\n")
-        elif os.path.isdir(src) and os.path.exists(os.path.join(src, "expect")):
-            shutil.copytree(src, os.path.join(work, name))
+            shutil.copy(src, row / 'p.test.kova')
+            (row / 'expect').write_text(f"{m.group(1)} {m.group(2)}\nprobe={src.stem}\n")
+            thread = bool(THREAD.search(source))
+        elif (src / 'expect').is_file():
+            row = work / src.name
+            shutil.copytree(src, row)
+            thread = True  # Packages can start tasks outside the main source file.
+        else:
+            continue
+        expected = (row / 'expect').read_text().split()[0].split('[')[0]
+        key = Shape('row:' + row.name, None, thread)
+        inventory[row.name] = dict(digest=slices.row_digest(row, stopped), expected=expected,
+                                   group=key.group, modes=key.modes)
+    slices.atomic_write(work / 'inventory.json', slices.json_text(inventory))
     return work
 
 
@@ -87,7 +95,7 @@ def run(argv):
             ap.error('--work must be separate from the probe directory')
         if args.receipts and args.receipts.resolve().is_relative_to(work_dir):
             ap.error('--receipts must be outside --work')
-        root = Path(materialize(root, work_dir, stop.requested))
+        root = materialize(root, work_dir, stop.requested)
     directory = args.receipts.resolve() if args.receipts else root / '.receipts'
     rows = sorted(p.name for p in root.iterdir() if args.only in p.name and (p / 'expect').is_file())
     if not rows:

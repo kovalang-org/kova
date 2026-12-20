@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from batch import (ROOT, PYTHON_RUNNER, UNITTESTS, Gate, Step, Support, development_roles, OWNERSHIP_FUZZ_STRIDE, VALUE_FUZZ_SEEDS,
-                   VALUE_FUZZ_STRIDE, batch, kova_check, matrix, matrix_coverage, ownership_fuzz, pack_cases, routing,
+                   VALUE_FUZZ_STRIDE, batch, kova_check, matrix, soundness_coverage, ownership_fuzz, pack_cases, routing,
                    soundness_checks, summary_lines, target_cases, value_fuzz)
 import verdicts
 
@@ -784,7 +784,7 @@ else:
             data = json.loads(before)
             corrupt(data)
             path.write_text(json.dumps(data))
-            self.assertTrue(matrix_coverage(receipts, inventory, kova, True))
+            self.assertTrue(soundness_coverage(receipts, inventory, kova, True))
             path.write_text(before)
         with sqlite3.connect(receipts / 'packed.sqlite3') as db:
             key, raw = db.execute("SELECT id, data FROM receipt WHERE kind = 'check' LIMIT 1").fetchone()
@@ -793,10 +793,55 @@ else:
             update = "UPDATE receipt SET data = ? WHERE kind = 'check' AND id = ?"
             db.execute(update, (json.dumps([result, fields]), key))
             db.commit()
-            self.assertIn('wrong verdict receipt', matrix_coverage(receipts, inventory, kova, True)[0])
+            self.assertIn('wrong verdict receipt', soundness_coverage(receipts, inventory, kova, True)[0])
             db.execute(update, (raw, key))
             db.execute("DELETE FROM receipt WHERE kind = 'run'")
-        self.assertIn('missing matrix receipts', matrix_coverage(receipts, inventory, kova, True))
+        self.assertIn('missing soundness receipts', soundness_coverage(receipts, inventory, kova, True))
+
+    def test_hand_probes_require_each_standalone_mode_and_expected_outcome(self):
+        g = self.driver()
+        g.config.update(development_groups=['hand-probes'])
+        kova = g.candidate
+        kova.parent.mkdir(parents=True)
+        kova.write_text(r'''#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+if sys.argv[1] == '--version':
+    print('kova')
+elif sys.argv[1] == 'check':
+    assert sys.argv[2] == '--internal-check-batch'
+    for i, path in enumerate(sys.argv[3:]):
+        assert sys.stdin.readline() == '\n'
+        codes = ['borrowed'] if 'reject' in Path(path).read_text() else []
+        print(json.dumps(dict(index=i, status=len(codes), codes=codes, output='')), flush=True)
+else:
+    assert sys.argv[1] == 'test' and '--internal-verify-lowered' in sys.argv
+    if 'panic' in Path('p.test.kova').read_text():
+        print('FAIL  p.test.kova "p"\n      panic: stale at x:1:2\n1 tests: 0 passed, 1 failed')
+        sys.exit(1)
+    print('pass  p.test.kova "p"\n1 tests: 1 passed, 0 failed')
+''')
+        kova.chmod(0o755)
+        tools = self.root / 'tools/soundness'
+        probes = tools / 'probes'
+        probes.mkdir(parents=True)
+        for name, expected in [('task', 'accept spawn work'), ('bad', 'reject[borrowed]'), ('trap', 'panic')]:
+            (probes / f'{name}.kova').write_text(f'// expect: {expected}\n')
+        for script in ('run.py', 'packed.py', 'packs.py', 'driver.py', 'slices.py'):
+            (tools / script).symlink_to(ROOT / 'tools/soundness' / script)
+        serial = {}
+        with patch('batch.ROOT', self.root):
+            soundness_checks(g, lambda lane: kova, serial, {'hand-probes'})
+        self.assertTrue(serial['hand-probes'](), self.out.getvalue())
+        receipts = g.artifacts / 'hand-probes'
+        coverage = receipts / 'coverage.json'
+        report = json.loads(coverage.read_text())
+        self.assertEqual(report['rows']['bad']['outcome'], 'expected-reject')
+        self.assertEqual(set(report['groups']['row:trap']['runs']), {'heap', 'address'})
+        report['groups']['row:task']['runs'].pop('thread')
+        coverage.write_text(json.dumps(report))
+        errors = soundness_coverage(receipts, receipts / 'inventory.json', kova, True, probes=probes)
+        self.assertIn('wrong soundness modes', errors[0])
 
     def test_hand_probes_preserve_receipts_without_accepting_red_or_incomplete_runs(self):
         for rc, missing in ((0, 0), (1, 0), (75, None), (124, None), (0, 1)):
@@ -831,9 +876,9 @@ raise SystemExit({rc})
                 serial = {}
                 with patch('batch.ROOT', self.root):
                     soundness_checks(g, lambda lane: kova, serial, {'hand-probes'})
-                passed = rc == 0 and missing == 0
-                self.assertEqual(serial['hand-probes'](), passed)
-                self.assertEqual(g.failed('hand-probes'), not passed)
+                # Even a clean summary with exit zero cannot replace the mode receipts.
+                self.assertFalse(serial['hand-probes']())
+                self.assertTrue(g.failed('hand-probes'))
                 artifacts = g.artifacts / 'hand-probes'
                 self.assertIn(f" {self.root / 'scope'} ", (artifacts / 'run.log').read_text())
                 self.assertIn('timeout --verbose --kill-after=8s 30m', (artifacts / 'run.log').read_text())
