@@ -747,10 +747,11 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         else:
             why, paths = f'{n} changed file{"s" * (n != 1)}', ['--', *changed.paths]
         add('private-refs', why, [sys.executable, '-B', str(ROOT / 'tools/private_refs.py'), '--strict', *paths])
-    if snapshot_checks:
-        # The whole tree, not just changed files, so unformatted code can't land unnoticed; it takes well under a second.
-        if zig_files := snapshot_zig_files():
-            add('zig-fmt', 'all Zig files in the snapshot outside vendor/', zig_fmt_command(zig_files))
+    if snapshot_checks and only in (None, 'zig-fmt'):
+        paths = None if only else changed.paths
+        if zig_files := snapshot_zig_files(paths):
+            scope = 'all' if only else 'changed'
+            add('zig-fmt', f'{scope} Zig files in the snapshot outside vendor/', zig_fmt_command(zig_files))
     for name, lint in LINTS.items():
         read = [path for path in changed.paths if LINT_PATHS[name].match(path)
                 and (not lint.each or (ROOT / path).is_file())]
@@ -1146,10 +1147,15 @@ def has_unit_tests(area):
     return any(re.search(r'^\s*test\b', path.read_text(errors='replace'), re.M) for path in sources if path.is_file())
 
 
-def snapshot_zig_files():
+def snapshot_zig_files(paths):
     """The regular Zig files `fast` snapshots (tracked or new, not ignored) outside vendor/, as `main` checks."""
+    if paths is not None and not any(path.endswith('.zig') for path in paths):
+        return []
     listed = git('ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '*.zig', ':(exclude)vendor/**')
-    return sorted(path for path in listed.split('\0')
+    files = set(listed.split('\0'))
+    if paths is not None:
+        files.intersection_update(paths)
+    return sorted(path for path in files
                   if path and (ROOT / path).is_file() and not (ROOT / path).is_symlink())
 
 

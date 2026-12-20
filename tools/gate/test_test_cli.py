@@ -1592,6 +1592,22 @@ class FastSelection(FastCheckout):
             self.assertFalse(calls)
         return dry
 
+    def test_zig_format_checks_only_changed_files_still_in_the_snapshot(self):
+        for name in ('unchanged.zig', 'removed.zig', 'rename.txt'):
+            self.write(name)
+        self.git('add', '-A')
+        self.git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'sources')
+        self.write('guide.md')
+        self.check_run([])
+        self.git('restore', 'guide.md')
+        self.write('compiler/src/add.kova', '// edit\n')
+        self.assertNotIn('step zig-fmt:', self.fast('--dry-run', '-v'))
+        (self.root / 'removed.zig').unlink()
+        self.git('mv', '--', 'rename.txt', '-renamed.zig')
+        self.write('new.zig')
+        self.fast('--no-cache', '-v')
+        self.assertEqual(self.commands['zig-fmt'], ['zig', 'fmt', '--check', './-renamed.zig', './new.zig'])
+
     def test_doc_tools_cases_std_and_runtime(self):
         for path, steps, dev in (
             ('guide.md', [], []), ('tools/helper.py', ['py-tools', 'py-gate'], []),
