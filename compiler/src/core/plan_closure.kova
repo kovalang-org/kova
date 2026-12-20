@@ -84,12 +84,16 @@ pub fn (p: Plan).scoped_call_shape(source: checked::Type) ?u32 {
     return callable.scoped
 }
 
-fn (p: mut Plan)->callable(m: checked::Module, source: checked::Type) ?CallablePlan!PlanFault {
+fn (p: mut Plan)->callable(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    source: checked::Type,
+) ?CallablePlan!PlanFault {
     let key: ?CallablePlan = p.closures.prototypes.get(source.word())
     if key != null {
         return key
     }
-    let plan: ?CallablePlan = try p->callable_shape(m, source)
+    let plan: ?CallablePlan = try p->callable_shape(m, mut log, source)
     if plan != null {
         p.closures.prototypes->put(source.word(), plan)
     }
@@ -98,18 +102,19 @@ fn (p: mut Plan)->callable(m: checked::Module, source: checked::Type) ?CallableP
 
 fn (p: mut Plan)->callable_shape(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     source: checked::Type,
 ) ?CallablePlan!PlanFault {
     let named: ?u32 = source.named_index()
     if named == null {
         return null
     }
-    let f: ?checked::Func = (try p.type_row(m, named)).func
+    let f: ?checked::Func = (try p.type_row(m, mut log, named)).func
     if f == null {
         return null
     }
     let result = checked::ValueType{ source: f.ret ?? checked::VOID, .. }
-    let layout: ?ValueLayout = try p.value_layout(m, result)
+    let layout: ?ValueLayout = try p.value_layout(m, mut log, result)
     if layout == null {
         return null
     }
@@ -120,8 +125,8 @@ fn (p: mut Plan)->callable_shape(
     }
     p.shapes.lanes->push(Lane.Ptr)  // the scope's context, after any result home
     for param in m.func_param_run(f.params) {
-        let ty: checked::ValueType = try p.callable_formal(m, param)
-        if !try p->append_formal(m, ty) {
+        let ty: checked::ValueType = try p.callable_formal(m, mut log, param)
+        if !try p->append_formal(m, mut log, ty) {
             p.shapes.lanes->keep_first(usize(start))
             p.closures.formals->keep_first(usize(first))
             return null
@@ -148,12 +153,13 @@ fn (p: mut Plan)->callable_shape(
 
 fn (p: Plan).callable_formal(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     param: checked::FuncParam,
 ) checked::ValueType!PlanFault {
     let named: ?u32 = param.type.named_index()
     let decl: ?checked::TypeDecl
     if named != null {
-        decl = try p.type_row(m, named)
+        decl = try p.type_row(m, mut log, named)
     } else {
         decl = null
     }
@@ -176,7 +182,7 @@ fn (p: Plan).callable_formal(
         checked::ParamMode.Borrow => {
             if decl != null && decl.func != null {
                 mode = checked::Mode.Callback
-            } else if try p.callable_copy_array(m, param.type) {
+            } else if try p.callable_copy_array(m, mut log, param.type) {
                 mode = checked::Mode.Copy
             } else {
                 mode = checked::Mode.ReadView
@@ -188,9 +194,13 @@ fn (p: Plan).callable_formal(
 
 // A borrowed array of scalars or Kova functions is copied at operand
 // evaluation. Other named leaves (including C function pointers) stay views.
-fn (p: Plan).callable_copy_array(m: checked::Module, source: checked::Type) bool!PlanFault {
+fn (p: Plan).callable_copy_array(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    source: checked::Type,
+) bool!PlanFault {
     var item: checked::Type = source.base()
-    if !try p.is_array(m, item) {
+    if !try p.is_array(m, mut log, item) {
         return false
     }
     for {
@@ -198,7 +208,7 @@ fn (p: Plan).callable_copy_array(m: checked::Module, source: checked::Type) bool
         if named == null {
             return item != checked::STRING && !item.is_union()
         }
-        let decl: checked::TypeDecl = try p.type_row(m, named)
+        let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
         if decl.array == null {
             return decl.func != null
         }
@@ -208,23 +218,24 @@ fn (p: Plan).callable_copy_array(m: checked::Module, source: checked::Type) bool
 
 fn (p: Plan).offered_formal(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     actual: checked::ValueType,
     offered: checked::ValueType,
 ) ?OfferedFormal!PlanFault {
     if actual.source != offered.source {
         return null
     }
-    let dest: ?ValueLayout = try p.value_layout(m, actual)
+    let dest: ?ValueLayout = try p.value_layout(m, mut log, actual)
     if dest == null {
         return null
     }
-    if try p.same_repr(m, actual, offered) {
+    if try p.same_repr(m, mut log, actual, offered) {
         return OfferedFormal.Identity
     }
     if actual.mode != checked::Mode.ReadView {
         return null
     }
-    let input: ?ValueLayout = try p.value_layout(m, offered)
+    let input: ?ValueLayout = try p.value_layout(m, mut log, offered)
     if input == null || !input.is_home() {
         return null
     }
@@ -232,23 +243,28 @@ fn (p: Plan).offered_formal(
     if (
         offered.mode == checked::Mode.Copy
         && dest == ValueLayout.Address
-        && try p.same_repr(m, stored, offered)
+        && try p.same_repr(m, mut log, stored, offered)
     ) {
         return OfferedFormal.Identity
     }
     if (
         actual.source.is_optional()
         && (offered.mode == checked::Mode.Copy || offered.mode == checked::Mode.Value)
-        && !try p.needs_drop(m, stored)
+        && !try p.needs_drop(m, mut log, stored)
     ) {
         return OfferedFormal.ReadHome{ mode: actual.mode }
     }
     return null
 }
 
-fn (p: Plan).lexical_fits(m: checked::Module, s: Scanned, proto: CallablePlan) bool!PlanFault {
+fn (p: Plan).lexical_fits(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    s: Scanned,
+    proto: CallablePlan,
+) bool!PlanFault {
     let formals: checked::Range = s.template.signature.formals
-    if formals.len != proto.formals.count || !try p.same_repr(m, s.result, proto.result) {
+    if formals.len != proto.formals.count || !try p.same_repr(m, mut log, s.result, proto.result) {
         return false
     }
     let rows: checked::FactRows = m.bodies.fact_rows()
@@ -258,7 +274,10 @@ fn (p: Plan).lexical_fits(m: checked::Module, s: Scanned, proto: CallablePlan) b
             s.facts,
             checked::BindingId{ index: formals.start + k },
         )
-        if try p.offered_formal(m, ty, p.closures.formals[usize(proto.formals.start + k)]) == null {
+        if (
+            try p.offered_formal(m, mut log, ty, p.closures.formals[usize(proto.formals.start + k)])
+            == null
+        ) {
             return false
         }
     }
@@ -267,6 +286,7 @@ fn (p: Plan).lexical_fits(m: checked::Module, s: Scanned, proto: CallablePlan) b
 
 fn (p: Plan).append_owner_spelling(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     function: u32,
     lexical: ?u32,
     out: mut String,
@@ -274,12 +294,13 @@ fn (p: Plan).append_owner_spelling(
     if lexical != null {
         out->append(p.closures.rows[usize(lexical)].name)
     } else {
-        out->append(String.over(p.identity(m, function)))
+        out->append(String.over(p.identity(m, mut log, function)))
     }
 }
 
 fn (p: mut Plan)->lexical_entry(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     s: Scanned,
     id: checked::OccId,
     index: u32,
@@ -296,7 +317,7 @@ fn (p: mut Plan)->lexical_entry(
     if value == null {
         return p.bad()
     }
-    let proto: ?CallablePlan = try p->callable(m, value.source)
+    let proto: ?CallablePlan = try p->callable(m, mut log, value.source)
     let anon: checked::Anon = m.bodies.anon_run(s.anons)[usize(index)]
     let body: checked::Body = m.bodies.body(anon.body)
     let at: ?checked::FactsId = body.facts
@@ -307,7 +328,7 @@ fn (p: mut Plan)->lexical_entry(
     let child: Scanned = scan_context(m, s.function, body, at, anon.ret ?? checked::VOID, null)
     let parent: ?u32 = s.lexical
     let path: String
-    var admitted: bool = proto != null && try p.lexical_fits(m, child, proto)
+    var admitted: bool = proto != null && try p.lexical_fits(m, mut log, child, proto)
     if parent != null {
         let outer: ?LexicalClosure = p.closures.rows[usize(parent)].lexical
         if outer == null {
@@ -316,13 +337,13 @@ fn (p: mut Plan)->lexical_entry(
         path = "${outer.path}:${index}"
         admitted = admitted && p.closures.rows[usize(parent)].shape != null
     } else {
-        path = "${String.over(p.identity(m, s.function))}:${index}"
+        path = "${String.over(p.identity(m, mut log, s.function))}:${index}"
     }
     let shape: ?u32
     var name: String = "c${index}."
-    p.append_owner_spelling(m, s.function, parent, mut name)
+    p.append_owner_spelling(m, mut log, s.function, parent, mut name)
     if admitted && proto != null {
-        if !try p->lexical_captures(m, s, id, child.facts) {
+        if !try p->lexical_captures(m, mut log, s, id, child.facts) {
             return null
         }
         shape = proto.scoped
@@ -381,6 +402,7 @@ fn lexical_capture_action(action: checked::CaptureAction) bool {
 
 fn (p: mut Plan)->lexical_captures(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     s: Scanned,
     id: checked::OccId,
     child: checked::Facts,
@@ -394,8 +416,8 @@ fn (p: mut Plan)->lexical_captures(
         }
         let target: checked::ValueType = binding_type(rows, child, pair.target)
         let stored: checked::ValueType = binding_type(rows, s.facts, pair.source)
-        let to: ?ValueLayout = try p.value_layout(m, target)
-        let from: ?ValueLayout = try p.value_layout(m, stored)
+        let to: ?ValueLayout = try p.value_layout(m, mut log, target)
+        let from: ?ValueLayout = try p.value_layout(m, mut log, stored)
         if (
             from == null
             || to == null
@@ -404,7 +426,7 @@ fn (p: mut Plan)->lexical_captures(
             || (
                 to == ValueLayout.Address
                 && from != ValueLayout.Address
-                && !try p.same_repr(m, value_mode(target), stored)
+                && !try p.same_repr(m, mut log, value_mode(target), stored)
             )
         ) {
             p->gap(s, id, GapReason.CallbackCaptureLayout)
@@ -429,17 +451,18 @@ fn capture_entries(
 
 fn (p: mut Plan)->dynamic_callback(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     s: Scanned,
     site: checked::OccId,
     dest: checked::ValueType,
     given: checked::ValueType,
 ) !PlanFault {
-    let proto: ?CallablePlan = try p->callable(m, dest.source)
+    let proto: ?CallablePlan = try p->callable(m, mut log, dest.source)
     if proto == null {
         p->gap(s, site, GapReason.CallbackPrototype)
         return
     }
-    let from: ?ValueLayout = try p.value_layout(m, given)
+    let from: ?ValueLayout = try p.value_layout(m, mut log, given)
     if from == null {
         return
     }
@@ -447,11 +470,12 @@ fn (p: mut Plan)->dynamic_callback(
         p->gap(s, site, GapReason.CallbackOperandLayout)
         return
     }
-    try p->intern_dynamic(m, dest.source, proto)
+    try p->intern_dynamic(m, mut log, dest.source, proto)
 }
 
 fn (p: mut Plan)->intern_dynamic(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     source: checked::Type,
     proto: CallablePlan,
 ) u32!PlanFault {
@@ -462,10 +486,10 @@ fn (p: mut Plan)->intern_dynamic(
     let entry = u32(p.closures.rows.len())
     p.closures.dynamic->put(source.word(), entry)
     var key: String = ""
-    try p.key_type(m, mut key, source)
+    try p.key_type(m, mut log, mut key, source)
     p->note_closure_recipe("dynamic callback:${key}")
     var name: String = "d"
-    try p.spell_type(m, mut name, source)
+    try p.spell_type(m, mut log, mut name, source)
     p.closures->add(
         PlannedClosure{ name: own name, shape: proto.scoped, lexical: null, prototype: proto, .. },
     )
@@ -484,12 +508,16 @@ pub fn (p: Plan).closure_owner(ordinal: u32) ?u32 {
 }
 
 // The lexical body's source identity, derived without graph receipt rows.
-pub fn (p: Plan).closure_key(m: checked::Module, ordinal: u32) ?String {
+pub fn (p: Plan).closure_key(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ordinal: u32,
+) ?String {
     let owner: ?u32 = p.closure_owner(ordinal)
     if owner == null {
         return null
     }
-    let f: checked::Function!PlanFault = p.function_row(m, owner)
+    let f: checked::Function!PlanFault = p.function_row(m, mut log, owner)
     if f.error != null {
         return null
     }

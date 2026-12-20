@@ -28,7 +28,11 @@ struct PlanWitnessMethod {
     receiver_index: u32,
 }
 
-fn (p: mut Plan)->witness_table(m: checked::Module, first: u32) !PlanFault {
+fn (p: mut Plan)->witness_table(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    first: u32,
+) !PlanFault {
     if p.witnesses.index.get(first) != null {
         return
     }
@@ -55,7 +59,7 @@ fn (p: mut Plan)->witness_table(m: checked::Module, first: u32) !PlanFault {
             return p.bad()
         }
         let row: checked::Table = tables[usize(at)]
-        let iface: checked::TypeDecl = try p.type_row(m, row.iface)
+        let iface: checked::TypeDecl = try p.type_row(m, mut log, row.iface)
         let slots: ?checked::Interface = iface.interface_
         if slots == null || slots.slots.count != row.fns.count {
             return p.bad()
@@ -63,23 +67,18 @@ fn (p: mut Plan)->witness_table(m: checked::Module, first: u32) !PlanFault {
         p.witnesses.index->put(at, u32(p.witnesses.tables.len()))
         let identity: String = String.over(m.text(iface.identity ?? iface.name))
         var impl: String = ""
-        try p.key_type(m, mut impl, row.impl)
+        try p.key_type(m, mut log, mut impl, row.impl)
         p.discovery->push("witness:${identity}:${impl}")
-        let ty = checked::ValueType{ source: row.impl, .. }
         var display: [2]u32 = [0, 0]
-        m.begin_recipe(row.impl, null)
-        for k, literal in [false, true] {
-            try p->discover_format(m, row.impl, literal)
-            let entry: u32 = try p->intern_display(m, Shown{ ty: ty, literal: literal })
-            if !p.display.walk->settle(entry) {
-                return p.unported(PlanForm.Display)
-            }
-            display[k] = entry
+        log->begin_recipe(m, row.impl, null)
+        let planned: !PlanFault = p->witness_displays(m, mut log, row.impl, mut display)
+        log->end_reads(m)
+        if planned.error != null {
+            return planned.error
         }
-        m.end_reads()
         var name: String = "w"
-        try p.spell_type(m, mut name, checked::Type.of_named(row.iface))
-        try p.spell_type(m, mut name, row.impl)
+        try p.spell_type(m, mut log, mut name, checked::Type.of_named(row.iface))
+        try p.spell_type(m, mut log, mut name, row.impl)
         let methods = Run<?PlanWitnessMethod>{
             start: u32(p.witnesses.methods.len()),
             count: row.fns.count,
@@ -98,10 +97,10 @@ fn (p: mut Plan)->witness_table(m: checked::Module, first: u32) !PlanFault {
             let formed: ?PlanWitnessMethod
             if method != null {
                 p->request(method)
-                let f: checked::Function = try p.function_row(m, method)
+                let f: checked::Function = try p.function_row(m, mut log, method)
                 let target: String = String.over(m.text(f.identity ?? f.name))
                 p.discovery->push("slot:${identity}:${impl}:${target}")
-                formed = try p->witness_method(m, row.impl, dispatch[k], method, f)
+                formed = try p->witness_method(m, mut log, row.impl, dispatch[k], method, f)
                 if formed == null {
                     p->gap_entry(method, GapReason.WitnessSlot)
                 }
@@ -119,14 +118,34 @@ fn (p: mut Plan)->witness_table(m: checked::Module, first: u32) !PlanFault {
     p.witnesses.recipes += p.discovery.len() - discovered
 }
 
+fn (p: mut Plan)->witness_displays(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    impl: checked::Type,
+    display: mut [2]u32,
+) !PlanFault {
+    let ty = checked::ValueType{ source: impl, .. }
+    for k, literal in [false, true] {
+        try p->discover_format(m, mut log, impl, literal)
+        let entry: u32 = try p->intern_display(m, mut log, Shown{ ty: ty, literal: literal })
+        if !p.display.walk->settle(entry) {
+            return p.unported(PlanForm.Display)
+        }
+        display[k] = entry
+    }
+}
+
 fn (p: mut Plan)->witness_method(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     impl: checked::Type,
     dispatch: u32,
     function: u32,
     f: checked::Function,
 ) ?PlanWitnessMethod!PlanFault {
-    let sig: ?checked::DispatchSignature = (try p.function_row(m, dispatch)).dispatch_signature
+    let sig: ?checked::DispatchSignature = (
+        (try p.function_row(m, mut log, dispatch)).dispatch_signature
+    )
     let at: ?checked::FactsId = m.bodies.body(f.body).facts
     if sig == null || at == null || sig.formals.count == 0 {
         return null
@@ -139,7 +158,7 @@ fn (p: mut Plan)->witness_method(
         actual.result_role != checked::ResultRole.Returned
         || actual.formals.len != sig.formals.count
         || result.source != sig.result.source
-        || !try p.same_repr(m, result, sig.result)
+        || !try p.same_repr(m, mut log, result, sig.result)
     ) {
         return null
     }
@@ -150,8 +169,8 @@ fn (p: mut Plan)->witness_method(
     )
     if (
         receiver.source != impl
-        || try p.value_layout(m, receiver) == null
-        || try p.value_layout(m, checked::ValueType{ source: impl, .. }) == null
+        || try p.value_layout(m, mut log, receiver) == null
+        || try p.value_layout(m, mut log, checked::ValueType{ source: impl, .. }) == null
     ) {
         return null
     }
@@ -164,16 +183,16 @@ fn (p: mut Plan)->witness_method(
         )
         if (
             given.source != formals[usize(k)].source
-            || !try p.same_repr(m, given, formals[usize(k)])
+            || !try p.same_repr(m, mut log, given, formals[usize(k)])
         ) {
             return null
         }
     }
-    let layout: ?ValueLayout = try p.value_layout(m, sig.result)
+    let layout: ?ValueLayout = try p.value_layout(m, mut log, sig.result)
     if layout == null {
         return null
     }
-    let shape: ?u32 = try p->interface_shape(m, layout, formals, false)
+    let shape: ?u32 = try p->interface_shape(m, mut log, layout, formals, false)
     let target: ?u32 = p.index.get(function)
     if shape == null || target == null {
         return null
@@ -206,6 +225,7 @@ fn at_type(
 
 fn (p: mut Plan)->witness_pair(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     s: Scanned,
     site: checked::OccId,
     operand: checked::OccId,
@@ -213,7 +233,7 @@ fn (p: mut Plan)->witness_pair(
     writable: bool,
     task_call: ?checked::OccId,
 ) !PlanFault {
-    try p->witness_table(m, table)
+    try p->witness_table(m, mut log, table)
     let image: ?checked::Image = m.image
     if image == null {
         return p.bad()
@@ -226,28 +246,28 @@ fn (p: mut Plan)->witness_pair(
         return p.bad()
     }
     let pair: bool
-    match try p.value_shape(m, to) {
+    match try p.value_shape(m, mut log, to) {
         ValueShape.Interface => pair = true
         _ => pair = false
     }
     if !pair || to.source.named_index() != row.iface || from.source != row.impl {
         p->gap(s, site, GapReason.WitnessType)
-    } else if !try p.witness_backing(m, s, operand, from, writable) {
+    } else if !try p.witness_backing(m, mut log, s, operand, from, writable) {
         p->gap(s, site, GapReason.WitnessBacking)
     }
     if !writable {
-        try p->require_owner_disposition(m, s, operand)
+        try p->require_owner_disposition(m, mut log, s, operand)
     }
     if task_call != null {
         let occurrence: ?checked::Occurrence = rows.occurrence(s.facts, site)
-        let layout: ?ValueLayout = try p.value_layout(m, from)
+        let layout: ?ValueLayout = try p.value_layout(m, mut log, from)
         if (
             occurrence != null
             && occurrence.parent == task_call
             && layout != null
             && layout != ValueLayout.Address
-            && !try p.needs_drop(m, from)
-            && try p.installs(m, checked::ValueType{ source: from.source, .. }, from)
+            && !try p.needs_drop(m, mut log, from)
+            && try p.installs(m, mut log, checked::ValueType{ source: from.source, .. }, from)
         ) {
             // A task saves a copy of this receiver as well as its pair.
             p.tasks.detached->push(TaskSite{ function: s.function, lexical: s.lexical, site: site })
@@ -257,6 +277,7 @@ fn (p: mut Plan)->witness_pair(
 
 fn (p: mut Plan)->witness_upcast(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     s: Scanned,
     site: checked::OccId,
     operand: checked::OccId,
@@ -273,10 +294,10 @@ fn (p: mut Plan)->witness_upcast(
     if (
         derived != null
         && base != null
-        && try p.interface_pair(m, from)
-        && try p.interface_argument_covered(m, view, from)
+        && try p.interface_pair(m, mut log, from)
+        && try p.interface_argument_covered(m, mut log, view, from)
     ) {
-        let iface: ?checked::Interface = (try p.type_row(m, derived)).interface_
+        let iface: ?checked::Interface = (try p.type_row(m, mut log, derived)).interface_
         if iface != null {
             for ancestor in m.bodies.word_run(iface.ancestors) {
                 if ancestor == base {
@@ -290,12 +311,13 @@ fn (p: mut Plan)->witness_upcast(
 
 fn (p: Plan).witness_backing(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     s: Scanned,
     operand: checked::OccId,
     from: checked::ValueType,
     writable: bool,
 ) bool!PlanFault {
-    let layout: ?ValueLayout = try p.value_layout(m, from)
+    let layout: ?ValueLayout = try p.value_layout(m, mut log, from)
     if layout == null {
         return false
     }
@@ -304,12 +326,12 @@ fn (p: Plan).witness_backing(
     }
     let stored = checked::ValueType{ source: from.source, .. }
     let home: bool = m.bodies.fact_rows().temporary_home(s.facts, operand) != null
-    if home || try p.place_read(m, s.facts, operand, ReadRoute.Projected) {
-        return try p.value_layout(m, stored) != null
+    if home || try p.place_read(m, mut log, s.facts, operand, ReadRoute.Projected) {
+        return try p.value_layout(m, mut log, stored) != null
     }
     return (
         layout != ValueLayout.Callback
-        && !try p.needs_drop(m, from)
-        && try p.installs(m, stored, from)
+        && !try p.needs_drop(m, mut log, from)
+        && try p.installs(m, mut log, stored, from)
     )
 }

@@ -1,5 +1,5 @@
-//! The planner and lowerer borrow the same immutable module. Keep their
-//! reads on that module, separate from the declaration rows themselves.
+//! Reserve each scope in the module in start order. Its job counts reads
+//! locally, publishing only when the scope ends or another interrupts it.
 
 import std
 import std::mem
@@ -33,8 +33,6 @@ pub struct ImageScope {
 
 pub struct ImageReads {
     pub scopes: List<ImageScope> = List<ImageScope>.new(),
-    active: ?usize = null,
-    heads: List<usize> = List<usize>.new(),
 }
 
 pub struct RecipeInputs {
@@ -61,99 +59,6 @@ pub fn (m: mut Module)->observe_image() {
     m.reads.log = std::Mutex<ImageReads>.new(ImageReads{ .. })
 }
 
-// The active scope's ordered rows double as collision chains. Reuse one
-// index across scopes and clear only the buckets the outgoing scope used.
-const READ_BUCKETS: usize = 4096
-
-fn (log: mut ImageReads)->activate(next: ?usize) {
-    if log.heads.len() == 0 {
-        log.heads = List<usize>.filled(READ_BUCKETS, usize.MAX)
-    }
-    let active: ?usize = log.active
-    if active != null {
-        for row in log.scopes[active].rows {
-            log.heads[usize(row.index) % READ_BUCKETS] = usize.MAX
-        }
-    }
-    log.active = next
-    if next != null {
-        for i, row in log.scopes[next].rows {
-            log.heads[usize(row.index) % READ_BUCKETS] = i
-        }
-    }
-}
-
-pub fn (m: Module).begin_reads(slot: u32, phase: ImagePhase) {
-    let log: ?std::Mutex<ImageReads> = m.reads.log
-    if log != null {
-        lock mut log {
-            log.scopes->push(ImageScope{ slot: slot, phase: phase, .. })
-            log->activate(log.scopes.len() - 1)
-        }
-    }
-}
-
-// Display planning for a witness interrupts the body that requested it.
-pub fn (m: Module).begin_recipe(type: Type, iface: ?u32) {
-    let log: ?std::Mutex<ImageReads> = m.reads.log
-    if log != null {
-        lock mut log {
-            let previous: ?usize = log.active
-            log.scopes->push(
-                ImageScope{
-                    slot: u32.MAX,
-                    phase: ImagePhase.Recipe,
-                    recipe: RecipeInputs{ type: type, iface: iface },
-                    previous: previous,
-                    ..
-                },
-            )
-            log->activate(log.scopes.len() - 1)
-        }
-    }
-}
-
-pub fn (m: Module).end_reads() {
-    let log: ?std::Mutex<ImageReads> = m.reads.log
-    if log != null {
-        lock mut log {
-            let active: ?usize = log.active
-            if active != null {
-                log->activate(log.scopes[active].previous)
-            }
-        }
-    }
-}
-
-pub fn (m: Module).note_read(function: bool, index: u32) {
-    m.note_reads(function, index, 1)
-}
-
-pub fn (m: Module).note_reads(function: bool, index: u32, count: u64) {
-    let log: ?std::Mutex<ImageReads> = m.reads.log
-    if log != null {
-        lock mut log {
-            let active: ?usize = log.active
-            if active != null {
-                let rows: mut List<ImageRead> = mut log.scopes[active].rows
-                let bucket = usize(index) % READ_BUCKETS
-                let head: usize = log.heads[bucket]
-                var i: usize = head
-                for i != usize.MAX {
-                    let row: mut ImageRead = mut rows[i]
-                    if row.index == index && row.function == function {
-                        row.count += count
-                        return
-                    }
-                    i = row.next
-                }
-                log.heads[bucket] = rows.len()
-                rows->push(ImageRead{ count: count, next: head, function: function, index: index })
-            }
-        }
-    }
-}
-
 pub fn (m: Module).take_reads() ImageReads {
     let log: ?std::Mutex<ImageReads> = m.reads.log
     var result = ImageReads{ .. }
@@ -163,4 +68,121 @@ pub fn (m: Module).take_reads() ImageReads {
         }
     }
     return result
+}
+
+// Ordered rows double as collision chains. Reuse the index across scopes,
+// clearing only the buckets the outgoing scope used.
+const READ_BUCKETS: usize = 4096
+
+pub struct ReadBatch {
+    active: ?usize = null,
+    rows: List<ImageRead> = List<ImageRead>.new(),
+    heads: List<usize> = List<usize>.new(),
+}
+
+pub fn ReadBatch.new() ReadBatch {
+    return ReadBatch{ .. }
+}
+
+pub fn (b: mut ReadBatch)->begin_reads(m: Module, slot: u32, phase: ImagePhase) {
+    b->begin(m, slot, phase, null)
+}
+
+pub fn (b: mut ReadBatch)->begin_recipe(m: Module, type: Type, iface: ?u32) {
+    b->begin(m, u32.MAX, ImagePhase.Recipe, RecipeInputs{ type: type, iface: iface })
+}
+
+fn (b: mut ReadBatch)->begin(m: Module, slot: u32, phase: ImagePhase, recipe: ?RecipeInputs) {
+    let log: ?std::Mutex<ImageReads> = m.reads.log
+    if log == null {
+        return
+    }
+    b->prepare()
+    lock mut log {
+        var previous: ?usize = null
+        let active: ?usize = b.active
+        if active != null {
+            b->publish(mut log.scopes[active].rows)
+            // Display planning for a witness resumes the interrupted body.
+            if recipe != null {
+                previous = active
+            }
+        }
+        b.active = log.scopes.len()
+        log.scopes->push(
+            ImageScope{ slot: slot, phase: phase, recipe: recipe, previous: previous, .. },
+        )
+    }
+}
+
+pub fn (b: mut ReadBatch)->end_reads(m: Module) {
+    let active: ?usize = b.active
+    let log: ?std::Mutex<ImageReads> = m.reads.log
+    if active != null && log != null {
+        lock mut log {
+            b->publish(mut log.scopes[active].rows)
+            b.active = log.scopes[active].previous
+        }
+    }
+}
+
+fn (b: mut ReadBatch)->prepare() {
+    if b.heads.len() == 0 {
+        b.heads = List<usize>.filled(READ_BUCKETS, usize.MAX)
+    }
+}
+
+fn (b: mut ReadBatch)->clear_heads() {
+    for row in b.rows {
+        b.heads[usize(row.index) % READ_BUCKETS] = usize.MAX
+    }
+}
+
+fn (b: mut ReadBatch)->publish(dest: mut List<ImageRead>) {
+    if b.rows.len() == 0 {
+        return
+    }
+    if dest.len() != 0 {
+        // A resumed scope or another job already published the first uses.
+        // Rebuild its heads, then fold in the new rows in their own order.
+        b->clear_heads()
+        mem::swap(mut dest, mut b.rows)
+        for i, row in b.rows {
+            b.heads[usize(row.index) % READ_BUCKETS] = i
+        }
+        for row in dest {
+            b->record(row.function, row.index, row.count)
+        }
+        dest->clear()
+    }
+    b->clear_heads()
+    mem::swap(mut dest, mut b.rows)
+}
+
+pub fn (b: mut ReadBatch)->note_read(function: bool, index: u32) {
+    if b.active != null {
+        b->record(function, index, 1)
+    }
+}
+
+pub fn (b: mut ReadBatch)->note_reads(function: bool, index: u32, count: u64) {
+    if b.active != null {
+        b->record(function, index, count)
+    }
+}
+
+fn (b: mut ReadBatch)->record(function: bool, index: u32, count: u64) {
+    let bucket = usize(index) % READ_BUCKETS
+    let head: usize = b.heads[bucket]
+    var i: usize = head
+    for i != usize.MAX {
+        let row: mut ImageRead = mut b.rows[i]
+        if row.index == index && row.function == function {
+            row.count += count
+            return
+        }
+        i = row.next
+    }
+    b.heads[bucket] = b.rows.len()
+    b.rows->push(ImageRead{ count: count, next: head, function: function, index: index })
 }

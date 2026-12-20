@@ -16,7 +16,7 @@ fn (w: mut BodyLowering)->drop_home(
     let p: Plan = w.types.plan
     let key: ?u32 = p.cleanup.job_of(ty)
     if key == null {
-        let needed: bool!PlanFault = p.needs_drop(m, ty)
+        let needed: bool!PlanFault = p.needs_drop(m, mut w.log, ty)
         if needed.error != null || needed {
             return LowerFault.BadPlan
         }
@@ -42,7 +42,14 @@ fn (w: mut BodyLowering)->drop_value(
     var frees: u32 = 0
     // Keep standalone tables shared but expand them inside small recipes.
     if j.form != DropForm.Map && p.cleanup.direct(key, 0, mut frees, plain_tables) && frees != 0 {
-        let emitted: !PlanFault = w.graph->emit_direct(mut w.payloads, p, m, key, address)
+        let emitted: !PlanFault = w.graph->emit_direct(
+            mut w.payloads,
+            p,
+            m,
+            mut w.log,
+            key,
+            address,
+        )
         if emitted.error != null {
             return LowerFault.BadPlan
         }
@@ -50,7 +57,7 @@ fn (w: mut BodyLowering)->drop_value(
     }
     var done: ?BlockId = null
     if plain_tables && j.form == DropForm.List {
-        let run: ItemRun!PlanFault = p.item_run(m, j)
+        let run: ItemRun!PlanFault = p.item_run(m, mut w.log, j)
         if run.error != null {
             return LowerFault.BadPlan
         }
@@ -157,13 +164,16 @@ fn (w: mut BodyLowering)->run_actions(
     point: DropPoint,
 ) !LowerFault {
     for action in actions {
-        if try w.active_action(m, body, plan, action) {
+        if try w->active_action(m, body, plan, action) {
             if w.audit != null {
                 try w.audit->begin(w.graph, point)
             }
             try w->action(m, body, plan, point, action)
             if w.audit != null {
-                let effect: ActionEffect = try w.action_effect(m, body, action)
+                let effect: ActionEffect = try w->action_effect(m, body, action)
+                if w.audit == null {
+                    return LowerFault.BadFacts
+                }
                 try w.audit->observe(effect, w.graph, w.payloads, point)
             }
         }
@@ -173,7 +183,7 @@ fn (w: mut BodyLowering)->run_actions(
 // The template includes drops and flag changes for generic owners. Filter
 // them by the concrete type before emitting even the guard of a drop.
 // zig: checked.zig:Actions.next
-fn (w: BodyLowering).active_action(
+fn (w: mut BodyLowering)->active_action(
     m: checked::Module,
     body: Lowered,
     plan: BodyPlan,
@@ -195,14 +205,14 @@ fn (w: BodyLowering).active_action(
             if !w.image_planned && plan.owner_layout(owner.source) != null {
                 return true
             }
-            return try w.owning_drop_type(m, owner)
+            return try w->owning_drop_type(m, owner)
         }
         checked::Target.Temporary => {
             let row: ?checked::ValueRow = m.bodies.fact_rows().value(body.facts, target.site)
             if row == null {
                 return false
             }
-            return try w.owning_drop_type(
+            return try w->owning_drop_type(
                 m,
                 checked::ValueType{ source: row.source, mode: row.mode },
             )
@@ -211,7 +221,7 @@ fn (w: BodyLowering).active_action(
         checked::Target.Projection => place = target.place
         checked::Target.Storage => place = target.place
     }
-    let source: ?checked::Type!PlanFault = w.types.plan.place_type(m, body.facts, place)
+    let source: ?checked::Type!PlanFault = w.types.plan.place_type(m, mut w.log, body.facts, place)
     if source.error != null {
         return LowerFault.BadPlan
     }
@@ -219,7 +229,7 @@ fn (w: BodyLowering).active_action(
         return true
     }
     let ty = checked::ValueType{ source: source, .. }
-    return try w.owning_drop_type(m, ty)
+    return try w->owning_drop_type(m, ty)
 }
 
 // zig: translate.zig:action
@@ -371,7 +381,7 @@ fn (w: mut BodyLowering)->drop_run_remainder(
     if ty == null {
         return LowerFault.BadFacts
     }
-    if !try w.owning_drop_type(m, ty) {
+    if !try w->owning_drop_type(m, ty) {
         return
     }
     let home: PendingHome
@@ -493,8 +503,11 @@ fn binding_drop_type(
     return checked::ValueType{ source: cell.stored.source, mode: owner.mode }
 }
 
-fn (w: BodyLowering).owning_drop_type(m: checked::Module, ty: checked::ValueType) bool!LowerFault {
-    let needed: bool!PlanFault = w.types.plan.needs_drop(m, ty)
+fn (w: mut BodyLowering)->owning_drop_type(
+    m: checked::Module,
+    ty: checked::ValueType,
+) bool!LowerFault {
+    let needed: bool!PlanFault = w.types.plan.needs_drop(m, mut w.log, ty)
     if needed.error != null {
         return LowerFault.BadPlan
     }
@@ -563,6 +576,7 @@ fn (w: mut BodyLowering)->drop_action(
                     checked::Target.Projection => {
                         let source: ?checked::Type!PlanFault = w.types.plan.place_type(
                             m,
+                            mut w.log,
                             body.facts,
                             target.place,
                         )
@@ -608,7 +622,7 @@ fn (w: mut BodyLowering)->drop_pending(
         return
     }
     let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
-    if !try w.owning_drop_type(m, ty) {
+    if !try w->owning_drop_type(m, ty) {
         return
     }
     let home: PendingHome = try w->pending_home(rows, body, point, site, guard)

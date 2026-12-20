@@ -121,6 +121,7 @@ fn (r: mut TaskLayout)->field(extent: checked::Layout) u32 {
 
 fn (p: mut Plan)->task_turn(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     s: Scanned,
     c: mut ScanCursor,
     site: checked::OccId,
@@ -151,7 +152,7 @@ fn (p: mut Plan)->task_turn(
             c.task_call = call.id
             p.task_site = site
             p.work->push(ScanFrame.Task{ site: site, stmt: stmt, turn: TaskTurn.Write })
-            try p->walk_call(m, s, c, task.call, call)
+            try p->walk_call(m, mut log, s, c, task.call, call)
         }
         TaskTurn.Write => {
             let call: ?checked::OccId = c.task_call
@@ -178,7 +179,7 @@ fn (p: mut Plan)->task_turn(
             )
             if write != null && publication != null {
                 c.phase = ScanPhase.TaskWrite
-                try p->statement(m, s, publication, mut c, write)
+                try p->statement(m, mut log, s, publication, mut c, write)
             }
         }
         TaskTurn.Slots => {
@@ -197,7 +198,7 @@ fn (p: mut Plan)->task_turn(
             if group == null || group_at(b, group).local != task.group {
                 return p.bad()
             }
-            try p->plan_task(m, s, site, task, turn.sites, group_at(b, group).errors)
+            try p->plan_task(m, mut log, s, site, task, turn.sites, group_at(b, group).errors)
         }
     }
 }
@@ -233,6 +234,7 @@ fn task_record_at(
 // zig: plan.zig:spawn
 fn (p: mut Plan)->plan_task(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     s: Scanned,
     site: checked::OccId,
     task: checked::Spawn,
@@ -244,7 +246,7 @@ fn (p: mut Plan)->plan_task(
     if task.call.through != null || task.call.func >= function_count(m) {
         return p.unported(PlanForm.Task)
     }
-    let worker: checked::Function = try p.function_row(m, task.call.func)
+    let worker: checked::Function = try p.function_row(m, mut log, task.call.func)
     let at: ?checked::FactsId = b.body(worker.body).facts
     if at == null {
         return p.unported(PlanForm.Task)
@@ -255,7 +257,7 @@ fn (p: mut Plan)->plan_task(
     let seen: checked::ValueType = (
         at_type(rows, s.facts, sites.call) ?? checked::ValueType{ source: checked::VOID, .. }
     )
-    let result_layout: ?ValueLayout = try p.value_layout(m, result)
+    let result_layout: ?ValueLayout = try p.value_layout(m, mut log, result)
     if (
         sig.result_role != checked::ResultRole.Returned
         || sig.formals.len != task.call.args.count
@@ -279,7 +281,7 @@ fn (p: mut Plan)->plan_task(
             return p.unported(PlanForm.Task)
         }
     }
-    if !try p->require_drop(m, result) {
+    if !try p->require_drop(m, mut log, result) {
         return p.unported(PlanForm.Task)
     }
     var layout = TaskLayout{ alignment: u32(result_layout.extent().align), .. }
@@ -305,6 +307,7 @@ fn (p: mut Plan)->plan_task(
         }
         let arg: PlanTaskArgument = try p->task_value(
             m,
+            mut log,
             s,
             formal,
             rows.capture(s.facts, captures[usize(k)]),
@@ -328,6 +331,7 @@ fn (p: mut Plan)->plan_task(
         }
         publication = try p->task_publication(
             m,
+            mut log,
             s,
             published,
             write,
@@ -357,6 +361,7 @@ fn (p: mut Plan)->plan_task(
 
 fn (p: mut Plan)->task_value(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     s: Scanned,
     formal: checked::ValueType,
     cap: checked::Capture,
@@ -386,7 +391,7 @@ fn (p: mut Plan)->task_value(
             return p.bad()
         }
     }
-    let repr: ?ValueLayout = try p.value_layout(m, formal)
+    let repr: ?ValueLayout = try p.value_layout(m, mut log, formal)
     if repr == null || repr == ValueLayout.Unit {
         return p.unported(PlanForm.Task)
     }
@@ -398,25 +403,32 @@ fn (p: mut Plan)->task_value(
     let items: ?checked::ItemAdaptation = boundary.items
     if retained {
         stored = cap.type
-        let home: ?ValueLayout = try p.value_layout(m, stored)
+        let home: ?ValueLayout = try p.value_layout(m, mut log, stored)
         if (
             cap.action != checked::CaptureAction.Take
             || items != null
             || home == null
             || !home.is_home()
-            || !try p->require_drop(m, stored)
+            || !try p->require_drop(m, mut log, stored)
         ) {
             return p.unported(PlanForm.Task)
         }
-        let view: ?TaskTransport = try p.owner_view(m, formal, stored)
+        let view: ?TaskTransport = try p.owner_view(m, mut log, formal, stored)
         if view != null {
             transport = view
         } else {
-            let item: ?checked::ValueType = try p.owner_item(m, s.facts, formal, owner, operand)
+            let item: ?checked::ValueType = try p.owner_item(
+                m,
+                mut log,
+                s.facts,
+                formal,
+                owner,
+                operand,
+            )
             if item == null {
                 return p.unported(PlanForm.Task)
             }
-            let bytes: ?ValueLayout = try p.value_layout(m, item)
+            let bytes: ?ValueLayout = try p.value_layout(m, mut log, item)
             if bytes == null {
                 return p.bad()
             }
@@ -466,8 +478,8 @@ fn (p: mut Plan)->task_value(
             }
             stored = value
             if transport == TaskTransport.Array {
-                let from: ?RunLayout = try p.run_layout(m, stored)
-                let to: ?RunLayout = try p.run_layout(m, formal)
+                let from: ?RunLayout = try p.run_layout(m, mut log, stored)
+                let to: ?RunLayout = try p.run_layout(m, mut log, formal)
                 if (
                     from == null
                     || to == null
@@ -478,11 +490,11 @@ fn (p: mut Plan)->task_value(
                 ) {
                     return p.unported(PlanForm.Task)
                 }
-            } else if try p.list_shape(m, stored.source) == null {
+            } else if try p.list_shape(m, mut log, stored.source) == null {
                 return p.unported(PlanForm.Task)
             }
         }
-        if !try p->require_drop(m, stored) {
+        if !try p->require_drop(m, mut log, stored) {
             return p.unported(PlanForm.Task)
         }
     } else {
@@ -490,7 +502,7 @@ fn (p: mut Plan)->task_value(
             // The checker narrows only a capability, which the record holds as
             // its address (Zig `capability.implementor`).
             checked::CaptureAction.Narrow => {
-                if repr != ValueLayout.Address || !task_capability(m, formal) {
+                if repr != ValueLayout.Address || !task_capability(m, mut log, formal) {
                     return p.unported(PlanForm.Task)
                 }
             }
@@ -511,8 +523,11 @@ fn (p: mut Plan)->task_value(
                     checked::Mode.ReadView,
                     checked::Mode.ReadPlace,
                     checked::Mode.ReadPlaceLeaf => {
-                        if !try p.same_repr(m, formal, data) {
-                            if try p.needs_drop(m, data) || !try p.installs(m, data, formal) {
+                        if !try p.same_repr(m, mut log, formal, data) {
+                            if (
+                                try p.needs_drop(m, mut log, data)
+                                || !try p.installs(m, mut log, data, formal)
+                            ) {
                                 return p.unported(PlanForm.Task)
                             }
                             stored = data
@@ -525,7 +540,7 @@ fn (p: mut Plan)->task_value(
             _ => return p.unported(PlanForm.Task)
         }
     }
-    let held: ?ValueLayout = try p.value_layout(m, stored)
+    let held: ?ValueLayout = try p.value_layout(m, mut log, stored)
     if held == null {
         return p.unported(PlanForm.Task)
     }
@@ -535,7 +550,7 @@ fn (p: mut Plan)->task_value(
         let action: checked::CaptureAction = cap.action
         if (
             (action != checked::CaptureAction.Forward && action != checked::CaptureAction.Snapshot)
-            || !try p.interface_pair(m, formal)
+            || !try p.interface_pair(m, mut log, formal)
         ) {
             return p.unported(PlanForm.Task)
         }
@@ -548,7 +563,7 @@ fn (p: mut Plan)->task_value(
             return p.bad()
         }
         let receiver = checked::ValueType{ source: data.source, .. }
-        let bytes: ?ValueLayout = try p.value_layout(m, receiver)
+        let bytes: ?ValueLayout = try p.value_layout(m, mut log, receiver)
         if bytes == null {
             return p.unported(PlanForm.Task)
         }
@@ -558,7 +573,10 @@ fn (p: mut Plan)->task_value(
     let run: bool = transport == TaskTransport.Array || transport == TaskTransport.Forward
     let discard: bool = (
         transport == TaskTransport.ListOwner
-        || (cap.action == checked::CaptureAction.Take && (run || try p.needs_drop(m, stored)))
+        || (
+            cap.action == checked::CaptureAction.Take
+            && (run || try p.needs_drop(m, mut log, stored))
+        )
     )
     return PlanTaskArgument{
         capture: cap,
@@ -575,8 +593,12 @@ fn (p: mut Plan)->task_value(
 }
 
 // zig: capability.zig:implementor
-fn task_capability(m: checked::Module, formal: checked::ValueType) bool {
-    let decl: ?checked::TypeDecl = declaration(m, formal.source)
+fn task_capability(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    formal: checked::ValueType,
+) bool {
+    let decl: ?checked::TypeDecl = log->declaration(m, formal.source)
     return (
         decl != null
         && (m.text(decl.name) == "std::Io".bytes() || m.text(decl.name) == "std::Cpu".bytes())
@@ -586,22 +608,26 @@ fn task_capability(m: checked::Module, formal: checked::ValueType) bool {
 // zig: task_record.zig:ownerView
 fn (p: Plan).owner_view(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     formal: checked::ValueType,
     stored: checked::ValueType,
 ) ?TaskTransport!PlanFault {
-    if formal.source == stored.source && try p.read_argument_covered(m, formal, stored, true) {
-        if try p.value_layout(m, formal) == ValueLayout.Address {
+    if (
+        formal.source == stored.source
+        && try p.read_argument_covered(m, mut log, formal, stored, true)
+    ) {
+        if try p.value_layout(m, mut log, formal) == ValueLayout.Address {
             return TaskTransport.Address
         }
         return TaskTransport.Retained
     }
-    let from: ?RunLayout = try p.run_layout(m, stored)
-    let to: ?RunLayout = try p.run_layout(m, formal)
+    let from: ?RunLayout = try p.run_layout(m, mut log, stored)
+    let to: ?RunLayout = try p.run_layout(m, mut log, formal)
     if (
         from == null
         || to == null
         || to.inline_count != null
-        || try p.value_layout(m, formal) == ValueLayout.Address
+        || try p.value_layout(m, mut log, formal) == ValueLayout.Address
         || from.item.source != to.item.source
         || from.item.mode != to.item.mode
     ) {
@@ -613,6 +639,7 @@ fn (p: Plan).owner_view(
 // zig: task_record.zig:ownerItem
 fn (p: Plan).owner_item(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     facts: checked::Facts,
     formal: checked::ValueType,
     owner: checked::OccId,
@@ -646,13 +673,17 @@ fn (p: Plan).owner_item(
         }
         _ => return null
     }
-    let ty: ?checked::Type = try p.place_type(m, facts, value.place)
+    let ty: ?checked::Type = try p.place_type(m, mut log, facts, value.place)
     if ty == null {
         return null
     }
     let item = checked::ValueType{ source: ty, .. }
-    let layout: ?ValueLayout = try p.value_layout(m, item)
-    if layout == null || !layout.is_home() || !try p.read_argument_covered(m, formal, item, true) {
+    let layout: ?ValueLayout = try p.value_layout(m, mut log, item)
+    if (
+        layout == null
+        || !layout.is_home()
+        || !try p.read_argument_covered(m, mut log, formal, item, true)
+    ) {
         return null
     }
     return item
@@ -882,6 +913,7 @@ fn task_actions(
 // zig: plan.zig:publicationBindings
 fn (p: mut Plan)->task_publication(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     s: Scanned,
     site: checked::OccId,
     write: checked::StmtId,
@@ -910,14 +942,14 @@ fn (p: mut Plan)->task_publication(
             }
         }
         for point in rows.points_at(s.facts, id) {
-            try p.task_use_actions(m, s.facts, point.actions, mut used[0..])
+            try p.task_use_actions(m, mut log, s.facts, point.actions, mut used[0..])
             var tail: ?checked::TailId = point.head
             for tail != null && tail != point.stop {
                 let link: checked::Tail = rows.tail(s.facts, tail)
-                try p.task_use_actions(m, s.facts, link.actions, mut used[0..])
+                try p.task_use_actions(m, mut log, s.facts, link.actions, mut used[0..])
                 tail = link.parent
             }
-            try p.task_use_actions(m, s.facts, point.after, mut used[0..])
+            try p.task_use_actions(m, mut log, s.facts, point.after, mut used[0..])
         }
     }
     for row in rows.replacement_rows(s.template) {
@@ -965,7 +997,7 @@ fn (p: mut Plan)->task_publication(
             checked::CaptureSource.Operand => {}
             _ => return p.bad()
         }
-        let held: ?ValueLayout = try p.value_layout(m, cap.type)
+        let held: ?ValueLayout = try p.value_layout(m, mut log, cap.type)
         if cap.action != checked::CaptureAction.Snapshot || held == null || held.lane_of() == null {
             return p.unported(PlanForm.Task)
         }
@@ -981,6 +1013,7 @@ fn (p: mut Plan)->task_publication(
 
 fn (p: Plan).task_use_actions(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     facts: checked::Facts,
     run: checked::Range,
     used: mut []bool,
@@ -1001,6 +1034,7 @@ fn (p: Plan).task_use_actions(
                         owner == null
                         || !try p.needs_drop(
                             m,
+                            mut log,
                             checked::ValueType{
                                 source: binding_type(rows, facts, target.binding).source,
                                 mode: owner.mode,
@@ -1014,10 +1048,10 @@ fn (p: Plan).task_use_actions(
             }
             checked::Target.Projection => {
                 if owner_only {
-                    let source: ?checked::Type = try p.place_type(m, facts, target.place)
+                    let source: ?checked::Type = try p.place_type(m, mut log, facts, target.place)
                     if (
                         source != null
-                        && !try p.needs_drop(m, checked::ValueType{ source: source, .. })
+                        && !try p.needs_drop(m, mut log, checked::ValueType{ source: source, .. })
                     ) {
                         continue
                     }
@@ -1150,22 +1184,29 @@ pub fn (p: Plan).pass_count() u32 {
 }
 
 pub fn (p: Plan).pass_name(m: checked::Module, k: u32) String {
+    var log = checked::ReadBatch.new()
     let outline: IteratorOutline = p.outlines[usize(k)]
     var name: String = "${outline.pass.site.index}_"
-    p.append_owner_spelling(m, outline.function, outline.lexical, mut name)
+    p.append_owner_spelling(m, mut log, outline.function, outline.lexical, mut name)
     return name
 }
 
 pub fn (p: Plan).task_name(m: checked::Module, index: u32, role: TaskCallback) String {
+    var log = checked::ReadBatch.new()
     let task: PlannedTask = p.tasks.records[usize(index)]
     var owner_name: String = ""
-    p.append_owner_spelling(m, task.function, task.lexical, mut owner_name)
+    p.append_owner_spelling(m, mut log, task.function, task.lexical, mut owner_name)
     return "${task.site.index}.${TASK_CALLBACKS[usize(role.index())]}.${owner_name}"
 }
 
 // Whether the runtime calls `role` for record `index` (Zig `hasCallback`).
 // zig: task_record.zig:hasCallback
-pub fn (p: Plan).task_callback(m: checked::Module, index: u32, role: TaskCallback) bool!PlanFault {
+pub fn (p: Plan).task_callback(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    index: u32,
+    role: TaskCallback,
+) bool!PlanFault {
     let task: PlannedTask = p.tasks.records[usize(index)]
     match role {
         TaskCallback.Run => return true
@@ -1177,7 +1218,7 @@ pub fn (p: Plan).task_callback(m: checked::Module, index: u32, role: TaskCallbac
             }
             return false
         }
-        TaskCallback.Drop => return try p.needs_drop(m, task.result)
+        TaskCallback.Drop => return try p.needs_drop(m, mut log, task.result)
         TaskCallback.Publish => return task.publication != null
     }
 }

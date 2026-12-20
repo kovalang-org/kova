@@ -195,7 +195,7 @@ pub fn (w: mut NativePipeline)->written_startup(
     w.transported->clear()
     w.native->begin_image(false, settings)
     let root: core::PlanEntry = w.plan.entry_rows()[0]
-    let f: checked::Function = planned_function(w.plan, m, root.function)
+    let f: checked::Function = planned_function(w.plan, m, mut w.lower.log, root.function)
     let name: ?checked::Text = f.identity
     let shape: ?u32 = root.shape
     if shape == null || name == null {
@@ -272,7 +272,7 @@ pub fn (w: mut NativePipeline)->written(
     w.native->bind_cleanups(w.plan)
     let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m)
     for i, job in w.plan.checked_entries() {
-        let f: checked::Function = planned_function(w.plan, m, job.function)
+        let f: checked::Function = planned_function(w.plan, m, mut w.lower.log, job.function)
         try private_admission(f, job, u32(i), pack != null, targets.get(job.function))
     }
     w.native->name_cleanups(w.plan)
@@ -288,7 +288,7 @@ pub fn (w: mut NativePipeline)->written(
     for row in 0..<count {
         let job: core::PlanEntry = w.plan.entry_rows()[usize(row)]
         if job.dev_operator {
-            let f: checked::Function = planned_function(w.plan, m, job.function)
+            let f: checked::Function = planned_function(w.plan, m, mut w.lower.log, job.function)
             try w->compile_private(m, settings, targets, row, job, f, pack, mut result)
         }
     }
@@ -335,7 +335,7 @@ pub fn (w: mut NativePipeline)->written(
         if job.dev_operator {
             continue
         }
-        let f: checked::Function = planned_function(w.plan, m, job.function)
+        let f: checked::Function = planned_function(w.plan, m, mut w.lower.log, job.function)
         if pack != null {
             let hit: bool = w.native->request_pack(
                 pack,
@@ -426,7 +426,7 @@ fn (w: mut NativePipeline)->compile_private(
         panic("an admitted body lost its prototype")
     }
     let shape: core::Shape = w.plan.shapes.shape(logical)
-    let recipe: ?core::EntryRecipe = core::entry_recipe(m, f)
+    let recipe: ?core::EntryRecipe = core::entry_recipe(m, mut w.lower.log, f)
     let generated: bool!core::LowerFault = w.lower->handoff_body(w.plan, job)
     if generated.error != null {
         return NativeFault.Lower{ row: row, fault: generated.error }
@@ -482,6 +482,15 @@ fn (w: mut NativePipeline)->compile_private(
         try w->verify_translation(m, id, row, row)
     }
     let rewritten: bool = w.lower->transport_to(w.plan, row, mut w.physical)
+    let layouts: core::SlotArrayLayouts = w.lower->body_layouts(
+        m,
+        w.plan,
+        rewritten,
+        w.physical,
+        out.optimise != null,
+        mut out.demand.layouts,
+        mut out.demand.slices,
+    )
     let payloads: core::Payloads = w.lower.payload_rows()
     w.native.inputs.rules.after_pass = rewritten && w.plan.transports(logical)
     let graph: core::Graph
@@ -493,19 +502,9 @@ fn (w: mut NativePipeline)->compile_private(
     } else {
         graph = w.lower.verified_graph()
     }
-    if out.optimise != null {
-        out.demand.layouts->include_slots(m, w.plan, graph.slot_rows())
-        for slot in graph.slot_rows() {
-            let decl: ?checked::TypeDecl = m.declaration(checked::Type.of_word(slot.stored))
-            if decl != null && decl.slice != null {
-                out.demand.slices->add(slot.stored)
-            }
-        }
-    }
     if w.replay != null {
         w.replay->lowered(out.out.rows.fragments().len(), w.plan.entry_rows(), graph, payloads)
     }
-    let layouts = core::SlotArrayLayouts.for_graph(m, w.plan, graph)
     if !rewritten {
         let mark: ShapeMark = w.native->bind_prototypes(w.lower.call_prototypes())
         try w->compile_translation(
@@ -609,8 +608,13 @@ fn (settings: NativeSettings).body_settings() core::BodyPlan {
     }
 }
 
-fn planned_function(p: core::Plan, m: checked::Module, slot: u32) checked::Function {
-    let result: checked::Function!core::PlanFault = p.function_row(m, slot)
+fn planned_function(
+    p: core::Plan,
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    slot: u32,
+) checked::Function {
+    let result: checked::Function!core::PlanFault = p.function_row(m, mut log, slot)
     if result.error != null {
         panic("the plan names a missing function")
     }
@@ -689,11 +693,12 @@ fn (b: mut NativeBackend)->bind_private_targets(
     p: core::Plan,
     m: checked::Module,
 ) core::CallTargets {
+    var log = checked::ReadBatch.new()
     var targets = core::CallTargets.new()
     var types = core::Types.new()
     for i, job in p.entry_rows() {
         let row = u32(i)
-        let f: checked::Function = planned_function(p, m, job.function)
+        let f: checked::Function = planned_function(p, m, mut log, job.function)
         let shape: ?u32 = job.shape
         let name: ?checked::Text = f.identity
         if shape == null || name == null {
@@ -834,6 +839,7 @@ fn (b: mut NativeBackend)->emit_startup(
 }
 
 fn needs_hash_seed(p: core::Plan, m: checked::Module) bool {
+    var log = checked::ReadBatch.new()
     let meta: ?checked::Image = m.image
     if meta != null {
         let h: ?checked::Hashing = meta.hashing
@@ -842,7 +848,7 @@ fn needs_hash_seed(p: core::Plan, m: checked::Module) bool {
         }
     }
     for job in p.entry_rows() {
-        let flags: ?std_assets::PackFlags = planned_function(p, m, job.function).pack_flags
+        let flags: ?std_assets::PackFlags = planned_function(p, m, mut log, job.function).pack_flags
         if flags != null && flags.seed {
             return true
         }
@@ -1207,7 +1213,7 @@ fn has_call_parts(g: core::Graph) bool {
 fn (w: mut NativePipeline)->bind_c_entries(m: checked::Module) {
     w.plan.bind_c_imports(m, mut w.native.bindings, mut w.native.inputs)
     for entry in w.plan.export_rows() {
-        let f: checked::Function = planned_function(w.plan, m, entry.function)
+        let f: checked::Function = planned_function(w.plan, m, mut w.lower.log, entry.function)
         w.native.bindings->add(core::BindingSpace.Callbacks, "C", m.text(f.name))
     }
 }
@@ -1227,9 +1233,9 @@ fn (w: mut NativePipeline)->compile_c_entry(
     if row >= w.native.inputs.callbacks {
         let entry: core::InboundEntry = w.plan.export_rows()[usize(row - w.native.inputs.callbacks)]
         shape = entry.shape
-        m.begin_reads(entry.function, checked::ImagePhase.Adapter)
+        w.lower.log->begin_reads(m, entry.function, checked::ImagePhase.Adapter)
         lowered = w.lower->adapter(m, w.plan, entry)
-        m.end_reads()
+        w.lower.log->end_reads(m)
     } else {
         let callback: core::ForeignCallbackPlan = w.plan.callback_rows()[usize(row)]
         shape = callback.shape
@@ -1241,9 +1247,9 @@ fn (w: mut NativePipeline)->compile_c_entry(
             if entry == null {
                 return NativeFault.Lower{ row: row, fault: core::LowerFault.BadPlan }
             }
-            m.begin_reads(entry.function, checked::ImagePhase.Adapter)
+            w.lower.log->begin_reads(m, entry.function, checked::ImagePhase.Adapter)
             lowered = w.lower->adapter(m, w.plan, entry)
-            m.end_reads()
+            w.lower.log->end_reads(m)
         }
     }
     if lowered.error != null {

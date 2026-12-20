@@ -51,6 +51,7 @@ fn (p: Plan).array_data(ty: checked::ValueType, items: checked::ExprRun) ?Static
 
 fn (p: mut Plan)->constant_array(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     s: Scanned,
     site: checked::OccId,
     at: checked::ExprId,
@@ -69,7 +70,7 @@ fn (p: mut Plan)->constant_array(
         }
         return
     }
-    let data: ?StaticRow = try p->lay_constant(m, ty, at)
+    let data: ?StaticRow = try p->lay_constant(m, mut log, ty, at)
     p.constants.index->put(key, u32(p.constants.rows.len()))
     p.constants.rows->push(PlannedConstant{ type: ty, data: data })
     if data == null {
@@ -104,11 +105,12 @@ enum ConstantTurn {
 
 fn (p: mut Plan)->lay_constant(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     ty: checked::ValueType,
     expr: checked::ExprId,
 ) ?StaticRow!PlanFault {
     let stored = checked::ValueType{ source: ty.source, .. }
-    let layout: ?ValueLayout = try p.value_layout(m, stored)
+    let layout: ?ValueLayout = try p.value_layout(m, mut log, stored)
     if layout == null {
         return null
     }
@@ -122,6 +124,7 @@ fn (p: mut Plan)->lay_constant(
     if (
         !try p->constant_values(
             m,
+            mut log,
             ConstantAt{ source: ty.source, expr: expr, offset: 0 },
             bytes.start,
         )
@@ -137,13 +140,18 @@ fn (p: mut Plan)->lay_constant(
     }
 }
 
-fn (p: mut Plan)->constant_values(m: checked::Module, root: ConstantAt, base: u32) bool!PlanFault {
+fn (p: mut Plan)->constant_values(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    root: ConstantAt,
+    base: u32,
+) bool!PlanFault {
     var work = List<ConstantTurn>.new()
     work->push(ConstantTurn.Value{ at: root })
     for let turn = work->pop() {
         match turn {
             ConstantTurn.Value => {
-                if !try p->constant_value(m, turn.at, base, mut work) {
+                if !try p->constant_value(m, mut log, turn.at, base, mut work) {
                     return false
                 }
             }
@@ -181,7 +189,7 @@ fn (p: mut Plan)->constant_values(m: checked::Module, root: ConstantAt, base: u3
                 if field.indirect_ || field.c_at != null {
                     return false
                 }
-                let extent: ?checked::Layout = try p.field_extent(m, field)
+                let extent: ?checked::Layout = try p.field_extent(m, mut log, field)
                 if extent == null {
                     return false
                 }
@@ -208,13 +216,14 @@ fn (p: mut Plan)->constant_values(m: checked::Module, root: ConstantAt, base: u3
 
 fn (p: mut Plan)->constant_value(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     at: ConstantAt,
     base: u32,
     work: mut List<ConstantTurn>,
 ) bool!PlanFault {
     let e: checked::ExprKind = m.bodies.expr(at.expr).kind
     let ty = checked::ValueType{ source: at.source, .. }
-    let repr: ?ValueLayout = try p.value_layout(m, ty)
+    let repr: ?ValueLayout = try p.value_layout(m, mut log, ty)
     if repr == null {
         return false
     }
@@ -264,7 +273,7 @@ fn (p: mut Plan)->constant_value(
             constant_bits(mut p.constants.bytes, offset + 8, u64(bytes.count), 8)
         }
         checked::ExprKind.ArrayLit => {
-            let run: ?RunLayout = try p.run_layout(m, ty)
+            let run: ?RunLayout = try p.run_layout(m, mut log, ty)
             if run == null || run.inline_count != u64(e.items.count) || run.stride == null {
                 return false
             }
@@ -279,10 +288,10 @@ fn (p: mut Plan)->constant_value(
             )
         }
         checked::ExprKind.StructLit => {
-            return try p->constant_fields(m, at, repr, base, null, e.fields, mut work)
+            return try p->constant_fields(m, mut log, at, repr, base, null, e.fields, mut work)
         }
         checked::ExprKind.Variant => {
-            return try p->constant_fields(m, at, repr, base, e.index, e.fields, mut work)
+            return try p->constant_fields(m, mut log, at, repr, base, e.index, e.fields, mut work)
         }
         _ => return false
     }
@@ -291,6 +300,7 @@ fn (p: mut Plan)->constant_value(
 
 fn (p: mut Plan)->constant_fields(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     at: ConstantAt,
     layout: ValueLayout,
     base: u32,
@@ -302,7 +312,7 @@ fn (p: mut Plan)->constant_fields(
     if named == null || !layout.is_home() {
         return false
     }
-    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
     if decl.c_record != null {
         return false
     }

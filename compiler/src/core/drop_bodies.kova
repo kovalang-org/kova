@@ -38,6 +38,7 @@ const PUSH_ENTRY: u32 = 1
 // One lowering work area for cleanup bodies, reusable after the consumer
 // is done with its graph. Only a verified graph is observable.
 pub struct CleanupLowering {
+    pub log: checked::ReadBatch,
     graph: Graph,
     payloads: Payloads,
     index: Index,
@@ -53,7 +54,13 @@ pub struct CleanupLowering {
 }
 
 pub fn CleanupLowering.new() CleanupLowering {
-    return CleanupLowering{ graph: Graph.new(), payloads: Payloads.new(), index: Index.new(), .. }
+    return CleanupLowering{
+        log: checked::ReadBatch.new(),
+        graph: Graph.new(),
+        payloads: Payloads.new(),
+        index: Index.new(),
+        ..
+    }
 }
 
 pub fn (w: CleanupLowering).has_graph() bool {
@@ -644,7 +651,7 @@ fn (w: mut CleanupLowering)->drop_job(
             w->free(w.graph->read(Lane.Ptr, s.address))
         }
         DropForm.List, DropForm.HandleSlots, DropForm.Map => {
-            let run: ItemRun = try p.item_run(m, j)
+            let run: ItemRun = try p.item_run(m, mut w.log, j)
             try w->run_items(p, m, s, run)
             if j.form == DropForm.Map {
                 try w->fields(p, m, s, j.ty.source, null, run.fields)
@@ -655,7 +662,7 @@ fn (w: mut CleanupLowering)->drop_job(
             if child == null {
                 return p.bad()
             }
-            let run: ?RunLayout = try p.run_layout(m, j.ty)
+            let run: ?RunLayout = try p.run_layout(m, mut w.log, j.ty)
             if run == null {
                 return p.bad()
             }
@@ -664,7 +671,10 @@ fn (w: mut CleanupLowering)->drop_job(
         DropForm.Record => try w->fields(p, m, s, j.ty.source, null, j.parts)
         DropForm.Variants => try w->variants(p, m, s, j, false)
         DropForm.Result => {
-            let tag: ValueId = w.graph->read(Lane.Bool, try w.graph->sum_tag(p, m, j.ty, s.address))
+            let tag: ValueId = w.graph->read(
+                Lane.Bool,
+                try w.graph->sum_tag(p, m, mut w.log, j.ty, s.address),
+            )
             for k, part in parts {
                 let child: ?u32 = part.child
                 if child != null {
@@ -678,7 +688,7 @@ fn (w: mut CleanupLowering)->drop_job(
         DropForm.Optional => {
             let child: ?u32 = parts[0].child
             if child != null {
-                let present: ValueId = try w.graph->present(p, m, j.ty, s.address)
+                let present: ValueId = try w.graph->present(p, m, mut w.log, j.ty, s.address)
                 let yes: BlockId = w.graph->block([])
                 w->branch(present, yes, w->exit())
                 w.graph->begin(yes)
@@ -788,7 +798,7 @@ fn (w: mut CleanupLowering)->fields(
     let b: DropBook = p.cleanup
     var all = List<DropField>.new()
     for part in b.part_run(parts) {
-        all->push(try p.drop_field(m, ty, arm, part))
+        all->push(try p.drop_field(m, mut w.log, ty, arm, part))
     }
     var frees: u32 = 0
     var prefix: usize = 0
@@ -799,7 +809,7 @@ fn (w: mut CleanupLowering)->fields(
         prefix += 1
     }
     for field in all[0..<prefix] {
-        try w.graph->emit_drop_field(mut w.payloads, p, m, s.address, field)
+        try w.graph->emit_drop_field(mut w.payloads, p, m, mut w.log, s.address, field)
     }
     var k: usize = all.len()
     for k > prefix {
@@ -841,7 +851,10 @@ fn (w: mut CleanupLowering)->variants(
     j: DropJob,
     release: bool,
 ) !PlanFault {
-    let tag: ValueId = w.graph->read(ENUM_TAG, try w.graph->sum_tag(p, m, j.ty, s.address))
+    let tag: ValueId = w.graph->read(
+        ENUM_TAG,
+        try w.graph->sum_tag(p, m, mut w.log, j.ty, s.address),
+    )
     for k, arm in p.cleanup.arm_run(j.arms) {
         if arm.count == 0 {
             continue
@@ -970,7 +983,7 @@ fn (w: mut CleanupLowering)->run_items(
         if b.direct(child, 0, mut frees, false) {
             // The same expansion as where a value is dropped, once in the
             // loop: it calls no written cleanup, so no std frame waits.
-            try w.graph->emit_direct(mut w.payloads, p, m, child, value)
+            try w.graph->emit_direct(mut w.payloads, p, m, mut w.log, child, value)
             w->jump_with(s.repeat, [s.address, next])
         } else {
             w->defer(s, s.step, s.address, next)
@@ -1030,6 +1043,7 @@ fn (g: mut Graph)->emit_direct(
     out: mut Payloads,
     p: Plan,
     m: checked::Module,
+    log: mut checked::ReadBatch,
     key: u32,
     address: ValueId,
 ) !PlanFault {
@@ -1044,46 +1058,55 @@ fn (g: mut Graph)->emit_direct(
             g->close(done)
         }
         DropForm.List, DropForm.Map => {
-            let run: ItemRun = try p.item_run(m, j)
+            let run: ItemRun = try p.item_run(m, mut log, j)
             let list: ValueId = g->byte_address(address, run.list_offset)
             let items: ValueId = g->load(Lane.Ptr, list, run.list.items)
             g->release_run(mut out, list, run.list, items)
             if j.form == DropForm.Map {
-                try g->emit_recipe_fields(mut out, p, m, j.ty.source, null, run.fields, address)
+                try g->emit_recipe_fields(
+                    mut out,
+                    p,
+                    m,
+                    mut log,
+                    j.ty.source,
+                    null,
+                    run.fields,
+                    address,
+                )
             }
         }
         DropForm.Optional => {
             let child: ?u32 = parts[0].child
             if child != null {
-                let done: BlockId = g->when(try g->present(p, m, j.ty, address))
-                try g->emit_direct(mut out, p, m, child, address)
+                let done: BlockId = g->when(try g->present(p, m, mut log, j.ty, address))
+                try g->emit_direct(mut out, p, m, mut log, child, address)
                 g->close(done)
             }
         }
         DropForm.Result => {
-            let tag: ValueId = g->read(Lane.Bool, try g->sum_tag(p, m, j.ty, address))
+            let tag: ValueId = g->read(Lane.Bool, try g->sum_tag(p, m, mut log, j.ty, address))
             for k, part in parts {
                 let child: ?u32 = part.child
                 if child != null {
                     let arm: ValueId = g->constant(Lane.Bool, u64(k))
                     let done: BlockId = g->when(g->compare(Comparison.Eq, tag, arm))
-                    try g->emit_direct(mut out, p, m, child, address)
+                    try g->emit_direct(mut out, p, m, mut log, child, address)
                     g->close(done)
                 }
             }
         }
         DropForm.Record => {
-            try g->emit_recipe_fields(mut out, p, m, j.ty.source, null, j.parts, address)
+            try g->emit_recipe_fields(mut out, p, m, mut log, j.ty.source, null, j.parts, address)
         }
         DropForm.Variants => {
-            let tag: ValueId = g->read(ENUM_TAG, try g->sum_tag(p, m, j.ty, address))
+            let tag: ValueId = g->read(ENUM_TAG, try g->sum_tag(p, m, mut log, j.ty, address))
             for k, arm in b.arm_run(j.arms) {
                 if arm.count == 0 {
                     continue
                 }
                 let index: ValueId = g->constant(ENUM_TAG, u64(k))
                 let done: BlockId = g->when(g->compare(Comparison.Eq, tag, index))
-                try g->emit_recipe_fields(mut out, p, m, j.ty.source, u32(k), arm, address)
+                try g->emit_recipe_fields(mut out, p, m, mut log, j.ty.source, u32(k), arm, address)
                 g->close(done)
             }
         }
@@ -1096,14 +1119,15 @@ fn (g: mut Graph)->emit_recipe_fields(
     out: mut Payloads,
     p: Plan,
     m: checked::Module,
+    log: mut checked::ReadBatch,
     ty: checked::Type,
     arm: ?u32,
     fields: Run<DropPart>,
     address: ValueId,
 ) !PlanFault {
     for part in p.cleanup.part_run(fields) {
-        let field: DropField = try p.drop_field(m, ty, arm, part)
-        try g->emit_drop_field(mut out, p, m, address, field)
+        let field: DropField = try p.drop_field(m, mut log, ty, arm, part)
+        try g->emit_drop_field(mut out, p, m, mut log, address, field)
     }
 }
 
@@ -1111,13 +1135,14 @@ fn (g: mut Graph)->emit_drop_field(
     out: mut Payloads,
     p: Plan,
     m: checked::Module,
+    log: mut checked::ReadBatch,
     address: ValueId,
     f: DropField,
 ) !PlanFault {
     let at: ValueId = g->member_address(address, f)
     let child: ?u32 = f.child
     if child != null {
-        try g->emit_direct(mut out, p, m, child, at)
+        try g->emit_direct(mut out, p, m, mut log, child, at)
     }
     if f.boxed {
         g->free(mut out, at)
@@ -1129,10 +1154,11 @@ fn (g: mut Graph)->emit_drop_field(
 fn (g: mut Graph)->sum_tag(
     p: Plan,
     m: checked::Module,
+    log: mut checked::ReadBatch,
     ty: checked::ValueType,
     home: ValueId,
 ) ValueId!PlanFault {
-    let extent: checked::Layout = try p.held_extent(m, ty)
+    let extent: checked::Layout = try p.held_extent(m, mut log, ty)
     return g->byte_address(home, sum_tag_offset(extent))
 }
 
@@ -1140,16 +1166,17 @@ fn (g: mut Graph)->sum_tag(
 fn (g: mut Graph)->present(
     p: Plan,
     m: checked::Module,
+    log: mut checked::ReadBatch,
     ty: checked::ValueType,
     address: ValueId,
 ) ValueId!PlanFault {
     let payload = checked::ValueType{ source: ty.source.item(), mode: ty.mode }
-    let layout: ?ValueLayout = try p.value_layout(m, ty)
+    let layout: ?ValueLayout = try p.value_layout(m, mut log, ty)
     if layout == null || layout == ValueLayout.NullableAddress {
         // An optional address owns nothing to clean up.
         return p.bad()
     }
-    let niche: Niche = try p.niche(m, payload)
+    let niche: Niche = try p.niche(m, mut log, payload)
     if niche == Niche.NullPtr {
         let none: ValueId = g->null_address()
         let held: ValueId = g->read(Lane.Ptr, address)
@@ -1160,17 +1187,17 @@ fn (g: mut Graph)->present(
         if named == null {
             return p.bad()
         }
-        let index: ?u32 = (try p.type_row(m, named)).null_field
+        let index: ?u32 = (try p.type_row(m, mut log, named)).null_field
         if index == null {
             return p.bad()
         }
-        let field: checked::Field = try p.field_row(m, payload.source, null, index)
+        let field: checked::Field = try p.field_row(m, mut log, payload.source, null, index)
         let lane: ?Lane = scalar_lane(field.type)
         if lane == null {
             return p.bad()
         }
         let f = DropField{
-            offset: try p.member_offset(m, payload.source, null, index),
+            offset: try p.member_offset(m, mut log, payload.source, null, index),
             boxed: field.indirect_ && field.c_at == null,
             child: null,
         }
@@ -1178,7 +1205,7 @@ fn (g: mut Graph)->present(
         let zero: ValueId = g->constant(lane, 0)
         return g->compare(Comparison.Ne, bits, zero)
     }
-    let extent: checked::Layout = try p.held_extent(m, payload)
+    let extent: checked::Layout = try p.held_extent(m, mut log, payload)
     return g->read(Lane.Bool, g->byte_address(address, u32(extent.size)))
 }
 
@@ -1225,6 +1252,7 @@ struct ItemRun {
 // A part of a record or variant as a step reads it.
 fn (p: Plan).drop_field(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     ty: checked::Type,
     arm: ?u32,
     part: DropPart,
@@ -1234,20 +1262,24 @@ fn (p: Plan).drop_field(
         return p.bad()
     }
     return DropField{
-        offset: try p.member_offset(m, ty, arm, index),
+        offset: try p.member_offset(m, mut log, ty, arm, index),
         boxed: part.boxed,
         child: part.child,
     }
 }
 
 // The descriptor words of the `List` type `t`.
-fn (p: Plan).list_words(m: checked::Module, t: checked::Type) ListWords!PlanFault {
+fn (p: Plan).list_words(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    t: checked::Type,
+) ListWords!PlanFault {
     let named: ?u32 = t.named_index()
     if named == null {
         return p.bad()
     }
-    let decl: checked::TypeDecl = try p.type_row(m, named)
-    let run: ?RunLayout = try p.run_layout(m, checked::ValueType{ source: t, .. })
+    let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
+    let run: ?RunLayout = try p.run_layout(m, mut log, checked::ValueType{ source: t, .. })
     if run == null || run.inline_count != null {
         return p.bad()
     }
@@ -1257,7 +1289,7 @@ fn (p: Plan).list_words(m: checked::Module, t: checked::Type) ListWords!PlanFaul
     }
     let gap: u32
     if decl.fields.count == 4 {
-        gap = try p.member_offset(m, t, null, 3)
+        gap = try p.member_offset(m, mut log, t, null, 3)
     } else {
         gap = run.count_offset
     }
@@ -1265,20 +1297,29 @@ fn (p: Plan).list_words(m: checked::Module, t: checked::Type) ListWords!PlanFaul
 }
 
 // Field `name` of the record `t`: its index and where it lies.
-fn (p: Plan).named_member(m: checked::Module, t: checked::Type, name: String) [2]u32!PlanFault {
+fn (p: Plan).named_member(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    t: checked::Type,
+    name: String,
+) [2]u32!PlanFault {
     let named: ?u32 = t.named_index()
     if named == null {
         return p.bad()
     }
-    let index: ?u32 = field_named(m, try p.type_row(m, named), name)
+    let index: ?u32 = field_named(m, try p.type_row(m, mut log, named), name)
     if index == null {
         return p.bad()
     }
-    return [index, try p.member_offset(m, t, null, index)]
+    return [index, try p.member_offset(m, mut log, t, null, index)]
 }
 
 // The run a list, map or handle map job walks.
-fn (p: Plan).item_run(m: checked::Module, j: DropJob) ItemRun!PlanFault {
+fn (p: Plan).item_run(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    j: DropJob,
+) ItemRun!PlanFault {
     let b: DropBook = p.cleanup
     let parts: []DropPart = b.part_run(j.parts)
     let t: checked::Type = j.ty.source
@@ -1287,48 +1328,52 @@ fn (p: Plan).item_run(m: checked::Module, j: DropJob) ItemRun!PlanFault {
     }
     var run = ItemRun{ child: parts[parts.len() - 1].child, .. }
     if j.form == DropForm.List {
-        run.list = try p.list_words(m, t)
+        run.list = try p.list_words(m, mut log, t)
         return run
     }
     if j.form == DropForm.HandleSlots {
-        let slots: [2]u32 = try p.named_member(m, t, "slots")
-        let storage: checked::Type = (try p.field_row(m, t, null, slots[0])).type
-        let shape: ?ListShape = try p.list_shape(m, storage)
+        let slots: [2]u32 = try p.named_member(m, mut log, t, "slots")
+        let storage: checked::Type = (try p.field_row(m, mut log, t, null, slots[0])).type
+        let shape: ?ListShape = try p.list_shape(m, mut log, storage)
         if shape == null {
             return p.bad()
         }
         let slot: checked::Type = shape.item.source
-        let handle: [2]u32 = try p.named_member(m, slot, "handle")
-        let handle_ty: checked::Type = (try p.field_row(m, slot, null, handle[0])).type
+        let handle: [2]u32 = try p.named_member(m, mut log, slot, "handle")
+        let handle_ty: checked::Type = (try p.field_row(m, mut log, slot, null, handle[0])).type
         let handle_index: ?u32 = handle_ty.named_index()
         if handle_index == null {
             return p.bad()
         }
-        let null_field: ?u32 = (try p.type_row(m, handle_index)).null_field
+        let null_field: ?u32 = (try p.type_row(m, mut log, handle_index)).null_field
         if null_field == null {
             return p.bad()
         }
         run.list_offset = slots[1]
-        run.list = try p.list_words(m, storage)
+        run.list = try p.list_words(m, mut log, storage)
         run.live = RunLive.HandleSlots
-        run.used = (try p.named_member(m, t, "used"))[1]
-        run.generation = handle[1] + (try p.member_offset(m, handle_ty, null, null_field))
-        run.value = (try p.named_member(m, slot, "value"))[1]
+        run.used = (try p.named_member(m, mut log, t, "used"))[1]
+        run.generation = handle[1] + (try p.member_offset(m, mut log, handle_ty, null, null_field))
+        run.value = (try p.named_member(m, mut log, slot, "value"))[1]
         return run
     }
     if j.form != DropForm.Map {
         return p.bad()
     }
-    let list: [2]u32 = try p.named_member(m, t, "list")
-    let table: [2]u32 = try p.named_member(m, t, "table")
-    let table_ty: checked::Type = (try p.field_row(m, t, null, table[0])).type
-    let dead: [2]u32 = try p.named_member(m, table_ty, "dead")
-    let holes: [2]u32 = try p.named_member(m, table_ty, "holes")
+    let list: [2]u32 = try p.named_member(m, mut log, t, "list")
+    let table: [2]u32 = try p.named_member(m, mut log, t, "table")
+    let table_ty: checked::Type = (try p.field_row(m, mut log, t, null, table[0])).type
+    let dead: [2]u32 = try p.named_member(m, mut log, table_ty, "dead")
+    let holes: [2]u32 = try p.named_member(m, mut log, table_ty, "holes")
     run.list_offset = list[1]
-    run.list = try p.list_words(m, (try p.field_row(m, t, null, list[0])).type)
+    run.list = try p.list_words(m, mut log, (try p.field_row(m, mut log, t, null, list[0])).type)
     run.live = RunLive.Table
     run.dead_offset = table[1] + dead[1]
-    run.dead = try p.list_words(m, (try p.field_row(m, table_ty, null, dead[0])).type)
+    run.dead = try p.list_words(
+        m,
+        mut log,
+        (try p.field_row(m, mut log, table_ty, null, dead[0])).type,
+    )
     run.holes_offset = table[1] + holes[1]
     run.fields = Run<DropPart>{ start: j.parts.start, count: j.parts.count - 1 }
     return run

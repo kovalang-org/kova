@@ -87,6 +87,7 @@ fn tracked_at(
 
 fn (p: mut Plan)->require_partial(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     s: Scanned,
     root: checked::PlaceId,
     replacement: ?checked::PartialReplacement,
@@ -108,7 +109,7 @@ fn (p: mut Plan)->require_partial(
     var paths = List<PartPath>.new()
     if replacement == null {
         if tracked.len == 0 {
-            return try p->require_drop(m, ty)
+            return try p->require_drop(m, mut log, ty)
         }
         for ordinal in 0..<tracked.len {
             paths->push(PartPath{ steps: table[usize(tracked.start + ordinal)], ordinal: ordinal })
@@ -116,7 +117,7 @@ fn (p: mut Plan)->require_partial(
     } else {
         let run: checked::Range = replacement.descendants
         if run.len == 0 {
-            return try p->require_drop(m, ty)
+            return try p->require_drop(m, mut log, ty)
         }
         let depth: u32 = try p.part_depth(rows, s.facts, replacement.target)
         let ordinals: []u32 = rows.replacement_part_rows(s.template)
@@ -137,7 +138,13 @@ fn (p: mut Plan)->require_partial(
         }
     }
     let start = u32(p.partial_ops.len())
-    let admitted: bool!PlanFault = p->plan_parts(m, rows.part_rows(s.template), mut paths, ty)
+    let admitted: bool!PlanFault = p->plan_parts(
+        m,
+        mut log,
+        rows.part_rows(s.template),
+        mut paths,
+        ty,
+    )
     if admitted.error == null && admitted {
         let run = Run<PartOp>{ start: start, count: u32(p.partial_ops.len()) - start }
         p.partial_index->put(key, run)
@@ -149,7 +156,7 @@ fn (p: mut Plan)->require_partial(
     }
     // Even if a split has no layout, its whole type still enumerates the
     // cleanup demands for every part that might be live.
-    try p->discover_drop(m, ty)
+    try p->discover_drop(m, mut log, ty)
     return false
 }
 
@@ -182,6 +189,7 @@ fn (p: Plan).part_depth(
 
 fn (p: mut Plan)->plan_parts(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     parts: []checked::Part,
     paths: mut List<PartPath>,
     root: checked::ValueType,
@@ -231,7 +239,7 @@ fn (p: mut Plan)->plan_parts(
                 )
                 let field: checked::Field = m.field_run(turn.fields)[usize(i)]
                 let child = checked::ValueType{ source: field.type, .. }
-                if !field.indirect_ && !try p.needs_drop(m, child) {
+                if !field.indirect_ && !try p.needs_drop(m, mut log, child) {
                     continue
                 }
                 let first = u32(paths.len())
@@ -258,7 +266,7 @@ fn (p: mut Plan)->plan_parts(
                         )
                     }
                 }
-                let offset: u32 = try p.member_offset(m, turn.type, turn.variant, i)
+                let offset: u32 = try p.member_offset(m, mut log, turn.type, turn.variant, i)
                 p.partial_ops->push(
                     PartOp.Field{
                         offset: offset,
@@ -277,16 +285,16 @@ fn (p: mut Plan)->plan_parts(
             }
             PartTurn.Value => {
                 if turn.paths.count == 0 {
-                    if !try p->require_drop(m, turn.type) {
+                    if !try p->require_drop(m, mut log, turn.type) {
                         return false
                     }
                     p.partial_ops->push(PartOp.Leaf{ type: turn.type })
                     continue
                 }
-                if try p.value_layout(m, turn.type) == null {
+                if try p.value_layout(m, mut log, turn.type) == null {
                     return false
                 }
-                let shape: ValueShape = try p.value_shape(m, turn.type)
+                let shape: ValueShape = try p.value_shape(m, mut log, turn.type)
                 match shape {
                     ValueShape.Optional => {
                         p.partial_ops->push(PartOp.Optional{ type: turn.type })
@@ -294,7 +302,7 @@ fn (p: mut Plan)->plan_parts(
                         work->push(PartTurn.Value{ type: shape.payload, paths: turn.paths })
                     }
                     ValueShape.Result => {
-                        if !try p->require_drop(m, shape.err) {
+                        if !try p->require_drop(m, mut log, shape.err) {
                             return false
                         }
                         p.partial_ops->push(PartOp.Result{ type: turn.type, error_type: shape.err })
@@ -306,7 +314,7 @@ fn (p: mut Plan)->plan_parts(
                         if named == null {
                             return p.bad()
                         }
-                        let decl: checked::TypeDecl = try p.type_row(m, named)
+                        let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
                         if (
                             decl.drops
                             || decl.drop_storage != checked::DropStorage.None

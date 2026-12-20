@@ -39,7 +39,7 @@ fn (w: mut BodyLowering)->value_layout(
     ty: checked::Type,
     mode: checked::Mode,
 ) ?Layout {
-    let layout: ?Layout = w.types->layout(m, ty, mode)
+    let layout: ?Layout = w.types->layout(m, mut w.log, ty, mode)
     if layout != null {
         return layout
     }
@@ -51,7 +51,12 @@ fn (w: mut BodyLowering)->value_layout(
 }
 
 // Whether a value of `ty` owns something its drop releases.
-fn needs_drop(m: checked::Module, plan: BodyPlan, ty: checked::ValueType) bool {
+fn needs_drop(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+) bool {
     if ty.mode != checked::Mode.Value {
         return false
     }
@@ -59,7 +64,7 @@ fn needs_drop(m: checked::Module, plan: BodyPlan, ty: checked::ValueType) bool {
     if leaf == checked::STRING {
         return true
     }
-    let decl: ?checked::TypeDecl = declaration(m, leaf)
+    let decl: ?checked::TypeDecl = log->declaration(m, leaf)
     if decl == null {
         return plan.owner_layout(leaf) != null
     }
@@ -69,7 +74,13 @@ fn needs_drop(m: checked::Module, plan: BodyPlan, ty: checked::ValueType) bool {
 // A record of plain data held in its own home: a declaration may adopt a
 // fresh one as its binding's cell.
 // zig: values.zig:plainObject
-fn plain_object(m: checked::Module, plan: BodyPlan, ty: checked::ValueType, layout: Layout) bool {
+fn plain_object(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    layout: Layout,
+) bool {
     if ty.mode != checked::Mode.Value && ty.mode != checked::Mode.Copy {
         return false
     }
@@ -77,7 +88,7 @@ fn plain_object(m: checked::Module, plan: BodyPlan, ty: checked::ValueType, layo
         Layout.Object => {}
         _ => return false
     }
-    let decl: ?checked::TypeDecl = declaration(m, ty.source)
+    let decl: ?checked::TypeDecl = log->declaration(m, ty.source)
     // Descriptors, interfaces and imported records also occupy homes,
     // but their checked shape is not a Kova object.
     return (
@@ -85,7 +96,7 @@ fn plain_object(m: checked::Module, plan: BodyPlan, ty: checked::ValueType, layo
         && decl.slice == null
         && decl.interface_ == null
         && decl.c_record == null
-        && !needs_drop(m, plan, value_mode(ty))
+        && !needs_drop(m, mut log, plan, value_mode(ty))
     )
 }
 
@@ -116,7 +127,7 @@ fn (w: mut BodyLowering)->reserve_binding_cells(
             return Form.Layout.unsupported()
         }
         var cell = Cell{ stored: stored, layout: layout, .. }
-        if !try w.chooses_cell(m, body, plan, i, cell) {
+        if !try w->chooses_cell(m, body, plan, i, cell) {
             let rows: checked::FactRows = m.bodies.fact_rows()
             if (
                 w.graph.sanitizer != Sanitizer.None
@@ -234,6 +245,7 @@ fn (w: mut BodyLowering)->store_formals(
             let ty: checked::ValueType = w.types.plan.closures.formals[usize(offered.start + k)]
             let adaptation: ?OfferedFormal!PlanFault = w.types.plan.offered_formal(
                 m,
+                mut w.log,
                 cell.stored,
                 ty,
             )
@@ -259,7 +271,7 @@ fn (w: mut BodyLowering)->store_formals(
         if plan.input_views && incoming == original && read_only {
             match cell.layout {
                 Layout.Object => {
-                    let decl: ?checked::TypeDecl = declaration(m, cell.stored.source)
+                    let decl: ?checked::TypeDecl = w.log->declaration(m, cell.stored.source)
                     if decl == null || (decl.array == null && decl.slice == null) {
                         view = cell.layout.extent().size
                     }
@@ -280,13 +292,13 @@ fn (w: mut BodyLowering)->store_formals(
         }
         match cell.layout {
             Layout.Object => {
-                let owns: bool = needs_drop(m, plan, value_mode(cell.stored))
+                let owns: bool = needs_drop(m, mut w.log, plan, value_mode(cell.stored))
                 let wide: bool = read_only && cell.layout.extent().size > INLINE_BYTES
                 if !owns || wide {
                     // Read in its argument home, which the callee neither
                     // changes nor drops.
                     w.cells[usize(binding)].address = incoming
-                    let decl: ?checked::TypeDecl = declaration(m, cell.stored.source)
+                    let decl: ?checked::TypeDecl = w.log->declaration(m, cell.stored.source)
                     // An owning run's descriptor has a slice's bytes,
                     // but is not a borrowed slice for the input-home pass.
                     let slice: bool = (
@@ -349,6 +361,7 @@ fn (w: mut BodyLowering)->store_formals(
 // A wide record owning its contents can keep a direct call's private home.
 fn adopts_owner_home(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     plan: BodyPlan,
     ty: checked::ValueType,
     layout: Layout,
@@ -358,22 +371,22 @@ fn adopts_owner_home(
         || ty.mode != checked::Mode.Value
         || plan.sanitizer != Sanitizer.None
         || layout.extent().size <= INLINE_BYTES
-        || !needs_drop(m, plan, ty)
+        || !needs_drop(m, mut log, plan, ty)
     ) {
         return false
     }
-    let decl: ?checked::TypeDecl = declaration(m, ty.source)
+    let decl: ?checked::TypeDecl = log->declaration(m, ty.source)
     return decl != null && decl.array == null && decl.slice == null
 }
 
 // zig: translate.zig:canAdoptCallResult
-fn (w: BodyLowering).can_adopt_call_result(
+fn (w: mut BodyLowering)->can_adopt_call_result(
     m: checked::Module,
     plan: BodyPlan,
     ty: checked::ValueType,
     layout: Layout,
 ) bool!LowerFault {
-    if adopts_owner_home(m, plan, ty, layout) {
+    if adopts_owner_home(m, mut w.log, plan, ty, layout) {
         return true
     }
     if !plan.narrow_result_place || layout.extent().size <= INLINE_BYTES {
@@ -387,6 +400,7 @@ fn (w: BodyLowering).can_adopt_call_result(
     }
     let niche: Niche!PlanFault = w.types.plan.niche(
         m,
+        mut w.log,
         checked::ValueType{ source: ty.source.item(), mode: ty.mode },
     )
     if niche.error != null {
@@ -397,7 +411,7 @@ fn (w: BodyLowering).can_adopt_call_result(
 
 // A record declared once may choose its cell after its initializer, so it
 // can keep that value's home instead of installing a second copy.
-fn (w: BodyLowering).chooses_cell(
+fn (w: mut BodyLowering)->chooses_cell(
     m: checked::Module,
     body: Lowered,
     plan: BodyPlan,
@@ -405,8 +419,8 @@ fn (w: BodyLowering).chooses_cell(
     cell: Cell,
 ) bool!LowerFault {
     if (
-        !plain_object(m, plan, cell.stored, cell.layout)
-        && !try w.can_adopt_call_result(m, plan, cell.stored, cell.layout)
+        !plain_object(m, mut w.log, plan, cell.stored, cell.layout)
+        && !try w->can_adopt_call_result(m, plan, cell.stored, cell.layout)
     ) {
         return false
     }
@@ -570,8 +584,8 @@ fn (w: mut BodyLowering)->copy_object_with_padding(
     }
     if ty.is_optional() {
         let payload = checked::ValueType{ source: ty.item(), mode: value.mode }
-        let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
-        let layout: ?Layout = w.types->layout(m, payload.source, payload.mode)
+        let niche: Niche!PlanFault = w.types.plan.niche(m, mut w.log, payload)
+        let layout: ?Layout = w.types->layout(m, mut w.log, payload.source, payload.mode)
         if niche.error != null || layout == null {
             return LowerFault.BadPlan
         }
@@ -601,7 +615,7 @@ fn (w: mut BodyLowering)->copy_object_with_padding(
         w->copy_tag(dest, source, offset, extent, lane, padding)
         return
     }
-    let decl: ?checked::TypeDecl = declaration(m, ty)
+    let decl: ?checked::TypeDecl = w.log->declaration(m, ty)
     if decl != null && decl.slice != null {
         if w.graph.compact_copies {
             w->copy_bytes(dest, source, extent)
@@ -628,7 +642,7 @@ fn (w: mut BodyLowering)->record_lanes(
     bounds: mut [65]bool,
     covered: mut [65]bool,
 ) !LowerFault {
-    let layout: ?ValueLayout!PlanFault = w.types.plan.value_layout(m, ty)
+    let layout: ?ValueLayout!PlanFault = w.types.plan.value_layout(m, mut w.log, ty)
     if layout.error != null {
         return LowerFault.BadPlan
     }
@@ -637,14 +651,14 @@ fn (w: mut BodyLowering)->record_lanes(
     }
     if ty.source.is_optional() {
         let payload = checked::ValueType{ source: ty.source.item(), mode: ty.mode }
-        let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
+        let niche: Niche!PlanFault = w.types.plan.niche(m, mut w.log, payload)
         if niche.error != null {
             return LowerFault.BadPlan
         }
         if niche != Niche.NullPtr {
             try w->record_lanes(m, payload, base, mut bounds, mut covered)
             if niche == Niche.None {
-                let inner: ?ValueLayout!PlanFault = w.types.plan.value_layout(m, payload)
+                let inner: ?ValueLayout!PlanFault = w.types.plan.value_layout(m, mut w.log, payload)
                 if inner.error != null || inner == null {
                     return LowerFault.BadPlan
                 }
@@ -653,11 +667,11 @@ fn (w: mut BodyLowering)->record_lanes(
             return
         }
     }
-    let decl: ?checked::TypeDecl = declaration(m, ty.source)
+    let decl: ?checked::TypeDecl = w.log->declaration(m, ty.source)
     if layout.is_home() && decl != null && decl.slice == null && field_wise(m, decl) {
         let view: bool = ty.mode == checked::Mode.ReadView || ty.mode == checked::Mode.WriteView
         for i in 0..<decl.fields.count {
-            let member: ?Member = w.types->field(m, ty.source, i)
+            let member: ?Member = w.types->field(m, mut w.log, ty.source, i)
             if member == null {
                 return LowerFault.BadPlan
             }
@@ -689,7 +703,7 @@ fn (w: mut BodyLowering)->copy_record(
     extent: Extent,
     padding: Padding,
 ) !LowerFault {
-    let decl: ?checked::TypeDecl = declaration(m, ty.source)
+    let decl: ?checked::TypeDecl = w.log->declaration(m, ty.source)
     if w.graph.compact_copies || decl == null || !field_wise(m, decl) {
         w->copy_bytes(dest, source, extent)
         return
@@ -812,7 +826,7 @@ fn (w: mut BodyLowering)->snapshot(
                 forward
                 && w.graph.snapshot_copies
                 && reusable
-                && plain_snapshot(m, ty.source, extent)
+                && plain_snapshot(m, mut w.log, ty.source, extent)
             ) {
                 w.graph->effect(
                     Op.MemCopy{ dest: home, source: source, bytes: extent.size, snapshot: true },
@@ -826,11 +840,16 @@ fn (w: mut BodyLowering)->snapshot(
 }
 
 // A plain record copied as one exact block.
-fn plain_snapshot(m: checked::Module, ty: checked::Type, extent: Extent) bool {
+fn plain_snapshot(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ty: checked::Type,
+    extent: Extent,
+) bool {
     if extent.size > INLINE_BYTES {
         return true
     }
-    let decl: ?checked::TypeDecl = declaration(m, ty)
+    let decl: ?checked::TypeDecl = log->declaration(m, ty)
     return extent.size >= 32 && extent.alignment >= 8 && decl != null && decl.variants == null
 }
 
@@ -918,8 +937,8 @@ fn (w: mut BodyLowering)->read_binding(
     let ty: checked::ValueType = try w->borrowed_argument_type(m, body, plan, input)
     if (
         w.graph.snapshot_copies
-        && plain_object(m, plan, value_mode(ty), layout)
-        && plain_snapshot(m, ty.source, layout.extent())
+        && plain_object(m, mut w.log, plan, value_mode(ty), layout)
+        && plain_snapshot(m, mut w.log, ty.source, layout.extent())
         && try w->same_repr(m, plan, ty, cell.stored)
     ) {
         return try w->snapshot(m, plan, ty, layout, source, true)
@@ -989,7 +1008,7 @@ fn (w: mut BodyLowering)->scalar_base_type(
         Layout.Object => {}
         _ => return false
     }
-    let decl: ?checked::TypeDecl = declaration(m, source)
+    let decl: ?checked::TypeDecl = w.log->declaration(m, source)
     if item != (decl != null && decl.array != null) {
         return false
     }
@@ -1024,8 +1043,8 @@ fn (w: mut BodyLowering)->place_read(
         }
         let place: checked::Place = rows.place(body.facts, input.place)
         match place {
-            checked::Place.Binding => return try w.holds_place(m, place.binding.index)
-            checked::Place.Selection => return try w.holds_place(m, place.binding.index)
+            checked::Place.Binding => return try w->holds_place(m, place.binding.index)
+            checked::Place.Selection => return try w->holds_place(m, place.binding.index)
             checked::Place.Projected => {
                 let p: checked::Projection = place.projection
                 let result: ?checked::OccId = p.result
@@ -1079,8 +1098,8 @@ fn (w: mut BodyLowering)->place_read(
 }
 
 // A binding's storage holds the place's own bytes.
-fn (w: BodyLowering).holds_place(m: checked::Module, i: u32) bool!LowerFault {
-    let whole: bool!PlanFault = w.types.plan.holds_place(m, w.cells[usize(i)].stored)
+fn (w: mut BodyLowering)->holds_place(m: checked::Module, i: u32) bool!LowerFault {
+    let whole: bool!PlanFault = w.types.plan.holds_place(m, mut w.log, w.cells[usize(i)].stored)
     if whole.error != null {
         return LowerFault.BadPlan
     }
@@ -1088,8 +1107,13 @@ fn (w: BodyLowering).holds_place(m: checked::Module, i: u32) bool!LowerFault {
 }
 
 // A slice's two words are laid out independently of its pointee.
-fn slice_member(m: checked::Module, source: checked::Type, index: u32) ?Member {
-    let decl: ?checked::TypeDecl = declaration(m, source)
+fn slice_member(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    source: checked::Type,
+    index: u32,
+) ?Member {
+    let decl: ?checked::TypeDecl = log->declaration(m, source)
     if decl == null || decl.slice == null || decl.list == null {
         return null
     }
@@ -1109,11 +1133,12 @@ fn slice_member(m: checked::Module, source: checked::Type, index: u32) ?Member {
 // (Zig `Member.stored`).
 fn member_stored(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     record: checked::ValueRow,
     member: checked::Type,
 ) checked::ValueType {
     let view: bool = record.mode == checked::Mode.ReadView || record.mode == checked::Mode.WriteView
-    let decl: ?checked::TypeDecl = declaration(m, record.source)
+    let decl: ?checked::TypeDecl = log->declaration(m, record.source)
     if view && decl != null && decl.copies_view && decl.slice == null {
         return checked::ValueType{ source: member, mode: checked::Mode.ReadView }
     }
@@ -1128,12 +1153,12 @@ fn (w: mut BodyLowering)->aggregate_member(
     index: u32,
 ) ?Member {
     if arm == null {
-        let member: ?Member = slice_member(m, source, index)
+        let member: ?Member = slice_member(m, mut w.log, source, index)
         if member != null {
             return member
         }
     }
-    return w.types->aggregate_field(m, source, arm, index)
+    return w.types->aggregate_field(m, mut w.log, source, arm, index)
 }
 
 // zig: translate.zig:fieldLocation
@@ -1151,9 +1176,9 @@ fn (w: mut BodyLowering)->field_location(
     let cell: ValueId = w->field_address(base, member.offset, index, arm)
     var store: ?Lane = null
     if arm == null && !w.graph.compact_copies && !member.boxed {
-        let decl: ?checked::TypeDecl = declaration(m, source)
+        let decl: ?checked::TypeDecl = w.log->declaration(m, source)
         let lane: ?Lane = scalar_lane(member.type)
-        let extent: ?Extent = w.types->extent(m, source)
+        let extent: ?Extent = w.types->extent(m, mut w.log, source)
         if decl != null && field_wise(m, decl) && lane != null && extent != null {
             let stored: Lane = lane.widened(member.offset, member.end, extent.alignment)
             if stored != lane {
@@ -1254,7 +1279,7 @@ fn (w: mut BodyLowering)->field_read(
     // mode either has (Zig `readStored`). A whole field of a binding offers
     // a copy of the same bytes to snapshot forwarding, as the binding's
     // own read does.
-    let stored: checked::ValueType = member_stored(m, record, member.type)
+    let stored: checked::ValueType = member_stored(m, mut w.log, record, member.type)
     if member.foreign && layout == Layout.Lane{ lane: Lane.Bool } {
         let read = Repr.Lane{ value: w->read_c_bool(at) }
         return try w->finish_expression(m, body, mut cursor, id, plan, read)
@@ -1364,7 +1389,7 @@ fn (w: mut BodyLowering)->record_field(
     } else {
         padding = Padding.Preserve
     }
-    let decl: ?checked::TypeDecl = declaration(m, ty.source)
+    let decl: ?checked::TypeDecl = w.log->declaration(m, ty.source)
     let wide_record: bool = (
         arm == null && !plan.compact_copies && decl != null && field_wise(m, decl)
     )
@@ -1413,6 +1438,7 @@ fn (w: mut BodyLowering)->record_field(
         }
         let lane: ?Lane!PlanFault = w.types.plan.entry_lane(
             m,
+            mut w.log,
             checked::ValueType{ source: member.type, .. },
         )
         if lane.error != null {
@@ -1630,7 +1656,7 @@ fn (w: mut BodyLowering)->copy_at_turn(
     let input: RecordInputs = w.ownership.records[w.ownership.records.len() - 1]
     let fact: checked::ValueRow = try value_of(m.bodies, body, input.child)
     let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
-    let stored: ?checked::ValueType!PlanFault = w.types.plan.stored_at_turn(m, ty)
+    let stored: ?checked::ValueType!PlanFault = w.types.plan.stored_at_turn(m, mut w.log, ty)
     if stored.error != null {
         return LowerFault.BadPlan
     }
@@ -1644,7 +1670,7 @@ fn (w: mut BodyLowering)->copy_at_turn(
     match layout {
         Layout.Lane => return Repr.Lane{ value: w->read(layout.lane, address) }
         Layout.Object => {
-            if !try w.owning_drop_type(m, stored) {
+            if !try w->owning_drop_type(m, stored) {
                 return try w->snapshot(m, plan, stored, layout, address, false)
             }
         }
@@ -1727,7 +1753,7 @@ fn (w: mut BodyLowering)->install_with_padding(
                     // Equal extents need not mean equal leaves. Keep each tag
                     // and read the payload in the destination mode first.
                     let from = checked::ValueType{ source: ty.source, mode: v.mode }
-                    if try w.converts_wrapper(m, ty, from) {
+                    if try w->converts_wrapper(m, ty, from) {
                         let converted: Repr = try w->read_stored(m, plan, ty, from, v.address)
                         let source: ?ValueId = converted.address()
                         if source == null {
@@ -1752,7 +1778,7 @@ fn (w: mut BodyLowering)->install_with_padding(
             }
             if ty.source == checked::STRING && ty.mode != checked::Mode.Value {
                 w->install_string_view(home, source)
-            } else if owner_view_fields(m, ty) != null {
+            } else if owner_view_fields(m, mut w.log, ty) != null {
                 let extent: Extent = layout.extent()
                 let view = ValueLayout.Home{
                     size: u64(extent.size),
@@ -2093,7 +2119,7 @@ fn (w: mut BodyLowering)->write_item(
     index: ValueId,
     loc: checked::Loc,
 ) Written!LowerFault {
-    let run: ?RunLayout = w.types->lower_run(m, base.source, checked::Mode.Value)
+    let run: ?RunLayout = w.types->lower_run(m, mut w.log, base.source, checked::Mode.Value)
     if run == null {
         return LowerFault.BadPlan
     }
@@ -2170,7 +2196,7 @@ fn (w: mut BodyLowering)->value_held(
 ) ?checked::ValueType!LowerFault {
     let fact: checked::ValueRow = try value_of(m.bodies, body, site)
     let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
-    let layout: ?Layout = w.types->layout(m, ty.source, ty.mode)
+    let layout: ?Layout = w.types->layout(m, mut w.log, ty.source, ty.mode)
     match layout {
         null => return LowerFault.BadPlan
         Layout.Object => return ty
@@ -2242,7 +2268,7 @@ fn (w: mut BodyLowering)->payload_held(
         return result_leaf(base, false)
     }
     let payload = checked::ValueType{ source: base.source.item(), mode: base.mode }
-    let layout: ?Layout = w.types->layout(m, base.source, base.mode)
+    let layout: ?Layout = w.types->layout(m, mut w.log, base.source, base.mode)
     if layout == null {
         return LowerFault.BadPlan
     }
@@ -2295,6 +2321,7 @@ fn (w: mut BodyLowering)->place_address(
                     base = try w->place_address(m, body, plan, point, p.base.place)
                     let source: ?checked::Type!PlanFault = w.types.plan.place_type(
                         m,
+                        mut w.log,
                         body.facts,
                         p.base.place,
                     )

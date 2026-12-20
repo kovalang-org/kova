@@ -2,13 +2,14 @@ import std::testing
 import kova_selfhost::checked
 
 test "an inline optional holds its array but a place only holds its address" {
+    var log = checked::ReadBatch.new()
     var m: checked::Module = callable_image()
     let array: checked::Type = add_callable_array(mut m, checked::TYPE_U32)
     let stored: u64 = array.optional().optional().word()
     var p = Plan.new()
     p->realize_extents(m)
     var layouts = SlotArrayLayouts.new()
-    layouts->include_array(m, p, stored)
+    layouts->include_array(m, mut log, p, stored)
     let value = TypeKey{ source: stored, mode: mode_index(checked::Mode.Value) }
     let place = TypeKey{ source: stored, mode: mode_index(checked::Mode.WritePlace) }
     testing::expect(holds_array(layouts, value, 12, 2, 4))
@@ -18,6 +19,7 @@ test "an inline optional holds its array but a place only holds its address" {
 }
 
 test "a result projection needs the recorded arm at offset zero" {
+    var log = checked::ReadBatch.new()
     var m: checked::Module = callable_image()
     let array: checked::Type = add_callable_array(mut m, checked::TYPE_U32)
     let err: checked::Type = add_callable_array(mut m, checked::TYPE_U8)
@@ -26,18 +28,20 @@ test "a result projection needs the recorded arm at offset zero" {
     let ok = Projection.ResultArm{ ok: true }
     let failure = Projection.ResultArm{ ok: false }
     let p = Plan.new()
-    testing::expect(projected_type(m, p, parent, 0, null) == null)
-    testing::expect(projected_type(m, p, parent, 1, ok) == null)
+    testing::expect(projected_type(m, mut log, p, parent, 0, null) == null)
+    testing::expect(projected_type(m, mut log, p, parent, 1, ok) == null)
     testing::expect(
-        projected_type(m, p, parent, 0, ok) == TypeKey{ source: array.word(), mode: parent.mode },
+        projected_type(m, mut log, p, parent, 0, ok)
+        == TypeKey{ source: array.word(), mode: parent.mode },
     )
     testing::expect(
-        projected_type(m, p, parent, 0, failure)
+        projected_type(m, mut log, p, parent, 0, failure)
         == TypeKey{ source: err.word(), mode: mode_index(checked::Mode.Value) },
     )
 }
 
 test "a result holding an array view is not a place of the inline array result" {
+    var log = checked::ReadBatch.new()
     var m: checked::Module = callable_image()
     let array: checked::Type = add_callable_array(mut m, checked::STRING)
     let err: checked::Type = add_callable_array(mut m, checked::TYPE_U8)
@@ -45,34 +49,39 @@ test "a result holding an array view is not a place of the inline array result" 
     var w = BodyLowering.new()
     for mode in [checked::Mode.ReadView, checked::Mode.Value] {
         let stored = checked::ValueType{ source: result, mode: mode }
-        let layout: ?Layout = w.types->layout(m, result, mode)
+        let layout: ?Layout = w.types->layout(m, mut log, result, mode)
         if layout == null {
             panic("expected a result home")
         }
         w.cells->push(Cell{ stored: stored, layout: layout, .. })
     }
-    testing::expect(!try w.holds_place(m, 0))
-    testing::expect(try w.holds_place(m, 1))
+    testing::expect(!try w->holds_place(m, 0))
+    testing::expect(try w->holds_place(m, 1))
 }
 
 test "a warm layout still demands the declaration for both shape and extent" {
+    var log = checked::ReadBatch.new()
     var m: checked::Module = callable_image()
     let array: checked::Type = add_callable_array(mut m, checked::TYPE_U32)
     var types = Types.new()
-    testing::expect(types->extent(m, array) != null)
+    testing::expect(types->extent(m, mut log, array) != null)
     m->observe_image()
-    m.begin_reads(0, checked::ImagePhase.Lower)
-    testing::expect(types->layout(m, array, checked::Mode.ReadView) != null)
-    testing::expect(types->layout(m, checked::Type.of_named(1), checked::Mode.Value) == null)
-    testing::expect(types->layout(m, checked::TYPE_U32, checked::Mode.Value) != null)
-    let log: checked::ImageReads = m.take_reads()
-    let rows: []checked::ImageRead = log.scopes[0].rows
+    log->begin_reads(m, 0, checked::ImagePhase.Lower)
+    testing::expect(types->layout(m, mut log, array, checked::Mode.ReadView) != null)
+    testing::expect(
+        types->layout(m, mut log, checked::Type.of_named(1), checked::Mode.Value) == null,
+    )
+    testing::expect(types->layout(m, mut log, checked::TYPE_U32, checked::Mode.Value) != null)
+    log->end_reads(m)
+    let taken: checked::ImageReads = m.take_reads()
+    let rows: []checked::ImageRead = taken.scopes[0].rows
     testing::expect(rows.len() == 2)
     testing::expect(!rows[0].function && rows[0].index == 0 && rows[0].count == 2)
     testing::expect(!rows[1].function && rows[1].index == 1 && rows[1].count == 1)
 }
 
 test "layout reads follow appended image rows and the plan's prefix index" {
+    var log = checked::ReadBatch.new()
     var m: checked::Module = callable_image()
     if m.image != null {
         m.image.prefix_types = 6
@@ -88,11 +97,11 @@ test "layout reads follow appended image rows and the plan's prefix index" {
         ..
     }
     m->add_type(row)
-    testing::expect(try p.niche(m, local) == Niche.NullPtr)
+    testing::expect(try p.niche(m, mut log, local) == Niche.NullPtr)
     m->observe_image()
-    m.begin_reads(0, checked::ImagePhase.Plan)
-    testing::expect(p.value_layout(m, prefix).error != null)
-    m.end_reads()
+    log->begin_reads(m, 0, checked::ImagePhase.Plan)
+    testing::expect(p.value_layout(m, mut log, prefix).error != null)
+    log->end_reads(m)
 
     m->add_prefix_type(checked::PrefixType{ slot: 2, row: row })
     row.pointee = null
@@ -102,15 +111,16 @@ test "layout reads follow appended image rows and the plan's prefix index" {
     let name: checked::Text = m->intern("*u8")
     m->set_type_identity(0, name)
     p->reset(m, PlanSettings{ .. })
-    m.begin_reads(1, checked::ImagePhase.Plan)
-    testing::expect(try p.value_layout(m, prefix) != null)
-    testing::expect(try p.niche(m, local) == Niche.NullPtr)
-    testing::expect(try p.niche(m, prefix) == Niche.None)
-    testing::expect((try p.type_row(m, 6)).identity == name)
-    let log: checked::ImageReads = m.take_reads()
-    let missing: []checked::ImageRead = log.scopes[0].rows
+    log->begin_reads(m, 1, checked::ImagePhase.Plan)
+    testing::expect(try p.value_layout(m, mut log, prefix) != null)
+    testing::expect(try p.niche(m, mut log, local) == Niche.NullPtr)
+    testing::expect(try p.niche(m, mut log, prefix) == Niche.None)
+    testing::expect((try p.type_row(m, mut log, 6)).identity == name)
+    log->end_reads(m)
+    let taken: checked::ImageReads = m.take_reads()
+    let missing: []checked::ImageRead = taken.scopes[0].rows
     testing::expect(missing.len() == 1 && missing[0].index == 5 && missing[0].count == 2)
-    let rows: []checked::ImageRead = log.scopes[1].rows
+    let rows: []checked::ImageRead = taken.scopes[1].rows
     testing::expect(rows.len() == 2)
     testing::expect(rows[0].index == 5 && rows[0].count == 2)
     testing::expect(rows[1].index == 6 && rows[1].count == 2)

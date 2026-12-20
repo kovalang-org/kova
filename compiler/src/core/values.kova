@@ -22,8 +22,8 @@ fn (w: mut BodyLowering)->adoptable(
         held = ty
     }
     if (
-        !plain_object(m, plan, held, layout)
-        && (snapshot || !try w.wide_record_optional(m, plan, ty, layout))
+        !plain_object(m, mut w.log, plan, held, layout)
+        && (snapshot || !try w->wide_record_optional(m, plan, ty, layout))
     ) {
         return false
     }
@@ -33,7 +33,7 @@ fn (w: mut BodyLowering)->adoptable(
 }
 
 // zig: values.zig:wideRecordOptional
-fn (w: BodyLowering).wide_record_optional(
+fn (w: mut BodyLowering)->wide_record_optional(
     m: checked::Module,
     plan: BodyPlan,
     ty: checked::ValueType,
@@ -47,8 +47,8 @@ fn (w: BodyLowering).wide_record_optional(
         _ => return false
     }
     let payload = checked::ValueType{ source: ty.source.item(), mode: ty.mode }
-    let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
-    let shape: ValueShape!PlanFault = w.types.plan.value_shape(m, payload)
+    let niche: Niche!PlanFault = w.types.plan.niche(m, mut w.log, payload)
+    let shape: ValueShape!PlanFault = w.types.plan.value_shape(m, mut w.log, payload)
     if niche.error != null || shape.error != null {
         return LowerFault.BadPlan
     }
@@ -59,7 +59,7 @@ fn (w: BodyLowering).wide_record_optional(
         ValueShape.Object, ValueShape.CopyView => {}
         _ => return false
     }
-    return layout.extent().size > INLINE_BYTES && !needs_drop(m, plan, ty)
+    return layout.extent().size > INLINE_BYTES && !needs_drop(m, mut w.log, plan, ty)
 }
 
 // What may take over a fresh home. Only a detached snapshot may also
@@ -191,22 +191,17 @@ pub fn (t: mut Types)->reset() {
     t.plan->reset_extents()
 }
 
-// The declaration of a named type, when the image has it: the package's
-// own rows, or an installed prefix row the image changed.
-pub fn declaration(m: checked::Module, ty: checked::Type) ?checked::TypeDecl {
-    return m.declaration(ty)
-}
-
 // The layout of a value of `ty` in `mode`, or null where this lowering
 // realises none.
 pub fn (t: mut Types)->layout(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     ty: checked::Type,
     requested: checked::Mode,
 ) ?Layout {
     let mode: checked::Mode = checked::ValueType{ source: ty, mode: requested }.canonical().mode
     if mode == checked::Mode.ReadPlace || mode == checked::Mode.WritePlace {
-        if t->layout(m, ty, checked::Mode.Value) == null {
+        if t->layout(m, mut log, ty, checked::Mode.Value) == null {
             return null
         }
         return Layout.Address{ stored: ty }
@@ -217,17 +212,17 @@ pub fn (t: mut Types)->layout(
         return Layout.Lane{ lane: Lane.Ptr }
     }
     if mode == checked::Mode.Callback {
-        let decl: ?checked::TypeDecl = declaration(m, ty)
+        let decl: ?checked::TypeDecl = log->declaration(m, ty)
         if decl != null && decl.func != null && !ty.is_optional() {
             return Layout.Callback
         }
         return null
     }
     if ty.is_optional() {
-        return t->optional_home(m, ty, mode)
+        return t->optional_home(m, mut log, ty, mode)
     }
     if ty.is_union() {
-        return t->tagged_layout(m, checked::ValueType{ source: ty, mode: mode })
+        return t->tagged_layout(m, mut log, checked::ValueType{ source: ty, mode: mode })
     }
     if ty == checked::ERR {
         return null
@@ -238,7 +233,7 @@ pub fn (t: mut Types)->layout(
     let view: bool = mode == checked::Mode.ReadView || mode == checked::Mode.WriteView
     let leaf: bool = mode == checked::Mode.ReadPlaceLeaf || mode == checked::Mode.WritePlaceLeaf
     if mode == checked::Mode.ItemRun {
-        let decl: ?checked::TypeDecl = declaration(m, ty)
+        let decl: ?checked::TypeDecl = log->declaration(m, ty)
         if decl == null || decl.slice == null {
             return null
         }
@@ -277,7 +272,7 @@ pub fn (t: mut Types)->layout(
         }
         return Layout.Lane{ lane: lane }
     }
-    let slot: ?checked::TypeSlot = m.type_slot(named)
+    let slot: ?checked::TypeSlot = log->type_slot(m, named)
     if slot == null {
         return null
     }
@@ -297,8 +292,8 @@ pub fn (t: mut Types)->layout(
         return null
     }
     // The extent demands the same row again. Record it without another lookup.
-    m.note_read(false, named)
-    let extent: ?Extent = t->resolve_extent(m, ty, named, slot.c_record != null)
+    log->note_read(false, named)
+    let extent: ?Extent = t->resolve_extent(m, mut log, ty, named, slot.c_record != null)
     if extent == null {
         return null
     }
@@ -336,19 +331,25 @@ pub struct Member {
 
 // zig: values.zig:field
 // Field `index` of the record `ty`, laid out in declaration order.
-pub fn (t: mut Types)->field(m: checked::Module, ty: checked::Type, index: u32) ?Member {
-    return t->aggregate_field(m, ty, null, index)
+pub fn (t: mut Types)->field(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ty: checked::Type,
+    index: u32,
+) ?Member {
+    return t->aggregate_field(m, mut log, ty, null, index)
 }
 
 // The field of a record or active enum arm. Its trailing bytes end at the
 // next field, or before the enum tag when this is the arm's last field.
 fn (t: mut Types)->aggregate_field(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     ty: checked::Type,
     arm: ?u32,
     index: u32,
 ) ?Member {
-    let decl: ?checked::TypeDecl = declaration(m, ty)
+    let decl: ?checked::TypeDecl = log->declaration(m, ty)
     if decl == null {
         return null
     }
@@ -368,17 +369,17 @@ fn (t: mut Types)->aggregate_field(
     if index >= fields.count {
         return null
     }
-    let bytes: ?Extent = t->extent(m, ty)
+    let bytes: ?Extent = t->extent(m, mut log, ty)
     if bytes == null {
         return null
     }
-    let offset: u32!PlanFault = t.plan.member_offset(m, ty, arm, index)
+    let offset: u32!PlanFault = t.plan.member_offset(m, mut log, ty, arm, index)
     if offset.error != null {
         return null
     }
     var end: u32 = bytes.size
     if index + 1 < fields.count {
-        let next: u32!PlanFault = t.plan.member_offset(m, ty, arm, index + 1)
+        let next: u32!PlanFault = t.plan.member_offset(m, mut log, ty, arm, index + 1)
         if next.error != null {
             return null
         }
@@ -417,9 +418,9 @@ pub fn field_wise(m: checked::Module, decl: checked::TypeDecl) bool {
 
 // zig: values.zig:cRecord
 // Planning checks the imported size and alignment against the target limits.
-fn (t: Types).c_record(m: checked::Module, ty: checked::Type) ?Extent {
+fn (t: Types).c_record(m: checked::Module, log: mut checked::ReadBatch, ty: checked::Type) ?Extent {
     let value = checked::ValueType{ source: ty, mode: checked::Mode.Value }
-    let home: ?ValueLayout!PlanFault = t.plan.value_layout(m, value)
+    let home: ?ValueLayout!PlanFault = t.plan.value_layout(m, mut log, value)
     if home.error != null || home == null {
         return null
     }
@@ -431,28 +432,33 @@ fn (t: Types).c_record(m: checked::Module, ty: checked::Type) ?Extent {
 
 // zig: values.zig:namedLayout
 // The realised core extent of an object this lowering supports.
-pub fn (t: mut Types)->extent(m: checked::Module, ty: checked::Type) ?Extent {
+pub fn (t: mut Types)->extent(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ty: checked::Type,
+) ?Extent {
     let named: ?u32 = ty.named_index()
     if named == null {
         return null
     }
-    let slot: ?checked::TypeSlot = m.type_slot(named)
+    let slot: ?checked::TypeSlot = log->type_slot(m, named)
     if slot == null {
         return null
     }
-    return t->resolve_extent(m, ty, named, slot.c_record != null)
+    return t->resolve_extent(m, mut log, ty, named, slot.c_record != null)
 }
 
 fn (t: mut Types)->resolve_extent(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     ty: checked::Type,
     named: u32,
     foreign: bool,
 ) ?Extent {
     if foreign {
-        return t.c_record(m, ty)
+        return t.c_record(m, mut log, ty)
     }
-    t.plan->realize(m, named)
+    t.plan->realize(m, mut log, named)
     let known: ?Realized = t.plan.extents.known.get(named)
     if known == null {
         return null

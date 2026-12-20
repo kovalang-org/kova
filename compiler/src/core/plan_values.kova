@@ -18,6 +18,7 @@ fn stored_of(ty: checked::ValueType, l: ValueLayout) checked::Type {
 // each wrapper's arms.
 fn (p: Plan).same_repr(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     a: checked::ValueType,
     b: checked::ValueType,
 ) bool!PlanFault {
@@ -27,20 +28,24 @@ fn (p: Plan).same_repr(
     if a.source.is_optional() && b.source.is_optional() {
         let x = checked::ValueType{ source: a.source.item(), mode: a.mode }
         let y = checked::ValueType{ source: b.source.item(), mode: b.mode }
-        return try p.niche(m, x) == try p.niche(m, y) && try p.same_repr(m, x, y)
+        return (
+            try p.niche(m, mut log, x) == try p.niche(m, mut log, y)
+            && try p.same_repr(m, mut log, x, y)
+        )
     }
     if a.source.is_union() && b.source.is_union() {
         return (
             try p.same_repr(
                 m,
+                mut log,
                 checked::ValueType{ source: a.source.union_value(), mode: a.mode },
                 checked::ValueType{ source: b.source.union_value(), mode: b.mode },
             )
             && a.source.union_error() == b.source.union_error()
         )
     }
-    let x: ?ValueLayout = try p.value_layout(m, a)
-    let y: ?ValueLayout = try p.value_layout(m, b)
+    let x: ?ValueLayout = try p.value_layout(m, mut log, a)
+    let y: ?ValueLayout = try p.value_layout(m, mut log, b)
     if x == null || y == null {
         return x == null && y == null
     }
@@ -53,23 +58,28 @@ fn (p: Plan).same_repr(
     // An array and a record of one extent are held alike only when both
     // are the one or the other.
     if x.is_home() && a.source != b.source {
-        return try p.is_array(m, a.source) == try p.is_array(m, b.source)
+        return try p.is_array(m, mut log, a.source) == try p.is_array(m, mut log, b.source)
     }
     return true
 }
 
-fn (p: Plan).is_array(m: checked::Module, t: checked::Type) bool!PlanFault {
+fn (p: Plan).is_array(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    t: checked::Type,
+) bool!PlanFault {
     let named: ?u32 = t.named_index()
     if named == null || t.is_optional() || t.is_union() {
         return false
     }
-    return (try p.type_row(m, named)).array != null
+    return (try p.type_row(m, mut log, named)).array != null
 }
 
 // An optional's or a result's object whose leaves differ from `dest`'s in
 // view-ness only: installing it converts it as a read does.
 fn (p: Plan).wrapper_of_other_leaves(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     dest: checked::ValueType,
     src: checked::ValueType,
 ) bool!PlanFault {
@@ -79,17 +89,21 @@ fn (p: Plan).wrapper_of_other_leaves(
     if dest.source != src.source {
         return false
     }
-    let l: ?ValueLayout = try p.value_layout(m, src)
+    let l: ?ValueLayout = try p.value_layout(m, mut log, src)
     if l == null || !l.is_home() {
         return false
     }
-    return !try p.same_repr(m, dest, src)
+    return !try p.same_repr(m, mut log, dest, src)
 }
 
 // The bytes a value can be copied from: its own home's, or those of the
 // storage it addresses.
-fn (p: Plan).copy_extent(m: checked::Module, ty: checked::ValueType) ?checked::Layout!PlanFault {
-    let l: ?ValueLayout = try p.value_layout(m, ty)
+fn (p: Plan).copy_extent(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ty: checked::ValueType,
+) ?checked::Layout!PlanFault {
+    let l: ?ValueLayout = try p.value_layout(m, mut log, ty)
     if l == null {
         return null
     }
@@ -98,6 +112,7 @@ fn (p: Plan).copy_extent(m: checked::Module, ty: checked::ValueType) ?checked::L
         ValueLayout.Address => {
             let stored: ?ValueLayout = try p.value_layout(
                 m,
+                mut log,
                 checked::ValueType{ source: ty.source, .. },
             )
             if stored == null {
@@ -113,22 +128,23 @@ fn (p: Plan).copy_extent(m: checked::Module, ty: checked::ValueType) ?checked::L
 // translation's `install` takes it.
 fn (p: Plan).installs(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     dest: checked::ValueType,
     src: checked::ValueType,
 ) bool!PlanFault {
     if dest.source != src.source {
         return false
     }
-    let l: ?ValueLayout = try p.value_layout(m, dest)
+    let l: ?ValueLayout = try p.value_layout(m, mut log, dest)
     if l == null {
         return false
     }
-    let from: ?ValueLayout = try p.value_layout(m, src)
+    let from: ?ValueLayout = try p.value_layout(m, mut log, src)
     if l == ValueLayout.Address {
         return from != null && from == ValueLayout.Address
     }
     if l == ValueLayout.NullableAddress && from != null && from.is_home() {
-        return try p.wrapper_of_other_leaves(m, dest, src)
+        return try p.wrapper_of_other_leaves(m, mut log, dest, src)
     }
     if !l.is_home() {
         return true
@@ -136,21 +152,26 @@ fn (p: Plan).installs(
     if dest.source.is_optional() && from != null && from == ValueLayout.NullableAddress {
         return try p.installs(
             m,
+            mut log,
             checked::ValueType{ source: dest.source.item(), mode: dest.mode },
             checked::ValueType{ source: src.source.item(), mode: src.mode },
         )
     }
-    if try p.wrapper_of_other_leaves(m, dest, src) {
+    if try p.wrapper_of_other_leaves(m, mut log, dest, src) {
         return true
     }
-    let bytes: ?checked::Layout = try p.copy_extent(m, src)
+    let bytes: ?checked::Layout = try p.copy_extent(m, mut log, src)
     let extent: checked::Layout = l.extent()
     return bytes != null && bytes.size == extent.size && bytes.align == extent.align
 }
 
 // Whether `ty` is a primitive as the checker has it: a number, a `bool`,
 // a vector or a function, or an optional or an array of one.
-fn (p: Plan).primitive(m: checked::Module, ty: checked::Type) bool!PlanFault {
+fn (p: Plan).primitive(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ty: checked::Type,
+) bool!PlanFault {
     let b: checked::Type = ty.base()
     if b.is_union() || b == checked::STRING {
         return false
@@ -159,16 +180,17 @@ fn (p: Plan).primitive(m: checked::Module, ty: checked::Type) bool!PlanFault {
     if named == null {
         return true
     }
-    return (try p.type_row(m, named)).primitive
+    return (try p.type_row(m, mut log, named)).primitive
 }
 
 // The stored value a place read takes its value from at its turn; null
 // for a value that is no place.
 fn (p: Plan).stored_at_turn(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     ty: checked::ValueType,
 ) ?checked::ValueType!PlanFault {
-    let place: ?ValueLayout = try p.value_layout(m, ty)
+    let place: ?ValueLayout = try p.value_layout(m, mut log, ty)
     if place == null || place != ValueLayout.Address {
         return null
     }
@@ -177,12 +199,16 @@ fn (p: Plan).stored_at_turn(
 
 // The type of an operand read at its turn: a lane or an object read
 // through a place is the stored value.
-fn (p: Plan).type_at_turn(m: checked::Module, ty: checked::ValueType) checked::ValueType!PlanFault {
-    let stored: ?checked::ValueType = try p.stored_at_turn(m, ty)
+fn (p: Plan).type_at_turn(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ty: checked::ValueType,
+) checked::ValueType!PlanFault {
+    let stored: ?checked::ValueType = try p.stored_at_turn(m, mut log, ty)
     if stored == null {
         return ty
     }
-    let l: ?ValueLayout = try p.value_layout(m, stored)
+    let l: ?ValueLayout = try p.value_layout(m, mut log, stored)
     if l == null {
         return ty
     }
@@ -194,11 +220,15 @@ fn (p: Plan).type_at_turn(m: checked::Module, ty: checked::ValueType) checked::V
 
 // The lane an entry passes a value in: a scalar's, or a function's
 // address; null for anything else.
-fn (p: Plan).entry_lane(m: checked::Module, ty: checked::ValueType) ?Lane!PlanFault {
+fn (p: Plan).entry_lane(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ty: checked::ValueType,
+) ?Lane!PlanFault {
     if ty.source.is_optional() || ty.source.is_union() {
         return null
     }
-    let l: ?ValueLayout = try p.value_layout(m, ty)
+    let l: ?ValueLayout = try p.value_layout(m, mut log, ty)
     if l == null {
         return null
     }
@@ -210,48 +240,57 @@ fn (p: Plan).entry_lane(m: checked::Module, ty: checked::ValueType) ?Lane!PlanFa
         return lane
     }
     let named: ?u32 = ty.source.named_index()
-    if named != null && (try p.type_row(m, named)).func != null {
+    if named != null && (try p.type_row(m, mut log, named)).func != null {
         return lane
     }
     return null
 }
 
 // The lane of an operand read at its turn.
-fn (p: Plan).lane_at_turn(m: checked::Module, ty: checked::ValueType) ?Lane!PlanFault {
-    let stored: ?checked::ValueType = try p.stored_at_turn(m, ty)
+fn (p: Plan).lane_at_turn(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ty: checked::ValueType,
+) ?Lane!PlanFault {
+    let stored: ?checked::ValueType = try p.stored_at_turn(m, mut log, ty)
     if stored != null {
-        return try p.entry_lane(m, stored)
+        return try p.entry_lane(m, mut log, stored)
     }
-    return try p.entry_lane(m, ty)
+    return try p.entry_lane(m, mut log, ty)
 }
 
 // Whether `ty` is an interface value: its data's address and its table.
-fn (p: Plan).interface_pair(m: checked::Module, ty: checked::ValueType) bool!PlanFault {
+fn (p: Plan).interface_pair(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ty: checked::ValueType,
+) bool!PlanFault {
     let named: ?u32 = ty.source.named_index()
     if named == null || ty.source.is_optional() || ty.source.is_union() {
         return false
     }
-    return (try p.type_row(m, named)).interface_ != null
+    return (try p.type_row(m, mut log, named)).interface_ != null
 }
 
 // An interface formal takes the pair's address, or a pair of its own:
 // a writable formal needs a writable pair.
 fn (p: Plan).interface_argument_covered(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     dest: checked::ValueType,
     src: checked::ValueType,
 ) bool!PlanFault {
     if dest.source != src.source {
         return false
     }
-    let given: ?ValueLayout = try p.value_layout(m, src)
+    let given: ?ValueLayout = try p.value_layout(m, mut log, src)
     if given == null {
         return false
     }
     match given {
         ValueLayout.Address => return true
         ValueLayout.Home => {
-            let formal: ?ValueLayout = try p.value_layout(m, dest)
+            let formal: ?ValueLayout = try p.value_layout(m, mut log, dest)
             return (
                 formal != ValueLayout.Address
                 || src.mode == checked::Mode.WriteView
@@ -269,6 +308,7 @@ fn (p: Plan).interface_argument_covered(
 // operand.
 fn (p: Plan).copied_argument_type(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     row: checked::Boundary,
     dest: checked::ValueType,
 ) ?checked::ValueType!PlanFault {
@@ -282,14 +322,14 @@ fn (p: Plan).copied_argument_type(
         return null
     }
     let stored = checked::ValueType{ source: dest.source, .. }
-    if !try p.primitive(m, stored.source) {
+    if !try p.primitive(m, mut log, stored.source) {
         return null
     }
-    let object: ?ValueLayout = try p.value_layout(m, stored)
+    let object: ?ValueLayout = try p.value_layout(m, mut log, stored)
     if object == null || !object.is_home() {
         return null
     }
-    if try p.same_repr(m, dest, stored) {
+    if try p.same_repr(m, mut log, dest, stored) {
         return null
     }
     return stored
@@ -299,6 +339,7 @@ fn (p: Plan).copied_argument_type(
 // read-only argument may borrow.
 fn (p: Plan).argument_owner_home(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     facts: checked::Facts,
     row: checked::Boundary,
     dest: checked::ValueType,
@@ -332,7 +373,7 @@ fn (p: Plan).argument_owner_home(
         return null
     }
     let input = checked::ValueType{ source: v.source, mode: v.mode }
-    let formal: ?ValueLayout = try p.value_layout(m, dest)
+    let formal: ?ValueLayout = try p.value_layout(m, mut log, dest)
     if formal == null {
         return null
     }
@@ -345,7 +386,7 @@ fn (p: Plan).argument_owner_home(
     if (
         dest.mode != checked::Mode.ReadPlaceLeaf
         || input.mode != checked::Mode.Value
-        || !try p.wrapper_of_other_leaves(m, dest, input)
+        || !try p.wrapper_of_other_leaves(m, mut log, dest, input)
     ) {
         return null
     }
@@ -390,19 +431,20 @@ fn materializes_argument(
 // Whether a copy of a `src` can be made for an addressed `dest`.
 fn (p: Plan).materializes(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     dest: checked::ValueType,
     src: checked::ValueType,
 ) bool!PlanFault {
-    let l: ?ValueLayout = try p.value_layout(m, dest)
+    let l: ?ValueLayout = try p.value_layout(m, mut log, dest)
     if l == null {
         return false
     }
     match l {
         ValueLayout.Address => {
-            return try p.installs(m, checked::ValueType{ source: dest.source, .. }, src)
+            return try p.installs(m, mut log, checked::ValueType{ source: dest.source, .. }, src)
         }
         ValueLayout.NullableAddress => {
-            let given: ?ValueLayout = try p.value_layout(m, src)
+            let given: ?ValueLayout = try p.value_layout(m, mut log, src)
             return (
                 given != null
                 && given.is_home()
@@ -416,8 +458,12 @@ fn (p: Plan).materializes(
 
 // Whether a value of `ty` is the address of a value stored elsewhere: a
 // place, a leaf place, or a view of a record that isn't copied.
-fn (p: Plan).address_shape(m: checked::Module, ty: checked::ValueType) bool!PlanFault {
-    match try p.value_shape(m, ty) {
+fn (p: Plan).address_shape(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ty: checked::ValueType,
+) bool!PlanFault {
+    match try p.value_shape(m, mut log, ty) {
         ValueShape.Address => return true
         _ => return false
     }
@@ -428,30 +474,33 @@ fn (p: Plan).address_shape(m: checked::Module, ty: checked::ValueType) bool!Plan
 // zig: values.zig:outputNeedsBacking
 fn (p: Plan).output_needs_backing(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     input: checked::ValueType,
     dest: checked::ValueType,
 ) bool!PlanFault {
-    if try p.address_shape(m, dest) {
-        return !try p.address_shape(m, input) || input.source != dest.source
+    if try p.address_shape(m, mut log, dest) {
+        return !try p.address_shape(m, mut log, input) || input.source != dest.source
     }
     if dest.source.is_optional() {
         var from: checked::ValueType = input
-        if input.source.is_optional() && !try p.address_shape(m, input) {
+        if input.source.is_optional() && !try p.address_shape(m, mut log, input) {
             from = checked::ValueType{ source: input.source.item(), mode: input.mode }
         }
         return try p.output_needs_backing(
             m,
+            mut log,
             from,
             checked::ValueType{ source: dest.source.item(), mode: dest.mode },
         )
     }
-    if dest.source.is_union() && !try p.address_shape(m, dest) {
+    if dest.source.is_union() && !try p.address_shape(m, mut log, dest) {
         var from: checked::ValueType = input
-        if input.source.is_union() && !try p.address_shape(m, input) {
+        if input.source.is_union() && !try p.address_shape(m, mut log, input) {
             from = checked::ValueType{ source: input.source.union_value(), mode: input.mode }
         }
         return try p.output_needs_backing(
             m,
+            mut log,
             from,
             checked::ValueType{ source: dest.source.union_value(), mode: dest.mode },
         )
@@ -463,6 +512,7 @@ fn (p: Plan).output_needs_backing(
 // optional's or a success's injection to a read that has one.
 fn (p: Plan).backing_output(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     facts: checked::Facts,
     id: checked::OccId,
     dest: checked::ValueType,
@@ -479,13 +529,14 @@ fn (p: Plan).backing_output(
         // Even a wrapper of the right layout may adapt its payload.
         let conversion: ?checked::Boundary = boundary_at(rows, facts, id, 0)
         if conversion != null {
-            let optional: bool = dest.source.is_optional() && !try p.address_shape(m, dest)
-            let result: bool = dest.source.is_union() && !try p.address_shape(m, dest)
+            let optional: bool = dest.source.is_optional() && !try p.address_shape(m, mut log, dest)
+            let result: bool = dest.source.is_union() && !try p.address_shape(m, mut log, dest)
             match conversion.adjustment {
                 checked::Adjustment.InjectOptional => {
                     if optional {
                         return try p.backing_output(
                             m,
+                            mut log,
                             facts,
                             conversion.input,
                             checked::ValueType{ source: dest.source.item(), mode: dest.mode },
@@ -498,6 +549,7 @@ fn (p: Plan).backing_output(
                     if result {
                         return try p.backing_output(
                             m,
+                            mut log,
                             facts,
                             conversion.input,
                             checked::ValueType{
@@ -518,14 +570,14 @@ fn (p: Plan).backing_output(
             }
         }
     }
-    if !try p.output_needs_backing(m, given, dest) {
+    if !try p.output_needs_backing(m, mut log, given, dest) {
         return true
     }
-    let addressed: bool = try p.address_shape(m, dest) || dest.source.is_optional()
+    let addressed: bool = try p.address_shape(m, mut log, dest) || dest.source.is_optional()
     if !addressed || given.source != dest.source || !borrow {
         return false
     }
-    return try p.place_read(m, facts, id, route)
+    return try p.place_read(m, mut log, facts, id, route)
 }
 
 // What a place read is for: a projection or an argument's backing, or an
@@ -541,6 +593,7 @@ enum ReadRoute implements std::Equality {
 // the projection's typed base.
 fn (p: Plan).place_read(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     facts: checked::Facts,
     id: checked::OccId,
     route: ReadRoute,
@@ -554,6 +607,7 @@ fn (p: Plan).place_read(
         }
         let l: ?ValueLayout = try p.value_layout(
             m,
+            mut log,
             checked::ValueType{ source: input.source, mode: input.mode },
         )
         if l == null {
@@ -568,10 +622,10 @@ fn (p: Plan).place_read(
         let place: checked::Place = rows.place(facts, input.place)
         match place {
             checked::Place.Binding => {
-                return try p.holds_place(m, binding_storage(rows, facts, place.binding))
+                return try p.holds_place(m, mut log, binding_storage(rows, facts, place.binding))
             }
             checked::Place.Selection => {
-                return try p.holds_place(m, binding_storage(rows, facts, place.binding))
+                return try p.holds_place(m, mut log, binding_storage(rows, facts, place.binding))
             }
             checked::Place.Synthetic => return false
             checked::Place.Projected => {
@@ -593,7 +647,7 @@ fn (p: Plan).place_read(
                     return false
                 }
                 let base_type = checked::ValueType{ source: base.source, mode: base.mode }
-                let held: ?ValueLayout = try p.value_layout(m, base_type)
+                let held: ?ValueLayout = try p.value_layout(m, mut log, base_type)
                 if held == null {
                     return false
                 }
@@ -618,7 +672,7 @@ fn (p: Plan).place_read(
                 }
                 match projection.step {
                     checked::Step.Item => {
-                        let run: ?RunLayout = try p.run_layout(m, base_type)
+                        let run: ?RunLayout = try p.run_layout(m, mut log, base_type)
                         if run != null && run.inline_count == null && run.stride != null {
                             return true
                         }
@@ -664,13 +718,17 @@ fn binding_storage(
 // Whether the cell holds its type's stored bytes or their address.
 // zig: values.zig:holdsPlace
 // zig: values.zig:holdsPlace
-fn (p: Plan).holds_place(m: checked::Module, stored: checked::ValueType) bool!PlanFault {
-    let l: ?ValueLayout = try p.value_layout(m, stored)
+fn (p: Plan).holds_place(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    stored: checked::ValueType,
+) bool!PlanFault {
+    let l: ?ValueLayout = try p.value_layout(m, mut log, stored)
     if l == null {
         return false
     }
     return (
         l == ValueLayout.Address
-        || try p.same_repr(m, stored, checked::ValueType{ source: stored.source, .. })
+        || try p.same_repr(m, mut log, stored, checked::ValueType{ source: stored.source, .. })
     )
 }

@@ -186,9 +186,10 @@ pub fn (p: mut Plan)->plan_cleanups(
     settings: PlanSettings,
     types: []checked::ValueType,
 ) !PlanFault {
+    var log = checked::ReadBatch.new()
     p->reset(m, settings)
     for ty in types {
-        if !try p->require_drop(m, ty) {
+        if !try p->require_drop(m, mut log, ty) {
             return p.bad()
         }
     }
@@ -196,8 +197,12 @@ pub fn (p: mut Plan)->plan_cleanups(
 
 // A use site's cleanup of `ty`: planned, with every job it reaches; false
 // where one of them has no recipe. A value that owns nothing needs none.
-fn (p: mut Plan)->require_drop(m: checked::Module, ty: checked::ValueType) bool!PlanFault {
-    let entry: ?u32 = try p->intern_drop(m, ty)
+fn (p: mut Plan)->require_drop(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ty: checked::ValueType,
+) bool!PlanFault {
+    let entry: ?u32 = try p->intern_drop(m, mut log, ty)
     if entry == null {
         return true
     }
@@ -205,7 +210,7 @@ fn (p: mut Plan)->require_drop(m: checked::Module, ty: checked::ValueType) bool!
     p.cleanup.search += 1
     let admitted: bool = p->valid_drop(entry)
     if !admitted {
-        try p->discover_drop(m, ty)
+        try p->discover_drop(m, mut log, ty)
     }
     return admitted
 }
@@ -237,8 +242,12 @@ fn (p: mut Plan)->valid_drop(key: u32) bool {
 
 // The job of `ty`, interning it and every job it reaches; null where it
 // owns nothing.
-fn (p: mut Plan)->intern_drop(m: checked::Module, ty: checked::ValueType) ?u32!PlanFault {
-    if !try p.needs_drop(m, ty) {
+fn (p: mut Plan)->intern_drop(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ty: checked::ValueType,
+) ?u32!PlanFault {
+    if !try p.needs_drop(m, mut log, ty) {
         return null
     }
     let known: ?u32 = p.cleanup.full.get(drop_key(ty))
@@ -246,20 +255,20 @@ fn (p: mut Plan)->intern_drop(m: checked::Module, ty: checked::ValueType) ?u32!P
         return known
     }
     let base: usize = p.cleanup.open.len()
-    let key: u32 = try p->open_job(m, ty)
+    let key: u32 = try p->open_job(m, mut log, ty)
     for p.cleanup.open.len() > base {
         let top: usize = p.cleanup.open.len() - 1
         let frame: InternFrame = p.cleanup.open[top]
         let job: DropJob = p.cleanup.jobs[usize(frame.key)]
         if frame.next == job.parts.count {
-            try p->close_job(m, frame.key)
+            try p->close_job(m, mut log, frame.key)
             p.cleanup.open->keep_first(top)
             continue
         }
         p.cleanup.open[top].next = frame.next + 1
         let at = usize(job.parts.start + frame.next)
         let part: DropPart = p.cleanup.parts[at]
-        if !try p.needs_drop(m, part.ty) {
+        if !try p.needs_drop(m, mut log, part.ty) {
             continue
         }
         let child: ?u32 = p.cleanup.full.get(drop_key(part.ty))
@@ -267,24 +276,28 @@ fn (p: mut Plan)->intern_drop(m: checked::Module, ty: checked::ValueType) ?u32!P
             p.cleanup.parts[at].child = child
             continue
         }
-        p.cleanup.parts[at].child = try p->open_job(m, part.ty)
+        p.cleanup.parts[at].child = try p->open_job(m, mut log, part.ty)
     }
     return key
 }
 
 // Reserve `ty`'s job and step, and lay out the parts its recipe interns,
 // before any of them: a box or a `List` of itself leads back here.
-fn (p: mut Plan)->open_job(m: checked::Module, ty: checked::ValueType) u32!PlanFault {
+fn (p: mut Plan)->open_job(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ty: checked::ValueType,
+) u32!PlanFault {
     if p.cleanup.steps.len() == 0 {
-        try p->add_step(m, "release", null, DropStepBody.Release)
-        try p->add_step(m, "leave_std", null, DropStepBody.LeaveStd)
+        try p->add_step(m, mut log, "release", null, DropStepBody.Release)
+        try p->add_step(m, mut log, "leave_std", null, DropStepBody.LeaveStd)
     }
     let key = u32(p.cleanup.jobs.len())
     p.cleanup.full->put(drop_key(ty), key)
-    let step: u32 = try p->add_step(m, "drop", ty, DropStepBody.Drop{ key: key })
+    let step: u32 = try p->add_step(m, mut log, "drop", ty, DropStepBody.Drop{ key: key })
     p.cleanup.jobs->push(DropJob{ ty: ty, step: step, .. })
     let start = u32(p.cleanup.parts.len())
-    let form: DropForm = try p->drop_recipe(m, ty, key)
+    let form: DropForm = try p->drop_recipe(m, mut log, ty, key)
     p.cleanup.jobs[usize(key)].form = form
     p.cleanup.jobs[usize(key)].parts = Run<DropPart>{
         start: start,
@@ -296,11 +309,12 @@ fn (p: mut Plan)->open_job(m: checked::Module, ty: checked::ValueType) u32!PlanF
 
 // Every part of `key` is interned: a job whose work only reads its boxes
 // gets the step that frees the box holding it.
-fn (p: mut Plan)->close_job(m: checked::Module, key: u32) !PlanFault {
+fn (p: mut Plan)->close_job(m: checked::Module, log: mut checked::ReadBatch, key: u32) !PlanFault {
     let ty: checked::ValueType = p.cleanup.jobs[usize(key)].ty
     if p.cleanup.detaches(key) {
         p.cleanup.jobs[usize(key)].boxed = try p->add_step(
             m,
+            mut log,
             "boxed",
             ty,
             DropStepBody.Boxed{ key: key },
@@ -325,22 +339,28 @@ pub fn (b: DropBook).detaches(key: u32) bool {
 
 fn (p: mut Plan)->add_step(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     role: String,
     ty: ?checked::ValueType,
     body: DropStepBody,
 ) u32!PlanFault {
     let at = u32(p.cleanup.steps.len())
-    p.cleanup.steps->push(DropStep{ name: try p.drop_name(m, role, ty), body: body })
+    p.cleanup.steps->push(DropStep{ name: try p.drop_name(m, mut log, role, ty), body: body })
     return at
 }
 
 // A step's spelling: its role, then the mode and spelling of its type.
-fn (p: Plan).drop_name(m: checked::Module, role: String, ty: ?checked::ValueType) String!PlanFault {
+fn (p: Plan).drop_name(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    role: String,
+    ty: ?checked::ValueType,
+) String!PlanFault {
     if ty == null {
         return role.clone()
     }
     var out: String = "${role}.${mode_name(ty.mode)}."
-    try p.spell_type(m, mut out, ty.source)
+    try p.spell_type(m, mut log, mut out, ty.source)
     return out
 }
 
@@ -349,10 +369,11 @@ fn (p: Plan).drop_name(m: checked::Module, role: String, ty: ?checked::ValueType
 // keeping the parts before it, which were interned before the gap showed.
 fn (p: mut Plan)->drop_recipe(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     ty: checked::ValueType,
     key: u32,
 ) DropForm!PlanFault {
-    if try p.value_layout(m, ty) == null {
+    if try p.value_layout(m, mut log, ty) == null {
         return DropForm.Gap
     }
     if ty.source.is_optional() && !place_mode(ty.mode) {
@@ -373,7 +394,7 @@ fn (p: mut Plan)->drop_recipe(
     }
     if ty.source == checked::STRING {
         if ty.mode == checked::Mode.ItemRun {
-            return try p->drop_run(m, ty)
+            return try p->drop_run(m, mut log, ty)
         }
         return DropForm.Text
     }
@@ -381,16 +402,16 @@ fn (p: mut Plan)->drop_recipe(
     if named == null {
         return DropForm.Gap
     }
-    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
     if ty.mode != checked::Mode.ItemRun && !object_decl(decl) {
         return DropForm.Gap
     }
     if ty.mode == checked::Mode.ItemRun || decl.array != null {
-        return try p->drop_run(m, ty)
+        return try p->drop_run(m, mut log, ty)
     }
-    let list: ?ListShape = try p.list_shape(m, ty.source)
+    let list: ?ListShape = try p.list_shape(m, mut log, ty.source)
     if list != null {
-        if try p.value_layout(m, list.item) == null {
+        if try p.value_layout(m, mut log, list.item) == null {
             return DropForm.Gap
         }
         p->drop_part(DropPart{ ty: list.item, .. })
@@ -403,14 +424,14 @@ fn (p: mut Plan)->drop_recipe(
                 return p.bad()
             }
             let storage: checked::Field = m.field_run(decl.fields)[usize(index)]
-            let entries: ?ListShape = try p.list_shape(m, storage.type)
+            let entries: ?ListShape = try p.list_shape(m, mut log, storage.type)
             if entries == null {
                 return p.bad()
             }
-            if try p.value_layout(m, entries.item) == null {
+            if try p.value_layout(m, mut log, entries.item) == null {
                 return DropForm.Gap
             }
-            if !try p->drop_fields(m, decl.fields, null, index) {
+            if !try p->drop_fields(m, mut log, decl.fields, null, index) {
                 return DropForm.Gap
             }
             p->drop_part(DropPart{ ty: entries.item, .. })
@@ -421,18 +442,22 @@ fn (p: mut Plan)->drop_recipe(
             if index == null {
                 return p.bad()
             }
-            let slots: ?ListShape = try p.list_shape(m, m.field_run(decl.fields)[usize(index)].type)
+            let slots: ?ListShape = try p.list_shape(
+                m,
+                mut log,
+                m.field_run(decl.fields)[usize(index)].type,
+            )
             if slots == null {
                 return p.bad()
             }
-            if try p.value_layout(m, slots.item) == null {
+            if try p.value_layout(m, mut log, slots.item) == null {
                 return DropForm.Gap
             }
             let slot_index: ?u32 = slots.item.source.named_index()
             if slot_index == null {
                 return p.bad()
             }
-            let slot: checked::TypeDecl = try p.type_row(m, slot_index)
+            let slot: checked::TypeDecl = try p.type_row(m, mut log, slot_index)
             let value: ?u32 = field_named(m, slot, "value")
             if value == null {
                 return p.bad()
@@ -458,7 +483,7 @@ fn (p: mut Plan)->drop_recipe(
         var arms = List<Run<DropPart>>.new()
         for k, arm in m.variant_run(variants) {
             let start = u32(p.cleanup.parts.len())
-            if !try p->drop_fields(m, arm.fields, u32(k), null) {
+            if !try p->drop_fields(m, mut log, arm.fields, u32(k), null) {
                 return DropForm.Gap
             }
             arms->push(Run<DropPart>{ start: start, count: u32(p.cleanup.parts.len()) - start })
@@ -471,7 +496,7 @@ fn (p: mut Plan)->drop_recipe(
         }
         return DropForm.Variants
     }
-    if !try p->drop_fields(m, decl.fields, null, null) {
+    if !try p->drop_fields(m, mut log, decl.fields, null, null) {
         return DropForm.Gap
     }
     return DropForm.Record
@@ -479,8 +504,12 @@ fn (p: mut Plan)->drop_recipe(
 
 // An array's or an item run's items: each item's job, unless the run is
 // empty.
-fn (p: mut Plan)->drop_run(m: checked::Module, ty: checked::ValueType) DropForm!PlanFault {
-    let run: ?RunLayout = try p.run_layout(m, ty)
+fn (p: mut Plan)->drop_run(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ty: checked::ValueType,
+) DropForm!PlanFault {
+    let run: ?RunLayout = try p.run_layout(m, mut log, ty)
     if run == null {
         return DropForm.Gap
     }
@@ -489,7 +518,7 @@ fn (p: mut Plan)->drop_run(m: checked::Module, ty: checked::ValueType) DropForm!
     if run.inline_count == 0 {
         return DropForm.Empty
     }
-    if run.stride == null || !try p.needs_drop(m, run.item) {
+    if run.stride == null || !try p.needs_drop(m, mut log, run.item) {
         return DropForm.Gap
     }
     p->drop_part(DropPart{ ty: run.item, .. })
@@ -500,6 +529,7 @@ fn (p: mut Plan)->drop_run(m: checked::Module, ty: checked::ValueType) DropForm!
 // `skip`; false where a box holds a value with no layout.
 fn (p: mut Plan)->drop_fields(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     fields: checked::Run<checked::Field>,
     arm: ?u32,
     skip: ?u32,
@@ -510,10 +540,10 @@ fn (p: mut Plan)->drop_fields(
         }
         let ty = checked::ValueType{ source: f.type, .. }
         let boxed: bool = f.indirect_ && f.c_at == null
-        if boxed && try p.value_layout(m, ty) == null {
+        if boxed && try p.value_layout(m, mut log, ty) == null {
             return false
         }
-        if boxed || try p.needs_drop(m, ty) {
+        if boxed || try p.needs_drop(m, mut log, ty) {
             p->drop_part(DropPart{ ty: ty, arm: arm, field: u32(k), boxed: boxed, .. })
         }
     }
@@ -542,7 +572,11 @@ fn place_mode(mode: checked::Mode) bool {
 }
 
 // Whether a value of `ty` owns something its holder cleans up.
-fn (p: Plan).needs_drop(m: checked::Module, ty: checked::ValueType) bool!PlanFault {
+fn (p: Plan).needs_drop(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ty: checked::ValueType,
+) bool!PlanFault {
     let mode: checked::Mode = ty.mode
     let source: checked::Type = ty.source
     if mode == checked::Mode.WritePlaceSuccess && !source.is_union() {
@@ -557,11 +591,12 @@ fn (p: Plan).needs_drop(m: checked::Module, ty: checked::ValueType) bool!PlanFau
         at = checked::ValueType{ source: at.source.item(), mode: mode }
     }
     if at.source.is_union() {
-        if try p.needs_drop(m, checked::ValueType{ source: at.source.union_error(), .. }) {
+        if try p.needs_drop(m, mut log, checked::ValueType{ source: at.source.union_error(), .. }) {
             return true
         }
         return try p.needs_drop(
             m,
+            mut log,
             checked::ValueType{ source: at.source.union_value(), mode: mode },
         )
     }
@@ -572,19 +607,19 @@ fn (p: Plan).needs_drop(m: checked::Module, ty: checked::ValueType) bool!PlanFau
     let named: ?u32 = t.named_index()
     match mode {
         checked::Mode.Value => {
-            if named != null && (try p.type_row(m, named)).slice != null {
+            if named != null && (try p.type_row(m, mut log, named)).slice != null {
                 return false
             }
-            return try p.owns(m, t)
+            return try p.owns(m, mut log, t)
         }
         checked::Mode.ItemRun => {
             if named != null {
-                let slice: ?checked::Type = (try p.type_row(m, named)).slice
+                let slice: ?checked::Type = (try p.type_row(m, mut log, named)).slice
                 if slice != null {
-                    return try p.owns(m, slice)
+                    return try p.owns(m, mut log, slice)
                 }
             }
-            return try p.owns(m, t)
+            return try p.owns(m, mut log, t)
         }
         _ => return false
     }
@@ -592,10 +627,16 @@ fn (p: Plan).needs_drop(m: checked::Module, ty: checked::ValueType) bool!PlanFau
 
 // Whether values of `t` own something: a `String`, or a type the checker
 // marked.
-fn (p: Plan).owns(m: checked::Module, t: checked::Type) bool!PlanFault {
+fn (p: Plan).owns(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    t: checked::Type,
+) bool!PlanFault {
     let leaf: checked::Type = t.base()
     if leaf.is_union() {
-        return try p.owns(m, leaf.union_value()) || try p.owns(m, leaf.union_error())
+        return (
+            try p.owns(m, mut log, leaf.union_value()) || try p.owns(m, mut log, leaf.union_error())
+        )
     }
     if leaf == checked::STRING {
         return true
@@ -604,7 +645,7 @@ fn (p: Plan).owns(m: checked::Module, t: checked::Type) bool!PlanFault {
     if named == null {
         return false
     }
-    return (try p.type_row(m, named)).needs_drop
+    return (try p.type_row(m, mut log, named)).needs_drop
 }
 
 // A `List` as its cleanup reads it: the type of its items.
@@ -613,12 +654,16 @@ struct ListShape {
 }
 
 // The `List` layout of `t`: its items pointer's pointee.
-fn (p: Plan).list_shape(m: checked::Module, t: checked::Type) ?ListShape!PlanFault {
+fn (p: Plan).list_shape(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    t: checked::Type,
+) ?ListShape!PlanFault {
     let named: ?u32 = t.named_index()
     if named == null {
         return null
     }
-    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
     let words: ?checked::ListFields = decl.list
     if words == null || (decl.fields.count != 4 && decl.fields.count != 2) {
         return null
@@ -628,7 +673,7 @@ fn (p: Plan).list_shape(m: checked::Module, t: checked::Type) ?ListShape!PlanFau
     if pointer == null {
         return null
     }
-    let pointee: ?checked::Type = (try p.type_row(m, pointer)).pointee
+    let pointee: ?checked::Type = (try p.type_row(m, mut log, pointer)).pointee
     if pointee == null {
         return null
     }
@@ -636,7 +681,11 @@ fn (p: Plan).list_shape(m: checked::Module, t: checked::Type) ?ListShape!PlanFau
 }
 
 // The item type of a `List` declaration: its items pointer's pointee.
-fn (p: Plan).list_item(m: checked::Module, decl: checked::TypeDecl) ?checked::Type!PlanFault {
+fn (p: Plan).list_item(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    decl: checked::TypeDecl,
+) ?checked::Type!PlanFault {
     let words: ?checked::ListFields = decl.list
     if words == null {
         return null
@@ -645,7 +694,7 @@ fn (p: Plan).list_item(m: checked::Module, decl: checked::TypeDecl) ?checked::Ty
     if pointer == null {
         return null
     }
-    return (try p.type_row(m, pointer)).pointee
+    return (try p.type_row(m, mut log, pointer)).pointee
 }
 
 fn field_named(m: checked::Module, decl: checked::TypeDecl, name: String) ?u32 {
@@ -659,13 +708,17 @@ fn field_named(m: checked::Module, decl: checked::TypeDecl, name: String) ?u32 {
 
 // Enumerate the cleanup of a type whose recipe can't be planned: its
 // discovery recipe, the written cleanups it reaches, its parts' types.
-fn (p: mut Plan)->discover_drop(m: checked::Module, ty: checked::ValueType) !PlanFault {
+fn (p: mut Plan)->discover_drop(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    ty: checked::ValueType,
+) !PlanFault {
     var pending = List<checked::ValueType>.new()
     pending->push(ty)
     for pending.len() != 0 {
         let at: ?checked::ValueType = pending->pop()
         if at != null {
-            try p->discover_one(m, at, mut pending)
+            try p->discover_one(m, mut log, at, mut pending)
         }
     }
 }
@@ -674,15 +727,16 @@ fn (p: mut Plan)->discover_drop(m: checked::Module, ty: checked::ValueType) !Pla
 // so they are taken in order.
 fn (p: mut Plan)->discover_one(
     m: checked::Module,
+    log: mut checked::ReadBatch,
     ty: checked::ValueType,
     pending: mut List<checked::ValueType>,
 ) !PlanFault {
-    if !try p.needs_drop(m, ty) || p.cleanup.discovered.get(drop_key(ty)) != null {
+    if !try p.needs_drop(m, mut log, ty) || p.cleanup.discovered.get(drop_key(ty)) != null {
         return
     }
     p.cleanup.discovered->put(drop_key(ty), true)
     var entry: String = "drop:${mode_name(ty.mode)}:"
-    try p.key_type(m, mut entry, ty.source)
+    try p.key_type(m, mut log, mut entry, ty.source)
     p.discovery->push(own entry)
     var children = List<checked::ValueType>.new()
     let source: checked::Type = ty.source
@@ -695,7 +749,7 @@ fn (p: mut Plan)->discover_one(
         var item: checked::Type = source
         let named: ?u32 = source.named_index()
         if named != null {
-            let slice: ?checked::Type = (try p.type_row(m, named)).slice
+            let slice: ?checked::Type = (try p.type_row(m, mut log, named)).slice
             if slice != null {
                 item = slice
             }
@@ -706,12 +760,12 @@ fn (p: mut Plan)->discover_one(
         if named == null {
             return p.bad()
         }
-        let decl: checked::TypeDecl = try p.type_row(m, named)
+        let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
         if decl.list != null && decl.slice == null {
             // A list without a declared item type, like an owner without
             // its checked cleanup below, is an unresolved edge: the
             // enumeration stops there, and the plan and image are unchanged.
-            let item: ?checked::Type = try p.list_item(m, decl)
+            let item: ?checked::Type = try p.list_item(m, mut log, decl)
             if item != null {
                 children->push(checked::ValueType{ source: item, .. })
             }
@@ -770,7 +824,12 @@ fn mode_name(mode: checked::Mode) String {
 // built-in's length-prefixed name, or a declared type's length-prefixed
 // identity. No spelling is the start of another. A type the image gives
 // no identity is unported here, where Zig's rows always have one.
-fn (p: Plan).spell_type(m: checked::Module, out: mut String, t: checked::Type) !PlanFault {
+fn (p: Plan).spell_type(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    out: mut String,
+    t: checked::Type,
+) !PlanFault {
     var at: checked::Type = t
     for {
         if at.is_optional() {
@@ -780,7 +839,7 @@ fn (p: Plan).spell_type(m: checked::Module, out: mut String, t: checked::Type) !
         }
         if at.is_union() {
             out->append("!")
-            try p.spell_type(m, mut out, at.union_value())
+            try p.spell_type(m, mut log, mut out, at.union_value())
             at = at.union_error()
             continue
         }
@@ -792,7 +851,7 @@ fn (p: Plan).spell_type(m: checked::Module, out: mut String, t: checked::Type) !
         out->append("B${name.len()}:${name}")
         return
     }
-    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
     let identity: ?checked::Text = decl.identity
     if identity == null {
         return p.unported(PlanForm.TypeIdentity)
@@ -911,23 +970,28 @@ fn spelled_name(m: checked::Module, text: []u8, at: mut usize) ?checked::Type {
 
 // `t` in a discovery recipe: its identity, else its name.
 // zig: core/plan.zig:Plan.typeKey
-fn (p: Plan).key_type(m: checked::Module, out: mut String, t: checked::Type) !PlanFault {
+fn (p: Plan).key_type(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    out: mut String,
+    t: checked::Type,
+) !PlanFault {
     if t.is_optional() {
         out->append("?")
-        return try p.key_type(m, mut out, t.item())
+        return try p.key_type(m, mut log, mut out, t.item())
     }
     if t.is_union() {
         out->append("!")
-        try p.key_type(m, mut out, t.union_value())
+        try p.key_type(m, mut log, mut out, t.union_value())
         out->append(":")
-        return try p.key_type(m, mut out, t.union_error())
+        return try p.key_type(m, mut log, mut out, t.union_error())
     }
     let named: ?u32 = t.named_index()
     if named == null {
         out->append(checked::BUILTIN_NAMES[usize(t.word())])
         return
     }
-    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let decl: checked::TypeDecl = try p.type_row(m, mut log, named)
     let identity: ?checked::Text = decl.identity
     if identity != null {
         out->append(String.over(m.text(identity)))
