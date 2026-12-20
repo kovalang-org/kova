@@ -1,0 +1,93 @@
+import std::testing
+import kova_selfhost::checked
+
+fn builtin_method(slot: u32, name: String, t: ?checked::Type) SignatureRow {
+    var row: SignatureRow = dispatch_row(slot, 0, name, SignatureKind.Declared, 1)
+    row.callee.owner = null
+    row.owner_type = t
+    return row
+}
+
+fn builtin_engine(slots: []u32) Engine {
+    var live = LivePrefix{ .. }
+    live.indexes.builtins->append(slots)
+    live.sigs->push(builtin_method(0, "get", checked::BOOL))
+    live.sigs->push(builtin_method(1, "set", checked::BOOL))
+    live.sigs->push(builtin_method(2, "get", null))
+    live.sigs->push(builtin_method(3, "get", checked::BOOL))
+    var p = Prefix{ files: StdFiles.of(["builtin.kova"]), .. }
+    p.live->push(own live)
+    var c: Engine = trial_engine()
+    c.input.types = TypeStore.new(own p)
+    c.input.written = DeclarationRuns{ start: 5, end: 6, .. }
+    c.input.sigs->push(builtin_method(5, "local", checked::BOOL))
+    return c
+}
+
+test "builtin scans audit in index order through the first match, even after rollback" {
+    var c: Engine = builtin_engine([2, 1, 3, 0])
+    let probe = [32]u8.filled(1)
+    var keys = FingerprintKeys.init(c.input.positional(), probe, 0)
+    keys.bodies->push(BodyProbe{ key: probe, .. })
+    c.input->install_audit(own keys, ReadSampling{ .. }, true, false)
+    for _ in 0..<2 {
+        c->watch_phase(false, 0, "check")
+        let before: EngineSnapshot = c->snapshot()
+        testing::expect(try c->engine_find_builtin(checked::BOOL, "get") == 3)
+        try c->rollback(before)
+        c->end_phase(true)
+        testing::expect(c.input.types.prefix_indexes[0].builtin_keys.len() == 3)
+    }
+    c->watch_phase(false, 0, "check")
+    testing::expect(try c->engine_find_builtin(checked::STRING, "get") == null)
+    c->end_phase(true)
+    if c.input.audit == null {
+        panic("missing builtin audit")
+    }
+    let reads: List<ReadOutcome> = c.input.audit.later
+    testing::expect(reads.len() == 3)
+    let counts: [3]u64 = [5, 5, 4]
+    for i, read in reads {
+        testing::expect(read.first_kind == "sig" && read.first_index == 2)
+        testing::expect(read.count == counts[i])
+    }
+}
+
+test "a later damaged builtin stays unread until needed and never joins the shared run" {
+    var c: Engine = builtin_engine([0, 4])
+    let w = BodyWorkspace.new()
+    var first: Engine = w.borrow_engine(mut c.out, mut c.input, mut c.diags)
+    testing::expect(try first->engine_find_builtin(checked::BOOL, "get") == 0)
+    first->restore_body(mut c.out, mut c.input, mut c.diags)
+    for _ in 0..<2 {
+        var next: Engine = w.borrow_engine(mut c.out, mut c.input, mut c.diags)
+        testing::expect(next.input.types.prefix_indexes[0].builtin_keys.len() == 1)
+        let damaged: ?u32!BodyError = next->engine_find_builtin(checked::BOOL, "set")
+        if damaged.error == null {
+            panic("missing builtin did not reject the prefix")
+        }
+        match damaged.error {
+            BodyError.PrefixDamage => {}
+            _ => panic("expected prefix damage")
+        }
+        testing::expect(try next->engine_find_builtin(checked::BOOL, "get") == 0)
+        next->restore_body(mut c.out, mut c.input, mut c.diags)
+    }
+}
+
+test "source, local slots and index overrides do not publish builtin keys" {
+    var c: Engine = builtin_engine([5, 0])
+    testing::expect(try c->engine_find_builtin(checked::BOOL, "get") == 0)
+    c.input.sigs[0].callee.short = "changed"
+    testing::expect(try c->engine_find_builtin(checked::BOOL, "changed") == 5)
+    c.builtin_indexes = EngineTypeIndexes{ builtins: List<u32>.from([1]), .. }
+    testing::expect(try c->engine_find_builtin(checked::BOOL, "set") == 1)
+    testing::expect(c.input.types.prefix_indexes[0].builtin_keys.len() == 0)
+    var source: Engine = trial_engine()
+    source.input.types.source_indexes.builtins->push(0)
+    source.input.sigs->push(builtin_method(0, "get", checked::BOOL))
+    testing::expect(try source->engine_find_builtin(checked::BOOL, "get") == 0)
+    source.input.sigs[0].owner_type = null
+    testing::expect(try source->engine_find_builtin(checked::BOOL, "get") == null)
+    testing::expect(source.input.types.prefix_indexes.len() == 0)
+}
