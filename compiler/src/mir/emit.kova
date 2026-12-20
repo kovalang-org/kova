@@ -2250,24 +2250,6 @@ fn ends_before(rels: []Rel, off: usize) usize {
     return lo
 }
 
-// The jump of `rels`, in code order, that starts at `off`, if one does.
-fn starts_at(rels: []Rel, off: usize) ?usize {
-    var lo: usize = 0
-    var hi: usize = rels.len()
-    for lo < hi {
-        let mid: usize = lo + (hi - lo) / 2
-        if rels[mid].start < off {
-            lo = mid + 1
-        } else {
-            hi = mid
-        }
-    }
-    if lo < rels.len() && rels[lo].start == off {
-        return lo
-    }
-    return null
-}
-
 // How many of `tops`, in code order, are before `off`.
 fn tops_before(tops: []usize, off: usize) usize {
     var lo: usize = 0
@@ -2322,41 +2304,39 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
         w.rels->push(Rel{ start: j.at + 4 - long, end: j.at + 4, target: target, long: long })
         w.jumps[k].form = JUMP_SHORT
     }
-    // A jump to a jump goes where that one goes, through at most a few.
-    for k in 0..<n {
-        var hops: usize = 0
-        for hops < 4 {
-            let found: ?usize = starts_at(w.rels, w.rels[k].target)
-            if found == null {
-                break
-            }
-            let o: Rel = w.rels[found]
-            if w.e.code[o.start] != 0xe9 || o.target == o.start {
-                break
-            }
-            w.rels[k].target = o.target
-            w.jumps[k].block = w.jumps[found].block
-            w.jumps[k].target = w.jumps[found].target
-            hops += 1
-        }
-    }
-    // A jump something else reaches stays: one a table dispatches to (the
-    // table doesn't follow it), or one a jump still targets.
+    // At an instruction boundary the number of jumps already ended is
+    // also the index of the jump starting there, if any. Keep that index
+    // with the target through threading and inversion for relaxation.
+    fit(mut w.ends_before, n, 0)
     fit(mut w.reached, n, false)
     paint(mut w.reached[0..<n], false)
+    for k in 0..<n {
+        var target: usize = w.rels[k].target
+        var found: usize = ends_before(w.rels, target)
+        var hops: usize = 0
+        for found < n && w.rels[found].start == target {
+            let o: Rel = w.rels[found]
+            if hops == 4 || o.long != 5 || o.target == target {
+                w.reached[found] = true
+                break
+            }
+            target = o.target
+            w.rels[k].target = target
+            w.jumps[k].block = w.jumps[found].block
+            w.jumps[k].target = w.jumps[found].target
+            found = ends_before(w.rels, target)
+            hops += 1
+        }
+        w.ends_before[k] = found
+    }
+    // Table targets don't follow jumps.
     for t in w.s.tables {
         for target in m.switch_table[usize(t.targets.start)..<t.targets.end()] {
             let at: usize = w.addresses[usize(m.blocks[usize(target.index)])]
-            let found: ?usize = starts_at(w.rels, at)
-            if found != null {
+            let found: usize = ends_before(w.rels, at)
+            if found < n && w.rels[found].start == at {
                 w.reached[found] = true
             }
-        }
-    }
-    for k in 0..<n {
-        let found: ?usize = starts_at(w.rels, w.rels[k].target)
-        if found != null {
-            w.reached[found] = true
         }
     }
     for k in 0..<n {
@@ -2375,6 +2355,7 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
             let opcode: usize = w.rels[k - 1].start + 1
             w.e.code[opcode] ^= 1
             w.rels[k - 1].target = r.target
+            w.ends_before[k - 1] = w.ends_before[k]
             w.jumps[k - 1].block = w.jumps[k].block
             w.jumps[k - 1].target = w.jumps[k].target
             w.jumps[k].form = JUMP_GONE
@@ -2398,13 +2379,9 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
         }
         w.most->push(w.most[w.most.len() - 1] + pad)
     }
-    // Fixed by the layout before: how many jumps end at or before each
-    // target, and the most padding between each jump and its target.
-    fit(mut w.ends_before, n, 0)
     fit(mut w.padding, n, 0)
     for k in 0..<n {
         let r: Rel = w.rels[k]
-        w.ends_before[k] = ends_before(w.rels, r.target)
         var lo: usize = r.start
         var hi: usize = r.target
         if hi < lo {
@@ -2461,13 +2438,14 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
     for k in 0..<n {
         let r: Rel = w.rels[k]
         if w.jumps[k].form == JUMP_LONG {
-            w.jumps[k].at -= w.saved[ends_before(w.rels, w.jumps[k].at)]
+            w.jumps[k].at -= w.saved[k]
             continue
         }
-        for at in from..<r.start {
-            w.e.code[to + at - from] = w.e.code[at]
+        let next: usize = r.start - w.saved[k]
+        if to != from {
+            w.e.code[to..<next] = w.e.code[from..<r.start]
         }
-        to += r.start - from
+        to = next
         from = r.end
         if w.jumps[k].form == JUMP_GONE {
             continue
@@ -2480,17 +2458,15 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
         w.jumps[k].at = to + 1
         to += 2
     }
-    let len: usize = w.e.code.len()
-    for at in from..<len {
-        w.e.code[to + at - from] = w.e.code[at]
-    }
-    w.e.code->keep_first(to + len - from)
+    let len: usize = w.e.code.len() - w.saved[n]
+    w.e.code[to..<len] = w.e.code[from..]
+    w.e.code->keep_first(len)
     // Offsets in code order move by a cursor over the jumps; the rest by a
     // search.
     for k in 0..<n {
         if w.jumps[k].block == NONE {
             let off: usize = w.jumps[k].target
-            w.jumps[k].target = off - w.saved[ends_before(w.rels, off)]
+            w.jumps[k].target = off - w.saved[w.ends_before[k]]
         }
     }
     var cursor: usize = 0
@@ -2617,11 +2593,7 @@ fn (w: mut Emitter)->pad_loops(loops: []LoopAlign) u64 {
         k -= 1
         let pad: Pad = w.pads[k]
         let tail: usize = from - pad.at
-        var b: usize = tail
-        for b != 0 {
-            b -= 1
-            w.e.code[to - tail + b] = w.e.code[pad.at + b]
-        }
+        w.e.code[(to - tail)..<to] = w.e.code[pad.at..<from]
         to -= tail
         abi::x86_nops(mut w.e.code[(to - pad.bytes)..<to])
         to -= pad.bytes
