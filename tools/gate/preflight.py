@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 
-from chunks import CASE_SHARDS
+from chunks import CASE_SHARDS, development_group
 
 
 BASE_TOOLS = '''ar as bash cat cc clang cp dd echo env false flock gcc git git-upload-pack head id
@@ -50,8 +50,8 @@ NATIVE_ONLY = {'cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-
 
 
 def native_only(config):
-    if config.get('sweep_compiler'):
-        return config.get('only') == 'release-compile'
+    if config.get('development_groups'):
+        return bool(config.get('only')) and development_group(config, config['only'])
     return (config.get('compiler') == 'development' and not config.get('shard')
             and config.get('only') in NATIVE_ONLY)
 

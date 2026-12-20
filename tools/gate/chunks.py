@@ -106,27 +106,38 @@ class Lane:
     env: dict | None = None
 
 
+# Lanes that run as several, each with a name of its own.
+GROUPS = {'bench-': 'bench', 'tls-': 'tls-suites', 'native-accept-': 'native-accept'}
+
+
+def group(lane):
+    return next((name for prefix, name in GROUPS.items() if lane.startswith(prefix)), lane)
+
+
+def development_group(config, lane):
+    return group(lane) in config.get('development_groups', ())
+
+
 def subject(config, lane):
-    if lane == 'release-compile' and config.get('sweep_compiler'):
-        return config['sweep_compiler']
-    return config.get('compiler')
+    return 'development' if development_group(config, lane) else config.get('compiler')
 
 
-def compiler(gate, prefix, lane=None):
+def compiler(gate, prefix, lane):
     return gate.candidate if subject(gate.config, lane) else prefix / 'bin/kova'
 
 
-def case_runner(gate, route=None):
+def case_runner(gate, lane=None):
     # Only x86-64 Linux runs these lanes. main --branch also schedules the release sweep.
     tier = gate.config.get('tier', 'full' if gate.config.get('full') else 'main')
-    if tier == 'main' or route == 'release-compile':
+    lane = lane or gate.config.get('only') or ''
+    if tier == 'main' or lane == 'release-compile' or development_group(gate.config, lane):
         return [sys.executable, '-B', PYTHON_RUNNER]
     return [gate.prefix / 'bin/cases']
 
 
 def run_chunk(gate, lane, label, targets, jobs):
     receipt = gate.artifacts / lane.name / f'{label}.jsonl'
-    runner = case_runner(gate, lane.route)
+    runner = case_runner(gate, lane.name)
     python = PYTHON_RUNNER in runner
     mode = lane.route or 'ordinary'
     # --filter matches substrings. Stage exact copies so no chunk can run a

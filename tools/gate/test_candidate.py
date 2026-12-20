@@ -63,7 +63,7 @@ class Candidate(unittest.TestCase):
             g.finish('cases')
             with self.assertRaisesRegex(ValueError, 'no candidate'):
                 g.verify_compilers()
-            path = batch.compiler(g, g.prefix)
+            path = g.candidate
             executable(path, 'first', 0)
             g.record_compiler('cases', path)
             executable(path, 'second', 0)
@@ -100,7 +100,7 @@ class Candidate(unittest.TestCase):
                 expected = {'case-containment', 'case-classes', 'case lanes'}
             if only == 'release-compile':
                 expected = {'case-containment', 'case lanes'}
-                self.assertEqual(g.sweep_env, {'KOVA_SELFHOST_RUNTIME_ID': 'runtime'})
+                self.assertEqual(g.candidate_env, {'KOVA_SELFHOST_RUNTIME_ID': 'runtime'})
                 self.assertNotIn('KOVA_SELFHOST_RUNTIME_ID', g.env)
                 self.assertNotIn('KOVA_SELFHOST_STD_SOURCE', g.env)
             self.assertEqual(set(jobs), expected)
@@ -136,7 +136,7 @@ class Candidate(unittest.TestCase):
         schedule = batch.dispatch
 
         def dispatch(g, jobs, needs, stops):
-            binary = batch.compiler(g, g.prefix)
+            binary = g.candidate
             self.assertTrue(binary.with_name('kova-runtime').samefile(runtime))
             if fixtures:
                 self.assertTrue(binary.with_name('cases').samefile(g.prefix / 'bin/cases'))
@@ -249,7 +249,7 @@ class Candidate(unittest.TestCase):
             binaries = [arg for arg in argv if isinstance(arg, Path) and arg.name == 'kova']
             if binaries:
                 if lane == 'core' and g.config.get('compiler'):
-                    self.assertEqual(binaries, [batch.compiler(g, g.prefix), g.prefix / 'bin/kova'])
+                    self.assertEqual(binaries, [g.candidate, g.prefix / 'bin/kova'])
                     self.assertEqual(argv[argv.index('--llvm-oracle') + 1], binaries.pop())
                 binary, = binaries
                 self.assertEqual(commands.setdefault(lane, binary), binary)
@@ -288,6 +288,46 @@ class Candidate(unittest.TestCase):
             batch.batch(g)
         self.assertEqual(set(map(batch.group, commands)), CANDIDATE | REFERENCE)
         return commands
+
+    def test_full_groups_select_expanded_commands_without_switching_siblings(self):
+        groups = {'release-compile', 'bench', 'tls-suites', 'native-accept', 'hand-probes', 'check-cache'}
+        with TemporaryDirectory() as tmp, patch.object(batch, 'FULL_NATIVE', groups), redirect_stdout(io.StringIO()):
+            cfg = dict(batch.development_roles('full', None), tier='full', full=True, base='base',
+                       lanes=batch.routing().gate_lanes(None, full=True), heap_filter=['hello'],
+                       sanitized_filter=['hello'], ownership_fuzz=1, slowest=1)
+            g = batch.Gate(Path(tmp), cfg, 'commit')
+            g.tools = {'zig': Path('zig')}
+            commands = self.commands(g)
+            for lane, binary in commands.items():
+                candidate = lane.startswith(('bench-', 'tls-', 'native-accept-')) or lane in groups
+                self.assertEqual(binary == g.candidate, candidate, lane)
+                if candidate and lane != 'release-compile':
+                    self.assertNotIn('release-build', g.needs[lane])
+            self.assertIn('threaded-fixture', g.needs['native-probes'])
+            self.assertIn('std-pack-build', g.needs['std-pack'])
+            for only in groups - {'release-compile'}:
+                roles = batch.development_roles('full', only)
+                self.assertEqual(roles, {'development_groups': [only]})
+                rows = batch.plan(dict(cfg, only=only, **roles), batch.Support(False, False))
+                self.assertEqual({name for name, (run, _) in rows.items() if run}, {only})
+            self.assertEqual(batch.development_roles('full', 'cases'), {})
+            self.assertEqual(batch.development_roles('main', 'cases'), {'compiler': 'development'})
+
+    def test_full_groups_do_not_admit_reference_fixtures_or_external_overrides(self):
+        for lane in ('facts', 'core', 'std-pack', 'native-probes'):
+            with patch.object(batch, 'FULL_NATIVE', {lane}), self.assertRaisesRegex(ValueError, 'unsupported'):
+                batch.development_roles('full', lane)
+        with TemporaryDirectory() as tmp:
+            cfg = dict(tier='full', development_groups=['bench'])
+            with self.assertRaisesRegex(ValueError, 'separate bootstrap'):
+                batch.Gate(Path(tmp), dict(cfg, compiler='external'), 'commit')
+            g = batch.Gate(Path(tmp), cfg, 'commit')
+            with self.assertRaisesRegex(ValueError, 'unexpected candidate'):
+                g.run('facts', 'bad', [g.candidate])
+            with self.assertRaisesRegex(ValueError, 'expected the candidate'):
+                g.run('bench-example', 'bad', [g.prefix / 'bin/kova'])
+            with self.assertRaisesRegex(ValueError, 'unexpected reference runner'):
+                g.run('bench-example', 'bad', [g.prefix / 'bin/cases', g.candidate])
 
     def test_check_lanes_without_installed_runners(self):
         root = Path(self.enterContext(TemporaryDirectory()))
@@ -449,7 +489,7 @@ class CompilerPackage(unittest.TestCase):
         if fault == 'same-install':
             g.env['KOVA_SELFHOST_RUNTIME_BIN'] = str(reference.parent)
         self.facts_inputs(g, fault)
-        candidate = batch.compiler(g, g.prefix)
+        candidate = g.candidate
         candidate.parent.mkdir(parents=True)
         candidate.write_text('''#!/bin/sh
 set -eu
@@ -622,7 +662,7 @@ if fault != 'no-report':
         facts = [json.loads(line) for line in (products / 'facts.jsonl').read_text().splitlines()]
         self.assertEqual([row['source'] for row in facts], ['tests/cases/memory/dev_facts_cleanup_agreement/main.kova',
                                                            'tests/cases/concurrency/dev_facts_task_list/main.kova'])
-        digest = hashlib.sha256(batch.compiler(g, g.prefix).read_bytes()).hexdigest()
+        digest = hashlib.sha256(g.candidate.read_bytes()).hexdigest()
         self.assertEqual([row['candidate_sha256'] for row in facts], [digest, digest])
         sums = (products / 'SHA256SUMS').read_text().splitlines()
         self.assertEqual([line.split()[1] for line in sums], ['build/kova', 'build/kova_format', 'rebuild/kova_format'])

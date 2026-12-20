@@ -409,7 +409,7 @@ class Receipts(unittest.TestCase):
                 self.assertIn(kova, argv, lane)
         self.assertFalse(units)
         self.assertEqual(classes.call_args.args, (g, {'hello'}))
-        self.assertEqual(soundness.call_args.args[:2], (g, kova))
+        self.assertEqual(soundness.call_args.args[1]('hand-probes'), kova)
         self.assertIn('hand-probes', soundness.call_args.args[3])
 
         (conformance,) = [call for call in checks.call_args_list if call.args[0] == 'runtime-conformance']
@@ -565,7 +565,7 @@ class Receipts(unittest.TestCase):
 
                 serial = {}
                 with patch.object(g, 'run', side_effect=run) as commands:
-                    soundness_checks(g, Path('/kova'), serial, {'matrix'})
+                    soundness_checks(g, lambda lane: Path('/kova'), serial, {'matrix'})
                     self.assertEqual(list(serial), ['matrix'])
                     self.assertEqual(serial['matrix'](), ok)
                 calls = commands.call_args_list
@@ -611,7 +611,7 @@ raise SystemExit({rc})
 ''')
                 serial = {}
                 with patch('batch.ROOT', self.root):
-                    soundness_checks(g, kova, serial, {'hand-probes'})
+                    soundness_checks(g, lambda lane: kova, serial, {'hand-probes'})
                 passed = rc == 0 and missing == 0
                 self.assertEqual(serial['hand-probes'](), passed)
                 self.assertEqual(g.failed('hand-probes'), not passed)
@@ -793,12 +793,12 @@ raise SystemExit({rc})
 
     def test_full_sweep_records_each_chunk_and_scopes_its_runtime(self):
         g = self.driver()
-        g.config.update(tier='full', sweep_compiler='development')
+        g.config.update(tier='full', development_groups=['release-compile', 'bench'])
         g.candidate.parent.mkdir(parents=True)
         g.candidate.symlink_to(sys.executable)
         key = 'KOVA_SELFHOST_RUNTIME_ID'
         g.env.pop(key, None)
-        g.sweep_env = {key: 'bound'}
+        g.candidate_env = {key: 'bound'}
         lane = 'release-compile'
         digest = verdicts.compiler_digest(g.candidate)
         for label in ('retry', 'next'):
@@ -807,6 +807,11 @@ raise SystemExit({rc})
             self.assertEqual(step.rc, 0)
             status = g.artifacts / lane / f'{label}.status.json'
             self.assertEqual(json.loads(status.read_text())['compiler_sha256'], digest)
+        step = g.run('bench-example', 'run', [g.candidate, '-c', f'import os; assert os.environ["{key}"] == "bound"'],
+                     env={key: 'poison'})
+        self.assertEqual(step.rc, 0)
+        status = g.artifacts / 'bench-example/run.status.json'
+        self.assertEqual(json.loads(status.read_text())['compiler_sha256'], digest)
         step = g.run('cases', 'ordinary', [sys.executable, '-c', f'import os; assert "{key}" not in os.environ'])
         self.assertEqual(step.rc, 0)
 

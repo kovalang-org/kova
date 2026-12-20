@@ -65,6 +65,13 @@ class Reuse(unittest.TestCase):
         self.assertEqual((taken['directory'], taken['receipts']), (str(self.main), str(
             next(self.main.glob('runs/run-*')).relative_to(self.main))))
 
+    def test_reference_pass_cannot_supply_a_development_group(self):
+        main_run(self.main)
+        cfg = dict(config('full'), development_groups=['difftest'])
+        taken = reuse(cfg, SUPPORT, self.main)['lanes']
+        self.assertNotIn('difftest', taken)
+        self.assertIn('core', taken)
+
     def test_a_different_selection_runs(self):
         # python-tests: full runs every suite; checking-heap: changed cases since another green commit.
         main_run(self.main, base='a' * 40)

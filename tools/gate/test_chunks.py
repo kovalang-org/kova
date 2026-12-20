@@ -197,7 +197,7 @@ class Chunks(unittest.TestCase):
             (case / 'expected.txt').write_text('pass  main.test.kova "test"\n')
             g = Mock(root=root, directory=root, artifacts=root / 'run', prefix=root / 'release',
                      tmp=root, commands=COMMANDS, config={'base': 'base', 'only': 'release-compile',
-                             'full': True, 'sweep_compiler': 'development', 'lanes': {'release-compile': ['full']}, 'heap_filter': []})
+                             'full': True, 'development_groups': ['release-compile'], 'lanes': {'release-compile': ['full']}, 'heap_filter': []})
             g.failed.return_value = False
             with (patch('batch.git', side_effect=['tests/cases/programs/hello/expected.txt\0', '']),
                   patch('batch.Support.at', return_value=Support(False, False)),
@@ -258,7 +258,7 @@ class Chunks(unittest.TestCase):
     def test_only_candidate_release_chunks_request_lowering_checks(self):
         with TemporaryDirectory() as tmp:
             gate = Gate(Path(tmp), {'tier': 'main'}, 'commit')
-            for cfg in ({}, {'compiler': 'development'}, {'tier': 'full', 'sweep_compiler': 'development'}):
+            for cfg in ({}, {'compiler': 'development'}, {'tier': 'full', 'development_groups': ['release-compile']}):
                 gate.config = cfg
                 for route in (None, 'checked-heap', 'release-compile'):
                     lane = Lane(route or 'cases', {'hello'}, 1, route)
@@ -266,7 +266,7 @@ class Chunks(unittest.TestCase):
                         run_chunk(gate, lane, '001', ['hello'], 1)
                     self.assertEqual('--verify-lowered' in run.call_args.args[2],
                                      bool(cfg) and route == 'release-compile')
-                    if cfg.get('sweep_compiler'):
+                    if cfg.get('development_groups'):
                         binary = gate.candidate if route == 'release-compile' else gate.prefix / 'bin/kova'
                         self.assertIn(binary, run.call_args.args[2])
 

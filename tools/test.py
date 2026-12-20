@@ -1965,6 +1965,8 @@ def integrated(args):
         raise ValueError('--shard needs a whole hosted x86-64 main run')
     suffix = f'-{shard}' if shard else f'-{only}' if only else '-branch' if args.branch else ''
     if args.candidate:
+        if only and only not in batch.CANDIDATE_LANES:
+            raise ValueError(f'{only} does not test a candidate compiler')
         # Even identical compiler bytes can be paired with different runtime files.
         # Never resume, borrow or publish a pass for an external install.
         if not X86_LINUX:
@@ -1980,12 +1982,12 @@ def integrated(args):
 
     roles = batch.development_roles(tier, only) if X86_LINUX and not args.candidate else {}
     builder = seed_build.main_builder() if roles else None
-    if 'sweep_compiler' in roles and 'archive' in builder:
+    if 'development_groups' in roles and 'archive' in builder:
         builder['darwin'] = os.environ.get('DARWIN_MANIFEST')
 
     def same_inputs(config):
         return (config.get('builder') == builder and all(config.get(key) == roles.get(key)
-                for key in ('compiler', 'sweep_compiler')))
+                for key in ('compiler', 'development_groups')))
 
     def prepare():
         if (directory / 'plan.json').is_file():

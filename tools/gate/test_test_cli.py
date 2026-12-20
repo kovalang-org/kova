@@ -2933,7 +2933,7 @@ class IntegratedRun(unittest.TestCase):
             self.assertEqual(engine.call_args.args[1]['compiler'], 'development')
             self.assertEqual(t.main(['full']), 0)
             self.assertNotIn('compiler', engine.call_args.args[1])
-            self.assertEqual(engine.call_args.args[1]['sweep_compiler'], 'development')
+            self.assertEqual(engine.call_args.args[1]['development_groups'], sorted(t.batch.FULL_NATIVE))
             self.assertNotIn('reuse', engine.call_args.args[1])
 
     def test_release_sweep_never_resumes_a_frozen_pass_or_different_assets(self):
@@ -2943,10 +2943,10 @@ class IntegratedRun(unittest.TestCase):
               patch.dict(os.environ, DARWIN_MANIFEST='first')):
             self.assertEqual(t.main(args), 0)
             directory, cfg = engine.call_args.args[:2]
-            self.assertEqual(cfg['sweep_compiler'], 'development')
+            self.assertEqual(cfg['development_groups'], ['release-compile'])
             path = directory / 'plan.json'
             saved = json.loads(path.read_text())
-            del saved['options']['sweep_compiler']
+            del saved['options']['development_groups']
             path.write_text(json.dumps(saved))
             with self.assertRaisesRegex(ValueError, 'incompatible compiler'):
                 t.main([*args, '--dry-run'])
@@ -2992,6 +2992,10 @@ class IntegratedRun(unittest.TestCase):
             self.assertNotIn('reuse', engine.call_args.args[1])
             self.assertEqual(len({call.args[0] for call in engine.call_args_list}), 3)
             self.git.assert_not_called()
+
+    def test_reference_only_lane_rejects_an_external_subject(self):
+        with self.assertRaisesRegex(ValueError, 'does not test a candidate'):
+            t.main(['full', '--only', 'facts', '--candidate', sys.executable, '--dry-run'])
 
     def test_single_candidate_lane_can_check_a_topic_commit_under_the_shared_lock(self):
         self.main_checkout.return_value = False

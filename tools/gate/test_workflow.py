@@ -217,8 +217,21 @@ class Setup(unittest.TestCase):
                 if not zig.called:
                     output.assert_any_call('GITHUB_OUTPUT', 'no_zig=true')
         text = (WORKFLOWS / 'tests.yml').read_text()
-        self.assertIn("inputs.tier == 'full' && (!inputs.only || inputs.only == 'release-compile')", text)
+        groups = json.dumps(sorted(batch.FULL_NATIVE), separators=(',', ':'))
+        self.assertIn(f"inputs.tier == 'full' && (!inputs.only || contains(fromJSON('{groups}'), inputs.only))", text)
         self.assertIn("github.job != 'prepare' && needs.darwin.result == 'success'", text)
+
+    def test_native_tls_still_installs_go(self):
+        with (patch.dict('os.environ', TIER='full', ONLY='tls-suites', SHARD='', GREEN='', USER='runner'),
+              patch.object(batch, 'FULL_NATIVE', {'tls-suites'}), patch.object(workflow, 'as_main'),
+              patch.object(workflow, 'host_target', return_value='linux-x86_64'), patch('subprocess.run'),
+              patch.object(workflow, 'output') as output, patch.object(workflow, 'zig') as zig,
+              patch.object(workflow, 'install_seed') as seed, patch.object(workflow, 'install_go') as go):
+            workflow.setup('/tools')
+            seed.assert_called_once_with()
+            go.assert_called_once_with(Path('/tools'))
+            zig.assert_not_called()
+            output.assert_any_call('GITHUB_OUTPUT', 'no_zig=true')
 
     def test_a_run_of_a_lane_no_job_runs_fails_every_job_before_it_installs_anything(self):
         with (patch.dict('os.environ', {'ONLY': 'linux-arm64-16k'}), patch('subprocess.run') as run,

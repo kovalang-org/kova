@@ -208,7 +208,7 @@ def setup(directory, *, archive=False):
             install_seed()
             if native_only(dict(roles, only=only, shard=shard)):
                 output('GITHUB_OUTPUT', 'no_zig=true')
-                return 0
+                return install_go(directory) if only == 'tls-suites' else 0
         elif os.environ.get('TIER') == 'full' and only in ('native-probes', 'facts-probes'):
             # The static bundle probe rebuilds the compiler even on the reference tier.
             install_seed()
