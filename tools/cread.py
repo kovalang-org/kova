@@ -34,20 +34,19 @@ def reader_dirs(root, host, prefix):
     return directory, directory
 
 
-def driver(host, env, *libraries):
+def driver(host, env, library):
     cc = env.get('CC', 'cc')
     # An earlier -L or -I can silently substitute an unverified reader.
     if host in ARCHIVES and cc.split() != [cc]:
         raise SystemExit('C reader: set CC to a compiler executable without arguments')
-    return ' '.join([cc, *(shlex.quote(f'-L{path}') for path in libraries)])
+    return cc + ' ' + shlex.quote(f'-L{library}')
 
 
 def compiler_env(root, host, prefix, env=None):
     include, library = reader_dirs(root, host, prefix)
-    stash = root / 'vendor/kstash' / host
     env = env or {}
-    includes = str(include), str(stash), env.get('CPATH')
-    return {'CC': driver(host, env, library, stash),
+    includes = str(include), env.get('CPATH')
+    return {'CC': driver(host, env, library),
             'CPATH': os.pathsep.join(filter(None, includes))}
 
 

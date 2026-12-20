@@ -2,15 +2,14 @@
 
 The lexer, syntax tree, parser, document printer and formatter mirror the Zig front end at `666185402`, with the omissions below. This package builds `kova_format` and a cold `kova check`, not the full compiler. It uses the repository's [licence](../LICENSE).
 
-From the repository root on x86-64 Linux, verify the [host C reader](../vendor/cread/VENDOR.md) before building. For arm64 Linux or macOS use the matching `vendor/kstash` directory and the local reader in `zig-out/include` and `zig-out/lib` instead.
+From the repository root on x86-64 Linux, verify the [host C reader](../vendor/cread/VENDOR.md) before building. For arm64 Linux or macOS use the local reader in `zig-out/include` and `zig-out/lib` instead.
 
 With a [development compiler](../tools/gate/README.md#development-compiler) and its runtime and standard library environment already set, build the compiler command without Zig:
 
 ```sh
 reader=$(python3 tools/cread.py linux-x86_64) || exit 1
-stash=$PWD/vendor/kstash/linux-x86_64
-export CPATH="$reader:$stash${CPATH:+:$CPATH}"
-export CC="cc -L$reader -L$stash"
+export CPATH="$reader${CPATH:+:$CPATH}"
+export CC="cc -L$reader"
 "$KOVA" build compiler/cmd/kova
 ```
 
@@ -454,7 +453,7 @@ Instead of `.clone()`:
 
 A published compiler is immutable. Rebuild or reinstall it rather than editing it. The system link of the compiler leaves a tagged reservation with an empty ID. Before publication, `compiler_id.kova` hashes the linked bytes in that state, writes two copies of the digest to detect partial fills and, on macOS, replaces the ad hoc signature. The reservation is independent of the builder. When bootstrapping with an older seed, the new compiler runs that same operation on a private copy of itself. An unfilled or malformed ID falls back to hashing the pinned executable. The loaded ID names the producer, not the runtime or std; it does not verify installation integrity.
 
-- `store.Bodies` owns a kstash handle and one bounded batch. It copies bytes on admission, not on lookup. A read hands the live keys and writable output buffers to the synchronous C call. Only the answered prefix of the length buffer may be inspected. Misses consume no bytes; an empty value is a hit. `lost` counts writes from flushed batches that kstash refused. Abandoning the owner drops pending bytes instead of flushing them.
+- `store.Bodies` owns a kstash handle and one bounded batch. It copies values on admission and reads them directly into the caller’s buffer. Single-key reads borrow the key; batches pack their keys into one byte slice. Only the answered prefix of the length buffer may be inspected. Misses consume no bytes; an empty value is a hit. `lost` counts writes from flushed batches that kstash refused. Abandoning the owner drops pending bytes instead of flushing them.
 - `store.Blobs` pins a shard for reads and does read/merge/replace under its writer lock. It stages beside the destination, cleans up failed writes, and trims oldest-first using access and modification times from open files. The daily marker is read and written on the locked inode. Keys and blob envelopes are versioned: the Kova store uses std's SHA-256 instead of Zig's hashes. Different compiler binaries share quotas, not compiler results.
 - `store/memo.kova` uses the same checksummed blobs for verified file digests, independently of the compiler result keys. Only live std overrides use the binding and written pack memos. Each live observation reads `std.inputs` and walks the whole tree; the pack fingerprint describes the bytes actually opened for replay. Within a boot, a settled device, inode, size, mtime and ctime can stand for the same bytes on supported local filesystems. A miss rehashes; only content digests reach result keys.
 - An installed generation pins the inventory, binding, prefix and both packs by local file identity. The driver checks the runtime binaries before dispatch and source inputs when needed, including the C inputs passed by path. Local pins never enter cache keys. This assumes ordinary filesystem changes and a trusted installation and cache, not protection against a writer forging records, snapshot rollback or damage invisible to file metadata.
@@ -465,9 +464,10 @@ A published compiler is immutable. Rebuild or reinstall it rather than editing i
 
 `python3 tools/test.py fast --only selfhost` runs the Kova replay with isolated stores. It checks hits, misses, unchanged bytes, edit invalidation, corruption, quota, lock refusal and failure cleanup. The fragment and digest are frozen from the Zig fragment fixture; no producer or consumer implementation is imported into the Kova store.
 
-To record the Zig side independently, from the repository root with the native kstash archive selected as above:
+To record the Zig side independently, from the repository root with the matching native archive:
 
 ```sh
+stash=$PWD/vendor/kstash/linux-x86_64
 scratch=$(mktemp -d)
 cp -R src "$scratch/src"
 cp compiler/src/store/fixtures/store_fixture.zig "$scratch/src/"

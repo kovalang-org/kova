@@ -127,7 +127,7 @@ def install(root, prefix, binary, metadata, seed_env, queue, environment):
     def inputs():
         # The host SDK fingerprint and the seed's location constrain local reuse,
         # but neither a checkout path nor inode numbers belong in installed data.
-        sources = {name: metadata[name] for name in ('compiler', 'reader', 'stash', 'seed', 'recipe')}
+        sources = {name: metadata[name] for name in ('compiler', 'reader', 'seed', 'recipe')}
         stamp = baseline.digest(dict(c=c_inputs(root, linker), sources=sources,
                                      writer=runtime.digest(root / runtime.WRITER),
                                      pack_roots=runtime.digest(root / 'src/std_demand.txt')))

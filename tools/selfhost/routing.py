@@ -70,10 +70,11 @@ def manifest(package):
 
 
 def package_modules(package):
-    spec = manifest(package)
-    name = spec['name']
-    if not re.fullmatch(NAME, name) or spec.get('deps'):
-        raise Uncertain('expected a compiler package with no package dependencies')
+    # Package dependencies cannot import the compiler. Only its own modules
+    # can depend on an edited module; edits to dependencies widen the run below.
+    name = manifest(package)['name']
+    if not re.fullmatch(NAME, name):
+        raise Uncertain('expected a compiler package name')
     graph = {}
     for file in sources(package / 'src'):
         if not file.name.endswith('.test.kova'):

@@ -14,8 +14,7 @@ work=$(mktemp -d)
 python3 -B tools/selfhost/seam_fixtures.py zig-out/bin/kova tools/selfhost/seam_smoke.kova "$work/plain"
 python3 -B tools/selfhost/seam_fixtures.py --archive zig-out/bin/kova tools/selfhost/seam_smoke.kova "$work/archive"
 python3 -B tools/selfhost/seam_fixtures.py zig-out/bin/kova tests/cases/c-abi/c_narrow_args_program "$work/c"
-stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
-CC="cc -L$PWD/zig-out/lib -L$stash" CPATH="$PWD/zig-out/include:$stash" zig-out/bin/kova build --release compiler/tests/link_write
+CC="cc -L$PWD/zig-out/lib" CPATH="$PWD/zig-out/include" zig-out/bin/kova build --release compiler/tests/link_write
 compiler/tests/link_write/kova-out/release/link_write receipt --bin zig-out/bin "$work"/*/one/*.ksl "$work"/*/one/system-*.ksx
 rm -r -- "$work"
 ```

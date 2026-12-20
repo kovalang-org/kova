@@ -10,8 +10,7 @@ From the repository root, with a host install built from this tree and its C rea
 work=$(mktemp -d)
 python3 -B tools/selfhost/seam_fixtures.py zig-out/bin/kova tools/selfhost/seam_smoke.kova "$work/dev"
 python3 -B tools/selfhost/seam_fixtures.py --release zig-out/bin/kova tools/selfhost/seam_smoke.kova "$work/release"
-stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
-CC="cc -L$PWD/zig-out/lib -L$stash" CPATH="$PWD/zig-out/include:$stash" zig-out/bin/kova build --release compiler/tests/alloc_slice
+CC="cc -L$PWD/zig-out/lib" CPATH="$PWD/zig-out/include" zig-out/bin/kova build --release compiler/tests/alloc_slice
 compiler/tests/alloc_slice/kova-out/release/alloc_slice receipt "$work"/*/one/mir-*.ksm
 rm -r -- "$work"
 ```

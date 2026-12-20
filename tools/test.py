@@ -180,7 +180,7 @@ ROUTES = (
     Route('written runner', r'tools/gate/(?:written_cases|case_program)\.py$', fast=frozenset({'linux-arm64'})),
     # Build the compiler, then test the edited modules (fast_plan's kova_steps).
     Route('compiler package', r'compiler/', fast=frozenset({'compiler-tests'})),
-    Route('compiler implementation', r'compiler/(?:src/|cmd/|c\.h$|kova\.toml$|.*\.kova$)',
+    Route('compiler implementation', r'compiler/(?:src/|cmd/|vendor/|c\.h$|kova\.toml$|.*\.kova$)',
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
     # Run edited drivers locally; main checks every driver against compiler changes.
     Route('receipt driver', r'compiler/tests/([^/]+)/'),

@@ -9,8 +9,7 @@ Each prints its rows as expected, matched, skipped and unmatched. `package_selec
 
 ```sh
 work=$(mktemp -d)
-stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
-CC="cc -L$PREFIX/lib -L$stash" CPATH="$PREFIX/include:$stash" "$PREFIX/bin/kova" build --out-dir="$work/out" compiler/tests/package_selection
+CC="cc -L$PREFIX/lib" CPATH="$PREFIX/include" "$PREFIX/bin/kova" build --out-dir="$work/out" compiler/tests/package_selection
 python3 -B compiler/tests/package_selection/receipt.py "$KOVA" "$work/out/package_selection" "$work/runs" $(ls tests/cases/*/*/kova.toml | xargs -n1 dirname)
 rm -r -- "$work"
 ```

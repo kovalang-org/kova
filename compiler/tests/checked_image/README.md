@@ -10,8 +10,7 @@ python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" tools/selfhost/seam_sm
 python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" bench/frontend/kova "$work/frontend"
 python3 -c "import pathlib, sys; sys.path.insert(0, 'bench/build_scale'); import gen; gen.write_package(pathlib.Path('$work/in/scale100k'), 100_000, 964)"
 python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" "$work/in/scale100k" "$work/scale100k"
-stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
-CC="cc -L$PREFIX/lib -L$stash" CPATH="$PREFIX/include:$stash" "$KOVA" build --release compiler/tests/checked_image
+CC="cc -L$PREFIX/lib" CPATH="$PREFIX/include" "$KOVA" build --release compiler/tests/checked_image
 compiler/tests/checked_image/kova-out/release/checked_image receipt "$work"/*/one/core-0.ksc
 rm -r -- "$work"
 ```

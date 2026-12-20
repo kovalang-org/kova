@@ -56,8 +56,7 @@ python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" compiler/tests/lower_s
 python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" --release compiler/tests/lower_slice/input/cleanup_extents.kova "$work/cleanup-extents-release"
 python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" tools/selfhost/seam_smoke.kova "$work/smoke"
 python3 -B tools/selfhost/seam_corpus.py --main "$MAIN" "$work/corpus" --only scale-100k $(python3 -B tools/selfhost/seam_corpus.py --list - | grep '^score-')
-stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
-CC="cc -L$PREFIX/lib -L$stash" CPATH="$PREFIX/include:$stash" "$KOVA" build --release compiler/tests/lower_slice
+CC="cc -L$PREFIX/lib" CPATH="$PREFIX/include" "$KOVA" build --release compiler/tests/lower_slice
 compiler/tests/lower_slice/kova-out/release/lower_slice receipt "$PREFIX/bin/kova-runtime/std-prefix.image" lib/std "$work"/{scalars,release,control,control-release,homes,homes-release,payloads,payloads-release,arrays,arrays-release,strings,strings-release,optionals,optionals-release,display,display-release,switches,switches-release,recipes,recipes-release,cleanup,cleanup-release,cleanup-extents,cleanup-extents-release,smoke}/one "$work"/corpus/*/one
 rm -r -- "$work"
 ```

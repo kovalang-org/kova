@@ -12,7 +12,7 @@ Keep the notices with the files they cover, including when distributing statical
 
 ## Build and check the runtime
 
-From the repository root on Linux x86-64, use Python 3.12+, Clang and GNU ar. The bootstrap Kova executable must already be configured to build a compiler command: its runtime and std environment, and `CPATH` and `LIBRARY_PATH` for the C reader and kstash. Use absolute paths to dedicated kit directories (as set by `tools/bootstrap/seed.py`); their contents and search order are inputs to both build and verification. These host paths are not used to compile target C. No Zig toolchain is needed.
+From the repository root on Linux x86-64, use Python 3.12+, Clang and GNU ar. The bootstrap Kova executable must already be configured to build a compiler command: its runtime and std environment, and `CPATH` and `LIBRARY_PATH` for the C reader. Use absolute paths to dedicated kit directories (as set by `tools/bootstrap/seed.py`); their contents and search order are inputs to both build and verification. These host paths are not used to compile target C. No Zig toolchain is needed.
 
 ```sh
 python3 tools/build_runtime.py --kova "$KOVA" "$OUT/bin"
@@ -25,7 +25,7 @@ export KOVA_SELFHOST_RUNTIME_BIN="$OUT/bin" KOVA_SELFHOST_RUNTIME_ID="$identity"
 "$OUT/checked/hello"
 ```
 
-Use an absolute `OUT` outside the source tree and a new `bin` directory. This builds only the written development runtime with automatic I/O, for both heaps. It does not install the compiler or std images. The Kova command indexes the actual installed archives. The ID covers the recipe, target pin, writer and compiler package sources, C reader and kstash kit, runtime, std (both checkout and bootstrap sources), mimalloc, Clang and ar executables and Clang resource headers. This is a declared-input ID, not a fingerprint of the host system or its shared libraries. Record the bootstrap compiler (including its runtime and std image) and installed binary provenance separately; they are not part of the ID.
+Use an absolute `OUT` outside the source tree and a new `bin` directory. This builds only the written development runtime with automatic I/O, for both heaps. It does not install the compiler or std images. The Kova command indexes the actual installed archives. The ID covers the recipe, target pin, writer and compiler package sources (including declared path dependencies), C reader kit, runtime, std (both checkout and bootstrap sources), mimalloc, Clang and ar executables and Clang resource headers. This is a declared-input ID, not a fingerprint of the host system or its shared libraries. Record the bootstrap compiler (including its runtime and std image) and installed binary provenance separately; they are not part of the ID.
 
 Run `--verify` before reuse, with the same sources and tools. It recomputes the ID and compares all files under `kova-runtime/` against `runtime.json` beside it. A source edit, replaced archive or stale index must fail, even when file sizes match. This checks accidental mixtures, not authenticity of an untrusted install. The compiler alone can fall back to reading archives when an index is stale.
 

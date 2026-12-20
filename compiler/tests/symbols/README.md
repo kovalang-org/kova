@@ -26,8 +26,7 @@ for input in compiler/tests/symbols/fixtures/fn_own.kova \
     tests/cases/generics/generics tests/cases/modules/package bench/json/kova; do
     python3 -B tools/selfhost/seam_fixtures.py --main $main $input "$work/$(echo $input | tr / _)"
 done
-stash=$PWD/vendor/kstash/linux-x86_64
-CC="cc -L$install/lib -L$stash" CPATH="$install/include:$stash" \
+CC="cc -L$install/lib" CPATH="$install/include" \
     "$install/bin/kova" build --release compiler/tests/symbols
 compiler/tests/symbols/kova-out/release/symbols "$install/bin/kova-runtime/std-prefix.image" lib/std "$work"/*/one
 rm -r -- "$work"

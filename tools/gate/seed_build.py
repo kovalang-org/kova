@@ -51,7 +51,7 @@ def sources(directory):
 
 def toolchain():
     # The builder sees only the copied compiler sources, its own pinned runtime,
-    # std, the vendored C dependencies and system tools. No checkout outputs or user caches.
+    # std, the vendored C reader and system tools. No checkout outputs or user caches.
     ld = str(seed.linker() or '/usr/bin/ld')
     tools = [(ld, 0), ('/usr/bin', 1), ('/etc/ld.so.cache', 0),
              ('/usr/include', sys.maxsize), ('/usr/local/include', sys.maxsize),
@@ -64,7 +64,7 @@ def inputs(root, builder, compiler_mode='development', pin=None):
     recipe = [Path(__file__), Path(seed.__file__), Path(__file__).with_name('verify_switch.py'),
               Path(__file__).parents[1] / 'cread.py']
     return dict(seed=pin or PIN, mode=compiler_mode, path=str(builder), compiler=sources(root / 'compiler'), toolchain=toolchain(),
-                reader=sources(root / 'vendor/cread/linux-x86_64'), stash=sources(root / seed.STASH),
+                reader=sources(root / 'vendor/cread/linux-x86_64'),
                 recipe=[baseline.file_digest(path) for path in recipe])
 
 
@@ -79,7 +79,7 @@ def candidate(root, out, build, deps, compiler_mode, pin):
     work = out / 'work'
     work.mkdir()
     env = seed.environment(builder, pin, work)
-    # Link the current C dependencies, not the historical kit used for seed reproduction.
+    # Link the current C reader, not the historical kit used for seed reproduction.
     env.pop('LIBRARY_PATH')
     env.update(deps)
     metadata = inputs(root, builder, compiler_mode, pin)

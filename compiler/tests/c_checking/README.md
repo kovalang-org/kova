@@ -71,8 +71,7 @@ python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checkin
 python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid compiler/tests/c_checking/programs/indexed_buffers_err "$work/indexed_buffers_err"
 python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checking/programs/writable_chunks_ok "$work/writable_chunks_ok"
 python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid --release compiler/tests/c_checking/programs/writable_chunks_err "$work/writable_chunks_err"
-stash=$PWD/vendor/kstash/linux-x86_64
-CC="cc -L$install/lib -L$stash" CPATH="$install/include:$stash" \
+CC="cc -L$install/lib" CPATH="$install/include" \
     "$install/bin/kova" build --release compiler/tests/c_checking
 compiler/tests/c_checking/kova-out/release/c_checking receipt "$install/bin/kova-runtime/std-prefix.image" lib/std \
     "$work/accept/one" twice_plus,dropped,wider "$work/reject/one" - \

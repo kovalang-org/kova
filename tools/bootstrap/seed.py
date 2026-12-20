@@ -19,7 +19,6 @@ import tempfile
 ASSETS = Path('bin/kova-runtime')
 MUSL = ASSETS / 'x86_64-linux-musl'
 RUNTIMES = {'x86_64': MUSL, 'aarch64': ASSETS / 'aarch64-linux-musl', 'arm64': ASSETS / 'aarch64-macos'}
-STASH = Path('vendor/kstash/linux-x86_64')
 SYSTEM = {'PATH': '/usr/bin', 'LC_ALL': 'C'}
 
 
@@ -151,14 +150,10 @@ def capture(proof, root):
 
 
 def pack(root, manifest, binary, expected, reference, pair):
-    archive = subprocess.check_output(['git', 'archive', manifest['source'], 'lib/std', 'lib/runtime', 'docs', STASH])
+    archive = subprocess.check_output(['git', 'archive', manifest['source'], 'lib/std', 'lib/runtime', 'docs'])
     root.mkdir()
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         tar.extractall(root, filter='data')
-    (root / 'kit').mkdir()
-    (root / STASH).rename(root / 'kit/kstash')
-    (root / STASH.parent).rmdir()
-    (root / 'vendor').rmdir()
 
     def copy(path, name):
         dest = root / name
@@ -230,8 +225,8 @@ def environment(root, pin, work):
     # CC splits on spaces. Use the temporary directory even if the seed path contains spaces.
     (work / 'kit').symlink_to(kit)
     return dict(system, PATH=f'{work}:/usr/bin', HOME=str(work), TMPDIR=str(work),
-                CC=f'cc -L{work}/kit/lib -L{work}/kit/kstash', CPATH=f'{kit}/include:{kit}/kstash',
-                LIBRARY_PATH=f'{kit}/lib:{kit}/kstash',
+                CC=f'cc -L{work}/kit/lib', CPATH=f'{kit}/include',
+                LIBRARY_PATH=f'{kit}/lib',
                 KOVA=str(root / 'bin/kova'), KOVA_SELFHOST_RUNTIME_BIN=str(root / 'bin'),
                 KOVA_SELFHOST_RUNTIME_ID=manifest['runtime_id'],
                 KOVA_SELFHOST_STD_PREFIX=str(root / ASSETS / 'std-prefix.image'),

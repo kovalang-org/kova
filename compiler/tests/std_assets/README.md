@@ -23,8 +23,7 @@ python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" tests/cases/programs/w
 python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" bench/math_fns/kova "$work/math_fns"
 python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" --pack tests/cases/programs/hello "$work/pack-hello"
 git archive "$MAIN" lib/std | tar -x -C "$work"
-stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
-CC="cc -L$PREFIX/lib -L$stash" CPATH="$PREFIX/include:$stash" "$KOVA" build --release compiler/tests/std_assets
+CC="cc -L$PREFIX/lib" CPATH="$PREFIX/include" "$KOVA" build --release compiler/tests/std_assets
 compiler/tests/std_assets/kova-out/release/std_assets receipt "$PREFIX/bin" "$work/lib/std" "$C_TABLES" \
   "$work"/hello/one "$work"/wordfreq/one "$work"/math_fns/one pack:"$work"/pack-hello/one
 rm -r -- "$work"

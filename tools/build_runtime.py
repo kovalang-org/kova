@@ -32,21 +32,49 @@ def digest(path):
         return hashlib.file_digest(f, 'sha256').hexdigest()
 
 
-def tree(root):
+def files(root, *, skip_outputs=False):
     # Fail on unreadable directories and links to untracked subtrees.
-    files = {}
     for path in sorted(root.iterdir()):
+        if skip_outputs and path.name == 'kova-out' and path.is_dir():
+            continue
         if path.is_file():
-            files[path.name] = digest(path)
+            yield path
         elif path.is_dir() and not path.is_symlink():
-            files.update({f'{path.name}/{name}': value for name, value in tree(path).items()})
+            yield from files(path, skip_outputs=skip_outputs)
         else:
             raise SystemExit(f'unsupported runtime input: {path}')
-    return files
+
+
+def tree(root):
+    return {str(path.relative_to(root)): digest(path) for path in files(root)}
 
 
 def bundle(triple):
     return Path(f'vendor/runtime/{triple}.tar.xz')
+
+
+def writer_inputs():
+    # Hash and stage the same package closure. Like the isolated compiler build,
+    # require local dependencies inside compiler/ and leave build outputs behind.
+    root = Path('compiler')
+    yield root / 'kova.toml'
+    yield root / 'c.h'
+    yield from files(root / 'src', skip_outputs=True)
+    pending = [root]
+    seen = {root}
+    while pending:
+        package = pending.pop()
+        manifest = tomllib.loads((package / 'kova.toml').read_text())
+        for dep in manifest.get('deps', {}).values():
+            path = Path(os.path.normpath(package / dep['path']))
+            if not path.is_relative_to(root):
+                raise ValueError(f'compiler dependency outside {root}: {path}')
+            if path.resolve() != path.absolute():
+                raise ValueError(f'linked compiler dependency: {path}')
+            if path not in seen:
+                pending.append(path)
+                seen.add(path)
+                yield from files(path, skip_outputs=True)
 
 
 def identity(headers):
@@ -54,9 +82,8 @@ def identity(headers):
         raise SystemExit(f'wrong SHA-256: {bundle(TARGET)}')
     # Cover the C include closure and the index writer's package, including new files.
     # Use logical names, never checkout paths or the executable built from these inputs.
-    inputs = {name: tree(Path(name)) for name in (
-        'lib/runtime', 'lib/std', 'vendor/mimalloc', 'compiler/src')}
-    for path in (Path('tools/build_runtime.py'), WRITER, Path('compiler/kova.toml'), Path('compiler/c.h')):
+    inputs = {name: tree(Path(name)) for name in ('lib/runtime', 'lib/std', 'vendor/mimalloc')}
+    for path in (Path('tools/build_runtime.py'), WRITER, *writer_inputs()):
         inputs[str(path)] = digest(path)
     # The writer links the bootstrap kit. Preserve search order but not its location.
     for name in ('CPATH', 'LIBRARY_PATH'):
@@ -188,11 +215,11 @@ def build_host(runtime, obj, base, std, sources, flags, host_linker):
 
 def write_index(work, kova, stage, stamp, *, full=False):
     # Compile a command in the compiler package without modifying the checkout.
-    package = work / 'compiler'
-    shutil.copytree('compiler/src', package / 'src')
-    for name in ('kova.toml', 'c.h'):
-        shutil.copyfile(Path('compiler') / name, package / name)
-    command = package / 'cmd/runtime_index'
+    for path in writer_inputs():
+        dest = work / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, dest)
+    command = work / 'compiler/cmd/runtime_index'
     command.mkdir(parents=True)
     shutil.copyfile(WRITER, command / 'main.kova')
     subprocess.run([kova, 'build', f'--out-dir={work}', 'compiler/cmd/runtime_index'],

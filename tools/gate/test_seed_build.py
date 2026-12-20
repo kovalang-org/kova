@@ -1,5 +1,6 @@
 """Exercise the seed route and its publication protocol without real compilers."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import chdir
 import json
 import os
 from pathlib import Path
@@ -80,7 +81,8 @@ class NativeBuild(unittest.TestCase):
             path.parent.mkdir(parents=True)
             path.write_text('original')
         (self.root / 'vendor').symlink_to(verify_switch.ROOT / 'vendor')
-        self.input = self.root / 'compiler/new.kova'
+        self.input = self.root / 'compiler/vendor/kstash/src/kstash.kova'
+        self.input.parent.mkdir(parents=True)
         self.input.write_text('original')
         self.builder = self.root / 'builder'
         (self.builder / seed.MUSL).mkdir(parents=True)
@@ -136,7 +138,7 @@ class NativeBuild(unittest.TestCase):
             driver = args[args.index('build') - 1]
             self.drivers.append(driver.read_text())
             self.build_envs.append(dict(arg.split('=', 1) for arg in args[args.index('-i') + 1:args.index('build') - 1]))
-            self.assertIn(f'CC=cc -L{self.root}/vendor/cread/linux-x86_64 -L{self.root / seed.STASH}', args)
+            self.assertIn(f'CC=cc -L{self.root}/vendor/cread/linux-x86_64', args)
             self.assertFalse(any(str(a).startswith('LIBRARY_PATH=') for a in args))
             binary = Path(args[-2].removeprefix('--out-dir=')) / 'kova'
             products = {'builder': 'unfilled', 'A': 'B', 'B': 'B' if self.deterministic else 'C'}
@@ -192,6 +194,45 @@ class NativeBuild(unittest.TestCase):
         (snapshot / 'lib/std/main.kova').write_text('modified')
         with self.assertRaisesRegex(ValueError, 'source mismatch'):
             verify_switch.verify_snapshot(assets, snapshot, original, verify_switch.binding(assets, original))
+
+    def test_index_writer_hashes_and_stages_declared_dependencies(self):
+        runtime = native_assets.runtime
+        self.enterContext(chdir(self.root))
+        self.enterContext(patch.dict(os.environ, CPATH=str(self.builder), LIBRARY_PATH=str(self.builder),
+                                     KOVA_SELFHOST_STD_SOURCE=str(self.root / 'lib/std')))
+        self.enterContext(patch.object(runtime.shutil, 'which', return_value='/bin/sh'))
+        self.enterContext(patch.object(runtime.subprocess, 'run'))
+        self.enterContext(patch.object(runtime, 'verify_indexes'))
+        Path('compiler/src').mkdir()
+        Path('compiler/c.h').touch()
+        Path('compiler/kova.toml').write_text('[deps]\nkstash = { path = "vendor/kstash" }')
+        Path('compiler/vendor/kstash/kova.toml').write_text('[deps]\nother = { path = "../other" }')
+        other = Path('compiler/vendor/other')
+        other.mkdir()
+        (other / 'kova.toml').write_text('name = "other"')
+        runtime.WRITER.parent.mkdir()
+        runtime.WRITER.touch()
+        Path('tools/build_runtime.py').touch()
+
+        def snapshot(name):
+            work = self.root / name
+            stamp = runtime.identity(self.builder)
+            runtime.write_index(work, 'kova', work, stamp)
+            return stamp, seed_build.sources(work / 'compiler')
+
+        original = snapshot('original')
+        for path in (self.input, other / 'kova.toml'):
+            saved = path.read_text()
+            path.write_text(saved + '\n')
+            changed = snapshot(path.name)
+            self.assertNotEqual(original[0], changed[0])
+            self.assertNotEqual(original[1], changed[1])
+            path.write_text(saved)
+        self.assertEqual(original, snapshot('restored'))
+        external = other.rename(self.root / 'external')
+        other.symlink_to(external)
+        with self.assertRaisesRegex(ValueError, 'linked compiler dependency'):
+            list(runtime.writer_inputs())
 
     def test_runtime_build_covers_each_local_tier_and_backend(self):
         runtime = native_assets.runtime
@@ -250,7 +291,11 @@ class NativeBuild(unittest.TestCase):
         self.assertNotEqual(original['stamp'], inputs()['stamp'])
         hints.write_text('roots')
         self.input.write_text('modified')
-        self.assertNotEqual(original['stamp'], inputs()['stamp'])
+        changed = inputs()
+        self.assertNotEqual(rebuilt['stamp'], changed['stamp'])
+        self.assertNotEqual(rebuilt['builder'], changed['builder'])
+        self.input.write_text('original')
+        self.assertEqual(rebuilt, inputs())
 
     def test_successful_writer_must_produce_both_pack_forms(self):
         def produce(args, *, env, check):

@@ -41,8 +41,7 @@ python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" compiler/tests/plan_sl
 python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" --plan-refused compiler/tests/plan_slice/input/too_large.kova "$work/gap"
 python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" compiler/tests/plan_slice/input/reader_buffer.kova "$work/reader"
 python3 -B tools/selfhost/seam_corpus.py --main "$MAIN" "$work/corpus"
-stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
-CC="cc -L$PREFIX/lib -L$stash" CPATH="$PREFIX/include:$stash" "$KOVA" build --release compiler/tests/plan_slice
+CC="cc -L$PREFIX/lib" CPATH="$PREFIX/include" "$KOVA" build --release compiler/tests/plan_slice
 std_prefix=$PREFIX/bin/kova-runtime/std-prefix.image
 driver=compiler/tests/plan_slice/kova-out/release/plan_slice
 "$driver" receipt "$std_prefix" lib/std "$work"/{calls,startup,cleanup,recipes,display,forms,gap,reader}/one

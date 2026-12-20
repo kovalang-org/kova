@@ -29,8 +29,8 @@ python3 -B tools/selfhost/seam_fixtures.py --no-prefix "$KOVA" tests/cases/progr
 python3 -B tools/selfhost/seam_fixtures.py --invalid "$KOVA" tests/cases/modules/err_import "$work/err_import"
 python3 -B tools/selfhost/seam_fixtures.py --pack "$KOVA" tests/cases/programs/wordfreq "$work/pack-wordfreq"
 python3 -B tools/selfhost/seam_fixtures.py "$KOVA" bench/http_tls/kova "$work/http_tls"
-prefix=$(dirname "$(dirname "$KOVA")") stash=$PWD/vendor/kstash/linux-x86_64
-CC="cc -L$prefix/lib -L$stash" CPATH="$prefix/include:$stash" "$KOVA" build --release compiler/tests/std_prefix
+prefix=$(dirname "$(dirname "$KOVA")")
+CC="cc -L$prefix/lib" CPATH="$prefix/include" "$KOVA" build --release compiler/tests/std_prefix
 compiler/tests/std_prefix/kova-out/release/std_prefix receipt "$(dirname "$KOVA")/kova-runtime/std-prefix.image" lib/std \
   "$STD_INDEX" "$work"/*/one
 rm -r -- "$work"

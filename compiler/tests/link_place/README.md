@@ -14,8 +14,7 @@ An archive fixture also runs two broken copies through both linkers, the port's 
 work=$(mktemp -d)
 python3 -B tools/selfhost/seam_fixtures.py zig-out/bin/kova tools/selfhost/seam_smoke.kova "$work/plain"
 python3 -B tools/selfhost/seam_fixtures.py --archive zig-out/bin/kova tools/selfhost/seam_smoke.kova "$work/archive"
-stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
-CC="cc -L$PWD/zig-out/lib -L$stash" CPATH="$PWD/zig-out/include:$stash" zig-out/bin/kova build --release compiler/tests/link_place
+CC="cc -L$PWD/zig-out/lib" CPATH="$PWD/zig-out/include" zig-out/bin/kova build --release compiler/tests/link_place
 mkdir "$work/controls"
 compiler/tests/link_place/kova-out/release/link_place receipt zig-out/bin/kova "$work/controls" "$work"/*/one/*.ksl
 rm -r -- "$work"

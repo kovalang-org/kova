@@ -10,8 +10,7 @@ For x86-64 `smoke-release/one/mir-0-0.ksm`, `smoke_words` in `src/main.kova` pin
 work=$(mktemp -d)
 python3 -B tools/selfhost/seam_fixtures.py zig-out/bin/kova bench/set/kova "$work/set"
 python3 -B tools/selfhost/seam_fixtures.py --release zig-out/bin/kova bench/set/kova "$work/set-release"
-stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
-CC="cc -L$PWD/zig-out/lib -L$stash" CPATH="$PWD/zig-out/include:$stash" zig-out/bin/kova build --release compiler/tests/mir_slice
+CC="cc -L$PWD/zig-out/lib" CPATH="$PWD/zig-out/include" zig-out/bin/kova build --release compiler/tests/mir_slice
 compiler/tests/mir_slice/kova-out/release/mir_slice receipt "$work"/*/one/mir-*.ksm
 rm -r -- "$work"
 ```

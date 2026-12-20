@@ -80,8 +80,10 @@ class Routing(unittest.TestCase):
                     t.cread.compiler_env(root, host, root)
                 shutil.copyfile(source / name, reader / name)
             env = t.cread.compiler_env(root, host, root)
-            self.assertTrue(env['CPATH'].startswith(f'{reader}:'))
-            self.assertTrue(env['CC'].startswith(f'cc -L{reader} '))
+            self.assertEqual(env['CPATH'], str(reader))
+            self.assertEqual(env['CC'], f'cc -L{reader}')
+            inherited = t.cread.compiler_env(root, host, root, {'CPATH': '/other'})
+            self.assertEqual(inherited['CPATH'], f'{reader}:/other')
             with self.assertRaisesRegex(SystemExit, 'CC'):
                 t.cread.compiler_env(root, host, root, {'CC': 'cc -L/other'})
             (reader / 'libkova_cread.so').touch()
@@ -215,7 +217,8 @@ class Routing(unittest.TestCase):
                 self.assertLessEqual(t.gate_lanes(zig).keys(), t.gate_lanes(kova).keys())
                 old = {route.why for route, _ in t.matches(zig)} - {'compiler source', 'seam fixture schema'}
                 self.assertLessEqual(old, {route.why for route, _ in t.matches(kova)})
-        self.assertIn('value-fuzz', t.gate_lanes(Diff(('compiler/src/new/generated.inc',))))
+        for path in ('compiler/src/new/generated.inc', 'compiler/vendor/kstash/c.h', 'compiler/vendor/kstash/kova.toml'):
+            self.assertIn('value-fuzz', t.gate_lanes(Diff((path,))))
         for path in ('compiler/src/abi/new.kova', 'compiler/src/core/c_entries.kova'):
             self.assertLessEqual({'c-hosts', 'c-calls', 'scalar'}, set(t.routed_sections((path,))))
 

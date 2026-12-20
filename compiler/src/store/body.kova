@@ -1,24 +1,23 @@
-import c
+import kstash
 import std
 import std::env
 import std::fs
 import std::math
-import std::ptr
 
 pub type Key = [32]u8
 
-pub const MISS: u32 = c::KSTASH_MISS
-pub const MAX_VALUE: usize = c::KSTASH_MAX_VALUE
+pub const MISS: u32 = kstash::MISS
+pub const MAX_VALUE: usize = usize(kstash::MAX_VALUE)
 const MAX_BATCH_BYTES: usize = 4 * MAX_VALUE
 const MAX_BATCH_KEYS: usize = 4096
 const MIN_BUDGET: u64 = 1 << 20
 const MAX_BUDGET: u64 = 64 << 30
 
-// One handle per build worker. The C library owns disk publication, pins and
+// One handle per build worker. kstash owns disk publication, pins and
 // eviction. This owner batches opaque values; it holds no views of caller data.
-pub struct Bodies implements std::Cleanup {
-    handle: ?Ptr<c::Kstash> = null,
-    keys: List<Key> = List<Key>.new(),
+pub struct Bodies {
+    handle: ?kstash::Store = null,
+    keys: List<u8> = List<u8>.new(),
     lengths: List<u32> = List<u32>.new(),
     pending: List<u8> = List<u8>.new(),
     staged: u64 = 0,
@@ -30,17 +29,16 @@ pub fn Bodies.disabled() Bodies {
 
 // `root` is the canonical cache directory, not a symlink. A too-small budget
 // disables the store instead of passing zero (the library's default budget).
-#c(thread_bound)
-pub fn Bodies.open(root: String, budget: u64) Bodies {
+pub fn Bodies.open(root: String, budget: u64, io: std::Io) Bodies {
     if budget < MIN_BUDGET {
         return Bodies.disabled()
     }
-    var opts = c::KstashOptions.zero()
-    opts.budget = math::min(budget, MAX_BUDGET)
-    opts.lock_timeout_ms = 50
-    var status: i32 = 0
-    let handle: ?Ptr<c::Kstash> = c::kstash_open(root.bytes(), root.len(), opts, mut status)
-    return Bodies{ handle: handle, .. }
+    let opts = kstash::Options{ budget: math::min(budget, MAX_BUDGET), lock_timeout: 50ms, .. }
+    let handle: kstash::Store!kstash::OpenError = kstash::Store.open(root, opts, io)
+    if handle.error != null {
+        return Bodies.disabled()
+    }
+    return Bodies{ handle: own handle, .. }
 }
 
 pub fn Bodies.for_build(fresh: bool, io: std::Io) Bodies {
@@ -59,44 +57,41 @@ pub fn Bodies.for_build(fresh: bool, io: std::Io) Bodies {
     if resolved.error != null || resolved == null {
         return Bodies.disabled()
     }
-    return Bodies.open(resolved, budget)
+    return Bodies.open(resolved, budget, io)
 }
 
 pub fn (db: Bodies).enabled() bool {
     return db.handle != null
 }
 
-#c(thread_bound)
-fn (db: mut Bodies)->cleanup() {
-    c::kstash_close(db.handle)
-}
-
-// Normal completion explicitly flushes; abandoning a build just closes its
-// handle and drops the pending bytes. Already published values are immutable.
-pub fn (db: own Bodies).finish() {
-    db->flush()
+// Flush only on normal completion. Dropping the store releases its files;
+// explicit close also publishes pending promotions.
+pub fn (db: own Bodies).finish(io: std::Io) {
+    db->flush(io)
+    if db.handle != null {
+        (own db.handle).close(io)
+    }
 }
 
 // Returns an answered prefix. MISS consumes no output bytes; a zero length
 // is a hit. An unanswerable hit ends the prefix without consuming that key.
-// The first byte of the inline key array is borrowed for the C call only.
-#c(thread_bound)
-pub fn (db: mut Bodies)->read(keys: []Key, out: mut []u8, lengths: mut []u32) usize {
+pub fn (db: mut Bodies)->read(keys: []Key, out: mut []u8, lengths: mut []u32, io: std::Io) usize {
     if keys.len() == 0 {
         return 0
     }
     if db.handle != null {
-        let n: i64 = c::kstash_get_many(
-            db.handle,
-            ptr::of(keys[0][0]),
-            keys.len() * 32,
-            mut out,
-            out.len(),
-            mut lengths,
-            lengths.len(),
-        )
-        if n >= 0 {
-            return usize(n)
+        let n: usize!kstash::ArgumentError
+        if keys.len() == 1 {
+            n = db.handle->get_many(keys[0], mut out, mut lengths, io)
+        } else {
+            var flat = List<u8>.new()
+            for key in keys {
+                flat->append(key)
+            }
+            n = db.handle->get_many(flat, mut out, mut lengths, io)
+        }
+        if n.error == null {
+            return n
         }
     }
     let n: usize = math::min(keys.len(), lengths.len())
@@ -106,33 +101,26 @@ pub fn (db: mut Bodies)->read(keys: []Key, out: mut []u8, lengths: mut []u32) us
     return n
 }
 
-pub fn (db: mut Bodies)->stage(key: Key, bytes: []u8) {
+pub fn (db: mut Bodies)->stage(key: Key, bytes: []u8, io: std::Io) {
     if !db.enabled() || bytes.len() > MAX_VALUE {
         return
     }
-    db.keys->push(key)
+    db.keys->append(key)
     db.lengths->push(u32(bytes.len()))
     db.pending->append(bytes)
     db.staged += 1
-    if db.keys.len() == MAX_BATCH_KEYS || MAX_BATCH_BYTES - db.pending.len() < MAX_VALUE {
-        db->flush()
+    if db.lengths.len() == MAX_BATCH_KEYS || MAX_BATCH_BYTES - db.pending.len() < MAX_VALUE {
+        db->flush(io)
     }
 }
 
-#c(thread_bound)
-pub fn (db: mut Bodies)->flush() {
-    if db.keys.len() == 0 {
+pub fn (db: mut Bodies)->flush(io: std::Io) {
+    if db.lengths.len() == 0 {
         return
     }
-    c::kstash_put_many(
-        db.handle,
-        ptr::of(db.keys[0][0]),
-        db.keys.len() * 32,
-        db.pending,
-        db.pending.len(),
-        db.lengths,
-        db.lengths.len(),
-    )
+    if db.handle != null {
+        if db.handle->put_many(db.keys, db.pending, db.lengths, io).error != null {}
+    }
     db.keys->clear()
     db.lengths->clear()
     db.pending->clear()
@@ -151,8 +139,8 @@ pub struct BodyStats {
     pub bytes_written: u64 = 0,
 }
 
-pub fn (db: mut Bodies)->stats() BodyStats {
-    db->flush()
+pub fn (db: mut Bodies)->stats(io: std::Io) BodyStats {
+    db->flush(io)
     return db.totals()
 }
 
@@ -160,30 +148,28 @@ pub fn (db: mut Bodies)->stats() BodyStats {
 // since it began staging. An unflushed batch is neither stored nor lost yet.
 pub fn (db: Bodies).lost() u64 {
     let t: BodyStats = db.totals()
-    let accounted: u64 = t.written + t.present + u64(db.keys.len())
+    let accounted: u64 = t.written + t.present + u64(db.lengths.len())
     if accounted >= db.staged {
         return 0
     }
     return db.staged - accounted
 }
 
-#c(never_blocks)
 fn (db: Bodies).totals() BodyStats {
     if db.handle == null {
         return BodyStats{ .. }
     }
-    var cstats = c::KstashStats.zero()
-    c::kstash_stats(db.handle, mut cstats)
+    let counts: kstash::Stats = db.handle.stats()
     return BodyStats{
-        gets: cstats.gets,
-        hits: cstats.hits,
-        misses: cstats.misses,
-        verify_failures: cstats.verify_failures,
-        written: cstats.written,
-        present: cstats.present,
-        too_large: cstats.too_large,
-        dropped: cstats.dropped,
-        lock_wait_ns: cstats.lock_wait_ns,
-        bytes_written: cstats.bytes_written,
+        gets: counts.gets,
+        hits: counts.hits,
+        misses: counts.misses,
+        verify_failures: counts.verify_failures,
+        written: counts.written,
+        present: counts.present,
+        too_large: counts.too_large,
+        dropped: counts.dropped,
+        lock_wait_ns: counts.lock_wait_ns,
+        bytes_written: counts.bytes_written,
     }
 }

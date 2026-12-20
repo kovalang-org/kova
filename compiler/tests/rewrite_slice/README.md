@@ -15,8 +15,7 @@ Lookup-table replay joins the demand record's typed target to Plan entries and s
 ```sh
 work=$(mktemp -d)
 python3 -B tools/selfhost/seam_fixtures.py --release zig-out/bin/kova compiler/tests/rewrite_slice/input/rewrites.kova "$work/rewrites"
-stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
-CC="cc -L$PWD/zig-out/lib -L$stash" CPATH="$PWD/zig-out/include:$stash" zig-out/bin/kova build --release compiler/tests/rewrite_slice
+CC="cc -L$PWD/zig-out/lib" CPATH="$PWD/zig-out/include" zig-out/bin/kova build --release compiler/tests/rewrite_slice
 compiler/tests/rewrite_slice/kova-out/release/rewrite_slice receipt "$work/rewrites/one"
 rm -r -- "$work"
 ```

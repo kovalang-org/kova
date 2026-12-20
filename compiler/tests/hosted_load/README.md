@@ -11,14 +11,8 @@ Run from the repository root using the install and C reader archive built on the
 ```sh
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
-case "$(uname -s)-$(uname -m)" in
-    Linux-x86_64) lane=linux-x86_64 ;;
-    Linux-aarch64) lane=linux-arm64 ;;
-    Darwin-arm64) lane=macos-arm64 ;;
-esac
 bin=$PWD/zig-out/bin
-stash=$PWD/vendor/kstash/$lane
 python3 -B compiler/tests/hosted_load/generate.py "$work/in"
-CC="cc -L$PWD/zig-out/lib -L$stash" CPATH="$PWD/zig-out/include:$stash" "$bin/kova" build --out-dir="$work/out" compiler/tests/hosted_load
+CC="cc -L$PWD/zig-out/lib" CPATH="$PWD/zig-out/include" "$bin/kova" build --out-dir="$work/out" compiler/tests/hosted_load
 "$work/out/hosted_load" receipt --bin "$bin" --in "$work/in"
 ```

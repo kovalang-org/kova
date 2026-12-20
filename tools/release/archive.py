@@ -79,7 +79,7 @@ LICENSES = [
     ('glibc/LICENSES', 'zig:lib/libc/glibc/LICENSES', ('linux-x86_64', 'linux-arm64')),
     ('musl/COPYRIGHT', 'zig:lib/libc/musl/COPYRIGHT', None),
     ('mimalloc/LICENSE', 'vendor/mimalloc/LICENSE', None),
-    ('kstash/LICENSE', 'vendor/kstash/source/LICENSE', None),
+    ('kstash/LICENSE', 'compiler/vendor/kstash/LICENSE', None),
     ('hacl/LICENSE.txt', 'lib/std/crypto/hacl/LICENSE.txt', None),
     ('hacl/LICENSE', 'lib/std/crypto/hacl/LICENSE', None),
     ('fiat-crypto/LICENSE-MIT', 'lib/std/crypto/fiat/LICENSE-MIT', None),

@@ -11,11 +11,10 @@ From the repository root, with `PREFIX` the install that builds `compiler/` and 
 
 ```sh
 work=$(mktemp -d)
-stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
 python3 -B compiler/tests/c_headers/generate.py "$work"
 python3 -B tools/selfhost/seam_fixtures.py "$PREFIX/bin/kova" tests/cases/c-abi/c_narrow_args_program "$work/narrow"
 python3 -B tools/selfhost/seam_fixtures.py "$PREFIX/bin/kova" "$work/dep_header" "$work/dep"
-CC="cc -L$PREFIX/lib -L$stash" CPATH="$PREFIX/include:$stash" "$PREFIX/bin/kova" build --out-dir="$work/out" compiler/tests/c_headers
+CC="cc -L$PREFIX/lib" CPATH="$PREFIX/include" "$PREFIX/bin/kova" build --out-dir="$work/out" compiler/tests/c_headers
 "$work/out/c_headers" receipt "$PREFIX/bin/kova" "$work" \
   wire tests/cases/c-abi/c_narrow_args_program "$work/narrow/one/front-0.ksf" \
   wire "$work/dep_header" "$work/dep/one/front-0.ksf" \

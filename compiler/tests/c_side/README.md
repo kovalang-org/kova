@@ -9,9 +9,8 @@ From the repository root, with `PREFIX` the install that builds `compiler/`:
 
 ```sh
 work=$(mktemp -d)
-stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
 python3 -B compiler/tests/c_side/generate.py "$work" "$PWD"
-CC="cc -L$PREFIX/lib -L$stash" CPATH="$PREFIX/include:$stash" "$PREFIX/bin/kova" build --out-dir="$work/out" compiler/tests/c_side
+CC="cc -L$PREFIX/lib" CPATH="$PREFIX/include" "$PREFIX/bin/kova" build --out-dir="$work/out" compiler/tests/c_side
 "$work/out/c_side" receipt "$PREFIX/bin/kova" "$work" "$work"/programs/*
 rm -r -- "$work"
 ```

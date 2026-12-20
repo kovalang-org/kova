@@ -25,8 +25,7 @@ work=$(mktemp -d)
 python3 compiler/tests/body_slice/generate.py "$work/in" | while read -r name program flags; do
     python3 -B tools/selfhost/seam_fixtures.py $flags zig-out/bin/kova "$program" "$work/$name"
 done
-stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
-CC="cc -L$PWD/zig-out/lib -L$stash" CPATH="$PWD/zig-out/include:$stash" zig-out/bin/kova build --release compiler/tests/body_slice
+CC="cc -L$PWD/zig-out/lib" CPATH="$PWD/zig-out/include" zig-out/bin/kova build --release compiler/tests/body_slice
 probe=$PWD/compiler/tests/body_slice/kova-out/release/body_slice
 (ulimit -s 128; "$probe" receipt zig-out/bin/kova-runtime/std-prefix.image lib/std "$work/in" "$work"/*/one)
 rm -r -- "$work"

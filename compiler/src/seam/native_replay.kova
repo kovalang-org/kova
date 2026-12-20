@@ -132,12 +132,16 @@ fn reusable(p: image::Packet<image::Image>, row: usize, label: String) bool {
 
 // Decode away from the image. A rejected record must leave no rows or
 // pool bytes behind. Rebase only the complete, validated fragment.
-fn (r: mut NativeReplay)->lookup(key: store::Key, label: String) ?image::Packet<image::Image> {
+fn (r: mut NativeReplay)->lookup(
+    key: store::Key,
+    label: String,
+    io: std::Io,
+) ?image::Packet<image::Image> {
     var lengths: [1]u32 = [store::MISS]
     if r.buffer.len() == 0 {
         r.buffer = List<u8>.filled(store::MAX_VALUE, 0)
     }
-    if r.db->read([key], mut r.buffer, mut lengths) != 1 || lengths[0] == store::MISS {
+    if r.db->read([key], mut r.buffer, mut lengths, io) != 1 || lengths[0] == store::MISS {
         return null
     }
     let packet: image::Packet<image::Image>!image::WireError = image::decode_fragment(
@@ -179,6 +183,7 @@ pub fn (r: mut NativeReplay)->reuse(
     slot: u32,
     name: []u8,
     out: mut image::Packet<image::Image>,
+    io: std::Io,
 ) bool {
     let label = "kova|${String.over(name)}"
     let body: ?store::Key = r.keys.get(label)
@@ -190,7 +195,7 @@ pub fn (r: mut NativeReplay)->reuse(
     key->add(u32.to_little_endian(slot))
     let digest: store::Key = key.finish()
     if !r.verify {
-        let hit: ?image::Packet<image::Image> = r->lookup(digest, label)
+        let hit: ?image::Packet<image::Image> = r->lookup(digest, label, io)
         if hit != null && restore_fragment(hit, mut out) {
             r.early += 1
             return true
@@ -234,6 +239,10 @@ pub fn (r: mut NativeReplay)->lowered(
     }
 }
 
+pub fn (r: own NativeReplay).close(io: std::Io) {
+    (own r.db).finish(io)
+}
+
 pub fn (r: mut NativeReplay)->finish(
     s: FragmentHashes,
     packet: image::Packet<image::Image>,
@@ -246,7 +255,7 @@ pub fn (r: mut NativeReplay)->finish(
     for p in pending {
         let expected: ?image::Packet<image::Image>
         if r.verify {
-            expected = r->lookup(p.key, p.label)
+            expected = r->lookup(p.key, p.label, io)
         } else {
             expected = null
         }
@@ -269,10 +278,10 @@ pub fn (r: mut NativeReplay)->finish(
             }
             verified += 1
         } else if bytes.error == null {
-            r.db->stage(p.key, bytes)
+            r.db->stage(p.key, bytes, io)
         }
     }
-    let written: u64 = r.db->stats().written
+    let written: u64 = r.db->stats(io).written
     if env::get("KOVA_INTERNAL_CACHE_STATS", io) == "1" {
         stderr::print(
             "native fragments: probes ${pending.len() + r.early} early ${r.early} verified ${verified} written ${written}\n",

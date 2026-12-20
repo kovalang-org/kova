@@ -47,7 +47,7 @@ The kind-2 rows are, with their values:
 
 Every other tape row (roots, edges, closures, exports, outlines, recipes, resolver queries and results, kept variants and their costs, splice admissions and budgets, copies, held fragments) is already all fields in the TSV and has no frame.
 
-Before running the recipe, apply the repository-root `stash`, `CPATH` and `CC` settings in [Porting Kova's compiler](../compiler/PORTING.md) so the pilot finds and links `libkova_cread` and `libkstash`.
+Before running the recipe, apply the repository-root `CPATH` and `CC` settings in [Porting Kova's compiler](../compiler/PORTING.md) so the pilot finds and links `libkova_cread`.
 
 ```sh
 # From the repository root, with zig-out/bin/kova built and a fresh $out.

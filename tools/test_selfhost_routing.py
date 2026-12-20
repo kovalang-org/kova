@@ -8,7 +8,7 @@ from selfhost import routing
 class ReceiptRouting(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.write('kova.toml', 'name = "compiler"\n')
+        self.write('kova.toml', 'name = "compiler"\n[deps]\ncache = { path = "vendor/cache" }\n')
         self.write('src/root.kova', 'import compiler :: middle as alias\n')
         self.write('src/middle/a.kova', 'import compiler::nested::checker // implementation\n')
         self.write('src/middle/b.kova', '')
@@ -79,6 +79,7 @@ class ReceiptRouting(unittest.TestCase):
 
     def test_shared_inputs_removals_and_unrecognized_package_layout_run_all(self):
         for path in ('compiler/kova.toml', 'compiler/src/missing.kova', 'compiler/src/host/header.h',
+                     'compiler/vendor/cache/src/main.kova',
                      'lib/std/std.kova', 'src/main.zig', 'tools/selfhost/receipts.py'):
             with self.subTest(path=path):
                 self.assertIsNone(self.select('compiler/src/lower/lower.kova', path))

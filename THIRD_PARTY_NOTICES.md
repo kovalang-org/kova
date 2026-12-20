@@ -8,7 +8,7 @@ Kova is licensed under Apache-2.0 WITH LLVM-exception ([LICENSE](LICENSE)). The 
 | --- | --- | --- | --- | --- |
 | [Aro](https://github.com/Vexu/arocc), the C front end that reads `c.h` | `vendor/aro/` | MIT | [vendor/aro/LICENSE](vendor/aro/LICENSE) (Zig's, under which Zig 0.17.1 ships this copy) | [vendor/aro/README.md](vendor/aro/README.md), with Kova's patches |
 | C reader archives (Aro, Zig standard library and compiler support) | `vendor/cread/` | MIT; LLVM and musl ports retain additional terms | [Zig licence](vendor/aro/LICENSE), [compiler-rt and musl notices in the runtime bundle](vendor/runtime/VENDOR.md) | [vendor/cread/VENDOR.md](vendor/cread/VENDOR.md) |
-| [kstash](https://github.com/kovalang-org/kstash), the compiler's body store | `vendor/kstash/` | Apache-2.0 | [vendor/kstash/source/LICENSE](vendor/kstash/source/LICENSE) | [vendor/kstash/VENDOR.md](vendor/kstash/VENDOR.md) |
+| [kstash](https://github.com/kovalang-org/kstash), the compiler's body store | `compiler/vendor/kstash/`, `vendor/kstash/` | Apache-2.0 | [compiler/vendor/kstash/LICENSE](compiler/vendor/kstash/LICENSE) | [vendor/kstash/VENDOR.md](vendor/kstash/VENDOR.md) |
 | [mimalloc](https://github.com/microsoft/mimalloc), the bundled heap | `vendor/mimalloc/` | MIT | [vendor/mimalloc/LICENSE](vendor/mimalloc/LICENSE) | 2.2.7, [vendor/mimalloc/README.kova.md](vendor/mimalloc/README.kova.md), with Kova's patches |
 | [HACL\*](https://github.com/hacl-star/hacl-star), with karamel's headers and Vale's assembly, for `std::crypto` | `lib/std/crypto/hacl/` | MIT (generated code); Apache-2.0 (the rest); also [OpenSSL and SSLeay](#vale-sha-256) for SHA-256 assembly | [LICENSE.txt](lib/std/crypto/hacl/LICENSE.txt) (MIT), [LICENSE](lib/std/crypto/hacl/LICENSE) (Apache-2.0) | [lib/std/crypto/VENDOR.md](lib/std/crypto/VENDOR.md) |
 | [fiat-crypto](https://github.com/mit-plv/fiat-crypto), P-384 arithmetic | `lib/std/crypto/fiat/` | MIT OR Apache-2.0 OR BSD-1-Clause | [LICENSE-MIT](lib/std/crypto/fiat/LICENSE-MIT), [LICENSE-APACHE](lib/std/crypto/fiat/LICENSE-APACHE), [LICENSE-BSD-1](lib/std/crypto/fiat/LICENSE-BSD-1) | [lib/std/crypto/VENDOR.md](lib/std/crypto/VENDOR.md) |
@@ -40,7 +40,7 @@ A release archive, `kova-<platform>.tar.gz`, unpacks to `kova`, its runtime `kov
 | glibc's start-up files (Linux archives) | `kova`; the `.so` files of `kova-runtime/` | `glibc/LICENSES`, `linux/LGPL-2.1` |
 | musl's C library, start file and headers | `kova-runtime/<arch>-linux-musl/libc.a` and `crt1.o`; `kova-runtime/include/` | `musl/COPYRIGHT` |
 | Linux's user-space API headers | `kova-runtime/include/` | `linux/`: `COPYING`, `GPL-2.0`, `Linux-syscall-note`, `LGPL-2.1`, `MIT`, `BSD-3-Clause` |
-| mimalloc | `kova-runtime/<arch>-linux-musl/libkova-heap.a`; on macOS, `kova` (through kstash) and the runtime libraries and archives | `mimalloc/LICENSE` |
+| mimalloc | `kova-runtime/<arch>-linux-musl/libkova-heap.a`; on macOS, `kova` and the runtime libraries and archives | `mimalloc/LICENSE` |
 | HACL\*, fiat-crypto, BearSSL, mlkem-native, musl's `libm`, Monocypher | compiled into `std`'s C: `libkova-std.a` and `kova-runtime/std/`; as source in `kova`, which compiles them for a program with C | `hacl/`, `fiat-crypto/`, `bearssl/`, `mlkem-native/`, `musl/COPYRIGHT`, `monocypher/` |
 | Go's `regexp/syntax` and `regexp`, translated, in `std::regex`, and the Unicode Character Database's tables, in `std::regex` and `std::unicode` | as source in `kova`, which compiles them into a program that uses `std::regex` or `std::unicode` | `go/LICENSE`, `unicode/LICENSE` |
 

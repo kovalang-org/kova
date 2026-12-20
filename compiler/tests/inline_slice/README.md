@@ -13,8 +13,7 @@ A recording holds no code parameters, iterator marks or plan keys of closures an
 work=$(mktemp -d)
 python3 -B compiler/tests/inline_slice/generate.py . "$work/in"
 python3 -B tools/selfhost/seam_fixtures.py --release --budget zig-out/bin/kova "$work/in/budget/budget.kova" "$work/budget"
-stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
-CC="cc -L$PWD/zig-out/lib -L$stash" CPATH="$PWD/zig-out/include:$stash" zig-out/bin/kova build --release compiler/tests/inline_slice
+CC="cc -L$PWD/zig-out/lib" CPATH="$PWD/zig-out/include" zig-out/bin/kova build --release compiler/tests/inline_slice
 compiler/tests/inline_slice/kova-out/release/inline_slice receipt "$work/budget/one"
 rm -r -- "$work"
 ```

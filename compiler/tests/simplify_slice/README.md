@@ -7,8 +7,7 @@ The slice replays the optimiser's `simplify` and `simplify-after-promote` stages
 ```sh
 work=$(mktemp -d)
 python3 -B tools/selfhost/seam_fixtures.py --release zig-out/bin/kova tests/cases/programs/wordfreq "$work/wordfreq"
-stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
-CC="cc -L$PWD/zig-out/lib -L$stash" CPATH="$PWD/zig-out/include:$stash" zig-out/bin/kova build --release compiler/tests/simplify_slice
+CC="cc -L$PWD/zig-out/lib" CPATH="$PWD/zig-out/include" zig-out/bin/kova build --release compiler/tests/simplify_slice
 driver=compiler/tests/simplify_slice/kova-out/release/simplify_slice
 "$driver" receipt "$work/wordfreq/one"
 python3 -B compiler/tests/simplify_slice/controls.py "$driver" "$work/wordfreq/one" "$work/invalid"

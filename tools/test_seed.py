@@ -39,8 +39,7 @@ class Seed(unittest.TestCase):
         write('reference' / seed.MUSL / 'runtime-dev.idx', b'KOVARIX\x03' + bytes(32))
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode='w') as tar:
-            for name in ['docs/cli.md', 'lib/std/kova.toml', 'lib/runtime/a',
-                         str(seed.STASH / 'kstash.h'), str(seed.STASH / 'libkstash.a')]:
+            for name in ['docs/cli.md', 'lib/std/kova.toml', 'lib/runtime/a']:
                 tar.addfile(tarfile.TarInfo(name))
         self.enterContext(patch.object(seed, 'host', return_value={'os': 'Linux', 'arch': 'x86_64'}))
         self.enterContext(patch.object(seed, 'tools', return_value={}))
@@ -68,9 +67,10 @@ class Seed(unittest.TestCase):
         self.assertEqual(env['KOVA_SELFHOST_STD_PREFIX'], str(self.root / seed.ASSETS / 'std-prefix.image'))
         self.assertEqual(env['KOVA_SELFHOST_STD_SOURCE'], str(self.root / 'lib/std'))
         self.assertEqual((self.root / seed.ASSETS / 'std.inputs').read_bytes(), bytes(64))
-        self.assertEqual(env['CPATH'], f'{self.root}/kit/include:{self.root}/kit/kstash')
-        self.assertEqual(env['LIBRARY_PATH'], f'{self.root}/kit/lib:{self.root}/kit/kstash')
-        self.assertEqual(env['CC'], f'cc -L{self.work}/kit/lib -L{self.work}/kit/kstash')
+        self.assertFalse((self.root / 'kit/kstash').exists())
+        self.assertEqual(env['CPATH'], f'{self.root}/kit/include')
+        self.assertEqual(env['LIBRARY_PATH'], f'{self.root}/kit/lib')
+        self.assertEqual(env['CC'], f'cc -L{self.work}/kit/lib')
         self.assertEqual((self.work / 'kit').resolve(), self.root / 'kit')
         self.assertEqual(env['PATH'], f'{self.work}:/usr/bin')
         self.assertEqual((self.work / 'ld').readlink(), Path('/usr/bin/ld.lld'))
@@ -94,10 +94,10 @@ class Seed(unittest.TestCase):
             self.launch()
 
     def test_external_link_even_with_identical_bytes(self):
-        path = self.root / 'kit/kstash/kstash.h'
-        outside = path.rename(self.work / 'kstash.h')
+        path = self.root / 'kit/include/kova_cread.h'
+        outside = path.rename(self.work / 'kova_cread.h')
         path.symlink_to(outside)
-        with self.assertRaisesRegex(ValueError, 'symlink.*kstash.h'):
+        with self.assertRaisesRegex(ValueError, 'symlink.*kova_cread.h'):
             self.launch()
 
     def test_corrupt(self):

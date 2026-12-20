@@ -12,8 +12,7 @@ A fixture names its target, so one build of the slice emits x86-64 Linux, arm64 
 work=$(mktemp -d)
 python3 -B tools/selfhost/seam_fixtures.py zig-out/bin/kova tools/selfhost/seam_smoke.kova "$work/dev"
 python3 -B tools/selfhost/seam_fixtures.py --release zig-out/bin/kova bench/set/kova "$work/release"
-stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
-CC="cc -L$PWD/zig-out/lib -L$stash" CPATH="$PWD/zig-out/include:$stash" zig-out/bin/kova build --release compiler/tests/emit_slice
+CC="cc -L$PWD/zig-out/lib" CPATH="$PWD/zig-out/include" zig-out/bin/kova build --release compiler/tests/emit_slice
 compiler/tests/emit_slice/kova-out/release/emit_slice receipt "$work"/*/one/mir-*.ksm
 rm -r -- "$work"
 ```
