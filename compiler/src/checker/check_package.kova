@@ -18,45 +18,48 @@ pub fn CheckGap.of(src: diag::Source, offset: u32, reason: own String) CheckGap 
     return CheckGap{ reason: own reason, file: src.name.clone(), at: src.line_col(offset) }
 }
 
-struct DeclarationTable {
-    files: List<FileScope>,
-    arguments: List<Engine>,
-    length_sources: ?LengthSources,
-    functions: PackageFunctions,
-    interfaces: CheckedInterfaces,
-    engine: Engine,
-    cross_constants: List<CrossConstant>,
-    hashing: ?checked::Hashing,
-}
-
-enum Collection {
+enum Pass {
     Diagnosed,
     Refused {
         gap: CheckGap,
     },
-    Ready {
-        table: DeclarationTable,
-    },
+    Ready,
 }
 
-// Finish the declaration table, including attachment and conformance, before
-// checking cast targets and defaults against it.
-// zig: declarations.zig:collect
-fn collect_declarations(
-    units: mut List<Unit>,
-    declared: own Declared,
-    headers: own List<?ForeignHeader>,
-    prefix: own ?Prefix,
-    request: Request,
-    first_slot: u32,
-    rechecked: bool,
+struct Collected {
+    input: BodyInput,
     workspace: BodyWorkspace,
+    files: List<FileScope> = List<FileScope>.new(),
+    arguments: List<Engine> = List<Engine>.new(),
+    functions: PackageFunctions = PackageFunctions{ .. },
+    interfaces: CheckedInterfaces = CheckedInterfaces{ .. },
+    hashing: ?checked::Hashing = null,
+}
+
+// Stop before body checking so documentation can inspect even unreached methods.
+// zig: checker.zig:passOne
+fn pass_one(
+    units: mut List<Unit>,
+    request: Request,
+    headers: own List<?ForeignHeader>,
+    table: mut Collected,
     diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
+    rechecked: bool,
     io: std::Io,
-) Collection!RowError {
+) Pass!RowError {
+    let first_diag: usize = diags.items.len()
+    let prefix: ?Prefix = table.input.types.prefix
+    var declared: Declared = try collect_scopes(units, request, prefix, mut diags)
+    expand_twins(mut units, mut diags)
+    let first_slot: u32
+    if prefix != null {
+        first_slot = u32(try prefix.count(std_assets::PrefixSection.Signatures))
+    } else {
+        first_slot = 0
+    }
     let producing: bool = prefix == null
-    var types = TypeStore.new(own prefix)
+    let types: mut TypeStore = mut table.input.types
     types.build_for = request.build_for
     types.producing = producing
     types.collecting_declarations = true
@@ -69,7 +72,7 @@ fn collect_declarations(
         mut inventory,
     )
     if decl_gap != null {
-        return Collection.Refused{ gap: own decl_gap }
+        return Pass.Refused{ gap: own decl_gap }
     }
     bind_check_c(mut units, declared.files, headers, mut types)
     declared.headers = own headers
@@ -84,10 +87,10 @@ fn collect_declarations(
         mut inventory,
     )
     if declared.std_names == StdNames.Missing {
-        return Collection.Diagnosed
+        return Pass.Diagnosed
     }
     if types_gap != null {
-        return Collection.Refused{ gap: own types_gap }
+        return Pass.Refused{ gap: own types_gap }
     }
     var signatures = PackageSignatures{
         function_names: Names.over(std_assets::PrefixSection.ByName),
@@ -105,7 +108,7 @@ fn collect_declarations(
         io,
     )
     if function_refusal != null {
-        return Collection.Refused{ gap: own function_refusal }
+        return Pass.Refused{ gap: own function_refusal }
     }
     var interfaces: CheckedInterfaces = try check_package_interfaces(
         units,
@@ -117,7 +120,7 @@ fn collect_declarations(
         mut inventory,
     )
     if interfaces.gap != null {
-        return Collection.Refused{ gap: interfaces.gap.clone() }
+        return Pass.Refused{ gap: interfaces.gap.clone() }
     }
     if signatures.functions.jobs.len() != 0 {
         let transport_gap: ?CheckGap = try declared.arguments[0]->check_c_transports(
@@ -129,182 +132,41 @@ fn collect_declarations(
             mut diags,
         )
         if transport_gap != null {
-            return Collection.Refused{ gap: own transport_gap }
+            return Pass.Refused{ gap: own transport_gap }
         }
     }
     types.collecting_declarations = false
     let functions: PackageFunctions = own signatures.functions
     let record_sources: Map<u64, RecordFieldSource> = record_field_sources(units, types)
-    var input = BodyInput{
-        span: checked::Span{ start: 0, end: 0 },
-        fact_key: checked::FactKey{ ordinal: 0, .. },
-        export_facts: request.export_facts,
-        name: "",
-        params: List<checked::Type>.new(),
-        result: null,
-        types: own types,
-        value_fns: own signatures.value_fns,
-        attached: own signatures.attached,
-        rejected: own signatures.rejected,
-        record_sources: own record_sources,
-        modules: own declared.modules,
-        packages: request.packages.clone(),
-        function_names: own signatures.function_names,
-        type_names: own declared.types,
-        operators: own signatures.operators,
-        alias_targets: own declared.aliases,
-        headers: own declared.headers,
-        ..
-    }
+    let input: mut BodyInput = mut table.input
+    input.export_facts = request.export_facts
+    input.value_fns = own signatures.value_fns
+    input.attached = own signatures.attached
+    input.rejected = own signatures.rejected
+    input.record_sources = own record_sources
+    input.modules = own declared.modules
+    input.packages = request.packages.clone()
+    input.function_names = own signatures.function_names
+    input.type_names = own declared.types
+    input.operators = own signatures.operators
+    input.alias_targets = own declared.aliases
+    input.headers = own declared.headers
     if request.verify_ownership {
         input.facts_census = ObligationCounts{ .. }
     }
     try input->index_signatures(first_slot, functions.jobs, units, interfaces)
-    var method_out = checked::Bodies.new()
-    var method_engine: Engine = workspace.borrow_engine(mut method_out, mut input, mut diags)
-    var hashing: ?checked::Hashing = null
-    if producing {
-        for k, sig in method_engine.input.sigs {
-            if sig.builtin() != null {
-                method_engine.input.types.source_indexes.builtins->push(u32(k))
-            }
-        }
-        let conformance: !BodyError = method_engine->builtin_conformance(units, mut interfaces)
-        if conformance.error != null {
-            return RowError.Malformed
-        }
-        var fns = List<u32>.new()
-        for key in [
-            "std::hash_u64",
-            "std::hash_string",
-            "std::hash_mix",
-            "std::os::hash_seed",
-            "std::os::hash_bytes",
-        ] {
-            let slot: ?u32 = try method_engine.input.function_names.get(null, key)
-            if slot == null {
-                break
-            }
-            let sig: SignatureRow = method_engine.input.sigs[usize(slot)]
-            let file: u32
-            match sig.callee.access.src {
-                SourceRef.File => file = sig.callee.access.src.index
-                _ => panic("not source")
-            }
-            if !units[usize(file)].src.in_std {
-                break
-            }
-            fns->push(slot)
-        }
-        if fns.len() == 5 {
-            hashing = checked::Hashing{
-                int: fns[0],
-                string: fns[1],
-                mix: fns[2],
-                seed: fns[3],
-                bytes: fns[4],
-            }
-        }
-    }
-    return Collection.Ready{
-        table: DeclarationTable{
-            files: own declared.files,
-            arguments: own declared.arguments,
-            length_sources: own declared.length_sources,
-            functions: own functions,
-            interfaces: own interfaces,
-            engine: own method_engine,
-            cross_constants: own cross_constants,
-            hashing: hashing,
-        },
-    }
-}
-
-enum Pass {
-    Diagnosed,
-    Refused {
-        gap: CheckGap,
-    },
-    Ready {
-        table: Collected,
-    },
-}
-
-struct Collected {
-    files: List<FileScope>,
-    arguments: List<Engine>,
-    functions: PackageFunctions,
-    interfaces: CheckedInterfaces,
-    input: BodyInput,
-    workspace: BodyWorkspace,
-    hashing: ?checked::Hashing,
-}
-
-// Stop before body checking so documentation can inspect even unreached methods.
-// zig: checker.zig:passOne
-fn pass_one(
-    units: mut List<Unit>,
-    request: Request,
-    headers: own List<?ForeignHeader>,
-    prefix: own ?Prefix,
-    diags: mut diag::DiagnosticList,
-    inventory: mut CheckInventory,
-    rechecked: bool,
-    io: std::Io,
-) Pass!RowError {
-    let first_diag: usize = diags.items.len()
-    let scopes: Declared = try collect_scopes(units, request, prefix, mut diags)
-    expand_twins(mut units, mut diags)
-    let first_slot: u32
-    if prefix != null {
-        first_slot = u32(try prefix.count(std_assets::PrefixSection.Signatures))
-    } else {
-        first_slot = 0
-    }
-    var workspace = BodyWorkspace.new()
-    let collection: Collection = try collect_declarations(
-        mut units,
-        own scopes,
-        own headers,
-        own prefix,
-        request,
-        first_slot,
-        rechecked,
-        workspace,
-        mut diags,
-        mut inventory,
-        io,
-    )
-    let declared: DeclarationTable
-    match collection {
-        Collection.Diagnosed => return Pass.Diagnosed
-        Collection.Refused => return Pass.Refused{ gap: own collection.gap }
-        Collection.Ready => declared = own collection.table
-    }
-    let functions: PackageFunctions = own declared.functions
-    let interfaces: CheckedInterfaces = own declared.interfaces
-    var engine: Engine = own declared.engine
     var files: List<FileScope> = own declared.files
     var arguments: List<Engine> = own declared.arguments
-    let cross_constants: List<CrossConstant> = own declared.cross_constants
-    for k in 0..<units.len() {
-        if units[k].file.cast_targets.len() == 0 {
-            continue
-        }
-        mem::swap(mut engine.src, mut units[k].src)
-        mem::swap(mut engine.file, mut units[k].file)
-        mem::swap(mut engine.input.scope, mut files[k])
-        let result: !BodyError = engine->engine_check_cast_targets(first_diag)
-        mem::swap(mut engine.input.scope, mut files[k])
-        mem::swap(mut engine.file, mut units[k].file)
-        mem::swap(mut engine.src, mut units[k].src)
-        if result.error != null {
-            return RowError.Malformed
-        }
-    }
-    try engine->index_methods()
-    var input: BodyInput = own engine.input
-    diags.* = own engine.diags
+    table.hashing = try index_package_methods(
+        mut units,
+        mut files,
+        mut interfaces,
+        mut input,
+        table.workspace,
+        mut diags,
+        producing,
+        first_diag,
+    )
     input->index_exports(functions.jobs, units)
     input->package_call_signatures(functions.jobs, units)
     for u in units {
@@ -322,7 +184,7 @@ fn pass_one(
         files,
         functions,
         mut input,
-        mut workspace,
+        mut table.workspace,
         mut diags,
         mut inventory,
         mut constants,
@@ -345,17 +207,89 @@ fn pass_one(
             return Pass.Refused{ gap: own gap }
         }
     }
-    return Pass.Ready{
-        table: Collected{
-            files: own files,
-            arguments: own arguments,
-            functions: own functions,
-            interfaces: own interfaces,
-            input: own input,
-            workspace: own workspace,
-            hashing: declared.hashing,
-        },
+    table.files = own files
+    table.arguments = own arguments
+    table.functions = own functions
+    table.interfaces = own interfaces
+    return Pass.Ready
+}
+
+// Keep the method engine local to the work that needs it. The caller resumes
+// with the same input and diagnostic stream for constants and defaults.
+fn index_package_methods(
+    units: mut List<Unit>,
+    files: mut List<FileScope>,
+    interfaces: mut CheckedInterfaces,
+    input: mut BodyInput,
+    workspace: BodyWorkspace,
+    diags: mut diag::DiagnosticList,
+    producing: bool,
+    first_diag: usize,
+) ?checked::Hashing!RowError {
+    var method_out = checked::Bodies.new()
+    var engine: Engine = workspace.borrow_engine(mut method_out, mut input, mut diags)
+    var hashing: ?checked::Hashing = null
+    if producing {
+        for k, sig in engine.input.sigs {
+            if sig.builtin() != null {
+                engine.input.types.source_indexes.builtins->push(u32(k))
+            }
+        }
+        let conformance: !BodyError = engine->builtin_conformance(units, mut interfaces)
+        if conformance.error != null {
+            return RowError.Malformed
+        }
+        var fns = List<u32>.new()
+        for key in [
+            "std::hash_u64",
+            "std::hash_string",
+            "std::hash_mix",
+            "std::os::hash_seed",
+            "std::os::hash_bytes",
+        ] {
+            let slot: ?u32 = try engine.input.function_names.get(null, key)
+            if slot == null {
+                break
+            }
+            let sig: SignatureRow = engine.input.sigs[usize(slot)]
+            let file: u32
+            match sig.callee.access.src {
+                SourceRef.File => file = sig.callee.access.src.index
+                _ => panic("not source")
+            }
+            if !units[usize(file)].src.in_std {
+                break
+            }
+            fns->push(slot)
+        }
+        if fns.len() == 5 {
+            hashing = checked::Hashing{
+                int: fns[0],
+                string: fns[1],
+                mix: fns[2],
+                seed: fns[3],
+                bytes: fns[4],
+            }
+        }
     }
+    for k in 0..<units.len() {
+        if units[k].file.cast_targets.len() == 0 {
+            continue
+        }
+        mem::swap(mut engine.src, mut units[k].src)
+        mem::swap(mut engine.file, mut units[k].file)
+        mem::swap(mut engine.input.scope, mut files[k])
+        let result: !BodyError = engine->engine_check_cast_targets(first_diag)
+        mem::swap(mut engine.input.scope, mut files[k])
+        mem::swap(mut engine.file, mut units[k].file)
+        mem::swap(mut engine.src, mut units[k].src)
+        if result.error != null {
+            return RowError.Malformed
+        }
+    }
+    try engine->index_methods()
+    engine->restore_body(mut method_out, mut input, mut diags)
+    return hashing
 }
 
 // Checks every admitted body, including bodies not reached by `main`. The
@@ -415,21 +349,25 @@ pub fn check_package<Observer: MarkVisitor>(
     if prefix != null && image.keep {
         image.hashing = try prefix.hashing_slots()
     }
+    var declared = Collected{
+        input: BodyInput.new(TypeStore.new(own prefix)),
+        workspace: BodyWorkspace.new(),
+        ..
+    }
     let pass: Pass = try pass_one(
         mut units,
         request,
         own headers,
-        own prefix,
+        mut declared,
         mut diags,
         mut inventory,
         annotations.rechecked,
         io,
     )
-    let declared: Collected
     match pass {
         Pass.Diagnosed => return null
         Pass.Refused => return pass.gap
-        Pass.Ready => declared = own pass.table
+        Pass.Ready => {}
     }
     if producing {
         image.hashing = declared.hashing
