@@ -54,6 +54,10 @@ test "relative headers" {
         yield name, ('relative headers', row)
 
 
+def sources(pkg):
+    return {p.relative_to(pkg): p.read_bytes() for p in pkg.rglob('*.kova')}
+
+
 def verify(kova, work):
     rows = {}
     for family, only in SLICES.items():
@@ -66,26 +70,39 @@ def verify(kova, work):
     clean = next(row for _, row in rows.values() if (row / 'expect').read_text().startswith('accept '))
     for name in ('clean-before', 'planted-error', 'clean-after'):
         rows[name] = ('planted', shutil.copytree(clean, work / name))
+    # Force a real rewrite even if the generator already emits canonical text.
+    with (rows['clean-before'][1] / 'p.test.kova').open('a') as f:
+        f.write('\n\n')
     bad = rows['planted-error'][1] / 'p.test.kova'
     with bad.open('a') as f:
         f.write('\ntest "planted" {\n    missing_batch_symbol()\n}\n')
 
+    # A writable-only error invalidates the pair even without a call to its twin.
+    twin = work / 'itertwin_resume_view'
+    twin.mkdir()
+    shutil.copyfile(Path(__file__).with_name('probes') / (twin.name + '.kova'), twin / 'p.test.kova')
+    rows[twin.name] = ('iterator twin', twin)
     rows.update(relative_headers(work))
     timeout = 120
     stop = Stop(560)
     env = dict(os.environ, TMPDIR=str(work), CPATH='src/headers:', C_INCLUDE_PATH='src/system_headers',
                XDG_CACHE_HOME='cache')
     alone = {}
+    rewritten = {}
     for name, (_, row) in rows.items():
         pkg = shutil.copytree(row, work / 'alone' / row.name)
         checked = single_check(kova, pkg, env, timeout, stop)
         if checked is None or checked[0] not in (0, 1) or (checked[0] == 1 and not checked[1]):
             raise ValueError(f'{name}: did not get an ordinary verdict: {checked}')
-        alone[name] = checked[:2]
+        alone[name] = checked
+        rewritten[name] = sources(pkg)
+    if rewritten['clean-before'] == sources(rows['clean-before'][1]):
+        raise ValueError('clean-before: expected a formatting rewrite')
     for name, want in (('clean-before', (0, set())), ('planted-error', (1, {'unknown-function'})),
-                       ('clean-after', (0, set())), ('header-before', (0, set())),
+                       ('clean-after', (0, set())), (twin.name, (1, {'borrowed'})),
+                       ('header-before', (0, set())),
                        ('header-after', (0, set()))):
-        if alone[name] != want:
+        if alone[name][:2] != want:
             raise ValueError(f'{name}: expected {want}, got {alone[name]}')
 
     if alone['header-missing'][0] != 1 or 'c-header' not in alone['header-missing'][1]:
@@ -104,8 +121,10 @@ def verify(kova, work):
                     raise ValueError(f'check batch ended after {len(records)}/{len(chunk)} records: {recovery}')
                 for path, record in zip(chunk, records, strict=True):
                     name = path.name
-                    if record[:2] != alone[name]:
-                        raise ValueError(f'{name}: alone {alone[name]}, batch {record[:2]}')
+                    if record != alone[name]:
+                        raise ValueError(f'{name}: alone {alone[name]}, batch {record}')
+                    if sources(path) != rewritten[name]:
+                        raise ValueError(f'{name}: batch and standalone rewrites differ')
     for family, count in Counter(family for family, _ in rows.values()).items():
         print(f'{family}: {count} identical standalone/batch verdicts (forward and reverse)')
 
