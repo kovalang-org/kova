@@ -10,9 +10,10 @@ import subprocess
 import sys
 
 import check_docs
-from checked_bodies import differences, read
+from checked_bodies import describe, differences, read, read_all
 import core_check
 import core_graphs
+import target_cases
 from kova_output import build_output_flags, built_targets, replay_commands, test_report
 from no_core_dumps import no_core_dumps
 
@@ -511,6 +512,79 @@ def recorder_environment(kova, work, env):
                     receipt.unlink()
 
 
+def unused_import_lanes(data):
+    lanes, bodies, events, cache = read_all(data)
+    assert list(lanes) == [0, 1, 2] and not cache, (lanes, cache)
+    # Length-prefixed root, relative path and text in source order. The first
+    # pass leaves `import std` in two files; the second removes it too.
+    snapshots = [('d8c4bab2de4b54c62bf841f249638216', (22, 61, 33)),
+                 ('95fb7e4ef8ce838657c57bfc61896402', (4, 46, 16)),
+                 ('de97298239b9a96772022f151a22b8e6', (4, 34, 4))]
+    empty_edits = 'af1349b9f5f9a1a6a0404dea36dcc949'  # imports are outside the bodies
+    for lane, (snapshot, starts) in enumerate(snapshots):
+        assert lanes[lane] == [target_cases.host_target(), 'fast', 'false', 'all', 'true', snapshot,
+                               '6', '5', '1', '0', '0', '0', '11', '0'], lanes[lane]
+        prefix = f'lane {lane} '
+        roots = [prefix + 'root:src/shop.kova[22,83) function ordinary']
+        for suffix, start, size in zip(('', '_std', '_two'), starts, (29, 29, 31)):
+            roots.append(prefix + f'root:src/spare/spare{suffix}.kova[{start},{start + size}) function ordinary')
+        maximum = prefix + 'std:math/math.kova[1289,1468) function '
+        instance = maximum + "concrete '1:B3:i64'"
+        template = maximum + 'template'
+        rows = [(describe(key), row[0], row[-1]) for key, row in bodies.items() if key[0] == lane]
+        assert rows == [(key, 'checked', empty_edits) for key in roots] + [
+            (instance, 'validated', '-'), (template, 'checked', empty_edits)], rows
+        visits = [row[:3] for (number, _), row in events.items() if number == lane]
+        assert visits == [
+            *([key, 'types_published', 'published'] for key in roots),
+            [template, 'publish', 'published'], [instance, 'discover', 'discovered'],
+            *([key, 'resolve', 'walked'] for key in [roots[0], instance, *roots[1:]]),
+        ], visits
+
+
+def apply_receipts(kova, work, env):
+    def files(directory):
+        return {p.relative_to(directory).as_posix(): p.read_bytes() for p in directory.rglob('*') if p.is_file()}
+
+    for case, edits in [
+        ('err_import_apply', {
+            'src/shop.kova': (b'pub enum', b'import std\n\npub enum'),
+            'src/orders/orders.kova': (b'import shop\n', b'import shop\nimport shop::prices\n'),
+            'src/prices/prices.kova': (b'import std::math\n', b'import std::math\nimport shop\n'),
+        }),
+        ('err_import_apply_unused', {
+            'src/spare/spare.kova': (b'import std::math\n\n', b''),
+            'src/spare/spare_std.kova': (b'import std::fs\nimport std\n\n', b''),
+            'src/spare/spare_two.kova': (b'import std::math\nimport std\n\n', b''),
+        }),
+    ]:
+        fixture = ROOT / 'tests/cases/modules' / case
+        expected = files(fixture)
+        for path, (before, after) in edits.items():
+            expected[path] = expected[path].replace(before, after, 1)
+        action = expected['tests.txt'].splitlines()[0]
+        command, *flags = action.decode().split()
+        stats = b'check summaries: probes 0 skipped 0 verified 0 written 0\n'
+        report = expected['expected.txt'].split(b'test: ' + action + b'\n')[1].split(b'exit: 0\n')[0]
+        dump = work / f'{case}.tsv'
+        for mode in ('plain', 'observed'):
+            source = shutil.copytree(fixture, work / f'{case}-{mode}')
+            cache = work / f'{source.name}-cache'
+            options = dict(env, XDG_CACHE_HOME=str(cache), KOVA_CACHE='1', KOVA_INTERNAL_CACHE_STATS='1')
+            options.pop('KOVA_INTERNAL_CHECKED_BODIES', None)
+            if mode == 'observed':
+                options['KOVA_INTERNAL_CHECKED_BODIES'] = str(dump)
+            result = subprocess.run([kova, command, '--release', *flags, '.'],
+                                    cwd=source, env=options, capture_output=True, timeout=30)
+            assert (result.returncode, result.stdout, result.stderr) == (0, report, stats), result
+            assert files(source) == expected and not files(cache), (case, mode)
+        if case == 'err_import_apply_unused':
+            unused_import_lanes(dump.read_bytes())
+        else:
+            # A successful last pass must not hide the earlier recovery gap.
+            assert dump.read_bytes() == b'receipt unported: zig:checker/declarations.zig:checkBody\n'
+
+
 def checked_bodies(kova, work, env):
     source = work / 'receipt.kova'
     source.write_text('''fn answer() u32 {
@@ -828,6 +902,7 @@ def main(kova, work, llvm_oracle, recorder):
     soundness(kova, work, env, tested)
     acceptance(kova, work)
     c_summary_history(kova, work / 'c-summary', env)
+    apply_receipts(kova, work, env)
     for check, directory in recordings:
         check(recorder, directory, env)
     print(f'{roles} passed', flush=True)
