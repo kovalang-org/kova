@@ -1,0 +1,92 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::diag
+
+fn read_indexed_body(
+    file: mut ast::File,
+    src: mut diag::Source,
+    i: usize,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ast::Block {
+    let decl: ast::Decl = file.decls[i]
+    let pending: ?ast::Ref<ast::Pending>
+    let start: u32
+    let end: u32
+    match decl {
+        ast::Decl.Func => {
+            pending = decl.value.pending
+            start = decl.value.start
+            end = decl.value.end
+        }
+        ast::Decl.Test => {
+            pending = decl.value.pending
+            start = decl.value.start
+            end = decl.value.end
+        }
+        _ => panic("expected a body")
+    }
+    if pending == null {
+        panic("expected an unread body")
+    }
+    return pending_body(mut file, mut src, pending, start, end, mut diags, io)
+}
+
+fn deferred_tree(text: String, diags: mut diag::DiagnosticList, io: std::Io) FormatTest!Error {
+    var src = diag::Source.init("t.test.kova", text.clone())
+    var eager = diag::DiagnosticList{ .. }
+    let whole: ast::File = try parse_std(mut src, mut eager, io)
+    let entry: Entry = index_file(whole, null, src)
+    let file: ast::File = try parse_std_skipping(mut src, own entry, mut diags, io)
+    return FormatTest{ file: own file, src: own src }
+}
+
+test "moving an import past a deferred body changes the format guard" (io: std::Io) {
+    let head = "import pkg::text as words\n"
+    let body = "fn f() { words::read() }\n"
+    var diags = diag::DiagnosticList{ .. }
+    let first: FormatTest = try deferred_tree("${head}${body}", mut diags, io)
+    let spaced: FormatTest = try deferred_tree("${head}\n${body}", mut diags, io)
+    testing::expect(first.same_test_tree(spaced) && diags.items.len() == 0)
+    let late: FormatTest = try deferred_tree("${body}${head}", mut diags, io)
+    testing::expect(diags.items.len() == 1 && diags.items[0].name == "import-placement")
+    testing::expect(!first.same_test_tree(late))
+}
+
+test "deferred repairs see only the imports above each declaration" (io: std::Io) {
+    let text = r"""
+        import pkg::tools as sync
+        iterator (m: Map).values() Word in m {
+            let x: pkg::text.Word = "${pkg::text.Word{}}"
+            yield x
+        }
+        import pkg::text as words
+        test "read" {
+            let x: pkg::text.Word = "${sync.WaitGroup{}}"
+        }
+        """
+    var src = diag::Source.init("t.test.kova", text.clone())
+    var eager = diag::DiagnosticList.capturing_lines()
+    let whole: ast::File = try parse_std(mut src, mut eager, io)
+    let entry: Entry = index_file(whole, null, src)
+    testing::expect(entry.skips.len() == 2)
+    var lazy = diag::DiagnosticList.capturing_lines()
+    var file: ast::File = try parse_std_skipping(mut src, own entry, mut lazy, io)
+    for i in 0..<2 {
+        let a: ast::Block = read_indexed_body(mut file, mut src, i, mut lazy, io)
+        let b: ast::Block = read_indexed_body(mut file, mut src, i, mut lazy, io)
+        testing::expect(!a.incomplete && a.stmts.start == b.stmts.start && file.imports.len() == 2)
+    }
+    var before = ""
+    var after = ""
+    eager->render_captured(mut before)
+    lazy->render_captured(mut after)
+    testing::expect(before == after && lazy.items.len() == 5)
+    testing::expect(lazy.items[0].edit.len() == 2 && lazy.items[3].edit[0].text == "words::Word")
+    for i, item in eager.items {
+        testing::expect(
+            diag::apply_edit(text, item.edit) == diag::apply_edit(text, lazy.items[i].edit),
+        )
+    }
+}
