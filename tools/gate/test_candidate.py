@@ -62,6 +62,46 @@ class Candidate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'compiler changed'):
                 g.verify_compilers()
 
+    def test_single_development_lanes_dispatch_without_reference_installs(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        (root / 'expected.txt').touch()
+        support = batch.Support(False, False)
+        self.enterContext(patch.object(batch.target_cases(), 'host_target', return_value='linux-x86_64'))
+
+        def bootstrap(checkout, out, sha, *, mode, cross, reference):
+            self.assertEqual((mode, cross, reference), ('hosted', True, only == 'compiler-package'))
+            out.mkdir()
+            (out / 'builder.txt').write_text('seed')
+            if not reference:
+                (out / 'zig-reference').touch()
+                (out.parent / 'release').touch()
+            (out / 'kova-runtime').mkdir()
+            (out / 'kova').write_bytes(b'\x7fELF')
+            return out / 'kova', {'KOVA_SELFHOST_RUNTIME_ID': 'runtime'}
+
+        def dispatch(g, jobs, needs, stops):
+            expected = {only}
+            if only in ('cases', 'cases-diagnostics'):
+                expected = {'case-containment', 'case-classes', 'case lanes'}
+            self.assertEqual(set(jobs), expected)
+            if only == 'compiler-package':
+                self.assertEqual(g.reference, g.tmp / 'bootstrap/zig-reference')
+            else:
+                binary = batch.compiler(g, g.prefix)
+                self.assertEqual({p.name for p in binary.parent.iterdir()}, {'kova', 'kova-runtime'})
+                self.assertTrue(binary.with_name('kova-runtime').is_dir())
+
+        for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest', 'compiler-package'):
+            cfg = dict(tier='main', only=only, compiler='development', builder={'archive': 'seed'},
+                       base='base', lanes={}, all_cases=True, heap_filter=[])
+            files = ['tests/cases/programs/hello/expected.txt\0'] if only in (*batch.ORDINARY, 'kova-check') else []
+            with (self.subTest(only=only), redirect_stdout(io.StringIO()), patch('batch.headline'),
+                  patch('batch.verify_switch.bootstrap', bootstrap), patch.object(batch.Gate, 'preflight'),
+                  patch('batch.Support.at', return_value=support), patch('batch.case_paths', return_value={'hello': root}),
+                  patch('batch.git', side_effect=[*files, 'commit', '']), patch('batch.dispatch', wraps=dispatch) as run):
+                self.assertEqual(batch.execute(root / only, cfg, None, 'commit'), 'pass')
+                run.assert_called_once()
+
     def test_case_workers_stage_only_the_development_compiler_and_runtime(self):
         for shard in batch.CASE_SHARDS:
             with self.subTest(shard=shard), TemporaryDirectory() as tmp:
@@ -293,6 +333,8 @@ class CompilerPackage(unittest.TestCase):
         executable(reference.with_name('cases'), 'runner', 1)
         g.env.update(KOVA_SELFHOST_RUNTIME_BIN=str(root / 'native/bin'), KOVA_SELFHOST_RUNTIME_ID='runtime',
                      KOVA_SELFHOST_STD_SOURCE='source', KOVA_SELFHOST_STD_PREFIX='prefix', FAULT=fault)
+        if fault == 'same-install':
+            g.env['KOVA_SELFHOST_RUNTIME_BIN'] = str(reference.parent)
         self.facts_inputs(g, fault)
         candidate = batch.compiler(g, g.prefix)
         candidate.parent.mkdir(parents=True)
@@ -408,6 +450,10 @@ if fault != 'no-report':
         self.assertEqual(ok, not fault)
         g.verify_compilers()
         return g
+
+    def test_package_cannot_use_the_candidate_install_as_its_reference(self):
+        with self.assertRaisesRegex(ValueError, 'separate installs'):
+            self.exercise('same-install')
 
     def test_facts_require_both_complete_inventories(self):
         for fault in ('facts-refuse', 'facts-input', 'facts-missing', 'facts-extra', 'facts-malformed', 'facts-type',

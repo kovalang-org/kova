@@ -432,7 +432,8 @@ class NativeBuild(unittest.TestCase):
         with patch.object(seed_build, 'PUBLIC_PIN', seed_build.PIN):
             for mode in ('hosted', 'main', 'install'):
                 with self.subTest(mode=mode):
-                    binary, env = self.request(mode, mode, cross=mode != 'install')
+                    binary, env = self.request(mode, mode, cross=mode != 'install',
+                                               reference=mode != 'install')
                     self.assertEqual(binary.read_text(), 'A' if mode == 'main' else 'B')
                     self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '79' * 32)
                     prefix = binary.with_name('kova-runtime') / 'std-prefix.image'
@@ -443,6 +444,17 @@ class NativeBuild(unittest.TestCase):
                         self.assertFalse(oracle.exists())
                     else:
                         self.assertEqual((oracle / 'std-prefix.image').read_text(), 'wrong producer')
+
+    def test_cross_without_a_reference_still_requires_verified_darwin_assets(self):
+        bundle = self.darwin_bundle()
+        with patch.object(verify_switch, 'install_reference', side_effect=AssertionError):
+            binary, env = self.request('single', 'main', cross=True)
+            self.assertEqual(binary.read_text(), 'A')
+            self.assertEqual(self.drivers, ['builder', 'A', 'B'])
+            self.assertEqual(Path(env['KOVA_SELFHOST_RUNTIME_BIN']), self.root / 'single/target/bin')
+            (bundle / build_darwin.ARCHIVES[-1]).write_text('wrong')
+            with self.assertRaisesRegex(ValueError, 'archive SHA'):
+                self.request('corrupt', 'main', cross=True)
 
     def test_hosted_uses_the_public_seed_and_native_assets_and_shares_c(self):
         with patch.object(seed_build, 'PUBLIC_PIN', seed_build.PIN), patch.object(seed_build, 'PIN', 'local'):

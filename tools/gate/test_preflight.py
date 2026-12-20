@@ -22,6 +22,20 @@ class Preflight(unittest.TestCase):
             self.assertIn('strace', required_tools({'tls_suites': False}, {}))
             self.assertNotIn('strace', required_tools({'only': 'check-docs', 'tls_suites': False}, {}))
 
+    def test_single_development_lanes_do_not_look_up_zig(self):
+        def which(name, **_):
+            self.assertNotEqual(name, 'zig')
+            return '/bin/' + name
+
+        cfg = dict(tier='main', compiler='development', tls_suites=False)
+        with patch('preflight.shutil.which', which):
+            for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest'):
+                self.assertIn('gcc', required_tools(dict(cfg, only=only), {}))
+        with patch('preflight.shutil.which', return_value='/bin/tool'):
+            for control in ({}, {'only': 'compiler-package'}, {'only': 'cases', 'compiler': 'external'},
+                            {'only': 'release-compile', 'tier': 'full', 'compiler': None}):
+                self.assertIn('zig', required_tools(cfg | control, {}))
+
     def test_case_shards_need_neither_toolchain_even_when_the_plan_includes_tls(self):
         def which(name, **_):
             return None if name in ('zig', 'go') else '/bin/' + name

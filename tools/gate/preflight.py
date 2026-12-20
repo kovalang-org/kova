@@ -32,11 +32,21 @@ ALONE = TARGET_CHECKS | EVERY_MACHINE
 TIME, TIMEOUT = ('/usr/bin/time', 'timeout') if sys.platform == 'linux' else ('gtime', 'gtimeout')
 
 
+# These single lanes use the development compiler and Python drivers only.
+NATIVE_ONLY = {'cases', 'cases-diagnostics', 'kova-check', 'difftest'}
+
+
+def native_only(config):
+    # Only Linux x86-64 main selects the development bootstrap.
+    return (config.get('compiler') == 'development' and not config.get('shard')
+            and config.get('only') in NATIVE_ONLY)
+
+
 def required_tools(config, env):
     if config.get('only') in ALONE:
         return found_tools([sys.executable, TIME, TIMEOUT, 'git', 'nice'], env)
     names = [sys.executable, TIME, *BASE_TOOLS]
-    if config.get('shard') not in CASE_SHARDS:
+    if config.get('shard') not in CASE_SHARDS and not native_only(config):
         names.append('zig')
     if config.get('only') not in BUILD_CHECKS:
         names += PROBE_TOOLS

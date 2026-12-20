@@ -31,7 +31,7 @@ sys.dont_write_bytecode = True
 from chunks import (CASE_JOBS, CASE_SHARDS, CLASSES, PYTHON_RUNNER, CaseLanes, Lane, case_paths, case_rows,
                     case_runner, check_rows, class_counts, compiler, diagnostic_only, select)
 from extras import BENCHMARKS, benchmark_tiers
-from preflight import EVERY_MACHINE, TIME, TIMEOUT, check_tool_capabilities, required_tools
+from preflight import EVERY_MACHINE, TIME, TIMEOUT, check_tool_capabilities, native_only, required_tools
 import verdicts
 import verify_switch
 import facts_check
@@ -296,7 +296,7 @@ class Gate:
         with target.open('rb') as binary:
             if binary.read(4) != b'\x7fELF':
                 raise ValueError(f'--candidate needs the compiler binary, not a script: {source}')
-        if self.config.get('shard') not in CASE_SHARDS:
+        if self.config.get('shard') not in CASE_SHARDS and not native_only(self.config):
             link_reference_tools(target, self.prefix)
         runtime = source.with_name('kova-runtime')
         if runtime.exists():
@@ -965,15 +965,16 @@ def plan(cfg, support):
         rows['kova-check'] = (True, '`kova check` of every selected case on the candidate')
     if cfg.get('compiler') == 'development':
         rows['compiler-package'] = (True, 'development bootstrap: build and test compiler/, verify candidate facts census, formatter, command ratchet, check inventories and receipts')
+    required = partial(prerequisites, full=full, native=native_only(cfg))
     if only := cfg.get('only'):
-        needed = prerequisites(only, full=full)
+        needed = required(only)
         if only == target_cases().IN_PLACE_LANE:  # a target's machine: its lane, and what every machine runs
             needed |= EVERY_MACHINE
         rows = {lane: (run, why) if lane in needed
                 else (False, '--only ' + only) for lane, (run, why) in rows.items()}
     rows.update((lane, (False, why)) for lane, (run, _) in rows.items() if run and (why := not_here(lane)))
     # The native ReleaseSafe build is also needed wherever one of its consumers runs.
-    if not rows['release-build'][0] and any(run and 'release-build' in prerequisites(lane, full=full)
+    if not rows['release-build'][0] and any(run and 'release-build' in required(lane)
                                             for lane, (run, _) in rows.items()):
         rows['release-build'] = release_build
     if reference := cfg.get('reference_prefix'):
@@ -1103,7 +1104,7 @@ def target_lane(g, lane, tls=False, sample=False):
     return not failures
 
 
-def prerequisites(lane, *, full):
+def prerequisites(lane, *, full, native=False):
     needed = {lane}
     if lane in (*CASE_LANES, 'facts', 'facts-probes'):
         needed.add('case-containment')
@@ -1111,6 +1112,8 @@ def prerequisites(lane, *, full):
         needed.add('threaded-fixture')
     if lane == 'sanitized-runtime' and full or lane in ORDINARY:
         needed.add('case-classes')
+    if native:
+        return needed
     if lane == 'kova-check':
         needed.add('debug-units')
     if lane in STD_CASES:
@@ -2116,8 +2119,11 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
                     binary, env = g.import_worker(bootstrap)
                 else:
                     mode = 'hosted' if 'archive' in config['builder'] else 'main'
-                    binary, env = verify_switch.bootstrap(ROOT, bootstrap, sha, mode=mode, cross=not shard)
-                    g.reference = bootstrap / 'zig-reference'
+                    reference = not shard and not native_only(config)
+                    binary, env = verify_switch.bootstrap(ROOT, bootstrap, sha, mode=mode, cross=not shard,
+                                                          reference=reference)
+                    if reference:
+                        g.reference = bootstrap / 'zig-reference'
                 g.bootstrap = dict(builder=(bootstrap / 'builder.txt').read_text().strip(),
                                    runtime=env['KOVA_SELFHOST_RUNTIME_ID'], assets=verify_switch.assets(binary))
             except verify_switch.BootstrapFailure as exc:

@@ -2,7 +2,7 @@
 """The GitHub Actions workflow's side of a `main` or `full` run (.github/workflows/tests.yml): what the run needs
 around tools/test.py, which plans, runs and judges it.
 
-  tools/gate/workflow.py setup DIR      the host's packages (and on Linux its user manager); Zig and Go in DIR;
+  tools/gate/workflow.py setup DIR      the host's packages (and on Linux its user manager); Zig and Go in DIR when needed;
                                         on another branch, its commit as main (in a GitHub Actions job only)
   tools/gate/workflow.py seed FILE      verify and install a previously downloaded Linux x86-64 bootstrap seed
   tools/gate/workflow.py zig DIR        Zig alone, as setup installs it (the release workflow's build)
@@ -191,8 +191,11 @@ def setup(directory):
     shard = os.environ.get('SHARD')
     if host_target() == 'linux-x86_64' and os.environ.get('TIER') == 'main' and (not shard or shard == 'bootstrap'):
         from batch import DEVELOPMENT_LANES
+        from preflight import NATIVE_ONLY
         if not only or only in DEVELOPMENT_LANES:
             install_seed()
+            if not shard and only in NATIVE_ONLY:
+                return 0
     if shard == 'bootstrap' or shard in CASE_SHARDS:
         return 0  # Native compiler fixpoint or Python cases using the imported runtime.
     zig(directory)

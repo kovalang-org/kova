@@ -221,6 +221,24 @@ class Receipts(unittest.TestCase):
             batch(g)
         return check, classes, soundness
 
+    def test_single_difftest_requires_all_recorded_results(self):
+        g = self.driver()
+        g.config.update(tier='main', base='base', lanes={}, compiler='development', only='difftest')
+        g.tools = {}
+        with (patch.object(target_cases(), 'host_target', return_value='linux-x86_64'),
+              patch('batch.Support.at', return_value=Support(False, False)), patch('batch.dispatch', sequential),
+              patch.object(g, 'check', return_value=True) as check):
+            batch(g)
+        call, = check.call_args_list
+        lane, argv = call.args
+        self.assertEqual(lane, 'difftest')
+        self.assertEqual(argv[1:4], [ROOT / 'tools/difftest.py', g.tmp / 'candidate/bin/kova', '--seeds=0..127'])
+        judge = call.kwargs['validate']
+        good = 'difftest: 128 seeds (0..127), fast native = optimised native = recorded results; 0 mismatches'
+        self.assertEqual(judge([good]), [None])
+        self.assertTrue(any(judge([good.replace('0 mismatches', '1 mismatch')])))
+        self.assertTrue(any(judge([good.replace('128 seeds', '127 seeds')])))
+
     def test_check_sweep_requires_complete_actions_and_an_exact_total(self):
         g = self.driver()
         self.enterContext(patch.object(target_cases(), 'host_target', return_value='linux-x86_64'))

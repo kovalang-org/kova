@@ -283,7 +283,7 @@ def require_switch(source, mode):
             'use --bootstrap-only for a development install')
 
 
-def bootstrap(root, out, source, *, mode, compare=False, cross=False, queue_log=None,
+def bootstrap(root, out, source, *, mode, compare=False, cross=False, reference=False, queue_log=None,
               compiler_mode='development'):
     """Keep all inputs fixed across the system-linked development builds."""
     if compare:
@@ -373,7 +373,7 @@ def bootstrap(root, out, source, *, mode, compare=False, cross=False, queue_log=
         if mode != 'fast':
             (prefix / 'bin/kova-runtime/commit').write_text(source + '\n')
         bind_std(prefix / 'bin/kova-runtime', snapshot)
-        if cross:  # Independent command recordings and comparisons.
+        if reference:  # Independent command recordings and comparisons.
             install_reference(root, out / 'zig-reference', queue=queue('build'), environment=environment)
         if cross or mode == 'install':
             try:
