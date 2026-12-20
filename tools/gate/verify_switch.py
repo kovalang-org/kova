@@ -182,10 +182,7 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portabl
     if mode == 'main':
         env = dict(inputs, **deps, PATH=f'{out}/work:/usr/bin', LC_ALL='C')
     if mode == 'reference':
-        env = environment | inputs | deps
-        linker = Path.home() / '.cache/kova-candidate-bin'
-        if (linker / 'ld').is_file():
-            env['PATH'] = f'{linker}:{env["PATH"]}'
+        env = cread.tool_env(environment | inputs | deps)
         binary = build(zig, 'seed', env)
         builder = f'builder: reference sha256={digest(zig)}'
     generations = f'A={digest(binary)}'
@@ -334,6 +331,17 @@ def defaults(sha, fast):
     print('Default fast and main:', sha, match[1])
 
 
+def write_environment(out, binary, runtime_env):
+    deps = cread.compiler_env(ROOT, 'linux-x86_64', out / 'reference')
+    env = cread.tool_env(dict(runtime_env, KOVA=str(binary), **deps))
+    # Keep the sourcing shell's search path, not the one used to build the install.
+    search = [shlex.quote(str(binary.parent))]
+    if env.pop('PATH', None):
+        search.append(shlex.quote(str(Path(os.environ['KOVA_TOOL_LINKER_DIR']).absolute())))
+    exports = ''.join(f'export {k}={shlex.quote(v)}\n' for k, v in env.items())
+    (out / 'env.sh').write_text(exports + 'export PATH=' + ':'.join(search) + ':"$PATH"\n')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('sha')
@@ -373,8 +381,7 @@ def main():
         out = a.out.resolve()
         binary, env = bootstrap(ROOT, out, sha, mode='reference')
         clean()
-        env['KOVA'] = str(binary)
-        (out / 'env.sh').write_text(''.join(f'export {k}={shlex.quote(v)}\n' for k, v in env.items()))
+        write_environment(out, binary, env)
         print('Development install only; no parity or suite verdict.')
         return
     require(a.published and a.before, 'need --published and --before')

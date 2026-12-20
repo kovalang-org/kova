@@ -56,9 +56,11 @@ class Seed(unittest.TestCase):
         return seed.environment(self.root, self.pin, self.work)
 
     def test_move(self):
-        with patch.dict(os.environ, KOVA='other', KOVA_SELFHOST_CHECKER='other', PATH='other', CC='other',
-                        KOVA_SELFHOST_RUNTIME_ID='other', C_INCLUDE_PATH='other'):
+        with (patch.dict(os.environ, KOVA_TOOL_LINKER_DIR='', KOVA='other', KOVA_SELFHOST_CHECKER='other',
+                         PATH='other', CC='other', KOVA_SELFHOST_RUNTIME_ID='other', C_INCLUDE_PATH='other'),
+              patch('shutil.which', return_value='/usr/bin/ld.lld') as search):
             env = self.launch()
+        search.assert_called_once_with('ld.lld', path='/usr/bin')
         self.assertNotIn('other', env.values())
         self.assertEqual(env['KOVA'], str(self.root / 'bin/kova'))
         self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '00' * 32)
@@ -72,6 +74,19 @@ class Seed(unittest.TestCase):
         self.assertEqual((self.work / 'kit').resolve(), self.root / 'kit')
         self.assertEqual(env['PATH'], f'{self.work}:/usr/bin')
         self.assertEqual((self.work / 'ld').readlink(), Path('/usr/bin/ld.lld'))
+
+    def test_system_linker_when_lld_is_absent(self):
+        manifest = self.root / 'manifest.json'
+        data = json.loads(manifest.read_text())
+        data['tools']['ld.lld'] = 'LLD'
+        manifest.unlink()
+        manifest.write_text(json.dumps(data))
+        self.pin = seed.digest(manifest)
+        with patch.dict(os.environ, KOVA_TOOL_LINKER_DIR=''), patch('shutil.which', return_value=None):
+            self.launch()
+            self.assertFalse((self.work / 'ld').is_symlink())
+        with patch.object(seed, 'tools', return_value={'ld.lld': 'wrong'}), self.assertRaisesRegex(ValueError, 'tools'):
+            seed.verify(self.root, self.pin)
 
     def test_missing(self):
         (self.root / 'kit/lib/libkova_cread.a').unlink()

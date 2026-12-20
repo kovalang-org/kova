@@ -66,6 +66,7 @@ from routing import receipt_paths
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
+import cread  # noqa: E402
 from target_cases import host_target  # noqa: E402
 
 SEAM_FIXTURES = ROOT / 'tools/selfhost/seam_fixtures.py'
@@ -79,14 +80,6 @@ def memory_jobs(meminfo=Path('/proc/meminfo')):
     except OSError:
         match = None
     return max(1, min(JOBS, int(match[1]) // (4 * 512 * 1024))) if match else JOBS
-
-
-def tool_linker_env():
-    """PATH with KOVA_TOOL_LINKER_DIR first (an `ld` to use), for links of tools we only execute, or None."""
-    tool = os.environ.get('KOVA_TOOL_LINKER_DIR')
-    if not tool or not os.access(os.path.join(tool, 'ld'), os.X_OK):
-        return None
-    return dict(os.environ, PATH=f'{tool}{os.pathsep}{os.environ.get("PATH", "")}')
 
 
 def run(argv, label, *, stack=None, env=None):
@@ -185,11 +178,13 @@ def main():
         if 'generate' in driver.spec:
             run([driver.fill(a) for a in driver.spec['generate']], f'{driver.name} inputs')
 
+    builder_env = cread.tool_env(os.environ)
+
     def build(driver):
         # The driver executable is only run, never compared: its link may use the tool linker.
         # Recordings and receipts keep the caller's environment.
         run([args.builder or kova, 'build', f'--out-dir={args.out / driver.name}', driver.names['dir']], f'building {driver.name}',
-            env=tool_linker_env())
+            env=builder_env)
 
     def record(key, into):
         source, flags = key

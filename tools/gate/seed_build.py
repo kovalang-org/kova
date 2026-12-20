@@ -28,11 +28,6 @@ def main_builder():
     return dict(manifest=PIN, toolchain=toolchain())
 
 
-def linker():
-    directory = os.environ.get('KOVA_TOOL_LINKER_DIR')
-    return Path(directory).absolute() / 'ld' if directory else Path('/usr/bin/ld.lld')
-
-
 def sources(directory):
     def fail(error):
         raise error
@@ -51,11 +46,12 @@ def sources(directory):
 def toolchain():
     # The builder sees only the copied compiler sources, its own pinned runtime,
     # std, the vendored C dependencies and system tools. No checkout outputs or user caches.
-    tools = [(str(linker()), 0), ('/usr/bin', 1), ('/etc/ld.so.cache', 0),
+    ld = str(seed.linker() or '/usr/bin/ld')
+    tools = [(ld, 0), ('/usr/bin', 1), ('/etc/ld.so.cache', 0),
              ('/usr/include', sys.maxsize), ('/usr/local/include', sys.maxsize),
              ('/usr/lib/gcc', sys.maxsize), ('/usr/libexec/gcc', sys.maxsize),
              ('/usr/lib', 1), ('/usr/lib64', 1)]
-    return dict(linker=str(linker()), tools=baseline.tool_files(tools), system=list(os.uname()), cpu=baseline.cpu_identity())
+    return dict(linker=ld, tools=baseline.tool_files(tools), system=list(os.uname()), cpu=baseline.cpu_identity())
 
 
 def inputs(root, builder):
@@ -71,9 +67,7 @@ def candidate(root, out, build, deps):
     builder = location()
     work = out / 'work'
     work.mkdir()
-    ld = linker()
-    seed.require(ld.is_file() and os.access(ld, os.X_OK), f'not an executable linker: {ld}')
-    env = seed.environment(builder, PIN, work, linker=ld)
+    env = seed.environment(builder, PIN, work)
     # Link the current C dependencies, not the historical kit used for seed reproduction.
     env.pop('LIBRARY_PATH')
     env.update(deps)

@@ -1065,13 +1065,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
 
 def package_environment(root, prefix):
     compiler_env = cread.compiler_env(root, host_target(), prefix, os.environ)
-    # KOVA_TOOL_LINKER_DIR (an `ld`, e.g. a link to ld.lld) links what these steps only execute: the development
-    # compiler and its test programs. Receipt drivers use it for their own builds only (receipts.py).
-    tool_linker = os.environ.get('KOVA_TOOL_LINKER_DIR')
-    tool_env = dict(compiler_env)
-    if tool_linker and os.access(os.path.join(tool_linker, 'ld'), os.X_OK):
-        tool_env['PATH'] = f'{tool_linker}{os.pathsep}{os.environ.get("PATH", "")}'
-    return compiler_env, tool_env
+    return compiler_env, cread.tool_env(compiler_env)
 
 
 def mirror(source, target):

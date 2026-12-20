@@ -3,6 +3,9 @@ import hashlib
 import os
 from pathlib import Path
 import shlex
+import sys
+
+from bootstrap import seed
 
 HEADER = '5277619042b82f1488ef37b1e6c0823176ccd4647420de8ed222cbb8bccdd04d'
 ARCHIVES = {
@@ -46,6 +49,18 @@ def compiler_env(root, host, prefix, env=None):
     includes = str(include), str(stash), env.get('CPATH')
     return {'CC': driver(host, env, library, stash),
             'CPATH': os.pathsep.join(filter(None, includes))}
+
+
+def tool_env(env):
+    """Link development tools only, not the programs they compile or record."""
+    if sys.platform != 'linux':
+        return env
+    ld = seed.linker(os.environ.get('PATH'))
+    if not ld:
+        return env
+    if ld.name == 'ld':
+        return dict(env, PATH=f'{ld.parent}{os.pathsep}{os.environ.get("PATH", "")}')
+    return dict(env, CC=env.get('CC', 'cc') + ' -fuse-ld=lld')
 
 
 if __name__ == '__main__':

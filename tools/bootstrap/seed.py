@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Capture a verified Linux development install; run it without the original build tree."""
 import argparse
+from functools import cache
 import hashlib
 import io
 import json
@@ -39,9 +40,31 @@ def host():
     return {'os': system[0], 'arch': system[1], 'libc': libc}
 
 
+@cache
+def report_fallback(name):
+    print(f'compiler tools: {name} unavailable; using the system linker', file=sys.stderr)
+
+
+def linker(search=SYSTEM['PATH']):
+    directory = os.environ.get('KOVA_TOOL_LINKER_DIR')
+    if directory:
+        ld = Path(directory).absolute() / 'ld'
+        if ld.is_file() and os.access(ld, os.X_OK):
+            return ld
+        report_fallback(ld)
+    elif found := shutil.which('ld.lld', path=search):
+        return Path(found).absolute()
+    else:
+        report_fallback('ld.lld')
+    return None
+
+
 def tools():
+    names = ['cc', 'as']
+    if shutil.which('ld.lld', path=SYSTEM['PATH']):
+        names.append('ld.lld')
     return {name: subprocess.check_output([name, '--version'], env=SYSTEM, text=True).splitlines()[0]
-            for name in ('cc', 'as', 'ld.lld')}
+            for name in names}
 
 
 def inventory(root):
@@ -160,7 +183,11 @@ def verify(root, pin):
     require(not path.is_symlink() and digest(path) == pin, 'seed manifest digest mismatch')
     manifest = json.loads(path.read_text())
     require(host() == manifest['host'], f"wrong seed host: expected {manifest['host']}")
-    require(tools() == manifest['tools'], f"wrong system tools: expected {manifest['tools']}")
+    installed = tools()
+    expected_tools = manifest['tools'].copy()
+    if 'ld.lld' not in installed:
+        expected_tools.pop('ld.lld', None)
+    require(installed == expected_tools, f"wrong system tools: expected {manifest['tools']}")
     files = inventory(root)
     expected = manifest['files']
     for name in files.keys() | expected.keys():
@@ -169,11 +196,12 @@ def verify(root, pin):
     return manifest
 
 
-def environment(root, pin, work, *, linker='/usr/bin/ld.lld'):
+def environment(root, pin, work):
     root = root.resolve(strict=True)
     manifest = verify(root, pin)
     # GCC looks for ld on PATH. Never depend on a pre-existing user linker shim.
-    (work / 'ld').symlink_to(linker)
+    if ld := linker():
+        (work / 'ld').symlink_to(ld)
     kit = root / 'kit'
     # CC splits on spaces. Use the temporary directory even if the seed path contains spaces.
     (work / 'kit').symlink_to(kit)

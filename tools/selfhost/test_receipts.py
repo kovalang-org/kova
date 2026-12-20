@@ -57,8 +57,15 @@ class ReceiptHosts(unittest.TestCase):
         recorder, builder, completed = root / 'reference/kova', root / 'candidate/kova', root / 'completed'
         argv = ['receipts.py', str(recorder), str(root), str(root / 'out'), str(root / 'scratch'),
                 '--builder', str(builder), '--completed', str(completed)]
-        with patch.object(sys, 'argv', argv), patch.object(receipts, 'run', return_value='') as run:
+        with (patch.object(sys, 'argv', argv), patch.object(receipts, 'run', return_value='') as run,
+              patch.dict('os.environ', CC='cc -L/reader', KOVA_TOOL_LINKER_DIR=''),
+              patch.object(sys, 'platform', 'linux'), patch('shutil.which', return_value='/bin/ld.lld')):
             receipts.main()
+        for call in run.call_args_list:
+            if call.args[1] == 'building scoped':
+                self.assertEqual(call.kwargs['env']['CC'], 'cc -L/reader -fuse-ld=lld')
+            else:
+                self.assertIsNone(call.kwargs.get('env'))
         calls = {label: args for args, label in (call.args for call in run.call_args_list)}
         self.assertEqual(calls['building scoped'][0], builder)
         self.assertEqual(calls['scoped inputs'], [str(recorder)])

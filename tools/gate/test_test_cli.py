@@ -334,6 +334,32 @@ class Fast(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertNotIn('selfhost', steps(Diff((path,)))[0])
 
+    def test_linker_only_for_compiler_tools(self):
+        with (patch.dict('os.environ', KOVA_TOOL_LINKER_DIR='', CC='cc'),
+              patch.object(sys, 'platform', 'linux'), patch.object(shutil, 'which', return_value='/bin/ld.lld')):
+            plan, _ = steps(Diff(('compiler/src/checker/expr.kova', 'tests/probes/c-library-linkers/probe.sh')),
+                            filters=('=err_c_lib', '=err_c_link', '=export_fn_values'), development=True)
+            for name in ('cases', 'probes'):
+                self.assertFalse({'CC', 'PATH'}.intersection(plan[name].env or {}))
+            cc = plan['compiler-receipts'].env['CC']
+            self.assertNotIn('-fuse-ld', cc)
+            for name in ('compiler-build', 'compiler-tests'):
+                self.assertEqual(plan[name].env['CC'], cc + ' -fuse-ld=lld')
+
+    def test_tool_linker_override_and_visible_fallback(self):
+        t.seed_build.seed.report_fallback.cache_clear()
+        with (TemporaryDirectory() as tmp, patch.dict('os.environ', PATH=tmp, KOVA_TOOL_LINKER_DIR=''),
+              patch.object(sys, 'platform', 'linux')):
+            with redirect_stderr(io.StringIO()) as log:
+                original, tool = t.package_environment(t.ROOT, t.RELEASE_PREFIX)
+                t.package_environment(t.ROOT, t.RELEASE_PREFIX)
+            self.assertEqual(original, tool)
+            self.assertEqual(log.getvalue().count('ld.lld'), 1)
+            (Path(tmp) / 'ld').symlink_to(sys.executable)
+            with patch.dict('os.environ', KOVA_TOOL_LINKER_DIR=tmp, PATH='/bin'):
+                original, tool = t.package_environment(t.ROOT, t.RELEASE_PREFIX)
+            self.assertEqual(tool, dict(original, PATH=f'{tmp}:/bin'))
+
     def test_the_slice_receipts_run_for_what_they_read(self):
         package = str(t.COMPILER_SCRATCH / 'compiler')
         for path in ('compiler/src/checked/body.kova', 'compiler/src/checker/expr.kova', 'compiler/src/core/graph.kova',

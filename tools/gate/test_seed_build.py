@@ -144,6 +144,21 @@ class NativeBuild(unittest.TestCase):
 
 
 class Selection(unittest.TestCase):
+    def test_install_shell_selects_tools_for_direct_builds(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, KOVA_TOOL_LINKER_DIR=''),
+              patch('sys.platform', 'linux'), patch('shutil.which', return_value='/usr/bin/ld.lld')):
+            out = Path(tmp)
+            binary = out / 'dev/bin/kova'
+            binary.parent.mkdir(parents=True)
+            binary.symlink_to('/bin/true')
+            verify_switch.write_environment(out, binary, {})
+            shell = '. "$1/env.sh"; command -v kova; echo "$KOVA"; echo "$CC"; echo "$CPATH"'
+            lines = subprocess.check_output(['sh', '-c', shell, 'sh', tmp], text=True).splitlines()
+            self.assertEqual(lines[:2], [str(binary)] * 2)
+            self.assertIn('-fuse-ld=lld', lines[2])
+            self.assertIn('-L', lines[2])
+            self.assertIn('vendor/cread', lines[3])
+
     def test_default_receipt_identifies_compiler_not_runner(self):
         sha, binary, assets = 'a' * 40, 'b' * 64, 'c' * 64
         with tempfile.TemporaryDirectory() as tmp, patch.object(verify_switch, 'check_report') as report:
