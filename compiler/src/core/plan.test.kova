@@ -62,10 +62,24 @@ test "a thunk's discovered owner needs its own planned cleanup" {
 
 test "a scan skips holes and keeps the selected value and subtree end" {
     var m = checked::Module.new()
-    try scan_overlay(mut m.bodies->fact_rows())
+    let body: Lowered = try scan_overlay(mut m.bodies->fact_rows())
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let template: checked::Template = rows.template(body.facts.template)
+    var cursor = Cursor{ next: 1, .. }
+    let parent: Taken = try cursor->select(rows, template, body, checked::Role.Expression)
+    let value: ?checked::ValueRow = rows.selected_value(body.facts, template, parent.value)
+    testing::expect(parent.id.index == 2 && value != null && value.source == checked::BOOL)
+    let child: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Expression)
+    try cursor->finish(m.bodies, body, child)
+    testing::expect(cursor.next == 4)
+    cursor.next += 1
+    testing::expect(cursor->finish(m.bodies, body, child).error != null)
+    testing::expect(cursor->finish(m.bodies, body, parent.id).error != null)
+    cursor.next = 4
+    try cursor->finish(m.bodies, body, parent.id)
 }
 
-fn scan_overlay(rows: mut checked::FactRows) !PlanFault {
+fn scan_overlay(rows: mut checked::FactRows) Lowered!PlanFault {
     let from: checked::FactMark = rows.mark()
     let root: checked::OccId = rows->open(from, checked::ROOT, checked::Role.Root, null)
     let hidden: checked::OccId = rows->open(from, root, checked::Role.Statement, null)
@@ -76,9 +90,9 @@ fn scan_overlay(rows: mut checked::FactRows) !PlanFault {
     rows->close(from, child)
     rows->close(from, expr)
     rows->close(from, root)
-    let sig = checked::Signature{ formals: checked::Range{ .. }, result: ty, .. }
-    let at: checked::FactsId = rows->seal(from, 0, sig, checked::FactKey{ ordinal: 0, .. })
-    var facts: checked::Facts = rows.facts(at)
+    var body: Lowered = seal_test_body(mut rows, from, 4)
+    let at: checked::FactsId = body.facts_id
+    var facts: checked::Facts = body.facts
     facts.holes = rows->push_holes([checked::Range{ start: hidden.index, len: 1 }])
     facts.type_edits = rows->push_type_edits([checked::TypeEdit{ value: 0, type: checked::BOOL }])
     let s = Scanned{
@@ -103,6 +117,8 @@ fn scan_overlay(rows: mut checked::FactRows) !PlanFault {
     testing::expect(c.next == child.index + 1)
     c.next += 1
     testing::expect(plan.finish(s, mut c, taken).error != null)
+    body.facts = facts
+    return body
 }
 
 test "field offsets charge the initial lookup and only the fields visited" {
@@ -174,4 +190,31 @@ test "a failed witness display publishes its missing type and resumes the caller
     testing::expect(parent.len() == 3 && parent[2].function && parent[2].index == 7)
     let recipe: []checked::ImageRead = taken.scopes[1].rows
     testing::expect(recipe.len() == 2 && recipe[0].index == 0 && recipe[1].index == 9)
+}
+
+test "aborting a body releases suspended destinations before the next job" {
+    var w = BodyLowering.new()
+    let root = StoreRoot.Binding{ index: 0 }
+    w.priors->push(
+        StorePrior{
+            root: root,
+            value: Repr.Unit,
+            path: List<StoreStep>.new(),
+            indices: List<ValueId>.new(),
+        },
+    )
+    w.stores->push(
+        StoreTurn{
+            site: checked::ROOT,
+            action: StoreAction.Reference,
+            destination: checked::ROOT,
+            root: root,
+            input: null,
+            path: List<StoreStep>.new(),
+            ..
+        },
+    )
+    w.frames->push(LowerFrame.StoreIndex)
+    w->abort_body()
+    testing::expect(w.frames.len() == 0 && w.stores.len() == 0 && w.priors.len() == 0)
 }

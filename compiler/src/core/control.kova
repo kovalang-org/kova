@@ -1061,7 +1061,7 @@ fn (w: mut BodyLowering)->assign_start(
     plan: BodyPlan,
 ) !LowerFault {
     if x.op == null || x.bind != null {
-        w.frames->push(LowerFrame.Assign{ site: site, assign: x, prior: null })
+        w.frames->push(LowerFrame.Assign{ site: site, assign: x, prior: false })
         w.frames->push(LowerFrame.Expr{ expr: x.value, place: false })
         return
     }
@@ -1190,14 +1190,15 @@ fn (w: mut BodyLowering)->start_store(
     w.store_indices->clear()
     if x.bind != null {
         turn.binding = checked::OccId{ index: cursor.next }
-        w.frames->push(LowerFrame.StoreIndex{ turn: own turn })
+        w.stores->push(own turn)
+        w.frames->push(LowerFrame.StoreIndex)
         w.frames->push(LowerFrame.Expr{ expr: x.bind, place: false })
         return
     }
     if input != null {
         turn.location = try w->write_root(root)
     }
-    try w->store_turn(m, body, mut cursor, plan, turn, null)
+    try w->store_turn(m, body, mut cursor, plan, own turn, null)
 }
 
 fn (w: mut BodyLowering)->store_turn(
@@ -1205,54 +1206,47 @@ fn (w: mut BodyLowering)->store_turn(
     body: Lowered,
     cursor: mut Cursor,
     plan: BodyPlan,
-    turn: StoreTurn,
+    turn: own StoreTurn,
     index: ?Repr,
 ) ?Repr!LowerFault {
-    var state: StoreTurn = turn.clone()
-    let binding: ?checked::OccId = state.binding
+    let binding: ?checked::OccId = turn.binding
     if binding != null && index != null {
-        match state.root {
+        match turn.root {
             StoreRoot.Binding => {
-                try w->returned_place(m, body, plan, state.root.index, binding, index)
+                try w->returned_place(m, body, plan, turn.root.index, binding, index)
             }
             StoreRoot.Temporary => return LowerFault.BadFacts
         }
-        state.binding = null
-        state.location = try w->write_root(state.root)
+        turn.binding = null
+        turn.location = try w->write_root(turn.root)
     } else if index != null {
         let value: ValueId = try index.lane()
-        let step: StoreStep = state.path[state.path.len() - 1 - state.next]
+        let step: StoreStep = turn.path[turn.path.len() - 1 - turn.next]
         match step {
             StoreStep.Item => {
-                let place: ?Written = state.location
+                let place: ?Written = turn.location
                 if place != null {
-                    state.location = try w->write_item(m, plan, place, value, step.at.loc)
+                    turn.location = try w->write_item(m, plan, place, value, step.at.loc)
                 } else {
                     w.store_indices->push(value)
                 }
             }
             _ => return LowerFault.BadFacts
         }
-        state.next += 1
+        turn.next += 1
     }
-    for k in state.next..<state.path.len() {
-        let step: StoreStep = state.path[state.path.len() - 1 - k]
-        let place: ?Written = state.location
+    for k in turn.next..<turn.path.len() {
+        let step: StoreStep = turn.path[turn.path.len() - 1 - k]
+        let place: ?Written = turn.location
         match step {
             StoreStep.Field => {
                 if place != null {
-                    state.location = try w->write_field(m, place, step.arm, step.index)
+                    turn.location = try w->write_field(m, place, step.arm, step.index)
                 }
             }
             StoreStep.Payload => {
                 if place != null {
-                    state.location = try w->write_payload(
-                        m,
-                        plan,
-                        place,
-                        step.failed,
-                        step.nullable,
-                    )
+                    turn.location = try w->write_payload(m, plan, place, step.failed, step.nullable)
                 }
             }
             StoreStep.Item => {
@@ -1260,14 +1254,15 @@ fn (w: mut BodyLowering)->store_turn(
                     return LowerFault.BadFacts
                 }
                 if place != null && place.boxed {
-                    state.location = Written{
+                    turn.location = Written{
                         cell: w->read(Lane.Ptr, place.cell),
                         source: place.source,
                         ..
                     }
                 }
-                state.next = k
-                w.frames->push(LowerFrame.StoreIndex{ turn: own state })
+                turn.next = k
+                w.stores->push(own turn)
+                w.frames->push(LowerFrame.StoreIndex)
                 w.frames->push(LowerFrame.Expr{ expr: step.at.index, place: false })
                 return null
             }
@@ -1279,7 +1274,7 @@ fn (w: mut BodyLowering)->store_turn(
     let assign: checked::Assign
     match turn.action {
         StoreAction.Reference => {
-            let place: ?Written = state.location
+            let place: ?Written = turn.location
             if place == null {
                 return LowerFault.BadFacts
             }
@@ -1295,7 +1290,7 @@ fn (w: mut BodyLowering)->store_turn(
             )
         }
         StoreAction.Copy => {
-            let place: ?Written = state.location
+            let place: ?Written = turn.location
             if place == null {
                 return LowerFault.BadFacts
             }
@@ -1316,9 +1311,9 @@ fn (w: mut BodyLowering)->store_turn(
         }
         StoreAction.Assign => assign = turn.action.x
     }
-    let input: ?Repr = state.input
+    let input: ?Repr = turn.input
     if input != null {
-        let place: ?Written = state.location
+        let place: ?Written = turn.location
         if place == null {
             return LowerFault.BadFacts
         }
@@ -1326,15 +1321,11 @@ fn (w: mut BodyLowering)->store_turn(
         return null
     }
     let indices: List<ValueId> = w.store_indices.clone()
-    let place: Written = try w->saved_destination(m, plan, turn.root, state.path, indices)
+    let place: Written = try w->saved_destination(m, plan, turn.root, turn.path, indices)
     let old: Repr = try w->prior_value(m, body, plan, turn.destination, place)
-    let prior = StorePrior{
-        root: turn.root,
-        value: old,
-        path: own state.path,
-        indices: own indices,
-    }
-    w.frames->push(LowerFrame.Assign{ site: turn.site, assign: assign, prior: own prior })
+    let prior = StorePrior{ root: turn.root, value: old, path: own turn.path, indices: own indices }
+    w.priors->push(own prior)
+    w.frames->push(LowerFrame.Assign{ site: turn.site, assign: assign, prior: true })
     w.frames->push(LowerFrame.Expr{ expr: assign.value, place: false })
     return null
 }

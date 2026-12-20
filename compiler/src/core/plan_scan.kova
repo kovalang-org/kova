@@ -54,12 +54,15 @@ enum ScanFrame {
         run: checked::Run<checked::Block>,
         next: u32,
     },
-    // A call's operands, from `next`.
+    // Resume the previous operand, then start the next. The boundary
+    // cursor stays on the same row while the operand's subtree runs.
     Args {
         site: checked::OccId,
         args: checked::ExprRun,
         callee: ScanCallee,
         next: u32,
+        boundary: usize,
+        operand: ?checked::OccId,
     },
     // A C call's operands, with separate checked operand and ABI lane cursors.
     ForeignArgs {
@@ -68,13 +71,6 @@ enum ScanFrame {
         shape: ?u32,
         next: u32,
         lane: u32,
-    },
-    // An operand just scanned, and the formal it binds.
-    Bound {
-        site: checked::OccId,
-        callee: ScanCallee,
-        ordinal: u32,
-        operand: checked::OccId,
     },
     // An assignment's place: the call that makes it, if any, then the
     // indices of its path.
@@ -748,6 +744,7 @@ fn (p: mut Plan)->walk(
         let top: usize = p.work.len() - 1
         let frame: ScanFrame = p.work[top]
         p.work->keep_first(top)
+        var expr: ?checked::ExprId = null
         match frame {
             ScanFrame.GroupBody => {
                 let group: checked::Group = group_at(b, frame.stmt)
@@ -782,7 +779,7 @@ fn (p: mut Plan)->walk(
                     )
                 }
             }
-            ScanFrame.Expr => try p->expression(m, mut log, s, mut c, frame.expr)
+            ScanFrame.Expr => expr = frame.expr
             ScanFrame.Block => {
                 let taken: Taken = try p.take(rows, s, mut c, checked::Role.Block)
                 p.work->push(ScanFrame.Finish{ occurrence: taken })
@@ -811,35 +808,44 @@ fn (p: mut Plan)->walk(
                 }
             }
             ScanFrame.Args => {
-                let args: []checked::ExprId = b.item_run(frame.args)
+                let edges: []checked::Boundary = rows.boundary_rows(s.template)
+                let site: checked::OccId = frame.site
+                let task: bool = c.task_call == site
+                var index: usize = frame.boundary
+                let operand: ?checked::OccId = frame.operand
+                if operand != null {
+                    let prior: u32 = frame.next - 1
+                    let edge: ?checked::Boundary = argument_edge(edges, index, site, prior)
+                    if !task || !retained_task_argument(rows, s, site, prior) {
+                        try p->argument(m, mut log, s, site, frame.callee, prior, operand, edge)
+                    }
+                    if edge != null {
+                        index += 1
+                    }
+                }
                 if frame.next < frame.args.count {
                     let ordinal: u32 = frame.next
-                    p.work->push(
-                        ScanFrame.Args{
-                            site: frame.site,
-                            args: frame.args,
-                            callee: frame.callee,
-                            next: ordinal + 1,
-                        },
-                    )
+                    let edge: ?checked::Boundary = argument_edge(edges, index, site, ordinal)
                     try p->check_boundary(
                         m,
                         mut log,
                         s,
-                        frame.site,
-                        ordinal,
+                        site,
+                        edge,
                         checked::BoundaryRole.Argument,
-                        c.task_call == frame.site,
+                        task,
                     )
                     p.work->push(
-                        ScanFrame.Bound{
-                            site: frame.site,
+                        ScanFrame.Args{
+                            site: site,
+                            args: frame.args,
                             callee: frame.callee,
-                            ordinal: ordinal,
+                            next: ordinal + 1,
+                            boundary: index,
                             operand: checked::OccId{ index: c.next },
                         },
                     )
-                    p.work->push(ScanFrame.Expr{ expr: args[usize(ordinal)] })
+                    expr = b.item_run(frame.args)[usize(ordinal)]
                 }
             }
             ScanFrame.ForeignArgs => {
@@ -853,22 +859,6 @@ fn (p: mut Plan)->walk(
                     frame.next,
                     frame.lane,
                 )
-            }
-            ScanFrame.Bound => {
-                if (
-                    c.task_call != frame.site
-                    || !retained_task_argument(rows, s, frame.site, frame.ordinal)
-                ) {
-                    try p->argument(
-                        m,
-                        mut log,
-                        s,
-                        frame.site,
-                        frame.callee,
-                        frame.ordinal,
-                        frame.operand,
-                    )
-                }
             }
             ScanFrame.Destination => {
                 let taken: Taken = try p.take(rows, s, mut c, checked::Role.Destination)
@@ -956,6 +946,48 @@ fn (p: mut Plan)->walk(
             ScanFrame.TextScope => p.loop_text->restore(frame.loop, frame.call)
             ScanFrame.Finish => try p.finish(s, mut c, frame.occurrence)
         }
+        if expr == null {
+            continue
+        }
+        // Select with the walk's live context. Leaves have no pending
+        // children, so validate their subtree end without a return frame.
+        let x: checked::Expr = b.expr(expr)
+        let taken: Taken = try p.take(rows, s, mut c, checked::Role.Expression)
+        let id: checked::OccId = taken.id
+        // The returned operand, through the wrappers its boundary injects.
+        let returned: bool = p.output_input == id
+        if returned {
+            p.output_input = null
+            let edge: ?checked::Boundary = boundary_at(rows, s.facts, id, 0)
+            if (
+                edge != null
+                && (
+                    edge.adjustment == checked::Adjustment.InjectOptional
+                    || edge.adjustment == checked::Adjustment.InjectSuccess
+                )
+            ) {
+                p.output_input = edge.input
+            }
+        }
+        let k: checked::ExprKind = x.kind
+        match k {
+            checked::ExprKind.Prototype => {
+                try p->c_address(m, mut log, s.at_origin(x.origin), id, k.name)
+            }
+            _ => try p->check_value(m, mut log, s, id, taken.value)
+        }
+        match k {
+            checked::ExprKind.Int,
+            checked::ExprKind.Float,
+            checked::ExprKind.Bool,
+            checked::ExprKind.String,
+            checked::ExprKind.Local,
+            checked::ExprKind.Prototype => try p.finish(s, mut c, taken)
+            _ => {
+                p.work->push(ScanFrame.Finish{ occurrence: taken })
+                try p->expression(m, mut log, s, mut c, expr, x, id, returned)
+            }
+        }
     }
 }
 
@@ -1005,7 +1037,15 @@ fn (p: mut Plan)->statement(
         checked::Stmt.Local => {
             let value: ?checked::ExprId = st.value
             if value != null {
-                try p->check_boundary(m, mut log, s, id, 0, checked::BoundaryRole.Binding, false)
+                try p->check_boundary(
+                    m,
+                    mut log,
+                    s,
+                    id,
+                    boundary_at(m.bodies.fact_rows(), s.facts, id, 0),
+                    checked::BoundaryRole.Binding,
+                    false,
+                )
                 p.work->push(ScanFrame.Expr{ expr: value })
             }
         }
@@ -1035,7 +1075,15 @@ fn (p: mut Plan)->statement(
                     _ => {}
                 }
             }
-            try p->check_boundary(m, mut log, s, id, 0, checked::BoundaryRole.Store, false)
+            try p->check_boundary(
+                m,
+                mut log,
+                s,
+                id,
+                boundary_at(m.bodies.fact_rows(), s.facts, id, 0),
+                checked::BoundaryRole.Store,
+                false,
+            )
             // `=` works out the value before the place, as does an update
             // of a place a call makes; `op=` reads the place first.
             let destination = ScanFrame.Destination{ bind: a.bind, path: a.path }
@@ -1337,8 +1385,8 @@ fn (p: mut Plan)->output(
     id: checked::OccId,
     role: checked::BoundaryRole,
 ) !PlanFault {
-    try p->check_boundary(m, mut log, s, id, 0, role, false)
     let row: ?checked::Boundary = boundary_at(m.bodies.fact_rows(), s.facts, id, 0)
+    try p->check_boundary(m, mut log, s, id, row, role, false)
     if row == null {
         return
     }
@@ -1379,11 +1427,10 @@ fn (p: mut Plan)->check_boundary(
     log: mut checked::ReadBatch,
     s: Scanned,
     id: checked::OccId,
-    ordinal: u32,
+    row: ?checked::Boundary,
     role: checked::BoundaryRole,
     task: bool,
 ) !PlanFault {
-    let row: ?checked::Boundary = boundary_at(m.bodies.fact_rows(), s.facts, id, ordinal)
     if row == null {
         p->gap(s, id, GapReason.BoundaryFactAbsent)
         return
@@ -1521,7 +1568,44 @@ fn (p: mut Plan)->walk_call(
         callee = ScanCallee.Indirect{ formals: formals }
         p.work->push(ScanFrame.Expr{ expr: through })
     }
-    p.work->push(ScanFrame.Args{ site: id, args: call.args, callee: callee, next: 0 })
+    if call.args.count != 0 {
+        // `taken` is visible. Locate its first boundary once, then consume
+        // the strictly ordered (site, ordinal) rows in evaluation order.
+        let edges: []checked::Boundary = rows.boundary_rows(s.template)
+        var lo: usize = 0
+        var hi: usize = edges.len()
+        for lo < hi {
+            let mid: usize = lo + (hi - lo) / 2
+            if edges[mid].site.index < id.index {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        p.work->push(
+            ScanFrame.Args{
+                site: id,
+                args: call.args,
+                callee: callee,
+                next: 0,
+                boundary: lo,
+                operand: null,
+            },
+        )
+    }
+}
+
+// A missing ordinal must not consume the next argument's boundary.
+fn argument_edge(
+    edges: []checked::Boundary,
+    index: usize,
+    site: checked::OccId,
+    ordinal: u32,
+) ?checked::Boundary {
+    if index < edges.len() && edges[index].site == site && edges[index].ordinal == ordinal {
+        return edges[index]
+    }
+    return null
 }
 
 // An operand bound to a direct call's formal: the formal takes it as
@@ -1534,6 +1618,7 @@ fn (p: mut Plan)->argument(
     target: ScanCallee,
     ordinal: u32,
     operand: checked::OccId,
+    row: ?checked::Boundary,
 ) !PlanFault {
     let callee: u32
     let formal_index: u32
@@ -1553,15 +1638,7 @@ fn (p: mut Plan)->argument(
                 let ty: checked::ValueType = (
                     p.closures.formals[usize(target.formals.start + ordinal)]
                 )
-                try p->argument_backing(
-                    m,
-                    mut log,
-                    s,
-                    site,
-                    boundary_at(m.bodies.fact_rows(), s.facts, site, ordinal),
-                    ty,
-                    operand,
-                )
+                try p->argument_backing(m, mut log, s, site, row, ty, operand)
             }
             return
         }
@@ -1578,7 +1655,7 @@ fn (p: mut Plan)->argument(
                 mut log,
                 s,
                 site,
-                boundary_at(m.bodies.fact_rows(), s.facts, site, ordinal),
+                row,
                 m.value_type_run(dispatch.formals)[usize(formal_index)],
                 operand,
             )
@@ -1608,7 +1685,7 @@ fn (p: mut Plan)->argument(
         mut log,
         s,
         site,
-        boundary_at(rows, s.facts, site, ordinal),
+        row,
         checked::ValueType{ source: formal.source, mode: formal.mode },
         operand,
     )
@@ -1747,35 +1824,13 @@ fn (p: mut Plan)->expression(
     s: Scanned,
     c: mut ScanCursor,
     at: checked::ExprId,
+    x: checked::Expr,
+    id: checked::OccId,
+    returned: bool,
 ) !PlanFault {
     let b: checked::Bodies = m.bodies
     let rows: checked::FactRows = b.fact_rows()
-    let x: checked::Expr = b.expr(at)
-    let taken: Taken = try p.take(rows, s, mut c, checked::Role.Expression)
-    p.work->push(ScanFrame.Finish{ occurrence: taken })
-    let id: checked::OccId = taken.id
-    // The returned operand, through the wrappers its boundary injects.
-    let returned: bool = p.output_input == id
-    if returned {
-        p.output_input = null
-        let row: ?checked::Boundary = boundary_at(rows, s.facts, id, 0)
-        if (
-            row != null
-            && (
-                row.adjustment == checked::Adjustment.InjectOptional
-                || row.adjustment == checked::Adjustment.InjectSuccess
-            )
-        ) {
-            p.output_input = row.input
-        }
-    }
     let k: checked::ExprKind = x.kind
-    match k {
-        checked::ExprKind.Prototype => {
-            return try p->c_address(m, mut log, s.at_origin(x.origin), id, k.name)
-        }
-        _ => try p->check_value(m, mut log, s, id, taken.value)
-    }
     match k {
         checked::ExprKind.PtrOf,
         checked::ExprKind.PtrAdd,
@@ -1788,11 +1843,6 @@ fn (p: mut Plan)->expression(
         _ => {}
     }
     match k {
-        checked::ExprKind.Int,
-        checked::ExprKind.Float,
-        checked::ExprKind.Bool,
-        checked::ExprKind.String,
-        checked::ExprKind.Local => {}
         checked::ExprKind.Neg => p.work->push(ScanFrame.Expr{ expr: k.operand })
         checked::ExprKind.Not => p.work->push(ScanFrame.Expr{ expr: k.operand })
         checked::ExprKind.BitNot => p.work->push(ScanFrame.Expr{ expr: k.operand })

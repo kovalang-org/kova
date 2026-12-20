@@ -204,6 +204,9 @@ struct FilePath {
 // The next occurrence in owning-edge order.
 struct Cursor {
     next: u32,
+    // A leaf finishes before any other take. Its end is already known.
+    last: ?checked::OccId = null,
+    end: u32 = 0,
 }
 
 // Take the next occurrence that the packet keeps, passing over holes.
@@ -212,9 +215,20 @@ fn (c: mut Cursor)->take(
     body: Lowered,
     role: checked::Role,
 ) checked::OccId!LowerFault {
+    let rows: checked::FactRows = b.fact_rows()
+    let taken: Taken = try c->select(rows, rows.template(body.facts.template), body, role)
+    return taken.id
+}
+
+fn (c: mut Cursor)->select(
+    rows: checked::FactRows,
+    template: checked::Template,
+    body: Lowered,
+    role: checked::Role,
+) Taken!LowerFault {
     for c.next < body.occurrences {
         let id = checked::OccId{ index: c.next }
-        let row: ?checked::Occurrence = b.fact_rows().occurrence(body.facts, id)
+        let row: ?checked::Occurrence = rows.occurrence_in(body.facts, template, id)
         c.next += 1
         if row == null {
             continue
@@ -222,7 +236,9 @@ fn (c: mut Cursor)->take(
         if row.role != role || row.end <= id.index || row.end > body.occurrences {
             return LowerFault.BadFacts
         }
-        return id
+        c.last = id
+        c.end = row.end
+        return Taken{ id: id, end: row.end, value: row.value }
     }
     return LowerFault.BadFacts
 }
@@ -238,7 +254,12 @@ fn end_of(b: checked::Bodies, body: Lowered, id: checked::OccId) u32!LowerFault 
 
 // Leave a subtree: the cursor moves past whatever of it was not taken.
 fn (c: mut Cursor)->finish(b: checked::Bodies, body: Lowered, id: checked::OccId) !LowerFault {
-    let end: u32 = try end_of(b, body, id)
+    let end: u32
+    if c.last == id {
+        end = c.end
+    } else {
+        end = try end_of(b, body, id)
+    }
     if c.next < id.index || c.next > end {
         return LowerFault.BadFacts
     }
@@ -595,11 +616,9 @@ enum LowerFrame {
     Assign {
         site: checked::OccId,
         assign: checked::Assign,
-        prior: ?StorePrior,
+        prior: bool,
     },
-    StoreIndex {
-        turn: StoreTurn,
-    },
+    StoreIndex,
     // A field read waiting for the record it reads.
     Field {
         occurrence: checked::OccId,
@@ -672,6 +691,10 @@ pub struct BodyLowering {
     // One home per binding, indexed by binding.
     cells: List<Cell> = List<Cell>.new(),
     frames: work::Work<LowerFrame>,
+    // Only suspended stores own lists. Keep them off the plain frame stack,
+    // in the order their StoreIndex and compound Assign frames resume.
+    stores: List<StoreTurn> = List<StoreTurn>.new(),
+    priors: List<StorePrior> = List<StorePrior>.new(),
     // Finished call operands, innermost call last.
     operands: List<ValueId> = List<ValueId>.new(),
     call_homes: List<CallHome> = List<CallHome>.new(),
@@ -891,13 +914,19 @@ fn (w: mut BodyLowering)->lower_prepared(
         occurrences: template.occurrences.count,
         anons: row.anons,
     }
-    let base: usize = w.frames.len()
     let lowered: !LowerFault = w->lower_body(m, body, plan, targets)
     if lowered.error != null {
-        w.frames->cut(base)
-        w->drop_graph()
+        w->abort_body()
         return lowered.error
     }
+}
+
+// A failed body discards its suspended stores with the frames that resume them.
+fn (w: mut BodyLowering)->abort_body() {
+    w.frames->cut(0)
+    w.stores->clear()
+    w.priors->clear()
+    w->drop_graph()
 }
 
 // Forget the last job: its graph, payloads and walk state.
@@ -919,6 +948,8 @@ fn (w: mut BodyLowering)->clear_job() {
     w.call_homes->clear()
     reset_column(mut w.text_inputs, 128)
     w.fields->clear()
+    w.stores->clear()
+    w.priors->clear()
     w.path->clear()
     w.store_indices->clear()
     w.files->clear()
@@ -1009,25 +1040,11 @@ fn (w: mut BodyLowering)->lower_body(
     if lexical != null {
         try w->bind_captures(m, body, plan, lexical)
     }
-    var cursor = Cursor{ next: body.bindings + 1 }
+    var cursor = Cursor{ next: body.bindings + 1, .. }
     try skip_capture_operands(m.bodies, body, mut cursor)
     let base: usize = w.frames.len()
     w.frames->push(LowerFrame.Stmts{ run: body.stmts, next: 0 })
-    // The value of the expression that just finished, for the frame below it.
-    var value: ?Repr = null
-    for w.frames.len() > base {
-        let frame: LowerFrame = w.frames->pop(base)
-        if value != null {
-            let v: Repr = value
-            value = null
-            value = try w->resume(m, body, mut cursor, frame, v, plan, targets)
-            continue
-        }
-        value = try w->turn(m, body, mut cursor, frame, plan, targets)
-    }
-    if value != null {
-        panic("a lowered value outlived its statement")
-    }
+    try w->run_frames(m, body, mut cursor, plan, targets, base)
     try cursor->finish(m.bodies, body, checked::ROOT)
     if w.graph.current != null {
         if w.producer == null && (plan.result != null || plan.result_home != null) {
@@ -1756,9 +1773,24 @@ fn (w: mut BodyLowering)->resume(
         LowerFrame.RangeBounds => try w->range_bounds(m, body, mut cursor, frame, v, plan)
         LowerFrame.MatchSubject => try w->match_subject(m, body, frame.site, frame.state, v, plan)
         LowerFrame.Deliver => try w->deliver(m, body, frame.site, frame.output, frame.at, v, plan)
-        LowerFrame.StoreIndex => return try w->store_turn(m, body, mut cursor, plan, frame.turn, v)
+        LowerFrame.StoreIndex => {
+            let state: ?StoreTurn = w.stores->pop()
+            if state == null {
+                panic("missing suspended store")
+            }
+            return try w->store_turn(m, body, mut cursor, plan, own state, v)
+        }
         LowerFrame.Assign => {
-            try w->assign_value(m, body, mut cursor, frame.site, frame.assign, frame.prior, v, plan)
+            let prior: ?StorePrior
+            if frame.prior {
+                prior = w.priors->pop()
+                if prior == null {
+                    panic("missing compound assignment destination")
+                }
+            } else {
+                prior = null
+            }
+            try w->assign_value(m, body, mut cursor, frame.site, frame.assign, prior, v, plan)
         }
         _ => panic("a lowered value with no frame waiting for it")
     }
@@ -1778,8 +1810,14 @@ fn (w: mut BodyLowering)->expression(
     targets: CallTargets,
 ) ?Repr!LowerFault {
     let b: checked::Bodies = m.bodies
-    let at: checked::OccId = try cursor->take(b, body, checked::Role.Expression)
-    let fact: checked::ValueRow = try value_of(b, body, at)
+    let rows: checked::FactRows = b.fact_rows()
+    let template: checked::Template = rows.template(body.facts.template)
+    let taken: Taken = try cursor->select(rows, template, body, checked::Role.Expression)
+    let at: checked::OccId = taken.id
+    let fact: ?checked::ValueRow = rows.selected_value(body.facts, template, taken.value)
+    if fact == null {
+        return LowerFault.BadFacts
+    }
     let node: checked::Expr = b.expr(expr)
     let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
     match node.kind {
@@ -2136,7 +2174,7 @@ fn (w: mut BodyLowering)->expression(
                 path: w.path.clone(),
                 ..
             }
-            return try w->store_turn(m, body, mut cursor, plan, turn, null)
+            return try w->store_turn(m, body, mut cursor, plan, own turn, null)
         }
         checked::ExprKind.Field => {
             if layout == null {
