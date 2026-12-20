@@ -1,0 +1,513 @@
+//! A cleanup belongs to one translation and one edge. Check the instructions
+//! of each dispatch separately: an adjacent drop isn't evidence for this one.
+
+import std
+import kova_selfhost::checked
+
+pub enum ActionIssue {
+    MissingPoint,
+    DuplicateOrDead,
+    FatalUnwind,
+    DifferentBackedge,
+    NotEmitted,
+    NoLiveBlock,
+    MissingEffect,
+}
+
+struct ActionAudit {
+    excluded: List<bool>,
+    edges: List<EdgeState>,
+    loops: Set<u32> = Set<u32>.new(),
+    first: usize = 0,
+    consumed: bool = false,
+}
+
+enum EdgeState implements std::Equality {
+    Pending,
+    Dead,
+    Emitted,
+}
+
+fn ActionAudit.start(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    scope: checked::OccId,
+) ActionAudit!LowerFault {
+    let t: checked::Template = rows.template(facts.template)
+    let root: ?checked::Occurrence = rows.occurrence(facts, scope)
+    if root == null {
+        return LowerFault.BadFacts
+    }
+    var a = ActionAudit{
+        excluded: List<bool>.filled(usize(t.occurrences.count), true),
+        edges: List<EdgeState>.filled(usize(t.points.count), EdgeState.Pending),
+        ..
+    }
+    for i in scope.index..<root.end {
+        a.excluded[usize(i)] = false
+    }
+    for nested in rows.iterator_pass_rows(t) {
+        if nested.scope.index > scope.index && nested.scope.index < root.end {
+            a->exclude(rows, facts, nested.scope)
+        }
+    }
+    return a
+}
+
+fn (a: mut ActionAudit)->exclude(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    site: checked::OccId,
+) {
+    let row: ?checked::Occurrence = rows.occurrence(facts, site)
+    if row != null {
+        for i in site.index..<row.end {
+            a.excluded[usize(i)] = true
+        }
+    }
+}
+
+fn edge_index(rows: checked::FactRows, facts: checked::Facts, point: checked::Point) ?usize {
+    for i, row in rows.points_at(facts, point.site) {
+        if row.point == point {
+            return (
+                usize(rows.point_start_rows(rows.template(facts.template))[usize(point.site.index)])
+                + i
+            )
+        }
+    }
+    return null
+}
+
+fn (a: mut ActionAudit)->mark(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    point: checked::Point,
+    state: EdgeState,
+) !LowerFault {
+    let index: ?usize = edge_index(rows, facts, point)
+    if index == null {
+        if state == EdgeState.Emitted {
+            return LowerFault.ActionAudit{ point: point, issue: ActionIssue.MissingPoint }
+        }
+        return
+    }
+    if a.edges[index] != EdgeState.Pending {
+        return LowerFault.ActionAudit{ point: point, issue: ActionIssue.DuplicateOrDead }
+    }
+    a.edges[index] = state
+}
+
+fn (a: mut ActionAudit)->dead(
+    b: checked::Bodies,
+    body: Lowered,
+    site: checked::OccId,
+    role: checked::PointRole,
+) !LowerFault {
+    try a->mark(
+        b.fact_rows(),
+        body.facts,
+        checked::Point{ site: site, role: role, .. },
+        EdgeState.Dead,
+    )
+}
+
+fn (a: mut ActionAudit)->complete(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    point: checked::Point,
+) !LowerFault {
+    if a.consumed {
+        try a->mark(rows, facts, point, EdgeState.Emitted)
+        a.consumed = false
+    }
+}
+
+fn (p: DropPoint).key() checked::Point {
+    return checked::Point{ site: p.site, role: p.role, ordinal: p.ordinal }
+}
+
+fn (p: DropPoint).requires_row(rows: checked::FactRows, facts: checked::Facts) bool {
+    if p.role == checked::PointRole.ScopeEnd && p.ordinal == 0 {
+        let row: ?checked::Occurrence = rows.occurrence(facts, p.site)
+        if row != null && (row.role == checked::Role.Block || row.role == checked::Role.Root) {
+            return false
+        }
+    }
+    return (
+        p.role.rank() >= checked::PointRole.ScopeEnd.rank()
+        && p.role != checked::PointRole.TaskEnqueue
+    )
+}
+
+// Expand the same immediate, shared-tail and trailing runs for comparisons
+// and the final independent walk of the instantiated cleanup table.
+fn (w: BodyLowering).sequence(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    row: checked::Cleanup,
+) List<checked::Action>!LowerFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    var out = List<checked::Action>.new()
+    var run: checked::Range = row.actions
+    var next: ?checked::TailId = row.head
+    for {
+        for action in rows.action_run(body.facts, run) {
+            if try w.active_action(m, body, plan, action) {
+                out->push(action)
+            }
+        }
+        if next == row.stop {
+            break
+        }
+        if next == null {
+            return LowerFault.BadFacts
+        }
+        let tail: checked::Tail = rows.tail(body.facts, next)
+        run = tail.actions
+        next = tail.parent
+    }
+    for action in rows.action_run(body.facts, row.after) {
+        if try w.active_action(m, body, plan, action) {
+            out->push(action)
+        }
+    }
+    return out
+}
+
+fn (w: BodyLowering).audit_fatal(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+) !LowerFault {
+    for row in m.bodies.fact_rows().points_at(body.facts, site) {
+        if row.point.role == checked::PointRole.Fatal && row.point.ordinal == 0 {
+            let actions: List<checked::Action> = try w.sequence(m, body, plan, row)
+            if actions.len() == 0 {
+                return
+            }
+        }
+    }
+    return LowerFault.ActionAudit{
+        point: checked::Point{ site: site, role: checked::PointRole.Fatal, .. },
+        issue: ActionIssue.FatalUnwind,
+    }
+}
+
+fn (w: mut BodyLowering)->audit_scope(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    scope: checked::OccId,
+) !LowerFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let block: ?checked::Occurrence = rows.occurrence(body.facts, scope)
+    if block == null || w.audit == null {
+        return LowerFault.BadFacts
+    }
+    let loop: checked::OccId = block.parent
+    let back = checked::Point{ site: loop, role: checked::PointRole.LoopBackedge, .. }
+    if w.graph.current == null {
+        try w.audit->dead(m.bodies, body, scope, checked::PointRole.ScopeEnd)
+    }
+    if !w.audit.loops.contains(loop.index) {
+        return
+    }
+    if w.graph.current == null {
+        try w.audit->mark(rows, body.facts, back, EdgeState.Dead)
+        return
+    }
+    let end = checked::Point{ site: scope, role: checked::PointRole.ScopeEnd, .. }
+    let i: ?usize = edge_index(rows, body.facts, back)
+    let j: ?usize = edge_index(rows, body.facts, end)
+    if i == null {
+        return LowerFault.ActionAudit{ point: back, issue: ActionIssue.MissingPoint }
+    }
+    let points: []checked::Cleanup = rows.point_rows(rows.template(body.facts.template))
+    let right: List<checked::Action> = try w.sequence(m, body, plan, points[i])
+    if j == null {
+        if right.len() != 0 {
+            return LowerFault.ActionAudit{ point: back, issue: ActionIssue.DifferentBackedge }
+        }
+        return
+    }
+    let left: List<checked::Action> = try w.sequence(m, body, plan, points[j])
+    if left.len() != right.len() {
+        return LowerFault.ActionAudit{ point: back, issue: ActionIssue.DifferentBackedge }
+    }
+    for k, action in left {
+        if action != right[k] {
+            return LowerFault.ActionAudit{ point: back, issue: ActionIssue.DifferentBackedge }
+        }
+    }
+    if w.audit.edges[j] == EdgeState.Emitted {
+        try w.audit->mark(rows, body.facts, back, EdgeState.Emitted)
+    }
+}
+
+fn (w: BodyLowering).audit_missing(m: checked::Module, body: Lowered, plan: BodyPlan) !LowerFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let t: checked::Template = rows.template(body.facts.template)
+    let a: ?ActionAudit = w.audit
+    if a == null {
+        return LowerFault.BadFacts
+    }
+    for i, found in rows.point_rows(t) {
+        let p: checked::Point = found.point
+        if a.edges[i] != EdgeState.Pending || rows.occurrence(body.facts, p.site) == null {
+            continue
+        }
+        var site: checked::OccId = p.site
+        match p.role {
+            checked::PointRole.TaskUnstarted,
+            checked::PointRole.TaskInvoked,
+            checked::PointRole.TaskCompleted => continue
+            checked::PointRole.LoopBackedge => {
+                for pass in rows.iterator_pass_rows(t) {
+                    if pass.site == site {
+                        site = pass.scope
+                        break
+                    }
+                }
+            }
+            _ => {}
+        }
+        if a.excluded[usize(site.index)] {
+            continue
+        }
+        let row: ?checked::Cleanup = w.pass_exit(m.bodies, body, found)
+        if row == null {
+            return LowerFault.BadFacts
+        }
+        let actions: List<checked::Action> = try w.sequence(m, body, plan, row)
+        for action in actions {
+            let effect: ActionEffect = try w.action_effect(m, body, action)
+            if !effect.empty() {
+                return LowerFault.ActionAudit{ point: p, issue: ActionIssue.NotEmitted }
+            }
+        }
+    }
+}
+
+enum ActionEffect {
+    None,
+    Store {
+        cell: ValueId,
+    },
+    Lifetime {
+        cell: ?SlotId,
+        home: ?SlotId,
+    },
+    Runtime {
+        callee: u32,
+    },
+    Release,
+    Drop,
+}
+
+fn (e: ActionEffect).empty() bool {
+    match e {
+        ActionEffect.None => return true
+        _ => return false
+    }
+}
+
+fn (e: ActionEffect).observed(insts: []Inst, p: Payloads) bool {
+    match e {
+        ActionEffect.None => return true
+        ActionEffect.Store => {
+            for inst in insts {
+                match inst.op {
+                    Op.Store => {
+                        if inst.op.pointer == e.cell {
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ActionEffect.Lifetime => {
+            var cell: ?SlotId = e.cell
+            var home: ?SlotId = e.home
+            for inst in insts {
+                match inst.op {
+                    Op.Lifetime => {
+                        if inst.op.live {
+                            continue
+                        }
+                        if inst.op.slot == cell {
+                            cell = null
+                        } else if inst.op.slot == home {
+                            home = null
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return cell == null && home == null
+        }
+        _ => {
+            for inst in insts {
+                match inst.op {
+                    Op.RuntimeCall => {
+                        let callee: u32 = p.call(inst.op.call).callee
+                        match e {
+                            ActionEffect.Runtime => {
+                                if callee == e.callee {
+                                    return true
+                                }
+                            }
+                            _ => {
+                                if callee == runtime("free") {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                    Op.Call => {
+                        match e {
+                            ActionEffect.Drop => return true
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    return false
+}
+
+// Called only for actions active at the concrete instantiation. Some of
+// those still have no machine effect (unrealised flags and retained buffers).
+fn (w: BodyLowering).action_effect(
+    m: checked::Module,
+    body: Lowered,
+    action: checked::Action,
+) ActionEffect!LowerFault {
+    let t: checked::Target = action.target
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    match action.kind {
+        checked::ActionKind.Transfer, checked::ActionKind.EndBorrow => {}
+        checked::ActionKind.Wait => return ActionEffect.Runtime{ callee: runtime("group_wait") }
+        checked::ActionKind.Cancel => return ActionEffect.Runtime{ callee: runtime("group_cancel") }
+        checked::ActionKind.Close => return ActionEffect.Runtime{ callee: runtime("group_close") }
+        checked::ActionKind.Publish => {
+            return ActionEffect.Runtime{ callee: runtime("group_publish") }
+        }
+        checked::ActionKind.TakeError => {
+            return ActionEffect.Runtime{ callee: runtime("group_take_error") }
+        }
+        checked::ActionKind.Unlock => return ActionEffect.Runtime{ callee: runtime("lock_release") }
+        checked::ActionKind.SetLive, checked::ActionKind.ClearLive => {
+            let flag: ?ValueId = try w.flag_cell(t)
+            if flag != null {
+                return ActionEffect.Store{ cell: flag }
+            }
+        }
+        checked::ActionKind.AdvanceCursor => {
+            match t {
+                checked::Target.Binding => {
+                    let v: ?ValueId = w.ownership.progress.get(t.binding.index)
+                    if v != null {
+                        return ActionEffect.Store{ cell: v }
+                    }
+                }
+                _ => {}
+            }
+            return LowerFault.BadFacts
+        }
+        checked::ActionKind.EndStorage => {
+            match t {
+                checked::Target.Binding => {
+                    let c: Cell = w.cells[usize(t.binding.index)]
+                    let cell: ?SlotId
+                    let home: ?SlotId
+                    if c.address != null {
+                        cell = w.graph.local_life_slot(c.address)
+                    } else {
+                        cell = null
+                    }
+                    if c.home != null {
+                        home = w.graph.local_life_slot(c.home)
+                    } else {
+                        home = null
+                    }
+                    if cell != null || home != null {
+                        return ActionEffect.Lifetime{ cell: cell, home: home }
+                    }
+                }
+                _ => {}
+            }
+        }
+        checked::ActionKind.ReleaseStorage => {
+            match t {
+                checked::Target.Storage => {
+                    let backing: ?RunBacking = w.ownership.run_backing.get(t.place.index)
+                    if backing != null && backing.allocation == null {
+                        return ActionEffect.None
+                    }
+                    let storage: ?checked::Storage = rows.storage_at(body.facts, t.place)
+                    if storage == null {
+                        return LowerFault.BadFacts
+                    }
+                    match storage.acquisition {
+                        checked::Acquisition.TextBuilder => {
+                            if w.loop_text_buffer(storage.acquisition.site) != null {
+                                return ActionEffect.None
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            return ActionEffect.Release
+        }
+        checked::ActionKind.DropRemainder => {
+            let ty: ?checked::ValueType = remainder_type(rows, body.facts, action)
+            if ty == null {
+                return LowerFault.BadFacts
+            }
+            if try w.owning_drop_type(m, ty) {
+                return ActionEffect.Drop
+            }
+        }
+        checked::ActionKind.Drop => {
+            match t {
+                checked::Target.Temporary => {
+                    if w.loop_text_buffer(t.site) != null {
+                        return ActionEffect.None
+                    }
+                }
+                _ => {}
+            }
+            return ActionEffect.Drop
+        }
+    }
+    return ActionEffect.None
+}
+
+fn (a: mut ActionAudit)->begin(g: Graph, point: DropPoint) !LowerFault {
+    if g.current == null {
+        return LowerFault.ActionAudit{ point: point.key(), issue: ActionIssue.NoLiveBlock }
+    }
+    a.first = g.live_insts
+}
+
+fn (a: mut ActionAudit)->observe(
+    effect: ActionEffect,
+    g: Graph,
+    p: Payloads,
+    point: DropPoint,
+) !LowerFault {
+    if !effect.observed(g.inst_rows()[a.first..], p) {
+        return LowerFault.ActionAudit{ point: point.key(), issue: ActionIssue.MissingEffect }
+    }
+    if !effect.empty() {
+        a.consumed = true
+    }
+}

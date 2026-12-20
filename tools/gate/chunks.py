@@ -131,6 +131,10 @@ def run_chunk(gate, lane, label, targets, jobs):
                 f'--report={receipt}']
         if python or lane.route:
             argv.append(f'--mode={mode}')
+        # The reference has these checks compiled in. The development
+        # compiler selects them per invocation, for this sweep only.
+        if mode == 'release-compile' and gate.config.get('compiler'):
+            argv.append('--verify-lowered')
 
         selected = {}
 

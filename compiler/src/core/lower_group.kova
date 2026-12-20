@@ -339,7 +339,23 @@ fn (w: mut BodyLowering)->finish_group(
         try w->actions(m, body, site, checked::PointRole.GroupSuccess, plan, null)
         return
     }
+    // Both outcomes share this dispatch before the branch.
+    if w.audit != null {
+        try w.audit->begin(
+            w.graph,
+            DropPoint{ site: site, role: checked::PointRole.GroupSuccess, .. },
+        )
+    }
     w->runtime_value(Lane.Ptr, runtime("group_wait"), [handle])
+    if w.audit != null {
+        try w.audit->observe(
+            ActionEffect.Runtime{ callee: runtime("group_wait") },
+            w.graph,
+            w.payloads,
+            DropPoint{ site: site, role: checked::PointRole.GroupSuccess, .. },
+        )
+        w.audit.consumed = false
+    }
     let failed: ValueId = try w->group_failed(handle, 0)
     let bad: BlockId = w.graph->block([])
     let good: BlockId = w.graph->block([])
@@ -436,6 +452,9 @@ fn (w: mut BodyLowering)->group_outcome(
         }
         let row: ?checked::Cleanup = w.pass_exit(m.bodies, body, found)
         if row == null {
+            if w.audit != null {
+                return LowerFault.ActionAudit{ point: point.key(), issue: ActionIssue.MissingPoint }
+            }
             return null
         }
         var failure: ?GroupFailure = null
@@ -450,6 +469,10 @@ fn (w: mut BodyLowering)->group_outcome(
                             action.kind == checked::ActionKind.Drop
                             && action.guard == checked::Guard.Always
                         ) {
+                            if w.audit != null {
+                                try w.audit->begin(w.graph, point)
+                                w.audit.consumed = true
+                            }
                             continue
                         }
                     }
@@ -458,14 +481,25 @@ fn (w: mut BodyLowering)->group_outcome(
                 try w->run_actions(m, body, actions[i..<(i + 1)], plan, point)
                 continue
             }
+            if w.audit != null {
+                try w.audit->begin(w.graph, point)
+            }
             match action.kind {
-                checked::ActionKind.Wait => {}
+                checked::ActionKind.Wait => {
+                    if w.audit != null {
+                        w.audit.consumed = true
+                    }
+                }
                 checked::ActionKind.TakeError => {
                     let handle: ValueId = w->read(Lane.Ptr, try w.group_home(group.local))
                     failure = try w->take_group_error(m, plan, site, group, handle)
                 }
                 checked::ActionKind.Publish => try w->group_cleanup(action)
                 _ => return LowerFault.BadFacts
+            }
+            if w.audit != null && action.kind != checked::ActionKind.Wait {
+                let effect: ActionEffect = try w.action_effect(m, body, action)
+                try w.audit->observe(effect, w.graph, w.payloads, point)
             }
         }
         var next: ?checked::TailId = row.head
@@ -478,6 +512,9 @@ fn (w: mut BodyLowering)->group_outcome(
             next = tail.parent
         }
         try w->run_actions(m, body, rows.action_run(body.facts, row.after), plan, point)
+        if w.audit != null {
+            try w.audit->complete(rows, body.facts, point.key())
+        }
         return failure
     }
     return LowerFault.BadFacts

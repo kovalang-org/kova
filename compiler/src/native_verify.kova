@@ -1,0 +1,163 @@
+//! Check translation before lane transport and check individual pass outputs
+//! before another pass can hide an invalid edit.
+
+import std::mem
+import kova_selfhost::checked
+import kova_selfhost::core
+
+// The optimiser keeps only the shapes local to each job. Verification
+// also needs image-wide bindings (including newly specialised copies).
+struct PassAudit {
+    inputs: core::VerifyInputs,
+    layouts: core::SlotArrayLayouts,
+}
+
+fn PassAudit.new() PassAudit {
+    return PassAudit{ inputs: core::VerifyInputs.new(), layouts: core::SlotArrayLayouts.new() }
+}
+
+fn (w: mut NativePipeline)->verify_translation(
+    m: checked::Module,
+    id: u32,
+    entry: ?u32,
+    row: u32,
+) !NativeFault {
+    let g: core::Graph = w.lower.verified_graph()
+    try w.native->verify_logical(
+        w.plan,
+        g,
+        w.lower.payload_rows(),
+        w.lower.call_prototypes(),
+        core::SlotArrayLayouts.for_graph(m, w.plan, g),
+        id,
+        entry,
+        row,
+    )
+}
+
+// Only direct calls can refer to transported private signatures. Temporarily
+// bind their logical forms and the local prototypes in the image's tables.
+fn (b: mut NativeBackend)->verify_logical(
+    plan: core::Plan,
+    g: core::Graph,
+    p: core::Payloads,
+    calls: core::Prototypes,
+    layouts: core::Layouts,
+    id: u32,
+    entry: ?u32,
+    row: u32,
+) !NativeFault {
+    var saved = Map<u32, u32>.new()
+    let mark = ShapeMark.at(b.inputs)
+    for inst in g.inst_rows() {
+        match inst.op {
+            core::Op.Call => {
+                let target: u32 = p.call(inst.op.call).callee
+                if usize(target) >= plan.entry_rows().len() || saved.contains(target) {
+                    continue
+                }
+                let logical: ?u32 = plan.entry_rows()[usize(target)].shape
+                let old: ?u32 = b.inputs.entries.get(target)
+                if logical != null && old != null && plan.transports(logical) {
+                    saved->put(target, old)
+                    b.inputs.entries->put(target, b.inputs.shapes->copy_shape(plan.shapes, logical))
+                }
+            }
+            _ => {}
+        }
+    }
+    var own_id: u32 = id
+    if entry != null {
+        let logical: ?u32 = plan.entry_rows()[usize(entry)].shape
+        if logical != null {
+            own_id = b.inputs.shapes->copy_shape(plan.shapes, logical)
+        }
+    }
+    for i in 0..<calls.rows.len() {
+        b.inputs.prototypes->push(b.inputs.shapes->copy_shape(calls, u32(i)))
+    }
+    b.inputs.rules.after_pass = false
+    let result: !NativeFault = verify_bound(b.inputs, g, p, layouts, own_id, row)
+    for item in saved.entries() {
+        b.inputs.entries->put(item.key, item.value)
+    }
+    mark.restore(mut b.inputs)
+    if result.error != null {
+        return result.error
+    }
+}
+
+struct ShapeMark {
+    rows: usize,
+    lanes: usize,
+    records: usize,
+    leaves: usize,
+}
+
+fn ShapeMark.at(inputs: core::VerifyInputs) ShapeMark {
+    return ShapeMark{
+        rows: inputs.shapes.rows.len(),
+        lanes: inputs.shapes.lanes.len(),
+        records: inputs.shapes.records.len(),
+        leaves: inputs.shapes.leaves.len(),
+    }
+}
+
+fn (mark: ShapeMark).restore(inputs: mut core::VerifyInputs) {
+    inputs.prototypes->clear()
+    inputs.shapes.rows->keep_first(mark.rows)
+    inputs.shapes.lanes->keep_first(mark.lanes)
+    inputs.shapes.records->keep_first(mark.records)
+    inputs.shapes.leaves->keep_first(mark.leaves)
+}
+
+fn verify_bound(
+    inputs: core::VerifyInputs,
+    g: core::Graph,
+    p: core::Payloads,
+    layouts: core::Layouts,
+    id: u32,
+    row: u32,
+) !NativeFault {
+    let shape: core::Shape = inputs.shapes.shape(id)
+    let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
+    var ix = core::Index.new()
+    let result: !core::Fault = g.verify(
+        p,
+        sig,
+        inputs.shapes.result_lanes(shape),
+        inputs,
+        layouts,
+        mut ix,
+    )
+    if result.error != null {
+        return NativeFault.Verify{ row: row, fault: result.error }
+    }
+}
+
+fn (job: ReleaseJob).verify_edit(
+    inputs: mut core::VerifyInputs,
+    layouts: core::Layouts,
+) !NativeFault {
+    let mark = ShapeMark.at(inputs)
+    let previous: bool = inputs.rules.after_pass
+    let saved: List<u32> = mem::replace(mut inputs.prototypes, List<u32>.new())
+    for proto in job.calls.prototypes {
+        inputs.prototypes->push(inputs.shapes->copy_shape(job.calls.shapes, proto))
+    }
+    inputs.rules.after_pass = true
+    let result: !NativeFault = verify_bound(
+        inputs,
+        job.graph,
+        job.payloads,
+        layouts,
+        job.id,
+        job.row,
+    )
+    mark.restore(mut inputs)
+    inputs.prototypes = own saved
+    inputs.rules.after_pass = previous
+    if result.error != null {
+        return result.error
+    }
+}

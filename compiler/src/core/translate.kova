@@ -22,6 +22,7 @@ pub struct EmptyOwnerLayout {
 // optional result address, then formals and the inherited site), its result
 // lane (if any), cleanup bindings and build settings.
 pub struct BodyPlan {
+    pub verify_lowered: bool = false,
     pub inputs: List<Lane>,
     pub result: ?Lane,
     pub result_home: ?checked::ValueType = null,
@@ -71,6 +72,10 @@ fn (w: BodyLowering).first_formal(p: BodyPlan) usize {
 pub enum LowerFault implements std::Error {
     BadPlan,
     BadFacts,
+    ActionAudit {
+        point: checked::Point,
+        issue: ActionIssue,
+    },
     // A form this lowering does not take yet.
     Unsupported {
         form: Form,
@@ -657,6 +662,7 @@ const CELL_BYTES: usize = 48
 // One lowering work area, reusable after the consumer is done with its graph.
 // Only a successfully verified graph is observable through the read API.
 pub struct BodyLowering {
+    audit: ?ActionAudit = null,
     reader_buffer: ?ReaderBuffer = null,
     graph: Graph,
     payloads: Payloads,
@@ -845,6 +851,9 @@ fn (w: mut BodyLowering)->lower_prepared(
 
 // Forget the last job: its graph, payloads and walk state.
 fn (w: mut BodyLowering)->clear_job() {
+    if w.audit != null {
+        w.audit = null
+    }
     w.reader_buffer = null
     w.verified = false
     w.lexical = null
@@ -940,6 +949,9 @@ fn (w: mut BodyLowering)->lower_body(
     ) {
         return LowerFault.BadPlan
     }
+    if plan.verify_lowered {
+        w.audit = try ActionAudit.start(m.bodies.fact_rows(), body.facts, checked::ROOT)
+    }
     try w->init_body(m, body, plan)
     try w->store_formals(m, body, plan)
     w.reader_buffer = try w->reader_input(m, body, plan)
@@ -978,6 +990,11 @@ fn (w: mut BodyLowering)->lower_body(
         }
         try w->actions(m, body, checked::ROOT, checked::PointRole.ScopeEnd, plan, null)
         w->end_fallthrough()
+    } else if w.audit != null {
+        try w.audit->dead(m.bodies, body, checked::ROOT, checked::PointRole.ScopeEnd)
+    }
+    if plan.verify_lowered {
+        try w.audit_missing(m, body, plan)
     }
     try w->verify_callable_graph(Signature{ inputs: u32(plan.inputs.len()), result: plan.result })
 }
@@ -1016,6 +1033,9 @@ fn (w: mut BodyLowering)->turn(
             w.frames->push(LowerFrame.Stmts{ run: frame.run, next: frame.next + 1 })
             w.frames->push(LowerFrame.EndStmt{ id: at })
             if w.graph.current == null {
+                if w.audit != null {
+                    w.audit->exclude(b.fact_rows(), body.facts, at)
+                }
                 // Unreachable: no code, and its occurrences are passed over.
                 return null
             }
@@ -1067,11 +1087,28 @@ fn (w: mut BodyLowering)->turn(
             if w.graph.current != null {
                 try w->actions(m, body, frame.id, checked::PointRole.ScopeEnd, plan, null)
             }
+            if w.audit != null {
+                try w->audit_scope(m, body, plan, frame.id)
+            }
             w.drop_site = frame.opened
             try cursor->finish(b, body, frame.id)
         }
         LowerFrame.LockEnd => try w->lock_end(m, body, plan, frame.site)
         LowerFrame.GroupEnd => {
+            if w.audit != null {
+                try w.audit->dead(b, body, frame.scope, checked::PointRole.ScopeEnd)
+                if w.graph.current == null {
+                    try w.audit->dead(b, body, frame.at, checked::PointRole.GroupSuccess)
+                    if frame.group.fail != null {
+                        try w.audit->dead(b, body, frame.at, checked::PointRole.GroupFailure)
+                        w.audit->exclude(
+                            b.fact_rows(),
+                            body.facts,
+                            checked::OccId{ index: cursor.next },
+                        )
+                    }
+                }
+            }
             try cursor->finish(b, body, frame.scope)
             try w->finish_group(m, body, mut cursor, frame.at, frame.group, frame.handle, plan)
         }
@@ -1081,6 +1118,8 @@ fn (w: mut BodyLowering)->turn(
                 if w.call_homes.len() != 0 {
                     try w->end_call_homes(b, body, frame.id)
                 }
+            } else if w.audit != null {
+                try w.audit->dead(b, body, frame.id, checked::PointRole.ExpressionEnd)
             }
             try cursor->finish(b, body, frame.id)
         }
@@ -2531,6 +2570,9 @@ fn (w: mut BodyLowering)->statement(
             w.frames->push(LowerFrame.Expr{ expr: stmt.value, place: false })
         }
         checked::Stmt.Panic => {
+            if w.audit != null {
+                try w.audit_fatal(m, body, plan, at)
+            }
             let message: ?checked::ExprId = stmt.message
             if message != null {
                 w.frames->push(LowerFrame.PanicMessage{ loc: stmt.loc })

@@ -1,0 +1,225 @@
+import std::testing
+import kova_selfhost::checked
+
+// There is no return statement. The return row's unlock must be caught by
+// the completion walk, not by validating a dispatch that never happened.
+fn orphaned_exit(rows: mut checked::FactRows, role: checked::PointRole) Lowered {
+    let from: checked::FactMark = rows.mark()
+    let root: checked::OccId = rows->open(from, checked::ROOT, checked::Role.Root, null)
+    rows->close(from, root)
+    let action = checked::Action{
+        target: checked::Target.Binding{ binding: checked::BindingId{ index: 0 } },
+        kind: checked::ActionKind.Unlock,
+        ..
+    }
+    let run: checked::Range = rows->add_actions(from, [action])
+    rows->add_point(
+        checked::Cleanup{ point: checked::Point{ site: root, role: role, .. }, actions: run, .. },
+    )
+    return seal_test_body(mut rows, from, 1)
+}
+
+fn seal_test_body(rows: mut checked::FactRows, from: checked::FactMark, occurrences: u32) Lowered {
+    let sig = checked::Signature{
+        formals: checked::Range{ .. },
+        result: checked::ValueType{ source: checked::VOID, .. },
+        ..
+    }
+    let id: checked::FactsId = rows->seal(from, 0, sig, checked::FactKey{ ordinal: 0, .. })
+    return Lowered{
+        stmts: checked::Run<checked::Stmt>{ .. },
+        bindings: 0,
+        formals: sig.formals,
+        facts: rows.facts(id),
+        facts_id: id,
+        end: null,
+        occurrences: occurrences,
+        anons: checked::Run<checked::Anon>{ .. },
+    }
+}
+
+test "only audited translation rejects lost return, try and break cleanups" {
+    for role in [
+        checked::PointRole.Returned,
+        checked::PointRole.FailedTry,
+        checked::PointRole.Break,
+    ] {
+        var m = checked::Module.new()
+        let body: Lowered = orphaned_exit(mut m.bodies->fact_rows(), role)
+        var plan: BodyPlan = recipe_plan()
+        plan.inputs->push(Lane.Ptr)
+        let targets = CallTargets.new()
+        var w = BodyLowering.new()
+        try w->lower_body(m, body, plan, targets)
+        testing::expect(w.audit == null)
+        w->clear_job()
+        plan.verify_lowered = true
+        let result: !LowerFault = w->lower_body(m, body, plan, targets)
+        testing::expect(result.error != null)
+        match result.error {
+            LowerFault.ActionAudit => testing::expect(result.error.point.role == role)
+            null, _ => testing::expect(false)
+        }
+    }
+}
+
+test "an action cannot claim its neighbour's store, free or lifetime end" {
+    let cell = ValueId{ index: 0 }
+    let other = ValueId{ index: 1 }
+    let point = DropPoint{ site: checked::ROOT, role: checked::PointRole.Returned, .. }
+    var audit = ActionAudit{ excluded: List<bool>.new(), edges: List<EdgeState>.new(), .. }
+    var g = Graph.new()
+    var p = Payloads.new()
+    testing::expect(audit->begin(g, point).error != null)
+    g->start([Lane.Ptr, Lane.Ptr])
+    g->effect(Op.Store{ pointer: cell, value: other })
+    g->free(mut p, cell)
+    try audit->begin(g, point)
+    g->effect(Op.Store{ pointer: other, value: cell })
+    let store = ActionEffect.Store{ cell: cell }
+    testing::expect(audit->observe(store, g, p, point).error != null)
+    testing::expect(audit->observe(ActionEffect.Release, g, p, point).error != null)
+    testing::expect(audit->observe(ActionEffect.Drop, g, p, point).error != null)
+    let slot = SlotId{ index: 0 }
+    let life = ActionEffect.Lifetime{ cell: slot, home: slot }
+    g->effect(Op.Lifetime{ slot: slot, live: false })
+    testing::expect(audit->observe(life, g, p, point).error != null)
+    g->effect(Op.Lifetime{ slot: slot, live: false })
+    try audit->observe(life, g, p, point)
+    g->free(mut p, cell)
+    try audit->observe(ActionEffect.Release, g, p, point)
+    let wait = ActionEffect.Runtime{ callee: runtime("group_wait") }
+    testing::expect(audit->observe(wait, g, p, point).error != null)
+}
+
+test "only one live edge can consume a point and fatal cleanup must be empty" {
+    var m = checked::Module.new()
+    let body: Lowered = orphaned_exit(mut m.bodies->fact_rows(), checked::PointRole.Fatal)
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let w = BodyLowering.new()
+    testing::expect(w.audit_fatal(m, body, recipe_plan(), checked::ROOT).error != null)
+    let point = checked::Point{ site: checked::ROOT, role: checked::PointRole.Fatal, .. }
+    for state in [EdgeState.Dead, EdgeState.Emitted] {
+        var a: ActionAudit = try ActionAudit.start(rows, body.facts, checked::ROOT)
+        try a->mark(rows, body.facts, point, state)
+        testing::expect(a->mark(rows, body.facts, point, EdgeState.Emitted).error != null)
+    }
+}
+
+// The backedge is named at the call site but executed by the continuation.
+// It may borrow the block's credit only for the same ordered actions.
+fn mismatched_loop(rows: mut checked::FactRows) Lowered {
+    let from: checked::FactMark = rows.mark()
+    let site: checked::OccId = rows->open(from, checked::ROOT, checked::Role.Root, null)
+    let scope: checked::OccId = rows->open(from, site, checked::Role.Block, null)
+    rows->close(from, scope)
+    rows->close(from, site)
+    rows->push_iterator_pass(
+        checked::IteratorPass{
+            site: site,
+            call: site,
+            scope: scope,
+            item: null,
+            index: null,
+            item_mode: checked::Mode.Value,
+            caller: null,
+        },
+    )
+    let target = checked::Target.Binding{ binding: checked::BindingId{ index: 0 } }
+    let unlock = checked::Action{ target: target, kind: checked::ActionKind.Unlock, .. }
+    let close = checked::Action{ target: target, kind: checked::ActionKind.Close, .. }
+    let back: checked::Range = rows->add_actions(from, [unlock, close])
+    let end: checked::Range = rows->add_actions(from, [close, unlock])
+    rows->add_point(
+        checked::Cleanup{
+            point: checked::Point{ site: site, role: checked::PointRole.LoopBackedge, .. },
+            actions: back,
+            ..
+        },
+    )
+    rows->add_point(
+        checked::Cleanup{
+            point: checked::Point{ site: scope, role: checked::PointRole.ScopeEnd, .. },
+            actions: end,
+            ..
+        },
+    )
+    rows->add_point(
+        checked::Cleanup{
+            point: checked::Point{ site: site, role: checked::PointRole.FailedTry, .. },
+            ..
+        },
+    )
+    return seal_test_body(mut rows, from, 2)
+}
+
+test "only the iterator continuation must cover its backedge, in order" {
+    var m = checked::Module.new()
+    let body: Lowered = mismatched_loop(mut m.bodies->fact_rows())
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let plan: BodyPlan = recipe_plan()
+    var w = BodyLowering.new()
+    w.audit = try ActionAudit.start(rows, body.facts, checked::ROOT)
+    try w.audit_missing(m, body, plan)
+    let scope = checked::OccId{ index: 1 }
+    w.audit = try ActionAudit.start(rows, body.facts, scope)
+    w.audit.loops->add(checked::ROOT.index)
+    w.graph->start([])
+    testing::expect(w.audit_missing(m, body, plan).error != null)
+    let result: !LowerFault = w->audit_scope(m, body, plan, scope)
+    match result.error {
+        LowerFault.ActionAudit => {
+            testing::expect(result.error.point.role == checked::PointRole.LoopBackedge)
+        }
+        null, _ => testing::expect(false)
+    }
+    if w.audit != null {
+        w.audit->exclude(rows, body.facts, scope)
+    }
+    try w.audit_missing(m, body, plan)
+}
+
+test "an absent exit row is not an implicit empty scope end" {
+    var m = checked::Module.new()
+    let body: Lowered = orphaned_exit(mut m.bodies->fact_rows(), checked::PointRole.Break)
+    var w = BodyLowering.new()
+    let plan: BodyPlan = recipe_plan()
+    let exit = checked::PointRole.Returned
+    w.graph->start([])
+    try w->actions(m, body, checked::ROOT, exit, plan, null)
+    w.audit = try ActionAudit.start(m.bodies.fact_rows(), body.facts, checked::ROOT)
+    try w->actions(m, body, checked::ROOT, checked::PointRole.ScopeEnd, plan, null)
+    let result: !LowerFault = w->actions(m, body, checked::ROOT, exit, plan, null)
+    match result.error {
+        LowerFault.ActionAudit => testing::expect(result.error.point.role == exit)
+        null, _ => testing::expect(false)
+    }
+}
+
+test "a continuation cannot dispatch its caller's failed try" {
+    var m = checked::Module.new()
+    let body: Lowered = mismatched_loop(mut m.bodies->fact_rows())
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let pass: checked::IteratorPass = rows.iterator_pass_rows(rows.template(body.facts.template))[0]
+    let plan: BodyPlan = recipe_plan()
+    let role = checked::PointRole.FailedTry
+    var w = BodyLowering.new()
+    w.in_pass = pass
+    w.graph->start([])
+    for enabled in [false, true] {
+        if enabled {
+            w.audit = try ActionAudit.start(rows, body.facts, pass.scope)
+        }
+        let exit: !LowerFault = w->actions(m, body, pass.site, role, plan, null)
+        testing::expect((exit.error != null) == enabled)
+        let selected: ?GroupFailure!LowerFault = w->group_outcome(
+            m,
+            body,
+            plan,
+            pass.site,
+            null,
+            role,
+        )
+        testing::expect((selected.error != null) == enabled)
+    }
+}

@@ -287,10 +287,11 @@ class Case:
             if line and not line.startswith('#'):
                 yield line
 
-    def release_compile(self):
+    def release_compile(self, verify_lowered):
+        flags = ['--internal-verify-lowered'] if verify_lowered else []
         summary, status, build = release_plan(self.case)
         with self.action('test_default'):
-            code, out, err = self.test('test', [], self.env)
+            code, out, err = self.test('test', flags, self.env)
         if err or code < 0 or str(code).encode() != status or snapshot.last_line(out) != summary:
             raise ValueError(f'kova test --release (exit {code}): {out + err!r}; '
                              f'expected {summary!r}, exit {status!r}')
@@ -299,7 +300,7 @@ class Case:
                 dest = self.work / 'release-build'
                 dest.mkdir()
                 source = (self.case / self.target).resolve(strict=True)
-                code, out, err = self.build(dest, source, source, [], True, self.env)
+                code, out, err = self.build(dest, source, source, flags, True, self.env)
                 self.reject_blocked('build', code, err)
                 if code:
                     raise ValueError(f'kova build --release (exit {code}): {out + err!r}')
@@ -370,7 +371,7 @@ class Case:
             snapshot.compare('expected', wanted, bytes(actual))
 
 
-def execute(kova, case, work, shared, mode, update=False):
+def execute(kova, case, work, shared, mode, update=False, *, verify_lowered=False):
     tmp = work / 'tmp'
     tmp.mkdir()
     cc = os.environ.get('CC', '').split() or ['cc']
@@ -388,7 +389,7 @@ def execute(kova, case, work, shared, mode, update=False):
         case_cache.share_cache(case, tmp, shared)
         job = Case(kova, case, work, env, actions, mode)
         if mode == 'release-compile':
-            job.release_compile()
+            job.release_compile(verify_lowered)
         else:
             job.run(update)
     except (OSError, ValueError) as exc:

@@ -24,6 +24,7 @@ pub struct NativeSettings {
     pub record_transport: bool = false,
     // Require call sites in named trace frames to carry a line.
     pub verify_trace_lines: bool = false,
+    pub verify_lowered: bool = false,
     // Lowering choices of the request. These do not enable a graph pass.
     pub raw_access_lines: bool = false,
     pub snapshot_copies: bool = false,
@@ -98,6 +99,7 @@ pub enum NativeEvent {
 }
 
 struct NativeBackend {
+    verify_lowered: bool = false,
     events: List<NativeEvent> = List<NativeEvent>.new(),
     record_graphs: bool = false,
     inputs: core::VerifyInputs,
@@ -191,7 +193,7 @@ pub fn (w: mut NativePipeline)->written_startup(
         }
     }
     w.transported->clear()
-    w.native->begin_image(false, settings.verify_trace_lines)
+    w.native->begin_image(false, settings)
     let root: core::PlanEntry = w.plan.entry_rows()[0]
     let f: checked::Function = planned_function(w.plan, m, root.function)
     let name: ?checked::Text = f.identity
@@ -224,7 +226,7 @@ pub fn (w: mut NativePipeline)->written_cleanup(
     }
     try w->plan_image(m, settings.plan, [])
     w.transported->clear()
-    w.native->begin_image(false, settings.verify_trace_lines)
+    w.native->begin_image(false, settings)
     w.native->bind_cleanups(w.plan)
     let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m)
     w.native->name_cleanups(w.plan)
@@ -261,7 +263,7 @@ pub fn (w: mut NativePipeline)->written(
         return NativeFault.Refused{ row: STARTUP, reason: gap.clone() }
     }
     w.transported->clear()
-    w.native->begin_image(settings.record_graphs, settings.verify_trace_lines)
+    w.native->begin_image(settings.record_graphs, settings)
     let displays: List<core::DisplayJob> = w.plan.display_jobs()
     if pack != null && displays.len() != 0 {
         return NativeFault.Refused{ row: STARTUP, reason: "generated display with a written pack" }
@@ -476,6 +478,9 @@ fn (w: mut NativePipeline)->compile_private(
     } else {
         text = m.text(key.text)
     }
+    if w.native.verify_lowered {
+        try w->verify_translation(m, id, row, row)
+    }
     let rewritten: bool = w.lower->transport_to(w.plan, row, mut w.physical)
     let payloads: core::Payloads = w.lower.payload_rows()
     w.native.inputs.rules.after_pass = rewritten && w.plan.transports(logical)
@@ -568,6 +573,7 @@ fn (settings: NativeSettings).body_settings() core::BodyPlan {
         && optimise.passes.has(core::Pass.Inline)
     )
     return core::BodyPlan{
+        verify_lowered: settings.verify_lowered,
         inputs: List<core::Lane>.new(),
         result: null,
         empty_owners: List<core::EmptyOwnerLayout>.new(),
@@ -601,6 +607,9 @@ fn planned_function(p: core::Plan, m: checked::Module, slot: u32) checked::Funct
 fn (settings: NativeSettings).image_build() ImageBuild {
     var out: ImageBuild = settings.new_image()
     let config: ?core::Config = settings.optimise
+    if settings.verify_lowered && config != null {
+        out.demand.audit = PassAudit.new()
+    }
     out.optimise = config
     out.direct_code = out.release && config != null && config.passes.has(core::Pass.Specialise)
     return out
@@ -649,11 +658,14 @@ fn (w: mut NativePipeline)->plan_image(
     }
 }
 
-fn (b: mut NativeBackend)->begin_image(record_graphs: bool, verify_trace_lines: bool) {
+fn (b: mut NativeBackend)->begin_image(record_graphs: bool, settings: NativeSettings) {
     b.events->clear()
     b.record_graphs = record_graphs
     b.inputs->reset()
-    b.inputs.rules.trace_lines = verify_trace_lines
+    b.inputs.rules.trace_lines = settings.verify_trace_lines || settings.verify_lowered
+    b.verify_lowered = settings.verify_lowered
+    b.emitter.check = settings.verify_lowered
+    b.arm.check = settings.verify_lowered
     b.bindings->clear()
     b.bindings->open(core::BindingSpace.Private)
 }
@@ -778,6 +790,18 @@ fn (b: mut NativeBackend)->emit_startup(
     )
     var physical = core::Graph.new()
     let graph: core::Graph
+    if b.verify_lowered {
+        try b->verify_logical(
+            plan,
+            g,
+            p,
+            core::Prototypes.new(),
+            core::NoLayouts{},
+            id,
+            null,
+            STARTUP,
+        )
+    }
     if !adapter_only && g.transport_homes(mut p, plan, null, mut physical) {
         graph = own physical
     } else {
@@ -955,6 +979,9 @@ fn (b: mut NativeBackend)->inline_operators(
     if out.demand.recorder != null {
         out.demand.recorder->stage(job, "inline", true)
     }
+    if b.verify_lowered {
+        try job.verify_edit(mut b.inputs, out.demand.layouts)
+    }
     try job.index(sig.inputs, mut b.index)
     var promote = opt::Promotion.new()
     var promoted = opt::PromoteCounts{ .. }
@@ -970,6 +997,9 @@ fn (b: mut NativeBackend)->inline_operators(
     )
     if promote_edit {
         mem::swap(mut job.graph, mut next)
+        if b.verify_lowered {
+            try job.verify_edit(mut b.inputs, out.demand.layouts)
+        }
         try job.index(sig.inputs, mut b.index)
     }
     if out.demand.recorder != null {

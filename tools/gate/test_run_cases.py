@@ -68,15 +68,21 @@ class RunCases(unittest.TestCase):
         self.assertTrue(verdict(actions))
         self.assertEqual(verdict(actions[:4] + actions[7:]), [])
 
-    def sweep(self, *results):
+    def sweep(self, *results, verify_lowered=False):
         work = Path(self.enterContext(TemporaryDirectory(dir=self.root)))
         with patch.object(program, 'command', side_effect=results) as command:
-            row, actions, message = run_cases.execute('kova', self.case, work, self.root, 'release-compile')
+            row, actions, message = run_cases.execute('kova', self.case, work, self.root, 'release-compile',
+                                                      verify_lowered=verify_lowered)
         row['timing'] = dict(cpu_us=1, wall_us=2, actions=actions)
         self.assertEqual([check_cases.action_key(a) for a in actions],
                          [('test_default' if i == 0 else 'build', None) for i in range(len(results))])
         self.assertEqual(command.call_count, len(results), message)
         return row, [call.args[0] for call in command.call_args_list]
+
+    def test_release_verification_reaches_test_and_build(self):
+        (self.case / 'runs.txt').write_text('main\n')
+        _, argv = self.sweep((0, b'1 test: 1 passed, 0 failed\n', b''), (0, b'', b''), verify_lowered=True)
+        self.assertEqual([args.count('--internal-verify-lowered') for args in argv], [1, 1])
 
     def test_release_program_and_report(self):
         (self.case / 'tests.txt').write_text('build\n--sanitize\n')

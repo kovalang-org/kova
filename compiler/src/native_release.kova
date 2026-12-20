@@ -94,6 +94,7 @@ struct ReleasePositions {
 }
 
 struct ReleaseDemand implements opt::Resolver, opt::ResultHomes, opt::SliceLayouts {
+    audit: ?PassAudit = null,
     recorder: ?GraphRecorder = null,
     config: core::Config = core::Config{ .. },
     report: OptReport = OptReport{ .. },
@@ -169,6 +170,14 @@ fn (d: mut ReleaseDemand)->claim(key: opt::CopyKey) ?usize {
     let next: usize = d.copies.len()
     if next == IMAGE_CAP || count == 8 {
         return null
+    }
+    if d.audit != null {
+        let shape: ?u32 = d.audit.inputs.entries.get(key.callee)
+        if shape == null {
+            panic("missing specialisation input")
+        }
+        d.audit.inputs.entries->put(d.base + u32(next), shape)
+        d.audit.inputs.entry_count = d.base + u32(next) + 1
     }
     d.copies->push(key)
     return next
@@ -475,6 +484,9 @@ fn (d: mut ReleaseDemand)->optimise(
             }
             if edited {
                 mem::swap(mut job.graph, mut next)
+                if d.audit != null {
+                    try job.verify_edit(mut d.audit.inputs, d.audit.layouts)
+                }
                 indexed = false
             }
             if d.recorder != null {
@@ -553,6 +565,9 @@ fn (d: mut ReleaseDemand)->optimise(
         var count: u32 = 0
         if work->run(job.graph, mut job.payloads, ix, sig.inputs, mut next, mut count) {
             mem::swap(mut job.graph, mut next)
+            if d.audit != null {
+                try job.verify_edit(mut d.audit.inputs, d.audit.layouts)
+            }
             unrolled = true
         }
     }
@@ -603,6 +618,7 @@ fn (d: mut ReleaseDemand)->keep_guard(
     // The job's first prototype is that entry's physical shape.
     job.calls.entries->put(job.row, 0)
     job.calls.entry_count = job.row + 1
+    job.calls.rules.trace_lines = d.audit != null
     job.calls.rules.after_pass = true
     var verified = core::Index.new()
     let checked_guard: !core::Fault = guard.verify(
@@ -862,6 +878,9 @@ fn (out: mut ImageBuild)->begin_release(
     if config == null {
         return
     }
+    if out.demand.audit != null {
+        out.demand.audit.layouts->include_operator_arrays(m, plan)
+    }
     out.release_entries = u32(plan.entry_rows().len())
     out.demand.config = config
     out.demand.base = u32(bindings.count(core::BindingSpace.Private))
@@ -946,13 +965,26 @@ fn (b: mut NativeBackend)->release_recipe(
         return
     }
     var d = ReleaseDemand.new()
+    if out.demand.audit != null {
+        // An isolated recipe borrows the image bindings and layout table
+        // while it runs. Do not clone the entire image for each recipe.
+        mem::swap(mut b.inputs, mut out.demand.audit.inputs)
+        mem::swap(mut d.audit, mut out.demand.audit)
+    }
     d.config = config
     var store = opt::Store.new(0)
     mem::swap(mut d.report, mut out.demand.report)
     if out.demand.recorder != null {
         mem::swap(mut d.recorder, mut out.demand.recorder)
     }
-    try d->optimise(mut work, mut store, false, false)
+    let done: !NativeFault = d->optimise(mut work, mut store, false, false)
+    if d.audit != null {
+        mem::swap(mut b.inputs, mut d.audit.inputs)
+        mem::swap(mut d.audit, mut out.demand.audit)
+    }
+    if done.error != null {
+        return done.error
+    }
     if d.recorder != null {
         mem::swap(mut d.recorder, mut out.demand.recorder)
     }
@@ -984,6 +1016,9 @@ fn (b: mut NativeBackend)->finish_release(plan: core::Plan, out: mut ImageBuild)
     var capacity = usize(out.release_entries + plan.closure_count() + plan.pass_count())
     if config.passes.has(core::Pass.Specialise) {
         capacity += IMAGE_CAP
+    }
+    if out.demand.audit != null {
+        out.demand.audit.inputs = b.inputs.clone()
     }
     var store = opt::Store.new(capacity)
     if demanded {

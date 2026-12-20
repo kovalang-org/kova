@@ -257,6 +257,18 @@ class Chunks(unittest.TestCase):
                 self.assertEqual(retry, expected)
                 self.assertTrue(errors)
 
+    def test_only_candidate_release_chunks_request_lowering_checks(self):
+        with TemporaryDirectory() as tmp:
+            gate = Gate(Path(tmp), {'tier': 'main'}, 'commit')
+            for compiler in (None, 'development'):
+                gate.config['compiler'] = compiler
+                for route in (None, 'checked-heap', 'release-compile'):
+                    lane = Lane(route or 'cases', {'hello'}, 1, route)
+                    with patch.object(gate, 'run', side_effect=InterruptedError) as run, self.assertRaises(InterruptedError):
+                        run_chunk(gate, lane, '001', ['hello'], 1)
+                    self.assertEqual('--verify-lowered' in run.call_args.args[2],
+                                     compiler is not None and route == 'release-compile')
+
     def test_release_sweep_uses_python_on_main_branch_and_full(self):
         gate = Mock(config=dict(tier='main', full=True, branch=True), prefix=Path('release'))
         installed = [gate.prefix / 'bin/cases']

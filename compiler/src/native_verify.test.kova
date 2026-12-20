@@ -1,0 +1,83 @@
+import std
+import std::testing
+import kova_selfhost::core
+import kova_selfhost::opt
+import kova_selfhost::target
+
+test "the internal option checks logical calls, trace lines and intermediate edits" (io: std::Io) {
+    for enabled in [false, true] {
+        var args = List<String>.new()
+        if enabled {
+            args->push("--internal-verify-lowered")
+        }
+        args->push(".")
+        let line: CommandLine = parse_command_line("test", args[0..], io)
+        match line {
+            CommandLine.Parsed => {
+                var settings: NativeSettings = try line.options.test_run.native_settings(
+                    target::LINUX_X86_64,
+                    false,
+                    core::Sanitizer.None,
+                    io,
+                )
+                testing::expect(settings.body_settings().verify_lowered == enabled)
+                var w = NativePipeline.new()
+                w.native->begin_image(false, settings)
+                testing::expect(w.native.emitter.check == enabled && w.native.arm.check == enabled)
+                var g = core::Graph.new()
+                var p = core::Payloads.new()
+                g->start([])
+                g->emit(core::WORD, core::Op.Iconst{ bits: 1 })
+                let call: core::CallId = p->add_call(core::CallRow{ callee: 0, .. })
+                g->effect(core::Op.Call{ call: call })
+                g->end(core::Term.Ret{ value: null })
+                w.native.inputs.shapes.rows->push(core::Shape{ foreign: true, .. })
+                w.native.inputs.entry_count = 1
+                if w.native.verify_lowered {
+                    let logical: !NativeFault = w.native->verify_logical(
+                        w.plan,
+                        g,
+                        p,
+                        core::Prototypes.new(),
+                        core::NoLayouts{},
+                        0,
+                        null,
+                        0,
+                    )
+                    testing::expect(logical.error != null)
+                }
+                settings.optimise = core::Config{ .. }
+                var image: ImageBuild = settings.image_build()
+                var job: ReleaseJob = release_job(g, p, w.native.inputs, 0, 0, null)
+                if image.demand.audit != null {
+                    image.demand.audit.inputs = w.native.inputs.clone()
+                }
+                image.demand.config.passes->insert(core::Pass.Simplify)
+                var store = opt::Store.new(0)
+                let edited: !NativeFault = image.demand->optimise(mut job, mut store, false, false)
+                testing::expect(job.graph.inst_rows().len() == 1)
+                testing::expect((edited.error != null) == enabled)
+                w.native.inputs.entries->put(0, 0)
+                g.trace = core::Trace.Linked{ name: p->add_data("f") }
+                let trace: !NativeFault = verify_bound(
+                    w.native.inputs,
+                    g,
+                    p,
+                    core::NoLayouts{},
+                    0,
+                    0,
+                )
+                match trace.error {
+                    NativeFault.Verify => {
+                        testing::expect(
+                            enabled && trace.error.fault.kind == core::FaultKind.UnnamedCallLine,
+                        )
+                    }
+                    null => testing::expect(!enabled)
+                    _ => testing::expect(false)
+                }
+            }
+            _ => testing::expect(false)
+        }
+    }
+}
