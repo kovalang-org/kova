@@ -39,6 +39,7 @@ struct ReceiptEncode {
     seen: Map<u32, usize> = Map<u32, usize>.new(),
     hashes: List<String> = List<String>.new(),
     refs: List<usize> = List<usize>.new(),
+    active_stmts: Set<u32> = Set<u32>.new(),
     parent: usize = 0,
     complete: bool = true,
     indexed_store: bool = false,
@@ -525,10 +526,7 @@ fn (e: mut ReceiptEncode)->binary(
                 l.loc(mut node, b, k.loc)
             }
             checked::ExprKind.Interp => {
-                if (
-                    k.pieces.start > b.piece_count()
-                    || k.pieces.count > b.piece_count() - k.pieces.start
-                ) {
+                if !k.pieces.fits(usize(b.piece_count())) {
                     e.complete = false
                     continue
                 }
@@ -724,6 +722,15 @@ fn (e: mut ReceiptEncode)->binary(
                 receipt_bytes(mut node, "borrowed_items")
                 e->items(l, types, b, mut node, k.items)
             }
+            checked::ExprKind.TaskResult => {
+                receipt_bytes(mut node, "task_result")
+                receipt_flag(mut node, k.value)
+            }
+            checked::ExprKind.TaskSlot => {
+                receipt_bytes(mut node, "task_slot")
+                receipt_integer(mut node, k.slot)
+            }
+            checked::ExprKind.GroupError => receipt_bytes(mut node, "group_error")
             checked::ExprKind.ForeignCall => {
                 receipt_bytes(mut node, "c_call")
                 receipt_bytes(mut node, b.text(k.name))
@@ -799,6 +806,10 @@ fn (e: mut ReceiptEncode)->binary(
             checked::ExprKind.Null => receipt_bytes(mut node, "null")
             _ => e.complete = false
         }
+        if !b.has_location(x.origin) {
+            e.complete = false
+            continue
+        }
         l.intent_fields(b, mut node, x)
         e.hashes[ordinal] = receipt_digest(node)
         e.runs[ordinal].end = e.steps.len()
@@ -815,7 +826,28 @@ fn (e: mut ReceiptEncode)->statements(
     run: checked::Run<checked::Stmt>,
 ) {
     receipt_count(mut h, usize(run.count))
-    for s in b.stmt_run(run) {
+    e->statement_rows(l, types, b, mut h, run)
+}
+
+// A spawn's write is one statement, without the count of a statement list.
+fn (e: mut ReceiptEncode)->statement_rows(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    h: mut store::Blake3,
+    run: checked::Run<checked::Stmt>,
+) {
+    if !run.fits(usize(b.stmt_count())) {
+        e.complete = false
+        return
+    }
+    for i, s in b.stmt_run(run) {
+        let id: u32 = run.start + u32(i)
+        if e.active_stmts.contains(id) {
+            e.complete = false
+            return
+        }
+        e.active_stmts->add(id)
         match s {
             checked::Stmt.Assign => {
                 receipt_bytes(mut h, "assign")
@@ -838,6 +870,40 @@ fn (e: mut ReceiptEncode)->statements(
                 e->maybe_expr(l, types, b, mut h, a.bind)
                 if rhs_first {
                     e.steps->push(ResolutionStep.Substitute{ type: a.type })
+                }
+            }
+            checked::Stmt.Yield => {
+                receipt_bytes(mut h, "yield")
+                e->expression(l, types, b, mut h, s.value)
+                l.loc(mut h, b, s.loc)
+            }
+            checked::Stmt.Iterate => {
+                receipt_bytes(mut h, "iterate")
+                let it: checked::Iterate = s.iterate
+                if !b.has_iteration_inputs(it) {
+                    e.complete = false
+                    return
+                }
+                receipt_integer(mut h, it.occurrence)
+                e->call(l, types, b, mut h, it.call)
+                optional_word(mut h, it.item)
+                optional_word(mut h, it.index)
+                receipt_integer(mut h, it.first)
+                receipt_count(mut h, usize(it.captures.count))
+                for capture in b.iter_capture_run(it.captures) {
+                    receipt_integer(mut h, capture.local)
+                    receipt_flag(mut h, capture.uses.read)
+                    receipt_flag(mut h, capture.uses.write)
+                    receipt_flag(mut h, capture.uses.borrow)
+                    receipt_flag(mut h, capture.uses.move)
+                    receipt_flag(mut h, false)
+                }
+                e->statements(l, types, b, mut h, it.body)
+                l.loc(mut h, b, it.item_loc)
+                let end: ?checked::LocId = it.body_end
+                receipt_flag(mut h, end != null)
+                if end != null {
+                    l.loc(mut h, b, b.loc(end))
                 }
             }
             checked::Stmt.Loop => {
@@ -945,8 +1011,74 @@ fn (e: mut ReceiptEncode)->statements(
                 e->statements(l, types, b, mut h, s.stmts)
                 l.maybe_loc(mut h, b, s.end)
             }
+            checked::Stmt.Group => {
+                receipt_bytes(mut h, "group")
+                let g: checked::Group = s.group
+                if !b.has_types(g.errors) {
+                    e.complete = false
+                    return
+                }
+                receipt_integer(mut h, g.local)
+                receipt_flag(mut h, g.cpu)
+                e->expression(l, types, b, mut h, g.cap)
+                e->maybe_expr(l, types, b, mut h, g.limit)
+                l.loc(mut h, b, g.loc)
+                e->statements(l, types, b, mut h, g.body)
+                l.maybe_loc(mut h, b, g.end)
+                e->maybe_expr(l, types, b, mut h, g.fail)
+                receipt_count(mut h, usize(g.errors.count))
+                for t in b.type_run(g.errors) {
+                    e->type_ref(l, types, mut h, t, true)
+                }
+            }
+            checked::Stmt.Spawn => {
+                receipt_bytes(mut h, "spawn")
+                let task: checked::Spawn = s.spawn_
+                if !b.has_spawn_inputs(task) {
+                    e.complete = false
+                    return
+                }
+                receipt_integer(mut h, task.group)
+                e->call(l, types, b, mut h, task.call)
+                receipt_count(mut h, usize(task.given.count))
+                for given in b.flag_run(task.given) {
+                    receipt_flag(mut h, given)
+                }
+                receipt_count(mut h, usize(task.caps.count))
+                for cap in b.flag_run(task.caps) {
+                    receipt_flag(mut h, cap)
+                }
+                l.loc(mut h, b, task.loc)
+                receipt_flag(mut h, task.fails)
+                let write: ?checked::StmtId = task.write
+                receipt_flag(mut h, write != null)
+                if write != null {
+                    e->statement_rows(
+                        l,
+                        types,
+                        b,
+                        mut h,
+                        checked::Run<checked::Stmt>{ start: write.index, count: 1 },
+                    )
+                }
+                e->items(l, types, b, mut h, task.slots)
+            }
+            checked::Stmt.Lock => {
+                receipt_bytes(mut h, "lock")
+                let guard: checked::Lock = s.lock_
+                receipt_integer(mut h, guard.hold_)
+                receipt_integer(mut h, guard.item)
+                e->expression(l, types, b, mut h, guard.mutex)
+                receipt_integer(mut h, guard.state)
+                receipt_integer(mut h, guard.value)
+                receipt_flag(mut h, guard.read_only)
+                e->statements(l, types, b, mut h, guard.body)
+                l.loc(mut h, b, guard.loc)
+                l.maybe_loc(mut h, b, guard.end)
+            }
             _ => e.complete = false
         }
+        e.active_stmts->remove(id)
     }
 }
 
@@ -1177,6 +1309,10 @@ fn (e: mut ReceiptEncode)->call(
     h: mut store::Blake3,
     c: checked::Call,
 ) {
+    if !b.has_call_inputs(c) {
+        e.complete = false
+        return
+    }
     if c.through == null {
         let target: ?ReceiptTarget = l.target(types, c.func)
         if target == null {
@@ -1188,9 +1324,18 @@ fn (e: mut ReceiptEncode)->call(
         // A comparison with like operands calls a generic reporting helper,
         // even when the enclosing function is only checked for errors.
         if target.std_testing && target.name == "expect" && c.args.count == 1 {
-            let cond: checked::ExprKind = b.expr(b.item_run(c.args)[0]).kind
+            let arg: checked::ExprId = b.item_run(c.args)[0]
+            if arg.index >= b.expr_count() {
+                e.complete = false
+                return
+            }
+            let cond: checked::ExprKind = b.expr(arg).kind
             match cond {
                 checked::ExprKind.Binary => {
+                    if cond.lhs.index >= b.expr_count() || cond.rhs.index >= b.expr_count() {
+                        e.complete = false
+                        return
+                    }
                     if cond.op.is_comparison() && b.expr(cond.lhs).type == b.expr(cond.rhs).type {
                         e.instance = true
                     }

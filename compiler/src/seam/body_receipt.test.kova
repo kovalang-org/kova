@@ -316,6 +316,10 @@ test "an installed concrete demand reuses the reached template and drains after 
 // The expected graph is flat: the root and the numbered local leaves below it.
 fn example_payload(b: mut checked::Bodies, root: checked::ExprId) ?BodyPayload {
     let lane = ReceiptLane{ snapshot: store::Blake3.new(), .. }
+    return example_body(mut b, lane, [checked::Stmt.Eval{ value: root }])
+}
+
+fn example_body(b: mut checked::Bodies, lane: ReceiptLane, rows: []checked::Stmt) ?BodyPayload {
     var types = checker::TypeStore.new(null)
     let mark: checked::FactMark = b.fact_rows().mark()
     b->fact_rows()->push_occurrence(
@@ -327,11 +331,7 @@ fn example_payload(b: mut checked::Bodies, root: checked::ExprId) ?BodyPayload {
         },
     )
     let body: checked::BodyId = b->add_body(
-        checked::Body{
-            locals: checked::Run<checked::Local>{ .. },
-            stmts: b->add_stmts([checked::Stmt.Eval{ value: root }]),
-            ..
-        },
+        checked::Body{ locals: checked::Run<checked::Local>{ .. }, stmts: b->add_stmts(rows), .. },
     )
     b->store_facts(
         body,
@@ -382,6 +382,42 @@ fn expect_example(
     names: []String,
     links: []usize,
 ) {
+    var nodes: store::Blake3 = example_statements()
+    receipt_bytes(mut nodes, "eval")
+    receipt_bytes(mut nodes, "expr")
+    var hashes = List<String>.new()
+    hashes->push(root.clone())
+    for local in locals {
+        hashes->push(example_leaf(local))
+    }
+    var parents = List<usize>.new()
+    var resolved = List<String>.new()
+    for i, link in links {
+        parents->push(usize(i != 0))
+        resolved->push(names[link].clone())
+    }
+    expect_graph(actual, mut nodes, hashes, names, parents, links, resolved)
+}
+
+fn example_statements() store::Blake3 {
+    var nodes = store::Blake3.new()
+    receipt_count(mut nodes, 0)
+    receipt_count(mut nodes, 0)
+    nodes->update([0, 0, 0])
+    receipt_count(mut nodes, 0)
+    receipt_count(mut nodes, 1)
+    return nodes
+}
+
+fn expect_graph(
+    actual: ?BodyPayload,
+    nodes: mut store::Blake3,
+    hashes: []String,
+    names: []String,
+    parents: []usize,
+    links: []usize,
+    resolved: []String,
+) {
     testing::expect(actual != null)
     if actual == null {
         return
@@ -412,21 +448,6 @@ fn expect_example(
     for _ in 0..<19 {
         receipt_count(mut facts, 0)
     }
-    var nodes = store::Blake3.new()
-    receipt_count(mut nodes, 0)
-    receipt_count(mut nodes, 0)
-    nodes->update([0, 0, 0])
-    receipt_count(mut nodes, 0)
-    receipt_count(mut nodes, 1)
-    receipt_bytes(mut nodes, "eval")
-    receipt_bytes(mut nodes, "expr")
-    var hashes = List<String>.new()
-    hashes->push(root.clone())
-    for local in locals {
-        var leaf: store::Blake3 = example_node("local")
-        receipt_integer(mut leaf, local)
-        hashes->push(default_intent(mut leaf))
-    }
     var sorted: List<String> = hashes.clone()
     sorted->sort()
     receipt_count(mut nodes, sorted.len())
@@ -438,13 +459,20 @@ fn expect_example(
         nodes->update(raw)
     }
     var edges = store::Blake3.new()
-    var resolution = store::Blake3.new()
     for i, link in links {
-        receipt_count(mut edges, usize(i != 0))
+        receipt_count(mut edges, parents[i])
         receipt_count(mut edges, link)
-        receipt_bytes(mut resolution, "substitute")
-        receipt_bytes(mut resolution, "type")
-        receipt_bytes(mut resolution, names[link])
+    }
+    var resolution = store::Blake3.new()
+    for name in resolved {
+        if name == "direct" {
+            receipt_bytes(mut resolution, "direct")
+            example_target(mut resolution)
+        } else {
+            receipt_bytes(mut resolution, "substitute")
+            receipt_bytes(mut resolution, "type")
+            receipt_bytes(mut resolution, name)
+        }
     }
     receipt_bytes(mut resolution, "body")
     for link in links {
@@ -458,7 +486,12 @@ fn expect_example(
         receipt_count(mut edges, lower.len())
     }
     let fields = "${receipt_digest(types)}\t${receipt_digest(nodes)}\t${receipt_digest(occurrences)}\t${receipt_digest(edges)}\t${receipt_digest(facts)}"
-    testing::expect(actual.fields == fields)
+    var lane = ReceiptLane{ snapshot: store::Blake3.new(), .. }
+    lane->record_tree("example", actual, [], [], null, "", [], false)
+    let row: ?ReceiptRow = lane.rows.get("example")
+    testing::expect(
+        row != null && row.data == fields && row.edits == "af1349b9f5f9a1a6a0404dea36dcc949",
+    )
     testing::expect(actual.resolution == receipt_digest(resolution))
     testing::expect(actual.demands.len() == 0)
 }
@@ -710,4 +743,365 @@ test "interpolation refuses missing pieces and missing syntax names" {
         )
         testing::expect(example_payload(mut b, expr) == null)
     }
+}
+
+fn example_lane() ReceiptLane {
+    var lane = ReceiptLane{ snapshot: store::Blake3.new(), .. }
+    lane.targets->put(
+        7,
+        ReceiptTarget{
+            file: LogicalFile{ package: "pkg", path: "walk.kova" },
+            start: 11,
+            name: "walk",
+            twin: false,
+            attached: false,
+            ..
+        },
+    )
+    return lane
+}
+
+fn example_target(h: mut store::Blake3) {
+    receipt_bytes(mut h, "pkg")
+    receipt_bytes(mut h, "walk.kova")
+    receipt_integer(mut h, 11)
+    receipt_bytes(mut h, "declared")
+    receipt_bytes(mut h, "walk")
+    h->update([0, 0, 0])
+}
+
+fn example_call(h: mut store::Blake3) {
+    example_target(mut h)
+    receipt_count(mut h, 1)
+    receipt_bytes(mut h, "expr")
+    receipt_count(mut h, 0)
+    h->update([0, 0, 0, 0])
+}
+
+fn example_leaf(local: u32) String {
+    var h: store::Blake3 = example_node("local")
+    receipt_integer(mut h, local)
+    return default_intent(mut h)
+}
+
+fn example_loc(col: u32) checked::Loc {
+    return checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: col, .. }
+}
+
+test "iteration binds the yielded value and position, retaining capture modes and target" {
+    var b = checked::Bodies.new()
+    let x: checked::ExprId = example_local(mut b, 1, checked::STRING)
+    let y: checked::ExprId = example_local(mut b, 2, checked::USIZE)
+    let row = checked::Stmt.Iterate{
+        iterate: checked::Iterate{
+            occurrence: 9,
+            call: checked::Call{ func: 7, args: b->add_items([x]), .. },
+            item: 2,
+            index: 3,
+            first: 4,
+            captures: b->add_iter_captures([
+                checked::IterCapture{
+                    local: 1,
+                    uses: checked::Uses{ read: true, borrow: true, .. },
+                },
+            ]),
+            body: b->add_stmts([checked::Stmt.Yield{ value: y, loc: example_loc(6) }]),
+            item_loc: example_loc(7),
+            body_end: b->add_loc(example_loc(8)),
+        },
+    }
+    var n: store::Blake3 = example_statements()
+    receipt_bytes(mut n, "iterate")
+    receipt_integer(mut n, 9)
+    example_call(mut n)
+    n->update([1])
+    receipt_integer(mut n, 2)
+    n->update([1])
+    receipt_integer(mut n, 3)
+    receipt_integer(mut n, 4)
+    receipt_count(mut n, 1)
+    receipt_integer(mut n, 1)
+    n->update([1, 0, 1, 0, 0])
+    receipt_count(mut n, 1)
+    receipt_bytes(mut n, "yield")
+    receipt_bytes(mut n, "expr")
+    example_site(mut n, 6)
+    example_site(mut n, 7)
+    n->update([1])
+    example_site(mut n, 8)
+    expect_graph(
+        example_body(mut b, example_lane(), [row]),
+        mut n,
+        [example_leaf(1), example_leaf(2)],
+        ["B6:string", "B5:usize"],
+        [0, 0],
+        [0, 1],
+        ["direct", "B6:string", "B5:usize"],
+    )
+    let missing = ReceiptLane{ snapshot: store::Blake3.new(), .. }
+    testing::expect(example_body(mut b, missing, [row]) == null)
+}
+
+test "task limits precede spawn, its single write and slots precede failure" {
+    var b = checked::Bodies.new()
+    let x: checked::ExprId = example_local(mut b, 1, checked::STRING)
+    let y: checked::ExprId = example_local(mut b, 2, checked::USIZE)
+    let result: checked::ExprId = b->add_expr(
+        checked::Expr{
+            type: checked::USIZE,
+            kind: checked::ExprKind.TaskResult{ value: true },
+            ..
+        },
+    )
+    let slot: checked::ExprId = b->add_expr(
+        checked::Expr{ type: checked::USIZE, kind: checked::ExprKind.TaskSlot{ slot: 2 }, .. },
+    )
+    let failure: checked::ExprId = b->add_expr(
+        checked::Expr{ type: checked::STRING, kind: checked::ExprKind.GroupError, .. },
+    )
+    let write: checked::StmtId = b->add_stmt(
+        checked::Stmt.Assign{
+            assign: checked::Assign{
+                local: 5,
+                type: checked::USIZE,
+                op: null,
+                value: result,
+                loc: example_loc(6),
+                ..
+            },
+        },
+    )
+    let spawn_row = checked::Stmt.Spawn{
+        spawn_: checked::Spawn{
+            group: 3,
+            call: checked::Call{ func: 7, args: b->add_items([x]), .. },
+            given: b->add_flags([true]),
+            caps: b->add_flags([false]),
+            loc: example_loc(4),
+            fails: true,
+            write: write,
+            slots: b->add_items([slot]),
+        },
+    }
+    let row = checked::Stmt.Group{
+        group: checked::Group{
+            local: 3,
+            cpu: true,
+            cap: x,
+            limit: y,
+            loc: example_loc(3),
+            body: b->add_stmts([spawn_row]),
+            end: example_loc(8),
+            fail: failure,
+            errors: b->add_types([checked::STRING]),
+        },
+    }
+    var n: store::Blake3 = example_statements()
+    receipt_bytes(mut n, "group")
+    receipt_integer(mut n, 3)
+    n->update([1])
+    receipt_bytes(mut n, "expr")
+    n->update([1])
+    receipt_bytes(mut n, "expr")
+    example_site(mut n, 3)
+    receipt_count(mut n, 1)
+    receipt_bytes(mut n, "spawn")
+    receipt_integer(mut n, 3)
+    example_call(mut n)
+    receipt_count(mut n, 1)
+    n->update([1])
+    receipt_count(mut n, 1)
+    n->update([0])
+    example_site(mut n, 4)
+    n->update([1, 1])
+    receipt_bytes(mut n, "assign")
+    receipt_integer(mut n, 5)
+    receipt_count(mut n, 0)
+    receipt_bytes(mut n, "type")
+    n->update([0])
+    receipt_bytes(mut n, "expr")
+    example_site(mut n, 6)
+    receipt_count(mut n, 0)
+    n->update([0])
+    receipt_count(mut n, 1)
+    receipt_bytes(mut n, "expr")
+    n->update([1])
+    example_site(mut n, 8)
+    n->update([1])
+    receipt_bytes(mut n, "expr")
+    receipt_count(mut n, 1)
+    receipt_bytes(mut n, "type")
+    var task_value: store::Blake3 = example_node("task_result")
+    task_value->update([1])
+    var task_slot: store::Blake3 = example_node("task_slot")
+    receipt_integer(mut task_slot, 2)
+    var group_error: store::Blake3 = example_node("group_error")
+    expect_graph(
+        example_body(mut b, example_lane(), [row]),
+        mut n,
+        [
+            example_leaf(1),
+            example_leaf(2),
+            default_intent(mut task_value),
+            default_intent(mut task_slot),
+            default_intent(mut group_error),
+        ],
+        ["B6:string", "B5:usize", "B5:usize", "B5:usize", "B5:usize", "B6:string", "B6:string"],
+        [0, 0, 0, 0, 0, 0],
+        [0, 1, 0, 2, 3, 4],
+        [
+            "B6:string",
+            "B5:usize",
+            "direct",
+            "B6:string",
+            "B5:usize",
+            "B5:usize",
+            "B5:usize",
+            "B6:string",
+            "B6:string",
+        ],
+    )
+}
+
+test "lock mode and unwind site survive a return from the critical section" {
+    var b = checked::Bodies.new()
+    let x: checked::ExprId = example_local(mut b, 1, checked::STRING)
+    for mode in [false, true] {
+        let row = checked::Stmt.Lock{
+            lock_: checked::Lock{
+                hold_: 3,
+                item: 4,
+                mutex: x,
+                state: 5,
+                value: 6,
+                read_only: mode,
+                body: b->add_stmts([checked::Stmt.Ret{ value: x, loc: example_loc(7) }]),
+                loc: example_loc(2),
+                end: example_loc(8),
+            },
+        }
+        var n: store::Blake3 = example_statements()
+        receipt_bytes(mut n, "lock")
+        receipt_integer(mut n, 3)
+        receipt_integer(mut n, 4)
+        receipt_bytes(mut n, "expr")
+        receipt_integer(mut n, 5)
+        receipt_integer(mut n, 6)
+        n->update([u8(mode)])
+        receipt_count(mut n, 1)
+        receipt_bytes(mut n, "ret")
+        n->update([1])
+        receipt_bytes(mut n, "expr")
+        example_site(mut n, 7)
+        example_site(mut n, 2)
+        n->update([1])
+        example_site(mut n, 8)
+        expect_graph(
+            example_body(mut b, example_lane(), [row]),
+            mut n,
+            [example_leaf(1)],
+            ["B6:string"],
+            [0, 0],
+            [0, 0],
+            ["B6:string", "B6:string"],
+        )
+    }
+}
+
+test "spawn writes reject a missing statement or a cycle" {
+    var b = checked::Bodies.new()
+    let id: checked::StmtId = b->add_stmt(checked::Stmt.Break{ loc: example_loc(1) })
+    for bad in [id, checked::StmtId{ index: 99 }] {
+        let row = checked::Stmt.Spawn{
+            spawn_: checked::Spawn{
+                group: 3,
+                call: checked::Call{ func: 7, args: b->add_items([]), .. },
+                given: b->add_flags([]),
+                caps: b->add_flags([]),
+                loc: example_loc(4),
+                write: bad,
+                slots: b->add_items([]),
+                ..
+            },
+        }
+        b->set_stmt(id, row)
+        testing::expect(example_body(mut b, example_lane(), [row]) == null)
+    }
+}
+
+test "iteration refuses dangling capture, location and argument rows" {
+    var b = checked::Bodies.new()
+    for i in 0..<6 {
+        var it = checked::Iterate{
+            occurrence: 1,
+            call: checked::Call{ func: 7, args: b->add_items([]), .. },
+            item: 2,
+            index: null,
+            first: 3,
+            captures: b->add_iter_captures([]),
+            body: b->add_stmts([]),
+            item_loc: example_loc(2),
+            ..
+        }
+        if i == 0 {
+            it.captures.count = 1
+        } else if i == 1 {
+            it.body_end = checked::LocId{ index: 9 }
+        } else if i == 2 {
+            it.call.loc = checked::LocId{ index: 9 }
+        } else if i == 3 {
+            it.call.type_args.count = 1
+        } else if i == 4 {
+            it.call.args = b->add_items([checked::ExprId{ index: 9 }])
+        } else {
+            it.call.args.start = 0xffff_ffff
+            it.call.args.count = 1
+        }
+        let row = checked::Stmt.Iterate{ iterate: it }
+        testing::expect(example_body(mut b, example_lane(), [row]) == null)
+    }
+}
+
+test "spawn refuses incomplete argument flags and dangling slots" {
+    var b = checked::Bodies.new()
+    let x: checked::ExprId = example_local(mut b, 1, checked::STRING)
+    let flags: checked::Run<bool> = b->add_flags([false])
+    for i in 0..<5 {
+        var task = checked::Spawn{
+            group: 3,
+            call: checked::Call{ func: 7, args: b->add_items([x]), .. },
+            given: flags,
+            caps: flags,
+            loc: example_loc(4),
+            slots: b->add_items([]),
+            ..
+        }
+        if i == 0 {
+            task.given.count = 0
+        } else if i == 1 {
+            task.caps.count = 0
+        } else if i == 2 {
+            task.given.start = 1
+        } else if i == 3 {
+            task.caps.start = 1
+        } else {
+            task.slots.count = 1
+        }
+        let row = checked::Stmt.Spawn{ spawn_: task }
+        testing::expect(example_body(mut b, example_lane(), [row]) == null)
+    }
+}
+
+test "yield refuses a dangling origin on its value" {
+    var b = checked::Bodies.new()
+    let value: checked::ExprId = b->add_expr(
+        checked::Expr{
+            type: checked::USIZE,
+            kind: checked::ExprKind.Local{ local: 1 },
+            origin: checked::LocId{ index: 9 },
+            ..
+        },
+    )
+    let row = checked::Stmt.Yield{ value: value, loc: example_loc(1) }
+    testing::expect(example_body(mut b, example_lane(), [row]) == null)
 }
