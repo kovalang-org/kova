@@ -1092,7 +1092,7 @@ INSTALLED_LANES = {'kova-check', 'difftest', 'core', 'c-table-parity', 'cases', 
 CANDIDATE_LANES = {
     *INSTALLED_LANES, 'core-acceptance', 'core-lox', 'check-docs', *THREADED, 'native-accept', 'bench', 'tls-suites',
     'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
-    'value-fuzz', 'matrix', 'facts-matrix', 'facts-value', *CASE_LANES, *STD_CASES,
+    'value-fuzz', 'matrix', 'facts', 'facts-matrix', 'facts-value', *CASE_LANES, *STD_CASES,
 }
 
 DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
@@ -1101,7 +1101,7 @@ DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 ORDINARY = ('cases', 'cases-diagnostics')
 
 # Full groups with a development subject. Core still needs the reference LLVM oracle.
-FULL_NATIVE = {*CASE_LANES, 'bench', 'core', 'core-acceptance', 'core-lox', 'difftest', 'facts-matrix', 'facts-value', 'hand-probes',
+FULL_NATIVE = {*CASE_LANES, 'bench', 'core', 'core-acceptance', 'core-lox', 'difftest', 'facts', 'facts-matrix', 'facts-value', 'hand-probes',
                'matrix', 'native-accept', 'tls-suites', *THREADED}
 
 
@@ -1225,7 +1225,7 @@ def prerequisites(lane, *, cfg):
         needed.add('std-pack-build')
     if (needed & {'case-containment', 'case-classes'} or lane in (
             'difftest', 'native-probes', 'native-accept', 'bench', 'tls-suites', 'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
-            'value-fuzz', 'matrix', 'c-table-parity', 'core', 'core-acceptance', 'core-lox', 'facts-matrix', 'facts-value')):
+            'value-fuzz', 'matrix', 'c-table-parity', 'core', 'core-acceptance', 'core-lox', 'facts', 'facts-matrix', 'facts-value')):
         needed.add('release-build')
     return needed
 
@@ -1444,7 +1444,7 @@ def batch(g):
 
     scope, diag, changed = set(), set(), set()
     check_paths = {}
-    if runs.intersection((*CASE_LANES, 'kova-check', 'check-cache', 'fragment-cache', 'case-classes', *STD_CASES)):
+    if runs.intersection((*CASE_LANES, 'facts', 'kova-check', 'check-cache', 'fragment-cache', 'case-classes', *STD_CASES)):
         scope = case_names(git('ls-files', '-z', '--', 'tests/cases/'))
         if not scope:
             raise ValueError('no cases in the checkout')
@@ -1639,7 +1639,7 @@ def batch(g):
                                        g.artifacts / 'c-table-parity/fixture', kova('c-table-parity')], cwd=ROOT,
             validate=partial(verdicts.c_table, target_cases().host_target()))
     soundness_checks(g, kova, checks, runs)
-    route_checks(g, prefix / 'bin/kova', checks, runs)
+    route_checks(g, prefix / 'bin/kova', checks, runs, check_paths)
     for lane in (*REMOTE_TARGET_LANES, 'macos-arm64'):
         if lane in runs:
             checks[lane] = partial(target_lane, g, lane, tls=bool(cfg.get('tls_suites')), sample=sampled(cfg, lane))
@@ -2083,6 +2083,31 @@ def checked_runtime(g, lane, binary):
     return runtime
 
 
+def facts_census(g, paths):
+    lane = 'facts'
+    g.start(lane)
+    binary = compiler(g, g.prefix, lane)
+    check_runtime = partial(checked_runtime, g, lane, binary)
+    scratch = g.tmp / 'facts-census'
+    work = g.artifacts / lane / 'census'
+    argv = [sys.executable, '-B', g.root / 'tools/facts_check.py', 'census', binary, scratch,
+            '--runner', PYTHON_RUNNER, '--receipts', work]
+    step = g.run(lane, 'census', argv, kind='cases', prepare=check_runtime, evidence=(work / 'identity.json',))
+    errors = step.errors()
+    if not errors:
+        try:
+            identity = dict(compiler=g.identities[binary][0], runner=g.identities[PYTHON_RUNNER][0],
+                            runtime=str(check_runtime()))
+            rows = facts_check.census_rows(work, scratch, paths, identity)
+            facts_check.summarize_rows(rows, 'corpus and benchmarks', specialized=True)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+            errors.append(f'invalid corpus census: {error}')
+    if errors:
+        g.alarm(lane, step.label, errors)
+    g.finish(lane, errors)
+    return not errors
+
+
 def facts_value(g):
     lane = 'facts-value'
     g.start(lane)
@@ -2107,7 +2132,7 @@ def facts_value(g):
     return not errors
 
 
-def route_checks(g, kova, checks, runs):
+def route_checks(g, kova, checks, runs, check_paths):
     acceptance = g.artifacts / 'core-acceptance/receipts'
     subject_kova = compiler(g, g.prefix, 'core-acceptance')
     lox_kova = compiler(g, g.prefix, 'core-lox')
@@ -2155,16 +2180,16 @@ def route_checks(g, kova, checks, runs):
             ('core-lox', 'core_lox.py', [lox_kova, lox_work, lox_receipt])):
         if lane in runs:
             checks[lane] = partial(scripts, lane, [('run', script, args, 'cases', 1)])
+    if 'facts' in runs:
+        checks['facts'] = partial(facts_census, g, check_paths)
     if 'facts-value' in runs:
         checks['facts-value'] = partial(facts_value, g)
-    for lane, modes, kind in (
-            ('facts', ('census',), 'cases'),
-            # These modes take their own tokens. An outer cases token would consume a slot while they wait.
-            ('facts-probes', ('probes', 'native'), 'test')):
-        if lane in runs:
-            checks[lane] = partial(scripts, lane, [
-                (mode, 'facts_check.py', [mode, compiler(g, g.prefix, lane) if lane == 'facts-probes' else kova,
-                                          g.tmp / ('facts-' + mode)], kind, 1) for mode in modes])
+    if 'facts-probes' in runs:
+        # These modes take their own tokens. An outer cases token would consume a slot while they wait.
+        lane = 'facts-probes'
+        checks[lane] = partial(scripts, lane, [
+            (mode, 'facts_check.py', [mode, compiler(g, g.prefix, lane), g.tmp / ('facts-' + mode)], 'test', 1)
+            for mode in ('probes', 'native')])
 
 
 def soundness_checks(g, kova, checks, runs):

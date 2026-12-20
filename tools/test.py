@@ -405,7 +405,8 @@ LANE_PATHS = {
     'core': r'tools/core_(?:(?:lint|check|casebook)\.py$|cases/)',
     'core-acceptance': r'tools/core_acceptance\.(?:py|json)$',
     'core-lox': r'(?:tools/core_lox\.py$|bench/scoreboard_inputs\.py$|bench/frozen/oracle/)',
-    **dict.fromkeys(('facts', 'facts-probes', 'facts-value'), r'tools/facts_check\.py$'),
+    'facts': r'(?:tools/(?:facts_check|gate/(?:check_cases|run_cases|chunks))\.py$|bench/(?:build_cost|scoreboard_inputs)\.py$)',
+    **dict.fromkeys(('facts-probes', 'facts-value'), r'tools/facts_check\.py$'),
     **dict.fromkeys(('linux-arm64', 'linux-arm64-16k', 'macos-arm64'),
                     r'(?:tools/(?:target_cases|remote_run)\.py$|tests/targets/)'),
 }

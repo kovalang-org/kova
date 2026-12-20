@@ -20,8 +20,10 @@ ROOT = Path(__file__).resolve().parents[1]
 from shared_host import SHARED_HOST
 
 
-def inputs(scratch, measurements=False, selected=()):
-    sys.path.insert(0, str(ROOT / 'bench'))
+def benchmark_inputs(measurements=False):
+    bench = str(ROOT / 'bench')
+    if bench not in sys.path:
+        sys.path.insert(0, bench)
     import build_cost
     from scoreboard_inputs import packages
 
@@ -29,6 +31,12 @@ def inputs(scratch, measurements=False, selected=()):
             if not measurements or name in ('sort', 'json')]
     rows += [(name, None, [name]) for name in build_cost.ONLY
              if not measurements or name in ('10k', '100k')]
+    return rows
+
+
+def inputs(scratch, measurements=False, selected=()):
+    rows = benchmark_inputs(measurements)
+    import build_cost
     for row, src, actions in rows:
         if selected and row not in selected:
             continue
@@ -49,7 +57,7 @@ def build(kova, work, source, product, release, *, timed=False, environ=None):
     product.unlink(missing_ok=True)
     env = {**(os.environ if environ is None else environ),
            'XDG_CACHE_HOME': str(cache), 'LC_ALL': 'C'}
-    argv = [str(kova), 'build', '--out-dir=.', *(['--release'] if release else []), str(source)]
+    argv = [str(kova), 'build', '--out-dir=.', *(['--release', '--internal-verify-lowered'] if release else []), str(source)]
     log = work / 'build.log'
     with log.open('wb') as output, subprocess.Popen(argv, env=env, cwd=work, stdout=output,
                                                    stderr=subprocess.STDOUT) as proc:
@@ -59,6 +67,7 @@ def build(kova, work, source, product, release, *, timed=False, environ=None):
         raise RuntimeError(f'{work.name}: exit {proc.returncode}\n' + log.read_text(errors='replace'))
     if timed:
         return usage.ru_utime + usage.ru_stime, usage.ru_maxrss
+    return argv
 
 
 def pin_compiler(kova, scratch, siblings=()):
@@ -73,11 +82,6 @@ def pin_compiler(kova, scratch, siblings=()):
             shutil.copy2(source, destination)
     (install / 'kova-runtime').symlink_to(kova.with_name('kova-runtime'), target_is_directory=True)
     return install / kova.name
-
-
-def audit_cases(kova, scratch):
-    pinned = pin_compiler(kova, scratch)
-    return [str(kova.with_name('cases')), str(pinned), 'tests/cases', '--jobs=3']
 
 
 def census_env(scratch, environ=os.environ):
@@ -160,23 +164,162 @@ def witness_report(reports, source, checked, specialized, rows, actions, edges, 
     return report
 
 
-def census(kova, scratch, filters):
-    reports, env = census_env(scratch)
-    cases = audit_cases(kova, scratch)
-    kova = Path(cases[1])
-    selections = ['--filter=' + ','.join(filters)] if filters else []
-    subprocess.run([*cases, *selections, '--mode=check', f'--report={scratch / "check.jsonl"}'], env=env, cwd=ROOT, check=True)
+# Discovery failures stop before the checker. Some diagnostics additionally
+# check proposed edits; losing even one recheck must fail this census.
+CHECK_REPORTS = {
+    **dict.fromkeys('''err_standalone_c_import err_doc_broken_manifest err_deps err_deps_file_protocol
+        err_deps_lines err_deps_theirs err_deps_url err_manifest err_manifest_keyword_name err_manifest_name
+        err_manifest_quotes err_manifest_reserved_name err_path_deps_cycle err_path_deps_fields
+        err_path_deps_from_git err_path_deps_layout'''.split(), 0),
+    'err_c_pointers': 2, 'err_const_names': 3, 'err_struct_rename_scope': 3, 'err_as_cast': 13,
+    'err_comparison_fixes': 2, 'err_eq': 4, 'err_http': 2, 'err_optional_indirect_repair': 2,
+    'err_expression_module_dot': 13, 'err_fix_beside_unformatted': 3, 'err_fix_beside_warning': 2,
+    'err_type_module_dot': 30, 'err_field_mode': 4, 'err_parse': 4,
+}
+
+
+def inventory(folder, expected):
+    actual = {p.name for p in folder.iterdir()}
+    difference = actual ^ set(expected)
+    if folder.is_symlink() or difference:
+        raise ValueError(f'{folder}: wrong facts inventory: {sorted(difference)}')
+
+
+def case_command(case, mode, action):
+    import case_files
+
+    name = case.name
+    dev = name.startswith('dev_')
+    target = case_files.target(case)
+    repeats = count = 1
+    if mode == 'check':
+        argv = ['check', *([] if dev else ['--release']), target]
+        count = CHECK_REPORTS.get(name, 1)
+    elif action['kind'] == 'format':
+        # Writing formatters check the copy twice. Only probes that
+        # need inferred annotations also invoke the checker.
+        writes = dev or name.startswith('fmt_')
+        argv = ['check', *([] if writes else ['--internal-format-probe']), target]
+        if writes:
+            repeats = 2
+        elif name not in {'crc_tables', 'err_internals', 'tls13_records', 'tls_schedule', 'tls_schedule_aes'}:
+            count = 0
+    else:
+        flag = '--internals=' + (case / 'internals.txt').read_text().strip()
+        if flag not in action['compiler_flags']:
+            raise ValueError(f'{name}: missing {flag}')
+        argv = ['test', *action['compiler_flags'], target]
+    return argv, repeats, count
+
+
+def case_reports(work, paths, mode, directory):
+    import check_cases
+    import chunks
+
+    report = work / 'actions.jsonl'
+    lines = (work / 'run.log').read_text().splitlines()
+    errors = check_cases.validate(report, paths, lines, mode, verify_lowered=mode == 'ordinary')
+    if errors:
+        raise ValueError('; '.join(errors))
+    rows = chunks.case_rows(report, paths)
+    reports = work / 'reports'
+    inventory(reports, {name for name, row in rows.items() if row['status'] == 'pass'})
+    for name, row in rows.items():
+        actions = row['timing']['actions']
+        if not actions:
+            continue
+        case = paths[name]
+        dev = name.startswith('dev_')
+        expected = set()
+        for i, action in enumerate(actions):
+            argv, repeats, count = case_command(case, mode, action)
+            calls = action['commands']
+            if not isinstance(calls, list) or len(calls) != repeats:
+                raise ValueError(f'{name}: expected {repeats} calls of {argv}')
+            for j, call in enumerate(calls):
+                source = Path(call['input'])
+                staged = directory / name if directory else case
+                copied = dev or action['kind'] == 'format'
+                if (call['argv'] != argv or not source.is_absolute() or source.name != name
+                        or (not copied and source != staged)):
+                    raise ValueError(f'{name}: unexpected facts command {call}')
+                expected.add(f'{i}.{j}')
+                folder = reports / name / f'{i}.{j}'
+                files = sorted(folder.iterdir())
+                if folder.is_symlink() or len(files) != count or any(p.suffix != '.json' for p in files):
+                    raise ValueError(f'{folder}: expected {count} facts reports, got {files}')
+                for path in files:
+                    yield validate_report(read_json(path), source)
+        inventory(reports / name, expected)
+
+
+def benchmark_reports(work, scratch, names):
+    inventory(work, names)
+    for name in names:
+        source = scratch / 'benchmarks' / name / 'input'
+        receipt = work / name
+        expected = ['build', '--out-dir=.', '--release', '--internal-verify-lowered', str(source)]
+        if read_json(receipt / 'build.json') != {'argv': expected}:
+            raise ValueError(f'{name}: expected {expected}')
+        report = invocation_report(receipt / 'reports', source)
+        if not all(counts['validated'] for counts in report['counts'].values()):
+            raise ValueError(f'{name}: missing checked or specialized bodies')
+        yield report
+
+
+def census_rows(work, scratch, paths, identity):
+    if read_json(work / 'identity.json') != identity:
+        raise ValueError('wrong facts compiler, runtime or case runner')
+    yield from case_reports(work / 'check', paths, 'check', None)
+    internal = {name: path for name, path in paths.items() if (path / 'internals.txt').is_file()}
+    yield from case_reports(work / 'ordinary', internal, 'ordinary', scratch / 'ordinary')
+    yield from benchmark_reports(work / 'benchmarks', scratch, [name for name, _, _ in benchmark_inputs()])
+
+
+def census(kova, scratch, filters, runner, receipts):
+    sys.path.insert(0, str(ROOT / 'tools/gate'))
+    import chunks
+    import verdicts
+
+    scratch.mkdir(parents=True, exist_ok=True)
+    work = receipts or scratch / 'census'
+    work.mkdir(parents=True)
+    runner = runner or chunks.PYTHON_RUNNER
+    identity = dict(compiler=verdicts.compiler_digest(kova), runner=verdicts.compiler_digest(runner),
+                    runtime=str(kova.with_name('kova-runtime').resolve(strict=True)))
+    (work / 'identity.json').write_text(json.dumps(identity))
+    paths = chunks.case_paths(ROOT)
+
+    def run(mode, names=None):
+        folder = work / mode
+        directory = ROOT / 'tests/cases'
+        if names is not None:
+            directory = scratch / mode
+            chunks.stage_cases(paths, directory, names)
+        _, env = census_env(folder)
+        argv = [sys.executable, '-B', runner, kova, directory, '--jobs=3', '--mode=' + mode,
+                f'--report={folder / "actions.jsonl"}']
+        if mode == 'ordinary':
+            argv.append('--verify-lowered')
+        with (folder / 'run.log').open('xb') as output:
+            status = subprocess.run(argv, env=env, cwd=ROOT, stdout=output)
+        print((folder / 'run.log').read_text(), end='', flush=True)
+        status.check_returncode()
+
     if filters:
-        return summarize(reports, 'filtered corpus')
-    # Check mode lacks the internal-module options of the ordinary test inputs.
-    internal_cases = sorted(p.parent.name for p in (ROOT / 'tests/cases').glob('*/*/internals.txt'))
-    if internal_cases:
-        subprocess.run([*cases, '--filter=' + ','.join('=' + name for name in internal_cases)], env=env, cwd=ROOT,
-                       check=True)
-    # Include the concrete bodies actually demanded by the benchmark builds.
-    for _, work, source, product, _ in inputs(scratch / 'benchmarks'):
-        build(kova, work, source, product, True, environ=env)
-    summarize(reports, 'corpus and benchmarks', specialized=True, details=True)
+        selected = {name: paths[name] for name in chunks.select(paths, ','.join(filters).split(','))}
+        run('check', selected)
+        staged = {name: scratch / 'check' / name for name in selected}
+        return summarize_rows(case_reports(work / 'check', staged, 'check', None), 'filtered corpus')
+    run('check')
+    run('ordinary', [name for name, path in paths.items() if (path / 'internals.txt').is_file()])
+    for name, folder, source, product, _ in inputs(scratch / 'benchmarks'):
+        receipt = work / 'benchmarks' / name
+        _, env = census_env(receipt)
+        argv = build(kova, folder, source, product, True, environ=env)
+        (receipt / 'build.json').write_text(json.dumps(dict(argv=argv[1:])))
+    if not receipts:
+        summarize_rows(census_rows(work, scratch, paths, identity), 'corpus and benchmarks', specialized=True, details=True)
 
 
 def summarize(reports, label, *, specialized=False, details=False):
@@ -392,10 +535,12 @@ def main():
     p.add_argument('mode', choices=('census', 'profile', 'matrix', 'probes', 'native', 'value'))
     p.add_argument('kova', type=Path)
     p.add_argument('scratch', type=Path)
+    p.add_argument('--runner', type=Path)
+    p.add_argument('--receipts', type=Path)
     p.add_argument('--filter', action='append', default=[])
     a = p.parse_args()
     if a.mode == 'census':
-        census(a.kova.resolve(), a.scratch.resolve(), a.filter)
+        census(a.kova.resolve(), a.scratch.resolve(), a.filter, a.runner, a.receipts)
     elif a.mode == 'profile':
         profile(a.kova.resolve(), a.scratch.resolve())
     else:

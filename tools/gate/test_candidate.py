@@ -19,7 +19,6 @@ from test_test_cli import FastCheckout
 
 
 CANDIDATE = batch.CANDIDATE_LANES
-REFERENCE = {'facts'}
 
 
 def executable(path, name, rc):
@@ -33,8 +32,8 @@ class Candidate(unittest.TestCase):
         other = {'zig-fmt', 'debug-units', 'release-units', 'test-slow', 'python-tests', 'runtime-conformance',
                  'release-build', 'std-pack-build', 'case-containment', 'case-classes',
                  'linux-arm64', 'linux-arm64-16k', 'macos-arm64'}
-        self.assertEqual(set(batch.available_lanes('full')), CANDIDATE | REFERENCE | other)
-        self.assertFalse(CANDIDATE & (REFERENCE | other))
+        self.assertEqual(set(batch.available_lanes('full')), CANDIDATE | other)
+        self.assertFalse(CANDIDATE & other)
 
     def test_only_arm_stages_the_native_table_fixture(self):
         for host in ('linux-x86_64', 'linux-arm64', 'macos-arm64'):
@@ -118,6 +117,26 @@ class Candidate(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'expected the candidate'):
                     g.run(lane, 'run', [g.prefix / 'bin/kova', 'check'])
 
+    def test_corpus_census_rejects_wrong_subject_and_empty_success(self):
+        lane = 'facts'
+        with TemporaryDirectory() as tmp, patch.object(batch.target_cases(), 'DELEGATED', []):
+            g = batch.Gate(Path(tmp), batch.development_roles('full', lane), 'commit')
+            with self.assertRaisesRegex(ValueError, 'expected the candidate'):
+                g.run(lane, 'bad', [g.prefix / 'bin/kova'])
+            executable(g.candidate, 'candidate', 0)
+            runtime = g.candidate.with_name('kova-runtime')
+            runtime.mkdir()
+            g.candidate_env = {'KOVA_SELFHOST_RUNTIME_BIN': str(g.prefix / 'bin')}
+            with self.assertRaisesRegex(ValueError, 'wrong candidate runtime'):
+                batch.facts_census(g, {})
+            g.candidate_env['KOVA_SELFHOST_RUNTIME_BIN'] = str(runtime.parent)
+            g.root = g.tmp
+            (g.root / 'tools').mkdir()
+            (g.root / 'tools/facts_check.py').touch()
+            with patch('batch.verify_switch.runtime', return_value=g.candidate_env), redirect_stdout(io.StringIO()):
+                self.assertFalse(batch.facts_census(g, {}))
+            self.assertIn('identity.json', str(g.verdicts[lane]))
+
     def test_value_census_requires_adjacent_bootstrap_runtime_and_fresh_reports(self):
         lane = 'facts-value'
         with TemporaryDirectory() as tmp, patch.object(batch.target_cases(), 'DELEGATED', []):
@@ -146,7 +165,7 @@ class Candidate(unittest.TestCase):
             g.candidate.with_name('kova-runtime').mkdir()
             g.candidate_env = {'KOVA_SELFHOST_RUNTIME_BIN': str(g.prefix / 'bin')}
             checks = {}
-            batch.route_checks(g, g.prefix / 'bin/kova', checks, {lane})
+            batch.route_checks(g, g.prefix / 'bin/kova', checks, {lane}, {})
             with self.assertRaisesRegex(ValueError, 'wrong candidate runtime'):
                 checks[lane]()
             g.candidate_env['KOVA_SELFHOST_RUNTIME_BIN'] = str(g.candidate.parent)
@@ -193,6 +212,9 @@ class Candidate(unittest.TestCase):
                 if only in (*batch.ORDINARY, 'sanitized-runtime'):
                     expected.add('case-classes')
                 self.assertIn(chunks.PYTHON_RUNNER, jobs['case-containment'].args[1])
+            if only == 'facts':
+                expected.add('case-containment')
+                self.assertIn(chunks.PYTHON_RUNNER, jobs['case-containment'].args[1])
             if only == 'native-accept':
                 expected = {'native-accept-dev', 'native-accept-release'}
                 for lane, job in jobs.items():
@@ -221,12 +243,12 @@ class Candidate(unittest.TestCase):
 
         main = (*batch.ORDINARY, 'kova-check', 'c-table-parity', 'compiler-package', 'check-docs',
                 'ownership-fuzz', 'value-fuzz')
-        full = (*batch.CASE_LANES, 'difftest', 'facts-matrix', 'facts-value', 'bench', 'hand-probes', 'matrix',
+        full = (*batch.CASE_LANES, 'difftest', 'facts', 'facts-matrix', 'facts-value', 'bench', 'hand-probes', 'matrix',
                 'native-accept', 'core-acceptance', 'core-lox')
         for tier, only in [('main', lane) for lane in main] + [('full', lane) for lane in full]:
             cfg = dict(batch.development_roles(tier, only), tier=tier, full=tier == 'full', only=only, builder={'archive': 'seed'},
                        base='base', lanes={only: ['--only']}, ownership_fuzz=1, all_cases=True, heap_filter=[])
-            files = ['tests/cases/programs/hello/expected.txt\0'] if only in (*batch.CASE_LANES, 'kova-check') else []
+            files = ['tests/cases/programs/hello/expected.txt\0'] if only in (*batch.CASE_LANES, 'kova-check', 'facts') else []
             with (self.subTest(tier=tier, only=only), redirect_stdout(io.StringIO()), patch('batch.headline'),
                   patch.dict(os.environ, KOVA_SELFHOST_STD_SOURCE='other', KOVA_SELFHOST_RUNTIME_ID='other'),
                   patch('batch.verify_switch.bootstrap', bootstrap), patch.object(batch.Gate, 'preflight'),
@@ -310,7 +332,7 @@ class Candidate(unittest.TestCase):
         with TemporaryDirectory() as tmp, patch.object(batch.target_cases(), 'DELEGATED', []):
             g = batch.Gate(Path(tmp), batch.development_roles('full', None), 'commit')
             lane = 'release-compile'
-            self.assertEqual(batch.compiler(g, g.prefix, 'facts'), g.prefix / 'bin/kova')
+            self.assertEqual(batch.compiler(g, g.prefix, 'fragment-cache'), g.prefix / 'bin/kova')
             executable(g.candidate, 'verified', 0)
             runtime = g.candidate.with_name('kova-runtime')
             runtime.mkdir()
@@ -404,7 +426,7 @@ class Candidate(unittest.TestCase):
                 executable(g.tmp / install / 'bin/kova', install, 0)
             executable(g.prefix / 'bin/kova-threads', 'threads', 0)
             for lane, job in jobs.items():
-                if lane == 'case lanes' or batch.group(lane) in CANDIDATE | REFERENCE:
+                if lane == 'case lanes' or batch.group(lane) in CANDIDATE:
                     job()
 
         paths = {}
@@ -417,7 +439,7 @@ class Candidate(unittest.TestCase):
               patch('batch.Support.at', return_value=batch.Support(False, False)),
               patch('batch.dispatch', side_effect=dispatch), patch.object(g, 'run', side_effect=capture)):
             batch.batch(g)
-        self.assertEqual(set(map(batch.group, commands)), CANDIDATE | REFERENCE)
+        self.assertEqual(set(map(batch.group, commands)), CANDIDATE)
         return commands
 
     def test_full_groups_select_expanded_commands_without_switching_siblings(self):
@@ -434,7 +456,7 @@ class Candidate(unittest.TestCase):
                 self.assertEqual(binary == g.candidate, candidate, lane)
                 if lane == 'core':
                     self.assertIn('release-build', g.needs[lane])
-                elif candidate and lane not in (*batch.CASE_LANES, 'facts-probes'):
+                elif candidate and lane not in (*batch.CASE_LANES, 'facts', 'facts-probes'):
                     self.assertNotIn('release-build', g.needs[lane])
             self.assertNotIn('threaded-fixture', g.needs['native-probes'])
             self.assertIn('std-pack-build', g.needs['std-pack'])
@@ -443,16 +465,16 @@ class Candidate(unittest.TestCase):
                 self.assertEqual(roles, {'development_groups': [only]})
                 rows = batch.plan(dict(cfg, only=only, **roles), batch.Support(False, False))
                 expected = {only, 'release-build'} if only == 'core' else {only}
-                if only in (*batch.CASE_LANES, 'facts-probes'):
+                if only in (*batch.CASE_LANES, 'facts', 'facts-probes'):
                     expected.add('case-containment')
                 if only in (*batch.ORDINARY, 'sanitized-runtime'):
                     expected.add('case-classes')
                 self.assertEqual({name for name, (run, _) in rows.items() if run}, expected)
-            self.assertEqual(batch.development_roles('full', 'facts'), {})
+            self.assertEqual(batch.development_roles('full', 'fragment-cache'), {})
             self.assertEqual(batch.development_roles('main', 'cases'), {'compiler': 'development'})
 
     def test_full_groups_do_not_admit_reference_fixtures_or_external_overrides(self):
-        for lane in ('facts', 'std-pack'):
+        for lane in ('debug-units', 'std-pack'):
             with patch.object(batch, 'FULL_NATIVE', {lane}), self.assertRaisesRegex(ValueError, 'unsupported'):
                 batch.development_roles('full', lane)
         with TemporaryDirectory() as tmp:

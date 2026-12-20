@@ -175,6 +175,17 @@ class Case:
             if match := re.search(pattern, err, re.M):
                 raise NativeDecline(err, match[0])
 
+    def command(self, argv, cwd, env):
+        if census := env.get('KOVA_INTERNAL_FACTS_CENSUS'):
+            # Even one formatter action may check twice. Keep the receipts
+            # separate so an extra report cannot cover a missing invocation.
+            calls = self.actions[-1].setdefault('commands', [])
+            reports = Path(census) / self.name / f'{len(self.actions) - 1}.{len(calls)}'
+            reports.mkdir(parents=True)
+            env = dict(env, KOVA_INTERNAL_FACTS_CENSUS=str(reports))
+            calls.append(dict(input=str(cwd), argv=list(map(str, argv[1:]))))
+        return program.command(argv, cwd, env)
+
     def compiler_argv(self, argv):
         if self.verify_lowered:
             argv.insert(2, '--internal-verify-lowered')
@@ -207,7 +218,7 @@ class Case:
         times = self.work / f'fix-{len(self.actions)}'
         if '--fixes' in flags:
             argv.insert(-1, f'--internal-fix-times={times}')
-        code, out, err = program.command(self.compiler_argv(argv), self.copy if kind == 'dev' else self.cwd, env)
+        code, out, err = self.command(self.compiler_argv(argv), self.copy if kind == 'dev' else self.cwd, env)
         if times.is_file():
             self.actions[-1]['fix_rechecks'] = json.loads(times.read_bytes())
         self.reject_blocked('test', code, err)
@@ -261,7 +272,7 @@ class Case:
                    if 'testdata' not in p.relative_to(cwd).parts and p.is_file()}
         writes = self.dev or self.name.startswith('fmt_')
         argv = [self.kova, 'check', *([] if writes else ['--internal-format-probe']), self.target]
-        code, out, err = program.command(argv, cwd, self.env)
+        code, out, err = self.command(argv, cwd, self.env)
         if err or code < 0 or (not writes and code):
             raise ValueError(f'formatter failed ({code}): {out + err!r}')
         reported = {name for name in sources if re.search(rb'^' + re.escape(name) + rb':.*: error\[(?:format|untyped-local)\]: ', release, re.M)}
@@ -277,7 +288,7 @@ class Case:
         listed = set(re.findall(rb'^(?:formatted|typed)  (.*)$', out, re.M))
         if changed.keys() != listed or listed != reported:
             raise ValueError(f'formatter changed {list(changed)}, listed {listed}, expected {reported}')
-        code, out, err = program.command(argv, cwd, self.env)
+        code, out, err = self.command(argv, cwd, self.env)
         if code < 0 or err or re.search(rb'^(?:formatted|typed)  ', out, re.M) or any(
                 (cwd / os.fsdecode(name)).read_bytes() != text for name, text in (sources | changed).items()):
             raise ValueError(f'second format pass failed or rewrote a file: {out + err!r}')

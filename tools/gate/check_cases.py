@@ -106,7 +106,7 @@ def check_snapshot(job, want, build_only):
     before = inputs(job.cwd)
     with job.action('check'):
         argv = [job.kova, 'check', *([] if job.dev else ['--release']), job.target]
-        code, out, err = case_program.command(argv, job.cwd, job.env)
+        code, out, err = job.command(argv, job.cwd, job.env)
     if inputs(job.cwd) != before or (job.dev and re.search(rb'^(?:formatted|typed)  ', out, re.M)):
         problem = 'check rewrote its input'
     elif not matches(want, build_only, code, out, err):

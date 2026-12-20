@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 import io
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -36,6 +37,85 @@ class CheckCases(unittest.TestCase):
         if rows:
             self.report.write_text(''.join(json.dumps(row) + '\n' for row in rows))
         return check_cases.validate(self.report, {'example': self.case}, self.lines)
+
+    def test_census_requires_checks_and_exact_internal_actions(self):
+        facts = batch.facts_check
+        kova = self.root / 'kova'
+        kova.touch()
+        (self.root / 'kova-runtime').mkdir()
+        cases = self.root / 'tests/cases/examples'
+        for name in ('normal', 'internal', 'internal_extra'):
+            case = cases / name
+            case.mkdir(parents=True)
+            (case / 'main.kova').touch()
+            (case / 'expected.txt').write_text('1 test: 1 passed, 0 failed\nexit: 0\n')
+        (cases / 'internal/internals.txt').write_text('std\n')
+        scratch = self.root / 'scratch'
+        receipts = self.root / 'receipts'
+        paths = chunks.case_paths(self.root)
+
+        def guarded(jobs, selected, run):
+            self.assertEqual(jobs, 3)
+            for path in selected:
+                with TemporaryDirectory() as tmp:
+                    yield path, (run(path, Path(tmp)), self.cost)
+
+        def invoke(argv, cwd, env):
+            self.assertEqual(argv[0], kova)
+            if '--internal-format-probe' in argv:
+                return 0, b'', b''
+            if argv[1] == 'test':
+                self.assertIn('--internals=std', argv)
+                self.assertIn('--internal-verify-lowered', argv)
+            counts = dict(expected=1, exported=1, validated=1, rows=0, actions=0)
+            row = dict(input=str(cwd), counts=dict(checked=counts, specialized=counts),
+                       profile=dict(check_cpu_ns=0, obligation_bodies=1, obligation_edges=2, obligation_transitions=1))
+            (Path(env['KOVA_INTERNAL_FACTS_CENSUS']) / 'body.json').write_text(json.dumps(row))
+            return 0, b'1 test: 1 passed, 0 failed\n' if argv[1] == 'test' else b'', b''
+
+        def launch(argv, cwd, env, stdout):
+            self.assertEqual(argv[2], chunks.PYTHON_RUNNER)
+            with (patch.object(sys, 'argv', list(map(str, argv[2:]))), patch.dict(os.environ, env),
+                  redirect_stdout(io.StringIO()) as log):
+                rc = check_cases.main()
+            stdout.write(log.getvalue().encode())
+            return subprocess.CompletedProcess(argv, rc)
+
+        with (patch.object(facts, 'ROOT', self.root), patch.object(facts, 'inputs', return_value=[]),
+              patch('case_watch.guarded', guarded), patch('case_program.command', invoke),
+              patch.object(case_cache, 'warm', return_value=self.root), patch('subprocess.run', launch),
+              patch('resource.setrlimit'), redirect_stdout(io.StringIO())):
+            facts.census(kova, scratch, [], chunks.PYTHON_RUNNER, receipts)
+        identity = facts.read_json(receipts / 'identity.json')
+
+        def validate():
+            with patch.object(facts, 'benchmark_inputs', return_value=[]):
+                return list(facts.census_rows(receipts, scratch, paths, identity))
+
+        (receipts / 'benchmarks').mkdir()
+        self.assertEqual(len(validate()), 3)
+        with self.assertRaisesRegex(ValueError, 'wrong facts compiler'):
+            list(facts.census_rows(receipts, scratch, paths, dict(identity, runner='other')))
+        body = receipts / 'check/reports/normal/0.0/body.json'
+        body.rename(self.root / 'lost')
+        with self.assertRaisesRegex(ValueError, 'expected 1 facts'):
+            validate()
+        (self.root / 'lost').rename(body)
+        check = receipts / 'check/actions.jsonl'
+        original = check.read_text()
+        check.write_text(original.replace('"check","--release"', '"check"'))
+        with self.assertRaisesRegex(ValueError, 'unexpected facts command'):
+            validate()
+        check.write_text(original)
+        ordinary = receipts / 'ordinary/actions.jsonl'
+        row = json.loads(ordinary.read_text())
+        row['timing']['actions'][0]['compiler_flags'].remove('--internals=std')
+        ordinary.write_text(json.dumps(row) + '\n')
+        with self.assertRaisesRegex(ValueError, 'missing --internals'):
+            validate()
+        ordinary.write_text('')
+        with self.assertRaisesRegex(ValueError, 'truncated'):
+            validate()
 
     def test_full_release_chunk_needs_verification_on_both_compiler_commands(self):
         # Run the actual chunk and CLI in process. The stand-in compiler declines

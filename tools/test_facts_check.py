@@ -1,4 +1,4 @@
-"""The value census must explain each action, not just the aggregate count."""
+"""Each facts census must explain each action, not just the aggregate count."""
 from contextlib import redirect_stdout
 import hashlib
 import io
@@ -11,6 +11,40 @@ import unittest
 from unittest.mock import patch
 
 import facts_check as facts
+
+
+class BenchmarkCensus(unittest.TestCase):
+    def test_every_release_build_needs_its_own_concrete_bodies(self):
+        scratch = Path(self.enterContext(TemporaryDirectory())).resolve()
+        work = scratch / 'evidence'
+        names = ['one', 'two']
+        counts = dict(expected=1, exported=1, validated=1, rows=0, actions=0)
+        for name in names:
+            source = scratch / 'benchmarks' / name / 'input'
+            folder, _ = facts.census_env(work / name)
+            path = folder / 'body.json'
+            row = dict(input=str(source), counts=dict(checked=counts, specialized=counts),
+                       profile=dict(check_cpu_ns=0, obligation_bodies=1, obligation_edges=2, obligation_transitions=1))
+            path.write_text(json.dumps(row))
+            command = work / name / 'build.json'
+            argv = ['build', '--out-dir=.', '--release', '--internal-verify-lowered', str(source)]
+            command.write_text(json.dumps(dict(argv=argv)))
+
+        def validate():
+            return list(facts.benchmark_reports(work, scratch, names))
+
+        self.assertEqual(len(validate()), 2)
+        row['counts']['specialized'] = dict.fromkeys(counts, 0)
+        path.write_text(json.dumps(row))
+        with self.assertRaisesRegex(ValueError, 'specialized'):
+            validate()
+        argv.remove('--release')
+        command.write_text(json.dumps(dict(argv=argv)))
+        with self.assertRaisesRegex(ValueError, 'expected'):
+            validate()
+        (work / 'two').rename(scratch / 'omitted')
+        with self.assertRaisesRegex(ValueError, 'inventory'):
+            validate()
 
 
 class ValueCensus(unittest.TestCase):

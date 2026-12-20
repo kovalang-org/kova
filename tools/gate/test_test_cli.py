@@ -3057,7 +3057,7 @@ class IntegratedRun(unittest.TestCase):
 
     def test_reference_only_lane_rejects_an_external_subject(self):
         with self.assertRaisesRegex(ValueError, 'does not test a candidate'):
-            t.main(['full', '--only', 'facts', '--candidate', sys.executable, '--dry-run'])
+            t.main(['full', '--only', 'release-units', '--candidate', sys.executable, '--dry-run'])
 
     def test_single_candidate_lane_can_check_a_topic_commit_under_the_shared_lock(self):
         self.main_checkout.return_value = False
@@ -3225,6 +3225,7 @@ class IntegratedRun(unittest.TestCase):
                            ('core', 'tools/core_cases/c_boundary/host.c'),
                            ('core', 'tools/core_casebook.py'),
                            ('matrix', 'tools/soundness/packs.py'),
+                           ('facts', 'tools/gate/run_cases.py'),
                            ('facts-matrix', 'tools/soundness/packed.py')):
             with self.subTest(lane=lane), patch.object(t.batch.Support, 'at', return_value=Support(True, True)):
                 args = ['full', '--at', 'old', '--only', lane, '--dry-run']

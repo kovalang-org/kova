@@ -67,7 +67,7 @@ class Schedule(unittest.TestCase):
         gate = Gate(self.root, {'development_groups': ['core']}, 'a' * 40)
         gate.tools = {'clang': Path('clang')}
         checks = {}
-        route_checks(gate, 'kova', checks, {'core'})
+        route_checks(gate, 'kova', checks, {'core'}, {})
         with patch.object(gate, 'run') as run, patch('batch.verdicts.core', return_value=[]) as validate:
             run.return_value.errors.return_value = []
             self.assertTrue(checks['core']())

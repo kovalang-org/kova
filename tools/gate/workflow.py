@@ -280,7 +280,7 @@ def keep(folder, out):
         # Keep the formatter builds, case lanes and soundness receipts, value reports and exec traces even on success.
         traces = {lane for lane in verdicts['lanes'] if lane.startswith('native-accept-')}
         from batch import CASE_LANES
-        for lane in set(red) | traces | {*CASE_LANES, 'compiler-package', 'core-lox', 'facts-matrix', 'facts-value', 'hand-probes', 'matrix'}:
+        for lane in set(red) | traces | {*CASE_LANES, 'compiler-package', 'core-lox', 'facts', 'facts-matrix', 'facts-value', 'hand-probes', 'matrix'}:
             if (folder / receipts / lane).is_dir():
                 shutil.copytree(folder / receipts / lane, out / receipts / lane)
         # Keep the shape reports without uploading every temporary build and cache.
