@@ -236,9 +236,21 @@ def import_install(root, dest, sha):
     return binary, runtime(root, prefix)
 
 
+# Later code generators need not reproduce the frozen Zig compiler's output.
+SWITCH_SHA = '2dabda44b17ed670bff1783f3aec3f1e72bf2d24'
+
+
+def require_switch(source, mode):
+    require(source == SWITCH_SHA and mode == 'reference',
+            f'Zig byte comparisons require the reference bootstrap at {SWITCH_SHA}; '
+            'use --bootstrap-only for a development install')
+
+
 def bootstrap(root, out, source, *, mode, compare=False, queue_log=None,
               compiler_mode='development'):
     """Keep all inputs fixed across the system-linked development builds."""
+    if compare:
+        require_switch(source, mode)
     require(mode in ('fast', 'main', 'hosted', 'reference'), f'unknown bootstrap mode: {mode}')
     require(compiler_mode == 'development' or (mode == 'fast' and compiler_mode == 'release'),
             'only fast can request a release compiler')
@@ -500,8 +512,10 @@ def main():
     require(re.fullmatch('[0-9a-f]{9,40}', a.sha), 'give a main commit ID')
     sha = subprocess.check_output(['git', 'rev-parse', '--verify', a.sha + '^{commit}'], cwd=ROOT, text=True).strip()
     run(ROOT, 'git', 'merge-base', '--is-ancestor', sha, 'refs/heads/main')
-    print(sha, 'published ordinary rows; pre-switch exact keys; formatter, compiler and rebuild cmp; main --candidate')
-    print('Manual review required: dispatch removal, four witnesses, direct spellings, skips, semantic differences, defaults.')
+    if not (a.bootstrap_only or a.defaults or a.rows_only):
+        require_switch(sha, 'reference')
+        print(sha, 'published ordinary rows; pre-switch exact keys; formatter, compiler and rebuild cmp; main --candidate')
+        print('Manual review required: dispatch removal, four witnesses, direct spellings, skips, semantic differences, defaults.')
     if a.plan:
         print('No execution. Full run requires --published STORE --before ROWS --out NEW_DIR')
         print('zig build install cases-runner -Doptimize=ReleaseFast; dev seed; formatter vs unpacked Zig;')

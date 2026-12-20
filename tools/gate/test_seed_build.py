@@ -409,6 +409,14 @@ class NativeBuild(unittest.TestCase):
 
 
 class Selection(unittest.TestCase):
+    def test_zig_byte_comparison_is_only_for_the_original_switch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for source, mode in [('a' * 40, 'reference'), (verify_switch.SWITCH_SHA, 'hosted')]:
+                with self.assertRaisesRegex(ValueError, 'Zig byte comparisons'):
+                    verify_switch.bootstrap(root, root / 'out', source, mode=mode, compare=True)
+            self.assertFalse((root / 'out').exists())
+
     def test_install_shell_selects_tools_for_direct_builds(self):
         with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, KOVA_TOOL_LINKER_DIR=''),
               patch('sys.platform', 'linux'), patch('shutil.which', return_value='/usr/bin/ld.lld')):
