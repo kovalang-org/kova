@@ -5,29 +5,6 @@ import std::mem
 import kova_selfhost::checked
 import kova_selfhost::diag
 
-// zig: field_defaults.zig:inDeclaration
-fn (c: mut Engine)->engine_in_declaration(key: EngineDefaultKey, unit: own Unit) Engine {
-    let decl: TypeRow = c.input.types.row(key.decl)
-    let scope: checked::Run<checked::Type> = c.out->add_types(decl.args)
-    let name: checked::Text = c.out->intern(unit.src.name)
-    var child = Engine{
-        src: own unit.src,
-        file: own unit.file,
-        decl: 0,
-        file_name: name,
-        input: mem::replace(mut c.input, BodyInput.new(TypeStore.new(null))),
-        out: mem::replace(mut c.out, checked::Bodies.new()),
-        diags: mem::replace(mut c.diags, diag::DiagnosticList{ .. }),
-        warnings: diag::DiagnosticList{ .. },
-        seal: SealWork.new(),
-        ..
-    }
-    child.ctx.field_scope = scope
-    child->engine_err_expr()
-    child.rows.defaults = mem::replace(mut c.rows.defaults, EngineDefaultState{ .. })
-    return child
-}
-
 fn (c: Engine).engine_default_file(key: EngineDefaultKey) ?u32 {
     let file: ?u32 = c.input.types.row(key.decl).src.declaration_unit()
     if (
@@ -40,30 +17,115 @@ fn (c: Engine).engine_default_file(key: EngineDefaultKey) ?u32 {
     return file
 }
 
-struct EngineDefaultScope {
-    file: FileScope,
-    params: Map<String, checked::Type>,
-    src: SourceRef,
+// At most one declaration file is out of its package slot. Put it back
+// before switching, so a nested default can revisit any earlier file.
+fn (c: mut Engine)->select_default_file(file: ?usize) {
+    let prior: ?usize = c.rows.defaults.active
+    if file == prior {
+        return
+    }
+    if prior != null {
+        c->exchange_default_file(prior)
+    }
+    if file != null {
+        c->exchange_default_file(file)
+    }
+    c.rows.defaults.active = file
 }
 
-struct EngineDefaultSource {
-    unit: Unit,
-    outer: EngineDefaultScope,
-    start: ?u32 = null,
+fn (c: mut Engine)->exchange_default_file(file: usize) {
+    mem::swap(mut c.src, mut c.input.units[file].src)
+    mem::swap(mut c.file, mut c.input.units[file].file)
+    mem::swap(mut c.input.scope, mut c.input.file_scopes[file])
 }
 
+// Indexed queries (including visibility and diagnostics) still see the
+// declaring source while the expression checker has it open.
+fn (c: Engine).declaration_source(file: usize) diag::Source in c {
+    if file == c.rows.defaults.active {
+        return c.src
+    }
+    return c.input.units[file].src
+}
+
+fn (c: Engine).declaration_file(file: usize) ast::File in c {
+    if file == c.rows.defaults.active {
+        return c.file
+    }
+    return c.input.units[file].file
+}
+
+struct EngineDefaultImage {
+    scope: FileScope,
+    src: diag::Source,
+    file: ast::File,
+}
+
+// The type job, checked arena, errors and default ledger stay in the
+// engine. Only walk-local state is suspended, including the audit cursor.
+struct EngineDefaultFrame {
+    active: ?usize = null,
+    image: ?EngineDefaultImage = null,
+    params: Map<String, checked::Type> = Map<String, checked::Type>.new(),
+    origin: SourceRef,
+    exprs: ast::ExprMark = ast::ExprMark{ .. },
+    spellings: usize = 0,
+    body_scratch: bool = false,
+    deferred_args: ?EngineDeferredArgs = null,
+    confirmed: List<EngineGenericUse> = List<EngineGenericUse>.new(),
+    fact_builders: List<EngineFactBuilder> = List<EngineFactBuilder>.new(),
+    capture_uses: Map<u32, checked::Uses> = Map<u32, checked::Uses>.new(),
+    read_scope: ?u32 = null,
+    const_diagnostics: List<diag::DiagnosticList> = List<diag::DiagnosticList>.new(),
+    const_parts: EngineConstParts = EngineConstParts{ outer_at: 0, .. },
+    path_loops: List<EnginePathLoop> = List<EnginePathLoop>.new(),
+    decl: usize = 0,
+    file_name: checked::Text = checked::EMPTY_TEXT,
+    warnings: diag::DiagnosticList = diag::DiagnosticList{ .. },
+    seal: SealWork,
+    builtin_indexes: ?EngineTypeIndexes = null,
+    local_names: ?Declared = null,
+    rows: EngineRows = EngineRows{ .. },
+    ctx: EngineContext = EngineContext{ .. },
+}
+
+fn (c: mut Engine)->exchange_default(frame: mut EngineDefaultFrame) {
+    mem::swap(mut c.input.type_parameters, mut frame.params)
+    mem::swap(mut c.input.source_ref, mut frame.origin)
+    mem::swap(mut c.body_scratch, mut frame.body_scratch)
+    mem::swap(mut c.deferred_args, mut frame.deferred_args)
+    mem::swap(mut c.confirmed, mut frame.confirmed)
+    mem::swap(mut c.fact_builders, mut frame.fact_builders)
+    mem::swap(mut c.capture_uses, mut frame.capture_uses)
+    mem::swap(mut c.read_scope, mut frame.read_scope)
+    mem::swap(mut c.const_diagnostics, mut frame.const_diagnostics)
+    mem::swap(mut c.const_parts, mut frame.const_parts)
+    mem::swap(mut c.path_loops, mut frame.path_loops)
+    mem::swap(mut c.decl, mut frame.decl)
+    mem::swap(mut c.file_name, mut frame.file_name)
+    mem::swap(mut c.warnings, mut frame.warnings)
+    mem::swap(mut c.seal, mut frame.seal)
+    mem::swap(mut c.builtin_indexes, mut frame.builtin_indexes)
+    mem::swap(mut c.local_names, mut frame.local_names)
+    mem::swap(mut c.rows, mut frame.rows)
+    mem::swap(mut c.ctx, mut frame.ctx)
+    mem::swap(mut c.rows.defaults, mut frame.rows.defaults)
+    if frame.image != null {
+        mem::swap(mut c.src, mut frame.image.src)
+        mem::swap(mut c.file, mut frame.image.file)
+        mem::swap(mut c.input.scope, mut frame.image.scope)
+    }
+}
+
+// zig: field_defaults.zig:inDeclaration
 fn (c: mut Engine)->engine_enter_default_scope(
     key: EngineDefaultKey,
-) EngineDefaultSource!BodyError {
-    let src: SourceRef = c.input.types.row(key.decl).src
-    let scope: FileScope
-    let unit: Unit
-    var start: ?u32 = null
+    frame: mut EngineDefaultFrame,
+) !BodyError {
+    let src: SourceRef = frame.origin
+    frame.active = c.rows.defaults.active
     match src {
-        SourceRef.File => {
-            scope = c.input.file_scopes[usize(src.index)].clone()
-            unit = c.input.units[usize(src.index)].clone()
-        }
+        SourceRef.File => c->select_default_file(usize(src.index))
         SourceRef.Std => {
             let prefix: ?Prefix = c.input.types.installed()
             if prefix == null || usize(src.index) >= prefix.std_files().len() {
@@ -73,7 +135,7 @@ fn (c: mut Engine)->engine_enter_default_scope(
             if bound.error != null {
                 return BodyError.PrefixDamage
             }
-            scope = own bound.scope
+            let scope: FileScope = own bound.scope
             let home: StdFile = prefix.std_files().at(usize(src.index))
             var source = diag::Source.init(home.name.clone(), "")
             source.module = home.module.clone()
@@ -87,25 +149,33 @@ fn (c: mut Engine)->engine_enter_default_scope(
             if at.error != null {
                 return BodyError.PrefixDamage
             }
-            start = at
-            unit = Unit{
+            frame.ctx.default_start = at
+            frame.image = EngineDefaultImage{
+                scope: own scope,
                 src: own source,
                 file: ast::File{
                     imports: List<ast::Import>.new(),
                     decls: List<ast::Decl>.new(),
                     ..
                 },
-                ..
             }
+            c->select_default_file(null)
         }
         SourceRef.Object => return c->unported("zig:field_defaults.zig:inDeclaration")
     }
-    let outer = EngineDefaultScope{
-        file: mem::replace(mut c.input.scope, own scope),
-        params: mem::replace(mut c.input.type_parameters, Map<String, checked::Type>.new()),
-        src: mem::replace(mut c.input.source_ref, src),
-    }
-    return EngineDefaultSource{ unit: own unit, outer: own outer, start: start }
+    c->exchange_default(mut frame)
+    frame.exprs = c.file.arena.expr_mark()
+    frame.spellings = c.src.spelling_mark()
+    c.ctx.field_scope = c.out->add_types(c.input.types.row(key.decl).args)
+    c.file_name = c.out->intern(c.src.name)
+    c->engine_err_expr()
+}
+
+fn (c: mut Engine)->engine_leave_declaration(frame: mut EngineDefaultFrame) {
+    c.file.arena->restore_exprs(frame.exprs)
+    c.src->restore_spellings(frame.spellings)
+    c->exchange_default(mut frame)
+    c->select_default_file(frame.active)
 }
 
 fn engine_default_start(objects: []u8, offset: u32) u32!RowError {
@@ -117,19 +187,6 @@ fn engine_default_start(objects: []u8, offset: u32) u32!RowError {
     }
     var e = In{ form: RefForm.Image, .. }
     return try e->word(try object_at(objects, [], expr, row_kind("ast.Expr")))
-}
-
-fn (c: mut Engine)->engine_leave_declaration(child: own Engine, scope: own EngineDefaultScope) {
-    c.input = own child.input
-    c.input.scope = own scope.file
-    c.input.type_parameters = own scope.params
-    c.input.source_ref = scope.src
-    c.out = own child.out
-    c.diags = own child.diags
-    c.rows.defaults = own child.rows.defaults
-    if child.refused != "" {
-        c->unported(child.refused)
-    }
 }
 
 // zig: field_defaults.zig:checkDeclarations
@@ -169,27 +226,24 @@ pub fn (c: mut Engine)->engine_check_declaration(
         c.rows.defaults.values->push(EngineDefaultValue{ owner: owner, default: key, value: value })
         return value
     }
-    let source: EngineDefaultSource = try c->engine_enter_default_scope(key)
-    var child: Engine = c->engine_in_declaration(key, own source.unit)
-    child.ctx.default_start = source.start
-    let spot: ?Spot = child.input.types.spot
-    child.input.types.spot = Spot{ src: child.input.types.row(key.decl).src, at: field.start }
-    child.rows.defaults.checking->push(key)
-    let result: ConstantDefault!BodyError = child->engine_declared_default(field, key)
-    child.rows.defaults.checking->pop()
-    child.input.types.spot = spot
-    if result.error == null {
-        for k in child.rows.types {
-            c.rows.types->push(k)
-        }
-        for k in child.rows.consts {
-            c.rows.consts->push(k)
-        }
+    var frame = EngineDefaultFrame{
+        origin: c.input.types.row(key.decl).src,
+        seal: SealWork.new(),
+        ..
     }
-    c->engine_leave_declaration(own child, own source.outer)
+    try c->engine_enter_default_scope(key, mut frame)
+    let spot: ?Spot = c.input.types.spot
+    c.input.types.spot = Spot{ src: c.input.types.row(key.decl).src, at: field.start }
+    c.rows.defaults.checking->push(key)
+    let result: ConstantDefault!BodyError = c->engine_declared_default(field, key)
+    c.rows.defaults.checking->pop()
+    c.input.types.spot = spot
+    c->engine_leave_declaration(mut frame)
     if result.error != null {
         return result.error
     }
+    c.rows.types->append(own frame.rows.types)
+    c.rows.consts->append(own frame.rows.consts)
     c->set_default_specialize(key, result.specialize)
     c.rows.defaults.values->push(
         EngineDefaultValue{ owner: owner, default: key, value: result.value },
@@ -353,19 +407,17 @@ pub fn (c: mut Engine)->engine_specialized(
     }
     try c->engine_table_type_at(generic)
     let to: checked::Run<checked::Type> = c.out->add_types(c.input.types.row(i).args)
-    let source: EngineDefaultSource = try c->engine_enter_default_scope(key)
-    var child: Engine = c->engine_in_declaration(key, own source.unit)
-    child.ctx.default_start = source.start
+    var frame = EngineDefaultFrame{
+        origin: c.input.types.row(key.decl).src,
+        seal: SealWork.new(),
+        ..
+    }
+    try c->engine_enter_default_scope(key, mut frame)
     // The declaration already checked these types. Only materialize the value.
-    let types = EngineFoldTypes{ from: child.ctx.field_scope, to: to, .. }
+    let types = EngineFoldTypes{ from: c.ctx.field_scope, to: to, .. }
     var needed: ?checked::Type = null
-    let value: checked::ExprId!BodyError = child->engine_fold_default(
-        key,
-        declared,
-        types,
-        mut needed,
-    )
-    c->engine_leave_declaration(own child, own source.outer)
+    let value: checked::ExprId!BodyError = c->engine_fold_default(key, declared, types, mut needed)
+    c->engine_leave_declaration(mut frame)
     if value.error != null {
         return value.error
     }

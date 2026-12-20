@@ -7,7 +7,10 @@ import kova_selfhost::parser
 
 test "a default folds in its declaring file and shares its value until rollback" (io: std::Io) {
     var c: Engine = trial_engine()
-    var src: diag::Source = diag::Source.init("decl.kova", "struct Flags { count: u32 = 2 + 3 }\n")
+    var src: diag::Source = diag::Source.init(
+        "decl.kova",
+        "struct Flags { count: u32 = u32(2) + 3 }\n",
+    )
     let file: ast::File = try parser::parse(mut src, mut c.diags, io)
     let d: ast::Decl = file.decls[0]
     let ref: ?ast::ExprRef
@@ -31,6 +34,7 @@ test "a default folds in its declaring file and shares its value until rollback"
     c.input.units->push(Unit{ src: own src, file: own file, .. })
     c.input.file_scopes->push(FileScope{ is_test_file: true, .. })
     let before: EngineSnapshot = c->snapshot()
+    let parsed: ast::ExprMark = c.input.units[0].file.arena.expr_mark()
     var slot: checked::ExprId = c->engine_err_expr()
     try c->engine_use(owner, field, 0, 0, mut slot)
     let kind: checked::ExprKind = c.out.expr(slot).kind
@@ -42,6 +46,8 @@ test "a default folds in its declaring file and shares its value until rollback"
     try c->engine_use(owner, field, 0, 0, mut second)
     testing::expect(slot == second && c.rows.defaults.values.len() == 1)
     testing::expect(c.src.name == "body.kova" && !c.input.scope.is_test_file)
+    testing::expect(c.input.units[0].src.name == "decl.kova" && c.input.file_scopes[0].is_test_file)
+    testing::expect(c.input.units[0].file.arena.expr_mark() == parsed)
     testing::expect(c.input.types.spot == null && c.rows.defaults.checking.len() == 0)
     try c->rollback(before)
     testing::expect(c.rows.defaults.values.len() == 0)
@@ -255,4 +261,94 @@ test "aggregate constants find a clock under deep record fields" (io: std::Io) {
         _ => panic("expected constant")
     }
     testing::expect(c.diags.items.len() == 1 && c.diags.items[0].message.contains("std::Instant"))
+}
+
+test "nested defaults restore both files after a failing constant read and a trial" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let a = SourceRef.File{ index: 0 }
+    let b = SourceRef.File{ index: 1 }
+    c.input.types->append(TypeRow{ name: "Bag", src: a, .. })
+    var src = diag::Source.init("box.kova", "struct Bag {\n    size: u32 = u32(SIZE) + 1,\n}\n")
+    let file: ast::File = try parser::parse(mut src, mut c.diags, io)
+    let decl: ast::Decl = file.decls[0]
+    let expr: ?ast::ExprRef
+    match decl {
+        ast::Decl.Struct => expr = decl.value.fields[0].default
+        _ => panic("expected struct")
+    }
+    if expr == null {
+        panic("expected default")
+    }
+    let default_id = EngineDefaultKey{ decl: 0, field: 0, expr: ObjectRef{ id: expr.index } }
+    var field = Field{
+        name: "size",
+        start: 17,
+        type: checked::TYPE_U32,
+        default: default_id.expr,
+        ..
+    }
+    let parsed: ast::ExprMark = file.arena.expr_mark()
+    c.input.units->push(Unit{ src: own src, file: own file, .. })
+    c.input.file_scopes->push(FileScope{ is_test_file: true, .. })
+    c.src = diag::Source.init("sizes.kova", "const SIZE: u32 = BASE\nconst BASE: u32 = 4\n")
+    c.input.source_ref = b
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    c.input.consts.values = Constants.of(c.file, c.src, mut c.input)
+    c.input.consts.frozen = 1
+    try c->prepare_constant_rows()
+    c.input.units->push(Unit{ src: own c.src, file: own c.file, .. })
+    c.input.file_scopes->push(FileScope{ source_index: 1, is_test_file: false, .. })
+    c.src = diag::Source.init("caller.kova", "x")
+    c.file = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
+    testing::expect(c.diags.items.len() == 0)
+
+    // Re-enter A through B. Reading SIZE switches to B again, where BASE
+    // points at a missing installed row. The error must unwind both switches.
+    var outer = EngineDefaultFrame{ origin: a, seal: SealWork.new(), .. }
+    var inner = EngineDefaultFrame{ origin: b, seal: SealWork.new(), .. }
+    try c->engine_enter_default_scope(default_id, mut outer)
+    try c->engine_enter_default_scope(default_id, mut inner)
+    c.input.consts.by_name.package->put("BASE", 0)
+    let failure: checked::ExprId!BodyError = c->engine_check_declaration(field, default_id)
+    match failure.error {
+        BodyError.PrefixDamage => {}
+        null, _ => panic("expected a missing constant row")
+    }
+    testing::expect(c.src.name == "sizes.kova" && c.input.scope.source_index == 1)
+    testing::expect(c.file.decls.len() == 2 && c.rows.defaults.active == 1)
+    testing::expect(c.input.units[0].file.arena.expr_mark() == parsed)
+    testing::expect(c.input.types.spot == null && c.rows.defaults.checking.len() == 0)
+
+    // A diagnostic in the trial belongs to A, not the current file B.
+    let before: EngineSnapshot = c->snapshot()
+    field.is_indirect = true
+    try c->engine_check_declaration(field, default_id)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "field-default")
+    testing::expect(c.diags.items[0].file == "box.kova" && c.diags.items[0].line == 2)
+    try c->rollback(before)
+    testing::expect(c.diags.items.len() == 0 && c.rows.defaults.active == 1)
+
+    c->engine_leave_declaration(mut inner)
+    testing::expect(c.src.name == "box.kova" && c.input.scope.is_test_file)
+    testing::expect(
+        c.declaration_file(0).decls.len() == 1 && c.declaration_file(1).decls.len() == 2,
+    )
+
+    // Retry the fold by re-entering A directly.
+    field.is_indirect = false
+    c.input.consts.by_name.package->put("BASE", 2)
+    let value: checked::ExprId = try c->engine_check_declaration(field, default_id)
+    let kind: checked::ExprKind = c.out.expr(value).kind
+    match kind {
+        checked::ExprKind.Int => testing::expect(kind.value.low == 5)
+        _ => panic("expected folded integer")
+    }
+    c->engine_leave_declaration(mut outer)
+    testing::expect(c.rows.defaults.active == null && c.src.name == "caller.kova")
+    testing::expect(c.input.units[0].src.name == "box.kova" && c.input.file_scopes[0].is_test_file)
+    testing::expect(c.input.units[0].file.arena.expr_mark() == parsed)
+    testing::expect(
+        c.input.units[1].src.name == "sizes.kova" && c.input.file_scopes[1].source_index == 1,
+    )
+    testing::expect(c.input.units[1].file.decls.len() == 2 && c.diags.items.len() == 0)
 }
