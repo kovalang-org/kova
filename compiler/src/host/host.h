@@ -49,8 +49,6 @@ int32_t kova_host_errno_code(int32_t which);
 void kova_host_write_stderr(const uint8_t *text, size_t text_len);
 _Noreturn void kova_host_exit(int32_t status);
 
-// Whether this is Linux.
-bool kova_host_linux(void);
 // This process's id.
 int32_t kova_host_pid(void);
 // Holds a lifeline to `parent`: 0, 1 where the tie can't be made, 2 where `parent` is gone.

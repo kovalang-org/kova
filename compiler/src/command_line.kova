@@ -8,10 +8,12 @@ import std::fs
 import std::stderr
 import kova_selfhost::checker
 import kova_selfhost::core
+import kova_selfhost::host
 import kova_selfhost::target
 
 // What a command was asked for. The driver gets these, never the words.
 struct BuildOptions {
+    here: target::Target,
     path: ?String = null,
     dependency: ?String = null,
     package_name: ?String = null,
@@ -152,7 +154,7 @@ fn parse_command_line(command: String, words: []String, io: std::Io) CommandLine
     var doc_words = List<String>.new()
     var catalog: ?checker::StdFiles = null
     let run: bool = command == "run"
-    var opts = BuildOptions{ .. }
+    var opts = BuildOptions{ here: host::running_target(), .. }
     var seen = List<OptionFlag>.new()
     for i, word in words {
         if word == "--" {
@@ -384,24 +386,18 @@ fn parse_command_line(command: String, words: []String, io: std::Io) CommandLine
                 if t == null {
                     if command == "check" {
                         return misuse(
-                            "`${word}` names no target: write `--target=OS-ARCH`, ${target_names(command)}",
+                            "`${word}` names no target: write `--target=OS-ARCH`, ${target_names(command, opts.here)}",
                             io,
                         )
                     }
                     return misuse(
-                        "`${word}` names no target `kova ${command}` makes code for here: write `--target=OS-ARCH`, ${target_names(command)}",
+                        "`${word}` names no target `kova ${command}` makes code for here: write `--target=OS-ARCH`, ${target_names(command, opts.here)}",
                         io,
                     )
                 }
-                if command != "check" && !builds(t) {
-                    let why: String
-                    if t.codegen() {
-                        why = "on this machine"
-                    } else {
-                        why = "yet"
-                    }
+                if command != "check" && !t.codegen() {
                     return misuse(
-                        "`kova ${command}` makes no code for `${value}` ${why}: write `--target=OS-ARCH`, ${target_names(command)}; `kova check ${word}` checks for it",
+                        "`kova ${command}` makes no code for `${value}` yet: write `--target=OS-ARCH`, ${target_names(command, opts.here)}; `kova check ${word}` checks for it",
                         io,
                     )
                 }
@@ -505,7 +501,7 @@ fn (opts: mut BuildOptions)->finish_doc(words: []String, io: std::Io) ?CommandLi
 
 // zig: driver/cli.zig:buildTarget
 fn (opts: BuildOptions).build_target() target::Target {
-    return opts.target ?? COMMAND_HOST.target
+    return opts.target ?? opts.here
 }
 
 // The checks Zig's `main` makes of the options before it reads the package: a program for
@@ -513,19 +509,19 @@ fn (opts: BuildOptions).build_target() target::Target {
 // is made on a machine of its target. Null when they pass; else the command's status.
 fn (opts: mut BuildOptions)->target_status(command: String, io: std::Io) ?u8 {
     let build_for: target::Target = opts.build_target()
-    let foreign: bool = build_for != COMMAND_HOST.target
+    let foreign: bool = build_for != opts.here
     let launch: bool = command == "run" || command == "test"
     let words: ?String = env::get("KOVA_INTERNAL_RUNNER", io)
     let name: String = build_for.name()
     if foreign && launch && words == null {
         if command == "run" {
             stderr::print(
-                "error: `kova run` runs the program on this machine, a `linux-x86_64` one, and a program for `${name}` doesn't run here: build it with `kova build --target=${name}` and run it on a `${name}` machine\n",
+                "error: `kova run` runs the program on this machine, a `${opts.here.name()}` one, and a program for `${name}` doesn't run here: build it with `kova build --target=${name}` and run it on a `${name}` machine\n",
                 io,
             )
         } else {
             stderr::print(
-                "error: `kova test` runs the tests on this machine, a `linux-x86_64` one, and tests for `${name}` don't run here: run `kova test` on a `${name}` machine; `kova check --target=${name}` checks them here\n",
+                "error: `kova test` runs the tests on this machine, a `${opts.here.name()}` one, and tests for `${name}` don't run here: run `kova test` on a `${name}` machine; `kova check --target=${name}` checks them here\n",
                 io,
             )
         }
@@ -535,7 +531,7 @@ fn (opts: mut BuildOptions)->target_status(command: String, io: std::Io) ?u8 {
         return cross_sanitizer(command, build_for, opts.sanitizer, io)
     }
     if launch && words != null {
-        opts.runner = runner_of(build_for, COMMAND_HOST.target, words)
+        opts.runner = runner_of(build_for, opts.here, words)
     }
     return null
 }
@@ -635,18 +631,13 @@ fn distance(word: String, candidate: String) usize {
     return row[want.len()]
 }
 
-// Whether `kova` here makes code for `t`: on x86-64 Linux, the one host this port builds
-// on, every target with a code generator.
-fn builds(t: target::Target) bool {
-    return t.codegen()
-}
-
+// All three installs carry the written inputs for every code generation target.
 // The targets `--target` takes, as a fix lists them: those `kova` here makes code for for
 // `build`, and this machine's own for `run`, which runs what it builds here.
 // zig: driver/cli.zig:of
-fn target_names(command: String) String {
+fn target_names(command: String, here: target::Target) String {
     if command == "run" || command == "test" {
-        return "`linux-x86_64`, this machine's own"
+        return "`${here.name()}`, this machine's own"
     }
     return cli_target_names(command == "build")
 }
@@ -655,7 +646,7 @@ fn target_names(command: String) String {
 fn cli_target_names(only_built: bool) String {
     var text = "one of "
     for t in target::ALL {
-        if !only_built || builds(t) {
+        if !only_built || t.codegen() {
             if text != "one of " {
                 text->append(", ")
             }
@@ -698,12 +689,37 @@ const USAGE: String = r"""
 
     """
 
-// For an x86-64 Linux host, the one this port builds on.
+fn build_usage(here: target::Target) String {
+    var rows = ""
+    for t in target::ALL {
+        if !t.codegen() {
+            continue
+        }
+        let name: String = t.name()
+        rows->append("    ${name}")
+        for _ in name.len()..<21 {
+            rows->append(" ")
+        }
+        if t == here {
+            rows->append("this machine's own: everything\n")
+        } else if t.os == target::Os.Linux {
+            rows->append("programs; with C, needs `clang` and `ld.lld` on the PATH\n")
+        } else {
+            rows->append("programs of pure Kova; with C, build on a Mac\n")
+        }
+    }
+    return (
+        BUILD_USAGE
+        .replace_all("{suffix}", host::shared_suffix(here.os))
+        .replace_all("{targets}\n", rows)
+    )
+}
+
 const BUILD_USAGE: String = r"""
     usage: kova build [flags] [path]
 
     Check, then write what the package, one of its `cmd/` programs, or a standalone
-    file produces: programs, and a C library (`lib<name>.a`, `lib<name>.so`,
+    file produces: programs, and a C library (`lib<name>.a`, `lib<name>.{suffix}`,
     `<name>.h`) for a package whose root module exports C functions. Outputs go
     into kova-out/<mode>/ beside `kova.toml` or the file; stdout lists their paths.
 
@@ -713,9 +729,7 @@ const BUILD_USAGE: String = r"""
       --out-dir=DIR          write outputs directly into DIR, with no mode folder
       --target=OS-ARCH       build for another platform, into kova-out/OS-ARCH/<mode>/.
                              What each needs on this machine:
-        linux-x86_64         this machine's own: everything
-        linux-arm64          programs; with C, needs `clang` and `ld.lld` on the PATH
-        macos-arm64          programs of pure Kova; with C, build on a Mac
+    {targets}
                              A C library or `--sanitize` builds on a machine of its
                              target; `kova check --target=OS-ARCH` checks for any.
       --help, -h             show this usage

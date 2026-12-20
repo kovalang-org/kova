@@ -1,4 +1,6 @@
+import std
 import std::testing
+import kova_selfhost::core
 import kova_selfhost::host
 import kova_selfhost::link
 import kova_selfhost::target
@@ -25,12 +27,12 @@ test "machine selectors match the target and install matrix" {
         testing::expect(written_machine(t, true) == written[i])
         testing::expect(written_machine(t, false) == null)
     }
-    // host/hosted.zig:native_target and driver/route.zig:systemMachine.
+    // Only Linux has an in-memory launcher; macOS uses written images.
     check_routes(x, x, x, [x, link::ARM64_LINUX_MUSL, null, mac, null, null])
     check_routes(a, a, a, [link::X86_64_LINUX_MUSL, a, null, mac, null, null])
     check_routes(link::X86_64_LINUX_MUSL, null, null, written)
     check_routes(link::ARM64_LINUX_MUSL, null, null, written)
-    check_routes(mac, null, mac, written)
+    check_routes(mac, null, null, written)
     for t in target::ALL {
         testing::expect(!host::writes(target::ALL[2], null, t.os))
         testing::expect(!host::writes(target::ALL[4], null, t.os))
@@ -72,4 +74,79 @@ test "runner ignores native commands and splits only Zig runner separators" {
     testing::expect(words[2] == "'a" && words[3] == "b'\r")
     let single: List<String> = runner_of(t, here, "false")
     testing::expect(single.len() == 1 && single[0] == "false")
+}
+
+test "the command host selects defaults, help, runner, sanitizer and installed runtime" (
+    io: std::Io,
+) {
+    let hosts: [3]target::Target = [target::LINUX_X86_64, target::LINUX_ARM64, target::MACOS_ARM64]
+    let rows: [3]String = [
+        "linux-x86_64         ",
+        "linux-arm64          ",
+        "macos-arm64          ",
+    ]
+    let runtimes: [3]String = [
+        "x86_64-linux-gnu/kova-runtime-dev-threads.o",
+        "aarch64-linux-gnu/kova-runtime-dev-threads.o",
+        "aarch64-macos/libkova-runtime-dev-threads.a",
+    ]
+    for i, here in hosts {
+        var opts = BuildOptions{ here: here, .. }
+        testing::expect(opts.build_target() == here)
+        let machine: link::Machine = command_host(here)
+        testing::expect(machine.target == here)
+        testing::expect((machine.libc == target::Libc.System) == (i == 2))
+        testing::expect((machine.libc == target::Libc.Gnu) == (i != 2))
+        let usage: String = build_usage(here)
+        testing::expect(usage.contains("lib<name>.dylib") == (i == 2))
+        testing::expect(usage.contains("lib<name>.so") == (i != 2))
+        for command in ["run", "test"] {
+            testing::expect(target_names(command, here) == "`${here.name()}`, this machine's own")
+        }
+        let runtime: String = host::system_runtime(
+            here,
+            host::Runtime.Dev,
+            host::IoBackend.Threads,
+            host::Variant.Program,
+        )
+        testing::expect(runtime == "kova-runtime/${runtimes[i]}")
+        let settings: NativeSettings = try command_native_settings(
+            opts.build_target(),
+            false,
+            core::Sanitizer.Address,
+            true,
+            io,
+        )
+        testing::expect(settings.build_for == here && settings.plan.system_link)
+        testing::expect(chooses(settings.build_for) == (i != 2))
+        for j, t in hosts {
+            opts.target = t
+            testing::expect(opts.build_target() == t)
+            testing::expect((runner_of(t, here, "run").len() == 0) == (i == j))
+            testing::expect(usage.contains("${rows[j]}this machine's own: everything") == (i == j))
+            testing::expect(usage.contains("${rows[j]}programs; with C") == (i != j && j != 2))
+            testing::expect(usage.contains("${rows[j]}programs of pure Kova") == (i != j && j == 2))
+        }
+    }
+}
+
+test "replay names only foreign targets" (io: std::Io) {
+    let hosts: [3]target::Target = [target::LINUX_X86_64, target::LINUX_ARM64, target::MACOS_ARM64]
+    for here in hosts {
+        for t in hosts {
+            let replay = TestReplay{
+                exe: "kova",
+                dir: "/pkg",
+                release: false,
+                here: here,
+                build_for: t,
+                run: TestRun{ .. },
+                lead: "",
+                ..
+            }
+            var text = ""
+            try replay.write(mut text, "a.test.kova", "example", null, false, io)
+            testing::expect(text.contains(" --target=${t.name()} ") == (here != t))
+        }
+    }
 }

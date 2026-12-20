@@ -428,14 +428,6 @@ _Noreturn void kova_host_exit(int32_t status) {
     _exit(status);
 }
 
-bool kova_host_linux(void) {
-#ifdef __linux__
-    return true;
-#else
-    return false;
-#endif
-}
-
 int32_t kova_host_pid(void) {
     return (int32_t)getpid();
 }
