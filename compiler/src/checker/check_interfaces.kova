@@ -2428,17 +2428,26 @@ fn (d: mut Declared)->interface_named(
         )
         return none
     }
-    let i: ?u32 = try d.lookup(types.installed(), file, p.text)
     if p.segments > 1 {
-        let sep: ?usize = p.text.index_of("::")
-        let m: ?u32 = d.files[usize(file)].lookup(d.modules, p.text[..<(sep ?? 0)])
-        if i == null || m == null || !d.files[usize(file)].imported(m) {
-            return InterfaceName{
-                gap: unported("zig:written_types.zig:moduleType", src, p.start),
-                ..
+        var c: Engine = types->take_signature_reader(src, file, d, mut diags)
+        let found: ?checked::Type!BodyError = c->engine_module_type(
+            p.start,
+            p.text,
+            EngineNameDiagnostics.All,
+        )
+        types.* = own c.input.types
+        diags.* = own c.diags
+        if found.error != null {
+            match found.error {
+                BodyError.PrefixDamage => return RowError.Malformed
+                _ => return InterfaceName{ gap: unported(own c.refused, src, p.start), .. }
             }
         }
+        if found == checked::ERR {
+            return none
+        }
     }
+    let i: ?u32 = try d.lookup(types.installed(), file, p.text)
     if i == null {
         var near = Nearest.of(p.text)
         types->demand_all()
@@ -2487,28 +2496,31 @@ fn (d: mut Declared)->interface_named(
     }
     let alias: bool = types.row(i).alias != null && (try d.aliases_interface(i, units, mut types))
     let info: TypeRow = types.row(i)
-    let unit: ?u32
-    match info.src {
-        SourceRef.File => unit = info.src.index
-        _ => unit = null
-    }
-    if unit != null {
-        let home: diag::Source = units[usize(unit)].src
-        if !alias && info.iface == null {
-            diags->add(
-                src,
-                p.start,
-                "not-an-interface",
-                "`${p.text}` is ${info.declaration_kind()}, at ${home.name}:${info.line}, and ${what} names an interface",
-                NOT_INTERFACE_FIX,
-            )
-            return none
+    let unit: ?u32 = info.src.declaration_unit()
+    if !alias && info.iface == null {
+        let home: String
+        if unit != null {
+            home = units[usize(unit)].src.name.clone()
+        } else {
+            let installed: ?StdFile = types.slot_source(info.src)
+            if installed == null {
+                return RowError.Malformed
+            }
+            home = installed.name.clone()
         }
-        if info.in_test_file && !is_test_file(src.name) {
-            d.modules.test_only_type(src, p.start, info, unit, mut diags)
-        }
+        diags->add(
+            src,
+            p.start,
+            "not-an-interface",
+            "`${p.text}` is ${info.declaration_kind()}, at ${home}:${info.line}, and ${what} names an interface",
+            NOT_INTERFACE_FIX,
+        )
+        return none
     }
-    if (alias || info.iface != null) && !d.modules.sees_type(src, info, types.installed_files()) {
+    if unit != null && info.in_test_file && !is_test_file(src.name) {
+        d.modules.test_only_type(src, p.start, info, unit, mut diags)
+    }
+    if !d.modules.sees_type(src, info, types.installed_files()) {
         d.private_type_error(src, p.start, i, mut types, mut diags)
     }
     let k: u32
@@ -2538,9 +2550,6 @@ fn (d: mut Declared)->interface_named(
         }
     } else {
         k = i
-    }
-    if types.row(k).iface == null {
-        return InterfaceName{ gap: unported("zig:written_types.zig:moduleType", src, p.start), .. }
     }
     return InterfaceName{ target: Target.Iface{ index: k }, .. }
 }
