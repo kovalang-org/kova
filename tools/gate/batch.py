@@ -1854,9 +1854,13 @@ UNIT_TEST_FILES = (
     'src/image/vectors.test.kova',
     'src/image/wire.test.kova',
     'src/link/load.test.kova',
+    'src/package/package.test.kova',
     'src/parser/format.test.kova',
     'src/store/blake3.test.kova',
+    'src/store/blobs.test.kova',
     'src/store/body.test.kova',
+    'src/store/body_hash.test.kova',
+    'src/store/package.test.kova',
 )
 
 

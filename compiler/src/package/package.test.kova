@@ -1,6 +1,7 @@
 import std
 import std::fs
 import std::testing
+import std::time
 import kova_selfhost::diag
 
 fn of(name: String, dep: bool, needs: []String, libs: []String, at: u32) Package {
@@ -202,9 +203,95 @@ fn hashes(root: String, io: std::Io) !std::IoError {
     testing::expect(with_c != null && with_c != bare)
     testing::expect(try fs::stat("${root}/other", io) == null)
     testing::expect(try tree_hash(root, false, io) == with_c)
-    // A module's fixture directory is left out; a file of that name is not.
+    for p in ["c.h", "vendor/x/crc.c", "vendor/crc.h", "top.c"] {
+        testing::expect(try fs::stat("${root}/${p}", io) != null)
+    }
+    // Only module fixture directories are excluded, not files or C directories.
     try write("${root}/src/testdata/fixture.kova", "x", io)
+    try write("${root}/src/nested/testdata/fixture.h", "x", io)
     testing::expect(try tree_hash(root, true, io) == with_c)
-    try write("${root}/src/nested/testdata", "x", io)
-    testing::expect(try tree_hash(root, false, io) != with_c)
+    for dir in ["src/testdata", "src/nested/testdata"] {
+        testing::expect(try fs::stat("${root}/${dir}", io) == null)
+    }
+    var previous: ?String = own with_c
+    for p in ["src/nested/testdata", "src/testdata_extra/input.kova", "vendor/testdata/crc.h"] {
+        try write("${root}/${p}", p, io)
+        let next: ?String = try tree_hash(root, false, io)
+        testing::expect(next != null && next != previous)
+        previous = own next
+    }
+}
+
+test "dependency sweep counts nested files and skips a pinned package" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    let now: std::Timestamp = time::now(io)
+    var entries = List<String>.new()
+    for digit in ["0", "1", "2"] {
+        let name = "b3-${digit.repeat(64)}-${digit.repeat(16)}"
+        try write("${root}/${name}/src/file", "abcd", io)
+        entries->push(own name)
+    }
+    let oldest = "${root}/${entries[0]}"
+    let middle = "${root}/${entries[1]}"
+    let newest = "${root}/${entries[2]}"
+    var pins = Pins.new()
+    pins->keep(try dir.open_lock(entries[0], fs::LockMode.Shared, io), oldest, io)
+    try fs::set_mtime(oldest, now - 120s, io)
+    try fs::set_mtime(middle, now - 60s, io)
+    try sweep_packages(root, 8, io)
+    testing::expect(try fs::stat(oldest, io) != null)
+    testing::expect(try fs::stat(middle, io) == null)
+    testing::expect(try fs::stat(newest, io) != null)
+    (own pins).finish(io)
+    try sweep_packages(root, 4, io)
+    testing::expect(try fs::stat(oldest, io) == null)
+    testing::expect(try fs::stat(newest, io) != null)
+
+    // A fetch must release its own pin before trimming, even with room to spare.
+    var fetched = Pins{ trim: root.clone(), .. }
+    fetched->keep(try dir.open_lock(entries[2], fs::LockMode.Shared, io), newest, io)
+    try fs::set_mtime(newest, now - 8 * 86400s, io)
+    (own fetched).finish(io)
+    testing::expect(try fs::stat(newest, io) == null)
+    try fs::remove_tree(root, io)
+}
+
+test "a stale fetch is reaped only after its lock is released" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    let live = "${FETCH_PREFIX}live"
+    testing::expect(!live.starts_with("tmp-"))
+    for name in ["fetch-stale", "b3-cached", "tmp-legacy"] {
+        try fs::mkdir("${root}/${name}/src", io)
+    }
+    hold try create_locked_fetch(dir, root, live, io) {
+        try fs::mkdir("${root}/${live}/src", io)
+        testing::expect(
+            create_locked_fetch(dir, root, live, io).error == std::IoError.AlreadyExists,
+        )
+        try fs::set_mtime("${root}/${live}", time::now(io) - 7200s, io)
+        try sweep_stale(dir, root, io)
+        testing::expect(try fs::stat("${root}/${live}/src", io) != null)
+        testing::expect(try fs::stat("${root}/fetch-stale", io) == null)
+    }
+    try sweep_stale(dir, root, io)
+    testing::expect(try fs::stat("${root}/${live}", io) == null)
+    testing::expect(try fs::stat("${root}/tmp-legacy/src", io) != null)
+    testing::expect(try fs::stat("${root}/b3-cached/src", io) != null)
+    try fs::remove_tree(root, io)
+}
+
+test "the cache lock protects a new directory until the fetch can lock it" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    let starting = "${root}/${FETCH_PREFIX}starting"
+    hold try dir.open_lock(".", fs::LockMode.Shared, io) {
+        try fs::mkdir(starting, io)
+        try sweep_stale(dir, root, io)
+        testing::expect(try fs::stat(starting, io) != null)
+    }
+    try sweep_stale(dir, root, io)
+    testing::expect(try fs::stat(starting, io) == null)
+    try fs::remove_tree(root, io)
 }

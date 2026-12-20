@@ -54,6 +54,11 @@ fn (p: Package).publish_fragment(
     testing::expect((own w).finish(heads, mut db, io))
 }
 
+fn (records: Records).expect_record(key: Key, expected: []u8) {
+    let actual: ?[]u8 = records.get(key)
+    testing::expect(actual != null && actual == expected)
+}
+
 fn test_snapshot(root: String, io: std::Io) !std::IoError {
     let heads: Blobs = require(Blobs.open(root, BIG_BUDGET, io))
     let path = "${root}/bodies"
@@ -93,12 +98,17 @@ fn test_snapshot(root: String, io: std::Io) !std::IoError {
     var patch: Writer = snapshot.patch(db, io)
     patch->add(mut db, RecordKind.Summary, edit, "edited", io)
     testing::expect((own patch).finish(heads, mut db, io))
-    testing::expect(db->stats(io).written - before.written == 1)
+    let after: BodyStats = db->stats(io)
+    testing::expect(after.written - before.written == 1)
+    testing::expect(after.bytes_written - before.bytes_written < 256)
     let updated: Snapshot = require(p.open(heads, mut db, a, io))
     let summaries: Records = updated.load(mut db, RecordKind.Summary, io)
     let summary: ?[]u8 = summaries.get(edit)
     testing::expect(summary != null && summary == "edited".bytes())
-    testing::expect(updated.load(mut db, RecordKind.Fragment, io).len() == 2)
+    let fragments: Records = updated.load(mut db, RecordKind.Fragment, io)
+    testing::expect(fragments.len() == 2 && fragments.get(edit) == null)
+    fragments.expect_record(first, full)
+    fragments.expect_record(second, wire)
 
     // An edited root inherits exactly the unchanged fragment blocks without
     // re-publishing them. The edited record uses its independent exact key.
@@ -122,6 +132,7 @@ fn test_snapshot(root: String, io: std::Io) !std::IoError {
     testing::expect((own next).finish(heads, mut db, io))
     testing::expect(p.open(heads, mut db, a, io) == null)
     testing::expect(p.open(heads, mut db, b, io) != null)
+    testing::expect(require(p.open(heads, mut db, null, io)).root() == third)
 }
 
 fn test_parts(root: String, io: std::Io) !std::IoError {
@@ -154,6 +165,11 @@ fn test_parts(root: String, io: std::Io) !std::IoError {
         var reader = HeadReader{ .. }
         testing::expect(reader->world(head[0..<i]) == null)
     }
+    // A different dictionary cannot authorize the original manifest parts.
+    head[32] ^= 1
+    testing::expect(heads.put(p.head, head, null, io))
+    testing::expect(p.open(heads, mut db, root_a, io) == null)
+    head[32] ^= 1
     let small: [4]u8 = u32.to_little_endian(u32(MAX_VALUE))
     for i, b in small {
         head[64 + i] = b
@@ -214,11 +230,18 @@ fn test_refusals(root: String, io: std::Io) !std::IoError {
     testing::expect(db->stats(io).written == 4)
     cold->add(mut db, RecordKind.Summary, second, "two", io)
     cold->add(mut db, RecordKind.Fragment, first, "fragment", io)
+    db->stage(fixture_key(8), "another", io)
     testing::expect((own cold).finish(heads, mut db, io))
+    db->expect_hit(fixture_key(8), "another", io)
     db->expect_hit(b, "span entry", io)
     let snap: Snapshot = require(p.open(heads, mut db, a, io))
     let index: Records = snap.load(mut db, RecordKind.Summary, io)
     testing::expect(index.len() == 2)
+    index.expect_record(first, "summary")
+    index.expect_record(second, "two")
+    let fragments: Records = snap.load(mut db, RecordKind.Fragment, io)
+    fragments.expect_record(first, "fragment")
+    testing::expect(fragments.get(second) == null)
 
     var failed: Writer = require(p.begin(mut db, b, "dictionary", io))
     failed->add(mut db, RecordKind.Summary, first, "nobody can see this", io)
@@ -277,7 +300,7 @@ fn test_patch_window(root: String, io: std::Io) !std::IoError {
     testing::expect(original != null && original == "base".bytes())
     testing::expect(index.len() == MAX_BLOCKS + 1)
     testing::expect(index.get(fixture_key(10)) == null)
-    testing::expect(index.get(fixture_key(11)) != null)
+    index.expect_record(fixture_key(11), "edit")
     testing::expect(db->stats(io).written == u64(MAX_BLOCKS + 2))
 }
 
@@ -336,4 +359,69 @@ test "package directory uses the full store digest but a manifest part uses the 
         hex::encode(p.world_key(h, h.manifest_part(0, 401)))
         == "b563f1cc791edf342b5cf4e9cb2da8b800000000000000000000000000000000",
     )
+}
+
+test "package blocks reject oversized lengths, incomplete framing and trailing bytes" {
+    var invalid = Records{ bytes: List<u8>.filled(RECORD_FRAMING, 255), .. }
+    testing::expect(!invalid->index_block(0, RECORD_FRAMING, 1))
+    testing::expect(!invalid->index_block(0, RECORD_FRAMING - 1, 1))
+    testing::expect(!invalid->index_block(0, RECORD_FRAMING, 0))
+}
+
+fn (p: Package).publish_summary(heads: Blobs, path: String, root: Key, key: Key, io: std::Io) bool {
+    var db = Bodies.open(path, BIG_BUDGET, io)
+    let current: ?Snapshot = p.open(heads, mut db, root, io)
+    let writer: Writer
+    if current == null {
+        writer = require(p.begin(mut db, root, root, io))
+    } else {
+        writer = current.patch(db, io)
+    }
+    var w: Writer = own writer
+    w->add(mut db, RecordKind.Summary, key, key, io)
+    return (own w).finish(heads, mut db, io)
+}
+
+test "concurrent package patches and a new world keep every published summary" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let heads: Blobs = require(Blobs.open(root, BIG_BUDGET, io))
+    let path = "${root}/bodies"
+    try fs::mkdir(path, io)
+    let p: Package = fixture_package(fixture_key(0), fixture_key(7), Form.Check)
+    let a: Key = fixture_key(1)
+    let b: Key = fixture_key(2)
+    let first: Key = fixture_key(3)
+    let second: Key = fixture_key(4)
+    testing::expect(p.publish_summary(heads, path, a, a, io))
+    let a1: bool
+    let a2: bool
+    let b1: bool
+    let b2: bool
+    taskgroup (io) {
+        a1 = spawn p.publish_summary(heads, path, a, first, io)
+        a2 = spawn p.publish_summary(heads, path, a, second, io)
+        b1 = spawn p.publish_summary(heads, path, b, first, io)
+        b2 = spawn p.publish_summary(heads, path, b, second, io)
+    }
+    // Bounded waits may refuse a publisher. Only a successful finish promises a hit.
+    let published: [2][2]bool = [[a1, a2], [b1, b2]]
+    var db = Bodies.open(path, BIG_BUDGET, io)
+    for i, world in [a, b] {
+        let snapshot: ?Snapshot = p.open(heads, mut db, world, io)
+        if snapshot == null {
+            testing::expect(i == 1 && !b1 && !b2)
+            continue
+        }
+        testing::expect(snapshot.manifest() == world)
+        let summaries: Records = snapshot.load(mut db, RecordKind.Summary, io)
+        if i == 0 {
+            summaries.expect_record(a, a)
+        }
+        for j, key in [first, second] {
+            if published[i][j] {
+                summaries.expect_record(key, key)
+            }
+        }
+    }
+    try fs::remove_tree(root, io)
 }
