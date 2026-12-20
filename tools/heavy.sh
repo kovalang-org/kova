@@ -13,8 +13,8 @@
 #                 (3 FIFO tokens shared with the legacy corpus class; up to 3 case workers per token)
 #   build         optimised kova builds (1 FIFO token, separate from cases)
 #                 A cold Zig ReleaseFast compiler alone peaks at 9 GiB of the 20 GiB soft limit.
-#   candidate     development builds of the compiler and its drivers (5 tokens, FIFO by default)
-#                 KOVA_LANDING=1 gets priority; any earlier candidate yields at most once.
+#   candidate     development builds of the compiler and its drivers (5 tokens, up to 10 with headroom)
+#                 FIFO unless KOVA_LANDING=1 gets priority; any earlier candidate yields at most once.
 #                 Budget for the linker too: a driver build alone can reach 1.8 GiB.
 #   test          Debug builds, unit tests and scoped runs (unlimited unless held by --hold-tests)
 #   measure       short benchmark timing on CPU 5 alongside cases/build/candidate (1 token, 10 min wall cap)
@@ -40,10 +40,11 @@ usage() {
 }
 
 class=${1-}
+candidate_base=5
 case $class in
     cases|corpus) class=cases; limit=3 ;;
     build) limit=1 ;;
-    candidate) limit=5 ;;
+    candidate) limit=10 ;;
     measure|measure-quiet) limit=1 ;;
     test|status) ;;
     *) usage ;;
@@ -95,12 +96,29 @@ drain_timeout() {
     exit 124
 }
 
+# A burst can fill even the first five slots before any RSS is visible.
+# Budget 2 GiB per driver (1.8 GiB peak), including the incoming one, on
+# top of current usage. Leave 2 GiB both on the host and below MemoryMax.
+# Missing readings leave only the ordinary five slots available.
+candidate_headroom() {
+    local fs=
+    local slice=$fs/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/kova.slice/kova-heavy.slice
+    LC_ALL=C awk -v gib="$((2 * ($1 + 1)))" '
+        NR == 1 && $1 ~ /^[0-9]+[.][0-9]+$/ { cpu = $1 < 12 }
+        $1 == "MemAvailable:" { memory = $2 > gib * 1024 * 1024 }
+        $1 == "full" && $2 ~ /^avg10=[0-9]+[.][0-9]+$/ { psi = substr($2, 7) + 0 < 5 }
+        FILENAME ~ /memory[.]max$/ && $1 ~ /^[0-9]+$/ { cap = $1 }
+        FILENAME ~ /memory[.]current$/ && $1 ~ /^[0-9]+$/ { slice = $1 + gib * 1024^3 < cap }
+        END { exit !(cpu && memory && psi && slice) }
+    ' "$fs/proc/loadavg" "$fs/proc/meminfo" "$fs/proc/pressure/memory" "$slice/memory.max" "$slice/memory.current"
+}
+
 # The short-lived queue mutex (fd 9) serializes ticket allocation and admission.
 # A waiter holds its own ticket flock (fd 8). A holder hands it to a watcher.
 # The next scan reaps any ticket whose flock is gone.
 queue() {
     local mine= warned= listing= file ticket kind pid state last held blocked yielded
-    local uptime deadline remaining priority=0 barrier marker
+    local uptime deadline remaining priority=0 barrier marker candidates reserved
     if [[ $class == candidate && ${KOVA_LANDING-} == 1 ]]; then priority=1; fi
     local LC_ALL=C ticket_kind=$class
     local -a overtake
@@ -126,7 +144,7 @@ queue() {
         else
             flock 9
         fi
-        last=0 held=0 blocked=0 yielded=0 barrier=0 overtake=()
+        last=0 held=0 blocked=0 yielded=0 barrier=0 overtake=() candidates=0 reserved=0
         if [[ $class == measure && -n $mine && -s $dir/$mine.$ticket_kind.$$.waiting ]]; then
             yielded=1
         fi
@@ -144,10 +162,17 @@ queue() {
                 measure-shared) kind=measure ;;
             esac
             last=$ticket
+            # Drain extra slots for a pending optimized build. A legacy
+            # four-worker pool also keeps the original five-slot budget.
             if [[ $class == status ]]; then
                 listing+="$state $kind pid=$pid"$'\n'
+            elif [[ $class == candidate && $kind == build ]]; then
+                reserved=1
+            elif [[ $class == build && $kind == candidate && $state == holding ]]; then
+                candidates=$((candidates + 1))
             elif [[ $state == holding && $kind == "$class" ]]; then
                 if [[ $kind == candidate && -s $file ]]; then
+                    reserved=1
                     held=$((held + 4))
                 else
                     held=$((held + 1))
@@ -196,7 +221,12 @@ queue() {
             printf '%s' "$listing"
             exit 0
         fi
-        if (( held >= limit )); then blocked=1; fi
+        # Every extra holder is an ordinary empty ticket. Older callers
+        # count it too and cannot admit anything until below five again.
+        if (( held >= limit || candidates > candidate_base )); then blocked=1; fi
+        if [[ $class == candidate ]] && (( !blocked && held >= candidate_base )); then
+            if (( reserved )) || ! candidate_headroom "$((held + 1))"; then blocked=1; fi
+        fi
         if (( hold_tests && !blocked )); then
             read -r uptime _ </proc/uptime
             (( ${uptime%.*} < deadline )) || drain_timeout

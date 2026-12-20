@@ -111,6 +111,90 @@ def check(root, children):
     assert nested.wait(timeout=10) == 0
     assert not status()
 
+    # Use real tickets and deterministic /proc readings without a live override.
+    probe_gate = root / 'pressure.sh'
+    script = HEAVY.read_text()
+    probe_gate.write_text(script.replace('local fs=\n', 'local fs=.\n'))
+    probe_gate.chmod(0o700)
+    procfs = root / 'proc'
+    (procfs / 'pressure').mkdir(parents=True)
+
+    uid = os.getuid()
+    usage = root / f'sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/kova.slice/kova-heavy.slice'
+    usage.mkdir(parents=True)
+
+    def readings(gib=24, load='6.00', stalls='1.80', used=1, cap=24):
+        (usage / 'memory.max').write_text(f'{cap * 1024**3}\n')
+        (usage / 'memory.current').write_text(f'{used * 1024**3}\n')
+        (procfs / 'meminfo').write_text(f'MemTotal: 32000000 kB\nMemAvailable: {gib * 1024**2} kB\n')
+        (procfs / 'loadavg').write_text(f'{load} 2.50 3.00 1/123 456\n')
+        (procfs / 'pressure/memory').write_text(f'some avg10=10.00\nfull avg10={stalls} avg60=1.00\n')
+
+    previous = env.get('KOVA_HEAVY_PREVIOUS', HEAVY)
+    readings()
+    if previous != HEAVY and '|receipts|' in Path(previous).read_text():
+        # Even with headroom and no build, a legacy pool leaves just one slot.
+        legacy = start('receipts', 'exec sleep 30', gate=previous)
+        see('holding', 'candidate', legacy)
+        single = start('candidate', 'exec sleep 30', gate=probe_gate)
+        see('holding', 'candidate', single)
+        blocked = start('candidate', 'true', gate=probe_gate)
+        see('waiting', 'candidate', blocked)
+        stop(legacy)
+        assert blocked.wait(timeout=10) == 0
+        stop(single)
+        eventually(lambda: not status())
+    base = [start('candidate', 'exec sleep 30', gate=previous) for _ in range(5)]
+    for proc in base:
+        see('holding', 'candidate', proc)
+    for pressure in (dict(gib=14), dict(used=10), dict(load='12.00'), dict(stalls='5.00')):
+        readings(**pressure)
+        blocked = start('candidate', 'true', gate=probe_gate)
+        see('waiting', 'candidate', blocked)
+        stop(blocked)
+    readings(gib=16)
+    extra = start('candidate', 'exec sleep 30', gate=probe_gate)
+    see('holding', 'candidate', extra)
+    # The next caller must budget for the sixth even before its RSS grows.
+    seventh = start('candidate', 'exec sleep 30', gate=probe_gate)
+    see('waiting', 'candidate', seventh)
+    readings()
+    see('holding', 'candidate', seventh)
+    burst = [extra, seventh] + [start('candidate', 'exec sleep 30', gate=probe_gate) for _ in range(3)]
+    for proc in burst:
+        see('holding', 'candidate', proc)
+    # Even if both host and slice could fit an eleventh, the ceiling wins.
+    readings(gib=28, cap=28)
+    eleventh = start('candidate', 'true', gate=probe_gate)
+    see('waiting', 'candidate', eleventh)
+    stop(eleventh)
+    if previous != HEAVY:
+        # Old callers must see the extra holders, even after the original
+        # five have left, and resume once fewer than five remain.
+        for proc in base:
+            stop(proc)
+        old = start('candidate', 'exec sleep 30', gate=previous)
+        see('waiting', 'candidate', old)
+        stop(burst.pop())
+        see('holding', 'candidate', old)
+        base = [old, *burst]
+        burst = [start('candidate', 'exec sleep 30', gate=probe_gate)]
+        see('holding', 'candidate', burst[0])
+    for proc in burst[1:]:
+        stop(proc)
+    build = start('build', 'exec sleep 30')
+    see('waiting', 'build', build)
+    # Six candidates: room for another, except that the build needs to drain.
+    blocked = start('candidate', 'true', gate=probe_gate)
+    see('waiting', 'candidate', blocked)
+    stop(blocked)
+    stop(burst[0])
+    see('holding', 'build', build)
+    for proc in [build, *base]:
+        stop(proc)
+    eventually(lambda: not status())
+    print('candidate headroom respects pressure, outstanding allocations, ceiling and build drain: OK')
+
     running = start('measure', WAIT, 'drain-measure')
     see('holding', 'measure', running)
     # An older caller and a new one must share the same queue.
@@ -129,7 +213,7 @@ def check(root, children):
     candidates = [start('candidate', check_slice + '\n' + WAIT, 'drain-candidates') for _ in range(5)]
     for proc in candidates:
         see('holding', 'candidate', proc)
-    sixth = start('candidate', WAIT, 'drain-sixth')
+    sixth = start('candidate', WAIT, 'drain-sixth', gate=probe_gate)
     see('waiting', 'candidate', sixth)
     (root / 'drain-candidates').touch()
     for proc in candidates:
@@ -169,7 +253,6 @@ def check(root, children):
     # Set KOVA_HEAVY_PREVIOUS to an older heavy.sh to exercise both versions
     # on one queue. It renames a waiter unchanged and charges any nonempty
     # candidate holder four slots. Check that wire format on every run.
-    previous = env.get('KOVA_HEAVY_PREVIOUS', HEAVY)
     ordinary = start('candidate', WAIT, 'finish-ordinary', gate=previous)
     see('waiting', 'candidate', ordinary)
     env['KOVA_LANDING'] = '1'
@@ -215,14 +298,6 @@ def check(root, children):
     assert later.wait(timeout=10) == 0
     eventually(lambda: sum(line.startswith('holding candidate ') for line in status()) == 1)
     assert not list((root / 'queue').glob('mark-*'))
-    if previous != HEAVY:
-        # One ordinary holder plus a legacy pool exhausts all five slots.
-        legacy = start('receipts', 'exec sleep 30', gate=previous)
-        see('holding', 'candidate', legacy)
-        blocked = start('candidate', 'true')
-        see('waiting', 'candidate', blocked)
-        stop(legacy)
-        assert blocked.wait(timeout=10) == 0
     earlier = start('measure', MARK, 'earlier-measure')
     see('waiting', 'measure', earlier)
     another = start('measure', MARK, 'another-measure')
