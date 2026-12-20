@@ -187,3 +187,117 @@ test "a failed scan cannot lend its layout to the next image's slot" {
         t->layout(next, mut log, ty, checked::Mode.WritePlaceLeaf) == Layout.Address{ stored: ty },
     )
 }
+
+test "a bound variant field replays only its prefix in first-read order" {
+    var m: checked::Module = callable_image()
+    let a: checked::Type = add_callable_array(mut m, checked::TYPE_U32)
+    let b: checked::Type = add_callable_array(mut m, checked::TYPE_U8)
+    let fields: checked::Run<checked::Field> = m->add_fields([
+        checked::Field{ name: checked::EMPTY_TEXT, type: b, .. },
+        checked::Field{ name: checked::EMPTY_TEXT, type: a.optional(), .. },
+        checked::Field{ name: checked::EMPTY_TEXT, type: b, .. },
+    ])
+    let other: checked::Run<checked::Field> = m->add_fields([
+        checked::Field{ name: checked::EMPTY_TEXT, type: a, .. },
+        checked::Field{ name: checked::EMPTY_TEXT, type: b, .. },
+    ])
+    let arms: checked::Run<checked::Variant> = m->add_variants([
+        checked::Variant{ name: checked::EMPTY_TEXT, fields: fields },
+        checked::Variant{ name: checked::EMPTY_TEXT, fields: other },
+    ])
+    let ty: checked::Type = checked::Type.of_named(2)
+    m->add_type(
+        checked::TypeDecl{
+            name: checked::EMPTY_TEXT,
+            fields: checked::Run<checked::Field>{ .. },
+            variants: arms,
+            ..
+        },
+    )
+    var p = Plan.new()
+    p->realize_extents(m)
+    m->observe_image()
+    var log = checked::ReadBatch.new()
+    log->begin_reads(m, 0, checked::ImagePhase.Lower)
+    testing::expect(try p.member_offset(m, mut log, ty, 0, 1) == 4)
+    log->begin_recipe(m, ty, null)
+    testing::expect(try p.member_offset(m, mut log, ty, 1, 1) == 8)
+    testing::expect(try p.member_offset(m, mut log, ty, 0, 1) == 4)
+    log->end_reads(m)
+    testing::expect(try p.member_offset(m, mut log, ty, 0, 0) == 0)
+    log->end_reads(m)
+    let reads: checked::ImageReads = m.take_reads()
+    let rows: []checked::ImageRead = reads.scopes[0].rows
+    testing::expect(rows.len() == 3)
+    testing::expect(rows[0].index == 2 && rows[0].count == 5)
+    testing::expect(rows[1].index == 1 && rows[1].count == 2)
+    testing::expect(rows[2].index == 0 && rows[2].count == 2)
+    let recipe: []checked::ImageRead = reads.scopes[1].rows
+    testing::expect(recipe.len() == 3)
+    testing::expect(recipe[0].index == 2 && recipe[0].count == 6)
+    testing::expect(recipe[1].index == 0 && recipe[1].count == 3)
+    testing::expect(recipe[2].index == 1 && recipe[2].count == 2)
+}
+
+// Core receives concrete field runs for each substitution of Pair<T>.
+fn add_pair_instance(m: mut checked::Module, item: checked::Type) checked::Type {
+    let ty = checked::Type.of_named(u32(m.type_rows().len()))
+    let name: checked::Text = m->intern("Pair")
+    let fields: checked::Run<checked::Field> = m->add_fields([
+        checked::Field{ name: checked::EMPTY_TEXT, type: item, .. },
+        checked::Field{ name: checked::EMPTY_TEXT, type: checked::TYPE_U8, .. },
+    ])
+    m->add_type(checked::TypeDecl{ name: name, fields: fields, variants: null, .. })
+    return ty
+}
+
+test "member offsets follow concrete substitutions and the target image after a failed scan" {
+    var p = Plan.new()
+    var log = checked::ReadBatch.new()
+    var first: checked::Module = callable_image()
+    let small: checked::Type = add_pair_instance(mut first, checked::TYPE_U8)
+    let wide: checked::Type = add_pair_instance(mut first, checked::TYPE_U64)
+    testing::expect(p->begin_scan(first, PlanSettings{ summaries: true, .. }).error != null)
+    testing::expect(try p.member_offset(first, mut log, wide, null, 1) == 8)
+    testing::expect(try p.member_offset(first, mut log, small, null, 1) == 1)
+
+    // Target-specific C packing is already resolved in the checked image.
+    // The C field reuses the first pair's row but has no native binding.
+    for alignment in [u64(4), u64(1)] {
+        var m: checked::Module = callable_image()
+        let record: checked::ForeignRecordId = m->add_record(
+            checked::ForeignRecord{
+                spelling: checked::EMPTY_TEXT,
+                header: checked::EMPTY_TEXT,
+                size: alignment + 4,
+                alignment: alignment,
+                natural_alignment: 4,
+                members: checked::Run<checked::Member>{ .. },
+                ..
+            },
+        )
+        let fields: checked::Run<checked::Field> = m->add_fields([
+            checked::Field{ name: checked::EMPTY_TEXT, type: checked::TYPE_U8, .. },
+            checked::Field{
+                name: checked::EMPTY_TEXT,
+                type: checked::TYPE_U32,
+                c_at: checked::FieldOffset{ offset: alignment, alignment: alignment },
+                ..
+            },
+        ])
+        m->add_type(
+            checked::TypeDecl{
+                name: checked::EMPTY_TEXT,
+                fields: fields,
+                variants: null,
+                c_record: record,
+                ..
+            },
+        )
+        let foreign = checked::Type.of_named(0)
+        let pair: checked::Type = add_pair_instance(mut m, foreign)
+        try p->begin_scan(m, PlanSettings{ .. })
+        testing::expect(try p.member_offset(m, mut log, foreign, null, 1) == u32(alignment))
+        testing::expect(try p.member_offset(m, mut log, pair, null, 1) == u32(alignment + 4))
+    }
+}

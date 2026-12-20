@@ -45,7 +45,18 @@ struct LayoutRow {
     copies_view: bool,
 }
 
+// Indexed by the image field row. The start identifies the prefix even
+// when two runs cover some of the same rows.
+struct MemberOffset {
+    start: u32 = u32.MAX,
+    offset: u32 = 0,
+    first: usize = 0,
+    end: usize = 0,
+}
+
 struct Extents {
+    members: List<MemberOffset> = List<MemberOffset>.new(),
+    reads: List<u32> = List<u32>.new(),
     first: u32 = 0,
     local: List<LayoutRow> = List<LayoutRow>.new(),
     // Installed declarations and on-demand standalone queries are sparse.
@@ -107,6 +118,8 @@ fn (e: mut Extents)->put(index: u32, state: Realized) {
 }
 
 fn (p: mut Plan)->reset_extents() {
+    p.extents.members->clear()
+    p.extents.reads->clear()
     p.extents.local->clear()
     p.extents.sparse->clear()
     p.extents.open->reset(EXTENT_FRAME_BYTES, EXTENT_KEEP_BYTES)
@@ -119,6 +132,7 @@ fn (p: mut Plan)->realize_extents(m: checked::Module) {
     if image == null {
         return
     }
+    log.capture_types = true
     p.extents.first = image.prefix_types
     p.extents.local->reserve(m.type_rows().len())
     for row in m.type_rows() {
@@ -130,6 +144,7 @@ fn (p: mut Plan)->realize_extents(m: checked::Module) {
     for row in m.prefix_type_rows() {
         p->realize(m, mut log, row.slot)
     }
+    p.extents.reads = own log.type_demands
 }
 
 // Realise named type `first`, and before it each named type its fields
@@ -145,7 +160,7 @@ fn (p: mut Plan)->realize(m: checked::Module, log: mut checked::ReadBatch, first
                 if state != null {
                     match state {
                         Realized.Active => {
-                            let extent: Realized = p.named_extent(m, mut log, frame.index)
+                            let extent: Realized = p->named_extent(m, mut log, frame.index)
                             p.extents->put(frame.index, extent)
                         }
                         _ => {}
@@ -210,7 +225,11 @@ fn (p: mut Plan)->visit_named_later(t: checked::Type) {
 }
 
 // The extent of named type `index`, its parts realised.
-fn (p: Plan).named_extent(m: checked::Module, log: mut checked::ReadBatch, index: u32) Realized {
+fn (p: mut Plan)->named_extent(
+    m: checked::Module,
+    log: mut checked::ReadBatch,
+    index: u32,
+) Realized {
     let found: checked::TypeDecl!PlanFault = p.type_row(m, mut log, index)
     if found.error != null {
         return Realized.Unported
@@ -239,12 +258,12 @@ fn (p: Plan).named_extent(m: checked::Module, log: mut checked::ReadBatch, index
     }
     let variants: ?checked::Run<checked::Variant> = decl.variants
     if variants == null {
-        return p.fields_extent(m, mut log, decl.fields, 1)
+        return p->fields_extent(m, mut log, decl.fields)
     }
     var size: u64 = 0
     var alignment: u64 = 4
     for arm in m.variant_run(variants) {
-        let x: Realized = p.fields_extent(m, mut log, arm.fields, 1)
+        let x: Realized = p->fields_extent(m, mut log, arm.fields)
         match x {
             Realized.Extent => {
                 if x.size > size {
@@ -260,16 +279,16 @@ fn (p: Plan).named_extent(m: checked::Module, log: mut checked::ReadBatch, index
     return fit_extent(align_to(size, alignment) + alignment, alignment)
 }
 
-// Fields laid out one after another, from alignment `least`.
-fn (p: Plan).fields_extent(
+// Fields laid out one after another, retaining each prefix.
+fn (p: mut Plan)->fields_extent(
     m: checked::Module,
     log: mut checked::ReadBatch,
     fields: checked::Run<checked::Field>,
-    least: u64,
 ) Realized {
     var size: u64 = 0
-    var alignment: u64 = least
-    for f in m.field_run(fields) {
+    var alignment: u64 = 1
+    let first: usize = log.type_demands.len()
+    for i, f in m.field_run(fields) {
         let x: ?checked::Layout!PlanFault = p.field_extent(m, mut log, f)
         if x.error != null {
             return Realized.Unported
@@ -280,7 +299,20 @@ fn (p: Plan).fields_extent(
         if x.align > alignment {
             alignment = x.align
         }
-        size = align_to(size, x.align) + x.size
+        size = align_to(size, x.align)
+        if log.capture_types {
+            let at = usize(fields.start) + i
+            for p.extents.members.len() <= at {
+                p.extents.members->push(MemberOffset{ .. })
+            }
+            p.extents.members[at] = MemberOffset{
+                start: fields.start,
+                offset: u32(size),
+                first: first,
+                end: log.type_demands.len(),
+            }
+        }
+        size += x.size
         if size > MAX_EXTENT {
             return Realized.None
         }
@@ -409,6 +441,18 @@ fn (p: Plan).member_offset(
     index: u32,
 ) u32!PlanFault {
     let run: FieldRun = try p.field_run(m, mut log, ty, arm, index)
+    let at = usize(run.fields.start) + usize(index)
+    if at < p.extents.members.len() {
+        let member: MemberOffset = p.extents.members[at]
+        if member.start == run.fields.start {
+            for named in p.extents.reads[member.first..<member.end] {
+                log->note_read(false, named)
+            }
+            log->note_reads(false, run.named, (u64(index) + 1) * run.reads)
+            return member.offset
+        }
+    }
+    // Standalone queries, foreign fields and incomplete layouts have no binding.
     let fields: []checked::Field = m.field_run(run.fields)
     let foreign: ?checked::FieldOffset = fields[usize(index)].c_at
     if arm == null && foreign != null {
