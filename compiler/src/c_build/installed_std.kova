@@ -1,0 +1,162 @@
+//! Optional Linux PIE objects. The caller has checked the snapshot source pins.
+//! A live tree always compiles from source, even if its bytes happen to match.
+
+import std
+import std::crypto
+import std::env
+import std::fs
+import std::hex
+import std::path
+import kova_selfhost::core
+import kova_selfhost::host
+import kova_selfhost::std_assets
+import kova_selfhost::store
+import kova_selfhost::target
+
+// Probe the default driver's system headers, not the user's include paths.
+// A newer glibc provides the older ABI, never the reverse.
+fn compatible_glibc(macros: String, arch: target::Arch, abi: String) bool {
+    let machine = "#define __${arch.triple()}__ 1\n"
+    let minor: ?std::Cut = macros.cut("#define __GLIBC_MINOR__ ")
+    if (
+        !abi.starts_with("glibc-2.")
+        || !macros.contains(machine)
+        || !macros.contains("#define __LP64__ 1\n")
+        || !macros.contains("#define __GLIBC__ 2\n")
+        || minor == null
+    ) {
+        return false
+    }
+    let line: ?std::Cut = minor.after.cut("\n")
+    if line == null {
+        return false
+    }
+    let have: ?u32 = u32.parse(line.before)
+    let need: ?u32 = u32.parse(abi.trim_prefix("glibc-2."))
+    return have != null && need != null && need >= 34 && have >= need
+}
+
+fn (flags: Flags).std_triple(dir: String) ?String {
+    if flags.cross == null {
+        if flags.machine.len() != 0 || !host::runs_on_linux() {
+            return null
+        }
+        return "${host::running_target().arch.triple()}-linux-gnu"
+    }
+    // Only the bundled sysroot and its exact ordered header search qualify.
+    let bin: String = path::dirname(dir)
+    for arch in [target::Arch.X8664, target::Arch.Arm64] {
+        let triple = "${arch.triple()}-linux-musl"
+        let expected: List<String> = cross_flags(
+            arch.triple(),
+            "${dir}/${triple}",
+            linux_includes(bin, arch),
+        )
+        if flags.machine == expected && flags.cross.start == host::Static.Crt1.path(bin, arch) {
+            return triple
+        }
+    }
+    return null
+}
+
+fn (batch: mut Objects)->installed_std(
+    root: String,
+    flags: Flags,
+    jobs: []SourceJob,
+    io: std::Io,
+) ?BatchResult!std::IoError {
+    if (
+        !std_assets::uses_snapshot(io)
+        || flags.library
+        || flags.sanitizer != core::Sanitizer.None
+        || flags.cc.len() != 1
+        || !cacheable_environment(batch.env)
+        || env::get("KOVA_INTERNAL_RUNTIME_SOURCE", io) != null
+    ) {
+        return null
+    }
+    let cc: String = env::get("CC", io) ?? ""
+    if cc.trim() != "" && cc.trim() != "cc" {
+        return null
+    }
+    let driver: ?String = host::find_program(batch.env, flags.cc[0], io)
+    let dir: ?String = std_assets::installed_dir(io)
+    if (
+        driver == null
+        || !trusted_driver(driver, io)
+        || dir == null
+        || root != "${dir}/snapshot/lib/std"
+    ) {
+        return null
+    }
+    let inv: std_assets::Inventory = try std_assets::inventory(dir, io)
+    let runtime: ?String = env::get("KOVA_SELFHOST_RUNTIME_ID", io)
+    if runtime != null && runtime != hex::encode(inv.build) {
+        return null
+    }
+    let triple: ?String = flags.std_triple(dir)
+    if triple == null {
+        return null
+    }
+    let base = "std-pie/${triple}"
+    var index = try fs::FileReader.open("${dir}/${base}/receipts", io)
+    let receipts: String = try index->read_all(1 << 20, io)
+    var manifest = try fs::FileReader.open("${dir}/snapshot/manifest", io)
+    let files: String = try manifest->read_all(4 << 20, io)
+    let hash: String = hex::encode(crypto::sha256(receipts))
+    if !files.contains("${hash} ${base}/receipts\n") {
+        return null
+    }
+    let head: ?std::Cut = receipts.cut("\n")
+    if head == null {
+        return null
+    }
+    let abi: String = head.before
+    if flags.cross == null {
+        let probe: [_]String = [
+            own driver,
+            "-dM",
+            "-E",
+            "-include",
+            "features.h",
+            "-x",
+            "c",
+            "/dev/null",
+        ]
+        let options = host::RunOptions{ env: List<String>.from(["PATH=/usr/bin"]), .. }
+        let run: host::RunResult!host::RunError = host::run_tool(probe, options, io)
+        if (
+            run.error != null
+            || run.term != host::Term.Exited{ code: 0 }
+            || !compatible_glibc(String.over(run.stdout), host::running_target().arch, abi)
+        ) {
+            return null
+        }
+    } else if abi != "bundled-musl" {
+        return null
+    }
+    // The triple replaces the checked machine words, which contain install paths.
+    let plain = Flags{ cc: List<String>.new(), release: flags.release, .. }
+    let prefix: List<String> = plain.object_words(Flavor.Std)
+    var objects = List<CompiledObject>.new()
+    for job in jobs {
+        var file = try fs::FileReader.open("${dir}/${base}/${job.path}.o", io)
+        let bytes: String = try file->read_all(store::MAX_PAYLOAD, io)
+        var key = store::KeyBuilder.new(inv.digest, "std PIE/v1", triple)
+        key->add(abi)
+        for word in job.words(prefix) {
+            key->add(word)
+        }
+        key->add(bytes)
+        if !receipts.contains("\n${hex::encode(key.finish())}\n") {
+            return null
+        }
+        // Join only the bytes just checked, never reopen a mutable path.
+        let out = "${batch.dir}/.loose-${batch.next}.o"
+        batch.next += 1
+        var copy = try fs::FileWriter.open(out, fs::IfExists.Fail, io)
+        try copy->write(bytes, io)
+        objects->push(CompiledObject{ path: own out, inputs: List<String>.new(), cached: true })
+    }
+    return BatchResult.Made{ objects: own objects }
+}

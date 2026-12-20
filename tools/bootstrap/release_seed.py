@@ -16,6 +16,8 @@ from bootstrap import seed
 import cread
 import native_assets
 import seed_build
+import std_objects
+from release import version
 from target_cases import host_target
 import verdicts
 import verify_switch
@@ -77,6 +79,8 @@ def install(proof, expected, darwin, dest):
         seed.require((installed / 'commit').read_text() == record['source'] + '\n', 'wrong release commit')
         pair = bytes.fromhex(final['linked_id'] + stamp)
         seed.require((installed / 'snapshot/driver').read_bytes() == pair, 'wrong release driver binding')
+        std_objects.verify(installed)
+        version.check_install(stage, version.trigger((proof / 'source' / version.ZON).read_text()), record['source'])
         native_assets.runtime.verify_indexes(binary.parent, stamp, full=True)
         for arch in seed.RUNTIMES:
             seed.require(seed.runtime_id(stage, arch) == stamp, f'wrong runtime identity for {arch}')

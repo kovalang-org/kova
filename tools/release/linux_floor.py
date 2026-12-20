@@ -76,7 +76,12 @@ def check(install, reader):
     runtime = install / 'kova-runtime'
     if not runtime.is_dir():
         raise ValueError(f'missing runtime: {runtime}')
+    # An object can have no versioned imports and still require newer headers.
+    receipts = runtime / f'std-pie/{platform.machine()}-linux-gnu/receipts'
+    if not receipts.read_bytes().startswith(b'glibc-2.34\n'):
+        raise ValueError('expected std PIE members built with glibc 2.34 headers')
     kits = {runtime / f'{arch}-linux-musl': arch for arch in MACHINES}
+    pie = {runtime / 'std-pie' / kit.name: arch for kit, arch in kits.items()}
     for path in sorted(install.rglob('*')):
         if not path.is_file() or path == install / 'kova':
             continue
@@ -85,7 +90,8 @@ def check(install, reader):
         if header == b'!<arch>\n' and path.parent == runtime / 'aarch64-macos':
             continue  # Mach-O cross-link inputs, checked by the SDK transfer.
         if header.startswith(b'\x7fELF') or header == b'!<arch>\n' or path.suffix in {'.o', '.a', '.so'}:
-            inspect(path, cross=kits.get(path.parent))
+            cross = kits.get(path.parent) or next((arch for root, arch in pie.items() if path.is_relative_to(root)), None)
+            inspect(path, cross=cross)
 
 
 if __name__ == '__main__':

@@ -16,6 +16,7 @@ import verify_switch
 import build_darwin
 import native_assets
 import seed_build
+import std_objects
 from bootstrap import release_seed, seed
 
 
@@ -572,7 +573,7 @@ class NativeBuild(unittest.TestCase):
         self.assertFalse(prefix.exists())
 
     def darwin_bundle(self):
-        (self.root / 'lib/std/kova.toml').write_text('')
+        (self.root / 'lib/std/kova.toml').touch()
         bundle = self.root / 'darwin'
         bundle.mkdir()
         for name in build_darwin.ARCHIVES:
@@ -588,6 +589,7 @@ class NativeBuild(unittest.TestCase):
         return bundle
 
     def test_release_install_binds_only_c_and_rechecks_both_transfers_before_publication(self):
+        (self.root / 'lib/std/kova.toml').write_text('[c]\nsources = ["math/sin.c"]')
         bundle = self.darwin_bundle()
         darwin = bundle, seed.digest(bundle / 'manifest.json')
         proof = self.root / 'proof'
@@ -607,6 +609,17 @@ class NativeBuild(unittest.TestCase):
                 (directory / f'{name}.idx').write_bytes(b'KOVARIX\x03' + stamp)
         self.assets(assets)
         (assets / 'commit').write_text('source\n')
+        (self.root / 'build.zig.zon').write_text('    .version = "1.2.3",\n')
+        checked = self.enterContext(patch.object(release_seed.version, 'check_install'))
+        self.enterContext(patch('platform.machine', return_value='x86_64'))
+        self.enterContext(patch('sys.platform', 'linux'))
+        for triple in std_objects.targets():
+            dest = assets / 'std-pie' / triple
+            (dest / 'math').mkdir(parents=True)
+            (dest / 'abi').write_text('bundled-musl' if triple.endswith('musl') else 'glibc-2.34')
+            (dest / 'math/sin.c.o').write_bytes(b'object')
+        with chdir(self.root):
+            std_objects.bind(assets, stamp.hex())
         verify_switch.bind_std(assets, verify_switch.std_inputs(self.root))
         writer = linux / 'runtime_index'
         writer.write_text('writer')
@@ -622,6 +635,7 @@ class NativeBuild(unittest.TestCase):
         dest = self.root / 'install'
         for path, message in [(receipt, 'manifest SHA'), (binary, 'release compiler'), (writer, 'index writer'),
                               (assets / 'std-written.pack', 'assets changed'),
+                              (assets / 'std-pie/aarch64-linux-musl/math/sin.c.o', 'assets changed'),
                               (directory / 'runtime-dev.idx', 'assets changed'),
                               (bundle / build_darwin.ARCHIVES[0], 'Darwin archive SHA')]:
             with self.subTest(path=path):
@@ -632,6 +646,8 @@ class NativeBuild(unittest.TestCase):
                 self.assertFalse(dest.exists())
                 path.write_bytes(original)
         release_seed.install(proof, expected, darwin, dest)
+        checked.assert_called_once()
+        self.assertEqual(checked.call_args.args[1:], ('1.2.3', 'source'))
         moved = dest.rename(self.root / 'moved')
         self.assertEqual(set(p.name for p in moved.iterdir()), {'kova', 'kova-runtime'})
         self.assertEqual(seed.digest(moved / 'kova'), product['sha256'])
@@ -646,9 +662,15 @@ class NativeBuild(unittest.TestCase):
                 pin, name = row.split(' ', 1)
                 self.assertFalse(Path(name).is_absolute())
                 self.assertEqual(pin, 'sha256:' + seed.digest(root / name))
+        std_objects.verify(installed)
+        self.assertIn('std-pie/aarch64-linux-musl/math/sin.c.o', (snapshot / 'manifest').read_text())
+        self.assertNotIn('std-pie/', (snapshot / 'runtime').read_text())
         # A second publication has different inodes and must still archive identically.
         release_seed.install(proof, expected, darwin, dest)
         self.assertEqual(seed.inventory(dest), seed.inventory(moved))
+        (installed / 'std-pie/x86_64-linux-gnu/math/sin.c.o').write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'wrong std PIE receipts'):
+            std_objects.verify(installed)
         self.assertEqual((installed / 'aarch64-macos/runtime-release.idx').read_bytes(), b'KOVARIX\x03' + stamp)
 
     def test_darwin_cache_hit_needs_no_mac_but_a_one_byte_edit_misses(self):

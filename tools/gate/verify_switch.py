@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import build_darwin  # noqa: E402
 import cread  # noqa: E402
 import native_assets  # noqa: E402
+import std_objects  # noqa: E402
 from remote_run import NotRun  # noqa: E402
 from bootstrap import seed  # noqa: E402
 import seed_build  # noqa: E402
@@ -70,19 +71,7 @@ def binding(assets, inputs):
     require(len(builds) == 1, 'missing or inconsistent runtime build identities')
     build = builds.pop()
     require(len(build) == 32, 'short runtime index')
-    # store::KeyBuilder followed by sorted, root-relative name/content pairs.
-    digest = hashlib.sha256()
-
-    def add(data):
-        digest.update(len(data).to_bytes(8, 'little'))
-        digest.update(data)
-
-    for field in (b'kova store/v2', build, b'std inputs', b'1'):
-        add(field)
-    for name, data in inputs['lib/std'].items():
-        add(name)
-        add(data)
-    return build + digest.digest()
+    return build + std_objects.std_digest(build, inputs['lib/std'])
 
 
 STD_ASSETS = ('std-prefix.image', 'std-written.pack', 'std-hosted.pack')
@@ -119,6 +108,10 @@ def pin_files(assets, snapshot, inputs, *, distribution=False):
     sources = [f'{directory}/{os.fsdecode(name)}' for directory, files in inputs.items() for name in files]
     binaries, headers = [], []
     for name in runtime_files(assets):
+        # Optional PIE members are in the transfer manifest. Verify their bytes
+        # on demand against the pinned receipts, not on every compiler startup.
+        if name.startswith('std-pie/'):
+            continue
         (headers if name.startswith('include/') else binaries).append(name)
     for filename, root, names in [('sources', snapshot, sources), ('runtime', assets, binaries),
                                   ('headers', assets, headers)]:

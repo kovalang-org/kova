@@ -11,6 +11,25 @@ from release import archive, linux_floor
 
 @unittest.skipUnless(platform.system() == 'Linux' and platform.machine() in linux_floor.LOADERS, 'Linux ELF')
 class LinuxFloor(unittest.TestCase):
+    @patch('os.confstr', return_value='glibc 2.34')
+    @patch.object(linux_floor, 'inspect')
+    def test_std_header_floor_and_nested_cross_objects(self, inspect, confstr):
+        install = Path(self.enterContext(TemporaryDirectory()))
+        pie = install / 'kova-runtime/std-pie'
+        for host, cross in [('aarch64', 'x86_64'), ('x86_64', 'aarch64')]:
+            with self.subTest(host=host), patch('platform.machine', return_value=host):
+                receipts = pie / f'{host}-linux-gnu/receipts'
+                receipts.parent.mkdir(parents=True)
+                receipts.write_text('glibc-2.35\n')
+                with self.assertRaisesRegex(ValueError, 'glibc 2.34 headers'):
+                    linux_floor.check(install, install / 'reader')
+                receipts.write_text('glibc-2.34\n')
+                member = pie / f'{cross}-linux-musl/math/sin.c.o'
+                member.parent.mkdir(parents=True)
+                member.touch()
+                linux_floor.check(install, install / 'reader')
+                inspect.assert_any_call(member, cross=cross)
+
     def test_native_compiler_and_wrong_reader_member(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         # Avoid distribution-specific startup objects and their build notes.

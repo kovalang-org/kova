@@ -14,6 +14,7 @@ import build_darwin  # noqa: E402
 import remote_run  # noqa: E402
 import build_runtime as runtime  # noqa: E402
 import seed_build  # noqa: E402
+import std_objects  # noqa: E402
 import shared_build  # noqa: E402
 from shared_build import baseline  # noqa: E402
 
@@ -113,7 +114,8 @@ def c_inputs(root, linker):
     tools['linker'] = runtime.digest(Path(linker))
     return baseline.digest(dict(host=runtime.host_arch(), targets=runtime.PINS, tools=tools,
                                 recipe=runtime.digest(root / 'tools/build_runtime.py'),
-                                driver=runtime.digest(Path(__file__)), headers=runtime.tree(headers()), sources=sources))
+                                driver=runtime.digest(Path(__file__)), objects=runtime.digest(Path(std_objects.__file__)),
+                                headers=runtime.tree(headers()), sources=sources))
 
 
 def headers():
@@ -166,7 +168,9 @@ def produce(dest, stamp, binary, sdk, linker, mode=None):
         def compile_c(stage, record):
             runtime.C_ENV['PATH'] = '/usr/bin'
             assets = stage / 'bin/kova-runtime'
-            runtime.build_c(assets, work / 'obj', headers(), host_linker=linker)
+            resources = headers()
+            runtime.build_c(assets, work / 'obj', resources, host_linker=linker)
+            std_objects.build(assets, resources)
             for path in assets.glob('*-linux-musl/*'):
                 if path.suffix in ('.a', '.o'):
                     shared_build.seal(path)
@@ -175,6 +179,7 @@ def produce(dest, stamp, binary, sdk, linker, mode=None):
             compile_c(dest, None)
         else:
             cached('compiler-c', root, dest, lambda: dict(c=c_inputs(root, linker), sdk=sdk), compile_c)
+        std_objects.bind(dest / 'bin/kova-runtime', stamp)
         # Only the index writer builds against the seed kit. A checks today's std
         # without a prefix, packs, or a runtime directory beside its executable.
         runtime.write_index(work, os.environ['KOVA'], dest / 'bin', stamp, full=True)
