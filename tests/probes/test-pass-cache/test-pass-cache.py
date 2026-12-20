@@ -403,7 +403,14 @@ rel_runtime = Path('kova-runtime/libkova-runtime-dev.so' if LINUX else 'kova-run
 runtime = install.parent / rel_runtime
 runtime.parent.mkdir(parents=True)
 subprocess.run(['cp', '--reflink=auto' if LINUX else '-c', kova, install], check=True)
-shutil.copyfile(kova.parent / rel_runtime, runtime)
+# A sealed snapshot selects its own runtime and rejects changes at startup.
+# Use its sources in live mode only for the mutable sibling installation.
+live = {}
+bin_dir = kova.parent
+if 'KOVA_SELFHOST_STD_SNAPSHOT' in env and 'KOVA_SELFHOST_STD_SOURCE' not in env:
+    bin_dir = Path(env['KOVA_SELFHOST_RUNTIME_BIN'])
+    live['KOVA_SELFHOST_STD_SOURCE'] = str(bin_dir / 'kova-runtime/snapshot/lib/std')
+shutil.copyfile(bin_dir / rel_runtime, runtime)
 put('runtime/sequence.test.kova', '''import std
 import std::fs
 import std::time
@@ -418,11 +425,12 @@ test "wait for parent" (io: std::Io) {
 test "plain" {}
 ''')
 resume = put('runtime/continue', '')
-verdicts(run('sequence.test.kova', cwd='runtime', exe=install), **{'wait for parent': 'pass', 'plain': 'pass'})
-verdicts(run('sequence.test.kova', cwd='runtime', exe=install), **{'wait for parent': 'pass', 'plain': 'cached'})
+sequence = dict(cwd='runtime', exe=install, **live)
+verdicts(run('sequence.test.kova', **sequence), **{'wait for parent': 'pass', 'plain': 'pass'})
+verdicts(run('sequence.test.kova', **sequence), **{'wait for parent': 'pass', 'plain': 'cached'})
 with runtime.open('ab') as dso:
     dso.write(b'\x00')  # A different installed file, still loadable.
-verdicts(run('sequence.test.kova', cwd='runtime', exe=install), **{'wait for parent': 'pass', 'plain': 'pass'})
+verdicts(run('sequence.test.kova', **sequence), **{'wait for parent': 'pass', 'plain': 'pass'})
 
 # A run decides which passes it reuses before any test starts, while the runtime is the one they
 # were taken with; the first child has mapped it. Removed meanwhile, it ends no test of that run,
@@ -431,7 +439,7 @@ resume.unlink()
 started = work / 'runtime/started'
 started.unlink()
 with subprocess.Popen([install, 'test', 'sequence.test.kova'], cwd=started.parent,
-                      env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                      env=env | live, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
     try:
         deadline = time.monotonic() + 15
         while not started.exists() and child.poll() is None and time.monotonic() < deadline:
@@ -445,7 +453,7 @@ with subprocess.Popen([install, 'test', 'sequence.test.kova'], cwd=started.paren
     finally:
         if child.poll() is None:
             child.kill()
-gone = subprocess.run([install, 'test', 'sequence.test.kova'], cwd=started.parent, env=env, text=True,
+gone = subprocess.run([install, 'test', 'sequence.test.kova'], cwd=started.parent, env=env | live, text=True,
                       capture_output=True, timeout=30)
 assert gone.returncode != 0 and 'NativeRuntimeMissing' in gone.stdout + gone.stderr, gone
 assert not has_test_rows(gone.stdout, 'cached'), gone
