@@ -27,3 +27,59 @@ test "a concrete identity continues through deeply nested pointer rows" {
     let text: ?String = try c->engine_concrete_type(t)
     testing::expect(text != null && text.len() == 1507 && text.ends_with("*B4:bool"))
 }
+
+test "foreign identities follow the active header and rewound record slots" {
+    var c: Engine = try counted_callback(false, 4)
+    let ft = EngineHeaderFnType{ header: 0, signature: 0 }
+    let mark: EngineSnapshot = c->snapshot()
+    let t: checked::Type = try c->engine_fn_type(ft, SourceRef.Std{ index: 0 })
+    testing::expect(t == checked::Type.of_named(0))
+    let names: Map<u32, ForeignIdentity> = c.input.foreign_identities()
+    let expected = "Q3:pkg3:c.hCF2:7:pointerC3:int8:SC4:byte3:int64:UI9:long_long4:void"
+    let identity: ForeignIdentity = names.at(0)
+    match identity {
+        ForeignIdentity.Named => testing::expect(identity.name == expected)
+        ForeignIdentity.Export => panic("expected a native callback")
+    }
+    c.input.headers->push(null)
+    c.input->bind_header(null)
+    let unbound: Map<u32, ForeignIdentity> = c.input.foreign_identities()
+    let other: ForeignIdentity = unbound.at(0)
+    match other {
+        ForeignIdentity.Named => testing::expect(other.name == expected)
+        ForeignIdentity.Export => panic("expected a native callback")
+    }
+    c.input.headers->clear()
+    testing::expect(c.input.foreign_identities().len() == 0)
+    var row: TypeRow = c.input.types.row(0).clone()
+    row.identity_header = null
+    c.input.types->edit(0, own row)
+    let unknown: Map<u32, ForeignIdentity> = c.input.foreign_identities()
+    let missing: ForeignIdentity = unknown.at(0)
+    match missing {
+        ForeignIdentity.Named => testing::expect(missing.name == "U0:")
+        ForeignIdentity.Export => panic("expected an unbound native callback")
+    }
+    try c->rollback(mark)
+    testing::expect(c.input.foreign_identities().len() == 0)
+}
+
+test "a written foreign function keeps its function type instead of the C spelling" {
+    var c: Engine = trial_engine()
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    c.input.types->append(
+        TypeRow{ name: SLICE_DECL, src: SourceRef.Std{ index: 0 }, generic: 0, .. },
+    )
+    let f: checked::Type = try c->engine_types_function(
+        FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true },
+        [checked::TYPE_U8, checked::BOOL],
+    )
+    let i: u32 = c.input.types.len()
+    try c->engine_fn_pointers_written(0, "export fn(u8) bool", f)
+    let names: Map<u32, ForeignIdentity> = c.input.foreign_identities()
+    let identity: ForeignIdentity = names.at(i)
+    match identity {
+        ForeignIdentity.Export => testing::expect(identity.func == f)
+        ForeignIdentity.Named => panic("expected a written callback")
+    }
+}

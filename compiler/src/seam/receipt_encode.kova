@@ -19,7 +19,9 @@ enum ResolutionStep {
         receiver: ?String,
         slot: u32,
         args: List<checked::Type>,
+        value: bool,
     },
+    Hashed,
     Indirect,
     Deferred {
         end: usize,
@@ -75,14 +77,14 @@ fn receipt_part(value: String) String {
 fn (l: ReceiptLane).type_namespace(types: checker::TypeStore, src: checker::SourceRef) ?String {
     match src {
         checker::SourceRef.File => {
-            if usize(src.index) >= l.namespaces.len() {
+            if usize(src.index) >= l.sources.len() {
                 return null
             }
-            return l.namespaces[usize(src.index)].clone()
+            return l.sources[usize(src.index)].namespace.clone()
         }
         checker::SourceRef.Std => {
             let prefix: ?checker::Prefix = types.installed()
-            if prefix == null {
+            if prefix == null || usize(src.index) >= prefix.std_files().len() {
                 return null
             }
             let file: checker::StdFile = prefix.std_files().at(usize(src.index))
@@ -94,19 +96,28 @@ fn (l: ReceiptLane).type_namespace(types: checker::TypeStore, src: checker::Sour
 
 // zig: checker/body_identity.zig:writeType
 fn (l: ReceiptLane).receipt_type(types: checker::TypeStore, t: checked::Type) ?String {
+    var active = Set<u32>.new()
+    return l.type_path(types, mut active, t)
+}
+
+fn (l: ReceiptLane).type_path(
+    types: checker::TypeStore,
+    active: mut Set<u32>,
+    t: checked::Type,
+) ?String {
     if t == checked::ERR {
         return "X"
     }
     if t.is_optional() {
-        let child: ?String = l.receipt_type(types, t.item())
+        let child: ?String = l.type_path(types, mut active, t.item())
         if child == null {
             return null
         }
         return "?${child}"
     }
     if t.is_union() {
-        let value: ?String = l.receipt_type(types, t.union_value())
-        let err: ?String = l.receipt_type(types, t.union_error())
+        let value: ?String = l.type_path(types, mut active, t.union_value())
+        let err: ?String = l.type_path(types, mut active, t.union_error())
         if value == null || err == null {
             return null
         }
@@ -123,9 +134,22 @@ fn (l: ReceiptLane).receipt_type(types: checker::TypeStore, t: checked::Type) ?S
         }
         return "B${receipt_part(name)}"
     }
-    if i >= types.len() || !types.holds(i) {
+    // A callback can lead back to its own record through a function
+    // parameter. Reject cycles, but allow repeated sibling arguments.
+    if i >= types.len() || !types.holds(i) || active.contains(i) {
         return null
     }
+    active->add(i)
+    let name: ?String = l.named_receipt_type(types, mut active, i)
+    active->remove(i)
+    return name
+}
+
+fn (l: ReceiptLane).named_receipt_type(
+    types: checker::TypeStore,
+    active: mut Set<u32>,
+    i: u32,
+) ?String {
     let row: checker::TypeRow = types.row(i)
     if row.param {
         let ns: ?String = l.type_namespace(types, row.src)
@@ -134,7 +158,7 @@ fn (l: ReceiptLane).receipt_type(types: checker::TypeStore, t: checked::Type) ?S
         }
         match row.src {
             checker::SourceRef.File => {
-                let file: String = l.paths[usize(row.src.index)]
+                let file: String = l.sources[usize(row.src.index)].path
                 return "T${ns}${receipt_part(file)}${row.name_start}:${receipt_part(row.name)}"
             }
             checker::SourceRef.Std => {
@@ -153,7 +177,7 @@ fn (l: ReceiptLane).receipt_type(types: checker::TypeStore, t: checked::Type) ?S
         if row.args.len() == 0 {
             return null
         }
-        let child: ?String = l.receipt_type(types, row.args[0])
+        let child: ?String = l.type_path(types, mut active, row.args[0])
         if child == null {
             return null
         }
@@ -180,9 +204,38 @@ fn (l: ReceiptLane).receipt_type(types: checker::TypeStore, t: checked::Type) ?S
         }
     } else {
         if row.c_record != null {
+            if l.foreign.len() == 0 {
+                return null
+            }
+            let identity: ?checker::ForeignIdentity = l.foreign[0].get(i)
+            if identity == null {
+                return null
+            }
+            match identity {
+                checker::ForeignIdentity.Named => return identity.name.clone()
+                checker::ForeignIdentity.Export => {
+                    let fn_index: ?u32 = identity.func.named_index()
+                    if (
+                        fn_index == null
+                        || fn_index >= types.len()
+                        || !types.holds(fn_index)
+                        || types.row(fn_index).func == null
+                    ) {
+                        return null
+                    }
+                    let name: ?String = l.type_path(types, mut active, identity.func)
+                    if name == null {
+                        return null
+                    }
+                    return "E${name}"
+                }
+            }
+        }
+        let declaration: u32 = row.decl(i)
+        if declaration >= types.len() || !types.holds(declaration) {
             return null
         }
-        let origin: checker::TypeRow = types.row(row.decl(i))
+        let origin: checker::TypeRow = types.row(declaration)
         let ns: ?String = l.type_namespace(types, origin.src)
         if ns == null {
             return null
@@ -191,7 +244,7 @@ fn (l: ReceiptLane).receipt_type(types: checker::TypeStore, t: checked::Type) ?S
     }
     text->append("${row.args.len()}:")
     for arg in row.args {
-        let child: ?String = l.receipt_type(types, arg)
+        let child: ?String = l.type_path(types, mut active, arg)
         if child == null {
             return null
         }
@@ -832,6 +885,19 @@ fn (e: mut ReceiptEncode)->binary(
                 receipt_bytes(mut node, b.text(k.name))
                 e->foreign_args(l, types, b, mut node, k.args)
             }
+            checked::ExprKind.Hash => {
+                receipt_bytes(mut node, "hash")
+                e.steps->push(ResolutionStep.Hashed)
+                e->expression(l, types, b, mut node, k.operand)
+                l.loc(mut node, b, k.loc)
+            }
+            checked::ExprKind.Func => {
+                receipt_bytes(mut node, "func")
+                let decision: usize = e.steps.len()
+                e->select_target(l, types, b, k.func, k.type_args, null)
+                e->target_fields(mut node, decision)
+                e->type_arguments(l, types, b, mut node, k.type_args)
+            }
             checked::ExprKind.Call => {
                 receipt_bytes(mut node, "call")
                 e->call(l, types, b, mut node, k.call)
@@ -930,6 +996,20 @@ fn (e: mut ReceiptEncode)->statement_rows(
                 let a: checked::Assign = s.assign
                 receipt_integer(mut h, a.local)
                 let op: ?ast::BinOp = a.op
+                // The operator is selected before either operand, but its
+                // symbolic fields follow the assignment site in the schema.
+                let operator: ?u32 = a.func
+                let decision: usize = e.steps.len()
+                if operator != null {
+                    if op == null {
+                        e.complete = false
+                        return
+                    }
+                    e->select_target(l, types, b, operator, a.type_args, checked::ExprRun{ .. })
+                } else if a.type_args.count != 0 || !b.has_types(a.type_args) {
+                    e.complete = false
+                    return
+                }
                 let rhs_first: bool = op == null || a.bind != null
                 // zig: checked.zig:walk.Walk.assignment
                 // Hash the destination in field order, but leave its resolution
@@ -944,12 +1024,19 @@ fn (e: mut ReceiptEncode)->statement_rows(
                 }
                 e->expression(l, types, b, mut h, a.value)
                 l.loc(mut h, b, a.loc)
-                if a.func != null || a.type_args.count != 0 {
-                    e.complete = false
+                if operator != null {
+                    e->target_fields(mut h, decision)
                 }
-                receipt_count(mut h, usize(a.type_args.count))
+                e->type_arguments(l, types, b, mut h, a.type_args)
                 e->maybe_expr(l, types, b, mut h, a.bind)
                 e->resolve_destination(before, after)
+                // Validation also walks the original argument list. The
+                // materialized assignment has already consumed it.
+                if !e.materialize && e.complete {
+                    for t in b.type_run(a.type_args) {
+                        e.steps->push(ResolutionStep.Substitute{ type: t })
+                    }
+                }
             }
             checked::Stmt.Yield => {
                 receipt_bytes(mut h, "yield")
@@ -1290,8 +1377,17 @@ fn (l: ReceiptLane).payload(
                         args->push(t)
                         names->push(own text)
                     }
+                    // A copied value already carries its substitutions on the
+                    // selected slot. Only the template demands an instance.
+                    if step.target.substitutions.len() != 0 {
+                        names = step.target.substitutions.clone()
+                    }
                     receipt_bytes(mut resolution, "direct")
                     step.target.encode(mut resolution, step.receiver, mut e.types, true, names)
+                    if step.value {
+                        receipt_bytes(mut resolution, "value")
+                        step.target.encode(mut resolution, step.receiver, mut e.types, true, names)
+                    }
                     if args.len() != 0 {
                         demands->push(
                             ReceiptDemand{
@@ -1302,6 +1398,7 @@ fn (l: ReceiptLane).payload(
                         )
                     }
                 }
+                ResolutionStep.Hashed => receipt_bytes(mut resolution, "hash")
                 ResolutionStep.Indirect => receipt_bytes(mut resolution, "indirect")
                 ResolutionStep.Deferred => {
                     pending->push(ResolutionRun{ start: step.end, end: run.end })
@@ -1440,6 +1537,104 @@ fn (target: ReceiptTarget).encode(
     }
 }
 
+// Calls and function values share target selection. A value has no operand
+// run (distinct from a zero-argument call) and records a second decision.
+fn (e: mut ReceiptEncode)->select_target(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    slot: u32,
+    args: checked::Run<checked::Type>,
+    operands: ?checked::ExprRun,
+) {
+    if !b.has_types(args) {
+        e.complete = false
+        return
+    }
+    let target: ?ReceiptTarget = l.target(types, slot)
+    if target == null {
+        e.complete = false
+        return
+    }
+    e.direct->push(slot)
+    // zig: checker/expect.zig:check
+    // A comparison with like operands calls a generic reporting helper,
+    // even when the enclosing function is only checked for errors.
+    if operands != null && target.std_testing && target.name == "expect" && operands.count == 1 {
+        let arg: checked::ExprId = b.item_run(operands)[0]
+        if arg.index >= b.expr_count() {
+            e.complete = false
+            return
+        }
+        let cond: checked::ExprKind = b.expr(arg).kind
+        match cond {
+            checked::ExprKind.Binary => {
+                if cond.lhs.index >= b.expr_count() || cond.rhs.index >= b.expr_count() {
+                    e.complete = false
+                    return
+                }
+                if cond.op.is_comparison() && b.expr(cond.lhs).type == b.expr(cond.rhs).type {
+                    e.instance = true
+                }
+            }
+            _ => {}
+        }
+    }
+    let receiver: ?String
+    let ty: ?checked::Type = target.receiver
+    if ty != null {
+        receiver = l.receipt_type(types, ty)
+    } else {
+        receiver = null
+    }
+    if target.attached && receiver == null {
+        e.complete = false
+        return
+    }
+    if target.substitutions.len() != 0 && args.count != 0 {
+        e.complete = false
+        return
+    }
+    e.steps->push(
+        ResolutionStep.Direct{
+            target: own target,
+            receiver: own receiver,
+            slot: slot,
+            args: List<checked::Type>.from(b.type_run(args)),
+            value: operands == null,
+        },
+    )
+}
+
+fn (e: mut ReceiptEncode)->target_fields(h: mut store::Blake3, decision: usize) {
+    if !e.complete {
+        return
+    }
+    let step: ResolutionStep = e.steps[decision]
+    match step {
+        ResolutionStep.Direct => {
+            step.target.encode(mut h, step.receiver, mut e.types, false, step.target.substitutions)
+        }
+        _ => panic("expected a direct target")
+    }
+}
+
+fn (e: mut ReceiptEncode)->type_arguments(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    h: mut store::Blake3,
+    args: checked::Run<checked::Type>,
+) {
+    if !e.complete {
+        return
+    }
+    receipt_count(mut h, usize(args.count))
+    for t in b.type_run(args) {
+        e->type_ref(l, types, mut h, t, false)
+    }
+}
+
 // zig: checker/body_receipt.zig:Encode.value
 fn (e: mut ReceiptEncode)->call(
     l: ReceiptLane,
@@ -1453,67 +1648,14 @@ fn (e: mut ReceiptEncode)->call(
         return
     }
     if c.through == null {
-        let target: ?ReceiptTarget = l.target(types, c.func)
-        if target == null {
-            e.complete = false
-            return
-        }
-        e.direct->push(c.func)
-        // zig: checker/expect.zig:check
-        // A comparison with like operands calls a generic reporting helper,
-        // even when the enclosing function is only checked for errors.
-        if target.std_testing && target.name == "expect" && c.args.count == 1 {
-            let arg: checked::ExprId = b.item_run(c.args)[0]
-            if arg.index >= b.expr_count() {
-                e.complete = false
-                return
-            }
-            let cond: checked::ExprKind = b.expr(arg).kind
-            match cond {
-                checked::ExprKind.Binary => {
-                    if cond.lhs.index >= b.expr_count() || cond.rhs.index >= b.expr_count() {
-                        e.complete = false
-                        return
-                    }
-                    if cond.op.is_comparison() && b.expr(cond.lhs).type == b.expr(cond.rhs).type {
-                        e.instance = true
-                    }
-                }
-                _ => {}
-            }
-        }
-        let receiver: ?String
-        let ty: ?checked::Type = target.receiver
-        if ty != null {
-            receiver = l.receipt_type(types, ty)
-        } else {
-            receiver = null
-        }
-        if target.attached && receiver == null {
-            e.complete = false
-            return
-        }
-        if target.substitutions.len() != 0 && c.type_args.count != 0 {
-            e.complete = false
-            return
-        }
-        target.encode(mut h, receiver, mut e.types, false, target.substitutions)
-        e.steps->push(
-            ResolutionStep.Direct{
-                target: own target,
-                receiver: own receiver,
-                slot: c.func,
-                args: List<checked::Type>.from(b.type_run(c.type_args)),
-            },
-        )
+        let decision: usize = e.steps.len()
+        e->select_target(l, types, b, c.func, c.type_args, c.args)
+        e->target_fields(mut h, decision)
     } else {
         e.steps->push(ResolutionStep.Indirect)
     }
     e->items(l, types, b, mut h, c.args)
-    receipt_count(mut h, usize(c.type_args.count))
-    for t in b.type_run(c.type_args) {
-        e->type_ref(l, types, mut h, t, false)
-    }
+    e->type_arguments(l, types, b, mut h, c.type_args)
     let at: ?checked::LocId = c.loc
     receipt_flag(mut h, at != null)
     if at != null {

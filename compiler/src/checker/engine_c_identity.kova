@@ -448,3 +448,72 @@ fn (h: ForeignHeader).engine_write_foreign_type(w: mut String, t: c_table::Ctype
     }
     return true
 }
+
+// The checked tree names a foreign record by its type row, but the logical
+// name lives in the declaring header. Keep no borrowed header or table after
+// publication. A written callback refers back to the ordinary type encoder.
+pub enum ForeignIdentity {
+    Named {
+        name: String,
+    },
+    Export {
+        func: checked::Type,
+    },
+}
+
+pub fn (input: BodyInput).foreign_identities() Map<u32, ForeignIdentity> {
+    var names = Map<u32, ForeignIdentity>.new()
+    input.record_identities(input.types.records, mut names)
+    for job in input.types.jobs {
+        input.record_identities(job.records, mut names)
+    }
+    return names
+}
+
+fn (input: BodyInput).record_identities(
+    records: Map<u32, ForeignLayout>,
+    names: mut Map<u32, ForeignIdentity>,
+) {
+    for entry in records.entries() {
+        let r: ForeignLayout = entry.value
+        if r.callback != null {
+            names->put(entry.key, ForeignIdentity.Export{ func: r.callback.func })
+            continue
+        }
+        let header: ?IdentityHeader = input.types.row(entry.key).identity_header
+        if header == null {
+            names->put(entry.key, ForeignIdentity.Named{ name: "U${identity_part(r.spelling)}" })
+            continue
+        }
+        let bound: ?ForeignHeader = input.c
+        let h: ?ForeignHeader
+        if bound != null && bound.number == r.header {
+            h = bound
+        } else if usize(r.header) < input.headers.len() {
+            h = input.headers[usize(r.header)]
+        } else {
+            h = null
+        }
+        if h == null || h.number != r.header || header.table.id != r.header {
+            // An unavailable header is not an unbound record. Leave this
+            // row unresolved, including any older version in the parent job.
+            names->remove(entry.key)
+            continue
+        }
+        let ft: ?u32 = r.signature
+        var name = "C"
+        if ft != null {
+            name = "Q"
+        }
+        name->append(identity_part(header.package))
+        name->append(identity_part(header.name))
+        if ft != null {
+            if !h.engine_write_foreign_function(mut name, ft) {
+                h.engine_opaque_callback(mut name, ft)
+            }
+        } else {
+            h.engine_foreign_record_name(mut name, r.spelling)
+        }
+        names->put(entry.key, ForeignIdentity.Named{ name: own name })
+    }
+}

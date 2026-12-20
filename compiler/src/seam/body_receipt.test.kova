@@ -2,6 +2,7 @@ import std
 import std::fs
 import std::hex
 import kova_selfhost::ast
+import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::parser
@@ -498,6 +499,34 @@ fn expect_graph(
     links: []usize,
     resolved: []String,
 ) {
+    expect_projections(actual, mut nodes, hashes, names, parents, links)
+    if actual == null {
+        return
+    }
+    var resolution = store::Blake3.new()
+    for name in resolved {
+        if name == "direct" {
+            receipt_bytes(mut resolution, "direct")
+            example_target(mut resolution)
+        } else {
+            receipt_bytes(mut resolution, "substitute")
+            receipt_bytes(mut resolution, "type")
+            receipt_bytes(mut resolution, name)
+        }
+    }
+    receipt_bytes(mut resolution, "body")
+    testing::expect(actual.resolution == receipt_digest(resolution))
+    testing::expect(actual.demands.len() == 0)
+}
+
+fn expect_projections(
+    actual: ?BodyPayload,
+    nodes: mut store::Blake3,
+    hashes: []String,
+    names: []String,
+    parents: []usize,
+    links: []usize,
+) {
     testing::expect(actual != null)
     if actual == null {
         return
@@ -530,18 +559,6 @@ fn expect_graph(
     }
     var edges = store::Blake3.new()
     example_graph(mut nodes, mut edges, hashes, parents, links)
-    var resolution = store::Blake3.new()
-    for name in resolved {
-        if name == "direct" {
-            receipt_bytes(mut resolution, "direct")
-            example_target(mut resolution)
-        } else {
-            receipt_bytes(mut resolution, "substitute")
-            receipt_bytes(mut resolution, "type")
-            receipt_bytes(mut resolution, name)
-        }
-    }
-    receipt_bytes(mut resolution, "body")
     let fields = "${receipt_digest(types)}\t${receipt_digest(nodes)}\t${receipt_digest(occurrences)}\t${receipt_digest(edges)}\t${receipt_digest(facts)}"
     var lane = ReceiptLane{ snapshot: store::Blake3.new(), .. }
     lane->record_tree("example", actual, [], [], null, "", [], false, false)
@@ -549,8 +566,6 @@ fn expect_graph(
     testing::expect(
         row != null && row.data == fields && row.edits == "af1349b9f5f9a1a6a0404dea36dcc949",
     )
-    testing::expect(actual.resolution == receipt_digest(resolution))
-    testing::expect(actual.demands.len() == 0)
 }
 
 test "interpolation distinguishes a reused width from two equal values" {
@@ -806,7 +821,7 @@ test "interpolation refuses missing pieces and missing syntax names" {
 // has exactly the same identity as the error printed by startup.
 test "startup adds one resolution root after the written formats of a fallible main" (io: std::Io) {
     var lane = ReceiptLane{ snapshot: store::Blake3.new(), .. }
-    lane.namespaces->push("A0:L")
+    lane.sources->push(ReceiptSource{ namespace: "A0:L", path: "main.kova" })
     for fallible in [false, true] {
         var input = checker::BodyInput.new(checker::TypeStore.new(null))
         let failure: checked::Type = input.types->append(
@@ -1804,4 +1819,360 @@ test "a validated library body keeps its facts without moving the copy source fi
     testing::expect(
         example_body(mut m.bodies, example_lane(), [checked::Stmt.CopyRun{ copy: run }]) == null,
     )
+}
+
+fn expected_method(h: mut store::Blake3, concrete: bool, resolving: bool) {
+    receipt_bytes(mut h, "pkg")
+    receipt_bytes(mut h, "walk.kova")
+    receipt_integer(mut h, 11)
+    receipt_bytes(mut h, "declared")
+    receipt_bytes(mut h, "walk")
+    h->update([0, 1])
+    receipt_bytes(mut h, "type")
+    if resolving {
+        receipt_bytes(mut h, "B3:u16")
+    }
+    h->update([u8(concrete)])
+    if concrete {
+        receipt_count(mut h, 2)
+        for name in ["B3:i64", "B3:u32"] {
+            receipt_bytes(mut h, "type")
+            if resolving {
+                receipt_bytes(mut h, name)
+            }
+        }
+    }
+}
+
+test "hash visits the function value after its own decision, with one generic demand" {
+    var lane: ReceiptLane = example_lane()
+    var method = ReceiptTarget{
+        file: LogicalFile{ package: "pkg", path: "walk.kova" },
+        start: 11,
+        name: "walk",
+        twin: false,
+        attached: true,
+        receiver: checked::TYPE_U16,
+        ..
+    }
+    lane.targets->put(8, method.clone())
+    method.substitutions = List<String>.from(["B3:i64", "B3:u32"])
+    lane.targets->put(9, own method)
+    var b = checked::Bodies.new()
+    let args: checked::Run<checked::Type> = b->add_types([checked::TYPE_I64, checked::TYPE_U32])
+    for copied in [false, true] {
+        let kind: checked::ExprKind
+        if copied {
+            kind = checked::ExprKind.Func{ func: 9, type_args: checked::Run<checked::Type>{ .. } }
+        } else {
+            kind = checked::ExprKind.Func{ func: 8, type_args: args }
+        }
+        let operand: checked::ExprId = b->add_expr(
+            checked::Expr{ type: checked::STRING, kind: kind, .. },
+        )
+        let root: checked::ExprId = b->add_expr(
+            checked::Expr{
+                type: checked::USIZE,
+                kind: checked::ExprKind.Hash{ operand: operand, loc: example_loc(8) },
+                ..
+            },
+        )
+        let data: ?BodyPayload = example_body(mut b, lane, [checked::Stmt.Eval{ value: root }])
+        var nodes: store::Blake3 = example_statements()
+        receipt_bytes(mut nodes, "eval")
+        receipt_bytes(mut nodes, "expr")
+        var hash: store::Blake3 = example_node("hash")
+        receipt_bytes(mut hash, "expr")
+        example_site(mut hash, 8)
+        var value: store::Blake3 = example_node("func")
+        expected_method(mut value, copied, false)
+        if copied {
+            receipt_count(mut value, 0)
+        } else {
+            receipt_count(mut value, 2)
+            receipt_bytes(mut value, "type")
+            receipt_bytes(mut value, "type")
+        }
+        expect_projections(
+            data,
+            mut nodes,
+            [default_intent(mut hash), default_intent(mut value)],
+            ["B5:usize", "B6:string", "B3:u16", "B3:i64", "B3:u32"],
+            [0, 1],
+            [0, 1],
+        )
+        if data == null {
+            return
+        }
+        var walk = store::Blake3.new()
+        receipt_substitute(mut walk, "B5:usize")
+        receipt_bytes(mut walk, "hash")
+        receipt_substitute(mut walk, "B6:string")
+        if !copied {
+            receipt_substitute(mut walk, "B3:i64")
+            receipt_substitute(mut walk, "B3:u32")
+        }
+        for decision in ["direct", "value"] {
+            receipt_bytes(mut walk, decision)
+            expected_method(mut walk, true, true)
+        }
+        receipt_bytes(mut walk, "body")
+        testing::expect(data.resolution == receipt_digest(walk))
+        testing::expect(data.direct.len() == 1 && data.direct[0] == 8 + u32(copied))
+        if copied {
+            testing::expect(data.demands.len() == 0)
+        } else {
+            testing::expect(data.demands.len() == 1 && data.demands[0].slot == 8)
+            testing::expect(data.demands[0].arguments == "2:B3:i64B3:u32")
+        }
+    }
+    for kind in [
+        checked::ExprKind.Func{ func: 9, type_args: args },
+        checked::ExprKind.Func{ func: 99, type_args: args },
+        checked::ExprKind.Func{
+            func: 8,
+            type_args: checked::Run<checked::Type>{ start: 2, count: 1 },
+        },
+        checked::ExprKind.Hash{ operand: checked::ExprId{ index: 99 }, loc: example_loc(3) },
+    ] {
+        let id: checked::ExprId = b->add_expr(
+            checked::Expr{ type: checked::STRING, kind: kind, .. },
+        )
+        testing::expect(example_body(mut b, lane, [checked::Stmt.Eval{ value: id }]) == null)
+    }
+}
+
+test "an overloaded assignment resolves the method before reading the destination" {
+    var lane: ReceiptLane = example_lane()
+    lane.targets->put(
+        8,
+        ReceiptTarget{
+            file: LogicalFile{ package: "pkg", path: "walk.kova" },
+            start: 11,
+            name: "walk",
+            twin: false,
+            attached: true,
+            receiver: checked::TYPE_U16,
+            ..
+        },
+    )
+    var b = checked::Bodies.new()
+    let subscript: checked::ExprId = example_local(mut b, 3, checked::USIZE)
+    let value: checked::ExprId = example_local(mut b, 4, checked::TYPE_U8)
+    var a = checked::Assign{
+        local: 2,
+        path: b->add_steps([
+            checked::PathStep.Item{
+                at: checked::Index{
+                    index: subscript,
+                    of: checked::IndexOf.Array,
+                    loc: example_loc(7),
+                },
+            },
+        ]),
+        type: checked::TYPE_U16,
+        op: ast::BinOp.Add,
+        value: value,
+        loc: example_loc(13),
+        func: 8,
+        type_args: b->add_types([checked::TYPE_I64, checked::TYPE_U32]),
+        ..
+    }
+    for mode in [PayloadMode.Validated, PayloadMode.Copied] {
+        let data: ?BodyPayload = example_visit(
+            mut b,
+            lane,
+            [checked::Stmt.Assign{ assign: a }],
+            mode,
+        )
+        var nodes: store::Blake3 = example_statements()
+        receipt_bytes(mut nodes, "assign")
+        receipt_integer(mut nodes, 2)
+        receipt_count(mut nodes, 1)
+        for tag in ["index", "expr", "array"] {
+            receipt_bytes(mut nodes, tag)
+        }
+        example_site(mut nodes, 7)
+        receipt_bytes(mut nodes, "type")
+        nodes->update([1])
+        receipt_bytes(mut nodes, "add")
+        receipt_bytes(mut nodes, "expr")
+        example_site(mut nodes, 13)
+        expected_method(mut nodes, false, false)
+        receipt_count(mut nodes, 2)
+        receipt_bytes(mut nodes, "type")
+        receipt_bytes(mut nodes, "type")
+        nodes->update([0])
+        expect_projections(
+            data,
+            mut nodes,
+            [example_leaf(3), example_leaf(4)],
+            ["B5:usize", "B3:u16", "B2:u8", "B3:u16", "B3:i64", "B3:u32"],
+            [0, 0],
+            [0, 1],
+        )
+        if data == null {
+            return
+        }
+        var walk = store::Blake3.new()
+        receipt_substitute(mut walk, "B3:i64")
+        receipt_substitute(mut walk, "B3:u32")
+        receipt_bytes(mut walk, "direct")
+        expected_method(mut walk, true, true)
+        for t in ["B5:usize", "B3:u16", "B2:u8"] {
+            receipt_substitute(mut walk, t)
+        }
+        if mode == PayloadMode.Validated {
+            receipt_substitute(mut walk, "B3:i64")
+            receipt_substitute(mut walk, "B3:u32")
+        }
+        receipt_bytes(mut walk, "body")
+        testing::expect(data.resolution == receipt_digest(walk))
+        testing::expect(data.direct.len() == 1 && data.direct[0] == 8)
+        testing::expect(data.demands.len() == 1 && data.demands[0].arguments == "2:B3:i64B3:u32")
+    }
+    a.func = null
+    testing::expect(example_body(mut b, lane, [checked::Stmt.Assign{ assign: a }]) == null)
+    a.func = 99
+    testing::expect(example_body(mut b, lane, [checked::Stmt.Assign{ assign: a }]) == null)
+    a.func = 8
+    a.type_args.count = 3
+    testing::expect(example_body(mut b, lane, [checked::Stmt.Assign{ assign: a }]) == null)
+}
+
+test "a published C record names its logical header, not its path, use or slot" (io: std::Io) {
+    var wire = List<u8>.from(['K', 'C', 'R', 1, 0, 0])
+    wire->append([40]u8.filled(0))
+    let arch = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
+    let table: c_table::Table = try c_table::decode(".", arch, own wire, 46)
+    var input = checker::BodyInput.new(checker::TypeStore.new(null))
+    let header = checker::ForeignHeader.of(3, "pkg", "absolute/build/c.h", "c.h", null, own table)
+    let record: checked::Type = input.types->append(
+        checker::TypeRow{
+            name: "c::Alias",
+            src: checker::SourceRef.File{ index: 0 },
+            c_record: checker::ObjectRef{ id: 37 },
+            identity_header: checker::IdentityHeader{
+                package: "pkg",
+                name: "c.h",
+                table: checker::ObjectRef{ id: 3 },
+            },
+            ..
+        },
+    )
+    testing::expect(input.types->replay_c_record(header, 0, "struct node", null, false, null))
+    input.c = own header
+    let ptr: checked::Type = input.types->append(
+        checker::TypeRow{
+            name: "Ptr",
+            src: checker::SourceRef.File{ index: 0 },
+            args: List<checked::Type>.from([record]),
+            pointer: true,
+            ..
+        },
+    )
+    var b = checked::Bodies.new()
+    let x: checked::ExprId = example_local(mut b, 1, ptr)
+    let id: checked::BodyId = b->add_body(
+        checked::Body{
+            locals: checked::Run<checked::Local>{ .. },
+            stmts: b->add_stmts([checked::Stmt.Eval{ value: x }]),
+            ..
+        },
+    )
+    let unit = checker::Unit{
+        src: diag::Source.init("use.kova", "fn f() {}"),
+        file: ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
+        ..
+    }
+    var library = ReceiptLibrary{ .. }
+    for enabled in [false, true] {
+        var dump = CheckedDump.disabled()
+        if enabled {
+            dump.dest = "observed"
+        }
+        dump.lane.functions->push(0)
+        dump.lane.keys->push("f")
+        dump->publish_body(
+            mut input,
+            mut library,
+            b,
+            checker::BodyOutcome.Published{ body: id },
+            checker::SummaryRoute.None,
+            [],
+            [],
+            [],
+            [],
+            unit,
+            0,
+            false,
+            io,
+        )
+        testing::expect(dump.gap == null && input.types.len() == 2)
+        if !enabled {
+            testing::expect(dump.lane.receipt_type(input.types, ptr) == null)
+            testing::expect(dump.lane.rows.len() == 0)
+            continue
+        }
+        let name = "*C3:pkg3:c.h11:struct node"
+        testing::expect(dump.lane.receipt_type(input.types, ptr) == name)
+        var types = store::Blake3.new()
+        receipt_bytes(mut types, name)
+        var nodes: store::Blake3 = example_statements()
+        receipt_bytes(mut nodes, "eval")
+        receipt_bytes(mut nodes, "expr")
+        var edges = store::Blake3.new()
+        example_graph(mut nodes, mut edges, [example_leaf(1)], [0], [0])
+        let fields = "${receipt_digest(types)}\t${receipt_digest(nodes)}\t-\t${receipt_digest(edges)}\t-"
+        let row: ReceiptRow = dump.lane.rows.at("f")
+        testing::expect(row.data == fields && row.edits == "af1349b9f5f9a1a6a0404dea36dcc949")
+        var walk = store::Blake3.new()
+        receipt_substitute(mut walk, name)
+        receipt_bytes(mut walk, "body")
+        testing::expect(dump.resolutions.get(0) == receipt_digest(walk))
+    }
+}
+
+test "a foreign callback names its function and rejects missing or recursive targets" {
+    var lane: ReceiptLane = example_lane()
+    var types = checker::TypeStore.new(null)
+    let src = checker::SourceRef.File{ index: 0 }
+    let f: checked::Type = types->append(
+        checker::TypeRow{
+            name: "fn(u8) bool",
+            src: src,
+            args: List<checked::Type>.from([checked::TYPE_U8, checked::BOOL]),
+            func: checker::FuncShape{
+                modes: List<checker::ParamMode>.from([checker::ParamMode.Borrow]),
+                ret: true,
+            },
+            ..
+        },
+    )
+    let record: checked::Type = types->append(
+        checker::TypeRow{ name: "c::cb", src: src, c_record: checker::ObjectRef{ id: 1 }, .. },
+    )
+    lane.foreign->push(Map<u32, checker::ForeignIdentity>.new())
+    testing::expect(lane.receipt_type(types, record) == null)
+    lane.foreign[0]->put(1, checker::ForeignIdentity.Export{ func: f })
+    testing::expect(lane.receipt_type(types, record) == "EF1:R6:borrow2:B2:u8B4:bool")
+    lane.foreign[0]->put(1, checker::ForeignIdentity.Export{ func: record })
+    testing::expect(lane.receipt_type(types, record) == null)
+    lane.foreign[0]->put(1, checker::ForeignIdentity.Export{ func: checked::Type.of_named(42) })
+    testing::expect(lane.receipt_type(types, record) == null)
+    // A real function row can still lead back to the callback through a parameter.
+    let recursive: checked::Type = types->append(
+        checker::TypeRow{
+            name: "fn(c::cb)",
+            src: src,
+            args: List<checked::Type>.from([record]),
+            func: checker::FuncShape{
+                modes: List<checker::ParamMode>.from([checker::ParamMode.Borrow]),
+                ret: false,
+            },
+            ..
+        },
+    )
+    lane.foreign[0]->put(1, checker::ForeignIdentity.Export{ func: recursive })
+    testing::expect(lane.receipt_type(types, record) == null)
 }
