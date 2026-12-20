@@ -1,6 +1,8 @@
-# Linux x86-64 static link inputs
+# Linux static link inputs
 
 `x86_64-linux-musl.tar.xz` (SHA-256 `c18603917776159cd8c6235842b1c7f1d196f46a7eced41845dc78b5d5f0ae3b`) contains only external target inputs. Zig 0.17.1's musl port splits libc functions among `libc.a`, `libzigc.a` and `libcompiler_rt.a`. Keep all three with the matching static non-PIE startup object `crt1.o` and the four include trees. No compiler, Kova runtime, heap or standard library object comes from this archive.
+
+`aarch64-linux-musl.tar.xz` (SHA-256 `b113c7de33cd1c28e92ffe2478779b8d7801d8da303c38f418db0837db2651d7`) adds the corresponding arm64 startup object, three archives and two architecture-specific include trees. It is not standalone: use it with the x86-64 archive for the common headers and notices. The local compiler tests build both kits together, with a single runtime identity. The standalone command below builds only the x86-64 development kit.
 
 Keep the notices with the files they cover, including when distributing statically linked programs:
 
@@ -65,6 +67,12 @@ done
 LC_ALL=C tar -C "$d/root" --format=gnu --sort=name --mode=u=rwX,go=rX --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - include "$t" | xz -6 -T1 > "$d/$t.tar.xz"
 sha256sum "$d/$t.tar.xz"
 cmp "$d/$t.tar.xz" "vendor/runtime/$t.tar.xz"
+```
+
+For the arm64 archive use the same recipe in a fresh directory with `t=aarch64-linux-musl`. Replace the commands between `zig run` and `LC_ALL=C tar` with just:
+
+```sh
+cp -r "$z/lib/libc/include/"{"$t",aarch64-linux-any} "$d/root/include/"
 ```
 
 For a dependency update, reproduce twice before replacing the archive and updating its pin here and in `tools/build_runtime.py`.

@@ -51,12 +51,14 @@ def cached(name, root, prefix, inputs, build):
 
 
 def c_inputs(root, linker):
-    if runtime.digest(root / runtime.BUNDLE) != runtime.PIN:
-        raise ValueError(f'wrong SHA-256: {runtime.BUNDLE}')
+    for triple, pin in runtime.PINS.items():
+        bundle = runtime.bundle(triple)
+        if runtime.digest(root / bundle) != pin:
+            raise ValueError(f'wrong SHA-256: {bundle}')
     sources = {name: runtime.tree(root / name) for name in ('lib/runtime', 'lib/std', 'vendor/mimalloc')}
     tools = {name: runtime.digest(Path('/usr/bin') / name) for name in ('clang', 'ar')}
     tools['linker'] = runtime.digest(Path(linker))
-    return baseline.digest(dict(target=runtime.PIN, tools=tools, recipe=runtime.digest(root / 'tools/build_runtime.py'),
+    return baseline.digest(dict(targets=runtime.PINS, tools=tools, recipe=runtime.digest(root / 'tools/build_runtime.py'),
                                 driver=runtime.digest(Path(__file__)), headers=runtime.tree(headers()), sources=sources))
 
 
@@ -99,7 +101,7 @@ def produce(dest, stamp, binary, sdk, linker):
             runtime.C_ENV['PATH'] = '/usr/bin'
             assets = stage / 'bin/kova-runtime'
             runtime.build_c(assets, work / 'obj', headers(), host_linker=linker)
-            for path in (assets / runtime.TARGET).iterdir():
+            for path in assets.glob('*-linux-musl/*'):
                 if path.suffix in ('.a', '.o'):
                     shared_build.seal(path)
 

@@ -127,6 +127,24 @@ class NativeBuild(unittest.TestCase):
             self.assertEqual('-DKOVA_TRACE=1' in flags, 'dev' in name)
             self.assertEqual('-O2' in flags, 'release' in name)
 
+    def test_full_install_requires_both_linux_index_sets_with_one_identity(self):
+        runtime = native_assets.runtime
+        for triple in ('x86_64-linux-musl', 'aarch64-linux-musl'):
+            directory = self.root / 'kova-runtime' / triple
+            directory.mkdir(parents=True)
+            for name, _ in runtime.variants(True):
+                (directory / f'{name}.idx').write_bytes(b'KOVARIX\x03' + b'x' * 32)
+        stamp = '78' * 32
+        runtime.verify_indexes(self.root, stamp, True)
+        index = directory / 'runtime-release-threads.idx'
+        index.write_bytes(b'KOVARIX\x03' + b'y' * 32)
+        with self.assertRaisesRegex(SystemExit, 'wrong runtime identity'):
+            runtime.verify_indexes(self.root, stamp, True)
+        index.unlink()
+        with self.assertRaises(FileNotFoundError):
+            runtime.verify_indexes(self.root, stamp, True)
+        runtime.verify_indexes(self.root, stamp, False)
+
     def test_asset_key_binds_both_writers_without_embedding_the_compiler_binary(self):
         writer = self.root / native_assets.runtime.WRITER
         writer.parent.mkdir()

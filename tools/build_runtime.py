@@ -15,8 +15,11 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = 'x86_64-linux-musl'
-BUNDLE = Path(f'vendor/runtime/{TARGET}.tar.xz')
-PIN = 'c18603917776159cd8c6235842b1c7f1d196f46a7eced41845dc78b5d5f0ae3b'
+ARM = 'aarch64-linux-musl'
+PINS = {
+    TARGET: 'c18603917776159cd8c6235842b1c7f1d196f46a7eced41845dc78b5d5f0ae3b',
+    ARM: 'b113c7de33cd1c28e92ffe2478779b8d7801d8da303c38f418db0837db2651d7',
+}
 WRITER = Path('tools/runtime_index.kova')
 MODES = {'dev': ['-O0', '-fno-omit-frame-pointer'], 'release': ['-O2', '-fno-optimize-sibling-calls']}
 BACKENDS = {'': ['-DKOVA_INTERNAL_IO_AUTO=1'], '-threads': []}
@@ -42,9 +45,13 @@ def tree(root):
     return files
 
 
+def bundle(triple):
+    return Path(f'vendor/runtime/{triple}.tar.xz')
+
+
 def identity(headers):
-    if digest(BUNDLE) != PIN:
-        raise SystemExit(f'wrong SHA-256: {BUNDLE}')
+    if digest(bundle(TARGET)) != PINS[TARGET]:
+        raise SystemExit(f'wrong SHA-256: {bundle(TARGET)}')
     # Cover the C include closure and the index writer's package, including new files.
     # Use logical names, never checkout paths or the executable built from these inputs.
     inputs = {name: tree(Path(name)) for name in (
@@ -62,7 +69,7 @@ def identity(headers):
     if not std.is_absolute():
         raise SystemExit('set KOVA_SELFHOST_STD_SOURCE to the absolute bootstrap std directory')
     inputs['writer-std'] = tree(std)
-    inputs['target'] = PIN
+    inputs['target'] = PINS[TARGET]
     inputs['clang-headers'] = tree(headers)
     for tool in ('clang', 'ar'):
         exe = shutil.which(tool)
@@ -82,11 +89,23 @@ def variants(full):
 
 
 def build_c(runtime, obj, headers, *, host_linker=None):
-    with tarfile.open(BUNDLE) as bundle:
-        bundle.extractall(runtime, filter='data')
-    target = runtime / TARGET
-    cc = ['clang', '--no-default-config', f'--target={TARGET}', '-march=x86-64', '-nostdinc', '-isystem', headers]
-    for name in (TARGET, 'generic-musl', 'x86-linux-any', 'any-linux-any'):
+    for triple in PINS if host_linker else (TARGET,):
+        with tarfile.open(bundle(triple)) as archive:
+            archive.extractall(runtime, filter='data')
+        build_musl(runtime, obj, headers, triple, host_linker)
+
+
+def build_musl(runtime, obj, headers, triple, host_linker):
+    target = runtime / triple
+    cc = ['clang', '--no-default-config', f'--target={triple}', '-nostdinc', '-isystem', headers]
+    if triple == ARM:
+        # Baseline ARMv8 atomics, with no calls to an external libgcc dispatcher.
+        cc.extend(['-march=armv8-a', '-mno-outline-atomics'])
+        linux = 'aarch64-linux-any'
+    else:
+        cc.append('-march=x86-64')
+        linux = 'x86-linux-any'
+    for name in (triple, 'generic-musl', linux, 'any-linux-any'):
         cc.extend(['-isystem', runtime / 'include' / name])
     cc.extend(['-fno-pic', '-fno-pie', '-ffunction-sections', '-fdata-sections', '-ffile-prefix-map=lib/=', '-c'])
     common = ['-fvisibility=hidden', '-pthread', '-fstack-clash-protection', '-ffp-contract=off', '-fno-math-errno']
@@ -118,7 +137,7 @@ def build_c(runtime, obj, headers, *, host_linker=None):
         for s in sources
     ])
 
-    if host_linker:
+    if host_linker and triple == TARGET:
         build_host(runtime, obj, base, std, sources, flags, host_linker)
 
 
@@ -180,11 +199,16 @@ def write_index(work, kova, stage, stamp, *, full=False):
                    cwd=work, check=True, stdout=sys.stderr)
 
     subprocess.run([work / 'runtime_index', stage, stamp, 'full' if full else 'dev'], check=True)
-    for name, _ in variants(full):
-        index = stage / 'kova-runtime' / TARGET / f'{name}.idx'
-        with index.open('rb') as f:
-            if f.read(8) != b'KOVARIX\x03' or f.read(32).hex() != stamp:
-                raise SystemExit(f'wrong runtime identity in {index}')
+    verify_indexes(stage, stamp, full)
+
+
+def verify_indexes(stage, stamp, full):
+    for triple in PINS if full else (TARGET,):
+        for name, _ in variants(full):
+            index = stage / 'kova-runtime' / triple / f'{name}.idx'
+            with index.open('rb') as f:
+                if f.read(8) != b'KOVARIX\x03' or f.read(32).hex() != stamp:
+                    raise SystemExit(f'wrong runtime identity in {index}')
 
 
 def build(out, kova, headers, stamp):

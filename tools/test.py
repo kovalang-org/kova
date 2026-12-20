@@ -916,9 +916,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     target_compiler = str(scratch / 'bootstrap/target/bin/kova') if dev else native
     case_compiler = target_compiler if cross_cases else native
     # A focused host check does not consume fixtures routed by unrelated edits.
-    reference_tools = (targets or probes or core_sections or wants_cli or seam or (reference and not release)
-                       or 'build' in extra)
-    standalone = only in ('cases', 'check', 'c-table-parity', *SUPPLEMENTAL) or (only is None and not reference_tools)
+    reference_tools = (probes or core_sections or wants_cli or seam or (reference and not release) or 'build' in extra)
+    standalone = only in ('cases', 'check', 'c-table-parity', 'linux-arm64', *SUPPLEMENTAL) or (
+        only is None and not reference_tools)
     if dev and standalone and not cross_cases:
         # The reader archive comes from the verified host dependency, not Zig's install.
         runner = needs_build and zig_runner and only != 'c-table-parity'
@@ -1095,7 +1095,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
 
         runner = [sys.executable, '-B', CHECK_RUNNER] if python_check else ['zig-out/bin/cases']
         add(target, why, [*queued('cases'), *runner,
-                          target_compiler, str(where), '--mode=written-static', f'--target={target}',
+                          native, str(where), '--mode=written-static', f'--target={target}',
                           f'--jobs={CASE_JOBS}', f'--report={report}'],
             passing=(0, 1), prepare=stage, env={target_runner: TARGETS[target]},
             validate=partial(target_verdict, target, report, update, names, missing_cross_c_tools(),

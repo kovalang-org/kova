@@ -747,16 +747,19 @@ class Fast(unittest.TestCase):
         self.assertIn('<scratch>/bootstrap/target/bin/kova', planned['cases'].argv)
         self.assertIn('build', planned['cases'].after)
 
-    def test_mixed_edits_need_the_cross_install_but_not_the_installed_runner(self):
-        changed = Diff(('compiler/src/checker/engine_moves.kova', 'tests/cases/programs/hello/runs.txt'))
+    def test_mixed_edits_use_the_local_linux_kits_and_python_runner(self):
+        compiler = 'compiler/src/checker/engine_moves.kova'
         with patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'):
-            planned, _ = steps(changed, development=True)
-        self.assertIn('install', planned['build'].argv)
-        self.assertNotIn('cases-runner', planned['build'].argv)
+            planned, _ = steps(Diff((compiler, 'tests/cases/collections/chunks/runs.txt')), development=True)
+            # hello also feeds the independent LLVM oracle, which still needs the reference.
+            oracle, _ = steps(Diff((compiler, 'tests/cases/programs/hello/runs.txt')), development=True)
+        self.assertIn('install', oracle['build'].argv)
+        self.assertNotIn('cases-runner', oracle['build'].argv)
+        self.assertIn('<scratch>/bootstrap/dev/bin/kova', oracle['linux-arm64'].argv)
+        self.assertNotIn('build', planned)
         arm = planned['linux-arm64']
-        self.assertIn('build', arm.after)
         self.assertIn(t.CHECK_RUNNER, arm.argv)
-        self.assertIn('<scratch>/bootstrap/target/bin/kova', arm.argv)
+        self.assertIn('<scratch>/bootstrap/dev/bin/kova', arm.argv)
         self.assertEqual(arm.env, {'KOVA_INTERNAL_RUNNER': 'qemu-aarch64-static'})
 
     def test_focused_host_commands_do_not_inherit_other_checks_reference_tools(self):
@@ -1132,7 +1135,7 @@ class Fast(unittest.TestCase):
             '  step build: zig build install cases-runner (kova and the case runner for the checks below)',
             "  step cases: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/ordinary-cases' --mode=ordinary --jobs=3 '--report=<scratch>/cases.jsonl' (cases: hello)",
             "  step linux-arm64: tools/gate/check_cases.py "
-            "'<scratch>/bootstrap/target/bin/kova' '<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 "
+            "'<scratch>/bootstrap/dev/bin/kova' '<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 "
             "'--report=<scratch>/linux-arm64.jsonl' (code generation or std (src/opt/a.zig): hello)",
             '  prerequisite bootstrap: verified Kova seed → development compiler',
             "  note: not run: the documentation examples: main's check-docs lane compiles them; --only docs runs them "
@@ -1700,7 +1703,7 @@ class FastSelection(FastCheckout):
         self.assertEqual(set(self.commands), planned - {'api'}, receipt)
         self.assertEqual('bootstrap:' in receipt, bool(development))
         for name in development:
-            self.assertIn(str(self.target if name in t.TARGETS else self.dev), self.commands[name], name)
+            self.assertIn(str(self.dev), self.commands[name], name)
         calls = trace.read_text().splitlines()
         if 'compiler-build' in planned:
             self.assertIn(f'{self.dev} build', calls)
@@ -1735,7 +1738,7 @@ class FastSelection(FastCheckout):
     def test_doc_tools_cases_std_and_runtime(self):
         for path, steps, dev in (
             ('guide.md', [], []), ('tools/helper.py', ['py-tools', 'py-gate'], []),
-            ('tests/cases/programs/example/main.kova', ['build', 'cases', 'checked-heap', 'linux-arm64'],
+            ('tests/cases/programs/example/main.kova', ['cases', 'checked-heap', 'linux-arm64'],
              ['cases', 'checked-heap', 'linux-arm64']),
             ('lib/std/new.kova', ['build', 'units', 'cases', 'api', 'std-check'],
              ['cases', 'std-check']),
@@ -1821,7 +1824,7 @@ class FastSelection(FastCheckout):
         (self.root / 'compiler/src/parser/expr.kova').unlink()
         (self.root / 'compiler/src/add.kova').rename(self.root / 'compiler/src/init.kova')
         self.write('tests/cases/programs/example/main.kova')
-        dry = self.check_run(package | {'build', 'cases', 'check', 'checked-heap', 'linux-arm64', 'selfhost'},
+        dry = self.check_run(package | {'cases', 'check', 'checked-heap', 'linux-arm64', 'selfhost'},
                              ['compiler-build', 'compiler-tests', 'cases', 'check', 'checked-heap', 'linux-arm64'])
         self.assertEqual(self.commands['compiler-tests'][-3:], ['src', 'src/parser', '--no-cache'])
         self.assertIn('package initialization', dry)
