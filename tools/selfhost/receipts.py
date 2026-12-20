@@ -4,7 +4,8 @@
   receipts.py KOVA PACKAGE OUT SCRATCH [--driver NAME ...] [--build-only]
 
 KOVA is an installed compiler (`bin/kova`) built from this
-tree's Zig sources. --builder changes only the compiler building the drivers, never the recorder.
+tree's Zig sources. --builder and --installed-builder change only the compiler building the drivers,
+never the recorder. The latter uses the runtime beside the builder instead of bootstrap overrides.
 PACKAGE is a copy of compiler/; drivers build into OUT and recordings go under SCRATCH. CC and
 CPATH name the C reader archive and header, as for building compiler/. For a Debug compiler
 or one built with -Dverify-lowered, set KOVA_SLICE_TRACE_LINES=1 so the native pipeline checks trace lines
@@ -150,7 +151,9 @@ def main():
     parser.add_argument('package', type=Path)
     parser.add_argument('out', type=Path)
     parser.add_argument('scratch', type=Path)
-    parser.add_argument('--builder', type=Path, help='build drivers with this compiler instead of KOVA')
+    builders = parser.add_mutually_exclusive_group()
+    builders.add_argument('--installed-builder', type=Path, help='build drivers with this compiler and its sibling runtime')
+    builders.add_argument('--builder', type=Path, help='build drivers with this compiler instead of KOVA')
     parser.add_argument('--completed', type=Path, help='write one name per successful driver execution')
     parser.add_argument('--driver', action='append', help='select this receipt driver (repeatable)')
     parser.add_argument('--queue', action='store_true', help='queue each active worker for a shared candidate slot')
@@ -178,11 +181,17 @@ def main():
 
     queue = [ROOT / 'tools/heavy.sh', 'candidate', '--'] if args.queue else []
 
+    builder = args.installed_builder or args.builder or kova
     builder_env = cread.tool_env(os.environ)
+    if args.installed_builder:
+        builder_env = builder_env.copy()
+        for key in ('KOVA_SELFHOST_RUNTIME_BIN', 'KOVA_SELFHOST_RUNTIME_ID', 'KOVA_SELFHOST_STD_PREFIX',
+                    'KOVA_SELFHOST_STD_SNAPSHOT', 'KOVA_SELFHOST_STD_SOURCE'):
+            builder_env.pop(key, None)
 
     def build(driver):
         # Each build releases its own slot, even if other drivers are still running.
-        run([*queue, args.builder or kova, 'build', f'--out-dir={args.out / driver.name}', driver.names['dir']],
+        run([*queue, builder, 'build', f'--out-dir={args.out / driver.name}', driver.names['dir']],
             f'building {driver.name}', env=builder_env)
 
     def short_commands(commands):

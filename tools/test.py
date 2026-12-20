@@ -1036,7 +1036,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             build_options, validate = [], None
             if dev:
                 report = scratch / 'completed.txt'
-                build_options = ['--builder', dev, '--completed', str(report)]
+                build_options = ['--installed-builder', dev, '--completed', str(report)]
                 expected = sorted(name for name in batch.receipt_inventory(ROOT / 'compiler')
                                   if not receipt_drivers or name in receipt_drivers)
                 notes.append(f'compiler-receipts: builder={dev} recorder={binary} drivers={", ".join(expected)}')

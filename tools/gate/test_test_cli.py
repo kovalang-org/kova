@@ -451,7 +451,7 @@ class Fast(unittest.TestCase):
                     step = planned['compiler-receipts']
                     prefix = t.ROOT / 'zig-out' if debug else t.RELEASE_PREFIX
                     self.assertEqual(step.argv[3], str(prefix / 'bin/kova'))
-                    self.assertEqual(step.argv[7:], ['--builder', '<scratch>/bootstrap/dev/bin/kova',
+                    self.assertEqual(step.argv[7:], ['--installed-builder', '<scratch>/bootstrap/dev/bin/kova',
                                                      '--completed', '<scratch>/completed.txt',
                                                      '--queue', '--fit-memory', '--driver=symbols'])
                     self.assertEqual(step.env['KOVA_SLICE_TRACE_LINES'], '1' if debug else '0')
@@ -1835,8 +1835,9 @@ for mode in ('dev', 'release'):
             else:
                 self.assertLessEqual(self.runtime.items(), env.items())
         if name == 'compiler-receipts':
-            self.assertEqual(argv[argv.index('--builder') + 1], str(self.dev))
-            self.assertNotIn('KOVA_SELFHOST_RUNTIME_BIN', env)
+            self.assertEqual(argv[argv.index('--installed-builder') + 1], str(self.dev))
+            for key in (*self.runtime, 'KOVA_SELFHOST_STD_SOURCE'):
+                self.assertEqual(env.get(key), os.environ.get(key))
             if not getattr(self, 'omit_completion', False):
                 Path(argv[argv.index('--completed') + 1]).write_text('generated\n')
         if name == 'units':
@@ -1926,6 +1927,9 @@ class FastSelection(FastCheckout):
                 if path == 'guide.md':
                     self.git('restore', path)
 
+    @patch.dict(os.environ, KOVA_SELFHOST_RUNTIME_BIN='/other/bin', KOVA_SELFHOST_RUNTIME_ID='ab' * 32,
+                KOVA_SELFHOST_STD_PREFIX='/other/prefix', KOVA_SELFHOST_STD_SNAPSHOT='other',
+                KOVA_SELFHOST_STD_SOURCE='/other/std')
     def test_receipts_require_completion_even_on_successful_exit(self):
         self.omit_completion = True
         self.assertIn("missing ['generated']", self.fast('--receipts', 'generated', status=1))

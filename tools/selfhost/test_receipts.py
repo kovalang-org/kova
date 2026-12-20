@@ -58,11 +58,12 @@ class ReceiptHosts(unittest.TestCase):
         argv = ['receipts.py', str(recorder), str(root), str(root / 'out'), str(root / 'scratch'),
                 '--builder', str(builder), '--completed', str(completed)]
         with (patch.object(sys, 'argv', argv), patch.object(receipts, 'run', return_value='') as run,
-              patch.dict('os.environ', CC='cc -L/reader', KOVA_TOOL_LINKER_DIR=''),
+              patch.dict('os.environ', CC='cc -L/reader', KOVA_TOOL_LINKER_DIR='', KOVA_SELFHOST_RUNTIME_BIN='hosted'),
               patch.object(sys, 'platform', 'linux'), patch('shutil.which', return_value='/bin/ld.lld')):
             receipts.main()
         for call in run.call_args_list:
             if call.args[1] == 'building scoped':
+                self.assertEqual(call.kwargs['env']['KOVA_SELFHOST_RUNTIME_BIN'], 'hosted')
                 self.assertEqual(call.kwargs['env']['CC'], 'cc -L/reader -fuse-ld=lld')
             else:
                 self.assertIsNone(call.kwargs.get('env'))
@@ -82,11 +83,12 @@ class ReceiptHosts(unittest.TestCase):
         seam.write_text('import os, sys\nos.execl(sys.argv[1], sys.argv[1], "record", sys.argv[3])\n')
         recorder, builder = root / 'recorder', root / 'builder'
         recorder.write_text('''#!/bin/sh
-[ "$1" = record ] || exit 31
+[ "$1" = record ] && [ "$KOVA_SELFHOST_RUNTIME_BIN" = foreign ] || exit 31
 echo "$VALUE" > "$2"
 ''')
         builder.write_text('''#!/bin/sh
-[ "$1" = build ] || exit 32
+[ "$1" = build ] && [ "$KOVA_SLICE_TRACE_LINES" = 1 ] || exit 32
+env | grep -Eq '^KOVA_SELFHOST_(RUNTIME_(BIN|ID)|STD_(PREFIX|SNAPSHOT|SOURCE))=' && exit 34
 [ "$VALUE" != fail ] || exit 33
 out=${2#--out-dir=}
 mkdir -p "$out"
@@ -102,9 +104,12 @@ chmod +x "$out/scoped"
                              ('changed', 'scoped receipt: exit 1')]:
             completed = root / f'{value}.txt'
             argv = ['receipts.py', str(recorder), str(root), str(root / 'out'), str(root / value),
-                    '--builder', str(builder), '--completed', str(completed)]
+                    '--installed-builder', str(builder), '--completed', str(completed)]
             with (self.subTest(value=value), patch.object(sys, 'argv', argv),
-                  patch.object(receipts, 'SEAM_FIXTURES', seam), patch.dict('os.environ', VALUE=value)):
+                  patch.object(receipts, 'SEAM_FIXTURES', seam),
+                  patch.dict('os.environ', VALUE=value, KOVA_SLICE_TRACE_LINES='1', KOVA_SELFHOST_RUNTIME_BIN='foreign',
+                             KOVA_SELFHOST_RUNTIME_ID='foreign', KOVA_SELFHOST_STD_PREFIX='foreign',
+                             KOVA_SELFHOST_STD_SNAPSHOT='foreign', KOVA_SELFHOST_STD_SOURCE='foreign')):
                 if error:
                     with self.assertRaisesRegex(receipts.Failure, error):
                         receipts.main()
