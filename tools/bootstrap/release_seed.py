@@ -71,7 +71,7 @@ def install(proof, expected, darwin, dest):
         binary.chmod(0o755)
         seed.require(seed.digest(binary) == final['sha256'] and linked_id(binary) == final['linked_id'],
                      'wrong release compiler')
-        verify_switch.cross_install(proof / 'source', linux, stage, darwin)
+        verify_switch.cross_install(proof / 'source', linux, stage, darwin, distribution=True)
         installed = stage / seed.ASSETS
         seed.require((installed / 'commit').read_text() == record['source'] + '\n', 'wrong release commit')
         pair = bytes.fromhex(final['linked_id'] + stamp)

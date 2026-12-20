@@ -525,8 +525,17 @@ class NativeBuild(unittest.TestCase):
         installed = moved / 'kova-runtime'
         self.assertFalse(installed.is_symlink())
         self.assertEqual((installed / 'snapshot/driver').read_bytes(), identity + stamp)
-        self.assertEqual((installed / 'snapshot/seal').read_text(),
-                         verify_switch.seal(installed, installed / 'snapshot'))
+        snapshot = installed / 'snapshot'
+        self.assertEqual((snapshot / 'seal').read_text(),
+                         verify_switch.seal(installed, snapshot, distribution=True))
+        for table, root in [('sources', snapshot), ('runtime', installed), ('headers', installed)]:
+            for row in (snapshot / table).read_text().splitlines():
+                pin, name = row.split(' ', 1)
+                self.assertFalse(Path(name).is_absolute())
+                self.assertEqual(pin, 'sha256:' + seed.digest(root / name))
+        # A second publication has different inodes and must still archive identically.
+        release_seed.install(proof, expected, darwin, dest)
+        self.assertEqual(seed.inventory(dest), seed.inventory(moved))
         self.assertEqual((installed / 'aarch64-macos/runtime-release.idx').read_bytes(), b'KOVARIX\x03' + stamp)
 
     def test_darwin_cache_hit_needs_no_mac_but_a_one_byte_edit_misses(self):

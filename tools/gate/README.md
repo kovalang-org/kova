@@ -138,7 +138,11 @@ env -i HOME="$HOME" PATH=/usr/bin "$install/kova" version
 
 The installer verifies the compiler, runtime, index writer and SDK transfer, builds the macOS indexes and binds the final compiler to its own `kova-runtime` directory. It checks the declarations image and both std packs with that compiler before publishing the directory. The install includes both Linux targets, macOS arm64 cross assets, headers, sources and docs; it needs neither the build tree nor a seed launcher.
 
-You can rename the directory, mount it read-only and launch `kova` through a symlink. This is not an archive format: the runtime checks local file identities, so copying the tree, extracting it or changing file modes invalidates the install. Run `install-release` again to install on another filesystem.
+Unlike development installs, `install-release` uses relative paths and SHA-256 content seals, not local file identities. You can archive and extract the directory, mount it read-only and launch `kova` through a symlink. Startup checks the compiler ID and runtime pairing, commit, std image and packs, runtime files (including indexes) and the lists of source, documentation and header digests. Commands check those last files as they need them. Extraction order and timestamps do not affect index selection. Nothing rewrites the seals on first use.
+
+Each invocation reads and hashes the startup files again. A cached device, inode, size and change time cannot stand in for a digest: on Linux a write through an already writable shared mapping can change bytes without changing any of those fields.
+
+These checks detect damaged or mixed files, not a replacement of the whole install. Verify the archive checksum before extracting it.
 
 ### Checking the Linux x86-64 release floor
 

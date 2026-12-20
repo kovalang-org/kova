@@ -3,8 +3,10 @@
 //! An explicit source directory instead requests live validation.
 
 import std
+import std::crypto
 import std::env
 import std::fs
+import std::hex
 import std::stderr
 import kova_selfhost::store
 
@@ -26,13 +28,39 @@ pub fn source_dir(io: std::Io) ?String {
     return "${assets}/snapshot/lib/std"
 }
 
-// File identity is local to the installation. Never include these pins in
-// cache keys: identical installs can share products.
-fn file_pin(file: String, io: std::Io) String!std::IoError {
-    let opened = try fs::FileReader.open(file, io)
+// Development pins are local to the installation. Release pins survive
+// extraction. Neither belongs in cache keys: identical installs share products.
+fn file_pin(file: String, content: bool, io: std::Io) String!std::IoError {
+    var opened = try fs::FileReader.open(file, io)
+    if content {
+        var hash = crypto::Sha256.new()
+        var buf = List<u8>.filled(64 * 1024, 0)
+        for {
+            let chunk: ?[]u8 = try opened->read(mut buf, io)
+            if chunk == null {
+                return "sha256:${hex::encode(hash.digest())}"
+            }
+            hash->update(chunk)
+        }
+    }
     let s: fs::FileSnapshot = try opened.snapshot(io)
     let time: std::Timestamp = s.ctime
     return "${s.identity.device}:${s.identity.inode}:${s.size}:${time.unix_seconds()}:${time.subsecond() / 1ns}"
+}
+
+// Startup verified the index and its inputs together. For a content seal,
+// their timestamps only tell us the order the archive was unpacked in.
+pub fn content_sealed(bin: String, io: std::Io) bool {
+    if !uses_snapshot(io) {
+        return false
+    }
+    let seal: String!std::IoError = read_seal("${bin}/kova-runtime", io)
+    return seal.error == null && seal.starts_with("sha256:")
+}
+
+fn read_seal(dir: String, io: std::Io) String!std::IoError {
+    var seal = try fs::FileReader.open("${dir}/snapshot/seal", io)
+    return try seal->read_all(4096, io)
 }
 
 pub fn validate_snapshot(io: std::Io) bool!std::IoError {
@@ -49,11 +77,11 @@ pub fn validate_snapshot(io: std::Io) bool!std::IoError {
     if bin != null && "${bin}/kova-runtime" != dir {
         return false
     }
-    var seal = try fs::FileReader.open("${dir}/snapshot/seal", io)
-    let pin: String = try seal->read_all(4096, io)
+    let pin: String = try read_seal(dir, io)
     if given != null && given != pin {
         return false
     }
+    let content: bool = pin.starts_with("sha256:")
     var pins = List<String>.new()
     for name in [
         "snapshot/inventory",
@@ -65,7 +93,12 @@ pub fn validate_snapshot(io: std::Io) bool!std::IoError {
         "std-written.pack",
         "std-hosted.pack",
     ] {
-        pins->push(try file_pin("${dir}/${name}", io))
+        pins->push(try file_pin("${dir}/${name}", content, io))
+    }
+    if content {
+        for name in ["snapshot/manifest", "snapshot/driver", "commit"] {
+            pins->push(try file_pin("${dir}/${name}", true, io))
+        }
     }
     return pins.join(",") == pin
 }
@@ -135,7 +168,11 @@ pub fn (inputs: Inputs).verify(io: std::Io) !std::IoError {
             return std::IoError.Other
         }
         if inputs.needs(entry.after) {
-            let pin: String!std::IoError = file_pin("${root}/${entry.after}", io)
+            let pin: String!std::IoError = file_pin(
+                "${root}/${entry.after}",
+                entry.before.starts_with("sha256:"),
+                io,
+            )
             if pin.error != null || pin != entry.before {
                 stderr::print(
                     "error: damaged installation file `${entry.after}`; reinstall Kova\n",

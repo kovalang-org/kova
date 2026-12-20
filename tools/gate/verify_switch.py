@@ -112,25 +112,33 @@ def runtime_manifest(assets):
     return ''.join(f'{digest(assets / name)} {name}\n' for name in runtime_files(assets))
 
 
-def pin_files(assets, snapshot, inputs):
+def pin_files(assets, snapshot, inputs, *, distribution=False):
     # Local inode identities change when a verified distribution is unpacked.
     # Keep source pins separate: only source consumers need to open them.
+    pin = content_pin if distribution else file_pin
     sources = [f'{directory}/{os.fsdecode(name)}' for directory, files in inputs.items() for name in files]
     binaries, headers = [], []
     for name in runtime_files(assets):
         (headers if name.startswith('include/') else binaries).append(name)
     for filename, root, names in [('sources', snapshot, sources), ('runtime', assets, binaries),
                                   ('headers', assets, headers)]:
-        rows = [f'{file_pin(root / name)} {name}' for name in names]
+        rows = [f'{pin(root / name)} {name}' for name in names]
         with (snapshot / filename).open('x') as f:
             f.write('\n'.join(rows))
     with (snapshot / 'seal').open('x') as f:
-        f.write(seal(assets, snapshot))
+        f.write(seal(assets, snapshot, distribution=distribution))
 
 
-def seal(assets, snapshot):
+def content_pin(path):
+    return 'sha256:' + digest(path)
+
+
+def seal(assets, snapshot, *, distribution=False):
     files = [snapshot / name for name in ('inventory', 'runtime', 'sources', 'headers')]
     files.extend(assets / name for name in ('std.inputs', *STD_ASSETS))
+    if distribution:
+        files.extend((snapshot / 'manifest', snapshot / 'driver', assets / 'commit'))
+        return ','.join(map(content_pin, files))
     return ','.join(map(file_pin, files))
 
 
@@ -231,7 +239,7 @@ def install_reference(root, prefix, *, portable=False, queue=(), environment=Non
     bind_std(prefix / 'bin/kova-runtime', snapshot, portable=portable)
 
 
-def cross_install(root, linux, target, darwin):
+def cross_install(root, linux, target, darwin, *, distribution=False):
     """Publish a separate generation; never overlay the tested Linux install."""
     source = linux / 'bin/kova-runtime'
     dest = target / 'bin/kova-runtime'
@@ -257,10 +265,14 @@ def cross_install(root, linux, target, darwin):
     run(root, linux / 'runtime_index', target / 'bin', stamp, 'darwin')
     for mode in ('dev', 'release'):
         require((target / mac / f'runtime-{mode}.idx').is_file(), f'missing Darwin {mode} index')
-    bind_std(dest, inputs)
+    bind_std(dest, inputs, portable=distribution)
     binary = target / 'bin/kova'
     if binary.exists():
         bind_driver(binary, dest)
+    if distribution:
+        # Seal only after pairing the final driver. No launcher environment.
+        pin_files(dest, dest / 'snapshot', inputs, distribution=True)
+        return
     return runtime(root, target)
 
 
