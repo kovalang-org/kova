@@ -120,8 +120,11 @@ def qualify(build, bridge, old_fmt):
     again = build('rebuilt-format', c, release=True, command='kova_format')
     seed.require(seed.digest(fmt) == seed.digest(again), 'release formatter mismatch')
     seed.require(seed.digest(fmt) != seed.digest(old_fmt), 'release formatter matches development formatter')
-    dev = build('candidate-development', c)
-    new_fmt = build('candidate-format', c, command='kova_format')
-    seed.require(seed.digest(dev) == seed.digest(bridge), 'development compiler changed')
-    seed.require(seed.digest(new_fmt) == seed.digest(old_fmt), 'development formatter changed')
+    # The pin may emit different code. Compare two builders running the current code generator.
+    for name, command, label, released in (('development', 'kova', 'compiler', c),
+                                           ('format', 'kova_format', 'formatter', fmt)):
+        expected = build('bridge-' + name, bridge, command=command)
+        actual = build('candidate-' + name, c, command=command)
+        seed.require(seed.digest(actual) == seed.digest(expected), f'development {label} mismatch')
+        seed.require(seed.digest(actual) != seed.digest(released), f'release {label} matches development {label}')
     return c

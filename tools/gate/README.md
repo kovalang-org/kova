@@ -92,7 +92,9 @@ Run from the repository with the currently pinned seed installed. Use a full lan
 env -u KOVA_TOOL_LINKER_DIR python3 -I -S tools/bootstrap/seed.py capture-release "$commit" "$out"
 ```
 
-This builds the proof rather than importing binaries. The pinned compiler builds a development bridge from the selected Git sources. That bridge builds a checked release compiler A, then A builds B and B builds C. All three use `--release --no-cache`. The reference build supplies runtime and standard library assets only. B and C must match, as must their release formatters. C must also reproduce the development compiler and formatter made by the currently pinned seed and pass every listed compiler package test exactly once.
+This builds the proof rather than importing binaries. The pinned compiler builds a development bridge from the selected Git sources. That bridge builds a checked release compiler A, then A builds B and B builds C. All three use `--release --no-cache`. The reference build supplies runtime and standard library assets only. B and C must match, as must their release formatters. C must pass every listed compiler package test exactly once.
+
+The bridge and C each build the development compiler and formatter from the same selected sources and runtime assets, in separate directories with `--no-cache`. Each pair must match byte for byte and differ from its release product. Both builders run the current code generator, so an intentional change from the pinned compiler's code generation does not invalidate the comparison.
 
 The last line is the SHA-256 of `seed/manifest.json` under the output directory. Keep the logs alongside it. To verify recovery, move `seed/` as a unit and use the standalone launcher above with `build --no-cache --release` on the same Git sources. Compare both `kova` and `kova_format` with the recorded release products. A successful capture does not change the local builder, replace the independent hosted development bootstrap and suites, or change the mode used for ordinary edits.
 

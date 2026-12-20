@@ -34,21 +34,38 @@ class ReleaseBuild(unittest.TestCase):
     def test_checked_chain_and_product_comparisons(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         bridge, fmt = root / 'bridge', root / 'old-format'
-        bridge.write_text('dev kova')
-        fmt.write_text('dev kova_format')
+        # The pin emitted different bytes before a code generation change.
+        bridge.write_text('old dev kova')
+        fmt.write_text('old dev kova_format')
+        drivers = {'A': bridge, 'B': root / 'A', 'C': root / 'B',
+                   'release-format': root / 'B', 'rebuilt-format': root / 'C',
+                   'bridge-development': bridge, 'bridge-format': bridge,
+                   'candidate-development': root / 'C', 'candidate-format': root / 'C'}
 
         def build(name, driver, *, release=False, command='kova'):
-            self.assertEqual(driver.name, {'A': 'bridge', 'B': 'A', 'C': 'B', 'release-format': 'B'}.get(name, 'C'))
-            self.assertEqual(release, not name.startswith('candidate-'))
+            self.assertEqual(driver, drivers[name])
+            self.assertEqual(release, not name.startswith(('bridge-', 'candidate-')))
+            self.assertEqual(command, 'kova_format' if name.endswith('-format') else 'kova')
             product = root / name
             mode = 'release ' if release and command != mismatch else 'dev '
+            if release and mismatch == 'old ' + command:
+                mode = 'old dev '
             product.write_text('changed' if name == mismatch else mode + command)
             return product
 
         mismatch = None
         self.assertEqual(release_seed.qualify(build, bridge, fmt), root / 'C')
-        for mismatch in ('C', 'rebuilt-format', 'candidate-development', 'candidate-format', 'kova', 'kova_format'):
-            with self.subTest(mismatch=mismatch), self.assertRaisesRegex(ValueError, 'mismatch|changed|matches development'):
+        for mismatch, error in [('C', 'release fixpoint mismatch'),
+                                ('rebuilt-format', 'release formatter mismatch'),
+                                ('bridge-development', 'development compiler mismatch'),
+                                ('candidate-development', 'development compiler mismatch'),
+                                ('bridge-format', 'development formatter mismatch'),
+                                ('candidate-format', 'development formatter mismatch'),
+                                ('old kova', 'release product matches development bridge'),
+                                ('old kova_format', 'release formatter matches development formatter'),
+                                ('kova', 'release compiler matches development compiler'),
+                                ('kova_format', 'release formatter matches development formatter')]:
+            with self.subTest(mismatch=mismatch), self.assertRaisesRegex(ValueError, error):
                 release_seed.qualify(build, bridge, fmt)
 
 
