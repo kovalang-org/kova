@@ -19,6 +19,8 @@ size_t kova_host_launch_fd_count(void);
 int32_t kova_host_launch_fd(size_t i);
 // This executable, as a helper runs it, into `out`; its length, `out_len` or more where it didn't fit.
 size_t kova_host_self(uint8_t *out, size_t out_len);
+// Whether the open file backs this process's executable image.
+bool kova_host_is_self(int32_t fd);
 
 // Puts back the open-file soft limit this process started with, which the runtime raises on
 // macOS: what it starts inherits it.
@@ -181,7 +183,7 @@ int32_t kova_host_open_read(const uint8_t *path, size_t path_len);
 int32_t kova_host_open_dir(int32_t parent, const char *name);
 int32_t kova_host_mkdir_at(int32_t dir, const char *name, uint32_t mode);
 int32_t kova_host_try_dir_lock(int32_t fd);
-bool kova_host_same_dir(int32_t fd, const char *path);
+bool kova_host_same_file(int32_t fd, const char *path);
 bool kova_host_is_dir_at(int32_t fd, const char *name);
 int32_t kova_host_transfer_at(int32_t from, const char *name, int32_t to, const char *target, bool link);
 int32_t kova_host_unlink_at(int32_t fd, const char *name, bool dir);

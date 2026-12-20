@@ -59,7 +59,7 @@ pub fn (p: own NativeProbe).elf(
         bin,
         backend,
         compiler,
-        true,
+        RuntimeBinding{ index: true, .. },
         symbols,
         mut rows,
         io,
@@ -114,15 +114,27 @@ fn cached_runtime(cache: ?store::Blobs, key: ?store::Key, io: std::Io) ?link::So
     return cached
 }
 
-// A legacy install without the binding can still link from the archives.
-// Never use an index just because its own header supplied the launch ID.
-fn runtime_index_matches(bin: String, expected: [32]u8, io: std::Io) bool {
+// The install ID validates a prebuilt index. Only a known producer can
+// probe or publish derived objects, independently of that validation.
+struct RuntimeBinding {
+    index: bool = false,
+    cache: bool = false,
+    library: ?store::Key = null,
+}
+
+fn runtime_binding(bin: String, expected: store::Key, fresh: bool, io: std::Io) RuntimeBinding {
     let dir: ?String = env::get("KOVA_SELFHOST_STD_SOURCE", io)
     if dir == null {
-        return false
+        return RuntimeBinding{ .. }
     }
+    var binding = RuntimeBinding{ .. }
     let inputs: ?StdInputs!std::IoError = std_inputs("${bin}/kova-runtime", dir, io)
-    return inputs.error == null && inputs != null && inputs.build == expected
+    if inputs.error == null && inputs != null && inputs.build == expected {
+        binding.index = true
+        binding.library = inputs.digest
+    }
+    binding.cache = !fresh && env::get("KOVA_CACHE", io) != "0"
+    return binding
 }
 
 // zig: driver/native_build.zig:linkNative
@@ -132,7 +144,7 @@ fn (p: own NativeProbe).link_native(
     bin: String,
     backend: host::IoBackend,
     compiler: [32]u8,
-    use_index: bool,
+    binding: RuntimeBinding,
     symbols: bool,
     rows: mut link::Placement,
     io: std::Io,
@@ -150,22 +162,40 @@ fn (p: own NativeProbe).link_native(
     let path: String = host::runtime_index(machine.target, mode, backend)
     let inputs: List<String> = machine.static_inputs(mode, backend, p.checked_heap)
     let face = link::Interface.of(machine, p.emitted)
-    var base = store::KeyBuilder.new(compiler, "runtime link", "2")
-    base->add(machine.target.name())
-    base->add("${machine.libc}")
-    base->add(mode.name(backend))
-    base->add("${p.checked_heap}")
-    face.add_to(mut base)
-    let key: ?store::Key = runtime_key(base, bin, inputs)
+    // An installed index needs no derived objects. Avoid hashing the
+    // compiler or opening a writable store on that path.
+    var runtime: ?link::Source = null
+    if binding.index {
+        runtime = link::load_index(bin, path, inputs, p.checked_heap, compiler, face, io)
+    }
+    let producer: ?CacheProducer
+    if runtime == null && binding.cache {
+        producer = cache_producer(compiler, binding.library, io)
+    } else {
+        producer = null
+    }
+    let key: ?store::Key
+    let base: ?store::KeyBuilder
+    if producer != null {
+        let build: store::Key = producer.key(machine.target, mode.name(backend))
+        var builder = store::KeyBuilder.new(build, "runtime link", "2")
+        builder->add("${machine.libc}")
+        builder->add("${p.checked_heap}")
+        face.add_to(mut builder)
+        key = runtime_key(builder, bin, inputs)
+        base = builder
+    } else {
+        key = null
+        base = null
+    }
     let cache: ?store::Blobs
     if key != null {
         cache = store::Blobs.for_build(io)
     } else {
         cache = null
     }
-    var runtime: ?link::Source = cached_runtime(cache, key, io)
-    if runtime == null && use_index {
-        runtime = link::load_index(bin, path, inputs, p.checked_heap, compiler, face, io)
+    if runtime == null {
+        runtime = cached_runtime(cache, key, io)
     }
     if runtime != null {
         return try link_with(
@@ -188,7 +218,7 @@ fn (p: own NativeProbe).link_native(
     if data == null {
         return try link_with(machine, name, own p.emitted, own crt, own archives, mut rows, symbols)
     }
-    if cache != null && key != null && runtime_key(base, bin, inputs) == key {
+    if cache != null && key != null && base != null && runtime_key(base, bin, inputs) == key {
         if !cache.put(key, data, null, io) {}
     }
     let bound: link::Source!link::LinkError = link::decode(own data)

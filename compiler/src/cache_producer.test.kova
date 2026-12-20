@@ -1,0 +1,89 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::host
+import kova_selfhost::package
+import kova_selfhost::store
+import kova_selfhost::target
+
+fn fixture_producer(dir: String, io: std::Io) CacheProducer!std::IoError {
+    let runtime = [32]u8.filled(7)
+    let tree: StdInputs = try std_tree(runtime, "${dir}/std", io)
+    let file: host::PinnedFile!host::SystemError = host::PinnedFile.open("${dir}/compiler")
+    if file.error != null {
+        panic("cannot open fixture compiler")
+    }
+    let exe: ?store::Key = executable_digest(file)
+    if exe == null {
+        panic("cannot hash fixture compiler")
+    }
+    return CacheProducer{ executable: exe, runtime: runtime, library: tree.digest }
+}
+
+fn replace_asset(path: String, text: String, io: std::Io) !std::IoError {
+    try put_product("${path}.new", text, io)
+    try fs::rename("${path}.new", path, io)
+}
+
+test "persistent answers belong to one compiler, runtime, std tree, mode and target" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try fs::mkdir("${dir}/std", io)
+    try fs::mkdir("${dir}/bodies", io)
+    testing::expect(running_compiler(host::self_path()) != null)
+    testing::expect(running_compiler("${dir}/compiler") == null)
+    try put_product("${dir}/compiler", "first", io)
+    testing::expect(running_compiler("${dir}/compiler") == null)
+    try put_product("${dir}/std/lib.kova", "old", io)
+    try put_product("${dir}/std/c.h", "int x;", io)
+    var input = CheckInput{
+        dir: ".",
+        local: package::Local{ .. },
+        release: false,
+        report_format: false,
+        inputs: SourceInputs.new(),
+        build_for: target::LINUX_X86_64,
+        ..
+    }
+    let producer: CacheProducer = try fixture_producer(dir, io)
+    let key: store::Key = input.producer_key(producer)
+    var cold = store::Bodies.open("${dir}/bodies", 256 << 20)
+    cold->stage(key, "answer")
+    testing::expect(cold->stats().written == 1)
+    (own cold).finish()
+
+    let same: CacheProducer = try fixture_producer(dir, io)
+    try replace_asset("${dir}/compiler", "other", io)
+    let changed: CacheProducer = try fixture_producer(dir, io)
+    var other: CacheProducer = producer
+    other.runtime = [32]u8.filled(8)
+    try replace_asset("${dir}/compiler", "first", io)
+    try replace_asset("${dir}/std/lib.kova", "new", io)
+    let library: CacheProducer = try fixture_producer(dir, io)
+    try replace_asset("${dir}/std/lib.kova", "old", io)
+    try replace_asset("${dir}/std/c.h", "int y;", io)
+    let header: CacheProducer = try fixture_producer(dir, io)
+    input.build_for = target::LINUX_ARM64
+    let cross: store::Key = input.producer_key(same)
+    input.build_for = target::LINUX_X86_64
+    input.release = true
+    let release: store::Key = input.producer_key(same)
+    input.release = false
+    let keys: [_]store::Key = [
+        input.producer_key(same),
+        input.producer_key(changed),
+        input.producer_key(other),
+        input.producer_key(library),
+        input.producer_key(header),
+        cross,
+        release,
+    ]
+    var warm = store::Bodies.open("${dir}/bodies", 256 << 20)
+    var lengths = [7]u32.filled(0)
+    var out = [64]u8.filled(0)
+    testing::expect(warm->read(keys, mut out, mut lengths) == keys.len())
+    testing::expect(lengths[0] == 6 && out[..<6] == "answer".bytes())
+    let stats: store::BodyStats = warm->stats()
+    testing::expect(stats.gets == 7 && stats.hits == 1 && stats.misses == 6)
+    (own warm).finish()
+    try fs::remove_tree(dir, io)
+}

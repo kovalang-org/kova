@@ -32,6 +32,7 @@
 #define KOVA_HOST_FD_DIR "/proc/self/fd"
 #else
 #include <mach-o/dyld.h>
+#include <sys/proc_info.h>
 #include <sys/event.h>
 #define KOVA_HOST_FD_DIR "/dev/fd"
 extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int size);
@@ -259,6 +260,22 @@ size_t kova_host_self(uint8_t *out, size_t out_len) {
     const size_t n = strlen(exe);
     if (n <= out_len) memcpy(out, exe, n);
     return n;
+}
+
+// A new installation may already occupy the path returned by dyld. Compare
+// the opened file with the vnode backing the main image, not its path.
+bool kova_host_is_self(int32_t fd) {
+#ifdef __linux__
+    return kova_host_same_file(fd, "/proc/self/exe");
+#else
+    const uint64_t address = (uintptr_t)_dyld_get_image_header(0);
+    struct proc_regionwithpathinfo region;
+    if (!address || proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, address, &region, sizeof region) != (int)sizeof region ||
+        region.prp_prinfo.pri_address != address) return false;
+    const struct vinfo_stat *image = &region.prp_vip.vip_vi.vi_stat;
+    struct stat opened;
+    return fstat(fd, &opened) == 0 && (uint32_t)opened.st_dev == image->vst_dev && opened.st_ino == image->vst_ino;
+#endif
 }
 
 void kova_host_set_launch_signal(int32_t which, bool ignored) {
@@ -1438,7 +1455,7 @@ int32_t kova_host_try_dir_lock(int32_t fd) {
     return errno == EWOULDBLOCK || errno == EINTR ? -1 : errno;
 }
 
-bool kova_host_same_dir(int32_t fd, const char *path) {
+bool kova_host_same_file(int32_t fd, const char *path) {
     struct stat opened, named;
     return fstat(fd, &opened) == 0 && stat(path, &named) == 0 &&
            opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;

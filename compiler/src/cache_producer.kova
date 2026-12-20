@@ -1,0 +1,78 @@
+//! Installed assets have their own build ID. Several different compilers
+//! can use the same install, but must not share the answers they produce.
+
+import std
+import std::crypto
+import std::env
+import kova_selfhost::host
+import kova_selfhost::store
+import kova_selfhost::target
+
+struct CacheProducer {
+    executable: store::Key,
+    runtime: store::Key,
+    library: store::Key,
+}
+
+fn (p: CacheProducer).key(machine: target::Target, mode: String) store::Key {
+    var key = store::KeyBuilder.new(p.executable, "compiler output", "1")
+    key->add(p.runtime)
+    key->add(p.library)
+    key->add(machine.name())
+    key->add(mode)
+    return key.finish()
+}
+
+fn running_compiler(path: String) ?store::Key {
+    let file: host::PinnedFile!host::SystemError = host::PinnedFile.open(path)
+    if file.error != null || !file.is_self() {
+        return null
+    }
+    return executable_digest(file)
+}
+
+fn executable_digest(file: host::PinnedFile) ?store::Key {
+    if !file.initial.regular() || file.initial.size() == 0 {
+        return null
+    }
+    var hash = crypto::Sha256.new()
+    var buffer = [65536]u8.filled(0)
+    var offset: u64 = 0
+    for offset < file.initial.size() {
+        let n: usize!host::SystemError = file.read_at(offset, mut buffer)
+        if n.error != null || n == 0 {
+            return null
+        }
+        hash->update(buffer[..<n])
+        offset += u64(n)
+    }
+    let after: host::FileStamp!host::SystemError = file.stat()
+    if after.error != null || !file.initial.same_file(after) {
+        return null
+    }
+    return hash.digest()
+}
+
+// Reuse the digest checked when opening an installed image. Source builds
+// (including older installs without std.inputs) need the same tree walk.
+fn cache_producer(runtime: store::Key, verified: ?store::Key, io: std::Io) ?CacheProducer {
+    let library: store::Key
+    if verified != null {
+        library = verified
+    } else {
+        let dir: ?String = env::get("KOVA_SELFHOST_STD_SOURCE", io)
+        if dir == null {
+            return null
+        }
+        let inputs: StdInputs!std::IoError = std_tree(runtime, dir, io)
+        if inputs.error != null {
+            return null
+        }
+        library = inputs.digest
+    }
+    let executable: ?store::Key = running_compiler(host::self_path())
+    if executable == null {
+        return null
+    }
+    return CacheProducer{ executable: executable, runtime: runtime, library: library }
+}
