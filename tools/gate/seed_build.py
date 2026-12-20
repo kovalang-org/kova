@@ -110,4 +110,4 @@ def candidate(root, out, build, deps):
     shared_build.prune(STORE, key)
     identity = (f'builder: seed sha256={seed.digest(builder / "bin/kova")} manifest={PIN} '
                 f'key={key} {"hit" if hit else "miss"} {time.monotonic() - start:.1f}s')
-    return binary, identity
+    return binary, identity, metadata, env

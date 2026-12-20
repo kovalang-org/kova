@@ -1,0 +1,118 @@
+"""Linux x86-64 compiler tests: share C builds across compiler edits, not generated images."""
+import fcntl
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import build_runtime as runtime  # noqa: E402
+import seed_build  # noqa: E402
+import shared_build  # noqa: E402
+from shared_build import baseline  # noqa: E402
+
+
+def cached(name, root, prefix, inputs, build):
+    start = time.monotonic()
+    store = shared_build.STORE.with_name(f'kova-{name}-{os.geteuid()}')
+    baseline.private_store(store)
+    metadata = inputs()
+    key = baseline.digest(metadata)
+    entry, stage = store / key, store / f'stage-{key}'
+
+    def copy():
+        shared_build.materialize(entry / 'install', prefix, root)
+        if baseline.digest([key, runtime.tree(prefix)]) != (entry / 'sha256').read_text():
+            raise ValueError(f'mixed or damaged {name} install: {entry}')
+        os.utime(entry)
+
+    with shared_build.flock(shared_build.bucket(store, key), fcntl.LOCK_EX, wait=f'waiting for {name} {key[:12]}'):
+        with shared_build.flock(store / '.lock', fcntl.LOCK_SH, wait=f'waiting for {name} store'):
+            hit = baseline.stored(entry, metadata)
+            if hit:
+                copy()
+        if not hit:
+            if stage.exists():
+                shutil.rmtree(stage)
+            install = stage / 'install'
+            install.mkdir(parents=True)
+            build(install, metadata)
+            if inputs() != metadata:
+                raise ValueError(f'{name} inputs changed during build')
+            (stage / 'sha256').write_text(baseline.digest([key, runtime.tree(install)]))
+            with shared_build.flock(store / '.lock', fcntl.LOCK_SH, wait=f'waiting for {name} store'):
+                baseline.publish(stage, entry, metadata)
+                copy()
+    shared_build.prune(store, key)
+    print(f'{name}: {key[:12]} {"hit" if hit else "miss"} {time.monotonic() - start:.1f}s', flush=True)
+
+
+def c_inputs(root, linker):
+    if runtime.digest(root / runtime.BUNDLE) != runtime.PIN:
+        raise ValueError(f'wrong SHA-256: {runtime.BUNDLE}')
+    sources = {name: runtime.tree(root / name) for name in ('lib/runtime', 'lib/std', 'vendor/mimalloc')}
+    tools = {name: runtime.digest(Path('/usr/bin') / name) for name in ('clang', 'ar')}
+    tools['linker'] = runtime.digest(Path(linker))
+    return baseline.digest(dict(target=runtime.PIN, tools=tools, recipe=runtime.digest(root / 'tools/build_runtime.py'),
+                                driver=runtime.digest(Path(__file__)), headers=runtime.tree(headers()), sources=sources))
+
+
+def headers():
+    resource = subprocess.check_output(['/usr/bin/clang', '--no-default-config', '-print-resource-dir'], text=True)
+    return Path(resource.strip()) / 'include'
+
+
+def install(root, prefix, binary, metadata, seed_env, queue, environment):
+    sdk = metadata['toolchain']['tools']
+    linker = metadata['toolchain']['linker']
+
+    def inputs():
+        # The host SDK fingerprint and the seed's location constrain local reuse,
+        # but neither a checkout path nor inode numbers belong in installed data.
+        sources = {name: metadata[name] for name in ('compiler', 'reader', 'stash', 'seed', 'recipe')}
+        stamp = baseline.digest(dict(c=c_inputs(root, linker), sources=sources,
+                                     writer=runtime.digest(root / runtime.WRITER)))
+        return dict(stamp=stamp, builder=baseline.digest(metadata), prefix_writer=runtime.digest(binary))
+
+    def build(dest, record):
+        subprocess.run([*queue, '/usr/bin/env', '-i', *(f'{k}={v}' for k, v in seed_env.items()),
+                        sys.executable, '-B', __file__, dest, record['stamp'], binary, sdk, linker],
+                       cwd=root, env=environment, check=True)
+        builder = Path(metadata['path'])
+        seed_build.seed.verify(builder, seed_build.PIN)
+        if seed_build.inputs(root, builder) != metadata:
+            raise ValueError('compiler inputs changed while generating assets')
+
+    cached('compiler-assets', root, prefix, inputs, build)
+
+
+def produce(dest, stamp, binary, sdk, linker):
+    root = Path.cwd()
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        work = Path(tmp)
+
+        def compile_c(stage, record):
+            runtime.C_ENV['PATH'] = '/usr/bin'
+            assets = stage / 'bin/kova-runtime'
+            runtime.build_c(assets, work / 'obj', headers(), host_linker=linker)
+            for path in (assets / runtime.TARGET).iterdir():
+                if path.suffix in ('.a', '.o'):
+                    shared_build.seal(path)
+
+        cached('compiler-c', root, dest, lambda: dict(c=c_inputs(root, linker), sdk=sdk), compile_c)
+        # Only the index writer builds against the seed kit. A checks today's std
+        # without a prefix, packs, or a runtime directory beside its executable.
+        runtime.write_index(work, os.environ['KOVA'], dest / 'bin', stamp)
+        image = dest / 'bin/kova-runtime/std-prefix.image'
+        subprocess.run([binary, '--internal-std-prefix-image', image],
+                       env=dict(PATH='/usr/bin', LC_ALL='C', HOME=tmp, TMPDIR=tmp, KOVA_SELFHOST_RUNTIME_ID=stamp,
+                                KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std')), check=True)
+        if not image.is_file() or not image.stat().st_size:
+            raise ValueError('missing generated std prefix image')
+
+
+if __name__ == '__main__':
+    produce(Path(sys.argv[1]), *sys.argv[2:])

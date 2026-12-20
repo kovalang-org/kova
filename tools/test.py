@@ -722,8 +722,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                 or (wants_ratchet and
                     (name == 'build' or (auto_candidate and name in ('release-build', 'compiler-build'))))
                 or (name == 'build' and only == 'probes' and dev and probes)
+                or (name == 'build' and only == 'compiler-tests' and not dev)
                 or (name == 'build' and only in ('check', 'cases', 'std-check', 'value-fuzz', 'core', 'cli-smoke',
-                                                  'selfhost', 'compiler-tests', 'compiler-receipts', 'c-table-parity', 'seam-fixtures',
+                                                  'selfhost', 'compiler-receipts', 'c-table-parity', 'seam-fixtures',
                                                   *SUPPLEMENTAL,
                                                   *TARGETS))):
             # A host pass runs the installed runner.
@@ -1407,7 +1408,10 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
         head = commit('HEAD')
         identity = head if git('rev-parse', head + '^{tree}').strip() == source else f'tree:{source} (HEAD={head})'
         before = time.monotonic()
-        binary, env = verify_switch.bootstrap(ROOT, out, identity, mode='fast', queue_log=queue_log)
+        native = {step.name for step in steps} & NATIVE_STEPS
+        compiler_only = native <= {'compiler-build', 'compiler-tests'}
+        binary, env = verify_switch.bootstrap(ROOT, out, identity, mode='fast', queue_log=queue_log,
+                                              compiler_only=compiler_only)
         bootstrap_seconds = time.monotonic() - before
         expected = verify_switch.digest(binary)
         assets = verify_switch.assets(binary)

@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PY = [sys.executable, '-B']
 sys.path.insert(0, str(ROOT / 'tools'))
 import cread  # noqa: E402
+import native_assets  # noqa: E402
 import seed_build  # noqa: E402
 from shared_host import SHARED_HOST  # noqa: E402
 
@@ -116,7 +117,7 @@ def import_install(root, dest, sha):
     return binary, runtime(root, prefix)
 
 
-def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portable=False):
+def bootstrap(root, out, source, *, mode, compiler_only=False, compare=False, queue_log=None, portable=False):
     """Keep all inputs fixed across the system-linked development builds."""
     require(mode in ('fast', 'main', 'reference'), f'unknown bootstrap mode: {mode}')
     require(not os.environ.get('KOVA_SELFHOST_CHECKER'), 'remove checker override; test the default dispatch')
@@ -172,17 +173,20 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portabl
         return binary
 
     if mode != 'reference':
-        binary, builder = seed_build.candidate(root, out, build, deps)
+        binary, builder, metadata, seed_env = seed_build.candidate(root, out, build, deps)
         print(builder, flush=True)
 
-    # The current tree still supplies the runtime, std, runner and reference fixtures.
     snapshot = std_inputs(root)
-    run(root, *PY, 'tools/shared_build.py', '--into', prefix, *queue('build'),
-        *reference_build(portable=portable), env=zig_environment(environment))
+    zig = prefix / 'bin/kova'
+    if compiler_only:
+        require(mode == 'fast', 'compiler assets are for fast package checks only')
+        native_assets.install(root, prefix, binary, metadata, seed_env, queue('candidate'), environment)
+    else:
+        run(root, *PY, 'tools/shared_build.py', '--into', prefix, *queue('build'),
+            *reference_build(portable=portable), env=zig_environment(environment))
+        print('reference', digest(zig), flush=True)
     require(snapshot == std_inputs(root), 'std changed during install')
     bind_std(prefix / 'bin/kova-runtime', snapshot)
-    zig = prefix / 'bin/kova'
-    print('reference', digest(zig), flush=True)
     inputs = runtime(root, prefix)
     if mode == 'main':
         env = dict(inputs, **deps, PATH=f'{out}/work:/usr/bin', LC_ALL='C')
@@ -205,7 +209,7 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portabl
         generations += f' B={digest(first)} C={digest(last)}'
         if mode == 'reference':
             binary = last
-    binary.with_name('kova-runtime').symlink_to(zig.with_name('kova-runtime'))
+    binary.with_name('kova-runtime').symlink_to(prefix / 'bin/kova-runtime')
     if compare:
         run(root, *queue('test'), 'bash', 'compiler/tests/std_assets/stale.sh',
             env=dict(env, KOVA=str(binary), TMPDIR=str(out)))

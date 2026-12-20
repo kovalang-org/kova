@@ -373,7 +373,8 @@ class Fast(unittest.TestCase):
         self.assertIn('selfhost', planned)
         self.assertTrue({'build', 'release-build'}.isdisjoint(planned))
         self.assertEqual(planned['compiler-build'].after, ())
-        focused, _ = steps(parser, only='compiler-tests', development=True)
+        mixed = Diff((*parser.paths, 'compiler/src/native_link.kova'))
+        focused, _ = steps(mixed, only='compiler-tests', development=True)
         self.assertEqual(set(focused), {'compiler-build', 'compiler-tests'})
 
     def test_the_slice_receipts_run_for_their_own_changes(self):
@@ -1528,6 +1529,7 @@ class FastCheckout(unittest.TestCase):
 
     def bootstrap(self, root, out, source, **options):
         self.assertEqual(root, self.root)
+        self.compiler_only = options['compiler_only']
         self.dev = self.write(out / 'dev/bin/kova',
                               f'#!/bin/sh\necho "$0 $1" >> "{root}/zig-out/ran"\n'
                               'if [ "$1 $2" = "test --list" ]; then echo "src/checker/a.test.kova: example"; fi\n')
@@ -1657,6 +1659,7 @@ class FastSelection(FastCheckout):
             with self.subTest(path=path):
                 file = self.write('compiler/src/' + path)
                 dry = self.check_run(package.union(extra), ['compiler-build', 'compiler-tests', *dev])
+                self.assertEqual(self.compiler_only, not dev)
                 self.assertIn(str(self.root / 'tools/selfhost/routing.py'), self.commands['compiler-tests'])
                 for lane in {'core', 'cli-smoke'}.intersection(extra):
                     argv = self.commands[lane]

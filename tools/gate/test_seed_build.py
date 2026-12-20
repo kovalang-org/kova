@@ -103,6 +103,69 @@ class NativeBuild(unittest.TestCase):
     def request(self, name, mode='fast'):
         return verify_switch.bootstrap(self.root, self.root / name, 'source', mode=mode)
 
+    def test_package_bootstrap_uses_the_current_compiler_for_std_without_a_reference(self):
+        def assets(root, prefix, binary, metadata, env, queue, environment):
+            self.assertEqual(binary.read_text(), 'A')
+            self.assertEqual(env['KOVA'], str(self.builder / 'bin/kova'))
+            (prefix / seed.MUSL).mkdir(parents=True)
+            (prefix / seed.MUSL / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + b'y' * 32)
+
+        with patch.object(verify_switch.native_assets, 'install', assets):
+            binary, env = verify_switch.bootstrap(self.root, self.root / 'local', 'source', mode='fast', compiler_only=True)
+        self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '79' * 32)
+        self.assertFalse((self.root / 'local/reference/bin/kova').exists())
+        self.assertTrue((binary.with_name('kova-runtime') / 'std.inputs').is_file())
+
+    def test_asset_key_binds_both_writers_without_embedding_the_compiler_binary(self):
+        assets = verify_switch.native_assets
+        writer = self.root / assets.runtime.WRITER
+        writer.parent.mkdir()
+        writer.write_text('one')
+        binary = self.root / 'kova'
+        binary.write_text('first')
+        self.enterContext(patch.object(assets, 'c_inputs', return_value='c'))
+        cache = self.enterContext(patch.object(assets, 'cached'))
+
+        def inputs():
+            metadata = seed_build.inputs(self.root, self.builder)
+            assets.install(self.root, self.root / 'prefix', binary, metadata, {}, [], {})
+            return cache.call_args.args[3]()
+
+        original = inputs()
+        binary.write_text('other')
+        rebuilt = inputs()
+        self.assertNotEqual(original, rebuilt)
+        self.assertEqual(original['stamp'], rebuilt['stamp'])
+        writer.write_text('two')
+        self.assertNotEqual(original['stamp'], inputs()['stamp'])
+        writer.write_text('one')
+        self.input.write_text('modified')
+        self.assertNotEqual(original['stamp'], inputs()['stamp'])
+
+    def test_asset_store_reuses_only_complete_matching_outputs(self):
+        assets = verify_switch.native_assets
+        self.enterContext(patch.object(assets.shared_build, 'STORE', self.store))
+        builds = []
+
+        def build(stage, metadata):
+            builds.append(assets.baseline.digest(metadata))
+            (stage / 'asset').write_text(self.input.read_text())
+
+        def install(name):
+            prefix = self.root / name
+            assets.cached('example', self.root, prefix, lambda: {'source': self.input.read_text()}, build)
+            return prefix / 'asset'
+
+        install('one').write_text('private change')
+        self.assertEqual(install('two').read_text(), 'original')
+        self.input.write_text('new')
+        self.assertEqual(install('three').read_text(), 'new')
+        self.assertEqual(len(builds), 2)
+        store = self.root / f'kova-example-{os.geteuid()}'
+        (store / builds[-1] / 'install/asset').write_text('bad')
+        with self.assertRaisesRegex(ValueError, 'damaged'):
+            install('mixed')
+
     def test_moving_the_install_rebinds_the_runtime_and_checks_the_commit_and_compiler(self):
         producer, consumer = self.root / 'producer', self.root / 'consumer'
         runtime = producer / 'reference/bin/kova-runtime'

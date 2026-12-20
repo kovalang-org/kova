@@ -70,7 +70,9 @@ def identity(headers):
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
-def build_c(runtime, obj, headers):
+def build_c(runtime, obj, headers, *, host_linker=None):
+    with tarfile.open(BUNDLE) as bundle:
+        bundle.extractall(runtime, filter='data')
     target = runtime / TARGET
     cc = ['clang', '--no-default-config', f'--target={TARGET}', '-march=x86-64', '-nostdinc', '-isystem', headers]
     for name in (TARGET, 'generic-musl', 'x86-linux-any', 'any-linux-any'):
@@ -87,9 +89,9 @@ def build_c(runtime, obj, headers):
     def archive(name, objects):
         subprocess.run(['ar', 'rcsD', target / f'libkova-{name}.a', *objects], check=True, env=C_ENV)
 
-    archive('runtime-dev', [compile_one('lib/runtime/object.c', 'object.o', [
-        *common, '-O0', '-fno-omit-frame-pointer', '-DKOVA_TRACE=1', '-DKOVA_INTERNAL_IO_AUTO=1',
-        '-DKOVA_BUNDLED_HEAP=1', '-std=gnu11', '-Wno-psabi'])])
+    dev = [*common, '-O0', '-fno-omit-frame-pointer', '-DKOVA_TRACE=1', '-std=gnu11', '-Wno-psabi']
+    auto = ['-DKOVA_INTERNAL_IO_AUTO=1']
+    archive('runtime-dev', [compile_one('lib/runtime/object.c', 'object.o', [*dev, *auto, '-DKOVA_BUNDLED_HEAP=1'])])
     archive('heap', [compile_one('vendor/mimalloc/src/static.c', 'kova-heap.o', [
         '-O2', '-Ivendor/mimalloc/include', '-DMI_KOVA_LAZY_INIT=1', '-ftls-model=local-exec',
         '-DMI_MALLOC_OVERRIDE', '-DNDEBUG'])])
@@ -105,6 +107,57 @@ def build_c(runtime, obj, headers):
         for s in sources
     ])
 
+    if host_linker:
+        build_host(runtime, obj, dev, auto, std, sources, flags, host_linker)
+
+
+def build_host(runtime, obj, dev, auto, std, sources, flags, host_linker):
+    # The system link and the in-memory loader need the same PIC runtime.
+    # Its allocator is private, never a replacement for the host's malloc.
+    gnu = runtime / 'x86_64-linux-gnu'
+    gnu.mkdir()
+    (runtime / 'std').mkdir()
+
+    def clang(*args):
+        subprocess.run(['clang', '--no-default-config', '-march=x86-64', '-fPIC', '-ffile-prefix-map=lib/=',
+                        '-ffunction-sections', '-fdata-sections', *args], env=C_ENV, check=True)
+
+    heap = obj / 'private.o'
+    clang('-O2', '-fvisibility=hidden', '-Ivendor/mimalloc/include', '-include', 'vendor/mimalloc/kova_names.h',
+          '-DNDEBUG', '-DMI_KOVA_LOCAL_THP=1', '-c', 'vendor/mimalloc/src/static.c', '-o', heap)
+    for suffix, backend in [('', auto), ('-threads', [])]:
+        name = f'kova-runtime-dev{suffix}'
+        combined = gnu / f'{name}.o'
+        clang(*dev, *backend, '-DKOVA_LINK_PRIVATE_HEAP=1', '-c', 'lib/runtime/object.c', '-o', obj / 'host.o')
+        subprocess.run([host_linker, '-r', obj / 'host.o', heap, '-o', combined], env=C_ENV, check=True)
+        clang('-shared', f'--ld-path={host_linker}', combined, '-pthread', '-Wl,--no-as-needed', '-lm', '-o', runtime / f'lib{name}.so')
+
+    for module in dict.fromkeys(s.parts[0] for s in sources):
+        exports = obj / f'{module}.map'
+        exports.write_text(f'{{ global: kova_{module}_*; local: *; }};\n')
+        clang('-shared', f'--ld-path={host_linker}', *flags, std / module / f'{module}_names.h',
+              *(std / s for s in sources if s.parts[0] == module),
+              f'-Wl,--version-script={exports}', '-o', runtime / 'std' / f'{module}.so')
+
+
+def write_index(work, kova, stage, stamp):
+    # Compile a command in the compiler package without modifying the checkout.
+    package = work / 'compiler'
+    shutil.copytree('compiler/src', package / 'src')
+    for name in ('kova.toml', 'c.h'):
+        shutil.copyfile(Path('compiler') / name, package / name)
+    command = package / 'cmd/runtime_index'
+    command.mkdir(parents=True)
+    shutil.copyfile(WRITER, command / 'main.kova')
+    subprocess.run([kova, 'build', f'--out-dir={work}', 'compiler/cmd/runtime_index'],
+                   cwd=work, check=True, stdout=sys.stderr)
+
+    index = stage / 'kova-runtime' / TARGET / 'runtime-dev.idx'
+    subprocess.run([work / 'runtime_index', stage, stamp, index], check=True)
+    with index.open('rb') as f:
+        if f.read(8) != b'KOVARIX\x03' or f.read(32).hex() != stamp:
+            raise SystemExit('wrong runtime identity in generated index')
+
 
 def build(out, kova, headers, stamp):
     if out.exists():
@@ -112,28 +165,10 @@ def build(out, kova, headers, stamp):
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         work = Path(tmp)
-        # Compile a command in the compiler package without modifying the checkout.
-        package = work / 'compiler'
-        shutil.copytree('compiler/src', package / 'src')
-        for name in ('kova.toml', 'c.h'):
-            shutil.copyfile(Path('compiler') / name, package / name)
-        command = package / 'cmd/runtime_index'
-        command.mkdir(parents=True)
-        shutil.copyfile(WRITER, command / 'main.kova')
-        subprocess.run([kova, 'build', f'--out-dir={work}', 'compiler/cmd/runtime_index'],
-                       cwd=work, check=True, stdout=sys.stderr)
-
         stage = work / 'install'
         runtime = stage / 'kova-runtime'
-        with tarfile.open(BUNDLE) as bundle:
-            bundle.extractall(runtime, filter='data')
         build_c(runtime, work / 'obj', headers)
-        index = runtime / TARGET / 'runtime-dev.idx'
-        subprocess.run([work / 'runtime_index', stage, stamp, index], check=True)
-        with index.open('rb') as f:
-            f.seek(8)
-            if f.read(32).hex() != stamp:
-                raise SystemExit('wrong runtime identity in generated index')
+        write_index(work, kova, stage, stamp)
         if identity(headers) != stamp:
             raise SystemExit('runtime inputs changed during build')
         receipt = {'identity': stamp, 'files': tree(runtime)}
