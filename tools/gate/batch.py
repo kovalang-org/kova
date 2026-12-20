@@ -1843,6 +1843,7 @@ UNIT_TEST_FILES = (
     'src/abi/x86_encode.test.kova',
     'src/apply.test.kova',
     'src/ast/ast.test.kova',
+    'src/build_outputs.test.kova',
     'src/c_build/exports.test.kova',
     'src/c_build/header_cache.test.kova',
     'src/c_build/macos_sdk.test.kova',
@@ -1852,6 +1853,8 @@ UNIT_TEST_FILES = (
     'src/c_table/reader.test.kova',
     'src/c_table/wire.test.kova',
     'src/doc_api.test.kova',
+    'src/doc_command.test.kova',
+    'src/format_probe.test.kova',
     'src/host/launch.test.kova',
     'src/host/run.test.kova',
     'src/image/vectors.test.kova',
@@ -1862,7 +1865,9 @@ UNIT_TEST_FILES = (
     'src/link/macho.test.kova',
     'src/link/macho_relocatable.test.kova',
     'src/native_report.test.kova',
+    'src/output_products.test.kova',
     'src/package/package.test.kova',
+    'src/package_io.test.kova',
     'src/parser/format.test.kova',
     'src/store/blake3.test.kova',
     'src/store/blobs.test.kova',
@@ -1870,6 +1875,8 @@ UNIT_TEST_FILES = (
     'src/store/body_hash.test.kova',
     'src/store/package.test.kova',
     'src/target_route.test.kova',
+    'src/test_cache.test.kova',
+    'src/test_command.test.kova',
 )
 
 

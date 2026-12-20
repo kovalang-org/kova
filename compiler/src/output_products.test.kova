@@ -5,6 +5,7 @@ import std::time
 import kova_selfhost::c_build
 import kova_selfhost::c_table
 import kova_selfhost::host
+import kova_selfhost::package
 
 struct FailingProduct implements std::Reader {
     input: host::ProductInput,
@@ -32,14 +33,26 @@ fn fail_second_product_read(
     }
 }
 
-struct DecliningProduct implements ProductProducer {
+enum ProductResult {
+    Decline,
+    Fail,
+    Complete,
+}
+
+struct SampleProduct implements ProductProducer {
+    text: String,
+    result: ProductResult,
     wrote: bool = false,
 }
 
-fn (p: mut DecliningProduct)->emit(file: mut std::Writer, io: std::Io) bool!std::IoError {
-    try file->write("declined bytes", io)
+fn (p: mut SampleProduct)->emit(file: mut std::Writer, io: std::Io) bool!std::IoError {
+    try file->write(p.text, io)
     p.wrote = true
-    return false
+    match p.result {
+        ProductResult.Decline => return false
+        ProductResult.Fail => return std::IoError.Device
+        ProductResult.Complete => return true
+    }
 }
 
 test "a producer uses the opened stage even after the destination is renamed and recreated" (
@@ -56,7 +69,7 @@ test "a producer uses the opened stage even after the destination is renamed and
     try fs::mkdir(replacement, io)
     try put_product("${replacement}/mine", "not yours", io)
     try outputs.write_product(0, "complete bytes", 0o640, io)
-    var declined = DecliningProduct{ .. }
+    var declined = SampleProduct{ text: "declined bytes", result: ProductResult.Decline, .. }
     testing::expect(!(try outputs.stream_product(0, 0o600, mut declined, io)))
     testing::expect(declined.wrote)
     testing::expect((try get_product("${original}/one", io)) == "complete bytes")
@@ -106,11 +119,18 @@ test "a same-filesystem product move preserves the source mtime and permission b
     let source = "${folder}/source"
     try put_product(source, "rename bytes", io)
     let before: fs::Stat = try age_product(source, io)
-    let outputs: BuildOutputs = try build_pair(folder, io)
+    var outputs: BuildOutputs = try build_pair(folder, io)
+    try put_product("${folder}/old", "untouched", io)
+    try fs::symlink("old", "${folder}/one", io)
     try outputs.move_product(0, source, io)
     testing::expect((try fs::lstat(source, io)) == null)
     testing::expect((try get_product(outputs.staged(0), io)) == "rename bytes")
-    let after: ?fs::Stat = try fs::stat(outputs.staged(0), io)
+    try outputs.write_product(1, "second", 0o600, io)
+    var report = ""
+    try outputs->publish(mut report, std::Stop.new(), io)
+    testing::expect((try get_product("${folder}/old", io)) == "untouched")
+    testing::expect((try get_product("${folder}/one", io)) == "rename bytes")
+    let after: ?fs::Stat = try fs::stat("${folder}/one", io)
     testing::expect(after != null && after.mode == before.mode && after.mtime == before.mtime)
     (own outputs).finish()
     try fs::remove_tree(folder, io)
@@ -176,4 +196,83 @@ fn age_product(path: String, io: std::Io) fs::Stat!std::IoError {
         return std::IoError.NotFound
     }
     return info
+}
+
+test "streaming keeps the old stage on decline or error and commits only complete bytes" (
+    io: std::Io,
+) {
+    let folder: String = try fs::mkdtemp(io)
+    let outputs: BuildOutputs = try build_pair(folder, io)
+    let stage = "${folder}/${outputs.stage_name}"
+    try outputs.write_product(0, "old", 0o600, io)
+    var producer = SampleProduct{
+        text: "abcd".repeat(25 * 1024),
+        result: ProductResult.Decline,
+        ..
+    }
+    testing::expect(!(try outputs.stream_product(0, 0o600, mut producer, io)))
+    testing::expect((try get_product(outputs.staged(0), io)) == "old")
+    try expect_only_product(stage, "one", io)
+    producer.result = ProductResult.Fail
+    let failed: bool!host::FileFailure = outputs.stream_product(0, 0o600, mut producer, io)
+    testing::expect(failed.error != null && failed.error.cause == host::Cause.InputOutput)
+    testing::expect((try get_product(outputs.staged(0), io)) == "old")
+    try expect_only_product(stage, "one", io)
+    producer.result = ProductResult.Complete
+    testing::expect(try outputs.stream_product(0, 0o600, mut producer, io))
+    testing::expect((try package::read_file(outputs.staged(0), io)) == producer.text)
+    try expect_only_product(stage, "one", io)
+    (own outputs).finish()
+    try fs::remove_tree(folder, io)
+}
+
+test "short writes preserve the previous stage and report the system error for both bytes and copies" (
+    io: std::Io,
+) {
+    let folder: String = try fs::mkdtemp(io)
+    let outputs: BuildOutputs = try build_pair(folder, io)
+    let source = "${folder}/source"
+    let text: String = "x".repeat(64 * 1024)
+    try put_product(source, text, io)
+    try outputs.write_product(0, "old", 0o600, io)
+    let written: !host::FileFailure
+    let copied: !host::FileFailure
+    let limit: host::FileSizeLimit!host::SystemError = host::FileSizeLimit.limit(4096)
+    if limit.error != null {
+        panic("could not set the file size limit")
+    }
+    hold own limit {
+        written = outputs.write_product(0, text, 0o600, io)
+        copied = outputs.copy_product(0, source, io)
+    }
+    testing::expect(written.error != null && written.error.cause == host::Cause.FileTooBig)
+    testing::expect(copied.error != null && copied.error.cause == host::Cause.FileTooBig)
+    testing::expect((try get_product(outputs.staged(0), io)) == "old")
+    try expect_only_product("${folder}/${outputs.stage_name}", "one", io)
+    (own outputs).finish()
+    try fs::remove_tree(folder, io)
+}
+
+test "a multi-buffer copy keeps its last partial chunk and survives a missing source on retry" (
+    io: std::Io,
+) {
+    let folder: String = try fs::mkdtemp(io)
+    let outputs: BuildOutputs = try build_pair(folder, io)
+    let source = "${folder}/source"
+    var text: String = "abcde".repeat(40 * 1024)
+    text->append("partial")
+    try put_product(source, text, io)
+    try outputs.copy_product(0, source, io)
+    testing::expect((try package::read_file(outputs.staged(0), io)) == text)
+    try fs::remove(source, io)
+    let failed: !host::FileFailure = outputs.copy_product(0, source, io)
+    testing::expect(
+        failed.error != null
+        && failed.error.cause == host::Cause.FileNotFound
+        && failed.error.message(null).contains("/one`"),
+    )
+    testing::expect((try package::read_file(outputs.staged(0), io)) == text)
+    try expect_only_product("${folder}/${outputs.stage_name}", "one", io)
+    (own outputs).finish()
+    try fs::remove_tree(folder, io)
 }

@@ -148,6 +148,10 @@ test "list std and list outside packages match the standard API" (io: std::Io) {
     let explicit: DocResult = try assets.run_doc_test("/", "list", "std", io)
     testing::expect(explicit.code == 0 && explicit.err == "" && !explicit.out.contains("Slice<"))
     testing::expect(explicit.out == api)
+    var listed = ""
+    var err = ""
+    testing::expect((try list_dir(assets.std_dir, mut listed, mut err, io)) == 0)
+    testing::expect(err == "" && listed == api)
     let implicit: DocResult = try assets.run_doc_test("/", "list", null, io)
     testing::expect(implicit.out == api)
 }
@@ -763,4 +767,87 @@ test "lint reports all three warning kinds, and lookup notes only the first thre
         err
         == "note: package `example` has errors, so its docs leave out a, b, c and 2 more; `kova check` shows them\n",
     )
+}
+
+test "package listing formats public signatures and excludes test and private names" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    for sub in ["src", "src/edge", "src/edge/inside"] {
+        try fs::mkdir("${dir}/${sub}", io)
+    }
+    try put_product(
+        "${dir}/kova.toml",
+        "name = \"probe\"\nversion = \"0.1.0\"\npublic = [\"edge\"]\n",
+        io,
+    )
+    try put_product("${dir}/src/z.kova", "pub fn a(x:u8) u8 { return x }\n", io)
+    try put_product("${dir}/src/a.test.kova", "pub fn test_helper() {}\n", io)
+    try put_product("${dir}/src/edge/inside/inner.kova", "pub fn local_to_package() {}\n", io)
+    let edge = r"""
+        // A comment above a declaration.
+        pub struct Boxed<T> {
+            hidden: u8,
+            pub value:T,
+        }
+        pub enum Kind {
+            Zebra { val: u32, tag: String, },
+            Alpha,
+        }
+        pub interface View {
+            fn (v:Self).view() u32
+        }
+        fn private() {}
+        pub const LABEL: String = "a  //  b"
+        // The value in the box.
+        #also_mut
+        pub fn (v: Boxed<T>).get() T in v { return v.value }
+        pub iterator (v: Boxed<T>).items() T in v { yield v.value }
+        pub fn Boxed<T>.new(
+            v: T, // Another comment.
+        ) (Boxed<T>) { return Boxed<T>{ value: v, hidden: 0 } }
+        pub fn a() {}
+        pub export fn z() {}
+
+        """
+    try put_product("${dir}/src/edge/edge.kova", edge, io)
+    var out = ""
+    var err = ""
+    testing::expect((try list_dir(dir, mut out, mut err, io)) == 0)
+    testing::expect(err == "")
+    let expected = r"""
+        probe: pub fn a(x: u8) u8
+        probe::edge: pub struct Boxed<T>
+        // The value in the box.
+        probe::edge: pub fn (v: Boxed<T>).get() T in v
+        probe::edge: pub fn (v: mut Boxed<T>)->get() mut T in v
+        probe::edge: pub iterator (v: Boxed<T>).items() T in v
+        probe::edge: pub fn Boxed<T>.new(v: T) Boxed<T>
+        probe::edge: Boxed: pub value: T
+        probe::edge: pub enum Kind
+        probe::edge: Kind: Alpha
+        probe::edge: Kind: Zebra { val: u32, tag: String }
+        probe::edge: pub const LABEL: String = "a  //  b"
+        probe::edge: pub interface View
+        probe::edge: View: fn (v: Self).view() u32
+        probe::edge: pub fn a()
+        probe::edge: pub export fn z()
+        probe::edge::inside: pub fn local_to_package()
+
+        """
+    testing::expect(out == expected)
+    testing::expect((try package::read_file("${dir}/src/edge/edge.kova", io)) == edge)
+
+    try put_product("${dir}/src/bad.kova", "pub fn broken(\n", io)
+    out = ""
+    testing::expect((try list_dir(dir, mut out, mut err, io)) == 1)
+    testing::expect(out == "" && err.contains("error[syntax]:") && err.contains("src/bad.kova:"))
+
+    let empty = "${dir}/empty"
+    try fs::mkdir(empty, io)
+    try fs::mkdir("${empty}/src", io)
+    try put_product("${empty}/kova.toml", "name = \"empty\"\nversion = \"0.1.0\"\n", io)
+    err = ""
+    testing::expect((try list_dir(empty, mut out, mut err, io)) == 1)
+    testing::expect(out == "")
+    testing::expect(err == "error: there are no `.kova` files in `${empty}`\n")
+    try fs::remove_tree(dir, io)
 }

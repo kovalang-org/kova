@@ -1,0 +1,61 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::package
+
+test "format replay reads both layout and type edits without modifying the sources" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try fs::mkdir("${dir}/src", io)
+    try put_product("${dir}/kova.toml", "name = \"probe\"\nversion = \"0.1.0\"\n", io)
+    let main = "fn  main() {}\n"
+    let number = "fn number() u32 {\n    return 1\n}\n\npub fn result() u32 {\n    let n = number()\n    return n\n}\n"
+    try put_product("${dir}/src/main.kova", main, io)
+    try put_product("${dir}/src/number.kova", number, io)
+    var layout = package::Layout.new()
+    var reports = diag::DiagnosticList{ .. }
+    let local: package::Local = try package::local_files(
+        dir,
+        package::Programs.None,
+        mut layout,
+        mut reports,
+        io,
+    )
+    var input = CheckInput{
+        dir: dir.clone(),
+        local: own local,
+        release: false,
+        report_format: false,
+        inputs: SourceInputs.new(),
+        collect_types: true,
+        build_for: host::running_target(),
+        ..
+    }
+    var changed = List<String>.new()
+    var inv = checker::CheckInventory{ .. }
+    testing::expect(input->probe_pass(mut changed, false, mut inv, io) == null)
+    testing::expect(changed.len() == 2)
+    var listed = List<String>.new()
+    for row in probe_order(changed) {
+        if row != null {
+            listed->push(changed[row].clone())
+        }
+    }
+    testing::expect(
+        listed.len() == 2 && listed.contains("src/main.kova") && listed.contains("src/number.kova"),
+    )
+    input.inputs->second_check()
+    testing::expect(input->probe_pass(mut changed, false, mut inv, io) == null)
+    testing::expect((try get_product("${dir}/src/main.kova", io)) == main)
+    testing::expect((try get_product("${dir}/src/number.kova", io)) == number)
+    // A clean disk file must not hide a non-idempotent first pass.
+    try fs::remove("${dir}/src/main.kova", io)
+    try put_product("${dir}/src/main.kova", "fn main() {}\n", io)
+    input.inputs = SourceInputs.new()
+    try input.inputs->record_rewrite("src/main.kova", main.clone())
+    input.inputs->second_check()
+    testing::expect(input->probe_pass(mut changed, true, mut inv, io) == 1)
+    try fs::remove_tree(dir, io)
+}
