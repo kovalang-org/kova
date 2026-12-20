@@ -1,0 +1,442 @@
+//! A diagnostic check drops each body's arena. Cache exactly the inputs
+//! still needed after that point, not reachability or warning decisions.
+//! Slots are relative to the exact declaration world. Body-created rows,
+//! templates and callback inference still need a real walk.
+
+import std
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::store
+
+pub struct SummaryStats {
+    pub probes: usize = 0,
+    pub skipped_walks: usize = 0,
+    pub verified: usize = 0,
+    pub written: u64 = 0,
+}
+
+// Even a body that added no rows may have changed a declaration, registered
+// a callback or used a header. Inspect the journal before it is published.
+fn (types: TypeStore).unchanged_job() bool {
+    let job: Job = types.jobs[types.jobs.len() - 1]
+    return (
+        job.rows.len() == 0
+        && job.edited.len() == 0
+        && job.made.len() == 0
+        && job.c.layer.len() == 0
+        && job.records.len() == 0
+        && job.callbacks == types.callback_slots.len()
+        && job.fn_entries == types.fn_entries.len()
+        && job.endless.len() == types.endless.len()
+    )
+}
+
+struct PendingSummary {
+    test_: bool,
+    slot: u32,
+    key: store::Key,
+    bytes: List<u8>,
+}
+
+struct CheckSummaries {
+    db: store::Bodies,
+    root: store::Key,
+    types: u32,
+    slots: u32,
+    verify: bool,
+    buffer: List<u8> = List<u8>.new(),
+    pending: List<PendingSummary> = List<PendingSummary>.new(),
+    size: usize = 0,
+    stats: SummaryStats = SummaryStats{ .. },
+}
+
+// Only the full audit that scanned this exact producer-bound world may
+// authorize reuse. No second declaration scan or store identity is needed.
+pub fn (input: mut BodyInput)->allow_summaries(root: store::Key, verify: bool) {
+    if input.audit != null {
+        input.audit.summary_root = root
+        input.audit.verify_summaries = verify
+    }
+}
+
+fn CheckSummaries.open(input: BodyInput, io: std::Io) ?CheckSummaries {
+    if (
+        input.audit == null
+        || input.audit.summary_root == null
+        || input.audit.no_roots
+        || input.audit.sampling.sampling()
+    ) {
+        return null
+    }
+    let db = store::Bodies.for_build(false, io)
+    if !db.enabled() {
+        return null
+    }
+    return CheckSummaries{
+        db: own db,
+        root: input.audit.summary_root,
+        types: input.types.len(),
+        slots: input.written.start + u32(input.sigs.len()),
+        verify: input.audit.verify_summaries,
+        ..
+    }
+}
+
+fn (input: mut BodyInput)->summary_probe(test_: bool, slot: u32) ?store::Key {
+    if input.audit == null {
+        return null
+    }
+    return input.audit->summary_probe(test_, slot)
+}
+
+fn (audit: mut DeclarationAudit)->summary_probe(test_: bool, slot: u32) ?store::Key {
+    let p: BodyProbe = audit.keys->subject_probe(test_, slot)
+    if !p.publishable || p.pending {
+        return null
+    }
+    return p.key
+}
+
+struct SummaryLookup {
+    key: store::Key,
+    expected: ?List<u8> = null,
+    hit: ?CleanBody = null,
+}
+
+fn (s: mut CheckSummaries)->lookup(job: PackageJob, probe: store::Key) SummaryLookup {
+    var key = store::BodyKeyBuilder.new(s.root, "diagnostic body", "1")
+    key->add(probe)
+    key->add(u64.to_little_endian(job.read_subject()))
+    key->add(u32.to_little_endian(job.span.start))
+    let digest: store::Key = key.finish()
+    var result = SummaryLookup{ key: digest, .. }
+    var lengths: [1]u32 = [store::MISS]
+    if s.buffer.len() == 0 {
+        s.buffer = List<u8>.filled(store::MAX_VALUE, 0)
+    }
+    s.stats.probes += 1
+    if s.db->read([digest], mut s.buffer, mut lengths) != 1 || lengths[0] == store::MISS {
+        return result
+    }
+    let bytes: []u8 = s.buffer[..<usize(lengths[0])]
+    let body: CleanBody!RowError = decode_summary(bytes, job, s.types, s.slots)
+    if body.error == null {
+        if s.verify {
+            result.expected = List<u8>.from(bytes)
+        } else {
+            result.hit = own body
+        }
+    }
+    return result
+}
+
+// Do not stage in Bodies until package success: it flushes full batches.
+fn (s: mut CheckSummaries)->record(
+    job: PackageJob,
+    lookup: SummaryLookup,
+    bytes: own ?List<u8>,
+) bool {
+    if lookup.expected != null {
+        if bytes == null || lookup.expected != bytes {
+            return false
+        }
+        s.stats.verified += 1
+    } else if (
+        bytes != null && bytes.len() <= store::MAX_VALUE && s.size + bytes.len() <= (32 << 20)
+    ) {
+        // A reused construction from an earlier body has no meaning in a
+        // fresh check, even if this body added no new row itself.
+        if decode_summary(bytes, job, s.types, s.slots).error != null {
+            return true
+        }
+        s.size += bytes.len()
+        s.pending->push(
+            PendingSummary{ test_: job.test_, slot: job.slot, key: lookup.key, bytes: own bytes },
+        )
+    }
+    return true
+}
+
+fn (s: mut CheckSummaries)->publish(
+    audit: mut ?DeclarationAudit,
+    annotations: Typed,
+    diagnostics: []diag::Diagnostic,
+) {
+    if audit == null || !annotations.empty() || unreached_or_error(diagnostics) {
+        return
+    }
+    for p in s.pending {
+        // Specialization can still veto the probe after body checking.
+        if audit->summary_probe(p.test_, p.slot) != null {
+            s.db->stage(p.key, p.bytes)
+        }
+    }
+    s.stats.written = s.db->stats().written
+}
+
+struct CleanBody {
+    lacks: u64,
+    called: List<u32>,
+    reach: List<u32>,
+    values: List<u32>,
+    candidates: List<LeastAuthority> = List<LeastAuthority>.new(),
+    foreign: ?ForeignReachBody = null,
+    demands: List<WitnessDemand> = List<WitnessDemand>.new(),
+    sites: Map<u32, InstanceSite> = Map<u32, InstanceSite>.new(),
+    args: List<checked::Type> = List<checked::Type>.new(),
+}
+
+fn (body: own CleanBody).replay(
+    job: PackageJob,
+    workspace: mut BodyWorkspace,
+    authority: mut PackageAuthority,
+    walk: mut WitnessReplay,
+    marks: mut ForeignReachGraph,
+) {
+    workspace->reset()
+    workspace.called = own body.called
+    workspace.lacks = body.lacks
+    workspace.function_values = own body.values
+    workspace.warned = true
+    authority.candidates->append(own body.candidates)
+    if body.foreign != null {
+        marks.functions->put(job.slot, own body.foreign)
+    }
+    let start = u32(walk.demands.len())
+    let run = checked::Range{ start: start, len: u32(body.demands.len()) }
+    for i in 0..<body.demands.len() {
+        let demand: mut WitnessDemand = mut body.demands[i]
+        let site: ?InstanceSite = body.sites.get(u32(i))
+        if site != null {
+            walk.sites->put(start + u32(i), site)
+        }
+        match demand {
+            WitnessDemand.Call => demand.call.type_args.start += u32(walk.type_words.len())
+            _ => {}
+        }
+    }
+    walk.type_words->append(own body.args)
+    walk.demands->append(own body.demands)
+    if job.test_ {
+        walk.tests->push(VisitRow{ demands: run, reached: true, .. })
+    } else {
+        walk.rows[usize(job.slot - walk.prefix)].demands = run
+    }
+}
+
+// Diagnostic specialization consumes source coordinates, never LocIds,
+// expression IDs, operand counts or references into a recycled body arena.
+fn (w: BodyWorkspace).encode_summary(
+    reach: []u32,
+    candidates: []LeastAuthority,
+    foreign: ?ForeignReachBody,
+    walk: WitnessReplay,
+    first: usize,
+) ?List<u8> {
+    var out = Out{ .. }
+    out->wide(w.lacks)
+    out->words(w.called)
+    out->words(reach)
+    out->words(w.function_values)
+    out->word(u32(candidates.len()))
+    for c in candidates {
+        if !c.name.is_source_span(c.name.start, c.name.end) {
+            return null
+        }
+        out->word(c.name.start)
+        out->word(c.name.end)
+        out->word(c.at)
+    }
+    out->flag(foreign != null)
+    if foreign != null {
+        let edges: ?ForeignEdges = foreign.edges
+        if edges == null || edges.template || foreign.erred || foreign.direct {
+            return null
+        }
+        out->word(u32(edges.calls.len()))
+        for slot in edges.calls.items() {
+            out->word(slot)
+        }
+        out->flag(edges.unknown)
+        out->flag(edges.specialize)
+        out->flag(edges.witness)
+        out->word(u32(edges.held.len()))
+        for word in edges.held.items() {
+            out->wide(word)
+        }
+        out->word(u32(edges.formatted.len()))
+        for t in edges.formatted {
+            out->type(t)
+        }
+    }
+    out->word(u32(walk.demands.len() - first))
+    for i in first..<walk.demands.len() {
+        let site: ?InstanceSite = walk.sites.get(u32(i))
+        out->flag(site != null)
+        if site != null {
+            out->word(site.line)
+            out->word(site.col)
+        }
+        let d: WitnessDemand = walk.demands[i]
+        match d {
+            WitnessDemand.Hash => out.bytes->push(0)
+            WitnessDemand.Held => {
+                out.bytes->push(1)
+                out->type(d.type)
+            }
+            WitnessDemand.Format => {
+                out.bytes->push(2)
+                out->type(d.type)
+            }
+            WitnessDemand.Call => {
+                out.bytes->push(3)
+                out->word(d.call.slot)
+                out->flag(d.value_type != null)
+                if d.value_type != null {
+                    out->type(d.value_type)
+                }
+                out->word(d.call.type_args.len)
+                for arg in walk.arguments(d.call.type_args) {
+                    out->type(arg)
+                }
+            }
+            WitnessDemand.Borrow => {
+                out.bytes->push(4)
+                out->word(d.iface)
+                out->type(d.impl)
+            }
+        }
+    }
+    return out.bytes
+}
+
+fn (r: mut In)->summary_slots(row: []u8, limit: u32) List<u32>!RowError {
+    let slots: List<u32> = try r->words(row)
+    for slot in slots {
+        if slot >= limit {
+            return RowError.Malformed
+        }
+    }
+    return slots
+}
+
+fn (r: mut In)->summary_type(row: []u8, types: u32) checked::Type!RowError {
+    let t: checked::Type = try r->type(row)
+    // Check the packed error ordinal before union_error constructs its type.
+    if ((t.word() >> 32) & 0xff_ffff) > u64(types) {
+        return RowError.Malformed
+    }
+    var base: checked::Type = t.base()
+    if base.is_union() {
+        base = base.union_value().base()
+    }
+    let named: ?u32 = base.named_index()
+    if base == checked::ERR || (named != null && named >= types) {
+        return RowError.Malformed
+    }
+    return t
+}
+
+// Decode into private lists. A malformed tail cannot leave half a hit in
+// the package. In particular, no body-local type may escape by position.
+fn decode_summary(row: []u8, job: PackageJob, types: u32, slots: u32) CleanBody!RowError {
+    var r = In{ .. }
+    var body = CleanBody{
+        lacks: try r->wide(row),
+        called: try r->summary_slots(row, slots),
+        reach: try r->summary_slots(row, slots),
+        values: try r->summary_slots(row, slots),
+        ..
+    }
+    for _ in 0..<try r->count(row) {
+        let start: u32 = try r->word(row)
+        let end: u32 = try r->word(row)
+        let at: u32 = try r->word(row)
+        if (
+            start < job.span.start
+            || end <= start
+            || end > job.span.end
+            || at < job.span.start
+            || at >= job.span.end
+        ) {
+            return RowError.Malformed
+        }
+        body.candidates->push(
+            LeastAuthority{
+                slot: job.slot,
+                unit: job.unit,
+                name: diag::Spelling.span(start, end),
+                at: at,
+            },
+        )
+    }
+    if try r->flag(row) {
+        var edges = ForeignEdges{
+            calls: Set<u32>.from(try r->summary_slots(row, slots)),
+            unknown: try r->flag(row),
+            specialize: try r->flag(row),
+            witness: try r->flag(row),
+            ..
+        }
+        for _ in 0..<try r->count(row) {
+            edges.held->add((try r->summary_type(row, types)).word())
+        }
+        for _ in 0..<try r->count(row) {
+            edges.formatted->push(try r->summary_type(row, types))
+        }
+        body.foreign = ForeignReachBody{ edges: own edges, body: null, direct: false, erred: false }
+    }
+    for _ in 0..<try r->count(row) {
+        if try r->flag(row) {
+            let site = InstanceSite{ unit: job.unit, line: try r->word(row), col: try r->word(row) }
+            body.sites->put(u32(body.demands.len()), site)
+        }
+        match try r->byte(row) {
+            0 => body.demands->push(WitnessDemand.Hash)
+            1 => body.demands->push(WitnessDemand.Held{ type: try r->summary_type(row, types) })
+            2 => body.demands->push(WitnessDemand.Format{ type: try r->summary_type(row, types) })
+            3 => {
+                let slot: u32 = try r->word(row)
+                if slot >= slots {
+                    return RowError.Malformed
+                }
+                let value: ?checked::Type
+                if try r->flag(row) {
+                    value = try r->summary_type(row, types)
+                } else {
+                    value = null
+                }
+                let start = u32(body.args.len())
+                for _ in 0..<try r->count(row) {
+                    body.args->push(try r->summary_type(row, types))
+                }
+                let args = checked::Range{ start: start, len: u32(body.args.len()) - start }
+                body.demands->push(
+                    WitnessDemand.Call{
+                        call: WitnessCall{ slot: slot, type_args: args, loc: null, operands: 0 },
+                        value_type: value,
+                        site: null,
+                    },
+                )
+            }
+            4 => {
+                let iface: u32 = try r->word(row)
+                if iface >= types {
+                    return RowError.Malformed
+                }
+                body.demands->push(
+                    WitnessDemand.Borrow{
+                        iface: iface,
+                        impl: try r->summary_type(row, types),
+                        site: null,
+                    },
+                )
+            }
+            _ => return RowError.Malformed
+        }
+    }
+    if r.at != row.len() {
+        return RowError.Malformed
+    }
+    return body
+}

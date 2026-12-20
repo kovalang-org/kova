@@ -1,0 +1,150 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::store
+
+fn summary_job(test_: bool) PackageJob {
+    return PackageJob{
+        unit: 2,
+        decl: 1,
+        span: checked::Span{ start: 4, end: 120 },
+        test_: test_,
+        slot: 0,
+        ..
+    }
+}
+
+fn summary_packet(lacks: u64) List<u8> {
+    var w = BodyWorkspace.new()
+    w.lacks = lacks
+    w.called->push(1)
+    w.function_values->push(2)
+    var walk = WitnessReplay.new(0, 3)
+    walk.type_words->push(checked::BOOL)
+    let args: checked::Range = walk->save_arguments([checked::Type.of_named(0)])
+    walk.demands->push(WitnessDemand.Hash)
+    walk.demands->push(
+        WitnessDemand.Call{
+            call: WitnessCall{ slot: 1, type_args: args, loc: null, operands: 0 },
+            value_type: null,
+            site: null,
+        },
+    )
+    walk.sites->put(1, InstanceSite{ unit: 2, line: 5, col: 7 })
+    let candidate = LeastAuthority{ slot: 0, unit: 2, name: diag::Spelling.span(9, 11), at: 9 }
+    let packet: ?List<u8> = w.encode_summary([1, 2], [candidate], null, walk, 1)
+    if packet == null {
+        panic("representable summary refused")
+    }
+    return packet
+}
+
+test "a summary rebinds specialization arguments and sites without keeping a body arena" {
+    let packet: List<u8> = summary_packet(4)
+    let job: PackageJob = summary_job(false)
+    for end in 0..<packet.len() {
+        testing::expect(decode_summary(packet[..<end], job, 1, 3).error != null)
+    }
+    testing::expect(decode_summary(packet, job, 0, 3).error != null)
+    testing::expect(decode_summary(packet, job, 1, 2).error != null)
+    let hit: CleanBody = try decode_summary(packet, job, 1, 3)
+    testing::expect(hit.reach == [1, 2])
+    var w = BodyWorkspace.new()
+    w.called->push(9)
+    var authority = PackageAuthority{ .. }
+    var marks = ForeignReachGraph{ .. }
+    var walk = WitnessReplay.new(0, 3)
+    walk.type_words->append([checked::STRING, checked::BOOL])
+    walk.demands->push(WitnessDemand.Hash)
+    walk.demands->push(WitnessDemand.Hash)
+    (own hit).replay(job, mut w, mut authority, mut walk, mut marks)
+    testing::expect(w.called == [1] && w.lacks == 4 && w.function_values == [2])
+    testing::expect(authority.candidates.len() == 1 && authority.candidates[0].at == 9)
+    testing::expect(walk.rows[0].demands.start == 2 && walk.rows[0].demands.len == 1)
+    testing::expect(walk.sites.at(2).col == 7 && walk.sites.at(2).line == 5)
+    let demand: WitnessDemand = walk.demands[2]
+    match demand {
+        WitnessDemand.Call => {
+            testing::expect(demand.call.slot == 1 && demand.call.type_args.start == 2)
+            testing::expect(walk.arguments(demand.call.type_args) == [checked::Type.of_named(0)])
+        }
+        _ => panic("lost the specialization call")
+    }
+}
+
+fn summary_store(root: String) {
+    let probe = [32]u8.filled(3)
+    var input = BodyInput.new(TypeStore.new(null))
+    var keys = FingerprintKeys.init(input.positional(), probe, 1)
+    keys.bodies->push(BodyProbe{ key: probe, .. })
+    keys.tests->push(BodyProbe{ key: probe, .. })
+    input->install_audit(own keys, ReadSampling{ .. }, false, false)
+    var cache = CheckSummaries{
+        db: store::Bodies.open(root, 1 << 20),
+        root: [32]u8.filled(1),
+        types: 1,
+        slots: 3,
+        verify: false,
+        ..
+    }
+    let job: PackageJob = summary_job(false)
+    let test_job: PackageJob = summary_job(true)
+    let cold: SummaryLookup = cache->lookup(job, probe)
+    let other: SummaryLookup = cache->lookup(test_job, probe)
+    testing::expect(cold.hit == null && other.key != cold.key)
+    testing::expect(cache->record(job, cold, summary_packet(4)))
+    testing::expect(cache->record(test_job, other, summary_packet(4)))
+    testing::expect(cache.db->stats().written == 0)
+    if input.audit == null {
+        panic("missing audit")
+    }
+    // A late read outside the test's dependencies must veto its write.
+    input.audit->watch_reads(true, 0, "test")
+    input.audit->reject()
+    input.audit->end_scope(false)
+    var annotations = Typed.new()
+    annotations.entries->push(
+        TypedEntry{
+            file: 0,
+            start: 4,
+            mutable: false,
+            insertion: diag::Piece{ start: 5, end: 5, text: ": u32", .. },
+            last_import: null,
+            ..
+        },
+    )
+    cache->publish(mut input.audit, annotations, [])
+    testing::expect(cache.db->stats().written == 0)
+    annotations = Typed.new()
+    var diags = diag::DiagnosticList{ .. }
+    let src = diag::Source.init("part.kova", "name")
+    diags->add(src, 0, "unknown-name", "unknown name", null)
+    cache->publish(mut input.audit, annotations, diags.items)
+    testing::expect(cache.db->stats().written == 0)
+    cache->publish(mut input.audit, annotations, [])
+    testing::expect(cache.stats.written == 1)
+    testing::expect(cache->lookup(test_job, probe).hit == null)
+    testing::expect(cache->lookup(job, [32]u8.filled(4)).hit == null)
+    let warm: SummaryLookup = cache->lookup(job, probe)
+    testing::expect(warm.hit != null && warm.hit.lacks == 4)
+    cache.root = [32]u8.filled(2)
+    testing::expect(cache->lookup(job, probe).hit == null)
+    cache.root = [32]u8.filled(1)
+    cache.verify = true
+    let verify: SummaryLookup = cache->lookup(job, probe)
+    testing::expect(verify.hit == null && verify.expected != null)
+    testing::expect(cache->record(job, verify, summary_packet(4)))
+    testing::expect(!cache->record(job, verify, summary_packet(8)))
+    testing::expect(!cache->record(job, verify, null))
+    testing::expect(cache.stats.verified == 1)
+}
+
+test "body probes separate edits, worlds and tests; verification refuses stale semantic facts" (
+    io: std::Io,
+) {
+    let root: String = try fs::mkdtemp(io)
+    summary_store(root)
+    try fs::remove_tree(root, io)
+}

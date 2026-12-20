@@ -7,6 +7,7 @@ import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::std_assets
+import kova_selfhost::store
 
 pub struct CheckGap {
     pub reason: String,
@@ -465,6 +466,18 @@ pub fn check_package<Observer: MarkVisitor>(
     // Declaration errors can hide calls in any function or test.
     let declarations_erred: bool = has_error(diags.items)
     let c_marked: bool = package_has_c_mark(functions.jobs, units)
+    var summaries: ?CheckSummaries = null
+    if (
+        !inventory.enabled
+        && !image.keep
+        && !shared_arena
+        && !release
+        && !producing
+        && !annotations.rechecked
+        && diags.items.len() == 0
+    ) {
+        summaries = CheckSummaries.open(input, io)
+    }
     for job in functions.jobs {
         let k: usize = job.unit
         if unit != k {
@@ -528,6 +541,50 @@ pub fn check_package<Observer: MarkVisitor>(
             }
         }
         let before: usize = diags.items.len()
+        let export_root: bool = (
+            job.export_entry == ExportEntry.Package && !is_test_file(units[k].src.name)
+        )
+        let root: bool = (job.is_main && (!image.tests || units[k].src.root)) || export_root
+        let first_candidate: usize = authority.candidates.len()
+        let first_demand: usize = mono.walk.demands.len()
+        let first_root: usize = reach.roots.len()
+        var lookup: ?SummaryLookup = null
+        if (
+            summaries != null
+            && fast
+            && input.request_types
+            && input.c == null
+            && job.scope.len() == 0
+            && !input.twin
+            && job.pair == null
+            && (callee == null || callee.type_params.len() == 0)
+            && declaration_c_mark(units[k].file.decls[job.decl], units[k].src) == null
+        ) {
+            let probe: ?store::Key = input->summary_probe(job.test_, job.slot)
+            if probe != null {
+                lookup = summaries->lookup(job, probe)
+            }
+            if lookup != null && lookup.hit != null {
+                let hit: CleanBody = own lookup.hit
+                reach->record(job, input.name, root, hit.reach.clone(), before, before)
+                mono.walk->note_c_addresses(input.types)
+                (own hit).replay(job, mut workspace, mut authority, mut mono.walk, mut marks)
+                if job.is_main {
+                    image.main = job.slot
+                }
+                job.record_usage(
+                    mut workspace,
+                    mut authority,
+                    mut called,
+                    mut calls_itself,
+                    mut warned,
+                    before,
+                    before,
+                )
+                summaries.stats.skipped_walks += 1
+                continue
+            }
+        }
         var errors_end: usize = before
         if !image.keep && !shared_arena {
             image.module.bodies = checked::Bodies.new()
@@ -607,8 +664,6 @@ pub fn check_package<Observer: MarkVisitor>(
             }
         }
         let outcome: BodyOutcome = r
-        // zig: src/checker.zig:checkImpl
-        let export_root: bool = job.export_entry == ExportEntry.Package && !is_test_file(src.name)
         // zig: checker/declarations.zig:checkAndPublishBody
         let first_type: usize = annotations.entries.len()
         if input.request_types {
@@ -794,9 +849,6 @@ pub fn check_package<Observer: MarkVisitor>(
                 }
             }
         }
-        // Start-up calls `main` (only the root module's when testing), C
-        // this package's non-test exports.
-        let root: bool = (job.is_main && (!image.tests || src.root)) || export_root
         reach->note(
             job,
             input.name,
@@ -808,21 +860,49 @@ pub fn check_package<Observer: MarkVisitor>(
             before,
             errors_end,
         )
-        for slot in workspace.function_values {
-            authority.function_values->add(slot)
-        }
+        input.noted_callback_hint = false
         mark_calls(
             image.module.bodies,
             first_expr,
             first_stmt,
-            mut authority.function_values,
+            mut workspace.function_values,
             mut input,
         )
-        for slot in workspace.called {
-            if !job.test_ && slot == job.slot {
-                calls_itself->add(slot)
+        if summaries != null && lookup != null {
+            let packet: ?List<u8>
+            if (
+                workspace.warned
+                && !workspace.calls_c
+                && workspace.fact_gap == null
+                && workspace.defaults.uses.len() == 0
+                && !input.noted_callback_hint
+                && workspace.unchanged_types
+                && diags.items.len() == before
+                && annotations.entries.len() == first_type
+                && input->summary_probe(job.test_, job.slot) != null
+            ) {
+                let edges: []u32
+                let foreign: ?ForeignReachBody
+                if job.test_ {
+                    edges = reach.roots[first_root..]
+                    foreign = null
+                } else {
+                    edges = reach.bodies[reach.bodies.len() - 1].calls
+                    foreign = marks.functions.get(job.slot)
+                }
+                packet = workspace.encode_summary(
+                    edges,
+                    authority.candidates[first_candidate..],
+                    foreign,
+                    mono.walk,
+                    first_demand,
+                )
             } else {
-                called->add(slot)
+                packet = null
+            }
+            if !summaries->record(job, lookup, own packet) {
+                inventory.summaries = summaries.stats
+                return CheckGap.of(src, job.span.start, "package world summary mismatch")
             }
         }
         if !job.test_ && workspace.defaults.uses.len() != 0 {
@@ -842,28 +922,14 @@ pub fn check_package<Observer: MarkVisitor>(
                 )
             }
         }
-        let slot: ?u32
-        if job.test_ {
-            slot = null
-        } else {
-            slot = job.slot
-        }
-        let start: usize
-        if workspace.warned {
-            start = before
-        } else {
-            start = errors_end
-        }
-        warned->push(
-            EngineWarned{
-                unit: k,
-                decl: job.decl,
-                slot: slot,
-                lacks: workspace.lacks,
-                calls: mem::replace(mut workspace.called, List<u32>.new()),
-                first: start,
-                end: errors_end,
-            },
+        job.record_usage(
+            mut workspace,
+            mut authority,
+            mut called,
+            mut calls_itself,
+            mut warned,
+            before,
+            errors_end,
         )
     }
     for d in twin_errors {
@@ -1107,6 +1173,12 @@ pub fn check_package<Observer: MarkVisitor>(
     if !release {
         warn_unreached(mut diags.items)
     }
+    if summaries != null {
+        if image_gap == null {
+            summaries->publish(mut input.audit, annotations, diags.items)
+        }
+        inventory.summaries = summaries.stats
+    }
     if input.audit != null {
         image.read_outcomes = mem::replace(mut input.audit.later, List<ReadOutcome>.new())
     }
@@ -1324,4 +1396,48 @@ fn (input: mut BodyInput)->test_parameters(t: ast::Test, first: ?checked::Type) 
             }
         }
     }
+}
+
+fn (job: PackageJob).record_usage(
+    workspace: mut BodyWorkspace,
+    authority: mut PackageAuthority,
+    called: mut Set<u32>,
+    calls_itself: mut Set<u32>,
+    warned: mut List<EngineWarned>,
+    before: usize,
+    errors_end: usize,
+) {
+    for value in workspace.function_values {
+        authority.function_values->add(value)
+    }
+    for target in workspace.called {
+        if !job.test_ && target == job.slot {
+            calls_itself->add(target)
+        } else {
+            called->add(target)
+        }
+    }
+    let slot: ?u32
+    if job.test_ {
+        slot = null
+    } else {
+        slot = job.slot
+    }
+    let start: usize
+    if workspace.warned {
+        start = before
+    } else {
+        start = errors_end
+    }
+    warned->push(
+        EngineWarned{
+            unit: job.unit,
+            decl: job.decl,
+            slot: slot,
+            lacks: workspace.lacks,
+            calls: mem::replace(mut workspace.called, List<u32>.new()),
+            first: start,
+            end: errors_end,
+        },
+    )
 }

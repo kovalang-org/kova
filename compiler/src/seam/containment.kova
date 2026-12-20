@@ -20,6 +20,7 @@ pub struct Containment {
     pub explicit: bool = false,
     pub store: bool = false,
     pub verifying: bool = false,
+    pub summaries: bool = false,
     sampled_world: bool = false,
     sample: u32 = 32,
     no_roots: bool = false,
@@ -39,6 +40,7 @@ fn (s: Containment).failed() bool {
 pub fn (s: mut Containment)->with_store(supplied: bool, n: ?u64, no_roots: bool) {
     s.store = true
     s.explicit = s.explicit || s.verifying
+    s.summaries = s.summaries && !supplied
     s.sampled_world = supplied
     if n != null && n <= u64(u32.MAX) {
         s.sample = u32(n)
@@ -47,7 +49,13 @@ pub fn (s: mut Containment)->with_store(supplied: bool, n: ?u64, no_roots: bool)
 }
 
 pub fn (s: Containment).required() bool {
-    return s.explicit || s.sampled_world
+    return s.full() || s.sampled_world
+}
+
+// Ordinary summaries need the same roots as verification, without turning
+// misses into explicit containment diagnostics or forcing a body walk.
+pub fn (s: Containment).full() bool {
+    return s.explicit || (s.store && s.summaries)
 }
 
 // zig: result_hashes.zig:State.begin
@@ -71,16 +79,20 @@ fn (s: Containment).begin(
     observed->close_world()
     observed.contain = s.explicit || s.store
     let heads: ?store::Blobs
-    if s.store {
+    if s.store && !s.summaries {
         heads = store::Blobs.for_build(io)
     } else {
         heads = null
     }
     let scan: ?checker::WorldScan
-    if (s.explicit || heads != null || !s.store) && options.std_key == null {
+    if (s.full() || heads != null || !s.store) && options.std_key == null {
         scan = options.scan_world(request, units, files, jobs, input)
     } else {
         scan = null
+    }
+    if s.summaries && !s.explicit && scan == null {
+        observed.contain = false
+        return null
     }
     var snapshot: ?store::Snapshot = null
     let exact: bool
@@ -148,7 +160,7 @@ fn (s: Containment).begin(
         }
         built = own lazy
     } else {
-        built = options.build_keys(mut input, units, files, jobs, false, null, scan, s.explicit)
+        built = options.build_keys(mut input, units, files, jobs, false, null, scan, s.full())
     }
     if built.error != null {
         return "zig:checker/fingerprints.zig:buildIndex"
@@ -222,10 +234,7 @@ fn (s: Containment).begin(
                     return "zig:checker/fingerprints.zig:Keys.initCommon"
                 }
             }
-            if (
-                !s.no_roots
-                && keys->ensure_roots(input, units, files, job, s.explicit).error != null
-            ) {
+            if !s.no_roots && keys->ensure_roots(input, units, files, job, s.full()).error != null {
                 return "zig:checker/fingerprints.zig:Keys.ensureRoots"
             }
         }
@@ -236,6 +245,9 @@ fn (s: Containment).begin(
                 s.no_roots,
                 s.explicit && s.dumping && !s.prefix_diff,
             )
+            if s.summaries && s.store && scan != null {
+                input->allow_summaries(scan.root, s.verifying)
+            }
         }
     }
     return null
@@ -245,7 +257,7 @@ pub const NO_AUDIT: Containment = Containment{ .. }
 
 // zig: result_hashes.zig:State.sampling
 fn (s: Containment).sampling(world: bool) bool {
-    return s.sample != 0 && !s.explicit && world
+    return s.sample != 0 && !s.full() && world
 }
 
 pub enum Subject {

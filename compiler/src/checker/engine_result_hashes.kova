@@ -31,6 +31,8 @@ pub fn (s: ReadSampling).sampled(n: u64) bool {
 }
 
 pub struct DeclarationAudit {
+    summary_root: ?store::Key = null,
+    verify_summaries: bool = false,
     keys: FingerprintKeys,
     sampling: ReadSampling,
     previous: List<?ReadScope> = List<?ReadScope>.new(),
@@ -156,18 +158,19 @@ fn (a: mut DeclarationAudit)->watch_reads(test_: bool, slot: u32, phase: String)
         a.finished = own skipped
         return
     }
-    var body = ReadSet{ roots: List<u32>.new(), .. }
-    if !a.no_roots {
-        body.roots = probe.roots.clone()
+    let roots: []u32
+    if a.no_roots {
+        roots = []
+    } else {
+        roots = probe.roots
     }
-    body->read_set(a.keys.common)
+    let body = ReadSet{ reached: Set<u32>.from(roots), .. }
     let eager: ?Set<u32>
     if a.diagnostic_dump {
-        eager = eager_set(a.keys.common, body.roots, a.keys.graph)
+        eager = eager_set(a.keys.common, roots, a.keys.graph)
     } else {
         eager = null
     }
-    body.roots->clear()
     a.current = ReadScope{
         phase: phase.clone(),
         body: own body,
@@ -186,7 +189,7 @@ fn (c: mut Engine)->engine_reads_record(current: u32, kind: EngineReadKind, idx:
         return c->unported("zig:checked.zig:Reads.record")
     }
     c.input.audit.current.count += 1
-    if idx != usize.MAX && c.input.audit.current.covers(kind, idx) {
+    if idx != usize.MAX && c.input.audit.current.covers(c.input.audit.keys.common, kind, idx) {
         if (
             c.input.audit.current.eager != null
             && !c.input.audit.current.covered_by(c.input.audit.current.eager, kind, idx)
@@ -224,11 +227,8 @@ fn (r: ReadScope).proved(kind: EngineReadKind, idx: usize) bool {
 }
 
 // zig: checked.zig:Reads.covers
-fn (r: ReadScope).covers(kind: EngineReadKind, idx: usize) bool {
-    if r.body.closure == null {
-        return false
-    }
-    return r.covered_by(r.body.closure, kind, idx)
+fn (r: ReadScope).covers(common: Set<u32>, kind: EngineReadKind, idx: usize) bool {
+    return r.covered_by(common, kind, idx) || r.covered_by(r.body.reached, kind, idx)
 }
 
 // zig: checked.zig:Reads.coveredBy
@@ -271,9 +271,8 @@ fn (r: mut ReadScope)->accepts(c: mut Engine, kind: EngineReadKind, idx: usize) 
         return false
     }
     let probe: BodyProbe = c.input.audit.keys->subject_probe(r.test_, r.slot)
-    r.body.roots = probe.roots.clone()
-    r.body->expand(c.input.audit.keys.common, c.input.audit.keys.graph)
-    return r.covers(kind, idx) || try r->constructed(mut c, kind, idx)
+    r.body->expand(probe.roots, c.input.audit.keys.graph)
+    return r.covers(c.input.audit.keys.common, kind, idx) || try r->constructed(mut c, kind, idx)
 }
 
 // zig: result_hashes.zig:Scope.constructed
@@ -296,9 +295,8 @@ fn (r: mut ReadScope)->constructed(c: mut Engine, kind: EngineReadKind, idx: usi
             let b: BodyProbe = c.input.audit.keys->body(u32(idx))
             if (
                 b.instance_of == null
-                || r.body.closure == null
-                || !r.body.closure.contains(u32(r.n_types) + b.instance_of)
-                || !r.contains_roots(b.roots[b.arguments_start..])
+                || !r.body.contains(c.input.audit.keys.common, u32(r.n_types) + b.instance_of)
+                || !r.contains_roots(c, b.roots[b.arguments_start..])
             ) {
                 return false
             }
@@ -312,7 +310,7 @@ fn (r: mut ReadScope)->constructed(c: mut Engine, kind: EngineReadKind, idx: usi
             }
             let roots: List<u32>!BodyError = audit.keys->type_roots(mut c, u32(idx))
             c.input.audit = own audit
-            if roots.error != null || !r.contains_roots(roots) {
+            if roots.error != null || !r.contains_roots(c, roots) {
                 return false
             }
             r->remember(kind, idx)
@@ -323,9 +321,12 @@ fn (r: mut ReadScope)->constructed(c: mut Engine, kind: EngineReadKind, idx: usi
 }
 
 // zig: result_hashes.zig:Scope.contains
-fn (r: ReadScope).contains_roots(roots: []u32) bool {
+fn (r: ReadScope).contains_roots(c: Engine, roots: []u32) bool {
+    if c.input.audit == null {
+        panic("lost declaration audit")
+    }
     for v in roots {
-        if r.body.closure == null || !r.body.closure.contains(v) {
+        if !r.body.contains(c.input.audit.keys.common, v) {
             return false
         }
     }
@@ -350,7 +351,11 @@ fn (r: mut ReadScope)->remember(kind: EngineReadKind, idx: usize) {
 
 // zig: result_hashes.zig:Scope.info
 fn (r: mut ReadScope)->info(c: mut Engine, idx: usize) bool!BodyError {
-    if idx < r.n_types && r.body.closure != null && r.body.closure.contains(u32(idx)) {
+    if (
+        idx < r.n_types
+        && c.input.audit != null
+        && r.body.contains(c.input.audit.keys.common, u32(idx))
+    ) {
         return true
     }
     if r.scope_proved(EngineReadKind.Info, idx) {
