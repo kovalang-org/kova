@@ -136,3 +136,18 @@ def environment(case, tmp, cc):
     key = f'url.file://{repos}/.insteadOf'
     return dict(env, GIT_CONFIG_COUNT='2', GIT_CONFIG_KEY_0=key, GIT_CONFIG_KEY_1=key,
                 GIT_CONFIG_VALUE_0='https://git.example/', GIT_CONFIG_VALUE_1='file://git.example/')
+
+
+def snapshot(case):
+    text = (case / 'expected.txt').read_bytes()
+    override = case / 'expected-epoll.txt'
+    if override.is_file():
+        reason, newline, text = override.read_bytes().partition(b'\n')
+        if not newline or not reason.startswith(b'# ') or not reason[2:].strip():
+            raise ValueError(f'{override.name} needs a # reason')
+    return text
+
+
+def default_section(case):
+    text = snapshot(case)
+    return re.split(rb'\n(?:test: |run: |library: |format: |doc:\n)', text, maxsplit=1)[0].rstrip(b'\n')

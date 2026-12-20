@@ -1,4 +1,4 @@
-"""Focused check pass: compare the front end with the default test's diagnostic count."""
+"""Focused check and ordinary case runner on Linux x86-64."""
 
 import argparse
 import hashlib
@@ -10,11 +10,14 @@ import resource
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 
+import case_cache
 import case_files
 import case_watch
 import chunks
+import run_cases
 import verdicts
 
 
@@ -26,13 +29,7 @@ def last_line(text):
 
 
 def expected(case):
-    text = (case / 'expected.txt').read_bytes()
-    override = case / 'expected-epoll.txt'
-    if override.is_file():
-        reason, newline, text = override.read_bytes().partition(b'\n')
-        if not newline or not reason.startswith(b'# ') or not reason[2:].strip():
-            raise ValueError(f'{override.name} needs a # reason')
-    section = re.split(rb'\n(?:test: |run: |library: |format: |doc:\n)', text, maxsplit=1)[0].rstrip(b'\n')
+    section = case_files.default_section(case)
     shown, _, status = section.rpartition(b'\n')
     if not status.startswith(b'exit: '):
         raise ValueError('snapshot first section must end with `exit: `')
@@ -101,34 +98,47 @@ def within_budget(cost):
                for key, limit in (('cpu_us', case_watch.CPU_US), ('wall_us', case_watch.WALL_US)))
 
 
-def validate(report, paths, lines):
+def action_key(action):
+    kind = action['kind']
+    if 'variant' in action and not isinstance(action['variant'], str):
+        raise ValueError(f'{kind}: invalid variant')
+    if 'fix_rechecks' in action and (kind not in ('test_default', 'test_variant')
+                                     or not within_budget(action['fix_rechecks'])):
+        raise ValueError(f'{kind}: invalid fix timing')
+    if not within_budget(action['cost']):
+        raise ValueError(f'{kind}: invalid action timing')
+    return kind, action.get('variant')
+
+
+def validate(report, paths, lines, mode='check'):
     """Judge against the selection before staging, not the runner's discovery or its total."""
     try:
         if not paths or not report.read_bytes().endswith(b'\n'):
-            return ['empty selection or truncated check report']
+            return ['empty selection or truncated case report']
         rows = chunks.case_rows(report, paths)
-        failures = verdicts.cases(lines, 'check', len(paths)) + chunks.check_rows(rows, 'check')
+        route = 'check' if mode == 'check' else ''
         skips = verdicts.target_skips(lines)
+        failures = verdicts.cases(lines, route, len(paths)) + chunks.check_rows(rows, route, skips)
         targets = set()
         for name, case in paths.items():
             if any(case_files.target_skip(line) for line in case_files.needs(case) if line.startswith('targets:')):
                 targets.add(name)
-            skipped = name in targets or (case / 'internals.txt').is_file()
+            skipped = name in targets or (mode == 'check' and (case / 'internals.txt').is_file())
             row = rows[name]
             actions = row['timing']['actions']
             if row['class'] != case_files.case_class(case):
-                failures.append(f'{name}: wrong check class')
-            if not within_budget(row['timing']) or any(not within_budget(a['cost']) for a in actions):
-                failures.append(f'{name}: invalid check timing or case over budget')
+                failures.append(f'{name}: wrong case class')
+            if not within_budget(row['timing']):
+                failures.append(f'{name}: invalid case timing or case over budget')
+            expected = [('check', None)] if mode == 'check' else run_cases.expected_actions(case)
             if (row['status'] != ('not-run' if skipped else 'pass') or not isinstance(actions, list)
-                    or [action['kind'] for action in actions] != ([] if skipped else ['check'])
-                    or any('variant' in action or 'fix_rechecks' in action for action in actions)):
-                failures.append(f'{name}: wrong check actions or status')
+                    or [action_key(a) for a in actions] != ([] if skipped else list(expected))):
+                failures.append(f'{name}: wrong {mode} actions or status')
         if skips != targets:
-            failures.append('check skips disagree with needs.txt')
+            failures.append('case skips disagree with needs.txt')
         return failures
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        return [f'invalid check report: {exc}']
+        return [f'invalid case report: {exc}']
 
 
 def main():
@@ -136,7 +146,7 @@ def main():
     parser.add_argument('kova', type=Path)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--jobs', type=int, default=1)
-    parser.add_argument('--mode', required=True, choices=['check'])
+    parser.add_argument('--mode', required=True, choices=['check', 'ordinary'])
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--filter')
     args = parser.parse_args()
@@ -145,7 +155,7 @@ def main():
     for key in ('KOVA_CASE_TRACE', 'KOVA_INTERNAL_STD_PREFIX_DIFF', 'KOVA_INTERNAL_CHECK_CACHE',
                 'KOVA_INTERNAL_FRAGMENT_CACHE', 'KOVA_INTERNAL_STD_PACK_DIFF'):
         if key in os.environ:
-            parser.error(f'{key} requests a different pass, not focused check')
+            parser.error(f'{key} requests a different pass, not a focused pass')
     kova = args.kova.resolve(strict=True)
     paths = {}
     for case in case_files.directories(args.directory.resolve(strict=True)):
@@ -157,10 +167,21 @@ def main():
     if not names:
         parser.error('no matching cases')
     cases = [paths[name] for name in sorted(names)]
-    resource.setrlimit(resource.RLIMIT_STACK, (8 << 20, resource.getrlimit(resource.RLIMIT_STACK)[1]))
+    hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
+    if hard == resource.RLIM_INFINITY or hard >= 8 << 20:
+        resource.setrlimit(resource.RLIMIT_STACK, (8 << 20, hard))
     failed = skipped = 0
-    with args.report.open('x', buffering=1) as report:
-        for case, result in case_watch.guarded(args.jobs, cases, lambda c, work: check(kova, c, work)):
+    with args.report.open('x', buffering=1) as report, TemporaryDirectory(prefix='kova-warm-') as scratch:
+        if args.mode == 'ordinary':
+            resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
+            shared = case_cache.warm(kova, cases, Path(scratch))
+
+        def run(case, work):
+            if args.mode == 'check':
+                return check(kova, case, work)
+            return run_cases.ordinary(kova, case, work, shared)
+
+        for case, result in case_watch.guarded(args.jobs, cases, run):
             if result is None:
                 row = {'case': case.name, 'status': 'fail', 'class': 'eligible'}
                 message = f'FAIL {case.name}: case worker failed'
@@ -175,7 +196,8 @@ def main():
     if skipped:
         print(f'cases: {skipped} case(s) skipped for missing prerequisites, named above')
     scope = f'{len(names)} of {len(paths)} cases (filter: {args.filter})' if args.filter else f'{len(names)} cases'
-    print(f'check cases: {scope}, {failed} failed')
+    prefix = 'check ' if args.mode == 'check' else ''
+    print(f'{prefix}cases: {scope}, {failed} failed')
     return int(bool(failed))
 
 

@@ -174,7 +174,7 @@ ROUTES = (
     Route('arm64 case lane', r'(?:src/cases(?:/|\.zig)|tests/targets/|tools/target_cases\.py$)',
           fast=frozenset({'linux-arm64'}), hand=frozenset({'linux-arm64 corpus'})),
     # The case runner's own checks: its check mode over a sample of every subject too.
-    Route('case runner', r'src/cases(?:/|\.zig$)|tools/gate/(?:check_cases|case_files|case_watch)\.py$',
+    Route('case runner', r'src/cases(?:/|\.zig$)|tools/gate/(?:check_cases|run_cases|case_cache|case_program|case_snapshot|case_files|case_watch)\.py$',
           fast=frozenset({'check sample'})),
     # Build the compiler, then test the edited modules (fast_plan's kova_steps).
     Route('compiler package', r'compiler/', fast=frozenset({'compiler-tests'})),
@@ -875,6 +875,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         elif f'{target} cases' in extra:
             targets[target] = sorted((touched | select(paths, filters)) & paths.keys())
     targets = {target: names for target, names in targets.items() if names != []}
+    python_cases = python_check and not update
+    zig_runner = zig_check or targets or scoped_paths or (cases and not python_cases)
     needs_build = scoped_paths if only in SUPPLEMENTAL else (
         cases or targets or 'api' in extra or zig_check or wants_fuzz)
     if only == 'std-check':
@@ -918,14 +920,14 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     standalone = only in ('cases', 'check', 'c-table-parity', *SUPPLEMENTAL) or (only is None and not reference_tools)
     if dev and standalone and not cross_cases:
         # The reader archive comes from the verified host dependency, not Zig's install.
-        runner = needs_build and (cases or zig_check) and only != 'c-table-parity'
+        runner = needs_build and zig_runner and only != 'c-table-parity'
         tools = (['cases-runner'] if runner else []) + fixture
         if tools:
             add('build', 'standalone ' + ' and '.join(tools), zig_build(*tools))
     elif core_sections and (only == 'core' or not needs_build) and only != 'cli-smoke':
         add('build', 'kova for the core route', zig_build('install', *fixture))
     elif needs_build and only != 'core':
-        runner = [] if only == 'std-check' else ['cases-runner']
+        runner = [] if only == 'std-check' or (python_cases and not zig_runner and 'build' not in extra) else ['cases-runner']
         add('build', 'kova' + (' and the case runner' if runner else '') + ' for the checks below',
             zig_build('install', *runner, *fixture))
     elif wants_cli or (reference and not release) or c_table or seam:
@@ -1022,6 +1024,23 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         host_pass('cases', 'cases: ' + ', '.join(sorted(set(cases))), HOST_PASSES['cases'], 'tests/cases',
                   sorted(select(case_paths(ROOT), cases)), scratch / 'cases.jsonl',
                   '--filter=' + ','.join(cases), *(['--update'] if update else []))
+    elif cases and python_cases:
+        import check_cases
+        ordinary_dir = scratch / 'ordinary-cases'
+        ordinary_report = scratch / 'cases.jsonl'
+        paths = case_paths(ROOT)
+        ordinary = {name: paths[name] for name in select(paths, cases)}
+        missing = touched - paths.keys()
+
+        def stage_ordinary():
+            if missing:
+                raise ValueError('missing case snapshot: ' + ', '.join(sorted(missing)))
+            stage_cases(ordinary, ordinary_dir, sorted(ordinary))
+
+        add('cases', 'cases: ' + ', '.join(cases),
+            [*queued('cases'), sys.executable, '-B', CHECK_RUNNER, case_compiler, str(ordinary_dir),
+             '--mode=ordinary', f'--jobs={CASE_JOBS}', f'--report={ordinary_report}'], prepare=stage_ordinary,
+            validate=partial(check_cases.validate, ordinary_report, ordinary, mode='ordinary'))
     elif cases and dev:
         add('cases', 'cases: ' + ', '.join(cases),
             [*queued('cases'), 'zig-out/bin/cases', case_compiler, 'tests/cases', '--filter=' + ','.join(cases),

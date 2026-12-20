@@ -736,7 +736,11 @@ class Fast(unittest.TestCase):
         self.assertIn(t.CHECK_RUNNER, planned['check'].argv)
 
     def test_host_case_modes_need_only_the_runner_and_target_actions_get_the_full_install(self):
-        for mode in ('cases', *t.SUPPLEMENTAL):
+        planned, _ = steps(Diff(()), filters=['=hello'], only='cases', development=True)
+        self.assertNotIn('build', planned)
+        self.assertIn(t.CHECK_RUNNER, planned['cases'].argv)
+        self.assertIn('--mode=ordinary', planned['cases'].argv)
+        for mode in t.SUPPLEMENTAL:
             with self.subTest(mode=mode):
                 planned, _ = steps(Diff(()), filters=['=hello'], only=mode, development=True)
                 self.assertIn('cases-runner', planned['build'].argv)
@@ -1118,7 +1122,7 @@ class Fast(unittest.TestCase):
             '(Zig edit: zig fmt)',
             '  step py-tools: -m unittest test_arm64_encodings test_c_abi_tables (Zig edit: arm64 assembler and C ABI tables)',
             '  step build: zig build install cases-runner (kova and the case runner for the checks below)',
-            "  step cases: zig-out/bin/cases '<scratch>/bootstrap/dev/bin/kova' tests/cases --filter=hello --jobs=3 (cases: hello)",
+            "  step cases: tools/gate/check_cases.py '<scratch>/bootstrap/dev/bin/kova' '<scratch>/ordinary-cases' --mode=ordinary --jobs=3 '--report=<scratch>/cases.jsonl' (cases: hello)",
             "  step linux-arm64: env KOVA_INTERNAL_RUNNER=qemu-aarch64-static zig-out/bin/cases "
             "'<scratch>/bootstrap/target/bin/kova' '<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 "
             "'--report=<scratch>/linux-arm64.jsonl' (code generation or std (src/opt/a.zig): hello)",
@@ -1136,7 +1140,7 @@ class Fast(unittest.TestCase):
         self.assertIn('fast (dry run): 1 changed path(s)', text)
         self.assertIn('  src/opt/a.zig\n', text)
         self.assertIn('route: lowering, optimiser or native (src/opt/a.zig)', text)
-        self.assertIn("step cases: $H cases -- zig-out/bin/cases '<scratch>/bootstrap/dev/bin/kova' tests/cases --filter=hello", text)
+        self.assertIn(f"step cases: $H cases -- {sys.executable} -B {t.CHECK_RUNNER} '<scratch>/bootstrap/dev/bin/kova'", text)
         self.assertNotIn('step difftest:', text)
 
 
@@ -1497,7 +1501,7 @@ class FastScope(unittest.TestCase):
 
     def test_filter_takes_case_paths_and_refuses_a_part_that_selects_no_case(self):
         text = self.dry_run((), '--only=cases', '--filter=c-abi/cabi,tests/cases/modules/err_deps/')
-        self.assertIn("step cases: zig-out/bin/cases '<scratch>/bootstrap/dev/bin/kova' tests/cases --filter==cabi,=err_deps ", text)
+        self.assertIn("(cases: =cabi, =err_deps)", text)
         # Every --only, an update too: a step over no case would pass having checked nothing.
         for flags, unmatched in [(['--filter=c-abi/cabix'], 'c-abi/cabix'),
                                  (['--only=cases', '--filter=hello,no_such_case'], 'no_such_case'),
@@ -1561,8 +1565,7 @@ class FastScope(unittest.TestCase):
                             '--filter=err_operators')
         self.assertIn('(3 files: docs, case, doc lookup and search)', text)
         expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | {'hello'}) | {'err_operators'}
-        self.assertIn("step cases: zig-out/bin/cases '<scratch>/bootstrap/dev/bin/kova' tests/cases --filter="
-                      + ','.join(sorted(expected)), text)
+        self.assertIn('(cases: ' + ', '.join(sorted(expected)) + ')', text)
         self.assertIn('step docs:', text)
         self.assertIn('tools/unwrap_md.py --check design/memory.md', text)
 
@@ -1587,7 +1590,9 @@ class FastCheckout(unittest.TestCase):
         self.git = init_repo(self.root)
         self.write('.gitignore', 'zig-out/\n')
         self.write('tools/selfhost/cases-ratchet.tsv', 'programs/example\tcheck\tformat probe\t1\n')
-        self.write('tests/cases/programs/example/expected.txt', 'run: ok\n')
+        self.write('tests/cases/programs/example/expected.txt', 'exit: 0\n\nrun: ok\n')
+        for case in ('cabi', 'err_module_names', 'deps'):
+            self.write(f'tests/cases/programs/{case}/expected.txt', 'exit: 1\n')
         self.write('zig-out/bin/cases', '#!/bin/sh\nexec "$@"\n').chmod(0o755)
         self.write('tools/selfhost/routing.py', (t.ROOT / 'tools/selfhost/routing.py').read_text())
         (self.root / 'vendor').symlink_to(t.ROOT / 'vendor')
@@ -1652,14 +1657,18 @@ class FastCheckout(unittest.TestCase):
                 self.assertLessEqual(self.runtime.items(), env.items())
         if name == 'units':
             stdout.write('Build Summary: 1/1 steps succeeded; 1/1 tests passed\n')
-        if name in ('checked-heap', 'check'):
+        if name in ('checked-heap', 'check', 'cases'):
             report = next(a.split('=', 1)[1] for a in argv if a.startswith('--report='))
             row = {'case': 'example', 'class': 'eligible', 'status': 'pass'}
-            if name == 'check':
+            if name != 'checked-heap':
                 cost = {'cpu_us': 1, 'wall_us': 2}
-                row['timing'] = cost | {'actions': [{'kind': 'check', 'cost': cost}]}
-            Path(report).write_text(json.dumps(row) + '\n')
-            stdout.write(f'{name} cases: 1 cases, 0 failed\n')
+                kinds = ['check'] if name == 'check' else ['test_default', 'format']
+                row['timing'] = cost | {'actions': [{'kind': kind, 'cost': cost} for kind in kinds]}
+            mode = 'ordinary' if name == 'cases' else name
+            staged = Path(argv[argv.index(f'--mode={mode}') - 1])
+            cases = list(staged.iterdir())
+            Path(report).write_text(''.join(json.dumps(row | {'case': case.name}) + '\n' for case in cases))
+            stdout.write(('' if name == 'cases' else name + ' ') + f'cases: {len(cases)} cases, 0 failed\n')
         if name == 'compiler-tests' or argv[0] == 'zig-out/bin/cases' or argv[0] == str(getattr(self, 'dev', None)):
             return subprocess.call(argv, cwd=self.root, env=env, stdout=stdout), 0
         return 0, 0
@@ -1692,7 +1701,7 @@ class FastSelection(FastCheckout):
         if 'compiler-tests' in planned:
             self.assertIn(f'{self.dev} test', calls)
         if 'cases' in planned:
-            self.assertIn(f'{self.dev} tests/cases', calls)
+            self.assertIn('--mode=ordinary', self.commands['cases'])
             self.assertIn('runner: ', receipt)
         if 'api' in planned:
             self.assertIn(f'{self.dev} doc', calls)
@@ -1729,7 +1738,7 @@ class FastSelection(FastCheckout):
                 file = self.write(path, '// edit\n')
                 self.check_run(steps, dev)
                 if 'cases' in steps:
-                    self.assertEqual(self.commands['cases'][:2], ['zig-out/bin/cases', str(self.dev)])
+                    self.assertEqual(self.commands['cases'][:4], [sys.executable, '-B', t.CHECK_RUNNER, str(self.dev)])
                 file.unlink()
                 if path == 'guide.md':
                     self.git('restore', path)
@@ -1755,8 +1764,7 @@ class FastSelection(FastCheckout):
     def test_compiler_and_filtered_host_cases_do_not_install_a_reference(self):
         self.write('compiler/src/checker/engine_moves.kova')
         self.fast('--filter', '=example', '--no-cache')
-        self.assertIn('cases-runner', self.commands['build'])
-        self.assertNotIn('install', self.commands['build'])
+        self.assertNotIn('build', self.commands)
         for step in ('compiler-build', 'compiler-tests', 'cases'):
             self.assertIn(str(self.dev), self.commands[step])
 

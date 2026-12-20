@@ -19,7 +19,15 @@ CASE_JOBS = 3  # Width of one case admission, shared by working-tree and committ
 
 
 def case_paths(root):
-    return {p.parent.name: p.parent for p in (root / 'tests/cases').glob('*/*/expected.txt') if p.is_file()}
+    paths = {}
+    for snapshot in (root / 'tests/cases').glob('*/*/expected.txt'):
+        if not snapshot.is_file():
+            continue
+        case = snapshot.parent
+        if case.name in paths:
+            raise ValueError(f'duplicate case {case.name}: {paths[case.name]} and {case}')
+        paths[case.name] = case
+    return paths
 
 
 def diagnostic_only(path):

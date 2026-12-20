@@ -1,0 +1,269 @@
+"""Ordinary Linux execution and snapshot comparison for the focused case runner."""
+
+from contextlib import contextmanager
+from functools import cached_property
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import shutil
+import time
+
+import case_cache
+import case_files
+import case_program as program
+from case_program import lines, words, plain, variable, status
+import case_snapshot as snapshot
+
+
+def copy_case(case, dest):
+    # Only testdata contains links that are themselves fixture inputs.
+    shutil.copytree(case, dest, symlinks=True)
+    for path in dest.rglob('*'):
+        rel = path.relative_to(dest)
+        if path.is_symlink() and 'testdata' not in rel.parts:
+            path.unlink()
+            shutil.copyfile(case / rel, path)
+    return dest
+
+
+def quoted(arg):
+    return arg if re.fullmatch(r'[a-zA-Z0-9._/:=-]+', arg) else "'" + arg.replace("'", "'\\''") + "'"
+
+
+def variant(line):
+    flags, env = [], {}
+    for word in words(line):
+        if variable(word):
+            name, value = plain(word).split('=', 1)
+            env[name] = value
+        else:
+            flags.append(plain(word))
+    heap = flags[:1] == ['heap']
+    if heap:
+        if any(flag.startswith('--sanitize') for flag in flags):
+            raise ValueError('use separate lines for the checking heap and sanitizers')
+        flags = flags[1:] + ['--internal-checked-heap']
+    kind = flags.pop(0) if flags and flags[0] in ('build', 'check', 'dev') else 'test'
+    return kind, flags, env, heap
+
+
+def hosts(case):
+    if not (case / 'host.c').is_file():
+        return []
+    path = case / 'host.txt'
+    flags = list(lines(path)) if path.exists() else ['--sanitize']
+    if not flags or len(flags) != len(set(flags)) or set(flags) - {'--sanitize', '--sanitize=thread'}:
+        raise ValueError('host.txt must name at least one sanitizer, each once')
+    return flags
+
+
+def expected_actions(case):
+    """Independent of execution: the default snapshot exit, not the child, authorizes runs."""
+    yield 'test_default', None
+    for line in lines(case / 'tests.txt'):
+        kind = variant(line)[0]
+        yield kind if kind in ('build', 'check') else 'test_variant', line
+    if case_files.default_section(case).rpartition(b'\n')[2] == b'exit: 0':
+        for line in lines(case / 'runs.txt'):
+            yield 'run', line
+        for flag in hosts(case):
+            yield 'host', None if flag == '--sanitize' else flag
+    if (case / 'expected-doc.txt').is_file():
+        yield 'doc', None
+    if (case / 'docs.txt').is_file():
+        yield 'doc', 'docs.txt'
+    yield 'format', None
+
+
+class Case:
+    def __init__(self, kova, case, work, env, actions):
+        self.kova, self.case, self.work = kova, case, work
+        self.env, self.actions = env, actions
+        self.target = case_files.target(case)
+        self.name = case.name
+        self.dev = self.name.startswith('dev_')
+        self.cwd = self.copy if self.dev else case
+        internals = case / 'internals.txt'
+        self.internals = ['--internals=' + internals.read_text().strip(' \n')] if internals.exists() else []
+
+    @cached_property
+    def copy(self):
+        return copy_case(self.case, self.work / 'dev-copy' / self.name)
+
+    @contextmanager
+    def action(self, kind, line=None):
+        action = {'kind': kind}
+        if line is not None:
+            action['variant'] = line
+        self.actions.append(action)
+        (self.work / 'active').write_text(f'{kind}: {line or self.name}')
+        start, cpu = time.monotonic_ns(), resource.getrusage(resource.RUSAGE_CHILDREN)
+        try:
+            yield
+        finally:
+            end = resource.getrusage(resource.RUSAGE_CHILDREN)
+            action['cost'] = dict(wall_us=(time.monotonic_ns() - start) // 1000,
+                                  cpu_us=round(1e6 * (end.ru_utime + end.ru_stime - cpu.ru_utime - cpu.ru_stime)))
+
+    def release(self, flags):
+        return [] if self.dev or '--release' in flags else ['--release']
+
+    def io_notes(self, text):
+        if (self.case / 'io-note.txt').is_file():
+            return text
+        return re.sub(rb'^note\[threaded-io\]: [^\n]*\n?(?:  [^\n]*\n?){0,9}', b'', text, count=1, flags=re.M)
+
+    @staticmethod
+    def reject_blocked(kind, code, err):
+        if code == 125 and re.search(rb'^(?:.*:\d+:\d+: )?native ' + kind.encode() + rb' blocked(?: in .+)?: .', err, re.M):
+            raise ValueError(err.decode(errors='replace'))
+
+    def build(self, dest, source, package, flags, release, env):
+        argv = [self.kova, 'build', '--out-dir=.', *(['--release'] if release else []), *flags, source]
+        code, out, err = program.command(argv, dest, env)
+        banner, newline, rest = err.partition(b'\n')
+        if newline and banner.startswith(b'package ') and banner.endswith(b' at ' + os.fsencode(package)):
+            err = rest
+        return code, out, err
+
+    def test(self, kind, flags, env):
+        if kind == 'build':
+            dest = self.work / f'build-{len(self.actions)}'
+            dest.mkdir()
+            paths = [f for f in flags if not f.startswith('-')]
+            source = os.path.join(self.cwd, paths[-1] if paths else self.target)
+            return self.build(dest, source, self.cwd, [f for f in flags if f.startswith('-')], not self.dev, env)
+        target = [] if any(not f.startswith('-') for f in flags) else [self.target]
+        if kind == 'check':
+            return program.command([self.kova, 'check', *self.release([]), *flags, *target], self.copy, env)
+        release = [] if kind == 'dev' else self.release(flags)
+        argv = [self.kova, 'test', *release, *self.internals, *flags, *target]
+        times = self.work / f'fix-{len(self.actions)}'
+        if '--fixes' in flags:
+            argv.insert(-1, f'--internal-fix-times={times}')
+        code, out, err = program.command(argv, self.copy if kind == 'dev' else self.cwd, env)
+        if times.is_file():
+            self.actions[-1]['fix_rechecks'] = json.loads(times.read_bytes())
+        self.reject_blocked('test', code, err)
+        mode = ' --release' if '--release' in argv else ''
+        prefix = '\n    replay: '
+        out = out.replace(f'{prefix}{quoted(str(self.kova))} test{mode} '.encode(), f'{prefix}<kova> test{mode} '.encode())
+        return code, out, err
+
+    def docs(self):
+        wanted = self.case / 'expected-doc.txt'
+        if wanted.exists():
+            with self.action('doc'):
+                code, out, err = program.command([self.kova, 'doc', '--list'], self.cwd, self.env)
+                if code or err:
+                    raise ValueError(f'doc --list failed ({code}): {err!r}')
+                snapshot.compare(wanted.name, wanted.read_bytes(), out)
+        if not (self.case / 'docs.txt').is_file():
+            return b''
+        with self.action('doc', 'docs.txt'):
+            parts = []
+            for line in lines(self.case / 'docs.txt'):
+                args = list(map(plain, words(line)))
+                cwd = self.cwd
+                banner = '$ kova doc ' + line
+                if args[:1] == ['cd'] and args[2:3] == ['&&']:
+                    cwd = cwd / args[1]
+                    banner = f'$ cd {quoted(args[1])} && kova doc' + ''.join(' ' + quoted(a) for a in args[3:])
+                    args = args[3:]
+                code, out, err = program.command([self.kova, 'doc', *args], cwd, self.env)
+                parts.append(banner.encode() + b'\n' + out + (b'stderr:\n' if err else b'') + err + status(code))
+            actual = b'\n'.join(parts)
+            wanted = self.case / 'expected-docs.txt'
+            if not wanted.exists():
+                return b'\ndoc:\n' + actual
+            snapshot.compare(wanted.name, wanted.read_bytes(), actual)
+            return b''
+
+    def formatter(self, release):
+        cwd = copy_case(self.case, self.work / self.name)
+        sources = {str(p.relative_to(cwd)).encode(): p.read_bytes() for p in cwd.rglob('*.kova')
+                   if 'testdata' not in p.relative_to(cwd).parts and p.is_file()}
+        writes = self.dev or self.name.startswith('fmt_')
+        argv = [self.kova, 'check', *([] if writes else ['--internal-format-probe']), self.target]
+        code, out, err = program.command(argv, cwd, self.env)
+        if err or code < 0 or (not writes and code):
+            raise ValueError(f'formatter failed ({code}): {out + err!r}')
+        reported = {name for name in sources if re.search(rb'^' + re.escape(name) + rb':.*: error\[(?:format|untyped-local)\]: ', release, re.M)}
+        if not writes:
+            if sorted(out.splitlines(True)) != sorted(name + b'\n' for name in reported):
+                raise ValueError(f'format probe listed {out!r}, expected {reported}')
+            return b''
+        changed = {}
+        for name, original in sources.items():
+            after = (cwd / os.fsdecode(name)).read_bytes()
+            if after != original:
+                changed[name] = after
+        listed = set(re.findall(rb'^(?:formatted|typed)  (.*)$', out, re.M))
+        if changed.keys() != listed or listed != reported:
+            raise ValueError(f'formatter changed {list(changed)}, listed {listed}, expected {reported}')
+        code, out, err = program.command(argv, cwd, self.env)
+        if code < 0 or err or re.search(rb'^(?:formatted|typed)  ', out, re.M) or any(
+                (cwd / os.fsdecode(name)).read_bytes() != text for name, text in (sources | changed).items()):
+            raise ValueError(f'second format pass failed or rewrote a file: {out + err!r}')
+        return b''.join(b'\nformat: ' + name + b'\n' + snapshot.hunks(sources[name], changed[name])
+                        for name in sorted(changed))
+
+    def run(self):
+        wanted = case_files.snapshot(self.case)
+        with self.action('test_default'):
+            code, out, err = self.test('test', ['--fixes'], self.env)
+            if err or code < 0:
+                raise ValueError(f'kova test failed ({code}): {out + err!r}')
+            snapshot.check_kind(self.name, out)
+            release = b'' if self.dev else out.partition(b'\n\nfix of ')[0]
+            actual = bytearray(snapshot.diagnostics(self.name, self.io_notes(out), True) + status(code))
+        for line in lines(self.case / 'tests.txt'):
+            kind, flags, env, heap = variant(line)
+            with self.action(kind if kind in ('check', 'build') else 'test_variant', line):
+                result, out, err = self.test(kind, flags, self.env | env)
+                if heap and result:
+                    raise ValueError(f'checking-heap test failed: {out + err!r}')
+                actual.extend(f'\ntest: {line}\n'.encode() + snapshot.diagnostics(self.name, self.io_notes(out), False)
+                              + err + status(result))
+        if code == 0:
+            runs = self.case / 'runs.txt'
+            for line in runs.read_bytes().decode().split('\n') if runs.exists() else ():
+                if line.startswith('# cwd-symlink: '):
+                    name = line.removeprefix('# cwd-symlink: ')
+                    if not re.fullmatch(r'[a-zA-Z0-9_.-]+', name) or name in ('.', '..'):
+                        raise ValueError(f'bad cwd link: {name}')
+                    link = Path(self.env['TMPDIR']) / name
+                    if not link.exists() or link.resolve() != self.cwd.resolve():
+                        link.symlink_to(self.cwd)
+                if line and not line.startswith('#'):
+                    with self.action('run', line):
+                        actual.extend(f'\nrun: {line}\n'.encode() + program.program(self, self.cwd, line))
+            for flag in hosts(self.case):
+                with self.action('host', None if flag == '--sanitize' else flag):
+                    actual.extend(program.host(self, self.cwd, flag))
+        actual.extend(self.docs())
+        with self.action('format'):
+            actual.extend(self.formatter(release))
+        if not snapshot.matches(wanted, bytes(actual)):
+            snapshot.compare('expected', wanted, bytes(actual))
+
+
+def ordinary(kova, case, work, shared):
+    tmp = work / 'tmp'
+    tmp.mkdir()
+    cc = os.environ.get('CC', '').split() or ['cc']
+    row = {'case': case.name, 'class': case_files.case_class(case), 'status': 'not-run'}
+    actions = []
+    if reason := case_files.missing(case, tmp, cc):
+        return row, actions, f'skip {case.name}: {reason}, which its `needs.txt` names; expected.txt kept'
+    try:
+        env = case_files.environment(case, tmp, cc)
+        case_cache.share_cache(case, tmp, shared)
+        Case(kova, case, work, env, actions).run()
+    except (OSError, ValueError) as exc:
+        row['status'] = 'fail'
+        return row, actions, f'FAIL {case.name}: {exc}'
+    row['status'] = 'pass'
+    return row, actions, ''

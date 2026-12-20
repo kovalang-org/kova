@@ -119,6 +119,16 @@ def watch(parent_fd, group, work, run):
     return json.loads(result.read_text()), dict(cpu_us=cpu, wall_us=wall)
 
 
+def dispatch_order(jobs, cases):
+    """Start the most builds first, keeping input order on ties and with one worker."""
+    def builds(index):
+        return sum(1 for name in ('tests.txt', 'runs.txt') if (cases[index] / name).is_file()
+                   for line in (cases[index] / name).read_bytes().split(b'\n') if line and not line.startswith(b'#'))
+
+    order = range(len(cases))
+    return sorted(order, key=builds, reverse=True) if jobs > 1 else order
+
+
 def guarded(jobs, cases, run):
     """Fork from a single thread. Emit whole results in input order, not completion order."""
     parent = os.pidfd_open(os.getpid())
@@ -127,7 +137,8 @@ def guarded(jobs, cases, run):
     ready = {}
     sent = 0
     with TemporaryDirectory(prefix='kova-cases-') as scratch:
-        for index, case in enumerate(cases):
+        for started, index in enumerate(dispatch_order(jobs, cases), 1):
+            case = cases[index]
             group = root / f'{Path(scratch).name}-{index}'
             path = Path(scratch) / str(index)
             pid = os.fork()
@@ -150,7 +161,7 @@ def guarded(jobs, cases, run):
                     traceback.print_exc()
                     os._exit(1)
             pending[pid] = index, group, path
-            while len(pending) >= jobs or (pending and index == len(cases) - 1):
+            while len(pending) >= jobs or (pending and started == len(cases)):
                 pid, status = os.wait()
                 slot, group, path = pending.pop(pid)
                 if status:

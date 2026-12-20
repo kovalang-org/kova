@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from batch import Gate, RetryFailed, Step, Support, batch, case_names, case_seconds, lane_rank, routing, sanitized_cases
-from chunks import CaseLanes, Lane, case_filter, case_rows, check_rows, chunks, class_counts, run_chunk, select
+from chunks import CaseLanes, Lane, case_filter, case_paths, case_rows, check_rows, chunks, class_counts, run_chunk, select
 from test_verdicts import sequential
 
 
@@ -23,6 +23,15 @@ class Chunks(unittest.TestCase):
     def test_discover_cases_before_checking_the_snapshot(self):
         files = ('tests/cases/README.md', 'tests/cases/programs/hello/expected.txt', 'tests/cases/programs/new_case/src/main.kova', '')
         self.assertEqual(case_names('\0'.join(files)), {'hello', 'new_case'})
+
+    def test_case_names_cannot_shadow_another_subject(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        for subject in ('a', 'b'):
+            case = root / 'tests/cases' / subject / 'example'
+            case.mkdir(parents=True)
+            (case / 'expected.txt').touch()
+        with self.assertRaisesRegex(ValueError, 'duplicate case example'):
+            case_paths(root)
 
     def test_scope_then_exact_chunks(self):
         names = ['tasks', 'simulated_tasks', 'hello', 'err_hello', 'cabi', 'unrelated']
