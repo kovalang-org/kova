@@ -117,6 +117,74 @@ pub fn main() {
         assert run(edited, cache='0') == run(edited, verified=1) == run(edited, skipped=1)
 
 
+def packed_replay(kova, work, env):
+    # Keep the compiler and source path fixed. Change only the private copy
+    # of the installed pack, never the compiler's shared runtime directory.
+    runtime = work / 'kova-runtime'
+    runtime.mkdir(parents=True)
+    compiler = work / 'kova'
+    shutil.copy2(kova, compiler)
+    pack = runtime / 'std-written.pack'
+    assets = kova.with_name('kova-runtime')
+    for asset in assets.iterdir():
+        if asset.name != pack.name:
+            (runtime / asset.name).symlink_to(asset)
+    original = (assets / pack.name).read_bytes()
+    pack.write_bytes(original)
+    source = work / 'answer.kova'
+    options = dict(env, XDG_CACHE_HOME=str(work / 'cache'), KOVA_INTERNAL_CACHE_STATS='1')
+
+    def build(value, verify=False, cache=True):
+        source.write_text(f'''import std
+import std::stdout
+
+fn answer() std::Duration {{
+    return {value}ns
+}}
+
+fn twice() std::Duration {{
+    return answer().scaled(2.0)
+}}
+
+fn tick(d: std::Duration) std::Duration {{
+    return d + 1ns
+}}
+
+fn main(io: std::Io) !std::IoError {{
+    try stdout::print("${{tick(twice())}}\\n", io)
+}}
+''')
+        settings = dict(options, KOVA_CACHE=str(int(cache)), KOVA_CACHE_VERIFY=str(int(verify)))
+        result = subprocess.run([compiler, 'build', '--out-dir=out', source.name], cwd=work,
+                                env=settings, capture_output=True, timeout=30)
+        assert result.returncode == 0, result
+        product = work / 'out/answer'
+        assert subprocess.check_output([product], timeout=10) == f'{value * 2 + 1}ns\n'.encode()
+        stats = re.search(rb'native fragments: probes \d+ early (\d+) verified (\d+)', result.stderr)
+        assert bool(stats) == cache, result
+        return product.read_bytes(), tuple(map(int, stats.groups())) if stats else (0, 0)
+
+    cold, hits = build(21)
+    assert hits == (0, 0)
+    warm, (early, verified) = build(21)
+    # answer, twice (a symbolic call to packed scaled) and main replay.
+    # tick inlines the std operator and must be lowered again.
+    assert warm == cold and early == 3 and not verified
+    assert build(21, verify=True) == (cold, (0, early))
+    edited, _ = build(22, cache=False)
+    assert edited != cold and build(22) == (edited, (early - 1, 0))
+    assert build(22, verify=True) == (edited, (0, early))
+
+    # An unused trailing byte keeps every record intact under the same
+    # stamp. A hosted stamp instead forces fallback to source.
+    pack.write_bytes(original[:32] + (len(original) + 1).to_bytes(4, 'little') + original[36:] + b'\0')
+    assert build(22) == (edited, (0, 0))
+    pack.write_bytes((runtime / 'std-hosted.pack').read_bytes())
+    assert build(22) == build(22, cache=False)
+    pack.write_bytes(original)
+    assert build(22) == (edited, (early, 0))
+
+
 def test_selection(kova, work, env):
     source = package(work / 'selection', 'test "first" {\n    panic("outside selection")\n}\n')
     for name, contents in {
@@ -717,6 +785,7 @@ def main(kova, work, llvm_oracle, recorder):
     tested = core(core_check.Compilers(kova, llvm_oracle), work)
     test_selection(kova, work, env)
     first_written_type(kova, work, env)
+    packed_replay(kova, work / 'packed', env)
     assert build_output_flags(kova) == ('--out-dir=.',), 'build output flag missing from CLI help'
     benchmark('lox', kova, work / 'bench')
     subprocess.run(['bash', ROOT / 'tests/probes/checked-heap/probe.sh', kova, '', '', '--smoke'],
