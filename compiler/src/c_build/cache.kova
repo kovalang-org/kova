@@ -1,6 +1,7 @@
 //! Eviction and pinning of C objects. A linker only sees build-local paths.
 
 import std
+import std::crypto
 import std::fs
 import std::math
 import std::time
@@ -69,18 +70,28 @@ fn sweep_objects_locked(dir: fs::Dir, cap: u64, io: std::Io) !std::IoError {
     }
 }
 
-// Pins a hit in the build directory, without replacing a name. The caller holds a
-// shared lock on `cache` across validation, pinning and any record stamp update.
-pub fn pin_object(cache: fs::Dir, name: String, build: fs::Dir, path: String, io: std::Io) bool {
+// Hash the bytes we actually give the linker. A hard link to a verified cache
+// file would still let a later write to that file change the link input.
+pub fn pin_object(
+    cache: fs::Dir,
+    name: String,
+    build: fs::Dir,
+    path: String,
+    expected: [32]u8,
+    io: std::Io,
+) bool {
     let opened: fs::FileReader!std::IoError = cache.open_reader(name, io)
     if opened.error != null {
         return false
     }
     let source: fs::FileReader = own opened
-    if cache.hard_link(name, build, path, io).error != null {
-        if copy_new_object(source, build, path, io).error != null {
-            return false
-        }
+    let digest: [32]u8!std::IoError = copy_new_object(source, build, path, io)
+    if digest.error != null {
+        return false
+    }
+    if digest != expected {
+        if build.remove_file(path, io).error != null {}
+        return false
     }
     if source.touch_atime(io).error != null {}
     return true
@@ -88,14 +99,14 @@ pub fn pin_object(cache: fs::Dir, name: String, build: fs::Dir, path: String, io
 
 // Copies an object into an unoccupied name, including across filesystems. On failure,
 // leaves no partial file. Hold the destination cache's shared lock when publishing to it.
-pub fn copy_new_object(
+fn copy_new_object(
     source: fs::FileReader,
     into: fs::Dir,
     path: String,
     io: std::Io,
-) !std::IoError {
+) [32]u8!std::IoError {
     let st: fs::FileSnapshot = try source.snapshot(io)
-    let copied: !std::IoError = copy_object_bytes(
+    let copied: [32]u8!std::IoError = copy_object_bytes(
         source,
         try into.create_file(path, io),
         st.size,
@@ -105,6 +116,7 @@ pub fn copy_new_object(
         if into.remove_file(path, io).error != null {}
         return copied.error
     }
+    return copied
 }
 
 fn copy_object_bytes(
@@ -112,14 +124,17 @@ fn copy_object_bytes(
     dest: own fs::FileWriter,
     size: u64,
     io: std::Io,
-) !std::IoError {
+) [32]u8!std::IoError {
     var out: fs::FileWriter = own dest
     var bytes = List<u8>.filled(usize(math::min(size, u64(COPY_CHUNK))), 0)
+    var hash = crypto::Sha256.new()
     var offset: u64 = 0
     for offset < size {
         let count = usize(math::min(size - offset, u64(bytes.len())))
         try source.read_exact_at(offset, mut bytes[..<count], io)
+        hash->update(bytes[..<count])
         try out->write(bytes[..<count], io)
         offset += u64(count)
     }
+    return hash.digest()
 }

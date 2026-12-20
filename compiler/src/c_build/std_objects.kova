@@ -3,7 +3,9 @@
 
 import std
 import std::fs
+import std::mem
 import std::path
+import kova_selfhost::core
 import kova_selfhost::host
 import kova_selfhost::image
 import kova_selfhost::package
@@ -46,6 +48,28 @@ pub fn std_c_imports(fragments: image::Packet<image::Image>) List<String> {
         }
     }
     return modules
+}
+
+// Only the self-builds share this directory. The same object key, observed
+// inputs and byte checks apply as in the ordinary per-build cache.
+fn (batch: Objects).bootstrap_cache(flags: Flags, io: std::Io) ?fs::Dir {
+    let root: ?String = host::env_value(batch.env, "KOVA_INTERNAL_BOOTSTRAP_STD_C")
+    if (
+        root == null
+        || !root.starts_with("/")
+        || batch.cache == null
+        || flags.cross != null
+        || flags.library
+        || flags.sanitizer != core::Sanitizer.None
+        || host::running_target() != target::LINUX_X86_64
+    ) {
+        return null
+    }
+    let dir: fs::Dir!std::IoError = fs::Dir.open(root, io)
+    if dir.error != null {
+        return null
+    }
+    return dir
 }
 
 // `called` is a reach set, not a requested order. Std slots follow the
@@ -109,7 +133,19 @@ pub fn (batch: mut Objects)->std_c(
             )
         }
     }
-    let compiled: BatchResult = try batch->compile(flags.object_words(Flavor.Std), jobs, io)
+    var shared: ?fs::Dir = batch.bootstrap_cache(flags, io)
+    let sharing: bool = shared != null
+    if sharing {
+        mem::swap(mut shared, mut batch.cache)
+    }
+    let result: BatchResult!CompileError = batch->compile(flags.object_words(Flavor.Std), jobs, io)
+    if sharing {
+        mem::swap(mut shared, mut batch.cache)
+    }
+    if result.error != null {
+        return result.error
+    }
+    let compiled: BatchResult = own result
     match compiled {
         BatchResult.Rejected => {
             return StdBuild.Rejected{

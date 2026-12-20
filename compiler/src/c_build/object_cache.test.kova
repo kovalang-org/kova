@@ -1,4 +1,5 @@
 import std
+import std::crypto
 import std::fs
 import std::testing
 import std::time
@@ -6,6 +7,7 @@ import kova_selfhost::c_table
 import kova_selfhost::core
 import kova_selfhost::host
 import kova_selfhost::store
+import kova_selfhost::target
 
 const OBJECT_STEM: String = "000102030405060708090a0b0c0d0e0f"
 
@@ -32,8 +34,8 @@ fn sweep_fixture(root: String, io: std::Io) !std::IoError {
         try fs::set_mtime("${root}/${name}", now - 7200s, io)
     }
     hold try dir.open_lock(".", fs::LockMode.Shared, io) {
-        testing::expect(pin_object(dir, "b.o", build, "input", io))
-        testing::expect(!pin_object(dir, "c.o", build, "input", io))
+        testing::expect(pin_object(dir, "b.o", build, "input", crypto::sha256("four"), io))
+        testing::expect(!pin_object(dir, "c.o", build, "input", crypto::sha256("four"), io))
         sweep_objects(dir, 0, io)
         testing::expect(cache_exists(dir, "tmp-old", io) && cache_exists(dir, "b.deps", io))
     }
@@ -49,6 +51,10 @@ fn sweep_fixture(root: String, io: std::Io) !std::IoError {
         && cache_exists(dir, "c.o", io)
         && cache_exists(dir, "c.deps", io),
     )
+    // Unlink alone would also preserve a hard link. A later write through
+    // the cache name must not change the bytes already pinned for linking.
+    var writer = try fs::FileWriter.open("${root}/b.o", fs::IfExists.Truncate, io)
+    try writer->write("edit", io)
     sweep_objects(dir, 0, io)
     testing::expect(!cache_exists(dir, "b.o", io))
     var file: fs::FileReader = try build.open_reader("input", io)
@@ -120,12 +126,12 @@ fn object_fixture(root: String, io: std::Io) !std::IoError {
     let read: [_]c_table::FilePath = [closure[0].path, closure[1].path]
     let wire: List<u8> = encode_object_record(OBJECT_STEM, old, names, closure, read)
     testing::expect(decode_object_record(String.over(wire[..<(wire.len() - 1)]).clone()) == null)
-    try write_object_record(parent, "source.deps", wire, io)
-    let loaded: ?ObjectRecord = load_object_record(parent, "source.deps", io)
+    try write_object_record(parent, "source.deps", own wire, crypto::sha256("object"), io)
+    let loaded: ?CacheEntry = load_object_record(parent, "source.deps", io)
     if loaded == null {
         panic("could not read fixture record")
     }
-    var record: ObjectRecord = own loaded
+    var record: ObjectRecord = own loaded.record
     testing::expect(record.object_name() == OBJECT_STEM && record.recorded_root() == old.bytes())
     testing::expect(
         record.read.len() == 2 && path_name(record.names(), record.read[1]) == "b.h".bytes(),
@@ -327,6 +333,32 @@ fn publication_fixture(root: String, io: std::Io) !std::IoError {
     )
     let hit: ?CompiledObject = try lookup(cache, build, "${build}/warm.o", root, source, key, io)
     testing::expect(hit != null && hit.cached && hit.inputs[1] == "${root}/v.h")
+    try cache.hard_link(key, cache, "other.deps", io)
+    testing::expect(load_object_record(cache, "other.deps", io) == null)
+    let entry: ?CacheEntry = load_object_record(cache, key, io)
+    if entry == null {
+        panic("missing object record")
+    }
+    let name: String = object_file(entry.record.object_name(), false)
+    try cache.remove_file(name, io)
+    for bytes in ["", "Object", "swapped", "obj"] {
+        if bytes != "" {
+            try cache_write(cache, name, bytes, io)
+        }
+        testing::expect(try lookup(cache, build, "${build}/bad.o", root, source, key, io) == null)
+        testing::expect(try fs::stat("${build}/bad.o", io) == null)
+        if bytes != "" {
+            try cache.remove_file(name, io)
+        }
+    }
+    try cache_write(cache, name, "object", io)
+    var record_file: fs::FileReader = try cache.open_reader(key, io)
+    let data: String = try record_file->read_all(store::MAX_PAYLOAD, io)
+    try cache.remove_file(key, io)
+    try cache_write(cache, key, data[..<(data.len() - 1)], io)
+    testing::expect(try lookup(cache, build, "${build}/partial.o", root, source, key, io) == null)
+    try cache.remove_file(key, io)
+    try cache_write(cache, key, data, io)
     try cache_write(dir, "extra.h", "new winner", io)
     testing::expect(try lookup(cache, build, "${build}/extra.o", root, source, key, io) == null)
     try dir.remove_file("extra.h", io)
@@ -376,5 +408,36 @@ test "only an unused C define permits a lookup under the default command" (io: s
         try cache_write(dir, "support.h", text, io)
         testing::expect(!unused_define(words, plain, "KOVA_LIMIT", root, env, io))
     }
+    try fs::remove_tree(root, io)
+}
+
+test "bootstrap shares only native unsanitized std program objects" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    var batch = Objects.new(
+        root.clone(),
+        List<String>.from(["KOVA_INTERNAL_BOOTSTRAP_STD_C=${root}"]),
+    )
+    var flags = Flags{ cc: List<String>.from(["cc"]), release: false, .. }
+    testing::expect(batch.bootstrap_cache(flags, io) == null)
+    batch.cache = try fs::Dir.open(root, io)
+    if host::running_target() == target::LINUX_X86_64 {
+        testing::expect(batch.bootstrap_cache(flags, io) != null)
+    }
+    flags.library = true
+    testing::expect(batch.bootstrap_cache(flags, io) == null)
+    flags.library = false
+    for sanitizer in [core::Sanitizer.Address, core::Sanitizer.Thread] {
+        flags.sanitizer = sanitizer
+        testing::expect(batch.bootstrap_cache(flags, io) == null)
+    }
+    flags.sanitizer = core::Sanitizer.None
+    flags.cross = Cross{
+        flags: List<String>.new(),
+        join: List<String>.new(),
+        link: List<String>.new(),
+        start: "",
+        archives: List<String>.new(),
+    }
+    testing::expect(batch.bootstrap_cache(flags, io) == null)
     try fs::remove_tree(root, io)
 }

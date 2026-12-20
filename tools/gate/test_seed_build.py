@@ -102,6 +102,7 @@ class NativeBuild(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, KOVA_SELFHOST_CHECKER='', KOVA_TOOL_LINKER_DIR=str(self.root)))
         self.enterContext(patch.object(verify_switch, 'native_assets', wraps=native_assets)).install = self.install
         self.drivers = []
+        self.build_envs = []
         self.product = 'A'
         self.deterministic = True
 
@@ -133,6 +134,7 @@ class NativeBuild(unittest.TestCase):
             self.assertEqual('--release' in args, self.product == 'release A')
             driver = args[args.index('build') - 1]
             self.drivers.append(driver.read_text())
+            self.build_envs.append(dict(arg.split('=', 1) for arg in args[args.index('-i') + 1:args.index('build') - 1]))
             self.assertIn(f'CC=cc -L{self.root}/vendor/cread/linux-x86_64 -L{self.root / seed.STASH}', args)
             self.assertFalse(any(str(a).startswith('LIBRARY_PATH=') for a in args))
             binary = Path(args[-2].removeprefix('--out-dir=')) / 'kova'
@@ -426,6 +428,15 @@ class NativeBuild(unittest.TestCase):
         self.assertEqual(self.drivers, ['builder', 'A', 'B'])
         self.assertEqual(binary.read_text(), 'A')
         self.assertIn(' C=', (self.root / 'whole/builder.txt').read_text())
+        seed_env, first, last = self.build_envs
+        shared = 'KOVA_INTERNAL_BOOTSTRAP_STD_C'
+        self.assertNotIn(shared, seed_env)
+        self.assertNotIn(shared, env)
+        self.assertTrue(Path(first[shared]).is_dir())
+        for key in (shared, 'HOME', 'PATH', 'CPATH', 'CC'):
+            self.assertEqual(first[key], last[key])
+        for key in ('XDG_CACHE_HOME', 'TMPDIR'):
+            self.assertNotEqual(first[key], last[key])
         self.deterministic = False
         with self.assertRaisesRegex(verify_switch.BootstrapFailure, 'fixpoint'):
             self.request('different', 'main')

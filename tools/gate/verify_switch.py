@@ -326,7 +326,10 @@ def bootstrap(root, out, source, *, mode, compare=False, cross=False, queue_log=
         if not compare and name in ('self', 'rebuild'):
             work = dest.parent / 'work'
             work.mkdir()
-            env = dict(env, HOME=str(work), TMPDIR=str(work))
+            # HOME is part of the C driver key. Give both builds the same empty
+            # configuration, but separate scratch and all non-std caches.
+            env = dict(env, HOME=str(out / 'home'), TMPDIR=str(work), XDG_CACHE_HOME=str(work / 'cache'),
+                       KOVA_INTERNAL_BOOTSTRAP_STD_C=str(out / 'std-c'))
         with (out / (name + '.log')).open('w') as log:
             # Queue as the caller, then enter the isolated build environment.
             isolate = []
@@ -391,6 +394,9 @@ def bootstrap(root, out, source, *, mode, compare=False, cross=False, queue_log=
             fmt = build(binary, 'formatter', env, 'kova_format')
             ref = build(zig, 'reference-formatter', env, 'kova_format', KOVA_INTERNAL_NO_STD_PACK='1')
             run(out, 'cmp', fmt, ref)
+        if not compare:
+            (out / 'home').mkdir()
+            (out / 'std-c').mkdir()
         first = build(binary, 'self', env)
         if compare:
             ref = build(zig, 'reference-compiler', env, KOVA_INTERNAL_NO_STD_PACK='1')
