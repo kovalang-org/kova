@@ -1,10 +1,10 @@
 # Vendored C of `std::crypto`
 
-`hacl/` holds a subset of HACL\*, the verified C of the primitives `glue.c` calls, and Vale's verified assembly of AES-GCM and SHA-256, which `vale.S` assembles on x86-64 Linux alone. Nothing in it is edited; `hacl/config.h`, which HACL\*'s `configure` writes for its machine, is ours: Vale on x86-64 Linux, no vector code.
+`hacl/` holds a subset of HACL\*, the verified C of the primitives the family wrappers call, and Vale's verified assembly of AES-GCM and SHA-256, which the `vale_*.S` wrappers assemble on x86-64 Linux alone. Nothing in it is edited; `hacl/config.h`, which HACL\*'s `configure` writes for its machine, is ours: Vale on x86-64 Linux, no vector code.
 
 - Repository: https://github.com/hacl-star/hacl-star, commit `f557259007db9933442dde10aa995c1b00bd3446` (2026-10-29, `main`), fetched 2026-11-19.
 - Licences: the generated files (`Hacl_*`, `EverCrypt_*`) carry the MIT licence in their header, as `dist/LICENSE.txt` gives it (`hacl/LICENSE.txt`); karamel's headers say "Apache 2.0 and MIT"; `Lib_Memzero0.c` and `lib_memzero0.h`, written by hand, carry none, nor do `libintvector.h`, `lib_intrinsics.h`, `evercrypt_targetconfig.h` and Vale's `.S`, so the repository's licence, Apache-2.0 (`LICENSE` at its root, `hacl/LICENSE`), is theirs. Also keep the OpenSSL and SSLeay terms below.
-- HACL\* is in maintenance mode: fixes only. The seam (`c.h`, `glue.c`) is where a primitive is replaced.
+- HACL\* is in maintenance mode: fixes only. The seam (`c.h`, the family wrappers) is where a primitive is replaced.
 
 Files, by where they are in the repository:
 
@@ -21,7 +21,7 @@ Files, by where they are in the repository:
 
 `hacl/sha256-x86_64-linux.S` (SHA-256 `50d4ef201d55bd0862eec55b5d773280c937169a841e3ce99766b6a455e16e36`) comes from Vale’s OpenSSL port. Keep both licence texts and acknowledgements from `vale/code/thirdPartyPorts/OpenSSL/README.md` with source and binary distributions, including programs linking this assembly. They are in `THIRD_PARTY_NOTICES.md`, shipped in the release archives.
 
-Only streaming SHA-256 uses SHA-NI. `glue.c` borrows HACL\*’s streaming state and calls Vale on complete blocks with HACL\*’s round constants, as EverCrypt does. The generic EverCrypt hash driver also needs unrelated BLAKE2 SIMD headers and vector types. The dispatch and buffering here are tested, not verified. `-DKOVA_CRYPTO_SHA256_PORTABLE` forces the HACL\* C update. Initialization, finalization, one-shot hashes and HMAC always use C.
+Only streaming SHA-256 uses SHA-NI. `sha256_stream.c` borrows HACL\*’s streaming state and calls Vale on complete blocks with HACL\*’s round constants, as EverCrypt does. The generic EverCrypt hash driver also needs unrelated BLAKE2 SIMD headers and vector types. The dispatch and buffering here are tested, not verified. `-DKOVA_CRYPTO_SHA256_PORTABLE` forces the HACL\* C update. Initialization, finalization, one-shot hashes and HMAC always use C.
 
 karamel's headers sit beside HACL\*'s, so one directory on the include path, `hacl/`, finds every header the sources include: the build adds each standard-library C source directory to the include path.
 
@@ -32,11 +32,11 @@ git clone https://github.com/hacl-star/hacl-star && cd hacl-star && git checkout
 # copy each file of the table from its place there, then each `#include "…"` it names that isn't here
 ```
 
-A target's Vale `.S` goes into `vale.S` under its `#if`, with `hacl/config.h`'s `HACL_CAN_COMPILE_VALE` for it. Then compile each source with GCC at `-O2` to check for missing headers, then run the cryptography tests and the Wycheproof suite (`zig build tls-suites -Dsuite=wycheproof`).
+A target's Vale `.S` goes into its `vale_*.S` wrapper under its `#if`, with `hacl/config.h`'s `HACL_CAN_COMPILE_VALE` for it. Then compile each source with GCC at `-O2` to check for missing headers, then run the cryptography tests and the Wycheproof suite (`zig build tls-suites -Dsuite=wycheproof`).
 
 ## fiat-crypto
 
-`fiat/` holds fiat-crypto's generated P-384 arithmetic, which `glue.c` includes (its functions are `static`): the field modulo p (`p384_64.c`) and the scalars modulo the group's order n (`p384_scalar_64.c`), 64-bit Montgomery form, `unsigned __int128` required. Nothing in it is edited. The group law, inversion and ECDSA's verification over it are Kova's (`p384.kova`).
+`fiat/` holds fiat-crypto's generated P-384 arithmetic, which `p384.c` includes (its functions are `static`): the field modulo p (`p384_64.c`) and the scalars modulo the group's order n (`p384_scalar_64.c`), 64-bit Montgomery form, `unsigned __int128` required. Nothing in it is edited. The group law, inversion and ECDSA's verification over it are Kova's (`p384.kova`).
 
 - Repository: https://github.com/mit-plv/fiat-crypto, commit `3d2880ef2803faa9385589a81a835d5828eb3d38` (2026-11-11, `master`), fetched 2026-11-19.
 - Licence: MIT OR Apache-2.0 OR BSD-1-Clause, at the user's choice; the three as the repository gives them, `fiat/LICENSE-MIT`, `LICENSE-APACHE`, `LICENSE-BSD-1`.
@@ -50,11 +50,11 @@ To refresh: the same files from another commit (`https://raw.githubusercontent.c
 
 ## BearSSL
 
-`bearssl/` holds BearSSL's constant-time AES and GHASH, which `glue.c` includes and runs AES-GCM with wherever Vale's assembly doesn't run: on every target but x86-64 Linux (`hacl/config.h`'s `HACL_CAN_COMPILE_VALE`), and on an x86-64 Linux CPU without its instructions, which `glue.c` asks once a process. Compiled with `-DKOVA_CRYPTO_AES_PORTABLE`, that check answers no, as the AES-GCM test case's second run does on x86-64 Linux. Nothing in it is edited. AES is bitsliced over 64-bit words (`aes_ct64`), in counter mode, and GHASH is integer multiplications whose carries can't reach the bits kept (`ghash_ctmul64`): no table is looked up by a secret, and no branch depends on one. GCM over the two is `glue.c`'s, not BearSSL's `gcm.c`, which calls the cipher through a table of functions cast to another type: undefined behaviour in C that the sanitizers stop at. Unlike the rest of `std::crypto`, this C is not formally verified: it is tested, against the specification's examples, Wycheproof and another implementation.
+`bearssl/` holds BearSSL's constant-time AES and GHASH, which `aes_gcm.c` includes and runs AES-GCM with wherever Vale's assembly doesn't run: on every target but x86-64 Linux (`hacl/config.h`'s `HACL_CAN_COMPILE_VALE`), and on an x86-64 Linux CPU without its instructions, which `cpu.c` asks once a process. Compiled with `-DKOVA_CRYPTO_AES_PORTABLE`, that check answers no, as the AES-GCM test case's second run does on x86-64 Linux. Nothing in it is edited. AES is bitsliced over 64-bit words (`aes_ct64`), in counter mode, and GHASH is integer multiplications whose carries can't reach the bits kept (`ghash_ctmul64`): no table is looked up by a secret, and no branch depends on one. GCM over the two is `aes_gcm.c`'s, not BearSSL's `gcm.c`, which calls the cipher through a table of functions cast to another type: undefined behaviour in C that the sanitizers stop at. Unlike the rest of `std::crypto`, this C is not formally verified: it is tested, against the specification's examples, Wycheproof and another implementation.
 
 - Source: release 0.6 (2018-08-14), https://bearssl.org/bearssl-0.6.tar.gz, SHA-256 `6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14` (as Void Linux's and FreeBSD's packages record it), fetched 2026-12-08; the same tree as tag `v0.6`, commit `8ef7680081c61b486622f2d983c0d3d21e83caad`, of https://www.bearssl.org/git/BearSSL. The repository's later commits, to 2026-04, change none of the `.c` files here.
 - Licence: MIT, `bearssl/LICENSE.txt`, as each file's header gives it.
-- Its functions are global, so `crypto_names.h` renames them as HACL\*'s, and `inner.h`'s macros (`MUL`, `GE`, …) would reach any code after it, so `glue.c` includes it last. `glue.c` sets `BR_LE_UNALIGNED` and `BR_BE_UNALIGNED` to 0, so that bytes are read one at a time on every target: on x86 `inner.h` would read words through pointers a caller may not have aligned. Only what the four AES-GCM functions call is linked.
+- Its functions are global, so `crypto_names.h` renames them as HACL\*'s, and `inner.h`'s macros (`MUL`, `GE`, …) would reach any code after it, so `aes_gcm.c` includes it last. `aes_gcm.c` sets `BR_LE_UNALIGNED` and `BR_BE_UNALIGNED` to 0, so that bytes are read one at a time on every target: on x86 `inner.h` would read words through pointers a caller may not have aligned. Only what the four AES-GCM functions call is linked.
 
 | Here | There |
 |---|---|
@@ -78,7 +78,7 @@ To refresh: the same files of another release, then the AES-GCM test case, with 
 
 ## mlkem-native
 
-`mlkem/` holds mlkem-native's portable C of ML-KEM (FIPS 203), with its SHA-3, which `glue.c` includes whole (`mlkem_native.c`, which includes the rest), configured there: ML-KEM-768, every function `static` but its SHA-3's, global under the prefix `kova__crypto_mlkem_`, the module's own namespace (`crypto_names.h`); the deterministic key pair and decapsulation alone (no randomness of its own: the 64-byte seed is `Secret.random`'s; no encapsulation), no native backend, no pairwise test. Nothing in it is edited.
+`mlkem/` holds mlkem-native's portable C of ML-KEM (FIPS 203), with its SHA-3, which `mlkem768.c` includes whole (`mlkem_native.c`, which includes the rest), configured there: ML-KEM-768, every function `static` but its SHA-3's, global under the prefix `kova__crypto_mlkem_`, the module's own namespace (`crypto_names.h`); the deterministic key pair and decapsulation alone (no randomness of its own: the 64-byte seed is `Secret.random`'s; no encapsulation), no native backend, no pairwise test. Nothing in it is edited.
 
 - Repository: https://github.com/pq-code-package/mlkem-native, release `v2.0.0`, commit `d1b2fe782888bdb761a50336012923180be7f502` (2026-08-07), fetched 2026-11-20.
 - Licence: Apache-2.0 OR ISC OR MIT, at the user's choice, each file's SPDX line; `mlkem/LICENSE`, the three as the repository gives them.

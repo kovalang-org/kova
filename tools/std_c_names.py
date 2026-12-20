@@ -17,8 +17,9 @@ first, `--include=<id>_names.h`, with the module's directory on the include path
 
 The names are those each source defines, global or weak, compiled by the pinned `zig cc` for
 x86-64 and AArch64 Linux, whose sources differ by processor (the Vale assembly is x86-64's).
+The same objects give the source closure of each entry point, written to kova.toml.
 Run it after changing `std`'s C or its `kova.toml`; `test.py fast` runs `--check`, which fails
-on a header that isn't what this would write.
+on a header or closure that is not what this would write.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -53,24 +54,63 @@ def header_name(module):
     return module.replace('/', '_') + '_names.h'
 
 
-def defined_globals(obj: bytes):
-    """The names an ELF64 little-endian relocatable defines, global or weak."""
+def symbols(obj: bytes):
+    """The names an ELF64 little-endian relocatable defines and references."""
     if obj[:4] != b'\x7fELF' or obj[4] != 2 or obj[5] != 1:
         raise ValueError('not an ELF64 little-endian object')
     shoff, = struct.unpack_from('<Q', obj, 0x28)
     shentsize, shnum = struct.unpack_from('<HH', obj, 0x3a)
     sections = [struct.unpack_from('<IIQQQQIIQQ', obj, shoff + i * shentsize) for i in range(shnum)]
-    names = set()
+    defined, undefined = set(), set()
     for _, kind, _, _, off, size, link, _, _, entsize in sections:
         if kind != 2:  # SHT_SYMTAB
             continue
         stroff = sections[link][4]
         for at in range(off, off + size, entsize):
             name, info, _, shndx = struct.unpack_from('<IBBH', obj, at)
-            if info >> 4 in (1, 2) and shndx != 0:
+            if info >> 4 in (1, 2) and name:
                 end = obj.index(b'\0', stroff + name)
-                names.add(obj[stroff + name:end].decode())
-    return names
+                (defined if shndx else undefined).add(obj[stroff + name:end].decode())
+    return defined, undefined
+
+
+def defined_globals(obj: bytes):
+    return symbols(obj)[0]
+
+
+def closures(ident, objects):
+    """One row per distinct closure. Keep every provider across both targets.
+
+    The names header renames exactly this set of definitions, so references
+    outside it are system imports. The driver checks the actual joined object's
+    namespace too, before accepting a subset built with a different compiler.
+    """
+    providers = {}
+    for source, (defined, _) in objects.items():
+        for name in defined:
+            providers.setdefault(name, set()).add(source)
+    groups = {}
+    for entry in sorted(providers):
+        if not entry.startswith(f'kova_{ident}_'):
+            continue
+        todo = providers[entry].copy()
+        seen = set()
+        while todo:
+            source = todo.pop()
+            seen.add(source)
+            for ref in objects[source][1]:
+                if ref in providers:
+                    todo.update(providers[ref] - seen)
+                elif ref.startswith('kova_'):
+                    # Unproven internal dependency: omit this entry's row so
+                    # the driver takes the whole module, just as for old std.
+                    seen.update(objects)
+                    todo.clear()
+                    break
+        if len(seen) < len(objects):
+            groups.setdefault(' '.join(sorted(seen)), []).append(entry)
+    for sources, names in groups.items():
+        yield f"# reach {' '.join(names)} : {sources}"
 
 
 def compile_names(zig, target, source, includes, out):
@@ -79,11 +119,11 @@ def compile_names(zig, target, source, includes, out):
     r = subprocess.run(argv, capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit(f'std_c_names: `{" ".join(argv)}` failed\n{r.stderr}')
-    return defined_globals(out.read_bytes())
+    return symbols(out.read_bytes())
 
 
 def headers():
-    """Each module's header text, by its path under `lib/std`."""
+    """Names headers and source closures, by path under `lib/std`."""
     zig = shutil.which('zig') or sys.exit('std_c_names: needs `zig` on the PATH')
     mods = modules()
     sources = tomllib.loads((STD / 'kova.toml').read_text())['c']['sources']
@@ -95,14 +135,19 @@ def headers():
             for t in TARGETS:
                 for k, s in enumerate(srcs):
                     out = Path(tmp) / f'{m.replace("/", "_")}-{t}-{k}.o'
-                    jobs.append((m, pool.submit(compile_names, zig, t, s, includes, out)))
-        found = {m: set() for m in mods}
-        for m, job in jobs:
-            found[m] |= job.result()
+                    jobs.append((s, pool.submit(compile_names, zig, t, s, includes, out)))
+        found = {s: (set(), set()) for s in sources}
+        for source, job in jobs:
+            for names, part in zip(found[source], job.result()):
+                names.update(part)
     out = {}
+    reach = []
     for m in mods:
         ident = m.replace('/', '_')
-        renamed = sorted(n for n in found[m] if not n.startswith((f'kova_{ident}_', f'kova__{ident}_')))
+        objects = {s: found[s] for s in by_module[m]}
+        reach.extend(closures(ident, objects))
+        names = set().union(*(defined for defined, _ in objects.values()))
+        renamed = sorted(n for n in names if not n.startswith((f'kova_{ident}_', f'kova__{ident}_')))
         lines = [
             f'// Generated from the sources of std::{m.replace("/", "::")}: do not edit.',
             f'// Each name they define outside `kova_{ident}_*`, the functions of `c.h`, is renamed into',
@@ -117,6 +162,10 @@ def headers():
             '#endif',
         ]
         out[f'{m}/{header_name(m)}'] = '\n'.join(lines) + '\n'
+    marker = '# Generated C source closures: do not edit.'
+    manifest = (STD / 'kova.toml').read_text().replace(marker + '\n', '')
+    kept = [line for line in manifest.splitlines() if not line.startswith('# reach ')]
+    out['kova.toml'] = '\n'.join(['\n'.join(kept).rstrip(), '', marker, *reach, ''])
     return out
 
 
@@ -134,7 +183,7 @@ def main(argv):
         else:
             file.write_text(text)
     if stale:
-        print('std C names headers out of date (run `python3 tools/std_c_names.py`):', *(f'lib/std/{p}' for p in stale),
+        print('std C names or source closures out of date (run `python3 tools/std_c_names.py`):', *(f'lib/std/{p}' for p in stale),
               sep='\n  ', file=sys.stderr)
         return 1
     return 0

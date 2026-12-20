@@ -8,6 +8,7 @@ import std::path
 import kova_selfhost::core
 import kova_selfhost::host
 import kova_selfhost::image
+import kova_selfhost::link
 import kova_selfhost::package
 import kova_selfhost::target
 
@@ -26,28 +27,131 @@ pub enum StdBuild {
     },
 }
 
-// The std modules of an image's direct C imports. A build with checked
-// bodies or installed packs supplies their full C reach set to `std_c`.
-pub fn std_c_imports(fragments: image::Packet<image::Image>) List<String> {
-    var modules = List<String>.new()
+struct StdCall {
+    module: String,
+    name: String,
+}
+
+// A slot without specific imports requests every source (cache warming).
+pub struct StdImports {
+    pub modules: List<String>,
+    calls: List<StdCall> = List<StdCall>.new(),
+    external: Reserved = Reserved{ .. },
+}
+
+pub fn StdImports.all(modules: []String) StdImports {
+    return StdImports{ modules: modules.clone(), .. }
+}
+
+pub fn std_c_imports(fragments: image::Packet<image::Image>) StdImports {
+    var out = StdImports{ modules: List<String>.new(), .. }
     let rows: image::Image = fragments.rows
     for frag in rows.fragments() {
         for symbol in rows.symbols(frag) {
             match symbol.linkage {
                 image::Linkage.Imported => {
                     let scope = String.over(fragments.bytes(symbol.linkage.name.scope))
-                    if scope.starts_with(image::STD_C_PREFIX) {
+                    if scope == image::FOREIGN_SCOPE || scope == "C" {
+                        out.external->add(fragments.bytes(symbol.linkage.name.spelling))
+                    } else if scope.starts_with(image::STD_C_PREFIX) {
                         let module: String = scope[image::STD_C_PREFIX.len()..]
-                        if !modules.contains(module) {
-                            modules->push(module.clone())
+                        let name = String.over(fragments.bytes(symbol.linkage.name.spelling))
+                        if !out.modules.contains(module) {
+                            out.modules->push(module.clone())
                         }
+                        out.calls->push(StdCall{ module: module.clone(), name: name.clone() })
                     }
+                }
+                image::Linkage.Exported => {
+                    out.external->add(fragments.bytes(symbol.linkage.definition.name.spelling))
                 }
                 _ => {}
             }
         }
     }
-    return modules
+    return out
+}
+
+// Package C and exports share the link namespace with the whole reached
+// module. Keep its definitions for duplicate diagnostics and for C callers
+// that name a helper outside the Kova call graph.
+fn (names: Reserved).uses_std(id: String) bool {
+    let public = "kova_${id}_"
+    let private = "kova__${id}_"
+    for name in names.names.items() {
+        if name.starts_with(public) || name.starts_with(private) {
+            return true
+        }
+    }
+    return false
+}
+
+// The manifest records the union of both targets' transitive source closures.
+// Unknown imports, missing rows and paths not owned by this slot all mean full
+// compilation. The rows only filter the manifest, never add or reorder jobs.
+fn std_subset(manifest: String, inputs: []String, roots: []String) List<String> {
+    var selected = List<String>.new()
+    for name in roots {
+        let needle = " ${name} "
+        var found = false
+        for row in manifest.split("\n") {
+            if !row.starts_with("# reach ") {
+                continue
+            }
+            let sep: ?usize = row.index_of(" : ")
+            if sep == null || !row[..<(sep + 1)].contains(needle) {
+                continue
+            }
+            for source in row[(sep + 3)..].split(" ") {
+                if !inputs.contains(source) {
+                    return List<String>.new()
+                }
+                if !selected.contains(source) {
+                    selected->push(source.clone())
+                }
+                found = true
+            }
+        }
+        if !found {
+            return List<String>.new()
+        }
+    }
+    return selected
+}
+
+// All non-system definitions in std's C are in the kova_ namespace. Verify
+// the actual driver output too: conditional compilation or a live std tree
+// may have a different graph from the one used to generate the manifest.
+fn std_closed(output: String, roots: []String, io: std::Io) bool {
+    let bytes: String!std::IoError = package::read_file(output, io)
+    if bytes.error != null {
+        return false
+    }
+    let symbols: List<link::ExternalSymbol>!link::LinkError = link::object_symbols(bytes)
+    if symbols.error != null {
+        return false
+    }
+    for symbol in symbols {
+        if (
+            symbol.kind == link::ExternalSymbolKind.Undefined
+            && String.over(symbol.name(bytes)).starts_with("kova_")
+        ) {
+            return false
+        }
+    }
+    for root in roots {
+        var found = false
+        for symbol in symbols {
+            if String.over(symbol.name(bytes)) == root {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    return true
 }
 
 // Only the self-builds share this directory. The same object key, observed
@@ -76,19 +180,19 @@ fn (batch: Objects).bootstrap_cache(flags: Flags, io: std::Io) ?fs::Dir {
 // sorted paths of their `c.h` files; the manifest orders each slot's sources.
 pub fn (batch: mut Objects)->std_c(
     root: String,
-    called: []String,
+    called: StdImports,
     flags: Flags,
     io: std::Io,
 ) StdBuild!CompileError {
     var products = List<StdObject>.new()
-    if called.len() == 0 {
+    if called.modules.len() == 0 {
         return StdBuild.Made{ objects: own products }
     }
     let manifest: String!std::IoError = std_c_manifest(root, io)
     if manifest.error != null {
         return CompileError.File{ why: manifest.error }
     }
-    let modules: List<String> = std_slot_order(called)
+    let modules: List<String> = std_slot_order(called.modules)
     var by_module = List<List<String>>.new()
     for _ in modules {
         by_module->push(List<String>.new())
@@ -106,6 +210,8 @@ pub fn (batch: mut Objects)->std_c(
             }
         }
     }
+    var roots = List<List<String>>.new()
+    var counts = List<usize>.new()
     var jobs = List<SourceJob>.new()
     for i, module in modules {
         let inputs: []String = by_module[i]
@@ -115,13 +221,29 @@ pub fn (batch: mut Objects)->std_c(
                 text: "no C sources are listed for this std module",
             }
         }
+        var names = List<String>.new()
+        let id: String = module.replace_all("/", "_")
+        if !batch.package_symbols.uses_std(id) && !called.external.uses_std(id) {
+            for call in called.calls {
+                if call.module == module && !names.contains(call.name) {
+                    names->push(call.name.clone())
+                }
+            }
+        }
+        let selected: List<String> = std_subset(manifest, inputs, names)
+        roots->push(own names)
+        // Use the full module's include search order, even for a subset.
         var includes = List<String>.new()
         for source in inputs {
             add_include(mut includes, path::dirname(source))
         }
         add_include(mut includes, module)
-        includes->push("--include=${module.replace_all("/", "_")}_names.h")
+        includes->push("--include=${id}_names.h")
+        let start: usize = jobs.len()
         for source in inputs {
+            if selected.len() != 0 && !selected.contains(source) {
+                continue
+            }
             jobs->push(
                 SourceJob{
                     dir: root.clone(),
@@ -132,6 +254,7 @@ pub fn (batch: mut Objects)->std_c(
                 },
             )
         }
+        counts->push(jobs.len() - start)
     }
     var shared: ?fs::Dir = batch.bootstrap_cache(flags, io)
     let sharing: bool = shared != null
@@ -156,7 +279,7 @@ pub fn (batch: mut Objects)->std_c(
         BatchResult.Made => {
             var offset: usize = 0
             for i, module in modules {
-                let count: usize = by_module[i].len()
+                let count: usize = counts[i]
                 var members = List<String>.new()
                 for object in compiled.objects[offset..<(offset + count)] {
                     members->push(object.path.clone())
@@ -177,6 +300,10 @@ pub fn (batch: mut Objects)->std_c(
                     var text = String.from(own run.stdout)
                     text->append(String.over(run.stderr))
                     return StdBuild.Rejected{ at: module.clone(), text: own text }
+                }
+                if count < by_module[i].len() && !std_closed(output, roots[i], io) {
+                    let all = StdImports{ modules: modules.clone(), .. }
+                    return try batch->std_c(root, all, flags, io)
                 }
                 products->push(StdObject{ module: module.clone(), path: own output })
             }
