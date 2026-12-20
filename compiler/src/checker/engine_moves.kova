@@ -631,9 +631,7 @@ pub fn (c: mut Engine)->engine_restore(s: EngineState) !BodyError {
         if c.rows.locals.rows[usize(i)].flow == flow {
             continue
         }
-        var l: EngineLocal = c.rows.locals.rows[usize(i)]
-        l.flow = flow
-        c.rows.locals->put(i, l)
+        c.rows.locals->edit(i).flow = flow
     }
 }
 
@@ -664,16 +662,18 @@ pub fn (c: mut Engine)->engine_use_part_impl(
     assign: bool,
     capture: ?EngineCaptureRead,
 ) bool!BodyError {
-    var local: EngineLocal = c.rows.locals.rows[usize(i)]
-    if local.first_use == null {
-        local.first_use = at
-        c.rows.locals->put(i, local)
+    let slot = usize(i)
+    if c.rows.locals.rows[slot].first_use == null {
+        c.rows.locals->edit(i).first_use = at
     }
+
     if c.ctx.dead {
         return false
     }
-    let flow: EngineFlow = c.rows.flows[usize(local.flow.index)]
-    if local.once && !local.once_failed && flow.unset != null {
+    let flow: EngineFlow = c.flow_at(i, null)
+    if (
+        c.rows.locals.rows[slot].once && !c.rows.locals.rows[slot].once_failed && flow.unset != null
+    ) {
         try c->engine_report_unset(i, at, flow.unset)
         return false
     }
@@ -696,7 +696,7 @@ pub fn (c: mut Engine)->engine_use_part_impl(
             )
         }
     }
-    if !assign || c.engine_writable(local) {
+    if !assign || c.engine_writable(c.rows.locals.rows[slot]) {
         for j in flow.changed.start..<flow.changed.end() {
             let change: EngineChange = c.rows.flow_changes[usize(j)]
             try c->engine_report_held(i, at, change, false)
@@ -735,8 +735,8 @@ pub fn (_: mut Engine)->engine_move_key(i: u32, at: u32) u64!BodyError {
 
 // zig: moves.zig:reportUnset
 pub fn (c: mut Engine)->engine_report_unset(i: u32, at: u32, why: Unset) !BodyError {
-    var l: EngineLocal = c.rows.locals.rows[usize(i)]
-    l.once_failed = true
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    c.rows.locals->edit(i).once_failed = true
     let x: String = c.engine_local_name(l)
     let line: u32 = c.engine_line_of(why.at)
     let message: String
@@ -746,7 +746,7 @@ pub fn (c: mut Engine)->engine_report_unset(i: u32, at: u32, why: Unset) !BodyEr
             let name: String = engine_typed(x, l.type, try c->engine_tn(l.type))
             message = "`${x}` has no value here: it is declared on line ${line} without one, and nothing assigns it before this line"
             fix = "assign it on each path before this line, as in `${x} = …` in each block of an `if` or each arm of a `match`; or give it its value where it is declared: `let ${name} = …`"
-            l.read_error = c.diags.items.len()
+            c.rows.locals->edit(i).read_error = c.diags.items.len()
         }
         UnsetKind.NoElse => {
             let fails: String
@@ -779,8 +779,7 @@ pub fn (c: mut Engine)->engine_report_unset(i: u32, at: u32, why: Unset) !BodyEr
             fix = "assign it on a line of its own, on every path that reaches this line, as in `${x} = …` in each block of an `if`"
         }
     }
-    l.unset_error = c.diags.items.len()
-    c.rows.locals->put(i, l)
+    c.rows.locals->edit(i).unset_error = c.diags.items.len()
     c->engine_report(at, "unassigned", own message, own fix)
 }
 
@@ -1705,7 +1704,7 @@ pub fn (c: mut Engine)->engine_move(
     sink: EngineSink,
     read: checked::ExprId,
 ) !BodyError {
-    var l: EngineLocal = c.rows.locals.rows[usize(i)]
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
     let name: checked::Text
     if l.name != null {
         name = c.out->intern(c.src.spelling(l.name))
@@ -1726,8 +1725,7 @@ pub fn (c: mut Engine)->engine_move(
     row.kind = checked::ExprKind.Moved{ local: i }
     row.intent.take = true
     c->patch_expr(read, row)
-    l.moves += 1
-    c.rows.locals->put(i, l)
+    c.rows.locals->edit(i).moves += 1
     let id: ?u32 = l.type.named_index()
     if id != null && c.input.types.row(id).iface != null {
         return
@@ -2041,7 +2039,7 @@ fn engine_part_eql_path(a: []checked::Part, b: []checked::Part) bool {
 
 // zig: moves.zig:recordPart
 pub fn (c: mut Engine)->engine_record_part(i: u32, steps: checked::Run<checked::Part>) {
-    var l: EngineLocal = c.rows.locals.rows[usize(i)]
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
     for p in c.out.path_run(l.parts) {
         if engine_part_eql_path(c.out.part_run(p), c.out.part_run(steps)) {
             return
@@ -2050,13 +2048,12 @@ pub fn (c: mut Engine)->engine_record_part(i: u32, steps: checked::Run<checked::
     var paths = List<checked::Run<checked::Part>>.new()
     paths->append(c.out.path_run(l.parts))
     paths->push(steps)
-    l.parts = c.out->add_part_paths(paths)
-    c.rows.locals->put(i, l)
+    c.rows.locals->edit(i).parts = c.out->add_part_paths(paths)
 }
 
 // zig: moves.zig:markPart
 pub fn (c: mut Engine)->engine_mark_part(i: u32, p: EnginePartMove) {
-    var l: EngineLocal = c.rows.locals.rows[usize(i)]
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
     var flow: EngineFlow = c.rows.flows[usize(l.flow.index)]
     let start = u32(c.rows.part_moves.len())
     for j in flow.parts.start..<flow.parts.end() {
@@ -2065,9 +2062,8 @@ pub fn (c: mut Engine)->engine_mark_part(i: u32, p: EnginePartMove) {
     }
     c.rows.part_moves->push(p)
     flow.parts = checked::Run<EnginePartMove>{ start: start, count: flow.parts.count + 1 }
-    l.flow = checked::Id<EngineFlow>{ index: u32(c.rows.flows.len()) }
+    c.rows.locals->edit(i).flow = checked::Id<EngineFlow>{ index: u32(c.rows.flows.len()) }
     c.rows.flows->push(flow)
-    c.rows.locals->put(i, l)
 }
 
 // zig: moves.zig:reach
@@ -2357,9 +2353,7 @@ pub fn (c: mut Engine)->engine_field_move(
     row.kind = checked::ExprKind.Taken{ local: i, path: r.steps, projection: projection }
     row.intent.take = true
     c->patch_expr(v, row)
-    var current: EngineLocal = c.rows.locals.rows[usize(i)]
-    current.moves += 1
-    c.rows.locals->put(i, current)
+    c.rows.locals->edit(i).moves += 1
     c->engine_record_part(i, r.steps)
     let flow: EngineFlow = c.rows.flows[usize(l.flow.index)]
     if c.ctx.dead || flow.moved != null {

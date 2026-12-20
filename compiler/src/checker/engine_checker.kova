@@ -61,25 +61,17 @@ fn (w: mut BodyWorkspace)->recursive_block(
     block: ast::Block,
     diagnostics: mut diag::DiagnosticList,
 ) checked::Block!BodyError {
-    let empty = BodyInput.new(TypeStore.new(null))
-    var c = Engine{
-        tokens: mem::replace(mut w.tokens, NameTokens{ .. }),
-        body_scratch: true,
-        src: mem::replace(mut source, diag::Source.empty()),
-        file: mem::replace(
-            mut file,
-            ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
-        ),
-        decl: decl_slot,
-        file_name: w.file,
-        input: mem::replace(mut input, own empty),
-        out: mem::replace(mut out, checked::Bodies.new()),
-        diags: mem::replace(mut diagnostics, diag::DiagnosticList{ .. }),
-        warnings: mem::replace(mut w.warnings, diag::DiagnosticList{ .. }),
-        seal: mem::replace(mut w.seal, SealWork.new()),
-        ..
-    }
-    mem::swap(mut c.rows.bindings, mut w.bindings)
+    // Borrow the job stores only for this walk. Return them before either
+    // refusal or publication; scratch capacity stays with the workspace.
+    let c: mut Engine = mut w.engine
+    c.decl = decl_slot
+    c.file_name = w.file
+    mem::swap(mut source, mut c.src)
+    mem::swap(mut file, mut c.file)
+    mem::swap(mut input, mut c.input)
+    mem::swap(mut out, mut c.out)
+    mem::swap(mut diagnostics, mut c.diags)
+    mem::swap(mut w.warnings, mut c.warnings)
     if c.input.audit != null && c.input.audit.current != null {
         c.read_scope = c.input.fact_key.ordinal
     }
@@ -121,35 +113,35 @@ fn (w: mut BodyWorkspace)->recursive_block(
     }
     let closing: checked::Loc = c.engine_loc(block.end)
     c.rows.bindings->rewind(0, 0)
-    mem::swap(mut c.rows.bindings, mut w.bindings)
-    w.tokens = own c.tokens
-    source.* = own c.src
-    file.* = own c.file
-    input.* = own c.input
-    out.* = own c.out
-    diagnostics.* = own c.diags
-    w.warnings = own c.warnings
-    w.seal = own c.seal
-    w.refused = own c.refused
+    mem::swap(mut source, mut c.src)
+    mem::swap(mut file, mut c.file)
+    mem::swap(mut input, mut c.input)
+    mem::swap(mut out, mut c.out)
+    mem::swap(mut diagnostics, mut c.diags)
+    mem::swap(mut w.warnings, mut c.warnings)
+    mem::swap(mut w.refused, mut c.refused)
+    if result.error == null && failure == null {
+        mem::swap(mut w.confirmed, mut c.confirmed)
+        if input.needs_packet(c.rows.defaults) {
+            c.seal->prepare_packet(c.rows)
+        }
+        finish_walk(mut w.decls, mut w.foreign, mut w.calls_c, c.ctx, c.rows, out, least)
+        mem::swap(mut w.defaults, mut c.rows.defaults)
+        mem::swap(mut w.generic_uses, mut c.rows.generic_uses)
+        mem::swap(mut w.called, mut c.rows.calls)
+        w.lacks = c.ctx.lacks
+        mem::swap(mut w.function_values, mut c.rows.function_values)
+        mem::swap(mut w.formats, mut c.rows.formats)
+        mem::swap(mut w.typed, mut c.rows.inferred)
+        mem::swap(mut w.closures.children, mut c.rows.anons)
+    }
+    c->reset_frame()
     if result.error != null {
         return result.error
     }
     if failure != null {
         return failure
     }
-    w.confirmed = own c.confirmed
-    if input.needs_packet(c.rows.defaults) {
-        w.seal->prepare_packet(c.rows)
-    }
-    w->finish_walk(c.ctx, c.rows, out, least)
-    w.defaults = own c.rows.defaults
-    w.generic_uses = own c.rows.generic_uses
-    w.called->append(own c.rows.calls)
-    w.lacks = c.ctx.lacks
-    w.function_values->append(own c.rows.function_values)
-    w.formats->append(own c.rows.formats)
-    w.typed->append(own c.rows.inferred)
-    w.closures.children->append(own c.rows.anons)
     let done = checked::Block{ stmts: result, end: closing, .. }
     return done
 }
@@ -742,10 +734,8 @@ fn (c: mut Engine)->pack_local_slots() u32 {
         return end - count
     }
     for i in 0..<c.rows.locals.rows.len() {
-        var d: EngineLocal = c.rows.locals.rows[i]
-        let slot: checked::Local = c.out.local_row(d.local)
-        d.local = c.out->add_local(slot)
-        c.rows.locals->put(u32(i), d)
+        let slot: checked::Local = c.out.local_row(c.rows.locals.rows[i].local)
+        c.rows.locals->edit(u32(i)).local = c.out->add_local(slot)
     }
     return end
 }
@@ -2168,19 +2158,15 @@ pub fn (c: mut Engine)->engine_with_place(
 // zig: checker.zig:closeScope
 pub fn (c: mut Engine)->engine_close_scope(scope: usize) !BodyError {
     for i in scope..<c.rows.locals.rows.len() {
-        var l: EngineLocal = c.rows.locals.rows[i]
         c.rows.bindings->hide(u32(i), c.rows.locals.rows)
-        l.hidden = true
-        c.rows.locals->put(u32(i), l)
+        c.rows.locals->edit(u32(i)).hidden = true
     }
     for i in 0..<scope {
         let outlives: ?EngineOutlives = c.rows.locals.rows[i].outlives
         if outlives != null && outlives.uses == null && usize(outlives.holder) >= scope {
-            var l: EngineLocal = c.rows.locals.rows[i]
             var o: EngineOutlives = outlives
-            o.uses = l.engine_local_decl_uses()
-            l.outlives = o
-            c.rows.locals->put(u32(i), l)
+            o.uses = c.rows.locals.rows[i].engine_local_decl_uses()
+            c.rows.locals->edit(u32(i)).outlives = o
         }
     }
 }
@@ -2234,15 +2220,14 @@ pub fn (c: mut Engine)->engine_declare(
         let earlier: ?u32 = c.engine_find_local(text)
         let in_test_body: bool = c.input.fact_key.test_ && !c.ctx.anon
         if earlier != null {
-            var d: EngineLocal = c.rows.locals.rows[usize(earlier)]
+            let d: EngineLocal = c.rows.locals.rows[usize(earlier)]
             var short: ?EngineShortDecl = d.short_decl
             if short != null && short.header {
                 if short.again == null {
                     let line: u32 = c.src.line_col(name.start).line
                     let rename: String = try c.engine_fresh_named(text)
                     short.again = EngineAgain{ line: line, rename: c.out->intern(rename) }
-                    d.short_decl = short
-                    c.rows.locals->put(earlier, d)
+                    c.rows.locals->edit(earlier).short_decl = short
                 }
             } else {
                 let body: String
@@ -2373,7 +2358,10 @@ pub fn (c: mut Engine)->engine_generic_use(
     c.rows.generic_uses->push(EngineGenericUse{ callee: callee, args: args, callback: callback })
 }
 
-fn (w: mut BodyWorkspace)->finish_walk(
+fn finish_walk(
+    decls: mut List<LocalDecl>,
+    foreign: mut ?ForeignAt,
+    calls_c: mut bool,
     ctx: EngineContext,
     rows: EngineRows,
     out: checked::Bodies,
@@ -2383,15 +2371,15 @@ fn (w: mut BodyWorkspace)->finish_walk(
         panic("body finished with an open trial")
     }
     for i, l in rows.locals.rows {
-        if i == w.decls.len() {
-            w.decls->push(LocalDecl{ name: l.name, start: l.start, .. })
+        if i == decls.len() {
+            decls->push(LocalDecl{ name: l.name, start: l.start, .. })
         }
-        w.decls[i].reads = l.reads
+        decls[i].reads = l.reads
         // PackageAuthority consumes the all-compute verdict as a read count.
         if least != null && l.start == least.start && l.param != null {
-            w.decls[i].compute_reads = l.reads
+            decls[i].compute_reads = l.reads
         } else {
-            w.decls[i].compute_reads = 0
+            decls[i].compute_reads = 0
         }
     }
     let call: ?checked::ForeignCall = ctx.foreign_call
@@ -2403,9 +2391,9 @@ fn (w: mut BodyWorkspace)->finish_walk(
         } else {
             name = null
         }
-        w.foreign = ForeignAt{ at: call.at, name: own name }
+        foreign.* = ForeignAt{ at: call.at, name: own name }
     }
-    w.calls_c = ctx.c_call != null || call != null
+    calls_c.* = ctx.c_call != null || call != null
 }
 
 // storage: Read the shared error expression ID, allocating its checked row on first use.
@@ -2574,4 +2562,19 @@ fn (c: mut Engine)->engine_unused_for_lack(bodies: []EngineWarned) !BodyError {
         }
     }
     c.diags.items->keep_first(kept)
+}
+
+fn (c: mut Engine)->reset_frame() {
+    c.ctx = EngineContext{ .. }
+    c.read_scope = null
+    c.builtin_indexes = null
+    c.local_names = null
+    c.confirmed->clear()
+    c.fact_builders->clear()
+    c.capture_uses->clear()
+    c.const_diagnostics->clear()
+    c.const_parts = EngineConstParts{ outer_at: 0, .. }
+    c.path_loops->clear()
+    c.rows.defaults = EngineDefaultState{ .. }
+    c.rows->reset_body()
 }

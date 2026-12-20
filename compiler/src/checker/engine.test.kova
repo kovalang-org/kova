@@ -596,7 +596,9 @@ test "a tree observer cannot waive another consumer's fact packet" {
 }
 
 test "only a tree consumer skips the non-export packet" (io: std::Io) {
-    for tree in [false, true] {
+    var w = BodyWorkspace.new()
+    for pass in 0..<3 {
+        let tree: bool = pass != 2
         var c: Engine = trial_engine()
         c.input.export_facts = false
         if tree {
@@ -609,8 +611,11 @@ test "only a tree consumer skips the non-export packet" (io: std::Io) {
         )
         c.input.span.end = u32(c.src.text.len() - 1)
         c.file = try parser::parse(mut c.src, mut c.diags, io)
-        var w = BodyWorkspace.new()
-        let result: BodyOutcome = try w->check_deferred(
+        if pass == 0 {
+            // Reject the first publication, then reuse the worker with fresh stores.
+            c.input.types.damage = 0
+        }
+        let walk: BodyOutcome!BodyError = w->check_deferred(
             mut c.out,
             mut c.src,
             mut c.file,
@@ -619,6 +624,22 @@ test "only a tree consumer skips the non-export packet" (io: std::Io) {
             mut c.diags,
             io,
         )
+        if pass == 0 {
+            if walk.error == null {
+                panic("expected prefix damage")
+            }
+            match walk.error {
+                BodyError.PrefixDamage => {}
+                _ => panic("unexpected body failure")
+            }
+            testing::expect(c.out.body_count() == 0 && w.engine.rows.locals.rows.len() == 0)
+            testing::expect(w.engine.rows.bindings.links.len() == 0 && w.engine.read_scope == null)
+            continue
+        }
+        if walk.error != null {
+            panic("worker failed after prefix damage")
+        }
+        let result: BodyOutcome = walk
         match result {
             BodyOutcome.Unparsed => panic("missing checked tree")
             BodyOutcome.Published => {

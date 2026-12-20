@@ -1,6 +1,13 @@
 import std::testing
 import kova_selfhost::checked
 
+fn (col: mut LocalFrame)->put(at: u32, value: EngineLocal) {
+    col->touch(at)
+    let dirty: usize = col.rows[usize(at)].dirty
+    col.rows[usize(at)] = value
+    col.rows[usize(at)].dirty = dirty
+}
+
 test "iterator capture baselines use the first displaced write counters" {
     var c: Engine = trial_engine()
     var local = EngineLocal{
@@ -24,12 +31,30 @@ test "iterator capture baselines use the first displaced write counters" {
     c->push_local(local)
     c.rows.locals->put(2, local)
     c->commit_trial(inner)
-    let saved: List<EngineLocalWrites> = c.engine_local_writes_before(before.locals)
-    testing::expect(saved.len() == 2)
-    testing::expect(saved[0].writes == 1 && saved[0].indirect_writes == 2)
-    testing::expect(saved[1].writes == 1 && saved[1].indirect_writes == 2)
+    let written: List<u32> = c.rows.locals.written_slots()
+    testing::expect(written.len() == 1 && written[0] == 0)
+    testing::expect(c.rows.locals.undo.len() == 1)
+    let sibling: EngineSnapshot = c->snapshot()
+    c.rows.locals->put(1, local)
+    try c->rollback(sibling)
+    testing::expect(c.rows.locals.rows[1].writes == 1)
+    let accepted: EngineSnapshot = c->snapshot()
+    c.rows.locals->put(1, local)
+    c->commit_trial(accepted)
+    c.rows.locals->put(1, local)
+    testing::expect(c.rows.locals.undo.len() == 2)
     try c->rollback(before)
     testing::expect(c.rows.locals.rows.len() == 2 && c.rows.locals.rows[0].indirect_writes == 2)
+    testing::expect(c.rows.locals.rows[1].writes == 1)
+    // Slot two now belongs to a different declaration. Its first nested
+    // edit must be reversible even at a reused journal position.
+    c->push_local(local)
+    let reused: EngineSnapshot = c->snapshot()
+    c.rows.locals->edit(2).writes += 1
+    try c->rollback(reused)
+    testing::expect(c.rows.locals.rows[2].writes == local.writes)
+    c.rows.locals->put(0, local)
+    testing::expect(c.rows.locals.undo.len() == 0)
 }
 
 test "an abandoned interface proof restores the enclosing clone path" {

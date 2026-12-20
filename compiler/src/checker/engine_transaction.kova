@@ -52,31 +52,78 @@ fn (col: mut EngineColumn<T>)->rewind_to(pos: EnginePosition) {
     col.rows->keep_first(pos.rows)
 }
 
-struct EngineLocalWrites {
-    writes: u32,
-    indirect_writes: u32,
+// The slot is the declaration ordinal, including hidden declarations. Only
+// rollback recycles slots. A mark with no prefix needs no undo, which also
+// covers ordinary (non-trial) writes.
+struct LocalFrame {
+    rows: List<EngineLocal> = List<EngineLocal>.new(),
+    undo: List<EngineEntry<EngineLocal>> = List<EngineEntry<EngineLocal>>.new(),
+    mark: EnginePosition = EnginePosition{ rows: 0, undo: 0 },
 }
 
-// Take the writable-access baseline from the journal of the accepted walk.
-// Walk backward so the first replacement after the mark has the last word.
-// storage: Read local write counts at the saved journal position.
-pub fn (c: Engine).engine_local_writes_before(before: EnginePosition) List<EngineLocalWrites> {
-    var counts = List<EngineLocalWrites>.new()
-    for row in c.rows.locals.rows[..<before.rows] {
-        counts->push(EngineLocalWrites{ writes: row.writes, indirect_writes: row.indirect_writes })
+fn (col: LocalFrame).position() EnginePosition {
+    return EnginePosition{ rows: col.rows.len(), undo: col.undo.len() }
+}
+
+// A dirty index points into the live journal. Restoring it together with the
+// row lets a sibling trial safely reuse both the slot and journal position.
+fn (col: mut LocalFrame)->touch(at: u32) {
+    if usize(at) < col.mark.rows && col.rows[usize(at)].dirty <= col.mark.undo {
+        col.undo->push(EngineEntry<EngineLocal>{ key: at, value: col.rows[usize(at)] })
+        col.rows[usize(at)].dirty = col.undo.len()
     }
-    var i: usize = c.rows.locals.undo.len()
-    for i > before.undo {
-        i -= 1
-        let saved: EngineEntry<EngineLocal> = c.rows.locals.undo[i]
-        if usize(saved.key) < before.rows {
-            counts[usize(saved.key)] = EngineLocalWrites{
-                writes: saved.value.writes,
-                indirect_writes: saved.value.indirect_writes,
-            }
+}
+
+fn (col: mut LocalFrame)->edit(at: u32) mut EngineLocal in col {
+    col->touch(at)
+    return col.rows[usize(at)]
+}
+
+fn (col: mut LocalFrame)->rewind_to(pos: EnginePosition) {
+    for col.undo.len() > pos.undo {
+        let e: ?EngineEntry<EngineLocal> = col.undo->pop()
+        if e != null {
+            col.rows[usize(e.key)] = e.value
         }
     }
-    return counts
+    col.rows->keep_first(pos.rows)
+}
+
+// Keep only the first displacement of each slot that existed at the parent
+// mark. A row already dirty there keeps its original entry, not the child's.
+fn (col: mut LocalFrame)->accept(parent: EnginePosition) {
+    var end: usize = col.mark.undo
+    for i in end..<col.undo.len() {
+        let slot = usize(col.undo[i].key)
+        let previous: usize = col.undo[i].value.dirty
+        if slot < parent.rows && previous <= parent.undo {
+            if end != i {
+                col.undo[end] = col.undo[i]
+            }
+            end += 1
+            col.rows[slot].dirty = end
+        } else {
+            col.rows[slot].dirty = previous
+        }
+    }
+    col.undo->keep_first(end)
+    col.mark = parent
+}
+
+// A capture needs the union of direct and indirect writes, even after the
+// accepted pass has merged its journal into an enclosing trial.
+fn (col: LocalFrame).written_slots() List<u32> {
+    var slots = List<u32>.new()
+    for saved in col.undo[col.mark.undo..] {
+        let i = usize(saved.key)
+        if (
+            col.rows[i].writes != saved.value.writes
+            || col.rows[i].indirect_writes != saved.value.indirect_writes
+        ) {
+            slots->push(saved.key)
+        }
+    }
+    return slots
 }
 
 // zig: field_defaults.zig:State
@@ -233,7 +280,7 @@ struct EngineRows {
     branches: EngineColumn<EngineBranches> = EngineColumn<EngineBranches>{ .. },
     deferred: EngineColumn<bool> = EngineColumn<bool>{ .. },
     given: EngineColumn<EngineGiven> = EngineColumn<EngineGiven>{ .. },
-    locals: EngineColumn<EngineLocal> = EngineColumn<EngineLocal>{ .. },
+    locals: LocalFrame = LocalFrame{ .. },
     notes: EngineColumn<EngineNote> = EngineColumn<EngineNote>{ .. },
     pending_uses: EngineColumn<EnginePendingUse> = EngineColumn<EnginePendingUse>{ .. },
     loop_borrows: List<EngineLoopBorrow> = List<EngineLoopBorrow>.new(),
@@ -316,6 +363,118 @@ struct EngineRows {
     read_views: List<u32> = List<u32>.new(),
     writable_items: List<u32> = List<u32>.new(),
     contracts: List<EngineEntry<CallFlow>> = List<EngineEntry<CallFlow>>.new(),
+}
+
+fn (col: mut EngineColumn<T>)->clear() {
+    col.rows->clear()
+    col.undo->clear()
+}
+
+fn (col: mut LocalFrame)->clear() {
+    col.rows->clear()
+    col.undo->clear()
+    col.mark = EnginePosition{ rows: 0, undo: 0 }
+}
+
+// Bindings have already been rewound while all local slots were live.
+// Drop all other job data, keeping the backing storage for the next body.
+fn (rows: mut EngineRows)->reset_body() {
+    rows.changes->clear()
+    rows.place_changes->clear()
+    rows.viewers->clear()
+    rows.indices->clear()
+    rows.pieces->clear()
+    rows.taken_over->clear()
+    rows.ends->clear()
+    rows.append_uses->clear()
+    rows.let_borrows->clear()
+    rows.task_borrows->clear()
+    rows.fold_bindings->clear()
+    rows.use_counts->clear()
+    rows.inits->clear()
+    rows.proofs->clear()
+    rows.branches->clear()
+    rows.deferred->clear()
+    rows.given->clear()
+    rows.locals->clear()
+    rows.notes->clear()
+    rows.pending_uses->clear()
+    rows.loop_borrows->clear()
+    rows.loops->clear()
+    rows.prefixes->clear()
+    rows.prepared->clear()
+    rows.arguments->clear()
+    rows.outputs->clear()
+    rows.bounds->clear()
+    rows.flows->clear()
+    rows.tested->clear()
+    rows.fresh->clear()
+    rows.bound_views->clear()
+    rows.end_fields->clear()
+    rows.end_holds->clear()
+    rows.flow_refs->clear()
+    rows.part_moves->clear()
+    rows.paths->clear()
+    rows.narrowed->clear()
+    rows.arrivals->clear()
+    rows.passes->clear()
+    rows.drain_uses->clear()
+    rows.drain_tracked->clear()
+    rows.borrows->clear()
+    rows.calls->clear()
+    rows.enclosing->clear()
+    rows.function_signatures->clear()
+    rows.function_values->clear()
+    rows.generic_uses->clear()
+    rows.types->clear()
+    rows.formats->clear()
+    rows.names->clear()
+    rows.consts->clear()
+    rows.constant_templates->clear()
+    rows.cached_constants->clear()
+    rows.alias_spellings->clear()
+    rows.type_spellings->clear()
+    rows.inferred_spellings->clear()
+    rows.constant_spellings->clear()
+    rows.locks->clear()
+    rows.compute_uses->clear()
+    rows.anons->clear()
+    rows.spellings->clear()
+    rows.expr_aliases->clear()
+    rows.body_folds->clear()
+    rows.change_lines->clear()
+    rows.flow_changes->clear()
+    rows.change_log->clear()
+    rows.reported_views->clear()
+    rows.borrowed_log->clear()
+    rows.within->clear()
+    rows.turn_within->clear()
+    rows.borrowed->clear()
+    rows.named->clear()
+    rows.called->clear()
+    rows.stood->clear()
+    rows.checked_values->clear()
+    rows.binds->clear()
+    rows.sim_root->clear()
+    rows.narrowed_capability->clear()
+    rows.frozen->clear()
+    rows.dead_arms->clear()
+    rows.reported_moves->clear()
+    rows.judged->clear()
+    rows.clone_path->clear()
+    rows.in_place->clear()
+    rows.borrowed_pointers->clear()
+    rows.claimed->clear()
+    rows.text_writes->clear()
+    rows.returned->clear()
+    rows.mutable_loops->clear()
+    rows.arrowed->clear()
+    rows.written->clear()
+    rows.typed_fixes->clear()
+    rows.inferred->clear()
+    rows.read_views->clear()
+    rows.writable_items->clear()
+    rows.contracts->clear()
 }
 
 // A suspended checker owns its local columns, not a second copy of the
@@ -541,6 +700,7 @@ struct EngineSnapshot {
     warnings: usize,
     modes: usize,
     locals: EnginePosition,
+    parent_locals: EnginePosition,
     binding_undo: usize,
     notes: EnginePosition,
     pending_uses: EnginePosition,
@@ -635,6 +795,7 @@ fn (c: mut Engine)->engine_snapshot_in(job: JobMark) EngineSnapshot {
         warnings: c.warnings.items.len(),
         modes: c.seal.argument_modes.len(),
         locals: c.rows.locals.position(),
+        parent_locals: c.rows.locals.mark,
         binding_undo: c.rows.bindings.top.undo.len(),
         notes: c.rows.notes.position(),
         pending_uses: c.rows.pending_uses.position(),
@@ -689,12 +850,14 @@ fn (c: mut Engine)->engine_snapshot_in(job: JobMark) EngineSnapshot {
         writable_items: c.rows.writable_items.len(),
         contracts: c.rows.contracts.len(),
     }
+    c.rows.locals.mark = before.locals
     c.ctx.trial = true
     return before
 }
 
 // zig: loops.zig:rollback
 pub fn (c: mut Engine)->rollback(before: EngineSnapshot) !BodyError {
+    c.rows.locals.mark = before.parent_locals
     c.ctx = before.context
     c->undo_patches(before.changes, before.place_changes)
     c->engine_rewind_grown(before.grown)
@@ -801,6 +964,7 @@ fn engine_lines(list: diag::DiagnosticList) usize {
 
 pub fn (c: mut Engine)->commit_trial(before: EngineSnapshot) {
     c.input.types->publish(before.job)
+    c.rows.locals->accept(before.parent_locals)
     c.ctx.trial = before.context.trial
     if !c.ctx.trial {
         c.rows.changes->keep_first(before.changes)

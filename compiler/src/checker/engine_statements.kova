@@ -1012,16 +1012,15 @@ pub fn (c: mut Engine)->engine_once_local(l: ast::Local) checked::Stmt!BodyError
     let declared: checked::Type = try c->engine_resolve_type(tn)
     try c->engine_bind_type_spelling(tn, l.name.start)
     let i: u32 = try c->engine_declare(l.name, declared, false, EngineDeclareKind.Local)
-    var local: EngineLocal = c.rows.locals.rows[usize(i)]
-    local.once = true
-    local.list = c.ctx.list
-    local.after = c.ctx.statement.after
+    let local: EngineLocal = c.rows.locals.rows[usize(i)]
+    c.rows.locals.rows[usize(i)].once = true
+    c.rows.locals.rows[usize(i)].list = c.ctx.list
+    c.rows.locals.rows[usize(i)].after = c.ctx.statement.after
     var flow: EngineFlow = c.rows.flows[usize(local.flow.index)]
     flow.unset = Unset{ kind: UnsetKind.Declared, at: l.name.start, .. }
     flow.gone = true
-    local.flow = checked::Id<EngineFlow>{ index: u32(c.rows.flows.len()) }
+    c.rows.locals.rows[usize(i)].flow = checked::Id<EngineFlow>{ index: u32(c.rows.flows.len()) }
     c.rows.flows->push(flow)
-    c.rows.locals->put(i, local)
     return checked::Stmt.Local{ local: i, value: null }
 }
 
@@ -1820,9 +1819,7 @@ pub fn (c: mut Engine)->engine_assign_to(a: ast::Assign) ?checked::Stmt!BodyErro
         name,
         symbol,
     )
-    var changed: EngineLocal = c.rows.locals.rows[usize(i)]
-    changed.writes += 1
-    c.rows.locals->put(i, changed)
+    c.rows.locals->edit(i).writes += 1
     if result.error != null {
         return result.error
     }
@@ -1849,17 +1846,13 @@ fn (c: mut Engine)->engine_assign_value(
     if l.assigned_call == null {
         let call: ?String = try c->engine_statements_value_call(a.value)
         if call != null {
-            var local: EngineLocal = c.rows.locals.rows[slot]
-            local.assigned_call = c.out->intern(call)
-            c.rows.locals->put(i, local)
+            c.rows.locals->edit(i).assigned_call = c.out->intern(call)
         }
     }
     if l.copied_from != null && l.writes == 0 {
         let from: String = String.over(c.out.text(l.copied_from)).clone()
         let text: String = c.engine_in_place(from, name, target, a.value)
-        var local: EngineLocal = c.rows.locals.rows[slot]
-        local.first_change = c.out->intern(text)
-        c.rows.locals->put(i, local)
+        c.rows.locals->edit(i).first_change = c.out->intern(text)
     }
     var fields = List<checked::Text>.new()
     for f in path {
@@ -2581,10 +2574,9 @@ fn (c: mut Engine)->engine_assign_value(
                 checked::ExprKind.Null => {}
                 _ => {
                     if try c->engine_view_type(t) && !(try c->engine_copied_view(t)) {
-                        var local: EngineLocal = c.rows.locals.rows[slot]
+                        let local: EngineLocal = c.rows.locals.rows[slot]
                         if local.owned_at == null {
-                            local.owned_at = c.engine_line_of(value_start)
-                            c.rows.locals->put(i, local)
+                            c.rows.locals->edit(i).owned_at = c.engine_line_of(value_start)
                         }
                         c->engine_views_owned_too(i)
                     }
@@ -3247,7 +3239,7 @@ pub fn (c: mut Engine)->engine_run_copy(
 
 // zig: statements.zig:assignOnce
 pub fn (c: mut Engine)->engine_assign_once(i: u32, a: ast::Assign) bool!BodyError {
-    var l: EngineLocal = c.rows.locals.rows[usize(i)]
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
     if c.ctx.dead || l.once_failed {
         return true
     }
@@ -3274,8 +3266,7 @@ pub fn (c: mut Engine)->engine_assign_once(i: u32, a: ast::Assign) bool!BodyErro
             try c->engine_report_unset(i, target, flow.unset)
             return false
         }
-        l.once_failed = true
-        c.rows.locals->put(i, l)
+        c.rows.locals->edit(i).once_failed = true
         if flow.set == null {
             panic("a compound assignment reads a set local")
         }
@@ -3293,8 +3284,7 @@ pub fn (c: mut Engine)->engine_assign_once(i: u32, a: ast::Assign) bool!BodyErro
     if n > 0 {
         let loop: EngineLoop = c.rows.loops.rows[n - 1]
         if usize(i) < loop.locals {
-            l.once_failed = true
-            c.rows.locals->put(i, l)
+            c.rows.locals->edit(i).once_failed = true
             let example: String
             if l.type == checked::ERR {
                 example = ""
@@ -3312,8 +3302,7 @@ pub fn (c: mut Engine)->engine_assign_once(i: u32, a: ast::Assign) bool!BodyErro
         }
     }
     if flow.set != null {
-        l.once_failed = true
-        c.rows.locals->put(i, l)
+        c.rows.locals->edit(i).once_failed = true
         let line: u32 = c.engine_line_of(flow.set)
         let message: String
         if flow.unset == null {
@@ -3339,8 +3328,7 @@ pub fn (c: mut Engine)->engine_assign_once(i: u32, a: ast::Assign) bool!BodyErro
         || (here != null && l.list != null && here.start == l.list.start)
     )
     if flow.unset.kind == UnsetKind.Declared && same_list {
-        l.once_failed = true
-        c.rows.locals->put(i, l)
+        c.rows.locals->edit(i).once_failed = true
         let rhs: String = c.engine_source(a.value)
         c->engine_report(
             target,
@@ -5844,11 +5832,10 @@ pub fn (c: mut Engine)->engine_checked_local_inner(
         local_type = declared ?? t
     }
     let i: u32 = try c->engine_declare(l.name, local_type, l.mutable, EngineDeclareKind.Local)
+    // This declaration is new to every active trial; rollback truncates it.
     let slot = usize(i)
-    var local: EngineLocal = c.rows.locals.rows[slot]
-    local.bound = value
-    local.bound_decl = l
-    c.rows.locals->put(i, local)
+    c.rows.locals.rows[slot].bound = value
+    c.rows.locals.rows[slot].bound_decl = l
     if untyped != null {
         let decl: checked::Text = c.out->intern("${keyword} ${name}")
         try c->engine_literal_uses_bind(
@@ -5857,13 +5844,11 @@ pub fn (c: mut Engine)->engine_checked_local_inner(
         )
     }
     let copied: ?String = try c->engine_copied_place(lv, t)
-    local = c.rows.locals.rows[slot]
     if copied == null {
-        local.copied_from = null
+        c.rows.locals.rows[slot].copied_from = null
     } else {
-        local.copied_from = c.out->intern(copied)
+        c.rows.locals.rows[slot].copied_from = c.out->intern(copied)
     }
-    c.rows.locals->put(i, local)
     if try c->engine_copied_view(t) && try c->engine_view_in(lv, t) != null {
         let place: ?String = try c->engine_view_place(lv, value)
         let text: ?checked::Text
@@ -5872,9 +5857,7 @@ pub fn (c: mut Engine)->engine_checked_local_inner(
         } else {
             text = c.out->intern(place)
         }
-        local = c.rows.locals.rows[slot]
-        local.copied = EngineCopied{ place: text }
-        c.rows.locals->put(i, local)
+        c.rows.locals.rows[slot].copied = EngineCopied{ place: text }
     }
     if !l.mutable {
         let paths: ?checked::Run<EnginePath> = try c->engine_bound_view(lv, t)
@@ -5882,15 +5865,17 @@ pub fn (c: mut Engine)->engine_checked_local_inner(
             try c->engine_bind_view(i, lv, value, paths, false)
         }
     }
-    local = c.rows.locals.rows[slot]
     if !l.mutable && c.rows.named.contains(inner) {
-        local.named = inner
+        c.rows.locals.rows[slot].named = inner
     }
-    if l.pull && !local.tried && String.over(c.out.text(local.owner_fix)).starts_with("let ") {
-        let owner_fix = "for ${String.over(c.out.text(local.owner_fix))}"
-        local.owner_fix = c.out->intern(owner_fix)
+    if (
+        l.pull
+        && !c.rows.locals.rows[slot].tried
+        && String.over(c.out.text(c.rows.locals.rows[slot].owner_fix)).starts_with("let ")
+    ) {
+        let owner_fix = "for ${String.over(c.out.text(c.rows.locals.rows[slot].owner_fix))}"
+        c.rows.locals.rows[slot].owner_fix = c.out->intern(owner_fix)
     }
-    c.rows.locals->put(i, local)
     try c->engine_bind_narrowed(i, lv, false)
     if !l.mutable {
         try c->engine_bind_unlimited(i, lv)
@@ -5911,35 +5896,31 @@ pub fn (c: mut Engine)->engine_checked_local_inner(
         try c->engine_narrow_result(path, lv, value, NoteBy.Declared)
     }
     if c.rows.locals.rows[slot].wraps > 0 && try c->engine_holds_nothing(value) {
-        local = c.rows.locals.rows[slot]
-        var flow: EngineFlow = c.rows.flows[usize(local.flow.index)]
+        var flow: EngineFlow = c.rows.flows[usize(c.rows.locals.rows[slot].flow.index)]
         flow.gone = true
-        local.flow = checked::Id<EngineFlow>{ index: u32(c.rows.flows.len()) }
+        c.rows.locals.rows[slot].flow = checked::Id<EngineFlow>{ index: u32(c.rows.flows.len()) }
         c.rows.flows->push(flow)
-        c.rows.locals->put(i, local)
     }
-    local = c.rows.locals.rows[slot]
     if l.mutable {
-        local.var_start = l.start
+        c.rows.locals.rows[slot].var_start = l.start
     }
     let call: bool
     match c.file.arena.expr(inner).kind {
         ast::ExprKind.Bad => {
             if !l.mutable && start == end && tn == null {
-                local.once = true
-                local.once_failed = true
+                c.rows.locals.rows[slot].once = true
+                c.rows.locals.rows[slot].once_failed = true
             }
             call = false
         }
         ast::ExprKind.Try => call = true
         _ => call = c.engine_is_call(inner)
     }
-    local.decl_end = end
+    c.rows.locals.rows[slot].decl_end = end
     if call {
         let source: String = c.engine_source(inner)
-        local.call = c.out->intern(source)
+        c.rows.locals.rows[slot].call = c.out->intern(source)
     }
-    c.rows.locals->put(i, local)
     if !l.mutable {
         try c->engine_let_borrow(i, l, errors_at)
     }

@@ -73,21 +73,28 @@ pub fn (c: mut Engine)->engine_loop_start(
         if fresh == i {
             continue
         }
-        let l: EngineLocal = c.rows.locals.rows[usize(i)]
+
+        let slot = usize(i)
+        let ty: checked::Type = c.rows.locals.rows[slot].type
+        let hidden: bool = c.rows.locals.rows[slot].hidden
         var flow: EngineFlow = c.flow_at(i, null)
         if (
-            !l.hidden
-            && !l.caller_param()
+            !hidden
+            && !c.rows.locals.rows[slot].caller_param()
             && flow.pending == null
-            && (try c->engine_moves(l.type) || l.holds.count > 0 || l.group != null)
+            && (
+                try c->engine_moves(ty)
+                || c.rows.locals.rows[slot].holds.count > 0
+                || c.rows.locals.rows[slot].group != null
+            )
         ) {
             flow.pending = depth
             c->put_flow_at(i, null, flow)
         }
-        if !l.writer || l.hidden || !flow.gone || c.ctx.dead {
+        if !c.rows.locals.rows[slot].writer || hidden || !flow.gone || c.ctx.dead {
             continue
         }
-        if l.wraps > 0 && flow.moved == null && flow.unset == null {
+        if c.rows.locals.rows[slot].wraps > 0 && flow.moved == null && flow.unset == null {
             none->push(i)
         } else {
             ended->push(i)
@@ -738,8 +745,6 @@ pub fn (c: mut Engine)->engine_repeat(
             try c->rollback(before)
             return walk.error
         }
-        var out: EngineRepeated = walk
-        out.before = before.locals
         let known: usize = plan.lost.len()
         let back = checked::Run<EnginePass>{
             start: u32(plan.passes),
@@ -753,6 +758,8 @@ pub fn (c: mut Engine)->engine_repeat(
         let settled: bool = plan.held.len() == held && plan.lost.len() == known
         if settled || walks > usize(notes.count) + plan.held.len() + 2 {
             c.rows.passes->keep_first(plan.passes)
+            var out: EngineRepeated = own walk
+            out.written = c.rows.locals.written_slots()
             c->commit_trial(before)
             return out
         }
@@ -1059,15 +1066,13 @@ pub fn (c: mut Engine)->engine_range(
     if r.counter.text(c.src) != "_" {
         let i: u32 = try c->engine_declare(r.counter, ty, false, EngineDeclareKind.Local)
         // Counter retains the syntax from which range_text renders both bounds.
-        var local: EngineLocal = c.rows.locals.rows[usize(i)]
-        local.counter = Counter{
+        c.rows.locals.rows[usize(i)].counter = Counter{
             start: r.start,
             end: r.end,
             inclusive: r.inclusive,
             reversed: r.reversed,
         }
-        local.in_header = true
-        c.rows.locals->put(i, local)
+        c.rows.locals.rows[usize(i)].in_header = true
         counter = i
     } else {
         counter = null
@@ -1532,9 +1537,7 @@ fn (c: mut Engine)->engine_each_scoped(
                 if i == null {
                     panic("borrowable list without a local")
                 }
-                var local: EngineLocal = c.rows.locals.rows[usize(i)]
-                local.writes += 1
-                c.rows.locals->put(i, local)
+                c.rows.locals->edit(i).writes += 1
                 try c->engine_changed_place(lp, list_start, "changed by the loop's `mut`")
                 borrowed = true
             }
@@ -1630,10 +1633,9 @@ fn (c: mut Engine)->engine_each_scoped(
     }
     let writable: bool = x.mut_ != null
     if item != null {
-        var local: EngineLocal = c.rows.locals.rows[usize(item)]
-        local.literal_item = literal
+        c.rows.locals.rows[usize(item)].literal_item = literal
         if chunk != null || writable {
-            local.each = EngineEachItem{
+            c.rows.locals.rows[usize(item)].each = EngineEachItem{
                 writable: writable,
                 run: chunk != null,
                 list: lp,
@@ -1642,22 +1644,27 @@ fn (c: mut Engine)->engine_each_scoped(
                 ..
             }
             if writable {
-                local.mutable = true
-                local.within = checked::Run<EnginePath>{ .. }
+                c.rows.locals.rows[usize(item)].mutable = true
+                c.rows.locals.rows[usize(item)].within = checked::Run<EnginePath>{ .. }
                 var item_path: EnginePath = lp
                 var fields = List<checked::Text>.from(c.out.text_run(lp.fields))
                 fields->push(c.out->intern("[]"))
                 item_path.fields = c.out->add_text_run(fields)
-                local.holds = try c->engine_with_place(lies, item_path)
+                c.rows.locals.rows[usize(item)].holds = try c->engine_with_place(lies, item_path)
                 if chunk == null {
-                    local.origin = EnginePlaceOrigin{ path: item_path, exact: true }
+                    c.rows.locals.rows[usize(item)].origin = EnginePlaceOrigin{
+                        path: item_path,
+                        exact: true,
+                    }
                 } else {
-                    local.origin = EnginePlaceOrigin{ path: lp, exact: false }
+                    c.rows.locals.rows[usize(item)].origin = EnginePlaceOrigin{
+                        path: lp,
+                        exact: false,
+                    }
                 }
-                local.owner_fix = checked::EMPTY_TEXT
+                c.rows.locals.rows[usize(item)].owner_fix = checked::EMPTY_TEXT
             }
         }
-        c.rows.locals->put(item, local)
     }
     let pos: ?u32
     if position != null && chunk == null && !misnamed && found != null {
@@ -1881,30 +1888,27 @@ pub fn (c: mut Engine)->engine_iterate(
     let item: ?u32
     if !misnamed && item_name != "_" {
         let i: u32 = try c->engine_declare(x.item, first_type, false, EngineDeclareKind.Local)
-        var local: EngineLocal = c.rows.locals.rows[usize(i)]
-        local.in_header = true
-        local.item = c.out->intern(text)
-        local.role = EngineItemRole.Yielded
+        c.rows.locals.rows[usize(i)].in_header = true
+        c.rows.locals.rows[usize(i)].item = c.out->intern(text)
+        c.rows.locals.rows[usize(i)].role = EngineItemRole.Yielded
         if position != null {
-            local.other = c.out->intern(position.text(c.src))
+            c.rows.locals.rows[usize(i)].other = c.out->intern(position.text(c.src))
         }
-        c.rows.locals->put(i, local)
         if mut_item {
             let receiver: ?ast::ExprRef = object
             if receiver == null {
                 panic("writable iterator without a receiver")
             }
             let path: EnginePath = try c->engine_path_of(receiver)
-            local = c.rows.locals.rows[usize(i)]
             match head {
                 ast::ExprKind.MethodCall => {
                     let base: String = c.engine_source(head.object)
                     let suffix: String = c.src.text[usize(head.name.start)..<usize(header_node.end)]
-                    local.item = c.out->intern("${base}.${suffix}")
+                    c.rows.locals.rows[usize(i)].item = c.out->intern("${base}.${suffix}")
                 }
                 _ => panic("writable iterator without a method call")
             }
-            local.each = EngineEachItem{
+            c.rows.locals.rows[usize(i)].each = EngineEachItem{
                 writable: true,
                 run: false,
                 list: path,
@@ -1912,24 +1916,20 @@ pub fn (c: mut Engine)->engine_iterate(
                 at: c.file.arena.expr(receiver).start,
                 distinct: false,
             }
-            local.mutable = true
-            c.rows.locals->put(i, local)
+            c.rows.locals.rows[usize(i)].mutable = true
             let holds: checked::Run<EnginePath> = try c->engine_with_place(lies, path)
-            local = c.rows.locals.rows[usize(i)]
-            local.holds = holds
-            c.rows.locals->put(i, local)
+            c.rows.locals.rows[usize(i)].holds = holds
         } else if view != null && try c->engine_view_type(first_type) {
-            local.within = lies
-            local.holds = lies
-            c.rows.locals->put(i, local)
+            c.rows.locals.rows[usize(i)].within = lies
+            c.rows.locals.rows[usize(i)].holds = lies
             let copy: ?String = try c->engine_copy_of(item_name, first_type)
-            local = c.rows.locals.rows[usize(i)]
             if copy != null {
-                local.owner_fix = c.out->intern("let ${item_name}_owned = ${copy}")
+                c.rows.locals.rows[usize(i)].owner_fix = c.out->intern(
+                    "let ${item_name}_owned = ${copy}",
+                )
             } else {
-                local.owner_fix = checked::EMPTY_TEXT
+                c.rows.locals.rows[usize(i)].owner_fix = checked::EMPTY_TEXT
             }
-            c.rows.locals->put(i, local)
         }
         item = i
     } else {
@@ -2087,8 +2087,11 @@ fn (c: mut Engine)->iterate_pass(
     if !ok {
         return null
     }
-    let before = EnginePosition{ rows: usize(first_local), undo: repeated.before.undo }
-    let captures: checked::Run<checked::IterCapture> = try c->engine_collect(before, repeated.body)
+    let captures: checked::Run<checked::IterCapture> = try c->engine_collect(
+        first_local,
+        repeated.written,
+        repeated.body,
+    )
     var checked_call: checked::Call = call
     if c.ctx.export_facts {
         checked_call.facts_result = t
@@ -2146,31 +2149,29 @@ pub fn (c: mut Engine)->engine_loop_name(
         return null
     }
     let i: u32 = try c->engine_declare(name, t, false, EngineDeclareKind.Local)
-    var local: EngineLocal = c.rows.locals.rows[usize(i)]
-    local.in_header = true
-    local.item = c.out->intern(text)
-    local.role = role
+    c.rows.locals.rows[usize(i)].in_header = true
+    c.rows.locals.rows[usize(i)].item = c.out->intern(text)
+    c.rows.locals.rows[usize(i)].role = role
     if other != null {
-        local.other = c.out->intern(other)
+        c.rows.locals.rows[usize(i)].other = c.out->intern(other)
     } else {
-        local.other = null
+        c.rows.locals.rows[usize(i)].other = null
     }
     let view: bool = try c->engine_view_type(t)
     if view {
-        local.within = lies
-        local.holds = lies
+        c.rows.locals.rows[usize(i)].within = lies
+        c.rows.locals.rows[usize(i)].holds = lies
     }
-    c.rows.locals->put(i, local)
     if view {
         let spelling: String = name.text(c.src).clone()
         let copy: ?String = try c->engine_copy_of(spelling, t)
-        var bound: EngineLocal = c.rows.locals.rows[usize(i)]
         if copy != null {
-            bound.owner_fix = c.out->intern("let ${spelling}_owned = ${copy}")
+            c.rows.locals.rows[usize(i)].owner_fix = c.out->intern(
+                "let ${spelling}_owned = ${copy}",
+            )
         } else {
-            bound.owner_fix = checked::EMPTY_TEXT
+            c.rows.locals.rows[usize(i)].owner_fix = checked::EMPTY_TEXT
         }
-        c.rows.locals->put(i, bound)
     }
     return i
 }
@@ -3052,5 +3053,5 @@ enum EngineLoopNamesKey implements std::Equality {
 struct EngineRepeated {
     cond: ?checked::ExprId = null,
     body: checked::Run<checked::Stmt>,
-    before: EnginePosition = EnginePosition{ rows: 0, undo: 0 },
+    written: List<u32> = List<u32>.new(),
 }
