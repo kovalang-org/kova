@@ -773,13 +773,8 @@ pub fn (d: mut CheckedDump)->publish_body(
     } else if d.observed.contain {
         d->note_containment(i, "not-sampled")
     }
-    // Start-up formats an error returned by main. The resulting formatter
-    // and its library calls are not ordinary edges in the checked body.
-    if input.is_main && input.result != null && input.result.is_union() {
-        d->unported("zig:checker/generics.zig:Mono.addFormats")
-        return
-    }
-    if input.result != null && needs_instance(input.types, input.result) {
+    let startup: ?checked::Type = input.startup_format()
+    if input.result != null && needs_instance(input.types, input.result, startup != null) {
         d.held_instances->add(i)
     }
     var edges = List<u32>.from(calls)
@@ -787,7 +782,15 @@ pub fn (d: mut CheckedDump)->publish_body(
     match outcome {
         checker::BodyOutcome.Published => {
             let body: checked::Body = b.body(outcome.body)
-            let data: ?BodyPayload = d.lane.payload(mut input.types, b, body, false, [], [])
+            let data: ?BodyPayload = d.lane.payload(
+                mut input.types,
+                b,
+                body,
+                false,
+                startup,
+                [],
+                [],
+            )
             if data == null {
                 d->unported("zig:checker/body_receipt.zig:payload")
                 return
@@ -821,7 +824,15 @@ pub fn (d: mut CheckedDump)->publish_body(
                 ) {
                     d.copies->put(i, ReceiptCopy{ body: outcome.body, .. })
                 }
-                let full: ?BodyPayload = d.lane.payload(mut input.types, b, body, true, [], [])
+                let full: ?BodyPayload = d.lane.payload(
+                    mut input.types,
+                    b,
+                    body,
+                    true,
+                    null,
+                    [],
+                    [],
+                )
                 if full == null {
                     d->unported("zig:checker/body_receipt.zig:payload")
                     return
@@ -858,7 +869,7 @@ pub fn (d: mut CheckedDump)->publish_body(
             // zig: checker.zig:paramLocals
             if !input.fact_key.test_ {
                 for param in input.params {
-                    if needs_instance(input.types, param) {
+                    if needs_instance(input.types, param, false) {
                         d.held_instances->add(i)
                     }
                     let text: ?String = d.lane.receipt_type(input.types, param)
@@ -868,6 +879,14 @@ pub fn (d: mut CheckedDump)->publish_body(
                     }
                     receipt_substitute(mut empty, text)
                 }
+            }
+            if startup != null {
+                let text: ?String = d.lane.receipt_type(input.types, startup)
+                if text == null {
+                    d->unported("zig:checker/body_identity.zig:writeType")
+                    return
+                }
+                receipt_substitute(mut empty, text)
             }
             receipt_bytes(mut empty, "body")
             if input.type_parameters.len() == 0 {
@@ -939,7 +958,7 @@ fn (d: mut CheckedDump)->finish(i: usize, specialized: bool, reached: bool) {
 // zig: checker/generics.zig:Mono.holdAll
 // A return type is held even when parsing left the body empty. Follow its
 // fields to the concrete operations instantiated for equality, order and hash.
-fn needs_instance(types: checker::TypeStore, result: checked::Type) bool {
+fn needs_instance(types: checker::TypeStore, result: checked::Type, startup: bool) bool {
     if !result.base().is_union() && result.base().named_index() == null {
         return false
     }
@@ -964,6 +983,10 @@ fn needs_instance(types: checker::TypeStore, result: checked::Type) bool {
         }
         // StdIface.eq, .ord and .hash are the first three bits.
         let decl: checker::TypeRow = types.row(row.decl(i))
+        // A custom formatter can demand methods outside the written call graph.
+        if startup && decl.formats_itself() {
+            return true
+        }
         if decl.drops {
             match decl.src {
                 checker::SourceRef.Std => return true

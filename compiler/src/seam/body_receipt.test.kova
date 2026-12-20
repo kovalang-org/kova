@@ -343,7 +343,7 @@ fn example_body(b: mut checked::Bodies, lane: ReceiptLane, rows: []checked::Stmt
         },
         checked::FactKey{ ordinal: 0, .. },
     )
-    return lane.payload(mut types, b, b.body(body), true, [], [])
+    return lane.payload(mut types, b, b.body(body), true, null, [], [])
 }
 
 fn example_node(tag: String) store::Blake3 {
@@ -719,6 +719,111 @@ test "interpolation refuses missing pieces and missing syntax names" {
             },
         )
         testing::expect(example_payload(mut b, expr) == null)
+    }
+}
+
+// Check the body with a supplied Failure parameter so its explicit format
+// has exactly the same identity as the error printed by startup.
+test "startup adds one resolution root after the written formats of a fallible main" (io: std::Io) {
+    var lane = ReceiptLane{ snapshot: store::Blake3.new(), .. }
+    lane.namespaces->push("A0:L")
+    for fallible in [false, true] {
+        var input = checker::BodyInput.new(checker::TypeStore.new(null))
+        let failure: checked::Type = input.types->append(
+            checker::TypeRow{
+                name: "Failure",
+                src: checker::SourceRef.File{ index: 0 },
+                is_error: true,
+                ..
+            },
+        )
+        input.is_main = true
+        input.name = "main"
+        input.params->push(failure)
+        let result: String
+        if fallible {
+            input.result = checked::VOID.error_union(failure)
+            result = " !Failure"
+        } else {
+            result = ""
+        }
+        var src = diag::Source.init("main.kova", "fn main(e: Failure)${result} { debug_print(e) }")
+        input.span.end = u32(src.text.len())
+        var diags = diag::DiagnosticList{ .. }
+        var file: ast::File = try parser::parse(mut src, mut diags, io)
+        var w = checker::BodyWorkspace.new()
+        var b = checked::Bodies.new()
+        let outcome: checker::BodyOutcome = try w->check_deferred(
+            mut b,
+            mut src,
+            mut file,
+            0,
+            mut input,
+            mut diags,
+            io,
+        )
+        testing::expect(diags.items.len() == 0)
+        let id: checked::BodyId
+        match outcome {
+            checker::BodyOutcome.Published => id = outcome.body
+            _ => panic("expected a checked body")
+        }
+        var body: checked::Body = b.body(id)
+        let formats: []checked::Type = b.type_run(body.formats)
+        testing::expect(formats.len() == 1 + usize(fallible))
+        for t in formats {
+            testing::expect(t == failure)
+        }
+        // Isolate the format projection: emitting also adds the sealed facts.
+        body.facts = null
+        var source: checked::Body = body
+        source.formats.count = 1
+        let initial: ?BodyPayload = lane.payload(mut input.types, b, source, false, null, [], [])
+        let startup: ?BodyPayload = lane.payload(
+            mut input.types,
+            b,
+            body,
+            false,
+            input.startup_format(),
+            [],
+            [],
+        )
+        let emitted: ?BodyPayload = lane.payload(mut input.types, b, body, true, null, [], [])
+        if initial == null || startup == null || emitted == null {
+            panic("expected three encodable trees")
+        }
+        testing::expect(initial.fields == startup.fields)
+        testing::expect((startup.fields != emitted.fields) == fallible)
+        testing::expect((initial.resolution != startup.resolution) == fallible)
+        testing::expect(startup.resolution == emitted.resolution)
+
+        // Local, written format, optional startup format, interpolation, local use.
+        let name = "NA0:L7:Failure0:"
+        for full in [false, true] {
+            var types = store::Blake3.new()
+            var walk = store::Blake3.new()
+            for _ in 0..<(2 + usize(full && fallible)) {
+                receipt_bytes(mut types, name)
+                receipt_substitute(mut walk, name)
+            }
+            for text in ["B6:string", name] {
+                receipt_bytes(mut types, text)
+                receipt_substitute(mut walk, text)
+            }
+            if fallible {
+                // The implicit success return follows the interpolation.
+                receipt_bytes(mut types, "!B4:void${name}")
+                receipt_substitute(mut walk, "!B4:void${name}")
+            }
+            receipt_bytes(mut walk, "body")
+            if full {
+                testing::expect(emitted.fields.starts_with("${receipt_digest(types)}\t"))
+                testing::expect(emitted.resolution == receipt_digest(walk))
+            } else {
+                testing::expect(initial.fields.starts_with("${receipt_digest(types)}\t"))
+                testing::expect(initial.resolution == receipt_digest(walk))
+            }
+        }
     }
 }
 
@@ -1240,7 +1345,7 @@ test "plain indexed store resolves the value first; compound store reads the pat
         checked::Stmt.Assign{ assign: a },
     ])
     let body = checked::Body{ locals: checked::Run<checked::Local>{ .. }, stmts: stmts, .. }
-    let data: ?BodyPayload = l.payload(mut types, b, body, false, [], [])
+    let data: ?BodyPayload = l.payload(mut types, b, body, false, null, [], [])
     if data == null {
         panic("expected indexed stores")
     }
