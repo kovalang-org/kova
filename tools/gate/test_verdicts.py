@@ -354,11 +354,11 @@ class Receipts(unittest.TestCase):
               patch('batch.dispatch', side_effect=sequential),
               patch('batch.python_tests', return_value=True), patch('batch.kova_check', return_value=True),
               patch('batch.pack_cases', return_value=True),
-              patch('batch.case_classes', return_value={}) as classes,
+              patch('batch.case_classes', return_value={'hello': {'class': 'eligible'}}) as classes,
               patch('batch.CaseLanes') as cases,
               patch.object(g, 'check', side_effect=checks) as check,
               patch('batch.route_checks'), patch('batch.soundness_checks') as soundness):
-            cases.return_value.run.return_value = {'cases': {}, 'cases-diagnostics': {}}
+            cases.return_value.run.return_value = {'cases': {'hello': {'class': 'eligible'}}, 'cases-diagnostics': {}}
             batch(g)
         return check, classes, soundness
 

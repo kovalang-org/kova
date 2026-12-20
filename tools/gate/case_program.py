@@ -288,8 +288,8 @@ def program(case, cwd, line, flags, args, *, build=None):
         if build:
             argv = [*build(flags, env), *args[1:]]
         else:
-            argv = [case.kova, 'run', *case.release(flags), *runtime,
-                    '--internal-report-run-fault', *flags, case.target]
+            argv = case.compiler_argv([case.kova, 'run', *case.release(flags), *runtime,
+                                       '--internal-report-run-fault', *flags, case.target])
             if len(args) > 1:
                 argv += ['--', *args[1:]]
         if steps is not None:

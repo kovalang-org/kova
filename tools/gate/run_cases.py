@@ -118,7 +118,8 @@ class Case:
     target_flags = ()
     emulated = False
 
-    def __init__(self, kova, case, work, env, actions, mode='ordinary'):
+    def __init__(self, kova, case, work, env, actions, mode='ordinary', *, verify_lowered=False):
+        self.verify_lowered = verify_lowered
         self.mode = mode
         self.kova, self.case, self.work = kova, case, work
         self.env, self.actions = env, actions
@@ -173,15 +174,17 @@ class Case:
             if match := re.search(pattern, err, re.M):
                 raise NativeDecline(err, match[0])
 
-    def compile_command(self, argv, cwd, env):
-        if self.mode == 'release-compile':
+    def compiler_argv(self, argv):
+        if self.verify_lowered:
+            argv.insert(2, '--internal-verify-lowered')
+        if self.verify_lowered or self.mode == 'release-compile':
             # Record the actual command, not the options requested by the caller.
             self.actions[-1]['compiler_flags'] = [arg for arg in argv if str(arg).startswith('--')]
-        return program.command(argv, cwd, env)
+        return argv
 
     def build(self, dest, source, package, flags, release, env):
         argv = [self.kova, 'build', '--out-dir=.', *(['--release'] if release else []), *flags, source]
-        code, out, err = self.compile_command(argv, dest, env)
+        code, out, err = program.command(self.compiler_argv(argv), dest, env)
         banner, newline, rest = err.partition(b'\n')
         if newline and banner.startswith(b'package ') and banner.endswith(b' at ' + os.fsencode(package)):
             err = rest
@@ -203,7 +206,7 @@ class Case:
         times = self.work / f'fix-{len(self.actions)}'
         if '--fixes' in flags:
             argv.insert(-1, f'--internal-fix-times={times}')
-        code, out, err = self.compile_command(argv, self.copy if kind == 'dev' else self.cwd, env)
+        code, out, err = program.command(self.compiler_argv(argv), self.copy if kind == 'dev' else self.cwd, env)
         if times.is_file():
             self.actions[-1]['fix_rechecks'] = json.loads(times.read_bytes())
         self.reject_blocked('test', code, err)
@@ -293,11 +296,10 @@ class Case:
             if line and not line.startswith('#'):
                 yield line
 
-    def release_compile(self, verify_lowered):
-        flags = ['--internal-verify-lowered'] if verify_lowered else []
+    def release_compile(self):
         summary, status, build = release_plan(self.case)
         with self.action('test_default'):
-            code, out, err = self.test('test', flags, self.env)
+            code, out, err = self.test('test', [], self.env)
         if err or code < 0 or str(code).encode() != status or snapshot.last_line(out) != summary:
             raise ValueError(f'kova test --release (exit {code}): {out + err!r}; '
                              f'expected {summary!r}, exit {status!r}')
@@ -306,7 +308,7 @@ class Case:
                 dest = self.work / 'release-build'
                 dest.mkdir()
                 source = (self.case / self.target).resolve(strict=True)
-                code, out, err = self.build(dest, source, source, flags, True, self.env)
+                code, out, err = self.build(dest, source, source, [], True, self.env)
                 self.reject_blocked('build', code, err)
                 if code:
                     raise ValueError(f'kova build --release (exit {code}): {out + err!r}')
@@ -393,9 +395,9 @@ def execute(kova, case, work, shared, mode, update=False, *, verify_lowered=Fals
             return row, actions, ''
         env = case_files.environment(case, tmp, cc)
         case_cache.share_cache(case, tmp, shared)
-        job = Case(kova, case, work, env, actions, mode)
+        job = Case(kova, case, work, env, actions, mode, verify_lowered=verify_lowered)
         if mode == 'release-compile':
-            job.release_compile(verify_lowered)
+            job.release_compile()
         else:
             job.run(update)
     except (OSError, ValueError) as exc:

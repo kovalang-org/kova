@@ -443,7 +443,8 @@ class Gate:
                     raise ValueError(f'{lane}: expected the candidate')
                 env = dict(env or {}, KOVA_INTERNAL_VERIFY_LOWERED='1')
             matrix_token = lane == 'matrix' and label.startswith('token-')
-            if sweep or (native and (group(lane) in ('bench', 'difftest', 'hand-probes', 'native-accept') or matrix_token)):
+            if sweep or (native and (group(lane) in (*ORDINARY, 'bench', 'difftest', 'hand-probes', 'native-accept')
+                                     or matrix_token)):
                 if self.candidate not in argv or '--verify-lowered' not in argv:
                     raise ValueError(f'{lane}: expected the candidate with lowered verification')
             for index, arg in enumerate(argv):
@@ -741,8 +742,9 @@ def sample_lines(cfg, lanes):
 
 def case_classes(g, scope):
     g.start('case-classes')
-    # --list ignores the runner's compiler argument.
-    step = g.run('case-classes', 'run', [*case_runner(g), '-', g.root / 'tests/cases', '--list'])
+    # In a mixed run the ordinary pass owns the inventory. --list ignores the compiler argument.
+    runner = case_runner(g, g.config.get('only') or 'cases')
+    step = g.run('case-classes', 'run', [*runner, '-', g.root / 'tests/cases', '--list'])
     if errors := step.errors():
         g.alarm('case-classes', 'run', errors)
         raise ValueError(f'case-classes: {errors}')
@@ -927,8 +929,10 @@ def plan(cfg, support):
         'release-build': release_build,
         'case-containment': (True, 'cgroup v2 delegation and case cleanup'),
         'case-classes': (True, 'case inventory'),
-        'cases': (True, 'ordinary pass, executable cases'),
-        'cases-diagnostics': (True, 'ordinary pass, diagnostic-only cases, CC=gcc'),
+        'cases': (True, 'ordinary pass, executable cases'
+                  + ('; lowered verification' if development_group(cfg, 'cases') else '')),
+        'cases-diagnostics': (True, 'ordinary pass, diagnostic-only cases, CC=gcc'
+                              + ('; lowered verification' if development_group(cfg, 'cases-diagnostics') else '')),
         'checking-heap': (True, f'cases matching {", ".join(cfg.get("heap_filter", ()))} and executable cases changed since '
                           + cfg['base'][:12]),
         'difftest': (True, 'seeds 0..127 against the recorded results'
@@ -1086,8 +1090,11 @@ CANDIDATE_LANES = {
 DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 
 
+ORDINARY = ('cases', 'cases-diagnostics')
+
 # Full groups with a development subject. Core still needs the reference LLVM oracle.
-FULL_NATIVE = {'bench', 'core', 'core-acceptance', 'difftest', 'facts-value', 'hand-probes', 'matrix', 'native-accept', 'release-compile', 'tls-suites', *THREADED}
+FULL_NATIVE = {*ORDINARY, 'bench', 'core', 'core-acceptance', 'difftest', 'facts-value', 'hand-probes',
+               'matrix', 'native-accept', 'release-compile', 'tls-suites', *THREADED}
 
 
 def development_roles(tier, only):
@@ -1100,10 +1107,6 @@ def development_roles(tier, only):
             raise ValueError(f'unsupported development groups: {sorted(unsupported)}')
         return {'development_groups': [only] if only else sorted(FULL_NATIVE)}
     return {}
-
-
-# The ordinary pass: together these lanes write ordinary-cases.jsonl, checked against the case inventory.
-ORDINARY = ('cases', 'cases-diagnostics')
 
 
 # The target lanes on the Mac's arm64 Linux VM, with its kernel's page size; tools/target_cases.py runs them, and
@@ -1394,6 +1397,19 @@ def print_plan(cfg, support, changed, *, sha, verbose=False):
         print('  skip: ' + ', '.join(skipped))
 
 
+def ordinary_rows(coverage, lanes, executable, diagnostics, shard, failed=()):
+    """Check each partition before merging: a union alone would hide an overlap."""
+    rows = {}
+    for lane, names in (('cases', executable), ('cases-diagnostics', diagnostics)):
+        if lane in lanes:
+            expected = case_slice(names, shard) if shard else names
+            # A red chunk can lack rows. Keep its partial report for diagnosis.
+            if lane not in coverage or (lane not in failed and coverage[lane].keys() != expected):
+                raise ValueError(f'{lane}: ordinary receipts disagree with the case inventory')
+            rows.update(coverage[lane])
+    return rows
+
+
 def batch(g):
     cfg = g.config
     prefix = g.prefix
@@ -1622,11 +1638,13 @@ def batch(g):
         def ordinary_pass():
             with ThreadPoolExecutor(max_workers=g.commands) as pool:
                 coverage = cases().run(pool)
-            if set(ORDINARY) <= coverage.keys():
-                rows = coverage['cases'] | coverage['cases-diagnostics']
+            ordinary = set(ORDINARY).intersection(case)
+            failed = {lane for lane in ordinary if g.failed(lane)}
+            rows = ordinary_rows(coverage, ordinary, executable, diag, cfg.get('shard'), failed)
+            if any(row['class'] != classes[name]['class'] for name, row in rows.items()):
+                raise ValueError('ordinary receipts disagree with the case classification')
+            if len(ordinary) == len(ORDINARY):
                 g.write_jsonl(g.directory / 'ordinary-cases.jsonl', (rows[n] for n in sorted(rows)))
-                if any(row['class'] != classes[name]['class'] for name, row in rows.items()):
-                    raise ValueError('ordinary receipts disagree with the case classification')
             return True
 
         checks['case lanes'] = ordinary_pass

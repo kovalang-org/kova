@@ -149,8 +149,9 @@ def run_chunk(gate, lane, label, targets, jobs):
         if python or lane.route:
             argv.append(f'--mode={mode}')
         # The reference has these checks compiled in. The development
-        # compiler selects them per invocation, for this sweep only.
-        verify_lowered = mode == 'release-compile' and bool(subject(gate.config, lane.name))
+        # compiler selects them per invocation for the sweep and full ordinary pass.
+        verify_lowered = ((mode == 'release-compile' and bool(subject(gate.config, lane.name)))
+                          or (mode == 'ordinary' and development_group(gate.config, lane.name)))
         if verify_lowered:
             argv.append('--verify-lowered')
 

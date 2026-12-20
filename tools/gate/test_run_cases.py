@@ -79,6 +79,57 @@ class RunCases(unittest.TestCase):
         self.assertEqual(command.call_count, len(results), message)
         return row, [call.args[0] for call in command.call_args_list]
 
+    def test_verified_ordinary_pass_checks_fixes_and_each_native_action(self):
+        (self.case / 'tests.txt').write_text('dev\nbuild\n')
+        (self.case / 'runs.txt').write_text('--sanitize main --program-argument\n')
+        self.expected.write_bytes(self.expected.read_bytes() +
+                                  b'\ntest: dev\nexit: 0\n\ntest: build\nexit: 0\n\nrun: --sanitize main --program-argument\nexit: 0\n')
+        actions = []
+        work = self.root / 'work'
+        work.mkdir()
+        job = run_cases.Case('kova', self.case, work, {'TMPDIR': str(work)}, actions, verify_lowered=True)
+        passed = (0, b'1 test: 1 passed, 0 failed\n', b'')
+        with patch.object(program, 'command', side_effect=[passed] + [(0, b'', b'')] * 4) as command:
+            job.run()
+        commands = [c.args[0] for c in command.call_args_list]
+        self.assertEqual([c[1] for c in commands], ['test', 'test', 'build', 'run', 'check'])
+        for argv in commands[:-1]:
+            self.assertIn('--internal-verify-lowered', argv)
+        self.assertNotIn('--program-argument', actions[3]['compiler_flags'])
+        row = {'case': 'example', 'status': 'pass', 'class': 'sanitizer-only',
+               'timing': dict(cpu_us=1, wall_us=2, actions=actions)}
+        report = self.root / 'report'
+
+        def errors():
+            report.write_text(json.dumps(row) + '\n')
+            return check_cases.validate(report, {'example': self.case}, ['cases: 1 cases, 0 failed'], 'ordinary',
+                                        verify_lowered=True)
+
+        self.assertFalse(errors())
+        for action in actions[:-1]:
+            action['compiler_flags'].remove('--internal-verify-lowered')
+            self.assertEqual(errors(), ['example: missing verified ordinary flags'])
+            action['compiler_flags'].append('--internal-verify-lowered')
+        for index, flag in [(0, '--fixes'), (0, '--release'), (2, '--release'), (3, '--sanitize')]:
+            flags = actions[index]['compiler_flags']
+            flags.remove(flag)
+            self.assertTrue(errors())
+            flags.append(flag)
+        actions[1]['compiler_flags'].append('--release')
+        self.assertTrue(errors())
+
+    def test_verified_diagnostic_rejects_a_wrong_fix(self):
+        output = b'main.kova:1:1: error[name]: bad name\n1 error\n\nfix of x\nright\n'
+        self.expected.write_bytes(output + b'exit: 1\n')
+        case = self.case.rename(self.root / 'err_example')
+        for fix, status in [(b'right', 'pass'), (b'wrong', 'fail')]:
+            with TemporaryDirectory() as tmp, patch.object(program, 'command', side_effect=[
+                    (1, output.replace(b'right', fix), b''), (0, b'', b'')]):
+                row, _, message = run_cases.execute('kova', case, Path(tmp), self.root, 'ordinary', verify_lowered=True)
+            self.assertEqual(row['status'], status, message)
+            if status == 'fail':
+                self.assertIn('+wrong', message)
+
     def test_release_verification_reaches_test_and_build(self):
         (self.case / 'runs.txt').write_text('main\n')
         _, argv = self.sweep((0, b'1 test: 1 passed, 0 failed\n', b''), (0, b'', b''), verify_lowered=True)

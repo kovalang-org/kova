@@ -10,7 +10,7 @@ from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
 
-from batch import Gate, RetryFailed, Step, Support, batch, case_names, case_seconds, lane_rank, routing, sanitized_cases
+from batch import Gate, RetryFailed, Step, Support, batch, case_names, case_seconds, lane_rank, ordinary_rows, routing, sanitized_cases
 from chunks import (PYTHON_RUNNER, CaseLanes, Lane, case_filter, case_paths, case_rows, case_runner, check_rows,
                     chunks, class_counts, run_chunk, select)
 from test_verdicts import sequential
@@ -111,6 +111,7 @@ class Chunks(unittest.TestCase):
         paths = '\0'.join(f'tests/cases/programs/{case}/expected.txt' for case in sorted(p.name for p in (root / 'tests/cases/programs').iterdir()))
         gate.needs = {}
         gate.rank = lane_rank(gate.config)
+        classes = {name: {'class': 'host-only' if name == 'unrelated' else 'eligible'} for name in case_names(paths)}
         # With a route to the Mac, which plans the target lanes on x86-64 Linux.
         with (patch.dict('os.environ', KOVA_REMOTE_HOST='mac'),
               patch('batch.git', side_effect=[f'100644 {"a" * 40} 0\tsrc/main.zig\0', paths, '']),
@@ -119,11 +120,12 @@ class Chunks(unittest.TestCase):
               patch('batch.python_tests', return_value=True), patch('batch.kova_check', return_value=True),
               patch('batch.pack_cases', return_value=True) as packed,
               patch('batch.target_lane', return_value=True) as target,
-              patch('batch.case_classes', return_value={'unrelated': {'class': 'host-only'}}),
+              patch('batch.case_classes', return_value=classes),
               patch('batch.soundness_checks'),
               patch('batch.ThreadPoolExecutor', wraps=ThreadPoolExecutor) as pool,
               patch('batch.CaseLanes') as run):
-            run.return_value.run.return_value = {'cases': {}, 'cases-diagnostics': {}}
+            run.side_effect = lambda g, lanes, jobs: Mock(run=lambda pool: {
+                lane.name: {n: classes[n] for n in lane.names} for lane in lanes})
             gate.failed.return_value = False
             batch(gate)
         self.assertEqual({c.args[3] for c in packed.call_args_list}, {'std-pack', 'std-pack-diff', 'std-prefix-diff'} if full else set())
@@ -136,6 +138,19 @@ class Chunks(unittest.TestCase):
         pool.assert_called_once_with(max_workers=COMMANDS)
         self.assertEqual(run.call_args.args[2], 3)
         return gate, {lane.name: lane for lane in run.call_args.args[1]}
+
+    def test_ordinary_inventory_rejects_overlap_drop_and_swapped_partitions(self):
+        coverage = {'cases': {'a': 1}, 'cases-diagnostics': {'b': 2}}
+        partial = coverage | {'cases': {}}
+        self.assertEqual(ordinary_rows(partial, set(coverage), {'a'}, {'b'}, None, {'cases'}), {'b': 2})
+        for lanes in (set(coverage), {'cases'}, {'cases-diagnostics'}):
+            wanted = {n: v for lane in lanes for n, v in coverage[lane].items()}
+            self.assertEqual(ordinary_rows(coverage, lanes, {'a'}, {'b'}, None), wanted)
+            for lane in lanes:
+                swapped = {'b': 2} if lane == 'cases' else {'a': 1}
+                for wrong in ({}, {'a': 1, 'b': 2}, swapped):
+                    with self.assertRaisesRegex(ValueError, lane):
+                        ordinary_rows(coverage | {lane: wrong}, lanes, {'a'}, {'b'}, None)
 
     def test_full_covers_executable_cases_bench_and_native_accept(self):
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
@@ -150,6 +165,8 @@ class Chunks(unittest.TestCase):
             self.assertEqual(gate.targets, ['linux-arm64', 'linux-arm64-16k', 'macos-arm64'])
             self.assertFalse(any(c.kwargs['sample'] for c in gate.target_calls))  # full: every case
             self.assertEqual(full['sanitized-runtime'].names, scope)
+            self.assertEqual((full['cases'].names, full['cases'].size), (scope, 18))
+            self.assertEqual((full['cases-diagnostics'].names, full['cases-diagnostics'].size), ({'err_hello'}, 42))
             for lane in full.values():
                 self.assertEqual({name for chunk in chunks(lane.names, lane.size) for name in chunk}, lane.names)
             self.assertEqual((full['checking-heap'].names, full['checking-heap'].route), ({'hello'}, 'checked-heap'))
@@ -254,7 +271,7 @@ class Chunks(unittest.TestCase):
                 self.assertEqual(retry, expected)
                 self.assertTrue(errors)
 
-    def test_only_candidate_release_chunks_request_lowering_checks(self):
+    def test_release_sweep_requests_lowering_checks_without_changing_other_groups(self):
         with TemporaryDirectory() as tmp:
             gate = Gate(Path(tmp), {'tier': 'main'}, 'commit')
             for cfg in ({}, {'compiler': 'development'}, {'tier': 'full', 'development_groups': ['release-compile']}):
@@ -309,12 +326,16 @@ class Chunks(unittest.TestCase):
                 return Step(name, label, failed, 1, 1, [f'cases: 2 cases, {failed} failed'])
 
             with patch.object(gate, 'run', side_effect=run):
-                for config in ({'shard': 'cases-1'}, {}, {'compiler': 'external', 'only': 'cases'}):
+                for config in ({'shard': 'cases-1'}, {}, {'compiler': 'external', 'only': 'cases'},
+                               {'tier': 'full', 'compiler': None, 'development_groups': ['cases']}):
                     gate.config = dict(tier='main', compiler='development') | config
+                    if config.get('development_groups'):
+                        actions[0]['compiler_flags'] = ['--internal-verify-lowered', '--release', '--fixes']
                     for failed, chosen, truncated, expected in (
                             (0, actions, False, set()), (0, actions[:-1], False, lane.names),
                             (1, actions, False, {'b'}), (1, actions[:-1], False, lane.names),
-                            (1, actions + actions[-1:], False, lane.names), (1, actions, True, lane.names)):
+                            (1, actions + actions[-1:], False, lane.names), (1, actions, True, lane.names),
+                            (1, [None], False, lane.names)):
                         with self.subTest(config=config, failed=failed, chosen=chosen, truncated=truncated):
                             _, retry, errors = run_chunk(gate, lane, '001', sorted(lane.names), 2)
                             self.assertEqual(retry, expected, errors)
