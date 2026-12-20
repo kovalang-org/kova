@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# requires: kova-threads
 # needs: python3 cc:cc readelf
 # linux-only: reads what only an ELF executable has or the built-in ELF linker writes (readelf, objdump of a symbol, `--internal-symbols`, GNU ld options)
 set -eu

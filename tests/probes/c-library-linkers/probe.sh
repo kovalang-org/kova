@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# requires: zig
 # needs: cc
 # A C library links with each linker a host may use, with only the flags its header names:
 # the C driver's (GNU ld or Apple's ld), LLD, and Zig's own. The runtime's thread-locals and

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# requires: zig
 # needs: cc:cc
 # linux-only: runs what the static musl bundle (`kova-runtime/<arch>-linux-musl`) links, or the hosted runtime `.so`: Linux's alone
 # c-check: hosted-cleanup.c

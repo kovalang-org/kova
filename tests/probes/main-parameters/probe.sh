@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# requires: kova-threads
 # needs: python3 cc:cc
 set -eu
 here=$(dirname -- "$(realpath -- "$0")")

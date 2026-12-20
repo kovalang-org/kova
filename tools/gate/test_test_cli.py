@@ -967,6 +967,30 @@ class Fast(unittest.TestCase):
                 self.assertNotIn('probes', steps(Diff((path,)))[0])
                 self.assertIn('runtime-probes', t.gate_lanes(Diff((path,))))
 
+    def test_probe_inputs_follow_the_expanded_selection(self):
+        def plan(*names):
+            diff = Diff(tuple(f'tests/probes/{name}/probe.sh' for name in names))
+            return steps(diff, only='probes', development=True)[0]
+
+        with patch.object(shutil, 'which', return_value='/bin/zig') as which:
+            cache = Diff(('tests/probes/test-pass-cache/test-pass-cache.py',))
+            plain, _ = steps(cache, only='probes', development=True)
+            self.assertEqual(list(plain), ['probes'])
+            self.assertEqual(plain['probes'].argv[-3:], ['<scratch>/bootstrap/dev/bin/kova',
+                                                       '--filter=test-pass-cache', '--tier=full'])
+            mixed = plan('cli-build-outputs', 'paired-test-io', 'main-parameters')
+            self.assertIn('<scratch>/bootstrap/target/bin/kova', mixed['probes'].argv)
+            self.assertIn('kova-threads', mixed['build'].argv)
+            self.assertNotIn('/bin/zig', mixed['probes'].argv)
+            self.assertNotIn('zig', [call.args[0] for call in which.call_args_list])
+            for name in ('c-library-linkers', 'cpu-parallelism'):
+                consumer = plan(name)
+                self.assertNotIn('build', consumer)
+                self.assertIn('/bin/zig', consumer['probes'].argv)
+            both = plan('static-heap')  # Also matches static-heap-kept.
+            self.assertIn('/bin/zig', both['probes'].argv)
+            self.assertIn('kova-threads', both['build'].argv)
+
     def test_darwin_probes_and_mixed_cases_need_no_zig(self):
         diff = Diff(('tests/probes/cli-build-outputs/probe.sh', 'tests/probes/static-macho-zero-fill/probe.sh'))
         with patch.object(t.shutil, 'which', return_value=None):
@@ -1889,6 +1913,25 @@ class FastSelection(FastCheckout):
             self.assertIn('not run: cases example: no Mac', out)
             self.assertIn(str(self.dev), self.commands['cases'])
             self.assertNotIn('build', self.commands)
+
+    def test_only_selected_siblings_reach_the_probe_install(self):
+        self.write('tests/probes/cli-build-outputs/probe.sh', 'true\n')
+        self.write('zig-out/bin/kova-threads', 'stale')
+        siblings = []
+
+        def command(argv, **kwargs):
+            if 'tests/probes/run.py' in argv:
+                self.assertIn(str(self.target), argv)
+                siblings.append({p.name for p in self.target.parent.iterdir() if p.is_symlink()})
+            return self.command(argv, **kwargs)
+
+        with (patch.object(t.native_assets, 'darwin', return_value=()),
+              patch.object(t.verify_switch.build_darwin, 'install', side_effect=lambda root, dest: dest.mkdir()),
+              patch.object(t.Commands, 'call', side_effect=command)):
+            self.fast('--only', 'probes')
+            self.write('tests/probes/paired/probe.sh', '# requires: kova-threads\ntrue\n')
+            self.fast('--only', 'probes')
+        self.assertEqual(siblings, [set(), {'kova-threads'}])
 
     def test_target_case_rejects_mixed_runtime_ids(self):
         self.write('tests/cases/programs/example/tests.txt', 'build --target=macos-arm64\n')

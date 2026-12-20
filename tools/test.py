@@ -417,7 +417,7 @@ import seed_build  # noqa: E402
 import batch  # noqa: E402
 import shared_build  # noqa: E402
 from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGETS,  # noqa: E402
-                          RUNNER as target_runner, check as target_check, host_target, missing_cross_c_tools,
+                          RUNNER as target_runner, check as target_check, host_target, load_probe_runner, missing_cross_c_tools,
                           main_checkout, read_ratchet, recordable, sample as target_sample, CHECK_SAMPLE_PER_SUBJECT,
                           TARGET_SAMPLE_PER_SUBJECT)
 from process_group import signal_group  # noqa: E402
@@ -909,8 +909,12 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if dev and no_darwin and cross_probes:
         notes.append(f'not run: probes {", ".join(sorted(cross_probes))}: {no_darwin}')
         probes = sorted(set(probes) - cross_probes)
-    # The two cross-link probes use the development compiler alone.
-    probe_fixture = dev and bool(set(probes) - cross_probes)
+    probe_tools = set()
+    if dev and probes:
+        runner = load_probe_runner()
+        expanded = runner.discover(ROOT / 'tests/probes', ','.join(probes), tier='full')
+        probe_tools = runner.required_tools(expanded, runner.platform_skips(expanded))
+    probe_fixture = 'kova-threads' in probe_tools
     cross_cases = set()
     case_count = len(scoped_paths) * len(supplemental)
     if dev and ordinary_cases:
@@ -1163,7 +1167,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if probes and dev:
         add('probes', 'probes: ' + ', '.join(probes),
             [*heavy, sys.executable, '-B', 'tests/probes/run.py', probe_compiler,
-             *([shutil.which('zig') or 'zig'] if probe_fixture else []),
+             *([shutil.which('zig') or 'zig'] if 'zig' in probe_tools else []),
              '--filter=' + ','.join(probes), '--tier=full'])
     elif probes and X86_LINUX:
         add('probes', 'probes: ' + ', '.join(probes),
@@ -1582,14 +1586,18 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
             # executable a second path for the complete target and probe install.
             target_binary.parent.mkdir(parents=True)
             target_binary.hardlink_to(binary)
-            batch.link_reference_tools(target_binary, ROOT / 'zig-out')
             target_env = verify_switch.cross_install(ROOT, out / 'reference', out / 'target', darwin)
             target_digest = verify_switch.assets(target_binary)
             notes.append(f'target runtime={target_env["KOVA_SELFHOST_RUNTIME_ID"]} assets={target_digest}')
         if worktree_tree(scratch)[0] != source:
             raise ValueError('source changed during compiler bootstrap')
-        if any(step.name == 'build' for step in steps):
-            batch.link_reference_tools(binary, ROOT / 'zig-out')
+        # Don't expose stale fixtures from another selection in either install.
+        build = next((step.argv for step in steps if step.name == 'build'), ())
+        for tool in ('cases-runner', 'c-table-fixture', 'kova-threads'):
+            if tool in build:
+                name = 'cases' if tool == 'cases-runner' else tool
+                for compiler in ([binary, target_binary] if cross else [binary]):
+                    compiler.with_name(name).symlink_to(ROOT / 'zig-out/bin' / name)
         for step in steps:
             if step.name in NATIVE_STEPS or step.name == 'command-ratchet':
                 step.env = (step.env or {}) | (target_env if step in cross else env)

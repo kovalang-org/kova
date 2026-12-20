@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# requires: kova-threads
 # needs: clang
 # The blocked wrapper returns only after a sibling fails and another sees the
 # cancellation. With one epoll worker this requires the caller to park.

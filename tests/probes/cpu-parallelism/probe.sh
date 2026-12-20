@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# requires: zig
 # needs: taskset python3
 # linux-only: Linux's kernel or C library: `taskset` and CPU affinity
 # c-check: library.c -DKOVA_LIBRARY=1

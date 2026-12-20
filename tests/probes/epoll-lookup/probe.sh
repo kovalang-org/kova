@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# requires (dev-threaded release-threaded wire-threaded): kova-threads
 # needs: clang python3 loopback
 # linux-only: Linux's epoll I/O backend and its fixtures (`sys/epoll.h`, `/proc`, GNU ld's `--wrap`)
 # c-check: races.c

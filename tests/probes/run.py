@@ -4,7 +4,7 @@
 import argparse
 from collections import Counter, deque
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import os
 import platform
 from pathlib import Path
@@ -30,6 +30,7 @@ class Probe:
     variant: str = ''
     fast: bool = True
     only: tuple = ()  # (kind, why) of each `# linux-only` or `# x86-64-only` line that covers it; (): runs anywhere
+    tools: tuple = ()  # mandatory inputs, unlike skippable # needs
     out_of_line: tuple = ()  # `# out-of-line:` names: functions no call splices (KOVA_INTERNAL_OUT_OF_LINE)
 
     @property
@@ -45,7 +46,7 @@ class Probe:
         variants = []
         tier = None
         fast = []
-        only = []  # (kind, its variants or None for every one, why)
+        scoped = []  # (kind, its variants or None for every one, value)
         out_of_line = []
         with script.open() as source:
             for line in source:
@@ -62,10 +63,10 @@ class Probe:
                     fast.extend(line.split(':', 1)[1].split())
                 elif line.startswith('# out-of-line:'):
                     out_of_line.extend(line.split(':', 1)[1].split())
-                elif found := ONLY_LINE.fullmatch(line):
+                elif found := SCOPED_LINE.fullmatch(line):
                     named = found['variants']
-                    only.append((found['kind'], None if named is None else named.split(), found['why'].strip()))
-                elif line.startswith(tuple(f'# {kind}' for kind in ONLY)):
+                    scoped.append((found['kind'], None if named is None else named.split(), found['why'].strip()))
+                elif line.startswith(tuple(f'# {kind}' for kind in SCOPED)):
                     raise ValueError(f'{script.parent.name}: `{line}` is no `# KIND: why` or '
                                      '`# KIND (variant...): why` line')
                 elif line == '# serial':
@@ -77,7 +78,11 @@ class Probe:
             raise ValueError(f'{name}: unknown tier {tier!r}; only `# tier: full` is known')
         if unknown := [v for v in fast if v not in variants]:
             raise ValueError(f'{name}: `# fast:` names no variant {" ".join(unknown)}')
-        for kind, named, why in only:
+        for kind, named, why in scoped:
+            if kind == 'requires':
+                for tool in why.split():
+                    if tool not in ('zig', 'kova-threads', 'linux:zig', 'linux:kova-threads'):
+                        raise ValueError(f'{name}: unknown required tool {tool!r}')
             if not why:
                 raise ValueError(f'{name}: `# {kind}` says no why')
             if named == []:
@@ -86,25 +91,24 @@ class Probe:
                 raise ValueError(f'{name}: `# {kind} (…)` names no variant {" ".join(unknown)}')
 
         def covering(variant):
-            found = tuple((kind, why) for kind, named, why in only if named is None or variant in named)
+            found = [(kind, value) for kind, named, value in scoped if named is None or variant in named]
             kinds = [kind for kind, _ in found]
             if twice := next((kind for kind in kinds if kinds.count(kind) > 1), None):
                 raise ValueError(f'{name}: more than one `# {twice}` line covers {variant or "the probe"}')
-            return found
+            only = tuple((kind, value) for kind, value in found if kind in ONLY)
+            tools = tuple(tool for kind, value in found if kind == 'requires' for tool in value.split())
+            return cls(script, tuple(needs), serial, opt_in, variant=variant, only=only, tools=tools,
+                       fast=tier is None and (not fast or variant in fast), out_of_line=tuple(out_of_line))
 
-        probe = cls(script, tuple(needs), serial, opt_in, fast=tier is None, only=covering(''),
-                    out_of_line=tuple(out_of_line))
-        if not variants:
-            return [probe]
-        return [replace(probe, variant=v, fast=probe.fast and (not fast or v in fast), only=covering(v))
-                for v in variants]
+        return [covering(v) for v in variants or ['']]
 
 
 # What a probe needs of the machine it runs on, by its header: `# KIND: why` (every variant) or
 # `# KIND (variant…): why` (those). Each kind: how a skip elsewhere starts, and whether this machine has it.
 ONLY = {'linux-only': ('Linux only', lambda: sys.platform == 'linux'),
         'x86-64-only': ('x86-64 only', lambda: platform.machine() in ('x86_64', 'AMD64'))}
-ONLY_LINE = re.compile(rf'# (?P<kind>{"|".join(ONLY)})(?: \((?P<variants>[^)]*)\))?:(?P<why>.*)')
+SCOPED = (*ONLY, 'requires')
+SCOPED_LINE = re.compile(rf'# (?P<kind>{"|".join(SCOPED)})(?: \((?P<variants>[^)]*)\))?:(?P<why>.*)')
 
 
 def platform_skips(probes):
@@ -112,6 +116,11 @@ def platform_skips(probes):
     system but Linux, and those an `# x86-64-only` line covers on any machine but x86-64."""
     skips = {p: '; '.join(f'{ONLY[kind][0]}: {why}' for kind, why in p.only if not ONLY[kind][1]()) for p in probes}
     return {p: why for p, why in skips.items() if why}
+
+
+def required_tools(probes, skipped):
+    return {tool.removeprefix('linux:') for p in probes if p not in skipped for tool in p.tools
+            if sys.platform == 'linux' or not tool.startswith('linux:')}
 
 
 def discover(root, filter_value, *, listing=False, static_only=False, tier='full'):
@@ -304,6 +313,11 @@ def main():
         return 0
     if args.kova is None:
         parser.error('kova is required unless listing')
+    kova = args.kova.resolve(strict=True)
+    for name in sorted(required_tools(probes, skipped)):
+        path = args.zig if name == 'zig' else kova.with_name(name)
+        if not path or not path.is_file() or not os.access(path, os.X_OK):
+            parser.error(f'selected probes require executable {name}: {path or "not supplied"}')
     no_core_dumps()
     stop = 0
 
@@ -321,7 +335,7 @@ def main():
     else:
         try:
             with tempfile.TemporaryDirectory(prefix='kova-native-probes.', dir='/var/tmp') as scratch:
-                results = run(probes, args.jobs, args.kova.resolve(strict=True),
+                results = run(probes, args.jobs, kova,
                               args.zig.resolve(strict=True) if args.zig else '',
                               # Resolved: macOS's /var/tmp is a link to /private/var/tmp, which kova names.
                               Path(scratch).resolve(), print_result, lambda: stop, skipped)

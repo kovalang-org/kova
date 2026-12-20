@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# requires: kova-threads
 # needs:
 # The case also covers hosted runs and the written-static lane. Pin
 # strict written startup here, where a successful hosted run is not enough.

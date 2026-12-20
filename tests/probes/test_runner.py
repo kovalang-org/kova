@@ -1,7 +1,7 @@
 """Runner tests without invoking a compiler."""
 
 from collections import deque
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import os
 from pathlib import Path
@@ -51,6 +51,29 @@ class RunnerTests(unittest.TestCase):
         with patch.dict(os.environ, {'CC': 'clang -g'}), patch.object(run.shutil, 'which', tools.__contains__):
             self.assertIsNone(run.missing_tool(('cc:cc', 'ar|llvm-ar')))
             self.assertEqual(run.missing_tool(('readelf',)), 'readelf')
+
+    def test_mandatory_inputs_and_consumer_failures(self):
+        kova = self.root / 'kova'
+        kova.touch()
+        plain = self.probe('plain', '[[ -z "$2" && "$3" == "$PWD" ]] || exit 8\n')
+        consumer = self.probe('consumer', '# requires: zig\nexec "$2"\n')
+        threaded = self.probe('threaded', '# requires: kova-threads\n')
+
+        def invoke(probe, *args):
+            argv = ['run.py', str(kova), *args, '--timings', str(self.root / 'times')]
+            with (patch.object(sys, 'argv', argv), patch.object(run, 'discover', return_value=[probe]),
+                  patch.object(run, 'no_core_dumps'), patch.object(run, 'print_result'), redirect_stdout(io.StringIO())):
+                return run.main()
+
+        for probe, name in ((consumer, 'zig'), (threaded, 'kova-threads')):
+            with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as result:
+                invoke(probe)
+            self.assertEqual(result.exception.code, 2)
+            self.assertIn(f'require executable {name}', err.getvalue())
+        self.assertEqual(invoke(plain), 0)
+        self.assertIn('plain\tpassed', (self.root / 'times').read_text())
+        self.assertEqual(invoke(consumer, shutil.which('false')), 1)
+        self.assertIn('consumer\tfailed', (self.root / 'times').read_text())
 
     def test_parallel_with_serial_barrier_and_ordered_results(self):
         probes = [self.probe(name, header) for name, header in (
@@ -350,6 +373,21 @@ class DiscoveryTests(unittest.TestCase):
 
 
 class InventoryTests(unittest.TestCase):
+    def test_tools_follow_variants_tier_and_platform(self):
+        def tools(prefix, tier='full'):
+            probes = run.discover(Path(__file__).resolve().parent, prefix, tier=tier)
+            return run.required_tools(probes, run.platform_skips(probes))
+
+        with patch.object(sys, 'platform', 'linux'):
+            self.assertEqual(tools('epoll-lookup-dev-threaded'), {'kova-threads'})
+            self.assertEqual(tools('epoll-lookup-races-threaded'), set())
+            self.assertEqual(tools('epoll-lookup', 'fast'), set())
+            self.assertEqual(tools('epoll-lookup'), {'kova-threads'})
+            self.assertEqual(tools('overaligned'), {'zig', 'kova-threads'})
+        with patch.object(sys, 'platform', 'darwin'):
+            self.assertEqual(tools('epoll-lookup,static-io,heap-pages'), set())
+            self.assertEqual(tools('overaligned'), {'kova-threads'})
+
     def test_gate_epoll_configurations(self):
         root = Path(__file__).resolve().parent
         default = run.discover(root, None)

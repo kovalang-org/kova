@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# requires: linux:zig kova-threads
 # needs: clang diff
 set -euo pipefail
 kova=$1 zig=$2 scratch=$3/overaligned

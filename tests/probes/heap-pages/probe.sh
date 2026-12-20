@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# requires: linux:zig
 # needs:
 # The checking heap sizes guarded mappings by the system's page: over-aligned blocks give their
 # alignment slack back, and a fault anywhere in a freed block's first page names the block. On

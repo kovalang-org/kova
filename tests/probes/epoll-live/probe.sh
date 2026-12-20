@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# requires (threaded): kova-threads
 # needs: awk python3 taskset loopback
 # linux-only: Linux's epoll I/O backend and its fixtures (`sys/epoll.h`, `/proc`, GNU ld's `--wrap`)
 # variants: threaded normal error trace-build
