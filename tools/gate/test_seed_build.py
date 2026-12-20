@@ -41,6 +41,7 @@ class NativeBuild(unittest.TestCase):
         (self.root / 'ld').symlink_to('/bin/sh')
         self.enterContext(patch.dict(os.environ, KOVA_SELFHOST_CHECKER='', KOVA_TOOL_LINKER_DIR=str(self.root)))
         self.drivers = []
+        self.product = 'A'
         self.deterministic = True
 
     def run_command(self, cwd, *args, **options):
@@ -58,7 +59,8 @@ class NativeBuild(unittest.TestCase):
             self.assertIn(f'CC=cc -L{self.root}/vendor/cread/linux-x86_64 -L{self.root / seed.STASH}', args)
             self.assertFalse(any(str(a).startswith('LIBRARY_PATH=') for a in args))
             binary = Path(args[-2].removeprefix('--out-dir=')) / 'kova'
-            binary.write_text({'builder': 'A', 'A': 'B', 'B': 'B' if self.deterministic else 'C'}[driver.read_text()])
+            products = {'builder': self.product, 'A': 'B', 'B': 'B' if self.deterministic else 'C'}
+            binary.write_text(products[driver.read_text()])
 
     def request(self, name, mode='fast'):
         return verify_switch.bootstrap(self.root, self.root / name, 'source', mode=mode)
@@ -111,6 +113,34 @@ class NativeBuild(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'changed seed file'):
             self.request('bad')
         self.assertEqual(self.drivers, ['builder'])
+
+    def test_stale_compiler_even_with_its_own_checksum(self):
+        self.request('original')
+        entry, = self.store.glob('*/kova')
+        self.input.write_text('changed')
+        self.product = 'different compiler'
+        self.request('edited')
+        other, = set(self.store.glob('*/kova')) - {entry}
+        entry.replace(other)
+        entry.with_name('sha256').replace(other.with_name('sha256'))
+        with self.assertRaisesRegex(ValueError, 'stored compiler digest mismatch'):
+            self.request('stale')
+
+    def test_non_executable_compiler(self):
+        self.request('original')
+        binary, = self.store.glob('*/kova')
+        binary.chmod(0o444)
+        with self.assertRaisesRegex(ValueError, 'stored compiler mode'):
+            self.request('bad-mode')
+
+    def test_corrupt_compiler(self):
+        self.request('original')
+        binary, = self.store.glob('*/kova')
+        binary.chmod(0o755)
+        binary.write_text('corrupt')
+        binary.chmod(0o555)
+        with self.assertRaisesRegex(ValueError, 'stored compiler digest mismatch'):
+            self.request('corrupt')
 
     def test_no_publication_after_input_change_or_interruption(self):
         run = self.run_command

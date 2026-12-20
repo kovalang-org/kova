@@ -3,6 +3,7 @@ import fcntl
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 import time
 
@@ -62,6 +63,11 @@ def inputs(root, builder):
                 recipe=[baseline.file_digest(path) for path in recipe])
 
 
+def compiler_digest(key, binary):
+    # A compiler and its checksum from another build must not validate under this key.
+    return baseline.digest([key, seed.digest(binary)])
+
+
 def candidate(root, out, build, deps):
     start = time.monotonic()
     builder = location()
@@ -81,9 +87,12 @@ def candidate(root, out, build, deps):
         with shared_build.flock(STORE / '.lock', fcntl.LOCK_SH, wait='waiting for compiler store'):
             hit = baseline.stored(entry, metadata)
             if hit:
+                stored = entry / 'kova'
+                seed.require(stored.lstat().st_mode == (stat.S_IFREG | 0o555), 'invalid stored compiler mode')
                 binary.parent.mkdir(parents=True)
-                shared_build.clone(entry / 'kova', binary)
-                seed.require(seed.digest(binary) == (entry / 'sha256').read_text(), 'stored compiler digest mismatch')
+                shared_build.clone(stored, binary)
+                seed.require(compiler_digest(key, binary) == (entry / 'sha256').read_text(),
+                             'stored compiler digest mismatch')
                 os.utime(entry)
         if not hit:
             build(Path(env['KOVA']), 'dev', env)
@@ -95,7 +104,7 @@ def candidate(root, out, build, deps):
             stage.mkdir()
             shared_build.clone(binary, stage / 'kova')
             (stage / 'kova').chmod(0o555)
-            (stage / 'sha256').write_text(seed.digest(binary))
+            (stage / 'sha256').write_text(compiler_digest(key, binary))
             with shared_build.flock(STORE / '.lock', fcntl.LOCK_SH, wait='waiting for compiler store'):
                 baseline.publish(stage, entry, metadata)
     shared_build.prune(STORE, key)
