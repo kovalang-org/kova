@@ -1,0 +1,171 @@
+//! Compile private std definitions in the ordinary development pipeline.
+import std
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::core
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::std_assets
+import kova_selfhost::store
+import kova_selfhost::target
+
+// A normal build may fall back to source. An install must prove that both
+// generated files work with the reader before it can cache them.
+fn verify_std_packs(args: []String, io: std::Io) u8 {
+    let build: ?store::Key = bootstrap_runtime_digest(io)
+    let files: ?checker::StdFiles = cli_std_files(io)
+    if args.len() != 1 || build == null || files == null || files.slots == null {
+        return probe_output("expected a runtime directory, build identity and std sources\n", 1, io)
+    }
+    for form in std_assets::PACK_FORMS {
+        let path: String = "${args[0]}/${form.file()}"
+        let stamp: store::Key = std_assets::pack_stamp(build, host::running_target(), form)
+        let pack: ?std_assets::Pack = std_assets::Pack.open(path, stamp, files.slots, io)
+        if pack == null || !pack.valid_contents() {
+            return probe_output("invalid generated std pack `${path}`\n", 1, io)
+        }
+    }
+    return 0
+}
+
+fn write_std_pack(args: []String, io: std::Io) u8 {
+    if args.len() != 2 || (args[0] != "hosted" && args[0] != "written") {
+        return probe_output("expected --internal-std-pack hosted|written OUTPUT\n", 2, io)
+    }
+    let form: std_assets::PackForm
+    if args[0] == "hosted" {
+        form = std_assets::PackForm.Hosted
+    } else {
+        form = std_assets::PackForm.Written
+    }
+    let machine: target::Target = host::running_target()
+    let build: ?store::Key = bootstrap_runtime_digest(io)
+    if build == null || machine != target::LINUX_X86_64 {
+        return probe_output("expected a Linux x86-64 runtime build identity\n", 1, io)
+    }
+    var reports = diag::DiagnosticList{ .. }
+    let source: StdProduction!std::IoError = StdProduction.prepare_library(
+        StdProduct.Pack,
+        null,
+        machine,
+        [],
+        mut reports,
+        io,
+    )
+    if source.error != null {
+        return probe_output("could not prepare std sources\n", 1, io)
+    }
+    if source.gap != null {
+        return probe_output("could not check std: ${source.gap.reason}\n", 1, io)
+    }
+    if source.arena == null || source.slots == null || source.hashes == null {
+        var out = "could not prepare std pack\n"
+        diag::render(mut out, mut reports.items, [])
+        return probe_output(out, 1, io)
+    }
+    var settings: NativeSettings!core::ParseError = cold_native_settings(machine, false, true, io)
+    if settings.error != null {
+        return probe_output("could not configure development code generation\n", 1, io)
+    }
+    settings.plan.building_pack = form
+    var w = NativePipeline.new()
+    let probe: NativeProbe!NativeFault = w->probe_command(
+        source.arena,
+        settings,
+        null,
+        source.tables,
+        false,
+    )
+    if w.report_gap(source.arena, machine, io) {
+        return 1
+    }
+    if probe.error != null {
+        return probe_output("could not compile std pack: ${probe.error}\n", 1, io)
+    }
+    if probe.holes.len() != 0 {
+        return probe_output(
+            "missing std definition ${probe.holes[0].key}: ${probe.holes[0].fault}\n",
+            1,
+            io,
+        )
+    }
+    let jobs: ?List<std_assets::PackJob> = pack_jobs(source.arena, w.plan)
+    if jobs == null {
+        return probe_output("invalid std function signature\n", 1, io)
+    }
+    let stamp: store::Key = std_assets::pack_stamp(build, machine, form)
+    let bytes: List<u8>!image::WireError = std_assets::encode_pack(
+        stamp,
+        source.slots,
+        source.hashes,
+        jobs,
+        probe.emitted,
+    )
+    if bytes.error != null {
+        return probe_output("could not encode std pack: ${bytes.error}\n", 1, io)
+    }
+    let result: !std::IoError = publish_std_asset(args[1], bytes, io)
+    if result.error != null {
+        return probe_output("could not install std pack at `${args[1]}`\n", 1, io)
+    }
+    return 0
+}
+
+fn pack_jobs(m: checked::Module, plan: core::Plan) ?List<std_assets::PackJob> {
+    var jobs = List<std_assets::PackJob>.new()
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    if m.image == null {
+        return null
+    }
+    let h: ?checked::Hashing = m.image.hashing
+    for job in plan.entry_rows() {
+        let f: checked::Function = planned_function(plan, m, job.function)
+        if f.identity == null {
+            return null
+        }
+        let name: []u8 = m.text(f.name)
+        let os: bool = f.runtime == checked::Runtime.Os
+        let flags = std_assets::PackFlags{
+            own_file: os && name == "process_executable".bytes(),
+            seed: h != null && (job.function == h.seed || job.function == h.bytes),
+            simulated: os && name == "sim_new".bytes(),
+            threaded: f.c_call_mark == checked::CallMark.ThreadBound,
+            ..
+        }
+        var modes = List<u8>.new()
+        let at: ?checked::FactsId = m.bodies.body(f.body).facts
+        if at != null {
+            let facts: checked::Facts = rows.facts(at)
+            let sig: checked::Signature = rows.template(facts.template).signature
+            modes->push(checked::tag_of(checked::MODES[0..], sig.result.mode))
+            for k in 0..<f.params {
+                let row: ?checked::ValueRow = rows.value(
+                    facts,
+                    checked::OccId{ index: sig.formals.start + k + 1 },
+                )
+                if row == null {
+                    return null
+                }
+                modes->push(checked::tag_of(checked::MODES[0..], row.mode))
+            }
+        }
+        let id: []u8 = m.text(f.identity)
+        let blocking: ?String = job.blocking_name(id)
+        let scope: String
+        if blocking != null {
+            scope = core::BLOCKING_SCOPE
+        } else {
+            scope = "kova"
+        }
+        jobs->push(
+            std_assets::PackJob{
+                scope: own scope,
+                spelling: own blocking ?? String.over(id).clone(),
+                flags: flags,
+                modes: own modes,
+            },
+        )
+    }
+    return jobs
+}

@@ -21,10 +21,12 @@ import std
 import kova_selfhost::abi
 import kova_selfhost::c_table
 import kova_selfhost::checked
+import kova_selfhost::std_assets
 import kova_selfhost::work
 
 // What planning reads of the build: its tier and optimiser policy.
 pub struct PlanSettings {
+    pub building_pack: ?std_assets::PackForm = null,
     pub release: bool = false,
     // Development builds keep named trace frames.
     pub trace: bool = false,
@@ -456,6 +458,37 @@ fn (p: mut Plan)->begin_scan(m: checked::Module, settings: PlanSettings) checked
         p.closures.thunks->add(NamedTarget{ function: thunk.func, source: thunk.type.word() })
     }
     return image
+}
+
+// The pack exports private definitions, without an executable entry point.
+pub fn (p: mut Plan)->scan_pack(
+    m: checked::Module,
+    settings: PlanSettings,
+    tables: []c_table::Table,
+) !PlanFault {
+    let image: checked::Image = try p->begin_scan(m, settings)
+    for i, f in m.function_rows() {
+        if f.reached && !f.generic && !f.dispatch {
+            p->request(u32(i))
+        }
+    }
+    for i in 0..<image.tables.count {
+        try p->witness_table(m, i)
+    }
+    for r in m.pack_recipes {
+        match r.op {
+            checked::PackOp.Drop => try p->require_drop(m, r.ty)
+            checked::PackOp.Clone => try p->clone_plan(m, r.ty.source)
+            checked::PackOp.Equal => try p->key_plan(m, KeyOp.Equal, r.ty.source)
+            checked::PackOp.Hash => try p->key_plan(m, KeyOp.Hash, r.ty.source)
+            checked::PackOp.Literal => try p->require_display(m, r.ty, true)
+            checked::PackOp.Text => try p->require_display(m, r.ty, false)
+        }
+    }
+    try p->c_declarations(m, tables)
+    try p->discover(m)
+    try p->check_c_entries(m)
+    p->plan_visits()
 }
 
 // zig: core/plan.zig:scanLibrary

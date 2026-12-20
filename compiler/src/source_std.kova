@@ -18,6 +18,7 @@ import kova_selfhost::lexer
 import kova_selfhost::package
 import kova_selfhost::parser
 import kova_selfhost::seam
+import kova_selfhost::std_assets
 import kova_selfhost::target
 
 // zig: checker/std_prefix_rows.zig:ownLines
@@ -100,7 +101,7 @@ fn make_std_index(
 }
 
 struct StdProducer {
-    write_prefix: bool = false,
+    product: StdProduct = StdProduct.Live,
     root: String,
     files: checker::StdFiles,
     texts: List<String>,
@@ -191,7 +192,16 @@ fn (s: mut StdProducer)->unit(
     return checker::Unit{ src: own src, file: own file, header: header, .. }
 }
 
+enum StdProduct implements std::Equality {
+    Live,
+    Prefix,
+    Pack,
+}
+
 struct StdProduction {
+    slots: ?std_assets::HeaderSlots = null,
+    hashes: ?List<?[16]u8> = null,
+    tables: List<c_table::Table> = List<c_table::Table>.new(),
     arena: ?checked::Module = null,
     prefix: ?checker::Prefix = null,
     gap: ?checker::CheckGap = null,
@@ -217,7 +227,7 @@ fn (s: mut StdProducer)->check_std_units(
 ) StdProduction!std::IoError {
     let producing: bool = purpose == checker::Purpose.Fast
     var request = checker::Request{
-        write_prefix: s.write_prefix,
+        write_prefix: s.product == StdProduct.Prefix,
         build_for: s.build_for,
         purpose: purpose,
         require_std: true,
@@ -233,6 +243,11 @@ fn (s: mut StdProducer)->check_std_units(
     }
     var inventory = checker::CheckInventory{ .. }
     var image = checker::PackageImage.new(producing, false)
+    if s.product == StdProduct.Pack {
+        // The install runs at the source root and stamps this profile along
+        // with the checked files. A stale identity is a miss, not an input body.
+        image.pack_hints = try package::read_file("src/std_demand.txt", io)
+    }
     var templates = PrefixTemplates{ .. }
     var observer = seam::CheckedDump.disabled()
     let headers: List<?checker::ForeignHeader> = mem::replace(
@@ -258,8 +273,25 @@ fn (s: mut StdProducer)->check_std_units(
     if gap.error != null {
         return std::IoError.Other
     }
+    if s.product == StdProduct.Pack {
+        if gap != null || checker::has_error(diags.items) {
+            return StdProduction{ gap: own gap, .. }
+        }
+        let hashes: ?List<?[16]u8> = mem::replace(mut image.pack_headers, null)
+        let tables: List<c_table::Table> = mem::replace(
+            mut image.c_tables,
+            List<c_table::Table>.new(),
+        )
+        return StdProduction{
+            slots: s.files.slots.clone(),
+            hashes: own hashes,
+            tables: own tables,
+            arena: (own image).finish(),
+            ..
+        }
+    }
     let frozen: ?checker::Prefix = mem::replace(mut image.library, null)
-    return StdProduction{ arena: own image.module, prefix: own frozen, gap: own gap }
+    return StdProduction{ arena: own image.module, prefix: own frozen, gap: own gap, .. }
 }
 
 // zig: driver/std_units.zig:produce
@@ -295,15 +327,20 @@ fn (s: mut StdProducer)->produce(
         }
     }
     let result: StdProduction = try s->prepare_std(mut units, mut diags, io)
-    if result.gap == null && result.prefix == null && !checker::has_error(diags.items) {
+    if (
+        s.product != StdProduct.Pack
+        && result.gap == null
+        && result.prefix == null
+        && !checker::has_error(diags.items)
+    ) {
         return std::IoError.Other
     }
     return result
 }
 
 // zig: driver/std_units.zig:prepare
-fn prepare_library(
-    write_prefix: bool,
+fn StdProduction.prepare_library(
+    product: StdProduct,
     override: ?List<String>,
     build_for: target::Target,
     internals: []String,
@@ -324,7 +361,7 @@ fn prepare_library(
         }
     }
     var producer = StdProducer{
-        write_prefix: write_prefix,
+        product: product,
         root: own root,
         files: own files,
         texts: own texts,

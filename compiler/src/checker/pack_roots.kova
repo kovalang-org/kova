@@ -1,0 +1,216 @@
+//! A development pack also includes hot specializations and value recipes.
+//! The profile names them by link identity, never by checker slot. Stale
+//! hints are harmless: a cache miss compiles the body in the caller.
+import kova_selfhost::checked
+
+struct PackHint {
+    text: String,
+    at: usize = 0,
+}
+
+fn (h: mut PackHint)->eat(prefix: String) bool {
+    if !h.text[h.at..].starts_with(prefix) {
+        return false
+    }
+    h.at += prefix.len()
+    return true
+}
+
+fn (h: mut PackHint)->count() usize!RowError {
+    let n: ?usize = h.text[h.at..].index_of(":")
+    if n == null {
+        return RowError.Malformed
+    }
+    let value: ?usize = usize.parse(h.text[h.at..<(h.at + n)])
+    if value == null {
+        return RowError.Malformed
+    }
+    h.at += n + 1
+    return value
+}
+
+fn (h: mut PackHint)->part() String!RowError {
+    let size: usize = try h->count()
+    if size > h.text.len() - h.at {
+        return RowError.Malformed
+    }
+    h.at += size
+    return h.text[(h.at - size)..<h.at].clone()
+}
+
+fn (h: mut PackHint)->arguments(
+    types: mut TypeStore,
+    names: Map<String, u32>,
+) List<checked::Type>!RowError {
+    let count: usize = try h->count()
+    var args = List<checked::Type>.new()
+    for _ in 0..<count {
+        args->push(try h->read_type(mut types, names))
+    }
+    return args
+}
+
+fn (h: mut PackHint)->read_type(
+    types: mut TypeStore,
+    names: Map<String, u32>,
+) checked::Type!RowError {
+    if h->eat("B") {
+        let name: String = try h->part()
+        if name == "string" {
+            return checked::STRING
+        }
+        let t: ?checked::Type = checked::Type.from_name(name)
+        if t == null {
+            return RowError.Malformed
+        }
+        return t
+    }
+    if h->eat("?") {
+        let item: checked::Type = try h->read_type(mut types, names)
+        if item.depth() == checked::MAX_DEPTH {
+            return RowError.Malformed
+        }
+        return item.optional()
+    }
+    if h->eat("!") {
+        let value: checked::Type = try h->read_type(mut types, names)
+        let err: checked::Type = try h->read_type(mut types, names)
+        if value.base().is_union() || err.named_index() == null {
+            return RowError.Malformed
+        }
+        return value.error_union(err)
+    }
+    if h->eat("*") {
+        let t: checked::Type = try h->read_type(mut types, names)
+        return types->pointer(t)
+    }
+    if h->eat("A") {
+        let n: usize = try h->count()
+        let t: checked::Type = try h->read_type(mut types, names)
+        return types->array(u64(n), t)
+    }
+    if h->eat("NS") {
+        let module: String = try h->part()
+        let name: String = try h->part()
+        let slot: ?u32 = names.get("${module}::${name}")
+        let args: List<checked::Type> = try h->arguments(mut types, names)
+        if slot == null || types.row(slot).args.len() != args.len() {
+            return RowError.Malformed
+        }
+        let t: checked::Type = types->instance(slot, args)
+        if t == checked::ERR {
+            return RowError.Malformed
+        }
+        return t
+    }
+    // Recipe names wrap the identity of each named type in a length.
+    var inner = PackHint{ text: try h->part(), .. }
+    let t: checked::Type = try inner->read_type(mut types, names)
+    if inner.at != inner.text.len() {
+        return RowError.Malformed
+    }
+    return t
+}
+
+fn (h: mut PackHint)->resolve(
+    image: mut PackageImage,
+    w: mut WitnessReplay,
+    types: mut TypeStore,
+    names: Map<String, u32>,
+    functions: Map<String, u32>,
+) !RowError {
+    if h->eat("kova|I") {
+        let slot: ?u32 = functions.get(try h->part())
+        if slot == null {
+            return
+        }
+        let args: List<checked::Type> = try h->arguments(mut types, names)
+        if h.at == h.text.len() && image.sigs[usize(slot)].type_params.len() == args.len() {
+            let run: checked::Range = w->save_arguments(args)
+            w->admit_call(image.sigs, slot, run, true)
+        }
+        return
+    }
+    if h->eat("core witness|w") {
+        let iface: ?u32 = (try h->read_type(mut types, names)).named_index()
+        let impl: checked::Type = try h->read_type(mut types, names)
+        if h.at == h.text.len() && iface != null && types.row(iface).iface != null {
+            w->table_for(types, image.sigs, iface, impl, true)
+        }
+        return
+    }
+    let op: checked::PackOp
+    if h->eat("core clone|t") {
+        op = checked::PackOp.Clone
+    } else if h->eat("core cleanup|drop.") {
+        op = checked::PackOp.Drop
+    } else if h->eat("core display|literal.") {
+        op = checked::PackOp.Literal
+    } else if h->eat("core display|text.") {
+        op = checked::PackOp.Text
+    } else if h->eat("core key|equal.") {
+        op = checked::PackOp.Equal
+    } else if h->eat("core key|hash.") {
+        op = checked::PackOp.Hash
+    } else {
+        return
+    }
+    let mode: checked::Mode
+    if h->eat("item_run.") {
+        mode = checked::Mode.ItemRun
+    } else if h->eat("read_view.") {
+        mode = checked::Mode.ReadView
+    } else {
+        h->eat("value.")
+        mode = checked::Mode.Value
+    }
+    let t: checked::Type = try h->read_type(mut types, names)
+    if h.at != h.text.len() {
+        return
+    }
+    w->hold_type(t)
+    if op == checked::PackOp.Text || op == checked::PackOp.Literal {
+        w->add_format(t)
+    }
+    if op == checked::PackOp.Hash {
+        w.std_hashes = true
+    }
+    image.module.pack_recipes->push(
+        checked::PackRecipe{ op: op, ty: checked::ValueType{ source: t, mode: mode } },
+    )
+}
+
+fn (image: mut PackageImage)->pack_roots(
+    w: mut WitnessReplay,
+    types: mut TypeStore,
+    units: []Unit,
+) {
+    var names = Map<String, u32>.new()
+    for i in 0..<types.published_len() {
+        let row: TypeRow = types.row(i)
+        let src: SourceRef = row.src
+        if row.decl(i) == i && !row.param && !row.pointer && row.array == null && row.func == null {
+            match src {
+                SourceRef.File => {
+                    let name: String = row.declared_name ?? row.name
+                    names->put("${units[usize(src.index)].src.module}::${name}", i)
+                }
+                _ => {}
+            }
+        }
+    }
+    var functions = Map<String, u32>.new()
+    for i, f in image.functions {
+        if f.generic && f.identity != null {
+            functions->put(String.over(image.module.text(f.identity)).clone(), u32(i))
+        }
+    }
+    let hints: String = image.pack_hints.clone() ?? ""
+    for line in hints.lines() {
+        var h = PackHint{ text: line.clone(), .. }
+        let hint: !RowError = h->resolve(mut image, mut w, mut types, names, functions)
+        if hint.error != null {
+            continue
+        }
+    }
+}

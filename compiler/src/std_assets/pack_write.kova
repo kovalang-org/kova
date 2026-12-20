@@ -1,0 +1,208 @@
+//! Pack records describe functions. Other fragments, including constants,
+//! have no modes but still inherit the requirements of their imports.
+
+import kova_selfhost::image
+import kova_selfhost::store
+
+pub struct PackJob {
+    pub scope: String,
+    pub spelling: String,
+    pub flags: PackFlags,
+    pub modes: List<u8>,
+}
+
+struct PackEntry {
+    name: image::Name,
+    job: ?usize = null,
+    flags: u32 = 0,
+    patch: usize = 0,
+}
+
+fn pack_bytes_field(out: mut List<u8>, bytes: []u8) {
+    out->append(u32.to_little_endian(u32(bytes.len())))
+    out->append(bytes)
+}
+
+// Walk the writer's dense records in discovery order, but resolve each
+// through the reader's hash table. Bodies must cover the remaining bytes
+// exactly, in that same order, and define the names we looked up.
+pub fn (p: Pack).valid_contents() bool {
+    var count: usize = 0
+    for i in 0..<p.slots {
+        if p.slot(i) != 0 {
+            count += 1
+        }
+    }
+    if count == 0 || p.slots != count * 2 + 1 {
+        return false
+    }
+    var at: usize = p.table + p.slots * 4
+    var first: usize = 0
+    var end: usize = 0
+    var rows = image::Image.new()
+    for i in 0..<count {
+        let name: ?[2][2]usize = p.record_name(at)
+        if name == null {
+            return false
+        }
+        let scope: []u8 = view(p.data, name[0])
+        let spelling: []u8 = view(p.data, name[1])
+        let r: ?PackRecord = p.find(scope, spelling, image::spelling_hash(spelling))
+        if r == null || r.modes[0] != name[1][1] + 8 {
+            return false
+        }
+        at = r.modes[1] + 4
+        if i == 0 {
+            first = usize(r.body)
+        } else if usize(r.body) != end {
+            return false
+        }
+        let read: usize!image::WireError = rows->read_fragment(p.data, usize(r.body), true)
+        if read.error != null {
+            return false
+        }
+        end = read
+        let symbols: []image::Symbol = rows.symbols(rows.fragments()[i])
+        if symbols.len() == 0 {
+            return false
+        }
+        let link: image::Linkage = symbols[0].linkage
+        match link {
+            image::Linkage.Global => {
+                let defined: image::Name = link.definition.name
+                if (
+                    defined.scope.view(p.data) != scope || defined.spelling.view(p.data) != spelling
+                ) {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    return at == first && end == p.data.len()
+}
+
+pub fn encode_pack(
+    stamp: store::Key,
+    modules: HeaderSlots,
+    hashes: []?[16]u8,
+    jobs: []PackJob,
+    p: image::Packet<image::Image>,
+) List<u8>!image::WireError {
+    let fragments: []image::Fragment = p.rows.fragments()
+    let dirs: []String = modules.names()
+    if dirs.len() != hashes.len() || dirs.len() > 28 {
+        return image::WireError.BadWire
+    }
+    var index = Map<String, usize>.new()
+    var entries = List<PackEntry>.new()
+    for f in fragments {
+        let symbols: []image::Symbol = p.rows.symbols(f)
+        for sym in symbols {
+            if sym.local_code != null {
+                return image::WireError.BadWire
+            }
+        }
+        if symbols.len() == 0 {
+            return image::WireError.BadWire
+        }
+        let first: image::Linkage = symbols[0].linkage
+        match first {
+            image::Linkage.Global => {
+                let name: image::Name = first.definition.name
+                let id: String = seen_key(p.bytes(name.scope), p.bytes(name.spelling))
+                if index.contains(id) {
+                    return image::WireError.BadWire
+                }
+                index->put(own id, entries.len())
+                entries->push(PackEntry{ name: name, .. })
+            }
+            _ => return image::WireError.BadWire
+        }
+    }
+    for i in 0..<jobs.len() {
+        let at: ?usize = index.get(seen_key(jobs[i].scope, jobs[i].spelling))
+        if at == null || entries[at].job != null {
+            return image::WireError.BadWire
+        }
+        entries[at].job = i
+        entries[at].flags = jobs[i].flags.bits()
+    }
+    // Cycles, including recursive value recipes, share all requirements.
+    var changed: bool = true
+    for changed {
+        changed = false
+        for i in 0..<fragments.len() {
+            let symbols: []image::Symbol = p.rows.symbols(fragments[i])
+            var bits: u32 = entries[i].flags
+            for fix in p.rows.fixups(fragments[i]) {
+                if usize(fix.symbol) >= symbols.len() {
+                    return image::WireError.BadWire
+                }
+                let link: image::Linkage = symbols[usize(fix.symbol)].linkage
+                match link {
+                    image::Linkage.Imported => {
+                        let scope = String.over(p.bytes(link.name.scope))
+                        let to: ?usize = index.get(seen_key(scope, p.bytes(link.name.spelling)))
+                        if to != null {
+                            bits |= entries[to].flags
+                        } else if scope.starts_with(image::STD_C_PREFIX) {
+                            let module: String = scope[image::STD_C_PREFIX.len()..]
+                            for j in 0..<dirs.len() {
+                                if dirs[j] == module {
+                                    bits |= u32(16) << u32(j)
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if bits != entries[i].flags {
+                entries[i].flags = bits
+                changed = true
+            }
+        }
+    }
+    let slots_count: usize = fragments.len() * 2 + 1
+    if slots_count > (MAX_ASSET - modules.header_size()) / 4 {
+        return image::WireError.TooLarge
+    }
+    var out: List<u8> = write_header(stamp, slots_count, hashes, 0)
+    let table: usize = out.len()
+    out->append(List<u8>.filled(4 * slots_count, 0))
+    for i in 0..<entries.len() {
+        let name: image::Name = entries[i].name
+        var slot = usize(name.hash % u64(slots_count))
+        for asset_word(out, table + slot * 4) != 0 {
+            slot = (slot + 1) % slots_count
+        }
+        if out.len() > MAX_ASSET {
+            return image::WireError.TooLarge
+        }
+        patch_word(mut out, table + slot * 4, out.len())
+        pack_bytes_field(mut out, p.bytes(name.scope))
+        pack_bytes_field(mut out, p.bytes(name.spelling))
+        out->append(u32.to_little_endian(entries[i].flags))
+        let job: ?usize = entries[i].job
+        if job != null {
+            pack_bytes_field(mut out, jobs[job].modes)
+        } else {
+            pack_bytes_field(mut out, [])
+        }
+        entries[i].patch = out.len()
+        out->append(u32.to_little_endian(0))
+    }
+    for i in 0..<entries.len() {
+        if out.len() > MAX_ASSET {
+            return image::WireError.TooLarge
+        }
+        patch_word(mut out, entries[i].patch, out.len())
+        out->append(try image::encode_fragment(p, u32(i)))
+    }
+    if out.len() > MAX_ASSET {
+        return image::WireError.TooLarge
+    }
+    patch_word(mut out, STAMP, out.len())
+    return out
+}

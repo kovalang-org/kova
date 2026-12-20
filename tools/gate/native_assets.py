@@ -74,8 +74,9 @@ def install(root, prefix, binary, metadata, seed_env, queue, environment):
         # but neither a checkout path nor inode numbers belong in installed data.
         sources = {name: metadata[name] for name in ('compiler', 'reader', 'stash', 'seed', 'recipe')}
         stamp = baseline.digest(dict(c=c_inputs(root, linker), sources=sources,
-                                     writer=runtime.digest(root / runtime.WRITER)))
-        return dict(stamp=stamp, builder=baseline.digest(metadata), prefix_writer=runtime.digest(binary))
+                                     writer=runtime.digest(root / runtime.WRITER),
+                                     pack_roots=runtime.digest(root / 'src/std_demand.txt')))
+        return dict(stamp=stamp, builder=baseline.digest(metadata), std_writer=runtime.digest(binary))
 
     def build(dest, record):
         subprocess.run([*queue, '/usr/bin/env', '-i', *(f'{k}={v}' for k, v in seed_env.items()),
@@ -106,12 +107,20 @@ def produce(dest, stamp, binary, sdk, linker):
         # Only the index writer builds against the seed kit. A checks today's std
         # without a prefix, packs, or a runtime directory beside its executable.
         runtime.write_index(work, os.environ['KOVA'], dest / 'bin', stamp)
-        image = dest / 'bin/kova-runtime/std-prefix.image'
-        subprocess.run([binary, '--internal-std-prefix-image', image],
-                       env=dict(PATH='/usr/bin', LC_ALL='C', HOME=tmp, TMPDIR=tmp, KOVA_SELFHOST_RUNTIME_ID=stamp,
-                                KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std')), check=True)
-        if not image.is_file() or not image.stat().st_size:
-            raise ValueError('missing generated std prefix image')
+        env = dict(PATH='/usr/bin', LC_ALL='C', HOME=tmp, TMPDIR=tmp, KOVA_SELFHOST_RUNTIME_ID=stamp,
+                   KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std'))
+        write_std(binary, dest / 'bin/kova-runtime', env)
+
+
+def write_std(binary, directory, env):
+    for name, *args in [('std-prefix.image', '--internal-std-prefix-image'),
+                        ('std-written.pack', '--internal-std-pack', 'written'),
+                        ('std-hosted.pack', '--internal-std-pack', 'hosted')]:
+        product = directory / name
+        subprocess.run([binary, *args, product], env=env, check=True)
+        if not product.is_file() or not product.stat().st_size:
+            raise ValueError(f'missing generated {name}')
+    subprocess.run([binary, '--internal-verify-std-packs', directory], env=env, check=True)
 
 
 if __name__ == '__main__':

@@ -121,6 +121,9 @@ class NativeBuild(unittest.TestCase):
         writer = self.root / assets.runtime.WRITER
         writer.parent.mkdir()
         writer.write_text('one')
+        hints = self.root / 'src/std_demand.txt'
+        hints.parent.mkdir(exist_ok=True)
+        hints.write_text('roots')
         binary = self.root / 'kova'
         binary.write_text('first')
         self.enterContext(patch.object(assets, 'c_inputs', return_value='c'))
@@ -139,8 +142,36 @@ class NativeBuild(unittest.TestCase):
         writer.write_text('two')
         self.assertNotEqual(original['stamp'], inputs()['stamp'])
         writer.write_text('one')
+        hints.write_text('more roots')
+        self.assertNotEqual(original['stamp'], inputs()['stamp'])
+        hints.write_text('roots')
         self.input.write_text('modified')
         self.assertNotEqual(original['stamp'], inputs()['stamp'])
+
+    def test_successful_writer_must_produce_both_pack_forms(self):
+        assets = verify_switch.native_assets
+
+        def produce(args, *, env, check):
+            if args[1:-1] == ['--internal-std-prefix-image']:
+                args[-1].write_bytes(b'image')
+            elif args[1:-1] == ['--internal-std-pack', 'written']:
+                args[-1].write_bytes(b'written')
+
+        with patch.object(assets.subprocess, 'run', produce), self.assertRaisesRegex(ValueError, 'std-hosted.pack'):
+            assets.write_std('A', self.root, {})
+
+    def test_generated_packs_must_pass_the_installed_reader(self):
+        assets = verify_switch.native_assets
+
+        def produce(args, *, env, check):
+            if args[1] == '--internal-verify-std-packs':
+                self.assertEqual(args[2], self.root)
+                self.assertTrue(check)
+                raise subprocess.CalledProcessError(1, args)
+            args[-1].write_bytes(b'truncated')
+
+        with patch.object(assets.subprocess, 'run', produce), self.assertRaises(subprocess.CalledProcessError):
+            assets.write_std('A', self.root, {})
 
     def test_asset_store_reuses_only_complete_matching_outputs(self):
         assets = verify_switch.native_assets
