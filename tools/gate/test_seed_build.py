@@ -342,6 +342,35 @@ class NativeBuild(unittest.TestCase):
             self.assertEqual('-DKOVA_TRACE=1' in flags, 'dev' in name)
             self.assertEqual('-O2' in flags, 'release' in name)
 
+    def test_native_pic_build_matches_the_host_not_the_first_written_target(self):
+        runtime = native_assets.runtime
+        (self.root / 'lib/std/kova.toml').write_text('[c]\nsources = ["math/sin.c"]')
+        self.enterContext(patch('sys.platform', 'linux'))
+        for arch, flags in [('aarch64', {'-march=armv8-a', '-mno-outline-atomics'}), ('x86_64', {'-march=x86-64'})]:
+            dest = self.root / arch
+            for triple in runtime.PINS:
+                (dest / triple).mkdir(parents=True)
+            with (self.subTest(arch=arch), chdir(self.root), patch('platform.machine', return_value=arch),
+                  patch('subprocess.run') as run, patch('tarfile.open')):
+                runtime.build_c(dest, self.root / 'obj', self.root, host_linker='ld')
+                commands = [call.args[0] for call in run.call_args_list]
+                for command in commands:
+                    if '-fPIC' in command or f'--target={arch}-linux-musl' in command:
+                        self.assertLessEqual(flags, set(command))
+                outputs = {cmd[-1] for cmd in commands if '-o' in cmd}
+                gnu = dest / f'{arch}-linux-gnu'
+                self.assertIn(dest / 'std/math.so', outputs)
+                for mode in ('dev', 'release'):
+                    self.assertIn(gnu / f'kova-runtime-{mode}-threads-library.o', outputs)
+                for name, _ in runtime.variants(True):
+                    for heap in ('', '-checked'):
+                        self.assertIn(gnu / f'kova-{name}{heap}.o', outputs)
+                        self.assertIn(dest / f'libkova-{name}{heap}.so', outputs)
+        for system, arch in [('linux', 'unknown'), ('darwin', 'x86_64')]:
+            with (patch('sys.platform', system), patch('platform.machine', return_value=arch),
+                  self.assertRaisesRegex(ValueError, 'unsupported')):
+                runtime.host_arch()
+
     def test_full_install_requires_both_linux_index_sets_with_one_identity(self):
         runtime = native_assets.runtime
         for triple in ('x86_64-linux-musl', 'aarch64-linux-musl'):

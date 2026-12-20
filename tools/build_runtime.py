@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Build or verify a Linux x86-64 written development runtime. See vendor/runtime/VENDOR.md."""
+"""Build Linux native assets or a standalone x86-64 written development runtime. See vendor/runtime/VENDOR.md."""
 
 import argparse
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -126,15 +127,22 @@ def build_c(runtime, obj, headers, *, host_linker=None):
         build_musl(runtime, obj, headers, triple, host_linker)
 
 
+def host_arch():
+    arch = platform.machine()
+    if sys.platform != 'linux' or f'{arch}-linux-musl' not in PINS:
+        raise ValueError(f'unsupported native runtime host: {sys.platform} {arch}')
+    return arch
+
+
+def baseline(arch):
+    # Baseline ARMv8 atomics, with no calls to an external libgcc dispatcher.
+    return {'aarch64': ['-march=armv8-a', '-mno-outline-atomics'], 'x86_64': ['-march=x86-64']}[arch]
+
+
 def musl_cc(runtime, headers, triple):
-    cc = ['clang', '--no-default-config', f'--target={triple}', '-nostdinc', '-isystem', headers]
-    if triple == ARM:
-        # Baseline ARMv8 atomics, with no calls to an external libgcc dispatcher.
-        cc.extend(['-march=armv8-a', '-mno-outline-atomics'])
-        linux = 'aarch64-linux-any'
-    else:
-        cc.append('-march=x86-64')
-        linux = 'x86-linux-any'
+    arch = triple.split('-')[0]
+    cc = ['clang', '--no-default-config', f'--target={triple}', '-nostdinc', '-isystem', headers, *baseline(arch)]
+    linux = 'aarch64-linux-any' if triple == ARM else 'x86-linux-any'
     for name in (triple, 'generic-musl', linux, 'any-linux-any'):
         cc.extend(['-isystem', runtime / 'include' / name])
     cc.extend(['-fno-pic', '-fno-pie', '-ffunction-sections', '-fdata-sections', '-ffile-prefix-map=lib/='])
@@ -173,19 +181,20 @@ def build_musl(runtime, obj, headers, triple, host_linker):
         for s in sources
     ])
 
-    if host_linker and triple == TARGET:
+    if host_linker and triple == f'{host_arch()}-linux-musl':
         build_host(runtime, obj, base, std, sources, flags, host_linker)
 
 
 def build_host(runtime, obj, base, std, sources, flags, host_linker):
     # The system link and the in-memory loader need the same PIC runtime.
     # Its allocator is private, never a replacement for the host's malloc.
-    gnu = runtime / 'x86_64-linux-gnu'
+    arch = host_arch()
+    gnu = runtime / f'{arch}-linux-gnu'
     gnu.mkdir()
     (runtime / 'std').mkdir()
 
     def clang(*args):
-        subprocess.run(['clang', '--no-default-config', '-march=x86-64', '-fPIC', '-ffile-prefix-map=lib/=',
+        subprocess.run(['clang', '--no-default-config', *baseline(arch), '-fPIC', '-ffile-prefix-map=lib/=',
                         '-ffunction-sections', '-fdata-sections', *args], env=C_ENV, check=True)
 
     heap = obj / 'private.o'

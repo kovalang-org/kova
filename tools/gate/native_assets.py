@@ -1,4 +1,4 @@
-"""Linux x86-64 compiler tests: share C builds across compiler edits, not generated images."""
+"""Linux compiler builds: share C builds across compiler edits, not generated images."""
 import fcntl
 import os
 from pathlib import Path
@@ -111,7 +111,8 @@ def c_inputs(root, linker):
     sources = {name: runtime.tree(root / name) for name in ('lib/runtime', 'lib/std', 'vendor/mimalloc')}
     tools = {name: runtime.digest(Path('/usr/bin') / name) for name in ('clang', 'ar')}
     tools['linker'] = runtime.digest(Path(linker))
-    return baseline.digest(dict(targets=runtime.PINS, tools=tools, recipe=runtime.digest(root / 'tools/build_runtime.py'),
+    return baseline.digest(dict(host=runtime.host_arch(), targets=runtime.PINS, tools=tools,
+                                recipe=runtime.digest(root / 'tools/build_runtime.py'),
                                 driver=runtime.digest(Path(__file__)), headers=runtime.tree(headers()), sources=sources))
 
 
