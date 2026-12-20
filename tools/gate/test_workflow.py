@@ -390,6 +390,23 @@ class CommitStatus(unittest.TestCase):
 
 
 class Permissions(unittest.TestCase):
+    def test_release_reports_are_kept_separately_from_published_archives(self):
+        release = (WORKFLOWS / 'release.yml').read_text()
+        check, publish = release.split('\n  check:\n')[1].split('\n  publish:\n')
+        self.assertIn('CASE_REPORT: cases-${{ matrix.platform }}-${{ github.sha }}-${{ github.run_attempt }}', check)
+        self.assertIn('id: cases\n        run: python3 tools/release/cases.py "$ARCHIVE" '
+                      '--report "$RUNNER_TEMP/$CASE_REPORT.jsonl"', check)
+        upload = check.split('uses: actions/upload-artifact@')[1].split('\n      - ')[0]
+        self.assertRegex(upload, r'^[0-9a-f]{40} ')
+        self.assertIn("!cancelled() && (steps.cases.outcome == 'success' || steps.cases.outcome == 'failure')", upload)
+        self.assertIn('name: ${{ env.CASE_REPORT }}', upload)
+        self.assertIn('path: ${{ runner.temp }}/${{ env.CASE_REPORT }}.jsonl', upload)
+        self.assertIn('if-no-files-found: error', upload)
+        self.assertIn('retention-days: 7', upload)
+        self.assertIn("if: runner.os == 'macOS' && !cancelled()\n        run: python3 tools/runtime_conformance.py host", check)
+        self.assertEqual(publish.count('uses: actions/download-artifact@'), 1)
+        self.assertIn('pattern: archive-*\n', publish)
+
     def test_release_yml_grants_the_call_of_tests_yml_what_tests_yml_asks(self):
         """A called workflow gets no more than its caller's job grants: asking more fails the release at its start."""
         def scopes(block):

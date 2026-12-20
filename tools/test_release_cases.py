@@ -1,4 +1,4 @@
-"""The ordinary pass with an archive's `kova` on x86-64 Linux."""
+"""Release archive case reports and verdicts."""
 
 import importlib.util
 import io
@@ -48,7 +48,7 @@ class Ordinary(unittest.TestCase):
         self.enterContext(patch.object(sys, 'argv', [str(SCRIPT), str(self.archive), '--filter=pha,bet', '--jobs=2']))
         self.log = self.enterContext(patch('sys.stdout', new_callable=io.StringIO))
 
-    def judge(self, *, status=0, truncate=False, replace=None):
+    def judge(self, *, status=0, truncate=False, replace=None, absent=False):
         with tarfile.open(self.archive, 'w:gz') as tar:
             tar.add(self.top, arcname=self.top.name)
 
@@ -66,12 +66,82 @@ class Ordinary(unittest.TestCase):
                 (kova.parent / replace.relative_to(self.top)).write_bytes(b'other')
             # The runner's own copies must not authorize a missing action.
             (staged / 'beta/expected.txt').unlink()
-            text = ''.join(json.dumps(item) + '\n' for item in self.rows)
-            Path(report.removeprefix('--report=')).write_text(text[:-1] if truncate else text)
+            self.report = Path(report.removeprefix('--report='))
+            self.data = b''.join(json.dumps(item).encode() + b'\n' for item in self.rows)
+            if truncate:
+                self.data = self.data[:-1]
+            if not absent:
+                self.report.write_bytes(self.data)
             return status, self.lines
 
         with patch.object(cases, 'run', runner):
             return cases.main()
+
+    def test_keep_original_report_even_on_failure(self):
+        self.assertEqual(self.judge(), 0)
+        self.assertFalse(self.report.exists())
+        self.assertIn('runner=python archive sha256=', self.log.getvalue())
+        output = self.archive.with_name('case report.jsonl')
+        sys.argv.extend(['--report', str(output)])
+        for status, cut in ((0, False), (1, False), (125, False), (-9, True), (0, True)):
+            with self.subTest(status=status, cut=cut):
+                expected = int(cut or status != 0)
+                self.assertEqual(self.judge(status=status, truncate=cut), expected, self.log.getvalue())
+                self.assertEqual(self.report, output)
+                self.assertEqual(output.read_bytes(), self.data)
+                output.unlink()
+        self.assertEqual(self.judge(absent=True), 1)
+        self.assertFalse(output.exists())
+
+    def test_stale_report_is_never_used(self):
+        output = self.archive.with_name('old.jsonl')
+        sys.argv.extend(['--report', str(output)])
+        output.write_bytes(b'old')
+        with patch('sys.stderr', new_callable=io.StringIO), patch.object(cases, 'run') as run:
+            with self.assertRaises(SystemExit) as error:
+                cases.main()
+            self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+        self.assertEqual(output.read_bytes(), b'old')
+
+    def test_native_reports_survive_cleanup_without_overriding_the_ratchet(self):
+        def setup(argv, **kwargs):
+            if argv[0] == 'tar':
+                top = argv[-1] / f'kova-{platform}'
+                top.mkdir()
+                (top / 'kova').touch()
+
+        def runner(argv):
+            self.assertEqual(argv[-1], f'--report={output}')
+            if data is not None:
+                output.write_bytes(data)
+            return status, []
+
+        self.archive.write_bytes(b'archive')
+        output = self.archive.with_name('native.jsonl')
+        sys.argv.extend(['--report', str(output)])
+        self.enterContext(patch.object(cases.subprocess, 'run', setup))
+        self.enterContext(patch.object(cases, 'run', runner))
+        self.enterContext(patch.object(cases.target_cases, 'corpus', return_value={'alpha', 'beta'}))
+        ratchet = cases.target_cases.Ratchet({'alpha'})
+        self.enterContext(patch.object(cases.target_cases, 'read_ratchet', return_value=ratchet))
+        self.enterContext(patch.dict('os.environ', GITHUB_SHA='revision123'))
+        prefix = b'{"case":"alpha", "status":"pass"}\n'
+        good = prefix + b'{"case":"beta", "status":"not-run"}\n'
+        for platform in ('linux-arm64', 'macos-arm64'):
+            with patch.object(cases.target_cases, 'host_target', return_value=platform):
+                for status, data, expected in ((0, good, 0), (1, good, 0), (125, good, 0), (-9, good, 1),
+                                               (1, prefix, 1), (1, good[:-1], 1), (0, good[:-3], 1),
+                                               (0, good.replace(b'pass', b'fail'), 1), (0, None, 1)):
+                    with self.subTest(platform=platform, status=status, data=data):
+                        self.assertEqual(cases.main(), expected, self.log.getvalue())
+                        if data is None:
+                            self.assertFalse(output.exists())
+                        else:
+                            self.assertEqual(output.read_bytes(), data)
+                            output.unlink()
+                self.assertIn(f'{platform} revision=revision123 runner=zig', self.log.getvalue())
+                self.assertIn(cases.verdicts.compiler_digest(self.archive), self.log.getvalue())
 
     def test_only_the_archive_compiler_and_its_runtime(self):
         self.assertEqual(self.judge(), 0, self.log.getvalue())

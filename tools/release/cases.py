@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the cases with a release archive's `kova`, on a machine of its platform.
 
-    python3 tools/release/cases.py ARCHIVE [--filter=A,B] [--jobs N]
+    python3 tools/release/cases.py ARCHIVE [--filter=A,B] [--jobs N] [--report PATH]
 
 The release workflow runs this on each platform's runner after tools/release/check.sh, before it publishes. The
 tiers test a ReleaseSafe compiler that also verifies its lowered code; an archive holds a ReleaseFast one
@@ -78,13 +78,19 @@ def unpack(archive, scratch):
     return scratch / top / 'kova'
 
 
-def ordinary(archive, kova, scratch, paths, jobs):
+def log_runner(runner, identity):
+    platform = target_cases.host_target()
+    revision = os.environ.get('GITHUB_SHA', 'local')
+    print(f'release cases: {platform} revision={revision} runner={runner} {identity}', flush=True)
+
+
+def ordinary(archive, kova, scratch, paths, jobs, report):
     import check_cases
 
     before = identity(archive, kova)
-    print(f'release cases: {before}', flush=True)
+    log_runner('python', before)
     # Stage only the selected cases. Judge against the original files, not the worker's copies.
-    cases, report = scratch / 'cases', scratch / 'report.jsonl'
+    cases = scratch / 'cases'
     chunks.stage_cases(paths, cases, paths)
     env = {k: v for k, v in os.environ.items() if k != 'KOVA' and not k.startswith('KOVA_')}
     status, lines = run([*target_cases.DELEGATED, sys.executable, chunks.PYTHON_RUNNER, kova, cases,
@@ -102,7 +108,10 @@ def main():
     p.add_argument('archive', type=Path)
     p.add_argument('--filter', type=target_cases.filter_words, metavar='A,B')
     p.add_argument('--jobs', type=int, default=os.cpu_count() or 1)
+    p.add_argument('--report', type=Path, metavar='PATH', help='keep the runner’s JSONL at a new path, even on failure')
     args = p.parse_args()
+    if args.report and os.path.lexists(args.report):
+        p.error(f'--report: {args.report} already exists')
     platform = target_cases.host_target()
     native = target_cases.NATIVE.get(platform)
     if native is None and platform != 'linux-x86_64':
@@ -117,7 +126,9 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix='kova-release-cases-') as scratch:
         scratch = Path(scratch)
+        report = args.report.absolute() if args.report else scratch / 'report.jsonl'
         if case_pass:
+            log_runner('zig', f'archive sha256={verdicts.compiler_digest(args.archive)}')
             subprocess.run(['tar', 'xzf', args.archive.resolve(), '-C', scratch], check=True)
             kova = next(scratch.glob('kova-*/kova'), None)
             if kova is None:
@@ -133,7 +144,6 @@ def main():
                 return 1
         start, cpu = time.monotonic(), children_cpu()
         if case_pass:
-            report = scratch / 'report.jsonl'
             status, lines = run([*target_cases.DELEGATED, scratch / 'runner/bin/cases', kova, target_cases.CASES,
                                  *case_pass.flags,
                                  *([f'--filter={",".join(args.filter)}'] if args.filter else []),
@@ -144,11 +154,22 @@ def main():
             if failed:
                 print(f'FAIL: the case runner exited {status}' + ('' if report.is_file() else ', with no report'))
             if report.is_file():
-                failed |= target_cases.check(case_pass.ratchet, report, new_ok=True,
-                                             scope=names if args.filter else None)
+                # A failed final flush can exit 1 like a failed case. Even a whole-row prefix
+                # could hide a new failure beyond the ratchet.
+                try:
+                    if not report.read_bytes().endswith(b'\n'):
+                        raise ValueError('empty or truncated case report')
+                    chunks.case_rows(report, names)
+                except (OSError, ValueError) as exc:
+                    print(f'FAIL: {exc}')
+                    failed = 1
+                else:
+                    failed |= target_cases.check(case_pass.ratchet, report, new_ok=True,
+                                                 scope=names if args.filter else None)
         else:
             try:
-                problems = ordinary(args.archive, kova, scratch, {name: paths[name] for name in names}, args.jobs)
+                selected = {name: paths[name] for name in names}
+                problems = ordinary(args.archive, kova, scratch, selected, args.jobs, report)
             except (OSError, ValueError) as exc:
                 problems = [str(exc)]
             for line in problems:
