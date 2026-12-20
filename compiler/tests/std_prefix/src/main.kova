@@ -12,6 +12,7 @@ import kova_selfhost::checker
 import kova_selfhost::diag
 import kova_selfhost::image
 import kova_selfhost::lexer
+import kova_selfhost::package
 import kova_selfhost::parser
 import kova_selfhost::seam
 import kova_selfhost::std_assets
@@ -456,12 +457,14 @@ struct RetryCheck {
 }
 
 struct RetryResult {
+    prepared: bool,
     source: bool,
     diagnostics: String,
 }
 
 fn (check: RetryCheck).attempt(
     prefix: own ?checker::Prefix,
+    prepared: own ?kova_selfhost::Read,
     io: std::Io,
 ) RetryResult!checker::RowError {
     let source: bool = prefix == null
@@ -537,7 +540,16 @@ fn (check: RetryCheck).attempt(
             }
         }
     }
-    return RetryResult{ source: source, diagnostics: seam::diagnostic_rows(false, diags.items) }
+    return RetryResult{
+        prepared: prepared != null,
+        source: source,
+        diagnostics: seam::diagnostic_rows(false, diags.items),
+    }
+}
+
+// A completed selection that only the first attempt should receive.
+fn empty_read(io: std::Io) kova_selfhost::Read!std::IoError {
+    return try kova_selfhost::read_sources("", [], package::Local{ .. }, [], false, io)
 }
 
 fn library_retry(bytes: String, paths: []String, std_dir: String, io: std::Io) bool!std::IoError {
@@ -552,11 +564,13 @@ fn library_retry(bytes: String, paths: []String, std_dir: String, io: std::Io) b
     let source: RetryResult!checker::RowError = kova_selfhost::check_with_library(
         null,
         check,
+        try empty_read(io),
         RetryCheck.attempt,
         io,
     )
     if (
         source.error != null
+        || !source.prepared
         || !source.source
         || !source.diagnostics.contains("\t${hex::encode("import-member")}\t")
     ) {
@@ -565,12 +579,16 @@ fn library_retry(bytes: String, paths: []String, std_dir: String, io: std::Io) b
     let intact: RetryResult!checker::RowError = kova_selfhost::check_with_library(
         open(bytes, paths),
         check,
+        try empty_read(io),
         RetryCheck.attempt,
         io,
     )
     var t = Tally{ .. }
     t->check(
-        intact.error == null && !intact.source && intact.diagnostics == source.diagnostics,
+        intact.error == null
+        && intact.prepared
+        && !intact.source
+        && intact.diagnostics == source.diagnostics,
         "a clean image retries or differs from source",
     )
     let named = std_assets::PrefixSection.TypeByName
@@ -610,11 +628,15 @@ fn library_retry(bytes: String, paths: []String, std_dir: String, io: std::Io) b
         let retry: RetryResult!checker::RowError = kova_selfhost::check_with_library(
             open(bad, paths),
             check,
+            try empty_read(io),
             RetryCheck.attempt,
             io,
         )
         t->check(
-            retry.error == null && retry.source && retry.diagnostics == source.diagnostics,
+            retry.error == null
+            && !retry.prepared
+            && retry.source
+            && retry.diagnostics == source.diagnostics,
             "damaged section ${i} did not yield only the source result",
         )
     }
@@ -623,6 +645,7 @@ fn library_retry(bytes: String, paths: []String, std_dir: String, io: std::Io) b
     let failed: RetryResult!checker::RowError = kova_selfhost::check_with_library(
         open(damage_type_row(bytes, paths, usize(slice)), paths),
         check,
+        try empty_read(io),
         RetryCheck.attempt,
         io,
     )

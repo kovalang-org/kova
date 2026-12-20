@@ -433,6 +433,28 @@ for verb in ('check', 'run', 'build'):
     shown = ''.join(invoke(verb, '--release', 'src/main.kova', cwd=manifest_check, code=1))
     assert 'kova.toml:5:1: error[deps-path]' in shown, shown
 
+# Focused programs omit tests, and selected tests omit imports used only
+# by other tests. Reaching the same import must still load the dependency.
+put('manifest_check/cmd/demo/main.kova', 'fn main() {}\n')
+put('manifest_check/cmd/demo/demo.test.kova', '''import missing
+
+test "alone" {}
+
+test "uses missing" {
+    missing::call()
+}
+''')
+assert invoke('build', '--release', 'cmd/demo', cwd=manifest_check) == ('kova-out/release/demo\n', '')
+assert invoke('run', '--release', 'cmd/demo', cwd=manifest_check) == ('', '')
+assert invoke('test', '--release', '--no-cache', '--name=alone', 'cmd/demo', cwd=manifest_check) == (
+    'pass  cmd/demo/demo.test.kova "alone"\n1 of 2 tests (cmd/demo): 1 passed\n', '')
+shown = ''.join(invoke('test', '--release', '--name=uses missing', 'cmd/demo', cwd=manifest_check, code=1))
+assert 'kova.toml:5:1: error[deps-path]' in shown, shown
+put('manifest_check/cmd/demo/main.kova', 'import missing\n\nfn main() {\n    missing::call()\n}\n')
+for verb in ('run', 'build'):
+    shown = ''.join(invoke(verb, '--release', 'cmd/demo', cwd=manifest_check, code=1))
+    assert 'kova.toml:5:1: error[deps-path]' in shown, shown
+
 # A package still needs its sibling source files on replay.
 manifest('siblings', 'siblings')
 put('siblings/src/failure.test.kova', '''test "a loose failure" {
