@@ -117,6 +117,7 @@ class Route:
 # The Python unit-test folders the batch python-tests lane runs; `fast` runs them for a tools change.
 GATE_PYTHON = ('tools/gate', 'tools')
 PYTHON_ONLY = {'py-' + Path(folder).name: folder for folder in (*GATE_PYTHON, 'tests/probes')}
+PYTHON_ONLY['selfhost-units'] = 'tools/selfhost'
 ZIG_INTEGRATIONS = {
     'tools/gate': ('zig fmt', ['test_test_cli.Fast.test_zig_format_checks_the_whole_snapshot_without_rewriting']),
     'tools': ('arm64 assembler and C ABI tables', ['test_arm64_encodings', 'test_c_abi_tables']),
@@ -230,7 +231,9 @@ ROUTES = (
     Route('self-checking programs', r'tools/soundness/(?:value_fuzz\.py$|declines/)', fast=frozenset({'value-fuzz'}),
           gate=frozenset({'value-fuzz'})),
     # A case's change can't change another case's outcome: the target lane runs the changed cases alone.
-    Route('case', r'tests/cases/[^/]+/([^/]+)/', cases=(r'\1',), fast=frozenset({'checked-heap', 'linux-arm64 cases'})),
+    # The independent check baseline binds the entire case, including its snapshot.
+    Route('case', r'tests/cases/[^/]+/([^/]+)/', cases=(r'\1',), python=('tools/selfhost',),
+          fast=frozenset({'checked-heap', 'linux-arm64 cases'})),
     Route('command line and package lookup', r'compiler/(?:cmd/kova/|src/(?:start\.|command_|doc_command|test_selection|std_executable|std_units))|'
           r'src/(?:main\.zig|driver/(?:cli|target|doc)\.zig)$',
           fast=frozenset({'api'}), gate=frozenset({'native-probes'})),
@@ -766,6 +769,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     def add(name, why, argv=None, run=None, cwd=ROOT, passing=(0,), prepare=None, validate=None, env=None, after=()):
         # Prerequisites are planned from the selected checks below.
         if (only in (None, name) or name in ('build', 'release-build', 'compiler-build')
+                or (only == 'cases' and not update and name == 'selfhost-units')
                 or (only == 'selfhost' and name in ('selfhost-units', 'compiler-tests'))):
             # A host pass runs the installed runner.
             if name in AFTER_BUILD or name in HOST_PASSES or (dev and name in ('cases', 'probes')):

@@ -247,6 +247,13 @@ class Fast(unittest.TestCase):
         # A shared host's plan, wherever the tests run: commands queue in heavy.sh.
         self.enterContext(patch.object(t, 'SHARED_HOST', True))
 
+    def test_case_edits_check_the_independent_baseline(self):
+        changed = Diff(('tests/cases/security/err_der_std_only/src/declarations.kova',))
+        for only in (None, 'cases'):
+            planned, _ = steps(changed, only=only, filters=['=err_der_std_only'])
+            self.assertIn('selfhost-units', planned)
+        self.assertEqual(set(steps(Diff(()), only='selfhost-units')[0]), {'selfhost-units'})
+
     def test_compiler_package_routes_build_tests_and_formatter_comparison(self):
         planned, _ = steps(Diff(('compiler/src/parser/parser.kova',)), only='selfhost')
         self.assertEqual(planned['compiler-build'].after, ('release-build',))
@@ -749,8 +756,8 @@ class Fast(unittest.TestCase):
         os_kova = 'lib/std/os/os.kova'
         planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'tests/cases/tooling/err_cleanup/a.kova', 'lib/runtime/io.c',
                                      os_kova), {os_kova: ['export fn f() {']}), filters=['tasks'])
-        self.assertEqual(list(planned), ['doc-links', 'runtime-layout', 'probe-c', 'runtime-conformance', 'units', 'build',
-                                         'std-check', 'cases', 'checked-heap',
+        self.assertEqual(list(planned), ['doc-links', 'runtime-layout', 'probe-c', 'runtime-conformance', 'units',
+                                         'selfhost-units', 'build', 'std-check', 'cases', 'checked-heap',
                                          'linux-arm64', 'api', 'core'])
         expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | {'err_cleanup', 'hello'}) | {
             'c_library', 'cabi', 'err_internals', 'err_module_names', 'export', 'tasks',
@@ -1097,7 +1104,7 @@ class Fast(unittest.TestCase):
     def test_only_runs_one_check(self):
         diff = Diff(('src/lower/a.zig', 'tests/cases/programs/hello/x'))
         self.assertEqual(list(steps(diff, only='units')[0]), ['units'])
-        self.assertEqual(list(steps(diff, only='cases')[0]), ['build', 'cases'])
+        self.assertEqual(list(steps(diff, only='cases')[0]), ['selfhost-units', 'build', 'cases'])
         self.assertEqual(list(steps(diff, only='difftest')[0]), ['difftest'])
         self.assertEqual(list(steps(diff, only='value-fuzz')[0]), ['build', 'value-fuzz'])
         check, _ = steps(diff, only='check')
@@ -1901,7 +1908,7 @@ class FastSelection(FastCheckout):
     def test_doc_tools_cases_std_and_runtime(self):
         for path, steps, dev in (
             ('guide.md', [], []), ('tools/helper.py', ['py-tools', 'py-gate'], []),
-            ('tests/cases/programs/example/main.kova', ['cases', 'checked-heap', 'linux-arm64'],
+            ('tests/cases/programs/example/main.kova', ['selfhost-units', 'cases', 'checked-heap', 'linux-arm64'],
              ['cases', 'checked-heap', 'linux-arm64']),
             ('lib/std/new.kova', ['build', 'units', 'cases', 'api', 'std-check'],
              ['cases', 'std-check']),
@@ -1964,7 +1971,7 @@ class FastSelection(FastCheckout):
                 out = self.fast('--only', 'cases', '--filter', '=example')
                 self.assertIn('not run: cases example: no Mac', out)
                 self.assertNotIn('saved', out)
-            self.assertFalse(self.commands)
+            self.assertEqual(set(self.commands), {'selfhost-units'})
             out = self.fast('--only', 'cases', '--filter', '=example,=deps')
             self.assertIn('not run: cases example: no Mac', out)
             self.assertIn(str(self.dev), self.commands['cases'])
@@ -2030,7 +2037,7 @@ class FastSelection(FastCheckout):
         (self.root / 'compiler/src/parser/expr.kova').unlink()
         (self.root / 'compiler/src/add.kova').rename(self.root / 'compiler/src/init.kova')
         self.write('tests/cases/programs/example/main.kova')
-        dry = self.check_run(package | {'cases', 'check', 'checked-heap', 'linux-arm64', 'selfhost'},
+        dry = self.check_run(package | {'cases', 'check', 'checked-heap', 'linux-arm64', 'selfhost', 'selfhost-units'},
                              ['compiler-build', 'compiler-tests', 'cases', 'check', 'checked-heap', 'linux-arm64'])
         self.assertEqual(self.commands['compiler-tests'][-3:], ['src', 'src/parser', '--no-cache'])
         self.assertIn('package initialization', dry)
