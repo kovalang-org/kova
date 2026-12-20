@@ -96,13 +96,15 @@ def launch(kova, directory, name):
         result = invoke([kova, 'build' if artifact else 'test',
                          *(['--out-dir=.'] if artifact else []), *(['--release'] if tier == 'release' else []),
                          '--internal-checked-heap', str(source_target(copy))],
-                        cwd=work, env=env, capture_output=True, text=True, timeout=60)
+                        cwd=work, env=env, capture_output=True, timeout=60)
+        result.stdout, result.stderr = result.stdout.decode(), result.stderr.decode()
         reports = list(routes.glob('*.jsonl'))
         image = json.loads(reports[0].read_text()) if len(reports) == 1 else None
         if image is None or image['gaps'] or result.returncode:
             return dict(verdict='failed', image=image, status=result.returncode, stdout=result.stdout, stderr=result.stderr)
         if artifact:
-            result = subprocess.run([work / artifact], cwd=work, env=env, capture_output=True, text=True, timeout=120)
+            result = invoke([work / artifact], cwd=work, env=env, capture_output=True, timeout=120)
+            result.stdout, result.stderr = result.stdout.decode(), result.stderr.decode()
             if name.endswith('#main'):
                 snapshot = (source / 'expected.txt').read_text()
                 want = snapshot.split('\nrun: --internal-checked-heap main\n', 1)[1].split('\n\n', 1)[0].rstrip() + '\n'
@@ -1334,15 +1336,31 @@ def scale_packages(check):
         print(f'core: scale {size}: score {ran[1].strip().decode()}, {roots} tests, agreed with LLVM')
 
 
+ITERATION_CORPUS = ('native/native_iterator_read_capture', 'native/native_iterator_readonly_named_item',
+                    'native/native_shape_mut_values_write', 'memory/dev_mixed_addressed_binding')
+
+
+def iteration_book(check):
+    return core_casebook.Iteration(check.kova, check.out, ROOT, ITERATION_CASES, ITERATION_OWNING,
+                                   tuple(ITERATION_VERDICTS), ITERATION_TESTS, ITERATION_CORPUS)
+
+
 def iteration(check):
+    book = iteration_book(check)
+    with core_casebook.expect('iteration', book.actions, book.observe):
+        iteration_images(check)
+    book.files()
+    print(core_casebook.ITERATION_RECEIPT, flush=True)
+
+
+def iteration_images(check):
     kova, out, env, report = check.kova, check.out, check.env, check.report
     test_agreement = check.test_agreement
     iteration_cases(kova, out, env, report, test_agreement)
     written_images(check, ITERATION_VERDICTS, ('continuation', 'recursive_range', 'sort_capture', 'mixed_binding'))
     test_images(check, ITERATION_TESTS)
     # Corpus cases whose test images core covers whole, under the checking heap.
-    for case in ('native/native_iterator_read_capture', 'native/native_iterator_readonly_named_item',
-                 'native/native_shape_mut_values_write', 'memory/dev_mixed_addressed_binding'):
+    for case in ITERATION_CORPUS:
         copy = out / ('corpus-' + case.replace('/', '-'))
         shutil.copytree(ROOT / 'tests/cases' / case, copy)
         before = set(report.iterdir())
@@ -2326,7 +2344,7 @@ SECTIONS = {
                                            'native_iterator_read_capture', 'native_iterator_readonly_named_item',
                                            'native_shape_mut_values_write'),
                          cases=('memory/dev_mixed_addressed_binding',), hosted=ITERATION_TESTS,
-                         paths=('bench/set/kova',)),
+                         paths=('bench/set/kova', 'tools/core_casebook.py')),
     'workloads': section(workloads, paths=('bench/text_walks/kova', 'bench/lox/kova',
                                            'bench/json/kova', 'bench/sieve/kova', 'bench/sort/kova'), hosted=PROGRAM_TESTS,
                          cases=('programs/hello', 'encoding/json', 'encoding/json_error_literal')),

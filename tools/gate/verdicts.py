@@ -168,7 +168,7 @@ def runtime_conformance(targets, lines):
 
 
 def core(lines, candidate, reference, clang):
-    from core_casebook import scale_receipts
+    from core_casebook import receipts
     from core_check import SECTIONS
 
     assets = reference.resolve().with_name('kova-runtime').resolve()
@@ -177,7 +177,7 @@ def core(lines, candidate, reference, clang):
     errors = completed('core compiler roles', [identity], [s for s in lines if s.startswith('core compilers:')])
     passed = [m[1] for s in lines if (m := re.fullmatch(r'core: (\S+) pass in [0-9]+\.[0-9]s', s))]
     errors += completed('core sections', SECTIONS.keys(), passed)
-    errors += completed('core casebook', scale_receipts(), [s for s in lines if s.startswith('core casebook:')])
+    errors += completed('core casebook', receipts(), [s for s in lines if s.startswith('core casebook:')])
     if error := require(lines, f'core: {len(SECTIONS)}/{len(SECTIONS)} sections passed'):
         errors.append(error)
     return errors

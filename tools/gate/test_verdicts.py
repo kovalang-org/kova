@@ -35,7 +35,7 @@ def sequential(g, jobs, needs, stops):
 
 class Verdicts(unittest.TestCase):
     def test_core_requires_both_roles_and_every_section_once(self):
-        from core_casebook import scale_receipts
+        import core_casebook
         from core_check import SECTIONS
 
         with TemporaryDirectory() as tmp:
@@ -47,12 +47,14 @@ class Verdicts(unittest.TestCase):
                      f'clang=/bin/clang assets={root / "kova-runtime"}')
             sections = [f'core: {name} pass in 1.0s' for name in SECTIONS]
             summary = f'core: {len(SECTIONS)}/{len(SECTIONS)} sections passed'
-            receipts = scale_receipts()
+            receipts = core_casebook.receipts()
+            self.assertIn(core_casebook.ITERATION_RECEIPT, receipts)
             log.write_text('\n'.join([roles, *sections, *receipts, summary]))
             lines = summary_lines(log)
             self.assertEqual(verdicts.core(lines, native, llvm, '/bin/clang'), [])
             for bad in ([], lines[1:], lines[:-1], [roles, *sections[1:], *receipts, summary], [*lines, sections[0]],
-                        [roles, *sections, summary], [*lines, receipts[0]], [*lines[:-2], receipts[1] + ' stale', summary]):
+                        [roles, *sections, summary], [*lines, receipts[0]], [*lines[:-2], summary],
+                        [*lines[:-2], receipts[-1] + ' stale', summary]):
                 self.assertTrue(verdicts.core(bad, native, llvm, '/bin/clang'))
             self.assertTrue(verdicts.core(lines, llvm, native, '/bin/clang'))
             self.assertTrue(verdicts.core(lines, native, llvm, '/other/clang'))

@@ -23,7 +23,7 @@ class Sections(unittest.TestCase):
         self.assertEqual(core_check.routed_sections(('bench/set/kova/src/main.kova',)), ('iteration', 'collections', *core_check.SMOKE))
         self.assertEqual(core_check.routed_sections(('bench/build_scale/gen.py',)), ('scale', *core_check.SMOKE))
         self.assertEqual(core_check.routed_sections(('tools/core_check.py',)), core_check.SMOKE)
-        self.assertEqual(core_check.routed_sections(('tools/core_casebook.py',)), ('scale', *core_check.SMOKE))
+        self.assertEqual(core_check.routed_sections(('tools/core_casebook.py',)), ('scale', 'iteration', *core_check.SMOKE))
 
     def test_unregistered_core_route_paths_still_run_smoke(self):
         for path in ('tests/cases/native/dev_core_field_read/main.kova',
@@ -194,23 +194,52 @@ class CasebookTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(AssertionError, 'scale command 3'):
                 replay([*actions[:2], replace(test, **change), *actions[3:]])
 
+    def test_iteration_inventory_and_changed_fixtures(self):
+        pair = core_check.Compilers(Path('native'), Path('llvm'), True)
+        check = SimpleNamespace(kova=pair, out=Path('out'))
+        plan = core_check.iteration_book(check)
+        self.assertEqual((len(plan.actions), len(plan.reports), len(plan.copies)), (238, 103, 71))
+        for bad in (plan.actions[:34] + plan.actions[35:], plan.actions + plan.actions[-1:]):
+            with self.assertRaisesRegex(AssertionError, 'expected 238 commands'), book.expect('iteration', plan.actions):
+                for row in bad:
+                    book.observe(subprocess.CompletedProcess(row.argv, 0, row.stdout, row.stderr), {'cwd': row.cwd})
+        with patch.object(core_check, 'ITERATION_OWNING', ()), self.assertRaisesRegex(AssertionError, 'changed iteration'):
+            core_check.iteration_book(check)
+        with patch.object(book, 'tree_digest', return_value='changed'), self.assertRaisesRegex(AssertionError, 'changed iteration'):
+            core_check.iteration_book(check)
+
+    def test_iteration_expected_panic_is_not_an_ordinary_pass(self):
+        with TemporaryDirectory() as tmp:
+            pair = core_check.Compilers(Path('native'), Path('llvm'), True)
+            plan = core_check.iteration_book(core_check.Check(pair, Path(tmp) / 'check'))
+            action = plan.actions[2]
+            routes = action.cwd / 'routes'
+            routes.mkdir(parents=True)
+            record = dict(input=action.argv[-1], action='tests', tier='dev', runtime={'checked_heap': {}},
+                          test_executions=[True, True], root_results=['pass', 'pass'])
+            (routes / 'one.jsonl').write_text(json.dumps(record))
+            with self.assertRaisesRegex(AssertionError, 'wrong iteration report'):
+                plan.observe(action)
+
     def test_successful_wrong_product_rejected_by_both_checks(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             pair = core_check.Compilers(root / 'native', root / 'llvm', True)
-            actions = list(book.scale_actions(pair, root))
-            native, other = actions[4:6]
-            for action, score in ((native, 1), (other, 14159273347287839628)):
-                action.cwd.mkdir()
-                exe = Path(action.argv[0])
-                exe.write_text(f'#!/bin/sh\necho {score}\n')
-                exe.chmod(0o755)
             check = core_check.Check(pair, root / 'check')
-            with patch.object(check, 'llvm_build', return_value=Path(other.argv[0])), self.assertRaises(AssertionError):
-                check.agree('scale', Path(native.argv[0]))
-            with self.assertRaisesRegex(AssertionError, 'scale command 1'), book.expect('scale', [native]):
-                result = check.execute(Path(native.argv[0]))
-                self.assertEqual(core_check.outcome(result), (0, b'1\n', b''))
+            scale = list(book.scale_actions(pair, root))
+            iteration = core_check.iteration_book(check).actions
+            for section, (native, other) in [('scale', scale[4:6]), ('iteration', iteration[121:123])]:
+                with self.subTest(section=section):
+                    for action, output in ((native, b'1\n'), (other, other.stdout)):
+                        action.cwd.mkdir()
+                        exe = Path(action.argv[0])
+                        exe.write_text(f"#!/bin/sh\nprintf '%s' '{output.decode()}'\n")
+                        exe.chmod(0o755)
+                    with patch.object(check, 'llvm_build', return_value=Path(other.argv[0])), self.assertRaises(AssertionError):
+                        check.agree(section, Path(native.argv[0]))
+                    with self.assertRaisesRegex(AssertionError, section + ' command 1'), book.expect(section, [native]):
+                        result = check.execute(Path(native.argv[0]))
+                        self.assertEqual(core_check.outcome(result), (0, b'1\n', b''))
 
     def test_package_and_extra_file_changes_are_not_accepted(self):
         with TemporaryDirectory() as tmp:
