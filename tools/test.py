@@ -670,8 +670,23 @@ def routable_probe(name):
     return True
 
 
+def fast_compiler(modules, cases):
+    # Estimate routing.run_tests before we have a compiler to list tests. Missing
+    # module tests mean a whole-package run. Never narrow the actual selection.
+    counts = [len(list((ROOT / 'compiler' / module).glob('*.test.kova'))) for module in modules or ()]
+    if modules is None or 0 in counts:
+        return 'release', 'whole package tests'
+    # The 11 CPU-s build premium paid off at 18 files but not 11. Case
+    # passes are cheaper; don't count a check-only sample as a suite of builds.
+    files = sum(counts)
+    file_limit, case_limit = 16, 64
+    mode = 'release' if files >= file_limit or cases >= case_limit else 'development'
+    return mode, (f'planned test files: {files}, case passes: {cases} '
+                  f'(release at {file_limit} files or {case_limit} passes)')
+
+
 def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snapshot_checks=False, update=False,
-              cold=False, receipt_drivers=(), development=False):
+              cold=False, receipt_drivers=(), development=False, compiler_mode=None):
     """The steps `fast` runs for `changed`, and the routes behind them; `cold` runs compiler/'s tests without the
     pass cache."""
     routes = matches(changed)
@@ -887,9 +902,13 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     # Case actions can explicitly request another target even in the host pass.
     # The check pass only runs the default front-end command, not these actions.
     cross_cases = False
+    case_count = len(scoped_paths) * len(supplemental)
     if dev and cases and only in (None, 'cases', *SUPPLEMENTAL):
         paths = case_paths(ROOT)
-        cross_cases = any(b'--target' in actions.read_bytes() for name in select(paths, cases)
+        selected_cases = select(paths, cases)
+        if only in (None, 'cases'):
+            case_count += len(selected_cases)
+        cross_cases = any(b'--target' in actions.read_bytes() for name in selected_cases
                           for actions in (paths[name] / 'tests.txt', paths[name] / 'runs.txt') if actions.is_file())
     target_compiler = str(scratch / 'bootstrap/target/bin/kova') if dev else native
     case_compiler = target_compiler if cross_cases else native
@@ -936,6 +955,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if 'cread-archive' in extra or only == 'cread-archive':
         add('cread-archive', extra.get('cread-archive', '--only=cread-archive'),
             [*heavy, sys.executable, '-B', 'tools/check_cread_archive.py', str(scratch)])
+    modules = []
     if kova_steps:
         if release:
             prefix, compiler = RELEASE_PREFIX, 'release-build'
@@ -966,8 +986,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                     'KOVA_SELFHOST_STD_SOURCE': str(ROOT / 'lib/std'),
                     'KOVA_SELFHOST_STD_PREFIX': str(assets / 'std-prefix.image'),
                 })
-        modules = test_modules(changed.paths) if only is None else None
-        if package_tests and modules != []:
+        if package_tests:
+            modules = test_modules(changed.paths) if only is None else None
+        if modules != []:
             flags = ['--no-cache'] if cold else []
             # The reference compiler on other hosts only accepts one path.
             argv = ([sys.executable, '-B', str(ROOT / 'tools/selfhost/routing.py'), dev, str(package),
@@ -1037,6 +1058,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                 return True, f'not run: no {emulator} on the PATH'
             add(target, why, run=not_run)
             continue
+        case_count += len(names) if names is not None else len(case_paths(ROOT))
         report = scratch / (target + '.jsonl')
         where = Path('tests/cases') if names is None else scratch / (target + '-cases')
 
@@ -1130,7 +1152,16 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         notes.append('no core sections routed by changed paths')
     if only == 'std-check' and 'std-check' not in extra:
         notes.append('no changed standard library sources to check')
-    return routes, steps, notes
+    if dev and needs_bootstrap(steps):
+        # Receipt drivers use the reference compiler, so only count work done by A.
+        if compiler_mode:
+            mode_reason = '--compiler-mode'
+        elif auto_candidate:
+            compiler_mode, mode_reason = 'release', 'command comparison and whole-corpus crash checks'
+        else:
+            compiler_mode, mode_reason = fast_compiler(modules, case_count)
+        notes.append(f'{compiler_mode} compiler: {mode_reason}')
+    return routes, steps, notes, compiler_mode
 
 
 def package_environment(root, prefix):
@@ -1477,7 +1508,7 @@ def target_runtime(prefix, local_id):
     return verify_switch.runtime(ROOT, prefix)
 
 
-def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, verbose, index_env, update):
+def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, verbose, index_env, update, compiler_mode):
     """Each step as soon as the steps it comes after have passed, the others alongside; the first red
     stops the rest, which count as not run."""
     if verbose:
@@ -1493,7 +1524,8 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
         head = commit('HEAD')
         identity = head if git('rev-parse', head + '^{tree}').strip() == source else f'tree:{source} (HEAD={head})'
         before = time.monotonic()
-        binary, env = verify_switch.bootstrap(ROOT, out, identity, mode='fast', queue_log=queue_log)
+        binary, env = verify_switch.bootstrap(ROOT, out, identity, mode='fast', queue_log=queue_log,
+                                              compiler_mode=compiler_mode)
         bootstrap_seconds = time.monotonic() - before
         expected = verify_switch.digest(binary)
         assets = verify_switch.assets(binary)
@@ -1570,7 +1602,7 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
                 raise ValueError(f'case runner changed during fast: {runner}')
             notes.append(f'runner: {runner} sha256={digest}')
         if verify_switch.digest(binary) != expected:
-            raise ValueError('development compiler changed during fast')
+            raise ValueError('compiler changed during fast')
         check_runtime()
         if target_digest and (not target_binary.samefile(binary) or verify_switch.assets(target_binary) != target_digest):
             raise ValueError('target compiler or runtime changed during fast')
@@ -1590,7 +1622,7 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
     pass_line = ' · '.join([f'PASS {elapsed}', *(parts or ['nothing to check'])])
     reasons = [f'  {step.name}: {step.why}' for step in steps]
     if bootstrap:
-        reasons.insert(0, f'  bootstrap: {bootstrap_seconds:.1f}s, development compiler for ' + ', '.join(
+        reasons.insert(0, f'  bootstrap: {bootstrap_seconds:.1f}s, {compiler_mode} compiler for ' + ', '.join(
             step.name for step in steps if step.name in NATIVE_STEPS))
     if failed:
         detail = [f'FAIL {elapsed} · {failed.name}', *reasons,
@@ -1622,7 +1654,7 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
     return None if failed else '\n'.join([pass_line, *(f'note: {note}' for note in notes), *reasons, *roles])
 
 
-def dry_run(title, changed, routes, steps, notes, verbose=False):
+def dry_run(title, changed, routes, steps, notes, compiler_mode, verbose=False):
     if verbose:
         print_changes(f'{title} (dry run)', changed, routes)
         for step in steps:
@@ -1633,7 +1665,7 @@ def dry_run(title, changed, routes, steps, notes, verbose=False):
         for step in steps:
             print(f'  step {step.name}: {short(step)} ({step.why})')
     if needs_bootstrap(steps):
-        print('  prerequisite bootstrap: verified Kova seed → development compiler')
+        print(f'  prerequisite bootstrap: verified Kova seed → {compiler_mode} compiler')
     if not steps:
         print('  nothing to check')
     for note in notes:
@@ -1682,14 +1714,16 @@ def fast(args):
     start = time.monotonic(), usage()[0]
     drivers = args.receipts or ()
     plan = dict(development=X86_LINUX, filters=args.filter or (), only='compiler-receipts' if drivers else args.only,
-                snapshot_checks=True, update=args.update, cold=args.no_cache, receipt_drivers=drivers)
+                snapshot_checks=True, update=args.update, cold=args.no_cache, receipt_drivers=drivers,
+                compiler_mode=args.compiler_mode)
     scratch = Path(tempfile.mkdtemp(prefix='kova-fast.', dir='/var/tmp'))
     keep_logs = False
     try:
         tree, env = worktree_tree(scratch)
         base = fast_base(args.base, tree)
         changed = changes(base, worktree=True, end=tree, env=env)
-        routes, steps, notes = fast_plan(changed, scratch=Path('<scratch>') if args.dry_run else scratch, **plan)
+        routes, steps, notes, compiler_mode = fast_plan(
+            changed, scratch=Path('<scratch>') if args.dry_run else scratch, **plan)
         # A cached verdict cannot attest to the actual builder, runtime or external ratchet candidate.
         cacheable = not (args.update or plan['only'] == 'command-ratchet' or needs_bootstrap(steps))
         if not args.dry_run and cacheable:
@@ -1704,9 +1738,10 @@ def fast(args):
                         print(note)
                 return 0
         if args.dry_run:
-            return dry_run('fast', changed, routes, steps, notes, verbose=args.verbose)
+            return dry_run('fast', changed, routes, steps, notes, compiler_mode, verbose=args.verbose)
         result = run_steps('fast', changed, routes, steps, notes, scratch,
-                           verbose=args.verbose, index_env=env, source=tree, start=start, update=args.update)
+                           verbose=args.verbose, index_env=env, source=tree, start=start, update=args.update,
+                           compiler_mode=compiler_mode)
         if result is None:
             keep_logs = True
             return 1
@@ -1950,6 +1985,8 @@ def main(argv=None):
     selection.add_argument('--only', choices=FAST_ONLY, help='run this check alone')
     selection.add_argument('--receipts', metavar='DRIVER[,DRIVER...]',
                            help='build the compiler and run only these receipt drivers')
+    fast_parser.add_argument('--compiler-mode', choices=('development', 'release'),
+                             help='override how fast builds the local compiler on x86-64 Linux, not what it builds')
     fast_parser.add_argument('--no-cache', action='store_true',
                              help="run compiler/'s package tests without their pass cache, even where a receipt "
                                   'says this tree passed')

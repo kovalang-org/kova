@@ -1,4 +1,4 @@
-"""One development compiler build per set of seed, source and native tool inputs."""
+"""One compiler build per mode and set of seed, source and native tool inputs."""
 import fcntl
 import os
 from pathlib import Path
@@ -55,10 +55,10 @@ def toolchain():
     return dict(linker=ld, tools=baseline.tool_files(tools), system=list(os.uname()), cpu=baseline.cpu_identity())
 
 
-def inputs(root, builder):
+def inputs(root, builder, compiler_mode='development'):
     recipe = [Path(__file__), Path(seed.__file__), Path(__file__).with_name('verify_switch.py'),
               Path(__file__).parents[1] / 'cread.py']
-    return dict(seed=PIN, path=str(builder), compiler=sources(root / 'compiler'), toolchain=toolchain(),
+    return dict(seed=PIN, mode=compiler_mode, path=str(builder), compiler=sources(root / 'compiler'), toolchain=toolchain(),
                 reader=sources(root / 'vendor/cread/linux-x86_64'), stash=sources(root / seed.STASH),
                 recipe=[baseline.file_digest(path) for path in recipe])
 
@@ -68,7 +68,7 @@ def compiler_digest(key, binary):
     return baseline.digest([key, seed.digest(binary)])
 
 
-def candidate(root, out, build, deps):
+def candidate(root, out, build, deps, compiler_mode):
     start = time.monotonic()
     builder = location()
     work = out / 'work'
@@ -77,7 +77,7 @@ def candidate(root, out, build, deps):
     # Link the current C dependencies, not the historical kit used for seed reproduction.
     env.pop('LIBRARY_PATH')
     env.update(deps)
-    metadata = inputs(root, builder)
+    metadata = inputs(root, builder, compiler_mode)
     seed.require(sources(out / 'compiler') == metadata['compiler'], 'compiler inputs changed while copying')
     key = baseline.digest(metadata)
     binary = out / 'dev/bin/kova'
@@ -97,7 +97,7 @@ def candidate(root, out, build, deps):
         if not hit:
             build(Path(env['KOVA']), 'dev', env)
         seed.verify(builder, PIN)
-        seed.require(inputs(root, builder) == metadata, 'compiler build inputs changed')
+        seed.require(inputs(root, builder, compiler_mode) == metadata, 'compiler build inputs changed')
         if not hit:
             if stage.exists():
                 shutil.rmtree(stage)

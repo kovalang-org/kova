@@ -93,7 +93,7 @@ class NativeBuild(unittest.TestCase):
         elif args[0] in ('cmp', 'diff'):
             subprocess.run(args, cwd=cwd, check=True)
         else:
-            self.assertNotIn('--release', args)  # The shared candidate store is development-only.
+            self.assertEqual('--release' in args, self.product == 'release A')
             driver = args[args.index('build') - 1]
             self.drivers.append(driver.read_text())
             self.assertIn(f'CC=cc -L{self.root}/vendor/cread/linux-x86_64 -L{self.root / seed.STASH}', args)
@@ -102,8 +102,8 @@ class NativeBuild(unittest.TestCase):
             products = {'builder': self.product, 'A': 'B', 'B': 'B' if self.deterministic else 'C'}
             binary.write_text(products[driver.read_text()])
 
-    def request(self, name, mode='fast'):
-        return verify_switch.bootstrap(self.root, self.root / name, 'source', mode=mode)
+    def request(self, name, mode='fast', **options):
+        return verify_switch.bootstrap(self.root, self.root / name, 'source', mode=mode, **options)
 
     def install(self, root, prefix, binary, metadata, env, queue, environment):
         self.assertEqual(binary.read_text(), self.product)
@@ -234,6 +234,18 @@ class NativeBuild(unittest.TestCase):
         self.deterministic = False
         with self.assertRaisesRegex(verify_switch.BootstrapFailure, 'fixpoint'):
             self.request('different', 'main')
+
+    def test_compiler_store_separates_fast_modes(self):
+        self.request('initial')
+        self.product = 'release A'
+        for name in ('cold', 'warm'):
+            self.request(name, compiler_mode='release')
+            self.assertIn('mode=release', (self.root / name / 'compiler.txt').read_text())
+        self.product = 'A'
+        self.request('development')
+        self.assertEqual(self.drivers, ['builder', 'builder'])
+        with self.assertRaisesRegex(ValueError, 'fast'):
+            self.request('invalid', 'main', compiler_mode='release')
 
     def test_linker_choice_invalidates_the_native_build(self):
         self.request('initial')

@@ -84,7 +84,7 @@ def install(root, prefix, binary, metadata, seed_env, queue, environment):
                        cwd=root, env=environment, check=True)
         builder = Path(metadata['path'])
         seed_build.seed.verify(builder, seed_build.PIN)
-        if seed_build.inputs(root, builder) != metadata:
+        if seed_build.inputs(root, builder, metadata['mode']) != metadata:
             raise ValueError('compiler inputs changed while generating assets')
 
     cached('compiler-assets', root, prefix, inputs, build)

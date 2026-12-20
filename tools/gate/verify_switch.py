@@ -117,9 +117,12 @@ def import_install(root, dest, sha):
     return binary, runtime(root, prefix)
 
 
-def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portable=False):
+def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portable=False,
+              compiler_mode='development'):
     """Keep all inputs fixed across the system-linked development builds."""
     require(mode in ('fast', 'main', 'reference'), f'unknown bootstrap mode: {mode}')
+    require(compiler_mode == 'development' or (mode == 'fast' and compiler_mode == 'release'),
+            'only fast can request a release compiler')
     require(not os.environ.get('KOVA_SELFHOST_CHECKER'), 'remove checker override; test the default dispatch')
     out.mkdir()
     prefix = out / 'reference'
@@ -163,7 +166,9 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portabl
             isolate = []
             if mode != 'reference':
                 isolate = ['/usr/bin/env', '-i', *(f'{k}={v}' for k, v in env.items())]
-            check(name, *queue('candidate'), *isolate, driver, 'build', f'--out-dir={dest}', f'compiler/cmd/{command}',
+            flags = ['--release'] if compiler_mode == 'release' else []
+            check(name, *queue('candidate'), *isolate, driver, 'build', *flags, f'--out-dir={dest}',
+                  f'compiler/cmd/{command}',
                   env=environment if isolate else env | options, stdout=log, stderr=subprocess.STDOUT)
         check(name, 'diff', '-qr', 'input', 'compiler')
         binary = dest / command
@@ -173,7 +178,7 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portabl
         return binary
 
     if mode != 'reference':
-        binary, builder, metadata, seed_env = seed_build.candidate(root, out, build, deps)
+        binary, builder, metadata, seed_env = seed_build.candidate(root, out, build, deps, compiler_mode)
         print(builder, flush=True)
 
     snapshot = std_inputs(root)
@@ -212,7 +217,8 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portabl
     if compare:
         run(root, *queue('test'), 'bash', 'compiler/tests/std_assets/stale.sh',
             env=dict(env, KOVA=str(binary), TMPDIR=str(out)))
-    identity = f'compiler: {binary} sha256={digest(binary)} source={source}'
+    label = f' mode={compiler_mode}' if mode == 'fast' else ''
+    identity = f'compiler: {binary}{label} sha256={digest(binary)} source={source}'
     print(identity, flush=True)
     (out / 'compiler.txt').write_text(identity + '\n')
     (out / 'builder.txt').write_text(f'{builder} {generations}\n')

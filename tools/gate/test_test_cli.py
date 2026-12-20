@@ -44,7 +44,7 @@ class Diff:
 
 
 def steps(diff, **kwargs):
-    _, planned, notes = t.fast_plan(diff, **kwargs)
+    _, planned, notes, _ = t.fast_plan(diff, **kwargs)
     return {s.name: s for s in planned}, notes
 
 
@@ -1090,7 +1090,8 @@ class Fast(unittest.TestCase):
             self.assertTrue(t.supplemental_verdict('checked-heap', report, {'hello', 'extra'}, lines))
 
     def dry_run(self, verbose):
-        args = Namespace(update=False, no_cache=False, receipts=None, base='main', dry_run=True, filter=['hello'], only=None, verbose=verbose)
+        args = Namespace(update=False, no_cache=False, receipts=None, compiler_mode=None,
+                         base='main', dry_run=True, filter=['hello'], only=None, verbose=verbose)
         out = io.StringIO()
         with (patch('subprocess.call', side_effect=AssertionError('ran')),
               patch.object(t, 'git', return_value='base\n'),
@@ -1127,6 +1128,7 @@ class Fast(unittest.TestCase):
             "  note: not run: linux-arm64 over every case: main's linux-arm64 lane runs every case on arm64 Linux; "
             '--only linux-arm64 runs a sample under qemu (every case after a change to how arm64 programs are built or '
             'judged) here',
+            '  note: development compiler: planned test files: 0, case passes: 2 (release at 16 files or 64 passes)',
         ])
 
     def test_verbose_dry_run_prints_paths_and_whole_commands(self):
@@ -1383,7 +1385,8 @@ class FastRun(unittest.TestCase):
             stopped.set()
 
         out = io.StringIO()
-        args = Namespace(update=False, no_cache=False, receipts=None, base='main', dry_run=False, filter=[], only=None, verbose=verbose)
+        args = Namespace(update=False, no_cache=False, receipts=None, compiler_mode=None,
+                         base='main', dry_run=False, filter=[], only=None, verbose=verbose)
         with (TemporaryDirectory(dir='/var/tmp') as tmp,
               patch.object(t, 'receipt_root', return_value=Path(tmp)),
               patch.object(t, 'worktree_tree', return_value=('tree', None)),
@@ -1464,6 +1467,33 @@ class FastScope(unittest.TestCase):
         git.assert_called_once_with('merge-base', '--', 'abc123', 'HEAD')
         changes.assert_called_once_with('c' * 40, worktree=True, end='tree', env=None)
         return out.getvalue()
+
+    def test_fast_compiler_mode_tracks_the_work_that_reaches_the_compiler(self):
+        with patch.object(t, 'X86_LINUX', True):
+            for path, flags, mode in [
+                ('compiler/kova.toml', [], 'release'),
+                ('compiler/src/untested/file.kova', [], 'release'),
+                ('compiler/src/checker/checker.kova', [], 'release'),
+                ('compiler/src/lexer/lexer.kova', [], 'development'),
+                ('compiler/src/lexer/lexer.kova', ['--only=compiler-tests'], 'release'),
+                ('compiler/kova.toml', ['--only=compiler-receipts'], 'development'),
+                ('compiler/kova.toml', ['--compiler-mode=development'], 'development'),
+                ('compiler/src/lexer/lexer.kova', ['--compiler-mode=release'], 'release'),
+            ]:
+                with self.subTest(path=path, flags=flags):
+                    self.assertIn(f'→ {mode} compiler', self.dry_run((path,), *flags))
+
+    def test_short_case_passes_are_not_package_test_files(self):
+        with patch.object(Path, 'glob', return_value=range(15)):
+            self.assertEqual(t.fast_compiler(['src/example'], 63)[0], 'development')
+        with patch.object(Path, 'glob', return_value=range(8)):
+            self.assertEqual(t.fast_compiler(['src/a', 'src/b'], 0)[0], 'release')
+
+    def test_count_selected_cases_not_filter_arguments(self):
+        paths = {f'example{i}': Path('example') for i in range(64)}
+        with patch.object(t, 'X86_LINUX', True), patch.object(t, 'case_paths', return_value=paths):
+            text = self.dry_run((), '--only=cases', '--filter=example')
+            self.assertIn('release compiler: planned test files: 0, case passes: 64', text)
 
     def test_filter_takes_case_paths_and_refuses_a_part_that_selects_no_case(self):
         text = self.dry_run((), '--only=cases', '--filter=c-abi/cabi,tests/cases/modules/err_deps/')
@@ -1870,7 +1900,8 @@ class FastReceipts(unittest.TestCase):
               patch.object(t, 'changes', return_value=Diff(())),
               patch.object(t, 'run_steps', side_effect=[None, 'PASS 1.0s\nnote: not run: core: why'] + ['PASS 1.0s'] * 5)
               as run):
-            args = Namespace(update=False, no_cache=False, receipts=None, base='main', dry_run=False, filter=None, only=None, verbose=False)
+            args = Namespace(update=False, no_cache=False, receipts=None, compiler_mode=None,
+                             base='main', dry_run=False, filter=None, only=None, verbose=False)
             self.assertEqual(t.fast(args), 1)
             scratch = run.call_args.args[5]
             shutil.rmtree(scratch)
