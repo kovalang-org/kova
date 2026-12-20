@@ -82,7 +82,8 @@ def verify_cache(job, cache):
     for command in CACHE_COMMANDS[cache]:
         for phase in CACHE_PASSES:
             env.update(KOVA_CACHE='0' if phase == 'cold' else '1', KOVA_CACHE_VERIFY='1' if phase == 'verify' else '0')
-            with job.action('build' if builds else 'check', command):
+            variant = command if builds else f"{command} {phase} cache={env['KOVA_CACHE']} verify={env['KOVA_CACHE_VERIFY']}"
+            with job.action('build' if builds else 'check', variant):
                 result = case_program.command([job.kova, command, job.target], cwd, env)
                 code, out, err = result
                 if code not in (0, 1):
@@ -137,8 +138,12 @@ def check(kova, case, work, shared, cache=None):
 def check_actions(cache):
     if not cache:
         return [('check', None)]
-    kind = 'check' if cache == 'check-cache' else 'build'
-    return [(kind, command) for command in CACHE_COMMANDS[cache] for _ in CACHE_PASSES]
+    if cache == 'check-cache':
+        return [('check', 'check prime cache=1 verify=0'),
+                ('check', 'check cold cache=0 verify=0'),
+                ('check', 'check verify cache=1 verify=1'),
+                ('check', 'check reuse cache=1 verify=0')]
+    return [('build', command) for command in CACHE_COMMANDS[cache] for _ in CACHE_PASSES]
 
 
 def action_key(action):
@@ -376,6 +381,8 @@ def main():
             if cache or args.mode != 'check' or os.environ.get('KOVA_INTERNAL_CONTAIN') != '1':
                 parser.error(f'{key} requires a separate contained check pass')
             cache = lane
+    # Only the runner selects a sweep. Warm-up and case children get the actual cache controls.
+    os.environ.pop('KOVA_INTERNAL_CHECK_CACHE', None)
     for key in ('KOVA_CASE_TRACE', 'KOVA_INTERNAL_STD_PREFIX_DIFF', 'KOVA_INTERNAL_STD_PACK_DIFF'):
         if key in os.environ:
             parser.error(f'{key} requests a different pass, not a focused pass')

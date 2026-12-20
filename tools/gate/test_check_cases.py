@@ -296,6 +296,24 @@ class CheckCases(unittest.TestCase):
                 self.assertEqual(row['status'], 'fail')
                 self.assertIn('reuse check', message)
 
+    def test_check_cache_requires_each_phase_in_order_with_its_controls(self):
+        (self.case / 'main.kova').touch()
+        with TemporaryDirectory() as work, patch('case_program.command', return_value=(0, b'', b'')):
+            row, actions, message = check_cases.check('kova', self.case, Path(work), self.root, 'check-cache')
+        self.assertEqual(row['status'], 'pass', message)
+
+        def validate(plan):
+            self.row['timing']['actions'] = plan
+            self.report.write_text(json.dumps(self.row) + '\n')
+            return check_cases.validate(self.report, {'example': self.case}, self.lines, cache='check-cache')
+
+        self.assertFalse(validate(actions))
+        prime, cold, verify, reuse = actions
+        self.assertTrue(validate([prime, cold, reuse, verify]))
+        self.assertTrue(validate([prime, cold, reuse, reuse]))
+        self.assertTrue(validate([prime, cold, verify | {'variant': 'check verify cache=1 verify=0'}, reuse]))
+        self.assertTrue(validate([prime, cold, verify]))
+
     def test_fragment_cache_requires_fresh_matching_rows_and_real_replay(self):
         (self.case / 'main.kova').touch()
         frag = b'frag\thosted\tmain\tkey\n'

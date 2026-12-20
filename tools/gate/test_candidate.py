@@ -487,6 +487,7 @@ class Candidate(unittest.TestCase):
         def invoke(argv, cwd, env):
             self.assertEqual(argv[0], kova)
             self.assertEqual(argv[-1], 'main.kova')
+            self.assertNotIn('KOVA_INTERNAL_CHECK_CACHE', env)
             cache = Path(env['XDG_CACHE_HOME']) / 'kova'
             for name in ('obj', 'std-c', 'std-prefix', 'bodies'):
                 self.assertTrue((cache / name).is_symlink())
