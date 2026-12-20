@@ -124,6 +124,60 @@ HMAC(sha384, uint64_t, 8, 128, 48)
 HASH(sha512, uint64_t, 8, 128)
 HMAC(sha512, uint64_t, 8, 128, 64)
 
+#if HACL_CAN_COMPILE_VALE
+#include <cpuid.h>
+
+// SHA-256 and AES-GCM share AutoConfig2's mutable feature table.
+// Both need SSE2, SSSE3 and SSE4.1. Only AES-GCM needs AVX and OS support
+// for saving its registers. Tests can force either fallback independently.
+static pthread_once_t vale_once = PTHREAD_ONCE_INIT;
+static bool aes_gcm_cpu;
+static bool sha256_cpu;
+
+static void vale_init(void) {
+    EverCrypt_AutoConfig2_init();
+    // CPUID can return another leaf's bits for an unsupported leaf 7.
+    bool sse = EverCrypt_AutoConfig2_has_sse();
+    sha256_cpu = __get_cpuid_max(0, NULL) >= 7 && sse && EverCrypt_AutoConfig2_has_shaext();
+#ifdef KOVA_CRYPTO_SHA256_PORTABLE
+    sha256_cpu = false;
+#endif
+    aes_gcm_cpu = sse && EverCrypt_AutoConfig2_has_aesni() && EverCrypt_AutoConfig2_has_pclmulqdq()
+        && EverCrypt_AutoConfig2_has_avx() && EverCrypt_AutoConfig2_has_movbe();
+#ifdef KOVA_CRYPTO_AES_PORTABLE
+    aes_gcm_cpu = false;
+#endif
+}
+#endif
+
+static Hacl_Streaming_Types_error_code sha256_stream_update(Hacl_Streaming_MD_state_32 *h, uint8_t *in, uint32_t n) {
+#if HACL_CAN_COMPILE_VALE
+    pthread_once(&vale_once, vale_init);
+    if (sha256_cpu) {
+        // Like HACL*, keep the last block even when full. STREAM has checked
+        // the total and supplies a nonempty chunk. Vale takes blocks, not bytes.
+        uint32_t used = h->total_len == 0 ? 0 : 1 + (h->total_len - 1) % 64;
+        h->total_len += n;
+        if (used && n > 64 - used) {
+            memcpy(h->buf + used, in, 64 - used);
+            sha256_update(h->block_state, h->buf, 1, (uint32_t *)Hacl_Hash_SHA2_k224_256);
+            in += 64 - used;
+            n -= 64 - used;
+            used = 0;
+        }
+        uint32_t blocks = (n - 1) / 64;
+        if (blocks) {
+            sha256_update(h->block_state, in, blocks, (uint32_t *)Hacl_Hash_SHA2_k224_256);
+            in += blocks * 64;
+            n -= blocks * 64;
+        }
+        memcpy(h->buf + used, in, n);
+        return Hacl_Streaming_Types_Success;
+    }
+#endif
+    return Hacl_Hash_SHA2_update_256(h, in, n);
+}
+
 // Each HACL* streaming descriptor borrows this call's inline state and tail.
 // The Kova value keeps only the arrays and total length: copies need no fixup.
 #define STREAM(name, word, state, update, digest)                                                        \
@@ -153,7 +207,7 @@ HMAC(sha512, uint64_t, 8, 128, 64)
 
 STREAM(md5, uint32_t, Hacl_Streaming_MD_state_32, Hacl_Hash_MD5_update, Hacl_Hash_MD5_digest)
 STREAM(sha1, uint32_t, Hacl_Streaming_MD_state_32, Hacl_Hash_SHA1_update, Hacl_Hash_SHA1_digest)
-STREAM(sha256, uint32_t, Hacl_Streaming_MD_state_32, Hacl_Hash_SHA2_update_256, Hacl_Hash_SHA2_digest_256)
+STREAM(sha256, uint32_t, Hacl_Streaming_MD_state_32, sha256_stream_update, Hacl_Hash_SHA2_digest_256)
 STREAM(sha384, uint64_t, Hacl_Streaming_MD_state_64, Hacl_Hash_SHA2_update_384, Hacl_Hash_SHA2_digest_384)
 STREAM(sha512, uint64_t, Hacl_Streaming_MD_state_64, Hacl_Hash_SHA2_update_512, Hacl_Hash_SHA2_digest_512)
 
@@ -205,23 +259,8 @@ static int32_t portable_aes_gcm_seal(const uint8_t *expanded, const uint8_t *non
 static int32_t portable_aes_gcm_open(const uint8_t *expanded, const uint8_t *nonce, const uint8_t *aad, size_t aad_n, const uint8_t *in, size_t n, uint8_t *out);
 
 #if HACL_CAN_COMPILE_VALE
-// EverCrypt's AES-GCM asks AutoConfig2 what the CPU has, which `init` finds out once:
-// AES-NI, PCLMULQDQ, AVX (and the OS saving its registers), SSE2, SSSE3, SSE4.1 and MOVBE,
-// as `EverCrypt_AEAD` checks them. `-DKOVA_CRYPTO_AES_PORTABLE` makes the answer no, for
-// tests: the portable C then runs, as on a CPU without them.
-static pthread_once_t aes_gcm_once = PTHREAD_ONCE_INIT;
-static bool aes_gcm_cpu;
-
-static void aes_gcm_init(void) {
-    EverCrypt_AutoConfig2_init();
-    aes_gcm_cpu = EverCrypt_AutoConfig2_has_aesni() && EverCrypt_AutoConfig2_has_pclmulqdq() && EverCrypt_AutoConfig2_has_avx() && EverCrypt_AutoConfig2_has_sse() && EverCrypt_AutoConfig2_has_movbe();
-#ifdef KOVA_CRYPTO_AES_PORTABLE
-    aes_gcm_cpu = false;
-#endif
-}
-
 static bool aes_gcm_vale(void) {
-    pthread_once(&aes_gcm_once, aes_gcm_init);
+    pthread_once(&vale_once, vale_init);
     return aes_gcm_cpu;
 }
 

@@ -1,5 +1,5 @@
 /* HACL*'s build configuration, which its `configure` writes for the machine it runs on; this
- * one is ours (`../VENDOR.md`): Vale's assembly, AES-GCM and CPUID, on x86-64 Linux, the one
+ * one is ours (`../VENDOR.md`): Vale's assembly, AES-GCM, SHA-256 and CPUID, on x86-64 Linux, the one
  * target whose `.S` is vendored (`../vale.S`); elsewhere none, and `EverCrypt_AEAD`'s AES-GCM
  * gives `EverCrypt_Error_UnsupportedAlgorithm`. No vector code: `std` calls none. */
 #if defined(__x86_64__) && defined(__linux__)

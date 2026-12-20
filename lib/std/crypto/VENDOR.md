@@ -1,9 +1,9 @@
 # Vendored C of `std::crypto`
 
-`hacl/` holds a subset of HACL\*, the verified C of the primitives `glue.c` calls, and Vale's verified assembly of AES-GCM, which `vale.S` assembles on x86-64 Linux alone. Nothing in it is edited; `hacl/config.h`, which HACL\*'s `configure` writes for its machine, is ours: Vale on x86-64 Linux, no vector code.
+`hacl/` holds a subset of HACL\*, the verified C of the primitives `glue.c` calls, and Vale's verified assembly of AES-GCM and SHA-256, which `vale.S` assembles on x86-64 Linux alone. Nothing in it is edited; `hacl/config.h`, which HACL\*'s `configure` writes for its machine, is ours: Vale on x86-64 Linux, no vector code.
 
 - Repository: https://github.com/hacl-star/hacl-star, commit `f557259007db9933442dde10aa995c1b00bd3446` (2026-10-29, `main`), fetched 2026-11-19.
-- Licences: the generated files (`Hacl_*`, `EverCrypt_*`) carry the MIT licence in their header, as `dist/LICENSE.txt` gives it (`hacl/LICENSE.txt`); karamel's headers say "Apache 2.0 and MIT"; `Lib_Memzero0.c` and `lib_memzero0.h`, written by hand, carry none, nor do `libintvector.h`, `lib_intrinsics.h`, `evercrypt_targetconfig.h` and Vale's `.S`, so the repository's licence, Apache-2.0 (`LICENSE` at its root, `hacl/LICENSE`), is theirs.
+- Licences: the generated files (`Hacl_*`, `EverCrypt_*`) carry the MIT licence in their header, as `dist/LICENSE.txt` gives it (`hacl/LICENSE.txt`); karamel's headers say "Apache 2.0 and MIT"; `Lib_Memzero0.c` and `lib_memzero0.h`, written by hand, carry none, nor do `libintvector.h`, `lib_intrinsics.h`, `evercrypt_targetconfig.h` and Vale's `.S`, so the repository's licence, Apache-2.0 (`LICENSE` at its root, `hacl/LICENSE`), is theirs. Also keep the OpenSSL and SSLeay terms below.
 - HACL\* is in maintenance mode: fixes only. The seam (`c.h`, `glue.c`) is where a primitive is replaced.
 
 Files, by where they are in the repository:
@@ -14,10 +14,14 @@ Files, by where they are in the repository:
 | `hacl/internal/`: `Hacl_Hash_SHA2.h`, `Hacl_Streaming_Types.h`, `Hacl_Krmllib.h`, and of the sources above `Hacl_Chacha20.h`, `Hacl_MAC_Poly1305.h`, `Hacl_Curve25519_51.h`, `Hacl_Bignum25519_51.h`, `Hacl_HMAC.h`, `Hacl_Hash_MD5.h`, `Hacl_Hash_SHA1.h`, `Hacl_Hash_SHA3.h`, `Hacl_Hash_Blake2b.h`, `Hacl_Hash_Blake2s.h`, `Hacl_Impl_Blake2_Constants.h`, `Hacl_P256.h`, `Hacl_P256_PrecompTable.h`, `Hacl_Bignum.h`, `Hacl_Bignum_Base.h` | `dist/gcc-compatible/internal/` |
 | `hacl/krml/lowstar_endianness.h`, `hacl/krml/internal/types.h`, `target.h`, `compat.h` | `dist/karamel/include/krml/` |
 | `hacl/FStar_UInt128.h`, `fstar_uint128_gcc64.h`, `FStar_UInt_8_16_32_64.h`, `LowStar_Endianness.h` | `dist/karamel/krmllib/dist/minimal/` |
-| `hacl/EverCrypt_*.c` and `.h`: `AEAD` (AES-GCM, through Vale), `AutoConfig2` (what the CPU has), `Chacha20Poly1305` (which `EverCrypt_AEAD.c` names; `std` calls HACL\*'s own); `hacl/EverCrypt_Error.h`, `Hacl_Spec.h`, `Hacl_AEAD_Chacha20Poly1305_Simd128.h`, `_Simd256.h` (included, no vector code compiled), `libintvector.h`, `evercrypt_targetconfig.h`; Vale's `hacl/aesgcm-x86_64-linux.S`, `cpuid-x86_64-linux.S` | `dist/gcc-compatible/` |
+| `hacl/EverCrypt_*.c` and `.h`: `AEAD` (AES-GCM, through Vale), `AutoConfig2` (what the CPU has), `Chacha20Poly1305` (which `EverCrypt_AEAD.c` names; `std` calls HACL\*'s own); `hacl/EverCrypt_Error.h`, `Hacl_Spec.h`, `Hacl_AEAD_Chacha20Poly1305_Simd128.h`, `_Simd256.h` (included, no vector code compiled), `libintvector.h`, `evercrypt_targetconfig.h`; Vale's `hacl/aesgcm-x86_64-linux.S`, `cpuid-x86_64-linux.S`, `sha256-x86_64-linux.S` | `dist/gcc-compatible/` |
 | `hacl/internal/`: `EverCrypt_AEAD.h`, `Vale.h`, `Hacl_Spec.h` | `dist/gcc-compatible/internal/` |
 | `hacl/LICENSE` | `LICENSE` |
 | `hacl/LICENSE.txt` | `dist/LICENSE.txt` |
+
+`hacl/sha256-x86_64-linux.S` (SHA-256 `50d4ef201d55bd0862eec55b5d773280c937169a841e3ce99766b6a455e16e36`) comes from Vale’s OpenSSL port. Keep both licence texts and acknowledgements from `vale/code/thirdPartyPorts/OpenSSL/README.md` with source and binary distributions, including programs linking this assembly. They are in `THIRD_PARTY_NOTICES.md`, shipped in the release archives.
+
+Only streaming SHA-256 uses SHA-NI. `glue.c` borrows HACL\*’s streaming state and calls Vale on complete blocks with HACL\*’s round constants, as EverCrypt does. The generic EverCrypt hash driver also needs unrelated BLAKE2 SIMD headers and vector types. The dispatch and buffering here are tested, not verified. `-DKOVA_CRYPTO_SHA256_PORTABLE` forces the HACL\* C update. Initialization, finalization, one-shot hashes and HMAC always use C.
 
 karamel's headers sit beside HACL\*'s, so one directory on the include path, `hacl/`, finds every header the sources include: the build adds each standard-library C source directory to the include path.
 

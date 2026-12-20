@@ -10,7 +10,7 @@ Kova is licensed under Apache-2.0 WITH LLVM-exception ([LICENSE](LICENSE)). The 
 | C reader archives (Aro, Zig standard library and compiler support) | `vendor/cread/` | MIT; LLVM and musl ports retain additional terms | [Zig licence](vendor/aro/LICENSE), [compiler-rt and musl notices in the runtime bundle](vendor/runtime/VENDOR.md) | [vendor/cread/VENDOR.md](vendor/cread/VENDOR.md) |
 | [kstash](https://github.com/kovalang-org/kstash), the compiler's body store | `vendor/kstash/` | Apache-2.0 | [vendor/kstash/source/LICENSE](vendor/kstash/source/LICENSE) | [vendor/kstash/VENDOR.md](vendor/kstash/VENDOR.md) |
 | [mimalloc](https://github.com/microsoft/mimalloc), the bundled heap | `vendor/mimalloc/` | MIT | [vendor/mimalloc/LICENSE](vendor/mimalloc/LICENSE) | 2.2.7, [vendor/mimalloc/README.kova.md](vendor/mimalloc/README.kova.md), with Kova's patches |
-| [HACL\*](https://github.com/hacl-star/hacl-star), with karamel's headers and Vale's assembly, for `std::crypto` | `lib/std/crypto/hacl/` | MIT (generated code); Apache-2.0 (the rest) | [LICENSE.txt](lib/std/crypto/hacl/LICENSE.txt) (MIT), [LICENSE](lib/std/crypto/hacl/LICENSE) (Apache-2.0) | [lib/std/crypto/VENDOR.md](lib/std/crypto/VENDOR.md) |
+| [HACL\*](https://github.com/hacl-star/hacl-star), with karamel's headers and Vale's assembly, for `std::crypto` | `lib/std/crypto/hacl/` | MIT (generated code); Apache-2.0 (the rest); also [OpenSSL and SSLeay](#vale-sha-256) for SHA-256 assembly | [LICENSE.txt](lib/std/crypto/hacl/LICENSE.txt) (MIT), [LICENSE](lib/std/crypto/hacl/LICENSE) (Apache-2.0) | [lib/std/crypto/VENDOR.md](lib/std/crypto/VENDOR.md) |
 | [fiat-crypto](https://github.com/mit-plv/fiat-crypto), P-384 arithmetic | `lib/std/crypto/fiat/` | MIT OR Apache-2.0 OR BSD-1-Clause | [LICENSE-MIT](lib/std/crypto/fiat/LICENSE-MIT), [LICENSE-APACHE](lib/std/crypto/fiat/LICENSE-APACHE), [LICENSE-BSD-1](lib/std/crypto/fiat/LICENSE-BSD-1) | [lib/std/crypto/VENDOR.md](lib/std/crypto/VENDOR.md) |
 | [BearSSL](https://bearssl.org), constant-time AES and GHASH | `lib/std/crypto/bearssl/` | MIT | [LICENSE.txt](lib/std/crypto/bearssl/LICENSE.txt) | 0.6, [lib/std/crypto/VENDOR.md](lib/std/crypto/VENDOR.md) |
 | [mlkem-native](https://github.com/pq-code-package/mlkem-native), ML-KEM-768 | `lib/std/crypto/mlkem/` | Apache-2.0 OR ISC OR MIT | [LICENSE](lib/std/crypto/mlkem/LICENSE) | 2.0.0, [lib/std/crypto/VENDOR.md](lib/std/crypto/VENDOR.md) |
@@ -30,7 +30,7 @@ Kova is licensed under Apache-2.0 WITH LLVM-exception ([LICENSE](LICENSE)). The 
 
 ## In a release
 
-A release archive, `kova-<platform>.tar.gz`, unpacks to `kova`, its runtime `kova-runtime/`, Kova's `LICENSE`, this file and `licenses/`, which holds the text of every licence below, each in a directory of its own:
+A release archive, `kova-<platform>.tar.gz`, unpacks to `kova`, its runtime `kova-runtime/`, Kova's `LICENSE`, this file and `licenses/`. The [OpenSSL and SSLeay terms for Vale SHA-256](#vale-sha-256) are in this file. The other third-party licence texts are in `licenses/`:
 
 | Part | Where in the archive | Licence texts in `licenses/` |
 | --- | --- | --- |
@@ -50,6 +50,8 @@ A release archive, `kova-<platform>.tar.gz`, unpacks to `kova`, its runtime `kov
 
 A program built by `kova` contains Kova's own standard library and runtime, which the LLVM exception lets you distribute without attribution. Where a program links them, it also contains musl's C library, mimalloc, and, when it uses the corresponding `std` module, the code listed above for `std::math`, `std::crypto` (also reached through `std::x509` and `std::tls`) and password storage; when it uses `std::regex`, the parts of Go's `regexp/syntax` and `regexp` translated into it; and when it uses `std::regex` or `std::unicode`, Unicode's data tables. All of these are under permissive licences that require keeping their copyright notices in what you distribute.
 
+For x86-64 Linux programs containing Vale’s SHA-256 assembly, also retain the [OpenSSL and SSLeay notices and acknowledgements](#vale-sha-256) below, including the conditions on advertising.
+
 ## Benchmarks and tests
 
 Not part of `kova` or of the programs it builds:
@@ -62,3 +64,139 @@ Not part of `kova` or of the programs it builds:
 - `tests/cases/regex/regex_conformance/`: Go's `regexp/testdata` at go1.26.10, RE2's search tests (BSD-3-Clause, [lib/std/regex/LICENSE-GO](lib/std/regex/LICENSE-GO)) and Glenn Fowler's POSIX tests (AT&T's licence, kept in the file that holds them), written there by [tools/regex_testdata.py](tools/regex_testdata.py). `tests/cases/regex/regex_conformance_go_*/`: what Go's `regexp` at go1.26.10 answers for Go's test patterns and random ones (BSD-3-Clause, the same licence), written there by the same tool. `tests/cases/regex/regex_exhaustive_*/`: RE2's exhaustive tests from the same `regexp/testdata` (BSD-3-Clause, the same licence), each pattern once with a hash of its results, written there by the same tool.
 - `tests/cases/unicode/unicode_properties/`, `tests/cases/unicode/unicode_case/` and `tests/cases/unicode/unicode_text/`: data read from the Unicode Character Database 18.0.0 (Unicode-3.0, [lib/std/unicode/LICENSE-UNICODE](lib/std/unicode/LICENSE-UNICODE)), `GraphemeBreakTest.txt` among it, and Python's `unicodedata`, written there by [tools/unicode_testdata.py](tools/unicode_testdata.py).
 - Test vectors from [Project Wycheproof](https://github.com/C2SP/wycheproof) (Apache-2.0) and public root certificates (such as ISRG Root X2) appear in tests. The TLS conformance suites the tools fetch (BoringSSL's, x509-limbo, Wycheproof) are downloaded when run, not kept here.
+
+## Vale SHA-256
+
+The SHA-256 assembly in HACL\* comes from Vale’s port of OpenSSL 1.1.1-dev. The following acknowledgements and terms apply to that code in source and binary distributions (including the Linux x86-64 compiler and standard library).
+
+This product includes software developed by the OpenSSL Project for use in the OpenSSL Toolkit (http://www.openssl.org/).
+
+This product includes cryptographic software written by Eric Young (eay@cryptsoft.com).
+
+This product includes software written by Tim Hudson (tjh@cryptsoft.com).
+
+```text
+  LICENSE ISSUES
+  ==============
+
+  The OpenSSL toolkit stays under a dual license, i.e. both the conditions of
+  the OpenSSL License and the original SSLeay license apply to the toolkit.
+  See below for the actual license texts.
+
+  OpenSSL License
+  ---------------
+
+/* ====================================================================
+ * Copyright (c) 1998-2016 The OpenSSL Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *
+ * 3. All advertising materials mentioning features or use of this
+ *    software must display the following acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit. (http://www.openssl.org/)"
+ *
+ * 4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
+ *    endorse or promote products derived from this software without
+ *    prior written permission. For written permission, please contact
+ *    openssl-core@openssl.org.
+ *
+ * 5. Products derived from this software may not be called "OpenSSL"
+ *    nor may "OpenSSL" appear in their names without prior written
+ *    permission of the OpenSSL Project.
+ *
+ * 6. Redistributions of any form whatsoever must retain the following
+ *    acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit (http://www.openssl.org/)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
+ * EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
+ * ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ * ====================================================================
+ *
+ * This product includes cryptographic software written by Eric Young
+ * (eay@cryptsoft.com).  This product includes software written by Tim
+ * Hudson (tjh@cryptsoft.com).
+ *
+ */
+
+ Original SSLeay License
+ -----------------------
+
+/* Copyright (C) 1995-1998 Eric Young (eay@cryptsoft.com)
+ * All rights reserved.
+ *
+ * This package is an SSL implementation written
+ * by Eric Young (eay@cryptsoft.com).
+ * The implementation was written so as to conform with Netscapes SSL.
+ *
+ * This library is free for commercial and non-commercial use as long as
+ * the following conditions are aheared to.  The following conditions
+ * apply to all code found in this distribution, be it the RC4, RSA,
+ * lhash, DES, etc., code; not just the SSL code.  The SSL documentation
+ * included with this distribution is covered by the same copyright terms
+ * except that the holder is Tim Hudson (tjh@cryptsoft.com).
+ *
+ * Copyright remains Eric Young's, and as such any Copyright notices in
+ * the code are not to be removed.
+ * If this package is used in a product, Eric Young should be given attribution
+ * as the author of the parts of the library used.
+ * This can be in the form of a textual message at program startup or
+ * in documentation (online or textual) provided with the package.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ * 3. All advertising materials mentioning features or use of this software
+ *    must display the following acknowledgement:
+ *    "This product includes cryptographic software written by
+ *     Eric Young (eay@cryptsoft.com)"
+ *    The word 'cryptographic' can be left out if the rouines from the library
+ *    being used are not cryptographic related :-).
+ * 4. If you include any Windows specific code (or a derivative thereof) from
+ *    the apps directory (application code) you must include an acknowledgement:
+ *    "This product includes software written by Tim Hudson (tjh@cryptsoft.com)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY ERIC YOUNG ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ *
+ * The licence and distribution terms for any publically available version or
+ * derivative of this code cannot be changed.  i.e. this code cannot simply be
+ * copied and put under another distribution licence
+ * [including the GNU Public Licence.]
+ */
+```
