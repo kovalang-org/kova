@@ -127,6 +127,19 @@ env -u KOVA_TOOL_LINKER_DIR python3 -I -S tools/bootstrap/seed.py shadow-release
 
 This offline build uses the committed sources, not local edits. It follows the bridge and compiler/formatter comparisons below, bypasses both runtime and compiler caches, and verifies the linked compiler IDs. The final line is the SHA-256 of `release.json`, which records the inputs, drivers, products, options and generated asset digests. `C/kova` and `reference/bin/kova-runtime` are separate build outputs, not a relocatable install. This command does not run the seed qualification package tests, pack a seed or build a distribution archive.
 
+### Installing the checked release build (Linux x86-64)
+
+Keep the complete `shadow-release` output and its printed digest (`release_sha256`). For macOS cross links, supply the `darwin` artifact from the tests workflow and the manifest digest from the producing job, **not** a checksum taken from the download. Alternatively run `python3 tools/build_darwin.py "$darwin"` on arm64 macOS with the same sources and transfer that directory and the printed digest separately. Choose a new install directory on the destination filesystem.
+
+```sh
+python3 -I -S tools/bootstrap/seed.py install-release "$out" "$release_sha256" "$darwin" "$darwin_sha256" "$install"
+env -i HOME="$HOME" PATH=/usr/bin "$install/kova" version
+```
+
+The installer verifies the compiler, runtime, index writer and SDK transfer, builds the macOS indexes and binds the final compiler to its own `kova-runtime` directory. It checks the declarations image and both std packs with that compiler before publishing the directory. The install includes both Linux targets, macOS arm64 cross assets, headers, sources and docs; it needs neither the build tree nor a seed launcher.
+
+You can rename the directory, mount it read-only and launch `kova` through a symlink. This is not an archive format: the runtime checks local file identities, so copying the tree, extracting it or changing file modes invalidates the install. Run `install-release` again to install on another filesystem.
+
 ### Checking a release builder (Linux x86-64)
 
 Run from the repository with the currently pinned seed installed. Use a full landed commit ID and a new output directory outside the checkout. On a shared development host queue the whole command with `tools/heavy.sh build --`.

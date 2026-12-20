@@ -143,6 +143,9 @@ class NativeBuild(unittest.TestCase):
             for mode in ('dev', 'release'):
                 output = dest / 'kova-runtime/aarch64-macos' / f'runtime-{mode}.idx'
                 output.write_bytes(b'KOVARIX\x03' + bytes.fromhex(stamp))
+        elif '--internal-verify-std-packs' in args:
+            self.assertEqual(args, (cwd / 'bin/kova', '--internal-verify-std-packs', cwd / seed.ASSETS))
+            self.assertFalse(any(k.startswith('KOVA') for k in options['env']))
         elif cwd == self.root:  # current runtime, not the seed runtime
             self.assertNotIn('KOVA_TOOL_LINKER_DIR', options['env'])
             self.assertNotIn('KOVA_COMMAND_QUALIFY', options['env'])
@@ -471,6 +474,60 @@ class NativeBuild(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, GITHUB_ACTIONS='true', RUNNER_TEMP=str(self.root),
                                      DARWIN_MANIFEST=seed.digest(manifest)))
         return bundle
+
+    def test_release_install_binds_only_c_and_rechecks_both_transfers_before_publication(self):
+        bundle = self.darwin_bundle()
+        darwin = bundle, seed.digest(bundle / 'manifest.json')
+        proof = self.root / 'proof'
+        binary = proof / 'C/kova'
+        binary.parent.mkdir(parents=True)
+        (proof / 'source').symlink_to(self.root)
+        tag = b'Kova:compiler:v1Kova:content-id:'
+        identity = hashlib.sha256(b'Kova linked compiler v1' + tag + bytes(64)).digest()
+        binary.write_bytes(tag + identity * 2)
+        linux = proof / 'reference'
+        assets = linux / seed.ASSETS
+        stamp = b'x' * 32
+        for arch in ('x86_64', 'aarch64'):
+            directory = linux / seed.RUNTIMES[arch]
+            directory.mkdir(parents=True)
+            for name, _ in native_assets.runtime.variants(True):
+                (directory / f'{name}.idx').write_bytes(b'KOVARIX\x03' + stamp)
+        self.assets(assets)
+        (assets / 'commit').write_text('source\n')
+        verify_switch.bind_std(assets, verify_switch.std_inputs(self.root))
+        writer = linux / 'runtime_index'
+        writer.write_text('writer')
+        product = dict(product='kova', flags=['--no-cache', '--release'], sha256=seed.digest(binary),
+                       driver=seed.digest(binary), linked_id=identity.hex())
+        receipt = proof / 'release.json'
+        receipt.write_text(json.dumps(dict(source='source', target=release_seed.TARGET, checks=True,
+                                           parent=seed_build.PUBLIC_PIN, builds=dict(B=product, C=product),
+                                           std_writer='bridge', assets=seed.inventory(assets),
+                                           index_writer=seed.digest(writer), runtime_id=stamp.hex())))
+        expected = seed.digest(receipt)
+        dest = self.root / 'install'
+        for path, message in [(receipt, 'manifest SHA'), (binary, 'release compiler'), (writer, 'index writer'),
+                              (assets / 'std-written.pack', 'assets changed'),
+                              (directory / 'runtime-dev.idx', 'assets changed'),
+                              (bundle / build_darwin.ARCHIVES[0], 'Darwin archive SHA')]:
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                path.write_bytes(b'changed')
+                with self.assertRaisesRegex(ValueError, message):
+                    release_seed.install(proof, expected, darwin, dest)
+                self.assertFalse(dest.exists())
+                path.write_bytes(original)
+        release_seed.install(proof, expected, darwin, dest)
+        moved = dest.rename(self.root / 'moved')
+        self.assertEqual(set(p.name for p in moved.iterdir()), {'kova', 'kova-runtime'})
+        self.assertEqual(seed.digest(moved / 'kova'), product['sha256'])
+        installed = moved / 'kova-runtime'
+        self.assertFalse(installed.is_symlink())
+        self.assertEqual((installed / 'snapshot/driver').read_bytes(), identity + stamp)
+        self.assertEqual((installed / 'snapshot/seal').read_text(),
+                         verify_switch.seal(installed, installed / 'snapshot'))
+        self.assertEqual((installed / 'aarch64-macos/runtime-release.idx').read_bytes(), b'KOVARIX\x03' + stamp)
 
     def test_darwin_cache_hit_needs_no_mac_but_a_one_byte_edit_misses(self):
         bundle = self.darwin_bundle()

@@ -313,6 +313,12 @@ def main():
     for command in (release, shadow):
         command.add_argument('source', help='full Git commit ID')
         command.add_argument('proof', type=Path, help='new output directory')
+    install = commands.add_parser('install-release', help='materialize a checked Linux x86-64 build with cross assets')
+    install.add_argument('proof', type=Path)
+    install.add_argument('release_sha256', help='digest printed by shadow-release')
+    install.add_argument('darwin', type=Path, help='verified SDK transfer directory')
+    install.add_argument('darwin_sha256', help='manifest digest from the macOS build job')
+    install.add_argument('dest', type=Path, help='new directory for kova and kova-runtime')
     deps = commands.add_parser('deps', help='fetch and verify the compiler Git dependency')
     run = commands.add_parser('run')
     for command in (deps, run):
@@ -320,10 +326,14 @@ def main():
         command.add_argument('sha256')
     run.add_argument('args', nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if args.command in ('capture-release', 'shadow-release'):
+    if args.command in ('capture-release', 'shadow-release', 'install-release'):
         tools_dir = Path(__file__).resolve().parents[1]
         sys.path[:0] = [str(tools_dir), str(tools_dir / 'gate')]
         from bootstrap import release_seed
+        if args.command == 'install-release':
+            release_seed.install(args.proof.resolve(), args.release_sha256, (args.darwin, args.darwin_sha256),
+                                 args.dest.absolute())
+            return 0
         action = release_seed.capture if args.command == 'capture-release' else release_seed.shadow
         print(action(args.source, args.proof.resolve()))
         return 0

@@ -5,8 +5,10 @@ import os
 from pathlib import Path
 import re
 import resource
+import shutil
 import subprocess
 import tarfile
+import tempfile
 import time
 import tomllib
 
@@ -41,6 +43,48 @@ def shadow(source, proof):
     receipt = proof / 'release.json'
     receipt.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
     return seed.digest(receipt)
+
+
+def install(proof, expected, darwin, dest):
+    """Publish only the final compiler and its freshly bound cross install."""
+    seed.require(not dest.exists() and not dest.is_symlink(), f'expected a new directory: {dest}')
+    data = (proof / 'release.json').read_bytes()
+    seed.require(hashlib.sha256(data).hexdigest() == expected, 'wrong release manifest SHA-256')
+    record = json.loads(data)
+    seed.require(record['target'] == TARGET and record['checks'] is True and
+                 record['parent'] == seed_build.PUBLIC[TARGET].manifest, 'expected a checked public seed build')
+    builds = record['builds']
+    final = builds['C']
+    seed.require(final['product'] == 'kova' and final['flags'] == ['--no-cache', '--release'] and
+                 final['sha256'] == final['driver'] == builds['B']['sha256'] and
+                 final['sha256'] != record['std_writer'], 'expected the release fixpoint')
+    linux = proof / 'reference'
+    assets = linux / seed.ASSETS
+    seed.require(seed.inventory(assets) == record['assets'], 'release assets changed')
+    seed.require(seed.digest(linux / 'runtime_index') == record['index_writer'], 'index writer changed')
+    stamp = record['runtime_id']
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        stage = Path(tmp)
+        binary = stage / 'bin/kova'
+        binary.parent.mkdir()
+        shutil.copyfile(proof / 'C/kova', binary)
+        binary.chmod(0o755)
+        seed.require(seed.digest(binary) == final['sha256'] and linked_id(binary) == final['linked_id'],
+                     'wrong release compiler')
+        verify_switch.cross_install(proof / 'source', linux, stage, darwin)
+        installed = stage / seed.ASSETS
+        seed.require((installed / 'commit').read_text() == record['source'] + '\n', 'wrong release commit')
+        pair = bytes.fromhex(final['linked_id'] + stamp)
+        seed.require((installed / 'snapshot/driver').read_bytes() == pair, 'wrong release driver binding')
+        native_assets.runtime.verify_indexes(binary.parent, stamp, full=True)
+        for arch in seed.RUNTIMES:
+            seed.require(seed.runtime_id(stage, arch) == stamp, f'wrong runtime identity for {arch}')
+        # The bridge produced the packs. Require the final reader to open both
+        # forms from its sibling install with no launcher or existing cache.
+        verify_switch.run(stage, binary, '--internal-verify-std-packs', installed,
+                          env=dict(HOME=tmp, LC_ALL='C', PATH=''))
+        binary.parent.rename(dest)
+    print(f"installed {record['source']} kova={final['sha256']} runtime={stamp}")
 
 
 def capture(source, proof):
