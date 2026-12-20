@@ -254,8 +254,48 @@ class Verdicts(unittest.TestCase):
             self.assertIn('ERROR: test_e.py: no result, a worker process died', output)
 
     def test_acceptance(self):
-        self.assertIsNone(verdicts.acceptance(['{"summary": {"pass": 19, "pending": 0, "fail": 0}}']))
-        self.assertIsNotNone(verdicts.acceptance(['{"summary": {"pass": 18, "pending": 1, "fail": 0}}']))
+        with TemporaryDirectory() as tmp:
+            log, compiler = Path(tmp) / 'run.log', Path(tmp) / 'kova'
+            compiler.write_bytes(b'compiler')
+            header = dict(kova_sha256=verdicts.compiler_digest(compiler), source_git_sha='head', tier='dev')
+            rows = []
+            for case in ('hello', 'main_plain', 'math_crypto', 'wordfreq', 'shutdown', 'process_self', 'self_file'):
+                for action in (['run'] if case == 'self_file' else ['run', 'test', 'build']):
+                    calls = [dict(argv=[str(compiler.resolve()), action, '--internal-verify-lowered'], trace=['entry'], status=0)]
+                    if action == 'build':
+                        calls.append(dict(trace=['product'], status=0))
+                    if case == 'main_plain' and action != 'test':
+                        calls[-1]['status'] = 42
+                    if case == 'shutdown' and action != 'test':
+                        calls[-1]['trace'].append('2 --- SIGINT {si_signo=SIGINT} ---')
+                    if case == 'process_self' and action == 'test':
+                        action = 'test:executable'
+                        calls[0]['argv'].append('--name=executable')
+                    calls[0]['argv'].append(str(Path(tmp) / case))
+                    rows.append(dict(case=case, action=action, verdict='pass', no_c_tools=True, elf=True, invocations=calls))
+            result = {'summary': {'pass': 19, 'pending': 0, 'fail': 0}}
+
+            def errors():
+                log.write_text(''.join(json.dumps(row) + '\n' for row in [header, *rows, result]))
+                return verdicts.acceptance(log, compiler, 'head', 'dev', True, summary_lines(log))
+
+            self.assertEqual(errors(), [])
+            for obj, key, bad in [(header, 'kova_sha256', 'other'), (header, 'tier', 'release'),
+                                  (result['summary'], 'pending', 1), (result['summary'], 'fail', 1),
+                                  (rows[0], 'case', 'self_file'), (rows[0], 'verdict', 'pending'),
+                                  (rows[2], 'invocations', rows[2]['invocations'][:1]),
+                                  (rows[0]['invocations'][0], 'trace', []),
+                                  (rows[3]['invocations'][0], 'status', 0),
+                                  (rows[12]['invocations'][0], 'trace', ['entry']),
+                                  (rows[14]['invocations'][1], 'trace', ['product']),
+                                  (rows[0]['invocations'][0], 'argv', rows[6]['invocations'][0]['argv']),
+                                  (rows[0]['invocations'][0], 'argv', [str(compiler), 'run', 'hello'])]:
+                with self.subTest(key=key):
+                    old, obj[key] = obj[key], bad
+                    self.assertTrue(errors())
+                    obj[key] = old
+            rows.pop()
+            self.assertTrue(errors())
 
 
 class Registrations(unittest.TestCase):

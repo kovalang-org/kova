@@ -4,6 +4,7 @@ from collections import Counter
 import csv
 import hashlib
 import json
+from pathlib import Path
 import re
 import subprocess
 
@@ -193,14 +194,47 @@ def hand_probes(lines):
                    candidates='coverage:')
 
 
-def acceptance(lines):
-    def passed(match):
-        summary = json.loads(match[0])['summary']
-        return (summary.keys() == {'pass', 'pending', 'fail'}
-                and all(type(n) is int for n in summary.values())
-                and summary['pass'] > 0 and summary['pending'] == summary['fail'] == 0)
-
-    return require(lines, r'\{"summary":\s*\{[^{}]*\}\}', passed, candidates='{"summary":')
+def acceptance(log, compiler, sha, tier, verify, lines):
+    """Check the action log, not just its final tally. Builds also run the static product."""
+    expected = [(case, action) for case in ('hello', 'main_plain', 'math_crypto', 'wordfreq', 'shutdown')
+                for action in ('run', 'test', 'build')]
+    expected += [('process_self', action) for action in ('run', 'test:executable', 'build')]
+    expected.append(('self_file', 'run'))
+    try:
+        records = [line for line in log.read_text().splitlines() if line.lstrip().startswith('{')]
+        header, *rows, result = map(json.loads, records)
+        if lines != records[-1:]:
+            return ['expected one final native acceptance summary']
+        driver = str(compiler.resolve())
+        if (header['kova_sha256'] != compiler_digest(compiler) or header['source_git_sha'] != sha
+                or header['tier'] != tier):
+            return ['wrong native acceptance compiler, source or tier']
+        if errors := completed('native actions', expected, [(r['case'], r['action']) for r in rows]):
+            return errors
+        for row in rows:
+            case, action = row['case'], row['action'].partition(':')[0]
+            calls = row['invocations']
+            argv = calls[0]['argv']
+            target = Path(argv[argv.index('--') - 1] if '--' in argv else argv[-1])
+            if (row['verdict'] != 'pass' or row['no_c_tools'] is not True
+                    or (target.parent if target.suffix == '.kova' else target).name != case
+                    or argv[:2] != [driver, action]
+                    or ('--release' in argv) != (tier == 'release')
+                    or ('--internal-verify-lowered' in argv) != verify
+                    or len(calls) != (2 if action == 'build' else 1) or not all(c['trace'] for c in calls)
+                    or ('--name=executable' in argv) != (row['action'] == 'test:executable')
+                    or (action == 'build' and (not row.get('elf') or calls[0]['status'] != 0))
+                    or calls[-1]['status'] != (42 if case == 'main_plain' and action != 'test' else 0)
+                    or (case == 'shutdown' and action != 'test'
+                        and not any('--- SIGINT ' in line for line in calls[-1]['trace']))):
+                return [f'invalid native acceptance action: {row["case"]} {action}']
+        summary = result['summary']
+        if (summary != {'pass': len(expected), 'pending': 0, 'fail': 0}
+                or not all(type(n) is int for n in summary.values())):
+            return [f'red native acceptance summary: {summary}']
+    except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+        return [f'invalid native acceptance log: {error}']
+    return []
 
 
 # The runner's line for a case whose `needs.txt` says it runs on other targets than the lane's

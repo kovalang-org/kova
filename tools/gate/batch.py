@@ -432,7 +432,7 @@ class Gate:
                 env = (env or {}) | self.candidate_env
             elif self.config.get('development_groups') and self.candidate in argv:
                 raise ValueError(f'{lane}: unexpected candidate in reference command')
-            if sweep or (native and group(lane) == 'bench'):
+            if sweep or (native and group(lane) in ('bench', 'native-accept')):
                 if self.candidate not in argv or '--verify-lowered' not in argv:
                     raise ValueError(f'{lane}: expected the candidate with lowered verification')
             for index, arg in enumerate(argv):
@@ -1051,7 +1051,7 @@ DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 
 
 # Full groups with a development subject. Core still needs the reference LLVM oracle.
-FULL_NATIVE = {'bench', 'core', 'core-acceptance', 'release-compile', 'tls-suites'}
+FULL_NATIVE = {'bench', 'core', 'core-acceptance', 'native-accept', 'release-compile', 'tls-suites'}
 
 
 def development_roles(tier, only):
@@ -1519,11 +1519,13 @@ def batch(g):
     if 'release-units' in runs:
         checks['release-units'] = partial(zig, 'release-units', 'test-units', units=True)
     if 'native-accept' in runs:
+        verify = ['--verify-lowered'] if development_group(cfg, 'native-accept') else []
         for tier, flags in [('dev', []), ('release', ['--release'])]:
-            lane = f'native-accept-release-safe-{tier}'
+            lane = f'native-accept-{tier}'
+            driver = kova(lane)
             checks[lane] = partial(g.check, lane,
-                [sys.executable, ROOT / 'bench/native_accept.py', '--installed', kova(lane),
-                 '--optimize=ReleaseSafe', *flags], validate=lambda lines: [verdicts.acceptance(lines)])
+                [sys.executable, ROOT / 'bench/native_accept.py', '--installed', driver, *verify, *flags],
+                validate=partial(verdicts.acceptance, g.artifacts / lane / 'run.log', driver, g.sha, tier, bool(verify)))
     if 'bench' in runs:
         verify = ['--verify-lowered'] if development_group(cfg, 'bench') else []
         for name in BENCHMARKS:

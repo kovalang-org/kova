@@ -157,9 +157,9 @@ class Chunks(unittest.TestCase):
             self.assertEqual(bench.args[1][2:], ['lox', root / 'release/bin/kova', root / 'bench-lox'])
             native_accept = {c.args[0]: c.args[1][2:] for c in gate.check.call_args_list
                              if c.args[0].startswith('native-accept-')}
-            traced = ['--installed', root / 'release/bin/kova', '--optimize=ReleaseSafe']
-            self.assertEqual(native_accept, {'native-accept-release-safe-dev': traced,
-                                             'native-accept-release-safe-release': [*traced, '--release']})
+            traced = ['--installed', root / 'release/bin/kova']
+            self.assertEqual(native_accept, {'native-accept-dev': traced,
+                                             'native-accept-release': [*traced, '--release']})
 
     def test_main_tier_runs_only_the_always_on_lanes_without_triggers(self):
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:

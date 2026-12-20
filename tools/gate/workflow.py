@@ -273,14 +273,16 @@ def summary(report, red):
 
 def keep(folder, out):
     """Copy the artifact's files from the receipt `folder` into `out`: the report, verdicts, plan and result, and
-    the package products, release sweep receipts and logs of the lanes that didn't pass. Return the names of the latter."""
+    the package products, release sweep receipts, native acceptance traces and logs of the lanes that didn't pass.
+    Return the names of the latter."""
     red = []
     if (folder / 'verdicts.json').is_file():
         verdicts = json.loads((folder / 'verdicts.json').read_text())
         red = red_lanes(verdicts)
         receipts = verdicts['receipts']  # relative to the folder
-        # Keep the formatter builds and per-chunk sweep evidence even on success.
-        for lane in set(red) | {'compiler-package', 'release-compile'}:
+        # Keep the formatter builds, sweep receipts and exec traces even on success.
+        traces = {lane for lane in verdicts['lanes'] if lane.startswith('native-accept-')}
+        for lane in set(red) | traces | {'compiler-package', 'release-compile'}:
             if (folder / receipts / lane).is_dir():
                 shutil.copytree(folder / receipts / lane, out / receipts / lane)
         # Keep the shape reports without uploading every temporary build and cache.

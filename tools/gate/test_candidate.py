@@ -126,6 +126,11 @@ class Candidate(unittest.TestCase):
             expected = {only}
             if only in ('cases', 'cases-diagnostics'):
                 expected = {'case-containment', 'case-classes', 'case lanes'}
+            if only == 'native-accept':
+                expected = {'native-accept-dev', 'native-accept-release'}
+                for lane, job in jobs.items():
+                    flags = ['--release'] if lane.endswith('-release') else []
+                    self.assertEqual(job.args[1][2:], ['--installed', g.candidate, '--verify-lowered', *flags])
             if only == 'bench':
                 expected = {f'bench-{name}' for name in batch.BENCHMARKS}
                 for lane, job in jobs.items():
@@ -149,7 +154,7 @@ class Candidate(unittest.TestCase):
                 self.assertTrue(binary.with_name('kova-runtime').is_dir())
 
         for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity', 'compiler-package',
-                     'check-docs', 'ownership-fuzz', 'value-fuzz', 'bench', 'release-compile', 'core-acceptance'):
+                     'check-docs', 'ownership-fuzz', 'value-fuzz', 'bench', 'native-accept', 'release-compile', 'core-acceptance'):
             tier = 'full' if only in batch.FULL_NATIVE else 'main'
             cfg = dict(batch.development_roles(tier, only), tier=tier, only=only, builder={'archive': 'seed'},
                        base='base', lanes={only: ['--only']}, ownership_fuzz=1, all_cases=True, heap_filter=[])
@@ -359,18 +364,19 @@ class Candidate(unittest.TestCase):
             with patch.object(batch, 'FULL_NATIVE', {lane}), self.assertRaisesRegex(ValueError, 'unsupported'):
                 batch.development_roles('full', lane)
         with TemporaryDirectory() as tmp:
-            cfg = dict(tier='full', development_groups=['bench'])
+            cfg = dict(tier='full', development_groups=['bench', 'native-accept'])
             with self.assertRaisesRegex(ValueError, 'separate bootstrap'):
                 batch.Gate(Path(tmp), dict(cfg, compiler='external'), 'commit')
             g = batch.Gate(Path(tmp), cfg, 'commit')
             with self.assertRaisesRegex(ValueError, 'unexpected candidate'):
                 g.run('facts', 'bad', [g.candidate])
-            with self.assertRaisesRegex(ValueError, 'expected the candidate'):
-                g.run('bench-example', 'bad', [g.prefix / 'bin/kova'])
-            with self.assertRaisesRegex(ValueError, 'lowered verification'):
-                g.run('bench-example', 'bad', [g.candidate])
-            with self.assertRaisesRegex(ValueError, 'unexpected reference runner'):
-                g.run('bench-example', 'bad', [g.prefix / 'bin/cases', g.candidate])
+            for lane in ('bench-example', 'native-accept-dev', 'native-accept-release'):
+                with self.assertRaisesRegex(ValueError, 'expected the candidate'):
+                    g.run(lane, 'bad', [g.prefix / 'bin/kova'])
+                with self.assertRaisesRegex(ValueError, 'lowered verification'):
+                    g.run(lane, 'bad', [g.candidate])
+                with self.assertRaisesRegex(ValueError, 'unexpected reference runner'):
+                    g.run(lane, 'bad', [g.prefix / 'bin/cases', g.candidate])
 
     def test_check_lanes_without_installed_runners(self):
         root = Path(self.enterContext(TemporaryDirectory()))

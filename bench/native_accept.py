@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Installed compiler smoke on x86-64 Linux. Requires Zig, strace and readelf.
+"""Installed compiler smoke on x86-64 Linux. Requires strace and readelf.
 
-JSON lines on stdout (installation log on stderr). Exit 0: all pass;
+JSON lines on stdout. Exit 0: all pass;
 2: named native declines only; 1: any unexpected failure. tools/test.py's native-accept lanes run it; by
 hand on a shared host (tools/shared_host.py), run it under heavy.sh test.
 """
@@ -57,7 +57,7 @@ def run_traced(tracer, argv, env, cwd, trace, interrupt=None):
     # Also suppress exit notices: a sibling exiting during exec can otherwise
     # split the exec line into unfinished/resumed pieces.
     command = [tracer, '-qq', '-f', '-s', '4096', '-e', 'trace=execve,execveat',
-               '-e', 'signal=none', '-o', trace, '--', *argv]
+               '-e', 'signal=SIGINT' if interrupt else 'signal=none', '-o', trace, '--', *argv]
     deadline = time.monotonic() + TIMEOUT
     with tempfile.TemporaryFile(dir=cwd) as out, tempfile.TemporaryFile(dir=cwd) as err:
         with sp.Popen(command, cwd=cwd, env=env, stdin=sp.DEVNULL, stdout=out, stderr=err,
@@ -67,7 +67,7 @@ def run_traced(tracer, argv, env, cwd, trace, interrupt=None):
                     while proc.poll() is None and time.monotonic() < deadline:
                         if b'listening\n' in os.pread(out.fileno(), 4096, 0):
                             # stdout comes from the program, not the kova driver or tracer.
-                            for line in trace.read_text().splitlines():
+                            for line in joined(trace.read_text().splitlines()):
                                 match = EXEC.fullmatch(line)
                                 if match and interrupt(match):
                                     os.kill(int(match[1]), signal.SIGINT)
@@ -76,6 +76,8 @@ def run_traced(tracer, argv, env, cwd, trace, interrupt=None):
                                 raise ValueError('readiness without a traced program exec')
                             break
                         time.sleep(0.02)
+                    else:
+                        raise ValueError('program never became ready for SIGINT')
                 proc.wait(timeout=max(0, deadline - time.monotonic()))
             except (sp.TimeoutExpired, ValueError, ProcessLookupError) as exc:
                 try:
@@ -95,6 +97,7 @@ def joined(trace):
     lines, pending = [], {}
     for line in trace:
         pid, _, rest = line.partition(' ')
+        rest = rest.lstrip()
         if rest.endswith(' <unfinished ...>'):
             pending[pid] = len(lines)
             lines.append(line.removesuffix(' <unfinished ...>'))
@@ -105,8 +108,9 @@ def joined(trace):
     return lines
 
 
-def exec_routes(trace, entry, tmp, name, shell):
+def exec_routes(trace, argv, tmp, name, shell):
     """Fail closed: an unrecognized exec (even a failed or opaque one) is not proof."""
+    entry = argv[0]
     routes = []
     self_path = str(entry) if entry.parent == tmp.parent else None
     for line in joined(trace):
@@ -117,6 +121,8 @@ def exec_routes(trace, entry, tmp, name, shell):
             raise ValueError(f'unexpected exec attempt: {line}')
         _, filename, args = match.groups()
         if not routes and filename == str(entry):
+            if not args.startswith(json.dumps(list(map(str, argv))) + ', '):
+                raise ValueError(f'unexpected traced arguments: {args}')
             routes.append('entry')
         elif filename == '/proc/self/exe' and args.startswith('["kova:exec-helper", "--internal-native-helper", '):
             routes.append('fileless')
@@ -171,7 +177,7 @@ class Acceptance:
         self.verdicts = []
 
     def action(self, module, action, *, output='', status=0, args=(), tests=None,
-               selected=None, written=False, interrupt=False, allow_shell=False, self_execs=0, std_source=None):
+               selected=None, written=False, interrupt=False, children=(), std_source=None):
         target = source_target(module)
         name = program_name(target)
         label = f'{action}:{selected}' if selected else action
@@ -192,16 +198,22 @@ class Acceptance:
         row = dict(case=module.name, action=label, route='static' if action == 'build' else
                    ('self-file' if written else 'fileless'), invocations=[])
 
+        def interrupt_target(match):
+            return match[2] == str(binary) or '"--internal-native-helper"' in match[3]
+
         def invoke(argv, *, launch=False):
             trace_path = cwd / f'exec-{len(row["invocations"])}.trace'
-            target = (lambda m: m[2] == str(binary) or '"--internal-native-helper"' in m[3])
-            rc, out, err = run_traced(self.tracer, argv, env, cwd, trace_path,
-                                      target if launch and interrupt else None)
-            trace = trace_path.read_text().splitlines()
-            row['invocations'].append(dict(argv=list(map(str, argv)), status=rc, stdout=out,
-                                           stderr=err, trace=trace))
-            routes = exec_routes(trace, argv[0], tmp, 'tests' if tests is not None else name,
-                                 self.shell if allow_shell else None)
+            call = dict(argv=list(map(str, argv)))
+            row['invocations'].append(call)
+            try:
+                rc, out, err = run_traced(self.tracer, argv, env, cwd, trace_path,
+                                          interrupt_target if launch and interrupt else None)
+                call.update(status=rc, stdout=out, stderr=err)
+            finally:
+                if trace_path.exists():
+                    call['trace'] = trace_path.read_text().splitlines()
+            routes = exec_routes(call.get('trace', []), argv, tmp, 'tests' if tests is not None else name,
+                                 self.shell if children else None)
             return rc, out, err, routes
 
         try:
@@ -218,20 +230,17 @@ class Acceptance:
                 expected_routes = ['file-relay', 'written'] * n if written else ['fileless'] if n else []
                 if routes != expected_routes:
                     raise ValueError(f'wrong test exec route: {routes}, expected {expected_routes}')
-            elif action == 'run' and not declined:
-                expected = ['file-relay', 'written'] if written else ['fileless']
-                launch_routes = [r for r in routes if r not in ('sh', 'self')]
-                if (rc != status or out != output or err or launch_routes != expected
-                        or routes.count('self') != self_execs):
-                    raise ValueError(f'run output/status or exec route differs from the oracle: {routes}')
-            elif action == 'build' and not declined:
-                if rc != 0 or err or routes or executable_path(out, cwd) != binary:
-                    raise ValueError('unexpected build output, status or descendant exec')
-                row['elf'] = check_elf(self.reader, binary, env)
-                rc, out, err, routes = invoke([binary, *args], launch=True)
-                if (rc != status or out != output or err or any(r not in ('self', 'sh') for r in routes)
-                        or routes.count('self') != self_execs):
-                    raise ValueError(f'static executable output/status or exec route differs from the oracle: {routes}')
+            elif not declined:
+                if action == 'build':
+                    if rc != 0 or err or routes or executable_path(out, cwd) != binary:
+                        raise ValueError('unexpected build output, status or descendant exec')
+                    row['elf'] = check_elf(self.reader, binary, env)
+                    rc, out, err, routes = invoke([binary, *args], launch=True)
+                    expected = []
+                else:
+                    expected = ['file-relay', 'written'] if written else ['fileless']
+                if rc != status or out != output or err or routes != [*expected, *children]:
+                    raise ValueError(f'{action} output/status or exec route differs from the oracle: {routes}')
             elif routes or out or binary.exists():
                 raise ValueError('declined run/build unexpectedly executed or produced an executable')
             if action != 'build' and binary.exists():
@@ -251,31 +260,26 @@ class Acceptance:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--release', action='store_true', help='qualify the release program tier instead of dev')
-    parser.add_argument('--optimize', choices=('Debug', 'ReleaseSafe'), default='Debug',
-                        help='build the installed compiler in this mode (independent of --release)')
-    parser.add_argument('--installed', type=Path, help='use a compiler already installed from this checkout')
+    parser.add_argument('--installed', type=Path, required=True, help='compiler installed from this checkout')
+    parser.add_argument('--verify-lowered', action='store_true', help='verify lowered code in every compiler action')
     options = parser.parse_args()
     if (os.uname().sysname, os.uname().machine) != ('Linux', 'x86_64'):
         parser.error('native compiler acceptance requires x86-64 Linux')
     tracer, reader = map(executable, ('strace', 'readelf'))
     sha = capture('git', '-C', ROOT, 'rev-parse', 'HEAD')
-    sp.run(['git', 'diff', '--quiet', 'HEAD', '--', 'build.zig', 'build_runtime.zig', 'build.zig.zon', 'src', 'lib', 'vendor', 'docs', 'tests/cases', FIXTURES], check=True, cwd=ROOT)
+    sp.run(['git', 'diff', '--quiet', 'HEAD', '--', 'build.zig', 'build_runtime.zig', 'build.zig.zon',
+            'src', 'compiler', 'lib', 'vendor', 'docs', 'tests/cases', FIXTURES], check=True, cwd=ROOT)
     with tempfile.TemporaryDirectory(prefix='kova-native-') as directory:
         root = Path(directory)
-        # Installing builds the toolchain-shipped support; tracing starts at
-        # the first invocation of the installed compiler.
-        if options.installed:
-            kova = options.installed.resolve(strict=True)
-        else:
-            prefix = root / 'install'
-            sp.run([executable('zig'), 'build', '-j2', '--prefix', prefix, f'-Doptimize={options.optimize}'],
-                   cwd=ROOT, check=True, stdout=sys.stderr)
-            kova = prefix / 'bin/kova'
+        kova = options.installed.resolve(strict=True)
         with kova.open('rb') as binary:
             digest = hashlib.file_digest(binary, 'sha256').hexdigest()
-        record(compiler_git_sha=sha, kova_sha256=digest, tier='release' if options.release else 'dev',
-               compiler_optimize=options.optimize, path_entries=['sh'], cache='fresh per action')
-        suite = Acceptance(root, kova, tracer, reader, ['--release'] if options.release else [])
+        record(source_git_sha=sha, kova_sha256=digest, tier='release' if options.release else 'dev',
+               path_entries=['sh'], cache='fresh per action')
+        flags = ['--internal-verify-lowered'] if options.verify_lowered else []
+        if options.release:
+            flags.append('--release')
+        suite = Acceptance(root, kova, tracer, reader, flags)
 
         def stage(source):
             return shutil.copytree(source, root / 'fixtures' / source.name)
@@ -296,11 +300,12 @@ def main():
                       case_tests('shutdown', 'src/registration.test.kova "stop handlers use the alternate stack and restore the previous action"'),
                       interrupt=True)
         process_self = stage(CASES['process_self'])
-        suite.action(process_self, 'run', args=['again'], written=True, allow_shell=True, self_execs=3,
+        children = ['self', 'sh', 'sh', 'self', 'self']
+        suite.action(process_self, 'run', args=['again'], written=True, children=children,
                      output=case_output('process_self', 'process_self again'))
         suite.action(process_self, 'test', selected='executable', written=True,
                      tests=['src/self.test.kova "executable"'])
-        suite.action(process_self, 'build', args=['again'], allow_shell=True, self_execs=3,
+        suite.action(process_self, 'build', args=['again'], children=children,
                      output=case_output('process_self', 'process_self again'))
         # Qualify the written run route independently of process_self's wider reach.
         suite.action(stage(FIXTURES / 'self_file'), 'run', written=True, output='own executable is a file\n')
