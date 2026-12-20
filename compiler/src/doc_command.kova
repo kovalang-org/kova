@@ -11,6 +11,7 @@ import kova_selfhost::c_build
 import kova_selfhost::checker
 import kova_selfhost::target
 import kova_selfhost::diag
+import kova_selfhost::host
 import kova_selfhost::lexer
 import kova_selfhost::package
 import kova_selfhost::parser
@@ -82,18 +83,18 @@ struct DocWorkspace {
     check_deps: List<package::Found> = List<package::Found>.new(),
 }
 
-fn doc_root(cwd: String, err: mut String, io: std::Io) ?String!std::IoError {
-    var dir: String = cwd.clone()
-    for try fs::stat(package::join(dir, "kova.toml"), io) == null {
-        let up_dir: String = path::dirname(dir).clone()
-        if up_dir.len() == 0 || up_dir == dir {
-            return null
-        }
-        dir = own up_dir
-    }
-    if dir != cwd {
+fn doc_read_failure(dir: String, cause: std::IoError) host::FileFailure {
+    return host::FileFailure.at(host::Doing.ReadPackage{ path: dir.clone() }, cause)
+}
+
+fn doc_root(cwd: String, err: mut String, io: std::Io) ?String!host::FileFailure {
+    let dir: ?String = try nearest_manifest_dir(cwd, io)
+    if dir != null && dir != cwd {
         var diags = diag::DiagnosticList{ .. }
-        let m: ?package::Manifest = try package::read_manifest(dir, mut diags, io)
+        let m: ?package::Manifest!std::IoError = package::read_manifest(dir, mut diags, io)
+        if m.error != null {
+            return doc_read_failure(dir, m.error)
+        }
         if m != null {
             err->append("package ${m.name} at ${dir}\n")
         }
@@ -115,7 +116,12 @@ pub fn (assets: DocAssets).run_doc(
     if std_only {
         dir = null
     } else {
-        dir = try doc_root(cwd, mut err, io)
+        let root: ?String!host::FileFailure = doc_root(cwd, mut err, io)
+        if root.error != null {
+            err->append(root.error.message("doc"))
+            return 1
+        }
+        dir = own root
     }
     match mode {
         "lint" => return try assets.run_lint(dir, mut err, io)
@@ -164,7 +170,11 @@ fn (assets: DocAssets).list_embedded_std(out: mut String, io: std::Io) u8!std::I
 
 // zig: src/driver/doc.zig:listDir
 fn list_dir(dir: String, out: mut String, err: mut String, io: std::Io) u8!std::IoError {
-    let loaded: ?DocDir = try load_doc_dir(dir, mut err, io)
+    let loaded: ?DocDir!std::IoError = load_doc_dir(dir, mut err, io)
+    if loaded.error != null {
+        err->append(doc_read_failure(dir, loaded.error).message("doc"))
+        return 1
+    }
     if loaded == null {
         return 1
     }
@@ -677,7 +687,11 @@ fn load_local_workspace(
     }
     var ws = DocWorkspace{ in_package: true, .. }
     var manifest_diags = diag::DiagnosticList.capturing_lines()
-    let m: ?package::Manifest = try package::read_manifest(dir, mut manifest_diags, io)
+    let m: ?package::Manifest!std::IoError = package::read_manifest(dir, mut manifest_diags, io)
+    if m.error != null {
+        err->append(doc_read_failure(dir, m.error).message("doc"))
+        return null
+    }
     let broken: bool = mode != LocalMode.Lint && error_places(manifest_diags.items).len() > 0
     if broken {
         err->append(
@@ -692,10 +706,21 @@ fn load_local_workspace(
             local = package::Local{ .. }
         } else {
             var layout = package::Layout.new()
-            local = try package::local_files(dir, package::Programs.None, mut layout, mut diags, io)
+            let files: package::Local!std::IoError = package::local_files(
+                dir,
+                package::Programs.None,
+                mut layout,
+                mut diags,
+                io,
+            )
+            if files.error != null {
+                err->append(doc_read_failure(dir, files.error).message("doc"))
+                return null
+            }
+            local = own files
         }
         if local.files.len() > 0 {
-            let parsed: List<ApiFile> = try parse_doc_files(
+            let parsed: List<ApiFile>!std::IoError = parse_doc_files(
                 dir,
                 local.files,
                 local,
@@ -703,6 +728,10 @@ fn load_local_workspace(
                 mut diags,
                 io,
             )
+            if parsed.error != null {
+                err->append(doc_read_failure(dir, parsed.error).message("doc"))
+                return null
+            }
             if mode == LocalMode.Lint && report_diagnostics(mut err, mut diags) {
                 return null
             }
