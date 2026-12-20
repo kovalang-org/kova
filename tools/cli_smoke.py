@@ -560,6 +560,22 @@ fn hex(b: u8) bool {
 
 fn main() {}
 ''')
+    # The loop counter must be renamed because a later local uses i. Its
+    # rejected header leaves a checked tree; the skipped statement does not.
+    (work / 'recovery.kova').write_text('''pub fn first_pass(n: usize) usize {
+    for var i: usize = 0; i < n; i += 2 {
+        return i
+    }
+    let i: usize = 9
+    return i
+}
+
+fn main() {
+    @
+}
+''')
+    shutil.copytree(ROOT / 'tests/cases/modules/err_import_apply', work / 'imports')
+    shutil.copytree(ROOT / 'tests/cases/control-flow/dev_loop_counter_scope', work / 'counters')
     broken = package(work / 'broken', 'test "example" {}\n')
     with (broken / 'kova.toml').open('a') as manifest:
         manifest.write('\n[deps]\nsample = { path = "../absent" }\n')
@@ -572,14 +588,20 @@ fn main() {}
 
     original = files()
 
-    def observe(status, *args):
+    def observe(status, *args, private_retry=False):
         # Same input paths and cold cache, with no observer, a fresh file,
         # and an unwritable destination. Include cache stats in the streams.
         dump = work.parent / ('-'.join(args) + '.tsv')
         missing = work.parent / 'missing' / dump.name
         assert not dump.exists() and not missing.parent.exists()
+        paired = dump.with_suffix('.paired')
+        hashes = dump.with_suffix('.results')
         results = []
-        for dest in (None, dump, missing):
+        destinations = [None, dump, missing]
+        if private_retry:
+            assert not paired.exists() and not hashes.exists()
+            destinations.append(paired)
+        for dest in destinations:
             if cache.exists():
                 shutil.rmtree(cache)
             settings = options.copy()
@@ -587,11 +609,17 @@ fn main() {}
                 settings['KOVA_INTERNAL_CACHE_STATS'] = '1'
             if dest is not None:
                 settings['KOVA_INTERNAL_CHECKED_BODIES'] = str(dest)
+            if dest == paired:
+                settings['KOVA_INTERNAL_RESULT_HASHES'] = str(hashes)
             run = subprocess.run([kova, *args], cwd=work, env=settings, capture_output=True, timeout=30)
             assert run.returncode == status and files() == original, run
             results.append((run.stdout, run.stderr))
-        assert results[0] == results[1] == results[2], (args, results)
+        assert all(result == results[0] for result in results), (args, results)
         assert not missing.exists() and dump.is_file(), args
+        if private_retry:
+            # Collecting pending edits rechecks the erroneous package. That
+            # private check is not another command attempt.
+            assert hashes.read_bytes() and paired.read_bytes() == dump.read_bytes()
         return dump.read_bytes()
 
     for command in ('check', 'build', 'run', 'test'):
@@ -612,6 +640,9 @@ fn main() {}
         [label, 'types_published', 'published'], [label, 'resolve', 'walked']]
 
     installed_receipt(observe(0, 'check', '--no-cache', reached.name))
+    missing_import_lanes(observe(1, 'check', '--no-cache', 'imports', private_retry=True), apply=False)
+    loop_recovery(observe(1, 'build', '--no-cache', 'recovery.kova'))
+    loop_counters(observe(1, 'check', '--no-cache', 'counters'))
 
     # main never calls hex. Only C mark validation can load these two
     # declarations, after both package bodies resolve, without a retry.
@@ -670,6 +701,92 @@ def installed_receipt(data):
         [describe(concrete), 'resolve', 'walked']]
 
 
+EMPTY_EDITS = 'af1349b9f5f9a1a6a0404dea36dcc949'
+
+
+def loop_recovery(data):
+    lanes, bodies, events, cache = read_all(data)
+    assert not cache and lanes == {0: [target_cases.host_target(), 'fast', 'true', 'all', 'false',
+                                      'b7d1a76860ea3db5eeff905cb22b5a3e', '2', '1', '1', '0', '0', '0', '5', '0']}
+    main = 'lane 0 root:recovery.kova[138,157) function ordinary'
+    loop = 'lane 0 root:recovery.kova[4,136) function ordinary'
+    assert list(map(describe, bodies)) == [main, loop]
+    incomplete, recovered = bodies.values()
+    assert incomplete == ['incomplete'] + ['-'] * 6
+    # The header edit belongs to the parser, not the body check. The tree
+    # has types, nodes and edges but no sealed occurrences or facts.
+    assert recovered[0] == 'checked' and recovered[-1] == EMPTY_EDITS
+    assert [field != '-' for field in recovered[1:-1]] == [True, True, False, True, False]
+    assert [event[:3] for event in events.values()] == [
+        [loop, 'types_published', 'published'],
+        [main, 'resolve', 'walked'], [main, 'publish', 'published'],
+        [loop, 'resolve', 'walked'], [loop, 'publish', 'published']]
+    assert events[0, 1][-1] == '436ec2265c465c1309bf8ae129ed188a'  # length-prefixed "body"
+
+
+def loop_counters(data):
+    lanes, bodies, events, cache = read_all(data)
+    assert not cache and lanes == {0: [target_cases.host_target(), 'fast', 'false', 'all', 'false',
+                                      'c8f0674024758fd40fcab0920016bf0f', '14', '12', '2', '0', '0', '0', '26', '0']}
+    # All ten declarations survive, including nested loops and calls to
+    # testing::expect. Parser fixes do not enter the body edit stream.
+    spans = {
+        'main': [(328, 484), (561, 772), (778, 962), (1043, 1232), (1280, 1536),
+                 (1542, 1674), (1680, 1824), (1830, 2025)],
+        'words': [(155, 356), (362, 549)],
+    }
+    roots = [f'lane 0 root:src/{file}.kova[{start},{end}) function ordinary'
+             for file, ranges in spans.items() for start, end in ranges]
+    rows = [(describe(key), row[0], row[-1]) for key, row in bodies.items() if key[1] == b'root'.hex()]
+    assert rows == [(key, 'checked', EMPTY_EDITS) for key in sorted(roots)], rows
+    visits = [row[:3] for row in events.values() if row[0].startswith('lane 0 root:')]
+    assert visits == [
+        *([key, 'types_published', 'published'] for key in roots),
+        *([key, 'resolve', 'walked'] for key in roots)], visits
+
+
+def missing_import_lanes(data, *, apply):
+    lanes, bodies, events, cache = read_all(data)
+    assert list(lanes) == ([0, 1, 2] if apply else [0, 1]) and not cache, (lanes, cache)
+    before = '5ac82d1eeb4f5af9d9a5a6214d42b1cb'
+    after = 'fe7410e2b8b5f977d3f0079f3381e5e1'
+    for lane, fields in lanes.items():
+        # The enum's missing std stops the fast pass before any body. The
+        # diagnostic retry still checks both calls on the original text.
+        counts = '3 0 3 0 0 0 0 0' if lane == 0 else '5 4 1 0 0 0 9 0'
+        assert fields == [target_cases.host_target(), 'errors' if lane == 1 else 'fast', 'false', 'all',
+                          str(apply).lower(), after if lane == 2 else before, *counts.split()], fields
+        prefix = f'lane {lane} '
+        shop, orders, prices = (153, 99, 105) if lane == 2 else (141, 79, 93)
+        half = prefix + f'root:src/shop.kova[{shop},{shop + 40}) function ordinary'
+        total = prefix + f'root:src/orders/orders.kova[{orders},{orders + 68}) function ordinary'
+        price = prefix + f'root:src/prices/prices.kova[{prices},{prices + 63}) function ordinary'
+        rows = [(describe(k), row) for k, row in bodies.items() if k[0] == lane]
+        if lane == 0:
+            assert rows == [(key, ['deferred'] + ['-'] * 6) for key in (total, price, half)], rows
+            continue
+        maximum = prefix + 'std:math/math.kova[1289,1468) function '
+        instance = maximum + "concrete '1:B3:i64'"
+        template = maximum + 'template'
+        # One missing-import piece each: insert "import shop::prices\n"
+        # at byte 12 of orders, and "import shop\n" at byte 88 of prices.
+        edits = ['cbc37b41a61191d41c6406259de3a6a8', '2f32062a21e9d8e8381b191687e1580d']
+        if lane == 2:
+            edits = [EMPTY_EDITS, EMPTY_EDITS]
+        assert [(key, row[0], row[-1]) for key, row in rows] == [
+            (total, 'checked', edits[0]), (price, 'checked', edits[1]), (half, 'checked', EMPTY_EDITS),
+            (instance, 'validated', '-'), (template, 'checked', EMPTY_EDITS)], rows
+        for _, row in rows[:3]:
+            assert [field != '-' for field in row[1:-1]] == [True, True, False, True, False]
+        assert rows[3][1][1:] == ['-'] * 6 and '-' not in rows[4][1]
+        visits = [row[:3] for (number, _), row in events.items() if number == lane]
+        assert visits == [
+            *([key, 'types_published', 'published'] for key in (half, total, price)),
+            [half, 'resolve', 'walked'], [total, 'resolve', 'walked'],
+            [template, 'publish', 'published'], [instance, 'discover', 'discovered'],
+            [price, 'resolve', 'walked'], [instance, 'resolve', 'walked']], visits
+
+
 def unused_import_lanes(data):
     lanes, bodies, events, cache = read_all(data)
     assert list(lanes) == [0, 1, 2] and not cache, (lanes, cache)
@@ -678,7 +795,6 @@ def unused_import_lanes(data):
     snapshots = [('d8c4bab2de4b54c62bf841f249638216', (22, 61, 33)),
                  ('95fb7e4ef8ce838657c57bfc61896402', (4, 46, 16)),
                  ('de97298239b9a96772022f151a22b8e6', (4, 34, 4))]
-    empty_edits = 'af1349b9f5f9a1a6a0404dea36dcc949'  # imports are outside the bodies
     for lane, (snapshot, starts) in enumerate(snapshots):
         assert lanes[lane] == [target_cases.host_target(), 'fast', 'false', 'all', 'true', snapshot,
                                '6', '5', '1', '0', '0', '0', '11', '0'], lanes[lane]
@@ -690,8 +806,8 @@ def unused_import_lanes(data):
         instance = maximum + "concrete '1:B3:i64'"
         template = maximum + 'template'
         rows = [(describe(key), row[0], row[-1]) for key, row in bodies.items() if key[0] == lane]
-        assert rows == [(key, 'checked', empty_edits) for key in roots] + [
-            (instance, 'validated', '-'), (template, 'checked', empty_edits)], rows
+        assert rows == [(key, 'checked', EMPTY_EDITS) for key in roots] + [
+            (instance, 'validated', '-'), (template, 'checked', EMPTY_EDITS)], rows
         visits = [row[:3] for (number, _), row in events.items() if number == lane]
         assert visits == [
             *([key, 'types_published', 'published'] for key in roots),
@@ -786,8 +902,7 @@ def apply_receipts(kova, work, env):
         if case == 'err_import_apply_unused':
             unused_import_lanes(data)
         else:
-            # A successful last pass must not hide the earlier recovery gap.
-            assert data == b'receipt unported: zig:checker/declarations.zig:checkBody\n'
+            missing_import_lanes(data, apply=True)
 
 
 def body_cache_probes(kova, work, env):
