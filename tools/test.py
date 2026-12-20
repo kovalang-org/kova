@@ -1039,8 +1039,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             # The reference compiler on other hosts only accepts one path.
             argv = ([sys.executable, '-B', str(ROOT / 'tools/selfhost/routing.py'), dev, str(package),
                      *modules, *flags] if dev and modules else [dev or binary, 'test', *flags, str(package)])
+            # Hosted resolver tests open the install's runtime. A already gets it from bootstrap.
+            test_env = tool_env if dev else dict(tool_env, KOVA_SELFHOST_RUNTIME_BIN=str(prefix / 'bin'))
             add('compiler-tests', extra.get('compiler-tests', '--only=compiler-tests'), [*candidate, *argv],
-                after=('compiler-build',), env=tool_env, validate=lambda _: rewritten(ROOT / 'compiler', package))
+                after=('compiler-build',), env=test_env, validate=lambda _: rewritten(ROOT / 'compiler', package))
         if compare:
             add('selfhost', extra.get('selfhost', '--only=selfhost'),
                 [sys.executable, '-B', str(ROOT / 'tools/selfhost/formatter_smoke.py'),

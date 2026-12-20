@@ -1857,6 +1857,8 @@ UNIT_TEST_FILES = (
     'src/format_probe.test.kova',
     'src/host/launch.test.kova',
     'src/host/run.test.kova',
+    'src/hosted/pages.test.kova',
+    'src/hosted/runtime.test.kova',
     'src/image/vectors.test.kova',
     'src/image/wire.test.kova',
     'src/link/elf_relocatable.test.kova',

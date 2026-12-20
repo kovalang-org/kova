@@ -384,6 +384,7 @@ class Fast(unittest.TestCase):
         self.assertEqual(steps(changed, scratch=Path('/elsewhere'))[0]['compiler-build'].argv, build.argv)
         reference = [t.HEAVY, 'candidate', '--', str(t.RELEASE_PREFIX / 'bin/kova'), 'test']
         self.assertEqual(tests.argv, [*reference, package])
+        self.assertEqual(tests.env['KOVA_SELFHOST_RUNTIME_BIN'], str(t.RELEASE_PREFIX / 'bin'))
         cold = steps(changed, cold=True)[0]['compiler-tests']
         self.assertEqual(cold.argv, [*reference, '--no-cache', package])
 

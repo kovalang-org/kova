@@ -856,6 +856,8 @@ if fault != 'no-report':
         self.assertIn('src/c_build/object_cache.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/host/launch.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/host/run.test.kova', batch.UNIT_TEST_FILES)
+        self.assertIn('src/hosted/pages.test.kova', batch.UNIT_TEST_FILES)
+        self.assertIn('src/hosted/runtime.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/image/vectors.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/image/wire.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/link/link.test.kova', batch.UNIT_TEST_FILES)

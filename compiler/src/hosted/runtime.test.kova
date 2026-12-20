@@ -1,0 +1,118 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::abi
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::link
+import kova_selfhost::target
+
+fn runtime_file() String {
+    let bin: ?String = host::env_value(host::environment(), "KOVA_SELFHOST_RUNTIME_BIN")
+    if bin == null {
+        panic("test needs the compiler's runtime directory")
+    }
+    let os: target::Os = host::running_target().os
+    let backend: host::IoBackend
+    if os == target::Os.Macos {
+        backend = host::IoBackend.Threads
+    } else {
+        backend = host::IoBackend.Auto
+    }
+    return host::Runtime.Dev.path(bin, backend, os, false)
+}
+
+fn test_runtime() Runtime {
+    let path: String = runtime_file()
+    let rt: ?Runtime = Runtime.open(path, host::Runtime.Dev, host::running_target().os, "")
+    if rt == null {
+        panic("cannot open ${path}")
+    }
+    return rt
+}
+
+fn (rt: mut Runtime)->resolved(name: String) u64 {
+    let binding: abi::Binding!link::LoadError = rt->lookup("runtime", name, image::Storage.Ordinary)
+    if binding.error == null {
+        match binding {
+            abi::Binding.Ordinary => return binding.address
+            abi::Binding.ThreadLocal => {}
+        }
+    }
+    panic("no ordinary binding for ${name}")
+}
+
+test "runtime imports bind code and the seed but not other data or thread-local storage" {
+    var rt: Runtime = test_runtime()
+    let tls = image::Storage.ThreadLocal
+    let ordinary = image::Storage.Ordinary
+    for name in ["kova_caller", "kova_panic", "kova_hash_seed"] {
+        testing::expect(rt->lookup("runtime", name, tls).error == link::LoadError.Unsupported)
+    }
+    testing::expect(
+        rt->lookup("runtime", "kova_caller", ordinary).error == link::LoadError.Unsupported,
+    )
+    for name in [
+        "kova_panic",
+        "kova_alloc",
+        "kova_index_fail",
+        "kova_copy_run_fail",
+        "kova_native_record_test_error",
+        "kova_native_test_status",
+        "kova_endian_length",
+        "kova_slice_sum_fail",
+        "kova_load_fail",
+        "kova_store_fail",
+        "kova_padded_fail",
+        "kova_partial_fail",
+        "kova_lanes_below_fail",
+        "kova_shift_fail",
+        "kova_sum_fail",
+        "kova_slice_fail",
+        "kova_native_slice_fail",
+        "kova_pc_register",
+        "memcpy",
+        "kova_start",
+    ] {
+        testing::expect(rt->resolved(name) != 0)
+    }
+    for name in ["kova_testing", "kova_caller", "environ"] {
+        testing::expect(rt->lookup("runtime", name, ordinary).error == link::LoadError.Unsupported)
+    }
+    testing::expect(!rt.hashes)
+    let seed: u64 = symbol(rt.library(), "kova_hash_seed")
+    testing::expect(seed != 0 && rt->resolved("kova_hash_seed") == seed)
+    testing::expect(rt.hashes)
+}
+
+// Link only the segment lookup, not the helper's calls back into the compiler.
+fn run_segment_probe(exe: String) host::RunResult!host::RunError {
+    let strip: String
+    if host::runs_on_linux() {
+        strip = "-Wl,--gc-sections"
+    } else {
+        strip = "-Wl,-dead_strip"
+    }
+    let options = host::RunOptions{ .. }
+    let built: host::RunResult = try host::run(
+        ["cc", "-ffunction-sections", strip, "segments.test.c", "-ldl", "-o", exe],
+        options,
+    )
+    if built.term != host::Term.Exited{ code: 0 } {
+        return built
+    }
+    return try host::run([exe, runtime_file()], options)
+}
+
+test "a full executable segment cache starts over and still excludes runtime data" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let result: host::RunResult!host::RunError = run_segment_probe("${dir}/segments")
+    try fs::remove_tree(dir, io)
+    if result.error != null {
+        panic("could not run segment probe")
+    }
+    if result.stderr.len() != 0 && result.term != host::Term.Exited{ code: 0 } {
+        panic("segment probe failed: ${String.over(result.stderr)}")
+    }
+    testing::expect(result.term == host::Term.Exited{ code: 0 })
+}

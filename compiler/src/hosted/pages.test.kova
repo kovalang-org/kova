@@ -1,0 +1,178 @@
+import c
+import std::testing
+import kova_selfhost::abi
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::link
+import kova_selfhost::target
+
+fn local_range(section: u32, size: u64) image::Symbol {
+    let range = image::Range{ section: section, size: size, .. }
+    return image::Symbol{ linkage: image::Linkage.Local{ range: range }, .. }
+}
+
+// The entry reads the pointer in the slot, then returns the byte it points to.
+// The next fragment starts immediately after the slot, on the same page.
+fn reader_image(
+    slot_offset: u64,
+    duplicate: bool,
+    alignment: u8,
+) image::Packet<image::Image>!image::WireError {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let data: image::Name = try p->name("unit", "data")
+    let code: image::Span
+    let pointer: u16
+    var fixes = List<image::Fixup>.new()
+    if host::running_target().arch == target::Arch.Arm64 {
+        // adrp x0, slot; ldr x0, [x0, :lo12:slot]; ldrb w0, [x0]; ret
+        var words = List<u8>.new()
+        for word in [u32(0x90000000), 0xf9400000, 0x39400000, 0xd65f03c0] {
+            words->append(u32.to_little_endian(word))
+        }
+        code = try p->append_bytes(words)
+        fixes->push(
+            image::Fixup{
+                section: 0,
+                offset: 0,
+                symbol: 1,
+                kind: abi::ArmFixup.AdrPrelPgHi21.tag(),
+                ..
+            },
+        )
+        fixes->push(
+            image::Fixup{
+                section: 0,
+                offset: 4,
+                symbol: 1,
+                kind: abi::ArmFixup.Ldst64AbsLo12Nc.tag(),
+                ..
+            },
+        )
+        pointer = abi::ArmFixup.Abs64.tag()
+    } else {
+        // mov rax, [rip + slot]; movzx eax, byte [rax]; ret
+        code = try p->append_bytes([u8(0x48), 0x8b, 5, 0, 0, 0, 0, 0x0f, 0xb6, 0, 0xc3])
+        fixes->push(
+            image::Fixup{
+                section: 0,
+                offset: 3,
+                symbol: 1,
+                kind: abi::X86Fixup.Rel32.tag(),
+                addend: -4,
+            },
+        )
+        pointer = abi::X86Fixup.Abs64.tag()
+    }
+    fixes->push(
+        image::Fixup{ section: 1, offset: slot_offset, symbol: 2, kind: pointer, addend: 1 },
+    )
+    let read = image::Permissions.ReadOnly
+    try p.rows->append_fragment(
+        [
+            image::Section{ permissions: image::Permissions.Code, bytes: code, .. },
+            image::Section{ permissions: read, alignment_log: 3, zero_fill: 8, .. },
+        ],
+        [
+            local_range(0, u64(code.len)),
+            local_range(1, 8),
+            image::Symbol{ linkage: image::Linkage.Imported{ name: data }, .. },
+        ],
+        fixes,
+        [],
+        false,
+    )
+
+    let range = image::Range{ section: 0, size: 2, .. }
+    let other: image::Name
+    if duplicate {
+        other = data
+    } else {
+        other = try p->name("other", "data")
+    }
+    let decoy = image::Definition{ name: other, range: range }
+    let wrong: image::Span = try p->append_bytes([u8(0xc3), 99])
+    try p.rows->append_fragment(
+        [image::Section{ permissions: read, bytes: wrong, .. }],
+        [image::Symbol{ linkage: image::Linkage.Global{ definition: decoy }, .. }],
+        [],
+        [],
+        false,
+    )
+    let def = image::Definition{ name: data, range: range }
+    let right: image::Span = try p->append_bytes([u8(0xc3), 42])
+    try p.rows->append_fragment(
+        [
+            image::Section{ permissions: read, alignment_log: alignment, bytes: right, .. },
+            image::Section{
+                permissions: image::Permissions.Writable,
+                alignment_log: 3,
+                zero_fill: 16,
+                ..
+            },
+        ],
+        [image::Symbol{ linkage: image::Linkage.Exported{ definition: def }, .. }],
+        [],
+        [],
+        false,
+    )
+    return p
+}
+
+fn (pages: mut Pages)->load_reader(offset: u64, duplicate: bool) link::Loaded!link::LoadError {
+    var log: u8 = 0
+    for (u64(1) << u64(log)) <= pages.page_size() {
+        log += 1
+    }
+    let p: image::Packet<image::Image>!image::WireError = reader_image(offset, duplicate, log)
+    if p.error != null {
+        panic("reader image doesn't fit")
+    }
+    var rt: Runtime = test_runtime()
+    let entry = image::Ref{ fragment: 0, symbol: 0 }
+    return try link::load_image(
+        p.pool(),
+        p.rows,
+        entry,
+        host::running_target().arch,
+        [],
+        mut pages,
+        mut rt,
+        false,
+    )
+}
+
+#c(thread_bound)
+fn check_mapping(loaded: link::Loaded) {
+    let rw: u64 = loaded.base + loaded.regions.writable.offset
+    let entry: u64 = loaded.base + loaded.entry_offset
+    let code: i32
+    if host::runs_on_linux() {
+        code = 5
+    } else {
+        // MAP_JIT is writable only to threads in write mode.
+        code = 7
+    }
+    testing::expect(c::kova_test_protection(entry) == code)
+    testing::expect(c::kova_test_protection(loaded.base + loaded.regions.read_only.offset) == 1)
+    testing::expect(c::kova_test_protection(rw) == 3)
+    testing::expect(c::kova_test_zero_fill(rw))
+    testing::expect(c::kova_test_read_byte(entry) == 42)
+}
+
+test "published code reads a relocated pointer to another fragment's constant" {
+    var pages = Pages.new()
+    let loaded: link::Loaded!link::LoadError = pages->load_reader(0, false)
+    if loaded.error != null {
+        panic("could not load reader")
+    }
+    testing::expect(loaded.base % (2 * pages.page_size()) == 0)
+    check_mapping(loaded)
+    pages->close()
+    testing::expect(pages->load_reader(0, true).error == link::LoadError.Unsupported)
+}
+
+test "a pointer with seven bytes left cannot borrow a byte from the next section" {
+    var pages = Pages.new()
+    testing::expect(pages->load_reader(1, false).error == link::LoadError.Unsupported)
+    testing::expect(pages.base == 0)
+}
