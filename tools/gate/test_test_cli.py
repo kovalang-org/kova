@@ -308,7 +308,8 @@ class Fast(unittest.TestCase):
         # the compiler build and tests each take a candidate slot.
         release, build, tests = planned['release-build'], planned['compiler-build'], planned['compiler-tests']
         self.assertEqual(release.argv[:5], [sys.executable, '-B', t.SHARED_BUILD, '--into', str(t.RELEASE_PREFIX)])
-        self.assertEqual(release.argv[5:12], [t.HEAVY, 'build', '--', 'zig', 'build', 'install', '-Doptimize=ReleaseFast'])
+        self.assertEqual(release.argv[5:], [t.HEAVY, 'build', '--', 'zig', 'build', 'install', 'cases-runner',
+                                            '-Doptimize=ReleaseFast', '--summary', 'line'])
         self.assertNotIn(t.VERIFY, release.argv)
         self.assertEqual((build.after, tests.after), (('release-build',), ('compiler-build',)))
         self.assertEqual(build.argv[:4], [t.HEAVY, 'candidate', '--', str(t.RELEASE_PREFIX / 'bin/kova')])

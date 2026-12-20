@@ -69,6 +69,12 @@ def bind_std(assets, inputs):
     (assets / 'std.inputs').write_bytes(build + digest.digest())
 
 
+def reference_build(*, portable=False):
+    # Bootstrap and fast's separate release prefix must request the same shared install.
+    return ['zig', 'build', 'install', 'cases-runner', '-Doptimize=ReleaseFast',
+            *(['-Dcpu=baseline'] if portable else []), '--summary', 'line']
+
+
 def zig_environment(env):
     # Do not pass native link settings to Zig or include them in its shared install key.
     return {k: v for k, v in env.items() if k not in ('KOVA_TOOL_LINKER_DIR', 'KOVA_HOSTED_REFERENCE_BOOTSTRAP')}
@@ -171,9 +177,8 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portabl
 
     # The current tree still supplies the runtime, std, runner and reference fixtures.
     snapshot = std_inputs(root)
-    run(root, *PY, 'tools/shared_build.py', '--into', prefix, *queue('build'), 'zig', 'build', 'install',
-        'cases-runner', '-Doptimize=ReleaseFast', *(['-Dcpu=baseline'] if portable else []),
-        '--summary', 'line', env=zig_environment(environment))
+    run(root, *PY, 'tools/shared_build.py', '--into', prefix, *queue('build'),
+        *reference_build(portable=portable), env=zig_environment(environment))
     require(snapshot == std_inputs(root), 'std changed during install')
     bind_std(prefix / 'bin/kova-runtime', snapshot)
     zig = prefix / 'bin/kova'

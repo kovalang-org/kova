@@ -884,8 +884,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             prefix, compiler = RELEASE_PREFIX, 'release-build'
             # An optimised build on a miss: heavy.sh's build token. A hit copies the stored install, about a second.
             add(compiler, 'ReleaseFast kova for compiler/: no Zig build input changed',
-                [sys.executable, '-B', SHARED_BUILD, '--into', str(prefix), *queued('build'), 'zig', 'build', 'install',
-                 *(['cases-runner'] if auto_candidate else []), '-Doptimize=ReleaseFast', '--summary', 'line'])
+                [sys.executable, '-B', SHARED_BUILD, '--into', str(prefix), *queued('build'),
+                 *verify_switch.reference_build()])
         else:
             prefix, compiler = ROOT / 'zig-out', 'build'
         binary = str(prefix / 'bin/kova')

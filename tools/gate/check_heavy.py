@@ -122,6 +122,9 @@ def check(root, children):
         shift
     ''' + WAIT, HEAVY, 'drain-build')
     see('holding', 'build', build)
+    second = start('build', 'true')
+    see('waiting', 'build', second)
+    stop(second)
     # Candidates have their own five slots even with cases and a build running.
     candidates = [start('candidate', check_slice + '\n' + WAIT, 'drain-candidates') for _ in range(5)]
     for proc in candidates:

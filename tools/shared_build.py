@@ -12,7 +12,7 @@ file, as Zig's install does (a new inode renamed over the old one; a reflink whe
 The key is everything that changes what the build writes: the bytes of every file under the build's
 inputs (INPUTS: tracked, untracked or ignored, since Zig reads them all), COMMAND's arguments after
 `zig build`, the Zig toolchain (`zig env`, which names the native target, and its files), the host CPU
-a native build targets, KOVA_ and ZIG_ build environment variables, and this file. A miss whose inputs
+a native build targets, KOVA_ and ZIG_ build environment variables, and the install format. A miss whose inputs
 change during its build is installed but not published. `kova-runtime/commit`, the one installed file
 that describes the checkout rather than its sources, is written for each checkout as build.zig does.
 A stored Debug compiler's debug information names the source paths of the checkout that built it.
@@ -38,6 +38,10 @@ import baseline  # noqa: E402
 
 STORE = Path('/var/tmp') / f'kova-build-{os.geteuid()}'
 KEEP = 6  # installs, the most recently used; each is about half a gigabyte, shared with zig-out where reflinked
+# Keep the last compatible script digest as the format ID so existing installs remain usable.
+# Bump for incompatible stored layouts, not edits to this script: the actual build recipe
+# (build.zig and friends) and the identities computed below are themselves in the key.
+INSTALL_FORMAT = '6a51aab314791e12ba2f47495973724703bb9bcefbecc398f82867eb4ee31943'
 # What build.zig and build_runtime.zig read for the steps fast installs, as (path, file name pattern under it).
 # tools/test_shared_build.py checks that every path either build file names is one of these or is listed there
 # as read only by other steps.
@@ -113,7 +117,7 @@ def inputs(root, args, env):
                 # These configure the self-hosted checker, not the Zig build.
                 env={k: v for k, v in sorted(env.items())
                      if k.startswith(('KOVA_', 'ZIG_')) and not k.startswith('KOVA_SELFHOST_')},
-                recipe=baseline.file_digest(Path(__file__)))
+                recipe=INSTALL_FORMAT)
 
 
 @contextmanager
@@ -216,6 +220,9 @@ def run(command, root, store, env, prefix=None):
     if any(a in ('-p', '--prefix') or a.startswith('--prefix=') for a in args):
         raise ValueError('the command names its own prefix; the store chooses it')
     baseline.private_store(store)
+    # Priority applies only to candidate slots, and the linker override only to native builds.
+    # Keep both out of Zig's environment as well as the key.
+    env = {k: v for k, v in env.items() if k not in ('KOVA_LANDING', 'KOVA_TOOL_LINKER_DIR')}
     metadata = inputs(root, args, env)
     key = baseline.digest(metadata)
     status = install(command, root, store, env, args, metadata, key, prefix or root / 'zig-out')

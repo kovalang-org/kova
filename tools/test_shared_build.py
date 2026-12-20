@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import shared_build
 
@@ -24,6 +25,7 @@ FAKE_ZIG = r'''#!/usr/bin/env python3
 import os, sys, time
 from pathlib import Path
 here = Path(__file__).resolve().parent.parent
+assert 'KOVA_LANDING' not in os.environ and 'KOVA_TOOL_LINKER_DIR' not in os.environ
 if sys.argv[1] == 'env':
     print(f'.{{\n    .zig_exe = "{here}/bin/zig",\n    .lib_dir = "{here}/ziglib",\n'
           f'    .version = "{(here / "version").read_text().strip()}",\n}}')
@@ -85,6 +87,20 @@ class SharedBuildTest(unittest.TestCase):
         self.assertEqual(self.key(self.a, env=env), original)
         std.write_text('new\n')
         self.assertNotEqual(self.key(self.a, env=env), original)
+
+    def test_key_tracks_install_format_not_the_wrapper_script(self):
+        base = self.key(self.a)
+        tool = self.b / 'tools/shared_build.py'
+        tool.write_text(Path(shared_build.__file__).read_text() + '\n# unrelated edit\n')
+        with patch.object(shared_build, '__file__', str(tool)):
+            self.assertEqual(self.key(self.b), base)
+        with patch.object(shared_build, 'INSTALL_FORMAT', 'incompatible'):
+            self.assertNotEqual(self.key(self.b), base)
+
+    def test_priority_and_native_linker_never_reach_zig_or_change_the_key(self):
+        with patch.dict(self.env, KOVA_LANDING='1', KOVA_TOOL_LINKER_DIR='/some/linker'):
+            self.assertIn('shared build: miss', self.run_in(self.a)[1])
+        self.assertIn('shared build: hit', self.run_in(self.b)[1])
 
     def test_thin_check_environment_does_not_change_the_key(self):
         base = self.key(self.a)
