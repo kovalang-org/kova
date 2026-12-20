@@ -294,13 +294,12 @@ class Fast(unittest.TestCase):
         self.assertNotIn('compiler-tests', steps(Diff(('compiler/tests/body_slice/src/main.kova',)))[0])
 
     def test_a_mir_change_runs_the_package_and_core_checks(self):
-        # A MIR edit reaches some receipt drivers, but not all of them.
+        # Without a development compiler, the package still needs the reference.
         changed = Diff(('compiler/src/mir/allocate.kova',))
         planned, notes = steps(changed)
         self.assertEqual(set(planned) - set(t.LINTS),
-                         {'release-build', 'compiler-build', 'compiler-tests', 'compiler-receipts', 'build', 'core'})
-        self.assertTrue(any(n.endswith(': not run: unaffected') for n in notes))
-        self.assertTrue(all(n.startswith('not run: ') or n.endswith(': not run: unaffected') for n in notes))
+                         {'release-build', 'compiler-build', 'compiler-tests', 'build', 'core'})
+        self.assertTrue(all(n.startswith('not run: ') for n in notes))
         # Its Python suites are tools/selfhost's own; a compiler/ change runs none.
         self.assertEqual(t.python_suites(changed), {})
         self.assertIn('selfhost-units', steps(Diff(('tools/selfhost/oracle.py',)))[0])
@@ -342,7 +341,8 @@ class Fast(unittest.TestCase):
                             filters=('=err_c_lib', '=err_c_link', '=export_fn_values'), development=True)
             for name in ('cases', 'probes'):
                 self.assertFalse({'CC', 'PATH'}.intersection(plan[name].env or {}))
-            cc = plan['compiler-receipts'].env['CC']
+            receipts, _ = steps(Diff(()), only='compiler-receipts', development=True)
+            cc = receipts['compiler-receipts'].env['CC']
             self.assertNotIn('-fuse-ld', cc)
             for name in ('compiler-build', 'compiler-tests'):
                 self.assertEqual(plan[name].env['CC'], cc + ' -fuse-ld=lld')
@@ -361,17 +361,23 @@ class Fast(unittest.TestCase):
                 original, tool = t.package_environment(t.ROOT, t.RELEASE_PREFIX)
             self.assertEqual(tool, dict(original, PATH=f'{tmp}:/bin'))
 
-    def test_the_slice_receipts_run_for_what_they_read(self):
+    def test_only_reference_consumers_need_the_reference_install(self):
+        checker = 'compiler/src/checker/engine_moves.kova'
+        planned, notes = steps(Diff((checker,)), development=True)
+        self.assertTrue({'build', 'release-build', 'compiler-receipts'}.isdisjoint(planned))
+        self.assertEqual(planned['compiler-build'].after, ())
+        self.assertTrue(any("main's compiler-package lane runs all receipts" in n and
+                            '--only compiler-receipts' in n for n in notes))
+        parser = Diff(('compiler/src/parser/expr.kova',))
+        planned, _ = steps(parser, development=True)
+        self.assertIn('selfhost', planned)
+        self.assertEqual(planned['compiler-build'].after, ('release-build',))
+        focused, _ = steps(parser, only='compiler-tests', development=True)
+        self.assertEqual(set(focused), {'compiler-build', 'compiler-tests'})
+
+    def test_the_slice_receipts_run_for_their_own_changes(self):
         package = str(t.COMPILER_SCRATCH / 'compiler')
-        for path in ('compiler/src/checked/body.kova', 'compiler/src/checker/expr.kova', 'compiler/src/core/graph.kova',
-                     'compiler/src/seam/wire.kova', 'compiler/src/work/work.kova', 'compiler/src/mir/alloc.kova',
-                     'compiler/src/abi/x86_64.kova', 'compiler/tests/body_slice/src/main.kova',
-                     'compiler/tests/body_slice/generate.py', 'compiler/tests/types_slice/README.md',
-                     'compiler/tests/mir_slice/src/main.kova', 'compiler/tests/alloc_slice/src/main.kova',
-                     'compiler/tests/checked_image/src/main.kova', 'compiler/tests/std_assets/receipt.toml',
-                     'compiler/src/parser/parser.kova', 'compiler/src/lexer/lexer.kova', 'compiler/src/diag/diag.kova',
-                     'compiler/src/c_table/table.kova', 'compiler/tests/symbols/src/main.kova',
-                     'tools/selfhost/receipts.py', 'tools/selfhost/seam_fixtures.py'):
+        for path in ('tools/selfhost/receipts.py', 'tools/selfhost/test_receipts.py', 'tools/selfhost/seam_fixtures.py'):
             with self.subTest(path=path):
                 receipts = steps(Diff((path,)))[0]['compiler-receipts']
                 self.assertEqual(receipts.after, ('compiler-build',))
@@ -380,22 +386,25 @@ class Fast(unittest.TestCase):
                                                      str(t.RELEASE_PREFIX / 'bin/kova'), package])
                 self.assert_reader(receipts)
                 self.assertEqual(receipts.env['KOVA_SLICE_TRACE_LINES'], '0')
-        for path in ('compiler/cmd/kova_format/main.kova', 'compiler/PORTING.md',
-                     'tools/selfhost/oracle.py', 'src/checker/body.zig'):
+                self.assertEqual(receipts.argv[7:], ['--queue', '--fit-memory'])
+        for path in ('compiler/cmd/kova_format/main.kova', 'compiler/PORTING.md', 'compiler/kova.toml',
+                     'tools/selfhost/oracle.py', 'src/checker/body.zig', t.FIXTURE_SCHEMA, 'lib/std/std.kova', 'build.zig'):
             with self.subTest(path=path):
                 self.assertNotIn('compiler-receipts', steps(Diff((path,)))[0])
-        for path in ('compiler/kova.toml', 'tools/selfhost/receipts.py', 'tools/selfhost/seam_fixtures.py',
-                     t.FIXTURE_SCHEMA, 'lib/std/std.kova', 'build.zig'):
-            with self.subTest(path=path):
-                receipts = steps(Diff((path,)))[0]['compiler-receipts']
-                self.assertEqual(receipts.argv[7:], ['--queue', '--fit-memory'])  # no --driver selectors
-        changed = Diff(('compiler/src/checker/expr.kova', 'src/format.zig'))
-        for only in (None, 'compiler-receipts'):
-            receipts = steps(changed, only=only)[0]['compiler-receipts']
-            self.assertEqual(receipts.argv[3], str(t.ROOT / 'zig-out/bin/kova'))
-            self.assertEqual(receipts.argv[7:], ['--queue', '--fit-memory'])
-            self.assertEqual(receipts.env['KOVA_SLICE_TRACE_LINES'], '1')
-        planned, notes = steps(Diff(('compiler/src/checker/expr.kova',)), only='compiler-receipts')
+        changed = Diff(('compiler/tests/symbols/src/main.kova', 'src/format.zig'))
+        receipts = steps(changed)[0]['compiler-receipts']
+        self.assertEqual(receipts.argv[3], str(t.ROOT / 'zig-out/bin/kova'))
+        self.assertEqual(receipts.argv[7:], ['--queue', '--fit-memory', '--driver=symbols'])
+        self.assertEqual(receipts.env['KOVA_SLICE_TRACE_LINES'], '1')
+
+    def test_harness_change_runs_all_even_with_an_edited_driver(self):
+        changed = Diff(('tools/selfhost/receipts.py', 'compiler/tests/symbols/receipt.toml'))
+        planned, notes = steps(changed, development=True)
+        self.assertEqual(planned['compiler-receipts'].argv[7:], ['--queue', '--fit-memory'])
+        self.assertFalse(any('not run: full receipt suite' in n for n in notes))
+
+    def test_explicit_receipts(self):
+        planned, notes = steps(Diff(('compiler/kova.toml',)), only='compiler-receipts')
         self.assertEqual(set(planned), {'release-build', 'compiler-build', 'compiler-receipts'})
         self.assertEqual(planned['compiler-receipts'].argv[7:], ['--queue', '--fit-memory'])
         self.assertEqual(notes, [])
@@ -404,7 +413,7 @@ class Fast(unittest.TestCase):
         self.assertEqual(named['compiler-receipts'].argv[-2:], ['--driver=body_slice', '--driver=c_checking'])
 
     def receipt_drivers(self, *paths):
-        receipts = steps(Diff(paths))[0]['compiler-receipts']
+        receipts = steps(Diff(paths), only='compiler-receipts')[0]['compiler-receipts']
         return {arg.removeprefix('--driver=') for arg in receipts.argv if arg.startswith('--driver=')}
 
     def test_engine_methods_and_recorded_checker_rows(self):
@@ -423,8 +432,13 @@ class Fast(unittest.TestCase):
         self.assertEqual(self.receipt_drivers(parser, native), front | back)
 
     def test_driver_and_shared_fixture_inputs(self):
-        for path in ('checked_image/src/main.kova', 'checked_image/receipt.toml', 'body_slice/generate.py'):
-            self.assertFalse(self.receipt_drivers('compiler/tests/' + path))
+        for path in ('symbols/src/main.kova', 'checked_image/receipt.toml', 'body_slice/generate.py',
+                     'c_compile/recorder.c'):
+            with self.subTest(path=path):
+                planned, _ = steps(Diff(('compiler/tests/' + path, 'compiler/src/checker/engine_moves.kova')),
+                                   development=True)
+                self.assertEqual(planned['compiler-receipts'].argv[7:],
+                                 ['--queue', '--fit-memory', '--driver=' + path.split('/')[0]])
         self.assertEqual(self.receipt_drivers('compiler/tests/c_compile/recorder.c'), {'c_compile', 'link_write'})
         self.assertEqual(self.receipt_drivers('compiler/tests/lower_slice/input/list_moves.kova'),
                          {'lower_slice', 'native_pipeline', 'plan_slice'})
@@ -688,7 +702,7 @@ class Fast(unittest.TestCase):
         planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'tests/cases/tooling/err_cleanup/a.kova', 'lib/runtime/io.c',
                                      os_kova), {os_kova: ['export fn f() {']}), filters=['tasks'])
         self.assertEqual(list(planned), ['doc-links', 'runtime-layout', 'probe-c', 'runtime-conformance', 'units', 'build',
-                                         'compiler-build', 'compiler-receipts', 'std-check', 'cases', 'checked-heap',
+                                         'std-check', 'cases', 'checked-heap',
                                          'linux-arm64', 'api', 'core'])
         expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | {'err_cleanup', 'hello'}) | {
             'c_library', 'cabi', 'err_internals', 'err_module_names', 'export', 'tasks',
@@ -1583,8 +1597,8 @@ class FastSelection(FastCheckout):
             ('guide.md', [], []), ('tools/helper.py', ['py-tools', 'py-gate'], []),
             ('tests/cases/programs/example/main.kova', ['build', 'cases', 'checked-heap', 'linux-arm64'],
              ['cases', 'checked-heap', 'linux-arm64']),
-            ('lib/std/new.kova', ['build', 'units', 'compiler-build', 'compiler-receipts', 'cases', 'api', 'std-check'],
-             ['compiler-build', 'cases', 'std-check']),
+            ('lib/std/new.kova', ['build', 'units', 'cases', 'api', 'std-check'],
+             ['cases', 'std-check']),
             ('lib/runtime/object.c', ['build', 'cases', 'runtime-conformance', 'probe-c'], ['cases']),
         ):
             with self.subTest(path=path):
@@ -1592,8 +1606,6 @@ class FastSelection(FastCheckout):
                 self.check_run(steps, dev)
                 if 'cases' in steps:
                     self.assertEqual(self.commands['cases'][:2], ['zig-out/bin/cases', str(self.dev)])
-                if 'compiler-receipts' in steps:
-                    self.assertIn(str(self.root / 'zig-out/bin/kova'), self.commands['compiler-receipts'])
                 file.unlink()
                 if path == 'guide.md':
                     self.git('restore', path)
@@ -1613,12 +1625,14 @@ class FastSelection(FastCheckout):
         self.fast('--only', 'compiler-receipts')
         self.assertIn(str(self.release / 'bin/kova'), self.commands['compiler-receipts'])
         self.assertEqual(self.commands['compiler-receipts'][-1], '--fit-memory')
+        self.fast('--receipts', 'generated')
+        self.assertEqual(self.commands['compiler-receipts'][-1], '--driver=generated')
 
     def test_compiler_and_mixed_edits(self):
         self.enterContext(patch.dict('os.environ', KOVA_TOOL_LINKER_DIR='/test/linker'))
-        package = {'compiler-build', 'compiler-tests', 'release-build', 'compiler-receipts'}
+        package = {'compiler-build', 'compiler-tests'}
         for path, extra, dev in (
-            ('checker/engine_moves.kova', [], []), ('parser/new.kova', ['selfhost'], []),
+            ('checker/engine_moves.kova', [], []), ('parser/new.kova', ['selfhost', 'release-build'], []),
             ('mir/allocate.kova', ['build', 'core'], ['core']), ('target/target.kova', [], []),
             ('native_link.kova', ['build', 'core', 'cli-smoke'], ['core', 'cli-smoke']),
             ('check_report.kova', ['build', 'core', 'cli-smoke'], ['core', 'cli-smoke']),
@@ -1640,7 +1654,7 @@ class FastSelection(FastCheckout):
         (self.root / 'compiler/src/parser/expr.kova').unlink()
         (self.root / 'compiler/src/add.kova').rename(self.root / 'compiler/src/init.kova')
         self.write('tests/cases/programs/example/main.kova')
-        dry = self.check_run(package | {'build', 'cases', 'check', 'checked-heap', 'linux-arm64', 'selfhost'},
+        dry = self.check_run(package | {'build', 'cases', 'check', 'checked-heap', 'linux-arm64', 'selfhost', 'release-build'},
                              ['compiler-build', 'compiler-tests', 'cases', 'check', 'checked-heap', 'linux-arm64'])
         self.assertEqual(self.commands['compiler-tests'][-3:], ['src', 'src/parser', '--no-cache'])
         self.assertIn('package initialization', dry)

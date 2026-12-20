@@ -76,7 +76,9 @@ Before narrowing the compiler checks, a one-line checker edit on a busy x86-64 L
 
 On x86-64 Linux any `compiler/` edit selects a package build. The development executable builds the formatter (`compiler-build`) and runs the edited modules’ own tests (`compiler-tests`), not tests of their importers. It runs the entire package instead if an edited module has no listed tests or a shared or unknown package input changes. It also runs the package once when narrowing would require four or more individual test file builds. Directory selections do not count toward this limit. Both use a persistent copy under `zig-out/fast-compiler` so the checkout stays untouched and caches can hit; rewriting sources fails the check. `--no-cache` disables the test pass cache. The formatter comparison (`selfhost`) runs for the formatter command and its inputs (lexer, parser, syntax tree, doc comments), and for `tools/selfhost/` changes.
 
-For compiler sources, receipt inputs and harness changes, `compiler-receipts` uses the **Zig reference** both to build the selected drivers and to record the programs they compare against ([receipts.py](../selfhost/receipts.py)). Each driver has a `receipt.toml` under `compiler/tests/`. The reference is ReleaseFast (`release-build`) when Zig build inputs are unchanged, otherwise the verifying Debug build. Drivers follow direct and transitive imports. A mixed change or a deleted module source can require the entire set. Changes to compiler behavior also select the corresponding cases, core sections, CLI checks and scheduled lanes, without treating a Kova source change as a Zig unit change. Use `--dry-run -v` for the actual selection and commands.
+A compiler source edit leaves receipts to `main`. Local `fast` still runs each edited driver (`compiler/tests/<driver>/`, including `receipt.toml`, generators and inputs) and runs all drivers for changes to the shared receipt harness or its tests. Use `--only compiler-receipts` to select drivers by direct and transitive imports of the edited compiler modules. A mixed change, deleted module or unknown input can select all drivers. Use `--receipts symbols,body_slice` to name drivers instead. Add `--dry-run -v` to see the selection and commands.
+
+Local `compiler-receipts` uses the **Zig reference** both to build the drivers and to record the programs they compare against ([receipts.py](../selfhost/receipts.py)). The reference is ReleaseFast (`release-build`) when Zig build inputs are unchanged, otherwise the verifying Debug build. On x86-64 Linux the package build and tests alone need neither install. The formatter comparison still needs the reference.
 
 Scheduled `main` assigns the broad compiler checks to [compiler-package](#compiler-package-on-x86-64-linux). One hosted run took the following wall times, excluding bootstrap and package builds:
 
@@ -84,7 +86,7 @@ Scheduled `main` assigns the broad compiler checks to [compiler-package](#compil
 | --- | ---: | --- |
 | Command comparison (777 keys) and crash and inventory checks (3,740 actions) | 277 s together | `--only command-ratchet` |
 | Entire package (1,050 tests) | 77 s | `--only compiler-tests --no-cache` |
-| All 31 applicable receipt drivers | 501 s | `--only compiler-receipts` |
+| All 31 applicable receipt drivers | 501 s | `--only compiler-receipts` (routed drivers) |
 
 Left to the scheduled runs, each with what it cost `fast` when it ran there (development host, under other work). `fast` prints a note for each one the change routes, naming the lane that covers it, and `--only STEP` still runs it by hand:
 

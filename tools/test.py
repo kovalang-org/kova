@@ -174,10 +174,9 @@ ROUTES = (
     Route('compiler package', r'compiler/', fast=frozenset({'compiler-tests'})),
     Route('compiler implementation', r'compiler/(?:src/|cmd/|c\.h$|kova\.toml$|.*\.kova$)',
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
-    # The slice receipts (tools/selfhost/receipts.py): each driver under compiler/tests/ with a receipt.toml against
-    # what the Zig sources record for small programs. Narrow the driver set in fast_plan.
-    Route('compiler receipts', r'(?:compiler/(?:(?:src|tests)/|kova\.toml$|c\.h$)|'
-          r'tools/selfhost/(?:(?:receipts|routing|seam_fixtures)\.py|seam_smoke\.kova)$|build_runtime\.zig$|build\.zig\.zon$)',
+    # Run edited drivers locally; main checks every driver against compiler changes.
+    Route('receipt driver', r'compiler/tests/([^/]+)/'),
+    Route('compiler receipts', r'tools/selfhost/(?:(?:test_receipts|receipts|routing|seam_fixtures)\.py|seam_smoke\.kova)$',
           fast=frozenset({'compiler-receipts'})),
     # The formatter against the Zig one: what it reads (lexer, parser, syntax tree, doc comments) and the command.
     Route('compiler comparison', r'(?:tools/selfhost/|compiler/(?:src/(?:lexer|parser|ast|doc)|cmd/kova_format)/)',
@@ -188,7 +187,7 @@ ROUTES = (
     Route('seam fixtures', r'(?:src/(?:checked\w*|seam_wire|std_pack|checker/std_prefix_wire|driver/(?:\w+_fixture|fixture_rows)'
           r'|core/(?:backend_fixture|opt/kernel_wire))\.zig|tools/selfhost/(?:seam_(?:fixtures|corpus)\.py|seam_smoke\.kova))$',
           fast=frozenset({'seam-fixtures'})),
-    Route('seam fixture schema', fixture_schema_sources(), fast=frozenset({'fixture-schema', 'compiler-receipts'})),
+    Route('seam fixture schema', fixture_schema_sources(), fast=frozenset({'fixture-schema'})),
     Route('docs', r'(?:docs/.*\.md$|tools/(?:check_docs(?:_integration)?|test_check_docs|unwrap_md)\.py$)',
           fast=frozenset({'docs'})),
     # Each std module's C, built for programs and libraries; a library's object keeps its exports alone.
@@ -251,7 +250,7 @@ ROUTES = (
           ('memory/dev_nested_view_error_union', 'nested-view-error-union'),
           ('memory/dev_nullable_writable_place', 'nullable-writable-place'),
       )),
-    Route('std', r'lib/std/', cases=('err_module_names', 'err_internals'), fast=frozenset({'api', 'compiler-receipts'})),
+    Route('std', r'lib/std/', cases=('err_module_names', 'err_internals'), fast=frozenset({'api'})),
     # A panic, trace or note names a line of std as `std/<path>:<line>`: an edit that moves it changes that output.
     Route('std source', r'lib/(std/.*\.kova)$', case_text=(r'\1:',), fast=frozenset({'std-check'})),
     Route('CRC tables', r'lib/std/checksum/tables\.kova\Z', cases=('crc_tables',)),
@@ -670,7 +669,11 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     pass cache."""
     routes = matches(changed)
     cases, touched, probes, extra, hand = list(filters), set(), [], {}, {}
+    edited_drivers = set()
     for route, hits in routes:
+        if route.why == 'receipt driver':
+            edited_drivers.update(m[1] for m in hits if (ROOT / m[0] / 'receipt.toml').is_file())
+            continue
         if route.why == 'case':
             # A case removed whole has nothing left to run; one whose directory is left, its snapshot gone, is still
             # selected, and the runner fails on a name that selects nothing.
@@ -705,8 +708,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
 
     if only is None and ('compiler-tests' in extra or 'tools/selfhost/cases-ratchet.tsv' in changed.paths):
         notes.append("not run: broad compiler checks: main's compiler-package lane runs the command comparison and "
-                     'inventory sweep, all package tests and all receipts; use --only command-ratchet, '
-                     '--only compiler-tests or --only compiler-receipts')
+                     'inventory sweep and all package tests; use --only command-ratchet or --only compiler-tests')
+        if 'compiler-receipts' not in extra:
+            notes.append("not run: full receipt suite: main's compiler-package lane runs all receipts; "
+                         '--only compiler-receipts runs the routed drivers here')
     wants_ratchet = only == 'command-ratchet'
     auto_candidate = wants_ratchet and not os.environ.get('KOVA_COMMAND_CANDIDATE')
 
@@ -835,10 +840,15 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         needs_build = False
     # The reference provides headers, fixtures and the recording compiler. Development commands
     # use the self-built compiler where supported, never the recording compiler as a fallback.
+    if only is None and edited_drivers and 'compiler-receipts' not in extra:
+        receipt_drivers = sorted(edited_drivers)
+        extra['compiler-receipts'] = 'edited drivers: ' + ', '.join(receipt_drivers)
     receipts = only == 'compiler-receipts' or (only is None and 'compiler-receipts' in extra)
-    kova_steps = ('compiler-tests' in extra or 'selfhost' in extra or only in ('selfhost', 'compiler-tests')
-                  or receipts or auto_candidate)
-    release = kova_steps and not any(shared_build.is_input(path) for path in changed.paths)
+    compare = only == 'selfhost' or (only is None and 'selfhost' in extra)
+    package_tests = only == 'compiler-tests' or (only in (None, 'selfhost') and 'compiler-tests' in extra)
+    kova_steps = package_tests or compare or receipts or auto_candidate
+    reference = kova_steps and (not dev or compare or receipts or auto_candidate)
+    release = reference and not any(shared_build.is_input(path) for path in changed.paths)
     needs_build = needs_build or (wants_ratchet and not (auto_candidate and release))
     c_table = 'c-table-parity' in extra or only == 'c-table-parity'
     seam = 'seam-fixtures' in extra or only == 'seam-fixtures'
@@ -852,7 +862,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         runner = [] if only == 'std-check' else ['cases-runner']
         add('build', 'kova' + (' and the case runner' if runner else '') + ' for the checks below',
             install(*runner, *fixture))
-    elif wants_cli or (kova_steps and not release) or c_table or seam:
+    elif wants_cli or (reference and not release) or c_table or seam:
         add('build', 'kova for the checks below', install(*fixture))
     elif 'build' in extra and only is None:
         # Units build only the code their tests reach: whether the compiler and the case runner still build.
@@ -898,7 +908,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         candidate = queued('candidate')
         add('compiler-build', 'development build of the formatter' if dev else 'development build of compiler/',
             [*candidate, dev or binary, 'build', f'--out-dir={output}', str(package / 'cmd/kova_format' if dev else package)],
-            prepare=partial(mirror, ROOT / 'compiler', package), env=tool_env, after=(compiler,),
+            prepare=partial(mirror, ROOT / 'compiler', package), env=tool_env, after=(compiler,) if reference else (),
             validate=lambda _: rewritten(ROOT / 'compiler', package))
         if auto_candidate:
             assets = Path(dev).with_name('kova-runtime') if dev else prefix / 'bin/kova-runtime'
@@ -910,32 +920,31 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                     'KOVA_SELFHOST_STD_PREFIX': str(assets / 'std-prefix.image'),
                 })
         modules = test_modules(changed.paths) if only is None else None
-        if only == 'compiler-tests' or ('compiler-tests' in extra and modules != []):
+        if package_tests and modules != []:
             flags = ['--no-cache'] if cold else []
             argv = ([sys.executable, '-B', str(ROOT / 'tools/selfhost/routing.py'), dev or binary, str(package),
                      *modules, *flags] if modules else [dev or binary, 'test', *flags, str(package)])
             add('compiler-tests', extra.get('compiler-tests', '--only=compiler-tests'), [*candidate, *argv],
                 after=('compiler-build',), env=tool_env, validate=lambda _: rewritten(ROOT / 'compiler', package))
-        if 'selfhost' in extra or only == 'selfhost':
+        if compare:
             add('selfhost', extra.get('selfhost', '--only=selfhost'),
                 [sys.executable, '-B', str(ROOT / 'tools/selfhost/oracle.py'), binary, binary, '--smoke',
                  '--formatter', str(output / 'kova_format'), '--scratch', str(scratch)], after=('compiler-build',))
         if receipts:
-            selection = receipt_selection(ROOT, changed.paths) if release and only is None else None
+            if release and only == 'compiler-receipts' and not receipt_drivers:
+                selection = receipt_selection(ROOT, changed.paths)
+                if selection is not None:
+                    receipt_drivers, unaffected = selection
+                    notes.extend(f'compiler-receipts/{name}: not run: unaffected' for name in unaffected)
             drivers = [f'--driver={name}' for name in receipt_drivers]
-            if selection is not None:
-                selected, unaffected = selection
-                notes.extend(f'compiler-receipts/{name}: not run: unaffected' for name in unaffected)
-                drivers = [f'--driver={name}' for name in selected]
-            if selection is None or drivers:
-                add('compiler-receipts', extra.get('compiler-receipts', '--only=compiler-receipts'),
-                    [*([] if SHARED_HOST else DELEGATED), sys.executable, '-B', str(ROOT / 'tools/selfhost/receipts.py'),
-                     binary, str(package),
-                     str(COMPILER_SCRATCH / 'receipts'), str(scratch / 'receipts'),
-                     *(['--queue'] if SHARED_HOST else []), '--fit-memory', *drivers],
-                    after=('compiler-build',),
-                    # Use the recording compiler's verifier policy, independently of the recorded bytes.
-                    env=dict(compiler_env, KOVA_SLICE_TRACE_LINES='0' if release else '1'))
+            add('compiler-receipts', extra.get('compiler-receipts', '--only=compiler-receipts'),
+                [*([] if SHARED_HOST else DELEGATED), sys.executable, '-B', str(ROOT / 'tools/selfhost/receipts.py'),
+                 binary, str(package),
+                 str(COMPILER_SCRATCH / 'receipts'), str(scratch / 'receipts'),
+                 *(['--queue'] if SHARED_HOST else []), '--fit-memory', *drivers],
+                after=('compiler-build',),
+                # Use the recording compiler's verifier policy, independently of the recorded bytes.
+                env=dict(compiler_env, KOVA_SLICE_TRACE_LINES='0' if release else '1'))
     if 'std-check' in extra:
         # The compiler checks all of std together, including users of changed modules.
         add('std-check', extra['std-check'],
