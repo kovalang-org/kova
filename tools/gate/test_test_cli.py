@@ -1572,10 +1572,14 @@ class FastCheckout(unittest.TestCase):
             self.assertLessEqual(self.runtime.items(), env.items())
         if name == 'units':
             stdout.write('Build Summary: 1/1 steps succeeded; 1/1 tests passed\n')
-        if name == 'checked-heap':
+        if name in ('checked-heap', 'check'):
             report = next(a.split('=', 1)[1] for a in argv if a.startswith('--report='))
-            Path(report).write_text(json.dumps({'case': 'example', 'class': 'eligible', 'status': 'pass'}) + '\n')
-            stdout.write('checked-heap cases: 1 cases, 0 failed\n')
+            row = {'case': 'example', 'class': 'eligible', 'status': 'pass'}
+            if name == 'check':
+                cost = {'cpu_us': 1, 'wall_us': 2}
+                row['timing'] = cost | {'actions': [{'kind': 'check', 'cost': cost}]}
+            Path(report).write_text(json.dumps(row) + '\n')
+            stdout.write(f'{name} cases: 1 cases, 0 failed\n')
         if name == 'compiler-tests' or argv[0] == 'zig-out/bin/cases' or argv[0] == str(getattr(self, 'dev', None)):
             return subprocess.call(argv, cwd=self.root, env=env, stdout=stdout), 0
         return 0, 0
@@ -1667,6 +1671,14 @@ class FastSelection(FastCheckout):
         self.assertEqual(self.commands['compiler-receipts'][-1], '--fit-memory')
         self.fast('--receipts', 'generated')
         self.assertEqual(self.commands['compiler-receipts'][-1], '--driver=generated')
+
+    def test_focused_check_runs_only_the_python_runner_on_the_candidate(self):
+        with patch.object(t.verify_switch, 'bootstrap', wraps=self.bootstrap) as bootstrap:
+            receipt = self.fast('--only', 'check', '-v')
+        self.assertNotIn('cases-runner', t.verify_switch.reference_build(runner=bootstrap.call_args.kwargs['runner']))
+        self.assertEqual(list(self.commands), ['check'])
+        self.assertEqual(self.commands['check'][:4], [sys.executable, '-B', t.CHECK_RUNNER, str(self.dev)])
+        self.assertIn('runner: ' + t.CHECK_RUNNER, receipt)
 
     def test_compiler_and_mixed_edits(self):
         self.enterContext(patch.dict('os.environ', KOVA_TOOL_LINKER_DIR='/test/linker'))

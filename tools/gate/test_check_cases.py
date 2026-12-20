@@ -1,0 +1,113 @@
+"""The focused check pass must account for every staged case and every expected action."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import case_files
+import check_cases
+
+
+class CheckCases(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.case = self.root / 'example'
+        self.case.mkdir()
+        self.expected = self.case / 'expected.txt'
+        self.expected.write_bytes(b'exit: 0\n')
+        self.report = self.root / 'report'
+        self.lines = ['check cases: 1 cases, 0 failed']
+        self.cost = {'cpu_us': 1, 'wall_us': 2}
+        self.row = {'case': 'example', 'status': 'pass', 'class': 'eligible',
+                    'timing': self.cost | {'actions': [{'kind': 'check', 'cost': self.cost}]}}
+
+    def verdict(self, *rows):
+        if rows:
+            self.report.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        return check_cases.validate(self.report, {'example': self.case}, self.lines)
+
+    def test_report_and_total_are_independent(self):
+        self.assertTrue(self.verdict())  # no report
+        self.report.write_text('{"case":')
+        self.assertTrue(self.verdict())
+        self.report.write_text(json.dumps(self.row))  # final record not terminated
+        self.assertTrue(self.verdict())
+        self.report.write_text('')
+        self.assertTrue(self.verdict())
+        self.assertTrue(self.verdict(self.row, self.row))
+        self.assertTrue(self.verdict(self.row | {'case': 'other'}))
+        self.assertTrue(self.verdict(self.row | {'timing': self.cost | {'actions': []}}))
+        self.assertTrue(self.verdict(self.row | {'timing': self.cost | {'actions': [{'kind': 'build', 'cost': self.cost}]}}))
+        wrong_action = {'kind': 'check', 'cost': self.cost, 'variant': 'check --apply=all'}
+        self.assertTrue(self.verdict(self.row | {'timing': self.cost | {'actions': [wrong_action]}}))
+        self.assertTrue(self.verdict(self.row | {'class': 'host-only'}))
+        for bad in ({'cpu_us': 60_000_000}, {'wall_us': 300_000_000}, {'actions': [{'kind': 'check'}]}):
+            self.assertTrue(self.verdict(self.row | {'timing': self.row['timing'] | bad}))
+        self.assertFalse(self.verdict(self.row))
+        self.lines = ['check cases: 2 cases, 0 failed']
+        self.assertTrue(self.verdict(self.row))
+
+    def test_not_run_must_be_justified(self):
+        row = self.row | {'status': 'not-run', 'timing': self.cost | {'actions': []}}
+        self.assertTrue(self.verdict(row))
+        self.lines += ['skip example: the build is for `linux-x86_64`, not `macos-arm64`, '
+                       'which its `needs.txt` names; expected.txt kept',
+                       'cases: 1 case(s) skipped for missing prerequisites, named above']
+        self.assertTrue(self.verdict(row))
+        (self.case / 'needs.txt').write_text('targets: macos-arm64\n')
+        self.assertFalse(self.verdict(row))
+        self.assertTrue(self.verdict(self.row))
+        self.lines = self.lines[:1]
+        self.assertTrue(self.verdict(row))
+        (self.case / 'needs.txt').unlink()
+        (self.case / 'internals.txt').touch()
+        self.assertFalse(self.verdict(row))
+
+    def test_count_before_fix_reports_and_build_only_exception(self):
+        self.expected.write_bytes(b'error[c-link]\n1 error, 1 warning\n\nfix of x\n2 errors\nexit: 1\n\nrun: x\n')
+        want = check_cases.expected(self.case)
+        self.assertEqual(want, (b'1 error, 1 warning', True))
+        self.assertTrue(check_cases.matches(*want, 1, b'detail\n1 error, 1 warning\n', b''))
+        self.assertTrue(check_cases.matches(*want, 0, b'', b''))
+        self.assertFalse(check_cases.matches(*want, 1, b'1 error\n', b''))
+        self.assertFalse(check_cases.matches(*want, 0, b'', b'unexpected'))
+        override = self.case / 'expected-epoll.txt'
+        override.write_bytes(b'# different\nerror[c-link]\nerror[type]\n2 errors\nexit: 1\n')
+        self.assertFalse(check_cases.matches(*check_cases.expected(self.case), 0, b'', b''))
+        override.write_bytes(b'no reason\nexit: 0\n')
+        with self.assertRaises(ValueError):
+            check_cases.expected(self.case)
+        override.unlink()
+        self.expected.write_bytes(b'1 error\n')
+        with self.assertRaises(ValueError):
+            check_cases.expected(self.case)
+
+    def test_fixture_flags_use_single_quotes_and_stop_at_the_program(self):
+        runs = self.case / 'runs.txt'
+        for line in ('main --sanitize', '"--sanitize" main', '--sanitize X=1 --release main', "--sanitize 'oops"):
+            runs.write_text(line)
+            self.assertEqual(case_files.case_class(self.case), 'eligible', line)
+        runs.write_text("'--sanitize'=thread X='two words' main")
+        self.assertEqual(case_files.case_class(self.case), 'sanitizer-only')
+
+    def test_link_retarget_is_an_edit(self):
+        link = self.case / 'alias'
+        link.symlink_to('first')
+        before = check_cases.inputs(self.case)
+        link.unlink()
+        link.symlink_to('second')
+        self.assertNotEqual(before, check_cases.inputs(self.case))
+
+    def test_target_and_silent_rewrite(self):
+        (self.case / 'main.test.kova').touch()
+        self.assertEqual(case_files.target(self.case), 'main.test.kova')
+        (self.case / 'main.kova').touch()
+        self.assertEqual(case_files.target(self.case), 'main.kova')
+        compiler = self.root / 'compiler'
+        compiler.write_text('#!/bin/sh\necho changed > main.kova\n')
+        compiler.chmod(0o700)
+        row, actions, message = check_cases.check(compiler, self.case, self.root)
+        self.assertEqual(row['status'], 'fail')
+        self.assertEqual(len(actions), 1)
+        self.assertIn('rewrote', message)

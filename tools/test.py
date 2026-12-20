@@ -174,7 +174,8 @@ ROUTES = (
     Route('arm64 case lane', r'(?:src/cases(?:/|\.zig)|tests/targets/|tools/target_cases\.py$)',
           fast=frozenset({'linux-arm64'}), hand=frozenset({'linux-arm64 corpus'})),
     # The case runner's own checks: its check mode over a sample of every subject too.
-    Route('case runner', r'src/cases(?:/|\.zig$)', fast=frozenset({'check sample'})),
+    Route('case runner', r'src/cases(?:/|\.zig$)|tools/gate/(?:check_cases|case_files|case_watch)\.py$',
+          fast=frozenset({'check sample'})),
     # Build the compiler, then test the edited modules (fast_plan's kova_steps).
     Route('compiler package', r'compiler/', fast=frozenset({'compiler-tests'})),
     Route('compiler implementation', r'compiler/(?:src/|cmd/|c\.h$|kova\.toml$|.*\.kova$)',
@@ -396,6 +397,7 @@ LANE_PATHS = {
 
 ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / 'tools/gate'
+CHECK_RUNNER = str(GATE / 'check_cases.py')
 HEAVY = str(ROOT / 'tools/heavy.sh')
 SHARED_BUILD = str(ROOT / 'tools/shared_build.py')
 # Where fast installs the ReleaseFast compiler that builds and tests compiler/, and the copy of compiler/ it does so
@@ -645,7 +647,7 @@ class Step:
 # The steps that run the compiler or the case runner `build` installs: they start once `build` passed.
 # Every other step starts at once, beside `build`, a `zig build` step too (docs, difftest, probes, cases):
 # Zig's cache builds an artifact two of them need once, and the install replaces a file whole.
-AFTER_BUILD = frozenset({'std-check', 'api', 'core', 'cli-smoke', 'c-table-parity', 'value-fuzz', 'check',
+AFTER_BUILD = frozenset({'std-check', 'api', 'core', 'cli-smoke', 'c-table-parity', 'value-fuzz',
                          'seam-fixtures', *SUPPLEMENTAL, *TARGETS})
 
 
@@ -699,6 +701,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     steps = []
     dev = str(scratch / 'bootstrap/dev/bin/kova') if development else None
     native = dev or 'zig-out/bin/kova'
+    python_check = development and X86_LINUX
 
     def install(*targets):
         # Through the per-user store of installs: a checkout with the same Zig build inputs reuses one built before.
@@ -728,7 +731,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                     (name == 'build' or (auto_candidate and name in ('release-build', 'compiler-build'))))
                 or (name == 'build' and only == 'probes' and dev and probes)
                 or (name == 'build' and only == 'compiler-tests' and not dev)
-                or (name == 'build' and only in ('check', 'cases', 'std-check', 'value-fuzz', 'core', 'cli-smoke',
+                or (name == 'build' and only == 'check' and not python_check)
+                or (name == 'build' and only in ('cases', 'std-check', 'value-fuzz', 'core', 'cli-smoke',
                                                   'selfhost', 'compiler-receipts', 'c-table-parity', 'seam-fixtures',
                                                   *SUPPLEMENTAL,
                                                   *TARGETS))):
@@ -856,7 +860,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             targets[target] = sorted((touched | select(paths, filters)) & paths.keys())
     targets = {target: names for target, names in targets.items() if names != []}
     needs_build = scoped_paths if only in SUPPLEMENTAL else (
-        cases or targets or 'api' in extra or wants_check or wants_fuzz)
+        cases or targets or 'api' in extra or (wants_check and not python_check) or wants_fuzz)
     if only == 'std-check':
         needs_build = 'std-check' in extra
     elif only == 'cli-smoke':
@@ -1069,6 +1073,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         # A sample is picked when the step starts: reading every case's sources takes about a second.
         paths = case_paths(ROOT)
         where = scratch / 'check-cases'
+        report = scratch / 'check.jsonl'
+        selected = {}
 
         def stage():
             if not where.exists():
@@ -1076,13 +1082,22 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                 if sample_check:
                     picked = target_sample(paths.keys(), paths, CHECK_SAMPLE_PER_SUBJECT)
                     names = (picked | touched | select(paths, routed_filters)) & paths.keys()
-                stage_cases(paths, where, sorted(names))
+                selected.update((name, paths[name]) for name in names)
+                stage_cases(paths, where, sorted(selected))
 
         scope = (': a sample of each subject, and the changed and routed cases' if sample_check
                  else ': ' + ', '.join(sorted(check_names)))
+        runner = ['zig-out/bin/cases']
+        validate = None
+        if python_check:
+            import check_cases
+            runner = [sys.executable, '-B', CHECK_RUNNER]
+            validate = partial(check_cases.validate, report, selected)
+
         add('check', (extra.get('check') or extra.get('check sample') or '--only=check') + scope,
-            [*queued('cases'), 'zig-out/bin/cases', native, str(where), '--mode=check',
-             f'--jobs={CASE_JOBS}', f'--report={scratch / "check.jsonl"}'], prepare=stage)
+            [*queued('cases'), *runner, native, str(where), '--mode=check',
+             f'--jobs={CASE_JOBS}', f'--report={report}'], prepare=stage, validate=validate,
+            after=() if python_check else ('build',))
     if only in SUPPLEMENTAL and not scoped_paths:
         notes.append('no executable cases routed; rerun this command with --filter=CASE')
     if only == 'cases' and not cases:
@@ -1352,7 +1367,7 @@ def run_step(step, commands, scratch, title, verbose, index_env):
     if verbose:
         print(f'{title}: {step.name}: {show(step.argv)}', flush=True)
     runner = next(((ROOT / arg, verify_switch.digest(ROOT / arg)) for arg in step.argv
-                   if str(arg).endswith('/bin/cases')), None)
+                   if str(arg).endswith('/bin/cases') or arg == CHECK_RUNNER), None)
     env = index_env if step.name == 'private-refs' else os.environ | (step.env or {})
     if step.argv[:3] == [sys.executable, '-B', SHARED_BUILD]:
         env = verify_switch.zig_environment(env)
@@ -1432,7 +1447,7 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
         native = {step.name for step in steps} & NATIVE_STEPS
         compiler_only = native <= {'compiler-build', 'compiler-tests'}
         binary, env = verify_switch.bootstrap(ROOT, out, identity, mode='fast', queue_log=queue_log,
-                                              compiler_only=compiler_only)
+                                              compiler_only=compiler_only, runner=native != {'check'})
         bootstrap_seconds = time.monotonic() - before
         expected = verify_switch.digest(binary)
         assets = verify_switch.assets(binary)
@@ -1445,7 +1460,8 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
         check_runtime()
         if worktree_tree(scratch)[0] != source:
             raise ValueError('source changed during compiler bootstrap')
-        batch.link_reference_tools(binary, ROOT / 'zig-out')
+        if native != {'check'}:
+            batch.link_reference_tools(binary, ROOT / 'zig-out')
         for step in steps:
             if step.name in NATIVE_STEPS or step.name == 'command-ratchet':
                 step.env = (step.env or {}) | env
