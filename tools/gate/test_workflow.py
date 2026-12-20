@@ -98,6 +98,32 @@ class AsMain(unittest.TestCase):
 
 
 class Setup(unittest.TestCase):
+    def test_bad_offline_seed_is_rejected_before_unpacking(self):
+        import seed_build
+        with TemporaryDirectory() as tmp, patch.dict('os.environ', HOME=tmp):
+            archive = Path(tmp).resolve() / 'local.tar.gz'
+            archive.write_bytes(b'not the pinned archive')
+
+            def download(args):
+                self.assertEqual(args[0], 'curl')  # tar must never run
+                self.assertEqual(args[-1], archive.as_uri())
+                Path(args[-2]).write_bytes(archive.read_bytes())
+                return subprocess.CompletedProcess(args, 0)
+
+            with patch('subprocess.run', download), self.assertRaisesRegex(SystemExit, 'could not verify bootstrap seed'):
+                workflow.install_seed(archive)
+            self.assertFalse((Path(tmp) / '.local/share/kova/seeds' / seed_build.PUBLIC_PIN).exists())
+
+    def test_bootstrap_provisions_only_the_pinned_seed_and_native_tools(self):
+        with (patch.dict('os.environ', TIER='main', SHARD='bootstrap', GREEN='', ONLY='', USER='runner'),
+              patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
+              patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
+              patch.object(workflow, 'fetch') as fetch, patch.object(workflow, 'install_seed') as install):
+            workflow.setup('/tools')
+            install.assert_called_once_with()
+            zig.assert_not_called()
+            fetch.assert_not_called()
+
     def test_a_run_of_a_lane_no_job_runs_fails_every_job_before_it_installs_anything(self):
         with (patch.dict('os.environ', {'ONLY': 'linux-arm64-16k'}), patch('subprocess.run') as run,
               self.assertRaisesRegex(SystemExit, 'no job of this workflow runs linux-arm64-16k')):
@@ -136,7 +162,8 @@ class Matrix(unittest.TestCase):
         self.assertIn('group: tests-${{ inputs.tick && inputs.tier || github.run_id }}', text)
         self.assertIn('cancel-in-progress: false', text)
         parts = re.findall(r'^ +shard: \[([^\]]+)\]', text, re.M)
-        self.assertEqual(parts[0], 'bootstrap, fixtures')
+        self.assertEqual(parts[0].split(', '), list(batch.PREPARE_SHARDS))
+        self.assertIn(f"for name in {' '.join(batch.PREPARE_SHARDS)}; do", text)
         self.assertCountEqual(', '.join(parts).split(', '), batch.SHARDS)
         self.assertIn('needs: prepare', text)
         for shard in batch.SHARDS:

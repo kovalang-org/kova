@@ -101,7 +101,7 @@ def toolchain(env):
         if not match:
             raise ValueError(f'zig env names no {field}')
         paths.append((match[1], depth))
-    if env.get('GITHUB_ACTIONS') != 'true' or env.get('SHARD') != 'bootstrap':
+    if env.get('GITHUB_ACTIONS') != 'true' or env.get('SHARD') != 'zig-reference':
         return dict(zig=zig, files=baseline.tool_files(paths), cpu=baseline.cpu_identity(env), system=list(os.uname()))
     # Each fresh runner unpacks the toolchain anew. Compare its actual bytes,
     # not host-local inode numbers, timestamps or an ephemeral machine name.

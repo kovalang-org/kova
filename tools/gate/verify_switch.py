@@ -78,7 +78,7 @@ def reference_build(*, portable=False):
 
 def zig_environment(env):
     # Do not pass native link settings to Zig or include them in its shared install key.
-    return {k: v for k, v in env.items() if k not in ('KOVA_TOOL_LINKER_DIR', 'KOVA_HOSTED_REFERENCE_BOOTSTRAP')}
+    return {k: v for k, v in env.items() if k != 'KOVA_TOOL_LINKER_DIR'}
 
 
 def assets(binary):
@@ -99,18 +99,28 @@ class BootstrapFailure(ValueError):
     """A compiler build or product check failed, not the setup of its tools."""
 
 
+def install_reference(root, prefix, *, portable=False, queue=(), environment=None):
+    snapshot = std_inputs(root)
+    run(root, *PY, 'tools/shared_build.py', '--into', prefix, *queue,
+        *reference_build(portable=portable), env=zig_environment(environment or os.environ))
+    print('reference', digest(prefix / 'bin/kova'), flush=True)
+    require(snapshot == std_inputs(root), 'std changed during install')
+    bind_std(prefix / 'bin/kova-runtime', snapshot)
+
+
 def export_install(out, dest, sha):
-    # Keep only the two installs and provenance, not source copies or intermediate generations.
+    # Workers take C, not A, and get their complete target runtime separately.
     dest.mkdir()
-    for name in ('reference', 'dev', 'builder.txt'):
-        (out / name).rename(dest / name)
+    (dest / 'dev/bin').mkdir(parents=True)
+    (out / 'rebuild/bin/kova').rename(dest / 'dev/bin/kova')
+    (out / 'builder.txt').rename(dest / 'builder.txt')
     (dest / 'source').write_text(sha)
-    (dest / 'dev/bin/kova-runtime').unlink()  # absolute link into the producer's scratch
 
 
 def import_install(root, dest, sha):
     require((dest / 'source').read_text() == sha, 'wrong bootstrap commit')
-    binary, prefix = dest / 'dev/bin/kova', dest / 'reference'
+    binary, prefix = dest / 'dev/bin/kova', dest.parent / 'zig-reference'
+    require((prefix / 'source').read_text() == sha, 'wrong reference commit')
     builder = (dest / 'builder.txt').read_text().strip()
     require(builder.endswith(' C=' + digest(binary)), 'wrong development compiler')
     binary.with_name('kova-runtime').symlink_to(prefix / 'bin/kova-runtime')
@@ -120,7 +130,7 @@ def import_install(root, dest, sha):
 def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portable=False,
               compiler_mode='development'):
     """Keep all inputs fixed across the system-linked development builds."""
-    require(mode in ('fast', 'main', 'reference'), f'unknown bootstrap mode: {mode}')
+    require(mode in ('fast', 'main', 'hosted', 'reference'), f'unknown bootstrap mode: {mode}')
     require(compiler_mode == 'development' or (mode == 'fast' and compiler_mode == 'release'),
             'only fast can request a release compiler')
     require(not os.environ.get('KOVA_SELFHOST_CHECKER'), 'remove checker override; test the default dispatch')
@@ -157,7 +167,7 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portabl
     def build(driver, name, env, command='kova', **options):
         dest = out / name / 'bin'
         dest.mkdir(parents=True)
-        if mode == 'main' and name in ('self', 'rebuild'):
+        if mode in ('main', 'hosted') and name in ('self', 'rebuild'):
             work = dest.parent / 'work'
             work.mkdir()
             env = dict(env, HOME=str(work), TMPDIR=str(work))
@@ -178,21 +188,20 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portabl
         return binary
 
     if mode != 'reference':
-        binary, builder, metadata, seed_env = seed_build.candidate(root, out, build, deps, compiler_mode)
+        pin = seed_build.PUBLIC_PIN if mode == 'hosted' else seed_build.PIN
+        binary, builder, metadata, seed_env = seed_build.candidate(root, out, build, deps, compiler_mode, pin)
         print(builder, flush=True)
 
-    snapshot = std_inputs(root)
     zig = prefix / 'bin/kova'
-    if mode == 'fast':
+    if mode in ('fast', 'hosted'):
+        snapshot = std_inputs(root)
         native_assets.install(root, prefix, binary, metadata, seed_env, queue('candidate'), environment)
+        require(snapshot == std_inputs(root), 'std changed during install')
+        bind_std(prefix / 'bin/kova-runtime', snapshot)
     else:
-        run(root, *PY, 'tools/shared_build.py', '--into', prefix, *queue('build'),
-            *reference_build(portable=portable), env=zig_environment(environment))
-        print('reference', digest(zig), flush=True)
-    require(snapshot == std_inputs(root), 'std changed during install')
-    bind_std(prefix / 'bin/kova-runtime', snapshot)
+        install_reference(root, prefix, portable=portable, queue=queue('build'), environment=environment)
     inputs = runtime(root, prefix)
-    if mode == 'main':
+    if mode in ('main', 'hosted'):
         env = dict(inputs, **deps, PATH=f'{out}/work:/usr/bin', LC_ALL='C')
     if mode == 'reference':
         env = cread.tool_env(environment | inputs | deps)
@@ -211,7 +220,7 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portabl
         last = build(first, 'dev' if mode == 'reference' else 'rebuild', env)
         check('compiler fixpoint', 'cmp', first, last)
         generations += f' B={digest(first)} C={digest(last)}'
-        if mode == 'reference':
+        if mode in ('reference', 'hosted'):
             binary = last
     binary.with_name('kova-runtime').symlink_to(prefix / 'bin/kova-runtime')
     if compare:
