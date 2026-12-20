@@ -16,7 +16,8 @@ binding = kova.parent / 'kova-runtime/std.inputs'
 if binding.is_file():
     shutil.copy2(binding, copy_bin / 'kova-runtime')
 copy_kova = copy_bin / kova.name
-shutil.copy2(kova, copy_kova)
+shutil.copyfile(kova, copy_kova)
+copy_kova.chmod(0o700)  # The probe edits the copy even when the install is read-only.
 package = scratch / 'program'
 package.mkdir()
 source = package / 'program.kova'
@@ -78,7 +79,7 @@ for flags, fault in (((), 'truncated'), (('--internal-checked-heap',), 'missing'
         assert result.returncode == 0, result
         assert closure.stat().st_atime_ns == untouched, 'hit a foreign runtime closure'
         assert product.read_bytes() == expected
-        shutil.copy2(kova, copy_kova)
+        shutil.copyfile(kova, copy_kova)
     result = build(copy_kova, *flags)
     assert result.returncode == 0, result
     assert closure.stat().st_atime_ns != untouched, 'expected an exact runtime closure hit'
