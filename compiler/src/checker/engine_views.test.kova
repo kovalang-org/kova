@@ -261,3 +261,56 @@ test "a held view reports once per change and rolls the report back with a trial
     try c->engine_report_held(0, 8, ch, true)
     testing::expect(c.diags.items[0].fix == "make the change after the loop")
 }
+
+test "a trial read follows an exact origin and keeps use counts at scope exit" {
+    var c: Engine = trial_engine()
+    let x: checked::Text = c.out->intern("x")
+    let field: checked::Text = c.out->intern("field")
+    let names: checked::Run<checked::Text> = c.out->add_text_run([field])
+    let root = EnginePath{ local: 0, text: x, .. }
+    c.rows.paths->push(root)
+    c.rows.flows->push(EngineFlow{ .. })
+    // Read through 1 into 0. Only 2 overlaps: 3 is read-only and 4 is hidden.
+    for i in 0..<5 {
+        var l = EngineLocal{
+            local: c.out->add_local(checked::Local{ name: x, type: checked::TYPE_U8, .. }),
+            name: null,
+            type: checked::TYPE_U8,
+            start: 0,
+            line: 1,
+            holds: checked::Run<EnginePath>{ start: 0, count: 1 },
+            ..
+        }
+        if i != 3 {
+            l.writable_in = 0
+        }
+        if i == 1 {
+            l.origin = EnginePlaceOrigin{ path: root, exact: true }
+        }
+        // Keep the two updates on separate rows so neither journal entry masks the other.
+        if i == 0 {
+            l.reads = 1
+            l.outlives = EngineOutlives{ diagnostic: 0, fix: x, holder: 4, .. }
+        }
+        c.rows.locals.rows->push(l)
+    }
+    let before: EngineSnapshot = c->snapshot()
+    try c->engine_close_scope(4)
+    // Resolving x.field appends a field run between selecting the row and updating its flow.
+    try c->engine_held_read(1, 7, names)
+    testing::expect(c.out->add_text_run([field]).start == names.end() + 1)
+    testing::expect(c.rows.flow_changes.len() == 1 && c.rows.flow_changes[0].at == 7)
+    testing::expect(c.rows.locals.rows[2].flow.index == 1 && c.ctx.held_read == 7)
+    var changed: EngineLocal = c.rows.locals.rows[0]
+    changed.reads += 1
+    c.rows.locals->put(0, changed)
+    try c->engine_close_scope(3)
+    let saved: ?EngineOutlives = c.rows.locals.rows[0].outlives
+    testing::expect(saved != null && saved.uses == 1)
+    try c->rollback(before)
+    let restored: EngineLocal = c.rows.locals.rows[0]
+    testing::expect(restored.outlives != null && restored.outlives.uses == null)
+    testing::expect(restored.reads == 1 && !c.rows.locals.rows[4].hidden)
+    testing::expect(c.rows.locals.rows[2].flow.index == 0)
+    testing::expect(c.rows.flow_changes.len() == 0 && c.ctx.held_read == null)
+}
