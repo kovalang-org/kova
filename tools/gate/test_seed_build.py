@@ -343,7 +343,7 @@ class Selection(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, GITHUB_ACTIONS='',
                                                                KOVA_HOSTED_REFERENCE_BOOTSTRAP='1'):
             self.assertEqual(seed_build.main_builder()['manifest'], seed_build.PIN)
-            with self.assertRaisesRegex(ValueError, 'seed.py capture'):
+            with self.assertRaisesRegex(ValueError, f'seeds/{seed_build.PIN}'):
                 seed_build.location()
             os.environ['GITHUB_ACTIONS'] = 'true'
             self.assertEqual(seed_build.main_builder(), 'hosted-reference')

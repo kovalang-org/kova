@@ -39,18 +39,31 @@ Keep the directory intact. `dev/bin/kova` runs with `reference/bin/kova-runtime`
 
 ### Relocatable development seed (Linux x86-64)
 
-Local development requires the exact seed from commit `2dabda44b17ed670bff1783f3aec3f1e72bf2d24`. No public seed is available yet. With its original verified proof, capture it into the digest-addressed store (a symlink there to an existing capture is also fine):
+The local builder is a checked release compiler from `b448fdc29cb090ea7f1c90633049e7f186fb8fd4`. It still builds **development** A. No public seed is available yet. Given the absolute path `seed` of the verified, read-only release capture, install it once without moving its files:
+
+```sh
+pin=7a8e70f805996fac15dbaece2c15d4f792f9dc803a1a6636695a7afa66ba5d75
+store="$HOME/.local/share/kova/seeds"
+mkdir -p "$store"
+python3 -I -S tools/bootstrap/seed.py run "$seed" "$pin" --version && ln -sT "$seed" "$store/$pin"
+```
+
+The launcher checks the manifest digest and every file before executing the compiler. Keep the target directory intact. The pin is the SHA-256 of `manifest.json`, not of `bin/kova`. A new capture may record different proof paths and is not a substitute for this manifest.
+
+#### Original development seed for rollback
+
+Retain the development seed from `2dabda44b17ed670bff1783f3aec3f1e72bf2d24` alongside the release seed. Only to recover that original seed from its verified proof:
 
 ```sh
 pin=8fce57017720a76d3817d8242813aba8c3747338d03465702ca8898dac4c9a0b
 mkdir -p "$HOME/.local/share/kova/seeds"
-new_directory="$HOME/.local/share/kova/seeds/$pin"
+seed="$HOME/.local/share/kova/seeds/$pin"
 ```
 
 To preserve a verified install independently of its checkout, run this once from a repository containing its source commit. `proof` is the trusted `verify_switch.py` output directory containing `compiler.txt`, `self/`, `dev/` and `reference/`. Capture takes the [pinned C reader](../../vendor/cread/VENDOR.md) from this checkout, not the reference install. Capture on the build host; this records its glibc (minimum 2.38), C compiler, assembler and LLD versions. It checks the last two compiler builds against the receipt, not the original verification verdict.
 
 ```sh
-python3 -I -S tools/bootstrap/seed.py capture "$proof" "$new_directory"
+python3 -I -S tools/bootstrap/seed.py capture "$proof" "$seed"
 ```
 
 Check that the printed manifest SHA-256 matches `pin`. A fresh verification in a different location can have a different receipt; do not substitute its digest. Keep the standalone [seed.py](../bootstrap/seed.py) with the recovery instructions. The seed contains the development executable, native runtime and standard library, matching sources and docs from Git, C reader and kstash. It contains neither the reference executable nor a cross toolchain. Rename the directory as a unit on the same filesystem. Don't recursively chmod or copy it: a newer archive change time invalidates the static link index. Capture again into a fresh directory if needed.
@@ -66,17 +79,17 @@ cmp "$out/kova" "$seed/bin/kova"
 
 ### Checking a release builder (Linux x86-64)
 
-Run from the repository with the pinned development seed installed. Use a full landed commit ID and a new output directory outside the checkout. On a shared development host queue the whole command with `tools/heavy.sh build --`.
+Run from the repository with the currently pinned seed installed. Use a full landed commit ID and a new output directory outside the checkout. On a shared development host queue the whole command with `tools/heavy.sh build --`.
 
 ```sh
-python3 -I -S tools/bootstrap/seed.py capture-release "$commit" "$out"
+env -u KOVA_TOOL_LINKER_DIR python3 -I -S tools/bootstrap/seed.py capture-release "$commit" "$out"
 ```
 
-This builds the proof rather than importing binaries. The pinned compiler builds a development bridge from the selected Git sources. That bridge builds a checked release compiler A, then A builds B and B builds C. All three use `--release --no-cache`. The reference build supplies runtime and standard library assets only. B and C must match, as must their release formatters. C must also reproduce the development compiler and formatter made by the original seed and pass every listed compiler package test exactly once.
+This builds the proof rather than importing binaries. The pinned compiler builds a development bridge from the selected Git sources. That bridge builds a checked release compiler A, then A builds B and B builds C. All three use `--release --no-cache`. The reference build supplies runtime and standard library assets only. B and C must match, as must their release formatters. C must also reproduce the development compiler and formatter made by the currently pinned seed and pass every listed compiler package test exactly once.
 
 The last line is the SHA-256 of `seed/manifest.json` under the output directory. Keep the logs alongside it. To verify recovery, move `seed/` as a unit and use the standalone launcher above with `build --no-cache --release` on the same Git sources. Compare both `kova` and `kova_format` with the recorded release products. A successful capture does not change the local builder, replace the independent hosted development bootstrap and suites, or change the mode used for ordinary edits.
 
-For rollback, retain the original seed and this compatible source commit. Restore the previous pin and use the development bootstrap on that commit. To check recovery, repeat `capture-release` with the previous pin and a fresh directory. Its first two builds must reproduce the `development` and `development-format` digests. They use the **selected source commit's** verified C reader and kstash, not the historical libraries that `seed.py run` supplies for reproducing the original seed. Never use the old seed to build the release compiler directly.
+To roll back, revert the `PIN` change in [seed_build.py](seed_build.py) to the original development manifest above and rerun the local development bootstrap. The manifest is part of the cache key; no store purge is needed. If the old builder cannot read the latest sources, use compatible compiler sources at `b448fdc29cb090ea7f1c90633049e7f186fb8fd4`. To check recovery, repeat `capture-release` with the previous pin and a fresh directory. Its first two builds must reproduce the `development` and `development-format` digests. They use the **selected source commit's** verified C reader and kstash, not the historical libraries that `seed.py run` supplies for reproducing the original seed. Never use the old seed to build the release compiler directly.
 
 ### Compiler package on x86-64 Linux
 

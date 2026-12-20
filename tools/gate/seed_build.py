@@ -11,14 +11,14 @@ from bootstrap import seed
 import shared_build
 from shared_build import baseline
 
-PIN = '8fce57017720a76d3817d8242813aba8c3747338d03465702ca8898dac4c9a0b'
+PIN = '7a8e70f805996fac15dbaece2c15d4f792f9dc803a1a6636695a7afa66ba5d75'
 STORE = shared_build.STORE.with_name(f'kova-native-{os.geteuid()}')
 
 
 def location():
     path = Path.home() / '.local/share/kova/seeds' / PIN
     if not (path / 'manifest.json').is_file():
-        raise ValueError(f'missing verified seed; run python3 tools/bootstrap/seed.py capture PROOF {path} '
+        raise ValueError(f'missing verified seed; install the pinned seed at {path} '
                          '(see tools/gate/README.md)')
     return path.resolve(strict=True)
 
