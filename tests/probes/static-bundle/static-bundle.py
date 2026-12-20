@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Link against the install and an unsealed copy; diagnose damaged link inputs."""
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -17,6 +18,12 @@ if binding.is_file():
     shutil.copy2(binding, copy_bin / 'kova-runtime')
 copy_kova = copy_bin / kova.name
 shutil.copy2(kova, copy_kova)
+# Only the Zig reference built by the target runner has a baked-in compiler ID.
+# Unidentified compilers must pass the executable-digest check.
+reference = False
+if digest := os.environ.get('KOVA_PROBE_ZIG_SHA256'):
+    with copy_kova.open('rb') as binary:
+        reference = hashlib.file_digest(binary, 'sha256').hexdigest() == digest
 package = scratch / 'program'
 package.mkdir()
 source = package / 'program.kova'
@@ -68,15 +75,17 @@ for flags, fault in (((), 'truncated'), (('--internal-checked-heap',), 'missing'
     mtime = closure.stat().st_mtime_ns
     os.utime(closure, ns=(mtime + 60_000_000_000, mtime))
     untouched = closure.stat().st_atime_ns
-    if not flags:
+    if not flags and not reference:
         # An extra byte leaves the ELF runnable but changes the producer.
-        # With the same install and inputs it must still miss this closure.
+        copy_kova.chmod(0o700)
         with copy_kova.open('ab') as f:
             f.write(b'\0')
+        shutil.copymode(kova, copy_kova)
         result = build(copy_kova, *flags)
         assert result.returncode == 0, result
         assert closure.stat().st_atime_ns == untouched, 'hit a foreign runtime closure'
         assert product.read_bytes() == expected
+        copy_kova.unlink()
         shutil.copy2(kova, copy_kova)
     result = build(copy_kova, *flags)
     assert result.returncode == 0, result
