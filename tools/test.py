@@ -379,7 +379,8 @@ LANE_PATHS = {
     'std-pack-diff': RUNNER_CODE,
     'std-prefix-diff': RUNNER_CODE,
     'release-build': BUILD_CODE,
-    'case-containment': r'(?:src/(?:cases(?:\.zig|/pool\.zig)|host/case_group\.zig)$|tools/(?:heavy\.sh|gate/check_containment\.py)$)',
+    'case-containment': (r'(?:src/(?:cases(?:\.zig|/pool\.zig)|host/case_group\.zig)|tools/heavy\.sh|'
+                         r'tools/gate/(?:case_containment\.c|(?:check_containment|case_watch|check_cases|case_program)\.py))$'),
     'case-classes': RUNNER_CODE,
     **dict.fromkeys(('cases', 'cases-diagnostics', 'checking-heap', 'sanitized-runtime',
                      'written-static', 'release-compile'), RUNNER_CODE),

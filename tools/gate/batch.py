@@ -50,7 +50,8 @@ def driver_digest():
     """The sources of this driver, which plans the lanes, writes their commands and judges their output."""
     digest = hashlib.sha256()
     sources = (SOURCE_ROOT / 'tools/gate').glob('*.py')
-    for path in [SOURCE_ROOT / 'tools/test.py', SOURCE_ROOT / 'tools/facts_check.py',
+    for path in [SOURCE_ROOT / 'tools/gate/case_containment.c',
+                 SOURCE_ROOT / 'tools/test.py', SOURCE_ROOT / 'tools/facts_check.py',
                  SOURCE_ROOT / 'tools/bootstrap/seed.py', SOURCE_ROOT / 'tools/kova_output.py',
                  SOURCE_ROOT / 'tools/core_acceptance.py', SOURCE_ROOT / 'tools/soundness/value_fuzz.py',
                  *sorted(p for p in sources if not p.name.startswith('test_'))]:
@@ -924,7 +925,7 @@ def plan(cfg, support):
             [f'{folder}: {"; ".join(why)}' for folder, why in python_suites(cfg).items()])),
         'kova-check': (True, '`kova check` of every selected case on the Debug kova'),
         'release-build': release_build,
-        'case-containment': (True, 'cgroup v2 delegation'),
+        'case-containment': (True, 'cgroup v2 delegation and case cleanup'),
         'case-classes': (True, 'case inventory'),
         'cases': (True, 'ordinary pass, executable cases'),
         'cases-diagnostics': (True, 'ordinary pass, diagnostic-only cases, CC=gcc'),
@@ -1456,6 +1457,8 @@ def batch(g):
                        prepare=clear_install if clean_prefix else None)
 
     runner = case_runner(g)
+    controls = PYTHON_RUNNER in runner
+    confirmation = 'cases: watchdog controls passed' if controls else 'cases: cgroup v2 containment ready'
     fixtures = () if cfg.get('only') == 'release-compile' else ('cases-runner', *table_fixture())
     jobs = {
         'debug-units': partial(zig, 'debug-units', 'test-units', 'install', into=debug, optimize='Debug',
@@ -1470,9 +1473,9 @@ def batch(g):
         # The builds share the install folder, emptied before they start.
         'release-build': partial(zig, 'release-build', 'install', *fixtures,
                                  install=('kova', 'cases', *table_fixture()) if fixtures else ('kova',)),
-        'case-containment': partial(g.check, 'case-containment', [*runner, '--check-cgroups'],
-                                    validate=lambda lines: [None if 'cases: cgroup v2 containment ready' in lines
-                                                            else 'missing cgroup v2 containment confirmation']),
+        'case-containment': partial(g.check, 'case-containment',
+                                    [*runner, '--check-containment' if controls else '--check-cgroups'],
+                                    validate=lambda lines: [None if confirmation in lines else 'missing ' + confirmation]),
     }
     classes = {}
 

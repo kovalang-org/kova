@@ -81,6 +81,8 @@ int main(int argc, char **argv) {
                 assert(pthread_create(&thread, NULL, hold_thread, NULL) == 0);
                 assert(pthread_join(thread, NULL) == 0);
             }
+            // A busy orphan must be killed even if it never blocks on I/O.
+            if (!strcmp(argv[1], "detached")) burn(&(int64_t){600000000000});
             for (;;) pause();
         }
         close(ready[1]);

@@ -1,157 +1,220 @@
 #!/usr/bin/env python3
-"""Plant fork, exec, thread, capture and coordinator-exit workloads in the real watchdog."""
+"""Exercise Linux case accounting, timeouts and cleanup. Use --limits for production budgets."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-import json
+import ctypes
 import os
 from pathlib import Path
 import re
 import shlex
 import signal
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 
+import case_program
+import case_watch
+import run_cases
 
-WATCH = '--internal-case-watch'
+
+CHARGES = {'worker': 145_000, 'auto-reap': 145_000, 're-exec': 290_000, 'asan': 580_000, 'tsan': 580_000}
+HANGS = {'setup': 'setup', 'comparison': 'doc: comparison', 'tty': 'run: tty & tty input.txt',
+         'tsan_test': 'test_variant: --sanitize=thread', 'stdin': 'setup'}
 
 
-def eventually(condition, timeout=10):
-    deadline = time.monotonic() + timeout
+def stage(d):
+    fixture = Path(__file__).with_name('case_containment.c')
+    for name, flags in (('fixture', []), ('asan', ['-fsanitize=address,undefined']), ('tsan', ['-fsanitize=thread'])):
+        subprocess.run(['clang', '-O2', '-Wall', '-Wextra', '-Werror', '-pthread', *flags,
+                        fixture, '-o', d / name], check=True)
+    for name in HANGS:
+        case = d / name
+        case.mkdir()
+        (case / 'expected.txt').touch()
+        (case / 'main.test.kova').write_text('test "ok" {}\n')
+    os.mkfifo(d / 'setup/needs.txt')
+    os.mkfifo(d / 'comparison/expected-doc.txt')
+    (d / 'tty/runs.txt').write_text('tty & tty input.txt\n')
+    (d / 'tty/input.txt').touch()
+    (d / 'tsan_test/tests.txt').write_text('--sanitize=thread\n')
+    # Exercise the real action dispatcher without requiring a compiler or its caches.
+    tool = d / 'tool'
+    tool.write_text(f'''#!/bin/sh
+case "$*" in
+    run*|test*--sanitize=thread*) exec {shlex.quote(str(d / 'fixture'))} hold "$PWD.pid" ;;
+    test*) echo '1 test: 1 passed, 0 failed' ;;
+    doc*) : ;;
+    *) exit 1 ;;
+esac
+''')
+    tool.chmod(0o700)
+
+
+def workload(case, work):
+    d, name = case.parent, case.name
+    (d / f'{name}.worker').write_text(str(os.getpid()))
+    if name == 'stdin':
+        read, write = os.pipe()
+        case_program.command(['cat'], d, os.environ, stdin=read)  # writer stays open
+    elif name in HANGS:
+        return run_cases.execute(d / 'tool', case, work, d, 'ordinary')
+    elif name == 'malformed':
+        return name
+    elif name == 'killed':
+        os.kill(os.getpid(), signal.SIGKILL)
+    elif name == 'missing':
+        os._exit(0)  # no result file
+    elif name == 'spawn':
+        case_program.command([d / 'absent'], d, os.environ)
+    else:
+        tool, mode = (name, 'threads') if name in ('asan', 'tsan') else ('fixture', name)
+        code, out, err = case_program.command([d / tool, mode, d / f'{name}.pid'], d, os.environ)
+        if code != (-signal.SIGKILL if name == 'crash' else 0):
+            raise RuntimeError(f'{name}: {code}, {out!r}, {err!r}')
+        if name in ('detached', 'crash'):
+            (d / f'{name}.exit').write_text(str(code))
+        return name
+    raise RuntimeError(f'{name} unexpectedly completed')
+
+
+def coordinate(d, names, limits):
+    # Keep shortened budgets local to this process. Inherit ignored SIGCHLD as
+    # a shell with `trap "" CHLD` would; the runner must still reap its workers.
+    (case_watch.group_root() / d.name / 'cgroup.procs').write_text(str(os.getpid()))
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    if not limits:
+        if 'cpu-limit' in names:
+            case_watch.CPU_US = 400_000
+        if 'setup' in names:
+            case_watch.WALL_US = 3_000_000
+    if 'malformed' in names:
+        # Corrupt one successful watchdog's meter before it crosses the process
+        # boundary. The coordinator must reject just that slot, even on exit 0.
+        watch = case_watch.watch
+
+        def corrupt_meter(*args):
+            value, cost = watch(*args)
+            if value == 'malformed':
+                cost['cpu_us'] = True
+            return value, cost
+
+        case_watch.watch = corrupt_meter
+    cases = [d / name for name in names]
+    rows = list(case_watch.guarded(len(cases), cases, workload))
+    if [case for case, _ in rows] != cases:
+        raise AssertionError(f'missing or reordered results: {rows}')
+    for case, result in rows:
+        if case.name in CHARGES:
+            if result is None:
+                raise AssertionError(f'{case.name}: missing watchdog result')
+            value, cost = result
+            if value != case.name or cost['cpu_us'] < CHARGES[case.name] or cost['wall_us'] <= 0:
+                raise AssertionError((case, result))
+            print(case.name, cost, flush=True)
+        elif result is not None:
+            raise AssertionError(f'{case.name} passed: {result}')
+
+
+def eventually(condition):
+    deadline = time.monotonic() + 10
     while not condition():
         if time.monotonic() >= deadline:
             raise AssertionError('condition did not become true')
         time.sleep(.02)
 
 
-def probe(runner, kova, d, root, limit_tests):
-    binary = d / 'fixture'
-    fixture = Path(__file__).with_name('case_containment.c')
-    for name, flags in ((binary, []), (d / 'asan', ['-fsanitize=address,undefined']),
-                        (d / 'tsan', ['-fsanitize=thread'])):
-        subprocess.run(['clang', '-O2', '-Wall', '-Wextra', '-Werror', '-pthread', *flags,
-                        fixture, '-o', name], check=True)
-
-    def paths(label):
-        return root / f'{d.name}-{label}', d / f'{label}.json', d / f'{label}.pid'
-
-    def watched(label, tool, mode, minimum, limit=None, timeout=30, killed=False):
-        leaf, meter, pid = paths(label)
-        result = subprocess.run([runner, WATCH, leaf, meter, str(os.getpid()), tool, mode, pid],
-                                capture_output=True, timeout=timeout)
-        assert result.returncode == 0, result.stderr.decode()
-        row = json.loads(meter.read_text())
-        assert row['limit'] == limit, row
-        assert row['cpu_us'] >= minimum, row
-        assert row['term'] == ({'signal': 'KILL'} if limit or killed else {'exited': 0}), (row, result.stderr)
-        assert not leaf.exists(), leaf
-        if pid.exists():
-            assert not (Path('/proc') / pid.read_text().strip()).exists(), pid.read_text()
-        print(f'{label}: {row["cpu_us"] / 1e6:.6f} CPU s, {row["wall_us"] / 1e6:.3f} wall s', flush=True)
-
-    def killed_coordinator():
-        leaf, meter, pid = paths('killed-coordinator')
-        command = [runner, WATCH, leaf, meter]
-        # A separate parent lets the harness kill just the coordinator, not the
-        # watchdog. The detached grandchild still has capture descriptors open.
-        proc = subprocess.Popen(['python3', '-c', '''
-import os, subprocess, sys
-argv = sys.argv[1:]
-subprocess.Popen([*argv[:4], str(os.getpid()), *argv[4:]], stderr=subprocess.DEVNULL).wait()
-''', *command, binary, 'hold', pid])
+def exercise(d, names, limits=False):
+    # Give the coordinator its own subtree so an independent outer timeout
+    # can clean up even a broken drain, without touching concurrent suites.
+    root = case_watch.group_root() / d.name
+    root.mkdir()
+    try:
+        with (d / 'log').open('w+') as log:
+            command = [sys.executable, '-B', __file__, '--coordinate', d, *names]
+            if limits:
+                command.append('--limits')
+            with subprocess.Popen(command, stderr=log, env={**os.environ, 'TMPDIR': str(d)}) as proc:
+                try:
+                    if 'hold' in names:
+                        pid = d / 'hold.pid'
+                        eventually(lambda: pid.exists() and pid.stat().st_size)
+                        proc.kill()
+                    status = proc.wait(timeout=360 if limits else 30)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+            if 'hold' in names:
+                # The subreaper adopts the orphaned watchdog. It must exit
+                # after draining, not just leave an empty group for us to remove.
+                eventually(lambda: os.waitpid(-1, os.WNOHANG)[0])
+            log.seek(0)
+            report = log.read()
+        if status != (-signal.SIGKILL if 'hold' in names else 0):
+            raise AssertionError((status, report))
+        if any(root.glob('kova-cases-*')) or case_watch.field(root / 'cgroup.events', 'populated'):
+            raise AssertionError(f'leftover case in {root}: {report}')
+        for name in names:
+            files = [d / f'{name}.worker']
+            if name in ('detached', 'crash', 'hold', 'tty', 'tsan_test'):
+                files.append(d / f'{name}.pid')
+            for path in files:
+                pid = int(path.read_text())
+                if Path('/proc', str(pid)).exists():
+                    raise AssertionError(f'{name}: surviving pid {pid}')
+        return report
+    finally:
+        if case_watch.field(root / 'cgroup.events', 'populated'):
+            (root / 'cgroup.kill').write_text('1')
+            eventually(lambda: not case_watch.field(root / 'cgroup.events', 'populated'))
+        # Reap anything adopted during emergency cleanup, too.
         try:
-            eventually(lambda: pid.exists() and pid.stat().st_size > 0)
-        finally:
-            proc.send_signal(signal.SIGKILL)
-            proc.wait(timeout=10)
-        eventually(lambda: not leaf.exists())
-        eventually(lambda: not (Path('/proc') / pid.read_text().strip()).exists())
-        assert not meter.exists(), meter
-        print('SIGKILL of coordinator: detached child reaped, cgroup removed', flush=True)
-
-    def worker_hangs():
-        # Neither pause is in an action: one is in prerequisite setup, the
-        # other is in the snapshot comparison after the default test succeeds.
-        staged = d / 'staged'
-        setup = staged / 'hang_setup'
-        compare = staged / 'hang_comparison'
-        tty = staged / 'hang_tty'
-        tsan = staged / 'hang_tsan'
-        cases = (setup, compare, tty, tsan)
-        for case in cases:
-            case.mkdir(parents=True)
-            (case / 'expected.txt').touch()
-            (case / 'main.test.kova').write_text('test "ok" {}\n')
-        os.mkfifo(setup / 'needs.txt')
-        os.mkfifo(compare / 'expected-doc.txt')
-        (tty / 'runs.txt').write_text('hang_tty & tty input.txt\n')
-        (tty / 'input.txt').touch()
-        (tsan / 'tests.txt').write_text('--sanitize=thread\n')
-        tty_pid, tsan_pid = d / 'tty.pid', d / 'tsan.pid'
-        wrap = d / 'kova-with-hangs'
-        wrap.write_text(f'''#!/bin/sh
-if [ "$1" = run ]; then exec {shlex.join([str(binary), 'hold', str(tty_pid)])}; fi
-if [ "$1" = test ]; then
-    for arg do
-        if [ "$arg" = --sanitize=thread ]; then exec {shlex.join([str(binary), 'hold', str(tsan_pid)])}; fi
-    done
-fi
-exec {shlex.quote(str(kova))} "$@"
-''')
-        wrap.chmod(0o700)
-        before = set(root.glob('kova-cases-*'))
-        result = subprocess.run([runner, wrap, staged, '--jobs=4'], capture_output=True,
-                                text=True, timeout=360, env={**os.environ, 'TMPDIR': str(d)})
-        leaked = set(root.glob('kova-cases-*')) - before
-        assert not leaked, leaked
-        assert result.returncode == 1, result
-        reports = dict(re.findall(r'^FAIL (\w+): wall \(hang watchdog\) limit[^\n]*\n(.*?)(?=\n\n)',
-                                  result.stdout, re.M | re.S))
-        assert reports.keys() == {case.name for case in cases}, result.stdout
-        for case in (setup, compare):
-            assert 'active action: none recorded' in reports[case.name], reports[case.name]
-        for case, pid_file, action in ((tty, tty_pid, 'run (ordinary): hang_tty & tty input.txt'),
-                                       (tsan, tsan_pid, 'test_variant (ordinary): --sanitize=thread')):
-            report = reports[case.name]
-            assert f'active action: {action}\n' in report, report
-            pid = pid_file.read_text().strip()
-            threads = re.search(rf'^  pid {pid}:\n((?:    tid [^\n]+\n?)+)', report, re.M)
-            assert threads and threads[1].count('state S, wchan: ') == 2, report
-            assert not (Path('/proc') / pid).exists(), pid
-        print(result.stdout, end='', flush=True)
-
-    with ThreadPoolExecutor(3) as pool:
-        long = []
-        if limit_tests:
-            long = [pool.submit(worker_hangs),
-                    pool.submit(watched, 'cpu-limit', binary, 'cpu-limit', 1, 'cpu', 240)]
-        watched('worker', binary, 'worker', 145_000)
-        watched('auto-reap', binary, 'auto-reap', 145_000)
-        watched('re-exec', binary, 're-exec', 290_000)
-        watched('detached-capture', binary, 'detached', 145_000)
-        watched('worker-killed', binary, 'crash', 145_000, killed=True)
-        watched('asan-threads', d / 'asan', 'threads', 580_000)
-        watched('tsan-threads', d / 'tsan', 'threads', 580_000)
-        killed_coordinator()
-        for task in long:
-            task.result()
+            while True:
+                os.wait()
+        except ChildProcessError:
+            pass
+        for leaf in root.glob('kova-cases-*'):
+            leaf.rmdir()
+        root.rmdir()
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('runner', type=Path)
-    p.add_argument('kova', type=Path)
-    p.add_argument('--limits', action='store_true', help='also exercise both production limits (takes five minutes)')
-    args = p.parse_args()
-    runner = args.runner.resolve(strict=True)
-    kova = args.kova.resolve(strict=True)
-    # An inherited SIG_IGN auto-reaps children unless the supervisor resets it.
-    subprocess.run(['sh', '-c', 'trap "" CHLD; exec "$@"', 'sh', runner, '--check-cgroups'], check=True)
-    path = next(line[4:] for line in Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0::/'))
-    with TemporaryDirectory(prefix='kova-containment-', dir='/var/tmp') as d:
-        probe(runner, kova, Path(d), Path('/sys/fs/cgroup') / path, args.limits)
+def probe(limits=False):
+    if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0):  # PR_SET_CHILD_SUBREAPER
+        raise RuntimeError('cannot adopt orphan watchdog')
+    with TemporaryDirectory(prefix='kova-containment-') as tmp:
+        d = Path(tmp)
+        stage(d)
+        report = exercise(d, ['malformed', *CHARGES, 'detached', 'crash', 'spawn', 'killed', 'missing'])
+        for name, status in (('detached', 0), ('crash', -signal.SIGKILL)):
+            match = re.search(rf'^FAIL {name}: surviving descendant: [^;]*; cpu_us: (\d+);', report, re.M)
+            if not match or int(match[1]) < 145_000 or int((d / f'{name}.exit').read_text()) != status:
+                raise AssertionError(report)
+        if not all(text in report for text in ('FAIL spawn: worker status 256;', 'FAIL killed: worker status 9;',
+                                                'FAIL missing: [Errno 2]', 'FAIL malformed: invalid watchdog result')):
+            raise AssertionError(report)
+        if 'case coordinator exited' not in exercise(d, ['hold']):
+            raise AssertionError('watchdog missed coordinator death')
+        report = exercise(d, [*HANGS, 'cpu-limit'], limits)
+        if 'FAIL cpu-limit: CPU limit' not in report:
+            raise AssertionError(report)
+        for name, action in HANGS.items():
+            match = re.search(rf'^FAIL {name}: wall limit [^\n]*thread wait sites before kill:\n'
+                              r'([^;]+); cpu_us: \d+; active action: (.*)$', report, re.M)
+            if not match or match[2] != action:
+                raise AssertionError(report)
+            if name in ('tty', 'tsan_test'):
+                pid = (d / f'{name}.pid').read_text().strip()
+                if len(re.findall(rf'^{pid}/\d+: state S, wchan: .+', match[1], re.M)) != 2:
+                    raise AssertionError(report)
+        print(report.replace('FAIL ', 'Expected failure: '), end='', flush=True)
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--limits', action='store_true')
+    parser.add_argument('--coordinate', nargs='+')
+    args = parser.parse_args()
+    if args.coordinate:
+        coordinate(Path(args.coordinate[0]), args.coordinate[1:], args.limits)
+    else:
+        probe(args.limits)

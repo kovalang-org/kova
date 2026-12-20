@@ -361,7 +361,8 @@ class Candidate(unittest.TestCase):
                     step = run(lane, label, probe)
                     self.assertEqual(step.rc, 1, lane)
                     return step
-            return batch.Step(lane, label, 1 if binaries else 0, 1, 1, ['cases: cgroup v2 containment ready'])
+            receipt = 'watchdog controls passed' if '--check-containment' in argv else 'cgroup v2 containment ready'
+            return batch.Step(lane, label, 1 if binaries else 0, 1, 1, ['cases: ' + receipt])
 
         def dispatch(gate, jobs, needs, stops):
             for install in ('debug', 'release', 'std-pack'):

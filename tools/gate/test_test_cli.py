@@ -1161,7 +1161,9 @@ class Fast(unittest.TestCase):
         captures = Diff(('src/driver/iterator_captures_test.zig',))
         route, = [route for route, _ in t.matches(captures) if 'check' in route.fast]
         self.assertIn('check sample', route.hand)
-        self.assertIsNotNone(re.match(t.LANE_PATHS['case-containment'], 'src/host/case_group.zig'))
+        for path in ('src/host/case_group.zig', 'tools/gate/case_containment.c', 'tools/gate/case_watch.py',
+                     'tools/gate/check_containment.py', 'tools/gate/check_cases.py', 'tools/gate/case_program.py'):
+            self.assertRegex(path, t.LANE_PATHS['case-containment'])
 
     def test_core_case_runs_its_section_and_smoke(self):
         diff = Diff(('tests/cases/native/dev_core_projected_take/src/main.kova',))

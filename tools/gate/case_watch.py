@@ -29,7 +29,8 @@ def wait_sites(group):
     for pid in (group / 'cgroup.procs').read_text().split():
         for path in Path('/proc', pid, 'task').glob('*/wchan'):
             try:
-                sites.append(f'{pid}/{path.parent.name}: {path.read_text().strip()}')
+                state = path.with_name('stat').read_text().rsplit(')', 1)[1].split()[0]
+                sites.append(f'{pid}/{path.parent.name}: state {state}, wchan: {path.read_text().strip()}')
             except OSError:  # exited during collection
                 pass
     return '\n'.join(sites)
@@ -114,7 +115,7 @@ def watch(parent_fd, group, work, run):
         problem = f'wall limit ({WALL_US / 1e6:g} s) exceeded; {problem}'
     if status or problem:
         active = work / 'active'
-        raise RuntimeError(f'{problem or f"worker status {status}"}; active action: '
+        raise RuntimeError(f'{problem or f"worker status {status}"}; cpu_us: {cpu}; active action: '
                            f'{active.read_text() if active.exists() else "setup"}')
     return json.loads(result.read_text()), dict(cpu_us=cpu, wall_us=wall)
 
@@ -129,12 +130,28 @@ def dispatch_order(jobs, cases):
     return sorted(order, key=builds, reverse=True) if jobs > 1 else order
 
 
+def within_budget(cost):
+    return all(type(cost[key]) is int and 0 <= cost[key] < limit
+               for key, limit in (('cpu_us', CPU_US), ('wall_us', WALL_US)))
+
+
+def read_result(path):
+    data = json.loads(path.read_text())
+    if not (isinstance(data, list) and len(data) == 2 and isinstance(data[1], dict)
+            and data[1].keys() == {'cpu_us', 'wall_us'} and within_budget(data[1])):
+        raise ValueError('invalid watchdog result')
+    return data
+
+
 def guarded(jobs, cases, run):
     """Emit whole results in input order, not completion order. Linux forks from a single thread."""
     if sys.platform == 'darwin':
         import case_darwin
         yield from case_darwin.guarded(jobs, cases, run, CPU_US, WALL_US)
         return
+    # An inherited SIG_IGN auto-reaps both watchdogs and workers before waitpid.
+    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     parent = os.pidfd_open(os.getpid())
     root = group_root()
     pending = {}
@@ -174,7 +191,11 @@ def guarded(jobs, cases, run):
                         group.rmdir()
                     ready[slot] = None
                 else:
-                    ready[slot] = json.loads(path.read_text())
+                    try:
+                        ready[slot] = read_result(path)
+                    except (OSError, ValueError) as exc:
+                        print(f'FAIL {cases[slot].name}: {exc}', file=sys.stderr, flush=True)
+                        ready[slot] = None
                 while sent in ready:
                     yield cases[sent], ready.pop(sent)
                     sent += 1

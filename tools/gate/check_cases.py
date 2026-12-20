@@ -140,19 +140,14 @@ def check_actions(cache):
     return [(kind, command) for command in CACHE_COMMANDS[cache] for _ in CACHE_PASSES]
 
 
-def within_budget(cost):
-    return all(type(cost[key]) is int and 0 <= cost[key] < limit
-               for key, limit in (('cpu_us', case_watch.CPU_US), ('wall_us', case_watch.WALL_US)))
-
-
 def action_key(action):
     kind = action['kind']
     if 'variant' in action and not isinstance(action['variant'], str):
         raise ValueError(f'{kind}: invalid variant')
     if 'fix_rechecks' in action and (kind not in ('test_default', 'test_variant')
-                                     or not within_budget(action['fix_rechecks'])):
+                                     or not case_watch.within_budget(action['fix_rechecks'])):
         raise ValueError(f'{kind}: invalid fix timing')
-    if not within_budget(action['cost']):
+    if not case_watch.within_budget(action['cost']):
         raise ValueError(f'{kind}: invalid action timing')
     return kind, action.get('variant')
 
@@ -191,7 +186,7 @@ def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset
                 raise ValueError(f'{name}: expected an action list')
             if row['class'] != case_files.case_class(case):
                 failures.append(f'{name}: wrong case class')
-            if not within_budget(row['timing']):
+            if not case_watch.within_budget(row['timing']):
                 failures.append(f'{name}: invalid case timing or case over budget')
             if mode == 'written-static':
                 written_cases.validate(case, row, skipped or name in native_only, [action_key(a) for a in actions], target)
@@ -283,12 +278,17 @@ class Probe:
 
 def main():
     darwin = sys.platform == 'darwin'
-    if sys.argv[1:] == ['--check-coalitions' if darwin else '--check-cgroups']:
+    controls = not darwin and sys.argv[1:] == ['--check-containment']
+    if controls or sys.argv[1:] == ['--check-coalitions' if darwin else '--check-cgroups']:
         # Exercise admission, accounting and cleanup under the actual delegation.
         [(case, result)] = case_watch.guarded(1, [Path(__file__)], Probe())
         if result is None:
             return 1
         print('cases: coalition containment ready' if darwin else 'cases: cgroup v2 containment ready')
+        if controls:
+            import check_containment
+            check_containment.probe()
+            print('cases: watchdog controls passed')
         return 0
     if len(sys.argv) == 4 and sys.argv[1] == '-' and sys.argv[3] == '--list':
         for subject in case_files.directories(Path(sys.argv[2])):

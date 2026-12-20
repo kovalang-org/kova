@@ -114,6 +114,23 @@ class CheckCases(unittest.TestCase):
         self.assertEqual((row['status'], [action['kind'] for action in actions], message), ('pass', ['check'], ''))
         self.assertIs(execute(build, self.case / 'main.kova'), True)
 
+    def test_watchdog_requires_a_complete_meter(self):
+        for cost in (None, {}, {'cpu_us': 0}, self.cost | {'extra': 1}, self.cost | {'wall_us': True},
+                     self.cost | {'cpu_us': -1}, self.cost | {'cpu_us': '0'}, self.cost | {'wall_us': 300_000_000}):
+            self.report.write_text(json.dumps([True, cost]))
+            with self.subTest(cost=cost), self.assertRaises(ValueError):
+                case_watch.read_result(self.report)
+        self.report.write_text(json.dumps([True, self.cost]))
+        self.assertEqual(case_watch.read_result(self.report), [True, self.cost])
+
+    def test_drain_requires_an_empty_group_after_kill(self):
+        (self.root / 'cgroup.events').write_text('populated 1\n')
+        (self.root / 'cgroup.procs').touch()
+        with (patch('case_watch.time.monotonic', side_effect=[0, 31]),
+              self.assertRaisesRegex(RuntimeError, 'still populated after kill')):
+            case_watch.drain(self.root)
+        self.assertEqual((self.root / 'cgroup.kill').read_text(), '1')
+
     def test_guard_rejects_late_charges_survivors_and_missing_results(self):
         job = case_darwin.Job(self.root, 'test')
         with (patch.object(job, 'start', return_value=(7, 8)), patch('case_darwin.check_parent'),

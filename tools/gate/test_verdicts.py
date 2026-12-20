@@ -657,9 +657,10 @@ class Receipts(unittest.TestCase):
             batch(g)
         self.assertEqual([call.args[0] for call in checks.call_args_list],
                          ['zig-fmt', 'debug-units', 'release-build', 'case-containment'])
-        self.assertEqual(checks.call_args.args[1], [sys.executable, '-B', ROOT / 'tools/gate/check_cases.py', '--check-cgroups'])
+        self.assertEqual(checks.call_args.args[1], [sys.executable, '-B', ROOT / 'tools/gate/check_cases.py', '--check-containment'])
         validate = checks.call_args.kwargs['validate']
-        self.assertFalse(any(validate(['cases: cgroup v2 containment ready'])))
+        self.assertFalse(any(validate(['cases: watchdog controls passed'])))
+        self.assertTrue(any(validate(['cases: cgroup v2 containment ready'])))
         self.assertTrue(any(validate(['cases: delegated cgroup v2 required'])))
 
     def test_exit_status_required_even_with_green_summary(self):
