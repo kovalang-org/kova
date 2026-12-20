@@ -569,6 +569,18 @@ test "a damaged trailing non-dispatch signature leaves no installed runs" {
         sig.callee.access.src = SourceRef.Std{ index: 0 }
     }
     live.sigs[1].owner_type_params = 1  // No type parameters to inherit.
+    let p: Prefix = live.signature_image()
+    testing::expect((try p.signature_row(0)).callee.kind == SignatureKind.Dispatch)
+    var c: Engine = trial_engine()
+    c.input.types = TypeStore{ prefix: own p, read: List<u32>.from([0]), .. }
+    c.input.types.prefix_rows->push(
+        TypeRow{ name: "I", src: SourceRef.Std{ index: 0 }, iface: ObjectRef{ id: 0 }, .. },
+    )
+    testing::expect(c->engine_dispatch_slots(0).error != null)
+    testing::expect(c.input.types.prefix_dispatch == null)
+}
+
+fn (live: LivePrefix).signature_image() Prefix {
     var sections = List<String>.new()
     for section in std_assets::PREFIX_SECTIONS {
         if section == std_assets::PrefixSection.Signatures {
@@ -582,18 +594,71 @@ test "a damaged trailing non-dispatch signature leaves no installed runs" {
     if bytes == null {
         panic("missing prefix")
     }
-    let p = Prefix{
+    return Prefix{
         image: std_assets::PrefixImage.read(String.from(own bytes), stamp, header_slots([])),
         files: StdFiles.of(["example.kova"]),
         n_types: 1,
         ..
     }
-    testing::expect((try p.signature_row(0)).callee.kind == SignatureKind.Dispatch)
+}
+
+test "installed visibility scans do not project and follow projection rollback" {
+    var live = LivePrefix{ .. }
+    for i in 0..<3 {
+        var row: SignatureRow = dispatch_row(u32(i), 0, "read", SignatureKind.Declared, 1)
+        row.callee.owner = null
+        row.callee.access = MemberAccess{
+            src: SourceRef.Std{ index: 0 },
+            public: false,
+            in_test_file: i == 1,
+        }
+        live.sigs->push(own row)
+    }
+    live.sigs[2].owner_type_params = 1
     var c: Engine = trial_engine()
-    c.input.types = TypeStore{ prefix: own p, read: List<u32>.from([0]), .. }
-    c.input.types.prefix_rows->push(
-        TypeRow{ name: "I", src: SourceRef.Std{ index: 0 }, iface: ObjectRef{ id: 0 }, .. },
-    )
-    testing::expect(c->engine_dispatch_slots(0).error != null)
-    testing::expect(c.input.types.prefix_dispatch == null)
+    c.input.types = TypeStore{ prefix: live.signature_image(), .. }
+    c.input.written = DeclarationRuns{ start: 4, end: 4, .. }
+    let private_key: EngineSignature = c.signature_scan_key(0)
+    let test_key: EngineSignature = c.signature_scan_key(1)
+    for warm in [false, true] {
+        let before: EngineSnapshot = c->snapshot()
+        if warm {
+            try c->project_signature(private_key)
+            try c->project_signature(test_key)
+        }
+        testing::expect(try c->engine_visible(private_key) && !try c->engine_reaches(private_key))
+        c.src.in_std = true
+        testing::expect(try c->engine_reaches(private_key) && !try c->engine_visible(test_key))
+        c.input.scope.is_test_file = true
+        testing::expect(try c->engine_reaches(test_key))
+        c.input.scope.is_test_file = false
+        c.src.in_std = false
+        testing::expect(c.input.qualified.contains(0) == warm)
+        try c->rollback(before)
+        testing::expect(c.input.qualified.len() == 0)
+    }
+    try c->project_signature(private_key)
+    testing::expect(!try c->engine_reaches(private_key))
+    // A restricted projection or the wrong slot must not mask prefix damage.
+    c.input.qualified->put(2, live.sigs[2].callee.clone())
+    var projected: Callee = c.table_callee(private_key).clone()
+    testing::expect(projected.image_access)
+    c.input.qualified->put(3, projected.clone())
+    for slot in 2..<4 {
+        let scan: EngineSignature = c.signature_scan_key(u32(slot))
+        testing::expect(c->engine_visible(scan).error != null)
+        // Even a matching projection must be ignored under an override.
+        projected.slot = u32(slot)
+        c.input.qualified->put(u64(slot), projected.clone())
+        c.input.installed_callees->put(u32(slot), live.sigs[0].callee.clone())
+        testing::expect(c->engine_reaches(scan).error != null)
+    }
+
+    var p = Prefix{ files: StdFiles.of(["example.kova"]), .. }
+    p.live->push(own live)
+    var reader: Engine = trial_engine()
+    reader.input.types = TypeStore.new(own p)
+    reader.input.written = DeclarationRuns{ start: 3, end: 3, .. }
+    try reader->project_signature(private_key)
+    testing::expect(!reader.table_callee(private_key).image_access)
 }
