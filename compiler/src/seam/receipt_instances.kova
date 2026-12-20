@@ -10,6 +10,69 @@ import kova_selfhost::diag
 import kova_selfhost::package
 import kova_selfhost::parser
 
+// The resolution event belongs to the original walk. Only the emitted
+// payload reads the rewritten call and the instance selected by its slot.
+fn (d: mut CheckedDump)->specialized_bodies(
+    bodies: mut checked::Bodies,
+    types: mut checker::TypeStore,
+    walk: checker::WitnessReplay,
+    image: bool,
+) {
+    if d.gap != null || d.copies.len() == 0 {
+        return
+    }
+    var slots = Map<usize, u32>.new()
+    for entry in d.origins.entries() {
+        let local: ?usize = walk.local_slot(entry.key)
+        if local != null {
+            slots->put(local, entry.key)
+        }
+    }
+    for selected, instance in walk.instance_rows() {
+        let slot: ?u32 = slots.get(instance.signature)
+        if slot == null {
+            continue
+        }
+        var target: ?ReceiptTarget = d.lane.target(types, slot)
+        if target == null {
+            continue
+        }
+        for arg in walk.arguments(instance.type_args) {
+            let name: ?String = d.lane.receipt_type(types, arg)
+            if name == null {
+                d->unported("zig:checker/body_receipt.zig:Encode.target")
+                return
+            }
+            target.substitutions->push(own name)
+        }
+        d.lane.targets->put(walk.instance_slot(selected), own target)
+    }
+    for j in 0..<d.lane.functions.len() {
+        let i: usize = d.lane.functions[j]
+        var projection: ?ReceiptCopy = d.copies->remove(i)
+        if projection == null {
+            continue
+        }
+        let mark: checked::BodyMark = bodies->mark()
+        let job: checker::JobMark = types->begin()
+        let body: ?checked::Body
+        if image && walk.reached(j) {
+            body = bodies.body(projection.body)
+        } else {
+            body = walk.copy_validation_tree(mut types, mut bodies, projection.body)
+        }
+        if body != null {
+            let data: ?BodyPayload = d.lane.payload(mut types, bodies, body, true, [], [])
+            if data != null && data.demands.len() == 0 {
+                projection.fields = own data.fields
+            }
+        }
+        types->abort(job)
+        bodies->rollback(mark)
+        d.copies->put(i, own projection)
+    }
+}
+
 struct ReceiptDemand {
     slot: u32,
     args: List<checked::Type>,

@@ -700,9 +700,67 @@ def unused_import_lanes(data):
         ], visits
 
 
+def test_call_identity(data):
+    lanes, bodies, events, cache = read_all(data)
+    assert list(lanes) == list(range(6)) and not cache, (lanes, cache)
+    # test --fixes emits the original, then checks each of five independent edits.
+    # biggest calls math::max<i64>: the type marker moves from the call's
+    # type-argument list to its target. The resolution walk is the same.
+    snapshots = ['d8c4bab2de4b54c62bf841f249638216', '0a1dbba81b2c8998b4c879e21f4b2d66',
+                 'e5e5bf5846d41316a819139c59a8c3d5', '3dfc285daa5dc5be976fea5c72ecf527',
+                 '40310c91ee9594296454e6adb54e9f58', '74c169a9ed307f024f1b0171f84557b3']
+    for lane, snapshot in enumerate(snapshots):
+        emitted = lane == 0
+        assert lanes[lane][:6] == [target_cases.host_target(), 'fast', str(emitted).lower(), 'root', 'true', snapshot]
+        assert lanes[lane][6:] == ['6', '5', '1', '0', '0', '0', '15' if emitted else '11', '0']
+        prefix = f'lane {lane} '
+        caller = prefix + 'root:src/shop.kova[22,83) function ordinary'
+        maximum = prefix + 'std:math/math.kova[1289,1468) function '
+        instance = maximum + "concrete '1:B3:i64'"
+        rows = {describe(key): row for key, row in bodies.items() if key[0] == lane}
+        assert rows[caller] == [
+            'specialized' if emitted else 'checked',
+            '6218ccc332e908fbb583e56d1e42cf3c' if emitted else 'b2977393d655ea6a49bba55f113eac0e',
+            '2a9fec282f27ce1135c4b1ad79c64ad7' if emitted else 'bd799f3b07953c6f37f29eb7595e1852',
+            '147fd54aa611fc6a8c11884d008c1527' if emitted else '-',
+            'd87f3af62f023304e11bc8001da81a48',
+            'dcb57ba67fe5550f4c3e45d2b33074ba' if emitted else '-',
+            'af1349b9f5f9a1a6a0404dea36dcc949'], rows[caller]
+        assert rows[instance] == ['validated'] + ['-'] * 6
+        visits = [row for (number, _), row in events.items() if number == lane]
+        assert visits[4:9 if emitted else 8] == [
+            [maximum + 'template', 'publish', 'published', '-'],
+            [instance, 'discover', 'discovered', '-'],
+            [caller, 'resolve', 'walked', 'd1bde6a79add7e918c3019f5d154bec7'],
+            *([[caller, 'publish', 'published', '-']] if emitted else []),
+            [instance, 'resolve', 'walked', 'b0e826a5da506a26ed128a87d49a6471']], visits
+
+
 def apply_receipts(kova, work, env):
     def files(directory):
         return {p.relative_to(directory).as_posix(): p.read_bytes() for p in directory.rglob('*') if p.is_file()}
+
+    def observe(name, fixture, command, flags, answer, expected):
+        dump = work / f'{name}.tsv'
+        for mode in ('plain', 'observed'):
+            source = shutil.copytree(fixture, work / f'{name}-{mode}')
+            cache = work / f'{source.name}-cache'
+            options = dict(env, XDG_CACHE_HOME=str(cache), KOVA_CACHE='1')
+            options.pop('KOVA_INTERNAL_CHECKED_BODIES', None)
+            if command == 'check':
+                options['KOVA_INTERNAL_CACHE_STATS'] = '1'
+            if mode == 'observed':
+                options['KOVA_INTERNAL_CHECKED_BODIES'] = str(dump)
+            result = subprocess.run([kova, command, '--release', *flags, '.'],
+                                    cwd=source, env=options, capture_output=True, timeout=30)
+            assert (result.returncode, result.stdout, result.stderr) == answer, result
+            assert files(source) == expected and not files(cache), (name, mode)
+        return dump.read_bytes()
+
+    fixture = ROOT / 'tests/cases/modules/err_import_apply_unused'
+    original = files(fixture)
+    report = original['expected.txt'].split(b'exit: 1\n')[0]
+    test_call_identity(observe('test-calls', fixture, 'test', ['--fixes'], (1, report, b''), original))
 
     for case, edits in [
         ('err_import_apply', {
@@ -724,23 +782,12 @@ def apply_receipts(kova, work, env):
         command, *flags = action.decode().split()
         stats = b'check summaries: probes 0 skipped 0 verified 0 written 0\n'
         report = expected['expected.txt'].split(b'test: ' + action + b'\n')[1].split(b'exit: 0\n')[0]
-        dump = work / f'{case}.tsv'
-        for mode in ('plain', 'observed'):
-            source = shutil.copytree(fixture, work / f'{case}-{mode}')
-            cache = work / f'{source.name}-cache'
-            options = dict(env, XDG_CACHE_HOME=str(cache), KOVA_CACHE='1', KOVA_INTERNAL_CACHE_STATS='1')
-            options.pop('KOVA_INTERNAL_CHECKED_BODIES', None)
-            if mode == 'observed':
-                options['KOVA_INTERNAL_CHECKED_BODIES'] = str(dump)
-            result = subprocess.run([kova, command, '--release', *flags, '.'],
-                                    cwd=source, env=options, capture_output=True, timeout=30)
-            assert (result.returncode, result.stdout, result.stderr) == (0, report, stats), result
-            assert files(source) == expected and not files(cache), (case, mode)
+        data = observe(case, fixture, command, flags, (0, report, stats), expected)
         if case == 'err_import_apply_unused':
-            unused_import_lanes(dump.read_bytes())
+            unused_import_lanes(data)
         else:
             # A successful last pass must not hide the earlier recovery gap.
-            assert dump.read_bytes() == b'receipt unported: zig:checker/declarations.zig:checkBody\n'
+            assert data == b'receipt unported: zig:checker/declarations.zig:checkBody\n'
 
 
 def checked_bodies(kova, work, env):

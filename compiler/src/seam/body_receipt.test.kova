@@ -745,6 +745,98 @@ test "interpolation refuses missing pieces and missing syntax names" {
     }
 }
 
+fn (lane: ReceiptLane).call_fields(b: checked::Bodies, call: checked::Call) ?String {
+    let types = checker::TypeStore.new(null)
+    var e = ReceiptEncode{ types: store::Blake3.new(), edges: store::Blake3.new(), .. }
+    var node = store::Blake3.new()
+    e->call(lane, types, b, mut node, call)
+    if !e.complete {
+        return null
+    }
+    return "${receipt_digest(node)}:${receipt_digest(e.types)}"
+}
+
+// The two type markers follow the target flag in a copy, but follow the
+// value arguments in a template. Only the types column names the arguments.
+fn direct_fields(start: u32, name: String, copied: bool, args: []String) String {
+    var node = store::Blake3.new()
+    receipt_bytes(mut node, "root")
+    receipt_bytes(mut node, "math.kova")
+    receipt_integer(mut node, start)
+    receipt_bytes(mut node, "declared")
+    receipt_bytes(mut node, name)
+    node->update([0, 0, u8(copied)])
+    if !copied {
+        receipt_count(mut node, 0)
+    }
+    receipt_count(mut node, 2)
+    receipt_bytes(mut node, "type")
+    receipt_bytes(mut node, "type")
+    if copied {
+        receipt_count(mut node, 0)
+        receipt_count(mut node, 0)
+    }
+    node->update([0, 0, 0, 0])
+    var types = store::Blake3.new()
+    for arg in args {
+        receipt_bytes(mut types, arg)
+    }
+    return "${receipt_digest(node)}:${receipt_digest(types)}"
+}
+
+test "call identity follows the copied slot and its ordered substitutions" {
+    var lane = ReceiptLane{ snapshot: store::Blake3.new(), .. }
+    var b = checked::Bodies.new()
+    var target = ReceiptTarget{
+        file: LogicalFile{ package: "root", path: "math.kova" },
+        start: 10,
+        name: "max",
+        twin: false,
+        attached: false,
+        ..
+    }
+    lane.targets->put(0, target.clone())
+    let args: [_]String = ["B3:i64", "B3:u32"]
+    target.substitutions = List<String>.from(args.clone())
+    lane.targets->put(12, target.clone())
+    target.substitutions->swap(0, 1)
+    lane.targets->put(13, target.clone())
+    target.substitutions = List<String>.from(args.clone())
+    target.name = "min"
+    target.start = 40
+    lane.targets->put(14, own target)
+
+    var call = checked::Call{
+        func: 0,
+        args: checked::ExprRun{ .. },
+        type_args: b->add_types([checked::TYPE_I64, checked::TYPE_U32]),
+        ..
+    }
+    testing::expect(lane.call_fields(b, call) == direct_fields(10, "max", false, args))
+    call.func = 12
+    testing::expect(lane.call_fields(b, call) == null)  // counted twice
+    call.type_args = checked::Run<checked::Type>{ .. }
+    testing::expect(lane.call_fields(b, call) == direct_fields(10, "max", true, args))
+    call.func = 13
+    testing::expect(
+        lane.call_fields(b, call) == direct_fields(10, "max", true, ["B3:u32", "B3:i64"]),
+    )
+    call.func = 14
+    testing::expect(lane.call_fields(b, call) == direct_fields(40, "min", true, args))
+
+    // Even a valid slot is irrelevant when calling through a value.
+    call.through = example_local(mut b, 0, checked::TYPE_I64)
+    var node = store::Blake3.new()
+    receipt_count(mut node, 0)
+    receipt_count(mut node, 0)
+    node->update([0, 1])
+    receipt_bytes(mut node, "expr")
+    node->update([0, 0])
+    var types = store::Blake3.new()
+    receipt_bytes(mut types, "B3:i64")
+    testing::expect(lane.call_fields(b, call) == "${receipt_digest(node)}:${receipt_digest(types)}")
+}
+
 fn example_lane() ReceiptLane {
     var lane = ReceiptLane{ snapshot: store::Blake3.new(), .. }
     lane.targets->put(
