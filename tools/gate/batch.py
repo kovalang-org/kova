@@ -1853,6 +1853,7 @@ UNIT_TEST_FILES = (
     'src/doc_api.test.kova',
     'src/image/vectors.test.kova',
     'src/image/wire.test.kova',
+    'src/link/link.test.kova',
     'src/link/load.test.kova',
     'src/package/package.test.kova',
     'src/parser/format.test.kova',

@@ -143,10 +143,19 @@ test "ET_REL bytes map to neutral sections, symbols and all six bundle relocatio
     testing::expect(l.section_meta(o, 0).group == u32(0))
     testing::expect(String.over(l.bytes(o, l.groups(o)[0])) == "foo")
     let symbols: []image::Symbol = l.symbols(o)
-    testing::expect(l.range_of(o, 1).offset == 8)
+    let local: image::Linkage = symbols[1].linkage
+    match local {
+        image::Linkage.Local => testing::expect(local.range.offset == 8)
+        _ => panic("expected a local TLS symbol")
+    }
     testing::expect(symbols[1].storage == image::Storage.ThreadLocal)
-    let foo: ?image::Name = symbol_name_of(symbols[2])
-    testing::expect(foo != null && String.over(l.bytes(o, foo.spelling)) == "foo")
+    let foo: image::Linkage = symbols[2].linkage
+    match foo {
+        image::Linkage.Global => {
+            testing::expect(String.over(l.bytes(o, foo.definition.name.spelling)) == "foo")
+        }
+        _ => panic("expected a global definition of foo")
+    }
     let weak: ?image::Name = imported_name(symbols[3])
     testing::expect(weak != null && String.over(l.bytes(o, weak.spelling)) == "weak")
     testing::expect(l.symbol_meta(o, 3).weak)
@@ -205,6 +214,7 @@ test "arm64 ET_REL relocations map to arm64 kinds, a GOT load to an address, an 
         abi::ArmFixup.TlsleAddTprelLo12Nc.tag(),
         abi::ArmFixup.TlsleAddTprelHi12.tag(),
     ]
+    testing::expect(l.fixups(o).len() == kinds.len())
     for i, r in l.fixups(o) {
         testing::expect(r.kind == kinds[i])
     }
@@ -429,9 +439,21 @@ fn object_source(
         symbols->push(image::Symbol{ linkage: image::Linkage.Imported{ name: n }, .. })
         metas->push(SymbolMeta{ weak: weak, .. })
     }
-    let sections = List<image::Section>.from([
+    var sections = List<image::Section>.from([
         image::Section{ permissions: image::Permissions.Code, bytes: code, .. },
     ])
+    // A group can span sections. Give the second a local symbol so that
+    // discarding the group must also make that symbol unavailable.
+    if group != null {
+        sections->push(image::Section{ permissions: image::Permissions.Code, bytes: code, .. })
+        symbols->push(
+            image::Symbol{
+                linkage: image::Linkage.Local{ range: image::Range{ section: 1, size: 0, .. } },
+                ..
+            },
+        )
+        metas->push(SymbolMeta{ .. })
+    }
     let inlined = List<[32]u8>.new()
     if packet.rows->append_fragment(sections, symbols, fixups, inlined, false).error != null {
         panic("a test object doesn't fit")
@@ -440,6 +462,7 @@ fn object_source(
     var section_metas = List<SectionMeta>.new()
     if group != null {
         groups->push(try packet->append_bytes(group))
+        section_metas->push(SectionMeta{ group: 0, .. })
         section_metas->push(SectionMeta{ group: 0, .. })
     } else {
         section_metas->push(SectionMeta{ .. })
@@ -491,6 +514,8 @@ test "first COMDAT wins as a unit; losing members neither define nor cause undef
     var rows = Placement.off()
     let b: Bound = try l->bind(mut rows)
     testing::expect(b.discarded(1, 0))
+    testing::expect(b.discarded(1, 1))
+    testing::expect(b.resolve(l, SymbolRef{ object: 1, symbol: 2 }) == Value.Absent)
     testing::expect(
         b.resolve(l, SymbolRef{ object: 1, symbol: 0 })
         == Value.Section{ at: SymbolRef{ object: 0, symbol: 0 } },
@@ -509,10 +534,10 @@ test "lazy archive closure follows backward references within and across archive
     let one: List<u8> = elf_object(["one"], ["two"], false)
     for separate in 0..<2 {
         var l = Link.new(X86_64_LINUX_MUSL)
-        let start: u32 = l->add_source(try object_source([], ["one"], false, null))
+        var root: Source = try object_source([], ["one", "optional"], false, null)
+        root.symbol_metas[1].weak = true
+        let start: u32 = l->add_source(own root)
         l->add_objects(start)
-        let optional: u32 = l->add_source(try object_source([], ["optional"], true, null))
-        l->add_objects(optional)
         var archives = List<List<u8>>.new()
         if separate == 0 {
             // A weak reference never reads its member, here past the end.
@@ -526,16 +551,16 @@ test "lazy archive closure follows backward references within and across archive
         try l->add_archives(own archives)
         var rows = Placement.off()
         let b: Bound = try l->bind(mut rows)
-        testing::expect(b.objects.len() == 4)
+        testing::expect(b.objects.len() == 3)
         testing::expect(
             b.resolve(l, SymbolRef{ object: 0, symbol: 0 })
-            == Value.Section{ at: SymbolRef{ object: 2, symbol: 1 } },
+            == Value.Section{ at: SymbolRef{ object: 1, symbol: 1 } },
         )
         testing::expect(
-            b.resolve(l, SymbolRef{ object: 2, symbol: 2 })
-            == Value.Section{ at: SymbolRef{ object: 3, symbol: 1 } },
+            b.resolve(l, SymbolRef{ object: 1, symbol: 2 })
+            == Value.Section{ at: SymbolRef{ object: 2, symbol: 1 } },
         )
-        testing::expect(b.resolve(l, SymbolRef{ object: 1, symbol: 0 }) == Value.WeakZero)
+        testing::expect(b.resolve(l, SymbolRef{ object: 0, symbol: 1 }) == Value.WeakZero)
     }
 }
 
@@ -571,12 +596,14 @@ test "a late archive pull can replace a weak definition before its first use" {
         } else {
             want = Value.Section{ at: SymbolRef{ object: 1, symbol: 0 } }
         }
-        testing::expect(
-            b.resolve(l, SymbolRef{ object: 2, symbol: 2 })
-            == Value.Section{ at: SymbolRef{ object: 3, symbol: 1 } },
-        )
-        testing::expect(b.resolve(l, SymbolRef{ object: 0, symbol: 0 }) == want)
-        testing::expect(b.resolve(l, SymbolRef{ object: 1, symbol: 0 }) == want)
+        for _ in 0..<2 {
+            testing::expect(
+                b.resolve(l, SymbolRef{ object: 2, symbol: 2 })
+                == Value.Section{ at: SymbolRef{ object: 3, symbol: 1 } },
+            )
+            testing::expect(b.resolve(l, SymbolRef{ object: 0, symbol: 0 }) == want)
+            testing::expect(b.resolve(l, SymbolRef{ object: 1, symbol: 0 }) == want)
+        }
     }
 }
 
@@ -656,6 +683,17 @@ test "BSD archive index: Zig's, `ar`'s and 64-bit words, C names without Mach-O'
     try l->add_archives(own archives)
     testing::expect(
         String.over(l.source(0).packet.bytes(l.archives[0].index[1].spelling)) == "kova_free",
+    )
+    testing::expect(archive_index(bsd_archive("#1/99", zig), 0).error == LinkError.InvalidObject)
+    var corrupt: List<u8> = zig.clone()
+    put32(mut corrupt, 12, 0xffff_ffff)
+    testing::expect(
+        archive_index(bsd_archive("#1/12", corrupt), 0).error == LinkError.InvalidObject,
+    )
+    corrupt = zig.clone()
+    corrupt[0..<12] = "object.o\x00\x00\x00\x00"
+    testing::expect(
+        archive_index(bsd_archive("#1/12", corrupt), 0).error == LinkError.UnsupportedObject,
     )
     // Each cut short fails without reading past it.
     let whole: List<u8> = bsd_archive("#1/12", zig)
@@ -741,43 +779,91 @@ test "the runtime interface counts qualified names once and excludes program bin
         && String.over(face.names.spelling(face.imports[0])) == "kova_f",
     )
     testing::expect(String.over(face.names.scope(face.imports[1])) == "Mach-O")
+    testing::expect(String.over(face.names.spelling(face.imports[1])) == "boundary")
     testing::expect(face.defines.len() == 1)
+    testing::expect(String.over(face.names.scope(face.defines[0])) == "C")
     testing::expect(String.over(face.names.spelling(face.defines[0])) == "callback")
 }
 
-test "the runtime's objects refuse a run cut short anywhere" {
-    var run = List<u8>.new()
-    run->append(MAGIC)
-    run->append(u32.to_little_endian(1))
-    let bytes: List<u8> = elf_fixture()
-    var l = Link.new(X86_64_LINUX_MUSL)
-    let o: ObjectRef = try l->read_into(bytes)
-    // The object as it is, its metadata included, in the runtime's run.
-    let fragment: List<u8> = try image::encode_fragment_rows(
+fn (l: Link).encoded_fragment(o: ObjectRef) List<u8>!image::WireError {
+    return try image::encode_fragment_rows(
         l.source(o.source).packet.pool(),
         l.sections(o),
         l.symbols(o),
         l.fixups(o),
     )
-    run->append(own fragment)
-    run->append(u32.to_little_endian(3))
-    for si in 0..<3 {
-        write_section(mut run, l.section_meta(o, u32(si)))
+}
+
+// The first object has file metadata, the second has none (generated code).
+fn (l: Link).runtime_run(o: ObjectRef, bare: ObjectRef) List<u8>!image::WireError {
+    var run = List<u8>.new()
+    run->append(MAGIC)
+    put_count(mut run, 2)
+    run->append(try l.encoded_fragment(o))
+    put_count(mut run, l.sections(o).len())
+    for i in 0..<l.sections(o).len() {
+        write_section(mut run, l.section_meta(o, u32(i)))
     }
-    run->append(u32.to_little_endian(u32(l.symbols(o).len())))
-    for si in 0..<l.symbols(o).len() {
-        write_symbol(mut run, l.source(o.source).packet.pool(), l.symbol_meta(o, u32(si)))
+    put_count(mut run, l.symbols(o).len())
+    for i in 0..<l.symbols(o).len() {
+        write_symbol(mut run, l.source(o.source).packet.pool(), l.symbol_meta(o, u32(i)))
     }
-    run->append(u32.to_little_endian(1))
-    run->append(u32.to_little_endian(3))
-    run->append("foo")
-    let source: Source = try decode(run.clone())
-    let read = ObjectRef{ source: 0, fragment: 0 }
+    put_count(mut run, l.groups(o).len())
+    for g in l.groups(o) {
+        put_count(mut run, usize(g.len))
+        run->append(l.bytes(o, g))
+    }
+    run->append(try l.encoded_fragment(bare))
+    for _ in 0..<3 {
+        put_count(mut run, 0)
+    }
+    return run
+}
+
+test "the runtime's objects keep their metadata separate and refuse a run cut short anywhere" {
+    var l = Link.new(X86_64_LINUX_MUSL)
+    let o: ObjectRef = try l->read_into(elf_fixture())
+    try l.check_runtime_run(o)
+    // Exercise the metadata absent from the ELF fixture too.
+    l.sources[0].section_metas[0] = SectionMeta{ group: 0, retain: true, .. }
+    l.sources[0].section_metas[1] = SectionMeta{ string_unit: 1, thread_descriptors: true, .. }
+    l.sources[0].section_metas[2] = SectionMeta{ array: ArrayKind.Fini, priority: 101, .. }
+    l.sources[0].symbol_metas[0].value = SymbolValue.Absolute{ value: 42 }
+    let local: image::Span = try l.sources[0].packet->append_bytes("local")
+    l.sources[0].symbol_metas[1] = SymbolMeta{ debug: DebugKind.Tls, debug_name: local, .. }
+    l.sources[0].symbol_metas[2].weak = true
+    l.sources[0].symbol_metas[3] = SymbolMeta{ value: SymbolValue.Omitted, .. }
+    try l.check_runtime_run(o)
+    l.sources[0].symbol_metas[2] = SymbolMeta{ common: true, .. }
+    try l.check_runtime_run(o)
+}
+
+fn (l: Link).check_runtime_run(o: ObjectRef) !image::WireError {
+    let run: List<u8> = try l.runtime_run(o, o)
+    let source: Source!LinkError = decode(run.clone())
+    if source.error != null {
+        panic("runtime objects failed to decode")
+    }
+    testing::expect(source.packet.rows.fragments().len() == 2)
     var back = Link.new(X86_64_LINUX_MUSL)
     back->add_source(own source)
-    testing::expect(back.section_meta(read, 2).priority == u16(500))
-    testing::expect(back.symbol_meta(read, 3).weak)
-    testing::expect(String.over(back.bytes(read, back.groups(read)[0])) == "foo")
+    let bare = ObjectRef{ source: 0, fragment: 1 }
+    testing::expect(!back.has_section_meta(bare) && !back.has_symbol_meta(bare))
+    testing::expect(back.groups(bare).len() == 0)
+    testing::expect(String.over(back.bytes(o, back.groups(o)[0])) == "foo")
+    for i in 0..<l.sections(o).len() {
+        testing::expect(back.section_meta(o, u32(i)) == l.section_meta(o, u32(i)))
+    }
+    for i in 0..<l.symbols(o).len() {
+        let want: SymbolMeta = l.symbol_meta(o, u32(i))
+        let got: SymbolMeta = back.symbol_meta(o, u32(i))
+        testing::expect(
+            got.value == want.value && got.weak == want.weak && got.common == want.common,
+        )
+        testing::expect(got.debug == want.debug)
+        testing::expect(back.bytes(o, got.debug_name) == l.bytes(o, want.debug_name))
+    }
+    testing::expect(try back.runtime_run(o, bare) == run)
     for end in 0..<run.len() {
         testing::expect(decode(List<u8>.from(run[0..<end])).error == LinkError.InvalidObject)
     }

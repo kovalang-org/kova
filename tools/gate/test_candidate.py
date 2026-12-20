@@ -854,6 +854,7 @@ if fault != 'no-report':
         self.assertIn('src/abi/x86_encode.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/image/vectors.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/image/wire.test.kova', batch.UNIT_TEST_FILES)
+        self.assertIn('src/link/link.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/link/load.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/apply.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/ast/ast.test.kova', batch.UNIT_TEST_FILES)
