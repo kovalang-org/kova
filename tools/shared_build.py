@@ -170,7 +170,9 @@ def materialize(install, prefix, root):
     for path, dirs, files in os.walk(install):
         rel = Path(path).relative_to(install)
         (prefix / rel).mkdir(parents=True, exist_ok=True)
-        for name in files:
+        # As in the CI tarball, install crt1.o and lib*.a before runtime-*.idx.
+        # A newer input ctime invalidates the index even when the mtime was preserved.
+        for name in sorted(files):
             source, target = Path(path, name), prefix / rel / name
             staged = target.with_name(f'.{name}.shared-{os.getpid()}')
             staged.unlink(missing_ok=True)
