@@ -17,7 +17,6 @@ import std
 import std::fs
 import kova_selfhost::host
 import kova_selfhost::image
-import kova_selfhost::std_assets
 import kova_selfhost::store
 import kova_selfhost::target
 
@@ -29,7 +28,7 @@ const WIRE_FIXUP_SIZE: usize = 26
 // An installed input of the index, as the link would read it now.
 pub struct IndexInput {
     pub path: String,
-    pub size: u64,
+    pub size: ?u64,
     // Whether it changed after the index was installed: its modification or
     // status change time is later than the index's.
     pub newer: bool,
@@ -86,8 +85,7 @@ pub fn load_index(
     checked: bool,
     compiler: [32]u8,
     face: Interface,
-    content_sealed: bool,
-    expected: ?String,
+    published: bool,
     io: std::Io,
 ) ?Source!LinkError {
     let opened: fs::FileReader!std::IoError = fs::FileReader.open("${bin}/${path}", io)
@@ -109,11 +107,21 @@ pub fn load_index(
     if after.error != null || after.size != stamp.size {
         return null
     }
-    if expected != null && expected != std_assets::content_pin(read) {
+    if (
+        published
+        && (
+            read.len() < INDEX_MAGIC.len() + 32
+            || read[INDEX_MAGIC.len()..<(INDEX_MAGIC.len() + 32)] != compiler
+        )
+    ) {
         return LinkError.InvalidObject
     }
     var stamps = List<IndexInput>.new()
     for installed in inputs {
+        if published {
+            stamps->push(IndexInput{ path: installed.clone(), size: null, newer: false })
+            continue
+        }
         let input: fs::FileReader!std::IoError = fs::FileReader.open("${bin}/${installed}", io)
         if input.error != null {
             return null
@@ -126,7 +134,7 @@ pub fn load_index(
             IndexInput{
                 path: installed.clone(),
                 size: s.size,
-                newer: !content_sealed && (s.mtime > stamp.mtime || s.ctime > stamp.ctime),
+                newer: s.mtime > stamp.mtime || s.ctime > stamp.ctime,
             },
         )
     }
@@ -188,7 +196,8 @@ pub fn select_index(
         if data[recorded[0]..<(recorded[0] + recorded[1])] != path {
             return null
         }
-        if input.size != try r->int64(data) || input.newer {
+        let size: u64 = try r->int64(data)
+        if (input.size != null && input.size != size) || input.newer {
             return null
         }
     }
@@ -262,8 +271,9 @@ pub fn select_index(
     }
     // The mask's first bit is the stand-in's section, which no object holds.
     var base: usize = 1
+    var scratch = IndexObject{ .. }
     for body in records {
-        base = try source->read_index_object(body[0], body[0] + body[1], mask, base)
+        base = try source->read_index_object(body[0], body[0] + body[1], mask, base, mut scratch)
     }
     if base != count {
         return LinkError.InvalidObject
@@ -275,6 +285,19 @@ fn masked(mask: []u8, i: usize) bool {
     return (mask[i / 8] & (u8(1) << u8(i % 8))) != 0
 }
 
+// An index can have hundreds of archive members. Reuse the row and remap
+// buffers after each member's selected rows have gone into the packet.
+struct IndexObject {
+    groups: List<image::Span> = List<image::Span>.new(),
+    section_map: List<u32> = List<u32>.new(),
+    sections: List<image::Section> = List<image::Section>.new(),
+    section_metas: List<SectionMeta> = List<SectionMeta>.new(),
+    symbol_map: List<u32> = List<u32>.new(),
+    symbols: List<image::Symbol> = List<image::Symbol>.new(),
+    symbol_metas: List<SymbolMeta> = List<SymbolMeta>.new(),
+    fixups: List<image::Fixup> = List<image::Fixup>.new(),
+}
+
 // Reads the object record from `at` to `end` of the source's pool, keeping
 // what `mask` keeps of its sections from bit `base` on, and appends it as
 // the next fragment; returns the first bit after its sections.
@@ -283,45 +306,46 @@ fn (source: mut Source)->read_index_object(
     end: usize,
     mask: []u8,
     base: usize,
+    scratch: mut IndexObject,
 ) usize!LinkError {
     let data: []u8 = source.packet.pool()[0..<end]
     var r = IndexReader{ at: at }
-    var groups = List<image::Span>.new()
+    scratch.groups->clear()
     let group_count = usize(try r->int32(data))
     for _ in 0..<group_count {
         let g: [2]usize = try r->run(data)
-        groups->push(image::Span{ start: u32(g[0]), len: u32(g[1]) })
+        scratch.groups->push(image::Span{ start: u32(g[0]), len: u32(g[1]) })
     }
     let ns = usize(try r->int32(data))
     if base + ns > mask.len() * 8 {
         return LinkError.InvalidObject
     }
-    var section_map = List<u32>.new()
-    var sections = List<image::Section>.new()
-    var section_metas = List<SectionMeta>.new()
+    scratch.section_map->clear()
+    scratch.sections->clear()
+    scratch.section_metas->clear()
     for i in 0..<ns {
         let row: [2]usize = try r->run(data)
         if !masked(mask, base + i) {
-            section_map->push(INDEX_ABSENT)
+            scratch.section_map->push(INDEX_ABSENT)
             continue
         }
-        section_map->push(u32(sections.len()))
+        scratch.section_map->push(u32(scratch.sections.len()))
         var rows = image::RowReader.at(row[0])
         let s: image::Section!image::WireError = rows->section(data)
         if s.error != null {
             return LinkError.InvalidObject
         }
-        sections->push(s)
+        scratch.sections->push(s)
         var meta = Reader{ at: rows.end() }
-        section_metas->push(try meta->section(data))
+        scratch.section_metas->push(try meta->section(data))
         if meta.at != row[0] + row[1] {
             return LinkError.InvalidObject
         }
     }
     let ny = usize(try r->int32(data))
-    var symbol_map = List<u32>.new()
-    var symbols = List<image::Symbol>.new()
-    var symbol_metas = List<SymbolMeta>.new()
+    scratch.symbol_map->clear()
+    scratch.symbols->clear()
+    scratch.symbol_metas->clear()
     for _ in 0..<ny {
         let section: u32 = try r->int32(data)
         let row: [2]usize = try r->run(data)
@@ -329,12 +353,12 @@ fn (source: mut Source)->read_index_object(
             if usize(section) >= ns {
                 return LinkError.InvalidObject
             }
-            if section_map[usize(section)] == INDEX_ABSENT {
-                symbol_map->push(INDEX_ABSENT)
+            if scratch.section_map[usize(section)] == INDEX_ABSENT {
+                scratch.symbol_map->push(INDEX_ABSENT)
                 continue
             }
         }
-        symbol_map->push(u32(symbols.len()))
+        scratch.symbol_map->push(u32(scratch.symbols.len()))
         var rows = image::RowReader.at(row[0])
         let read: image::Symbol!image::WireError = rows->symbol(data)
         if read.error != null {
@@ -342,12 +366,12 @@ fn (source: mut Source)->read_index_object(
         }
         var sym: image::Symbol = read
         var meta = Reader{ at: rows.end() }
-        symbol_metas->push(try meta->symbol(data))
+        scratch.symbol_metas->push(try meta->symbol(data))
         if meta.at != row[0] + row[1] {
             return LinkError.InvalidObject
         }
         if section != INDEX_ABSENT {
-            let kept: u32 = section_map[usize(section)]
+            let kept: u32 = scratch.section_map[usize(section)]
             match sym.linkage {
                 image::Linkage.Local => sym.linkage.range.section = kept
                 image::Linkage.Global => sym.linkage.definition.range.section = kept
@@ -355,10 +379,10 @@ fn (source: mut Source)->read_index_object(
                 image::Linkage.Imported => return LinkError.InvalidObject
             }
         }
-        symbols->push(sym)
+        scratch.symbols->push(sym)
     }
     var left = usize(try r->int32(data))
-    var fixups = List<image::Fixup>.new()
+    scratch.fixups->clear()
     for left != 0 {
         let section = usize(try r->int32(data))
         let len = usize(try r->int32(data))
@@ -367,7 +391,7 @@ fn (source: mut Source)->read_index_object(
         }
         left -= len
         let rows_at: usize = try r->take(data, WIRE_FIXUP_SIZE * len)
-        if section_map[section] == INDEX_ABSENT {
+        if scratch.section_map[section] == INDEX_ABSENT {
             continue
         }
         var rows = image::RowReader.at(rows_at)
@@ -377,12 +401,12 @@ fn (source: mut Source)->read_index_object(
                 return LinkError.InvalidObject
             }
             var rel: image::Fixup = read
-            rel.section = section_map[section]
-            if usize(rel.symbol) >= ny || symbol_map[usize(rel.symbol)] == INDEX_ABSENT {
+            rel.section = scratch.section_map[section]
+            if usize(rel.symbol) >= ny || scratch.symbol_map[usize(rel.symbol)] == INDEX_ABSENT {
                 return LinkError.InvalidObject
             }
-            rel.symbol = symbol_map[usize(rel.symbol)]
-            fixups->push(rel)
+            rel.symbol = scratch.symbol_map[usize(rel.symbol)]
+            scratch.fixups->push(rel)
         }
     }
     if r.at != end {
@@ -390,16 +414,16 @@ fn (source: mut Source)->read_index_object(
     }
     let inlined = List<[32]u8>.new()
     let added: u32!image::WireError = source.packet.rows->append_fragment(
-        sections,
-        symbols,
-        fixups,
+        scratch.sections,
+        scratch.symbols,
+        scratch.fixups,
         inlined,
         false,
     )
     if added.error != null {
         return LinkError.InvalidObject
     }
-    source->push_meta(section_metas, symbol_metas, groups, null)
+    source->push_meta(scratch.section_metas, scratch.symbol_metas, scratch.groups, null)
     return base + ns
 }
 

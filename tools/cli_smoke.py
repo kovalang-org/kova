@@ -227,6 +227,50 @@ def standalone_install(kova, work, env):
     runtime.symlink_to('absent')
     launch(alias, 'run', 'app.kova', options=env, refused=True)
 
+    # A portable release uses content digests instead of local file pins.
+    # Verify both selected and unused files, without touching the shared kit.
+    import verify_switch
+    release = work / 'release'
+    assets = release / 'kova-runtime'
+    shutil.copytree(kova.with_name('kova-runtime'), assets)
+    exe = release / 'kova'
+    shutil.copy2(kova, exe)
+    snapshot = assets / 'snapshot'
+    for name in ('seal', 'headers', 'runtime', 'sources'):
+        (snapshot / name).unlink()
+    (assets / 'commit').unlink(missing_ok=True)
+    (assets / 'commit').write_text('0' * 40)
+    verify_switch.pin_files(assets, snapshot, verify_switch.std_inputs(snapshot), distribution=True)
+    launch(exe, 'verify')
+    # A bare executable may borrow local pins, not a release's trust.
+    bare = work / 'bare/kova'
+    bare.parent.mkdir()
+    shutil.copy2(exe, bare)
+    external = dict(clean, KOVA_SELFHOST_RUNTIME_BIN=str(release),
+                    KOVA_SELFHOST_STD_PREFIX=str(assets / 'std-prefix.image'),
+                    KOVA_SELFHOST_STD_SNAPSHOT=(snapshot / 'seal').read_text(),
+                    KOVA_SELFHOST_RUNTIME_ID=(assets / 'std.inputs').read_bytes()[:32].hex())
+    launch(bare, '--version', options=external, refused=True)
+    for file in (assets / 'std-prefix.image', assets / 'std-written.pack', assets / 'std-hosted.pack',
+                 next(assets.glob('*/runtime-*.idx')), next(assets.glob('*/*.a')),
+                 next(assets.glob('libkova-runtime-dev.*')), next(snapshot.rglob('*.kova')),
+                 next(assets.rglob('*.h'))):
+        original = file.read_bytes()
+        file.chmod(0o644)
+        file.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        launch(exe, '--version')
+        launch(exe, 'verify', refused=True)
+        assert file.read_bytes() != original
+        file.write_bytes(original)
+    for name in ('snapshot/driver', 'std.inputs', 'std-prefix.image', 'std-written.pack'):
+        file = assets / name
+        original = file.read_bytes()
+        file.chmod(0o644)
+        file.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        launch(exe, 'build', '--out-dir=out', 'app.kova', refused=True)
+        file.write_bytes(original)
+    launch(exe, 'verify')
+
 
 def packed_replay(kova, work, env):
     # Keep the compiler and source path fixed. Change only the private copy

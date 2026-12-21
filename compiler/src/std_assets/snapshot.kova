@@ -29,15 +29,6 @@ pub fn source_dir(io: std::Io) ?String {
     return "${assets}/snapshot/lib/std"
 }
 
-// The streaming implementation dispatches to hardware SHA-256 when available.
-pub fn content_pin(bytes: []u8) String {
-    var hash = crypto::Sha256.new()
-    for chunk in bytes.chunks(64 * 1024) {
-        hash->update(chunk)
-    }
-    return "sha256:${hex::encode(hash.digest())}"
-}
-
 // Development pins are local to the installation. Release pins survive
 // extraction. Neither belongs in cache keys: identical installs share products.
 fn file_pin(file: String, content: bool, io: std::Io) String!std::IoError {
@@ -61,87 +52,52 @@ fn reader_pin(opened: own fs::FileReader, content: bool, io: std::Io) String!std
     return "${s.identity.device}:${s.identity.inode}:${s.size}:${time.unix_seconds()}:${time.subsecond() / 1ns}"
 }
 
-// Startup verified the index and its inputs together. For a content seal,
-// their timestamps only tell us the order the archive was unpacked in.
-pub fn content_sealed(bin: String, io: std::Io) bool {
-    if !uses_snapshot(io) {
-        return false
-    }
-    let seal: String!std::IoError = read_seal("${bin}/kova-runtime", io)
-    return seal.error == null && seal.starts_with("sha256:")
-}
-
 fn read_seal(dir: String, io: std::Io) String!std::IoError {
     var seal = try fs::FileReader.open("${dir}/snapshot/seal", io)
     return try seal->read_all(4096, io)
 }
 
-// Recheck the names at the link boundary, even for cached links. Metadata
-// detects replacement; only retained bytes or content pins authorize use.
-struct Observation {
-    file: String,
-    stamp: fs::FileSnapshot,
+pub fn published(dir: String, io: std::Io) bool!std::IoError {
+    let given: ?String = env::get("KOVA_SELFHOST_STD_SNAPSHOT", io)
+    if given != null {
+        return given.starts_with("sha256:")
+    }
+    return (try read_seal(dir, io)).starts_with("sha256:")
 }
 
-pub struct SealFiles {
-    pins: List<String> = List<String>.new(),
-    files: List<Observation> = List<Observation>.new(),
-}
-
-fn (s: mut SealFiles)->open(file: own String, io: std::Io) fs::FileReader!std::IoError {
-    let reader = try fs::FileReader.open(file, io)
-    s.files->push(Observation{ file: own file, stamp: try reader.snapshot(io) })
-    return reader
-}
-
-pub fn (s: SealFiles).current(bin: String, io: std::Io) bool!std::IoError {
-    return try read_seal("${bin}/kova-runtime", io) == s.pins.join(",") && (try s.unchanged(io))
-}
-
-fn (s: SealFiles).unchanged(io: std::Io) bool!std::IoError {
-    for i, item in s.files {
-        let now: ?host::FileStamp = host::local_stamp(item.file)
-        if now != null && now.matches(item.stamp) {
-            continue
-        }
-        // Unreliable change times, or a replacement: require the same bytes.
-        if try file_pin(item.file, true, io) != s.pins[i] {
-            return false
+// Live builds may have stale images. A published generation must not mix
+// incompatible frames and silently switch to compiling the installed source.
+pub fn reject_mixed_image(dir: String, io: std::Io) {
+    if uses_snapshot(io) {
+        let release: bool!std::IoError = published(dir, io)
+        if release.error != null || release {
+            host::fatal("incompatible standard library image; reinstall Kova")
         }
     }
-    return true
 }
 
-// A content seal reads these files anyway. Move those bytes into the
-// ordinary readers; never lend them a mapping of a mutable file.
-pub struct Images {
-    pub prefix: ?String = null,
-    pub written: ?String = null,
-    pub hosted: ?String = null,
+// The content seal is positional. Keep this order in step with the installer.
+fn seal_names() List<String> {
+    return List<String>.from([
+        "snapshot/inventory",
+        "snapshot/runtime",
+        "snapshot/sources",
+        "snapshot/headers",
+        "std.inputs",
+        PREFIX_IMAGE,
+        "std-written.pack",
+        "std-hosted.pack",
+        "snapshot/manifest",
+        "snapshot/driver",
+        "commit",
+    ])
 }
 
-// Keep the exact inventory and runtime list covered by a content seal.
-// Local file identities alone cannot stand in for immutable bytes.
+// A release is published at a concrete, immutable path. The launcher may
+// change, but readers of this generation must keep seeing the same tree.
 pub struct Snapshot {
-    pub files: SealFiles = SealFiles{ .. },
-    pub images: Images = Images{ .. },
     pub dir: String,
-    record: ?String = null,
-    pub runtime: ?String = null,
-}
-
-pub fn (s: Snapshot).inventory(io: std::Io) Inventory!std::IoError {
-    if s.record != null {
-        return try decode_inventory(s.record)
-    }
-    return try inventory(s.dir, io)
-}
-
-pub fn (s: Snapshot).verify_binaries(io: std::Io) !std::IoError {
-    if s.runtime != null {
-        return try Inputs.Binaries.verify_list(s.dir, s.runtime, io)
-    }
-    try Inputs.Binaries.verify(io)
+    pub published: bool,
 }
 
 pub fn open_snapshot(command: String, io: std::Io) ?Snapshot!std::IoError {
@@ -163,69 +119,80 @@ pub fn open_snapshot(command: String, io: std::Io) ?Snapshot!std::IoError {
         return null
     }
     let content: bool = pin.starts_with("sha256:")
-    // Choosing what to retain never changes which files are checked.
-    let run: bool = command == "test" || command == "run"
-    let build: bool = run || command == "build"
-    var snapshot = Snapshot{ dir: dir.clone(), .. }
-    var pins = List<String>.new()
-    for name in [
-        "snapshot/inventory",
-        "snapshot/runtime",
-        "snapshot/sources",
-        "snapshot/headers",
-        "std.inputs",
-        PREFIX_IMAGE,
-        "std-written.pack",
-        "std-hosted.pack",
-    ] {
-        let record: bool = name == "snapshot/inventory" || name == "snapshot/runtime"
-        let retain: bool = (
-            (name == PREFIX_IMAGE && (build || command == "check"))
-            || (build && name == "std-written.pack")
-            || (run && name == "std-hosted.pack")
-        )
-        if !content {
+    let names: List<String> = seal_names()
+    let full: bool = command == "verify" || command == "--internal-verify-std-packs"
+    if content {
+        // An external bootstrap kit has local pins. Its launcher cannot
+        // grant release trust or bypass the adjacent driver's identity.
+        if (given != null && adjacent_dir(io) != dir) || try fs::realpath(dir, io) != dir {
+            return null
+        }
+        var count: usize = 0
+        for part in pin.split(",") {
+            if part.len() != 71 || !part.starts_with("sha256:") {
+                return null
+            }
+            count += 1
+        }
+        if count != names.len() {
+            return null
+        }
+        if full {
+            var index: usize = 0
+            for part in pin.split(",") {
+                try verify_file(dir, names[index], part, io)
+                index += 1
+            }
+        }
+    } else {
+        var pins = List<String>.new()
+        for name in names[..<8] {
             pins->push(try file_pin("${dir}/${name}", false, io))
+        }
+        if pins.join(",") != pin {
+            return null
+        }
+        try Inputs.Binaries.verify(io)
+    }
+    if full {
+        try verify_payload(dir, content, io)
+    }
+    return Snapshot{ dir: dir.clone(), published: content }
+}
+
+// The manifest covers every runtime file, including foreign headers and
+// optional PIE objects. The source list is relative to the snapshot itself.
+fn verify_payload(dir: String, content: bool, io: std::Io) !std::IoError {
+    for name in ["manifest", "sources"] {
+        var file = try fs::FileReader.open("${dir}/snapshot/${name}", io)
+        let rows: String = try file->read_all(4 << 20, io)
+        if name == "sources" && !content {
+            try Inputs.Binaries.verify_list("${dir}/snapshot", rows, io)
             continue
         }
-        var file: fs::FileReader = try snapshot.files->open("${dir}/${name}", io)
-        if record || retain {
-            let limit: usize
-            if record {
-                limit = 4 << 20
-            } else {
-                limit = MAX_ASSET
+        for line in rows.split("\n") {
+            if line == "" {
+                continue
             }
-            let bytes: String = try file->read_all(limit, io)
-            pins->push(content_pin(bytes))
-            if name == "snapshot/inventory" {
-                snapshot.record = own bytes
-            } else if name == "snapshot/runtime" {
-                snapshot.runtime = own bytes
-            } else if name == PREFIX_IMAGE {
-                snapshot.images.prefix = own bytes
-            } else if name == "std-written.pack" {
-                snapshot.images.written = own bytes
-            } else {
-                snapshot.images.hosted = own bytes
+            let row: ?std::Cut = line.cut(" ")
+            if row == null {
+                return std::IoError.Other
             }
-        } else {
-            pins->push(try reader_pin(own file, true, io))
+            if name == "manifest" {
+                try verify_file(dir, row.after, "sha256:${row.before}", io)
+            } else {
+                try verify_file("${dir}/snapshot", row.after, row.before, io)
+            }
         }
     }
-    if content {
-        for name in ["snapshot/manifest", "snapshot/driver", "commit"] {
-            let file: fs::FileReader = try snapshot.files->open("${dir}/${name}", io)
-            pins->push(try reader_pin(own file, true, io))
-        }
+}
+
+fn verify_file(dir: String, name: String, expected: String, io: std::Io) !std::IoError {
+    let pin: String!std::IoError = file_pin("${dir}/${name}", true, io)
+    if pin.error != null || pin != expected {
+        stderr::print("error: damaged installation file `${name}`; reinstall Kova\n", io)
+        return std::IoError.Other
     }
-    if pins.join(",") != pin {
-        return null
-    }
-    if content {
-        snapshot.files.pins = own pins
-    }
-    return snapshot
 }
 
 // Check only the named inputs of the consumer. In particular, opening an
@@ -269,6 +236,9 @@ pub fn (inputs: Inputs).verify(io: std::Io) !std::IoError {
     if dir == null {
         return std::IoError.NotFound
     }
+    if try published(dir, io) {
+        return
+    }
     var root = "${dir}/snapshot"
     var list = "${root}/sources"
     match inputs {
@@ -297,11 +267,7 @@ fn (inputs: Inputs).verify_list(root: String, pins: String, io: std::Io) !std::I
             return std::IoError.Other
         }
         if inputs.needs(entry.after) {
-            let pin: String!std::IoError = file_pin(
-                "${root}/${entry.after}",
-                entry.before.starts_with("sha256:"),
-                io,
-            )
+            let pin: String!std::IoError = file_pin("${root}/${entry.after}", false, io)
             if pin.error != null || pin != entry.before {
                 stderr::print(
                     "error: damaged installation file `${entry.after}`; reinstall Kova\n",

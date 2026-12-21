@@ -140,11 +140,9 @@ env -i HOME="$HOME" PATH=/usr/bin "$install/kova" version
 
 The installer verifies the compiler, runtime, index writer and SDK transfer, builds the macOS indexes and binds the final compiler to its own `kova-runtime` directory. It verifies the installed version and commit, the complete hosted and cross std PIE receipts, the declarations image and both std packs before publishing the directory. The install includes both Linux targets, macOS arm64 cross assets, headers, sources and docs; it needs neither the build tree nor a seed launcher.
 
-Unlike development installs, `install-release` uses relative paths and SHA-256 content seals, not local file identities. You can archive and extract the directory, mount it read-only and launch `kova` through a symlink. Startup checks the compiler ID and runtime pairing, commit, std image and packs, runtime files (including indexes) and the lists of source, documentation and header digests. Commands check those last files as they need them. The manifest also binds the optional `std-pie` objects. A system link checks just the requested members against their receipts and uses source if any miss. Extraction order and timestamps do not affect index selection. Nothing rewrites the seals on first use.
+Unlike development installs, `install-release` uses relative paths and SHA-256 content seals, not local file identities. You can archive and extract the directory, mount it read-only and launch `kova` through a symlink. Publish a new concrete directory for each upgrade, switch the launcher and retain old directories while commands are running. Never overwrite live files. Commands check compiler and runtime compatibility and trust the installed contents, including prebuilt runtime indexes. They need no first-run setup. Run `kova verify` to compare the whole installed payload with the release digests, including unused targets, sources, headers and optional `std-pie` objects. It does not repair files or authenticate the compiler or the download. Reinstall if it reports damage.
 
-Each invocation reads and hashes the startup files again. A cached device, inode, size and change time cannot stand in for a digest: on Linux a write through an already writable shared mapping can change bytes without changing any of those fields.
-
-These checks detect damaged or mixed files, not a replacement of the whole install. Verify the archive checksum before extracting it.
+Ordinary commands can miss damage, even when it changes results. Verify the archive checksum before extracting it.
 
 ### Checking the Linux release floor (x86-64 and arm64)
 

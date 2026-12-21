@@ -26,15 +26,10 @@ import kova_selfhost::target
 // Distinct from a diagnostic (1) and a usage error (2).
 const UNPORTED: u8 = 3
 
-fn check_command(
-    args: []String,
-    raw_image: own ?String,
-    hashes: mut seam::FragmentHashes,
-    io: std::Io,
-) u8 {
+fn check_command(args: []String, hashes: mut seam::FragmentHashes, io: std::Io) u8 {
     let file: ?String = env::get("KOVA_SELFHOST_INVENTORY", io)
     var inv = checker::CheckInventory{ enabled: file != null, .. }
-    let status: u8 = run_check_command(args, own raw_image, mut inv, mut hashes, io)
+    let status: u8 = run_check_command(args, mut inv, mut hashes, io)
     report_summary_stats(inv, io)
     return finish_inventory(file, mut inv, status, io)
 }
@@ -71,14 +66,13 @@ fn append_inventory(
 
 fn run_check_command(
     args: []String,
-    raw_image: own ?String,
     inv: mut checker::CheckInventory,
     hashes: mut seam::FragmentHashes,
     io: std::Io,
 ) u8 {
     if args.len() == 2 && args[0] == "--internal-format-probe" {
         let target = CheckTarget{ build_for: host::running_target(), probe: true, .. }
-        return target.run(args[1], own raw_image, mut inv, mut hashes, io)
+        return target.run(args[1], mut inv, mut hashes, io)
     }
     let line: CommandLine = parse_command_line("check", args, io)
     let opts: BuildOptions
@@ -125,23 +119,16 @@ fn run_check_command(
     target.release = opts.release
     target.fresh = opts.fresh
     let given: ?String = own opts.path
-    return target.run(own given ?? ".", own raw_image, mut inv, mut hashes, io)
+    return target.run(own given ?? ".", mut inv, mut hashes, io)
 }
 
 fn (target: CheckTarget).run(
     input: String,
-    raw_image: own ?String,
     inv: mut checker::CheckInventory,
     hashes: mut seam::FragmentHashes,
     io: std::Io,
 ) u8 {
-    let status: u8!std::IoError = target.resolve_and_check(
-        input,
-        own raw_image,
-        mut inv,
-        mut hashes,
-        io,
-    )
+    let status: u8!std::IoError = target.resolve_and_check(input, mut inv, mut hashes, io)
     if status.error != null {
         let failure: host::FileFailure = host::FileFailure.at(
             host::Doing.ReadPackage{ path: input.clone() },
@@ -183,7 +170,6 @@ fn print_refusal(reason: String, site: String, io: std::Io) u8 {
 
 fn (t: CheckTarget).resolve_and_check(
     input: String,
-    raw_image: own ?String,
     inv: mut checker::CheckInventory,
     hashes: mut seam::FragmentHashes,
     io: std::Io,
@@ -226,15 +212,7 @@ fn (t: CheckTarget).resolve_and_check(
         return status
     }
     var pins = package::Pins.new()
-    let result: u8!std::IoError = t.check(
-        input,
-        resolved,
-        own raw_image,
-        mut pins,
-        mut inv,
-        mut hashes,
-        io,
-    )
+    let result: u8!std::IoError = t.check(input, resolved, mut pins, mut inv, mut hashes, io)
     (own pins).finish(io)
     if result.error != null {
         return result.error
@@ -452,7 +430,7 @@ fn (p: mut ApplyTarget)->diagnose_apply(
     trial.input.report_format = formatting == ApplyFormatting.Report
     trial.input.skip_format = formatting == ApplyFormatting.Off
     let d: CheckAttempt!checker::RowError = trial.input.attempt(
-        installed_library(trial.input.fresh, std_assets::Images{ .. }, io),
+        trial.input.read_prefix(io),
         own read,
         mut normal,
         io,
@@ -507,7 +485,6 @@ fn (p: mut ApplyTarget)->verify_apply(
 fn (t: CheckTarget).check(
     input: String,
     resolved: ResolvedTarget,
-    raw_image: own ?String,
     pins: mut package::Pins,
     inv: mut checker::CheckInventory,
     hashes: mut seam::FragmentHashes,
@@ -531,7 +508,7 @@ fn (t: CheckTarget).check(
     }
     var trial: CheckTrial = own prepared
     let checked_: CheckAttempt!checker::RowError = trial.input.attempt(
-        installed_library(trial.input.fresh, std_assets::Images{ prefix: own raw_image, .. }, io),
+        trial.input.read_prefix(io),
         own read,
         mut inv,
         io,
@@ -702,16 +679,11 @@ fn check_refusal(file: String, reason: own String) CheckAttempt {
 }
 
 fn (input: CheckInput).run(inv: mut checker::CheckInventory, io: std::Io) CheckAttempt {
-    return input.run_with_library(
-        installed_library(input.fresh, std_assets::Images{ .. }, io),
-        null,
-        mut inv,
-        io,
-    )
+    return input.run_with_library(input.read_prefix(io), null, mut inv, io)
 }
 
 fn (input: CheckInput).run_with_library(
-    installed: own ?InstalledLibrary,
+    installed: own ?checker::Prefix,
     prepared: own ?Read,
     inv: mut checker::CheckInventory,
     io: std::Io,
@@ -778,7 +750,7 @@ fn (input: CheckInput).errors_before_image(io: std::Io) ?CheckAttempt {
 }
 
 fn (input: CheckInput).normal_attempt(
-    stdlib: own ?InstalledLibrary,
+    stdlib: own ?checker::Prefix,
     prepared: own ?Read,
     io: std::Io,
 ) CheckAttempt!checker::RowError {
@@ -792,7 +764,7 @@ fn (input: CheckInput).normal_attempt(
 
 // zig: driver/diagnose.zig:diagnoseWith
 fn (input: CheckInput).attempt(
-    installed: own ?InstalledLibrary,
+    installed: own ?checker::Prefix,
     prepared: own ?Read,
     inv: mut checker::CheckInventory,
     io: std::Io,
@@ -1107,7 +1079,6 @@ fn (input: CheckInput).attempt(
     }
     // zig: driver/std_units.zig:checkingInput
     let stdlib: ?checker::Prefix
-    let images: std_assets::Images
     if (
         input.std_texts != null
         || installed == null
@@ -1134,10 +1105,8 @@ fn (input: CheckInput).attempt(
             image.module = own arena
         }
         stdlib = own made.prefix
-        images = std_assets::Images{ .. }
     } else {
-        stdlib = own installed.prefix
-        images = own installed.packs
+        stdlib = own installed
     }
     if stdlib == null {
         diag::sort(mut reports.items)
@@ -1177,7 +1146,7 @@ fn (input: CheckInput).attempt(
         && !request.c_tables.contains(true)
     ) {
         // Instances link from the written pack as they are made (std_instances).
-        packs = input.executable_std_packs(stdlib, own images, io)
+        packs = input.executable_std_packs(stdlib, io)
         image.pack = mem::replace(mut packs.written, null)
     }
     var receipt: seam::CheckedDump = seam::begin_checked_bodies(
@@ -1285,7 +1254,7 @@ fn (input: CheckInput).attempt(
         receipt->observe_reads(reads, io)
     }
     if input.audit.dumping && needs_error_check(reports.items[before..]) {
-        let library: ?checker::Prefix = installed_std(input.fresh, io)
+        let library: ?checker::Prefix = input.read_prefix(io)
         if library == null {
             return checker::RowError.Malformed
         }
@@ -1630,26 +1599,20 @@ fn diagnosed(items: []diag::Diagnostic, file: String) bool {
     return false
 }
 
-struct InstalledLibrary {
-    prefix: checker::Prefix,
-    packs: std_assets::Images,
-}
-
-fn installed_library(fresh: bool, images: own std_assets::Images, io: std::Io) ?InstalledLibrary {
-    let raw_image: ?checker::Prefix = open_prefix(fresh, mem::replace(mut images.prefix, null), io)
-    if raw_image == null {
+fn (input: CheckInput).read_prefix(io: std::Io) ?checker::Prefix {
+    if (
+        input.std_texts != null
+        || input.build_for != host::running_target()
+        || input.internals.len() != 0
+    ) {
         return null
     }
-    return InstalledLibrary{ prefix: own raw_image, packs: own images }
-}
-
-fn installed_std(fresh: bool, io: std::Io) ?checker::Prefix {
-    return open_prefix(fresh, null, io)
+    return installed_std(input.fresh, io)
 }
 
 // The producer's build includes std. For external sources, prove that binding
 // before computing the expected stamps, never using the image as its own key.
-fn open_prefix(fresh: bool, snapshot: own ?String, io: std::Io) ?checker::Prefix {
+fn installed_std(fresh: bool, io: std::Io) ?checker::Prefix {
     if env::get("KOVA_INTERNAL_NO_STD_PREFIX_IMAGE", io) != null {
         return null
     }
@@ -1680,12 +1643,7 @@ fn open_prefix(fresh: bool, snapshot: own ?String, io: std::Io) ?checker::Prefix
     }
     let machine: target::Target = host::running_target()
     let stamp: store::Key = std_assets::prefix_stamp(inputs.build, machine, machine, null, [])
-    let bytes: String!std::IoError
-    if snapshot != null {
-        bytes = own snapshot
-    } else {
-        bytes = package::read_file(file, io)
-    }
+    let bytes: String!std::IoError = package::read_file(file, io)
     if bytes.error != null {
         return null
     }
@@ -1695,6 +1653,7 @@ fn open_prefix(fresh: bool, snapshot: own ?String, io: std::Io) ?checker::Prefix
         inputs.paths,
     )
     if opened.error != null {
+        std_assets::reject_mixed_image(path::dirname(file), io)
         return null
     }
     var library: checker::Prefix = own opened

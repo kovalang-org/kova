@@ -125,8 +125,8 @@ fn (_: CheckedDump).restore_checked(
     bytes: own String,
     types: u32,
 ) ?checked::BodyId {
-    let f = Fixture{ bytes: own bytes, .. }
-    let all: []u8 = f.bytes
+    // Compact bodies carry objects inline, with no fixture directory.
+    let all: []u8 = bytes
     if all.len() < 12 || !all.starts_with(checker::BODY_MAGIC) {
         return null
     }
@@ -137,7 +137,7 @@ fn (_: CheckedDump).restore_checked(
     let before: checked::BodyMark = bodies.extent()
     var r = Reader{ m: checked::Module.new(), .. }
     r.m.bodies = mem::replace(mut bodies, checked::Bodies.new())
-    let result: checked::BodyId!WireError = r->cached_body(f, b, types)
+    let result: checked::BodyId!WireError = r->cached_body(prefix_objects([]), b, types)
     bodies.* = own r.m.bodies
     if result.error != null {
         bodies->rewind_to(before)
@@ -146,7 +146,7 @@ fn (_: CheckedDump).restore_checked(
     return result
 }
 
-fn (r: mut Reader)->cached_body(f: Fixture, b: []u8, types: u32) checked::BodyId!WireError {
+fn (r: mut Reader)->cached_body(f: ObjectView, b: []u8, types: u32) checked::BodyId!WireError {
     var c = Cursor{ declared: types, at: checker::BODY_MAGIC.len(), .. }
     let id: checked::BodyId = try r->body(f, mut c, b)
     var i: usize = 0
@@ -254,15 +254,15 @@ pub fn (f: Fixture).read_checked() CheckedImage!WireError {
     var c = Cursor{ .. }
     r.m.image = try r->image(mut c, image)
     try c.done(image)
-    try r->drain(f)
+    try r->drain(f.object_view())
     for s in SECTION_C_HEADERS..<SECTION_PACKS {
         let n: usize = try f.rows(s)
         for i in 0..<n {
             let row: []u8 = try f.row(s, section_row_kind(s), i)
             var at = Cursor{ .. }
-            try r->section_row(f, s, mut at, row)
+            try r->section_row(f.object_view(), s, mut at, row)
             try at.done(row)
-            try r->drain(f)
+            try r->drain(f.object_view())
         }
     }
     try r.validate_overlays()
@@ -334,12 +334,12 @@ pub struct PrefixRead {
 // The installed std prefix's function as a check that demanded it loads it,
 // read into `m`: its stub row `stub`, with the body of its template row
 // `template` (a `?Template`) when it has one. `objects` are the prefix's
-// objects (`Fixture.of_objects`); `c_tables` gives, for each file of `std`,
+// object bytes; `c_tables` gives, for each file of `std`,
 // the C table of `m` its prototypes are bound in. Of the template's other
 // fields, keep its calls, generic use count and C header effects.
 pub fn read_prefix_function(
     m: mut checked::Module,
-    objects: Fixture,
+    objects: []u8,
     stub: []u8,
     template: []u8,
     c_tables: []?u32,
@@ -349,7 +349,7 @@ pub fn read_prefix_function(
         form.c_tables->push(t)
     }
     var r = Reader{ m: mem::replace(mut m, checked::Module.new()), form: own form, .. }
-    let function: PrefixRead!WireError = r->prefix_function(objects, stub, template)
+    let function: PrefixRead!WireError = r->prefix_function(prefix_objects(objects), stub, template)
     m.* = own r.m
     if function.error != null {
         return function.error
@@ -361,11 +361,11 @@ pub fn read_prefix_function(
 // image, but names shared objects by prefix offsets.
 pub fn read_prefix_layout(
     m: mut checked::Module,
-    objects: Fixture,
+    objects: []u8,
     bytes: []u8,
 ) checked::TypeDecl!WireError {
     var r = Reader{ m: mem::replace(mut m, checked::Module.new()), form: ImageForm{ .. }, .. }
-    let row: checked::TypeDecl!WireError = r->prefix_layout(objects, bytes)
+    let row: checked::TypeDecl!WireError = r->prefix_layout(prefix_objects(objects), bytes)
     m.* = own r.m
     if row.error != null {
         return row.error
@@ -373,7 +373,7 @@ pub fn read_prefix_layout(
     return row
 }
 
-fn (r: mut Reader)->prefix_layout(objects: Fixture, bytes: []u8) checked::TypeDecl!WireError {
+fn (r: mut Reader)->prefix_layout(objects: ObjectView, bytes: []u8) checked::TypeDecl!WireError {
     var c = Cursor{ .. }
     let row: checked::TypeDecl = try r->type_decl(mut c, bytes)
     try c.done(bytes)
@@ -405,7 +405,11 @@ fn (c: mut Cursor)->prefix_header(b: []u8) ?PrefixHeader!WireError {
     return PrefixHeader{ file: file, names: own names }
 }
 
-fn (r: mut Reader)->prefix_function(f: Fixture, stub: []u8, template: []u8) PrefixRead!WireError {
+fn (r: mut Reader)->prefix_function(
+    f: ObjectView,
+    stub: []u8,
+    template: []u8,
+) PrefixRead!WireError {
     let first: u32 = r.m.bodies.expr_count()
     let first_stmt: u32 = r.m.bodies.stmt_count()
     var c = Cursor{ .. }
@@ -476,7 +480,7 @@ fn (c: Cursor).done(row: []u8) !WireError {
     }
 }
 
-fn (r: mut Reader)->section_row(f: Fixture, s: usize, c: mut Cursor, b: []u8) !WireError {
+fn (r: mut Reader)->section_row(f: ObjectView, s: usize, c: mut Cursor, b: []u8) !WireError {
     match s {
         4 => {
             let row: checked::HeaderUse = try r->c_header(mut c, b)
@@ -551,7 +555,7 @@ fn (r: mut Reader)->ordinal_at(offset: u32) u32 {
 }
 
 // The fields of object `ordinal`, or null when its check does not name `key`.
-fn (r: Reader).object_of(f: Fixture, ordinal: u32, key: u64) ?[]u8!WireError in f {
+fn (r: Reader).object_of(f: ObjectView, ordinal: u32, key: u64) ?[]u8!WireError in f {
     let form: ?ImageForm = r.form
     if form == null {
         return try f.object(usize(ordinal), key)
@@ -697,7 +701,7 @@ fn (r: mut Reader)->reserve(k: ObjectKind) u32 {
     }
 }
 
-fn (r: mut Reader)->drain(f: Fixture) !WireError {
+fn (r: mut Reader)->drain(f: ObjectView) !WireError {
     var i: usize = 0
     for i < r.queue.len() {
         let next: Named = r.queue[i]
@@ -714,7 +718,7 @@ fn (r: mut Reader)->drain(f: Fixture) !WireError {
     r.queue->clear()
 }
 
-fn (r: mut Reader)->read_object(f: Fixture, next: Named, c: mut Cursor, b: []u8) !WireError {
+fn (r: mut Reader)->read_object(f: ObjectView, next: Named, c: mut Cursor, b: []u8) !WireError {
     match next.kind {
         ObjectKind.Expr => {
             let row: checked::Expr = try r->expr(f, mut c, b)
@@ -922,7 +926,7 @@ fn (r: mut Reader)->fn_type_ref(c: mut Cursor, b: []u8) checked::FnTypeId!WireEr
 }
 
 // An expression item run: one object per run, read when first named.
-fn (r: mut Reader)->items(f: Fixture, c: mut Cursor, b: []u8) checked::ExprRun!WireError {
+fn (r: mut Reader)->items(f: ObjectView, c: mut Cursor, b: []u8) checked::ExprRun!WireError {
     if c.declared != null || r.form != null {
         return try r->expr_list(mut c, b)
     }
@@ -1755,7 +1759,7 @@ pub fn function_reach_offset(b: []u8) usize!WireError {
     return at
 }
 
-fn (r: mut Reader)->function(f: Fixture, c: mut Cursor, b: []u8) checked::Function!WireError {
+fn (r: mut Reader)->function(f: ObjectView, c: mut Cursor, b: []u8) checked::Function!WireError {
     let pack_flags: ?std_assets::PackFlags
     if try c->flag(b) {
         let own_file: bool = try c->flag(b)
@@ -1874,13 +1878,17 @@ fn (r: mut Reader)->function(f: Fixture, c: mut Cursor, b: []u8) checked::Functi
 }
 
 // A function row of `core-N.ksc`: the function, then its body key.
-fn (r: mut Reader)->keyed_function(f: Fixture, c: mut Cursor, b: []u8) checked::Function!WireError {
+fn (r: mut Reader)->keyed_function(
+    f: ObjectView,
+    c: mut Cursor,
+    b: []u8,
+) checked::Function!WireError {
     var row: checked::Function = try r->function(f, mut c, b)
     row.key = try r->key(mut c, b)
     return row
 }
 
-fn (r: mut Reader)->test_row(f: Fixture, c: mut Cursor, b: []u8) checked::Test!WireError {
+fn (r: mut Reader)->test_row(f: ObjectView, c: mut Cursor, b: []u8) checked::Test!WireError {
     let loc: ?checked::Loc = try r->maybe_loc(mut c, b)
     let identity: ?checked::Text = try r->maybe_text(mut c, b)
     let name: checked::Text = try r->text(mut c, b)
@@ -1917,7 +1925,7 @@ fn (c: mut Cursor)->value_type(b: []u8) checked::ValueType!WireError {
 
 // Bodies.
 
-fn (r: mut Reader)->body(f: Fixture, c: mut Cursor, b: []u8) checked::BodyId!WireError {
+fn (r: mut Reader)->body(f: ObjectView, c: mut Cursor, b: []u8) checked::BodyId!WireError {
     let facts: ?checked::FactsId
     if try c->flag(b) {
         let id = checked::FactsId{ index: try r->object(mut c, b, ObjectKind.Facts) }
@@ -2062,7 +2070,7 @@ fn (c: mut Cursor)->reserve_rows(b: []u8, n: u32) !WireError {
 // A statement list: its rows are reserved first, so a nested list follows
 // them and the list stays one run.
 fn (r: mut Reader)->stmts(
-    f: Fixture,
+    f: ObjectView,
     c: mut Cursor,
     b: []u8,
 ) checked::Run<checked::Stmt>!WireError {
@@ -2079,7 +2087,7 @@ fn (r: mut Reader)->stmts(
 }
 
 fn (r: mut Reader)->blocks(
-    f: Fixture,
+    f: ObjectView,
     c: mut Cursor,
     b: []u8,
 ) checked::Run<checked::Block>!WireError {
@@ -2093,13 +2101,13 @@ fn (r: mut Reader)->blocks(
     return run
 }
 
-fn (r: mut Reader)->block(f: Fixture, c: mut Cursor, b: []u8) checked::Block!WireError {
+fn (r: mut Reader)->block(f: ObjectView, c: mut Cursor, b: []u8) checked::Block!WireError {
     let stmts: checked::Run<checked::Stmt> = try r->stmts(f, mut c, b)
     let value: ?checked::ExprId = try r->maybe_expr(mut c, b)
     return checked::Block{ stmts: stmts, value: value, end: try r->maybe_loc(mut c, b) }
 }
 
-fn (r: mut Reader)->call(f: Fixture, c: mut Cursor, b: []u8) checked::Call!WireError {
+fn (r: mut Reader)->call(f: ObjectView, c: mut Cursor, b: []u8) checked::Call!WireError {
     let func: u32 = try c->word(b)
     let args: checked::Run<checked::Id<checked::Expr>> = try r->items(f, mut c, b)
     let type_args: checked::Run<checked::Type> = try r->types(mut c, b)
@@ -2159,7 +2167,7 @@ fn (r: mut Reader)->flags(c: mut Cursor, b: []u8) checked::Run<bool>!WireError {
     return r.m.bodies->add_flags(rows[0..])
 }
 
-fn (r: mut Reader)->stmt(f: Fixture, c: mut Cursor, b: []u8) checked::Stmt!WireError {
+fn (r: mut Reader)->stmt(f: ObjectView, c: mut Cursor, b: []u8) checked::Stmt!WireError {
     match try c->int(b, 1) {
         0 => {
             let local: u32 = try c->word(b)
@@ -2616,7 +2624,7 @@ fn (r: mut Reader)->operand(c: mut Cursor, b: []u8) checked::ExprId!WireError {
     return try r->expr_ref(mut c, b)
 }
 
-fn (r: mut Reader)->expr(f: Fixture, c: mut Cursor, b: []u8) checked::Expr!WireError {
+fn (r: mut Reader)->expr(f: ObjectView, c: mut Cursor, b: []u8) checked::Expr!WireError {
     let type: checked::Type = try c->ty(b)
     let kind_: checked::ExprKind = try r->expr_kind(f, mut c, b)
     if c.declared != null && try c->flag(b) {
@@ -2659,7 +2667,7 @@ fn (r: mut Reader)->expr(f: Fixture, c: mut Cursor, b: []u8) checked::Expr!WireE
     }
 }
 
-fn (r: mut Reader)->expr_kind(f: Fixture, c: mut Cursor, b: []u8) checked::ExprKind!WireError {
+fn (r: mut Reader)->expr_kind(f: ObjectView, c: mut Cursor, b: []u8) checked::ExprKind!WireError {
     let t: u64 = try c->int(b, 1)
     match t {
         0 => return checked::ExprKind.Int{ value: try c->wide128(b) }

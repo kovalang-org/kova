@@ -287,6 +287,7 @@ fn TestCache.open(
     code: image::Packet<image::Image>,
     graph: ?hosted::TestGraph,
     backend: host::IoBackend,
+    published: bool,
     io: std::Io,
 ) ?TestCache {
     // KOVA_CACHE controls compiler artifacts, not test verdicts.
@@ -327,7 +328,19 @@ fn TestCache.open(
         return null
     }
     let build: store::Key = producer.key(machine, "test:dev")
-    return TestCache.pin(own blobs, shard, build, name, code, graph, backend, runtime, limits, io)
+    return TestCache.pin(
+        own blobs,
+        shard,
+        build,
+        name,
+        code,
+        graph,
+        backend,
+        runtime,
+        limits,
+        published,
+        io,
+    )
 }
 
 fn TestCache.pin(
@@ -340,6 +353,7 @@ fn TestCache.pin(
     backend: host::IoBackend,
     runtime: String,
     limits: [7]u64,
+    published: bool,
     io: std::Io,
 ) ?TestCache {
     var uncacheable = List<bool>.new()
@@ -354,29 +368,6 @@ fn TestCache.pin(
     if file.error != null || !file.initial.regular() {
         return null
     }
-    var bytes = crypto::Sha256.new()
-    var buf = [8192]u8.filled(0)
-    var len: u64 = 0
-    for {
-        let n: usize!host::SystemError = file.read_at(len, mut buf)
-        if n.error != null {
-            return null
-        }
-        if n == 0 {
-            break
-        }
-        bytes->update(buf[..<n])
-        len += u64(n)
-    }
-    let after: host::FileStamp!host::SystemError = file.stat()
-    if (
-        len != file.initial.size()
-        || after.error != null
-        || !file.initial.same_file(after)
-        || !file.current(runtime)
-    ) {
-        return null
-    }
     var base = PassKey.new(build, "test pass", "4")
     for limit in limits {
         base->add(u64.to_little_endian(limit))
@@ -385,7 +376,32 @@ fn TestCache.pin(
         host::IoBackend.Auto => base->add("auto")
         host::IoBackend.Threads => base->add("threads")
     }
-    base->add(bytes.digest())
+    // The build key already includes the published runtime generation.
+    // Live kits can replace the shared library independently of that ID.
+    if !published {
+        var bytes = crypto::Sha256.new()
+        var buf = [8192]u8.filled(0)
+        var len: u64 = 0
+        for {
+            let n: usize!host::SystemError = file.read_at(len, mut buf)
+            if n.error != null {
+                return null
+            }
+            if n == 0 {
+                break
+            }
+            bytes->update(buf[..<n])
+            len += u64(n)
+        }
+        if len != file.initial.size() {
+            return null
+        }
+        base->add(bytes.digest())
+    }
+    let after: host::FileStamp!host::SystemError = file.stat()
+    if after.error != null || !file.initial.same_file(after) || !file.current(runtime) {
+        return null
+    }
     let passes = Passes.open(blobs, build, name, shard, io)
     return TestCache{
         blobs: own blobs,

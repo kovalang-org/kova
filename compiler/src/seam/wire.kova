@@ -32,7 +32,6 @@ fn word(bytes: []u8, at: usize) u32!WireError {
 // A whole fixture held in memory. Sections are read in their stored order.
 pub struct Fixture {
     bytes: String,
-    offsets: List<u32> = List<u32>.new(),
     objects: [2]usize = [0, 0],
     sections: List<[2]usize> = List<[2]usize>.new(),
     magic_len: usize = 0,
@@ -51,9 +50,6 @@ pub fn Fixture.open(bytes: own String, magic: String) Fixture!WireError {
     at += 4
     if directory % 4 != 0 || all.len() - at < directory {
         return WireError.BadFixture
-    }
-    for i in 0..<(directory / 4) {
-        f.offsets->push(try word(all, at + 4 * i))
     }
     at += directory
     let size = usize(try word(all, at))
@@ -75,11 +71,22 @@ pub fn Fixture.open(bytes: own String, magic: String) Fixture!WireError {
     return f
 }
 
-// The objects of the installed std prefix, its `objects` section, each named
-// by its offset in the section (`object_at`).
-pub fn Fixture.of_objects(objects: own String) Fixture {
-    let n: usize = objects.len()
-    return Fixture{ bytes: own objects, objects: [0, n], .. }
+// A fixture has a directory of offsets. Prefix rows instead name objects
+// by offset directly. Both borrow the object region from its sole owner.
+struct ObjectView {
+    directory: String,
+    region: String,
+}
+
+fn (f: Fixture).object_view() ObjectView in f {
+    return ObjectView{
+        directory: f.bytes[(f.magic_len + 4)..<(f.objects[0] - 4)],
+        region: f.bytes[f.objects[0]..<f.objects[1]],
+    }
+}
+
+fn prefix_objects(bytes: []u8) ObjectView in bytes {
+    return ObjectView{ directory: "", region: String.over(bytes) }
 }
 
 pub fn (f: Fixture).section_count() usize {
@@ -138,20 +145,28 @@ pub fn (f: Fixture).rows(s: usize) usize!WireError {
 }
 
 pub fn (f: Fixture).object_count() usize {
-    return f.offsets.len()
+    return (f.objects[0] - f.magic_len - 8) / 4
 }
 
 // Object `i`'s fields, or null when its check does not name `key`.
 pub fn (f: Fixture).object(i: usize, key: u64) ?[]u8!WireError in f {
-    if i >= f.offsets.len() {
+    return try f.object_view().object(i, key)
+}
+
+fn (f: ObjectView).offset(i: usize) usize!WireError {
+    if i >= f.directory.len() / 4 {
         return WireError.BadFixture
     }
-    return try f.object_at(usize(f.offsets[i]), key)
+    return usize(u32.from_little_endian(f.directory.bytes()[(4 * i)..<(4 * i + 4)]))
+}
+
+fn (f: ObjectView).object(i: usize, key: u64) ?[]u8!WireError in f {
+    return try f.object_at(try f.offset(i), key)
 }
 
 // The fields of the object at `offset` in the object region, or null when
 // its check does not name `key`.
-pub fn (f: Fixture).object_at(offset: usize, key: u64) ?[]u8!WireError in f {
+fn (f: ObjectView).object_at(offset: usize, key: u64) ?[]u8!WireError in f {
     let stored: []u8 = try f.stored_object_at(offset)
     let body: []u8 = stored[12..]
     if read(stored, 4, 8) != image::wyhash(key ^ u64(offset), body) {
@@ -162,14 +177,12 @@ pub fn (f: Fixture).object_at(offset: usize, key: u64) ?[]u8!WireError in f {
 
 // Object `i` as stored: its size, its check and its fields.
 pub fn (f: Fixture).stored_object(i: usize) []u8!WireError in f {
-    if i >= f.offsets.len() {
-        return WireError.BadFixture
-    }
-    return try f.stored_object_at(usize(f.offsets[i]))
+    let view: ObjectView = f.object_view()
+    return try view.stored_object_at(try view.offset(i))
 }
 
-fn (f: Fixture).stored_object_at(offset: usize) []u8!WireError in f {
-    let region: []u8 = f.bytes.bytes()[f.objects[0]..<f.objects[1]]
+fn (f: ObjectView).stored_object_at(offset: usize) []u8!WireError in f {
+    let region: []u8 = f.region
     if offset > region.len() {
         return WireError.BadFixture
     }

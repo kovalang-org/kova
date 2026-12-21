@@ -171,10 +171,6 @@ struct RuntimeBinding {
 fn (started: Started).runtime_binding(fresh: bool, io: std::Io) ?RuntimeBinding {
     let cache: bool = !fresh && env::get("KOVA_CACHE", io) != "0"
     if started.sealed != null {
-        let current: bool!std::IoError = started.sealed.files.current(started.sealed.bin, io)
-        if current.error != null || !current {
-            return null
-        }
         return RuntimeBinding{
             bin: started.sealed.bin.clone(),
             compiler: started.sealed.build,
@@ -243,7 +239,13 @@ fn (p: own NativeProbe).link_native(
         builder->add("${machine.libc}")
         builder->add("${p.checked_heap}")
         face.add_to(mut builder)
-        key = runtime_key(builder, bin, inputs)
+        if sealed != null {
+            // The producer key includes the runtime generation. Neither an
+            // index hit nor a cached closure needs to open its source archives.
+            key = builder.finish()
+        } else {
+            key = runtime_key(builder, bin, inputs)
+        }
         base = builder
     } else {
         key = null
@@ -255,8 +257,7 @@ fn (p: own NativeProbe).link_native(
     } else {
         cache = null
     }
-    // Prefer an exact program closure to the whole installed index. The
-    // index remains usable even when the producer cannot be identified.
+    // An exact closure can answer before opening even the index.
     var runtime: ?link::Source = cached_runtime(cache, key, io)
     if runtime == null && binding.index {
         let loaded: ?link::Source!link::LinkError = link::load_index(
@@ -266,8 +267,7 @@ fn (p: own NativeProbe).link_native(
             p.checked_heap,
             compiler,
             face,
-            sealed != null || std_assets::content_sealed(bin, io),
-            runtime_pin(sealed, path),
+            sealed != null,
             io,
         )
         if loaded.error != null {
@@ -287,7 +287,7 @@ fn (p: own NativeProbe).link_native(
         )
     }
     var archives = List<List<u8>>.new()
-    let crt: link::Source = try load_bundle(machine, bin, sealed, inputs, mut archives, io)
+    let crt: link::Source = try load_bundle(machine, bin, inputs, mut archives, io)
     let encoded: List<u8>!link::LinkError = crt.encode_objects()
     if encoded.error != null {
         return bundle_error("InvalidObject")
@@ -296,7 +296,12 @@ fn (p: own NativeProbe).link_native(
     if data == null {
         return try link_with(machine, name, own p.emitted, own crt, own archives, mut rows, symbols)
     }
-    if cache != null && key != null && base != null && runtime_key(base, bin, inputs) == key {
+    if (
+        cache != null
+        && key != null
+        && base != null
+        && (sealed != null || runtime_key(base, bin, inputs) == key)
+    ) {
         if !cache.put(key, data, null, io) {}
     }
     let bound: link::Source!link::LinkError = link::decode(own data)
@@ -320,18 +325,17 @@ fn (p: own NativeProbe).link_native(
 fn load_bundle(
     machine: link::Machine,
     bin: String,
-    sealed: ?SealedRuntime,
     inputs: []String,
     archives: mut List<List<u8>>,
     io: std::Io,
 ) link::Source!NativeLinkFault {
     if machine.target.os == target::Os.Macos {
         for path in inputs {
-            archives->push(try bundle_bytes(bin, sealed, path, io))
+            archives->push(try bundle_bytes(bin, path, io))
         }
         return link::Source.of(image::Packet<image::Image>.new(image::Image.new()))
     }
-    let first: List<u8> = try bundle_bytes(bin, sealed, inputs[0], io)
+    let first: List<u8> = try bundle_bytes(bin, inputs[0], io)
     let n: usize = first.len()
     var packet: image::Packet<image::Image>!image::WireError = image::Packet<image::Image>.over(
         image::Image.new(),
@@ -351,7 +355,7 @@ fn load_bundle(
         return bundle_error("InvalidObject")
     }
     for path in inputs[1..] {
-        archives->push(try bundle_bytes(bin, sealed, path, io))
+        archives->push(try bundle_bytes(bin, path, io))
     }
     return startup.source(id).clone()
 }
@@ -362,27 +366,8 @@ fn bundle_error(reason: String) NativeLinkFault {
     }
 }
 
-// A missing row in a sealed runtime cannot authorize any file bytes.
-fn runtime_pin(sealed: ?SealedRuntime, path: String) ?String {
-    if sealed == null {
-        return null
-    }
-    for line in sealed.pins.split("\n") {
-        let entry: ?std::Cut = line.cut(" ")
-        if entry != null && "kova-runtime/${entry.after}" == path {
-            return entry.before.clone()
-        }
-    }
-    return ""
-}
-
 // zig: native/static_link.zig:Bundle.bytes
-fn bundle_bytes(
-    bin: String,
-    sealed: ?SealedRuntime,
-    path: String,
-    io: std::Io,
-) List<u8>!NativeLinkFault {
+fn bundle_bytes(bin: String, path: String, io: std::Io) List<u8>!NativeLinkFault {
     var file: fs::FileReader!std::IoError = fs::FileReader.open("${bin}/${path}", io)
     if file.error != null {
         if file.error == std::IoError.NotFound {
@@ -396,10 +381,6 @@ fn bundle_bytes(
     }
     if data.error != null {
         return bundle_error(host::Cause.of(data.error).name())
-    }
-    let expected: ?String = runtime_pin(sealed, path)
-    if expected != null && expected != std_assets::content_pin(data) {
-        return bundle_error("InvalidObject")
     }
     return List<u8>.from(data)
 }
