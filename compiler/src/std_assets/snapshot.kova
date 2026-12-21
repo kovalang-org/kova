@@ -8,6 +8,7 @@ import std::env
 import std::fs
 import std::hex
 import std::stderr
+import kova_selfhost::host
 import kova_selfhost::store
 
 // Only an explicit source tree requests live mode. A missing seal is a
@@ -28,10 +29,22 @@ pub fn source_dir(io: std::Io) ?String {
     return "${assets}/snapshot/lib/std"
 }
 
+// The streaming implementation dispatches to hardware SHA-256 when available.
+pub fn content_pin(bytes: []u8) String {
+    var hash = crypto::Sha256.new()
+    for chunk in bytes.chunks(64 * 1024) {
+        hash->update(chunk)
+    }
+    return "sha256:${hex::encode(hash.digest())}"
+}
+
 // Development pins are local to the installation. Release pins survive
 // extraction. Neither belongs in cache keys: identical installs share products.
 fn file_pin(file: String, content: bool, io: std::Io) String!std::IoError {
-    var opened = try fs::FileReader.open(file, io)
+    return try reader_pin(try fs::FileReader.open(file, io), content, io)
+}
+
+fn reader_pin(opened: own fs::FileReader, content: bool, io: std::Io) String!std::IoError {
     if content {
         var hash = crypto::Sha256.new()
         var buf = List<u8>.filled(64 * 1024, 0)
@@ -63,25 +76,97 @@ fn read_seal(dir: String, io: std::Io) String!std::IoError {
     return try seal->read_all(4096, io)
 }
 
-pub fn validate_snapshot(io: std::Io) bool!std::IoError {
+// Recheck the names at the link boundary, even for cached links. Metadata
+// detects replacement; only retained bytes or content pins authorize use.
+struct Observation {
+    file: String,
+    stamp: fs::FileSnapshot,
+}
+
+pub struct SealFiles {
+    pins: List<String> = List<String>.new(),
+    files: List<Observation> = List<Observation>.new(),
+}
+
+fn (s: mut SealFiles)->open(file: own String, io: std::Io) fs::FileReader!std::IoError {
+    let reader = try fs::FileReader.open(file, io)
+    s.files->push(Observation{ file: own file, stamp: try reader.snapshot(io) })
+    return reader
+}
+
+pub fn (s: SealFiles).current(bin: String, io: std::Io) bool!std::IoError {
+    return try read_seal("${bin}/kova-runtime", io) == s.pins.join(",") && (try s.unchanged(io))
+}
+
+fn (s: SealFiles).unchanged(io: std::Io) bool!std::IoError {
+    for i, item in s.files {
+        let now: ?host::FileStamp = host::local_stamp(item.file)
+        if now != null && now.matches(item.stamp) {
+            continue
+        }
+        // Unreliable change times, or a replacement: require the same bytes.
+        if try file_pin(item.file, true, io) != s.pins[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// A content seal reads these files anyway. Move those bytes into the
+// ordinary readers; never lend them a mapping of a mutable file.
+pub struct Images {
+    pub prefix: ?String = null,
+    pub written: ?String = null,
+    pub hosted: ?String = null,
+}
+
+// Keep the exact inventory and runtime list covered by a content seal.
+// Local file identities alone cannot stand in for immutable bytes.
+pub struct Snapshot {
+    pub files: SealFiles = SealFiles{ .. },
+    pub images: Images = Images{ .. },
+    pub dir: String,
+    record: ?String = null,
+    pub runtime: ?String = null,
+}
+
+pub fn (s: Snapshot).inventory(io: std::Io) Inventory!std::IoError {
+    if s.record != null {
+        return try decode_inventory(s.record)
+    }
+    return try inventory(s.dir, io)
+}
+
+pub fn (s: Snapshot).verify_binaries(io: std::Io) !std::IoError {
+    if s.runtime != null {
+        return try Inputs.Binaries.verify_list(s.dir, s.runtime, io)
+    }
+    try Inputs.Binaries.verify(io)
+}
+
+pub fn open_snapshot(command: String, io: std::Io) ?Snapshot!std::IoError {
     let dir: ?String = installed_dir(io)
     if dir == null {
-        return false
+        return null
     }
     let given: ?String = env::get("KOVA_SELFHOST_STD_SNAPSHOT", io)
     let prefix: ?String = env::get("KOVA_SELFHOST_STD_PREFIX", io)
     if (given != null || prefix != null) && prefix != "${dir}/${PREFIX_IMAGE}" {
-        return false
+        return null
     }
     let bin: ?String = env::get("KOVA_SELFHOST_RUNTIME_BIN", io)
     if bin != null && "${bin}/kova-runtime" != dir {
-        return false
+        return null
     }
     let pin: String = try read_seal(dir, io)
     if given != null && given != pin {
-        return false
+        return null
     }
     let content: bool = pin.starts_with("sha256:")
+    // Choosing what to retain never changes which files are checked.
+    let run: bool = command == "test" || command == "run"
+    let build: bool = run || command == "build"
+    var snapshot = Snapshot{ dir: dir.clone(), .. }
     var pins = List<String>.new()
     for name in [
         "snapshot/inventory",
@@ -93,14 +178,54 @@ pub fn validate_snapshot(io: std::Io) bool!std::IoError {
         "std-written.pack",
         "std-hosted.pack",
     ] {
-        pins->push(try file_pin("${dir}/${name}", content, io))
+        let record: bool = name == "snapshot/inventory" || name == "snapshot/runtime"
+        let retain: bool = (
+            (name == PREFIX_IMAGE && (build || command == "check"))
+            || (build && name == "std-written.pack")
+            || (run && name == "std-hosted.pack")
+        )
+        if !content {
+            pins->push(try file_pin("${dir}/${name}", false, io))
+            continue
+        }
+        var file: fs::FileReader = try snapshot.files->open("${dir}/${name}", io)
+        if record || retain {
+            let limit: usize
+            if record {
+                limit = 4 << 20
+            } else {
+                limit = MAX_ASSET
+            }
+            let bytes: String = try file->read_all(limit, io)
+            pins->push(content_pin(bytes))
+            if name == "snapshot/inventory" {
+                snapshot.record = own bytes
+            } else if name == "snapshot/runtime" {
+                snapshot.runtime = own bytes
+            } else if name == PREFIX_IMAGE {
+                snapshot.images.prefix = own bytes
+            } else if name == "std-written.pack" {
+                snapshot.images.written = own bytes
+            } else {
+                snapshot.images.hosted = own bytes
+            }
+        } else {
+            pins->push(try reader_pin(own file, true, io))
+        }
     }
     if content {
         for name in ["snapshot/manifest", "snapshot/driver", "commit"] {
-            pins->push(try file_pin("${dir}/${name}", true, io))
+            let file: fs::FileReader = try snapshot.files->open("${dir}/${name}", io)
+            pins->push(try reader_pin(own file, true, io))
         }
     }
-    return pins.join(",") == pin
+    if pins.join(",") != pin {
+        return null
+    }
+    if content {
+        snapshot.files.pins = own pins
+    }
+    return snapshot
 }
 
 // Check only the named inputs of the consumer. In particular, opening an
@@ -159,6 +284,10 @@ pub fn (inputs: Inputs).verify(io: std::Io) !std::IoError {
     }
     var file = try fs::FileReader.open(list, io)
     let pins: String = try file->read_all(4 << 20, io)
+    try inputs.verify_list(root, pins, io)
+}
+
+fn (inputs: Inputs).verify_list(root: String, pins: String, io: std::Io) !std::IoError {
     if pins.len() == 0 {
         return
     }
@@ -197,6 +326,10 @@ pub struct Inventory {
 pub fn inventory(dir: String, io: std::Io) Inventory!std::IoError {
     var input = try fs::FileReader.open("${dir}/snapshot/inventory", io)
     let data: String = try input->read_all(4 << 20, io)
+    return try decode_inventory(data)
+}
+
+fn decode_inventory(data: String) Inventory!std::IoError {
     if data.len() <= 168 || !data.starts_with("KOVASTD1") {
         return std::IoError.Other
     }

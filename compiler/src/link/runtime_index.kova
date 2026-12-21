@@ -17,6 +17,7 @@ import std
 import std::fs
 import kova_selfhost::host
 import kova_selfhost::image
+import kova_selfhost::std_assets
 import kova_selfhost::store
 import kova_selfhost::target
 
@@ -86,20 +87,30 @@ pub fn load_index(
     compiler: [32]u8,
     face: Interface,
     content_sealed: bool,
+    expected: ?String,
     io: std::Io,
-) ?Source {
+) ?Source!LinkError {
     let opened: fs::FileReader!std::IoError = fs::FileReader.open("${bin}/${path}", io)
     if opened.error != null {
         return null
     }
-    var file: fs::FileReader = own opened
+    let file: fs::FileReader = own opened
     let stamp: fs::FileSnapshot!std::IoError = file.snapshot(io)
     if stamp.error != null || stamp.size == 0 || stamp.size > u64(0xffff_ffff) {
         return null
     }
-    let read: String!std::IoError = file->read_all(usize(stamp.size), io)
-    if read.error != null {
+    // Read straight into the packet's pool. The decoder borrows only this
+    // private snapshot, never storage that a later truncate could invalidate.
+    var read = List<u8>.filled(usize(stamp.size), 0)
+    if file.read_exact_at(0, mut read, io).error != null {
         return null
+    }
+    let after: fs::FileSnapshot!std::IoError = file.snapshot(io)
+    if after.error != null || after.size != stamp.size {
+        return null
+    }
+    if expected != null && expected != std_assets::content_pin(read) {
+        return LinkError.InvalidObject
     }
     var stamps = List<IndexInput>.new()
     for installed in inputs {
@@ -119,13 +130,7 @@ pub fn load_index(
             },
         )
     }
-    let selected: ?Source!LinkError = select_index(
-        List<u8>.from(read),
-        stamps,
-        checked,
-        compiler,
-        face,
-    )
+    let selected: ?Source!LinkError = select_index(own read, stamps, checked, compiler, face)
     if selected.error != null {
         return null
     }

@@ -9,6 +9,7 @@ import std
 import std::ascii
 import std::env
 import std::fs
+import std::path
 import std::stderr
 import std::stdout
 import kova_selfhost::core
@@ -121,6 +122,7 @@ pub struct Started {
     pub launch: ?host::LaunchState,
     pub program_env: List<String>,
     force_threaded: bool = false,
+    sealed: ?SealedRuntime = null,
 }
 
 // Sets the process up for a command: its malloc thresholds pinned, its open-file limit as it
@@ -154,11 +156,11 @@ pub fn driver_main(args: []String, force_threaded: bool, io: std::Io) u8 {
     if limits.error == null && limits[0] < (8 << 20) {
         let status: u8
         taskgroup (io) {
-            status = spawn run_cli(args, started, io)
+            status = spawn run_cli(args, own started, io)
         }
         return status
     }
-    return run_cli(args, started, io)
+    return run_cli(args, own started, io)
 }
 
 // zig: main.zig:isCheckBatch
@@ -166,18 +168,41 @@ fn is_check_batch(args: []String) bool {
     return args.len() >= 3 && args[1] == "check" && args[2] == "--internal-check-batch"
 }
 
-fn valid_install(force_threaded: bool, io: std::Io) bool!std::IoError {
+struct SealedRuntime {
+    bin: String,
+    build: store::Key,
+    library: store::Key,
+    pins: String,
+    files: std_assets::SealFiles,
+}
+
+fn (started: mut Started)->valid_install(
+    command: String,
+    images: mut std_assets::Images,
+    io: std::Io,
+) bool!std::IoError {
     if !std_assets::uses_snapshot(io) {
         return true
     }
-    let dir: ?String = std_assets::installed_dir(io)
-    if dir == null || !(try std_assets::validate_snapshot(io)) {
+    let snapshot: ?std_assets::Snapshot = try std_assets::open_snapshot(command, io)
+    if snapshot == null {
         return false
     }
-    try std_assets::Inputs.Binaries.verify(io)
-    let inventory: std_assets::Inventory = try std_assets::inventory(dir, io)
+    let dir: String = snapshot.dir
+    try snapshot.verify_binaries(io)
+    let inventory: std_assets::Inventory = try snapshot.inventory(io)
     if inventory.build != bootstrap_runtime_digest(io) {
         return false
+    }
+    images.* = own snapshot.images
+    if snapshot.runtime != null {
+        started.sealed = SealedRuntime{
+            bin: path::dirname(dir).clone(),
+            build: inventory.build,
+            library: inventory.digest,
+            pins: own snapshot.runtime,
+            files: own snapshot.files,
+        }
     }
     // Only a bare bootstrap compiler may use an external kit. A launcher
     // pin must not hide a broken sibling or select a different install.
@@ -194,7 +219,7 @@ fn valid_install(force_threaded: bool, io: std::Io) bool!std::IoError {
         }
     }
     let compiler: ?CompilerIdentity = running_compiler(host::self_path(), null)
-    let pair: String = try installed_pair(dir, force_threaded, io)
+    let pair: String = try installed_pair(dir, started.force_threaded, io)
     return (
         compiler != null
         && pair.bytes()[..<32] == compiler.digest
@@ -203,8 +228,9 @@ fn valid_install(force_threaded: bool, io: std::Io) bool!std::IoError {
 }
 
 // zig: main.zig:runCli
-pub fn run_cli(args: []String, started: Started, io: std::Io) u8 {
-    let valid: bool!std::IoError = valid_install(started.force_threaded, io)
+pub fn run_cli(args: []String, started: own Started, io: std::Io) u8 {
+    var images = std_assets::Images{ .. }
+    let valid: bool!std::IoError = started->valid_install(args.get(1) ?? "", mut images, io)
     if valid.error != null || !valid {
         stderr::print(
             "error: damaged or mixed standard library installation or runtime; reinstall Kova\n",
@@ -213,7 +239,7 @@ pub fn run_cli(args: []String, started: Started, io: std::Io) u8 {
         return 1
     }
     var hashes = seam::FragmentHashes.begin(is_check_batch(args), io)
-    let status: u8 = run_command(args, started, mut hashes, io)
+    let status: u8 = run_command(args, started, own images, mut hashes, io)
     // A refusal is not evidence of zero reads.
     if status == UNPORTED && hashes.audit.required() {
         return status
@@ -222,7 +248,13 @@ pub fn run_cli(args: []String, started: Started, io: std::Io) u8 {
 }
 
 // zig: main.zig:run
-fn run_command(args: []String, started: Started, hashes: mut seam::FragmentHashes, io: std::Io) u8 {
+fn run_command(
+    args: []String,
+    started: Started,
+    images: own std_assets::Images,
+    hashes: mut seam::FragmentHashes,
+    io: std::Io,
+) u8 {
     if args.len() < 2 {
         return show_usage("", 2, io)
     }
@@ -283,18 +315,18 @@ fn run_command(args: []String, started: Started, hashes: mut seam::FragmentHashe
             stderr::print("error: `--internal-check-batch` needs at least one target\n", io)
             return 2
         }
-        return check_batch(words[1..], io)
+        return check_batch(words[1..], own images, io)
     }
     // These commands parse at their inventory and build boundaries.
     if command == "check" {
-        return check_command(words, mut hashes, io)
+        return check_command(words, own images.prefix, mut hashes, io)
     }
     if !llvm {
         if command == "test" {
-            return test_command(args[0], words, started, mut hashes, io)
+            return test_command(args[0], words, started, own images, mut hashes, io)
         }
         if command == "build" || command == "run" {
-            return build_command(command, words, started, mut hashes, io)
+            return build_command(command, words, started, own images, mut hashes, io)
         }
     }
     let line: CommandLine = parse_command_line(command, words, io)
