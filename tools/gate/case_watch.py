@@ -149,6 +149,13 @@ def read_result(path):
     return data
 
 
+def report_failure(case, exc):
+    # Watchdogs share stderr. print() writes the newline separately, so a
+    # concurrent timeout can append its FAIL header to the active action.
+    sys.stderr.write(f'FAIL {case.name}: {exc}\n')
+    sys.stderr.flush()
+
+
 def guarded(jobs, cases, run):
     """Emit whole results in input order, not completion order. Linux forks from a single thread."""
     if sys.platform == 'darwin':
@@ -182,7 +189,7 @@ def guarded(jobs, cases, run):
                     path.write_text(json.dumps(data))
                     os._exit(0)
                 except (OSError, RuntimeError) as exc:
-                    print(f'FAIL {case.name}: {exc}', file=sys.stderr, flush=True)
+                    report_failure(case, exc)
                     os._exit(1)
                 except BaseException:
                     traceback.print_exc()
@@ -200,7 +207,7 @@ def guarded(jobs, cases, run):
                     try:
                         ready[slot] = read_result(path)
                     except (OSError, ValueError) as exc:
-                        print(f'FAIL {cases[slot].name}: {exc}', file=sys.stderr, flush=True)
+                        report_failure(cases[slot], exc)
                         ready[slot] = None
                 while sent in ready:
                     yield cases[sent], ready.pop(sent)
