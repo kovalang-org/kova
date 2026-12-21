@@ -6,14 +6,22 @@ import kova_selfhost::store
 // set into singleton closures so even distinct bodies share the expensive
 // part of the walk. Only reachability is shared, never construction proofs.
 struct ReadClosures {
+    // Only immutable, declared function slots survive all phases unchanged.
+    // Cache their larger walks within a fixed budget. Every invocation still
+    // owns its mask and constructs its own dynamic proofs.
+    for_image: bool = false,
+    declared: Map<u32, List<u64>> = Map<u32, List<u64>>.new(),
+    retained: usize = 0,
     common: List<u64> = List<u64>.new(),
     spare: List<List<u64>> = List<List<u64>>.new(),
-    pending: List<u32> = List<u32>.new(),
+    pending: List<ReadCut> = List<ReadCut>.new(),
+    edges: List<u32> = List<u32>.new(),
     cuts: List<ReadCut> = List<ReadCut>.new(),
     words: List<ReadWord> = List<ReadWord>.new(),
 }
 
 struct ReadCut {
+    words: bool = false,
     start: usize,
     end: usize,
 }
@@ -70,8 +78,10 @@ fn (memo: mut ReadClosures)->reach(body: mut ReadSet, v: u32) {
         return
     }
     let cut: ReadCut = memo.cuts[usize(v)]
-    if cut.start == cut.end {
-        memo.pending->push(v)
+    if !cut.words {
+        if cut.start != cut.end {
+            memo.pending->push(cut)
+        }
         return
     }
     for word in memo.words[cut.start..<cut.end] {
@@ -79,25 +89,65 @@ fn (memo: mut ReadClosures)->reach(body: mut ReadSet, v: u32) {
     }
 }
 
-fn (memo: mut ReadClosures)->walk(body: mut ReadSet, roots: []u32, graph: FingerprintGraph) {
+fn (memo: mut ReadClosures)->walk(body: mut ReadSet, roots: []u32) {
     for i in 0..<body.reached.len() {
         body.reached[i] = 0
     }
     for root in roots {
         memo->reach(mut body, root)
-        for let v = memo.pending->pop() {
-            for dep in graph.deps(v) {
+        for let cut = memo.pending->pop() {
+            for i in cut.start..<cut.end {
+                let dep: u32 = memo.edges[i]
                 memo->reach(mut body, dep)
             }
         }
     }
 }
 
+// Retain at most 16 MiB of masks, and at most eight times the size of
+// each probe's existing root list. Small scopes just reuse the graph cuts.
+fn (memo: mut ReadClosures)->expand_subject(
+    body: mut ReadSet,
+    roots: []u32,
+    graph: FingerprintGraph,
+    declared: bool,
+    slot: u32,
+) {
+    if !memo.for_image || !declared || roots.len() < (body.reached.len() + 3) / 4 {
+        memo->expand(mut body, roots, graph)
+        return
+    }
+    let saved: ?List<u64> = memo.declared.get(slot)
+    if saved != null {
+        body.reached[0..] = saved[0..]
+        body.expanded = true
+        return
+    }
+    memo->expand(mut body, roots, graph)
+    if memo.retained + body.reached.len() <= 16 * 1024 * 1024 / 8 {
+        memo.declared->put(slot, body.reached.clone())
+        memo.retained += body.reached.len()
+    }
+}
+
 fn (memo: mut ReadClosures)->expand(body: mut ReadSet, roots: []u32, graph: FingerprintGraph) {
     if memo.cuts.len() == 0 {
         let n: usize = graph.fp.len()
-        memo.cuts = List<ReadCut>.filled(n, ReadCut{ start: 0, end: 0 })
-        memo.pending->reserve(n)
+        // Keep the Merkle graph (including repetitions and order) intact.
+        // Membership needs each edge only once, and terminal vertices never
+        // need a work item. Compile that view once for all phases.
+        var seen = List<usize>.filled(n, usize.MAX)
+        memo.cuts->reserve(n)
+        for i in 0..<n {
+            let start: usize = memo.edges.len()
+            for v in graph.deps(u32(i)) {
+                if seen[usize(v)] != i {
+                    seen[usize(v)] = i
+                    memo.edges->push(v)
+                }
+            }
+            memo.cuts->push(ReadCut{ start: start, end: memo.edges.len(), .. })
+        }
         // Budget sparse words, not whole masks. One word per vertex buys
         // many medium-fanout cuts on sparse graphs, but still only about
         // 64 full masks on a dense graph. Bound preprocessing separately.
@@ -110,40 +160,49 @@ fn (memo: mut ReadClosures)->expand(body: mut ReadSet, roots: []u32, graph: Fing
                 continue
             }
             remaining -= 1
-            memo->walk(mut body, [u32(i)], graph)
+            memo->walk(mut body, [u32(i)])
             let start: usize = memo.words.len()
             for at, bits in body.reached {
                 if bits != 0 {
                     memo.words->push(ReadWord{ index: at, bits: bits })
                 }
             }
-            memo.cuts[i] = ReadCut{ start: start, end: memo.words.len() }
+            memo.cuts[i] = ReadCut{ words: true, start: start, end: memo.words.len() }
         }
     }
     // Common vertices are covered, but only a path from a root permits
     // reading their dependencies. Union them after the walk, never before.
-    memo->walk(mut body, roots, graph)
+    memo->walk(mut body, roots)
     for i, bits in memo.common {
         body.reached[i] |= bits
     }
     body.expanded = true
 }
 
-// zig: result_hashes.zig:eagerSet
-pub fn eager_set(common: Set<u32>, roots: []u32, graph: FingerprintGraph) Set<u32> {
-    var covered = Set<u32>.new()
+// Shadow the entire permission view, including reads used recursively in
+// construction proofs. Walk the original edges without cuts or lazy roots.
+// Common rows are grants, not roots; don't hash them again for every scope.
+fn (memo: ReadClosures).reference(roots: []u32, graph: FingerprintGraph) ReadSet {
+    var result = ReadSet{ reached: List<u64>.filled(memo.common.len(), 0), .. }
     var pending: List<u32> = roots.clone()
     for let v = pending->pop() {
-        if covered.contains(v) {
-            continue
+        if result->mark(v) {
+            pending->append(graph.deps(v))
         }
-        covered->add(v)
-        pending->append(graph.deps(v))
     }
-    for v in common.items() {
-        covered->add(v)
+    for i, bits in memo.common {
+        result.reached[i] |= bits
     }
-    return covered
+    return result
+}
+
+fn (body: ReadSet).check_against(reference: ReadSet) {
+    for i, bits in body.reached {
+        let expected: u64 = reference.reached[i]
+        if (bits & expected) != bits || (body.expanded && bits != expected) {
+            panic("declaration permissions disagree with eager closure")
+        }
+    }
 }
 
 pub fn (keys: mut FingerprintKeys)->initialize_common(

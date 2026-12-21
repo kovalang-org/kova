@@ -34,6 +34,7 @@ pub struct DeclarationAudit {
     summary_root: ?store::Key = null,
     fragment_root: ?store::Key = null,
     verify_summaries: bool = false,
+    guarded: bool = false,
     planned: Set<u32> = Set<u32>.new(),
     lowered: Set<u32> = Set<u32>.new(),
     keys: FingerprintKeys,
@@ -50,12 +51,14 @@ pub struct DeclarationAudit {
 struct ReadScope {
     phase: String,
     body: ReadSet,
+    guarded: bool = false,
     n_types: usize,
     n_sigs: usize,
+    n_consts: usize,
     test_: bool,
     slot: u32,
     proofs: [3]Set<usize> = [Set<usize>.new(), Set<usize>.new(), Set<usize>.new()],
-    eager: ?Set<u32> = null,
+    eager: ?ReadSet = null,
     diagnoses: List<u64> = List<u64>.new(),
     diagnostic_probe: ?store::Key = null,
     decisions: List<String> = List<String>.new(),
@@ -126,6 +129,21 @@ fn (keys: mut FingerprintKeys)->subject_probe(test_: bool, slot: u32) mut BodyPr
     return keys->body(slot)
 }
 
+// Written bodies and the validation walk use the same frozen declaration
+// table. Instance probes add their ordered argument roots to the template's
+// run. Function, substitution and construction reads remain observable.
+fn (a: mut DeclarationAudit)->watch_body(test_: bool, slot: u32) {
+    a->watch_reads(test_, slot, "check")
+    a->guard_table()
+}
+
+fn (a: mut DeclarationAudit)->guard_table() {
+    if a.guarded && a.current != null && !a.keys.lazy && a.keys.recipe == null {
+        let probe: BodyProbe = a.keys->subject_probe(a.current.test_, a.current.slot)
+        a.current.guarded = probe.publishable && !probe.pending
+    }
+}
+
 // All pending roots and common rows have been resolved while the package
 // still has its declaration scopes. The body job lends only its own root set.
 // zig: result_hashes.zig:watchReads
@@ -168,9 +186,10 @@ fn (a: mut DeclarationAudit)->watch_reads(test_: bool, slot: u32, phase: String)
         roots = probe.roots
     }
     let body: ReadSet = a.closures->from_roots(roots, a.keys.graph, a.keys.common)
-    let eager: ?Set<u32>
-    if a.diagnostic_dump {
-        eager = eager_set(a.keys.common, roots, a.keys.graph)
+    let eager: ?ReadSet
+    if !a.guarded {
+        eager = a.closures.reference(roots, a.keys.graph)
+        body.check_against(eager)
     } else {
         eager = null
     }
@@ -179,6 +198,7 @@ fn (a: mut DeclarationAudit)->watch_reads(test_: bool, slot: u32, phase: String)
         body: own body,
         n_types: usize(a.keys.graph.types.end),
         n_sigs: usize(a.keys.graph.signatures.end - a.keys.graph.types.end),
+        n_consts: usize(a.keys.graph.constants.end - a.keys.graph.signatures.end),
         test_: test_,
         slot: slot,
         eager: own eager,
@@ -199,12 +219,9 @@ fn (c: mut Engine)->engine_reads_record(
     c.input.audit.current.count += count
     let v: ?u32 = c.input.audit.current.read_vertex(kind, idx)
     if v != null && c.input.audit.current.body.contains(v) {
-        if c.input.audit.current.eager != null && !c.input.audit.current.eager.contains(v) {
-            panic("direct read absent from eager closure")
-        }
         return
     }
-    if c.input.audit.current.eager != null || !c.input.audit.current.proved(kind, idx) {
+    if !c.input.audit.current.proved(kind, idx) {
         c.read_scope = null
         let result: !BodyError = c->fallback(kind, idx, count)
         c.read_scope = current
@@ -235,13 +252,16 @@ fn (r: ReadScope).read_vertex(kind: EngineReadKind, idx: usize) ?u32 {
                 return u32(idx)
             }
         }
-        EngineReadKind.Function => {
+        EngineReadKind.Function, EngineReadKind.Sig => {
             if idx < r.n_sigs {
                 return u32(r.n_types + idx)
             }
         }
-        EngineReadKind.Sig => return u32(r.n_types + idx)
-        EngineReadKind.Constant => return u32(r.n_types + r.n_sigs + idx)
+        EngineReadKind.Constant => {
+            if idx < r.n_consts {
+                return u32(r.n_types + r.n_sigs + idx)
+            }
+        }
     }
     return null
 }
@@ -251,8 +271,7 @@ fn (c: mut Engine)->fallback(kind: EngineReadKind, idx: usize, count: u64) !Body
     if c.input.audit == null || c.input.audit.current == null {
         panic("missing declaration read scope")
     }
-    let r: ReadScope = c.input.audit.current
-    if idx != usize.MAX && ((r.eager != null && r.proved(kind, idx)) || try c->accepts(kind, idx)) {
+    if idx != usize.MAX && try c->accepts(kind, idx) {
         return
     }
     if c.input.audit == null || c.input.audit.current == null {
@@ -289,7 +308,22 @@ fn (c: mut Engine)->accepts(kind: EngineReadKind, idx: usize) bool!BodyError {
         return false
     }
     let probe: BodyProbe = c.input.audit.keys->subject_probe(r.test_, r.slot)
-    c.input.audit.closures->expand(mut r.body, probe.roots, c.input.audit.keys.graph)
+    // Only the declared prefix has the same roots after image instances
+    // are rebound. Do not use a saved closure until expansion is required:
+    // a direct miss must still try its construction first.
+    let graph: FingerprintGraph = c.input.audit.keys.graph
+    let retain: bool = (
+        !r.test_
+        && !probe.pending
+        && !c.input.audit.keys.lazy
+        && c.input.audit.keys.recipe == null
+        && r.slot >= graph.signatures.start - graph.types.end
+        && r.slot < graph.signatures.end - graph.types.end
+    )
+    c.input.audit.closures->expand_subject(mut r.body, probe.roots, graph, retain, r.slot)
+    if r.eager != null {
+        r.body.check_against(r.eager)
+    }
     let v: ?u32 = r.read_vertex(kind, idx)
     return (v != null && r.body.contains(v)) || try c->constructed(kind, idx)
 }
@@ -527,6 +561,11 @@ fn (a: mut DeclarationAudit)->end_scope(changed: bool) {
     if a.current.missed != 0 {
         a.current->note_containment("outside")
         a->reject()
+    } else if a.current.guarded && a.current.count == 0 && !a.current.diagnosed_body {
+        // No exceptional read or receipt. The publication decision is final.
+        a.closures.spare->push(mem::replace(mut a.current.body.reached, List<u64>.new()))
+        a.current = own previous
+        return
     } else {
         a.current->note_containment("inside")
     }
@@ -570,6 +609,13 @@ fn (c: mut Engine)->watch_phase(test_: bool, slot: u32, phase: String) {
     c.read_scope = null
     if c.input.audit.current != null {
         c.read_scope = slot
+    }
+}
+
+fn (c: mut Engine)->watch_validation(test_: bool, slot: u32, phase: String) {
+    c->watch_phase(test_, slot, phase)
+    if c.input.audit != null {
+        c.input.audit->guard_table()
     }
 }
 

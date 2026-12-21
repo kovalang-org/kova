@@ -1,4 +1,22 @@
 import std::testing
+import kova_selfhost::checked
+
+// zig: result_hashes.zig:eagerSet
+fn eager_set(common: Set<u32>, roots: []u32, graph: FingerprintGraph) Set<u32> {
+    var covered = Set<u32>.new()
+    var pending: List<u32> = roots.clone()
+    for let v = pending->pop() {
+        if covered.contains(v) {
+            continue
+        }
+        covered->add(v)
+        pending->append(graph.deps(v))
+    }
+    for v in common.items() {
+        covered->add(v)
+    }
+    return covered
+}
 
 test "a common dependency expands only when reached from roots" {
     let common = Set<u32>.from([1, 3])
@@ -124,4 +142,160 @@ test "sealed reads use constructed roots only within the active scope" {
     let outer: ReadOutcome = c.input.audit.later[1]
     testing::expect(inner.count == 5 && inner.missed == 4 && inner.first_index == 9)
     testing::expect(outer.count == 6 && outer.missed == 3 && outer.first_index == 10)
+}
+
+test "a declaration view guards keyed slots, not scans, private rows or a suspended job" {
+    for guarded in [true, false] {
+        var keys = FingerprintKeys.init(cycle_graph(false), [32]u8.filled(1), 0)
+        keys.common->add(0)
+        keys.common->add(6)
+        keys.bodies->push(BodyProbe{ key: [32]u8.filled(2), roots: List<u32>.from([2]), .. })
+        keys.bodies->push(BodyProbe{ key: [32]u8.filled(3), .. })
+        var input = BodyInput.new(TypeStore.new(null))
+        input->install_audit(own keys, ReadSampling{ .. }, false, false)
+        if input.audit == null {
+            panic("missing audit")
+        }
+        input.audit.guarded = guarded
+        var c: Engine = input->take_table()
+        if c.input.audit == null {
+            panic("missing audit")
+        }
+        c.input.audit->watch_body(false, 1)
+        c.read_scope = 1
+        try c->note_info(0)
+        try c->note_info(2)
+        // The first signature access has to reach the other member of the cycle.
+        try c->engine_reads_note(EngineReadKind.Sig, 1)
+        c->watch_phase(false, 2, "instance")
+        try c->note_info(0)
+        try c->engine_reads_note(EngineReadKind.Sig, 1)
+        try c->engine_reads_note(EngineReadKind.Sig, null)
+        // Past the signature run, vertex 6 is a common constant, not signature 2.
+        try c->engine_reads_note(EngineReadKind.Sig, 2)
+        c->end_phase(false)
+        try c->engine_reads_note(EngineReadKind.Sig, 1)
+        try c->note_info(3)
+        // A private type with the same ordinal as a covered signature still
+        // requires the construction check. A bare integer isn't permission.
+        try c->note_info(5)
+        c->end_phase(false)
+        if c.input.audit == null {
+            panic("lost audit")
+        }
+        let inner: ReadOutcome = c.input.audit.later[0]
+        let outer: ReadOutcome = c.input.audit.later[1]
+        testing::expect(inner.missed == 3 && inner.count == 4)
+        testing::expect(outer.missed == 0 && outer.count == 2 + 4 * u64(!guarded))
+        testing::expect(c.input.audit.keys.bodies[0].publishable)
+        testing::expect(!c.input.audit.keys.bodies[1].publishable)
+    }
+}
+
+test "a wholly guarded job still honors mutation and diagnostic vetoes" {
+    var keys = FingerprintKeys.init(cycle_graph(false), [32]u8.filled(1), 0)
+    for _ in 0..<3 {
+        keys.bodies->push(BodyProbe{ key: [32]u8.filled(2), roots: List<u32>.from([2]), .. })
+    }
+    var input = BodyInput.new(TypeStore.new(null))
+    input->install_audit(own keys, ReadSampling{ .. }, false, false)
+    var c: Engine = input->take_table()
+    for slot in [u32(1), 2, 3] {
+        if c.input.audit == null {
+            panic("missing audit")
+        }
+        c.input.audit.guarded = true
+        c.input.audit->watch_body(false, slot)
+        c.read_scope = slot
+        try c->note_info(2)
+        if c.input.audit == null {
+            panic("lost audit")
+        }
+        if slot == 3 {
+            c.input.audit->diagnosed()
+        }
+        c.input.audit->end_scope(slot == 2)
+        testing::expect(c.input.audit.keys.bodies[usize(slot - 1)].publishable == (slot == 1))
+        let result: ?ReadOutcome = c.input->take_read_outcome()
+        testing::expect((result != null) == (slot == 3))
+        if result != null {
+            testing::expect(result.diagnosed && result.count == 0)
+        }
+    }
+}
+
+test "only the declared function can reuse its closure after a phase change" {
+    var keys = FingerprintKeys.init(cycle_graph(false), [32]u8.filled(1), 0)
+    keys.bodies->push(BodyProbe{ key: [32]u8.filled(2), roots: List<u32>.from([2]), .. })
+    var input = BodyInput.new(TypeStore.new(null))
+    input->install_audit(own keys, ReadSampling{ .. }, false, false)
+    var c: Engine = input->take_table()
+    c->watch_phase(false, 1, "check")
+    try c->engine_reads_note(EngineReadKind.Sig, 1)
+    c->end_phase(false)
+    if c.input.audit == null {
+        panic("missing audit")
+    }
+    testing::expect(c.input.audit.closures.retained == 0)
+    c.input.audit.closures.for_image = true
+    for phase in ["check", "plan", "lower"] {
+        c->watch_phase(false, 1, phase)
+        try c->engine_reads_note(EngineReadKind.Sig, 1)
+        c->end_phase(false)
+        if c.input.audit == null {
+            panic("missing audit")
+        }
+        testing::expect(c.input.audit.closures.retained == 1)
+        testing::expect(c.input.audit.keys.bodies[0].publishable)
+        // A recipe uses its own input roots even under the same function slot.
+        c.input.audit.keys.recipe = BodyProbe{
+            key: [32]u8.filled(3),
+            roots: List<u32>.from([3]),
+            ..
+        }
+        c->watch_phase(false, 1, "recipe")
+        try c->engine_reads_note(EngineReadKind.Sig, 1)
+        c->end_phase(false)
+        if c.input.audit == null || c.input.audit.keys.recipe == null {
+            panic("missing recipe")
+        }
+        testing::expect(!c.input.audit.keys.recipe.publishable)
+        c.input.audit.keys.recipe = null
+    }
+}
+
+test "guarded validation still observes the template and the exact argument run" {
+    for guarded in [false, true] {
+        var keys = FingerprintKeys.init(cycle_graph(false), [32]u8.filled(1), 0)
+        keys.common->add(4)
+        keys.type_keys->put(2, BodyProbe{ key: [32]u8.filled(2), roots: List<u32>.from([2]), .. })
+        keys.bodies->push(BodyProbe{ key: [32]u8.filled(3), .. })
+        var input = BodyInput.new(TypeStore.new(null))
+        input->install_audit(own keys, ReadSampling{ .. }, false, false)
+        if input.audit == null {
+            panic("missing audit")
+        }
+        input.audit.guarded = guarded
+        var c: Engine = input->take_table()
+        let args: [_]checked::Type = [checked::BOOL, checked::Type.of_named(2), checked::BOOL]
+        try c->audit_instance(0, args)
+        c->watch_validation(false, 2, "instance")
+        try c->note_info(2)
+        try c->engine_reads_note(EngineReadKind.Sig, 0)
+        try c->observe_instance(0, args)
+        c->end_phase(false)
+        if c.input.audit == null {
+            panic("lost audit")
+        }
+        let result: ReadOutcome = c.input.audit.later[0]
+        testing::expect(result.missed == 0 && result.count == 2 + 2 * u64(!guarded))
+        let probe: BodyProbe = c.input.audit.keys.bodies[1]
+        testing::expect(probe.publishable && probe.observed_args != null)
+        if probe.observed_args != null {
+            testing::expect(probe.observed_args.len() == args.len())
+            for i, arg in args {
+                testing::expect(probe.observed_args[i] == arg)
+            }
+        }
+    }
 }

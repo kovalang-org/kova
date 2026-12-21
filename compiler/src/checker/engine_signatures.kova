@@ -297,7 +297,7 @@ fn (s: mut TypeStore)->engine_frozen_infos(end: u32) !BodyError {
 
 // zig: tables.zig:infoAt
 fn (c: mut Engine)->engine_info_at(i: u32) TypeRow!BodyError in c {
-    try c->engine_reads_note(EngineReadKind.Info, usize(i))
+    try c->note_info(i)
     if i < c.input.types.frozen_len() {
         return try c.input.types->engine_frozen_info(i)
     }
@@ -342,12 +342,45 @@ pub fn (c: mut Engine)->engine_table_all_types() u32!BodyError {
     return try c->engine_stored_types()
 }
 
+// A type ordinal can also name a private row beyond the frozen table.
+// Bound it before testing the bit, or it could alias a keyed signature.
+fn (c: mut Engine)->note_info(i: u32) !BodyError {
+    let current: ?u32 = c.read_scope
+    if current != null {
+        let a: ?DeclarationAudit = c.input.audit
+        if (
+            a == null
+            || a.current == null
+            || !a.current.guarded
+            || usize(i) >= a.current.n_types
+            || !a.current.body.contains(i)
+        ) {
+            try c->engine_reads_record(current, EngineReadKind.Info, usize(i), 1)
+        }
+    }
+}
+
 // zig: checked.zig:Reads.note
 fn (c: mut Engine)->engine_reads_note(kind: EngineReadKind, i: ?usize) !BodyError {
     let current: ?u32 = c.read_scope
-    if current != null {
-        try c->engine_reads_record(current, kind, i ?? usize.MAX, 1)
+    if current == null {
+        return
     }
+    // Only keyed table rows are available directly. Keep scans, private
+    // rows and all unproved accesses on the observed path.
+    let audit: ?DeclarationAudit = c.input.audit
+    if kind == EngineReadKind.Sig && i != null && audit != null {
+        let scope: ?ReadScope = audit.current
+        if (
+            scope != null
+            && scope.guarded
+            && i < scope.n_sigs
+            && scope.body.contains(u32(scope.n_types + i))
+        ) {
+            return
+        }
+    }
+    try c->engine_reads_record(current, kind, i ?? usize.MAX, 1)
 }
 
 // Rows stay valid while the diagnostic search re-enters the checker.
