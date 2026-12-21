@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import shared_build
+import zig_reference
 
 # Paths build.zig names for steps other than those fast installs (or names that aren't paths).
 NOT_INSTALL = {
@@ -238,6 +239,21 @@ class SharedBuildTest(unittest.TestCase):
 
 
 class BuildInputsTest(unittest.TestCase):
+    def test_reference_keeps_a_fourth_unknown_os_binding_for_the_pack_checker(self):
+        root = shared_build.ROOT / 'lib/std'
+        files = {name: (root / name.decode()).read_bytes()
+                 for name in (b'os/os.kova', b'ptr/mmap.kova', b'API.txt')}
+        unknown = b'pub fn unknown_fourth(_: i32) {\n    panic("the compiler writes this body")\n}\n'
+        os = b'os/os.kova'
+        files[os] = files[os].replace(b'pub fn mapped_bytes', unknown + b'pub fn mapped_bytes')
+        before = re.findall(rb'^pub fn (\w+)', files[os], re.M)
+        zig_reference.filter_std(files)
+        self.assertIn(unknown, files[os])
+        self.assertEqual(re.findall(rb'^pub fn (\w+)', files[os], re.M),
+                         [n for n in before if n.decode() not in zig_reference.MMAP_BINDINGS])
+        self.assertNotIn(b'ptr/mmap.kova', files)
+        self.assertNotIn(b'Mmap', files[b'API.txt'])
+
     def test_every_path_the_build_names_is_an_input_or_read_only_by_other_steps(self):
         root = shared_build.ROOT
         tops = {p.split('/')[0] for p in subprocess.check_output(['git', 'ls-files'], cwd=root, text=True).split()}

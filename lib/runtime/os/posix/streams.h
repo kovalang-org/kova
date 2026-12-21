@@ -478,3 +478,81 @@ KOVA_RT uint8_t kova_os_print_write(void *stop, bool stderr_stream, const uint8_
     return stderr_stream ? kova_stream_write(stop, STDERR_FILENO, items, count, KOVA_WRITE_STDERR, at)
                          : kova_stream_write(stop, STDOUT_FILENO, items, count, KOVA_WRITE_STDOUT, at);
 }
+
+// ptr::Mmap's private storage. Only the owner can supply the descriptor
+// from which mapped_bytes writes the result slice.
+struct kova_file_mapping {
+    struct kova_native_bytes bytes;
+    size_t *sim_refs;
+};
+_Static_assert(sizeof(struct kova_file_mapping) == 3 * sizeof(size_t), "Mmap storage");
+
+KOVA_RT uint8_t kova_os_file_map(void *world, void *stop, int32_t fd, struct kova_file_mapping *out, const char *at) {
+    struct kova_world *w = world ? kova_sim_here(world, at) : NULL;
+    int stopped = kova_stop_reason(stop);
+    if (stopped) return (uint8_t)stopped;
+    struct kova_sim_file *sim = NULL;
+    uint64_t size;
+    if (w) {
+        struct kova_sim_node *node = kova_sim_fd_node(w, kova_sim_desc(kova_sim_proc_now(w), fd));
+        if (!node) return 4;
+        sim = &node->file;
+        size = sim->size;
+    } else {
+        struct stat st;
+        while (kova_disk_fstat(fd, &st) < 0) {
+            if (errno != EINTR) return kova_os_failure(errno);
+            stopped = kova_stop_reason(stop);
+            if (stopped) return (uint8_t)stopped;
+        }
+        if (!S_ISREG(st.st_mode)) return 4;
+        if (st.st_size < 0) return KOVA_READ_TOO_LARGE;
+        size = (uint64_t)st.st_size;
+    }
+    // Keep even the page-rounded range representable as a pointer difference.
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return 4;
+    if (size > (size_t)PTRDIFF_MAX - (page - 1)) return KOVA_READ_TOO_LARGE;
+    stopped = kova_stop_reason(stop);
+    if (stopped) return (uint8_t)stopped;
+    if (sim) {
+        uint8_t *data = size ? malloc(size) : NULL;
+        if (size && !data) return 4;
+        if (!sim->mapping_refs) {
+            sim->mapping_refs = malloc(sizeof(size_t));
+            if (!sim->mapping_refs) {
+                free(data);
+                return 4;
+            }
+            *sim->mapping_refs = 1;
+        }
+        __atomic_fetch_add(sim->mapping_refs, 1, __ATOMIC_RELAXED);
+        kova_sim_file_get(sim, 0, data, size);
+        *out = (struct kova_file_mapping){{data, size}, sim->mapping_refs};
+        return 0;
+    }
+    if (!size) return 0;
+    void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (data == MAP_FAILED) return kova_os_failure(errno);
+    if (!data) {
+        (void)munmap(data, size);
+        return 4;
+    }
+    *out = (struct kova_file_mapping){{data, size}, NULL};
+    return 0;
+}
+
+KOVA_RT void kova_os_mapped_bytes(struct kova_native_bytes *out, const struct kova_file_mapping *m, const char *at) {
+    (void)at;
+    *out = m->bytes;
+}
+
+KOVA_RT void kova_os_file_unmap(struct kova_file_mapping *m, const char *at) {
+    (void)at;
+    if (m->sim_refs) {
+        free((void *)m->bytes.items);
+        kova_sim_mapping_drop(m->sim_refs);
+    } else if (m->bytes.count) {
+        (void)munmap((void *)m->bytes.items, m->bytes.count);
+    }
+}

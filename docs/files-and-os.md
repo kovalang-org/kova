@@ -29,6 +29,10 @@ Every call here that touches the OS takes `io` last (`kova doc io#capabilities`)
 - `f->read(mut buf, io) ?[]u8!std::IoError in buf`: the filled part of `buf` (at least one byte), null at the end; loop with `for let piece = try f->read(mut buf, io) { ... }`. Dropping its result is `dropped-result`.
 - `f.read_exact_at(offset, mut buf, io)` (else `UnexpectedEof`), `f.stat(io)`. No `close`: dropping closes. Code over any byte source takes `input: mut std::Reader`.
 
+For scattered reads of a stable regular file, `import std::ptr` and write `let image = try ptr::Mmap.open(f, io)`. This maps the whole open file read-only from byte zero, without changing its position. The reader may drop. `image.bytes()` borrows exactly the file's bytes as `[]u8`, empty for an empty file. The mapping cannot be cloned and drops after its views. There is no fallback copy. Check `f.stat(io)` first if you need a size limit.
+
+**You promise that nobody changes the contents or length from entry until failure or the mapping drops.** Replacing the name with another file or unlinking it is fine; writing through a different name is not. A rewrite can invalidate data you checked, and truncation can crash the program. Even without writes, a load may stall or fail fatally on a storage error. Use explicit reads for cancellation and `IoError`, and `read_all` for bytes independent of later changes. A read racing a write is not an atomic snapshot.
+
 ## Reading Lines
 
 - `std::BufferedReader<fs::FileReader>.new(own file)`; `input->read_line(longest, io) ?String!std::IoError in input`: the next line without `\n` (or `\r\n`), the last one even with no `\n`, then null. Longer than `longest` bytes is `LineTooLong`.

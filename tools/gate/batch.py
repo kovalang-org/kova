@@ -30,13 +30,14 @@ import tomllib
 
 sys.dont_write_bytecode = True
 from chunks import (CASE_JOBS, CASE_SHARDS, CLASSES, PYTHON_RUNNER, CaseLanes, Lane, case_paths, case_rows,
-                    case_runner, check_rows, class_counts, compiler, development_group, diagnostic_only, group, select, subject)
+                    case_runner, check_rows, class_counts, compiler, development_group, diagnostic_only, group, select, stage_cases, subject)
 from extras import BENCHMARKS, benchmark_tiers
 from preflight import (EVERY_MACHINE, TIME, TIMEOUT, WORKER_EXTRA, check_tool_capabilities, native_only,
                        required_tools, shard_needs_zig)
 import case_files
 import verdicts
 import verify_switch
+import zig_reference
 from bootstrap import seed
 import facts_check
 from verdicts import SUMMARY
@@ -487,7 +488,11 @@ class Gate:
             if self.verbose:
                 print(f'{lane}/{label}: {kind} (log: {log})', flush=True)
             start = time.monotonic() - self.started
-            rc = self.spawn(cmd, log, cwd=cwd, env=env)
+            if argv[:2] == ['zig', 'build']:
+                with zig_reference.checkout(cwd or self.root) as checkout:
+                    rc = self.spawn(cmd, log, cwd=checkout, env=env)
+            else:
+                rc = self.spawn(cmd, log, cwd=cwd, env=env)
             # The install runs this compiler to generate the std packs and prefix image.
             if argv[:2] == ['zig', 'build'] and {'install', 'check-docs'}.intersection(argv):
                 installed = argv[argv.index('-p') + 1] / 'bin/kova'
@@ -1771,6 +1776,18 @@ def pack_cases(g, prefix, scope, lane):
     return not failures
 
 
+def case_input(g, lane, scope):
+    if subject(g.config, lane) or not zig_reference.MMAP_CASES.intersection(scope):
+        return g.root / 'tests/cases', scope
+    # Keep the runner and its exact receipt check on the same inventory.
+    cases = g.tmp / (lane + '-cases')
+    paths = case_paths(g.root)
+    selected = {n: paths[n] for n in scope if n not in zig_reference.MMAP_CASES}
+    if not cases.exists():  # prefix comparisons repeat against the same inputs
+        stage_cases(selected, cases, sorted(selected))
+    return cases, selected
+
+
 def std_case_pass(g, prefix, scope, lane, label):
     env = {}
     if lane == 'std-prefix-diff':
@@ -1791,7 +1808,8 @@ def std_case_pass(g, prefix, scope, lane, label):
     flags = ['--mode=check'] if diff else case_pass.flags if case_pass else []
     if python and not flags:
         flags = ['--mode=ordinary']
-    step = g.run(lane, label, [*runner, kova, g.root / 'tests/cases', *flags, f'--jobs={CASE_JOBS}',
+    cases, scope = case_input(g, lane, scope)
+    step = g.run(lane, label, [*runner, kova, cases, *flags, f'--jobs={CASE_JOBS}',
                                f'--report={report}'], kind='cases', cap=IN_PLACE_WALL_CAP, evidence=(report,), env=env)
     failures = step.errors(allowed=(0, 1, 125) if case_pass else (0,))
     if python:
@@ -2104,7 +2122,8 @@ def kova_check(g, prefix, scope, lane='kova-check'):
                                      else ['missing cgroup v2 containment confirmation'])
     if not failures:
         receipt = g.artifacts / lane / 'cases.jsonl'
-        step = g.run(lane, 'run', [*runner, kova, g.root / 'tests/cases', f'--jobs={CASE_JOBS}',
+        cases, scope = case_input(g, lane, scope)
+        step = g.run(lane, 'run', [*runner, kova, cases, f'--jobs={CASE_JOBS}',
                                    f'--report={receipt}', '--mode=check'],
                      kind='cases', suite_cap=True, evidence=(receipt,), env=env)
         if python:

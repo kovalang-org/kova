@@ -172,6 +172,14 @@ fn next_number(board: String, io: std::Io) u32!std::IoError {
 }
 ```
 
+### A mapped file
+
+`try ptr::Mmap.open(file, io)` borrows an `fs::FileReader` and maps that regular file read-only, from byte zero without moving its position. The reader may then drop. Acquisition checks the world and stop and fails with `std::IoError` if it cannot map the file; there is no fallback copy. An empty file gives an empty view without an OS mapping. The mapping reserves address space, not a file-sized buffer. Check `file.stat(io)` first for a size policy; a decoder still checks its own limits.
+
+`ptr::` marks a promise Kova cannot check: from entry until failure or drop, **nobody changes the contents or length**, including through another descriptor, hard link, process or writable mapping. On Linux and macOS removing the name or renaming a different file over it is fine. A private, read-only mapping does not freeze the file. Even a same-size rewrite can change a field after validation; truncation can cause `SIGBUS` on an in-bounds load. Breaking the promise is a programming error, not a specified panic or `IoError`.
+
+`io` authorizes acquisition. `m.bytes()` [borrows the mapping](memory.md#raw-pointers) without another file operation. Even for an unchanged file, a later load can wait for a page or fail fatally on a storage error. No stop or deadline interrupts it. Use `read_exact_at` for a range with errors at the call, or `read_all` for bytes independent of later changes. Neither makes a read atomic against concurrent writes. A simulated world can copy the bytes and diagnose writes to the mapped file by identity, not name.
+
 ### Clocks
 
 - **There are two clocks with two types, and no hidden state.** `std::Instant` is a reading of the monotonic clock, which counts steadily from an arbitrary start and means nothing outside its process. `std::Timestamp` is a moment in UTC, the same on every machine. Mixing the two doesn't compile. The calendar clock jumps (clock sync, a suspend, a user, a leap second), so a span measured on it can be wrong or negative, while a monotonic reading saved or compared with another process's is meaningless. Python, JS, Java, C#, Rust, Zig and C split the two as well.
@@ -489,7 +497,6 @@ fn (db: mut Db)->transfer(amount: u64, io: std::Io) !DbError {
 - **Setting a link's own time**, when a backup tool or archiver needs it.
 - **A disk glob**, like Go's `filepath.Glob`, if a program needs to find paths by pattern. `path::matches` only compares text.
 - **One open for both directions as a stream**, for a serial port. A terminal and random access already have types of their own.
-- **A mapped file.** A library maps with C's `mmap` and copies out with `ptr::copy` ([Memory](memory.md#raw-pointers)), and how it maps is its own design: how far past the end it reserves, when it unmaps, read-only or written through. Would bring it: a program that needs a reader to survive the file being cut short under its mapping, which only the runtime could turn into an error.
 - **Failure injection on a simulated world**, `testing::fail_next(…)`, if tests show a need that a fake peer and a test's own `std::Writer` can't meet. A storage engine that tests power loss doesn't meet that trigger: it puts the disk behind an interface of its own and drops what wasn't synced there, as SQLite's test VFS does.
 - **Converting calendar fields back to a timestamp in a zone.** A daylight-saving gap or overlap has no single default answer.
 - **A constant `std::Timestamp`**, which needs a literal for one, **calendar arithmetic such as adding a month, and a date with no time.** Rust's `std` has none of these.

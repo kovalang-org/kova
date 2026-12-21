@@ -342,7 +342,8 @@ class Remote(unittest.TestCase):
         self.assertEqual([c.args for c in check.call_args_list],
                          [('macos-arm64', report), ('macos-arm64-written', Path(tmp) / 'cases-written.jsonl'),
                           ('macos-arm64-checked-heap', Path(tmp) / 'cases-checked-heap.jsonl')])
-        self.assertEqual(check.call_args.kwargs, {'record': True, 'new_ok': False, 'scope': None, 'sampled': False})
+        expected = tc.corpus() - tc.zig_reference.MMAP_CASES
+        self.assertEqual(check.call_args.kwargs, {'record': True, 'new_ok': False, 'scope': expected, 'sampled': False})
         self.assertNotIn(tc.ROW, out.getvalue())
         # A pass that wrote no rows fails the lane.
         ran.stdout = f'{tc.ROW}macos-arm64 {a}\n'

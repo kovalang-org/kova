@@ -249,6 +249,25 @@ class NativeBuild(unittest.TestCase):
             verify_switch.arm64_compiler(self.root, self.root / 'cold', 'linux-arm64')
         self.assertEqual(self.drivers, ['builder', 'A', 'B'])
 
+    def test_arm64_candidate_regenerates_std_instead_of_copying_reference_packs(self):
+        prefix = self.root / 'zig'
+        self.reference_assets(prefix)
+        (prefix / seed.ASSETS / 'commit').write_text('source')
+        binary = self.root / 'C/kova'
+        binary.parent.mkdir()
+        binary.write_text('candidate')
+
+        def generate(driver, assets, env):
+            self.assertEqual(driver, binary)
+            self.assertEqual(env['KOVA_SELFHOST_STD_SOURCE'], str(self.root / 'lib/std'))
+            self.assertFalse((assets / 'std-prefix.image').exists())
+            self.assets(assets)
+
+        with patch.object(native_assets, 'write_std', generate):
+            verify_switch.arm64_install(self.root, binary, prefix)
+        self.assertEqual((binary.with_name('kova-runtime') / 'std-prefix.image').read_text(), 'generated')
+        self.assertEqual((prefix / seed.ASSETS / 'std-prefix.image').read_text(), 'wrong producer')
+
     def test_fast_bootstrap_uses_the_current_compiler_for_std_without_a_reference(self):
         binary, env = self.request('local')
         self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '79' * 32)

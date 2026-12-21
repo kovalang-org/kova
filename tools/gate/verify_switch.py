@@ -26,6 +26,7 @@ import std_objects  # noqa: E402
 from remote_run import NotRun  # noqa: E402
 from bootstrap import seed  # noqa: E402
 import seed_build  # noqa: E402
+import zig_reference  # noqa: E402
 import shared_build  # noqa: E402
 from shared_host import SHARED_HOST  # noqa: E402
 
@@ -246,6 +247,7 @@ def install_reference(root, prefix, *, portable=False, queue=(), environment=Non
         *reference_build(portable=portable), env=zig_environment(environment or os.environ))
     print('reference', digest(prefix / 'bin/kova'), flush=True)
     require(snapshot == std_inputs(root), 'std changed during install')
+    zig_reference.filter_std(snapshot['lib/std'])
     bind_std(prefix / 'bin/kova-runtime', snapshot, portable=portable)
 
 
@@ -335,6 +337,7 @@ def verify_reference(root, reference, sha):
     verify_pair(reference, sha, 'reference')
     assets = reference / 'bin/kova-runtime'
     inputs = std_inputs(root)
+    zig_reference.filter_std(inputs['lib/std'])
     verify_snapshot(assets, assets / 'snapshot', inputs, binding(assets, inputs))
 
 
@@ -392,11 +395,17 @@ def arm64_install(root, binary, prefix):
     # Publish the checkout's native assets, never the seed's historical runtime.
     source = prefix / seed.ASSETS
     assets = binary.with_name('kova-runtime')
-    for name in sorted([*runtime_files(source), *STD_ASSETS, 'commit']):
+    for name in sorted([*runtime_files(source), 'commit']):
         path = assets / name
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source / name, path)
-    bind_std(assets, std_inputs(root))
+    inputs = std_inputs(root)
+    with tempfile.TemporaryDirectory() as tmp:
+        native_assets.write_std(binary, assets, dict(PATH='/usr/bin', LC_ALL='C', HOME=tmp, TMPDIR=tmp,
+                                KOVA_SELFHOST_RUNTIME_ID=binding(assets, inputs)[:32].hex(),
+                                KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std')))
+    require(inputs == std_inputs(root), 'std changed during install')
+    bind_std(assets, inputs)
     bind_driver(binary, assets)
 
 

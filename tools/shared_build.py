@@ -34,6 +34,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools/selfhost'))
+import zig_reference
 import baseline  # noqa: E402
 
 STORE = Path('/var/tmp') / f'kova-build-{os.geteuid()}'
@@ -45,7 +46,7 @@ INSTALL_FORMAT = '6a51aab314791e12ba2f47495973724703bb9bcefbecc398f82867eb4ee319
 # What build.zig and build_runtime.zig read for the steps fast installs, as (path, file name pattern under it).
 # tools/test_shared_build.py checks that every path either build file names is one of these or is listed there
 # as read only by other steps.
-INPUTS = (('build.zig', '*'), ('build.zig.zon', '*'), ('build_runtime.zig', '*'), ('docs', '*'), ('lib', '*'),
+INPUTS = (('tools/zig_reference.py', '*'), ('build.zig', '*'), ('build.zig.zon', '*'), ('build_runtime.zig', '*'), ('docs', '*'), ('lib', '*'),
           ('src', '*'), ('vendor', '*'), ('tools', '*.zig'))
 COMMIT = 'bin/kova-runtime/commit'
 # build.zig's installCommit, verbatim.
@@ -248,7 +249,8 @@ def install(command, root, store, env, args, metadata, key, prefix):
             shutil.rmtree(stage)  # a build of this key that stopped
         stage.mkdir()
         try:
-            status = subprocess.run([*command, '--prefix', str(stage / 'install')], cwd=root, env=env).returncode
+            with zig_reference.checkout(root) as checkout:
+                status = subprocess.run([*command, '--prefix', str(stage / 'install')], cwd=checkout, env=env).returncode
             if status:
                 return status
             if inputs(root, args, env) != metadata:

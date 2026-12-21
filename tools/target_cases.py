@@ -97,6 +97,7 @@ import sys
 import tempfile
 import time
 
+import zig_reference
 from remote_run import PAGE_SIZES
 
 sys.path.append(str(Path(__file__).resolve().parent / 'gate'))
@@ -613,8 +614,9 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False):
                 import verify_switch
                 candidate = verify_switch.arm64_compiler(ROOT, Path(scratch).resolve(), target)
             # The reference still supplies the platform runtime, probe fixtures and runner.
-            built = subprocess.run(['zig', 'build', 'install', 'kova-threads', 'cases-runner', '--summary', 'line'],
-                                   cwd=ROOT)
+            with zig_reference.checkout(ROOT) as checkout:
+                built = subprocess.run(['zig', 'build', 'install', 'kova-threads', 'cases-runner', '--summary', 'line'],
+                                       cwd=checkout)
             if built.returncode:
                 return built.returncode
             if candidate:
@@ -635,12 +637,18 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False):
                   f'{",".join(probe_words) or "none"}; difftest and unit tests not run', flush=True)
         case_filter = [f'--filter={",".join(case_words)}'] if filtered else []
         paths = case_paths() if sampled else {}
+        if not candidate and not sampled and (not filtered or selected[2] & zig_reference.MMAP_CASES):
+            names = (selected[2] if filtered else corpus()) - zig_reference.MMAP_CASES
+            case_filter = ['--filter=' + ','.join(f'={name}' for name in sorted(names))]
         for case_pass in native.passes if case_words or not filtered else ():
             # Its rows go out before its time, the line `remote` judges the pass on.
             with part(case_pass.part):
                 report = case_pass.report(Path(scratch) / 'report.jsonl')
                 if sampled:  # exactly the sample's cases, each by its whole name
-                    case_filter = ['--filter=' + ','.join(f'={name}' for name in sorted(pass_sample(case_pass, paths)))]
+                    sample = pass_sample(case_pass, paths)
+                    if not candidate:
+                        sample = sample - zig_reference.MMAP_CASES
+                    case_filter = ['--filter=' + ','.join(f'={name}' for name in sorted(sample))]
                 ran = subprocess.run([*scope, str(ROOT / 'zig-out/bin/cases'), kova, str(CASES), *case_pass.flags,
                                       *case_filter, f'--jobs={jobs}', f'--report={report}'], cwd=ROOT)
                 if not report.is_file():
@@ -736,7 +744,8 @@ def native_probes(target, native, scope, kova, zig, scratch, words=None, *, refe
 
 def native_units(target):
     """The unit tests, all but the slow ones, as built for the target's machine: those of its own code among them."""
-    ran = subprocess.run(['zig', 'build', 'test-units', '--summary', 'line'], cwd=ROOT)
+    with zig_reference.checkout(ROOT) as checkout:
+        ran = subprocess.run(['zig', 'build', 'test-units', '--summary', 'line'], cwd=checkout)
     print(f'target units: {target}: ' + ('passed' if ran.returncode == 0 else f'FAIL (exit {ran.returncode})'),
           flush=True)
     return ran.returncode == 0
@@ -774,6 +783,8 @@ def remote(lane, report, *, tls=False, record=False, first=False, selected=None,
     paths = case_paths() if sampled else {}
     # The cases each pass runs: the same sample `native` picks from the same commit.
     scopes = {p.ratchet: pass_sample(p, paths) if sampled else scope for p in passes}
+    if not hosted_seed(remote.target):
+        scopes = {k: (corpus() if v is None else set(v)) - zig_reference.MMAP_CASES for k, v in scopes.items()}
     judged = {}  # ratchet → its exit status
 
     def judge_pass(case_pass, rc=None):

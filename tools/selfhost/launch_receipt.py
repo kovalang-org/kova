@@ -330,7 +330,7 @@ def receipt(kova, out, only):
 
 def remote(host, ref, only):
     scratch = 'kova-out/launch-receipt'  # inside the run's fresh checkout, which the next run replaces
-    command = ('zig build install -Doptimize=ReleaseFast --summary none && python3 -B tools/selfhost/launch_receipt.py '
+    command = ('python3 -B tools/zig_reference.py install -Doptimize=ReleaseFast --summary none && python3 -B tools/selfhost/launch_receipt.py '
                f'zig-out/bin/kova {scratch}' + (' --only ' + ' '.join(only) if only else ''))
     run_args = [sys.executable, str(ROOT / 'tools/remote_run.py'), '--host', host, '--no-build',
                 *(['--at', ref] if ref else []), '--', 'sh', '-c', command]

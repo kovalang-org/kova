@@ -37,7 +37,14 @@ struct kova_sim_program {
 #define KOVA_SIM_FAN_BITS 6
 #define KOVA_SIM_FAN ((size_t)1 << KOVA_SIM_FAN_BITS)
 
+// One reference from the node and one per live mapping. A mapping can
+// outlive even its world, and can drop outside the simulator's turn.
+KOVA_FN void kova_sim_mapping_drop(size_t *refs) {
+    if (refs && __atomic_sub_fetch(refs, 1, __ATOMIC_ACQ_REL) == 0) free(refs);
+}
+
 struct kova_sim_file {
+    size_t *mapping_refs;
     uint64_t size;
     // Of `height` 0, page 0 itself, or NULL; of `height` h, an array of `KOVA_SIM_FAN` trees of
     // height h - 1, the k-th holding pages `k * FAN^(h-1)` on, or NULL where all are holes. The
@@ -56,6 +63,7 @@ KOVA_FN void kova_sim_pages_free(void *tree, unsigned height) {
 
 KOVA_FN void kova_sim_file_free(struct kova_sim_file *f) {
     kova_sim_pages_free(f->root, f->height);
+    kova_sim_mapping_drop(f->mapping_refs);
     *f = (struct kova_sim_file){0};
 }
 
@@ -106,8 +114,14 @@ KOVA_FN size_t kova_sim_file_get(const struct kova_sim_file *f, uint64_t offset,
     return n;
 }
 
+KOVA_FN void kova_sim_file_writable(const struct kova_sim_file *f) {
+    if (f->mapping_refs && __atomic_load_n(f->mapping_refs, __ATOMIC_ACQUIRE) > 1)
+        kova_panic("cannot change a mapped file: drop all its mappings first", "a file on the simulated disk");
+}
+
 // Writes `count` bytes at `offset` of `f`, which grows to hold them.
 KOVA_FN void kova_sim_file_put(struct kova_sim_file *f, uint64_t offset, const uint8_t *items, size_t count, const char *at) {
+    kova_sim_file_writable(f);
     for (size_t done = 0; done < count;) {
         const uint64_t in = (offset + done) % KOVA_SIM_PAGE;
         const size_t part = KOVA_SIM_PAGE - in < count - done ? (size_t)(KOVA_SIM_PAGE - in) : count - done;
@@ -143,6 +157,8 @@ KOVA_FN void kova_sim_pages_cut(void **tree, unsigned height, uint64_t keep) {
 // lets go of the pages past its end and zeros the rest of the page it cuts, so that the file
 // grown again reads zeros there.
 KOVA_FN void kova_sim_file_set_size(struct kova_sim_file *f, uint64_t size) {
+    if (size == f->size) return;
+    kova_sim_file_writable(f);
     if (size < f->size) {
         const uint64_t keep = (size + KOVA_SIM_PAGE - 1) / KOVA_SIM_PAGE;
         kova_sim_pages_cut(&f->root, f->height, keep);

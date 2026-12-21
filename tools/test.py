@@ -30,7 +30,7 @@ Don't wrap this script in heavy.sh: checks take their own tokens.
 import argparse
 import ast
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import io
@@ -432,6 +432,7 @@ import verify_switch  # noqa: E402
 import native_assets  # noqa: E402
 import seed_build  # noqa: E402
 import batch  # noqa: E402
+import zig_reference  # noqa: E402
 import shared_build  # noqa: E402
 from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGETS,  # noqa: E402
                           RUNNER as target_runner, check as target_check, host_target, load_probe_runner, missing_cross_c_tools,
@@ -1554,8 +1555,10 @@ def run_step(step, commands, scratch, title, verbose, index_env):
     env = index_env if step.name == 'private-refs' else os.environ | (step.env or {})
     if step.argv[:3] == [sys.executable, '-B', SHARED_BUILD]:
         env = verify_switch.zig_environment(env)
-    with log.open('w') as out:
-        ran = commands.call(step.argv, cwd=step.cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env)
+    direct = ('zig', 'build') in zip(step.argv, step.argv[1:])
+    stage = zig_reference.checkout(ROOT) if direct and SHARED_BUILD not in step.argv else nullcontext(step.cwd)
+    with log.open('w') as out, stage as cwd:
+        ran = commands.call(step.argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env)
     if ran is None:
         return None
     rc, cpu = ran

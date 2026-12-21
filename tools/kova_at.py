@@ -67,7 +67,9 @@ def build(sha, mode, prefix):
         script = (tree / 'build.zig').read_text()
         # Older revisions need an explicit request for the installed std artifacts.
         options = [f'-D{name}=true' for name in ('std-pack', 'std-prefix-image') if f'b.option(bool, "{name}",' in script]
-        sp.run([*queue, 'zig', 'build', '-j5', f'-Doptimize={mode}', *options,
+        helper = tree / 'tools/zig_reference.py'
+        build = [sys.executable, '-B', helper] if helper.exists() else ['zig', 'build']
+        sp.run([*queue, *build, '-j5', f'-Doptimize={mode}', *options,
                 '--prefix', str(prefix)], cwd=tree, check=True, stdout=sys.stderr)
     finally:
         if tree.exists():

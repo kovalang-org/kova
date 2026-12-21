@@ -609,8 +609,10 @@ def baseline_build(sha, mode, recorder, work, staging, score, lease, shared, zig
     options = [f'-D{name}=true' for name in ('std-pack', 'std-prefix-image') if f'b.option(bool, "{name}",' in script]
     if recorder:
         options.append(f'-D{recorder}=true')
+    helper = tree / 'tools/zig_reference.py'
+    build = [sys.executable, '-B', helper] if helper.exists() else ['zig', 'build']
     result = subprocess.run(queued('test' if mode == 'Debug' else 'build', shared, env,
-                                   'zig', 'build', '-j3', 'install', 'cases-runner',
+                                   *build, '-j3', 'install', 'cases-runner',
                                    f'-Doptimize={mode}', *options, '--prefix', staging / 'install'),
                             cwd=tree, pass_fds=(lease,))
     if result.returncode:

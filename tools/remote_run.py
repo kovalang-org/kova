@@ -294,7 +294,9 @@ def checkout_build_run(repo, runs, sha, build, command):
     must(git + ['worktree', 'add', '--detach', '--quiet', str(src), sha], 'git worktree add')
     env = dict(os.environ, ZIG_LOCAL_CACHE_DIR=str(runs / 'zig-cache'))
     if build:
-        code = timed('zig build', ['zig', 'build'], cwd=src, env=env)
+        helper = src / 'tools/zig_reference.py'
+        argv = ['python3', '-B', str(helper)] if helper.exists() else ['zig', 'build']
+        code = timed('zig build', argv, cwd=src, env=env)
         if code != 0:
             say('the build failed; command not run')
             return code
