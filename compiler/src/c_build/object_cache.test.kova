@@ -190,6 +190,10 @@ test "C object caching allows link search paths but not arbitrary driver options
     testing::expect(cacheable_command(["/usr/bin/clang-20"]))
     testing::expect(!cacheable_command(["gcc", "-L/reader", "-save-temps"]))
     testing::expect(!cacheable_command(["clang", "@options"]))
+    for option in ["@options", "-specs=opts", "-Wa,-al=listing", "--include=clock.h"] {
+        testing::expect(!cacheable_command(["gcc", option]))
+    }
+    testing::expect(!cacheable_command(["gcc", "-include", "clock.h"]))
     testing::expect(!cacheable_command(["wrapper", "cc"]))
     testing::expect(cacheable_command(["clang", "-DKOVA_LIMIT=128"]))
     testing::expect(!cacheable_command(["wrapper", "-DKOVA_LIMIT=128"]))
@@ -314,6 +318,27 @@ fn publication_fixture(root: String, io: std::Io) !std::IoError {
     try cache_write(dir, "driver", "replacement", io)
     testing::expect(object_key(env, words, primary.digest, false, io) != key)
     let support = ObjectInput{ primary: own primary, generated: false, record: key.clone(), .. }
+    // Neither a precompiled header nor a member of a GCC header directory
+    // can be validated from the source and ordinary header reads alone.
+    try dir.create_dir("v.h.gch", io)
+    let gch: fs::Dir = try dir.open_dir("v.h.gch", io)
+    try cache_write(gch, "member", "pch", io)
+    try cache_write(dir, "v.h.pch", "pch", io)
+    for pch in ["v.h.pch", "v.h.gch/member"] {
+        let extra = "${names}${pch}"
+        var with_pch: ObjectClosure = traced.clone()
+        with_pch.names->append(pch)
+        with_pch.observations->push(observed(root, extra, u32(names.len()), u32(pch.len())))
+        try support.publish(
+            cache,
+            root,
+            own with_pch,
+            ["${root}/support.c", "${root}/v.h"],
+            "${root}/cold.o",
+            io,
+        )
+        testing::expect(!cache_exists(cache, key, io))
+    }
     try support.publish(
         cache,
         root,
@@ -553,5 +578,124 @@ test "adding a compiler search choice invalidates an enumerated directory" (io: 
     testing::expect(
         validate_object(root, closure.names, mut closure.observations, false) == ObjectCheck.Stale,
     )
+    try fs::remove_tree(root, io)
+}
+
+// The assembler, not the C preprocessor, opens data.bin. Model the actual
+// reads independently of whether this host allows tracing child processes.
+test "relocated C objects refresh source stamps and recheck assembler inputs" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    try dir.create_dir("cache", io)
+    let cache: fs::Dir = try dir.open_dir("cache", io)
+    try cache_write(dir, "driver", "cc", io)
+    try cache_write(dir, "cold.o", "object", io)
+    let text = "asm(\".inc\" \"bin \\\"data.bin\\\"\");\n"
+    var key = ""
+    for i, checkout in ["one", "two", "one"] {
+        let cwd = "${root}/${checkout}"
+        if i < 2 {
+            try dir.create_dir(checkout, io)
+            let pkg: fs::Dir = try dir.open_dir(checkout, io)
+            try cache_write(pkg, "big.c", text, io)
+            try cache_write(pkg, "data.bin", "abcd", io)
+        } else {
+            try fs::set_mtime("${cwd}/big.c", time::now(io) - 86400s, io)
+        }
+        let source = SourceJob{ dir: cwd.clone(), path: "big.c", .. }
+        let primary: ?Primary = Primary.open(cwd, source)
+        if primary == null {
+            panic("missing primary")
+        }
+        let words: List<String> = source.words(["${root}/driver", "-O0"])
+        let record: ?String = object_key([], words, primary.digest, false, io)
+        if record == null {
+            panic("missing key")
+        }
+        let out = "${root}/${i}.o"
+        let hit: ?CompiledObject = try lookup(cache, root, out, cwd, source, record, io)
+        if i == 0 {
+            testing::expect(hit == null)
+            key = record.clone()
+            let input = ObjectInput{
+                primary: own primary,
+                generated: false,
+                record: key.clone(),
+                ..
+            }
+            let names = "big.cdata.bin"
+            let trace = ObjectClosure{
+                names: names.bytes().clone(),
+                observations: List<c_table::Observation>.from([
+                    observed(cwd, names, 0, 5),
+                    observed(cwd, names, 5, 8),
+                ]),
+            }
+            try input.publish(cache, cwd, own trace, ["${cwd}/big.c"], "${root}/cold.o", io)
+        } else {
+            testing::expect(record == key && hit != null && hit.cached)
+            testing::expect(hit != null && hit.inputs.contains("${cwd}/big.c"))
+        }
+    }
+    let loaded: ?CacheEntry = load_object_record(cache, key, io)
+    if loaded == null {
+        panic("missing record")
+    }
+    let cwd = "${root}/one"
+    var record: ObjectRecord = own loaded.record
+    testing::expect(record->check(cwd) == ObjectCheck.Held)
+    let entries: List<fs::DirEntry> = try cache.readdir(io)
+    testing::expect(
+        entries.len() == 2 && cache_exists(cache, object_file(record.object_name(), false), io),
+    )
+    let pkg: fs::Dir = try dir.open_dir("one", io)
+    try pkg.remove_file("data.bin", io)
+    try cache_write(pkg, "data.bin", "wxyz", io)
+    testing::expect(record->check(cwd) == ObjectCheck.Stale)
+    try fs::remove_tree(root, io)
+}
+
+test "generated C options remain keyable after driver admission" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    try cache_write(dir, "cc", "driver", io)
+    let cc = List<String>.from(["${root}/cc"])
+    testing::expect(cacheable_command(cc))
+    let targets: [_]List<String> = [
+        native_flags(target::LINUX_X86_64),
+        native_flags(target::MACOS_ARM64),
+        cross_flags("aarch64", "/sysroot", ["/include"]),
+    ]
+    let sources: [_]SourceJob = [
+        SourceJob{ dir: root.clone(), path: "source.c", .. },
+        SourceJob{ dir: root.clone(), path: "source.c", shown: "dep@1.0.0", .. },
+        SourceJob{ dir: root.clone(), path: "side.c", generated: true, .. },
+    ]
+    let digest: store::Key = crypto::sha256("int x;")
+    for machine in targets {
+        for mode in 0..<4 {
+            for sanitizer in [
+                core::Sanitizer.None,
+                core::Sanitizer.Address,
+                core::Sanitizer.Thread,
+            ] {
+                let flags = Flags{
+                    cc: cc.clone(),
+                    machine: machine.clone(),
+                    release: mode >= 2,
+                    sanitizer: sanitizer,
+                    library: mode % 2 == 1,
+                    ..
+                }
+                for flavor in [Flavor.Package, Flavor.Side, Flavor.Std] {
+                    let prefix: List<String> = flags.object_words(flavor)
+                    for source in sources {
+                        let words: List<String> = source.words(prefix)
+                        testing::expect(object_key([], words, digest, source.generated, io) != null)
+                    }
+                }
+            }
+        }
+    }
     try fs::remove_tree(root, io)
 }

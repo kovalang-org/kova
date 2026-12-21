@@ -1,4 +1,5 @@
 import std
+import std::fs
 import std::testing
 
 test "a C dependency rule decodes its input spellings in order" {
@@ -20,4 +21,112 @@ test "a dependency's inputs are cleaned after replacing the build-local link" {
         source.input_path("/build", "/proc/self/cwd/dep/src/../c.h") == "/packages/dependency/c.h",
     )
     testing::expect(source.input_path("/build", "./local.h") == "/build/local.h")
+}
+
+// Give the observer its own store even when the host cannot trace the
+// compiler. In that case the observed run must still compile normally.
+fn test_objects(root: String, observe: bool, io: std::Io) Objects!std::IoError {
+    let env = List<String>.from(["PATH=/usr/bin:/bin"])
+    var batch = Objects.new(root.clone(), own env)
+    if observe {
+        let dir: fs::Dir = try fs::Dir.open(root, io)
+        try dir.create_dir("cache", io)
+        batch.cache = try dir.open_dir("cache", io)
+        batch.settings = driver_env(batch.env)
+    }
+    return batch
+}
+
+test "observing a failed C compile preserves the user diagnostic" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    try cache_write(
+        dir,
+        "system.h",
+        "#pragma GCC system_header\n#define CHECK 1\n#define CHECK 2\n",
+        io,
+    )
+    try cache_write(dir, "source.c", "#include \"system.h\"\n#error user compilation failed\n", io)
+    let source = SourceJob{ dir: root.clone(), path: "source.c", .. }
+    var plain = ""
+    for observe in [false, true] {
+        var batch: Objects = try test_objects(root, observe, io)
+        // Check before one() sweeps misses: two plain runs would also agree.
+        let result: CompileResult = try batch->object_one(["cc", "-Werror"], source, io)
+        if trusted_driver("/usr/bin/cc", io) {
+            testing::expect(batch.missed == observe)
+        }
+        match result {
+            CompileResult.Made => panic("accepted #error")
+            CompileResult.Rejected => {
+                testing::expect(result.text.contains("user compilation failed"))
+                if observe {
+                    testing::expect(result.text == plain)
+                } else {
+                    plain = own result.text
+                }
+            }
+        }
+    }
+    try fs::remove_tree(root, io)
+}
+
+test "C batches preserve input order and continue after a rejected source" (io: std::Io) {
+    for observe in [false, true] {
+        let tmp: String = try fs::mkdtemp(io)
+        let root: String = (try fs::realpath(tmp, io)) ?? tmp.clone()
+        let dir: fs::Dir = try fs::Dir.open(root, io)
+        var batch: Objects = try test_objects(root, observe, io)
+        var sources = List<SourceJob>.new()
+        for i, name in ["a.c", "big.c", "bad.c", "c.c", "d.c", "e.c"] {
+            try cache_write(dir, name, "int f${i}(void) { return ${i}; }\n", io)
+            sources->push(SourceJob{ dir: root.clone(), path: name.clone(), .. })
+        }
+        let prefix: [_]String = ["cc", "-O0"]
+        let good: BatchResult = try batch->compile(prefix, sources, io)
+        match good {
+            BatchResult.Rejected => panic("${good.text}")
+            BatchResult.Made => {
+                testing::expect(good.objects.len() == sources.len())
+                for i, obj in good.objects {
+                    testing::expect(obj.inputs.contains("${root}/${sources[i].path}"))
+                    testing::expect(try fs::stat(obj.path, io) != null)
+                    for prev in good.objects[..<i] {
+                        testing::expect(obj.path != prev.path)
+                    }
+                }
+            }
+        }
+        for name in ["bad.c", "d.c"] {
+            try dir.remove_file(name, io)
+            try cache_write(dir, name, "#error broken\n", io)
+        }
+        let bad: BatchResult = try batch->compile(prefix, sources, io)
+        match bad {
+            BatchResult.Made => panic("accepted broken source")
+            BatchResult.Rejected => testing::expect(bad.source == 2 && bad.text.contains("bad.c"))
+        }
+        testing::expect(batch.next == 2 * sources.len())
+        try fs::remove_tree(root, io)
+    }
+}
+
+test "a macro expansion is not recompiled as an include directive" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    try cache_write(dir, "secret.h", "int secret = 1;\n", io)
+    var batch: Objects = try test_objects(root, true, io)
+    for i, introducer in ["%: ", "??="] {
+        let name = "source${i}.c"
+        try cache_write(dir, name, "#define H ${introducer}include \"secret.h\"\nH\nint x;\n", io)
+        let source = SourceJob{ dir: root.clone(), path: name.clone(), .. }
+        for _ in 0..<2 {
+            let result: CompileResult = try batch->one(["cc", "-std=c11"], source, io)
+            match result {
+                CompileResult.Made => panic("accepted a generated directive")
+                CompileResult.Rejected => testing::expect(result.text.contains(name))
+            }
+        }
+    }
+    try fs::remove_tree(root, io)
 }

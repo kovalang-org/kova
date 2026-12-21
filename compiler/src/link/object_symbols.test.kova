@@ -1,0 +1,200 @@
+import std::testing
+
+fn expect_symbols(file: []u8, names: []String, kinds: []ExternalSymbolKind) !LinkError {
+    let symbols: List<ExternalSymbol> = try object_symbols(file)
+    testing::expect(symbols.len() == names.len() && symbols.len() == kinds.len())
+    for i, symbol in symbols {
+        testing::expect(symbol.name(file) == names[i].bytes() && symbol.kind == kinds[i])
+    }
+}
+
+fn reject_prefixes(file: []u8) {
+    for end in 0..<file.len() {
+        testing::expect(object_symbols(file[..<end]).error == LinkError.InvalidObject)
+    }
+}
+
+test "ELF external names include hidden definitions and merge unique symbols" {
+    // Strings and ten Elf64_Sym entries followed by three section headers.
+    let strings = "\x00local\x00strong\x00used\x00shared\x00weak\x00unique\x00hidden\x00internal\x00absolute\x00"
+    let sym: usize = 64 + strings.len()
+    let sh: usize = sym + 240
+    var b = List<u8>.filled(sh + 192, 0)
+    b[0..<7] = [u8(0x7f), 0x45, 0x4c, 0x46, 2, 1, 1]
+    put16(mut b, 16, 1)
+    put16(mut b, 18, 62)
+    put32(mut b, 20, 1)
+    put64(mut b, 40, u64(sh))
+    put16(mut b, 52, 64)
+    put16(mut b, 58, 64)
+    put16(mut b, 60, 3)
+    b[64..<sym] = strings
+    put32(mut b, sh + 68, 3)
+    put64(mut b, sh + 88, 64)
+    put64(mut b, sh + 96, u64(strings.len()))
+    put32(mut b, sh + 132, 2)
+    put64(mut b, sh + 152, u64(sym))
+    put64(mut b, sh + 160, 240)
+    put32(mut b, sh + 168, 1)
+    put64(mut b, sh + 184, 24)
+    // Name offset, binding, visibility, section.
+    let entries: [_][4]u16 = [
+        [1, 0, 0, 1],
+        [7, 1, 0, 1],
+        [14, 1, 0, 0],
+        [19, 1, 0, 0xfff2],
+        [26, 2, 0, 1],
+        [31, 10, 0, 1],
+        [38, 1, 2, 1],
+        [45, 1, 1, 1],
+        [54, 1, 0, 0xfff1],
+    ]
+    for i, e in entries {
+        let at: usize = sym + (i + 1) * 24
+        put32(mut b, at, u32(e[0]))
+        b[at + 4] = u8(e[1]) << 4
+        b[at + 5] = u8(e[2])
+        put16(mut b, at + 6, e[3])
+    }
+    let names: [_]String = [
+        "strong",
+        "used",
+        "shared",
+        "weak",
+        "unique",
+        "hidden",
+        "internal",
+        "absolute",
+    ]
+    let kinds: [_]ExternalSymbolKind = [
+        ExternalSymbolKind.Strong,
+        ExternalSymbolKind.Undefined,
+        ExternalSymbolKind.Common,
+        ExternalSymbolKind.Weak,
+        ExternalSymbolKind.Weak,
+        ExternalSymbolKind.Strong,
+        ExternalSymbolKind.Strong,
+        ExternalSymbolKind.Strong,
+    ]
+    try expect_symbols(b, names, kinds)
+    reject_prefixes(b)
+    let small: [_][2]usize = [[4, 1], [5, 2], [16, 2], [60, 4], [sym - 1, 120]]
+    for p in small {
+        var bad: List<u8> = b.clone()
+        bad[p[0]] = u8(p[1])
+        testing::expect(object_symbols(bad).error == LinkError.InvalidObject)
+    }
+    let max_value: u64 = 0xffffffffffffffff
+    let wide: [_][2]u64 = [
+        [40, max_value],
+        [40, u64(sh + 1)],
+        [u64(sh + 88), u64(b.len())],
+        [u64(sh + 96), max_value],
+        [u64(sh + 152), max_value - 4],
+        [u64(sh + 160), 239],
+    ]
+    for p in wide {
+        var bad: List<u8> = b.clone()
+        put64(mut bad, usize(p[0]), p[1])
+        testing::expect(object_symbols(bad).error == LinkError.InvalidObject)
+    }
+    let indexes: [_][2]usize = [[sh + 168, 3], [sh + 168, 0xffffffff], [sym + 48, strings.len()]]
+    for p in indexes {
+        var bad: List<u8> = b.clone()
+        put32(mut bad, p[0], u32(p[1]))
+        testing::expect(object_symbols(bad).error == LinkError.InvalidObject)
+    }
+    put16(mut b, 60, 0)
+    put64(mut b, sh + 32, 3)
+    try expect_symbols(b, names, kinds)
+    put64(mut b, sh + 32, 4)
+    testing::expect(object_symbols(b).error == LinkError.InvalidObject)
+    put64(mut b, 40, 0)
+    try expect_symbols(b[..<64], [], [])
+}
+
+test "Mach-O external C names distinguish weak definitions, tentative and prebound symbols" {
+    let strings = "\x00_step\x00_used\x00_weak\x00_shared\x00ltmp0\x00_local\x00_hidden\x00_debug\x00_prebound\x00_maybe\x00"
+    let header: [_]u32 = [
+        0xfeedfacf,
+        0x0100000c,
+        0,
+        1,
+        2,
+        40,
+        0x2000,
+        0,
+        0x99,
+        16,
+        0,
+        0,
+        2,
+        24,
+        72,
+        10,
+        232,
+        u32(strings.len()),
+    ]
+    var b = List<u8>.filled(232 + strings.len(), 0)
+    for i, value in header {
+        put32(mut b, 4 * i, value)
+    }
+    b[232..] = strings
+    // String offset, type, descriptor, value.
+    let entries: [_][4]u32 = [
+        [1, 15, 0, 0],
+        [7, 1, 0, 0],
+        [13, 15, 128, 0],
+        [19, 1, 0, 4],
+        [27, 15, 0, 0],
+        [33, 14, 0, 0],
+        [40, 31, 0, 0],
+        [48, 0x25, 0, 0],
+        [55, 13, 0, 4096],
+        [65, 1, 64, 0],
+    ]
+    for i, e in entries {
+        let at: usize = 72 + 16 * i
+        put32(mut b, at, e[0])
+        b[at + 4] = u8(e[1])
+        b[at + 5] = 1
+        put16(mut b, at + 6, u16(e[2]))
+        put64(mut b, at + 8, u64(e[3]))
+    }
+    try expect_symbols(
+        b,
+        ["step", "used", "weak", "shared", "hidden", "prebound", "maybe"],
+        [
+            ExternalSymbolKind.Strong,
+            ExternalSymbolKind.Undefined,
+            ExternalSymbolKind.Weak,
+            ExternalSymbolKind.Common,
+            ExternalSymbolKind.Strong,
+            ExternalSymbolKind.Undefined,
+            ExternalSymbolKind.Undefined,
+        ],
+    )
+    reject_prefixes(b)
+    let patches: [_][2]usize = [
+        [20, 16],
+        [20, 0xfffffff0],
+        [36, 4],
+        [36, 12],
+        [36, 0xfffffff0],
+        [52, 16],
+        [56, 0xfffffff0],
+        [60, 0x10000000],
+        [60, (b.len() - 72) / 16 + 1],
+        [64, 0xfffffff0],
+        [68, strings.len() + 1],
+        [72, strings.len()],
+    ]
+    for p in patches {
+        var bad: List<u8> = b.clone()
+        put32(mut bad, p[0], u32(p[1]))
+        testing::expect(object_symbols(bad).error == LinkError.InvalidObject)
+    }
+    put32(mut b, 16, 1)
+    put32(mut b, 20, 16)
+    try expect_symbols(b[..<48], [], [])
+}
