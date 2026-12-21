@@ -111,6 +111,10 @@ fn (m: mut CheckMono)->add_format(t: checked::Type) {
 }
 
 fn (m: mut CheckMono)->ty(c: mut Engine, t: checked::Type) checked::Type!BodyError {
+    if m.from.count == 0 {
+        m->use_type(t)
+        return t
+    }
     let out: checked::Type = try c->engine_types_subst(t, m.from, m.to)
     m->use_type(out)
     return out
@@ -126,7 +130,17 @@ fn (m: mut CheckMono)->call_via(
     if slot < m.walk.prefix && given.len() == 0 && m.current == null {
         return
     }
-    let sig: SignatureRow = (try c->engine_signature_row(c.signature_scan_key(slot))).clone()
+    // A plain call only reaches its target. Keep the tracked read, but
+    // copy the declaration only if substitution can outlive the borrow.
+    let row: SignatureRow = try c->engine_signature_row(c.signature_scan_key(slot))
+    if given.len() == 0 && row.callee.kind != SignatureKind.Constraint {
+        if m.reached && row.callee.type_params.len() == 0 && slot >= m.walk.prefix {
+            try c->engine_reads_note(EngineReadKind.Function, usize(slot))
+            m.walk->reach(usize(slot - m.walk.prefix))
+        }
+        return
+    }
+    let sig: SignatureRow = row.clone()
     let f: Callee = sig.callee
     if f.kind == SignatureKind.Constraint {
         let owner: ?u32 = f.owner
@@ -139,13 +153,6 @@ fn (m: mut CheckMono)->call_via(
             try m->instantiate_builtin(mut c, t, slot, site, BlameRoute.Constraint)
         } else if !(try c->engine_table_type_at(on)).param {
             try m->implementation(mut c, on, sig, site, BlameRoute.Constraint)
-        }
-        return
-    }
-    if given.len() == 0 {
-        if m.reached && f.type_params.len() == 0 && slot >= m.walk.prefix {
-            try c->engine_reads_note(EngineReadKind.Function, usize(slot))
-            m.walk->reach(usize(slot - m.walk.prefix))
         }
         return
     }
@@ -593,10 +600,10 @@ fn (m: mut CheckMono)->visit_edges(
     var formats = List<checked::Type>.new()
     for k in run.start..<(run.start + run.len) {
         let d: WitnessDemand = m.walk.demands[usize(k)]
-        let site: ?InstanceSite = m.walk.sites.get(k)
         match d {
             WitnessDemand.Hash => m.walk.std_hashes = m.walk.std_hashes || m.reached
             WitnessDemand.Call => {
+                let site: ?InstanceSite = m.walk.sites.get(k)
                 let slot: u32 = d.call.slot
                 let args = List<checked::Type>.from(m.walk.arguments(d.call.type_args))
                 let value: ?checked::Type = d.value_type
@@ -616,6 +623,7 @@ fn (m: mut CheckMono)->visit_edges(
                 formats->push(try m->ty(mut c, t))
             }
             WitnessDemand.Borrow => {
+                let site: ?InstanceSite = m.walk.sites.get(k)
                 let iface: u32 = d.iface
                 let impl: checked::Type = d.impl
                 let concrete: checked::Type = try m->ty(mut c, impl)
@@ -749,7 +757,9 @@ fn (m: mut CheckMono)->visit_body(
 ) !BodyError {
     m.walk.rows[i].visited = true
     m.reached = m.walk.rows[i].reached
-    let sig: SignatureRow = (try c->engine_signature_row(c.signature_scan_key(slot))).clone()
+    let ret: ?checked::Type = (
+        (try c->engine_signature_row(c.signature_scan_key(slot))).callee.types.ret
+    )
     m.caller = slot
     try c->engine_reads_note(EngineReadKind.Function, usize(slot))
     let run: checked::Range = m.walk.rows[i].demands
@@ -760,7 +770,6 @@ fn (m: mut CheckMono)->visit_body(
     try c->engine_reads_note(EngineReadKind.Function, usize(slot))
     m.walk.rows[i].visited = true
     try c->engine_reads_note(EngineReadKind.Function, usize(slot))
-    let ret: ?checked::Type = sig.callee.types.ret
     if ret != null {
         m->use_type(ret)
     }
