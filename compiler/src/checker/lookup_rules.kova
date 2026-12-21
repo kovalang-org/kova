@@ -1,0 +1,361 @@
+//! Advice for a lookup that has already failed. Try these language rules before
+//! suggesting similar library names. A spelling here never reserves a name.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::lexer
+import kova_selfhost::parser
+
+// Site, spellings, diagnostic code, answer. An empty answer uses the source
+// to build a fix instead. Qualified calls include the separator as written.
+// A one-word type answer replaces the name, preserving its arguments.
+const LOOKUP_RULES: [37][4]String = [
+    [
+        "call",
+        "int",
+        "unknown-function",
+        "name the integer size, as in `i32(x)` for C's `int` or `usize(x)` for a length",
+    ],
+    [
+        "call",
+        "float64 double",
+        "unknown-function",
+        "write `f64(x)` to convert a number to a 64-bit float",
+    ],
+    [
+        "call",
+        "char",
+        "unknown-function",
+        "a character literal is a `u8`; append a byte to a `String` with `text->push(byte)`",
+    ],
+    ["call", "String::new", "unknown-function", ""],
+    ["call", "print print! printf eprint eprint! std::print", "print", ""],
+    [
+        "call",
+        "println println! puts eprintln eprintln! console.log console.error std::println",
+        "print",
+        "",
+    ],
+    [
+        "call",
+        "exit os.exit os.Exit os::exit sys.exit sys::exit process.exit process::exit std::process::exit",
+        "exit",
+        "",
+    ],
+    ["call", "await", "await", "remove `await`: a call returns when its result is ready"],
+    [
+        "call",
+        "go thread::spawn thread.spawn std::thread::spawn",
+        "spawn-form",
+        "start a task with `taskgroup (cpu) { spawn f(x) }`; the block waits for its tasks",
+    ],
+    [
+        "call",
+        "close fs::close",
+        "close",
+        "let the owner go out of scope to close it; end a buffered writer with `try writer.finish(io)` first",
+    ],
+    [
+        "call",
+        "free drop delete mem::drop std::mem::drop",
+        "cleanup-call",
+        "remove the call: owned values are dropped automatically on every way out of their block",
+    ],
+    [
+        "call",
+        "move std::move",
+        "move-word",
+        "mark a value given away with `own`, as in `keep(own x)`",
+    ],
+    [
+        "call",
+        "format format! sprintf snprintf fmt.Sprintf fmt::Sprintf",
+        "string-format",
+        "interpolate values in the text, as in `\"value: \${x}\"`, with options after a colon, as in `\"\${x:>8.2}\"`",
+    ],
+    ["io", "println print", "print", ""],
+    ["io", "exit", "exit", ""],
+    [
+        "number",
+        "to_string toString",
+        "no-function",
+        "interpolate the number in a string, as in `\"\${n}\"`",
+    ],
+    ["method", "await", "await", "remove `.await()`: a call returns when its result is ready"],
+    [
+        "method",
+        "lock unlock",
+        "lock-form",
+        "write `lock m { … }`, or `lock mut m { … }` to change the data; leaving the block unlocks it",
+    ],
+    [
+        "method",
+        "close Close",
+        "close",
+        "let the owner go out of scope to close it; end a buffered writer with `try writer.finish(io)` first",
+    ],
+    [
+        "method",
+        "drop free delete",
+        "cleanup-call",
+        "remove the call: owned values are dropped automatically on every way out of their block",
+    ],
+    ["pointer", "*", "pointer-function", PACKAGE_FORMS],
+    [
+        "string",
+        "+",
+        "string-join",
+        "bind the operands separately and interpolate them in order, as in `\"\${left}\${right}\"`",
+    ],
+    [
+        "type",
+        "HashMap dict Dict Dictionary map",
+        "unknown-type",
+        "write `Map<K, V>`, as in `Map<String, u64>.new()` for an empty map; no import is needed",
+    ],
+    [
+        "type",
+        "HashSet set",
+        "unknown-type",
+        "write `Set<T>`, as in `Set<String>.new()` for an empty set; no import is needed",
+    ],
+    [
+        "type",
+        "Vec Vector ArrayList vector list deque",
+        "unknown-type",
+        "write `List<T>`, as in `List<u32>`; make an empty one with `List<u32>.new()`, no import needed",
+    ],
+    ["type", "VecDeque Deque ArrayDeque", "unknown-type", "List"],
+    ["type", "str string &str", "unknown-type", "String"],
+    [
+        "type",
+        "Option",
+        "unknown-type",
+        "write `?T` for an optional value of type `T`, and `null` for absence",
+    ],
+    [
+        "type",
+        "Result",
+        "unknown-type",
+        "write `T!E` for a function result that is a `T` or fails with error `E`; propagate failure with `try`",
+    ],
+    [
+        "type",
+        "Box",
+        "unknown-type",
+        "store the value directly; for a field that needs its own allocation write `field: indirect T`",
+    ],
+    ["type", "float64 double", "unknown-type", "f64"],
+    [
+        "type",
+        "int",
+        "unknown-type",
+        "write `i32` for C's `int`, or `usize` for a length or an index",
+    ],
+    [
+        "module",
+        "std::chan chan",
+        "unknown-module",
+        "write `import std` and use `std::Channel<T>.new(capacity)` for a sender and a receiver",
+    ],
+    [
+        "module",
+        "std::collections collections std::collections::HashMap std::collections::HashSet",
+        "unknown-module",
+        "use `List<T>`, `Map<K, V>` or `Set<T>` directly, without an import",
+    ],
+    [
+        "module",
+        "std::sync sync",
+        "unknown-module",
+        "write `import std` and use `std::Mutex<T>`; reach its data inside `lock m { … }`",
+    ],
+    [
+        "module",
+        "std::thread thread",
+        "unknown-module",
+        "use `taskgroup (cpu) { spawn f(x) }` without a thread import; the block waits for its tasks",
+    ],
+    [
+        "module",
+        "std::io io os sys std::os std::sys",
+        "unknown-module",
+        "take `io: std::Io` in `main` (`import std`); for files import `std::fs`, for output `std::stdout` or `std::stderr`; find other modules with `kova doc --search WORD`",
+    ],
+]
+
+struct LookupRule {
+    code: String,
+    answer: String,
+}
+
+fn lookup_rule(site: String, name: String) ?LookupRule {
+    for row in LOOKUP_RULES {
+        if row[0] != site {
+            continue
+        }
+        for spelling in row[1].split(" ") {
+            if spelling == name || spelling == "*" {
+                return LookupRule{ code: row[2].clone(), answer: row[3].clone() }
+            }
+        }
+    }
+    return null
+}
+
+fn missing_type_fix(name: String) String {
+    return "check the spelling or qualify the type with its module, as in `module::${name}`; search with `kova doc --search ${name}`"
+}
+
+fn (c: mut Engine)->type_rule(at: u32, written: String) bool {
+    let name: String = written[..<(written.index_of("<") ?? written.len())]
+    let short: String
+    if name.starts_with("std::") {
+        short = name[5..]
+    } else {
+        short = name
+    }
+    let rule: ?LookupRule = lookup_rule("type", short)
+    if rule == null {
+        return false
+    }
+    let message = "there is no type `${name}`"
+    if !rule.answer.contains(" ") {
+        c->engine_report_name(at, name, rule.code, own message, rule.answer)
+    } else {
+        c->engine_report(at, own rule.code, own message, own rule.answer)
+    }
+    return true
+}
+
+fn (c: mut Engine)->module_rule(at: u32, module: String) bool {
+    let rule: ?LookupRule = lookup_rule("module", module)
+    if rule == null {
+        return false
+    }
+    c->engine_report(at, own rule.code, "there is no module `${module}`", own rule.answer)
+    return true
+}
+
+fn (c: mut Engine)->pointer_rule(
+    e: ast::ExprRef,
+    t: checked::Type,
+    name: String,
+    at: u32,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    return (
+        !c.src.in_std
+        && try c->engine_types_pointee(t) != null
+        && try c->call_rule(e, "pointer", name, at, args)
+    )
+}
+
+fn (c: mut Engine)->call_rule(
+    e: ast::ExprRef,
+    site: String,
+    name: String,
+    at: u32,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    let rule: ?LookupRule = lookup_rule(site, name)
+    if rule == null || (site == "method" && rule.code == "cleanup-call" && args.len() != 0) {
+        return false
+    }
+    if name == "String::new" {
+        if args.len() != 0 || try c->engine_written_types_names_type("String") {
+            return false
+        }
+        try c->engine_empty_string(e, at)
+        return true
+    }
+    if rule.code == "cleanup-call" && args.len() == 1 {
+        let x: ast::ExprRef = c.file.arena.operands.get(args)[0]
+        let t: checked::Type = try c->engine_arg_alone_type(x)
+        let freed: EngineFreedBy = try c->engine_freed_by(x, t)
+        c->engine_report(
+            at,
+            own rule.code,
+            "there is no `${name}`: cleanup runs automatically",
+            own freed.fix,
+        )
+        return true
+    }
+    if rule.code == "print" {
+        let newline: bool = name.contains("ln") || name == "puts" || name.starts_with("console.")
+        try c->engine_print_habit(
+            e,
+            name,
+            args,
+            newline,
+            name.starts_with("e") || name == "console.error",
+        )
+        return true
+    }
+    try c->engine_path_args_alone(args)
+    if rule.code == "pointer-function" {
+        c->engine_report(
+            at,
+            own rule.code,
+            "a raw pointer has no methods: use `ptr::` to follow it",
+            own rule.answer,
+        )
+    } else if rule.code == "exit" {
+        try c->engine_exit_habit(at, name, args)
+    } else if rule.code == "move-word" && args.len() == 1 {
+        let x: ast::ExprRef = c.file.arena.operands.get(args)[0]
+        try c->engine_report_edit(
+            at,
+            own rule.code,
+            "there is no `${name}`: a value given away is marked `own` where it stands, as in `keep(own x)`",
+            EngineEdit.around(c.file.arena.expr(e), "own ", c.file.arena.expr(x), ""),
+        )
+    } else {
+        c->engine_report(at, own rule.code, "there is no `${name}` here", own rule.answer)
+    }
+    return true
+}
+
+pub fn (c: mut Engine)->engine_report_join(
+    at: u32,
+    start: u32,
+    end: u32,
+    prefix: String,
+    l: ast::ExprRef,
+    r: ast::ExprRef,
+) !BodyError {
+    let rule: ?LookupRule = lookup_rule("string", "+")
+    if rule == null {
+        panic("missing string addition rule")
+    }
+    let message = "`+` doesn't join strings: a new `String` is made by interpolation, which allocates where it is written"
+    let left: ?String = c.engine_join_operand(l)
+    let right: ?String = c.engine_join_operand(r)
+    if left != null && right != null {
+        let edit = EngineEdit{ start: start, end: end, text: "${prefix}\"${left}${right}\"", .. }
+        try c->engine_report_edit(at, own rule.code, own message, own edit)
+    } else {
+        c->engine_report(at, own rule.code, own message, own rule.answer)
+    }
+}
+
+fn (c: Engine).engine_join_operand(e: ast::ExprRef) ?String {
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let source: String = c.engine_source(x)
+    if source.contains("\r") || source.contains("\n") {
+        return null
+    }
+    match c.file.arena.expr(x).kind {
+        ast::ExprKind.String => {
+            if source[0] == '"' && lexer::quote_width(source, 0) == 1 {
+                let body: String = source[1..<(source.len() - 1)]
+                // A trailing dollar must not start interpolation with the next operand.
+                if !body.ends_with("$") {
+                    return body.clone()
+                }
+            }
+        }
+        _ => {}
+    }
+    return "\${${source}}"
+}

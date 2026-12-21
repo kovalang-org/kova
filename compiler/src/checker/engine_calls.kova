@@ -174,6 +174,14 @@ pub fn (c: mut Engine)->engine_check_call(e: ast::ExprRef) ?checked::Call!BodyEr
                     }
                     return null
                 }
+                if name == "String" && call.args.len() == 1 {
+                    try c->engine_unknown_type_call(e, name, call.callee.start, call.args)
+                    return null
+                }
+                if ast::is_type_shaped(name) && c->type_rule(call.callee.start, name) {
+                    try c->engine_path_args_alone(call.args)
+                    return null
+                }
                 if try c->engine_parse_habit(e, null, false) {
                     return null
                 }
@@ -181,6 +189,9 @@ pub fn (c: mut Engine)->engine_check_call(e: ast::ExprRef) ?checked::Call!BodyEr
                 let want: ?checked::Type = c.ctx.want
                 c.ctx.want = null
                 if try c->engine_habits_call(shape, want) {
+                    return null
+                }
+                if try c->call_rule(e, "call", name, call.callee.start, call.args) {
                     return null
                 }
                 let m: ?u32 = try c->engine_other_module(name, EngineLookup.Function)
@@ -226,7 +237,7 @@ pub fn (c: mut Engine)->engine_check_call(e: ast::ExprRef) ?checked::Call!BodyEr
                 let similar: ?String = try c->engine_similar_function(name)
                 let fix: String = (
                     own similar
-                    ?? "to convert, name a number type, as in `u32(x)`; to call a function, declare it, as in `fn ${name}(…) {`"
+                    ?? "check the spelling and the module: call an imported function as `module::${name}(…)`; search the standard library with `kova doc --search ${name}`"
                 )
                 c->engine_report(
                     call.callee.start,
@@ -487,54 +498,7 @@ pub fn (c: mut Engine)->engine_unknown_type_call(
     if try c->engine_type_habit(at, written, imported) {
         return
     }
-    let ty: String = ast::to_type_name(name)
-    var decl = ""
-    var lit = ""
-    var named: bool = args.len() > 0
-    for i, arg in c.file.arena.operands.get(args) {
-        let k: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
-        match k {
-            ast::ExprKind.Name => {}
-            _ => {
-                named = false
-                break
-            }
-        }
-        if c.out.type_run(a.types)[i] == checked::ERR {
-            named = false
-            break
-        }
-    }
-    if named {
-        for i in 0..<args.len() {
-            let arg: ast::ExprRef = c.file.arena.operands.get(args)[i]
-            let k: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
-            match k {
-                ast::ExprKind.Name => {
-                    if i != 0 {
-                        decl->append(", ")
-                        lit->append(", ")
-                    }
-                    let arg_type: checked::Type = c.out.type_run(a.types)[i]
-                    let shown: String = try c->engine_tn(arg_type)
-                    let field: String = c.src.spelling(k.text)
-                    let x = String.over(c.out.text(c.out.text_run(a.texts)[i]))
-                    decl->append("${field}: ${shown}")
-                    lit->append("${field}: ${x}")
-                }
-                _ => panic("named arguments checked above")
-            }
-        }
-    } else {
-        decl = "…"
-        lit = "field: value, …"
-    }
-    c->engine_report(
-        at,
-        "unknown-type",
-        "there is no type `${name}`: a capitalised name is a type's, and a struct is made with a literal, not called",
-        "declare it, as in `struct ${ty} { ${decl} }`, and write `${ty}{ ${lit} }`",
-    )
+    c->engine_report(at, "unknown-type", "there is no type `${name}`", missing_type_fix(written))
 }
 
 // zig: calls.zig:checkArgs
@@ -4729,6 +4693,15 @@ pub fn (c: mut Engine)->engine_method_call_as(
                 ..
             }
         }
+        let module: ?u32 = c.input.scope.engine_file_scope_lookup(c.input.modules, on_type)
+        if (
+            (module == null || (!c.src.in_std && c.input.modules.std_only(module)))
+            && try c.engine_find_const(on_type) == null
+            && try c->engine_find_fn(on_type) == null
+            && try c->call_rule(e, "call", "${on_type}.${name}", node.start, args)
+        ) {
+            return EngineResolvedMethod{ .. }
+        }
         if try c->engine_module_dot(e) {
             return EngineResolvedMethod{ .. }
         }
@@ -4950,6 +4923,9 @@ pub fn (c: mut Engine)->engine_method_on_value(
         return EngineResolvedMethod{ builtin: try c->engine_format_call(e, receiver), .. }
     }
     if t.is_optional() {
+        if try c->pointer_rule(e, t.base(), name, word.start, args) {
+            return EngineResolvedMethod{ .. }
+        }
         try c->engine_optional_call(object, t, word, args, arrow)
         return EngineResolvedMethod{ .. }
     }
@@ -5013,6 +4989,12 @@ pub fn (c: mut Engine)->engine_method_on_value(
     }
     if (try c->engine_types_func_of(t)) != null || named == null {
         let ty: String = try c->engine_tn(t)
+        if t.is_number() && try c->call_rule(e, "number", name, word.start, args) {
+            return EngineResolvedMethod{ .. }
+        }
+        if try c->call_rule(e, "method", name, word.start, args) {
+            return EngineResolvedMethod{ .. }
+        }
         if c.engine_is_rejected(ty, name) {
             return EngineResolvedMethod{ .. }
         }
@@ -5048,15 +5030,30 @@ pub fn (c: mut Engine)->engine_method_on_value(
             )
         } else if module_fn != null {
             let target: String = try c->engine_named(module_fn)
-            fix = try c->fix_of(
-                EngineEdit{
-                    start: node.start,
-                    end: node.end,
-                    text: "${target}(${x}${rest})",
-                    import_: own path,
+            let row: SignatureRow = try c->engine_signature_row(module_fn)
+            let params: List<ParamType> = row.callee.types.params
+            if params.len() != args.len() + 1 {
+                fix = EngineFix{
+                    text: "check the arguments: `${target}` takes ${params.len()}, counting `${x}` first would give ${args.len() + 1}",
                     ..
-                },
-            )
+                }
+            } else if row.callee.type_params.len() == 0 && params[0].type != t {
+                let first: String = try c->engine_tn(params[0].type)
+                fix = EngineFix{
+                    text: "check the argument types: `${target}` takes `${first}` first, and `${x}` is `${ty}`",
+                    ..
+                }
+            } else {
+                fix = try c->fix_of(
+                    EngineEdit{
+                        start: node.start,
+                        end: node.end,
+                        text: "${target}(${x}${rest})",
+                        import_: own path,
+                        ..
+                    },
+                )
+            }
         } else {
             let more: String
             if args.len() > 0 {
@@ -5878,6 +5875,19 @@ pub fn (c: mut Engine)->engine_module_dot(e: ast::ExprRef) bool!BodyError {
             if sig == null && !c.input.scope.imported(m) {
                 return false
             }
+            if (
+                sig == null
+                && m < c.input.modules.user
+                && try c->call_rule(
+                    e,
+                    "call",
+                    "${c.input.modules.last(m)}.${name}",
+                    node.start,
+                    call.args,
+                )
+            ) {
+                return true
+            }
             let given: EngineArgsAlone = try c->engine_calls_args_alone(call.args)
             let path: String = c.input.modules.path(m).clone()
             let mark: String
@@ -6034,6 +6044,9 @@ pub fn (c: mut Engine)->engine_missing_fix(m: u32, name: String) ?String!BodyErr
     if try c->engine_is_random_module(path) {
         return "use `random::fill`, `random::below`, `random::token` or `random::seed` through `io`, or `random::PredictableGenerator.new(seed)` for a local stream"
     }
+    if m < c.input.modules.user {
+        return "see `kova doc ${path}` for the functions of `${path}`"
+    }
     return null
 }
 
@@ -6112,6 +6125,11 @@ pub fn (c: mut Engine)->engine_module_functions(m: u32) String!BodyError {
     return out
 }
 
+// A spelling match alone should never suggest a recursive deletion.
+fn suggest_function(path: String, name: String) bool {
+    return name != "remove_tree" || path != "std::fs"
+}
+
 // zig: calls.zig:nearFunctions
 pub fn (c: mut Engine)->engine_near_functions(near: mut Nearest, m: u32) !BodyError {
     let runs: [2]EngineSigRun = try c->engine_sig_runs()
@@ -6129,6 +6147,9 @@ pub fn (c: mut Engine)->engine_near_functions(near: mut Nearest, m: u32) !BodyEr
             }
             let key: EngineSignature = c.signature_scan_key(run.start + u32(j))
             if !try c->engine_reaches(key) {
+                continue
+            }
+            if !suggest_function(c.input.modules.path(m), sig.short) {
                 continue
             }
             near->add(sig.short, try c->engine_named(key))
@@ -6150,6 +6171,18 @@ pub fn (c: mut Engine)->engine_module_unknown(e: ast::ExprRef, m: u32) !BodyErro
             var shape: HabitShape = HabitShape.path(c.src, call, e)
             shape.module_id = m
             if try c->engine_habits_call(shape, null) || try c->engine_type_called(e, null) {
+                return
+            }
+            if (
+                m < c.input.modules.user
+                && try c->call_rule(
+                    e,
+                    "call",
+                    "${c.input.modules.last(m)}::${name}",
+                    node.start,
+                    call.args,
+                )
+            ) {
                 return
             }
             try c->engine_calls_args_alone(call.args)
@@ -6906,10 +6939,30 @@ pub fn (c: mut Engine)->engine_path_module(e: ast::ExprRef) ?u32!BodyError {
                 return null
             }
             let found: ?u32 = c.input.scope.engine_file_scope_lookup(c.input.modules, module)
+            if found == null {
+                if !try c->engine_written_types_names_type(module) && c->type_rule(at, module) {
+                    try c->engine_path_args_alone(call.args)
+                    return null
+                }
+            }
+            let missing: bool = (
+                found == null || (!c.src.in_std && (try c->engine_module_fn(found, name)) == null)
+            )
+            // Don't recommend importing a module that cannot supply the call.
+            if (
+                missing
+                && (
+                    found == null
+                    || (found < c.input.modules.user && !c.input.scope.imported(found))
+                )
+                && try c->call_rule(e, "call", "${module}::${name}", at, call.args)
+            ) {
+                return null
+            }
             let habit: bool
             if found == null {
                 habit = true
-            } else if c.src.in_std || (try c->engine_module_fn(found, name)) != null {
+            } else if !missing {
                 habit = false
             } else if c.input.modules.std_only(found) {
                 habit = true
@@ -6933,6 +6986,10 @@ pub fn (c: mut Engine)->engine_path_module(e: ast::ExprRef) ?u32!BodyError {
                 if try c->engine_habits_call(shape, want) {
                     return null
                 }
+            }
+            if found == null && c->module_rule(at, module) {
+                try c->engine_path_args_alone(call.args)
+                return null
             }
             if found == null && ast::is_type_shaped(module) {
                 try c->engine_type_path(e)
@@ -6996,6 +7053,9 @@ pub fn (c: mut Engine)->engine_path_module(e: ast::ExprRef) ?u32!BodyError {
                     return null
                 }
                 if try c->engine_type_called(e, want) {
+                    return null
+                }
+                if try c->call_rule(e, "call", "std::${name}", at, call.args) {
                     return null
                 }
                 try c->engine_std_unknown(e)
@@ -7199,6 +7259,9 @@ pub fn (c: mut Engine)->engine_std_function_fix(
             }
             let m: ?u32 = c.input.modules.engine_modules_find(path)
             if m == null || m < 2 || (!c.src.in_std && c.input.modules.std_only(m)) {
+                continue
+            }
+            if !suggest_function(path, short) {
                 continue
             }
             let full: String = try c->signature_raw_name(sig)

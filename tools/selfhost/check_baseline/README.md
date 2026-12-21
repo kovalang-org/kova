@@ -6,6 +6,8 @@ Two fresh installations in different directories ran all four commands through `
 
 Retired `collections/err_list`, `effects/err_fs_create_mode`, `effects/err_process`, `effects/err_reading`, `expressions/err_geometry_vector_habits`, `expressions/err_math_squares`, `http/err_http`, `security/err_random`, `strings/err_strings_build`, `strings/err_utf8_alias`, `strings/parse_radix_ascii`, `tooling/err_fix_let_types`: diagnostics deliberately changed after the frozen reference: std rules that refused valid code were removed.
 
+Retired `collections/err_list`, `concurrency/err_mutex`, `effects/err_fs_lock`, `expressions/err_go_declarations`, `modules/err_cmd_test_roots`, `modules/err_names`, `modules/err_type_habit_sites`, `strings/err_strings_build`, `tooling/err_syntax_declared_types`: advice for failed lookups changed after the frozen recording.
+
 ## Reading the index
 
 `checks.tsv` lists every member of each group, in fixture order within a case. The fixture digest covers names, modes, links, directory entries and file contents. The literal label and one-based occurrence identify a `check` in the absent lane. The planner independently checks argv, order and obligation against the fixture and `cases-ratchet.tsv`.
@@ -13,11 +15,11 @@ Retired `collections/err_list`, `effects/err_fs_create_mode`, `effects/err_proce
 | Command shape | Equal | Prerequisite state |
 | --- | ---: | ---: |
 | Explicit `tests.txt` check | 3 | 17 |
-| Default release check | 49 | 615 |
+| Default release check | 49 | 608 |
 | Formatter writes | 18 | 0 |
-| Format probe | 695 | 0 |
+| Format probe | 688 | 0 |
 
-All 765 equality results and 632 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
+All 758 equality results and 625 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
 
 `-` means empty bytes. Other stdout, stderr and bodies cells are SHA-256 keys into `streams.tsv.xz`: each line is the key, a tab and a JSON string encoding the exact UTF-8 bytes. Only `world` and `cache` observations were removed from checked-bodies v3. To inspect a stream from this directory:
 
@@ -31,8 +33,8 @@ xzcat streams.tsv.xz | grep "^$key" | cut -f2- | python3 -c 'import json,sys; sy
 ## Cross-checks
 
 - All 20 explicit checks agree with their snapshot sections. `tooling/other_target` reports the invalid `linux-amd64` spelling on stderr with exit 2. The other checks have empty stderr.
-- Of 664 default checks, 305 succeed silently. The other 359 report the default snapshot diagnostics: 140 complete sections and 219 before the additional `fix of` reports made by `test --fixes`.
-- Three probes name a file with a format diagnostic: `effects/err_fs_lock_try`, `tooling/err_fix_kept_code` and `tooling/err_format_first_line`. The other 692 are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
+- Of 657 default checks, 305 succeed silently. The other 352 report the default snapshot diagnostics: 138 complete sections and 214 before the additional `fix of` reports made by `test --fixes`.
+- Three probes name a file with a format diagnostic: `effects/err_fs_lock_try`, `tooling/err_fix_kept_code` and `tooling/err_format_first_line`. The other 685 are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
 - `modules/err_import_apply` adds three imports, `modules/err_import_apply_unused` removes unused imports in three files and `tooling/err_apply_in_copy` adds `own`. The next check sees each repair, the fresh formatter copy does not. `modules/err_import_apply_words` declines the repair without writing.
 - Both observations in `c-abi/c_cc_unstartable` preserve the bytes of `cc` and `not-a-program` without their executable bits. `c-abi/err_c_left_out_link` records a regular copy of the linked header. The cwd link above is the only scratch change.
 
