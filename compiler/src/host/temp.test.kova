@@ -1,0 +1,61 @@
+import std
+import std::fs
+import std::testing
+
+// Drop the unrelated stack code, which links against the Kova runtime.
+fn run_signal_probe(exe: String, mode: String) RunResult!RunError {
+    let strip: String
+    if runs_on_linux() {
+        strip = "-Wl,--gc-sections"
+    } else {
+        strip = "-Wl,-dead_strip"
+    }
+    let built: RunResult = try run(
+        ["cc", "-ffunction-sections", strip, "signals.test.c", "-o", exe],
+        RunOptions{ .. },
+    )
+    if built.term != Term.Exited{ code: 0 } {
+        return built
+    }
+    return try run([exe, mode], RunOptions{ .. })
+}
+
+fn signal_probe(mode: String, want: String, io: std::Io) !std::IoError {
+    let dir: String = try fs::mkdtemp(io)
+    let result: RunResult!RunError = run_signal_probe("${dir}/signals", mode)
+    try fs::remove_tree(dir, io)
+    if result.error != null {
+        panic("could not run signal probe: ${mode}")
+    }
+    if result.term != Term.Exited{ code: 0 } {
+        panic("signal probe ${mode} failed: ${String.over(result.stderr)}")
+    }
+    testing::expect(String.over(result.stdout) == want)
+}
+
+// Each sequence: empty slot, first contender, second contender, later signal.
+test "registration leaves INT and QUIT to a shared process group" (io: std::Io) {
+    let shared = "none\nnone\nnone\nnone\n"
+    try signal_probe("shared", "${shared}${shared}", io)
+}
+
+test "live INT and QUIT reach the separate group; registration can reach its child before setsid" (
+    io: std::Io,
+) {
+    let before = "none\nnone\nchild\ngroup\n"
+    let after = "none\ngroup\nnone\ngroup\n"
+    try signal_probe("separate", "${before}${before}${after}${after}", io)
+}
+
+test "registration and handler forward the first direct signal only once" (io: std::Io) {
+    let once = "none\nchild\nnone\nchild\n"
+    let both_orders = "${once}${once}"
+    let both_groups = "${both_orders}${both_orders}"
+    try signal_probe("direct", "${both_groups}${both_groups}", io)
+}
+
+test "after forget neither a pending INT nor a late handler reaches the restored handler" (
+    io: std::Io,
+) {
+    try signal_probe("forget", "interrupted=0\nend=0 calls=0 state=0\nrestored=1\n", io)
+}

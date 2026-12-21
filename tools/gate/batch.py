@@ -1890,6 +1890,7 @@ UNIT_TEST_FILES = (
     'src/format_probe.test.kova',
     'src/host/launch.test.kova',
     'src/host/run.test.kova',
+    'src/host/temp.test.kova',
     'src/hosted/launch.test.kova',
     'src/hosted/pages.test.kova',
     'src/hosted/runtime.test.kova',

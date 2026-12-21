@@ -882,6 +882,7 @@ if fault != 'no-report':
         for unit in ('build_outputs', 'doc_command', 'format_probe', 'output_products', 'package_io',
                      'test_cache', 'test_command'):
             self.assertIn(f'src/{unit}.test.kova', batch.UNIT_TEST_FILES)
+        self.assertIn('src/host/temp.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/parser/format.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/store/blake3.test.kova', batch.UNIT_TEST_FILES)
         g = self.exercise('')
