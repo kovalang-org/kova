@@ -332,7 +332,6 @@ pub struct BodyWorkspace {
     locals_base: u32 = 0,
     file: checked::Text = checked::EMPTY_TEXT,
     failed: ?checked::ExprId = null,
-    warnings: diag::DiagnosticList = diag::DiagnosticList{ .. },
     // The body had no error, so its warnings were reported.
     warned: bool = false,
     unchanged_types: bool = false,
@@ -386,16 +385,6 @@ fn (w: BodyWorkspace).borrow_engine(
     }
 }
 
-fn (c: mut Engine)->restore_body(
-    out: mut checked::Bodies,
-    input: mut BodyInput,
-    diags: mut diag::DiagnosticList,
-) {
-    mem::swap(mut input, mut c.input)
-    mem::swap(mut out, mut c.out)
-    mem::swap(mut diags, mut c.diags)
-}
-
 pub fn BodyWorkspace.new() BodyWorkspace {
     return BodyWorkspace{
         engine: Engine{
@@ -444,7 +433,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.failed = null
     w.fact_gap = null
     w.sealed = null
-    w.warnings.items->clear()
+    w.engine.warnings.items->clear()
     w.warned = false
     w.unchanged_types = false
 }
@@ -463,31 +452,33 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     diagnostics: mut diag::DiagnosticList,
     io: std::Io,
 ) BodyOutcome!BodyError {
-    mem::swap(mut input, mut w.engine.input)
-    let result: BodyOutcome!BodyError = w->check_bound(
-        mut out,
-        mut source,
-        mut file,
-        decl,
-        mut diagnostics,
-        io,
-    )
-    mem::swap(mut input, mut w.engine.input)
+    w.engine->exchange_job(mut input, mut out, mut diagnostics)
+    w.engine->exchange_file(mut source, mut file)
+    let result: BodyOutcome!BodyError = w->check_bound(decl, io)
+    w.engine->exchange_file(mut source, mut file)
+    w.engine->exchange_job(mut input, mut out, mut diagnostics)
     if result.error != null {
         return result.error
     }
     return result
 }
 
-// Package checking keeps the declaration tables in the engine across jobs.
-fn (w: mut BodyWorkspace)->check_bound(
+fn (c: mut Engine)->exchange_job(
+    input: mut BodyInput,
     out: mut checked::Bodies,
-    source: mut diag::Source,
-    file: mut ast::File,
-    decl: usize,
     diagnostics: mut diag::DiagnosticList,
-    io: std::Io,
-) BodyOutcome!BodyError {
+) {
+    mem::swap(mut input, mut c.input)
+    mem::swap(mut out, mut c.out)
+    mem::swap(mut diagnostics, mut c.diags)
+}
+
+fn (c: mut Engine)->exchange_file(source: mut diag::Source, file: mut ast::File) {
+    mem::swap(mut source, mut c.src)
+    mem::swap(mut file, mut c.file)
+}
+
+fn (w: mut BodyWorkspace)->check_bound(decl: usize, io: std::Io) BodyOutcome!BodyError {
     w->reset()
     if w.engine.input.receipt != null {
         w.engine.input.receipt[0].children->clear()
@@ -499,14 +490,14 @@ fn (w: mut BodyWorkspace)->check_bound(
     // A detached declaration scope gets its source slot when bound to the file.
     // Keep an existing slot: a diagnostic can refer to a different source.
     if w.engine.input.scope.source_index == null {
-        w.engine.input.scope.source_index = source.source_index
+        w.engine.input.scope.source_index = w.engine.src.source_index
     }
     if !sealable_result_place(w.engine.input.place, w.engine.input.result) {
         w->note_fact_gap("zig:facts.zig:Builder.originalPlace")
     }
     let input: mut BodyInput = mut w.engine.input
-    let first_diag: usize = diagnostics.items.len()
-    let written: ast::Decl = file.decls[decl]
+    let first_diag: usize = w.engine.diags.items.len()
+    let written: ast::Decl = w.engine.file.decls[decl]
     let pending: ?ast::Ref<ast::Pending>
     let start: u32
     let end: u32
@@ -557,8 +548,16 @@ fn (w: mut BodyWorkspace)->check_bound(
     let exprs: ast::Run<ast::Expr>
     let block: ast::Block
     if pending != null {
-        block = parser::pending_body(mut file, mut source, pending, start, end, mut diagnostics, io)
-        exprs = file.arena.pending.get(pending).body_exprs
+        block = parser::pending_body(
+            mut w.engine.file,
+            mut w.engine.src,
+            pending,
+            start,
+            end,
+            mut w.engine.diags,
+            io,
+        )
+        exprs = w.engine.file.arena.pending.get(pending).body_exprs
     } else {
         exprs = written_exprs
         block = eager
@@ -567,7 +566,11 @@ fn (w: mut BodyWorkspace)->check_bound(
     // one that doesn't parse whole too: the header's row names them.
     let header: ?ForeignHeader = input.c
     if pending != null && header != null {
-        let uses: List<String> = header.body_literals(mut source, mut file.arena, block.stmts)
+        let uses: List<String> = header.body_literals(
+            mut w.engine.src,
+            mut w.engine.file.arena,
+            block.stmts,
+        )
         for name in uses {
             input.types->use_c_name(header.number, name, true)
         }
@@ -575,28 +578,21 @@ fn (w: mut BodyWorkspace)->check_bound(
     if block.incomplete {
         return BodyOutcome.Unparsed
     }
-    w.engine.tokens->read(mut input.names, source, file.arena, exprs)
-    let mark: checked::BodyMark = out->mark()
+    w.engine.tokens->read(mut input.names, w.engine.src, w.engine.file.arena, exprs)
+    let mark: checked::BodyMark = w.engine.out->mark()
     let types: JobMark = input.types->begin()
-    w.locals_base = out.locals_since(mark).start
-    w.file = out->intern(source.name)
-    w->prepare_body(source, file.decls[decl])
-    let walked: checked::Block!BodyError = w->recursive_block(
-        mut out,
-        mut source,
-        mut file,
-        decl,
-        block,
-        mut diagnostics,
-    )
+    w.locals_base = w.engine.out.locals_since(mark).start
+    w.file = w.engine.out->intern(w.engine.src.name)
+    w->prepare_body(decl)
+    let walked: checked::Block!BodyError = w->recursive_block(decl, block)
     let checked_input: mut BodyInput = mut w.engine.input
     let prefix_damaged: bool = checked_input.types.prefix_status().error != null
     if walked.error != null || prefix_damaged {
         checked_input->abort_body_types(types)
-        diagnostics.items->keep_first(first_diag)
-        out->rollback(mark)
+        w.engine.diags.items->keep_first(first_diag)
+        w.engine.out->rollback(mark)
         if checked_input.receipt != null {
-            checked_input.receipt[0]->rewind_children(out.body_count())
+            checked_input.receipt[0]->rewind_children(w.engine.out.body_count())
         }
         if prefix_damaged {
             return BodyError.PrefixDamage
@@ -608,19 +604,21 @@ fn (w: mut BodyWorkspace)->check_bound(
     }
     checked_input.types->publish(types)
     checked_input.qualified_added->clear()
-    let locals: checked::Run<checked::Local> = w.body_locals(out)
+    let locals: checked::Run<checked::Local> = w.body_locals(w.engine.out)
     let completed: BodyInput = w.engine.input
     let formals = u32(completed.params.len())
-    let erred: bool = diagnostics.items.len() != first_diag || completed.poisoned_signature()
+    let erred: bool = w.engine.diags.items.len() != first_diag || completed.poisoned_signature()
     // An error in a body may be what hides a use, so a body with one gets
     // no warning: one of its own, or one reported before it on its lines,
     // as a function's signature an interface gives.
     if (
         !completed.twin
         && !erred
-        && !error_on_lines(source, diagnostics.items[0..<first_diag], completed.span)
+        && !error_on_lines(w.engine.src, w.engine.diags.items[0..<first_diag], completed.span)
     ) {
-        diagnostics.items->append(mem::replace(mut w.warnings.items, List<diag::Diagnostic>.new()))
+        w.engine.diags.items->append(
+            mem::replace(mut w.engine.warnings.items, List<diag::Diagnostic>.new()),
+        )
         w.warned = true
     }
     let root: checked::Block = walked
@@ -629,20 +627,20 @@ fn (w: mut BodyWorkspace)->check_bound(
     let sealed: ?checked::BodyId = w.sealed
     let anons: checked::Run<checked::Anon>
     if sealed != null {
-        anons = out.body(sealed).anons
+        anons = w.engine.out.body(sealed).anons
     } else {
-        anons = w.closures.publish(mut out)
+        anons = w.closures.publish(mut w.engine.out)
     }
     let missing: bool = sealed == null && anons.count != 0
     if erred || gap != null || missing {
         facts = null
     } else if sealed != null {
-        facts = out.body(sealed).facts
+        facts = w.engine.out.body(sealed).facts
     } else if completed.export_facts || !completed.needs_packet(w.defaults) {
         facts = null
     } else {
         facts = w.engine.seal->body(
-            mut out,
+            mut w.engine.out,
             root.stmts,
             locals,
             formals,
@@ -661,7 +659,7 @@ fn (w: mut BodyWorkspace)->check_bound(
         let n: ?String = first_c.name
         let name: ?checked::Text
         if n != null {
-            name = out->intern(n)
+            name = w.engine.out->intern(n)
         } else {
             name = null
         }
@@ -673,10 +671,10 @@ fn (w: mut BodyWorkspace)->check_bound(
     if startup != null {
         w.formats->push(startup)
     }
-    let formats: checked::Run<checked::Type> = out->add_types(w.formats)
+    let formats: checked::Run<checked::Type> = w.engine.out->add_types(w.formats)
     let gap_text: ?checked::Text
     if !erred && (gap != null || missing) {
-        gap_text = out->intern(gap ?? CLOSURE_FACT_GAP)
+        gap_text = w.engine.out->intern(gap ?? CLOSURE_FACT_GAP)
     } else {
         gap_text = null
     }
@@ -693,10 +691,10 @@ fn (w: mut BodyWorkspace)->check_bound(
         erred: erred,
     }
     if sealed != null {
-        out->publish_sealed(sealed, row)
+        w.engine.out->publish_sealed(sealed, row)
         return BodyOutcome.Published{ body: sealed }
     }
-    return BodyOutcome.Published{ body: out->publish(row) }
+    return BodyOutcome.Published{ body: w.engine.out->publish(row) }
 }
 
 // Startup prints a returned error even if the body never formats it.
@@ -736,7 +734,9 @@ fn error_on_lines(source: diag::Source, diagnostics: []diag::Diagnostic, span: c
     return false
 }
 
-fn (w: mut BodyWorkspace)->prepare_body(source: diag::Source, decl: ast::Decl) {
+fn (w: mut BodyWorkspace)->prepare_body(slot: usize) {
+    let source: diag::Source = w.engine.src
+    let decl: ast::Decl = w.engine.file.decls[slot]
     match decl {
         ast::Decl.Func => {
             w.c_mark = ast::CcallMark.of(decl.value.marks, source)

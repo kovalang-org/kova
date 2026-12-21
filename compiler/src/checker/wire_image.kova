@@ -1,7 +1,6 @@
 //! A generated method occupies its installed slot. Only its checked body
 //! comes from the virtual file; the symbol and location belong to the type.
 import std
-import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -30,13 +29,12 @@ fn (later: Unchecked).pending(slot: u32, input: BodyInput, prefix: ?LivePrefix) 
 
 // zig: checker.zig:Unchecked.check
 fn (later: mut Unchecked)->check(
-    c: mut Engine,
     w: mut BodyWorkspace,
-    out: mut checked::Bodies,
     prefix: ?LivePrefix,
     wires: ?[]Wire,
     io: std::Io,
 ) !BodyError {
+    let c: mut Engine = mut w.engine
     let slot: u32 = c.input.fact_key.ordinal
     if !later.pending(slot, c.input, prefix) {
         return
@@ -71,23 +69,18 @@ fn (later: mut Unchecked)->check(
         _ => return BodyError.WrongDeclaration
     }
     c.input.twin = twin
-    let result: BodyOutcome!BodyError = w->check_deferred(
-        mut out,
-        mut c.src,
-        mut c.file,
-        c.decl,
-        mut c.input,
-        mut c.diags,
-        io,
-    )
-    c.input.deferred_header = null
+    let result: BodyOutcome!BodyError = w->check_bound(w.engine.decl, io)
+    w.engine.input.deferred_header = null
     if result.error != null {
         return result.error
     }
     match result {
         BodyOutcome.Unparsed => return
         BodyOutcome.Published => {
-            later.erred = out.body(result.body).erred || has_check_error(c.diags.items[first..])
+            later.erred = (
+                w.engine.out.body(result.body).erred
+                || has_check_error(w.engine.diags.items[first..])
+            )
         }
     }
     later.outcome = result
@@ -117,31 +110,24 @@ fn (image: mut PackageImage)->publish_wire(
     input.result = callee.types.ret
     input.view = callee.view
     input.place = callee.place
-    var c = Engine{
-        src: src.clone(),
-        file: ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
-        decl: 0,
-        input: mem::replace(mut input, BodyInput.new(TypeStore.new(null))),
-        out: checked::Bodies.new(),
-        diags: diag::DiagnosticList{ .. },
-        warnings: diag::DiagnosticList{ .. },
-        seal: SealWork.new(),
-        ..
-    }
-    let before: usize = diags.items.len()
-    mem::swap(mut c.diags, mut diags)
     var w = BodyWorkspace.new()
+    w.engine.src = src.clone()
+    let before: usize = diags.items.len()
+    w.engine->exchange_job(mut input, mut image.module.bodies, mut diags)
     var later = Unchecked{ .. }
-    c->watch_phase(false, callee.slot, "check")
-    let status: !BodyError = later->check(mut c, mut w, mut image.module.bodies, null, wires, io)
-    if c.input.audit != null && !later.skipped && status.error == null {
+    w.engine->watch_phase(false, callee.slot, "check")
+    let status: !BodyError = later->check(mut w, null, wires, io)
+    if w.engine.input.audit != null && !later.skipped && status.error == null {
         // A new file-scope name can change the generated locals and hence
         // their trace sites, even when the type and signature are unchanged.
-        c.input.audit.keys->written(callee.slot, c.src.text, src.line_col(sig.name_start))
+        w.engine.input.audit.keys->written(
+            callee.slot,
+            w.engine.src.text,
+            src.line_col(sig.name_start),
+        )
     }
-    c->end_phase(later.erred || later.skipped || status.error != null)
-    input.* = own c.input
-    diags.* = own c.diags
+    w.engine->end_phase(later.erred || later.skipped || status.error != null)
+    w.engine->exchange_job(mut input, mut image.module.bodies, mut diags)
     if status.error != null {
         match status.error {
             BodyError.PrefixDamage => return RowError.Malformed
@@ -150,8 +136,8 @@ fn (image: mut PackageImage)->publish_wire(
             }
             BodyError.OutsideSlice => {}
         }
-        if c.refused != "" {
-            return CheckGap.of(src, slot.name_start, c.refused.clone())
+        if w.engine.refused != "" {
+            return CheckGap.of(src, slot.name_start, w.engine.refused.clone())
         }
         return CheckGap.of(src, slot.name_start, w.refused.clone())
     }
@@ -160,7 +146,7 @@ fn (image: mut PackageImage)->publish_wire(
         return null
     }
     let result: BodyOutcome = later.outcome
-    if diags.items.len() != before || w.warnings.items.len() != 0 {
+    if diags.items.len() != before || w.engine.warnings.items.len() != 0 {
         return unported("zig:wire.zig:provenance", src, slot.name_start)
     }
     if w.fact_gap != null {

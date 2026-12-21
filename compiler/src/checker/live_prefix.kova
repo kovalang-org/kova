@@ -139,9 +139,55 @@ fn (src: SourceRef).frozen_source() SourceRef {
     }
 }
 
-// The package walk lends one pending declaration at a time, then returns
-// after publishing the interface slots to finish the prefix. Detach each
-// body's uses before giving its workspace back to the walk.
+// Detach each template's uses before the workspace starts its next body.
+fn (p: mut LivePrefix)->check_template(
+    w: mut BodyWorkspace,
+    later: mut Unchecked,
+    job: PackageJob,
+    header: ?u32,
+    io: std::Io,
+) ?CheckGap!RowError {
+    let file: usize = job.unit
+    let slot: u32 = job.slot
+    w.engine.decl = job.decl
+    let done: !BodyError = later->check(mut w, p, null, io)
+    if done.error != null {
+        match done.error {
+            BodyError.PrefixDamage => return RowError.Malformed
+            _ => return unported(w.refused.clone(), w.engine.src, job.span.start)
+        }
+    }
+    if later.erred {
+        return null
+    }
+    var t = LiveTemplate{
+        entries: mem::replace(mut w.engine.input.types.fn_entries, List<EngineFnEntry>.new()),
+        calls: w.called.clone(),
+        ..
+    }
+    if header != null && usize(header) < w.engine.input.types.headers.len() {
+        let uses: HeaderUse = mem::replace(
+            mut w.engine.input.types.headers[usize(header)],
+            HeaderUse{ .. },
+        )
+        for list in uses.lists {
+            if list.len() != 0 {
+                later.erred = true
+                return null
+            }
+        }
+        for name in uses.used.names {
+            let h = ForeignHeader.bound(w.engine.input.c)
+            t.names->push(LiveName.of(h, name))
+        }
+        if t.names.len() != 0 {
+            t.header = p.c_files.get(file)
+        }
+    }
+    p.templates->put(slot, own t)
+    return null
+}
+
 // zig: checker/std_prefix.zig:freeze
 fn (p: mut LivePrefix)->freeze(
     image: mut PackageImage,
@@ -150,57 +196,7 @@ fn (p: mut LivePrefix)->freeze(
     endless: EndlessGraph,
     originals: []Unit,
     request: Request,
-    later: mut Unchecked,
-    w: mut BodyWorkspace,
-    job: ?PackageJob,
-    io: std::Io,
 ) ?CheckGap!RowError {
-    if job != null {
-        let file: usize = job.unit
-        let slot: u32 = job.slot
-        let header: ?u32 = units[file].header
-        mem::swap(mut c.src, mut units[file].src)
-        mem::swap(mut c.file, mut units[file].file)
-        c.decl = job.decl
-        let done: !BodyError = later->check(mut c, mut w, mut image.module.bodies, p, null, io)
-        mem::swap(mut c.file, mut units[file].file)
-        mem::swap(mut c.src, mut units[file].src)
-        if done.error != null {
-            match done.error {
-                BodyError.PrefixDamage => return RowError.Malformed
-                _ => return unported(w.refused.clone(), units[file].src, job.span.start)
-            }
-        }
-        if later.erred {
-            return null
-        }
-        var t = LiveTemplate{
-            entries: mem::replace(mut c.input.types.fn_entries, List<EngineFnEntry>.new()),
-            calls: w.called.clone(),
-            ..
-        }
-        if header != null && usize(header) < c.input.types.headers.len() {
-            let uses: HeaderUse = mem::replace(
-                mut c.input.types.headers[usize(header)],
-                HeaderUse{ .. },
-            )
-            for list in uses.lists {
-                if list.len() != 0 {
-                    later.erred = true
-                    return null
-                }
-            }
-            for name in uses.used.names {
-                let h = ForeignHeader.bound(c.input.c)
-                t.names->push(LiveName.of(h, name))
-            }
-            if t.names.len() != 0 {
-                t.header = p.c_files.get(file)
-            }
-        }
-        p.templates->put(slot, own t)
-        return null
-    }
     var reached = Set<u32>.new()
     for k in 0..<c.input.written.end {
         if !p.templates.contains(k) {

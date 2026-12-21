@@ -299,7 +299,7 @@ fn index_package_methods(
         }
     }
     try engine->index_methods()
-    engine->restore_body(mut method_out, mut input, mut diags)
+    engine->exchange_job(mut input, mut method_out, mut diags)
     return hashing
 }
 
@@ -365,7 +365,8 @@ pub fn check_package<Observer: MarkVisitor>(
         []diag::Diagnostic,
         []u32,
         []TypedEntry,
-        Unit,
+        diag::Source,
+        ast::File,
         usize,
         bool,
         std::Io,
@@ -536,19 +537,24 @@ pub fn check_package<Observer: MarkVisitor>(
     if summaries != null && input.headers.len() != 0 {
         history = store::BodyHash.new()
     }
-    // Bind the package once. Only the separate library producer needs to
-    // take the tables out of the recursive checker during this loop.
-    mem::swap(mut input, mut workspace.engine.input)
+    // Bind the package stores once and the parsed tree once per file.
+    // Even a refusal must return the active file to the caller.
+    var template_error = false
+    var walk_error: ?CheckGap!RowError = null
+    workspace.engine->exchange_job(mut input, mut image.module.bodies, mut diags)
     for job in functions.jobs {
-        let active: mut BodyInput = mut workspace.engine.input
         let k: usize = job.unit
         if unit != k {
+            if unit != null {
+                workspace.engine->exchange_file(mut units[unit].src, mut units[unit].file)
+            }
             unit = k
             reported_missing->clear()
             let u: Unit = units[k]
-            if reported_std_import(u.src, diags) {
+            if reported_std_import(u.src, workspace.engine.diags) {
                 reported_missing->add("`std` is not imported in this file")
             }
+            let active: mut BodyInput = mut workspace.engine.input
             files[k].file_context(u, u32(k), mut active)
             if function_scope == null || !same_function_scope(u.src, units[function_scope].src) {
                 module_functions(
@@ -561,7 +567,9 @@ pub fn check_package<Observer: MarkVisitor>(
                 )
                 function_scope = k
             }
+            workspace.engine->exchange_file(mut units[k].src, mut units[k].file)
         }
+        let active: mut BodyInput = mut workspace.engine.input
         active.request_types = units[k].typed && (fast || annotations.rechecked)
         active.span = job.span
         active.fact_key = checked::FactKey{ ordinal: job.slot, test_: job.test_, .. }
@@ -580,9 +588,11 @@ pub fn check_package<Observer: MarkVisitor>(
             active.type_parameters->put(param.name.clone(), param.type)
         }
         if callee != null {
-            let d: ast::Decl = units[k].file.decls[job.decl]
+            let d: ast::Decl = workspace.engine.file.decls[job.decl]
             match d {
-                ast::Decl.Func => active.name = signature_label(d.value, units[k].src, callee)
+                ast::Decl.Func => {
+                    active.name = signature_label(d.value, workspace.engine.src, callee)
+                }
                 _ => panic("a function job has a function declaration")
             }
             active.view = callee.view
@@ -593,7 +603,7 @@ pub fn check_package<Observer: MarkVisitor>(
             }
             active.result = callee.types.ret
         } else {
-            let d: ast::Decl = units[k].file.decls[job.decl]
+            let d: ast::Decl = workspace.engine.file.decls[job.decl]
             match d {
                 ast::Decl.Test => {
                     active.name = d.value.name.clone()
@@ -602,17 +612,19 @@ pub fn check_package<Observer: MarkVisitor>(
                 _ => panic("a test job has a test declaration")
             }
         }
-        let before: usize = diags.items.len()
+        let before: usize = workspace.engine.diags.items.len()
         let export_root: bool = (
-            job.export_entry == ExportEntry.Package && !is_test_file(units[k].src.name)
+            job.export_entry == ExportEntry.Package && !is_test_file(workspace.engine.src.name)
         )
-        let root: bool = (job.is_main && (!image.tests || units[k].src.root)) || export_root
+        let root: bool = (job.is_main && (!image.tests || workspace.engine.src.root)) || export_root
         let first_candidate: usize = authority.candidates.len()
         let first_demand: usize = mono.walk.demands.len()
         let first_root: usize = reach.roots.len()
         // Eager literals have already marked the header. Deferred literals
         // run before the type journal opens, so never skip their walk.
-        let eager_c: bool = active.c != null && units[k].pending_at(job.decl) == null
+        let eager_c: bool = (
+            active.c != null && pending_body_at(workspace.engine.file.decls[job.decl]) == null
+        )
         active.types.observed_c = false
         var lookup: ?SummaryLookup = null
         if (
@@ -624,7 +636,8 @@ pub fn check_package<Observer: MarkVisitor>(
             && !active.twin
             && job.pair == null
             && (callee == null || callee.type_params.len() == 0)
-            && declaration_c_mark(units[k].file.decls[job.decl], units[k].src) == null
+            && declaration_c_mark(workspace.engine.file.decls[job.decl], workspace.engine.src)
+                == null
         ) {
             active.types.changed_row = false
             var probe: ?store::Key = active->summary_probe(job.test_, job.slot)
@@ -639,7 +652,7 @@ pub fn check_package<Observer: MarkVisitor>(
             let kept: ?checked::BodyId
             if image.keep && lookup != null && lookup.hit != null {
                 kept = observer.restore_checked(
-                    mut image.module.bodies,
+                    mut workspace.engine.out,
                     mem::replace(mut lookup.image, ""),
                     summaries.types,
                 )
@@ -660,14 +673,15 @@ pub fn check_package<Observer: MarkVisitor>(
                     mut observer,
                     mut active,
                     mut templates,
-                    image.module.bodies,
+                    workspace.engine.out,
                     restored,
                     SummaryRoute.Hit,
                     [],
                     [],
                     hit.called,
                     [],
-                    units[k],
+                    workspace.engine.src,
+                    workspace.engine.file,
                     job.decl,
                     export_root,
                     io,
@@ -678,12 +692,13 @@ pub fn check_package<Observer: MarkVisitor>(
                 if kept != null {
                     // Recollect demands: their locations, operands and expression
                     // references must name rows of the new body arena.
-                    mono.walk->collect_job(job, image.module.bodies, kept, false)
+                    mono.walk->collect_job(job, workspace.engine.out, kept, false)
                     image->publish(
-                        units[k].src,
+                        mut workspace.engine.out,
+                        workspace.engine.src,
                         workspace.engine.input,
                         kept,
-                        units[k].file.decls[job.decl],
+                        workspace.engine.file.decls[job.decl],
                         callee,
                         job,
                     )
@@ -711,10 +726,10 @@ pub fn check_package<Observer: MarkVisitor>(
         }
         var errors_end: usize = before
         if !image.keep && !shared_arena {
-            image.module.bodies = checked::Bodies.new()
+            workspace.engine.out = checked::Bodies.new()
         }
-        let first_expr: u32 = image.module.bodies.expr_count()
-        let first_stmt: u32 = image.module.bodies.stmt_count()
+        let first_expr: u32 = workspace.engine.out.expr_count()
+        let first_stmt: u32 = workspace.engine.out.stmt_count()
         if inventory.enabled {
             inventory.bodies_reached += 1
         }
@@ -727,49 +742,44 @@ pub fn check_package<Observer: MarkVisitor>(
         let r: BodyOutcome!BodyError
         if producing {
             var later = Unchecked{ .. }
-            var storage = checked::Bodies.new()
-            mem::swap(mut input, mut workspace.engine.input)
-            var producer: Engine = workspace.borrow_engine(mut storage, mut input, mut diags)
-            let gap: ?CheckGap = try library->freeze(
-                mut image,
-                mut producer,
-                mut units,
-                endless,
-                originals,
-                request,
-                mut later,
+            let gap: ?CheckGap!RowError = library->check_template(
                 mut workspace,
+                mut later,
                 job,
+                units[k].header,
                 io,
             )
-            producer->restore_body(mut storage, mut input, mut diags)
-            mem::swap(mut input, mut workspace.engine.input)
+            if gap.error != null {
+                walk_error = gap.error
+                break
+            }
             if gap != null || later.erred {
-                return gap
+                template_error = later.erred
+                walk_error = own gap
+                break
             }
             r = later.outcome
         } else {
-            r = workspace->check_bound(
-                mut image.module.bodies,
-                mut units[k].src,
-                mut units[k].file,
-                job.decl,
-                mut diags,
-                io,
-            )
+            r = workspace->check_bound(job.decl, io)
         }
         let result_input: mut BodyInput = mut workspace.engine.input
         let required: ?Set<SummaryMark> = mem::replace(mut result_input.summary_marks, null)
         if result_input.audit != null {
-            if diags.items.len() != before || workspace.warnings.items.len() != 0 {
+            if (
+                workspace.engine.diags.items.len() != before
+                || workspace.engine.warnings.items.len() != 0
+            ) {
                 result_input.audit->diagnosed()
             }
             result_input.audit->end_scope(workspace.typed.len() != 0)
         }
-        let src: diag::Source = units[k].src
+        let src: diag::Source = workspace.engine.src
         if r.error != null {
             match r.error {
-                BodyError.PrefixDamage => return RowError.Malformed
+                BodyError.PrefixDamage => {
+                    walk_error = RowError.Malformed
+                    break
+                }
                 BodyError.OutsideSlice => {
                     var why: String = workspace.refused.clone()
                     if why == "" {
@@ -777,14 +787,16 @@ pub fn check_package<Observer: MarkVisitor>(
                     }
                     let gap: CheckGap = CheckGap.of(src, job.span.start, own why)
                     if inventory->stop(gap, "rest of body") {
-                        return gap
+                        walk_error = own gap
+                        break
                     }
                     continue
                 }
                 BodyError.WrongDeclaration => {
                     let gap: CheckGap = CheckGap.of(src, job.span.start, "body declaration shape")
                     if inventory->stop(gap, "function or test body") {
-                        return gap
+                        walk_error = own gap
+                        break
                     }
                     continue
                 }
@@ -807,14 +819,15 @@ pub fn check_package<Observer: MarkVisitor>(
             mut observer,
             mut result_input,
             mut templates,
-            image.module.bodies,
+            workspace.engine.out,
             outcome,
             route,
-            diags.items[before..],
-            workspace.warnings.items,
+            workspace.engine.diags.items[before..],
+            workspace.engine.warnings.items,
             workspace.called,
             annotations.entries[first_type..],
-            units[k],
+            workspace.engine.src,
+            workspace.engine.file,
             job.decl,
             export_root,
             io,
@@ -823,15 +836,15 @@ pub fn check_package<Observer: MarkVisitor>(
         // outside the call-reach ranges: they invalidate the pair even when
         // nothing calls the synthetic function.
         let completed: BodyInput = workspace.engine.input
-        if completed.twin && diags.items.len() > before {
-            twin_errors->append(diags.items[before..].clone())
-            diags.items->keep_first(before)
+        if completed.twin && workspace.engine.diags.items.len() > before {
+            twin_errors->append(workspace.engine.diags.items[before..].clone())
+            workspace.engine.diags.items->keep_first(before)
         }
         // The observer sees the original body diagnostics. Only the first
         // use of an unimported module goes into the file's error ranges.
         var body_end: usize = before
-        for i in before..<diags.items.len() {
-            let d: diag::Diagnostic = diags.items[i]
+        for i in before..<workspace.engine.diags.items.len() {
+            let d: diag::Diagnostic = workspace.engine.diags.items[i]
             if d.name == "missing-import" {
                 if reported_missing.contains(d.message) {
                     continue
@@ -839,24 +852,24 @@ pub fn check_package<Observer: MarkVisitor>(
                 reported_missing->add(d.message.clone())
             }
             if body_end != i {
-                diags.items->swap(body_end, i)
+                workspace.engine.diags.items->swap(body_end, i)
             }
             body_end += 1
         }
-        diags.items->keep_first(body_end)
-        if fast && has_error(diags.items[before..]) {
+        workspace.engine.diags.items->keep_first(body_end)
+        if fast && has_error(workspace.engine.diags.items[before..]) {
             fast = false
         }
         match outcome {
             BodyOutcome.Published => {
-                errors_end = diags.items.len()
+                errors_end = workspace.engine.diags.items.len()
                 authority->observe(workspace, completed, job)
-                let body: checked::Body = image.module.bodies.body(outcome.body)
+                let body: checked::Body = workspace.engine.out.body(outcome.body)
                 let scoped: bool = job.scope.len() != 0 && callee != null && !body.erred
                 mono.walk->note_c_addresses(completed.types)
                 let ordinary: ?ForeignEdges = mono.walk->collect_job(
                     job,
-                    image.module.bodies,
+                    workspace.engine.out,
                     outcome.body,
                     c_marked
                     && !scoped
@@ -867,16 +880,16 @@ pub fn check_package<Observer: MarkVisitor>(
                     && callee.kind == SignatureKind.Declared
                     && callee.type_params.len() != 0
                 ) {
-                    let function_decl: ast::Decl = units[k].file.decls[job.decl]
+                    let function_decl: ast::Decl = workspace.engine.file.decls[job.decl]
                     match function_decl {
                         ast::Decl.Func => {
                             endless->record(
                                 job,
                                 callee,
-                                declared_name(units[k].src, completed.name),
+                                declared_name(workspace.engine.src, completed.name),
                                 function_decl.value.name.start,
                                 workspace,
-                                image.module.bodies,
+                                workspace.engine.out,
                             )
                         }
                         _ => panic("a function job has a function declaration")
@@ -887,7 +900,7 @@ pub fn check_package<Observer: MarkVisitor>(
                     if scoped && callee != null {
                         if callee.kind == SignatureKind.Declared {
                             edges = mark_edges(
-                                image.module.bodies,
+                                workspace.engine.out,
                                 outcome.body,
                                 true,
                                 callee.on_value,
@@ -908,13 +921,13 @@ pub fn check_package<Observer: MarkVisitor>(
                     }
                     marks->finish(
                         job,
-                        units[k].file.decls[job.decl],
+                        workspace.engine.file.decls[job.decl],
                         src,
                         completed.name,
                         ForeignReachBody{
                             edges: edges,
                             body: kept,
-                            direct: kept == null && has_c_call(image.module.bodies, outcome.body),
+                            direct: kept == null && has_c_call(workspace.engine.out, outcome.body),
                             erred: declarations_erred || body.erred,
                         },
                     )
@@ -924,15 +937,16 @@ pub fn check_package<Observer: MarkVisitor>(
                 }
                 if image.keep {
                     image->publish(
+                        mut workspace.engine.out,
                         src,
                         completed,
                         outcome.body,
-                        units[k].file.decls[job.decl],
+                        workspace.engine.file.decls[job.decl],
                         callee,
                         job,
                     )
                 }
-                for d in diags.items[before..] {
+                for d in workspace.engine.diags.items[before..] {
                     if partial_scope && (d.name == "unknown-name" || d.name == "unknown-function") {
                         // An omitted declaration may be the name this body needs.
                         let gap: CheckGap = diagnostic_gap(d, "unresolved name and its fixes")
@@ -943,7 +957,8 @@ pub fn check_package<Observer: MarkVisitor>(
                 if gap != null {
                     let reason: CheckGap = CheckGap.of(src, job.span.start, gap.clone())
                     if inventory->stop(reason, "body facts") {
-                        return reason
+                        walk_error = own reason
+                        break
                     }
                 }
             }
@@ -955,14 +970,18 @@ pub fn check_package<Observer: MarkVisitor>(
                 }
                 // A syntax error may leave an eager body incomplete. A
                 // deferred read must have reported its error on this read.
-                if diags.items.len() == before && !has_file_error(diags.items, src.name) {
+                if (
+                    workspace.engine.diags.items.len() == before
+                    && !has_file_error(workspace.engine.diags.items, src.name)
+                ) {
                     let gap: CheckGap = CheckGap.of(
                         src,
                         job.span.start,
                         "incomplete body without a parser diagnostic",
                     )
                     if inventory->stop(gap, "function or test body") {
-                        return gap
+                        walk_error = own gap
+                        break
                     }
                 }
             }
@@ -972,7 +991,7 @@ pub fn check_package<Observer: MarkVisitor>(
             completed.name,
             root,
             workspace.called,
-            image.module.bodies,
+            workspace.engine.out,
             first_expr,
             first_stmt,
             before,
@@ -980,7 +999,7 @@ pub fn check_package<Observer: MarkVisitor>(
         )
         workspace.engine.input.needs_callback_check = false
         mark_calls(
-            image.module.bodies,
+            workspace.engine.out,
             first_expr,
             first_stmt,
             mut workspace.function_values,
@@ -1012,7 +1031,7 @@ pub fn check_package<Observer: MarkVisitor>(
                 && workspace.unchanged_types
                 && required != null
                 && marks_present(required, workspace.engine.input.types)
-                && diags.items.len() == before
+                && workspace.engine.diags.items.len() == before
                 && annotations.entries.len() == first_type
                 && workspace.engine.input->summary_probe(job.test_, job.slot) != null
             ) {
@@ -1037,11 +1056,14 @@ pub fn check_package<Observer: MarkVisitor>(
                 if image.keep && packet != null {
                     match outcome {
                         BodyOutcome.Published => {
+                            // The image codec reads module metadata as well as body rows.
+                            mem::swap(mut workspace.engine.out, mut image.module.bodies)
                             let bytes: ?List<u8> = observer.encode_checked(
                                 image.module,
                                 outcome.body,
                                 summaries.types,
                             )
+                            mem::swap(mut workspace.engine.out, mut image.module.bodies)
                             if bytes == null {
                                 packet = null
                             } else {
@@ -1060,7 +1082,8 @@ pub fn check_package<Observer: MarkVisitor>(
             }
             if !summaries->record(job, lookup, own packet, bounds.valid) {
                 inventory.summaries = summaries.stats
-                return CheckGap.of(src, job.span.start, "package world summary mismatch")
+                walk_error = CheckGap.of(src, job.span.start, "package world summary mismatch")
+                break
             }
         }
         if !job.test_ && workspace.defaults.uses.len() != 0 {
@@ -1076,7 +1099,7 @@ pub fn check_package<Observer: MarkVisitor>(
             if !image.keep && !shared_arena {
                 mono.retained->put(
                     signature,
-                    mem::replace(mut image.module.bodies, checked::Bodies.new()),
+                    mem::replace(mut workspace.engine.out, checked::Bodies.new()),
                 )
             }
         }
@@ -1090,7 +1113,16 @@ pub fn check_package<Observer: MarkVisitor>(
             errors_end,
         )
     }
-    mem::swap(mut input, mut workspace.engine.input)
+    if unit != null {
+        workspace.engine->exchange_file(mut units[unit].src, mut units[unit].file)
+    }
+    workspace.engine->exchange_job(mut input, mut image.module.bodies, mut diags)
+    if walk_error.error != null {
+        return walk_error.error
+    }
+    if walk_error != null || template_error {
+        return walk_error
+    }
     for d in twin_errors {
         var seen = false
         for other in diags.items[first_diag..] {
@@ -1143,7 +1175,6 @@ pub fn check_package<Observer: MarkVisitor>(
         }
         var storage = checked::Bodies.new()
         var producer: Engine = workspace.borrow_engine(mut storage, mut input, mut diags)
-        var later = Unchecked{ .. }
         let frozen: ?CheckGap = try library->freeze(
             mut image,
             mut producer,
@@ -1151,12 +1182,8 @@ pub fn check_package<Observer: MarkVisitor>(
             endless,
             originals,
             request,
-            mut later,
-            mut workspace,
-            null,
-            io,
         )
-        producer->restore_body(mut storage, mut input, mut diags)
+        producer->exchange_job(mut input, mut storage, mut diags)
         if frozen == null && library.leaves != null {
             library->publish_table(mut image, mut input, mut units, request.std_modules, interfaces)
         }
