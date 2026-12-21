@@ -1,0 +1,333 @@
+import std::testing
+import kova_selfhost::core
+import kova_selfhost::mir
+import kova_selfhost::opt
+
+fn closure_key(callee: u32, target: u32) opt::CopyKey {
+    return opt::CopyKey{
+        callee: callee,
+        lane: core::ValueId{ index: 0 },
+        code: opt::Code.Closure{ id: target },
+    }
+}
+
+test "specialisation caps new copies per callee and image but still reuses existing ones" {
+    var demand = ReleaseDemand.new()
+    for callee in 0..<16 {
+        for target in 0..<8 {
+            let key: opt::CopyKey = closure_key(u32(callee), u32(target))
+            testing::expect(demand->claim(key) == usize(callee * 8 + target))
+        }
+        testing::expect(demand->claim(closure_key(u32(callee), 8)) == null)
+        testing::expect(demand->claim(closure_key(u32(callee), 7)) == usize(callee * 8 + 7))
+    }
+    testing::expect(demand->claim(closure_key(16, 0)) == null)
+    testing::expect(demand->claim(closure_key(0, 0)) == 0)
+}
+
+// A callback takes context; its wrapper takes code and context. Both
+// private bodies also have a trailing inherited site.
+fn callback_inputs() core::VerifyInputs {
+    var calls = core::VerifyInputs.new()
+    calls.shapes.lanes->append([core::Lane.Ptr, core::Lane.Ptr])
+    for n in 1..=2 {
+        calls.shapes.rows->push(
+            core::Shape{
+                params: core::Run<core::Lane>{ count: u32(n), .. },
+                result: core::WORD,
+                ..
+            },
+        )
+    }
+    calls.prototypes->push(0)
+    calls.entries->put(0, 1)
+    calls.entries->put(1, 1)
+    calls.entry_count = 2
+    calls.closures = 2
+    return calls
+}
+
+fn call_callback(
+    g: mut core::Graph,
+    p: mut core::Payloads,
+    code: core::ValueId,
+    context: core::ValueId,
+) core::ValueId {
+    let args: core::Run<core::ValueId> = p->add_values([context])
+    let call: core::CallId = p->add_call(core::CallRow{ args: args, prototype: 0, .. })
+    return g->emit(core::WORD, core::Op.CallIndirect{ code: code, call: call })
+}
+
+test "recursive forwarding reuses one copy and keeps the actual callback context" {
+    let calls: core::VerifyInputs = callback_inputs()
+    let sig = core::Signature{ inputs: 3, result: core::WORD }
+    let code = core::ValueId{ index: 0 }
+    let context = core::ValueId{ index: 1 }
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    var ix = core::Index.new()
+    g->start([core::Lane.Ptr, core::Lane.Ptr, core::Lane.Ptr])
+    let n: core::ValueId = call_callback(mut g, mut p, code, context)
+    let zero: core::ValueId = g->emit(core::WORD, core::Op.Iconst{ bits: 0 })
+    let cond: core::ValueId = g->emit(
+        core::Lane.Bool,
+        core::Op.Compare{ kind: core::Comparison.Eq, pair: [n, zero] },
+    )
+    let stop: core::BlockId = g->block([])
+    let recurse: core::BlockId = g->block([])
+    g->end(core::Term.Branch{ cond: cond, yes: stop, no: recurse })
+    g->begin(stop)
+    g->end(core::Term.Ret{ value: n })
+    g->begin(recurse)
+    let args: core::Run<core::ValueId> = p->add_values([code, context])
+    let call: core::CallId = p->add_call(core::CallRow{ args: args, .. })
+    let result: core::ValueId = g->emit(core::WORD, core::Op.Call{ call: call })
+    g->end(core::Term.Ret{ value: result })
+    try g.verify(p, sig, [], calls, core::NoLayouts{}, mut ix)
+
+    var demand = ReleaseDemand.new()
+    demand.base = 1
+    demand.code->put(0, List<core::ValueId>.from([code]))
+    var lanes = List<core::ValueId>.new()
+    opt::eligible(g, p, mut ix, 2, calls, [code, context], demand, mut lanes)
+    testing::expect(lanes == [code])
+    demand.eligible_code->put(0, own lanes)
+    testing::expect(demand->claim(closure_key(0, 0)) == 0)
+    demand.current = opt::Code.Entry{ id: 1 }
+    var store = opt::Store.new(2)
+    var out = core::Graph.new()
+    var counts = opt::SpecialiseCounts{ .. }
+    testing::expect(
+        opt::specialise(
+            g,
+            mut p,
+            mut ix,
+            opt::Caller{ inputs: 3, formals: 2, .. },
+            calls,
+            mut store,
+            mut demand,
+            mut out,
+            mut counts,
+        ),
+    )
+    try out.verify(p, sig, [], calls, core::NoLayouts{}, mut ix)
+    testing::expect(demand.copies.len() == 1 && counts.redirected == 1)
+    let identity = core::Op.ClosureAddr{ ordinal: 0 }
+    var recursive = false
+    for inst in out.inst_rows() {
+        match inst.op {
+            core::Op.CallIndirect => {
+                testing::expect(ix.op(out, inst.op.code) == identity)
+                testing::expect(p.values(p.call(inst.op.call).args) == [context])
+            }
+            core::Op.Call => {
+                let row: core::CallRow = p.call(inst.op.call)
+                let forwarded: []core::ValueId = p.values(row.args)
+                testing::expect(
+                    row.callee == 1
+                    && ix.op(out, forwarded[0]) == identity
+                    && forwarded[1] == context,
+                )
+                recursive = true
+            }
+            _ => {}
+        }
+    }
+    testing::expect(recursive)
+    var selector = mir::Selector.new()
+    var selected = mir::Func.new()
+    selector->select(
+        out,
+        p,
+        calls.shapes,
+        1,
+        [1, 1],
+        mir::Isa.X8664,
+        mir::Options{ direct_code: true, .. },
+        mut selected,
+    )
+    var callbacks: usize = 0
+    for inst in selected.insts {
+        match inst.op {
+            mir::Op.CallIndirect => panic("indirect call of known code")
+            mir::Op.Call => {
+                if inst.op.code == mir::Code.Closure{ ordinal: 0 } {
+                    callbacks += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    testing::expect(callbacks == 1)
+
+    // Passing the code itself as context disqualifies that lane.
+    var escaping = core::Graph.new()
+    escaping->start([core::Lane.Ptr, core::Lane.Ptr, core::Lane.Ptr])
+    let value: core::ValueId = call_callback(mut escaping, mut p, code, code)
+    escaping->end(core::Term.Ret{ value: value })
+    try escaping.verify(p, sig, [], calls, core::NoLayouts{}, mut ix)
+    var rejected = List<core::ValueId>.new()
+    opt::eligible(escaping, p, mut ix, 2, calls, [code], demand, mut rejected)
+    testing::expect(rejected.len() == 0)
+}
+
+fn keep_callback(
+    store: mut opt::Store,
+    calls: core::VerifyInputs,
+    shape: u32,
+    g: core::Graph,
+    p: core::Payloads,
+) opt::VariantId!core::Fault {
+    let proto: core::Shape = calls.shapes.shape(shape)
+    let sig = core::Signature{ inputs: u32(proto.inputs()), result: core::WORD }
+    var ix = core::Index.new()
+    try g.verify(p, sig, [], calls, core::NoLayouts{}, mut ix)
+    let id: ?opt::VariantId = store->keep_for_call(g, p, ix, sig, [], proto, calls, false)
+    if id == null {
+        panic("callback not retained")
+    }
+    return id
+}
+
+fn callback_site(p: mut core::Payloads) core::SiteId {
+    let file: core::Run<u8> = p->add_data("caller.kova")
+    return p->add_site(
+        core::Site{
+            file: file,
+            line: 1,
+            col: 1,
+            inherited: false,
+            untraced: false,
+            relayed: false,
+        },
+    )
+}
+
+test "late splices visit only newly known code and move the check to the split tail" {
+    let calls: core::VerifyInputs = callback_inputs()
+    var store = opt::Store.new(2)
+    var leaf = core::Graph.new()
+    leaf->start([core::Lane.Ptr, core::Lane.Ptr])
+    for _ in 0..<127 {
+        leaf->emit(core::WORD, core::Op.Iconst{ bits: 0 })
+    }
+    let last: core::ValueId = leaf->emit(core::WORD, core::Op.Iconst{ bits: 17 })
+    leaf->end(core::Term.Ret{ value: last })
+    let callback: opt::VariantId = try keep_callback(
+        mut store,
+        calls,
+        0,
+        leaf,
+        core::Payloads.new(),
+    )
+
+    // The first callback is known already. Only the second becomes known
+    // when the wrapper is spliced, splitting the block that checks the sum.
+    var body = core::Graph.new()
+    body->start([core::Lane.Ptr, core::Lane.Ptr, core::Lane.Ptr])
+    var p = core::Payloads.new()
+    let code = core::ValueId{ index: 0 }
+    let context = core::ValueId{ index: 1 }
+    let known: core::ValueId = body->emit(core::Lane.Ptr, core::Op.ClosureAddr{ ordinal: 1 })
+    let x: core::ValueId = call_callback(mut body, mut p, known, context)
+    let y: core::ValueId = call_callback(mut body, mut p, code, context)
+    let yes: core::BlockId = body->block([])
+    let no: core::BlockId = body->block([])
+    let pred: core::CheckId = p->add_check(
+        core::Predicate.Fits{ kind: core::Arithmetic.Add, pair: [x, y] },
+    )
+    body->end(core::Term.Check{ pred: pred, success: yes, failure: no, fatal: true })
+    body->begin(yes)
+    let sum: core::ValueId = body->emit(
+        core::WORD,
+        core::Op.Arithmetic{
+            kind: core::Arithmetic.Add,
+            pair: [x, y],
+            checked_at: core::ENTRY,
+            overflow_at: null,
+        },
+    )
+    body->end(core::Term.Ret{ value: sum })
+    body->begin(no)
+    let site: core::SiteId = callback_site(mut p)
+    let text: core::Run<u8> = p->add_data("integer overflow")
+    let fail: core::PanicId = p->add_panic(
+        core::PanicRow{ site: site, reason: core::PanicReason.Message{ text: text } },
+    )
+    body->end(core::Term.Panic{ payload: fail })
+    let wrapper: opt::VariantId = try keep_callback(mut store, calls, 1, body, p)
+
+    var caller = core::Graph.new()
+    caller->start([core::Lane.Ptr, core::Lane.Ptr])
+    let identity = core::Op.ClosureAddr{ ordinal: 0 }
+    let address: core::ValueId = caller->emit(core::Lane.Ptr, identity)
+    var rows = core::Payloads.new()
+    let here: core::SiteId = callback_site(mut rows)
+    let args: core::Run<core::ValueId> = rows->add_values([address, code])
+    let call: core::CallId = rows->add_call(core::CallRow{ args: args, site: here, .. })
+    let result: core::ValueId = caller->emit(core::WORD, core::Op.Call{ call: call })
+    caller->end(core::Term.Ret{ value: result })
+    let sig = core::Signature{ inputs: 2, result: core::WORD }
+    var ix = core::Index.new()
+    for exhausted in [false, true] {
+        var demand = ReleaseDemand.new()
+        demand.config.passes->insert(core::Pass.Specialise)
+        demand.variants->put(opt::Code.Entry{ id: 0 }, wrapper)
+        demand.variants->put(opt::Code.Closure{ id: 0 }, callback)
+        demand.recorder = GraphRecorder{ operators: false, .. }
+        var inputs: core::VerifyInputs = calls.clone()
+        var totals = PassCounts{ .. }
+        var out = core::Graph.new()
+        try caller.verify(rows, sig, [], inputs, core::NoLayouts{}, mut ix)
+        testing::expect(
+            try demand->pass(
+                core::Pass.Inline,
+                core::Config{ .. },
+                false,
+                false,
+                sig,
+                calls.shapes.shape(0),
+                [],
+                caller,
+                mut inputs,
+                false,
+                mut rows,
+                mut ix,
+                mut store,
+                mut out,
+                mut totals,
+            ),
+        )
+        try out.verify(rows, sig, [], inputs, core::NoLayouts{}, mut ix)
+        let counts: opt::InlineCounts = totals.inline
+        testing::expect(store.repeated(wrapper) == 0)
+        if exhausted {
+            testing::expect(counts.spliced == 1 && counts.growth == 1)
+            testing::expect(store.repeated(callback) == 4096)
+            var kept: usize = 0
+            for inst in out.inst_rows() {
+                match inst.op {
+                    core::Op.CallIndirect => {
+                        if ix.op(out, inst.op.code) == identity {
+                            kept += 1
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            testing::expect(kept == 1)
+        } else {
+            var requests: usize = 0
+            if demand.recorder != null {
+                for event in demand.recorder.events {
+                    if event.kind == "resolve" {
+                        requests += 1
+                    }
+                }
+            }
+            testing::expect(requests == 2 && counts.spliced == 2)
+            testing::expect(store.repeated(callback) == 128)
+            store->repeat(callback, 4096 - 128)
+        }
+    }
+}

@@ -1,0 +1,123 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::abi
+import kova_selfhost::core
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::link
+import kova_selfhost::mir
+import kova_selfhost::target
+
+// main() u8: count to 100 through a block parameter and return i % 58.
+fn emit_loop(packet: mut image::Packet<image::Image>) !mir::EmitError {
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([])
+    let head: core::BlockId = g->block([core::WORD])
+    let body: core::BlockId = g->block([])
+    let done: core::BlockId = g->block([])
+    let zero: core::ValueId = g->emit(core::WORD, core::Op.Iconst{ bits: 0 })
+    g->end(core::Term.Jump{ to: head, args: p->add_values([zero]) })
+    g->begin(head)
+    let i = core::ValueId{ index: g.basic(head).params.start }
+    let end: core::ValueId = g->emit(core::WORD, core::Op.Iconst{ bits: 100 })
+    let more: core::ValueId = g->emit(
+        core::Lane.Bool,
+        core::Op.Compare{ kind: core::Comparison.Lt, pair: [i, end] },
+    )
+    g->end(core::Term.Branch{ cond: more, yes: body, no: done })
+    g->begin(body)
+    let one: core::ValueId = g->emit(core::WORD, core::Op.Iconst{ bits: 1 })
+    let next: core::ValueId = g->emit(
+        core::WORD,
+        core::Op.Arithmetic{
+            kind: core::Arithmetic.Add,
+            pair: [i, one],
+            checked_at: null,
+            overflow_at: null,
+        },
+    )
+    g->end(core::Term.Jump{ to: head, args: p->add_values([next]) })
+    g->begin(done)
+    let divisor: core::ValueId = g->emit(core::WORD, core::Op.Iconst{ bits: 58 })
+    let rest: core::ValueId = g->emit(
+        core::WORD,
+        core::Op.Arithmetic{
+            kind: core::Arithmetic.Rem,
+            pair: [i, divisor],
+            checked_at: null,
+            overflow_at: null,
+        },
+    )
+    let result: core::ValueId = g->emit(core::STATUS, core::Op.Convert{ value: rest })
+    g->end(core::Term.Ret{ value: result })
+
+    var shapes = core::Prototypes.new()
+    shapes.rows->push(core::Shape{ result: core::STATUS, foreign: true, .. })
+    var selector = mir::Selector.new()
+    var selected = mir::Func.new()
+    selector->select(g, p, shapes, 0, [], mir::Isa.Arm64, mir::Options{ .. }, mut selected)
+    var emitter = mir::ArmEmitter.new()
+    var allocator = mir::Allocator.new()
+    var pool = mir::Constants.new(abi::ArmFixup.Abs64.tag())
+    try emitter->arm64_fragment(
+        g,
+        p,
+        selected,
+        mut allocator,
+        mir::Mode.Fast,
+        "test",
+        "main",
+        false,
+        core::Bindings.new(),
+        mut pool,
+        mut packet,
+    )
+}
+
+fn write_loop(dir: String, bytes: []u8, io: std::Io) !host::SystemError {
+    let folder: host::WrittenDir = try host::WrittenDir.open(dir)
+    var file: host::ProductWriter = try folder.create_product("loop", 0o755)
+    testing::expect(file->write(bytes, io).error == null)
+    try file.seal(0o755)
+}
+
+test "an arm64 loop linked with a bare entry exits with its result" (io: std::Io) {
+    var packet = image::Packet<image::Image>.new(image::Image.new())
+    // bl main; mov x8, #94; svc #0 (exit_group with main's result).
+    var stub = List<u8>.new()
+    for word in [u32(0x94000000), 0xd2800bc8, 0xd4000001] {
+        stub->append(u32.to_little_endian(word))
+    }
+    let code: image::Span = try packet->append_bytes(stub)
+    let name: image::Name = try packet->name("test", "main")
+    let entry = image::Range{ section: 0, size: 12, .. }
+    try packet.rows->append_fragment(
+        [image::Section{ permissions: image::Permissions.Code, alignment_log: 2, bytes: code, .. }],
+        [
+            image::Symbol{ linkage: image::Linkage.Local{ range: entry }, .. },
+            image::Symbol{ linkage: image::Linkage.Imported{ name: name }, .. },
+        ],
+        [image::Fixup{ section: 0, offset: 0, symbol: 1, kind: abi::ArmFixup.Call26.tag(), .. }],
+        [],
+        false,
+    )
+    try emit_loop(mut packet)
+    var program = link::Link.new(link::ARM64_LINUX_MUSL)
+    let source: u32 = program->add_source(link::Source.of(own packet))
+    program->add_generated(source)
+    program->set_entry(link::SymbolRef{ object: 0, symbol: 0 })
+    var rows = link::Placement.off()
+    let bytes: List<u8> = try program->write_elf(mut rows, false)
+    testing::expect(u16.from_little_endian(bytes[18..<20]) == 183)
+    let ph = usize(u64.from_little_endian(bytes[32..<40]))
+    testing::expect(u64.from_little_endian(bytes[(ph + 48)..<(ph + 56)]) == 65536)
+    if host::running_target() == target::LINUX_ARM64 {
+        let dir: String = try fs::mkdtemp(io)
+        try write_loop(dir, bytes, io)
+        let child: host::RunResult = try host::run(["${dir}/loop"], host::RunOptions{ .. })
+        try fs::remove_tree(dir, io)
+        testing::expect(child.term == host::Term.Exited{ code: 42 })
+    }
+}

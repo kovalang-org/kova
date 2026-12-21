@@ -1,6 +1,9 @@
 import std
 import std::testing
+import kova_selfhost::abi
+import kova_selfhost::host
 import kova_selfhost::image
+import kova_selfhost::link
 
 fn add_test_fragment(
     p: mut image::Packet<image::Image>,
@@ -16,7 +19,15 @@ fn add_test_fragment(
     for i, imp in imports {
         let k: image::Name = try p->name(scope, imp)
         symbols->push(image::Symbol{ linkage: image::Linkage.Imported{ name: k }, .. })
-        fixes->push(image::Fixup{ section: 1, offset: 0, symbol: u32(i + 1), kind: 0, .. })
+        fixes->push(
+            image::Fixup{
+                section: 1,
+                offset: 0,
+                symbol: u32(i + 1),
+                kind: link::pointer_fixup(host::running_target().arch),
+                ..
+            },
+        )
     }
     let code: image::Span = try p->append_bytes([u8(0xc3)])
     let sections: [_]image::Section = [
@@ -26,43 +37,122 @@ fn add_test_fragment(
     try p.rows->append_fragment(sections, symbols, fixes, [], false)
 }
 
-fn test_reach() !image::WireError {
-    var p = image::Packet<image::Image>.new(image::Image.new())
-    try add_test_fragment(mut p, "t0", "unit", ["b"])
-    try add_test_fragment(mut p, "t1", "unit", ["e", "e"])
-    try add_test_fragment(mut p, "b", "unit", ["d"])
-    if TestGraph.of(p) != null || unsent(p) == null {
-        panic("missing")
+// A shipment must load without any external symbols, except runtime calls.
+struct TestBindings implements link::Resolver {}
+
+fn (_: mut TestBindings)->lookup(
+    scope: []u8,
+    _: []u8,
+    _: image::Storage,
+) abi::Binding!link::LoadError {
+    if String.over(scope) != "runtime" {
+        return link::LoadError.Unsupported
     }
-    try add_test_fragment(mut p, "d", "runtime", ["kova_f"])
-    try add_test_fragment(mut p, "e", "std-c:math", ["sin"])
-    let g: ?TestGraph = TestGraph.of(p)
-    if (
-        g == null
-        || !g.std_c[4]
-        || g.callees_of(1).len() != 1
-        || String.over(p.bytes(g.runtime_of(3)[0])) != "kova_f"
-        || unsent(p) != null
-    ) {
-        panic("graph")
+    return abi::Binding.Ordinary{ address: 0x1000 }
+}
+
+fn shipment(
+    p: image::Packet<image::Image>,
+    order: []u32,
+) image::Packet<image::Image>!image::WireError {
+    let part: image::Image = try select_image(p.rows, order)
+    return try image::Packet<image::Image>.over(own part, List<u8>.from(p.pool()))
+}
+
+fn check_shipment(
+    code: image::Packet<image::Image>,
+    order: []u32,
+    names: []String,
+    complete: bool,
+) !image::WireError {
+    let p: image::Packet<image::Image> = try shipment(code, order)
+    let root: image::Ref = single_test_root(image::Ref{ fragment: order[0], symbol: 0 }, order)
+    testing::expect(root.fragment == 0 && root.symbol == 0)
+    testing::expect(p.rows.fragments().len() == names.len())
+    for i, f in p.rows.fragments() {
+        let first: image::Linkage = p.rows.symbols(f)[0].linkage
+        match first {
+            image::Linkage.Global => {
+                testing::expect(String.over(p.bytes(first.definition.name.spelling)) == names[i])
+            }
+            _ => panic("missing definition")
+        }
     }
-    var ship = Shipper.new(g)
-    let a: []u32 = ship->image_of(g, image::Ref{ fragment: 0, symbol: 0 })
-    if a.len() != 3 || a[0] != 0 || a[1] != 2 || a[2] != 3 {
-        panic("first")
-    }
-    let b: []u32 = ship->image_of(g, image::Ref{ fragment: 1, symbol: 0 })
-    if b.len() != 2 || b[0] != 1 || b[1] != 4 {
-        panic("second")
-    }
-    try add_test_fragment(mut p, "e", "unit", [])
-    if TestGraph.of(p) != null {
-        panic("duplicate")
+    var pages = Pages.new()
+    var bindings = TestBindings{}
+    let loaded: link::Loaded!link::LoadError = link::load_image(
+        p.pool(),
+        p.rows,
+        root,
+        host::running_target().arch,
+        [],
+        mut pages,
+        mut bindings,
+        false,
+    )
+    if complete {
+        testing::expect(loaded.error == null && loaded.entry_offset == 0)
+        pages->close()
+        testing::expect(unsent(p) == null)
+    } else {
+        testing::expect(loaded.error == link::LoadError.Unsupported && pages.base == 0)
+        let missing: ?image::Name = unsent(p)
+        testing::expect(missing != null && String.over(p.bytes(missing.spelling)) == "d")
     }
 }
 
 test "reach follows each fixup once and starts each image with its own root" {
-    testing::expect(test_reach().error == null)
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    try add_test_fragment(mut p, "t0", "unit", ["b"])
+    try add_test_fragment(mut p, "t1", "unit", ["e", "e"])
+    try add_test_fragment(mut p, "b", "unit", ["d"])
+    testing::expect(TestGraph.of(p) == null)
+    try add_test_fragment(mut p, "d", "runtime", ["kova_f"])
+    try add_test_fragment(mut p, "e", "unit", [])
+    let g: ?TestGraph = TestGraph.of(p)
+    if g == null {
+        panic("missing graph")
+    }
+    testing::expect(g.std_c == [false, false, false, false, false])
+    testing::expect(g.callees_of(1) == [u32(4)])
+    testing::expect(String.over(p.bytes(g.runtime_of(3)[0])) == "kova_f")
+    var ship = Shipper.new(g)
+    let a: []u32 = ship->image_of(g, image::Ref{ fragment: 0, symbol: 0 })
+    testing::expect(a == [u32(0), 2, 3])
+    try check_shipment(p, a, ["t0", "b", "d"], true)
+    try check_shipment(p, a[0..<2], ["t0", "b"], false)
+    let b: []u32 = ship->image_of(g, image::Ref{ fragment: 1, symbol: 0 })
+    testing::expect(b == [u32(1), 4])
+    try check_shipment(p, b, ["t1", "e"], true)
+
+    let original = image::Ref{ fragment: 1, symbol: 2 }
+    let whole: image::Ref = single_test_root(original, null)
+    testing::expect(whole.fragment == 1 && whole.symbol == 2)
+    testing::expect(single_test_root(original, b).symbol == 2)
+
+    let reordered: image::Packet<image::Image> = try shipment(p, [3, 0, 2])
+    let other: ?TestGraph = TestGraph.of(reordered)
+    if other == null {
+        panic("missing reordered graph")
+    }
+    var again = Shipper.new(other)
+    let order: []u32 = again->image_of(other, image::Ref{ fragment: 1, symbol: 0 })
+    testing::expect(order == [u32(1), 2, 0])
+    try check_shipment(reordered, order, ["t0", "b", "d"], true)
+
+    try add_test_fragment(mut p, "e", "unit", [])
+    testing::expect(TestGraph.of(p) == null)
+}
+
+test "standard C imports are leaves but an unknown scope prevents selection" {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    try add_test_fragment(mut p, "x", "std-c:math", ["sin"])
+    try add_test_fragment(mut p, "e", "unit", [])
+    let g: ?TestGraph = TestGraph.of(p)
+    testing::expect(g != null && g.std_c == [true, false] && g.callees_of(0).len() == 0)
+    testing::expect(unsent(p) == null)
+    try add_test_fragment(mut p, "y", "elsewhere", ["e"])
+    testing::expect(TestGraph.of(p) == null && unsent(p) != null)
 }
 
 test "a deadline serializes tests and allocator reservations rule out fork regardless of value" (
