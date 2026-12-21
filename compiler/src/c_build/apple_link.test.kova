@@ -1,0 +1,113 @@
+import std
+import std::testing
+import kova_selfhost::package
+
+test "Apple ld identifies exact undefined names under its heading and accounts for every occurrence" {
+    let heading = "Undefined symbols for architecture arm64:"
+    let row = "  \"_read\", referenced from:\n      _main in code.o\n"
+    let raw = "${heading}\n${row}${row}  \"_reader\", referenced from:\nld: symbol(s) not found for architecture arm64\n"
+    var lines: List<LinkLine> = link_lines(raw)
+    testing::expect(undefined_note(mut lines, raw, "read") == "${heading} \"_read\"")
+    testing::expect(has_unreported(lines, raw))
+    testing::expect(undefined_note(mut lines, raw, "reader") == "${heading} \"_reader\"")
+    testing::expect(!has_unreported(lines, raw))
+    for extra in ["    warning: unrelated in code.o", "    unrelated", ">>> unrelated"] {
+        let mixed = "${heading}\n${row}${extra}"
+        var report: List<LinkLine> = link_lines(mixed)
+        testing::expect(undefined_note(mut report, mixed, "read") != null)
+        testing::expect(has_unreported(report, mixed))
+    }
+    for broken in [
+        row,
+        "${heading}\n  \"_read",
+        "${heading}x\n${row}",
+        "${heading}\nld: warning: unrelated\n${row}",
+    ] {
+        var bad: List<LinkLine> = link_lines(broken)
+        testing::expect(undefined_note(mut bad, broken, "read") == null)
+        testing::expect(has_unreported(bad, broken))
+    }
+}
+
+test "Apple ld duplicate counts explain only matched symbols, not warnings" {
+    let row = "duplicate symbol '_counter' in:\n    a.o\n    b.o\n"
+    let raw = "${row}ld: 1 duplicate symbol for architecture arm64\n"
+    var lines: List<LinkLine> = link_lines(raw)
+    testing::expect(find_link_note(mut lines, raw, [APPLE_DUPLICATE], "count") == null)
+    testing::expect(find_link_note(mut lines, raw, [APPLE_DUPLICATE], "counter") != null)
+    testing::expect(!has_unreported(lines, raw))
+    for extra in [
+        "    warning: unrelated.o",
+        "ld: 2 duplicate symbols",
+        "ld: warning: duplicate symbol '_counter' in:",
+        "ld:  duplicate symbols",
+    ] {
+        let mixed = "${row}${extra}"
+        var report: List<LinkLine> = link_lines(mixed)
+        find_link_note(mut report, mixed, [APPLE_DUPLICATE], "counter")
+        testing::expect(has_unreported(report, mixed))
+    }
+}
+
+test "Apple ld library diagnostics need a full name and do not explain a warning" {
+    let raw = "ld: library 'absent' not found\nld: warning: library 'absent' not found\n"
+    var lines: List<LinkLine> = link_lines(raw)
+    testing::expect(find_link_note(mut lines, raw, ["library '"], "abs") == null)
+    testing::expect(
+        find_link_note(mut lines, raw, ["library '"], "absent") == "library 'absent' not found",
+    )
+    testing::expect(
+        link_note_at(
+            "ld: warning: library not found for -labsent",
+            "library not found for -l",
+            "absent",
+        )
+        == null,
+    )
+    testing::expect(lines[0].matched && !lines[1].matched)
+    testing::expect(has_unreported(lines, raw))
+}
+
+test "Apple ld takes a weak definition and leaves a strong one of the same member name behind" {
+    let libs: [_]package::Clib = [package::Clib{ name: "test", asked: List<package::Asked>.new() }]
+    let warning = "ld: warning: '_x' caused load of libtest.a[1](x.o)\r\n"
+    let raw = "'_x' caused load of /with spaces/libtest.a[2](x.o)\n${warning}-all_load forced load of libother.a[3](y.o)\nmore"
+    var members = List<LinkMember>.new()
+    let kept: List<u8> = load_report(mut members, libs, raw)
+    testing::expect(String.over(kept) == "${warning}more")
+    testing::expect(members.len() == 1 && members[0].archive == "/with spaces/libtest.a")
+    var archive = List<u8>.new()
+    archive->append("!<arch>\n")
+    for desc in [u32(0), 0x80] {
+        // Two Mach-O objects with one external absolute symbol, the latter N_WEAK_DEF.
+        archive->append("x.o                                             80        `\n")
+        for word in [
+            u32(0xfeed_facf),
+            0x0100_000c,
+            0,
+            1,
+            1,
+            24,
+            0,
+            0,
+            2,
+            24,
+            56,
+            1,
+            72,
+            8,
+            1,
+            3 | (desc << 16),
+            0,
+            0,
+        ] {
+            archive->append(u32.to_little_endian(word))
+        }
+        archive->append("\x00_bump\x00\x00")
+    }
+    read_archive_members(mut members, archive)
+    testing::expect(members[0].symbols.len() == 0)
+    members[0].position = 1
+    read_archive_members(mut members, archive)
+    testing::expect(members[0].symbols.len() == 1 && members[0].symbols[0] == "bump")
+}

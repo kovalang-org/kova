@@ -5,6 +5,7 @@ import std
 import std::fs
 import kova_selfhost::c_table
 import kova_selfhost::checked
+import kova_selfhost::diag
 import kova_selfhost::host
 import kova_selfhost::image
 import kova_selfhost::link
@@ -159,7 +160,7 @@ pub fn (program: SystemProgram).link_package(
         mut definitions,
         io,
     )
-    let ran: host::RunResult = try program.link_system_object(
+    var ran: host::RunResult = try program.link_system_object(
         machine,
         flags,
         fragments,
@@ -168,6 +169,11 @@ pub fn (program: SystemProgram).link_package(
         env,
         io,
     )
+    var members = List<LinkMember>.new()
+    if machine == target::MACOS_ARM64 && program.libraries.len() != 0 {
+        ran.stdout = load_report(mut members, origins.c.libs, ran.stdout)
+        ran.stderr = load_report(mut members, origins.c.libs, ran.stderr)
+    }
     if ran.term != host::Term.Exited{ code: 0 } {
         return program.inputs.link_failure(
             origins,
@@ -178,6 +184,28 @@ pub fn (program: SystemProgram).link_package(
             object,
             mut definitions,
         )
+    }
+    if members.len() != 0 {
+        members->sort_by(LinkMember.before)
+        read_loaded_members(mut members, io)
+        var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
+        program.inputs.member_duplicates(
+            mut diags,
+            origins,
+            module,
+            tables,
+            header_definitions(module, tables),
+            object,
+            mut definitions,
+            members,
+        )
+        if diags.items.len() != 0 {
+            let removed: !std::IoError = fs::remove(program.output, io)
+            if removed.error != null {
+                return SystemLinkError.File{ why: removed.error }
+            }
+            return link_diagnostics(mut diags)
+        }
     }
     return ran
 }
@@ -326,6 +354,10 @@ fn (program: SystemProgram).system_words(
     if machine == target::MACOS_ARM64 {
         // The Mach-O writer marks exports N_NO_DEAD_STRIP.
         argv->push("-Wl,-dead_strip")
+        // Dead stripping can hide duplicate definitions even in members ld took.
+        if program.libraries.len() != 0 {
+            argv->push("-Wl,-why_load")
+        }
     } else {
         append_export_roots(mut argv, fragments, names, false, other == null)
         argv->append(["-Wl,--gc-sections", "-Wl,-z,nostart-stop-gc", "-Wl,-z,text", "-Wl,-z,relro"])

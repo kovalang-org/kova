@@ -1,5 +1,4 @@
-//! Explain GNU ld and LLD failures from the real driver's report. Do not
-//! search archives: even a member with conflicting names may never be taken.
+//! Explain system linker reports. Inspect only archive members the linker took.
 
 import std
 import std::path
@@ -12,6 +11,7 @@ import kova_selfhost::package
 
 const GNU_DUPLICATE: String = "multiple definition of `"
 const LLD_DUPLICATE: String = "duplicate symbol: "
+const APPLE_DUPLICATE: String = "duplicate symbol '_"
 
 struct LinkLine {
     start: usize,
@@ -78,6 +78,19 @@ fn link_note_at(line: String, phrase: String, name: String) ?usize {
             && line.bytes()[name_at..<end] == name.bytes()
             && (end == line.len() || !link_name_byte(line[end]))
         ) {
+            // A warning quoting one of these records isn't the error itself.
+            if phrase == APPLE_DUPLICATE && line != "${APPLE_DUPLICATE}${name}' in:" {
+                return null
+            }
+            if (
+                (phrase == "library not found for -l" || phrase == "library not found: ")
+                && line.contains("warning:")
+            ) {
+                return null
+            }
+            if phrase == "library '" && line != "ld: library '${name}' not found" {
+                return null
+            }
             return start
         }
         from = start + 1
@@ -97,19 +110,99 @@ fn link_name_byte(ch: u8) bool {
     )
 }
 
+const APPLE_UNDEFINED: String = "Undefined symbols for architecture arm64:"
+
+fn undefined_note(lines: mut []LinkLine, raw: String, symbol: String) ?String {
+    let note: ?String = find_link_note(
+        mut lines,
+        raw,
+        ["undefined reference to `", "undefined symbol: "],
+        symbol,
+    )
+    if note != null {
+        return note.clone()
+    }
+    let quoted = "\"_${symbol}\""
+    let wanted = "  ${quoted}, referenced from:"
+    var heading: ?usize = null
+    var found: bool = false
+    for i in 0..<lines.len() {
+        let line: String = lines[i].text(raw)
+        if line == APPLE_UNDEFINED {
+            heading = i
+        } else if !line.starts_with("  ") {
+            heading = null
+        } else if heading != null && line == wanted {
+            lines[heading].matched = true
+            lines[i].matched = true
+            found = true
+        }
+    }
+    if found {
+        return "${APPLE_UNDEFINED} ${quoted}"
+    }
+    return null
+}
+
+fn duplicate_summary(line: String, count: usize) bool {
+    if count == 0 {
+        return false
+    }
+    let summary: String
+    if count == 1 {
+        summary = "ld: 1 duplicate symbol"
+    } else {
+        summary = "ld: ${count} duplicate symbols"
+    }
+    return line == summary || line == "${summary} for architecture arm64"
+}
+
 fn has_unreported(lines: []LinkLine, raw: String) bool {
-    var explained: bool = false
+    var above: ?LinkLine = null
+    var duplicates: usize = 0
+    var undefined: bool = false
     for row in lines {
         let line: String = row.text(raw)
-        let below: bool = line.starts_with(">>> ") || line.starts_with("    ")
-        if !below {
-            explained = row.matched
+        if row.matched && line == APPLE_UNDEFINED {
+            undefined = true
         }
-        if row.matched || line == "" || (below && explained) {
+        if row.matched && line.starts_with(APPLE_DUPLICATE) {
+            duplicates += 1
+        }
+        if row.matched {
+            above = row
+            continue
+        }
+        if above != null && line.starts_with(">>> ") {
+            let diagnostic: String = above.text(raw)
+            if (
+                diagnostic.contains(LLD_DUPLICATE)
+                || diagnostic.contains("undefined symbol: ")
+                || diagnostic.contains("unable to find library -l")
+            ) {
+                continue
+            }
+        }
+        // Only Apple's object locations belong to the preceding symbol.
+        if above != null && line.starts_with("    ") && !line.contains("warning:") {
+            if (
+                above.text(raw).starts_with(APPLE_DUPLICATE)
+                && (line.ends_with(".o") || line.ends_with(")"))
+            ) {
+                continue
+            }
+            if above.text(raw).ends_with(", referenced from:") && line.contains(" in ") {
+                continue
+            }
+        }
+        above = null
+        if line == "" {
             continue
         }
         if (
-            line == "collect2: error: ld returned 1 exit status"
+            (undefined && line == "ld: symbol(s) not found for architecture arm64")
+            || duplicate_summary(line, duplicates)
+            || line == "collect2: error: ld returned 1 exit status"
             || line
                 == "clang: error: linker command failed with exit code 1 (use -v to see invocation)"
             || (line.starts_with("/usr/bin/ld: ") && line.ends_with("':") && gnu_heading(line))
@@ -128,11 +221,27 @@ fn gnu_heading(line: String) bool {
 struct LinkMember {
     lib: usize,
     name: String,
+    archive: String = "",
+    position: ?usize = null,
     symbols: List<String> = List<String>.new(),
 }
 
 fn (a: LinkMember).before(b: LinkMember) bool {
     return a.lib < b.lib || (a.lib == b.lib && a.name < b.name)
+}
+
+fn library_index(archive: String, libs: []package::Clib) ?usize {
+    let base: String = path::basename(archive)
+    if !base.starts_with("lib") || !base.ends_with(".a") || base.len() < 5 {
+        return null
+    }
+    let library = String.over(base.bytes()[3..<(base.len() - 2)])
+    for i, lib in libs {
+        if lib.name == library {
+            return i
+        }
+    }
+    return null
 }
 
 fn add_member(
@@ -142,27 +251,20 @@ fn add_member(
     name: String,
     symbol: String,
 ) {
-    let base: String = path::basename(archive)
-    if !base.starts_with("lib") || !base.ends_with(".a") || base.len() < 5 {
+    let i: ?usize = library_index(archive, libs)
+    if i == null {
         return
     }
-    let library = String.over(base.bytes()[3..<(base.len() - 2)])
-    for i, lib in libs {
-        if lib.name != library {
-            continue
+    for i_member in 0..<members.len() {
+        let row: mut LinkMember = mut members[i_member]
+        if row.lib == i && row.name == name {
+            row.symbols->push(symbol.clone())
+            return
         }
-        for i_member in 0..<members.len() {
-            let row: mut LinkMember = mut members[i_member]
-            if row.lib == i && row.name == name {
-                row.symbols->push(symbol.clone())
-                return
-            }
-        }
-        members->push(
-            LinkMember{ lib: i, name: name.clone(), symbols: List<String>.from([symbol.clone()]) },
-        )
-        return
     }
+    members->push(
+        LinkMember{ lib: i, name: name.clone(), symbols: List<String>.from([symbol.clone()]), .. },
+    )
 }
 
 // GNU ld may put the defining member on the preceding `in function`
@@ -270,22 +372,17 @@ fn before_or_all(text: String, separator: String) String in text {
     return text
 }
 
-fn (program: LinkObjects).link_failure(
+fn (program: LinkObjects).member_duplicates(
+    diags: mut diag::DiagnosticList,
     o: LinkOrigins,
     m: checked::Module,
     tables: []c_table::Table,
-    env: []String,
-    ran: host::RunResult,
+    headers: Map<String, HeaderDefinition>,
     object: []u8,
     definitions: mut Map<String, Definitions>,
-) SystemLinkError {
-    let raw = String.over(ran.stderr)
-    var lines: List<LinkLine> = link_lines(raw)
-    var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
-    let members: List<LinkMember> = reported_members(lines, raw, o.c.libs)
-    let headers: Map<String, HeaderDefinition> = header_definitions(m, tables)
+    members: []LinkMember,
+) Set<String> {
     var reported = Set<String>.new()
-    let phrases: [2]String = [GNU_DUPLICATE, LLD_DUPLICATE]
     if members.len() != 0 {
         let first: usize = program.package_objects.len() + program.std_objects.len()
         for i, member in members {
@@ -309,7 +406,6 @@ fn (program: LinkObjects).link_failure(
             // The report accounts for a duplicate even when it has no source,
             // header, export or library location for a diagnostic.
             reported->add(entry.key.clone())
-            find_link_note(mut lines, raw, phrases, entry.key)
             program.duplicate(
                 mut diags,
                 o,
@@ -321,6 +417,37 @@ fn (program: LinkObjects).link_failure(
                 members,
             )
         }
+    }
+    return reported
+}
+
+fn (program: LinkObjects).link_failure(
+    o: LinkOrigins,
+    m: checked::Module,
+    tables: []c_table::Table,
+    env: []String,
+    ran: host::RunResult,
+    object: []u8,
+    definitions: mut Map<String, Definitions>,
+) SystemLinkError {
+    let raw = String.over(ran.stderr)
+    var lines: List<LinkLine> = link_lines(raw)
+    var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
+    let members: List<LinkMember> = reported_members(lines, raw, o.c.libs)
+    let headers: Map<String, HeaderDefinition> = header_definitions(m, tables)
+    let reported: Set<String> = program.member_duplicates(
+        mut diags,
+        o,
+        m,
+        tables,
+        headers,
+        object,
+        mut definitions,
+        members,
+    )
+    let phrases: [3]String = [GNU_DUPLICATE, LLD_DUPLICATE, APPLE_DUPLICATE]
+    for name in reported.items() {
+        find_link_note(mut lines, raw, phrases, name)
     }
     o.missing_libraries(mut diags, mut lines, raw, env)
     undefined_functions(mut diags, mut lines, raw, m, tables)
@@ -378,6 +505,8 @@ fn (o: LinkOrigins).missing_libraries(
     raw: String,
     env: []String,
 ) {
+    // Only native links search the system directories for [c] libs.
+    let extension: String = host::shared_suffix(host::running_target().os)
     let paths: ?String = host::env_value(host::tool_env(env), "LIBRARY_PATH")
     let search: String
     if paths == null || paths == "" {
@@ -407,7 +536,7 @@ fn (o: LinkOrigins).missing_libraries(
             if p.dep {
                 fix = "install the library `${lib.name}`, which the dependency `${p.name}` ${p.version} links, as its documentation says; where the linker doesn't look, add its directory to `LIBRARY_PATH`"
             } else {
-                fix = "install the library with its development files; where the linker doesn't look, add the directory that holds `lib${lib.name}.so` or `lib${lib.name}.a` to `LIBRARY_PATH`; or correct the name"
+                fix = "install the library with its development files; where the linker doesn't look, add the directory that holds `lib${lib.name}.${extension}` or `lib${lib.name}.a` to `LIBRARY_PATH`; or correct the name"
             }
             diags->add_detail(
                 source_manifest(p),
@@ -437,12 +566,7 @@ fn undefined_functions(
             }
             let f: c_table::Named<c_table::Function> = t.functions()[name]
             let symbol = String.over(t.bytes(f.value.symbol))
-            let note: ?String = find_link_note(
-                mut lines,
-                raw,
-                ["undefined reference to `", "undefined symbol: "],
-                symbol,
-            )
+            let note: ?String = undefined_note(mut lines, raw, symbol)
             if note == null {
                 continue
             }

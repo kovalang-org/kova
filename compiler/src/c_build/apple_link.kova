@@ -1,0 +1,139 @@
+//! Apple ld can succeed after dead stripping duplicate definitions. Its
+//! -why_load trace tells us which members actually joined the program.
+
+import std
+import kova_selfhost::link
+import kova_selfhost::package
+
+// Remove the trace from either output stream without dropping warnings or
+// changing line endings. The runtime archive is traced too, but isn't a lib.
+fn load_report(members: mut List<LinkMember>, libs: []package::Clib, bytes: []u8) List<u8> {
+    var kept = List<u8>.new()
+    let raw = String.over(bytes)
+    for row in link_lines(raw) {
+        let line: String = row.text(raw)
+        if !load_record(mut members, libs, trim_lld_end(line)) {
+            kept->append(line)
+            if row.end < bytes.len() {
+                kept->push('\n')
+            }
+        }
+    }
+    return kept
+}
+
+fn load_record(members: mut List<LinkMember>, libs: []package::Clib, line: String) bool {
+    if !line.ends_with(")") || line.contains("warning:") {
+        return false
+    }
+    for phrase in [" caused load of ", " forced load of "] {
+        let parts: ?std::Cut = line.cut(phrase)
+        if parts == null {
+            continue
+        }
+        let tail: String = parts.after
+        let open: ?usize = tail.last_index_of("(")
+        if open == null || open + 2 >= tail.len() {
+            return false
+        }
+        let prefix: String = tail[..<open]
+        let length: usize
+        let position: ?usize
+        if prefix.ends_with("]") {
+            let bracket: ?usize = prefix.last_index_of("[")
+            if bracket == null {
+                return false
+            }
+            position = usize.parse(prefix[(bracket + 1)..<(prefix.len() - 1)])
+            if position == null || position == 0 {
+                return false
+            }
+            length = bracket
+        } else {
+            length = open
+            position = null
+        }
+        let archive: String = prefix[..<length]
+        if !archive.ends_with(".a") {
+            return false
+        }
+        let lib: ?usize = library_index(archive, libs)
+        if lib != null {
+            members->push(
+                LinkMember{
+                    lib: lib,
+                    name: tail[(open + 1)..<(tail.len() - 1)].clone(),
+                    archive: archive.clone(),
+                    position: position,
+                    ..
+                },
+            )
+        }
+        return true
+    }
+    return false
+}
+
+// Positions are one-based, including the symbol index. Read each library
+// once, in manifest order; only parse objects named by the trace.
+fn read_loaded_members(members: mut []LinkMember, io: std::Io) {
+    var start: usize = 0
+    for start < members.len() {
+        let path: String = members[start].archive
+        var end: usize = start + 1
+        for end < members.len() && members[end].archive == path {
+            end += 1
+        }
+        let file: String!std::IoError = package::read_file(path, io)
+        if file.error == null && file.starts_with("!<arch>\n") {
+            read_archive_members(mut members[start..<end], file)
+        }
+        start = end
+    }
+}
+
+fn read_archive_members(members: mut []LinkMember, file: []u8) {
+    var index = List<link::ArMember>.new()
+    var offset: usize = 8
+    for offset < file.len() {
+        let row: link::ArMember!link::LinkError = link::member_at(file, offset)
+        if row.error != null {
+            break
+        }
+        index->push(row)
+        offset = row.body + row.size
+        offset += offset % 2
+    }
+    for i in 0..<members.len() {
+        let member: mut LinkMember = mut members[i]
+        let position: ?usize = member.position
+        let candidates: []link::ArMember
+        if position == null {
+            candidates = index
+        } else if position <= index.len() {
+            candidates = index[(position - 1)..<position]
+        } else {
+            continue
+        }
+        for row in candidates {
+            let name = String.over(file[row.name_start..<(row.name_start + row.name_len)])
+            if name == member.name || name == "${member.name}/" {
+                member->read_definitions(file[row.body..<(row.body + row.size)])
+                break
+            }
+        }
+    }
+}
+
+// A library's weak and tentative definitions give way to the program's.
+fn (member: mut LinkMember)->read_definitions(body: []u8) {
+    let symbols: List<link::ExternalSymbol>!link::LinkError = link::object_symbols(body)
+    if symbols.error != null {
+        return
+    }
+    for symbol in symbols {
+        if symbol.kind == link::ExternalSymbolKind.Strong {
+            member.symbols->push(String.over(symbol.name(body)).clone())
+        }
+    }
+}
