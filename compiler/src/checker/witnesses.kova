@@ -115,6 +115,8 @@ pub struct WitnessReplay {
     c_edges: ?ForeignEdges = null,
     // A diagnostic walk keeps source coordinates instead of recycled LocIds.
     source_unit: ?usize = null,
+    // A C address can acquire a target after this job. Only the image sees all targets.
+    has_prototype: bool = false,
     sites: Map<u32, InstanceSite> = Map<u32, InstanceSite>.new(),
     args_of: ?checked::LocId = null,
     endless_fns: Set<u32> = Set<u32>.new(),
@@ -1480,14 +1482,18 @@ pub fn (w: mut WitnessReplay)->add_body(
 ) {
     let run: checked::Range = w->collect_demands(bodies, id, local)
     w.rows[signature].demands = run
-    if local {
+    if local && !w.has_prototype {
         w.rows[signature].body = id
     }
 }
 
 pub fn (w: mut WitnessReplay)->add_test(bodies: checked::Bodies, id: checked::BodyId) {
     let run: checked::Range = w->collect_demands(bodies, id, true)
-    w.tests->push(VisitRow{ body: id, demands: run, reached: true, .. })
+    var row = VisitRow{ demands: run, reached: true, .. }
+    if !w.has_prototype {
+        row.body = id
+    }
+    w.tests->push(row)
 }
 
 fn (w: mut WitnessReplay)->collect_demands(
@@ -1496,6 +1502,7 @@ fn (w: mut WitnessReplay)->collect_demands(
     local: bool,
 ) checked::Range {
     let start = u32(w.demands.len())
+    w.has_prototype = false
     w.frames->push(WitnessFrame.Body{ id: id })
     for w.frames.len() > 0 {
         let frame: WitnessFrame = w.frames->pop(0)
@@ -1814,7 +1821,13 @@ fn (w: mut WitnessReplay)->expr_edges(b: checked::Bodies, id: checked::ExprId, l
     if w.source_unit != null {
         match k {
             checked::ExprKind.Func => {
-                w->target_edge(b, k.func, k.type_args, null, 0, null, e.type)
+                let direct: ?DirectSite
+                if local {
+                    direct = DirectSite.Expression{ id: id }
+                } else {
+                    direct = null
+                }
+                w->target_edge(b, k.func, k.type_args, null, 0, direct, e.type)
                 return
             }
             _ => {}
@@ -1845,6 +1858,7 @@ fn (w: mut WitnessReplay)->expr_edges(b: checked::Bodies, id: checked::ExprId, l
         // zig: c_reach.zig:Template.funcValue
         checked::ExprKind.Func => w->target_edge(b, k.func, k.type_args, null, 0, site, null)
         checked::ExprKind.Prototype => {
+            w.has_prototype = w.source_unit != null
             let slot: ?u32 = w.c_targets.get(String.over(b.text(k.name)))
             if slot != null {
                 // Taking a C address needs the callback body, but does not call it.

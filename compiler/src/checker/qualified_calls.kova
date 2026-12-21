@@ -3,7 +3,6 @@
 
 import kova_selfhost::ast
 import kova_selfhost::checked
-import kova_selfhost::diag
 import kova_selfhost::std_assets
 
 fn (input: mut BodyInput)->package_call_signatures(jobs: []PackageJob, units: []Unit) {
@@ -15,24 +14,36 @@ fn (input: mut BodyInput)->package_call_signatures(jobs: []PackageJob, units: []
         let d: ast::Decl = units[job.unit].file.decls[job.decl]
         match d {
             ast::Decl.Func => {
+                // Admission can narrow a method's visibility to that of its
+                // receiver. Qualified calls use the written visibility.
+                if given.access.public == d.value.public {
+                    continue
+                }
                 var callee: Callee = given.clone()
-                callee.access = MemberAccess{
-                    src: SourceRef.File{ index: u32(job.unit) },
-                    public: d.value.public,
-                    in_test_file: is_test_file(units[job.unit].src.name),
-                }
-                if !d.value.public && d.value.exported == null {
-                    let src: diag::Source = units[job.unit].src
-                    input.private_function_lines->put(
-                        job.slot,
-                        src.line_col(d.value.name.start).line,
-                    )
-                }
+                callee.access.public = d.value.public
                 input.qualified->put(u64(job.slot), own callee)
             }
             _ => panic("a package call signature without a function declaration")
         }
     }
+    input.qualified_end = input.written.end
+}
+
+// Installed, bound and visibility-adjusted callees live in the sparse map.
+// Reuse the package slot for ordinary declarations, excluding main and the
+// generated dispatch slots which follow the written run.
+fn (input: BodyInput).qualified_callee(key: u64) ?Callee in input {
+    let cached: ?Callee = input.qualified.get(key)
+    if cached != null {
+        return cached
+    }
+    if key >= u64(input.written.start) && key < u64(input.qualified_end) {
+        let sig: SignatureRow = input.sigs[usize(u32(key) - input.written.start)]
+        if !sig.is_main {
+            return sig.callee
+        }
+    }
+    return null
 }
 
 // The installed prefix of declaration data is read lazily from the image.

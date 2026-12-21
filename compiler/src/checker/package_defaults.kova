@@ -134,30 +134,46 @@ fn (input: mut BodyInput)->check_package_defaults(
     return null
 }
 
+// File binding only reads the scope and import list. Lend the original
+// tables rather than cloning the declaring file's source and syntax arena.
+fn (input: mut BodyInput)->bind_default_file(file: u32) {
+    let units: List<Unit> = mem::replace(mut input.units, List<Unit>.new())
+    let scopes: List<FileScope> = mem::replace(mut input.file_scopes, List<FileScope>.new())
+    scopes[usize(file)].file_context(units[usize(file)], file, mut input)
+    input.file_scopes = own scopes
+    input.units = own units
+}
+
 // zig: field_defaults.zig:checkDeclarations
 fn (engine: mut Engine)->source_default_declarations(gaps: mut List<CheckGap>, fail_fast: bool) {
     var bound: ?u32 = null
     for i in engine.input.nominal.start..<engine.input.nominal.end {
-        let row: TypeRow = engine.input.types.row(i).clone()
-        for k, field in row.fields {
-            let expr: ?ObjectRef = field.default
+        let row: TypeRow = engine.input.types.row(i)
+        let source: SourceRef = row.src
+        let count: usize = row.fields.len()
+        for k in 0..<count {
+            let declared: Field = engine.input.types.row(i).fields[k]
+            let expr: ?ObjectRef = declared.default
             if expr == null {
                 continue
             }
-            let file: ?u32 = row.src.declaration_unit()
+            let file: ?u32 = source.declaration_unit()
             if file == null {
                 panic("a source default has no declaring file")
             }
-            let prior: ?RecordFieldSource = engine.input.record_sources.get(field.source_key(file))
+            let prior: ?RecordFieldSource = engine.input.record_sources.get(
+                declared.source_key(file),
+            )
             // These values were folded while indexing field sites, including
             // a generic field's null, whose type comes from the instance.
             if prior != null && prior.leaf != null {
                 continue
             }
+            // Evaluation may grow the type store. Retain just this field, not
+            // every layout, including those without a default to check.
+            let field: Field = declared.clone()
             if bound != file {
-                let scope: FileScope = engine.input.file_scopes[usize(file)].clone()
-                let u: Unit = engine.input.units[usize(file)].clone()
-                scope.file_context(u, file, mut engine.input)
+                engine.input->bind_default_file(file)
                 bound = file
             }
             let key = EngineDefaultKey{ decl: i, field: k, expr: expr }
