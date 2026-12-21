@@ -1,12 +1,8 @@
-//! The type store: the installed prefix's rows, frozen; the package's
-//! published rows; and a stack of open jobs, each a private suffix of new
-//! rows plus a journal of its edits to older ones. A row is read through the
-//! innermost job that has it. Interning probes the layers' key indexes
-//! innermost first, so the first layer to intern a key owns its row.
-//!
-//! A job writes nothing below itself. `publish` moves its suffix, journal,
-//! keys and C uses onto the layer below; `abort` drops them. Declaration
-//! collection runs with no job open and writes the published rows directly.
+//! The type store: a frozen installed prefix and one dense run of live rows.
+//! Each job saves the length and the first row it displaces at each older
+//! index. Reads always see the current row. Aborting restores the displaced
+//! rows and drops the suffix; publishing passes any undo still needed to the
+//! parent. Interning keys and C uses stay private until publication.
 //!
 //! The prefix's rows are decoded when first demanded, with every row of the
 //! prefix they name, so every row the store holds names only rows it holds:
@@ -71,7 +67,7 @@ pub struct Blame implements std::Equality {
 // The name of the struct of `std` every slice, `[]T`, is an instance of.
 pub const SLICE_DECL: String = "std::Slice"
 
-// A job's copy of an older row, `at`.
+// The row at `at` when the job began.
 struct Edited {
     at: u32,
     row: TypeRow,
@@ -88,11 +84,9 @@ struct Job {
     fn_entries: usize,
     endless: List<EngineEndless>,
     start: u32,
-    rows: List<TypeRow> = List<TypeRow>.new(),
     made: MadeIndex = MadeIndex{ .. },
-    // Each older row this job changed, to its copy in `edited`, which
-    // keeps the order of first change: the journal.
-    edits: Map<u32, u32> = Map<u32, u32>.new(),
+    // First changes only, in the order the journal must report them.
+    edits: Set<u32> = Set<u32>.new(),
     edited: List<Edited> = List<Edited>.new(),
     c: HeaderUses = HeaderUses{ .. },
     records: Map<u32, ForeignLayout> = Map<u32, ForeignLayout>.new(),
@@ -419,16 +413,15 @@ pub fn (s: TypeStore).frozen_len() u32 {
 
 // Rows in every layer: the next row's index.
 pub fn (s: TypeStore).len() u32 {
-    if s.jobs.len() > 0 {
-        let top: Job = s.jobs[s.jobs.len() - 1]
-        return top.start + u32(top.rows.len())
-    }
     return s.frozen_len() + u32(s.rows.len())
 }
 
 // The published rows: the prefix's and the package's, no job's.
 pub fn (s: TypeStore).published_len() u32 {
-    return s.frozen_len() + u32(s.rows.len())
+    if s.jobs.len() > 0 {
+        return s.jobs[0].start
+    }
+    return s.len()
 }
 
 pub fn (s: TypeStore).installed() ?Prefix in s {
@@ -445,21 +438,6 @@ pub fn (s: TypeStore).row(i: u32) TypeRow in s {
             panic("row ${i} of the installed prefix is read before it is demanded")
         }
         return s.prefix_rows[usize(at)]
-    }
-    var k: usize = s.jobs.len()
-    for k > 0 {
-        k -= 1
-        let job: Job = s.jobs[k]
-        if i >= job.start {
-            return job.rows[usize(i - job.start)]
-        }
-        // Most jobs never edit an older row. Skip hashing its index then.
-        if job.edited.len() != 0 {
-            let copy: ?u32 = job.edits.get(i)
-            if copy != null {
-                return job.edited[usize(copy)].row
-            }
-        }
     }
     return s.rows[usize(i - frozen)]
 }
@@ -479,15 +457,6 @@ pub fn (s: mut TypeStore)->append(row: own TypeRow) checked::Type {
     return s->append_type(own row, standard)
 }
 
-// The row list belongs to the current job's workspace, or to the store itself.
-// zig: types.zig:Types.listAllocator
-fn (s: TypeStore).list_job() ?usize {
-    if s.jobs.len() == 0 {
-        return null
-    }
-    return s.jobs.len() - 1
-}
-
 // zig: types.zig:appendType
 fn (s: mut TypeStore)->append_type(row: own TypeRow, standard: bool) checked::Type {
     if !s->demand_named(row) {
@@ -496,12 +465,7 @@ fn (s: mut TypeStore)->append_type(row: own TypeRow, standard: bool) checked::Ty
     s.changed_row = true
     let i: u32 = s.len()
     let src: SourceRef = row.src
-    let job: ?usize = s.list_job()
-    if job != null {
-        s.jobs[job].rows->push(own row)
-    } else {
-        s.rows->push(own row)
-    }
+    s.rows->push(own row)
     if s.origin == null {
         s.origin = src
     }
@@ -545,8 +509,8 @@ pub fn (s: mut TypeStore)->replay(r: TypeRow, i: u32) ?u32 {
     return s->append(r.clone()).named_index()
 }
 
-// Replaces row `i`. A row older than the innermost job changes in that
-// job's journal; the layers below see it when the job is published.
+// Replaces row `i`. For an older row the journal keeps the version that
+// the innermost job saw on entry.
 // Leaves the old row in place if the replacement depends on prefix damage.
 pub fn (s: mut TypeStore)->edit(i: u32, row: own TypeRow) {
     let frozen: u32 = s.frozen_len()
@@ -658,11 +622,20 @@ fn (s: TypeStore).check_open(mark: JobMark) {
     }
 }
 
-// Drops the innermost job: no layer below it changes.
+// Restore the rows visible when this job began.
 pub fn (s: mut TypeStore)->abort(mark: JobMark) {
     s.check_open(mark)
-    let job: ?Job = s.jobs->pop()
+    var job: ?Job = s.jobs->pop()
     if job != null {
+        let frozen: u32 = s.frozen_len()
+        s.rows->keep_first(usize(job.start - frozen))
+        for {
+            let e: ?Edited = job.edited->pop()
+            if e == null {
+                break
+            }
+            s.rows[usize(e.at - frozen)] = own e.row
+        }
         s.callback_slots->keep_first(job.callbacks)
         s.fn_entries->keep_first(job.fn_entries)
         s.origin = job.origin
@@ -670,24 +643,15 @@ pub fn (s: mut TypeStore)->abort(mark: JobMark) {
     }
 }
 
-// Moves the innermost job onto the layer below: its rows after that
-// layer's, its edits over that layer's rows, its keys and its C uses.
+// The live rows already include this job's changes.
 pub fn (s: mut TypeStore)->publish(mark: JobMark) {
     s.check_open(mark)
-    let job: ?Job = s.jobs->pop()
+    var job: ?Job = s.jobs->pop()
     if job == null {
         panic("publish with no job open")
     }
-    let frozen: u32 = s.frozen_len()
     if s.jobs.len() == 0 {
-        if job.start != frozen + u32(s.rows.len()) {
-            panic("the published rows grew under an open job")
-        }
-        for e in job.edited {
-            s.rows[usize(e.at - frozen)] = e.row.clone()
-        }
         s.endless = own job.endless
-        s.rows->append(own job.rows)
         (own job.made).move_into(mut s.made)
         (own job.c).publish_onto_headers(mut s.headers)
         for entry in job.records.entries() {
@@ -696,19 +660,15 @@ pub fn (s: mut TypeStore)->publish(mark: JobMark) {
         return
     }
     let k: usize = s.jobs.len() - 1
-    let below: u32 = s.jobs[k].start
-    if job.start != below + u32(s.jobs[k].rows.len()) {
-        panic("a job's rows grew under a job opened after it")
-    }
-    for e in job.edited {
-        if e.at >= below {
-            s.jobs[k].rows[usize(e.at - below)] = e.row.clone()
-        } else {
-            s.jobs[k]->journal_edit(e.at, e.row.clone())
+    // Keep first-change order even when both jobs edited the same row.
+    for {
+        let e: ?Edited = job.edited->pop_first()
+        if e == null {
+            break
         }
+        s.jobs[k]->remember(own e)
     }
     s.jobs[k].endless = own job.endless
-    s.jobs[k].rows->append(own job.rows)
     (own job.made).move_into(mut s.jobs[k].made)
     (own job.c).publish_onto(mut s.jobs[k].c)
     for entry in job.records.entries() {

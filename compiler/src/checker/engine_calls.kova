@@ -1464,6 +1464,20 @@ pub fn (c: mut Engine)->engine_check_arguments(
     return result
 }
 
+// Resolve the spelling only for an argument that needs a diagnostic or a
+// retained label. The declaration key stays valid across recursive checks.
+fn (c: Engine).param_label(p: EngineGivenParam) String {
+    let callee: ?Callee = c.signature_callee(p.sig)
+    if callee == null {
+        panic("expected the selected callee")
+    }
+    let name: String = callee.types.params[usize(p.index)].name
+    if name == "_" {
+        return "its parameter ${usize(p.index) + 1}"
+    }
+    return "`${name}`"
+}
+
 fn (c: mut Engine)->engine_check_arguments_inner(
     id: checked::Id<EngineArguments>,
     state: EngineArguments,
@@ -1557,7 +1571,11 @@ fn (c: mut Engine)->engine_check_arguments_inner(
         if literals && pass == EngineArgumentPass.Scan {
             pending_result = try c->engine_result_waiting(state, tps)
         }
-        if literals && generic {
+        // Only a generic call can defer an argument to the literal pass.
+        if literals && !generic {
+            break
+        }
+        if literals {
             for j in 0..<args.len() {
                 let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
                 let kind: ast::ExprKind = (
@@ -1636,7 +1654,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                 }
             }
         }
-        if literals && generic {
+        if literals {
             for j in 0..<args.len() {
                 if (
                     pass == EngineArgumentPass.ResumeLiterals
@@ -1724,9 +1742,11 @@ fn (c: mut Engine)->engine_check_arguments_inner(
             if s == null {
                 return c->missing_callee(sig)
             }
-            let generic_type: checked::Type = s.types.params[j + skip].type
-            let writable: bool = s.types.params[j + skip].writable
-            let position: usize = j + skip + 1
+            let formal: EngineAnonFormal = s.types.params[j + skip].anon_formal()
+            let param_at: u32 = s.types.params[j + skip].start
+            let generic_type: checked::Type = formal.type
+            let writable: bool = formal.writable
+            let owned: bool = formal.owned
             let o: u32 = out.start + u32(j + skip)
             let generic_value: bool = generic && !writable && try c->engine_names_generic_value(arg)
             if generic {
@@ -1761,8 +1781,6 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     }
                     c.rows.deferred->put(k, false)
                 }
-            } else if literals {
-                continue
             }
             var p = EngineCallParam{
                 declared: EngineGivenParam{ sig: sig, index: u32(j + skip) },
@@ -1772,24 +1790,12 @@ fn (c: mut Engine)->engine_check_arguments_inner(
             if known != null {
                 p.type = known
             }
-            let current: ?Callee = c.signature_callee(sig)
-            if current == null {
-                return c->missing_callee(sig)
-            }
-            let formal: ParamType = current.types.params[j + skip]
-            let param_at: u32 = formal.start
-            let owned: bool = formal.owned
-            let param: String
-            if formal.name == "_" {
-                param = "its parameter ${position}"
-            } else {
-                param = "`${formal.name}`"
-            }
             let arg_node: ast::Expr = c.file.arena.expr(arg)
             let inner: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
             let kind: ast::ExprKind = c.file.arena.expr(inner).kind
             match kind {
                 ast::ExprKind.Anon => {
+                    let param: String = c.param_label(p.declared)
                     if known == null {
                         ok = false
                         let err: checked::ExprId = c->engine_err_expr()
@@ -1809,7 +1815,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                         value_short,
                         arg,
                         known,
-                        formal.anon_formal(),
+                        formal,
                         param,
                         tps,
                         bound,
@@ -1839,7 +1845,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                 }
                 _ => {}
             }
-            if try c->engine_borrowed_by_pointer(sig, arg, p, param) {
+            if !in_std && !writable && !owned && try c->engine_borrowed_by_pointer(arg, p) {
                 ok = false
                 let err: checked::ExprId = c->engine_err_expr()
                 c.rows.outputs->put(o, err)
@@ -1879,7 +1885,14 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                 } else {
                     inferred = null
                 }
-                let b: EngineBorrowed = try c->engine_borrow_arg(e, sig, arg, p, param, inferred)
+                let b: EngineBorrowed = try c->engine_borrow_arg(
+                    e,
+                    sig,
+                    arg,
+                    p,
+                    c.param_label(p.declared),
+                    inferred,
+                )
                 match b {
                     EngineBorrowed.Failed => {
                         ok = false
@@ -1916,6 +1929,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     continue
                 }
                 unknown = true
+                let param: String = c.param_label(p.declared)
                 let x: String = c.engine_source(inner)
                 if p.type.is_union() {
                     let expected: EngineTypeText = try c->engine_type_at(p.type, sig, param_at)
@@ -2004,7 +2018,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
             let rotation: bool = generic && math
             if (
                 (rotation && try c->engine_rotation_amount(e, short, args, j, p.type, null))
-                || try c->engine_literal_arg(arg, p.type, name, " for ${param}")
+                || try c->engine_literal_arg(inner, p, name)
             ) {
                 ok = false
                 let err: checked::ExprId = c->engine_err_expr()
@@ -2031,7 +2045,11 @@ fn (c: mut Engine)->engine_check_arguments_inner(
             let moving: bool = owned || own_x
             let any: bool = p.type.is_union()
             let takes_func: bool = (try c->engine_types_func_of(generic_type)) != null
-            if owned && takes_func && try c->engine_callback_kept(arg, name, param) {
+            if (
+                owned
+                && takes_func
+                && try c->engine_callback_kept(arg, name, c.param_label(p.declared))
+            ) {
                 ok = false
                 let err: checked::ExprId = c->engine_err_expr()
                 c.rows.outputs->put(o, err)
@@ -2106,7 +2124,15 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                 if applied == null {
                     if actual_type != checked::ERR {
                         let expected: EngineTypeText = try c->engine_type_at(p.type, sig, param_at)
-                        try c->engine_shape_mismatch(e, arg, v, p.type, expected, name, param)
+                        try c->engine_shape_mismatch(
+                            e,
+                            arg,
+                            v,
+                            p.type,
+                            expected,
+                            name,
+                            c.param_label(p.declared),
+                        )
                     }
                     ok = false
                     let err: checked::ExprId = c->engine_err_expr()
@@ -2175,6 +2201,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     which = "a `String`"
                     suffix = ""
                 }
+                let param: String = c.param_label(p.declared)
                 let fix: String = try c->engine_json_text_fix(e, args, arg, maybe)
                 c->engine_report(
                     arg_node.start,
@@ -2213,6 +2240,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
             if try c->engine_void_back(arg, t, p.type) {
                 continue
             }
+            let param: String = c.param_label(p.declared)
             let wanted: String = (try c->engine_type_at(p.type, sig, param_at)).with_article()
             let actual: String = (try c->engine_value_type(value)).with_article()
             var special: ?EngineFix = null
@@ -4112,13 +4140,12 @@ pub fn (c: mut Engine)->engine_type_arg_is(
 }
 
 // zig: calls.zig:literalArg
-pub fn (c: mut Engine)->engine_literal_arg(
-    arg: ast::ExprRef,
-    t: checked::Type,
+fn (c: mut Engine)->engine_literal_arg(
+    lit: ast::ExprRef,
+    p: EngineCallParam,
     callee: String,
-    param: String,
 ) bool!BodyError {
-    let lit: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
+    let t: checked::Type = p.type
     let node: ast::Expr = c.file.arena.expr(lit)
     let kind: ast::ExprKind = node.kind
     match kind {
@@ -4149,7 +4176,7 @@ pub fn (c: mut Engine)->engine_literal_arg(
                 node.start,
                 "literal-range",
                 own message,
-                "`${callee}` takes ${diag::an(try c->engine_tn(n))}${param}: ${values}",
+                "`${callee}` takes ${diag::an(try c->engine_tn(n))} for ${c.param_label(p.declared)}: ${values}",
             )
             return true
         }
@@ -8195,6 +8222,10 @@ pub fn (c: mut Engine)->engine_literal_call(e: ast::ExprRef) bool!BodyError {
 // zig: calls.zig:literalCallee
 pub fn (c: mut Engine)->engine_literal_callee(e: ast::ExprRef) ?EngineLiteralCallee!BodyError {
     let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    match c.file.arena.expr(x).kind {
+        ast::ExprKind.Call, ast::ExprKind.PathCall, ast::ExprKind.MethodCall => {}
+        _ => return null
+    }
     let f: ?EngineLiteralCallee = try c->engine_literal_head(x)
     if f == null || !(try c->engine_literal_args(f.result, f.sig, f.args)) {
         return null
@@ -8226,21 +8257,16 @@ pub fn (c: mut Engine)->engine_literal_head(x: ast::ExprRef) ?EngineLiteralCalle
     if f == null {
         return null
     }
-    return try c->engine_literal_signature(
-        f.sig,
-        (try c->engine_signature_row(f.sig)).clone(),
-        f.args,
-        false,
-    )
+    return try c->engine_literal_signature(f.sig, f.args, false)
 }
 
 // zig: calls.zig:literalSignature
-pub fn (c: mut Engine)->engine_literal_signature(
+fn (c: mut Engine)->engine_literal_signature(
     sig: EngineSignature,
-    row: SignatureRow,
     args: ast::Run<ast::ExprRef>,
     attached: bool,
 ) ?EngineLiteralCallee!BodyError {
+    let row: SignatureRow = try c->engine_signature_row(sig)
     let callee: Callee = row.callee
     let r: ?checked::Type = callee.types.ret
     if r == null {
@@ -8511,7 +8537,6 @@ pub fn (c: mut Engine)->engine_may_scan_call(e: ast::ExprRef) bool!BodyError {
                     let sig = EngineSignature.Candidate{ slot: slot }
                     let f: ?EngineLiteralCallee = try c->engine_literal_signature(
                         sig,
-                        (try c->engine_signature_row(sig)).clone(),
                         call.args,
                         true,
                     )
@@ -8650,7 +8675,10 @@ fn (c: mut Engine)->engine_literal_like_inner(e: ast::ExprRef) bool!BodyError {
                 }
             }
         }
-        _ => return parser::needs_context(e, c.file.arena) || try c->engine_literal_call(e)
+        ast::ExprKind.Call, ast::ExprKind.PathCall, ast::ExprKind.MethodCall => {
+            return try c->engine_literal_call(e)
+        }
+        _ => return parser::needs_context(e, c.file.arena)
     }
 }
 
@@ -8800,7 +8828,6 @@ pub fn (c: mut Engine)->engine_scan_literal_scoped(e: ast::ExprRef) bool!BodyErr
     }
     let head: ?EngineLiteralCallee = try c->engine_literal_signature(
         target.func,
-        (try c->engine_signature_row(target.func)).clone(),
         args,
         target.receiver != null,
     )
