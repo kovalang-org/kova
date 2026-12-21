@@ -17,9 +17,9 @@ driver exits non-zero when a comparison differs or a row is unmatched. Recording
 keeps the receipts in step with the Zig sources: a stored recording would go stale with each change to them or to
 std. The receipts run one after another, drivers in name order. --build-only skips fixture preparation and execution.
 
-A driver's `receipt.toml` holds, in its strings, `{root}` (the repository), `{dir}` (the driver's directory in
-PACKAGE), `{in}` (a directory of its own for generated programs), `{bin}` (KOVA's directory), `{python}` (this
-interpreter) and `{fixtures}` (its recordings, each `{fixtures}/NAME/one`):
+A driver's `receipt.toml` holds, in its strings, `{root}` (the repository with the recorder's std sources),
+`{dir}` (the driver's directory in PACKAGE), `{in}` (a directory of its own for generated programs),
+`{bin}` (KOVA's directory), `{python}` (this interpreter) and `{fixtures}` (its recordings, each `{fixtures}/NAME/one`):
 
   generate = ["{python}", "-B", "{dir}/generate.py", "{in}"]   # optional: writes programs into {in} first
   stack_kib = 128                                              # optional: the receipt's stack limit
@@ -54,6 +54,7 @@ receipt argv into `compiler/tests/<driver>/receipt.toml` and drop the other thre
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import glob
 import json
 import os
@@ -69,6 +70,7 @@ from routing import receipt_paths
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
 import cread  # noqa: E402
+import zig_reference  # noqa: E402
 from target_cases import host_target  # noqa: E402
 
 SEAM_FIXTURES = ROOT / 'tools/selfhost/seam_fixtures.py'
@@ -160,8 +162,14 @@ def main():
     parser.add_argument('--fit-memory', action='store_true', help='reduce concurrency when memory is scarce')
     parser.add_argument('--build-only', action='store_true', help='build drivers without recording or comparing fixtures')
     args = parser.parse_args()
+    # The prefix numbers files in the recorder's std, which can differ from the live tree.
+    with (nullcontext(ROOT) if args.build_only else zig_reference.checkout(ROOT)) as root:
+        run_receipts(args, root)
+
+
+def run_receipts(args, root):
     kova, scratch = args.kova.resolve(), args.scratch.resolve()
-    names = {'root': ROOT, 'bin': kova.parent, 'python': sys.executable, 'in': scratch / 'in',
+    names = {'root': root, 'bin': kova.parent, 'python': sys.executable, 'in': scratch / 'in',
              'fixtures': scratch / 'fixtures'}
     declarations = {d.parent.name: d for d in receipt_paths(args.package.resolve())}
     selected = set(args.driver) if args.driver else declarations.keys()
