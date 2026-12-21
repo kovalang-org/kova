@@ -1,0 +1,40 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "nested pending calls survive a failed literal hint and retry" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("calls.kova", "fn main() { outer(inner(300)) }")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let stmt: ast::Stmt = c.file.arena.all_statements()[0]
+    let e: ast::ExprRef
+    match stmt {
+        ast::Stmt.Expr => e = stmt.value
+        _ => panic("expected a call")
+    }
+    for i, name in ["outer", "inner"] {
+        let t: checked::Type = c.input.types->append(
+            TypeRow{ name: "T", src: SourceRef.File{ index: 0 }, param: true, open: true, .. },
+        )
+        var identity: Callee = call_reader(t)
+        identity.slot = u32(i + 1)
+        identity.type_params->push(t)
+        identity.types.ret = t
+        c.input.callees->put(name.clone(), own identity)
+    }
+    c->call_table()
+    let before: EngineSnapshot = c->snapshot()
+    testing::expect(try c->engine_scan_literal(e))
+    testing::expect(c.rows.arguments.len() == 2)
+    let pending: EngineSnapshot = c->snapshot()
+    try c->engine_expr(e, checked::TYPE_U8)
+    testing::expect(c.diags.items.len() != 0)
+    try c->rollback(pending)
+    let value: checked::ExprId = try c->engine_expr(e, checked::TYPE_U32)
+    testing::expect(c.out.expr(value).type == checked::TYPE_U32 && c.diags.items.len() == 0)
+    try c->rollback(before)
+    testing::expect(c.rows.arguments.len() == 0 && c.rows.prepared.rows.len() == 0)
+}

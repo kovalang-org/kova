@@ -559,8 +559,12 @@ pub fn (c: mut Engine)->engine_check_args(
             match a {
                 EnginePreparedArgs.Done => return a.call
                 EnginePreparedArgs.Pending => {
+                    let state: EngineArguments = c.rows.arguments[usize(a.id.index)]
+                    let name = String.over(c.out.text(a.name)).clone()
                     return try c->engine_check_arguments(
-                        a.id,
+                        state,
+                        name,
+                        null,
                         want,
                         EngineArgumentPass.ResumeLiterals,
                     )
@@ -928,7 +932,7 @@ pub fn (c: mut Engine)->engine_start_args(
     c.ctx.want = null
     let name: String = try c->engine_named(sig)
     let mark: usize = c.rows.borrowed_log.len()
-    let state: ?checked::Id<EngineArguments>!BodyError = c->engine_start_args_inner(
+    let state: ?EngineArguments!BodyError = c->engine_start_args_inner(
         sig,
         callee,
         e,
@@ -963,7 +967,13 @@ pub fn (c: mut Engine)->engine_start_args(
     } else {
         pass = EngineArgumentPass.Whole
     }
-    let result: ?checked::Call!BodyError = c->engine_check_arguments(state, want, pass)
+    let result: ?checked::Call!BodyError = c->engine_check_arguments(
+        state,
+        name,
+        receiver_borrowed,
+        want,
+        pass,
+    )
     if !scan {
         c.rows.prepared.rows->keep_first(prepared_at)
     }
@@ -984,7 +994,7 @@ fn (c: mut Engine)->engine_start_args_inner(
     bound: checked::Run<?checked::Type>,
     name: String,
     mark: usize,
-) ?checked::Id<EngineArguments>!BodyError {
+) ?EngineArguments!BodyError {
     let signature: ?Callee = c.signature_callee(sig)
     if signature == null {
         return c->missing_callee(sig)
@@ -1232,44 +1242,31 @@ fn (c: mut Engine)->engine_start_args_inner(
     if receiver != null {
         try c->engine_take_receiver(e, sig, name, receiver)
     }
-    let initial = u32(c.rows.borrows.len())
-    if receiver_borrowed != null {
-        c.rows.borrows->push(receiver_borrowed)
-    }
     let deferred = u32(c.rows.deferred.rows.len())
     if bound.count > 0 {
         for _ in 0..<args.len() {
             c.rows.deferred.rows->push(false)
         }
     }
-    let id = checked::Id<EngineArguments>.of(u32(c.rows.arguments.rows.len()))
-    c.rows.arguments.rows->push(
-        EngineArguments{
-            sig: sig,
-            callee: callee,
-            e: e,
-            receiver: receiver,
-            args: args,
-            name: c.out->intern(name),
-            mark: mark,
-            given: given,
-            errors: c.diags.items.len(),
-            initial_borrows: checked::Run<EngineBorrow>{
-                start: initial,
-                count: u32(c.rows.borrows.len()) - initial,
-            },
-            deferred: checked::Run<bool>{
-                start: deferred,
-                count: u32(c.rows.deferred.rows.len()) - deferred,
-            },
-            inlines: checked::Run<EngineLetBorrow>{ .. },
-            next: 0,
-            out: out,
-            bound: bound,
-            ..
+    // A call lives on this stack until it actually suspends for a result hint.
+    return EngineArguments{
+        sig: sig,
+        callee: callee,
+        e: e,
+        receiver: receiver,
+        args: args,
+        mark: mark,
+        given: given,
+        errors: c.diags.items.len(),
+        deferred: checked::Run<bool>{
+            start: deferred,
+            count: u32(c.rows.deferred.rows.len()) - deferred,
         },
-    )
-    return id
+        inlines: checked::Run<EngineLetBorrow>{ .. },
+        out: out,
+        bound: bound,
+        ..
+    }
 }
 
 // zig: calls.zig:keywordArgs
@@ -1433,21 +1430,22 @@ pub fn (c: mut Engine)->engine_keyword_args(
 }
 
 // zig: calls.zig:checkArguments
-pub fn (c: mut Engine)->engine_check_arguments(
-    id: checked::Id<EngineArguments>,
+fn (c: mut Engine)->engine_check_arguments(
+    state: EngineArguments,
+    name: String,
+    receiver_borrowed: ?EngineBorrow,
     want: ?checked::Type,
     pass: EngineArgumentPass,
 ) ?checked::Call!BodyError {
-    let state: EngineArguments = c.rows.arguments.rows[usize(id.index)]
-    let initial: checked::Run<EngineBorrow> = state.initial_borrows
-    var borrowed = List<EngineBorrow>.from(
-        c.rows.borrows[usize(initial.start)..<usize(initial.end())],
-    )
+    var borrowed = List<EngineBorrow>.new()
+    if receiver_borrowed != null {
+        borrowed->push(receiver_borrowed)
+    }
     let outer_ok: bool = c.ctx.callback_ok
     let pointer_mark: usize = c.rows.borrowed_pointers.len()
     let result: ?checked::Call!BodyError = c->engine_check_arguments_inner(
-        id,
         state,
+        name,
         want,
         pass,
         mut borrowed,
@@ -1479,8 +1477,8 @@ fn (c: Engine).param_label(p: EngineGivenParam) String {
 }
 
 fn (c: mut Engine)->engine_check_arguments_inner(
-    id: checked::Id<EngineArguments>,
     state: EngineArguments,
+    name: String,
     want: ?checked::Type,
     pass: EngineArgumentPass,
     borrowed: mut List<EngineBorrow>,
@@ -1489,7 +1487,6 @@ fn (c: mut Engine)->engine_check_arguments_inner(
     let e: ast::ExprRef = state.e
     let receiver: ?checked::ExprId = state.receiver
     let args: ast::Run<ast::ExprRef> = state.args
-    let name = String.over(c.out.text(state.name)).clone()
     let bound: checked::Run<?checked::Type> = state.bound
     let given: checked::Run<EngineGiven> = state.given
     let out: checked::Run<checked::ExprId> = state.out
@@ -1513,13 +1510,6 @@ fn (c: mut Engine)->engine_check_arguments_inner(
     let iterator_: bool = signature.iterator_
     let slot: u32 = signature.slot
     let in_std: bool = origin.in_std()
-    let short: String = signature.short.clone()
-    let value_short: ?String
-    if signature.on_value {
-        value_short = short
-    } else {
-        value_short = null
-    }
     var math = false
     var simd = false
     match origin {
@@ -1812,7 +1802,6 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     let checked_arg: ?checked::Id<checked::Expr> = try c->engine_anon_arg(
                         e,
                         sig,
-                        value_short,
                         arg,
                         known,
                         formal,
@@ -2017,7 +2006,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
             }
             let rotation: bool = generic && math
             if (
-                (rotation && try c->engine_rotation_amount(e, short, args, j, p.type, null))
+                (rotation && try c->engine_rotation_amount(e, sig, args, j, p.type, null))
                 || try c->engine_literal_arg(inner, p, name)
             ) {
                 ok = false
@@ -2032,8 +2021,10 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     panic("expected spawn argument")
                 }
                 into = give.into
-            } else {
+            } else if owned {
                 into = c.out->intern("into `${name}`")
+            } else {
+                into = checked::EMPTY_TEXT
             }
             var to = EngineSink{
                 into: into,
@@ -2219,7 +2210,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
             if args.len() == 1 && try c->engine_integer_hex(e, sig, arg, t) {
                 continue
             }
-            if rotation && try c->engine_rotation_amount(e, short, args, j, p.type, t) {
+            if rotation && try c->engine_rotation_amount(e, sig, args, j, p.type, t) {
                 continue
             }
             if p.type == checked::TYPE_F64 && (t.is_number() || t.is_vector()) && !generic && math {
@@ -2396,17 +2387,16 @@ fn (c: mut Engine)->engine_check_arguments_inner(
             return c->missing_callee(sig)
         }
         let declared: EngineAnonFormal = current.types.params[usize(x.declared)].anon_formal()
-        try c->engine_anon_arg(e, sig, value_short, x.arg, null, declared, x.param, tps, bound)
+        try c->engine_anon_arg(e, sig, x.arg, null, declared, x.param, tps, bound)
     }
     for l in borrowed {
         try c->engine_borrowed_change(l)
     }
     if pending_result != null {
-        if ok && !try c->engine_argument_flow(id, borrowed, anons) {
+        if ok && !try c->engine_argument_flow(state, borrowed, anons) {
             ok = false
         }
         var pending: EngineArguments = state
-        pending.initial_borrows = checked::Run<EngineBorrow>{ .. }
         pending.inlines = checked::Run<EngineLetBorrow>{
             start: u32(c.rows.let_borrows.len()),
             count: u32(inlines.len()),
@@ -2414,9 +2404,12 @@ fn (c: mut Engine)->engine_check_arguments_inner(
         c.rows.let_borrows->append(own inlines)
         pending.ok = ok
         pending.failed = failed
-        let next = checked::Id<EngineArguments>.of(u32(c.rows.arguments.rows.len()))
-        c.rows.arguments.rows->push(pending)
-        c->engine_set_prepared_args(e, EnginePreparedArgs.Pending{ id: next })
+        let next = checked::Id<EngineArguments>.of(u32(c.rows.arguments.len()))
+        c.rows.arguments->push(pending)
+        c->engine_set_prepared_args(
+            e,
+            EnginePreparedArgs.Pending{ id: next, name: c.out->intern(name) },
+        )
         return null
     }
     for ll in inlines {
@@ -2457,7 +2450,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
     }
     if (
         pass != EngineArgumentPass.ResumeLiterals
-        && !try c->engine_argument_flow(id, borrowed, anons)
+        && !try c->engine_argument_flow(state, borrowed, anons)
     ) {
         return null
     }
@@ -2588,12 +2581,11 @@ fn (c: mut Engine)->engine_check_arguments_inner(
 }
 
 // zig: calls.zig:argumentFlow
-pub fn (c: mut Engine)->engine_argument_flow(
-    id: checked::Id<EngineArguments>,
+fn (c: mut Engine)->engine_argument_flow(
+    state: EngineArguments,
     borrowed: []EngineBorrow,
     anons: []EngineAnonArg,
 ) bool!BodyError {
-    let state: EngineArguments = c.rows.arguments.rows[usize(id.index)]
     let sig: EngineSignature = state.sig
     let e: ast::ExprRef = state.e
     let given: checked::Run<EngineGiven> = state.given

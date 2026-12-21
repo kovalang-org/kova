@@ -463,22 +463,48 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     diagnostics: mut diag::DiagnosticList,
     io: std::Io,
 ) BodyOutcome!BodyError {
+    mem::swap(mut input, mut w.engine.input)
+    let result: BodyOutcome!BodyError = w->check_bound(
+        mut out,
+        mut source,
+        mut file,
+        decl,
+        mut diagnostics,
+        io,
+    )
+    mem::swap(mut input, mut w.engine.input)
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+// Package checking keeps the declaration tables in the engine across jobs.
+fn (w: mut BodyWorkspace)->check_bound(
+    out: mut checked::Bodies,
+    source: mut diag::Source,
+    file: mut ast::File,
+    decl: usize,
+    diagnostics: mut diag::DiagnosticList,
+    io: std::Io,
+) BodyOutcome!BodyError {
     w->reset()
-    if input.receipt != null {
-        input.receipt[0].children->clear()
+    if w.engine.input.receipt != null {
+        w.engine.input.receipt[0].children->clear()
     }
     // Discarded jobs can reuse body indices in the next check.
-    if input.facts_census != null {
-        input.facts_census.verified->clear()
+    if w.engine.input.facts_census != null {
+        w.engine.input.facts_census.verified->clear()
     }
     // A detached declaration scope gets its source slot when bound to the file.
     // Keep an existing slot: a diagnostic can refer to a different source.
-    if input.scope.source_index == null {
-        input.scope.source_index = source.source_index
+    if w.engine.input.scope.source_index == null {
+        w.engine.input.scope.source_index = source.source_index
     }
-    if !sealable_result_place(input.place, input.result) {
+    if !sealable_result_place(w.engine.input.place, w.engine.input.result) {
         w->note_fact_gap("zig:facts.zig:Builder.originalPlace")
     }
+    let input: mut BodyInput = mut w.engine.input
     let first_diag: usize = diagnostics.items.len()
     let written: ast::Decl = file.decls[decl]
     let pending: ?ast::Ref<ast::Pending>
@@ -554,43 +580,45 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     let types: JobMark = input.types->begin()
     w.locals_base = out.locals_since(mark).start
     w.file = out->intern(source.name)
-    let walked: checked::Block!BodyError = w->check_block(
+    w->prepare_body(source, file.decls[decl])
+    let walked: checked::Block!BodyError = w->recursive_block(
         mut out,
         mut source,
         mut file,
         decl,
-        mut input,
         block,
         mut diagnostics,
     )
-    let prefix_damaged: bool = input.types.prefix_status().error != null
+    let checked_input: mut BodyInput = mut w.engine.input
+    let prefix_damaged: bool = checked_input.types.prefix_status().error != null
     if walked.error != null || prefix_damaged {
-        input->abort_body_types(types)
+        checked_input->abort_body_types(types)
         diagnostics.items->keep_first(first_diag)
         out->rollback(mark)
-        if input.receipt != null {
-            input.receipt[0]->rewind_children(out.body_count())
+        if checked_input.receipt != null {
+            checked_input.receipt[0]->rewind_children(out.body_count())
         }
         if prefix_damaged {
             return BodyError.PrefixDamage
         }
         return walked.error ?? BodyError.PrefixDamage
     }
-    if input.audit != null && input.audit.summary_root != null {
-        w.unchanged_types = input.types.unchanged_job()
+    if checked_input.audit != null && checked_input.audit.summary_root != null {
+        w.unchanged_types = checked_input.types.unchanged_job()
     }
-    input.types->publish(types)
-    input.qualified_added->clear()
+    checked_input.types->publish(types)
+    checked_input.qualified_added->clear()
     let locals: checked::Run<checked::Local> = w.body_locals(out)
-    let formals = u32(input.params.len())
-    let erred: bool = diagnostics.items.len() != first_diag || input.poisoned_signature()
+    let completed: BodyInput = w.engine.input
+    let formals = u32(completed.params.len())
+    let erred: bool = diagnostics.items.len() != first_diag || completed.poisoned_signature()
     // An error in a body may be what hides a use, so a body with one gets
     // no warning: one of its own, or one reported before it on its lines,
     // as a function's signature an interface gives.
     if (
-        !input.twin
+        !completed.twin
         && !erred
-        && !error_on_lines(source, diagnostics.items[0..<first_diag], input.span)
+        && !error_on_lines(source, diagnostics.items[0..<first_diag], completed.span)
     ) {
         diagnostics.items->append(mem::replace(mut w.warnings.items, List<diag::Diagnostic>.new()))
         w.warned = true
@@ -610,7 +638,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         facts = null
     } else if sealed != null {
         facts = out.body(sealed).facts
-    } else if input.export_facts || !input.needs_packet(w.defaults) {
+    } else if completed.export_facts || !completed.needs_packet(w.defaults) {
         facts = null
     } else {
         facts = w.engine.seal->body(
@@ -618,13 +646,13 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
             root.stmts,
             locals,
             formals,
-            input.result,
-            input.view,
-            input.place,
+            completed.result,
+            completed.view,
+            completed.place,
             w.iterator_body,
             w.modes,
-            input.types,
-            input.fact_key,
+            completed.types,
+            completed.fact_key,
         )
     }
     let foreign_call: ?checked::ForeignCall
@@ -641,7 +669,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     } else {
         foreign_call = null
     }
-    let startup: ?checked::Type = input.startup_format()
+    let startup: ?checked::Type = completed.startup_format()
     if startup != null {
         w.formats->push(startup)
     }
@@ -706,27 +734,6 @@ fn error_on_lines(source: diag::Source, diagnostics: []diag::Diagnostic, span: c
         }
     }
     return false
-}
-
-fn (w: mut BodyWorkspace)->check_block(
-    out: mut checked::Bodies,
-    source: mut diag::Source,
-    file: mut ast::File,
-    decl_slot: usize,
-    input: mut BodyInput,
-    block: ast::Block,
-    diagnostics: mut diag::DiagnosticList,
-) checked::Block!BodyError {
-    w->prepare_body(source, file.decls[decl_slot])
-    return try w->recursive_block(
-        mut out,
-        mut source,
-        mut file,
-        decl_slot,
-        mut input,
-        block,
-        mut diagnostics,
-    )
 }
 
 fn (w: mut BodyWorkspace)->prepare_body(source: diag::Source, decl: ast::Decl) {
