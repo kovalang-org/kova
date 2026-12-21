@@ -68,6 +68,57 @@ jobs:
       contents: read
       statuses: write  # tests.yml's jobs mark the commit with their commit statuses
 
+  # Independent of the publishing matrix. Only an archives-only rehearsal
+  # builds the Kova-produced Mac archive and runs its extracted compiler.
+  linux-kits:
+    if: inputs.archives_only
+    runs-on: ubuntu-24.04
+    outputs:
+      sha256: ${{ steps.kits.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: kits
+        run: |
+          digest=$(python3 -B tools/release/linux_kits.py kits.tar.gz)
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-kits
+          path: kits.tar.gz
+          overwrite: true
+
+  macos-shadow:
+    if: inputs.archives_only
+    needs: linux-kits
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-kits
+      - name: Build twice from the pinned seed and execute on macOS 15
+        env:
+          KITS_SHA256: ${{ needs.linux-kits.outputs.sha256 }}
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 15
+          python3 -B tools/gate/workflow.py seed
+          python3 -B tools/release/macos.py kits.tar.gz "$KITS_SHA256" shadow
+      - name: Check the Kova-built archive with the Python case runner
+        run: python3 -B tools/release/cases.py shadow/kova-macos-arm64.tar.gz --filter hello,crypto_no_cache --report shadow/cases.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shadow-macos-arm64
+          path: shadow/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
   build:
     needs: version
     if: needs.version.outputs.release == 'true' || inputs.archives_only

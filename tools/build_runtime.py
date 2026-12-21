@@ -120,11 +120,14 @@ def variants(full):
                 return
 
 
-def build_c(runtime, obj, headers, *, host_linker=None):
-    for triple in PINS if host_linker else (TARGET,):
+def build_c(runtime, obj, headers, *, host_linker=None, cross=False):
+    full = cross or host_linker is not None
+    for triple in PINS if full else (TARGET,):
+        if digest(bundle(triple)) != PINS[triple]:
+            raise ValueError(f'wrong runtime bundle digest: {triple}')
         with tarfile.open(bundle(triple)) as archive:
             archive.extractall(runtime, filter='data')
-        build_musl(runtime, obj, headers, triple, host_linker)
+        build_musl(runtime, obj, headers, triple, host_linker, full)
 
 
 def host_arch():
@@ -149,7 +152,7 @@ def musl_cc(runtime, headers, triple):
     return cc
 
 
-def build_musl(runtime, obj, headers, triple, host_linker):
+def build_musl(runtime, obj, headers, triple, host_linker, full):
     target = runtime / triple
     cc = [*musl_cc(runtime, headers, triple), '-c']
     common = ['-fvisibility=hidden', '-pthread', '-fstack-clash-protection', '-ffp-contract=off', '-fno-math-errno']
@@ -164,7 +167,7 @@ def build_musl(runtime, obj, headers, triple, host_linker):
         subprocess.run(['ar', 'rcsD', target / f'libkova-{name}.a', *objects], check=True, env=C_ENV)
 
     base = [*common, '-std=gnu11', '-Wno-psabi']
-    for name, variant in variants(host_linker is not None):
+    for name, variant in variants(full):
         archive(name, [compile_one('lib/runtime/object.c', 'object.o', [*base, *variant, '-DKOVA_BUNDLED_HEAP=1'])])
     archive('heap', [compile_one('vendor/mimalloc/src/static.c', 'kova-heap.o', [
         '-O2', '-Ivendor/mimalloc/include', '-DMI_KOVA_LAZY_INIT=1', '-ftls-model=local-exec',

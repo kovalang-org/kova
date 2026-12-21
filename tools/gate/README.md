@@ -164,6 +164,14 @@ On arm64, provision the public seed on glibc 2.38 or newer. Inside the build con
 
 The script runs `shadow-release` and `install-release` offline with the pinned AlmaLinux 9 sysroot and C tools. It checks the static C reader and Linux objects, rejects newer glibc imports and unexpected libraries, and resolves the compiler and shared libraries against glibc 2.34. See `build.log`, `proof/release.json` and `elf.log` under `out`. Two fresh containers (AlmaLinux 9 and Ubuntu 22.04) then run the same read-only install with no seed or build tools. This does not build or publish a distribution archive.
 
+### Checking the macOS arm64 release floor
+
+Run `gh workflow run release.yml --ref BRANCH -f archives_only=true -f publish=false` on the branch holding the commit to check. Verify the run's head SHA. Only this rehearsal runs `linux-kits` and `macos-shadow`, separate from the publishing matrix. The regular Mac archive is still built with Zig; its success does not qualify the Kova-built one. No draft, tag or release is made.
+
+`linux-kits` builds both written Linux targets with Clang and GNU ar. `macos-shadow` checks the transfer's SHA-256 and commit, then indexes it with the Mac build's runtime identity. On `macos-15` look for the pinned reader digest, matching B and C and formatter hashes, macOS 15.0 for both reader objects, every runtime member, the compiler and all six dylibs, only system dependencies, and `Identical macOS archives including UUIDs and timestamps`. `Executed extracted ... on macOS 15... arm64` must name C's digest: the job loads the dylibs and runs the unpacked compiler with an empty PATH, checks its version and packs, runs and tests hello and executes a release build. The Python smoke cases must report those same archive and compiler hashes. The `shadow-macos-arm64` artifact contains the tarball and `cases.jsonl`, outside the publisher's `archive-*` selection.
+
+To repeat locally on clean checkouts at one commit, use Python 3.12 or newer. On Linux run `python3 tools/release/linux_kits.py kits.tar.gz` and transfer the file and printed digest separately. On a fresh arm64 Mac with Xcode, run `python3 tools/gate/workflow.py seed` to provision the verified public seed and dependency, then `python3 tools/release/macos.py kits.tar.gz "$digest" shadow`. A newer Mac can check the binaries and reproduce the archive, but cannot prove execution on macOS 15.
+
 ### Checking a release builder (Linux x86-64)
 
 Run from the repository with the currently pinned seed installed. Use a full landed commit ID and a new output directory outside the checkout. On a shared development host queue the whole command with `tools/heavy.sh build --`.

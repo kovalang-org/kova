@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -28,12 +29,40 @@ class ReleaseBuild(unittest.TestCase):
         identity = hashlib.sha256(b'Kova linked compiler v1' + empty).digest()
         valid = tag + identity * 2 + b'code'
         binary.write_bytes(valid)
-        self.assertEqual(release_seed.linked_id(binary), identity.hex())
+        self.assertEqual(release_seed.linked_id(binary, 'linux-x86_64'), identity.hex())
         for invalid in (b'code', empty, valid[:-1], tag + identity + bytes(32) + b'code',
                         valid.ljust(4096, b'\0') + valid):
             binary.write_bytes(invalid)
             with self.assertRaisesRegex(ValueError, 'compiler ID'):
-                release_seed.linked_id(binary)
+                release_seed.linked_id(binary, 'linux-x86_64')
+
+    def test_mac_smoke_rejects_a_swapped_compiler_before_execution(self):
+        from release import macos
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        binary = root / 'kova'
+        binary.write_bytes(b'release C')
+        expected = seed.digest(binary)
+        binary.write_bytes(b'another compiler')
+        archive = root / 'release.tar.gz'
+        with tarfile.open(archive, 'w:gz') as tar:
+            tar.add(binary, f'{macos.TOP}/kova')
+        with self.assertRaisesRegex(ValueError, 'differs from release C'):
+            macos.smoke(archive, '0.1.0', 'a' * 40, expected)
+
+    def test_mac_id_needs_both_copies_and_the_final_signature(self):
+        binary = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'kova'
+        tag = b'Kova:compiler:v1Kova:content-id:'
+        identity = b'x' * 32
+        with patch.object(subprocess, 'run') as verify:
+            for bad in (bytes(64), identity + bytes(32), identity):
+                binary.write_bytes(tag + bad)
+                with self.assertRaisesRegex(ValueError, 'compiler ID'):
+                    release_seed.linked_id(binary, release_seed.MAC)
+            verify.assert_not_called()
+            binary.write_bytes(tag + identity * 2)
+            self.assertEqual(release_seed.linked_id(binary, release_seed.MAC), identity.hex())
+            verify.assert_called_once_with(['/usr/bin/codesign', '--verify', '--strict', '-R=identifier kova', binary],
+                                           check=True)
 
     def test_successful_exit_does_not_prove_all_tests_ran(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -626,9 +655,10 @@ class NativeBuild(unittest.TestCase):
         writer.write_text('writer')
         product = dict(product='kova', flags=['--no-cache', '--release'], sha256=seed.digest(binary),
                        driver=seed.digest(binary), linked_id=identity.hex())
+        target = 'linux-arm64'
         receipt = proof / 'release.json'
-        receipt.write_text(json.dumps(dict(source='source', target=release_seed.TARGET, checks=True,
-                                           parent=seed_build.PUBLIC[release_seed.TARGET].manifest,
+        receipt.write_text(json.dumps(dict(source='source', target=target, checks=True,
+                                           parent=seed_build.PUBLIC[target].manifest,
                                            builds=dict(B=product, C=product),
                                            std_writer='bridge', assets=seed.inventory(assets),
                                            index_writer=seed.digest(writer), runtime_id=stamp.hex())))
@@ -643,10 +673,10 @@ class NativeBuild(unittest.TestCase):
                 original = path.read_bytes()
                 path.write_bytes(b'changed')
                 with self.assertRaisesRegex(ValueError, message):
-                    release_seed.install(proof, expected, darwin, dest)
+                    release_seed.install(proof, expected, darwin, dest, target)
                 self.assertFalse(dest.exists())
                 path.write_bytes(original)
-        release_seed.install(proof, expected, darwin, dest)
+        self.assertEqual(release_seed.install(proof, expected, darwin, dest, target), product['sha256'])
         checked.assert_called_once()
         self.assertEqual(checked.call_args.args[1:], ('1.2.3', 'source'))
         moved = dest.rename(self.root / 'moved')
@@ -667,7 +697,7 @@ class NativeBuild(unittest.TestCase):
         self.assertIn('std-pie/aarch64-linux-musl/math/sin.c.o', (snapshot / 'manifest').read_text())
         self.assertNotIn('std-pie/', (snapshot / 'runtime').read_text())
         # A second publication has different inodes and must still archive identically.
-        release_seed.install(proof, expected, darwin, dest)
+        release_seed.install(proof, expected, darwin, dest, target)
         self.assertEqual(seed.inventory(dest), seed.inventory(moved))
         (installed / 'std-pie/x86_64-linux-gnu/math/sin.c.o').write_bytes(b'changed')
         with self.assertRaisesRegex(ValueError, 'wrong std PIE receipts'):

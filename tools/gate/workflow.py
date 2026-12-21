@@ -5,7 +5,7 @@ around tools/test.py, which plans, runs and judges it.
   tools/gate/workflow.py setup DIR      the host's packages (and on Linux its user manager); Zig and Go in DIR when needed;
                                         on another branch, its commit as main (in a GitHub Actions job only)
   tools/gate/workflow.py archive-setup DIR   host tools for archive cases (no Zig or seed)
-  tools/gate/workflow.py seed FILE      verify and install a previously downloaded native bootstrap seed
+  tools/gate/workflow.py seed [FILE]    install the public seed and dependency, or verify and install a local seed offline
   tools/gate/workflow.py zig DIR        Zig alone, as setup installs it (the release workflow's build)
   tools/gate/workflow.py report OUT     the job summary, and the artifact's files in OUT
   tools/gate/workflow.py status start|end   the job's commit status, on a whole run only
@@ -428,6 +428,8 @@ def status(phase):
 
 
 def main(argv):
+    if argv == ['seed']:
+        return install_seed()
     if argv[:1] == ['archive-setup'] and len(argv) == 2:
         return setup(argv[1], archive=True)
     if argv[:1] in (['setup'], ['seed'], ['zig'], ['report'], ['status']) and len(argv) == 2:

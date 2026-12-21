@@ -5,11 +5,11 @@ import filecmp
 from pathlib import Path
 import platform
 import shutil
-import struct
 import subprocess
 
 import cread
 from macos_target import MACOS_MIN
+from release import macos_floor
 
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / 'vendor/cread'
@@ -31,26 +31,12 @@ def rebuild(work, variant):
 
 def check_macos(archive):
     # Checking the executable alone misses a newer deployment target in an object.
-    members = subprocess.check_output(['ar', 't', archive], text=True).splitlines()
-    if members[:1] == ['__.SYMDEF']:  # Some archivers hide the index.
-        members.pop(0)
+    try:
+        members = macos_floor.objects(archive)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
     if sorted(members) != ['compiler_rt.o', 'kova_cread_zcu.o']:
         raise SystemExit(f'{archive}: unexpected members {members}')
-    major, minor = map(int, MACOS_MIN.split('.'))
-    for name in members:
-        obj = subprocess.check_output(['ar', 'p', archive, name])
-        magic, cpu, subtype, kind, count = struct.unpack_from('<5I', obj)
-        if (magic, cpu, subtype, kind) != (0xfeedfacf, 0x100000c, 0, 1):
-            raise SystemExit(f'{archive}({name}): expected a thin arm64 Mach-O object')
-        versions = []
-        offset = 32
-        for _ in range(count):
-            cmd, size = struct.unpack_from('<II', obj, offset)
-            if cmd == 0x32:  # LC_BUILD_VERSION: platform, minimum OS
-                versions.append(struct.unpack_from('<II', obj, offset + 8))
-            offset += size
-        if versions != [(1, major << 16 | minor << 8)]:
-            raise SystemExit(f'{archive}({name}): expected one macOS {MACOS_MIN} build version, got {versions}')
 
 
 def probe(work, reader, *, cross=None):

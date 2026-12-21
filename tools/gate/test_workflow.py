@@ -542,6 +542,22 @@ class CommitStatus(unittest.TestCase):
 
 
 class Permissions(unittest.TestCase):
+    def test_macos_rehearsal_does_not_replace_a_published_archive(self):
+        release = (WORKFLOWS / 'release.yml').read_text()
+        jobs = release.split('\n  linux-kits:\n')[1].split('\n  build:\n')[0]
+        kits, mac = jobs.split('\n  macos-shadow:\n')
+        for job in (kits, mac):
+            self.assertTrue(job.startswith('    if: inputs.archives_only\n'))
+            self.assertNotIn('name: archive-', job)
+            self.assertNotIn('zig', job.lower())
+        self.assertIn('runs-on: macos-15\n', mac)
+        self.assertIn('sw_vers -productVersion', mac)
+        self.assertIn('needs.linux-kits.outputs.sha256', mac)
+        self.assertIn('workflow.py seed\n', mac)
+        self.assertIn('tools/release/macos.py kits.tar.gz "$KITS_SHA256" shadow', mac)
+        self.assertIn('tools/release/cases.py shadow/kova-macos-arm64.tar.gz', mac)
+        self.assertIn('name: shadow-macos-arm64', mac)
+
     def test_release_reports_are_kept_separately_from_published_archives(self):
         release = (WORKFLOWS / 'release.yml').read_text()
         check, publish = release.split('\n  check:\n')[1].split('\n  publish:\n')

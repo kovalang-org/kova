@@ -1,4 +1,5 @@
 """Produce the proof while capturing it; never infer optimisation from an executable or a log."""
+from contextlib import chdir
 import hashlib
 import json
 import os
@@ -13,6 +14,8 @@ import time
 import tomllib
 
 from bootstrap import seed
+import build_darwin
+import check_cread_archive
 import cread
 import native_assets
 import seed_build
@@ -24,9 +27,10 @@ import verify_switch
 
 
 TARGET = host_target()
+MAC = 'macos-arm64'
 
 
-def linked_id(binary):
+def linked_id(binary, target=TARGET):
     # Recompute the Linux post-link ID over the image with an empty reservation.
     image = bytearray(binary.read_bytes())
     tag = b'Kova:compiler:v1Kova:content-id:'
@@ -34,6 +38,13 @@ def linked_id(binary):
     seed.require(len(slots) == 1, f'missing or ambiguous compiler ID: {binary}')
     at = slots[0]
     filled = image[at:at + 64]
+    if target == MAC:
+        # codesign replaced the original linker's signature after filling
+        # the slot. Verify the signed image and both copies of the ID instead.
+        seed.require(len(filled) == 64 and any(filled) and filled[:32] == filled[32:],
+                     f'invalid signed compiler ID: {binary}')
+        subprocess.run(['/usr/bin/codesign', '--verify', '--strict', '-R=identifier kova', binary], check=True)
+        return filled[:32].hex()
     image[at:at + 64] = bytes(64)
     digest = hashlib.sha256(b'Kova linked compiler v1')
     digest.update(image)
@@ -41,30 +52,30 @@ def linked_id(binary):
     return digest.hexdigest()
 
 
-def shadow(source, proof):
-    manifest = generate(source, proof, public=True)
+def shadow(source, proof, target=TARGET):
+    manifest = generate(source, proof, public=True, target=target)
     receipt = proof / 'release.json'
     receipt.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
     return seed.digest(receipt)
 
 
-def install(proof, expected, darwin, dest):
+def install(proof, expected, cross, dest, target=TARGET):
     """Publish only the final compiler and its freshly bound cross install."""
     seed.require(not dest.exists() and not dest.is_symlink(), f'expected a new directory: {dest}')
     data = (proof / 'release.json').read_bytes()
     seed.require(hashlib.sha256(data).hexdigest() == expected, 'wrong release manifest SHA-256')
     record = json.loads(data)
-    seed.require(record['target'] == TARGET and record['checks'] is True and
-                 record['parent'] == seed_build.PUBLIC[TARGET].manifest, 'expected a checked public seed build')
+    seed.require(record['target'] == target and record['checks'] is True and
+                 record['parent'] == seed_build.PUBLIC[target].manifest, 'expected a checked public seed build')
     builds = record['builds']
     final = builds['C']
     seed.require(final['product'] == 'kova' and final['flags'] == ['--no-cache', '--release'] and
                  final['sha256'] == final['driver'] == builds['B']['sha256'] and
                  final['sha256'] != record['std_writer'], 'expected the release fixpoint')
-    linux = proof / 'reference'
-    assets = linux / seed.ASSETS
+    native = proof / 'reference'
+    assets = native / seed.ASSETS
     seed.require(seed.inventory(assets) == record['assets'], 'release assets changed')
-    seed.require(seed.digest(linux / 'runtime_index') == record['index_writer'], 'index writer changed')
+    seed.require(seed.digest(native / 'runtime_index') == record['index_writer'], 'index writer changed')
     stamp = record['runtime_id']
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         stage = Path(tmp)
@@ -72,14 +83,15 @@ def install(proof, expected, darwin, dest):
         binary.parent.mkdir()
         shutil.copyfile(proof / 'C/kova', binary)
         binary.chmod(0o755)
-        seed.require(seed.digest(binary) == final['sha256'] and linked_id(binary) == final['linked_id'],
+        seed.require(seed.digest(binary) == final['sha256'] and linked_id(binary, target) == final['linked_id'],
                      'wrong release compiler')
-        verify_switch.cross_install(proof / 'source', linux, stage, darwin, distribution=True)
+        verify_switch.cross_install(proof / 'source', native, stage, cross, distribution=True, macos=target == MAC)
         installed = stage / seed.ASSETS
         seed.require((installed / 'commit').read_text() == record['source'] + '\n', 'wrong release commit')
         pair = bytes.fromhex(final['linked_id'] + stamp)
         seed.require((installed / 'snapshot/driver').read_bytes() == pair, 'wrong release driver binding')
-        std_objects.verify(installed)
+        if target != MAC:  # Only Linux installs ship precompiled std PIE objects.
+            std_objects.verify(installed)
         version.check_install(stage, version.trigger((proof / 'source' / version.ZON).read_text()), record['source'])
         native_assets.runtime.verify_indexes(binary.parent, stamp, full=True)
         for arch in seed.RUNTIMES:
@@ -90,6 +102,7 @@ def install(proof, expected, darwin, dest):
                           env=dict(HOME=tmp, LC_ALL='C', PATH=''))
         binary.parent.rename(dest)
     print(f"installed {record['source']} kova={final['sha256']} runtime={stamp}")
+    return final['sha256']
 
 
 def capture(source, proof):
@@ -101,12 +114,14 @@ def capture(source, proof):
     return result
 
 
-def generate(source, proof, *, public):
+def generate(source, proof, *, public, target=TARGET):
     host = seed.host(minimum=(2, 34)) if public else seed.host()
-    seed.require(TARGET == 'linux-x86_64' or (public and TARGET == 'linux-arm64'), 'unsupported release host')
+    seed.require(target == TARGET, f'wrong release host for {target}')
+    seed.require(target == 'linux-x86_64' or (public and target in ('linux-arm64', MAC)), 'unsupported release host')
+    mac = target == MAC
     seed.require(re.fullmatch('[0-9a-f]{40}', source), 'expected a full commit ID')
     seed.require(not os.environ.get('KOVA_TOOL_LINKER_DIR'), 'remove linker override for capture')
-    expected = seed_build.PUBLIC[TARGET] if public else None
+    expected = seed_build.PUBLIC[target] if public else None
     pin = expected.manifest if public else seed_build.PIN
     parent = seed_build.location(pin)
     origin = seed.verify(parent, pin)
@@ -124,11 +139,16 @@ def generate(source, proof, *, public):
     seed.require(package.get('release', {}).get('checks', True) is True, 'compiler disables release checks')
     std = verify_switch.std_inputs(root)
     reference = proof / 'reference'
-    deps = cread.release_env(root, TARGET)
-    if public:
+    deps = cread.release_env(root, target)
+    if mac:
+        reader = Path(deps['CPATH']) / 'libkova_cread.a'
+        check_cread_archive.check_macos(reader)
+        print(f'pinned {target} reader {seed.digest(reader)}')
+        deps.update(MACOSX_DEPLOYMENT_TARGET=check_cread_archive.MACOS_MIN, ZERO_AR_DATE='1')
+    elif public:
         # Enterprise Linux 9 defaults to x86-64-v2, above the release baseline.
         deps['CC'] += ' ' + ' '.join(native_assets.runtime.baseline(host['arch']))
-        if TARGET == 'linux-x86_64':
+        if target == 'linux-x86_64':
             deps['CC'] += ' -mtune=generic'
         else:
             # GNU ld records the temporary kova-code.o path in the arm64
@@ -136,11 +156,21 @@ def generate(source, proof, *, public):
             deps['CC'] += ' -fuse-ld=lld'
     results = {}
     products = {parent / 'bin/kova': seed.digest(parent / 'bin/kova')}
-    metadata = seed_build.inputs(root, parent, pin=pin, reader_host=TARGET)
+
+    def inputs():
+        if mac:
+            with chdir(root):
+                return dict(seed=pin, compiler=seed_build.sources(root / 'compiler'),
+                            reader=seed_build.sources(root / 'vendor/cread' / target),
+                            toolchain=build_darwin.sdk_inputs().record)
+        return seed_build.inputs(root, parent, pin=pin, reader_host=target)
+
+    metadata = inputs()
 
     if public:
         seed.require(package.get('deps') == {'kstash': seed.KSTASH}, 'unexpected release dependencies')
-        stamp = native_assets.asset_stamp(root, metadata)
+        if not mac:
+            stamp = native_assets.asset_stamp(root, metadata)
 
     def run(name, args, env):
         print(name, os.getloadavg(), *args, flush=True)
@@ -164,7 +194,7 @@ def generate(source, proof, *, public):
         if driver:
             env.pop('KOVA_SELFHOST_STD_SOURCE')
             env.update(verify_switch.runtime(root, reference), KOVA=str(driver))
-        elif TARGET == 'linux-arm64':
+        elif target == 'linux-arm64':
             # The public seed alone needs a newer libc. Don't pass a library
             # search path to its children (especially the C compiler/linker).
             env['KOVA'] = '/opt/seed/kova'
@@ -187,17 +217,23 @@ def generate(source, proof, *, public):
         products[product] = seed.digest(product)
         results[name] = dict(driver=products[builder], flags=flags, product=command, sha256=products[product])
         if public and command == 'kova':
-            results[name]['linked_id'] = linked_id(product)
+            results[name]['linked_id'] = linked_id(product, target)
         print(name, results[name]['sha256'], flush=True)
         return product
 
     bridge = build('development')
     old_fmt = build('development-format', command='kova_format')
     # The bridge writes the current image and packs without the seed's sidecars.
-    asset_env = environment(proof / 'assets', None)
-    native_assets.install(root, reference, bridge, metadata, asset_env, [], os.environ, cold=public, reader_host=TARGET)
+    if mac:
+        with chdir(root):
+            stamp = native_assets.install_darwin(reference, bridge, parent)
+    else:
+        asset_env = environment(proof / 'assets', None)
+        native_assets.install(root, reference, bridge, metadata, asset_env, [], os.environ, cold=public,
+                              reader_host=target)
+        if public:
+            seed.compiler_deps(root, asset_env, stage=False)
     if public:
-        seed.compiler_deps(root, asset_env, stage=False)
         writer = seed.digest(reference / 'runtime_index')
     assets = reference / seed.ASSETS
     (assets / 'commit').write_text(source + '\n')
@@ -209,10 +245,12 @@ def generate(source, proof, *, public):
         inventory = seed.inventory(assets)
     c = qualify(build, bridge, old_fmt)
     if public:
-        seed.require(native_assets.asset_stamp(root, metadata) == stamp, 'release asset inputs changed')
+        with chdir(root):
+            current = native_assets.darwin_stamp(build_darwin.sdk_inputs()) if mac else native_assets.asset_stamp(root, metadata)
+        seed.require(current == stamp, 'release asset inputs changed')
         seed.require(seed.digest(reference / 'runtime_index') == writer, 'index writer changed')
         seed.require(seed.inventory(assets) == inventory, 'release assets changed')
-        seed.require(seed_build.inputs(root, parent, pin=pin, reader_host=TARGET) == metadata, 'release inputs changed')
+        seed.require(inputs() == metadata, 'release inputs changed')
     else:
         check_package(run, proof, c, environment(proof / 'tests', c))
     for name, record in results.items():
@@ -225,7 +263,7 @@ def generate(source, proof, *, public):
                     parent_source=origin['source'], builds=results,
                     std_writer=seed.digest(bridge))
     if public:
-        manifest.update(target=TARGET, checks=True, assets=inventory, inputs=metadata,
+        manifest.update(target=target, checks=True, assets=inventory, inputs=metadata,
                         dependency=seed.KSTASH_TREE, index_writer=writer, runtime_id=stamp)
     else:
         manifest['tests'] = seed.digest(proof / 'tests.log')

@@ -249,9 +249,9 @@ def install_reference(root, prefix, *, portable=False, queue=(), environment=Non
     bind_std(prefix / 'bin/kova-runtime', snapshot, portable=portable)
 
 
-def cross_install(root, linux, target, darwin, *, distribution=False):
-    """Publish a separate generation; never overlay the tested Linux install."""
-    source = linux / 'bin/kova-runtime'
+def cross_install(root, native, target, cross, *, distribution=False, macos=False):
+    """Publish a separate generation; never overlay the tested native install."""
+    source = native / 'bin/kova-runtime'
     dest = target / 'bin/kova-runtime'
     inputs = std_inputs(root)
     record = binding(source, inputs)
@@ -269,10 +269,15 @@ def cross_install(root, linux, target, darwin, *, distribution=False):
             shared_build.seal(path)
 
     mac = seed.RUNTIMES['arm64']
-    require(not (target / mac).exists(), 'unexpected Darwin assets in Linux install')
-    build_darwin.install(root, target / mac, *darwin)
     stamp = record[:32].hex()
-    run(root, linux / 'runtime_index', target / 'bin', stamp, 'darwin')
+    if macos:
+        from release import linux_kits
+        linux_kits.install(dest, (dest / 'commit').read_text().strip(), *cross)
+        run(root, native / 'runtime_index', target / 'bin', stamp, 'full')
+    else:
+        require(not (target / mac).exists(), 'unexpected Darwin assets in Linux install')
+        build_darwin.install(root, target / mac, *cross)
+        run(root, native / 'runtime_index', target / 'bin', stamp, 'darwin')
     for mode in ('dev', 'release'):
         require((target / mac / f'runtime-{mode}.idx').is_file(), f'missing Darwin {mode} index')
     bind_std(dest, inputs, portable=distribution)
