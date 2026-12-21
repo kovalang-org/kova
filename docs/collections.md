@@ -83,7 +83,7 @@ Methods: `List<T>.new()`, `.from(own items)`, `.filled(n, x)` (`n` clones), `->p
 | `xs[i]`, `xs[a..<b]`, `xs.len()` | Item (panics out of range), sub-slice view, length |
 | `.get(i) ?T`, `.get_last() ?T` | Item or null; no `first()`: write `xs.get(0)` |
 | `.contains(x)`, `.index_of(x) ?usize`, `.index_where(test) ?usize` | Equal item (`T: std::Equality`); first item that passes |
-| `.starts_with(run)`, `.ends_with(run)` | Compare a prefix or suffix; an empty run is `empty-part`, or a panic at run time |
+| `.starts_with(run)`, `.ends_with(run)` | Compare a prefix or suffix; an empty run panics |
 | `.min() ?T`, `.max() ?T`, `.sum() T` | `min`/`max` null when empty; `sum` of an empty slice is 0 |
 | `.join(sep) String` | Each item's `${}` text with `sep` between |
 | `.clone() List<T>` | An owned copy. An owning `[N]T` clones to `[N]T`; a plain-data array is just copied |

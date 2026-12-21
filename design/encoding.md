@@ -149,7 +149,7 @@ fn (v: Line).serialize(s: mut serde::Serializer) !serde::SerializeError {
 - **No entry point takes a reader.** A versioned reader or a test's probe is a struct around the value whose `deserialize` calls it: `struct OrderV1 implements serde::Deserialize { order: Order }`, `json::deserialize<OrderV1>(own text)`. Why: one form per job, and what most programs read is a type's own; Go's `json.Unmarshal` has one form too, a custom one through `UnmarshalJSON` on a wrapper type.
 - **A different job, a different name: no options struct** (none of its knobs varies between programs). Fixed: depth 64, key order (declaration; a map's insertion), known keys read twice refused, data after the value refused (`TrailingData`), no HTML escaping.
 - **Input is an `own String`**, what `read_all` gives; a literal passes bare; a caller that keeps the text clones it. The value is returned, never filled in: nothing half-built or stale on failure.
-- **An HTTP handler calls neither**: `try req->read_json<T>(limit, io)` reads a body, `http::Response.json(status, value)` writes one ([HTTP](http.md#json-bodies)). A `String` or `?String` given to `Response.json` or `http::ClientRequest.json` is refused (`json-text`): it is nearly always JSON text already, which would go out quoted and escaped; it goes as it is through `bytes`. A `T` of a generic body is written as what it is.
+- **An HTTP handler calls neither**: `try req->read_json<T>(limit, io)` reads a body, `http::Response.json(status, value)` writes one ([HTTP](http.md#json-bodies)). A `String` given to `Response.json` or `http::ClientRequest.json` is written as one JSON string, as any `serde::Serialize`; JSON text made elsewhere goes as it is through `bytes`, as both functions' docs say. A `T` of a generic body is written as what it is.
 - **A program's own error type wraps a `serde::DocumentError` in four lines** ([Errors](errors.md): `try` never converts).
 - **JSON's choices**, which another format needn't copy: an integer is the integer production (`2.0` and `2e0` are `ExpectedInteger`); `-0` reads as `0`; a float read accepts an integer; `read_f32` rounds once from the text; a number past the width read is `NumberRange`; text is valid UTF-8, `\u` escapes decoded, a lone surrogate `BadSurrogate`; writing escapes only `"`, `\` and control characters; floats the shortest decimal that reads back (`12.5`, `1e21`); bytes padded RFC 4648 base64; number text kept as spelled (`12345678901234567890.123456789`).
 - A late tag costs a rescan of the members before it.
@@ -344,34 +344,9 @@ let text = try json::serialize(x)         // A: type-mismatch   B: "null", read 
   + round trips  − a wire form no other side reads; a generic type's form changes with its instance
 Why A: a null that reads back as absent is a bug found in production; the states a program means are two or three, and a struct, an enum or `serde::Presence` names them. Confidence: high; a format with a null of its own a level (none of JSON, MessagePack, TOML, YAML) would change it. Easiest to reverse: A (accepting later breaks nothing).
 
-### Question 319: `http::Response.json` given a `String`
+### Question 319: `http::Response.json` given a `String` (answered: B)
 
-`String` is a `serde::Serialize`, written as one JSON string, so `http::Response.json(200, text)` type-checks; but the `text` is nearly always JSON made elsewhere, which would be sent quoted and escaped.
-- **A: refused, `json-text`** (recommended): fix the value itself, or the text as it is, `http::Response.bytes(200, "application/json", text)`.
-  + the double encoding never ships  − a response of one JSON string goes through `bytes` or a struct
-- **B: accepted, written as a JSON string**: `"{\"id\": 7}"` on the wire.
-  + one rule, no exception for a call  − the common mistake passes, and shows only at the client
-Why A: Go's `json.Marshal(text)` quotes it silently, a known bug; one exception at one call, against a wire form no reader expects. Confidence: medium; a program whose answer is a bare JSON string would change it. Easiest to reverse: A (B accepts more).
-
-### Question 320: which values `json-text` refuses
-
-`json-text` refuses a `String`; the same JSON text can arrive as a `?String` (a header, a cache), or as a `T` a generic body passes on, where the body, checked once, doesn't know `T` is a `String`.
-```kova
-let cached: ?String = req.headers.first("x-cached")
-return http::Response.json(200, cached)             // A, B: json-text
-fn answer<T: serde::Serialize>(ok: bool, value: T, fallback: T) http::Response {
-    if !ok {
-        return http::Response.json(200, fallback)
-    }
-    return http::Response.json(200, value)
-}
-answer(true, text, "{}")                            // A: JSON string   B: refused at the call
-```
-- **A: a `String` or a `?String` written at the call** (recommended); a `T` is written as it is.
-  + every refusal is at the line that passes the text; a generic body is checked once, as every rule  − `answer(text)` still double-encodes, seen only at the client
-- **B: any type whose wire form is one JSON string**, a `T` refused where a call gives it a `String`.
-  + no way around it  − the caller's check reads the body (against "checked from signatures alone"), and an enum without fields (`"open"`), a value meant as one, is refused too
-Why A: the mistake is text in hand at a `json` call; a generic responder handed text is rare, and B breaks the rule every body is checked by. Go and Rust refuse none. Confidence: medium; a program passing text through a generic responder would change it. Easiest to reverse: A (B refuses more).
+A `String` is written as one JSON string, as every `serde::Serialize`; the docs of `json` and `bytes` say which to use for text already in JSON. Why B: a rule on a valid call needs a silent wrong result to prevent, and a quoted string is what the type says; one rule per `std` function is what [One way per job](README.md#principles) leaves to the docs. Question 320, which values the refusal covered, closed with it.
 
 ### Question 321: an array at the top or as an item of the walk
 

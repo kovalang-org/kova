@@ -1545,37 +1545,6 @@ pub fn (c: mut Engine)->engine_copy_habit(
     return null
 }
 
-// zig: habits/containers.zig:redundantSortComparator
-pub fn (c: mut Engine)->engine_redundant_sort_comparator(
-    e: ast::ExprRef,
-    call: checked::Call,
-) bool!BodyError {
-    if !try c->engine_natural_sort_comparator(e, call) {
-        return false
-    }
-    let node: ast::Expr = c.file.arena.expr(e)
-    let k: ast::ExprKind = node.kind
-    match k {
-        ast::ExprKind.MethodCall => {
-            let at: u32 = c.file.arena.expr(c.file.arena.operands.get(k.args)[0]).start
-            try c->engine_report_edit(
-                at,
-                "sort-natural-order",
-                "`sort_by` is for a custom order, and this comparator repeats the item's `std::Order`",
-                EngineEdit{
-                    start: k.name.start,
-                    end: node.end,
-                    text: "sort()",
-                    lead: "replace the method and its argument with ",
-                    ..
-                },
-            )
-        }
-        _ => panic("expected sort method call")
-    }
-    return true
-}
-
 // zig: habits/containers.zig:naturalSortComparator
 pub fn (c: mut Engine)->engine_natural_sort_comparator(
     e: ast::ExprRef,
@@ -2114,18 +2083,7 @@ fn (c: mut Engine)->engine_one_run(arg: ast::ExprRef) EngineFix!BodyError {
     return try c->fix_of(own edit)
 }
 
-// zig: habits/containers.zig:emptyRun
-fn (c: mut Engine)->engine_empty_run(
-    a: EngineHabitArgs,
-    name: String,
-    short: String,
-) bool!BodyError {
-    let call: ast::ExprKind = c.file.arena.expr(a.e).kind
-    let object: ast::ExprRef
-    match call {
-        ast::ExprKind.MethodCall => object = call.object
-        _ => return false
-    }
+fn (c: mut Engine)->engine_single_item_run(a: EngineHabitArgs, name: String) bool!BodyError {
     if a.args.len() != 1 {
         return false
     }
@@ -2169,22 +2127,7 @@ fn (c: mut Engine)->engine_empty_run(
         c->engine_report_fix(at, "type-mismatch", own message, own fix)
         return true
     }
-    match kind {
-        ast::ExprKind.ArrayLit => {
-            if kind.items.len() > 0 {
-                return false
-            }
-        }
-        _ => return false
-    }
-    let x: String = c.engine_source(object)
-    c->engine_report(
-        at,
-        "empty-part",
-        "`${name}` takes a run of one item or more, and `[]` is empty: an empty run means something different in each language",
-        "give it a run of one item or more, as `${x}.${short}([x])`",
-    )
-    return true
+    return false
 }
 
 // zig: habits/containers.zig:positionText
@@ -2269,161 +2212,6 @@ pub fn (c: mut Engine)->engine_pop_at(a: EngineHabitArgs) bool!BodyError {
             end: node.end,
             text: "${x}->remove_at(${at})",
             note: ", which gives back the item at position `${i}`, not an optional, and panics past the end",
-            ..
-        },
-    )
-    return true
-}
-
-// zig: habits/containers.zig:getItem
-pub fn (c: mut Engine)->engine_get_item(a: EngineHabitArgs) bool!BodyError {
-    let call: ast::ExprKind = c.file.arena.expr(a.e).kind
-    match call {
-        ast::ExprKind.MethodCall => {
-            if call.arrow || a.args.len() != 1 {
-                return false
-            }
-            let receiver: ?checked::ExprId = a.receiver
-            if receiver == null {
-                return false
-            }
-            if try c->engine_get_last(a, receiver) {
-                return true
-            }
-            match c.out.expr(receiver).kind {
-                checked::ExprKind.StrBytes => {}
-                _ => return false
-            }
-            try c->engine_calls_args_alone(a.args)
-            return try c->engine_byte_read(a.e, call.object, receiver)
-        }
-        _ => return false
-    }
-}
-
-// zig: habits/containers.zig:lastByte
-fn (c: mut Engine)->engine_last_byte(a: EngineHabitArgs) bool!BodyError {
-    let call: ast::ExprKind = c.file.arena.expr(a.e).kind
-    match call {
-        ast::ExprKind.MethodCall => {
-            let receiver: ?checked::ExprId = a.receiver
-            if call.arrow || receiver == null {
-                return false
-            }
-            let object: ast::ExprRef = call.object
-            return try c->engine_byte_read(a.e, object, receiver)
-        }
-        _ => return false
-    }
-}
-
-// zig: habits/containers.zig:getLast
-pub fn (c: mut Engine)->engine_get_last(
-    a: EngineHabitArgs,
-    receiver: checked::ExprId,
-) bool!BodyError {
-    let node: ast::Expr = c.file.arena.expr(a.e)
-    let call: ast::ExprKind = node.kind
-    let target: ast::ExprRef
-    match call {
-        ast::ExprKind.MethodCall => target = call.object
-        _ => panic("expected method call")
-    }
-    let arg: ast::ExprRef = c.file.arena.operands.get(a.args)[0]
-    let k: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
-    let len: ast::ExprRef
-    match k {
-        ast::ExprKind.Binary => {
-            if (
-                k.op != ast::BinOp.Sub || c.engine_literal_value(k.rhs) != checked::Int128.of_u64(1)
-            ) {
-                return false
-            }
-            len = parser::strip_parens(k.lhs, c.file.arena)
-        }
-        _ => return false
-    }
-    let len_call: ast::ExprKind = c.file.arena.expr(len).kind
-    let counted_from: ast::ExprRef
-    match len_call {
-        ast::ExprKind.MethodCall => {
-            if len_call.arrow || len_call.args.len() != 0 || len_call.name.text(c.src) != "len" {
-                return false
-            }
-            counted_from = len_call.object
-        }
-        _ => return false
-    }
-    let v: checked::Expr = c.out.expr(receiver)
-    let of_bytes: bool
-    match v.kind {
-        checked::ExprKind.StrBytes => of_bytes = true
-        _ => of_bytes = false
-    }
-    let object: ast::ExprRef
-    if of_bytes {
-        let bytes: ?ast::ExprRef = c.engine_string_of_bytes(target)
-        if bytes == null {
-            return false
-        }
-        object = bytes
-    } else {
-        object = target
-    }
-    let counted: ast::ExprRef = parser::strip_parens(counted_from, c.file.arena)
-    let counted_place: ast::ExprRef
-    if of_bytes {
-        counted_place = (c.engine_string_of_bytes(counted)) ?? counted
-    } else {
-        counted_place = counted
-    }
-    if (
-        !try c.engine_is_place(object)
-        || c.engine_source(parser::strip_parens(object, c.file.arena))
-            != c.engine_source(parser::strip_parens(counted_place, c.file.arena))
-    ) {
-        return false
-    }
-    try c->engine_calls_args_alone(a.args)
-    let x: String = c.engine_source(object)
-    let last: String
-    if of_bytes || v.type == checked::STRING {
-        last = "byte"
-    } else {
-        last = "item"
-    }
-    let message = "`${c.engine_source(a.e)}` looks as if it gives null where `${x}` is empty, but there `${x}.len() - 1` is `0 - 1`, which panics first: the last ${last}, or null where there is none, is `get_last`"
-    let edit = EngineEdit.of(node, "${x}.get_last()")
-    try c->engine_report_edit(node.start, "get-last", own message, own edit)
-    return true
-}
-
-// zig: habits/containers.zig:keepNone
-pub fn (c: mut Engine)->engine_keep_none(a: EngineHabitArgs) bool!BodyError {
-    let node: ast::Expr = c.file.arena.expr(a.e)
-    let k: ast::ExprKind = node.kind
-    let object: ast::ExprRef
-    match k {
-        ast::ExprKind.MethodCall => object = k.object
-        _ => return false
-    }
-    if a.args.len() != 1 {
-        return false
-    }
-    let arg: ast::ExprRef = c.file.arena.operands.get(a.args)[0]
-    if c.engine_literal_value(arg) != checked::Int128.of_u64(0) {
-        return false
-    }
-    let x: String = c.engine_source(object)
-    try c->engine_report_edit(
-        node.start,
-        "keep-none",
-        "`${x}->keep_first(0)` keeps none of the items: a list is emptied by `clear`",
-        EngineEdit{
-            start: node.start,
-            end: node.end,
-            text: "${x}->clear()",
-            note: ", which drops every item and keeps the room",
             ..
         },
     )

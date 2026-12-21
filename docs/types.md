@@ -59,7 +59,7 @@ test "wrapping and checked arithmetic" {
 
 ## Scalar Math
 
-Import `std::math` for scalar math: `sqrt`, `floor` and `fma` take either float type; `sin`, `log` and `pow` take `f64`. Reductions over items belong to the slice (`kova doc types#arrays-and-slices`). For `math::pow(x, 2.0)` the compiler asks for `x * x` instead.
+Import `std::math` for scalar math: `sqrt`, `floor` and `fma` take either float type; `sin`, `log` and `pow` take `f64`. Reductions over items belong to the slice (`kova doc types#arrays-and-slices`). For a square, prefer `x * x` to `math::pow(x, 2.0)`.
 
 The transcendental functions use musl's math library and are not guaranteed correctly rounded. See the function's API entry for its accuracy bound, for example `kova doc math::pow`. Compare numerical results with a tolerance, not by assuming the last bit.
 
@@ -95,12 +95,12 @@ Conversions are called on the target type. A number has no methods: write `f64.t
 | `T.checked(x)` | `?T`, on integer types and `f32` | `null` |
 | `T.wrap(x)` | `T`, integer to integer, keeps the low bits | wraps |
 
-- `T.checked` rejects a literal (`checked-literal`): use the literal directly when it fits. An out-of-range `u8(300)` is `literal-range`; `u8.wrap(300)` is `wrap-literal` (the fix writes the wrapped value).
+- An out-of-range `u8(300)` is `literal-range`; `u8.checked(300)` gives `null` and `u8.wrap(300)` gives `44`.
 - `f64(x)` never fails, so there is no `f64.checked`.
 - `bool` to an integer: `u32(b)` is 1 or 0; to a float: `f64(u8(b))`. A number to `bool`: `n != 0`.
 - `T.parse(s)` returns `?T` for every number type. Integer parsing accepts decimal digits with an optional leading `-`. For unsigned types, a leading `-` is accepted only for zero: `u64.parse("-0")` returns `0`, but `u64.parse("-1")` returns `null`. Spaces, `+`, `_`, prefixes and out-of-range values also give `null`. Unsigned types also have `T.parse_hex(s)` and `T.parse_octal(s)`, with no prefix.
 - Float bits: `f64.to_bits(x) u64` and `f64.from_bits(n)`; `f32` pairs with `u32`.
-- Byte order: `T.from_little_endian(bytes)`, `T.from_big_endian(bytes)`, `T.to_little_endian(n)`, `T.to_big_endian(n)` for `u16` `u32` `u64` `i16` `i32` `i64` `f32` `f64`. A read takes exactly `T`'s size from a `[]u8` or `[N]u8` (a wrong length panics, or is `byte-order-length` when known); a write gives `[N]u8`.
+- Byte order: `T.from_little_endian(bytes)`, `T.from_big_endian(bytes)`, `T.to_little_endian(n)`, `T.to_big_endian(n)` for `u16` `u32` `u64` `i16` `i32` `i64` `f32` `f64`. A read takes exactly `T`'s size from a `[]u8` or `[N]u8` (a wrong length panics); a write gives `[N]u8`.
 
 ## Structs
 

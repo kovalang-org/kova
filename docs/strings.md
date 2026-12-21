@@ -28,9 +28,9 @@ section_aliases:
 - Positions and `s.len()` count bytes. `s[i]` reads a `u8` at byte offset `i`, not a character. An out-of-range index or slice panics with the index and length. `s.get(i)` returns a `?u8`, null if `i` is out of range; `s.get_last()` returns null if `s` is empty. Use `s.get_last()` instead of `s.get(s.len() - 1)`, which panics on an empty string.
 - String bytes are read-only: you cannot assign to or take a writable view of a byte or a slice of the string (`string-bytes`). Use a `List<u8>` for in-place byte edits.
 - Walk with `s.bytes()` or `utf8::code_points(s)`; bare `for c in s` is `not-iterable`.
-- A `String` is accepted where a read-only `[]u8` is expected: `w->write(s, io)` (adding `.bytes()` is `whole-bytes`). A generic `[]T` parameter doesn't take a `String`: pass `s.bytes()`.
+- A `String` is accepted where a read-only `[]u8` is expected: `w->write(s, io)`. A generic `[]T` parameter doesn't take a `String`: pass `s.bytes()`.
 - Bytes to `String`: `String.from(own list)` takes over the byte list's storage instead of making a separate copy. It may grow the storage for a trailing NUL that `len()` doesn't count. `String.over(bytes)` borrows a byte slice, list or array without copying, checking UTF-8 or adding a NUL. `String.over(bytes).clone()` copies into an owned string.
-- For a copy from bytes, use `String.over(bytes).clone()` rather than cloning into a list just to pass it to `String.from` (`copied-bytes`).
+- For a copy from bytes, use `String.over(bytes).clone()` rather than cloning into a list just to pass it to `String.from`.
 - `==` compares bytes, `<` orders by bytes (`"B" < "a"`).
 
 ```kova
@@ -45,7 +45,7 @@ pub fn has_slash(path: String) bool {
 
 ## Building Text
 
-Start with an empty string, append the pieces, and return the string itself. Use `List<u8>` for binary data or a buffer that needs writable byte slices, not for building text (`text-builder`).
+Start with an empty string, append the pieces, and return the string itself. Use `List<u8>` for binary data or a buffer that needs writable byte slices, not for building text.
 
 ```kova
 pub fn report(lines: []String) String {
@@ -57,7 +57,7 @@ pub fn report(lines: []String) String {
 }
 ```
 
-- `out->append(text)` adds a string. `out->push(b)` adds a computed byte; write `out->append("+")` for a literal (`literal-push`). The first write to a literal copies its bytes to writable storage. Clone a view before changing it.
+- `out->append(text)` adds a string. `out->push(b)` adds a computed byte; write `out->append("+")` for a literal. The first write to a literal copies its bytes to writable storage. Clone a view before changing it.
 - `out->reserve(n)` makes room for `n` more bytes. `out->clear()` empties the string and keeps its storage; `out->keep_first(n)` keeps the first `n` bytes and panics beyond the length. `out->pop()` removes and returns the last byte, or `null` when empty.
 - Interpolation passed directly to `out->append("…${x}…")` writes into `out` without making a temporary string. All holes are evaluated before any text is appended. A hole cannot read or borrow `out`, even for `out.len()` (`same-value`); compute the value first and clone it if it borrows `out`.
 - Use `out->append(text)` instead of `out += text` or `out = out + text`. In a loop, write `out->append("${line}\n")` instead of `out = "${out}${line}\n"` (`self-interpolation`): copying the growing prefix on every pass takes quadratic time.
@@ -133,7 +133,7 @@ Options follow a colon: `[[fill]align][sign][#][0][width][.places][type]`, or `n
 | `no_dot_zero` | A whole float without `.0` (`3`); combines with sign, fill and width, not places |
 | `?`, `#?`, `x?`, `X?`, `#x?` | The literal form (quotes a `String`); `#` spreads it over lines; `x`/`X` writes its integers in hex |
 
-To line text up, use the width and alignment options above instead of adding spaces in a loop (`pad-loop`): `${name:<16}` lines up `山田太郎` and `Zoë`, where `name.len()` counts bytes and `utf8::count` code points. Keep byte-counted padding if a protocol requires a width in bytes.
+To line text up, use the width and alignment options above instead of adding spaces in a loop: `${name:<16}` lines up `山田太郎` and `Zoë`, where `name.len()` counts bytes and `utf8::count` code points. Keep byte-counted padding if a protocol requires a width in bytes.
 
 An option that doesn't apply to the type is `format-spec`, as `${n:.2}` of a `u32`: write `${f64(n):.2}`.
 
@@ -168,7 +168,7 @@ test "own text, compiler's literal" {
 
 ## Searching
 
-Positions are byte offsets. A searched part is a non-empty `String`: a literal `""` is `empty-part`, an empty one at run time panics, and a character literal is rejected (write `","`, not `','`).
+Positions are byte offsets. A searched part is a non-empty `String`: an empty part panics, and a character literal is rejected (write `","`, not `','`).
 
 | Call | Gives |
 |---|---|
@@ -185,8 +185,8 @@ Positions are byte offsets. A searched part is a non-empty `String`: a literal `
 
 - Only the last row allocates.
 - Whitespace, for `trim`, `trim_start`, `trim_end` and `words`, is Unicode's White_Space, as Go's `strings.TrimSpace` and `Fields` and Rust's `trim` and `split_whitespace` take it: space, `\t`, `\n`, `\v`, `\f`, `\r`, U+0085, the no-break space U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. Bytes that aren't valid UTF-8 are text, and no character is split. `ascii::is_space(b)` tests ASCII's six alone; a format that names its own whitespace, as HTTP's space and tab, tests its bytes itself, with `ascii::is_space(b)` or `b == ' '`.
-- Use `s.starts_with(prefix)` instead of slicing and comparing a prefix by its literal length (`prefix-length`).
-- `s.index_of(p) != null` with the index unread is `index-test`: use `s.contains(p)`.
+- Use `s.starts_with(prefix)` instead of slicing and comparing a prefix by its literal length.
+- When you only need to know whether `p` occurs, use `s.contains(p)`.
 - `s.split("\n")` gives the exact pieces: a final `\n` gives an empty last piece, a `\r` before a `\n` stays in its piece, and the pieces joined with `"\n"` give `s` back. `s.lines()` reads `\n` or `\r\n` and drops a final end. A format with one line end, as a `\r\n` protocol that refuses a bare `\n`, splits at it.
 
 ```kova

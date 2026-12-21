@@ -98,4 +98,4 @@ fn table(rows: []Row) String {
 }
 ```
 
-The case `tests/cases/tooling/report` holds `table` as written, with its tests. Padding a string by hand, a loop that appends spaces, is the warning `pad-loop`.
+The case `tests/cases/tooling/report` holds `table` as written, with its tests. Padding a string by hand, a loop that appends spaces, compiles, though the case shows the call that does it.

@@ -187,7 +187,6 @@ pub fn (c: mut Engine)->engine_string_type_call(e: ast::ExprRef) ?EngineMethod!B
                 c->engine_report(at, "type-mismatch", own message, own fix)
                 return null
             }
-            try c->engine_copied_bytes(e, v)
             let value: checked::ExprId = c->engine_new(
                 checked::STRING,
                 checked::ExprKind.ListStr{ operand: v },
@@ -1359,80 +1358,15 @@ pub fn (c: mut Engine)->engine_checked_convert(
         return null
     }
     let at: u32 = c.file.arena.expr(arg).start
-    let from_c: ?checked::Type = c.engine_c_type(arg)
-    let lit: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
-    let k: ast::ExprKind = c.file.arena.expr(lit).kind
-    if from_c == null {
-        match k {
-            ast::ExprKind.Int, ast::ExprKind.Float => {
-                let message = "`${given}` is a literal, whose value is known when the program compiles, so it needs no check when it runs"
-                if t == checked::TYPE_F32 {
-                    let overflow: bool
-                    match k {
-                        ast::ExprKind.Float => {
-                            overflow = f32.parse(c.src.spelling(k.digits)) == null
-                        }
-                        _ => overflow = false
-                    }
-                    if overflow {
-                        let fix: EngineEdit = try c->engine_null_fix(e, ty)
-                        try c->engine_report_edit(
-                            at,
-                            "checked-literal",
-                            "${message}: it rounds to an infinity in an `f32`, so this is always null",
-                            own fix,
-                        )
-                    } else {
-                        let fix: EngineEdit = c.engine_literal_fix(e, ty, given)
-                        try c->engine_report_edit(at, "checked-literal", own message, own fix)
-                    }
-                } else {
-                    match k {
-                        ast::ExprKind.Float => {
-                            c->engine_report(
-                                at,
-                                "checked-literal",
-                                own message,
-                                "write an integer literal, as in `${ty}(1)`",
-                            )
-                        }
-                        ast::ExprKind.Int => {
-                            let n = Exact.literal(k.magnitude, k.negative)
-                            if n >= Exact.of_bound(t.min()) && n <= Exact.of_bound(t.max()) {
-                                let fix: EngineEdit = c.engine_literal_fix(e, ty, given)
-                                try c->engine_report_edit(
-                                    at,
-                                    "checked-literal",
-                                    own message,
-                                    own fix,
-                                )
-                            } else {
-                                let why: String = try c->engine_doesnt_fit(lit, t)
-                                let fix: EngineEdit = try c->engine_null_fix(e, ty)
-                                try c->engine_report_edit(
-                                    at,
-                                    "checked-literal",
-                                    "${message}: ${why}, so this is always null",
-                                    own fix,
-                                )
-                            }
-                        }
-                        _ => panic("expected a number literal")
-                    }
-                }
-                return null
-            }
-            _ => {}
-        }
-    }
-    if from_c == null && parser::needs_context(arg, c.file.arena) {
+    let source: ?checked::Type = c.engine_conversion_source(arg)
+    if source == null && parser::needs_context(arg, c.file.arena) {
         try c->engine_untyped(
             arg,
             "give it a type first, as in `let x: i64 = ${given}`, then write `${callee}(x)`",
         )
         return null
     }
-    let operand: checked::ExprId = try c->engine_expr(arg, from_c)
+    let operand: checked::ExprId = try c->engine_expr(arg, source)
     let got: checked::Type = c.out.expr(operand).type
     if got == checked::ERR {
         return null
@@ -1533,20 +1467,29 @@ pub fn (c: mut Engine)->engine_f32_checked(
     return EngineMethod.Call{ call: builtin }
 }
 
-// zig: operators.zig:cType
-fn (c: Engine).engine_c_type(arg: ast::ExprRef) ?checked::Type {
+// Check or wrap the literal's value before narrowing it to the destination type.
+fn (c: Engine).engine_conversion_source(arg: ast::ExprRef) ?checked::Type {
     if !parser::needs_context(arg, c.file.arena) {
         return null
     }
-    let k: ?ast::Ref<ast::FromC> = parser::from_c(arg, c.file.arena)
-    if k == null {
-        return null
+    let from: ?ast::Ref<ast::FromC> = parser::from_c(arg, c.file.arena)
+    if from != null {
+        let name: ?String = c.file.arena.from_c.get(from).type
+        if name != null {
+            return checked::Type.from_name(name)
+        }
     }
-    let name: ?String = c.file.arena.from_c.get(k).type
-    if name == null {
-        return null
+    let k: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+    match k {
+        ast::ExprKind.Int => {
+            if k.negative {
+                return checked::TYPE_I64
+            }
+            return checked::TYPE_U64
+        }
+        ast::ExprKind.Float => return checked::TYPE_F64
+        _ => return null
     }
-    return checked::Type.from_name(name)
 }
 
 // zig: operators.zig:wrapConvert
@@ -1602,68 +1545,15 @@ pub fn (c: mut Engine)->engine_wrap_convert(
         return null
     }
     let at: u32 = c.file.arena.expr(arg).start
-    let from_c: ?checked::Type = c.engine_c_type(arg)
-    let lit: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
-    let k: ast::ExprKind = c.file.arena.expr(lit).kind
-    match k {
-        ast::ExprKind.Float => {
-            if from_c == null {
-                c->engine_report(
-                    at,
-                    "wrap-literal",
-                    "`${callee}` keeps the low bits of an integer, and `${given}` is a float literal",
-                    "write an integer literal, as in `${ty}(1)`",
-                )
-                return null
-            }
-        }
-        ast::ExprKind.Char => {
-            try c->engine_report_edit(
-                at,
-                "wrap-literal",
-                "`${given}` is a literal, whose value is known when the program compiles, so nothing is left to wrap when it runs",
-                EngineEdit.of(node, "${ty}(${given})"),
-            )
-            return null
-        }
-        ast::ExprKind.Int => {
-            if from_c == null {
-                let n = Exact.literal(k.magnitude, k.negative)
-                let message = "`${given}` is a literal, whose value is known when the program compiles, so nothing is left to wrap when it runs"
-                if n >= Exact.of_bound(t.min()) && n <= Exact.of_bound(t.max()) {
-                    let fix: EngineEdit = c.engine_literal_fix(e, ty, given)
-                    try c->engine_report_edit(at, "wrap-literal", own message, own fix)
-                    return null
-                }
-                let low: Exact = n.wrapped_to(t)
-                let fix: EngineEdit
-                if low == Exact.of_bound(t.max()) {
-                    fix = EngineEdit.of(node, "${ty}.MAX")
-                } else if low == Exact.of_bound(t.min()) && t.is_signed() {
-                    fix = EngineEdit.of(node, "${ty}.MIN")
-                } else {
-                    fix = c.engine_literal_fix(e, ty, low.text())
-                }
-                let why: String = try c->engine_doesnt_fit(lit, t)
-                try c->engine_report_edit(
-                    at,
-                    "wrap-literal",
-                    "${message}: ${why}, and its low ${t.bits()} bits are always ${low.text()}",
-                    own fix,
-                )
-                return null
-            }
-        }
-        _ => {}
-    }
-    if from_c == null && parser::needs_context(arg, c.file.arena) {
+    let source: ?checked::Type = c.engine_conversion_source(arg)
+    if source == null && parser::needs_context(arg, c.file.arena) {
         try c->engine_untyped(
             arg,
             "give it a type first, as in `let x: i64 = ${given}`, then write `${callee}(x)`",
         )
         return null
     }
-    let operand: checked::ExprId = try c->engine_expr(arg, from_c)
+    let operand: checked::ExprId = try c->engine_expr(arg, source)
     let got: checked::Type = c.out.expr(operand).type
     if got == checked::ERR {
         return null
@@ -1822,17 +1712,6 @@ pub fn (c: mut Engine)->engine_endian_call(
             )
             return null
         }
-        let length: ?u64 = try c->engine_byte_length(operand)
-        if length != null && length != width {
-            let fix: String = try c->engine_byte_length_fix(arg, operand, width, length)
-            c->engine_report(
-                start,
-                "byte-order-length",
-                "`${callee}` needs exactly ${width} bytes, and `${given}` holds ${length}",
-                own fix,
-            )
-            return null
-        }
     } else if got != t {
         let fix: String
         if engine_byte_order_word(got) != null {
@@ -1902,61 +1781,6 @@ pub fn (c: mut Engine)->engine_byte_length(v: checked::ExprId) ?u64!BodyError {
         whole = null
     }
     return try c->engine_slice_length_range(slice.start, slice.end, slice.inclusive, whole)
-}
-
-// zig: operators.zig:byteLengthFix
-pub fn (c: mut Engine)->engine_byte_length_fix(
-    arg: ast::ExprRef,
-    operand: checked::ExprId,
-    width: u64,
-    got: u64,
-) String!BodyError {
-    let x: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
-    let k: checked::ExprKind = c.out.expr(operand).kind
-    let v: checked::ExprKind
-    match k {
-        checked::ExprKind.StrBytes => v = c.out.expr(k.operand).kind
-        _ => v = k
-    }
-    match x {
-        ast::ExprKind.Slice => {
-            let slice: ?checked::Slicing
-            match v {
-                checked::ExprKind.ListSlice => slice = v.slice
-                checked::ExprKind.StrSlice => slice = v.slice
-                _ => slice = null
-            }
-            if slice != null {
-                let whole: ?u64 = try c->engine_byte_length(slice.object)
-                let available: ?u64 = try c->engine_slice_length_range(
-                    slice.start,
-                    null,
-                    false,
-                    whole,
-                )
-                let bytes: String = try c->engine_default_side(x.object)
-                if available == null || available >= width {
-                    let start: ?ast::ExprRef = x.start
-                    if start != null {
-                        let at: String = c.engine_bound_spelling(start)
-                        let bound: String = parser::binary_range_bound("${at} + ${width}")
-                        return "pass the exact field: `${bytes}[${at}..<${bound}]`"
-                    }
-                    return "pass the exact field: `${bytes}[..<${width}]`"
-                }
-                if whole == width {
-                    return "if the field starts at byte 0, pass all of `${bytes}`; otherwise read from a buffer with ${width} bytes at the field's offset"
-                }
-            }
-        }
-        _ => {}
-    }
-    let bound: String = parser::binary_range_bound("at + ${width}")
-    if got > width {
-        let bytes: String = try c->engine_default_side(arg)
-        return "slice the field out of the input: `${bytes}[at..<${bound}]`, where `at` is its byte offset"
-    }
-    return "read from a byte source with ${width} bytes at the field's offset, then pass `bytes[at..<${bound}]`"
 }
 
 // zig: operators.zig:endianBits
@@ -4037,39 +3861,6 @@ pub fn (c: mut Engine)->engine_logic_after(
     let mark: usize = c.rows.notes.rows.len()
     try c->engine_enter(left.tests, is_and)
     let before: EngineState = try c->engine_save()
-    let prefix_from: ?ast::ExprRef = c.ctx.prefix_from
-    let prefix_start: u32 = c.ctx.prefix_start
-    let at: ?u32 = c.engine_length_test(op, l, r)
-    if at != null {
-        c.ctx.prefix_from = parser::strip_parens(r, c.file.arena)
-        c.ctx.prefix_start = at
-    }
-    let result: EngineCond!BodyError = c->engine_logic_scoped(
-        op,
-        op_start,
-        l,
-        r,
-        left,
-        mark,
-        before,
-    )
-    c.ctx.prefix_from = prefix_from
-    c.ctx.prefix_start = prefix_start
-    if result.error != null {
-        return result.error
-    }
-    return result
-}
-
-fn (c: mut Engine)->engine_logic_scoped(
-    op: ast::BinOp,
-    op_start: u32,
-    l: ast::ExprRef,
-    r: ast::ExprRef,
-    left: EngineCond,
-    mark: usize,
-    before: EngineState,
-) EngineCond!BodyError {
     let right: EngineCond = try c->engine_test_in(r)
     try c->engine_skippable(before, Unset{ kind: UnsetKind.RightSide, at: op_start, .. })
 
@@ -4215,7 +4006,7 @@ pub fn (c: mut Engine)->engine_null_test(
     }
     let v: checked::ExprId = result
     let ty: checked::Type = c.out.expr(v).type
-    if ty == checked::ERR || try c->engine_index_test(asked, v) {
+    if ty == checked::ERR {
         return c->engine_err_expr()
     }
     if ty.is_union() {
@@ -4791,237 +4582,6 @@ pub fn (c: mut Engine)->engine_minus_one_test(
     let e: ast::Expr = c.file.arena.expr(t.e)
     let edit = EngineEdit{ start: e.start, end: e.end, text: "${x} ${op} null", .. }
     try c->engine_report_edit(e.start, "optional-value", own message, own edit)
-    return true
-}
-
-// zig: operators.zig:indexTest
-pub fn (c: mut Engine)->engine_index_test(
-    t: ?EngineSearchTestKey,
-    v: checked::ExprId,
-) bool!BodyError {
-    if t == null {
-        return false
-    }
-    let k: checked::ExprKind = c.out.expr(v).kind
-    let func: u32
-    match k {
-        checked::ExprKind.Call => {
-            if k.call.through != null {
-                return false
-            }
-            func = k.call.func
-        }
-        _ => return false
-    }
-    let sig: EngineSignature = try c->engine_signature_at(func)
-    if try c->engine_habits_utf8_index_test(t, sig) {
-        return true
-    }
-    let call: ast::ExprKind = c.file.arena.expr(t.call).kind
-    match call {
-        ast::ExprKind.MethodCall => {
-            let callee: ?Callee = c.signature_callee(sig)
-            let in_std: bool
-            if callee == null {
-                in_std = c.src.in_std
-            } else {
-                in_std = callee.access.src.in_std()
-            }
-            if !in_std {
-                return false
-            }
-            let name: String = try c->engine_named(sig)
-            let short: String
-            match name {
-                "String.index_of", "[]T.index_of" => short = "index_of"
-                "String.last_index_of" => short = "last_index_of"
-                _ => return false
-            }
-            let object: String = c.engine_source(call.object)
-            let arg: String = c.engine_source(c.file.arena.operands.get(call.args)[0])
-            let asks = "${object}.contains(${arg})"
-            let never: String
-            if t.minus_one {
-                never = ": `${short}` gives null where there is none, never -1, and"
-            } else {
-                never = ", and never reads where it is:"
-            }
-            let message = "`${c.engine_source(t.e)}` asks only whether there is a match${never} whether `${object}` holds `${arg}` is `contains`"
-            let text: String
-            if t.holds {
-                text = own asks
-            } else {
-                text = "!${asks}"
-            }
-            let e: ast::Expr = c.file.arena.expr(t.e)
-            let edit = EngineEdit{ start: e.start, end: e.end, text: own text, .. }
-            try c->engine_report_edit(e.start, "index-test", own message, own edit)
-            return true
-        }
-        _ => return false
-    }
-}
-
-struct EnginePrefix {
-    object: String,
-    literal: ast::ExprRef,
-}
-
-// zig: operators.zig:prefixOf
-pub fn (c: Engine).engine_prefix_of(l: ast::ExprRef, r: ast::ExprRef) ?EnginePrefix {
-    let left: [_]ast::ExprRef = [l, r]
-    let right: [_]ast::ExprRef = [r, l]
-    for i, a in left {
-        let slice: ast::ExprRef = parser::strip_parens(a, c.file.arena)
-        let literal: ast::ExprRef = parser::strip_parens(right[i], c.file.arena)
-        let x: ast::ExprKind = c.file.arena.expr(slice).kind
-        let lit: ast::ExprKind = c.file.arena.expr(literal).kind
-        match x {
-            ast::ExprKind.Slice => {
-                match lit {
-                    ast::ExprKind.String => {
-                        if x.inclusive {
-                            continue
-                        }
-                        let start: ?ast::ExprRef = x.start
-                        if (
-                            start != null
-                            && c.engine_literal_value(start) != checked::Int128.of_u64(0)
-                        ) {
-                            continue
-                        }
-                        let end: ?ast::ExprRef = x.end
-                        if end == null {
-                            continue
-                        }
-                        let length = checked::Int128.of_u64(u64(c.src.spelling(lit.bytes).len()))
-                        if c.engine_literal_value(end) != length {
-                            continue
-                        }
-                        return EnginePrefix{ object: c.engine_source(x.object), literal: literal }
-                    }
-                    _ => continue
-                }
-            }
-            _ => continue
-        }
-    }
-    return null
-}
-
-// zig: operators.zig:lengthTest
-pub fn (c: Engine).engine_length_test(op: ast::BinOp, l: ast::ExprRef, r: ast::ExprRef) ?u32 {
-    let is_and: bool = op == ast::BinOp.And
-    let cmp: ast::ExprKind = c.file.arena.expr(parser::strip_parens(r, c.file.arena)).kind
-    let prefix: ?EnginePrefix
-    match cmp {
-        ast::ExprKind.Binary => {
-            if (is_and && cmp.op != ast::BinOp.Eq) || (!is_and && cmp.op != ast::BinOp.Ne) {
-                return null
-            }
-            prefix = c.engine_prefix_of(cmp.lhs, cmp.rhs)
-        }
-        _ => return null
-    }
-    if prefix == null {
-        return null
-    }
-    var test_ref: ast::ExprRef = parser::strip_parens(l, c.file.arena)
-    let left: ast::ExprKind = c.file.arena.expr(test_ref).kind
-    match left {
-        ast::ExprKind.Binary => {
-            if left.op == op {
-                test_ref = parser::strip_parens(left.rhs, c.file.arena)
-            }
-        }
-        _ => return null
-    }
-    let node: ast::Expr = c.file.arena.expr(test_ref)
-    match node.kind {
-        ast::ExprKind.Binary => {
-            if (
-                (is_and && node.kind.op != ast::BinOp.Ge)
-                || (!is_and && node.kind.op != ast::BinOp.Lt)
-            ) {
-                return null
-            }
-            let call: ast::ExprKind = (
-                c.file.arena.expr(parser::strip_parens(node.kind.lhs, c.file.arena)).kind
-            )
-            match call {
-                ast::ExprKind.MethodCall => {
-                    if call.name.text(c.src) != "len" || call.args.len() != 0 {
-                        return null
-                    }
-                    if c.engine_source(call.object) != prefix.object {
-                        return null
-                    }
-                }
-                _ => return null
-            }
-            let lit: ast::ExprKind = c.file.arena.expr(prefix.literal).kind
-            match lit {
-                ast::ExprKind.String => {
-                    let length = checked::Int128.of_u64(u64(c.src.spelling(lit.bytes).len()))
-                    if c.engine_literal_value(node.kind.rhs) != length {
-                        return null
-                    }
-                }
-                _ => panic("expected string prefix")
-            }
-            return node.start
-        }
-        _ => return null
-    }
-}
-
-// zig: operators.zig:prefixCompare
-pub fn (c: mut Engine)->engine_prefix_compare(
-    e: ast::ExprRef,
-    op: ast::BinOp,
-    l: ast::ExprRef,
-    r: ast::ExprRef,
-) bool!BodyError {
-    let prefix: ?EnginePrefix = c.engine_prefix_of(l, r)
-    if prefix == null {
-        return false
-    }
-    let lit: String = c.engine_source(prefix.literal)
-    let node: ast::Expr = c.file.arena.expr(e)
-    let start: u32
-    if c.ctx.prefix_from == e {
-        start = c.ctx.prefix_start
-    } else {
-        start = node.start
-    }
-    let literal: ast::ExprKind = c.file.arena.expr(prefix.literal).kind
-    let length: usize
-    match literal {
-        ast::ExprKind.String => length = c.src.spelling(literal.bytes).len()
-        _ => panic("expected string prefix")
-    }
-    let rest = "${prefix.object}[${length}..]"
-    let after: String
-    if c.src.text[usize(node.end)..].contains(rest) {
-        after = ", and `${rest}` after it is `${prefix.object}.trim_prefix(${lit})`"
-    } else {
-        after = ""
-    }
-    let not_: String
-    if op == ast::BinOp.Ne {
-        not_ = "!"
-    } else {
-        not_ = ""
-    }
-    let edit = EngineEdit{
-        start: start,
-        end: node.end,
-        text: "${not_}${prefix.object}.starts_with(${lit})",
-        note: own after,
-        ..
-    }
-    let message = "`${c.engine_source(e)}` compares a prefix by its length: whether `${prefix.object}` starts with ${lit} is `starts_with`"
-    try c->engine_report_edit(node.start, "prefix-length", own message, own edit)
     return true
 }
 
@@ -6433,10 +5993,6 @@ pub fn (c: mut Engine)->engine_binary_scoped(
         }
     } else if l_ctx {
         rhs = try c->engine_search_side(e, op, l, r, false, null)
-        let search: ?EngineSearchTestKey = c.engine_search_test(e, op, l, r)
-        if try c->engine_index_test(search, rhs) {
-            return c->engine_err_expr()
-        }
         let side: ?EngineSearchTestKey = c.engine_side_test(e, op, l, r, false)
         if try c->engine_minus_one_test(side, rhs) {
             return c->engine_err_expr()
@@ -6457,10 +6013,6 @@ pub fn (c: mut Engine)->engine_binary_scoped(
     } else if r_ctx {
         if lhs == null {
             lhs = try c->engine_search_side(e, op, l, r, true, l_point)
-        }
-        let search: ?EngineSearchTestKey = c.engine_search_test(e, op, l, r)
-        if try c->engine_index_test(search, lhs) {
-            return c->engine_err_expr()
         }
         let side: ?EngineSearchTestKey = c.engine_side_test(e, op, l, r, true)
         if try c->engine_minus_one_test(side, lhs) {
@@ -6797,9 +6349,6 @@ pub fn (c: mut Engine)->engine_binary_scoped(
         return c->engine_err_expr()
     }
     if equality && !(try c->engine_equal_ok(op, l, lt)) {
-        return c->engine_err_expr()
-    }
-    if equality && lt == checked::STRING && try c->engine_prefix_compare(e, op, l, r) {
         return c->engine_err_expr()
     }
     if equality && try c->engine_dotted_extension(e, op, l, r, lhs, rhs) {

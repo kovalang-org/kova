@@ -78,7 +78,7 @@ Read a cookie with `req.cookie(name)`; send one with `answer.headers->add_cookie
 ## JSON Bodies
 
 - `try req->read_json<T>(limit, io)` reads the whole body as a `T` (unknown keys skipped). Propagating its failure with `try` lets `std` answer: 415 unless the content type is `application/json` or `application/...+json`, 413 over `limit`, 400 with the decode error as the body. If you test the error yourself, your response is sent instead, but you see only the `std::IoError` kind.
-- `http::Response.json(status, value)` takes any `serde::Serialize`. A `String` is `json-text`: send JSON text you already have with `http::Response.bytes(status, "application/json", text)`. Marks: `kova doc json-and-serde`.
+- `http::Response.json(status, value)` takes any `serde::Serialize`. A `String` becomes a quoted JSON string. Send JSON text you already have with `http::Response.bytes(status, "application/json", text)`. Marks: `kova doc json-and-serde`.
 - Other bodies: `req->read_form(limit, io)` gives the `http::Params` of a urlencoded form; `req.body->read_all(limit, io)` gives the raw text; `req.body->read(mut buf, io)` reads in pieces.
 
 ```kova
