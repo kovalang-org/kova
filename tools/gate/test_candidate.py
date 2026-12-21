@@ -880,6 +880,7 @@ if fault != 'no-report':
         self.assertIn('src/native_release.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/apply.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/ast/ast.test.kova', batch.UNIT_TEST_FILES)
+        self.assertIn('src/doc/doc.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/doc_api.test.kova', batch.UNIT_TEST_FILES)
         for unit in ('build_outputs', 'c_build/link_failure', 'c_objects', 'doc_command',
                      'format_probe', 'host/c_tools', 'link/elf_keep', 'native_report',
