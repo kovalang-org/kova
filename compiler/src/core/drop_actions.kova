@@ -156,6 +156,40 @@ fn (w: mut BodyLowering)->actions_in(
     }
 }
 
+// A live flag is separate from the value being moved. Only flag stores
+// change it locally; a call can change a captured flag. Don't emit a dead
+// cleanup that would make the moved value's address appear to escape.
+fn (w: BodyLowering).cleared_here(flag: ValueId) bool {
+    let block: ?BlockId = w.graph.current
+    if block == null {
+        return false
+    }
+    let start: usize = usize(w.graph.basic(block).insts.start)
+    var i: usize = w.graph.insts.len()
+    for i > start + 1 {
+        i -= 1
+        let op: Op = w.graph.insts[i].op
+        match op {
+            Op.Store => {
+                if op.pointer != flag {
+                    continue
+                }
+                let value: Inst = w.graph.insts[i - 1]
+                match value.op {
+                    Op.Iconst => return value.result == op.value && value.op.bits == 0
+                    _ => return false
+                }
+            }
+            _ => {
+                if w.payloads.effect_of(op) == Effect.Call {
+                    return false
+                }
+            }
+        }
+    }
+    return false
+}
+
 fn (w: mut BodyLowering)->run_actions(
     m: checked::Module,
     body: Lowered,
@@ -167,6 +201,19 @@ fn (w: mut BodyLowering)->run_actions(
         if try w->active_action(m, body, plan, action) {
             if w.audit != null {
                 try w.audit->begin(w.graph, point)
+            }
+            if (
+                plan.omit_dead_drops
+                && action.kind == checked::ActionKind.Drop
+                && action.guard == checked::Guard.Live
+            ) {
+                let flag: ?ValueId = try w.flag_cell(action.target)
+                if flag != null && w.cleared_here(flag) {
+                    if w.audit != null {
+                        w.audit.consumed = true
+                    }
+                    continue
+                }
             }
             try w->action(m, body, plan, point, action)
             if w.audit != null {

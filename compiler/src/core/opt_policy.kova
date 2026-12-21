@@ -5,7 +5,6 @@ import std
 
 // The optimiser's passes, in the order the pipeline runs them.
 pub enum Pass implements std::Equality {
-    Simplify,
     Promote,
     Specialise,
     ForwardSnapshots,
@@ -24,9 +23,8 @@ pub enum Pass implements std::Equality {
 pub const SPECIALISE_SCOPE: String = "core specialisation"
 
 // Every pass, in pipeline order.
-pub fn Pass.all() [14]Pass {
+pub fn Pass.all() [13]Pass {
     return [
-        Pass.Simplify,
         Pass.Promote,
         Pass.Specialise,
         Pass.ForwardSnapshots,
@@ -46,7 +44,6 @@ pub fn Pass.all() [14]Pass {
 // The pass's name in `KOVA_INTERNAL_OPT` and in graph receipts.
 pub fn (p: Pass).name() String {
     match p {
-        Pass.Simplify => return "simplify"
         Pass.Promote => return "promote"
         Pass.Specialise => return "specialise"
         Pass.ForwardSnapshots => return "forward-snapshots"
@@ -75,7 +72,8 @@ pub fn Pass.named(word: String) ?Pass {
 fn (p: Pass).bit() u16 {
     for i, q in Pass.all() {
         if q == p {
-            return u16(1) << u16(i)
+            // Receipt bit zero belonged to the removed pre-promotion simplify.
+            return u16(1) << u16(i + 1)
         }
     }
     return 0
@@ -87,7 +85,7 @@ pub struct PassSet implements std::Equality {
     pub bits: u16 = 0,
 }
 
-pub const ALL_PASSES: PassSet = PassSet{ bits: 0x3fff }
+pub const ALL_PASSES: PassSet = PassSet{ bits: 0x3ffe }
 
 pub fn (s: PassSet).has(p: Pass) bool {
     return (s.bits & p.bit()) != 0
@@ -214,13 +212,10 @@ pub fn Config.development(operators: bool) Config {
 
 // The release default: every pass, rule and switch.
 pub fn Config.release() Config {
-    var parts = SimplifyParts{ .. }
-    parts.known_joins = true
-    parts.branch_bools = true
     return Config{
         passes: ALL_PASSES,
         literal_switches: true,
-        simplify: parts,
+        simplify: SimplifyParts{ branch_bools: true, known_joins: true, .. },
         select_reductions: true,
         select_branch_bools: true,
         lane_loads: true,
@@ -275,7 +270,6 @@ pub enum ParseError implements std::Error {
 pub fn (c: mut Config)->parse(text: String) !ParseError {
     let report: bool = c.report
     c.* = Config{ report: report, .. }
-    c.simplify = SimplifyParts{ .. }
     if text == "off" {
         return
     }
@@ -332,6 +326,8 @@ pub fn (c: mut Config)->parse(text: String) !ParseError {
             c.unroll = true
         } else if word == "literal-switches" {
             c.literal_switches = true
+        } else if word == "simplify" {
+            c.passes->insert(Pass.SimplifyAfterPromote)
         } else if pass != null {
             c.passes->insert(pass)
         } else if word.starts_with("simplify.") {
@@ -352,19 +348,18 @@ pub fn (c: mut Config)->parse(text: String) !ParseError {
                 return ParseError.UnknownPass{ word: word.clone() }
             }
             parts = named
-            c.passes->insert(Pass.Simplify)
+            c.passes->insert(Pass.SimplifyAfterPromote)
         } else {
             return ParseError.UnknownPass{ word: word.clone() }
         }
     }
     if parts != null {
         c.simplify = parts
+    } else if c.passes.has(Pass.SimplifyAfterPromote) {
+        c.simplify = Config.release().simplify
     }
     if c.passes.has(Pass.Inline) && c.passes.has(Pass.Promote) {
         c.passes->insert(Pass.PromoteAfterInline)
-    }
-    if c.passes.has(Pass.Simplify) && (c.passes.has(Pass.Promote) || c.passes.has(Pass.Inline)) {
-        c.passes->insert(Pass.SimplifyAfterPromote)
     }
 }
 
