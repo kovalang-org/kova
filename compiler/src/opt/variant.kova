@@ -42,12 +42,12 @@ fn size_of(insts: usize, blocks: usize) Size {
 
 // Within the small size: a callee spliced anywhere, a caller kept small.
 pub fn within_small(g: core::Graph) bool {
-    return size_of(g.inst_rows().len(), g.block_rows().len()) == Size.Small
+    return size_of(g.admission_size(), g.block_rows().len()) == Size.Small
 }
 
 // Within the large size.
 pub fn within_large(g: core::Graph) bool {
-    return size_of(g.inst_rows().len(), g.block_rows().len()) != Size.Outside
+    return size_of(g.admission_size(), g.block_rows().len()) != Size.Outside
 }
 
 // The frame bytes a slot may take, its alignment padding included.
@@ -134,7 +134,7 @@ pub fn (v: Variant).formals() u32 {
 }
 
 pub fn (v: Variant).insts() usize {
-    return v.g.inst_rows().len()
+    return v.g.admission_size()
 }
 
 pub fn (v: Variant).blocks() usize {
@@ -241,7 +241,7 @@ pub fn (s: mut Store)->keep_for_call(
         core::Trace.None => {}
         _ => return null
     }
-    let insts: usize = g.inst_rows().len()
+    let insts: usize = g.admission_size()
     let blocks: usize = g.block_rows().len()
     if !within_large(g) && !(called_once && insts <= SPLICE_INSTS && blocks < SPLICE_BLOCKS) {
         return null
@@ -778,9 +778,13 @@ fn subject_of(g: Graph, ix: Index, value: ValueId, formals: u32) ?Subject {
         return Subject{ formal: x.index, offset: null, width: 0 }
     }
     let read: ?Op = ix.op(g, x)
+    var offset: u64 = 0
     var pointer: ValueId = value
     match read {
-        Op.Load => pointer = read.pointer
+        Op.Load => {
+            pointer = read.pointer
+            offset = u64(read.disp)
+        }
         null, _ => return null
     }
     let lane: Lane = g.lane(x)
@@ -789,7 +793,6 @@ fn subject_of(g: Graph, ix: Index, value: ValueId, formals: u32) ?Subject {
         Lane.Int => width = lane.bits / 8
         _ => return null
     }
-    var offset: u64 = 0
     for _ in 0..<4 {
         if pointer.index < formals {
             if offset > u64(u32.MAX) {
@@ -824,7 +827,11 @@ fn subtree_sizes(g: Graph, ix: Index, sizes: mut List<u32>) {
     for i > 0 {
         i -= 1
         let b: BlockId = order[i]
-        sizes[usize(b.index)] += g.basic(b).insts.count
+        let run: core::Run<core::Inst> = g.basic(b).insts
+        sizes[usize(b.index)] += run.count
+        for row in g.inst_rows()[usize(run.start)..<run.end()] {
+            sizes[usize(b.index)] += 2 * u32(row.op.pairs())
+        }
         if b != core::ENTRY {
             let parent: BlockId = ix.parent(b)
             sizes[usize(parent.index)] += sizes[usize(b.index)]
@@ -854,6 +861,7 @@ fn weigh(
     v: Variant,
 ) u64 {
     var units: u64 = VARIANT_UNITS
+    units += u64(g.admission_size() - g.inst_rows().len()) * (INST_UNITS + ID_UNITS)
     units += shape_units(calls.shapes, shape)
     units += ID_UNITS * u64(g.lane_rows().len())
     for inst in g.inst_rows() {

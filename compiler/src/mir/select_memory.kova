@@ -346,7 +346,7 @@ fn (s: mut Selector)->sink_load(
     }
     let x: ?ValueId = s.rmw_of(m, g, p, block, k, user)
     if x != null {
-        if !s.in_frame_cache(m, g, ty, pointer, frame) {
+        if !s.in_frame_cache(m, g, ty, pointer, i32(i.op.displacement()), frame) {
             s.sinks[usize(v.index)] = Sink.Memory
             s.sinks[usize(x.index)] = Sink.Rmw
             return true
@@ -408,7 +408,7 @@ fn (s: mut Selector)->sink_load(
             _ => {}
         }
     }
-    if !reads || s.in_frame_cache(m, g, ty, pointer, frame) {
+    if !reads || s.in_frame_cache(m, g, ty, pointer, i32(i.op.displacement()), frame) {
         return false
     }
     s.sinks[usize(v.index)] = Sink.Memory
@@ -422,9 +422,10 @@ fn (s: Selector).in_frame_cache(
     g: core::Graph,
     ty: Lane,
     ptr: ValueId,
+    disp: i32,
     frame: FrameValues,
 ) bool {
-    let where: Addressed = s.address_of(m, g, ty, ptr, 0)
+    let where: Addressed = s.address_of(m, g, ty, ptr, disp)
     let address: ?FrameAddress = where.mem.frame_address()
     if address == null {
         return false
@@ -489,9 +490,10 @@ fn (s: Selector).rmw_of(
                     }
                     let ty: Lane = g.lane(v)
                     let load: ValueId = pointer_of(g.inst_rows()[k].op)
-                    if st.pointer != load {
-                        let from: Addressed = s.address_of(m, g, ty, load, 0)
-                        let to: Addressed = s.address_of(m, g, ty, st.pointer, 0)
+                    let disp: u32 = g.inst_rows()[k].op.displacement()
+                    if st.pointer != load || st.disp != disp {
+                        let from: Addressed = s.address_of(m, g, ty, load, i32(disp))
+                        let to: Addressed = s.address_of(m, g, ty, st.pointer, i32(st.disp))
                         if (
                             from.mem != to.mem
                             || from.index != to.index
@@ -910,8 +912,9 @@ fn (s: mut Selector)->stride_index(m: mut Func, st: Stride) ValueId {
 }
 
 fn (s: mut Selector)->memory_operand(m: mut Func, g: core::Graph, v: ValueId) Operands {
-    let pointer: ValueId = pointer_of(op_of(g, s.defs[usize(v.index)]))
-    let where: Addressed = s.address_of(m, g, g.lane(v), pointer, 0)
+    let read: core::Op = op_of(g, s.defs[usize(v.index)])
+    let pointer: ValueId = pointer_of(read)
+    let where: Addressed = s.address_of(m, g, g.lane(v), pointer, i32(read.displacement()))
     var o = Operands{ mem: u32(m.memories.len()), uses: [no_operand(), no_operand()], n: 0 }
     m.memories->push(where.mem)
     if where.mem.slot == null {
@@ -975,6 +978,13 @@ fn (s: mut Selector)->select_memory(
         s.access(mut m, g, store, ptr, lane_bytes(ty), null)
     }
     var where: Addressed = s.address_of(m, g, ty, ptr, offset)
+    // A place can start outside the scaled or unscaled immediate range.
+    // Only peeled offsets have already passed fits_disp. Frame references
+    // wait for the final stack layout; indexed arm64 accesses have no offset.
+    if where.mem.slot == null && !s.rules.address.fits_disp(where.mem.offset, ty) {
+        where.base = s.place_pointer(mut m, where.base, u32(where.mem.offset))
+        where.mem.offset = 0
+    }
     let index: ?ValueId
     let st: ?Stride = where.stride
     if st != null {

@@ -61,11 +61,20 @@ test "a write with no table entry shadows an older fill" {
     g->start([core::STATUS, Lane.Ptr, Lane.Ptr])
     let s: ValueId = memory_slot(mut g, 16)
     let zero: core::ValueId = g->emit(core::STATUS, Op.Iconst{ bits: 0 })
-    g->effect(Op.MemFill{ dest: s, byte: zero, bytes: 16 })
+    g->effect(Op.MemFill{ disp: 0, dest: s, byte: zero, bytes: 16 })
     let at: ValueId = offset_address(mut g, s, 8)
-    g->effect(Op.MemFill{ dest: at, byte: ValueId{ index: 0 }, bytes: 8 })
-    let r: core::ValueId = g->emit(core::WORD, Op.Load{ pointer: at })
-    g->effect(Op.MemCopy{ dest: ValueId{ index: 1 }, source: s, bytes: 16, snapshot: false })
+    g->effect(Op.MemFill{ disp: 0, dest: at, byte: ValueId{ index: 0 }, bytes: 8 })
+    let r: core::ValueId = g->emit(core::WORD, Op.Load{ disp: 0, pointer: at })
+    g->effect(
+        Op.MemCopy{
+            disp: 0,
+            from_disp: 0,
+            dest: ValueId{ index: 1 },
+            source: s,
+            bytes: 16,
+            snapshot: false,
+        },
+    )
     g->end(Term.Ret{ value: r })
     var counts = MemoryCounts{ .. }
     testing::expect(try run_memory(g, mut p, false, mut counts) == null)
@@ -78,9 +87,9 @@ test "a load across a join can reread the copy source but not reuse the earlier 
     g->start([Lane.Bool, core::STATUS, Lane.Ptr])
     let t: ValueId = memory_slot(mut g, 8)
     let s: ValueId = memory_slot(mut g, 8)
-    g->effect(Op.MemFill{ dest: t, byte: ValueId{ index: 1 }, bytes: 8 })
-    g->effect(Op.MemCopy{ dest: s, source: t, bytes: 8, snapshot: false })
-    let before: core::ValueId = g->emit(core::WORD, Op.Load{ pointer: s })
+    g->effect(Op.MemFill{ disp: 0, dest: t, byte: ValueId{ index: 1 }, bytes: 8 })
+    g->effect(Op.MemCopy{ disp: 0, from_disp: 0, dest: s, source: t, bytes: 8, snapshot: false })
+    let before: core::ValueId = g->emit(core::WORD, Op.Load{ disp: 0, pointer: s })
     let left: core::BlockId = g->block([])
     let right: core::BlockId = g->block([])
     let join: core::BlockId = g->block([])
@@ -90,7 +99,7 @@ test "a load across a join can reread the copy source but not reuse the earlier 
         g->end(Term.Jump{ to: join, args: core::Run<ValueId>{ .. } })
     }
     g->begin(join)
-    let after: core::ValueId = g->emit(core::WORD, Op.Load{ pointer: s })
+    let after: core::ValueId = g->emit(core::WORD, Op.Load{ disp: 0, pointer: s })
     let sum: ValueId = lane_binary(mut g, core::WORD, Arithmetic.Add, before, after)
     g->end(Term.Ret{ value: sum })
     var counts = MemoryCounts{ .. }
@@ -114,7 +123,7 @@ test "a read-only call can use a snapshot source in place of the argument home" 
     let slot: core::SlotId = g->add_slot(core::SlotRow{ size: 80, alignment: 8, stored: 0, .. })
     let s: core::ValueId = g->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
     let src = ValueId{ index: 0 }
-    g->effect(Op.MemCopy{ dest: s, source: src, bytes: 80, snapshot: true })
+    g->effect(Op.MemCopy{ disp: 0, from_disp: 0, dest: s, source: src, bytes: 80, snapshot: true })
     // Only the call uses this second address. Forwarding makes it dead
     // even though the copy still needs the first address of the same slot.
     let arg: core::ValueId = g->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
@@ -134,5 +143,39 @@ test "a read-only call can use a snapshot source in place of the argument home" 
     match op {
         Op.Call => testing::expect(p.values(p.call(op.call).args)[0] == src)
         _ => panic("missing call")
+    }
+}
+
+test "snapshot paths leave a displaced field for whole-copy forwarding" {
+    for disp in [u32(0), u32(8)] {
+        var g = Graph.new()
+        var p = Payloads.new()
+        g->start([Lane.Ptr])
+        let dest: ValueId = memory_slot(mut g, 80)
+        let src = ValueId{ index: 0 }
+        g->effect(
+            Op.MemCopy{ disp: 0, from_disp: 0, dest: dest, source: src, bytes: 80, snapshot: true },
+        )
+        let value: ValueId = g->read_at(core::WORD, dest, disp)
+        g->end(Term.Ret{ value: value })
+        var ix = Index.new()
+        let sig = core::Signature{ inputs: 1, result: core::WORD }
+        try g.verify_local(p, sig, [], mut ix)
+        var out = Graph.new()
+        var counts = SnapshotPathCounts{ .. }
+        let calls = MemoryCalls{}
+        let changed: bool = path_leaves(
+            g,
+            mut p,
+            mut ix,
+            1,
+            calls,
+            calls,
+            false,
+            true,
+            mut out,
+            mut counts,
+        )
+        testing::expect(changed == (disp == 0))
     }
 }

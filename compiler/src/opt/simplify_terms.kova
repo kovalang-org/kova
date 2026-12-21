@@ -803,7 +803,7 @@ fn (s: Simplify).join_bits(
             }
             return ty.extend(g.lane(op.value).extend(x))
         }
-        Op.Load => return s.join_load(g, ix, j, op.pointer, ty)
+        Op.Load => return s.join_load(g, ix, j, op.pointer, op.disp, ty)
         null, _ => return null
     }
 }
@@ -832,8 +832,15 @@ fn (s: Simplify).join_incoming(g: Graph, ix: Index, j: Join, r: ValueId) ?u64 {
     return s.edge_fact(g, ix, j.from, r, true)
 }
 
-fn (s: Simplify).join_load(g: Graph, ix: Index, j: Join, pointer: ValueId, ty: Lane) ?u64 {
-    let lane: ?Root = s.closed_lane(g, ix, pointer, ty.bytes())
+fn (s: Simplify).join_load(
+    g: Graph,
+    ix: Index,
+    j: Join,
+    pointer: ValueId,
+    disp: u32,
+    ty: Lane,
+) ?u64 {
+    let lane: ?Root = s.closed_lane(g, ix, pointer, disp, ty.bytes())
     if lane == null {
         return null
     }
@@ -853,7 +860,7 @@ fn (s: Simplify).join_load(g: Graph, ix: Index, j: Join, pointer: ValueId, ty: L
             let op: Op = g.inst_rows()[i].op
             match op {
                 Op.Store => {
-                    let dest: Root = s.root(g, ix, op.pointer)
+                    let dest: Root = s.place(g, ix, op.pointer, op.disp)
                     let stored: Lane = g.lane(op.value)
                     if !s.may_alias(g, ix, dest, stored.bytes(), lane, ty.bytes()) {
                         continue
@@ -864,12 +871,19 @@ fn (s: Simplify).join_load(g: Graph, ix: Index, j: Join, pointer: ValueId, ty: L
                     return s.literal(g, ix, op.value)
                 }
                 Op.MemCopy => {
-                    if s.may_alias(g, ix, s.root(g, ix, op.dest), op.bytes, lane, ty.bytes()) {
+                    if s.may_alias(
+                        g,
+                        ix,
+                        s.place(g, ix, op.dest, op.disp),
+                        op.bytes,
+                        lane,
+                        ty.bytes(),
+                    ) {
                         return null
                     }
                 }
                 Op.MemFill => {
-                    let dest: Root = s.root(g, ix, op.dest)
+                    let dest: Root = s.place(g, ix, op.dest, op.disp)
                     if !s.may_alias(g, ix, dest, op.bytes, lane, ty.bytes()) {
                         continue
                     }
@@ -967,7 +981,7 @@ fn (s: mut Simplify)->skippable_join(
                     }
                 }
                 Op.Load => {
-                    if s.closed_lane(g, ix, op.pointer, g.lane(r).bytes()) == null {
+                    if s.closed_lane(g, ix, op.pointer, op.disp, g.lane(r).bytes()) == null {
                         return Skip{ .. }
                     }
                 }
@@ -1093,8 +1107,8 @@ fn (s: mut Simplify)->note_under(g: Graph, ix: Index, at: BlockId, v: ValueId) {
     s.under[usize(v.index)] = u
 }
 
-fn (s: Simplify).closed_lane(g: Graph, ix: Index, pointer: ValueId, bytes: u32) ?Root {
-    let lane: Root = s.root(g, ix, pointer)
+fn (s: Simplify).closed_lane(g: Graph, ix: Index, pointer: ValueId, disp: u32, bytes: u32) ?Root {
+    let lane: Root = s.place(g, ix, pointer, disp)
     if (
         !lane.in_slot(g, bytes)
         || ix.slot_use(lane.id) != SlotUse.Closed
@@ -1167,7 +1181,13 @@ fn (s: mut Simplify)->jump_from(
         if next == null {
             break
         }
-        if next.args.count != 0 && passed.count != 0 {
+        // Keep the only jump supplying a block's parameters. Forwarding
+        // its arguments to multiple paths would turn it into a join and
+        // prevent the rebuild from substituting those values directly.
+        if (
+            next.args.count != 0
+            && (passed.count != 0 || (s.parts.join && ix.preds(next.to).len() == 1))
+        ) {
             break
         }
         s.counts.forwarded += 1
@@ -1432,7 +1452,8 @@ fn (s: Simplify).deletable(g: Graph, p: Payloads, ix: Index, op: Op, result: Val
         Effect.Read => {
             let pointer: ValueId = load_pointer(op)
             return (
-                s.root(g, ix, pointer).slot || ix.in_static(g, p, pointer, g.lane(result).bytes())
+                s.root(g, ix, pointer).slot
+                || ix.in_static(g, p, pointer, op.displacement(), g.lane(result).bytes())
             )
         }
         _ => return false

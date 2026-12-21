@@ -57,6 +57,7 @@ struct Root implements std::Equality {
 // `root`.
 struct Available {
     pointer: ValueId,
+    disp: u32,
     ty: Lane,
     value: ValueId,
     root: Root,
@@ -354,7 +355,7 @@ fn (s: mut Simplify)->values(g: Graph, p: Payloads, ix: Index, splice_cleanup: b
                     let r: ValueId = inst.result ?? ValueId{ index: UNSET }
                     let ty: Lane = g.lane(r)
                     let pointer: ValueId = load_pointer(op)
-                    let at: Root = s.root(g, ix, pointer)
+                    let at: Root = s.place(g, ix, pointer, op.displacement())
                     if !s.pinned[usize(r.index)] {
                         if s.places.dropped.len() != 0 && s->reuse_word(g, p, ix, b, i, r) {
                             continue
@@ -377,7 +378,13 @@ fn (s: mut Simplify)->values(g: Graph, p: Payloads, ix: Index, splice_cleanup: b
                             lane = null
                         }
                         if s.parts.reuse {
-                            let found: ?ValueId = find(avail[0..<avail.len()], pointer, lane, ty)
+                            let found: ?ValueId = find(
+                                avail[0..<avail.len()],
+                                pointer,
+                                op.displacement(),
+                                lane,
+                                ty,
+                            )
                             if found != null {
                                 s->replace(i, r, found)
                                 s.counts.reused += 1
@@ -385,17 +392,32 @@ fn (s: mut Simplify)->values(g: Graph, p: Payloads, ix: Index, splice_cleanup: b
                             }
                         }
                     }
-                    remember(mut avail, Available{ pointer: pointer, ty: ty, value: r, root: at })
+                    remember(
+                        mut avail,
+                        Available{
+                            pointer: pointer,
+                            disp: op.displacement(),
+                            ty: ty,
+                            value: r,
+                            root: at,
+                        },
+                    )
                 }
                 Effect.Write => {
                     match op {
                         Op.Store => {
                             let ty: Lane = g.lane(op.value)
-                            let at: Root = s.root(g, ix, op.pointer)
+                            let at: Root = s.place(g, ix, op.pointer, op.disp)
                             s.clobber(g, ix, mut avail, at, ty.bytes())
                             remember(
                                 mut avail,
-                                Available{ pointer: op.pointer, ty: ty, value: op.value, root: at },
+                                Available{
+                                    pointer: op.pointer,
+                                    disp: op.disp,
+                                    ty: ty,
+                                    value: op.value,
+                                    root: at,
+                                },
                             )
                             // A narrow value stored over the padding after it
                             // reads back at its own width.
@@ -406,6 +428,7 @@ fn (s: mut Simplify)->values(g: Graph, p: Payloads, ix: Index, splice_cleanup: b
                                         mut avail,
                                         Available{
                                             pointer: op.pointer,
+                                            disp: op.disp,
                                             ty: g.lane(w.bits),
                                             value: w.bits,
                                             root: at,
@@ -417,6 +440,7 @@ fn (s: mut Simplify)->values(g: Graph, p: Payloads, ix: Index, splice_cleanup: b
                                             mut avail,
                                             Available{
                                                 pointer: op.pointer,
+                                                disp: op.disp,
                                                 ty: g.lane(source),
                                                 value: source,
                                                 root: at,
@@ -426,8 +450,12 @@ fn (s: mut Simplify)->values(g: Graph, p: Payloads, ix: Index, splice_cleanup: b
                                 }
                             }
                         }
-                        Op.MemCopy => s.clobber(g, ix, mut avail, s.root(g, ix, op.dest), op.bytes)
-                        Op.MemFill => s.clobber(g, ix, mut avail, s.root(g, ix, op.dest), op.bytes)
+                        Op.MemCopy => {
+                            s.clobber(g, ix, mut avail, s.place(g, ix, op.dest, op.disp), op.bytes)
+                        }
+                        Op.MemFill => {
+                            s.clobber(g, ix, mut avail, s.place(g, ix, op.dest, op.disp), op.bytes)
+                        }
                         _ => panic("a write that is not a store, copy or fill")
                     }
                 }
@@ -493,12 +521,12 @@ fn remember(avail: mut List<Available>, e: Available) {
     avail->push(e)
 }
 
-fn find(avail: []Available, pointer: ValueId, at: ?Root, ty: Lane) ?ValueId {
+fn find(avail: []Available, pointer: ValueId, disp: u32, at: ?Root, ty: Lane) ?ValueId {
     var k: usize = avail.len()
     for k > 0 {
         k -= 1
         let e: Available = avail[k]
-        var same: bool = e.pointer == pointer
+        var same: bool = e.pointer == pointer && e.disp == disp
         if !same && at != null {
             same = (
                 e.root.slot == at.slot
@@ -531,8 +559,12 @@ fn (s: Simplify).clobber(g: Graph, ix: Index, avail: mut List<Available>, at: Ro
 }
 
 fn (s: Simplify).root(g: Graph, ix: Index, pointer: ValueId) Root {
+    return s.place(g, ix, pointer, 0)
+}
+
+fn (s: Simplify).place(g: Graph, ix: Index, pointer: ValueId, disp: u32) Root {
     var v: ValueId = s.value(pointer)
-    var offset: i64 = 0
+    var offset: i64 = i64(disp)
     for _ in 0..<16 {
         let op: ?Op = s.def_op(g, ix, v)
         match op {

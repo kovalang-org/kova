@@ -68,6 +68,7 @@ enum CellAccess implements std::Equality {
     },
     CopyIn {
         source: ValueId,
+        disp: u32,
     },
     Bulk,
     Marker,
@@ -324,6 +325,7 @@ fn (s: mut Promotion)->access(
     b: BlockId,
     i: usize,
     ptr: ValueId,
+    disp: u32,
     size: u32,
     lane: ?Lane,
     kind: CellAccess,
@@ -334,7 +336,7 @@ fn (s: mut Promotion)->access(
         return
     }
     let size_of_slot: u64 = u64(g.slot_rows()[usize(root)].size)
-    let offset: ?u64 = ix.slot_offset(g, ptr)
+    let offset: ?u64 = ix.place_offset(g, ptr, disp)
     if (
         offset == null
         || size == 0
@@ -384,6 +386,7 @@ fn (s: mut Promotion)->collect(g: Graph, p: Payloads, ix: Index) {
                             b,
                             i,
                             op.pointer,
+                            op.disp,
                             lane.bytes(),
                             lane,
                             CellAccess.Load,
@@ -396,6 +399,7 @@ fn (s: mut Promotion)->collect(g: Graph, p: Payloads, ix: Index) {
                             b,
                             i,
                             op.pointer,
+                            op.disp,
                             lane.bytes(),
                             lane,
                             CellAccess.Input{ word: word },
@@ -413,6 +417,7 @@ fn (s: mut Promotion)->collect(g: Graph, p: Payloads, ix: Index) {
                             b,
                             i,
                             op.pointer,
+                            op.disp,
                             lane.bytes(),
                             lane,
                             CellAccess.Literal{ bits: bits },
@@ -428,6 +433,7 @@ fn (s: mut Promotion)->collect(g: Graph, p: Payloads, ix: Index) {
                             b,
                             i,
                             op.pointer,
+                            op.disp,
                             lane.bytes(),
                             g.lane(source),
                             CellAccess.Widened{ value: source },
@@ -440,6 +446,7 @@ fn (s: mut Promotion)->collect(g: Graph, p: Payloads, ix: Index) {
                             b,
                             i,
                             op.pointer,
+                            op.disp,
                             lane.bytes(),
                             lane,
                             CellAccess.Store,
@@ -448,15 +455,29 @@ fn (s: mut Promotion)->collect(g: Graph, p: Payloads, ix: Index) {
                     }
                 }
                 Op.MemCopy => {
-                    s->access(g, ix, b, i, op.source, op.bytes, null, CellAccess.Bulk, false)
-                    var kind: CellAccess = CellAccess.CopyIn{ source: op.source }
+                    s->access(
+                        g,
+                        ix,
+                        b,
+                        i,
+                        op.source,
+                        op.from_disp,
+                        op.bytes,
+                        null,
+                        CellAccess.Bulk,
+                        false,
+                    )
+                    var kind: CellAccess = CellAccess.CopyIn{
+                        source: op.source,
+                        disp: op.from_disp,
+                    }
                     for home in g.home_rows() {
-                        if home.address == op.source && home.copied {
+                        if op.from_disp == 0 && home.address == op.source && home.copied {
                             kind = CellAccess.Bulk
                             break
                         }
                     }
-                    s->access(g, ix, b, i, op.dest, op.bytes, null, kind, false)
+                    s->access(g, ix, b, i, op.dest, op.disp, op.bytes, null, kind, false)
                 }
                 Op.MemFill => {
                     let byte: ?u64 = cell_literal(g, ix, op.byte)
@@ -466,7 +487,7 @@ fn (s: mut Promotion)->collect(g: Graph, p: Payloads, ix: Index) {
                     } else {
                         kind = CellAccess.Bulk
                     }
-                    s->access(g, ix, b, i, op.dest, op.bytes, null, kind, false)
+                    s->access(g, ix, b, i, op.dest, op.disp, op.bytes, null, kind, false)
                 }
                 Op.Lifetime => {
                     if ix.slot_use(op.slot.index) != core::SlotUse.Escaping {
@@ -1258,8 +1279,7 @@ fn (s: mut Promotion)->rewrite_cell(
         }
         CellAccess.Input => {
             let base: ValueId = s.repoint.address(w.m, kind.word.source)
-            let ptr: ValueId = offset_address(mut w.g, base, kind.word.offset)
-            let value: ValueId = w.g->emit(x.lane ?? Lane.Bool, Op.Load{ pointer: ptr })
+            let value: ValueId = w.g->read_at(x.lane ?? Lane.Bool, base, kind.word.offset)
             w->bind(inst.result ?? value, value)
             return false
         }
@@ -1283,12 +1303,11 @@ fn (s: mut Promotion)->rewrite_cell(
         match kind {
             CellAccess.Marker => value = w.g->emit(cell.lane, lane_literal(cell.lane, 0))
             CellAccess.CopyIn => {
-                let src: ValueId = offset_address(
-                    mut w.g,
+                value = w.g->read_at(
+                    cell.lane,
                     w.m.value(kind.source),
-                    cell.span.start - x.span.start,
+                    kind.disp + (cell.span.start - x.span.start),
                 )
-                value = w.g->emit(cell.lane, Op.Load{ pointer: src })
             }
             CellAccess.Widened => {
                 if cell.span.start == x.span.start {

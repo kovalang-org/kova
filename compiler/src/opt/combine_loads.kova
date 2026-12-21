@@ -110,6 +110,7 @@ struct ByteAddress {
 struct Byte {
     load: ValueId,
     pointer: ValueId,
+    disp: u32,
     at: ByteAddress,
     shift: u64,
 }
@@ -118,6 +119,7 @@ struct Byte {
 // byte is the highest.
 struct Word {
     pointer: ValueId,
+    disp: u32,
     swap: bool,
 }
 
@@ -300,7 +302,10 @@ pub fn (c: mut CombineLoads)->run(
             if read != null {
                 let result: ValueId = result_of(inst)
                 let lane: Lane = g.lane(result)
-                let loaded: ValueId = w.g->emit(lane, Op.Load{ pointer: w.m.value(read.pointer) })
+                let loaded: ValueId = w.g->emit(
+                    lane,
+                    Op.Load{ disp: read.disp, pointer: w.m.value(read.pointer) },
+                )
                 if read.swap {
                     w->bind(result, w.g->emit(lane, Op.ByteSwap{ value: loaded }))
                 } else {
@@ -531,7 +536,7 @@ fn side_word(g: mut Graph, p: Payloads, side: Side, offset: u32, size: u32, lane
     } else {
         pointer = side.base
     }
-    return g->emit(lane, Op.Load{ pointer: pointer })
+    return g->emit(lane, Op.Load{ disp: 0, pointer: pointer })
 }
 
 // The bytes of a literal a run starts at.
@@ -607,8 +612,12 @@ fn (c: mut CombineLoads)->collect(
     }
     let read: ?Op = ix.op(g, load)
     let pointer: ValueId
+    let disp: u32
     match read {
-        Op.Load => pointer = read.pointer
+        Op.Load => {
+            pointer = read.pointer
+            disp = read.disp
+        }
         null, _ => return false
     }
     if !unsigned_byte(g.lane(load)) || ix.uses(load) != 1 {
@@ -618,7 +627,13 @@ fn (c: mut CombineLoads)->collect(
         return false
     }
     c.bytes->push(
-        Byte{ load: load, pointer: pointer, at: byte_address(g, ix, pointer), shift: shift },
+        Byte{
+            load: load,
+            pointer: pointer,
+            disp: disp,
+            at: byte_address(g, ix, pointer, disp),
+            shift: shift,
+        },
     )
     return true
 }
@@ -634,8 +649,8 @@ fn (c: mut CombineLoads)->add(v: ValueId) bool {
 // Split an address into a base, at most one variable offset and a
 // constant: `p + (i + 3)` is `p`, `i`, 3. Target-width additions all, so
 // wrapping changes none of the byte distances.
-fn byte_address(g: Graph, ix: Index, pointer: ValueId) ByteAddress {
-    var out = ByteAddress{ base: pointer, index: null, k: 0 }
+fn byte_address(g: Graph, ix: Index, pointer: ValueId, disp: u32) ByteAddress {
+    var out = ByteAddress{ base: pointer, index: null, k: u64(disp) }
     for _ in 0..<4 {
         let op: ?Op = ix.op(g, out.base)
         let pair: [2]ValueId
@@ -706,7 +721,7 @@ fn word_order(bytes: []Byte) ?Word {
     if !little && !big {
         return null
     }
-    return Word{ pointer: low.pointer, swap: !little }
+    return Word{ pointer: low.pointer, disp: low.disp, swap: !little }
 }
 
 // An item receipt describes one byte's address: a word read there would

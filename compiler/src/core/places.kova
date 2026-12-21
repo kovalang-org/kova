@@ -340,7 +340,7 @@ fn (w: mut BodyLowering)->store_formals(
                 if address == null {
                     return LowerFault.BadFacts
                 }
-                w.graph->effect(Op.Store{ pointer: address, value: incoming })
+                w.graph->effect(Op.Store{ disp: 0, pointer: address, value: incoming })
                 if view != null {
                     w.graph->add_home(
                         InputHome{
@@ -459,7 +459,7 @@ fn (w: mut BodyLowering)->reserve(ty: checked::ValueType, layout: Layout) ValueI
 }
 
 fn (w: mut BodyLowering)->read(lane: Lane, address: ValueId) ValueId {
-    return w.graph->emit(lane, Op.Load{ pointer: address })
+    return w.graph->emit(lane, Op.Load{ disp: 0, pointer: address })
 }
 
 fn (w: mut BodyLowering)->write(address: ValueId, value: ValueId) {
@@ -467,7 +467,7 @@ fn (w: mut BodyLowering)->write(address: ValueId, value: ValueId) {
 }
 
 fn (g: mut Graph)->write(address: ValueId, value: ValueId) {
-    g->effect(Op.Store{ pointer: address, value: value })
+    g->effect(Op.Store{ disp: 0, pointer: address, value: value })
 }
 
 fn (g: mut Graph)->slot_address(row: SlotRow) ValueId {
@@ -505,7 +505,14 @@ fn (w: BodyLowering).compact_word_copy(bytes: u32) bool {
 fn (w: mut BodyLowering)->copy_bytes(dest: ValueId, source: ValueId, extent: Extent) {
     if extent.size > INLINE_BYTES || (extent.alignment >= 8 && w.compact_word_copy(extent.size)) {
         w.graph->effect(
-            Op.MemCopy{ dest: dest, source: source, bytes: extent.size, snapshot: false },
+            Op.MemCopy{
+                disp: 0,
+                from_disp: 0,
+                dest: dest,
+                source: source,
+                bytes: extent.size,
+                snapshot: false,
+            },
         )
         return
     }
@@ -520,10 +527,8 @@ fn (w: mut BodyLowering)->copy_bytes(dest: ValueId, source: ValueId, extent: Ext
 }
 
 fn (w: mut BodyLowering)->copy_lane(dest: ValueId, source: ValueId, offset: u32, lane: Lane) {
-    let from: ValueId = w->item_address(source, offset)
-    let to: ValueId = w->item_address(dest, offset)
-    let value: ValueId = w->read(lane, from)
-    w->write(to, value)
+    let value: ValueId = w.graph->read_at(lane, source, offset)
+    w.graph->write_at(dest, offset, value)
 }
 
 enum Padding {
@@ -542,8 +547,7 @@ fn (w: mut BodyLowering)->copy_tag(
     match padding {
         Padding.Preserve => w->copy_lane(dest, source, offset, lane)
         Padding.Clear => {
-            let from: ValueId = w->item_address(source, offset)
-            let tag: ValueId = w->read(lane, from)
+            let tag: ValueId = w.graph->read_at(lane, source, offset)
             w->write_zero_padded_lane(dest, offset, extent.size, extent.alignment, tag, lane)
         }
     }
@@ -743,17 +747,15 @@ fn (w: mut BodyLowering)->copy_record(
             for gap < extent.size && !covered[usize(gap)] {
                 gap += 1
             }
-            let from: ValueId = w->item_address(source, at)
-            let value: ValueId = w->read(lane, from)
+            let value: ValueId = w.graph->read_at(lane, source, at)
             at += w->write_widened_lane(dest, at, gap, extent.alignment, value, lane)
             continue
         }
         match padding {
             Padding.Preserve => {}
             Padding.Clear => {
-                let to: ValueId = w->item_address(dest, at)
                 let zero: ValueId = w.graph->emit(lane, Op.Iconst{ bits: 0 })
-                w->write(to, zero)
+                w.graph->write_at(dest, at, zero)
             }
         }
         at += width
@@ -787,7 +789,7 @@ fn (w: mut BodyLowering)->zero_bytes(dest: ValueId, extent: Extent) {
 fn (g: mut Graph)->zero_extent(dest: ValueId, extent: Extent) {
     if extent.size > INLINE_BYTES {
         let byte: ValueId = g->emit(STATUS, Op.Iconst{ bits: 0 })
-        g->effect(Op.MemFill{ dest: dest, byte: byte, bytes: extent.size })
+        g->effect(Op.MemFill{ disp: 0, dest: dest, byte: byte, bytes: extent.size })
         return
     }
     var width: u32 = extent.alignment
@@ -799,8 +801,7 @@ fn (g: mut Graph)->zero_extent(dest: ValueId, extent: Extent) {
         Op.Iconst{ bits: 0 },
     )
     for i in 0..<(extent.size / width) {
-        let at: ValueId = g->byte_address(dest, i * width)
-        g->write(at, zero)
+        g->write_at(dest, i * width, zero)
     }
 }
 
@@ -829,7 +830,14 @@ fn (w: mut BodyLowering)->snapshot(
                 && plain_snapshot(m, mut w.log, ty.source, extent)
             ) {
                 w.graph->effect(
-                    Op.MemCopy{ dest: home, source: source, bytes: extent.size, snapshot: true },
+                    Op.MemCopy{
+                        disp: 0,
+                        from_disp: 0,
+                        dest: home,
+                        source: source,
+                        bytes: extent.size,
+                        snapshot: true,
+                    },
                 )
             } else {
                 try w->copy_object_with_padding(m, home, source, ty, extent, Padding.Preserve)
@@ -1264,6 +1272,25 @@ fn (w: mut BodyLowering)->field_read(
             _ => {}
         }
     }
+    // For a scalar field with no conversion the final read is the only
+    // use of the address. Keep projections and boxed indirections distinct.
+    let stored: checked::ValueType = member_stored(m, mut w.log, record, member.type)
+    if (
+        !place
+        && !projected
+        && !member.boxed
+        && !member.foreign
+        && ty.source == stored.source
+        && ty.mode == stored.mode
+    ) {
+        match layout {
+            Layout.Lane => {
+                let read = Repr.Lane{ value: w.graph->read_at(layout.lane, base, member.offset) }
+                return try w->finish_expression(m, body, mut cursor, id, plan, read)
+            }
+            _ => {}
+        }
+    }
     let cell: ValueId
     if projected {
         cell = w->field_address(base, member.offset, index, arm)
@@ -1279,7 +1306,6 @@ fn (w: mut BodyLowering)->field_read(
     // mode either has (Zig `readStored`). A whole field of a binding offers
     // a copy of the same bytes to snapshot forwarding, as the binding's
     // own read does.
-    let stored: checked::ValueType = member_stored(m, mut w.log, record, member.type)
     if member.foreign && layout == Layout.Lane{ lane: Lane.Bool } {
         let read = Repr.Lane{ value: w->read_c_bool(at) }
         return try w->finish_expression(m, body, mut cursor, id, plan, read)
@@ -1421,11 +1447,10 @@ fn (w: mut BodyLowering)->record_field(
             if origin != null {
                 site = w->pointer_site(m.bodies, plan, m.bodies.loc(origin))
             }
-            let cell: ValueId = w->item_address(home, member.offset)
             let nil: ValueId = w.graph->null_address()
             let one: ValueId = w.graph->integer(1)
             let box: ValueId = try w->resize_items(nil, one, field_layout.extent(), site)
-            w->write(cell, box)
+            w.graph->write_at(home, member.offset, box)
             try w->install(
                 m,
                 plan,
@@ -1468,6 +1493,14 @@ fn (w: mut BodyLowering)->record_field(
             cleared = member.end
             continue
         }
+        match field_layout {
+            Layout.Lane => {
+                let value: ValueId = try w->lane_of(field_layout.lane, input)
+                w.graph->write_at(home, member.offset, value)
+                continue
+            }
+            _ => {}
+        }
         let cell: ValueId = w->item_address(home, member.offset)
         try w->install_with_padding(
             m,
@@ -1494,8 +1527,7 @@ fn (w: mut BodyLowering)->record_field(
         if split {
             w->write_zero_padded_lane(home, offset, extent.size, extent.alignment, tag, ENUM_TAG)
         } else {
-            let address: ValueId = w->item_address(home, offset)
-            w->write(address, tag)
+            w.graph->write_at(home, offset, tag)
         }
     }
     w.fields->keep_first(usize(base))
@@ -1538,20 +1570,19 @@ fn (w: mut BodyLowering)->zero_padding(base: ValueId, start: u32, end: u32, alig
         return
     }
     if end - start > INLINE_BYTES {
-        let at: ValueId = w->item_address(base, start)
-        w->zero_bytes(at, Extent{ size: end - start, alignment: 1 })
+        let zero: ValueId = w.graph->emit(STATUS, Op.Iconst{ bits: 0 })
+        w.graph->fill_at(base, start, zero, end - start)
         return
     }
     var offset: u32 = start
     for offset < end {
         for width in [u32(8), 4, 2, 1] {
             if alignment >= width && offset % width == 0 && end - offset >= width {
-                let at: ValueId = w->item_address(base, offset)
                 let zero: ValueId = w.graph->emit(
                     Lane.Int{ bits: u8(width * 8), signed: false },
                     Op.Iconst{ bits: 0 },
                 )
-                w->write(at, zero)
+                w.graph->write_at(base, offset, zero)
                 offset += width
                 break
             }
@@ -1584,9 +1615,8 @@ fn (w: mut BodyLowering)->write_widened_lane(
     lane: Lane,
 ) u32 {
     let stored: Lane = lane.widened(offset, end, alignment)
-    let at: ValueId = w->item_address(base, offset)
     let bits: ValueId = w->widen(value, lane, stored)
-    w->write(at, bits)
+    w.graph->write_at(base, offset, bits)
     return stored.bytes()
 }
 

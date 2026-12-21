@@ -175,15 +175,10 @@ fn (ix: mut Index)->valid_item(
             }
         }
         Backing.Descriptor => {
-            let count_ptr: ?ValueId = load_pointer(g.op_of(ix, pair[1]))
-            let items_ptr: ?ValueId = load_pointer(g.op_of(ix, base))
-            if count_ptr == null || items_ptr == null {
-                return false
-            }
             if (
                 backing.count == backing.items
-                || !g.address_at(ix, count_ptr, backing.base, backing.count)
-                || !g.address_at(ix, items_ptr, backing.base, backing.items)
+                || !g.read_at_offset(ix, pair[1], backing.base, backing.count)
+                || !g.read_at_offset(ix, base, backing.base, backing.items)
             ) {
                 return false
             }
@@ -219,20 +214,26 @@ fn match_slot(op: ?Op) bool {
     }
 }
 
-fn load_pointer(op: ?Op) ?ValueId {
-    match op {
-        Op.Load => return op.pointer
-        null, _ => return null
-    }
-}
-
-fn (g: Graph).address_at(ix: Index, pointer: ValueId, base: ValueId, offset: u32) bool {
-    if offset == 0 && pointer == base {
-        return true
-    }
-    let add: ?Op = g.op_of(ix, pointer)
-    match add {
-        Op.PtrAdd => return add.pair[0] == base && g.const_of(ix, add.pair[1]) == u64(offset)
+// A descriptor receipt requires the exact read from the indicated base,
+// not a root alias or a different chain adding up to the same offset.
+fn (g: Graph).read_at_offset(ix: Index, value: ValueId, base: ValueId, offset: u32) bool {
+    let read: ?Op = g.op_of(ix, value)
+    match read {
+        Op.Load => {
+            if read.pointer == base {
+                return read.disp == offset
+            }
+            if read.disp != 0 {
+                return false
+            }
+            let add: ?Op = g.op_of(ix, read.pointer)
+            match add {
+                Op.PtrAdd => {
+                    return add.pair[0] == base && g.const_of(ix, add.pair[1]) == u64(offset)
+                }
+                null, _ => return false
+            }
+        }
         null, _ => return false
     }
 }
@@ -512,7 +513,14 @@ fn (ix: Index).read_only_inputs(g: Graph, p: Payloads) List<bool> {
                     let room: u32 = (
                         homes[usize(h)].bytes - u32(s.offset[usize(row.op.pointer.index)])
                     )
-                    if g.lane(row.result).bytes() > room {
+                    if (
+                        (
+                            row.op.disp != 0
+                            && (row.op.disp != 8 || s.offset[usize(row.op.pointer.index)] != 0)
+                        )
+                        || row.op.disp > room
+                        || g.lane(row.result).bytes() > room - row.op.disp
+                    ) {
                         ok[usize(h)] = false
                     }
                 }

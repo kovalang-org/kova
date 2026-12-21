@@ -158,7 +158,7 @@ fn (w: mut BodyLowering)->spawn_slot(
     }
     let offset: u32 = w.types.plan.tasks.slots[usize(publication.slots.start + next)]
     match v {
-        Repr.Lane => w->write(w->item_address(turn.context, offset), v.value)
+        Repr.Lane => w.graph->write_at(turn.context, offset, v.value)
         _ => return LowerFault.BadFacts
     }
     let slots: []checked::ExprId = b.item_run(turn.slots)
@@ -192,13 +192,13 @@ fn (w: mut BodyLowering)->save_bindings(context: ValueId, run: Run<PlanTaskBindi
             if word != null {
                 w.graph->expose(word)
             }
-            w->write(w->item_address(context, row.offset + 8 * u32(k)), word ?? none)
+            w.graph->write_at(context, row.offset + 8 * u32(k), word ?? none)
         }
         let parts: Run<ValueId> = try w.binding_parts(row)
         for k in 0..<parts.count {
             let part: ValueId = w.ownership.flags[usize(parts.start + k)]
             w.graph->expose(part)
-            w->write(w->item_address(context, row.offset + 8 * (3 + k)), part)
+            w.graph->write_at(context, row.offset + 8 * (3 + k), part)
         }
     }
 }
@@ -256,7 +256,7 @@ fn (w: mut BodyLowering)->task_slot(
     match layout {
         Layout.Lane => {
             let offset: u32 = w.types.plan.tasks.slots[usize(publishing.slots.start + slot)]
-            let value: ValueId = w->read(layout.lane, w->item_address(publishing.context, offset))
+            let value: ValueId = w.graph->read_at(layout.lane, publishing.context, offset)
             return try w->finish_expression(
                 m,
                 body,
@@ -345,7 +345,7 @@ fn (w: mut BodyLowering)->spawn_operand(
             Layout.Object => w->copy_bytes(field, lanes[0], stored.extent())
             _ => {
                 for k, lane in lanes[0..<n] {
-                    w->write(w->item_address(field, 8 * u32(k)), lane)
+                    w.graph->write_at(field, 8 * u32(k), lane)
                 }
             }
         }
@@ -377,7 +377,12 @@ fn (w: mut BodyLowering)->copy_task_field(
     if layout == null {
         return LowerFault.BadPlan
     }
-    w->copy_bytes(w->item_address(context, copy.offset), address, layout.extent())
+    let extent: Extent = layout.extent()
+    if extent.size > INLINE_BYTES || (extent.alignment >= 8 && w.compact_word_copy(extent.size)) {
+        w.graph->copy_at(context, copy.offset, address, 0, extent.size)
+    } else {
+        w->copy_bytes(w->item_address(context, copy.offset), address, extent)
+    }
 }
 
 // Prepare the record with the group and enqueue its callbacks.
@@ -415,8 +420,7 @@ fn (w: mut BodyLowering)->spawn_enqueue(
     if narrow.len() != 0 {
         caps = w.graph->storage(8 * u32(narrow.len()), 8)
         for k, offset in narrow {
-            let at: ValueId = w->item_address(caps, u32(k) * 8)
-            w->write(at, w.graph->emit(WORD, Op.Iconst{ bits: u64(offset) }))
+            w.graph->write_at(caps, u32(k) * 8, w.graph->emit(WORD, Op.Iconst{ bits: u64(offset) }))
         }
     }
     let at: ValueId = w->pointer_site(b, plan, turn.loc)
@@ -643,7 +647,7 @@ fn (w: mut BodyLowering)->task_body(
                     if member == null {
                         return LowerFault.BadPlan
                     }
-                    let gap: ValueId = w->read(WORD, w->item_address(addr, member.offset))
+                    let gap: ValueId = w.graph->read_at(WORD, addr, member.offset)
                     let stride: ValueId = w.graph->constant(WORD, u64(run.stride))
                     let bytes: ValueId = w->arithmetic(WORD, Arithmetic.Mul, [gap, stride])
                     let delta: ValueId = w->arithmetic(
@@ -691,7 +695,7 @@ fn (w: mut BodyLowering)->task_body(
                 if copy == null {
                     return LowerFault.BadPlan
                 }
-                let table: ValueId = w->read(Lane.Ptr, w->item_address(addr, 8))
+                let table: ValueId = w.graph->read_at(Lane.Ptr, addr, 8)
                 args->push(w->pack(w->item_address(payload, copy.offset), table))
                 continue
             }
@@ -711,7 +715,7 @@ fn (w: mut BodyLowering)->task_body(
             // A scoped callable keeps its code and context words.
             Layout.Callback => {
                 args->push(w->read(Lane.Ptr, addr))
-                args->push(w->read(Lane.Ptr, w->item_address(addr, 8)))
+                args->push(w.graph->read_at(Lane.Ptr, addr, 8))
             }
             Layout.Lane => args->push(w->read(layout.lane, addr))
             Layout.Object => args->push(addr)

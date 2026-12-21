@@ -27,7 +27,36 @@ fn (r: Runs<T>).get(span: Run<T>) []T in r {
     return r.rows[usize(span.start)..<span.end()]
 }
 
+// Displacements are word additions, never proof of an accessible range.
+// Size policy charges a literal and a pointer add per displaced operand.
+pub fn (op: Op).displacement() u32 {
+    match op {
+        Op.Load => return op.disp
+        Op.Store => return op.disp
+        Op.MemCopy => return op.disp
+        Op.MemFill => return op.disp
+        _ => return 0
+    }
+}
+
+pub fn (op: Op).pairs() usize {
+    var count: usize = 0
+    if op.displacement() != 0 {
+        count = 1
+    }
+    match op {
+        Op.MemCopy => {
+            if op.from_disp != 0 {
+                count += 1
+            }
+        }
+        _ => {}
+    }
+    return count
+}
+
 pub struct Graph {
+    folded_pairs: usize = 0,
     lanes: List<Lane> = List<Lane>.new(),
     blocks: List<Basic> = List<Basic>.new(),
     insts: List<Inst> = List<Inst>.new(),
@@ -54,6 +83,7 @@ pub fn Graph.new() Graph {
 // Discard this version of the rows and its index, not the shared payloads.
 // Reset keeps at most 8 * 128 KiB of column reservations.
 pub fn (g: mut Graph)->reset() {
+    g.folded_pairs = 0
     reset_column(mut g.lanes, 4)
     reset_column(mut g.blocks, 64)
     reset_column(mut g.insts, 64)
@@ -127,6 +157,9 @@ pub fn (g: mut Graph)->emit(lane: Lane, op: Op) ValueId {
     }
     let value = ValueId{ index: u32(g.lanes.len()) }
     g.lanes->push(lane)
+    if op.displacement() != 0 {
+        g.folded_pairs += 1
+    }
     g.insts->push(Inst{ result: value, op: op })
     return value
 }
@@ -135,6 +168,7 @@ pub fn (g: mut Graph)->effect(op: Op) {
     if g.current == null {
         panic("instruction without a current block")
     }
+    g.folded_pairs += op.pairs()
     g.insts->push(Inst{ op: op, .. })
 }
 
@@ -162,6 +196,9 @@ pub fn (g: mut Graph)->start_rewrite(source: Graph) {
 pub fn (g: mut Graph)->append_insts(rows: []Inst) {
     if g.current == null {
         panic("instructions without a current block")
+    }
+    for row in rows {
+        g.folded_pairs += row.op.pairs()
     }
     g.insts->append(rows)
 }
@@ -208,6 +245,77 @@ pub fn (g: Graph).inst(id: InstId) Inst in g {
 
 pub fn (g: Graph).lane(id: ValueId) Lane {
     return g.lanes[usize(id.index)]
+}
+
+pub fn (g: Graph).admission_size() usize {
+    return g.insts.len() + 2 * g.folded_pairs
+}
+
+// Keep explicit addresses for sanitizer hooks and displacements outside
+// the signed machine operand range.
+pub fn (g: mut Graph)->read_at(lane: Lane, base: ValueId, disp: u32) ValueId {
+    if g.sanitizer != Sanitizer.None || disp > u32(i32.MAX) {
+        return g->read(lane, g->byte_address(base, disp))
+    }
+    return g->emit(lane, Op.Load{ disp: disp, pointer: base })
+}
+
+pub fn (g: mut Graph)->write_at(base: ValueId, disp: u32, value: ValueId) {
+    if g.sanitizer != Sanitizer.None || disp > u32(i32.MAX) {
+        g->write(g->byte_address(base, disp), value)
+        return
+    }
+    g->effect(Op.Store{ disp: disp, pointer: base, value: value })
+}
+
+// Keep enough room to split a range into scalar accesses. Snapshot
+// sources forwarded as call arguments must retain real SSA addresses.
+fn (g: Graph).bulk_disp(disp: u32, bytes: u32) bool {
+    return disp == 0 || (g.sanitizer == Sanitizer.None && u64(disp) + u64(bytes) <= u64(i32.MAX))
+}
+
+pub fn (g: mut Graph)->copy_at(
+    dest: ValueId,
+    disp: u32,
+    source: ValueId,
+    from_disp: u32,
+    bytes: u32,
+) {
+    if !g.bulk_disp(disp, bytes) || !g.bulk_disp(from_disp, bytes) {
+        let to: ValueId = g->byte_address(dest, disp)
+        let from: ValueId = g->byte_address(source, from_disp)
+        g->effect(
+            Op.MemCopy{
+                disp: 0,
+                from_disp: 0,
+                dest: to,
+                source: from,
+                bytes: bytes,
+                snapshot: false,
+            },
+        )
+        return
+    }
+    g->effect(
+        Op.MemCopy{
+            disp: disp,
+            from_disp: from_disp,
+            dest: dest,
+            source: source,
+            bytes: bytes,
+            snapshot: false,
+        },
+    )
+}
+
+pub fn (g: mut Graph)->fill_at(dest: ValueId, disp: u32, byte: ValueId, bytes: u32) {
+    if !g.bulk_disp(disp, bytes) {
+        g->effect(
+            Op.MemFill{ disp: 0, dest: g->byte_address(dest, disp), byte: byte, bytes: bytes },
+        )
+        return
+    }
+    g->effect(Op.MemFill{ disp: disp, dest: dest, byte: byte, bytes: bytes })
 }
 
 // Advance `base` by a constant byte displacement without emitting a zero add.

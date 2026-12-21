@@ -32,17 +32,11 @@ fn (a: PathUse).before(b: PathUse) bool {
     return a.candidate < b.candidate || (a.candidate == b.candidate && a.enter < b.enter)
 }
 
-struct PathLeaf {
-    inst: u32,
-    offset: u32,
-}
-
 enum PathEdit {
     Keep,
     Drop,
     Source {
         address: ValueId,
-        offset: u32,
     },
     LaneValue {
         lane: u32,
@@ -335,15 +329,11 @@ pub fn path_leaves(
                     w->bind(old, new)
                 }
                 PathEdit.Source => {
-                    let addr: ValueId = copy_address(
-                        mut w.g,
-                        w.m.value(edit.address),
-                        u64(edit.offset),
-                    )
+                    let base: ValueId = w.m.value(edit.address)
                     if result != null {
-                        w->bind(result, w.g->emit(g.lane(result), Op.Load{ pointer: addr }))
+                        w->bind(result, w.g->read_at(g.lane(result), base, 0))
                     } else {
-                        emit_copy(mut w, row.op, addr)
+                        emit_copy(mut w, row.op, base)
                     }
                 }
             }
@@ -389,6 +379,7 @@ fn (s: SnapshotPaths).clobbers(g: Graph, p: Payloads, ix: Index, source: ValueId
 // would invalidate a receipt the verifier reads.
 fn (s: SnapshotPaths).read(g: Graph, ix: Index, row: Inst, slot: u32) ?u32 {
     let ptr: ValueId
+    let disp: u32
     let op: Op = row.op
     match op {
         Op.Load => {
@@ -400,14 +391,18 @@ fn (s: SnapshotPaths).read(g: Graph, ix: Index, row: Inst, slot: u32) ?u32 {
                 return null
             }
             ptr = op.pointer
+            disp = op.disp
         }
-        Op.MemCopy => ptr = op.source
+        Op.MemCopy => {
+            ptr = op.source
+            disp = op.from_disp
+        }
         _ => return null
     }
     if ix.slot_root(ptr) != slot {
         return null
     }
-    let offset: ?u64 = ix.slot_offset(g, ptr)
+    let offset: ?u64 = ix.place_offset(g, ptr, disp)
     if offset == null {
         return null
     }
@@ -435,7 +430,7 @@ fn (s: mut SnapshotPaths)->place(
         }
         _ => panic("candidate without a copy")
     }
-    var leaves = List<PathLeaf>.new()
+    var leaves = List<u32>.new()
     var sinks = List<CopyPlacement>.new()
     var pending = List<BlockId>.new()
     var operands = List<ValueId>.new()
@@ -456,12 +451,16 @@ fn (s: mut SnapshotPaths)->place(
             for i in start..<basic.insts.end() {
                 let row: Inst = g.inst_rows()[i]
                 let offset: ?u32 = s.read(g, ix, row, c.slot)
-                if offset != null {
+                // Only forward a direct read of the snapshot base. A field
+                // used to require a derived address here; forwarding it can
+                // split a whole copy before memory forwarding sees it.
+                // Sinks below still consider individual displaced lanes.
+                if offset != null && offset == 0 {
                     if dirty {
                         needs_copy = true
                         break
                     }
-                    leaves->push(PathLeaf{ inst: u32(i), offset: offset })
+                    leaves->push(u32(i))
                 } else {
                     operands->clear()
                     p.op_uses(row.op, mut operands)
@@ -519,7 +518,7 @@ fn (s: mut SnapshotPaths)->place(
     }
     s.edits[usize(at)] = PathEdit.Drop
     for leaf in leaves {
-        s.edits[usize(leaf.inst)] = PathEdit.Source{ address: source, offset: leaf.offset }
+        s.edits[usize(leaf)] = PathEdit.Source{ address: source }
     }
     var whole: bool = false
     for place in sinks {

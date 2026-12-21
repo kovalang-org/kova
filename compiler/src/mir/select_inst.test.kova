@@ -60,8 +60,8 @@ test "sanitized float accesses keep the data lane and operand order" {
     g->start([Lane.Ptr, Lane.Ptr])
     g.sanitizer = core::Sanitizer.Address
     let ptr = ValueId{ index: 0 }
-    let v: ValueId = g->emit(Lane.F32, core::Op.Load{ pointer: ptr })
-    g->effect(core::Op.Store{ pointer: ptr, value: v })
+    let v: ValueId = g->emit(Lane.F32, core::Op.Load{ disp: 0, pointer: ptr })
+    g->effect(core::Op.Store{ disp: 0, pointer: ptr, value: v })
     g->end(core::Term.Ret{ value: null })
     var x = core::Prototypes.new()
     x.lanes->push(Lane.Ptr)
@@ -110,7 +110,7 @@ test "indexed stores keep wide constants in order across folded addresses" {
     let high: ValueId = g->emit(core::WORD, core::Op.Iconst{ bits: 0x100000000 })
     let zero: ValueId = g->emit(core::WORD, core::Op.Iconst{ bits: 0 })
     for value in [wide, high, zero] {
-        g->effect(core::Op.Store{ pointer: ptr, value: value })
+        g->effect(core::Op.Store{ disp: 0, pointer: ptr, value: value })
     }
     g->end(core::Term.Ret{ value: null })
     var x = core::Prototypes.new()
@@ -151,10 +151,28 @@ test "snapshot loads precede overlapping stores, then vector copy and zero fill"
     g->start([Lane.Ptr, Lane.Ptr, Lane.Ptr])
     let src = ValueId{ index: 0 }
     let dest = ValueId{ index: 1 }
-    g->effect(core::Op.MemCopy{ dest: dest, source: src, bytes: 64, snapshot: true })
-    g->effect(core::Op.MemCopy{ dest: dest, source: src, bytes: 16, snapshot: false })
+    g->effect(
+        core::Op.MemCopy{
+            disp: 0,
+            from_disp: 0,
+            dest: dest,
+            source: src,
+            bytes: 64,
+            snapshot: true,
+        },
+    )
+    g->effect(
+        core::Op.MemCopy{
+            disp: 0,
+            from_disp: 0,
+            dest: dest,
+            source: src,
+            bytes: 16,
+            snapshot: false,
+        },
+    )
     let zero: ValueId = g->emit(core::STATUS, core::Op.Iconst{ bits: 0 })
-    g->effect(core::Op.MemFill{ dest: dest, byte: zero, bytes: 16 })
+    g->effect(core::Op.MemFill{ disp: 0, dest: dest, byte: zero, bytes: 16 })
     g->end(core::Term.Ret{ value: null })
     var x = core::Prototypes.new()
     x.lanes->append([Lane.Ptr, Lane.Ptr])
@@ -207,11 +225,11 @@ test "back edge keeps a pointer across a bulk call and passes it twice" {
     g->begin(head)
     let a = ValueId{ index: g.basic(head).params.start }
     let b = ValueId{ index: a.index + 1 }
-    let more: ValueId = g->emit(Lane.Bool, core::Op.Load{ pointer: b })
+    let more: ValueId = g->emit(Lane.Bool, core::Op.Load{ disp: 0, pointer: b })
     g->end(core::Term.Branch{ cond: more, yes: body, no: done })
     g->begin(body)
     let byte: ValueId = g->emit(core::STATUS, core::Op.Iconst{ bits: 1 })
-    g->effect(core::Op.MemFill{ dest: a, byte: byte, bytes: 256 })
+    g->effect(core::Op.MemFill{ disp: 0, dest: a, byte: byte, bytes: 256 })
     g->end(core::Term.Jump{ to: head, args: p->add_values([a, a]) })
     g->begin(done)
     g->end(core::Term.Ret{ value: a })
@@ -239,4 +257,38 @@ test "back edge keeps a pointer across a bulk call and passes it twice" {
             allocator.check_allocation(m, outcome, "test", "back_edge")
         }
     }
+}
+
+test "arm64 keeps scaled and unscaled places and materializes larger ones" {
+    var g = core::Graph.new()
+    g->start([Lane.Ptr, core::WORD, Lane.Ptr])
+    let base = ValueId{ index: 0 }
+    let index = ValueId{ index: 1 }
+    let ptr: ValueId = g->emit(Lane.Ptr, core::Op.PtrAdd{ pair: [base, index] })
+    let first: ValueId = g->read_at(core::WORD, ptr, 4095 * 8)
+    g->write_at(base, 255, first)
+    let next: ValueId = g->read_at(core::WORD, base, 4096 * 8)
+    g->write_at(base, 257, next)
+    g->end(core::Term.Ret{ value: null })
+    var x = core::Prototypes.new()
+    x.lanes->append([Lane.Ptr, core::WORD])
+    x.rows->push(core::Shape{ params: core::Run<Lane>{ start: 0, count: 2 }, .. })
+    var s = Selector.new()
+    var m = Func.new()
+    s->select(g, core::Payloads.new(), x, 0, [], Isa.Arm64, Options{ .. }, mut m)
+    var offsets = List<i32>.new()
+    var addresses = List<i32>.new()
+    for inst in m.insts {
+        match inst.op {
+            Op.Load => {
+                testing::expect(m.uses(inst).len() == 1)
+                offsets->push(inst.op.mem.offset)
+            }
+            Op.Store => offsets->push(inst.op.mem.offset)
+            Op.LeaDisp => addresses->push(inst.op.disp)
+            _ => {}
+        }
+    }
+    testing::expect(offsets == [32760, 255, 0, 0])
+    testing::expect(addresses == [32768, 257])
 }

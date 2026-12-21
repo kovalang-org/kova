@@ -413,9 +413,13 @@ fn unknown_access() Access {
 
 // zig: src/core/opt/memory.zig:Memory.root
 fn (m: MemoryPass).root(g: Graph, ix: Index, pointer: ValueId) MemRoot {
+    return m.memory_place(g, ix, pointer, 0)
+}
+
+fn (m: MemoryPass).memory_place(g: Graph, ix: Index, pointer: ValueId, disp: u32) MemRoot {
     let slot: ?u32 = ix.slot_root(pointer)
     var v: ValueId = pointer
-    var offset: i64 = 0
+    var offset: i64 = i64(disp)
     for _ in 0..<16 {
         let op: ?Op = ix.op(g, v)
         match op {
@@ -992,18 +996,18 @@ fn (m: mut MemoryPass)->clobber(
     match op {
         Op.Store => {
             if !m.promotes(ix, op.pointer) {
-                let at: MemRoot = m.root(g, ix, op.pointer)
+                let at: MemRoot = m.memory_place(g, ix, op.pointer, op.disp)
                 try m->write(at, g.lane(op.value).bytes())
             }
         }
         Op.MemFill => {
             if !m.promotes(ix, op.dest) {
-                let at: MemRoot = m.root(g, ix, op.dest)
+                let at: MemRoot = m.memory_place(g, ix, op.dest, op.disp)
                 try m->write(at, op.bytes)
             }
         }
         Op.MemCopy => {
-            let at: MemRoot = m.root(g, ix, op.dest)
+            let at: MemRoot = m.memory_place(g, ix, op.dest, op.disp)
             try m->write(at, op.bytes)
         }
         Op.Lifetime => m->marker(usize(op.slot.index))
@@ -1084,7 +1088,7 @@ fn (m: mut MemoryPass)->walk(
                     }
                     let r: ValueId = result_of(inst)
                     let ty: core::Lane = g.lane(r)
-                    let at: MemRoot = m.root(g, ix, op.pointer)
+                    let at: MemRoot = m.memory_place(g, ix, op.pointer, op.disp)
                     if !m.pinned[usize(r.index)] {
                         let found: ?MemAct = try m->lookup(g, at, ty, 0)
                         if found != null {
@@ -1122,7 +1126,7 @@ fn (m: mut MemoryPass)->walk(
                     if m.promotes(ix, op.pointer) {
                         continue
                     }
-                    let at: MemRoot = m.root(g, ix, op.pointer)
+                    let at: MemRoot = m.memory_place(g, ix, op.pointer, op.disp)
                     let ty: core::Lane = g.lane(op.value)
                     try m->write_covered(at, ty.bytes(), true)
                     m->add(
@@ -1164,7 +1168,7 @@ fn (m: mut MemoryPass)->walk(
                     if m.promotes(ix, op.dest) {
                         continue
                     }
-                    let at: MemRoot = m.root(g, ix, op.dest)
+                    let at: MemRoot = m.memory_place(g, ix, op.dest, op.disp)
                     let byte: ?u64 = ix.constant(g, op.byte)
                     try m->write_covered(at, op.bytes, byte != null)
                     if byte != null {
@@ -1179,13 +1183,22 @@ fn (m: mut MemoryPass)->walk(
                     }
                 }
                 Op.MemCopy => {
-                    let dest: MemRoot = m.root(g, ix, op.dest)
-                    if try m->construct(g, ix, i, op.source, op.bytes, dest, mut counts) {
+                    let dest: MemRoot = m.memory_place(g, ix, op.dest, op.disp)
+                    if try m->construct(
+                        g,
+                        ix,
+                        i,
+                        op.source,
+                        op.from_disp,
+                        op.bytes,
+                        dest,
+                        mut counts,
+                    ) {
                         continue
                     }
                     var src: ValueId = op.source
-                    var delta: u32 = 0
-                    var from: MemRoot = m.root(g, ix, src)
+                    var delta: u32 = op.from_disp
+                    var from: MemRoot = m.memory_place(g, ix, src, delta)
                     var reread: bool = m.rereadable(op.snapshot, op.bytes, from)
                     let e: ?MemEntry = try m->copy_of(from, op.bytes)
                     if e != null {
@@ -1307,11 +1320,12 @@ fn (m: mut MemoryPass)->construct(
     ix: Index,
     i: usize,
     src: ValueId,
+    disp: u32,
     bytes: u32,
     dest: MemRoot,
     counts: mut MemoryCounts,
 ) bool!MemoryLimit {
-    let from: MemRoot = m.root(g, ix, src)
+    let from: MemRoot = m.memory_place(g, ix, src, disp)
     if !from.slot || !from.exact || !dest.exact || bytes > 4096 || bytes == 0 {
         return false
     }
@@ -1506,7 +1520,7 @@ fn (m: mut MemoryPass)->written_bytes(g: Graph, ix: Index, slot: usize) []bool i
             if ix.slot_root(dest) != u32(slot) {
                 continue
             }
-            let r: MemRoot = m.root(g, ix, dest)
+            let r: MemRoot = m.memory_place(g, ix, dest, op.displacement())
             if !r.exact {
                 for k in 0..<out.len() {
                     out[k] = true
@@ -1810,7 +1824,7 @@ fn memory_lane(g: Graph, ix: Index, i: usize) ?MemLane {
     let op: Op = row.op
     match op {
         Op.Load => {
-            let offset: ?u64 = ix.slot_offset(g, op.pointer)
+            let offset: ?u64 = ix.place_offset(g, op.pointer, op.disp)
             if offset == null {
                 return null
             }
@@ -1883,8 +1897,8 @@ fn (m: mut MemoryPass)->mark(
                     let bytes: u32 = g.lane(result_of(inst)).bytes()
                     if (
                         ix.slot_root(op.pointer) == null
-                        && !m.within(m.root(g, ix, op.pointer), bytes)
-                        && !ix.in_static(g, p, op.pointer, bytes)
+                        && !m.within(m.memory_place(g, ix, op.pointer, op.disp), bytes)
+                        && !ix.in_static(g, p, op.pointer, op.disp, bytes)
                     ) {
                         l.work->push(i)
                     }
@@ -2004,39 +2018,23 @@ fn (m: mut MemoryPass)->emit(
                 MemAct.Recipe => {
                     let dest: core::ValueId = w.m.value(copy_dest(op))
                     for piece in m.pieces[act.start..<act.end] {
-                        let at: ValueId = offset_address(mut w.g, dest, piece.at)
+                        let at: u32 = op.displacement() + piece.at
                         let what: Content = piece.what
                         match what {
-                            Content.Value => {
-                                w.g->effect(Op.Store{ pointer: at, value: w.m.value(what.v) })
-                            }
+                            Content.Value => w.g->write_at(dest, at, w.m.value(what.v))
                             Content.Fill => {
                                 if what.byte == 0 {
-                                    memory_padding(mut w.g, dest, piece.at, piece.at + piece.bytes)
+                                    memory_padding(mut w.g, dest, at, at + piece.bytes)
                                 } else {
                                     let byte: core::ValueId = w.g->emit(
                                         core::STATUS,
                                         Op.Iconst{ bits: u64(what.byte) },
                                     )
-                                    w.g->effect(
-                                        Op.MemFill{ dest: at, byte: byte, bytes: piece.bytes },
-                                    )
+                                    w.g->fill_at(dest, at, byte, piece.bytes)
                                 }
                             }
                             Content.Copy => {
-                                let src: ValueId = offset_address(
-                                    mut w.g,
-                                    w.m.value(what.src),
-                                    what.delta,
-                                )
-                                w.g->effect(
-                                    Op.MemCopy{
-                                        dest: at,
-                                        source: src,
-                                        bytes: piece.bytes,
-                                        snapshot: false,
-                                    },
-                                )
+                                w.g->copy_at(dest, at, w.m.value(what.src), what.delta, piece.bytes)
                             }
                         }
                     }
@@ -2085,21 +2083,23 @@ fn (m: mut MemoryPass)->emit(
                     }
                 }
                 MemAct.Source => {
-                    let pointer: ValueId = offset_address(mut w.g, w.m.value(act.src), act.delta)
                     match op {
                         Op.Load => {
                             let r: ValueId = result_of(inst)
-                            let value: core::ValueId = w.g->emit(
+                            let value: core::ValueId = w.g->read_at(
                                 g.lane(r),
-                                Op.Load{ pointer: pointer },
+                                w.m.value(act.src),
+                                act.delta,
                             )
                             w->bind(r, value)
                         }
                         Op.MemCopy => {
                             w.g->effect(
                                 Op.MemCopy{
+                                    disp: op.disp,
+                                    from_disp: 0,
                                     dest: w.m.value(op.dest),
-                                    source: pointer,
+                                    source: offset_address(mut w.g, w.m.value(act.src), act.delta),
                                     bytes: op.bytes,
                                     snapshot: op.snapshot,
                                 },
@@ -2129,18 +2129,16 @@ fn copy_dest(op: Op) ValueId {
 // zig: src/core/values.zig:zeroPadding
 fn memory_padding(g: mut Graph, base: ValueId, start: u32, end: u32) {
     if end - start > 64 {
-        let at: ValueId = offset_address(mut g, base, start)
         let zero: core::ValueId = g->emit(core::STATUS, Op.Iconst{ bits: 0 })
-        g->effect(Op.MemFill{ dest: at, byte: zero, bytes: end - start })
+        g->fill_at(base, start, zero, end - start)
         return
     }
     var pos: u32 = start
     for pos < end {
         for width in [u32(8), 4, 2, 1] {
             if pos % width == 0 && end - pos >= width {
-                let at: ValueId = offset_address(mut g, base, pos)
                 let zero: core::ValueId = g->emit(unsigned_bytes(width), Op.Iconst{ bits: 0 })
-                g->effect(Op.Store{ pointer: at, value: zero })
+                g->write_at(base, pos, zero)
                 pos += width
                 break
             }
@@ -2228,6 +2226,8 @@ fn (m: mut MemoryPass)->emit_sink(g: Graph, w: mut core::Rewriter, x: MemSink) {
                 let src: ValueId = offset_address(mut w.g, w.m.value(t.src), t.delta)
                 w.g->effect(
                     Op.MemCopy{
+                        disp: op.disp,
+                        from_disp: 0,
                         dest: w.m.value(op.dest),
                         source: src,
                         bytes: op.bytes,
@@ -2244,8 +2244,7 @@ fn (m: mut MemoryPass)->emit_sink(g: Graph, w: mut core::Rewriter, x: MemSink) {
             continue
         }
         let lane: MemLane = m.lanes[k]
-        let src: ValueId = offset_address(mut w.g, w.m.value(t.src), t.delta + lane.offset)
-        m.lane_values[k] = w.g->emit(lane.ty, Op.Load{ pointer: src })
+        m.lane_values[k] = w.g->read_at(lane.ty, w.m.value(t.src), t.delta + lane.offset)
     }
 }
 
@@ -2446,7 +2445,7 @@ fn sole_copies(g: Graph, ix: Index) List<usize> {
             match op {
                 Op.MemCopy => {
                     if (
-                        ix.slot_offset(g, op.dest) == 0
+                        ix.place_offset(g, op.dest, op.disp) == 0
                         && op.bytes == g.slot_rows()[k].size
                         && ix.slot_root(op.source) != slot
                     ) {

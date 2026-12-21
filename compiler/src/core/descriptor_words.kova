@@ -225,7 +225,7 @@ pub fn (m: Memory).origin(g: Graph, p: Payloads, ix: Index, v: ValueId) Origin {
                 _ => panic("a reaching store that is not a store")
             }
         }
-        let word: ?HomeWord = m.stable_word(g, p, ix, pointer, 8)
+        let word: ?HomeWord = m.stable_word(g, p, ix, pointer, op.displacement(), 8)
         if word != null {
             return Origin.Input{ word: word }
         }
@@ -237,7 +237,7 @@ pub fn (m: Memory).origin(g: Graph, p: Payloads, ix: Index, v: ValueId) Origin {
             value = first
             continue
         }
-        let stored: ?ValueId = m.local_store(g, p, ix, value, i, pointer)
+        let stored: ?ValueId = m.local_store(g, p, ix, value, i, pointer, op.displacement())
         if stored == null {
             break
         }
@@ -255,10 +255,11 @@ pub fn (m: Memory).stable_word(
     p: Payloads,
     ix: Index,
     pointer: ValueId,
+    disp: u32,
     bytes: u32,
 ) ?HomeWord {
     var at: ValueId = pointer
-    var offset: u64 = 0
+    var offset: u64 = u64(disp)
     for _ in 0..<8 {
         let k = usize(at.index)
         if k < m.inputs.len() && m.inputs[k] != NONE {
@@ -324,12 +325,13 @@ fn (_: Memory).local_store(
     v: ValueId,
     i: usize,
     pointer: ValueId,
+    disp: u32,
 ) ?ValueId {
     let root: ?u32 = ix.slot_root(pointer)
     if root == null {
         return null
     }
-    let offset: ?u64 = ix.slot_offset(g, pointer)
+    let offset: ?u64 = ix.place_offset(g, pointer, disp)
     if offset == null {
         return null
     }
@@ -361,7 +363,7 @@ fn (_: Memory).local_store(
                         }
                         if (
                             ix.slot_root(op.pointer) == root
-                            && ix.slot_offset(g, op.pointer) == offset
+                            && ix.place_offset(g, op.pointer, op.disp) == offset
                         ) {
                             return op.value
                         }
@@ -386,7 +388,13 @@ fn (m: mut Memory)->collect(g: Graph, ix: Index) {
         let op: Op = row.op
         match op {
             Op.Store => {
-                let w: ?StoreWord = m->store_word(g, ix, op.pointer, g.lane(op.value).bytes())
+                let w: ?StoreWord = m->store_word(
+                    g,
+                    ix,
+                    op.pointer,
+                    op.disp,
+                    g.lane(op.value).bytes(),
+                )
                 if w != null {
                     if m.stores[w.slot].writer[w.word] == NONE {
                         m.stores[w.slot].writer[w.word] = u32(i)
@@ -411,7 +419,13 @@ fn (m: mut Memory)->collect(g: Graph, ix: Index) {
                 if result == null {
                     continue
                 }
-                let w: ?StoreWord = m->store_word(g, ix, op.pointer, g.lane(result).bytes())
+                let w: ?StoreWord = m->store_word(
+                    g,
+                    ix,
+                    op.pointer,
+                    op.disp,
+                    g.lane(result).bytes(),
+                )
                 if w == null {
                     continue
                 }
@@ -461,12 +475,18 @@ fn (g: Graph).store_dominates(ix: Index, writer: u32, at: Def, load: u32) bool {
     return false
 }
 
-fn (m: mut Memory)->store_word(g: Graph, ix: Index, pointer: ValueId, bytes: u32) ?StoreWord {
+fn (m: mut Memory)->store_word(
+    g: Graph,
+    ix: Index,
+    pointer: ValueId,
+    disp: u32,
+    bytes: u32,
+) ?StoreWord {
     let id: ?u32 = ix.slot_root(pointer)
     if id == null || !m.stores[usize(id)].valid {
         return null
     }
-    let offset: u64 = ix.slot_offset(g, pointer) ?? u64.MAX
+    let offset: u64 = ix.place_offset(g, pointer, disp) ?? u64.MAX
     if bytes == 8 && offset % 8 == 0 && offset < u64(g.slot_rows()[usize(id)].size) {
         return StoreWord{ slot: usize(id), word: usize(offset / 8) }
     }
@@ -503,12 +523,12 @@ struct Read {
     again: bool = false,
 }
 
-fn (g: Graph).word_at(ix: Index, pointer: ValueId) ?Place {
+fn (g: Graph).word_at(ix: Index, pointer: ValueId, disp: u32) ?Place {
     if ix.slot_root(pointer) != null {
         return null
     }
     var at: ValueId = pointer
-    var offset: u64 = 0
+    var offset: u64 = u64(disp)
     for _ in 0..<8 {
         let op: ?Op = ix.op(g, at)
         match op {
@@ -533,7 +553,7 @@ fn (g: Graph).note_read(ix: Index, reads: mut List<Read>, v: ValueId) {
             if g.lane(v).bytes() != 8 {
                 return
             }
-            let word: ?Place = g.word_at(ix, op.pointer)
+            let word: ?Place = g.word_at(ix, op.pointer, op.disp)
             if word == null {
                 return
             }
@@ -630,7 +650,7 @@ fn (m: mut Memory)->repeated_reads(g: Graph, p: Payloads, ix: Index) {
         let backing: Backing = item.backing
         match backing {
             Backing.Descriptor => {
-                let base: ?Place = g.word_at(ix, backing.base)
+                let base: ?Place = g.word_at(ix, backing.base, 0)
                 if base == null {
                     continue
                 }
@@ -681,7 +701,7 @@ fn (m: mut Memory)->repeated_reads(g: Graph, p: Payloads, ix: Index) {
                     if row.result == null || g.lane(row.result).bytes() != 8 {
                         continue
                     }
-                    let at: ?Place = g.word_at(ix, op.pointer)
+                    let at: ?Place = g.word_at(ix, op.pointer, op.disp)
                     if at == null || !contains(tracked[0..<tracked.len()], at) {
                         continue
                     }
@@ -708,6 +728,7 @@ fn (m: mut Memory)->repeated_reads(g: Graph, p: Payloads, ix: Index) {
                             ix,
                             mut words,
                             op.pointer,
+                            op.disp,
                             g.lane(op.value).bytes(),
                             receipt[0..<receipt.len()],
                         )
@@ -740,6 +761,7 @@ fn (m: Memory).store_over(
     ix: Index,
     words: mut List<Word>,
     pointer: ValueId,
+    disp: u32,
     bytes: u32,
     receipt: []u32,
 ) {
@@ -749,8 +771,17 @@ fn (m: Memory).store_over(
     if slot != null && ix.slot_use(slot) != SlotUse.Escaping {
         return
     }
-    let to: ?Place = g.word_at(ix, pointer)
-    let item: ?ItemRuns = m.item_store(g, p, ix, words[0..<words.len()], pointer, bytes, receipt)
+    let to: ?Place = g.word_at(ix, pointer, disp)
+    let item: ?ItemRuns = m.item_store(
+        g,
+        p,
+        ix,
+        words[0..<words.len()],
+        pointer,
+        disp,
+        bytes,
+        receipt,
+    )
     var keep: usize = 0
     for k in 0..<words.len() {
         let w: Word = words[k]
@@ -786,11 +817,12 @@ fn (m: Memory).item_store(
     ix: Index,
     words: []Word,
     pointer: ValueId,
+    disp: u32,
     bytes: u32,
     receipt: []u32,
 ) ?ItemRuns {
     var at: ValueId = pointer
-    var offset: u64 = 0
+    var offset: u64 = u64(disp)
     var found: u32 = NONE
     for _ in 0..<8 {
         if receipt[usize(at.index)] != NONE {
@@ -838,7 +870,7 @@ fn (m: Memory).item_store(
     let backing: Backing = item.backing
     match backing {
         Backing.Descriptor => {
-            let base: ?Place = g.word_at(ix, backing.base)
+            let base: ?Place = g.word_at(ix, backing.base, 0)
             if base == null {
                 return null
             }
@@ -1035,11 +1067,14 @@ fn (ix: Index).counted_uses(g: Graph, inputs: u32, ok: mut List<bool>) {
                 let offset: u32
                 if via == null {
                     pointer = op.pointer
-                    offset = 0
+                    if op.disp != 0 && op.disp != 8 {
+                        continue
+                    }
+                    offset = op.disp
                 } else {
                     match via {
                         Op.PtrAdd => {
-                            if ix.constant(g, via.pair[1]) != 8 {
+                            if op.disp != 0 || ix.constant(g, via.pair[1]) != 8 {
                                 continue
                             }
                             pointer = via.pair[0]
@@ -1056,7 +1091,7 @@ fn (ix: Index).counted_uses(g: Graph, inputs: u32, ok: mut List<bool>) {
                 if row.result != null && g.lane(row.result).bytes() > homes[hi].bytes - offset {
                     ok[hi] = false
                 }
-                if offset != 0 {
+                if offset != 0 && op.disp == 0 {
                     projected[hi] += 1
                 } else {
                     admitted[hi] += 1

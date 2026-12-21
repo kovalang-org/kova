@@ -259,9 +259,9 @@ test "speculation leaves memory, trapping and expensive select arms conditional"
         g->begin(yes)
         let v: ValueId
         match scenario {
-            SelectRefusal.Load => v = g->emit(lane, Op.Load{ pointer: TEST_X })
+            SelectRefusal.Load => v = g->emit(lane, Op.Load{ disp: 0, pointer: TEST_X })
             SelectRefusal.Store => {
-                g->effect(Op.Store{ pointer: TEST_X, value: TEST_Y })
+                g->effect(Op.Store{ disp: 0, pointer: TEST_X, value: TEST_Y })
                 v = TEST_Y
             }
             SelectRefusal.FloatCompare => {
@@ -408,4 +408,48 @@ test "an unrolled checked loop has four copied checks and the original slow iter
 test "an unrolled counter must be unsigned and step by one" {
     testing::expect((try test_unroll(core::WORD, 2)) == null)
     testing::expect((try test_unroll(Lane.Int{ bits: 64, signed: true }, 1)) == null)
+}
+
+test "forwarding through a shared jump does not duplicate its arguments" {
+    var g = Graph.new()
+    var p = Payloads.new()
+    g->start([Lane.Bool, core::WORD, core::WORD, Lane.Ptr])
+    let dest = ValueId{ index: 3 }
+    let yes: BlockId = g->block([])
+    let no: BlockId = g->block([])
+    let common: BlockId = g->block([])
+    let done: BlockId = g->block([core::WORD])
+    g->end(Term.Branch{ cond: TEST_COND, yes: yes, no: no })
+    for k, b in [yes, no] {
+        g->begin(b)
+        let values: [_]ValueId = [TEST_X, TEST_Y]
+        g->write_at(dest, 0, values[k])
+        g->end(Term.Jump{ to: common, args: p->add_values([]) })
+    }
+    g->begin(common)
+    g->end(Term.Jump{ to: done, args: p->add_values([TEST_X]) })
+    g->begin(done)
+    g->end(Term.Ret{ value: ValueId{ index: g.basic(done).params.start } })
+    var ix = Index.new()
+    let sig = core::Signature{ inputs: 4, result: core::WORD }
+    try g.verify_local(p, sig, [], mut ix)
+    var pass = Simplify.new()
+    var out = Graph.new()
+    var counts = Counts{ .. }
+    testing::expect(
+        pass->run(
+            g,
+            mut p,
+            mut ix,
+            sig.inputs,
+            core::SimplifyParts{ .. },
+            false,
+            mut out,
+            mut counts,
+        ),
+    )
+    try out.verify_local(p, sig, [], mut ix)
+    for b in out.block_rows() {
+        testing::expect(b.params.count == 0)
+    }
 }

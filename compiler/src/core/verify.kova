@@ -261,27 +261,27 @@ fn (g: Graph).verify_rows(
                 if out == null {
                     return at
                 }
-                try g.access(ix, at, row.op.pointer, out.bytes())
+                try g.access(ix, at, row.op.pointer, row.op.disp, out.bytes())
             }
             Op.Store => {
                 let value: Lane = try g.use_lane(ix, at, row.op.value)
                 if out != null || value.bytes() > 8 {
                     return at
                 }
-                try g.access(ix, at, row.op.pointer, value.bytes())
+                try g.access(ix, at, row.op.pointer, row.op.disp, value.bytes())
             }
             Op.MemCopy => {
-                if out != null {
+                if out != null || (row.op.snapshot && (row.op.disp != 0 || row.op.from_disp != 0)) {
                     return at
                 }
-                try g.bulk_range(ix, at, row.op.dest, row.op.bytes)
-                try g.bulk_range(ix, at, row.op.source, row.op.bytes)
+                try g.bulk_range(ix, at, row.op.dest, row.op.disp, row.op.bytes)
+                try g.bulk_range(ix, at, row.op.source, row.op.from_disp, row.op.bytes)
             }
             Op.MemFill => {
                 if out != null || try g.use_lane(ix, at, row.op.byte) != STATUS {
                     return at
                 }
-                try g.bulk_range(ix, at, row.op.dest, row.op.bytes)
+                try g.bulk_range(ix, at, row.op.dest, row.op.disp, row.op.bytes)
             }
             Op.SymAddr => try ix->address(site, out, row.op.ordinal, inputs.callbacks, bound)
             Op.ImportAddr => try ix->address(site, out, row.op.ordinal, inputs.import_count, bound)
@@ -778,9 +778,17 @@ fn (g: Graph).guard(
 }
 
 // A pointer to `bytes` bytes: within its item when a receipt certifies it.
-fn (g: Graph).access(ix: Index, at: Fault, pointer: ValueId, bytes: u32) !Fault {
+fn (g: Graph).access(ix: Index, at: Fault, pointer: ValueId, disp: u32, bytes: u32) !Fault {
     if !pointer_lane(try g.use_lane(ix, at, pointer)) {
         return at
+    }
+    // A displaced access used to be through a derived pointer, never
+    // through the exact address certified by an item receipt.
+    if disp != 0 {
+        if disp > u32(i32.MAX) || g.sanitizer != Sanitizer.None {
+            return at
+        }
+        return
     }
     let size: ?u32 = ix.receipts.item_bytes(pointer)
     if size != null && bytes > size {
@@ -790,15 +798,15 @@ fn (g: Graph).access(ix: Index, at: Fault, pointer: ValueId, bytes: u32) !Fault 
 
 // Exact known ranges only: a checked item, or a slot at a constant offset.
 // No provenance through calls, loads or dynamic offsets.
-fn (g: Graph).bulk_range(ix: Index, at: Fault, pointer: ValueId, bytes: u32) !Fault {
-    if !pointer_lane(try g.use_lane(ix, at, pointer)) {
+fn (g: Graph).bulk_range(ix: Index, at: Fault, pointer: ValueId, disp: u32, bytes: u32) !Fault {
+    if !g.bulk_disp(disp, bytes) || !pointer_lane(try g.use_lane(ix, at, pointer)) {
         return at
     }
     if bytes == 0 {
         return
     }
     var current: ValueId = pointer
-    var offset: u64 = 0
+    var offset: u64 = u64(disp)
     let want = u64(bytes)
     for ix.definition(current) != null {
         let size: ?u32 = ix.receipts.item_bytes(current)
