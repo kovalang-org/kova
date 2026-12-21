@@ -488,10 +488,7 @@ def qualify(kova, scratch, kind):
     tools = ROOT / 'tools' / 'soundness'
     kova = pin_compiler(kova, scratch, ('kova-threads',) if kind == 'native' else ())
     if kind == 'native':
-        zig = shutil.which('zig')
-        if zig is None:
-            raise RuntimeError('native probes require zig')
-        subprocess.run([*queued('test'), sys.executable, '-B', ROOT / 'tests/probes/run.py', kova, zig,
+        subprocess.run([*queued('test'), sys.executable, '-B', ROOT / 'tests/probes/run.py', kova,
                         '--tier=full', '--timings=' + str(scratch / 'native-probes.tsv')],
                        env=env, cwd=ROOT, check=True)
     else:

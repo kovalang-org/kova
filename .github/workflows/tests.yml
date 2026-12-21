@@ -22,6 +22,10 @@ on:
       only:
         description: one lane and its prerequisites
         required: false
+      zig_interop:
+        description: External Zig consumer (full; only native-probes, facts-probes, linux-arm64 or macos-arm64)
+        type: boolean
+        default: false
       qualify:
         description: Command comparison (main, compiler-package only)
         type: choice
@@ -109,6 +113,10 @@ jobs:
           - runner: ${{ inputs.tier == 'main' && !inputs.only && 'ubuntu-24.04' || 'none' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
+    outputs:
+      manifest: ${{ steps.interop.outputs.manifest }}
+      source: ${{ steps.interop.outputs.source }}
+      machine: ${{ steps.interop.outputs.machine }}
     steps: &test-steps
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -187,6 +195,7 @@ jobs:
 
       - name: Run
         env:
+          INTEROP: ${{ inputs.zig_interop }}
           KOVA_COMMAND_QUALIFY: ${{ inputs.qualify }}
           EXTRA: ${{ steps.setup.outputs.extra }}
           NO_ZIG: ${{ steps.setup.outputs.no_zig }}
@@ -197,6 +206,10 @@ jobs:
               tar --zstd -xf "$RUNNER_TEMP/$name.tar.zst" -C "$RUNNER_TEMP"
             done
           fi
+          if [[ "$INTEROP" == true ]]; then
+            [[ "$TIER" == full && "$ONLY" =~ ^(native-probes|facts-probes|linux-arm64|macos-arm64)$ ]] || exit 1
+            export KOVA_ZIG_EXPORT="$RUNNER_TEMP/interop"
+          fi
           unset SPLIT GREEN
           if [[ "${KOVA_COMMAND_QUALIFY:-default}" == default ]]; then unset KOVA_COMMAND_QUALIFY; fi
           if [[ "$NO_ZIG" == true ]] && command -v zig; then
@@ -205,6 +218,23 @@ jobs:
           fi
           if [[ "$SHARD" != zig-reference ]]; then export -n SHARD; fi
           python3 tools/test.py "$TIER" ${AT:+--at "$AT"} ${ONLY:+--only "$ONLY"} ${SHARD:+--shard "$SHARD"}
+
+      - name: Identify C-tested libraries
+        id: interop
+        if: inputs.zig_interop
+        run: |
+          echo "machine=${{ matrix.runner }}" >> "$GITHUB_OUTPUT"
+          echo "source=$(git rev-parse --verify --end-of-options "${AT:-HEAD}^{commit}")" >> "$GITHUB_OUTPUT"
+          echo "manifest=$(shasum -a 256 "$RUNNER_TEMP/interop/manifest.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Share C-tested libraries
+        if: inputs.zig_interop
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: interop
+          path: ${{ runner.temp }}/interop
+          if-no-files-found: error
+          overwrite: true
 
       - name: Pack install
         if: github.job == 'prepare'
@@ -269,3 +299,33 @@ jobs:
     env:
       SHARD: ${{ matrix.shard }}
     steps: *test-steps
+
+  zig-interop:
+    # The Darwin archive job upstream of tests is skipped on the macOS arm64 lane.
+    if: ${{ !cancelled() && inputs.zig_interop && needs.tests.result == 'success' }}
+    needs: tests
+    permissions:
+      contents: read
+    runs-on: ${{ needs.tests.outputs.machine }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.tests.outputs.source }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: interop
+          path: ${{ runner.temp }}/interop
+      - name: Install Zig consumer
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then brew install coreutils; fi
+          python3 tools/gate/workflow.py zig "$RUNNER_TEMP/toolchains"
+      - name: Link and execute Zig hosts
+        env:
+          MANIFEST: ${{ needs.tests.outputs.manifest }}
+        run: |
+          timeout=timeout
+          if [[ "$RUNNER_OS" == macOS ]]; then timeout=gtimeout; fi
+          python3 tests/probes/watchdog.py "$timeout" --verbose --kill-after=5 150 \
+            python3 tests/probes/zig_interop.py check "$RUNNER_TEMP/interop" "$MANIFEST"

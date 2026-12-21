@@ -1587,7 +1587,7 @@ def batch(g):
         # 150 s wall limit needs about a CPU (a case's limits suit a third). Holding one, on a 4-CPU runner beside
         # three other commands, 6 of 118 probes ran out of time.
         checks['native-probes'] = partial(
-            g.check, 'native-probes', [sys.executable, ROOT / 'tests/probes/run.py', kova('native-probes'), g.tools['zig'],
+            g.check, 'native-probes', [sys.executable, ROOT / 'tests/probes/run.py', kova('native-probes'),
                                        f'--jobs={CASE_JOBS}', f'--timings={probe_timings}', *flags],
             cwd=ROOT, cpus=CASE_JOBS, env={'KOVA_PROBE_RELEASE': str(kova('native-probes'))}, evidence=(probe_timings,),
             validate=partial(verdicts.probe_receipts, timings=probe_timings, names=probe_names(flags), every=every))

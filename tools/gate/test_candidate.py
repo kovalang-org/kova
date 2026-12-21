@@ -406,6 +406,7 @@ class Candidate(unittest.TestCase):
                     self.assertIn(chunks.PYTHON_RUNNER, argv)
                     self.assertIn('--verify-lowered', argv)
                 if lane == 'native-probes':
+                    self.assertNotIn(Path('zig'), argv)
                     self.assertEqual(kwargs['env']['KOVA_PROBE_RELEASE'], str(binary))
                 if g.config.get('compiler') and batch.group(lane) in CANDIDATE:
                     # Feed the real refusal back through each suite's own verdict logic.

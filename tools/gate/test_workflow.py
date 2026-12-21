@@ -209,7 +209,7 @@ class Setup(unittest.TestCase):
               patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
               patch.object(workflow, 'fetch'), patch.object(workflow, 'install_seed') as install):
             for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity',
-                         'check-docs', 'ownership-fuzz', 'value-fuzz'):
+                         'check-docs', 'ownership-fuzz', 'value-fuzz', 'native-probes'):
                 with self.subTest(only=only), patch.dict('os.environ', ONLY=only):
                     workflow.setup('/tools')
                     install.assert_called_once_with()
@@ -245,13 +245,33 @@ class Setup(unittest.TestCase):
                   patch.object(workflow, 'fetch'), patch.object(workflow, 'install_seed') as install):
                 workflow.setup('/tools')
                 self.assertEqual(install.call_count, 0 if only == 'fragment-cache' else 1)
-                self.assertEqual(zig.called, only in ('', 'fragment-cache', 'core', 'native-probes', 'facts-probes'))
+                self.assertEqual(zig.called, only in ('', 'fragment-cache', 'core'))
                 if not zig.called:
                     output.assert_any_call('GITHUB_OUTPUT', 'no_zig=true')
         text = (WORKFLOWS / 'tests.yml').read_text()
         groups = json.dumps(sorted(batch.FULL_NATIVE), separators=(',', ':'))
         self.assertIn(f"inputs.tier == 'full' && (!inputs.only || contains(fromJSON('{groups}'), inputs.only))", text)
         self.assertIn("github.job != 'prepare' && needs.darwin.result == 'success'", text)
+
+    def test_external_zig_job_only_receives_explicit_single_lane_exports(self):
+        workflow_text = (WORKFLOWS / 'tests.yml').read_text()
+        producer, consumer = workflow_text.split('\n  zig-interop:\n')
+        self.assertIn("if: ${{ !cancelled() && inputs.zig_interop && needs.tests.result == 'success' }}", consumer)
+        self.assertIn('needs: tests', consumer)
+        self.assertIn('MANIFEST: ${{ needs.tests.outputs.manifest }}', consumer)
+        self.assertIn('ref: ${{ needs.tests.outputs.source }}', consumer)
+        self.assertIn('runs-on: ${{ needs.tests.outputs.machine }}', consumer)
+        start = producer.index('if [[ "$INTEROP"')
+        script = producer[start:producer.index('unset SPLIT', start)] + 'echo "${KOVA_ZIG_EXPORT:-none}"'
+        for lane in ('native-probes', 'facts-probes', 'linux-arm64', 'macos-arm64', '', 'cases'):
+            for enabled in ('false', 'true'):
+                env = dict(INTEROP=enabled, TIER='full', ONLY=lane, RUNNER_TEMP='/output')
+                ran = subprocess.run(['bash', '-ec', script], env=env, text=True, capture_output=True)
+                if enabled == 'true' and lane in ('', 'cases'):
+                    self.assertNotEqual(ran.returncode, 0)
+                else:
+                    self.assertEqual(ran.returncode, 0, ran.stderr)
+                    self.assertEqual(ran.stdout.strip(), '/output/interop' if enabled == 'true' else 'none')
 
     def test_native_tls_still_installs_go(self):
         with (patch.dict('os.environ', TIER='full', ONLY='tls-suites', SHARD='', GREEN='', USER='runner'),

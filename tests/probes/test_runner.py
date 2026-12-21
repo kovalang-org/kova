@@ -403,6 +403,7 @@ class InventoryTests(unittest.TestCase):
             probes = run.discover(Path(__file__).resolve().parent, prefix, tier=tier)
             return run.required_tools(probes, run.platform_skips(probes))
 
+        self.assertNotIn('zig', tools(None))
         with patch.object(sys, 'platform', 'linux'):
             self.assertEqual(tools('epoll-lookup-dev-threaded'), {'kova-threads'})
             self.assertEqual(tools('epoll-lookup-races-threaded'), set())

@@ -937,6 +937,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if dev and no_darwin and cross_probes:
         notes.append(f'not run: probes {", ".join(sorted(cross_probes))}: {no_darwin}')
         probes = sorted(set(probes) - cross_probes)
+    if 'c-library-linkers' in probes:
+        notes.append('not run: external Zig interoperability requires a separate zig_interop dispatch')
     probe_tools = set()
     if dev and probes:
         runner = load_probe_runner()

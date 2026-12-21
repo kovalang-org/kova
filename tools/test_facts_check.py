@@ -13,6 +13,21 @@ from unittest.mock import patch
 import facts_check as facts
 
 
+class NativeCensus(unittest.TestCase):
+    def test_native_uses_the_pinned_pair_without_zig(self):
+        work = Path(self.enterContext(TemporaryDirectory()))
+        for name in ('kova', 'kova-threads'):
+            (work / name).touch()
+        with (patch.object(facts.shutil, 'which', side_effect=AssertionError),
+              patch.object(facts.subprocess, 'run') as run, patch.object(facts, 'summarize') as summarize):
+            facts.qualify(work / 'kova', work, 'native')
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[-4:], [facts.ROOT / 'tests/probes/run.py', work / 'compiler/kova',
+                                     '--tier=full', '--timings=' + str(work / 'native-probes.tsv')])
+        self.assertTrue((work / 'compiler/kova-threads').samefile(work / 'kova-threads'))
+        summarize.assert_called_once_with(work / 'reports', 'native', specialized=True)
+
+
 class BenchmarkCensus(unittest.TestCase):
     def test_every_release_build_needs_its_own_concrete_bodies(self):
         scratch = Path(self.enterContext(TemporaryDirectory())).resolve()

@@ -384,6 +384,7 @@ def main():
         print('slowest probes (wall / CPU):')
         for p in slowest:
             print(f'  {results[p].wall:7.2f} / {results[p].cpu:7.2f} s  {p.name}')
+    print('skip external Zig interoperability: not run by native probes')
     counts = Counter(r.verdict for r in results.values())
     print(f"\nnative-probes: {counts['passed']} passed, {counts['failed']} failed, {counts['skipped']} skipped")
     return (128 + stop) if stop else int(counts['failed'] != 0)

@@ -687,7 +687,7 @@ class Receipts(unittest.TestCase):
         (probe,) = [call for call in checks.call_args_list if call.args[0] == 'native-probes']
         timings = g.artifacts / 'native-probes/probes.tsv'
         self.assertEqual(probe.args[1], [sys.executable, ROOT / 'tests/probes/run.py',
-                                        kova, g.tools['zig'], '--jobs=3', f'--timings={timings}'])
+                                        kova, '--jobs=3', f'--timings={timings}'])
         self.assertEqual(probe.kwargs['env'], {'KOVA_PROBE_RELEASE': str(kova)})
         self.assertEqual(probe.kwargs['evidence'], (timings,))
         green = 'Build Summary: 1/1 steps succeeded'

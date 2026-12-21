@@ -1060,9 +1060,10 @@ class Fast(unittest.TestCase):
             self.assertEqual(hosts['probes'].argv[-3:], ['<scratch>/bootstrap/dev/bin/kova',
                                                        '--filter=cpu-parallelism,hosted-cleanup', '--tier=full'])
             self.assertNotIn('zig', [call.args[0] for call in which.call_args_list])
-            consumer = plan('c-library-linkers', 'cpu-parallelism')
+            consumer, notes = steps(Diff(('tests/probes/c-library-linkers/probe.sh',)), only='probes', development=True)
+            self.assertTrue(any(note.startswith('not run: external Zig interoperability') for note in notes))
             self.assertNotIn('build', consumer)
-            self.assertIn('/bin/zig', consumer['probes'].argv)
+            self.assertNotIn('/bin/zig', consumer['probes'].argv)
             both = plan('static-heap')  # Also matches static-heap-kept.
             self.assertNotIn('/bin/zig', both['probes'].argv)
             self.assertNotIn('build', both)

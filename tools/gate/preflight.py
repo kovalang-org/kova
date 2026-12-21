@@ -57,9 +57,7 @@ def native_only(config):
 
 
 def needs_zig(config):
-    # The library linker probe still compiles a Zig consumer, not a compiler.
-    return shard_needs_zig(config.get('shard')) and (
-        not native_only(config) or config.get('only') in ('native-probes', 'facts-probes'))
+    return shard_needs_zig(config.get('shard')) and not native_only(config)
 
 
 def required_tools(config, env):
