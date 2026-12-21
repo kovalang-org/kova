@@ -75,21 +75,6 @@ pub fn run_observed(argv: []String, options: RunOptions, io: std::Io) ObservedRu
 // A seccomp filter survives detach. Use it only for the system GCC tree,
 // whose driver waits for its helpers. Wrappers may start long-lived servers.
 fn filter_driver(exe: String, argv: []String, env: []String, io: std::Io) bool {
-    // The driver can locate sibling tools relative to its invoked name.
-    if exe != "/usr/bin/cc" && exe != "/usr/bin/gcc" && exe != "/bin/cc" && exe != "/bin/gcc" {
-        return false
-    }
-    // GCC searches PATH again after the launcher changes directory. Empty
-    // entries can mean the current directory, unlike find_program's search.
-    let search: ?String = tool_env_value(env, "PATH")
-    if search == null {
-        return false
-    }
-    for dir in search.split(":") {
-        if !dir.starts_with("/") {
-            return false
-        }
-    }
     for word in argv {
         if word.starts_with("-fuse-ld=") || word.starts_with("@") || word.starts_with("-fplugin") {
             return false
@@ -104,6 +89,26 @@ fn filter_driver(exe: String, argv: []String, env: []String, io: std::Io) bool {
             return false
         }
     }
+    return system_tools(exe, env, io) != null
+}
+
+// Both filtered tracing and replay require the same known driver tree.
+pub fn system_tools(exe: String, env: []String, io: std::Io) ?List<String> {
+    // The driver can locate sibling tools relative to its invoked name.
+    if exe != "/usr/bin/cc" && exe != "/usr/bin/gcc" && exe != "/bin/cc" && exe != "/bin/gcc" {
+        return null
+    }
+    // GCC searches PATH again after the launcher changes directory. Empty
+    // entries can mean the current directory, unlike find_program's search.
+    let search: ?String = tool_env_value(env, "PATH")
+    if search == null {
+        return null
+    }
+    for dir in search.split(":") {
+        if !dir.starts_with("/") {
+            return null
+        }
+    }
     for entry in env {
         if (
             entry.starts_with("GCC_")
@@ -111,18 +116,22 @@ fn filter_driver(exe: String, argv: []String, env: []String, io: std::Io) bool {
             || entry.starts_with("COLLECT_")
             || entry.starts_with("COMPILER_PATH=")
         ) {
-            return false
+            return null
         }
     }
     let assembler: ?String = find_program(env, "as", io)
     let linker: ?String = find_program(env, "ld", io)
-    return (
-        assembler != null
-        && linker != null
-        && system_tool(exe, ["/usr/bin/gcc"], io)
-        && system_tool(assembler, ["/usr/bin/as"], io)
-        && system_tool(linker, ["/usr/bin/ld.bfd", "/usr/bin/lld"], io)
-    )
+    if (
+        assembler == null
+        || linker == null
+        || !executable(exe)
+        || !system_tool(exe, ["/usr/bin/gcc"], io)
+        || !system_tool(assembler, ["/usr/bin/as"], io)
+        || !system_tool(linker, ["/usr/bin/ld.bfd", "/usr/bin/lld"], io)
+    ) {
+        return null
+    }
+    return List<String>.from([exe.clone(), own assembler, own linker])
 }
 
 // A system name can point at a wrapper or be a script itself. Helper

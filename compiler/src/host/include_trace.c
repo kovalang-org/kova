@@ -11,6 +11,8 @@
 #include <linux/seccomp.h>
 #include <pthread.h>
 #include <signal.h>
+#include <semaphore.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,6 +67,8 @@ struct pending {
 };
 struct trace {
     pthread_t thread;
+    sem_t ready;
+    atomic_bool armed;
     pid_t root;
     bool filter_driver, filtered, complete;
     size_t count, room, bytes;
@@ -166,12 +170,7 @@ static const int no_lookup[] = {
 };
 #define SKIP_COUNT (sizeof no_lookup / sizeof no_lookup[0])
 
-// Only the seized fork of this process is allowed to install RET_TRACE. Without
-// a tracer (e.g. when the compiler itself is traced) it would return ENOSYS.
-static volatile long enable_filter;
-
-void kova_host_trace_filter(void) {
-    if (!enable_filter) return;
+static void install_filter(void) {
     struct sock_filter code[SKIP_COUNT + 5] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, TRACE_ARCH, 0, SKIP_COUNT + 1),
@@ -185,6 +184,18 @@ void kova_host_trace_filter(void) {
     struct sock_fprog prog = {sizeof code / sizeof code[0], code};
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0)
         prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0);
+}
+
+// The launching thread sleeps in clone until exec or exit. Its observer
+// must therefore already be running when the child stops before exec.
+int32_t kova_host_trace_stop(void *trace) {
+    struct trace *t = trace;
+    t->root = getpid();
+    sem_post(&t->ready);
+    if (kill(t->root, SIGSTOP) != 0) return errno;
+    // RET_TRACE without a tracer would make the tool's lookups fail.
+    if (atomic_load(&t->armed)) install_filter();
+    return 0;
 }
 
 static bool read_path(pid_t pid, uint64_t addr, int fd, char *path, int64_t *fixed) {
@@ -323,8 +334,10 @@ static void forget_task(struct trace *t, pid_t pid) {
 
 static void *observe(void *opaque) {
     struct trace *t = opaque;
-    siginfo_t stop;
     int rc;
+    do rc = sem_wait(&t->ready); while (rc != 0 && errno == EINTR);
+    if (rc != 0 || !t->root) return NULL;
+    siginfo_t stop;
     do rc = waitid(P_PID, (id_t)t->root, &stop, WSTOPPED | WEXITED | WNOWAIT);
     while (rc != 0 && errno == EINTR);
     if (rc != 0 || stop.si_code != CLD_STOPPED) return NULL;
@@ -335,6 +348,7 @@ static void *observe(void *opaque) {
         kill(t->root, SIGCONT);
         return NULL;
     }
+    atomic_store(&t->armed, t->filter_driver);
     kill(t->root, SIGCONT);
     bool valid = true, execed = false, detaching = false;
     slot(t, t->root, true);
@@ -359,10 +373,6 @@ static void *observe(void *opaque) {
         bool forked = event == PTRACE_EVENT_FORK || event == PTRACE_EVENT_VFORK || event == PTRACE_EVENT_CLONE;
         unsigned long related;
         bool lost = false;
-        // The forked launcher has the same address space layout until exec. Failure to
-        // arm it, or to install the filter, leaves full syscall stepping in use.
-        if (t->filter_driver && pid == t->root && !execed && event == PTRACE_EVENT_STOP)
-            ptrace(PTRACE_POKEDATA, pid, &enable_filter, 1L);
         bool seccomp = event == PTRACE_EVENT_SECCOMP;
         // Only switch on proof that the launcher installed the filter: its
         // own execve hits the filter before the driver's first instruction.
@@ -439,7 +449,13 @@ void *kova_host_trace_start(int32_t pid, bool filter_driver) {
     // An inherited sandbox can return ERRNO before TRACE, hiding failed
     // probes. Keep stepping in that case, including under the core limit filter.
     t->filter_driver = filter_driver && prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == 0;
+    atomic_init(&t->armed, false);
+    if (sem_init(&t->ready, 0, pid != 0) != 0) {
+        free(t);
+        return NULL;
+    }
     if (pthread_create(&t->thread, NULL, observe, t) != 0) {
+        sem_destroy(&t->ready);
         free(t);
         return NULL;
     }
@@ -448,7 +464,10 @@ void *kova_host_trace_start(int32_t pid, bool filter_driver) {
 
 size_t kova_host_trace_join(void *trace) {
     struct trace *t = trace;
+    // Also release the observer if the launch failed before the stop.
+    sem_post(&t->ready);
     pthread_join(t->thread, NULL);
+    sem_destroy(&t->ready);
     return t->complete ? t->count : 0;
 }
 
@@ -471,7 +490,7 @@ void kova_host_trace_free(void *trace) {
     free(t);
 }
 #else
-void kova_host_trace_filter(void) {}
+int32_t kova_host_trace_stop(void *trace) { (void)trace; return -1; }
 bool kova_host_trace_supported(void) { return false; }
 void *kova_host_trace_start(int32_t pid, bool filter_driver) { (void)pid; (void)filter_driver; return 0; }
 size_t kova_host_trace_join(void *trace) { (void)trace; return 0; }

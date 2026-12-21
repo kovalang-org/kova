@@ -1,0 +1,205 @@
+//! A program can outlive its C objects. Keep their actual lookup closures,
+//! not references to mutable discovery records or a union of depfiles.
+import std
+import std::crypto
+import std::fs
+import std::path
+import kova_selfhost::c_table
+import kova_selfhost::host
+import kova_selfhost::store
+
+pub struct Evidence {
+    pub enabled: bool = false,
+    pub profile: ?store::Key = null,
+    pub bytes: List<u8> = List<u8>.new(),
+}
+
+fn (e: mut Evidence)->record(root: String, names: []u8, rows: []c_table::Observation) {
+    if !e.enabled {
+        return
+    }
+    if rows.len() == 0 || rows.len() > MAX_INPUTS || root.len() > host::TRACE_PATH_ROOM {
+        e.enabled = false
+        return
+    }
+    e.bytes->append(u32.to_little_endian(u32(root.len())))
+    e.bytes->append(root)
+    write_observations(mut e.bytes, names, rows)
+    if e.bytes.len() > store::MAX_PAYLOAD {
+        e.enabled = false
+    }
+}
+
+// Side jobs include c.h through a private symlink. Rebase its lookups
+// on the real header directory; no other private files survive the job.
+fn (e: mut Evidence)->object(
+    root: String,
+    source: SourceJob,
+    names: []u8,
+    observations: []c_table::Observation,
+    io: std::Io,
+) {
+    if !source.generated {
+        if source.shown != null {
+            e.enabled = false
+            return
+        }
+        e->record(root, names, observations)
+        return
+    }
+    let alias = "${source.path}.include"
+    let dir: ?String!std::IoError = fs::readlink("${root}/${alias}", io)
+    if dir.error != null || dir == null {
+        e.enabled = false
+        return
+    }
+    var rows = List<c_table::Observation>.new()
+    for row in observations {
+        var item: c_table::Observation = row
+        if item.path.local {
+            let name = String.over(path_name(names, item.path))
+            let tail: ?[]u8 = local_name(alias, name)
+            if tail == null {
+                // The compiler also probes the private primary's .gch.
+                if item.source == null && name == "${source.path}.gch" {
+                    continue
+                }
+                e.enabled = false
+                return
+            }
+            item.path.name.start += u32(alias.len() + 1)
+            item.path.name.len = u32(tail.len())
+        }
+        rows->push(item)
+    }
+    e->record(dir, names, rows)
+}
+
+pub fn (e: mut Evidence)->header(file: String, table: c_table::Table) {
+    let receipt: ?c_table::Receipt = table.receipt()
+    if (
+        receipt == null
+        || receipt.trace == null
+        || crypto::sha256(table.profile_bytes()) != e.profile
+    ) {
+        e.enabled = false
+        return
+    }
+    e->record(path::dirname(file), table.wire_bytes(), receipt.trace.observations)
+}
+
+pub fn header_profile(io: std::Io) ?store::Key {
+    let reader = Reader{
+        build: [32]u8.filled(0),
+        inputs: Inputs.from_process(io),
+        macos_sdk: MacosSdk.new(),
+        ..
+    }
+    let t: c_table::Target = host_target()
+    let dirs: List<String> = system_includes(t, t, reader.inputs, reader.macos_sdk, io)
+    let table: c_table::Table!c_table::ReadError = (
+        reader
+        .request(t, "/c.h", null, [], own dirs, false)
+        .profile()
+    )
+    if table.error != null || table.receipt() == null {
+        return null
+    }
+    return crypto::sha256(table.profile_bytes())
+}
+
+pub fn valid_evidence(bytes: []u8) bool {
+    var c = Cursor{ .. }
+    for c.at < bytes.len() {
+        let len = usize(c->dword(bytes))
+        let root: []u8 = c->take(bytes, len)
+        var rows: ?List<c_table::Observation> = c->observations(bytes)
+        if (
+            c.bad
+            || rows == null
+            || rows.len() == 0
+            || validate_object(root, bytes, mut rows, false) == ObjectCheck.Stale
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (e: mut Evidence)->observe(
+    trace: host::IncludeTrace,
+    root: String,
+    primary: ?String,
+    scratch: []String,
+) {
+    if !e.enabled {
+        return
+    }
+    let closure: ?ObjectClosure = object_closure(trace, root, primary, [], scratch)
+    if closure == null {
+        e.enabled = false
+        return
+    }
+    e->record(root, closure.names, closure.observations)
+}
+
+// Resolve the driver again on lookup. The observer starts at its exec,
+// not at the PATH search in the parent.
+pub fn link_tools(entries: []String, io: std::Io) ?List<String> {
+    if !cacheable_environment(entries) {
+        return null
+    }
+    let words: List<String>!std::IoError = host::c_command(entries, false, false, false, io)
+    if words.error != null || words.len() != 1 {
+        return null
+    }
+    let exe: ?String = host::find_program(entries, words[0], io)
+    if exe == null {
+        return null
+    }
+    return host::system_tools(exe, entries, io)
+}
+
+fn (e: mut Evidence)->preprocess(
+    argv: []String,
+    options: host::RunOptions,
+    root: String,
+    primary: ?String,
+    io: std::Io,
+) host::RunResult!host::RunError {
+    if !e.enabled {
+        return try host::run_tool(argv, options, io)
+    }
+    let run: host::ObservedRun!host::RunError = host::run_observed(argv, options, io)
+    if run.error != null {
+        e.enabled = false
+        return run.error
+    }
+    e->observe(run.trace, root, primary, [])
+    return run.result
+}
+
+fn (e: mut Evidence)->link(
+    argv: []String,
+    env: List<String>,
+    scratch: String,
+    io: std::Io,
+) host::RunResult!host::RunError {
+    if !e.enabled {
+        return try host::run_tool(argv, host::RunOptions{ env: env, .. }, io)
+    }
+    var entries = List<String>.new()
+    for item in env {
+        if !item.starts_with("TMPDIR=") {
+            entries->push(item.clone())
+        }
+    }
+    entries->push("TMPDIR=${scratch}")
+    let run: host::ObservedRun = try host::run_observed(
+        argv,
+        host::RunOptions{ env: entries, .. },
+        io,
+    )
+    e->observe(run.trace, scratch, null, [scratch.clone()])
+    return run.result
+}

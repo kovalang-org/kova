@@ -13,7 +13,57 @@ PROBE = r'''
 #include "include_trace.c"
 #include <assert.h>
 
+// Exercise death while memory is still shared, not just after exec.
+int __real_execve(const char *, char *const [], char *const []);
+int __wrap_execve(const char *path, char *const argv[], char *const envp[]) {
+    if (!strcmp(path, "./before-exec")) {
+        // glibc installs a private set-ID handler when threads start.
+        // Its sigaction wrapper cannot query or clear that disposition.
+        unsigned long action[4];
+        if (syscall(SYS_rt_sigaction, 33, NULL, action, 8) || action[0] > 1) _exit(97);
+        kill(getpid(), SIGUSR1);
+        _exit(99);
+    }
+    return __real_execve(path, argv, envp);
+}
+
+static void caught(int sig) { _exit(98); }
+
+static void *launches(void *arg) {
+    const char *tools[] = {"./missing", "./before-exec", "./probe", "/bin/true"};
+    for (int i = 0; i < 8; i++) {
+        const char *tool = tools[i % 4];
+        int32_t pid, error, streams[] = {-3, -3, -3};
+        struct trace *t = kova_host_trace_start(0, i >= 4);
+        assert(t);
+        assert(!kova_host_spawn((const uint8_t *)tool, strlen(tool) + 1, 1, NULL, 0, -1, NULL, 0,
+                                streams, 3, NULL, 0, true, NULL, 0, t, &pid, &error));
+        size_t count = kova_host_trace_join(t);
+        int status;
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(error == (i % 4 == 0 ? ENOENT : 0));
+        switch (i % 4) {
+            case 0: assert(!count && WIFEXITED(status) && WEXITSTATUS(status) == 127); break;
+            case 1: assert(!count && WIFSIGNALED(status) && WTERMSIG(status) == SIGUSR1); break;
+            case 2: assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL); break;
+            case 3: assert(count && status == 0); break;
+        }
+        kova_host_trace_free(t);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 1) kill(getpid(), SIGKILL);
+    if (!strcmp(argv[1], "parallel")) {
+        signal(SIGUSR1, caught);
+        pthread_t threads[8];
+        for (int i = 0; i < 8; i++) assert(!pthread_create(&threads[i], NULL, launches, NULL));
+        for (int i = 0; i < 8; i++) assert(!pthread_join(threads[i], NULL));
+        assert(signal(SIGUSR1, SIG_DFL) == caught);
+        assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+        return 0;
+    }
     if (!strcmp(argv[1], "survive")) {
         pid_t parent = getpid();
         pid_t child = fork();
@@ -36,10 +86,11 @@ int main(int argc, char **argv) {
         memcpy(words + len, argv[i], n);
         len += n;
     }
+    struct trace *t = kova_host_trace_start(0, mode != 0);
+    assert(t);
     assert(kova_host_spawn(words, len, argc - 2, NULL, 0, -1, NULL, 0,
-                           NULL, 0, NULL, 0, false, NULL, 0, true, &pid, &report) == 0);
-    struct trace *t = kova_host_trace_start(pid, mode != 0);
-    assert(t && kova_host_exec_error(report) == 0);
+                           NULL, 0, NULL, 0, false, NULL, 0, t, &pid, &report) == 0);
+    assert(report == 0);
     size_t count = kova_host_trace_join(t);
     int status;
     assert(waitpid(pid, &status, 0) == pid && status == 0);
@@ -64,9 +115,10 @@ class IncludeTrace(unittest.TestCase):
             self.skipTest('inherited sandbox requires full stepping')
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'TMPDIR': str(root)}
-        subprocess.run(['gcc', '-pthread', '-ffunction-sections', '-Wl,--gc-sections', '-I', HOST,
+        subprocess.run(['gcc', '-pthread', '-Wl,--wrap=execve', '-ffunction-sections', '-Wl,--gc-sections', '-I', HOST,
                         '-x', 'c', '-', HOST / 'host.c', '-o', 'probe'],
                        cwd=root, env=env, input=PROBE, text=True, check=True)
+        subprocess.run(['./probe', 'parallel'], cwd=root, env=env, check=True, timeout=30)
         (root / 'unit.c').write_text('#if __has_include("missing.h")\n#error unexpected\n#endif\nint x;\n')
         (root / 'libchoice.a').write_bytes(b'!<arch>\n')
 

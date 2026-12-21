@@ -54,6 +54,18 @@ fn build_command(
         && bootstrap_runtime_digest(io) != null
     )
     opts.configure_audit(mut hashes, io)
+    if (
+        command == "build"
+        && hashes.audit.summaries
+        && !opts.release
+        && !opts.llvm
+        && !started.force_threaded
+        && !opts.fresh
+        && !hashes.only
+        && !hashes.audit.verifying
+    ) {
+        opts.invocation = program_invocation(args, io)
+    }
     let input: String = opts.path.clone() ?? "."
     var pins = package::Pins.new()
     let result: u8!std::IoError = build_selected(
@@ -163,6 +175,9 @@ struct ProgramProduct {
 }
 
 struct ProgramCheck {
+    invocation: ?[32]u8 = null,
+    candidate: ?ProgramReceipt = null,
+    reused: ?ReusedProgram = null,
     product: ?ProgramProduct = null,
     empty: bool = false,
     reported_deps: bool = false,
@@ -224,7 +239,7 @@ fn run_programs(
     }
     var assets = CommandStd{ .. }
     var indexes = link::RuntimeIndexes.new()
-    var root = ProgramCheck{ .. }
+    var root = ProgramCheck{ invocation: opts.invocation, .. }
     if !group {
         let status: u8 = try root->check_program(
             mut assets,
@@ -245,6 +260,11 @@ fn run_programs(
         assets.prefix = null
     }
     try announce_package(resolved.root, io)
+    if root.reused != null {
+        stderr::print(root.reused.warnings, io)
+        try stdout::print("${root.reused.path}\n", io)
+        return 0
+    }
     let primary: ?ProgramProduct = root.product
     if primary == null && (!build || extra.len() == 0) {
         if resolved.stem != null {
@@ -284,6 +304,8 @@ fn run_programs(
         return 1
     }
     var receipt = BackendReceipt{ .. }
+    mem::swap(mut receipt.program, mut root.candidate)
+    receipt.evidence.enabled = receipt.program != null
     let graphs: ?String = hashes.graphs
     if graphs != null {
         receipt.graphs = GraphOutput.begin(graphs, io)
@@ -466,6 +488,13 @@ fn (outputs: mut BuildOutputs)->stage_programs(
     if hashes.only {
         return 0
     }
+    // Hash our private image, never another publisher's replacement.
+    let saved: ?ProgramDigest
+    if receipt.program != null && receipt.evidence.enabled {
+        saved = program_digest(outputs.staged(0))
+    } else {
+        saved = null
+    }
     var report = ""
     let published: !host::FileFailure = outputs->publish(mut report, stop, io)
     stderr::print(report, io)
@@ -477,6 +506,9 @@ fn (outputs: mut BuildOutputs)->stage_programs(
         return 1
     }
     try stdout::print(outputs.paths(), io)
+    if saved != null && receipt.program != null {
+        receipt.program->save(saved, receipt.evidence, io)
+    }
     return 0
 }
 
@@ -508,6 +540,37 @@ fn (out: mut ProgramCheck)->check_program(
         TargetSelection.Selected => chosen = own selected.target
     }
     out.name = chosen.name.clone()
+    var head: ?[32]u8 = null
+    if (
+        out.invocation != null
+        && !allow_empty
+        && chosen.catalog_error == null
+        && chosen.reports.items.len() == 0
+        && chosen.layout.clean()
+        && (
+            resolved.programs == package::Programs.All
+            || resolved.programs == package::Programs.None
+            || resolved.programs.focused()
+        )
+    ) {
+        let key: ?[32]u8!std::IoError = program_head(out.invocation, resolved, chosen, io)
+        if key.error == null && key != null {
+            head = key
+            var probe = package::Pins.new()
+            let reused: ?ReusedProgram!std::IoError = reuse_program(
+                key,
+                resolved.dir,
+                chosen,
+                mut probe,
+                io,
+            )
+            (own probe).finish(io)
+            if reused.error == null && reused != null {
+                out.reused = own reused
+                return 0
+            }
+        }
+    }
     let flags: ManifestFlags = chosen.manifest_flags()
     var local: package::Local = own chosen.local
     var selection: diag::DiagnosticList = own chosen.reports
@@ -553,6 +616,7 @@ fn (out: mut ProgramCheck)->check_program(
         return try diagnosed_target(no_files(chosen.dir, mut selection), false, io)
     }
     var trial = CheckInput{
+        observe_headers: head != null,
         record_graphs: hashes.graphs != null,
         audit: hashes.audit,
         fresh: opts.fresh,
@@ -579,6 +643,9 @@ fn (out: mut ProgramCheck)->check_program(
     let file: ?String = env::get("KOVA_SELFHOST_INVENTORY", io)
     var inv = checker::CheckInventory{ enabled: file != null, .. }
     let attempt: CheckAttempt = trial.run_with_library(mut assets, own prepared, mut inv, io)
+    if assets.prefix == null {
+        head = null
+    }
     match attempt {
         CheckAttempt.ReadFailed => return attempt.cause
         CheckAttempt.Refused => {
@@ -593,6 +660,17 @@ fn (out: mut ProgramCheck)->check_program(
             let dependencies: bool = trial.local.found.len() != 0
             trial.prior_lanes = attempt.lanes
             out.lanes = attempt.lanes
+            if head != null && attempt.has_main && attempt.rewrites.len() == 0 && overrides == "" {
+                let record: ?ProgramReceipt!std::IoError = ProgramReceipt.capture(
+                    head,
+                    trial,
+                    attempt.snapshot.sources,
+                    io,
+                )
+                if record.error == null {
+                    out.candidate = own record
+                }
+            }
             let shown: TestCheck = (own trial).test_check(
                 mut assets,
                 attempt.observed,
@@ -1061,6 +1139,21 @@ fn (p: ProgramProduct).build_image(
     if !eligibility.write_io_note(m, p.origins.packages, mut warnings) {
         return unported("zig:driver/c_build.zig:writeIoNote", io)
     }
+    if receipt.program != null {
+        receipt.program.warnings = warnings.clone()
+        if system {
+            receipt.evidence.profile = c_build::header_profile(io)
+            receipt.program.tools = foreign_key(receipt.evidence.profile, io)
+            if receipt.program.tools == null {
+                receipt.evidence.enabled = false
+            }
+            for h in m.header_rows() {
+                if !h.in_std {
+                    receipt.evidence->header(String.over(m.text(h.path)), p.tables[usize(h.table)])
+                }
+            }
+        }
+    }
     if system {
         let product: SanitizedProduct
         if sanitized {
@@ -1094,6 +1187,7 @@ fn (p: ProgramProduct).build_image(
                 bin,
                 outputs,
                 index,
+                mut receipt.evidence,
                 io,
             )
             if linked == null {

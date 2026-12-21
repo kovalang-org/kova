@@ -26,6 +26,8 @@
 
 #ifdef __linux__
 #include <linux/filter.h>
+#include <sched.h>
+#include <sys/mman.h>
 #include <linux/magic.h>
 #include <sys/vfs.h>
 #include <linux/seccomp.h>
@@ -779,109 +781,110 @@ void kova_host_restore_open_files(void) {
 #ifdef __linux__
 static int inherit_fd(int from, int to) {
     if (from != to) return dup2(from, to) < 0 ? errno : 0;
-    int flags = fcntl(from, F_GETFD);
-    if (flags < 0 || fcntl(from, F_SETFD, flags & ~FD_CLOEXEC) < 0) return errno;
+    int flags = syscall(SYS_fcntl, from, F_GETFD);
+    if (flags < 0 || syscall(SYS_fcntl, from, F_SETFD, flags & ~FD_CLOEXEC) < 0) return errno;
     return 0;
 }
 
-// A forked launcher uses only async-signal-safe calls. It never runs a shell or changes
-// the prepared argv/envp. The error pipe disappears on exec, unlike its standard streams.
-static int launch_stopped(const char *exe, char **argv, char **envp, const char *cwd, const int32_t *stdio,
-                          size_t stdio_len, const int32_t *keep, size_t keep_len, bool group,
-                          int32_t *pid, int32_t *exec_read) {
-    if (strchr(exe, '/') == NULL) return EINVAL;
-    int32_t report[2];
-    int err = kova_host_pipe(report, 2);
-    if (err != 0) return err;
-    if (report[1] < 3) {
-        int fd = fcntl(report[1], F_DUPFD_CLOEXEC, 3);
-        err = fd < 0 ? errno : 0;
-        close(report[1]);
-        if (err != 0) {
-            close(report[0]);
-            return err;
-        }
-        report[1] = fd;
-    }
-    sigset_t blocked, previous;
-    sigfillset(&blocked);
-    err = pthread_sigmask(SIG_BLOCK, &blocked, &previous);
-    if (err != 0) {
-        close(report[0]);
-        close(report[1]);
-        return err;
-    }
-    pid_t child = fork();
-    if (child != 0) {
-        err = child < 0 ? errno : 0;
-        pthread_sigmask(SIG_SETMASK, &previous, NULL);
-        close(report[1]);
-        if (err != 0) close(report[0]);
-        else {
-            *pid = child;
-            *exec_read = report[0];
-        }
-        return err;
-    }
+struct launcher {
+    const char *exe, *cwd;
+    char **argv, **envp;
+    const int32_t *stdio, *keep;
+    size_t stdio_len, keep_len;
+    bool group;
+    void *trace;
+    int error;
+};
 
-    close(report[0]);
-    // Match exec's disposition rules before signals can reach the stopped launcher.
-    struct sigaction action = {0}, old;
-    action.sa_handler = SIG_DFL;
-    sigemptyset(&action.sa_mask);
+// As in posix_spawn, only the caller sleeps. The launcher has its own
+// stack, descriptors, signal dispositions and cwd. Until exec it shares
+// the caller's memory (including TLS), so use only signal-safe operations.
+static int launch_tool(void *arg) {
+    struct launcher *l = arg;
+    int err;
+    // libc hides its thread signals from sigaction and pthread_sigmask.
+    // No inherited handler may run on shared memory, even for those signals.
+    // Linux x86-64 and arm64 use a 64-bit kernel signal set.
+    struct kernel_action {
+        void (*handler)(int);
+        unsigned long flags;
+        void (*restorer)(void);
+        uint64_t mask;
+    } old, reset = {0};
     for (int sig = 1; sig < NSIG; sig++) {
-        if (sigaction(sig, NULL, &old) == 0 && old.sa_handler != SIG_IGN && old.sa_handler != SIG_DFL)
-            sigaction(sig, &action, NULL);
+        if (sig == SIGKILL || sig == SIGSTOP) continue;
+        if (syscall(SYS_rt_sigaction, sig, NULL, &old, sizeof old.mask) < 0 ||
+            (old.handler != SIG_IGN && old.handler != SIG_DFL &&
+             syscall(SYS_rt_sigaction, sig, &reset, NULL, sizeof reset.mask) < 0)) {
+            err = errno;
+            goto failed;
+        }
     }
-    if ((group && setpgid(0, 0) < 0) || (cwd != NULL && chdir(cwd) < 0)) {
+    if ((l->group && setpgid(0, 0) < 0) || (l->cwd != NULL && chdir(l->cwd) < 0)) {
         err = errno;
         goto failed;
     }
-    for (size_t i = 0; i < keep_len; i++) {
-        if ((err = inherit_fd(keep[i], keep[i])) != 0) goto failed;
+    for (size_t i = 0; i < l->keep_len; i++) {
+        if ((err = inherit_fd(l->keep[i], l->keep[i])) != 0) goto failed;
     }
-    for (size_t i = 0; i < stdio_len && i < 3; i++) {
-        int from = stdio[i];
+    for (size_t i = 0; i < l->stdio_len && i < 3; i++) {
+        int from = l->stdio[i];
         if (from == -1) continue;
         if (from == -2) {
-            close((int)i);
+            syscall(SYS_close, (int)i);
             continue;
         }
         if (from == -3) {
-            from = open("/dev/null", O_RDWR);
+            from = syscall(SYS_openat, AT_FDCWD, "/dev/null", O_RDWR, 0);
             if (from < 0) {
                 err = errno;
                 goto failed;
             }
         }
         err = inherit_fd(from, (int)i);
-        if (stdio[i] == -3 && from != (int)i) close(from);
+        if (l->stdio[i] == -3 && from != (int)i) syscall(SYS_close, from);
         if (err != 0) goto failed;
     }
-    if (sigprocmask(SIG_SETMASK, &kova_host_start_mask, NULL) == 0 && kill(getpid(), SIGSTOP) == 0) {
-        kova_host_trace_filter();
-        execve(exe, argv, envp);
+    if (sigprocmask(SIG_SETMASK, &kova_host_start_mask, NULL) == 0) {
+        err = kova_host_trace_stop(l->trace);
+        if (err != 0) goto failed;
+        execve(l->exe, l->argv, l->envp);
     }
     err = errno;
-failed:;
-    int32_t failure = err;
-    while (write(report[1], &failure, sizeof failure) < 0 && errno == EINTR) {}
-    _exit(127);
+failed:
+    l->error = err;
+    return 127;
+}
+
+// Don't copy the compiler's page tables for every observed tool. CLONE_VFORK
+// keeps the prepared arguments and error slot live until exec or exit.
+static int launch_stopped(struct launcher *l, int32_t *pid) {
+    if (strchr(l->exe, '/') == NULL) return EINVAL;
+    const size_t room = 65536;
+    char *stack = mmap(NULL, room, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+    if (stack == MAP_FAILED) return errno;
+    uint64_t blocked = UINT64_MAX, previous;
+    int err = 0;
+    if (syscall(SYS_rt_sigprocmask, SIG_BLOCK, &blocked, &previous, sizeof blocked) < 0) {
+        err = errno;
+    } else {
+        // The child also borrows errno. Avoid libc cancellation points in
+        // its descriptor setup and restore our TLS before unblocking signals.
+        int saved = errno;
+        *pid = clone(launch_tool, stack + room, CLONE_VM | CLONE_VFORK | SIGCHLD, l);
+        if (*pid < 0) err = errno;
+        errno = saved;
+        syscall(SYS_rt_sigprocmask, SIG_SETMASK, &previous, NULL, sizeof previous);
+    }
+    munmap(stack, room);
+    return err;
 }
 #endif
-
-int32_t kova_host_exec_error(int32_t fd) {
-    int32_t err;
-    int64_t n = kova_host_read(fd, (uint8_t *)&err, sizeof err);
-    if (n < 0) return (int32_t)-n;
-    if (n == 0) return 0;
-    return n == sizeof err ? err : EIO;
-}
 
 int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, const uint8_t *env, size_t env_len,
                         int64_t env_count, const uint8_t *cwd, size_t cwd_len, const int32_t *stdio, size_t stdio_len,
                         const int32_t *keep, size_t keep_len, bool group, const uint8_t *exe_path, size_t exe_len,
-                        bool stopped, int32_t *pid, int32_t *exec_read) {
+                        void *trace, int32_t *pid, int32_t *exec_error) {
     char *word_copy = NULL, *env_copy = NULL, *cwd_copy = NULL, *exe_copy = NULL;
     char **argv = kova_host_words(words, words_len, count, &word_copy);
     char **envp = environ;
@@ -910,9 +913,12 @@ int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, co
         }
     }
     const char *exe = exe_copy != NULL ? exe_copy : argv[0];
-    if (stopped) {
+    *exec_error = 0;
+    if (trace) {
 #ifdef __linux__
-        err = launch_stopped(exe, argv, envp, cwd_copy, stdio, stdio_len, keep, keep_len, group, pid, exec_read);
+        struct launcher l = {exe, cwd_copy, argv, envp, stdio, keep, stdio_len, keep_len, group, trace, 0};
+        err = launch_stopped(&l, pid);
+        *exec_error = l.error;
 #else
         err = ENOSYS;
 #endif

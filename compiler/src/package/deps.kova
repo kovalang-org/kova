@@ -153,6 +153,7 @@ struct Choice {
 // How a resolution may fetch: the build's, or `kova add`'s, which may read a
 // root line with no hash by its tag.
 struct Fetching {
+    offline: bool = false,
     repairing: bool = false,
 }
 
@@ -321,7 +322,7 @@ pub fn (root: own Manifest).resolve_for_add(
     diags: mut diag::DiagnosticList,
     io: std::Io,
 ) Resolved!std::IoError {
-    return try (own root).resolve_fetched(Fetching{ repairing: true }, mut pins, mut diags, io)
+    return try (own root).resolve_fetched(Fetching{ repairing: true, .. }, mut pins, mut diags, io)
 }
 
 fn (root: own Manifest).resolve_fetched(
@@ -1127,7 +1128,7 @@ fn (rs: mut Resolver)->load_node(
                 return hit
             }
         }
-        return try rs->acquire(cache, a, mut sweep, mut pins, mut diags, io)
+        return try rs->acquire(cache, a, fetching.offline, mut sweep, mut pins, mut diags, io)
     }
     let pin: ?String = r.pin()
     if pin == null {
@@ -1373,6 +1374,7 @@ fn succeeded(out: process::Output) bool {
 fn (rs: mut Resolver)->acquire(
     cache: String,
     a: Ask,
+    offline: bool,
     sweep: mut bool,
     pins: mut Pins,
     diags: mut diag::DiagnosticList,
@@ -1387,6 +1389,9 @@ fn (rs: mut Resolver)->acquire(
             pins->keep(own pinned, dir, io)
             return try rs->read_node(dir, a, pin, false, true, mut diags, io)
         }
+    }
+    if offline {
+        return std::IoError.Other
     }
     let c: fs::Dir = try fs::Dir.open(cache, io)
     if sweep {
@@ -2003,8 +2008,37 @@ pub fn (local: mut Local)->add_dependencies(
         return true
     }
     let resolved: Resolved = try (own held).resolve(mut pins, mut diags, io)
+    return try local->include_dependencies(own resolved, mut layout, mut diags, io)
+}
+
+// A speculative lookup may pin verified dependencies but never fetch them.
+pub fn (local: mut Local)->cached_dependencies(
+    pins: mut Pins,
+    layout: mut Layout,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) bool!std::IoError {
+    let held: ?Manifest = mem::replace(mut local.manifest, null)
+    if held == null {
+        return false
+    }
+    let resolved: Resolved = try (own held).resolve_fetched(
+        Fetching{ offline: true, .. },
+        mut pins,
+        mut diags,
+        io,
+    )
+    return try local->include_dependencies(own resolved, mut layout, mut diags, io)
+}
+
+fn (local: mut Local)->include_dependencies(
+    resolved: own Resolved,
+    layout: mut Layout,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) bool!std::IoError {
     local.manifest = own resolved.root
-    if resolved.failed {
+    if resolved.failed || resolved.missing.len() != 0 {
         return false
     }
     local.found = own resolved.found

@@ -1,0 +1,453 @@
+//! An exact development build. Re-run selection and validate its reads
+//! before trusting the executable still at the destination.
+import std
+import std::fs
+import std::path
+import kova_selfhost::c_build
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::link
+import kova_selfhost::package
+import kova_selfhost::std_assets
+import kova_selfhost::store
+
+struct ProgramReceipt {
+    head: store::Key,
+    manifest: List<u8>,
+    tools: ?store::Key = null,
+    warnings: String = "",
+}
+
+struct ReusedProgram {
+    // Keep publishers out until both diagnostics and the path have been reported.
+    publication: host::WrittenDirLock,
+    path: String,
+    warnings: String,
+}
+
+fn assignment_name(entry: String) String in entry {
+    let cut: ?std::Cut = entry.cut("=")
+    if cut == null {
+        return ""
+    }
+    return cut.before
+}
+
+// Tool children inherit the environment. Bind even assignments we don't
+// interpret, but never suppress a report, audit or requested side effect.
+fn program_invocation(args: []String, io: std::Io) ?store::Key {
+    if !host::runs_on_linux() || args.len() > 1 || (args.len() == 1 && args[0].starts_with("-")) {
+        return null
+    }
+    let boot: ?host::Boot = store::memo_boot(false, io)
+    if boot == null {
+        return null
+    }
+    var key: store::KeyBuilder = store::memo_key(boot, "development build")
+    var entries: List<String> = host::environment()
+    entries->sort_by(fn(a: String, b: String) bool {
+        return assignment_name(a) < assignment_name(b)
+    })
+    for i in 0..<entries.len() {
+        let entry: String = entries[i]
+        let name: String = assignment_name(entry)
+        // getenv picks the first occurrence. Never sort away that choice.
+        if name == "" || (i != 0 && name == assignment_name(entries[i - 1])) {
+            return null
+        }
+        // Shell bookkeeping only. Keep PWD: GCC can use it in debug info.
+        if name == "SHLVL" || name == "_" || name == "OLDPWD" {
+            continue
+        }
+        if (
+            entry.starts_with("KOVA_INTERNAL_")
+            || entry.starts_with("KOVA_CACHE_VERIFY=")
+            || entry.starts_with("KOVA_TRACE_")
+            || entry.starts_with("KOVA_SELFHOST_INVENTORY=")
+        ) {
+            return null
+        }
+        key->add(entry)
+    }
+    key->add("")
+    for word in args {
+        key->add(word)
+    }
+    let cwd: String!std::IoError = fs::cwd(io)
+    let producer: ?CompilerIdentity = running_compiler(host::self_path(), null)
+    if cwd.error != null || producer == null {
+        return null
+    }
+    key->add(cwd)
+    key->add(host::self_path())
+    key->add(producer.digest)
+    for word in producer.stamp.producer_words() {
+        key->add(i64.to_little_endian(word))
+    }
+    key->add(host::running_target().name())
+    return key.finish()
+}
+
+fn program_head(
+    invocation: store::Key,
+    resolved: ResolvedTarget,
+    chosen: CommandTarget,
+    io: std::Io,
+) ?store::Key!std::IoError {
+    if resolved.root == null {
+        return null
+    }
+    let assets: ?String = std_assets::installed_dir(io)
+    if assets == null {
+        return null
+    }
+    var key = store::KeyBuilder.new(invocation, "program receipt", "2")
+    // A symlink can select another subtree of the same package without
+    // changing argv, the program name or a single catalog entry.
+    key->add(resolved.root)
+    if resolved.layout_scope != null {
+        key->add(resolved.layout_scope.dir)
+        key->add([u8(resolved.layout_scope.descendants)])
+    }
+    key->add(chosen.dir)
+    key->add(chosen.name)
+    // Startup checked the published generation against the running driver.
+    // Its seal covers the runtime, packs and PIE manifest. Do not walk the
+    // immutable install or revalidate archive inputs on a receipt lookup.
+    if std_assets::uses_snapshot(io) {
+        let seal: String = try std_assets::read_seal(assets, io)
+        if seal.starts_with("sha256:") {
+            key->add(assets)
+            key->add(seal)
+            return key.finish()
+        }
+    }
+    let dir: ?String = std_assets::source_dir(io)
+    let prefix_file: ?String = installed_prefix_path(io)
+    // Startup already selected the snapshot and checked its pairing.
+    let bin: ?String
+    if std_assets::uses_snapshot(io) {
+        bin = path::dirname(assets).clone()
+    } else {
+        bin = static_bin(io)
+    }
+    let runtime: ?store::Key = bootstrap_runtime_digest(io)
+    let machine: ?link::Machine = written_machine(host::running_target(), true)
+    if dir == null || prefix_file == null || bin == null || runtime == null || machine == null {
+        return null
+    }
+    let record: String = try package::read_file("${path::dirname(prefix_file)}/std.inputs", io)
+    let inventory: ?StdInventory = try std_inventory(host::boot(), assets, dir, record, io)
+    if inventory == null || record.len() != 64 || record.bytes()[..<32] != runtime {
+        return null
+    }
+    key->add(inventory.key)
+    var files = List<String>.from([prefix_file.clone(), "${assets}/std-written.pack"])
+    if std_assets::uses_snapshot(io) {
+        files->append([
+            "${assets}/snapshot/seal",
+            "${assets}/snapshot/inventory",
+            "${assets}/snapshot/manifest",
+            "${assets}/snapshot/sources",
+            "${assets}/snapshot/runtime",
+        ])
+    }
+    for backend in [host::IoBackend.Auto, host::IoBackend.Threads] {
+        for file in machine.static_inputs(host::Runtime.Dev, backend, false) {
+            files->push("${bin}/${file}")
+        }
+        files->push("${bin}/${host::runtime_index(machine.target, host::Runtime.Dev, backend)}")
+    }
+    return runtime_key(key, "", files)
+}
+
+// The catalog includes unselected names (including test files) because
+// their presence affects module lookup and partial-package diagnostics.
+fn catalog_digest(head: store::Key, local: package::Local, io: std::Io) ?store::Key!std::IoError {
+    let manifest: ?package::Manifest = local.manifest
+    if manifest == null {
+        return null
+    }
+    var key = store::KeyBuilder.new(head, "program catalog", "1")
+    key->add(manifest.src.text)
+    key->add(u64.to_little_endian(u64(local.found.len())))
+    for dep in local.found {
+        if dep.overrides_git {
+            return null
+        }
+        key->add(dep.dir)
+        key->add(dep.label)
+        key->add(dep.manifest.src.text)
+    }
+    for i in 0..<(local.found.len() + 1) {
+        let p: ?package::Package = local.package_of(u32(i))
+        if p == null {
+            return null
+        }
+        let header = "${p.dir}/c.h"
+        let real: ?String = try fs::realpath(header, io)
+        key->add(own real ?? "")
+    }
+    for f in local.files {
+        key->add(f.path)
+        key->add(f.read)
+        key->add(f.module)
+        key->add(u32.to_little_endian(f.package ?? u32.MAX))
+    }
+    return key.finish()
+}
+
+fn ProgramReceipt.capture(
+    head: store::Key,
+    input: CheckInput,
+    sources: []diag::Source,
+    io: std::Io,
+) ?ProgramReceipt!std::IoError {
+    if input.layout != null && !input.layout.clean() {
+        return null
+    }
+    let catalog: ?store::Key = try catalog_digest(head, input.local, io)
+    if catalog == null {
+        return null
+    }
+    var manifest = List<u8>.new()
+    manifest->push(u8(input.local.found.len() != 0))
+    manifest->append(catalog)
+    var hash = store::KeyBuilder.new(catalog, "program sources", "1")
+    var at: usize = 0
+    for src in sources {
+        if src.in_std {
+            continue
+        }
+        for at < input.local.files.len() && input.local.files[at].path != src.name {
+            at += 1
+        }
+        if at == input.local.files.len() {
+            return null
+        }
+        manifest->append(u32.to_little_endian(u32(at)))
+        hash->add(src.text)
+        at += 1
+    }
+    manifest->append(u32.to_little_endian(u32.MAX))
+    manifest->append(hash.finish())
+    return ProgramReceipt{ head: head, manifest: own manifest, .. }
+}
+
+fn (r: mut ProgramReceipt)->save(product: ProgramDigest, evidence: c_build::Evidence, io: std::Io) {
+    if !evidence.enabled || r.warnings.len() > store::MAX_PAYLOAD {
+        return
+    }
+    r.manifest->append(u32.to_little_endian(u32(r.warnings.len())))
+    r.manifest->append(r.warnings)
+    if evidence.bytes.len() != 0 {
+        let k: ?store::Key = foreign_key(evidence.profile, io)
+        if k == null || k != r.tools {
+            return
+        }
+        r.manifest->append(k)
+        let bytes: []u8 = evidence.bytes
+        r.manifest->append(bytes)
+    }
+    let blobs: ?store::Blobs = store::Blobs.for_build(io)
+    if blobs != null {
+        r.manifest->append(product.digest)
+        r.manifest->append(u32.to_little_endian(product.size))
+        if !blobs.put(r.head, r.manifest, 50ms, io) {}
+    }
+}
+
+fn foreign_key(profile: ?store::Key, io: std::Io) ?store::Key {
+    let tools: ?List<String> = c_build::link_tools(host::environment(), io)
+    if tools == null || profile == null {
+        return null
+    }
+    var key = store::KeyBuilder.new(profile, "program tools", "1")
+    if std_assets::uses_snapshot(io) {
+        // The optional PIE batch copies verified objects into scratch before
+        // joining. The linker cannot observe the originals or their index.
+        let dir: ?String = std_assets::installed_dir(io)
+        if dir == null {
+            return null
+        }
+        let published: bool!std::IoError = std_assets::published(dir, io)
+        if published.error != null {
+            return null
+        }
+        if published {
+            return runtime_key(key, "", tools)
+        }
+        let tree: ?StdInventory!std::IoError = std_inventory(
+            host::boot(),
+            dir,
+            "${dir}/std-pie",
+            "",
+            io,
+        )
+        if tree.error != null || tree == null {
+            return null
+        }
+        key->add(tree.key)
+    }
+    return runtime_key(key, "", tools)
+}
+
+fn reuse_program(
+    head: store::Key,
+    dir: String,
+    chosen: CommandTarget,
+    pins: mut package::Pins,
+    io: std::Io,
+) ?ReusedProgram!std::IoError {
+    let blobs: ?store::Blobs = store::Blobs.for_build(io)
+    if blobs == null {
+        return null
+    }
+    let candidate: ?List<u8> = blobs.get(head, store::MAX_PAYLOAD, 50ms, io)
+    if candidate == null || candidate.len() < 73 + 36 {
+        return null
+    }
+    let end: usize = candidate.len() - 36
+    let bytes: []u8 = candidate[..<end]
+    var local: package::Local = chosen.local.clone()
+    if bytes[0] == 1 {
+        var layout = package::Layout.deferred()
+        var diags = diag::DiagnosticList{ .. }
+        if (
+            !try local->cached_dependencies(mut pins, mut layout, mut diags, io)
+            || !layout.clean()
+            || diags.items.len() != 0
+        ) {
+            return null
+        }
+    }
+    let catalog: ?store::Key = try catalog_digest(head, local, io)
+    if catalog == null || catalog != bytes[1..<33] {
+        return null
+    }
+    var hash = store::KeyBuilder.new(catalog, "program sources", "1")
+    var pos: usize = 33
+    var next: usize = 0
+    for {
+        if bytes.len() - pos < 40 {
+            return null
+        }
+        let index = usize(u32.from_little_endian(bytes[pos..<(pos + 4)]))
+        pos += 4
+        if index == usize(u32.MAX) {
+            break
+        }
+        if index < next || index >= local.files.len() {
+            return null
+        }
+        next = index + 1
+        let name: String = local.files[index].read
+        if path::is_absolute(name) {
+            hash->add(try package::read_file(name, io))
+        } else {
+            hash->add(try package::read_file(package::join(chosen.dir, name), io))
+        }
+    }
+    if hash.finish() != bytes[pos..<(pos + 32)] {
+        return null
+    }
+    pos += 32
+    let size = usize(u32.from_little_endian(bytes[pos..<(pos + 4)]))
+    pos += 4
+    if size > bytes.len() - pos {
+        return null
+    }
+    let warnings = String.over(bytes[pos..<(pos + size)])
+    pos += size
+    if pos < bytes.len() {
+        let k: ?store::Key = foreign_key(c_build::header_profile(io), io)
+        if (
+            k == null
+            || bytes.len() - pos <= 32
+            || k != bytes[pos..<(pos + 32)]
+            || !c_build::valid_evidence(bytes[(pos + 32)..])
+        ) {
+            return null
+        }
+    }
+    let hit: ?ReusedProgram!host::FileFailure = verified_output(
+        dir,
+        chosen.name,
+        candidate[end..],
+        warnings,
+        io,
+    )
+    if hit.error != null {
+        return null
+    }
+    return hit
+}
+
+struct ProgramDigest {
+    digest: store::Key,
+    size: u32,
+}
+
+fn program_digest(path: String) ?ProgramDigest {
+    let file: host::PinnedFile!host::SystemError = host::PinnedFile.open(path)
+    if (
+        file.error != null
+        || !file.initial.regular()
+        || file.initial.size() == 0
+        || file.initial.size() > u64(u32.MAX)
+    ) {
+        return null
+    }
+    let digest: ?store::Key = executable_digest(file)
+    let now: ?host::FileStamp = host::local_stamp(path)
+    if digest == null || now == null || now.producer_words() != file.initial.producer_words() {
+        return null
+    }
+    return ProgramDigest{ digest: digest, size: u32(file.initial.size()) }
+}
+
+// Only the default single native development output is eligible. Serialize
+// validation with publication, without creating a stage or touching the file.
+fn verified_output(
+    dir: String,
+    name: String,
+    expected: []u8,
+    warnings: String,
+    io: std::Io,
+) ?ReusedProgram!host::FileFailure {
+    let root: String = package::join(dir, "kova-out")
+    let ignore: ?fs::Stat!std::IoError = fs::lstat("${root}/.gitignore", io)
+    if ignore.error != null || ignore == null {
+        return null
+    }
+    let dest_path = "${root}/dev"
+    let dest: host::WrittenDir!host::SystemError = host::WrittenDir.open(dest_path)
+    if dest.error != null {
+        return null
+    }
+    let doing: host::Doing = build_writing(dest_path, dest_path)
+    let publication: host::WrittenDirLock = try dest.open_lock(doing, io)
+    let absolute: String = try output_realpath(dest_path, doing, io)
+    let file: String = package::join(absolute, name)
+    let stat: ?host::FileStamp = host::local_stamp(file)
+    let size: u32 = u32.from_little_endian(expected[32..])
+    if stat == null || !stat.regular() || stat.size() != u64(size) {
+        return null
+    }
+    let product: ?ProgramDigest = program_digest(file)
+    if (
+        product == null
+        || product.size != size
+        || product.digest != expected[..<32]
+        || !host::executable(file)
+        || !dest.matches_path(absolute)
+        || !dest.matches_path(dest_path)
+    ) {
+        return null
+    }
+    return ReusedProgram{
+        publication: own publication,
+        path: shown_output(try output_relative(absolute, doing, io), name),
+        warnings: warnings.clone(),
+    }
+}
