@@ -49,6 +49,7 @@ class Verdicts(unittest.TestCase):
             summary = f'core: {len(SECTIONS)}/{len(SECTIONS)} sections passed'
             receipts = core_casebook.receipts()
             self.assertIn(core_casebook.ITERATION_RECEIPT, receipts)
+            self.assertIn(core_casebook.WORKLOADS_RECEIPT, receipts)
             log.write_text('\n'.join([roles, *sections, *receipts, summary]))
             lines = summary_lines(log)
             self.assertEqual(verdicts.core(lines, native, llvm, '/bin/clang'), [])

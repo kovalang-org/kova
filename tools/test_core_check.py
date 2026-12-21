@@ -23,7 +23,7 @@ class Sections(unittest.TestCase):
         self.assertEqual(core_check.routed_sections(('bench/set/kova/src/main.kova',)), ('iteration', 'collections', *core_check.SMOKE))
         self.assertEqual(core_check.routed_sections(('bench/build_scale/gen.py',)), ('scale', *core_check.SMOKE))
         self.assertEqual(core_check.routed_sections(('tools/core_check.py',)), core_check.SMOKE)
-        self.assertEqual(core_check.routed_sections(('tools/core_casebook.py',)), ('scale', 'iteration', *core_check.SMOKE))
+        self.assertEqual(core_check.routed_sections(('tools/core_casebook.py',)), ('scale', 'iteration', 'workloads', *core_check.SMOKE))
 
     def test_unregistered_core_route_paths_still_run_smoke(self):
         for path in ('tests/cases/native/dev_core_field_read/main.kova',
@@ -221,6 +221,35 @@ class CasebookTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, 'wrong iteration report'):
                 plan.observe(action)
 
+    def test_workloads_inventory_and_launch_contracts(self):
+        pair = core_check.Compilers(Path('native'), Path('llvm'), True)
+        plan = book.Workloads(pair, Path('out'), core_check.ROOT)
+        self.assertEqual((len(plan.actions), len(plan.reports), len(plan.copies)), (98, 31, 9))
+        with patch.object(book, 'tree_digest', return_value='changed'), self.assertRaisesRegex(AssertionError, 'changed workloads'):
+            book.Workloads(pair, Path('out'), core_check.ROOT)
+        for bad in (plan.actions[:-1], plan.actions + plan.actions[-1:]):
+            with self.assertRaisesRegex(AssertionError, 'expected 98 commands'), book.expect('workloads', plan.actions):
+                for row in bad:
+                    book.observe(subprocess.CompletedProcess(row.argv, 0, b'', b''), {'cwd': row.cwd})
+
+        def launch(row, output, **options):
+            with book.expect('workloads', [row]):
+                result = subprocess.CompletedProcess(row.argv, row.status, output, row.stderr)
+                book.observe(result, dict(cwd=row.cwd, **options))
+
+        full, empty = plan.actions[11:13]
+        with open('/dev/null', 'wb') as sink, self.assertRaisesRegex(AssertionError, 'stdout sink'):
+            launch(full, None, stdout=sink)
+        with self.assertRaises(AssertionError):
+            launch(empty, empty.stdout, env={'HOME': ''})
+        with self.assertRaises(AssertionError):
+            launch(plan.actions[31], plan.actions[31].stdout, env={'LOC_WORKERS': '1'})
+        lines = plan.actions[22]
+        launch(lines, b'317232048 123\n')
+        for bad in (b'317232049 123\n', b'317232048\n', b'317232048 123\nextra\n'):
+            with self.assertRaises(AssertionError):
+                launch(lines, bad)
+
     def test_successful_wrong_product_rejected_by_both_checks(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -228,7 +257,9 @@ class CasebookTests(unittest.TestCase):
             check = core_check.Check(pair, root / 'check')
             scale = list(book.scale_actions(pair, root))
             iteration = core_check.iteration_book(check).actions
-            for section, (native, other) in [('scale', scale[4:6]), ('iteration', iteration[121:123])]:
+            workloads = book.Workloads(pair, check.out, core_check.ROOT).actions
+            for section, (native, other) in [('scale', scale[4:6]), ('iteration', iteration[121:123]),
+                                             ('workloads', workloads[-2:])]:
                 with self.subTest(section=section):
                     for action, output in ((native, b'1\n'), (other, other.stdout)):
                         action.cwd.mkdir()

@@ -1373,6 +1373,14 @@ def iteration_images(check):
 
 
 def workloads(check):
+    book = core_casebook.Workloads(check.kova, check.out, ROOT)
+    with core_casebook.expect('workloads', book.actions, book.observe):
+        workload_images(check)
+    book.files()
+    print(core_casebook.WORKLOADS_RECEIPT, flush=True)
+
+
+def workload_images(check):
     kova, out, env, report = check.kova, check.out, check.env, check.report
     build, short, agree, llvm_build = check.build, check.short, check.agree, check.llvm_build
     test_agreement = check.test_agreement
@@ -2345,7 +2353,7 @@ SECTIONS = {
                                            'native_shape_mut_values_write'),
                          cases=('memory/dev_mixed_addressed_binding',), hosted=ITERATION_TESTS,
                          paths=('bench/set/kova', 'tools/core_casebook.py')),
-    'workloads': section(workloads, paths=('bench/text_walks/kova', 'bench/lox/kova',
+    'workloads': section(workloads, paths=('tools/core_casebook.py', 'bench/text_walks/kova', 'bench/lox/kova',
                                            'bench/json/kova', 'bench/sieve/kova', 'bench/sort/kova'), hosted=PROGRAM_TESTS,
                          cases=('programs/hello', 'encoding/json', 'encoding/json_error_literal')),
     'collections': section(collection_images, paths=tuple(f'bench/{name}/kova' for name in ('map', 'lru', 'trees', 'set')),
