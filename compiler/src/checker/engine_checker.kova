@@ -1647,7 +1647,7 @@ pub fn (c: mut Engine)->engine_unknown_name(offset: u32, name: String, keyword: 
         return
     }
     if name.starts_with("std::") && name.len() > 5 && name[5] >= 'A' && name[5] <= 'Z' {
-        let fix: ?String = try c->engine_std_type_fix(written)
+        let fix: ?String = try c->engine_near_std_type_fix(written)
         c->engine_report(offset, "unknown-type", "there is no type `${written}`", own fix)
         c.diags->suggest_std("", written)
         return
@@ -1660,53 +1660,7 @@ pub fn (c: mut Engine)->engine_unknown_name(offset: u32, name: String, keyword: 
         if bad != null && bad.handles_uses {
             return
         }
-        let lookup: ?u32 = c.input.scope.engine_file_scope_lookup(c.input.modules, module)
-        if lookup != null {
-            let to: ?String = engine_type_replacement(c.input.modules.path(lookup), last)
-            if to != null {
-                try c->engine_report_edit(
-                    offset,
-                    "unknown-type",
-                    "`std::flags` has no type `${last}`",
-                    EngineEdit{
-                        start: offset,
-                        end: end,
-                        text: "${module}::${to}",
-                        import_: "std::flags",
-                        ..
-                    },
-                )
-                return
-            }
-        }
         let found: ?u32 = c.input.modules.engine_modules_find(module)
-        let fs: bool
-        if found != null {
-            fs = c.input.modules.path(found) == "std::fs"
-        } else {
-            fs = module == "fs" || module == "filepath"
-        }
-        if fs && last == "SkipDir" {
-            return try c->engine_skip_dir_name(offset, name)
-        }
-        if found == null || fs {
-            let j: ?usize = written.last_index_of("::")
-            if (
-                j != null
-                && try c->engine_stream_habit(
-                    offset,
-                    written,
-                    written[..<j],
-                    written[(j + 2)..],
-                    false,
-                )
-            ) {
-                return
-            }
-        }
-        if try c->engine_constant_habit(offset, end, offset, module, last) {
-            return
-        }
         if found == null {
             if c->module_rule(offset, module) {
                 return
@@ -1716,37 +1670,9 @@ pub fn (c: mut Engine)->engine_unknown_name(offset: u32, name: String, keyword: 
             c.diags->suggest_std(module, last)
             return
         }
-        let path: String = c.input.modules.path(found).clone()
-        if path == "std::fs" && engine_is_draft_habit(last) {
-            try c->engine_report_edit(
-                offset,
-                "unknown-name",
-                "`${module}` has no `${last}`: a file replaced whole, which a reader sees old or new and never a part of, after a crash too, is written through an `fs::Draft`",
-                EngineEdit{ start: offset, end: end, text: "${module}::Draft", .. },
-            )
-            return
-        }
-        if path == "std::fs" && last == "OpenOptions" {
-            let fix: String = try c.engine_open_options_fix()
-            c->engine_report(
-                offset,
-                "unknown-name",
-                "there is no options builder: the file's type says what it does, and `IfExists` or `IfMissing` says what happens at the open",
-                own fix,
-            )
-            return
-        }
         let fix: ?String
         if found == 0 {
             fix = try c->engine_std_function_fix(last, null)
-        } else if (
-            path == "std::time" && (last == "Duration" || last == "Instant" || last == "Timestamp")
-        ) {
-            fix = "spans and points of time are types of `std`: write `std::${last}`"
-        } else if path == "std::http" && last == "Error" {
-            fix = "every failure of `std::http` is a `std::IoError`, so a status is data, never an error: write `std::IoError`, as `std::IoError.TimedOut`"
-        } else if engine_is_test_io_habit(path, last) {
-            fix = "take `sim: testing::World` for a simulated test; pass `sim.io()` to functions that take `std::Io`"
         } else if (try c->engine_module_fn(found, last)) != null {
             fix = "`${name}` is a function: call it, as in `${name}(…)`"
         } else {
@@ -1785,22 +1711,6 @@ pub fn (c: mut Engine)->engine_unknown_name(offset: u32, name: String, keyword: 
         try c->engine_report_edit(offset, "unknown-name", own message, own edit)
         return
     }
-    if name == "SkipDir" {
-        return try c->engine_skip_dir_name(offset, name)
-    }
-    let float_name: ?String = engine_float_constant_of(name)
-    if float_name != null {
-        try c->engine_report_edit(
-            offset,
-            "unknown-name",
-            "there is no `${name}` here: a constant of a number type is read on the type",
-            EngineEdit{ start: offset, end: end, text: own float_name, .. },
-        )
-        return
-    }
-    if try c->engine_constant_habit(offset, end, offset, "", name) {
-        return
-    }
     if ast::is_constant_name(name) {
         c->engine_report(
             offset,
@@ -1812,12 +1722,6 @@ pub fn (c: mut Engine)->engine_unknown_name(offset: u32, name: String, keyword: 
         return
     }
     let upper: bool = name[0] >= 'A' && name[0] <= 'Z'
-    if upper || written.len() < name.len() {
-        let imported: bool = c.input.scope.engine_imported(0)
-        if try c->engine_type_habit(offset, written, imported) {
-            return
-        }
-    }
     if upper {
         c->engine_report(
             offset,
@@ -1846,14 +1750,12 @@ pub fn (c: mut Engine)->engine_unknown_name(offset: u32, name: String, keyword: 
         && file[usize(offset)..<e] == name
         && ((file[e] == '.' && file[e + 1] != '.') || (file[e] == '-' && file[e + 1] == '>'))
     ) {
-        if !try c->engine_receiver(offset, name) {
-            c->engine_report(
-                offset,
-                "unknown-name",
-                "there is no `${name}` here",
-                "declare it on an earlier line, as in `${keyword} ${name} = …`",
-            )
-        }
+        c->engine_report(
+            offset,
+            "unknown-name",
+            "there is no `${name}` here",
+            "declare it on an earlier line, as in `${keyword} ${name} = …`",
+        )
         c.diags->suggest_std("", lookup_spelling(c.src.text, usize(offset), name))
         return
     }

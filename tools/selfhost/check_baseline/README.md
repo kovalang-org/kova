@@ -14,7 +14,9 @@ Retired another 14 fixtures after removing migration diagnostics, including two 
 
 Retired `c-abi/err_c_call_mark_unreached`, `c-abi/err_c_structs`, `doc/err_doc_broken_manifest`, `effects/path_matches`, `errors/err_errors`, `expressions/err_floats`, `expressions/err_geometry_vector_constraints`, `expressions/err_type_path_calls`, `memory/err_arrays`, `memory/err_writable_let`, `modules/err_near_names`, `tooling/err_habit_receivers`: failed lookups now show matching standard library declarations; new search terms also change documentation and source line numbers.
 
-Retired `tooling/err_habit_forms` after removing its example of the retired concurrent loop spelling. The retained checks cover 671 cases.
+Retired `tooling/err_habit_forms` after removing its example of the retired concurrent loop spelling.
+
+Retired 54 fixtures whose diagnostics changed or whose only purpose was to test the removed spelling advice. The retained checks cover 617 cases.
 
 ## Reading the index
 
@@ -23,11 +25,11 @@ Retired `tooling/err_habit_forms` after removing its example of the retired conc
 | Command shape | Equal | Prerequisite state |
 | --- | ---: | ---: |
 | Explicit `tests.txt` check | 3 | 17 |
-| Default release check | 48 | 582 |
+| Default release check | 46 | 530 |
 | Formatter writes | 18 | 0 |
-| Format probe | 661 | 0 |
+| Format probe | 607 | 0 |
 
-All 730 equality results and 599 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
+All 674 equality results and 547 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
 
 `-` means empty bytes. Other stdout, stderr and bodies cells are SHA-256 keys into `streams.tsv.xz`: each line is the key, a tab and a JSON string encoding the exact UTF-8 bytes. Only `world` and `cache` observations were removed from checked-bodies v3. To inspect a stream from this directory:
 
@@ -41,8 +43,8 @@ xzcat streams.tsv.xz | grep "^$key" | cut -f2- | python3 -c 'import json,sys; sy
 ## Cross-checks
 
 - All 20 explicit checks agree with their snapshot sections. `tooling/other_target` reports the invalid `linux-amd64` spelling on stderr with exit 2. The other checks have empty stderr.
-- Of 630 default checks, 304 succeed silently. The other 326 report the default snapshot diagnostics: 134 complete sections and 192 before the additional `fix of` reports made by `test --fixes`.
-- Three probes name a file with a format diagnostic: `effects/err_fs_lock_try`, `tooling/err_fix_kept_code` and `tooling/err_format_first_line`. The other 658 are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
+- Of 576 default checks, 304 succeed silently. The other 272 report the default snapshot diagnostics: 126 complete sections and 146 before the additional `fix of` reports made by `test --fixes`.
+- Only `tooling/err_format_first_line` reports a format diagnostic. The other 606 probes are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
 - `modules/err_import_apply` adds three imports, `modules/err_import_apply_unused` removes unused imports in three files and `tooling/err_apply_in_copy` adds `own`. The next check sees each repair, the fresh formatter copy does not. `modules/err_import_apply_words` declines the repair without writing.
 - Both observations in `c-abi/c_cc_unstartable` preserve the bytes of `cc` and `not-a-program` without their executable bits. `c-abi/err_c_left_out_link` records a regular copy of the linked header. The cwd link above is the only scratch change.
 

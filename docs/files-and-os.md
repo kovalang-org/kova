@@ -24,7 +24,7 @@ Every call here that touches the OS takes `io` last (`kova doc io#capabilities`)
 
 ## Reading Files
 
-- `fs::` functions act on names, a file's methods on contents. No `fs::read` or `fs::read_to_string` (`file-habit`): `var f = try fs::FileReader.open(path, io)`, which fails with `NotFound`, `IsDir`, ...
+- `fs::` functions act on names, a file's methods on contents. No `fs::read` or `fs::read_to_string`: `var f = try fs::FileReader.open(path, io)`, which fails with `NotFound`, `IsDir`, ...
 - `f->read_all(limit, io) String!std::IoError`: reads the remaining bytes into memory. For a whole file, give the largest file size you accept, in bytes. More than `limit` gives `TooLarge`, not a prefix. A regular file's size can guide the initial allocation; the buffer grows if needed. Use a `read` loop to avoid holding the whole file.
 - `f->read(mut buf, io) ?[]u8!std::IoError in buf`: the filled part of `buf` (at least one byte), null at the end; loop with `for let piece = try f->read(mut buf, io) { ... }`. Dropping its result is `dropped-result`.
 - `f.read_exact_at(offset, mut buf, io)` (else `UnexpectedEof`), `f.stat(io)`. No `close`: dropping closes. Code over any byte source takes `input: mut std::Reader`.

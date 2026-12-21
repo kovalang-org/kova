@@ -11,7 +11,6 @@ Add a fixture under [`fixtures/`](fixtures) with its program, its README and any
 | C checking and publication | [c_checking](src/c_checking/README.md) |
 | Concurrency and effects | [concurrency](src/concurrency/README.md) |
 | Control flow, tests and reach | [control](src/control/README.md) |
-| Habits | [habits](src/habits/README.md) |
 | Ownership, borrows and places | [ownership](src/ownership/README.md) |
 | Fact sealing | [seal](src/seal/README.md) |
 | Lowering and graph comparisons | [lowering](src/lowering/README.md) |

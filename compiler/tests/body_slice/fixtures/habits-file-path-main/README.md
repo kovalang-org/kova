@@ -1,1 +1,0 @@
-Disk and process edits preserve `main`'s argument parameter and combine new imports in one piece, even when removing the old import. A query on its own line propagates errors; a bound metadata result keeps the error as a value.

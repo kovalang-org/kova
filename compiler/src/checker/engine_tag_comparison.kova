@@ -1,0 +1,176 @@
+import kova_selfhost::checked
+import kova_selfhost::host
+import kova_selfhost::ast
+import kova_selfhost::parser
+
+pub fn (c: Engine).engine_past_views(v: checked::ExprId) checked::ExprId {
+    var x: checked::ExprId = v
+    for {
+        let kind: checked::ExprKind = c.out.expr(x).kind
+        match kind {
+            checked::ExprKind.AsSlice => x = kind.operand
+            checked::ExprKind.ArraySlice => x = kind.operand
+            checked::ExprKind.StrBytes => x = kind.operand
+            _ => return x
+        }
+    }
+}
+
+pub fn (c: mut Engine)->engine_hmac_call(v: checked::ExprId) ?checked::ExprId!BodyError {
+    let x: checked::Id<checked::Expr> = c.engine_past_views(v)
+    let kind: checked::ExprKind = c.out.expr(x).kind
+    let func: u32
+    match kind {
+        checked::ExprKind.Call => {
+            if kind.call.through != null {
+                return null
+            }
+            func = kind.call.func
+        }
+        _ => return null
+    }
+    let sig: EngineSignature = try c->engine_signature_at(func)
+    let callee: ?Callee = c.signature_callee(sig)
+    let in_std: bool
+    if callee == null {
+        in_std = c.src.in_std
+    } else {
+        in_std = callee.access.src.in_std()
+    }
+    if !in_std || try c->engine_named(sig) != "crypto::Secret.hmac" {
+        return null
+    }
+    return x
+}
+
+pub fn (c: mut Engine)->engine_tagged_side(v: checked::ExprId) ?EngineTaggedSide!BodyError {
+    if (try c->engine_hmac_call(v)) != null {
+        return EngineTaggedSide{ encoded: false }
+    }
+    let id: checked::Id<checked::Expr> = c.engine_past_views(v)
+    let x: checked::Expr = c.out.expr(id)
+    let kind: checked::ExprKind = x.kind
+    match kind {
+        checked::ExprKind.Call => {
+            if kind.call.through != null {
+                return null
+            }
+            if x.type != checked::STRING && try c->engine_run_items_of(x.type) != checked::TYPE_U8 {
+                return null
+            }
+            for i in 0..<usize(kind.call.args.count) {
+                let arg: checked::Id<checked::Expr> = c.out.item_run(kind.call.args)[i]
+                if (try c->engine_hmac_call(arg)) != null {
+                    return EngineTaggedSide{ encoded: true }
+                }
+            }
+        }
+        _ => return null
+    }
+    return null
+}
+
+fn (c: mut Engine)->engine_hmac_written(e: ast::ExprRef) ?ast::ExprRef!BodyError {
+    if host::stack_low() {
+        let answer: EngineAnswer = try c->engine_fresh_stack(EngineTurn.HmacWritten{ e: e })
+        return answer.hmac
+    }
+    return try c->engine_hmac_written_inner(e)
+}
+
+fn (c: mut Engine)->engine_hmac_written_inner(e: ast::ExprRef) ?ast::ExprRef!BodyError {
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(x).kind
+    let args: ast::Run<ast::ExprRef>
+    match kind {
+        ast::ExprKind.MethodCall => {
+            if kind.name.text(c.src) == "hmac" {
+                return x
+            }
+            args = kind.args
+        }
+        ast::ExprKind.Call => args = kind.args
+        ast::ExprKind.PathCall => args = kind.args
+        _ => return null
+    }
+    for i in 0..<args.len() {
+        let h: ?ast::ExprRef = try c->engine_hmac_written(c.file.arena.operands.get(args)[i])
+        if h != null {
+            return h
+        }
+    }
+    return null
+}
+
+pub fn (c: mut Engine)->engine_tag_compare(
+    e: ast::ExprRef,
+    op: ast::BinOp,
+    op_start: u32,
+    l: ast::ExprRef,
+    r: ast::ExprRef,
+    lhs: checked::ExprId,
+    rhs: checked::ExprId,
+) bool!BodyError {
+    let values: [_]checked::ExprId = [lhs, rhs]
+    let sides: [_]ast::ExprRef = [l, r]
+    let others: [_]ast::ExprRef = [r, l]
+    for i, v in values {
+        let tagged: ?EngineTaggedSide = try c->engine_tagged_side(v)
+        if tagged == null {
+            continue
+        }
+        let written: ?ast::ExprRef = try c->engine_hmac_written(sides[i])
+        if written == null {
+            continue
+        }
+        let call: ast::ExprKind = c.file.arena.expr(written).kind
+        let key: String
+        let alg: String
+        let msg: String
+        match call {
+            ast::ExprKind.MethodCall => {
+                key = try c->engine_receiver_text(call.object)
+                if call.args.len() == 2 {
+                    alg = c.engine_source(c.file.arena.operands.get(call.args)[0])
+                    msg = c.engine_source(c.file.arena.operands.get(call.args)[1])
+                } else {
+                    alg = "alg"
+                    msg = "message"
+                }
+            }
+            _ => panic("expected HMAC method call")
+        }
+        let why = "`${op.symbol()}` stops at the first byte that differs, which tells whoever times it how many were right: a tag received is checked by its key, in a time that depends on its length alone"
+        if tagged.encoded {
+            c->engine_report(
+                op_start,
+                "tag-compare",
+                "`${c.engine_source(e)}` compares an HMAC tag's encoding: ${why}",
+                "decode the tag received to its bytes, `tag`, then check it with `try ${key}.verify_hmac(${alg}, ${msg}, tag)`, a `crypto::CryptoError.BadTag` where it isn't the message's",
+            )
+            return true
+        }
+        let test_: String
+        if op == ast::BinOp.Eq {
+            test_ = "=="
+        } else {
+            test_ = "!="
+        }
+        let other: String = c.engine_source(others[i])
+        let edit = EngineEdit{
+            start: c.file.arena.expr(e).start,
+            end: c.file.arena.expr(e).end,
+            text: "${key}.verify_hmac(${alg}, ${msg}, ${other}).error ${test_} null",
+            note: "; or `try ${key}.verify_hmac(${alg}, ${msg}, ${other})` on its own line, where the function may give a `crypto::CryptoError`",
+            ..
+        }
+        let message = "`${c.engine_source(e)}` compares an HMAC tag: ${why}"
+        try c->engine_report_edit(op_start, "tag-compare", own message, own edit)
+        return true
+    }
+    return false
+}
+
+struct EngineTaggedSide {
+    encoded: bool,
+}

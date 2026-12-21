@@ -1,1 +1,0 @@
-Free HTTP client spellings name the request constructor for the method, including a ready request, a text body and a value body. Query/form encoding and bounded reads use the inputs as written. Unresolved operands report before the call's habit.

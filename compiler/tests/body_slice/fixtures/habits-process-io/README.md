@@ -1,1 +1,0 @@
-Compare process-ID and environment calls where `io` is already available. Edits reuse the aliases of the installed modules. An explicit `Io` argument can have another name. A text default is kept, and without one Go's `Getenv` gets empty text. Check the first non-capability argument even when it is `null`, and report a bad argument before the process-ID habit.

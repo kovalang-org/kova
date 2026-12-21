@@ -1,1 +1,0 @@
-The same missing method name on a socket and a file gets one diagnostic each, from the receiver's own rule. A process habit inside a TCP operand reports first. In `main`, the TCP advice names the same `io` parameter that the process fix inserts but does not add an edit of its own.

@@ -392,20 +392,6 @@ pub fn (c: mut Engine)->engine_call_fix(e: EngineEdit, ret: checked::Type) Engin
     return try c->engine_pass_or_test(e, ret)
 }
 
-// zig: statements.zig:leadFix
-pub fn (c: mut Engine)->engine_lead_fix(
-    e: ast::ExprRef,
-    edit: EngineEdit,
-    ret: checked::Type,
-) ?EngineFix!BodyError {
-    if c.ctx.statement.value != e || !try c->engine_may_try(ret) {
-        return null
-    }
-    var f: EngineEdit = edit.clone()
-    f.fails = true
-    return try c->fix_of(own f)
-}
-
 // zig: statements.zig:endFix
 pub fn (c: mut Engine)->engine_end_fix(x: String, ret: checked::Type) ?String!BodyError {
     if !ret.is_union() {
@@ -1511,23 +1497,6 @@ pub fn (c: mut Engine)->engine_assign_to(a: ast::Assign) ?checked::Stmt!BodyErro
     match rk {
         ast::ExprKind.Name => {
             let n: String = c.src.spelling(rk.text).clone()
-            if (
-                c.engine_find_local(n) == null
-                && path.len() == 2
-                && ((n == "os" && field == "environ") || (n == "process" && field == "env"))
-            ) {
-                let last: ast::ExprKind = c.file.arena.expr(path[1]).kind
-                let key: String
-                match last {
-                    ast::ExprKind.Index => key = c.engine_source(last.index)
-                    ast::ExprKind.Field => key = "\"${last.name.text(c.src)}\""
-                    _ => panic("invalid assignment path")
-                }
-                try c->engine_arg_alone(a.value)
-                let source: String = c.engine_source(a.value)
-                try c->engine_environ_habit(target, key, source)
-                return null
-            }
             target_name = own n
         }
         ast::ExprKind.Unary => {
@@ -1568,9 +1537,6 @@ pub fn (c: mut Engine)->engine_assign_to(a: ast::Assign) ?checked::Stmt!BodyErro
         if try c->engine_assigned(target, op, a.value) {
             return null
         }
-        if try c->engine_entry_assign(a) {
-            return null
-        }
         standing = try c->engine_stand_place(a, root)
         if standing == null {
             return null
@@ -1606,9 +1572,6 @@ pub fn (c: mut Engine)->engine_assign_to(a: ast::Assign) ?checked::Stmt!BodyErro
             }
         }
         if run == null && try c->engine_assigned(target, op, a.value) {
-            return null
-        }
-        if try c->engine_entry_assign(a) {
             return null
         }
         if try c->engine_tried_apart(a, root, path) {
@@ -2230,12 +2193,6 @@ fn (c: mut Engine)->engine_assign_value(
         try c->engine_float_bits(a.op_start, EngineFloatBits.Bin{ op: op }, place, place_type)
         return null
     }
-    if (
-        op != null
-        && try c->engine_set_operator(op, a.op_start, target, a.value, place_type, t, true)
-    ) {
-        return null
-    }
     if place_type == checked::BOOL && op != null {
         let instead: ?String
         match op {
@@ -2479,17 +2436,6 @@ fn (c: mut Engine)->engine_assign_value(
         let expected: EngineTypeText = try c->engine_place_type(i, before.steps, place_type)
         let actual: EngineTypeText = try c->engine_value_type(value)
         let message = "`${place}` is ${expected.with_article()}, but the value is ${actual.with_article()}"
-        if (
-            list_item != null
-            && !place_type.is_optional()
-            && try c->engine_slice_item(t) == list_item
-        ) {
-            let f: ?EngineFix = try c->engine_reslice_fix(target, a.value)
-            if f != null {
-                c->engine_report_fix(value_start, "type-mismatch", own message, own f)
-                return null
-            }
-        }
         var special: ?EngineFix = try c->engine_defaulted_fix(a.value, place_type)
         if special == null {
             special = try c->engine_defaulted_fix(target, t)
@@ -4146,12 +4092,7 @@ pub fn (c: mut Engine)->engine_return_mismatch(
         let conversion_text: String = try c->engine_converted(value, e)
         fix = "${verb}, as in `return ${conversion_text}`"
     } else {
-        let func: String = try c->engine_named(sig)
-        let special: ?String = try c->engine_http_shape_fix(value, t, e, func)
-        fix = (
-            own special
-            ?? "return ${diag::an(try c->engine_tn(value))}, or an error, ${diag::an(err_type)}"
-        )
+        fix = "return ${diag::an(try c->engine_tn(value))}, or an error, ${diag::an(err_type)}"
     }
     let name: String = try c->engine_named(sig)
     c->engine_report(
@@ -4589,40 +4530,6 @@ pub fn (c: mut Engine)->engine_try_of(
             if try c->engine_try_fix(e, operand, v, r.union_error()) {
                 return c->engine_failed_try(e, v)
             }
-            let callee: EngineSignature = try c->engine_signature_at(call.func)
-            let in_std: bool
-            match callee {
-                EngineSignature.Current => in_std = c.src.in_std
-                _ => {
-                    let target: ?Callee = c.signature_callee(callee)
-                    if target == null {
-                        return c->missing_callee(callee)
-                    }
-                    in_std = target.access.src.in_std()
-                }
-            }
-            let read: ?EngineBodyRead
-            if (
-                call.through == null
-                && in_std
-                && (try c->signature_std_name(call.func)) == "json::deserialize"
-                && try c->engine_is_std_type(r.union_error(), "std::IoError")
-            ) {
-                read = try c->engine_body_read(operand)
-            } else {
-                read = null
-            }
-            if read != null {
-                let name: String = try c->engine_named(sig)
-                let message = "`${x}` may hold ${diag::an(try c->engine_tn(t.union_error()))}, but `${name}` returns errors of `${try c->engine_tn(r.union_error())}`, ${NEVER_WRAPS}"
-                let fix: String = try c->engine_read_json_fix(
-                    c.engine_source(operand),
-                    read.req,
-                    read.args,
-                )
-                c->engine_report(start, "try-wrap", own message, own fix)
-                return c->engine_failed_try(e, v)
-            }
             let y: String = try c.engine_try_name(at)
             let f: EngineWrapFix = try c->engine_wrap_fix(t, r, y)
             let name: String = try c->engine_named(sig)
@@ -4746,10 +4653,6 @@ pub fn (c: mut Engine)->engine_wrap_fix(
     ret: checked::Type,
     y: String,
 ) EngineWrapFix!BodyError {
-    if try c->engine_answers_client(ret) {
-        let a: EngineHandlerAnswer = try c->engine_handler_answer()
-        return EngineWrapFix{ lead: own a.lead, leave: own a.leave }
-    }
     let from: checked::Type = t.union_error()
     let to: checked::Type = ret.union_error()
     let value = "${y}.error"
@@ -5709,9 +5612,6 @@ pub fn (c: mut Engine)->engine_checked_local_inner(
                     } else if d == checked::BOOL && t.is_number() {
                         let text: String = try c->engine_text(lv)
                         fix = "compare it, as in `${keyword} ${name}: bool = ${text} != 0`, or declare `${name}: ${try c->engine_tn(t)}`"
-                    } else if try c->engine_body_for_text(d, t) {
-                        let text: String = try c->engine_text(lv)
-                        fix = "the body is still on the wire: read it whole, `${keyword} ${name}: String = try ${text}->read_all(1024 * 1024, io_request)`, through an `io` with a time limit"
                     } else if (
                         try c->engine_slice_in(d) != null && try c->engine_run_items_of(t) != null
                     ) {

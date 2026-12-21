@@ -1,5 +1,6 @@
 //! Fixes retain original byte offsets. A kept expression is a gap between
 //! two pieces, never a second copy of the text of a nested expression.
+
 import c
 import std::ascii
 import std::mem
@@ -72,7 +73,7 @@ pub fn (scope: FileScope).engine_import_it(modules: Modules, m: u32) String {
 fn (c: Engine).engine_replace_unused_import(
     replacement: diag::Piece,
     line: String,
-) ?EngineHabitImportSwap {
+) ?EngineImportSwap {
     var edit = List<diag::Piece>.new()
     edit->push(replacement.clone())
     edit->push(c.engine_import_piece(line))
@@ -83,7 +84,7 @@ fn (c: Engine).engine_replace_unused_import(
     // import line, retaining indentation, aliases and any trailing comment.
     let span: [2]u32 = c.src.line_span(edit[2].start + 1)
     let old: String = c.src.text[usize(span[0])..<usize(span[1])]
-    return EngineHabitImportSwap{ edit: own edit, old_line: old.trim_suffix("\n").clone() }
+    return EngineImportSwap{ edit: own edit, old_line: old.trim_suffix("\n").clone() }
 }
 
 // zig: tables.zig:FileScope.importPiece
@@ -830,4 +831,212 @@ fn (c: mut Engine)->fix_of(edit: own EngineEdit) EngineFix!BodyError {
         return EngineFix{ text: own words, typed: e.typed, .. }
     }
     return EngineFix{ text: own words, edit: own pieces, typed: e.typed, kept: k }
+}
+
+struct EngineImportSwap {
+    edit: List<diag::Piece>,
+    old_line: String,
+}
+
+pub fn (c: mut Engine)->engine_edit_span(
+    b: FixModule,
+    start: u32,
+    end: u32,
+    at: u32,
+    code: String,
+    msg: String,
+    text: String,
+) !BodyError {
+    let piece = diag::Piece{ start: start, end: end, text: text.clone(), .. }
+    let line: ?String = b.engine_import_line()
+    if line != null {
+        let swap: ?EngineImportSwap = c.engine_replace_unused_import(piece, line)
+        if swap != null {
+            let fix = EngineFix{
+                text: "write `${text}` and replace `${swap.old_line}` with `${line}`",
+                edit: own swap.edit,
+                ..
+            }
+            c->engine_report_fix(at, code.clone(), msg.clone(), own fix)
+            return
+        }
+    } else {
+        var pieces = List<diag::Piece>.new()
+        pieces->push(own piece)
+        if c.engine_left_unused(mut pieces) != "" {
+            // The removal may start one newline before the import.
+            let span: [2]u32 = c.src.line_span(pieces[1].start + 1)
+            let original: String = c.src.text[usize(span[0])..<usize(span[1])]
+            let gone: String = original.trim_suffix("\n")
+            let fix = EngineFix{
+                text: "write `${text}` and remove `${gone}`",
+                edit: own pieces,
+                ..
+            }
+            c->engine_report_fix(at, code.clone(), msg.clone(), own fix)
+            return
+        }
+    }
+    let edit = EngineEdit{ start: start, end: end, text: text.clone(), import_: "std::utf8", .. }
+    try c->engine_report_edit(at, code.clone(), msg.clone(), own edit)
+}
+
+fn engine_import_uses(text: String, bind: String) List<usize> {
+    var uses = List<usize>.new()
+    var k: usize = 0
+    var quote_end: usize = 0
+    var at_start: bool = true
+    for k < text.len() {
+        let ch: u8 = text[k]
+        if ch == '\n' {
+            quote_end = 0
+            at_start = true
+        } else if at_start && (ch == ' ' || ch == '\t') {
+            // The import keyword can follow indentation.
+        } else if (
+            (at_start && text[k..].starts_with("import "))
+            || (k >= quote_end && text[k..].starts_with("//"))
+        ) {
+            k += text[k..].index_of("\n") ?? (text.len() - k)
+            continue
+        } else {
+            at_start = false
+            if k >= quote_end && ch == '"' {
+                quote_end = (
+                    lexer::string_end(text, k)
+                    ?? (k + (text[k..].index_of("\n") ?? (text.len() - k)))
+                )
+            } else if k >= quote_end && ch == '\'' {
+                k += 1
+                for k < text.len() && text[k] != '\'' && text[k] != '\n' {
+                    if text[k] == '\\' && k + 1 < text.len() && text[k + 1] != '\n' {
+                        k += 1
+                    }
+                    k += 1
+                }
+                if k < text.len() && text[k] == '\'' {
+                    k += 1
+                }
+                continue
+            } else if (k == 0 || !name_byte(text[k - 1])) && text[k..].starts_with(bind) {
+                let after: String = text[(k + bind.len())..]
+                if (
+                    after.starts_with("::")
+                    || (after.starts_with(".") && (k == 0 || text[k - 1] != '.'))
+                ) {
+                    uses->push(k)
+                    k += bind.len()
+                    continue
+                }
+            }
+        }
+        k += 1
+    }
+    return uses
+}
+
+fn trim_spaces_end(text: String) String in text {
+    var n: usize = text.len()
+    for n > 0 && text[n - 1] == ' ' {
+        n -= 1
+    }
+    return text[..<n]
+}
+
+fn trim_spaces_start(text: String) String in text {
+    var k: usize = 0
+    for k < text.len() && text[k] == ' ' {
+        k += 1
+    }
+    return text[k..]
+}
+
+fn name_byte(c: u8) bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+fn writes_operator(text: String, kept: String, keeps: bool, after: String) bool {
+    var scan = OperatorScan{ .. }
+    let first: ?bool = scan->next(text)
+    if first != null {
+        return first
+    }
+    if keeps && scan.depth == 0 {
+        let second: ?bool = scan->next(kept)
+        if second != null {
+            return second
+        }
+    }
+    return scan->next(after) ?? false
+}
+
+struct OperatorScan {
+    depth: usize = 0,
+    // The part before ended in a space outside any brackets.
+    space: bool = false,
+}
+
+const OPERATOR_BYTES: String = "+-*/%<>=!&|^"
+
+fn (s: mut OperatorScan)->next(text: String) ?bool {
+    if s.space && s.depth == 0 && text.len() > 0 && OPERATOR_BYTES.contains(text[..<1]) {
+        return true
+    }
+    s.space = false
+    var k: usize = 0
+    for k < text.len() {
+        let c: u8 = text[k]
+        if c == '"' {
+            let close: ?usize = lexer::string_end(text, k)
+            if close == null {
+                return false
+            }
+            k = close - 1
+        } else if c == '(' || c == '[' || c == '{' {
+            s.depth += 1
+        } else if c == ')' || c == ']' || c == '}' {
+            if s.depth > 0 {
+                s.depth -= 1
+            }
+        } else if c == ' ' && s.depth == 0 {
+            if k + 1 == text.len() {
+                s.space = true
+            } else if OPERATOR_BYTES.contains(text[(k + 1)..<(k + 2)]) {
+                return true
+            }
+        }
+        k += 1
+    }
+    return null
+}
+
+fn after_operator(before: String) bool {
+    if before.len() == 0 || before.ends_with("=>") {
+        return false
+    }
+    let last: u8 = before[before.len() - 1]
+    if last == '=' {
+        let prev: u8 = byte_before(before, 2)
+        let prev2: u8 = byte_before(before, 3)
+        return prev == '=' || prev == '!' || ((prev == '<' || prev == '>') && prev2 != prev)
+    }
+    return before.ends_with("??") || "!~+-*/%<>&|^".contains(before[(before.len() - 1)..])
+}
+
+fn byte_before(text: String, k: usize) u8 {
+    if text.len() >= k {
+        return text[text.len() - k]
+    }
+    return ' '
+}
+
+fn before_operator(after: String) bool {
+    // A comment after the edit is no operator.
+    if after.len() == 0 || after.starts_with("//") {
+        return false
+    }
+    if after[0] == '=' {
+        return after.len() > 1 && after[1] == '='
+    }
+    return ".[?+-*/%<>&|^!".contains(after[..<1])
 }

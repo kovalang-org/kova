@@ -399,8 +399,8 @@ class Filter(unittest.TestCase):
             tc.split_filter(['checked_scalars', 'zzz9', '=checked_scalar'])
 
     def test_a_word_takes_the_forms_of_fasts_filter_and_passes_each_case_on_by_its_whole_name(self):
-        name, subject = 'fs_set_mtime', 'effects'
-        self.assertEqual(tc.split_filter([name])[2], {name, 'err_fs_set_mtime'})  # a substring: a longer name too
+        name, subject = 'fs_create_mode', 'effects'
+        self.assertEqual(tc.split_filter([name])[2], {name, 'err_fs_create_mode'})  # a substring: a longer name too
         for word in (f'={name}', f'{subject}/{name}', f'tests/cases/{subject}/{name}/'):
             with self.subTest(word=word):
                 self.assertEqual(tc.split_filter([word]), ([f'={name}'], [], {name}))

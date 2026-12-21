@@ -1,0 +1,149 @@
+import std::ascii
+import kova_selfhost::parser
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+pub fn (_: mut Engine)->engine_named_constant(text: String) ?EngineConstantKey!BodyError {
+    let neg: bool = text.starts_with("-")
+    let rest: String
+    if neg || text.starts_with("+") {
+        rest = text[1..]
+    } else {
+        rest = text
+    }
+    if ascii::equal_ignore_case(rest, "inf") || ascii::equal_ignore_case(rest, "infinity") {
+        if neg {
+            return EngineConstantKey.NegInf
+        }
+        return EngineConstantKey.Inf
+    }
+    if ascii::equal_ignore_case(rest, "nan") {
+        return EngineConstantKey.Nan
+    }
+    return null
+}
+
+pub fn (_: mut Engine)->engine_constant_way(k: EngineConstantKey) String!BodyError {
+    match k {
+        EngineConstantKey.Inf, EngineConstantKey.NegInf => {
+            return "an infinity is the constant `f64.INF`, and `-f64.INF` below zero"
+        }
+        EngineConstantKey.Nan => return "a NaN is the constant `f64.NAN`"
+    }
+}
+
+pub fn (_: mut Engine)->engine_constant_text(k: EngineConstantKey, narrow: bool) String!BodyError {
+    let prefix: String
+    if narrow {
+        prefix = "f32"
+    } else {
+        prefix = "f64"
+    }
+    match k {
+        EngineConstantKey.Inf => return "${prefix}.INF"
+        EngineConstantKey.NegInf => return "-${prefix}.INF"
+        EngineConstantKey.Nan => return "${prefix}.NAN"
+    }
+}
+
+pub fn (c: mut Engine)->engine_parse_constant(e: ast::ExprRef, text: ast::ExprRef) bool!BodyError {
+    let literal: ast::ExprRef = parser::strip_parens(text, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(literal).kind
+    let value: String
+    match kind {
+        ast::ExprKind.String => value = c.src.spelling(kind.bytes).clone()
+        _ => return false
+    }
+    let k: ?EngineConstantKey = try c->engine_named_constant(value)
+    if k == null {
+        return false
+    }
+    var replaced: ?ast::ExprRef = null
+    let d: ?ast::ExprRef = c.ctx.statement.defaulted
+    if d != null {
+        let b: ast::ExprKind = c.file.arena.expr(d).kind
+        match b {
+            ast::ExprKind.Binary => {
+                if parser::strip_parens(b.lhs, c.file.arena) == e {
+                    replaced = d
+                }
+            }
+            _ => panic("expected default expression")
+        }
+    }
+    if replaced == null {
+        let current: ?ast::Ref<ast::Stmt> = c.ctx.statement.current
+        if current == null || c.ctx.statement.value != e {
+            return false
+        }
+        let s: ast::Stmt = c.file.arena.all_statements()[usize(current.index)]
+        let wanted: bool
+        match s {
+            ast::Stmt.Local => {
+                let type_name: ?ast::Name = s.value.type_name
+                wanted = type_name != null && type_name.text(c.src) == "f64"
+            }
+            ast::Stmt.Ret => {
+                wanted = (
+                    c.engine_scope(null).signature != null && c.input.result == checked::TYPE_F64
+                )
+            }
+            _ => return false
+        }
+        if !wanted {
+            return false
+        }
+        replaced = e
+    }
+    let way: String = try c->engine_constant_way(k)
+    let message = "`${c.engine_source(e)}` is always null: `f64.parse` reads digits only, and ${way}"
+    let result: String = try c->engine_constant_text(k, false)
+    let edit = EngineEdit.of(c.file.arena.expr(replaced), own result)
+    let at: u32 = c.file.arena.expr(e).start
+    try c->engine_report_edit(at, "parse-constant", own message, own edit)
+    return true
+}
+
+enum EngineConstantKey {
+    Inf,
+    NegInf,
+    Nan,
+}
+
+pub fn (c: mut Engine)->engine_prefix(
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    t: checked::Type,
+) bool!BodyError {
+    if c.src.in_std || !t.is_int() || t.is_signed() {
+        return false
+    }
+    let test_: ?EngineSearchTestKey = c.engine_search_test_of(e)
+    if test_ != null && !test_.minus_one {
+        return false
+    }
+    let x: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+    let text: String
+    match x {
+        ast::ExprKind.String => text = c.src.spelling(x.bytes)
+        _ => return false
+    }
+    if text.len() < 3 || !parser::is_one_of(text[0..<2], ["0x", "0X"]) {
+        return false
+    }
+    for b in text[2..].bytes() {
+        if !ascii::is_hex_digit(b) {
+            return false
+        }
+    }
+    let prefix: String = text[0..<2].clone()
+    let side: String = try c->engine_default_side(arg)
+    let call = "${SPELLINGS[usize(t.word())]}.parse_hex(${side}.trim_prefix(\"${prefix}\"))"
+    try c->engine_report_edit(
+        c.file.arena.expr(arg).start,
+        "radix-habit",
+        "`parse` reads decimal digits; `parse_hex` reads hex digits without a prefix",
+        EngineEdit.of(c.file.arena.expr(e), own call),
+    )
+    return true
+}

@@ -1,1 +1,0 @@
-Foreign calls with a dot or a path use the call habit table, not the missing-member advice. The receiver of a real method keeps its meaning even when its name is also a foreign qualifier. The print fixes add the stream import. The stdout fix passes up the error through the existing signature; the stderr fix needs no `try`.

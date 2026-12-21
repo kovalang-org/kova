@@ -1,1 +1,0 @@
-Direct UTF-8 receiver habits: validation, count, lossy decoding with decoded literal arguments, and the advice for byte views. A real record method and a non-byte receiver keep ordinary member lookup.

@@ -1,1 +1,0 @@
-Go and Python command-line habits can add `args: []String` to an empty entry point; Node's index offset is explained without an edit. Process reads still get edits when discarded, including the pieces that add `io` and imports.

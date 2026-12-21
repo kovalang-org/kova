@@ -1,1 +1,0 @@
-Foreign UTF-8 calls through an alias and in bare, dotted and path forms. A checked string or byte slice gives an edit; a wrong input type, unknown argument, null or custom replacement gives words. The unknown argument's diagnostic precedes the habit.

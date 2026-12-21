@@ -1,1 +1,0 @@
-A file-close habit reports after its terminal-query argument; a stream-call habit reports after its executable-query argument. A second executable query, directly in a binding, needs `try`. The stream repair removes the last use of an import and adds its two imports in one piece without removing the blank separator.

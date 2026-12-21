@@ -1,1 +1,0 @@
-Missing functions reached through `process` and its full path get the exit habit. `Math.exit(missing)` checks the argument before reporting exit; the math rows do not claim the name. A real enum function named `exit` produces no habit. The print edit uses the imported `output` alias and adds no import, even when a different import binds `stdout`.

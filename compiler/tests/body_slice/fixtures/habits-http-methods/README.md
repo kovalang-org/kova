@@ -1,1 +1,0 @@
-Missing client, request, parameter and body methods check their arguments before giving advice or replacing the call. Edits use the file's HTTP alias. An explicit redirect hop count is refused after its operands are checked. A declared `Client.get` keeps ordinary lookup.

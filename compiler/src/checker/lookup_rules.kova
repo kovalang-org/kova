@@ -6,11 +6,14 @@ import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::lexer
 import kova_selfhost::parser
+import std
+import kova_selfhost::diag
+import std::mem
 
 // Site, spellings, diagnostic code, answer. An empty answer uses the source
 // to build a fix instead. Qualified calls include the separator as written.
 // A one-word type answer replaces the name, preserving its arguments.
-const LOOKUP_RULES: [37][4]String = [
+const LOOKUP_RULES: [38][4]String = [
     [
         "call",
         "int",
@@ -28,6 +31,12 @@ const LOOKUP_RULES: [37][4]String = [
         "char",
         "unknown-function",
         "a character literal is a `u8`; append a byte to a `String` with `text->push(byte)`",
+    ],
+    [
+        "module-call",
+        "env::args process::args",
+        "unknown-function",
+        "take the command line as a parameter of `main`, as in `fn main(args: []String, io: std::Io)`; `args[0]` is the program name",
     ],
     ["call", "String::new", "unknown-function", ""],
     ["call", "print print! printf eprint eprint! std::print", "print", ""],
@@ -192,7 +201,9 @@ struct LookupRule {
 
 fn lookup_rule(site: String, name: String) ?LookupRule {
     for row in LOOKUP_RULES {
-        if row[0] != site {
+        // Module-only advice follows import checking, including for an
+        // unimported short name. It must not hide a file error.
+        if row[0] != site && !(site == "module-call" && row[0] == "call") {
             continue
         }
         for spelling in row[1].split(" ") {
@@ -202,6 +213,31 @@ fn lookup_rule(site: String, name: String) ?LookupRule {
         }
     }
     return null
+}
+
+// These failed lookups are body errors, not file errors. Adding a missing
+// import as well would reject an unreached body in a development build.
+// This only preserves error scope; the ordinary lookup supplies the advice.
+fn body_lookup_only(module: String, name: String, value: bool) bool {
+    match module {
+        "std::ascii" => return name == "valid"
+        "std::checksum" => {
+            return parser::is_one_of(name, ["md5", "sha1", "sha256", "sha384", "sha512"])
+        }
+        "std::utf8" => {
+            if value {
+                return name == "RuneError" || name == "REPLACEMENT"
+            }
+            let spellings = "valid validstring runecount runecountinstring len decoderune decoderuneinstring decodelastrune decodelastruneinstring at before decode first last appendrune encoderune append encode"
+            for word in spellings.split(" ") {
+                if parser::eql_loose(name, word) {
+                    return true
+                }
+            }
+            return false
+        }
+        _ => return false
+    }
 }
 
 fn missing_type_fix(name: String) String {
@@ -284,7 +320,7 @@ fn (c: mut Engine)->call_rule(
     }
     if rule.code == "print" {
         let newline: bool = name.contains("ln") || name == "puts" || name.starts_with("console.")
-        try c->engine_print_habit(
+        try c->engine_print_fix(
             e,
             name,
             args,
@@ -302,7 +338,7 @@ fn (c: mut Engine)->call_rule(
             own rule.answer,
         )
     } else if rule.code == "exit" {
-        try c->engine_exit_habit(at, name, args)
+        try c->engine_exit_fix(at, name, args)
     } else if rule.code == "move-word" && args.len() == 1 {
         let x: ast::ExprRef = c.file.arena.operands.get(args)[0]
         try c->engine_report_edit(
@@ -384,4 +420,264 @@ fn lookup_spelling(text: String, at: usize, name: String) String {
         stop = end
     }
     return text[at..<stop].clone()
+}
+
+pub fn (c: mut Engine)->engine_no_lock(
+    at: u32,
+    sep: String,
+    object: ast::ExprRef,
+    e: ast::ExprRef,
+) !BodyError {
+    let u: ?EngineUntyped = c.ctx.statement.untyped_let
+    let into: ?String
+    if u != null && u.value == e {
+        let decl = String.over(c.out.text(u.decl))
+        let space: ?usize = decl.index_of(" ")
+        if space == null {
+            panic("expected binding name")
+        }
+        into = decl[(space + 1)..].clone()
+    } else {
+        into = null
+    }
+    let words: ast::Words = ast::no_lock(
+        sep,
+        c.engine_source(parser::strip_parens(object, c.file.arena)),
+        into,
+    )
+    c->engine_report(at, "lock-form", words.message.clone(), words.fix.clone())
+}
+
+pub fn (c: mut Engine)->engine_field_word(
+    e: ast::ExprRef,
+    t: checked::Type,
+) EngineFieldWord!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let f: ast::ExprKind = node.kind
+    match f {
+        ast::ExprKind.Field => {
+            let word: String = f.name.text(c.src)
+            if !parser::is_one_of(word, ["await", "lock", "spawn"]) {
+                return EngineFieldWord.None
+            }
+            let name: String = word.clone()
+            if try c->engine_has_member(t, name) {
+                return EngineFieldWord.None
+            }
+            let object: ast::ExprRef = parser::strip_parens(f.object, c.file.arena)
+            let x: String = c.engine_source(object)
+            match name {
+                "await" => {
+                    let once: String = ast::at_once_fix(object, x, c.file.arena)
+                    var fix = EngineFix{ text: "remove `.await`; ${once}", .. }
+                    fix.edit->push(
+                        diag::Piece{
+                            start: c.file.arena.expr(f.object).end,
+                            end: node.end,
+                            text: "",
+                            ..
+                        },
+                    )
+                    c->engine_report_fix(
+                        f.name.start,
+                        "await",
+                        ast::no_await_message(".await", x),
+                        own fix,
+                    )
+                    return EngineFieldWord.Object
+                }
+                "lock" => try c->engine_no_lock(f.name.start, ".", object, e)
+                "spawn" => {
+                    let words: ast::Words = ast::no_spawn(".", x)
+                    c->engine_report(f.name.start, "spawn-form", own words.message, own words.fix)
+                }
+                _ => panic("expected a concurrency keyword")
+            }
+            return EngineFieldWord.Err
+        }
+        _ => panic("expected field")
+    }
+}
+
+pub fn (c: mut Engine)->engine_has_member(t: checked::Type, name: String) bool!BodyError {
+    var u: checked::Type = t
+    for {
+        if u.is_union() {
+            u = u.union_value()
+        } else if u.is_optional() {
+            u = u.item()
+        } else {
+            let p: ?checked::Type = try c->engine_types_pointee(u)
+            if p == null {
+                break
+            }
+            u = p
+        }
+    }
+    let s: ?u32 = u.named_index()
+    if s == null {
+        return false
+    }
+    let info: TypeRow = try c->engine_table_type_at(s)
+    return (
+        info.c_record != null
+        || c.engine_types_field(s, name) != null
+        || c.engine_types_variant_with_field(s, name) != null
+        || try c->engine_find_attached(s, name) != null
+    )
+}
+
+enum EngineFieldWord implements std::Equality {
+    None,
+    Object,
+    Err,
+}
+
+pub fn (c: mut Engine)->engine_exit_fix(
+    at: u32,
+    what: String,
+    args: ast::Run<ast::ExprRef>,
+) !BodyError {
+    var status = "1"
+    if args.len() == 1 {
+        let first: ast::ExprRef = c.file.arena.operands.get(args)[0]
+        let e: ast::ExprRef = parser::strip_parens(first, c.file.arena)
+        match c.file.arena.expr(e).kind {
+            ast::ExprKind.Int => {
+                let n: ?checked::Int128 = c.engine_literal_value(first)
+                if n == null {
+                    panic("integer literal without a value")
+                }
+                if n.high == 0 && n.low <= 255 {
+                    status = c.engine_source(e)
+                }
+            }
+            _ => {}
+        }
+    }
+    c->engine_report(
+        at,
+        "exit",
+        "there is no `${what}`: a program ends when `main` returns, so each value is dropped on the way out",
+        "return the exit status from `main`, as `fn main() u8` and `return ${status}`; from deeper down, return an error: `main` returning it too ends the program with status 1, and `main` testing it can return another; to stop on a bug, write `panic(\"…\")`",
+    )
+}
+
+pub fn (c: mut Engine)->engine_print_fix(
+    e: ast::ExprRef,
+    what: ?String,
+    written_args: ast::Run<ast::ExprRef>,
+    newline: bool,
+    to_err: bool,
+) !BodyError {
+    var flat = List<ast::ExprRef>.new()
+    var zig = false
+    for a in c.file.arena.operands.get(written_args) {
+        let kind: ast::ExprKind = c.file.arena.expr(a).kind
+        match kind {
+            ast::ExprKind.Tuple => {
+                flat->append(c.file.arena.operands.get(kind.items))
+                zig = true
+            }
+            _ => flat->push(a)
+        }
+    }
+    var types = List<checked::Type>.new()
+    for a in flat {
+        types->push(try c->engine_arg_alone_type(a))
+    }
+    var given_io = false
+    if flat.len() > 0 {
+        let cap: ?EngineCapability = try c->engine_types_capability(types[flat.len() - 1])
+        if cap != null {
+            match cap {
+                EngineCapability.Io => given_io = true
+                _ => {}
+            }
+        }
+    }
+    var n: usize = flat.len()
+    if given_io {
+        n -= 1
+    }
+    let nl: String
+    if newline {
+        nl = "\\n"
+    } else {
+        nl = ""
+    }
+    var style = EngineStyleKey.Any
+    if zig {
+        style = EngineStyleKey.Zig
+    } else if what != null {
+        if what.ends_with("!") {
+            style = EngineStyleKey.Braces
+        } else if what.ends_with("f") {
+            style = EngineStyleKey.Percent
+        }
+    }
+    let written: ?String
+    if n == 1 && style == EngineStyleKey.Any && c.engine_body(flat[0]) != null {
+        let body: String = c.engine_body(flat[0]) ?? ""
+        written = "\"${body}${nl}\""
+    } else if n == 1 && !newline && types[0] == checked::STRING && c.engine_body(flat[0]) == null {
+        written = c.engine_source(flat[0])
+    } else if n == 0 {
+        let empty: String
+        if newline {
+            empty = ""
+        } else {
+            empty = "…"
+        }
+        written = "\"${empty}${nl}\""
+    } else {
+        let args: ast::Run<ast::ExprRef> = c.file.arena.operands->add(flat[0..<n])
+        let run: checked::Run<checked::Type> = c.out->add_types(types[0..<n])
+        written = c.engine_interpolation_text(args, run, style, nl)
+    }
+    let call: String
+    let module: String
+    if to_err {
+        call = "stderr::print"
+        module = "std::stderr"
+    } else {
+        call = "stdout::print"
+        module = "std::stdout"
+    }
+    let code: String
+    let message: String
+    if what != null {
+        code = "print"
+        message = "there is no `${what}`: the standard streams are written with `stdout::print(text, io)` and `stderr::print(text, io)`, which take the program's `io`, and a newline is `\\n` in the text"
+    } else {
+        code = "tuple"
+        message = "there is no `.{…}`: `${call}` takes the text alone, each value written in it, as `\${n}`"
+    }
+    let stream: String
+    if given_io {
+        stream = c.engine_source(flat[n])
+    } else {
+        stream = "io"
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    if written == null {
+        c->engine_report(
+            node.start,
+            own code,
+            own message,
+            "write `${call}(\"…\", ${stream})`, each value in the text as `\${x}`, its options after a colon, as `\${x:>8.2}` for a width of 8 and 2 places",
+        )
+        return
+    }
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: "${call}(${written}, ${stream})",
+        import_: module.clone(),
+        io: !given_io,
+        ..
+    }
+    let ret: checked::Type = try c->engine_std_ret(module, "print")
+    let fix: EngineFix = try c->engine_call_fix(edit, ret)
+    c->engine_report_fix(node.start, own code, own message, own fix)
 }

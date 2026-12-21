@@ -1,0 +1,1583 @@
+import kova_selfhost::checked
+import std
+import std::mem
+import std::math
+import kova_selfhost::ast
+import kova_selfhost::diag
+
+pub fn (c: mut Engine)->engine_is_std_type(t: checked::Type, name: String) bool!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let info: TypeRow = try c->engine_table_type_at(i)
+    return c.engine_source_in_std(info.src) && info.name == name
+}
+
+pub fn (c: mut Engine)->engine_is_generator(t: checked::Type) bool!BodyError {
+    let s: ?u32 = t.named_index()
+    if s == null {
+        return false
+    }
+    let info: TypeRow = try c->engine_table_type_at(s)
+    return c.engine_source_in_std(info.src) && info.name == "random::PredictableGenerator"
+}
+
+pub fn (c: mut Engine)->engine_passes_io_error() bool!BodyError {
+    let sig: ?EngineSignature = c.engine_scope(null).signature
+    if sig == null {
+        return true
+    }
+    let r: ?checked::Type = (try c->signature_result(sig)).ret
+    if r == null || !r.is_union() {
+        return false
+    }
+    let k: ?u32 = r.union_error().named_index()
+    return k != null && k == try c->engine_std_type("std::IoError")
+}
+
+pub fn (c: mut Engine)->engine_header_edit(
+    need: ?EngineCapability,
+    fails: bool,
+) EngineHeaderEditResult!BodyError {
+    var add_io: bool = (
+        need == EngineCapability.Io && !try c->engine_holds_local("io", EngineCapability.Io)
+    )
+    var add_cpu = false
+    var derive: ?String = null
+    let scope: EngineScope = c.engine_scope(null)
+    let sig: ?EngineSignature = scope.signature
+    let h: ?EngineHeader = c.engine_current_header()
+    if need == EngineCapability.Cpu && !try c->engine_holds_local("cpu", EngineCapability.Cpu) {
+        if h == null {
+            return EngineHeaderEditResult{
+                text: "",
+                pieces: List<diag::Piece>.new(),
+                edit: false,
+                ..
+            }
+        }
+        let p: ?String = try c->engine_capability_param(EngineCapability.Cpu)
+        if p != null {
+            return EngineHeaderEditResult{
+                text: "; the `std::Cpu` here is `${p}`: pass it",
+                pieces: List<diag::Piece>.new(),
+                edit: false,
+                ..
+            }
+        }
+        let x: ?String = try c->engine_capability_param(EngineCapability.Io)
+        if x != null {
+            derive = "let cpu = ${x}.cpu()"
+        } else if sig == null || scope.is_main {
+            if h.test_decl != null && h.test_decl.params.len() > 0 {
+                let sim: String = h.test_decl.params[0].name.text(c.src)
+                return EngineHeaderEditResult{
+                    text: "; bind `let io: std::Io = ${sim}.io()` and `let cpu = io.cpu()` first in the test",
+                    pieces: List<diag::Piece>.new(),
+                    edit: false,
+                    ..
+                }
+            }
+            add_io = true
+            derive = "let cpu = io.cpu()"
+        } else {
+            add_cpu = true
+        }
+    }
+    let added: ?EngineCapability
+    if add_io {
+        added = EngineCapability.Io
+    } else if add_cpu {
+        added = EngineCapability.Cpu
+    } else {
+        added = null
+    }
+    let by: ?String = try c.engine_fixed_by(null)
+    if by != null {
+        if added == null {
+            if derive == null {
+                return EngineHeaderEditResult{ text: "", pieces: List<diag::Piece>.new(), .. }
+            }
+        } else {
+            if sig == null {
+                panic("expected fixed signature")
+            }
+            let name: String = try c->engine_named(sig)
+            let word: String = added.engine_word()
+            if by != "C" && !try c->engine_theirs(by) {
+                let short: String = c.table_callee(sig).short
+                return EngineHeaderEditResult{
+                    text: "; `${name}` has no `${word}`, and `${by}` gives it its signature: take `${added.engine_param()}` as the last parameter of `${short}` in `${by}` and in each function that implements it, and pass it at each call",
+                    pieces: List<diag::Piece>.new(),
+                    edit: false,
+                    ..
+                }
+            }
+            let work: String
+            if added == EngineCapability.Io {
+                work = "I/O"
+            } else {
+                work = "tasks"
+            }
+            let instead: String
+            if by == "C" {
+                instead = "`${name}` has no `${word}`, and can't take one: C calls an `export fn` and passes none, so leave the ${work} to its caller: return what to write, or keep it where the caller reads it"
+            } else {
+                instead = "`${name}` has no `${word}`, and can't take one: `${by}` gives it its signature, so do the ${work} in a function that takes `${word}`"
+            }
+            return EngineHeaderEditResult{
+                text: "; ${instead}",
+                pieces: List<diag::Piece>.new(),
+                edit: false,
+                instead: own instead,
+            }
+        }
+    }
+    if add_io && derive == null && sig != null {
+        for j in 0..<c.table_callee(sig).types.params.len() {
+            let ty: checked::Type = c.table_callee(sig).types.params[j].type
+            if try c->engine_types_capability(ty) != EngineCapability.Cpu {
+                continue
+            }
+            let param: ParamType = c.table_callee(sig).types.params[j]
+            return EngineHeaderEditResult{
+                text: "; replace `${param.name}: std::Cpu` with `io: std::Io` and derive `let ${param.name} = io.cpu()` in the body; pass `io` at each call",
+                pieces: List<diag::Piece>.new(),
+                edit: false,
+                ..
+            }
+        }
+    }
+    let ret: ?String
+    if fails && !try c->engine_passes_io_error() {
+        ret = try c->engine_failing_ret()
+    } else {
+        ret = null
+    }
+    var pieces = List<diag::Piece>.new()
+    var held = false
+    var in_turn: String = ""
+    if h != null {
+        if derive != null {
+            if h.first == null {
+                return EngineHeaderEditResult{
+                    text: "",
+                    pieces: List<diag::Piece>.new(),
+                    edit: false,
+                    ..
+                }
+            }
+            pieces->push(diag::Piece{ start: h.first, end: h.first, text: "${derive}\n    ", .. })
+        }
+        if added != null {
+            pieces->push(
+                diag::Piece{
+                    start: h.io.start,
+                    end: h.io.end,
+                    text: h.io.text.replace_all("io: std::Io", added.engine_param()),
+                    ..
+                },
+            )
+        }
+        if (added != null || ret != null) && sig != null && !scope.is_main {
+            if h.decl == null {
+                panic("expected function header")
+            }
+            let word: ?String
+            if added != null {
+                word = added.engine_word()
+            } else {
+                word = null
+            }
+            let calls: EnginePassedKey = try c->engine_pass_at_calls(sig, h.decl, word, ret != null)
+            for piece in calls.pieces {
+                pieces->push(piece.clone())
+            }
+            held = calls.engine_passed_held()
+            in_turn = calls.engine_passed_in_turn()
+        }
+        if ret != null {
+            let text: String
+            if h.ret[0] == h.ret[1] {
+                text = " ${ret}"
+            } else {
+                text = ret.clone()
+            }
+            pieces->push(diag::Piece{ start: h.ret[0], end: h.ret[1], text: own text, .. })
+        }
+    }
+    let first: String
+    if derive != null {
+        first = ", deriving `${derive}` first"
+    } else {
+        first = ""
+    }
+    if sig == null {
+        let text: String
+        if add_io {
+            text = ", and take `(io: std::Io)` after the test's name${first}"
+        } else if derive != null {
+            text = ", and derive `${derive}` first in the test"
+        } else {
+            text = ""
+        }
+        return EngineHeaderEditResult{ text: own text, pieces: own pieces, .. }
+    }
+    let where = "as the last parameter of `${try c->engine_named(sig)}`"
+    let text: String
+    if scope.is_main && add_io {
+        text = ", and declare `io` on `main`: `${try c->engine_main_with(ret)}`${first}"
+    } else if added != null && ret != null {
+        text = ", take `${added.engine_param()}` ${where}, which each call passes, and declare `${try c->engine_named(sig)}` to return `${ret}`"
+    } else if added != null {
+        text = ", and take `${added.engine_param()}` ${where}, which each call passes"
+    } else if derive != null && ret != null {
+        text = ", derive `${derive}` first in `${try c->engine_named(sig)}`, and declare `${try c->engine_named(sig)}` to return `${ret}`"
+    } else if derive != null {
+        text = ", and derive `${derive}` first in `${try c->engine_named(sig)}`"
+    } else if ret != null {
+        text = ", and declare `${try c->engine_named(sig)}` to return `${ret}`"
+    } else {
+        text = ""
+    }
+    return EngineHeaderEditResult{ text: "${text}${in_turn}", pieces: own pieces, edit: !held, .. }
+}
+
+// zig: habits/io.zig:holdsLocal
+fn (c: mut Engine)->engine_holds_local(name: String, cap: EngineCapability) bool!BodyError {
+    let i: ?u32 = c.engine_find_local(name)
+    if i == null {
+        return false
+    }
+    let ty: checked::Type = c.rows.locals.rows[usize(i)].type
+    return try c->engine_types_capability(ty) == cap
+}
+
+// zig: habits/io.zig:capabilityParam
+fn (c: mut Engine)->engine_capability_param(cap: EngineCapability) ?String!BodyError {
+    let sig: ?EngineSignature = c.engine_scope(null).signature
+    if sig != null {
+        for j in 0..<c.table_callee(sig).types.params.len() {
+            let ty: checked::Type = c.table_callee(sig).types.params[j].type
+            if try c->engine_types_capability(ty) == cap {
+                return c.table_callee(sig).types.params[j].name.clone()
+            }
+        }
+    } else {
+        let h: ?EngineHeader = c.engine_current_header()
+        if h != null && h.test_decl != null {
+            for p in h.test_decl.params {
+                if engine_capability_named(p.type_name.text(c.src)) == cap {
+                    return p.name.text(c.src).clone()
+                }
+            }
+        }
+    }
+    return null
+}
+
+// zig: habits/io.zig:fixedBy
+pub fn (c: Engine).engine_fixed_by(key: ?usize) ?String!BodyError {
+    let scope: EngineScope = c.engine_scope(key)
+    if scope.signature == null || scope.anon {
+        return null
+    }
+    let d: ast::Decl = c.file.decls[c.decl]
+    match d {
+        ast::Decl.Func => {
+            if d.value.exported != null {
+                return "C"
+            }
+        }
+        _ => return null
+    }
+    if key != null {
+        return diagnostic_text(c.rows.enclosing[key].fixed_by)
+    }
+    return diagnostic_text(c.input.fixed_by)
+}
+
+// zig: habits/io.zig:theirs
+fn (c: mut Engine)->engine_theirs(by: String) bool!BodyError {
+    let end: u32 = try c->engine_all_infos(c.input.types.len())
+    for i in 0..<end {
+        let info: TypeRow = c.input.types.row(i)
+        if info.iface != null && c.spelled_in(info, c.input.source_ref) == by {
+            if c.engine_source_in_std(info.src) {
+                return true
+            }
+            match info.src {
+                SourceRef.File => return c.input.units[usize(info.src.index)].src.in_dependency()
+                _ => panic("expected a package interface")
+            }
+        }
+    }
+    return true
+}
+
+// zig: habits/io.zig:failingRet
+fn (c: mut Engine)->engine_failing_ret() ?String!BodyError {
+    let sig: ?EngineSignature = c.engine_scope(null).signature
+    if sig == null {
+        panic("expected function result")
+    }
+    let r: ?checked::Type = c.table_callee(sig).types.ret
+    if r == null {
+        return "!std::IoError"
+    }
+    if r.base().is_union() {
+        return null
+    }
+    return "${try c->engine_tn(r)}!std::IoError"
+}
+
+// zig: habits/io.zig:headerOfFn
+fn engine_header_of_fn(src: diag::Source, arena: ast::Arena, f: ast::Fn) EngineHeader {
+    let text: String = src.text
+    var k: usize = usize(f.name.start) + f.name.text(src).len()
+    for text[k] != '(' {
+        k += 1
+    }
+    var piece = diag::Piece{ start: u32(k + 1), end: u32(k + 1), text: "io: std::Io", .. }
+    if f.params.len() > 1 || (!f.on_value && f.params.len() != 0) {
+        let t: ast::Name = f.params[f.params.len() - 1].type_name
+        k = usize(t.start)
+        var depth: u32 = 0
+        for text[k] != ')' || depth > 0 {
+            if text[k] == '(' {
+                depth += 1
+            } else if text[k] == ')' {
+                depth -= 1
+            }
+            k += 1
+        }
+        let after: u32 = math::min(u32(k), t.start + u32(t.text(src).len()))
+        piece = diag::Piece{ start: after, end: after, text: ", io: std::Io", .. }
+    }
+    for text[k] != ')' {
+        k += 1
+    }
+    let ret: [2]u32
+    let result: ?ast::Name = f.ret
+    if result != null {
+        ret = [result.start, result.start + u32(result.text(src).len())]
+    } else {
+        ret = [u32(k + 1), u32(k + 1)]
+    }
+    let first: ?u32
+    if f.body.count > 0 {
+        first = engine_stmt_start(arena, f.body.start)
+    } else {
+        first = null
+    }
+    return EngineHeader{ io: own piece, ret: ret, decl: ast::FnHeader.of(f, src), first: first, .. }
+}
+
+// zig: habits/io.zig:headerOfTest
+fn engine_header_of_test(arena: ast::Arena, t: ast::Test) EngineHeader {
+    let at: u32 = t.name_start + u32(t.name.len()) + 2
+    let first: ?u32
+    if t.body.count > 0 {
+        first = engine_stmt_start(arena, t.body.start)
+    } else {
+        first = null
+    }
+    return EngineHeader{
+        io: diag::Piece{ start: at, end: at, text: " (io: std::Io)", .. },
+        ret: [at, at],
+        test_decl: t.clone(),
+        first: first,
+        ..
+    }
+}
+
+// zig: habits/io.zig:missingCapability
+pub fn (c: mut Engine)->engine_missing_capability(at: u32, cap: EngineCapability) !BodyError {
+    let bit: u64
+    let name: String
+    match cap {
+        EngineCapability.Io => {
+            bit = 1
+            name = "io"
+        }
+        EngineCapability.Cpu => {
+            bit = 2
+            name = "cpu"
+        }
+        EngineCapability.Capability => {
+            bit = 4
+            name = "capability"
+        }
+    }
+    if (c.ctx.lacks & bit) != 0 {
+        return
+    }
+    c.ctx.lacks |= bit
+    let message = "there is no `${name}` here"
+    let h: ?EngineHeader = c.engine_current_header()
+    if h == null {
+        c->engine_report(
+            at,
+            "unknown-name",
+            "${message}: an anonymous function reads no capability",
+            "have the function it is passed to take `${name}: ${cap.engine_capability_type_name()}` and hand it to it as a parameter, as in `fn(…, ${cap.engine_capability_type_name()})`; or write the loop in place, in a function that takes `${name}`",
+        )
+        return
+    }
+    let scope: EngineScope = c.engine_scope(null)
+    let sig: ?EngineSignature = scope.signature
+    if sig == null {
+        if h.test_decl == null {
+            panic("missing test header")
+        }
+        return try c->engine_test_lacks(at, cap, h.test_decl, message)
+    }
+    let fn_name: String = try c->engine_named(sig)
+    for j in 0..<c.table_callee(sig).types.params.len() {
+        let p: ParamType = c.table_callee(sig).types.params[j].clone()
+        if try c->engine_types_capability(p.type) != cap {
+            continue
+        }
+        let why = "${message}: `${fn_name}` takes its `${cap.engine_capability_type_name()}` as `${p.name}`"
+        if ast::capability_word(p.name) == name {
+            let piece = diag::Piece{
+                start: at,
+                end: at + u32(name.len()),
+                text: p.name.clone(),
+                ..
+            }
+            c.diags->add_edit(
+                c.src,
+                at,
+                "unknown-name",
+                own why,
+                "write `${p.name}`",
+                List<diag::Piece>.from([own piece]),
+            )
+            return
+        }
+        c->engine_report(
+            at,
+            "unknown-name",
+            own why,
+            "rename the parameter `${p.name}` `${name}`, and each use of it",
+        )
+        return
+    }
+    if cap == EngineCapability.Cpu {
+        for j in 0..<c.table_callee(sig).types.params.len() {
+            let p: ParamType = c.table_callee(sig).types.params[j].clone()
+            if try c->engine_types_capability(p.type) == EngineCapability.Io {
+                c->engine_report(
+                    at,
+                    "unknown-name",
+                    "${message}: this function takes `io`, not a second capability",
+                    "derive `let cpu = ${p.name}.cpu()` before this use",
+                )
+                return
+            }
+        }
+        if scope.is_main {
+            c->engine_report(
+                at,
+                "unknown-name",
+                "${message}: start-up gives `main` an `io`, not a `cpu`",
+                "add `io: std::Io` as the last parameter of `main`, and derive `let cpu = io.cpu()` in the body",
+            )
+            return
+        }
+    } else {
+        for j in 0..<c.table_callee(sig).types.params.len() {
+            let p: ParamType = c.table_callee(sig).types.params[j].clone()
+            if try c->engine_types_capability(p.type) != EngineCapability.Cpu {
+                continue
+            }
+            c->engine_report(
+                at,
+                "unknown-name",
+                "${message}: a function that takes `cpu` has no I/O authority",
+                "replace `${p.name}: std::Cpu` with `io: std::Io`, derive `let ${p.name} = io.cpu()` where needed, and pass `io` at each call",
+            )
+            return
+        }
+    }
+    let why: String
+    if scope.is_main {
+        why = "${message}: start-up gives `main` ${diag::an(name)} only when it declares one"
+    } else {
+        why = "${message}: `${fn_name}` takes no `${name}`, which a function gets only as a parameter, from its caller"
+    }
+    let by: ?String = try c.engine_fixed_by(null)
+    if by != null {
+        let fix: String
+        if by != "C" && !try c->engine_theirs(by) {
+            fix = "`${by}` gives `${fn_name}` its signature: take `${name}: ${cap.engine_capability_type_name()}` as the last parameter of `${c.table_callee(sig).short}` in `${by}` and in each function that implements it, and pass it at each call"
+        } else if by == "C" {
+            fix = "`${fn_name}` can't take ${diag::an(name)}: C calls an `export fn` and passes none, so leave the work that needs it to its caller"
+        } else {
+            fix = "`${fn_name}` can't take ${diag::an(name)}: `${by}` gives it its signature, so do the work that needs it in a function that takes `${name}`"
+        }
+        c->engine_report(at, "unknown-name", own why, own fix)
+        return
+    }
+    let param = ast::Param{
+        name: ast::Name{ start: 0, spelling: c.src->synthesize_spelling(name) },
+        mode: null,
+        type_name: ast::Name{
+            start: 0,
+            spelling: c.src->synthesize_spelling(cap.engine_capability_type_name()),
+        },
+    }
+    if h.decl == null {
+        panic("missing function header")
+    }
+    var decl: ast::FnHeader = h.decl.clone()
+    decl.params->push(param)
+    var pieces = List<diag::Piece>.new()
+    if cap == EngineCapability.Io {
+        pieces->push(h.io.clone())
+    } else {
+        pieces->push(
+            diag::Piece{
+                start: h.io.start,
+                end: h.io.end,
+                text: h.io.text.replace_all("io: std::Io", "cpu: std::Cpu"),
+                ..
+            },
+        )
+    }
+    let imports: String
+    if !c.input.scope.engine_imported(0) {
+        pieces->push(c.engine_import_piece("import std"))
+        imports = ", with `import std` at the top of the file"
+    } else {
+        imports = ""
+    }
+    let calls: EnginePassedKey = try c->engine_pass_at_calls(sig, decl, name, false)
+    for piece in calls.pieces {
+        pieces->push(piece.clone())
+    }
+    let header: String
+    if scope.public {
+        header = "pub ${decl.render(c.src)}"
+    } else {
+        header = decl.render(c.src)
+    }
+    let fix: String
+    if calls.lines.len() == 0 && !calls.unsure {
+        fix = "declare it on `${fn_name}`: `${header}`${imports}${calls.engine_passed_in_turn()}"
+    } else {
+        let end: String
+        if calls.unsure {
+            end = ""
+        } else {
+            end = ":"
+        }
+        fix = "declare it on `${fn_name}`, `${header}`${imports}, and pass it at each call${calls.engine_passed_in_turn()}${end}"
+    }
+    let detail: ?String
+    if calls.unsure || calls.lines.len() == 0 {
+        detail = null
+    } else {
+        detail = calls.lines.clone()
+    }
+    c.diags->add_detail(c.src, at, "unknown-name", own why, own fix, own detail)
+    if !calls.engine_passed_held() {
+        c.diags.items[c.diags.items.len() - 1].edit = own pieces
+    }
+}
+
+// zig: habits/io.zig:testLacks
+pub fn (c: mut Engine)->engine_test_lacks(
+    at: u32,
+    cap: EngineCapability,
+    t: ast::Test,
+    message: String,
+) !BodyError {
+    let has_io: bool = c.engine_find_local("io") != null
+    let i: ?u32 = c.engine_find_local("sim")
+    let has_sim: bool
+    if i != null {
+        let ty: checked::Type = c.rows.locals.rows[usize(i)].type
+        has_sim = try c->engine_types_is_testing_world(ty)
+    } else {
+        has_sim = false
+    }
+    let why = "${message}: the test runner gives the test its world or real `io` when declared in its header"
+    var pieces = List<diag::Piece>.new()
+    let head: diag::Piece = engine_header_of_test(c.file.arena, t).io
+    if cap == EngineCapability.Io {
+        let std_module: FixModule = try c.engine_fix_module(0)
+        let derive = "let io: ${std_module.name}::Io = sim.io()"
+        let fix: String
+        if has_sim {
+            fix = "bind `${derive}` at the start of the test"
+        } else {
+            fix = "${test_header(t, false)}; for a simulated test, bind `${derive}` at the start of the body"
+        }
+        if (
+            t.body.count == 0
+            || (has_sim && t.params.len() == 0)
+            || (!has_sim && (t.params.len() != 0 || c.engine_find_local("sim") != null))
+        ) {
+            c->engine_report(at, "unknown-name", own why, own fix)
+            return
+        }
+        var imports = List<String>.new()
+        let line: ?String = std_module.engine_import_line()
+        if line != null {
+            imports->push(line.clone())
+        }
+        if !has_sim {
+            let m: ?u32 = c.input.modules.engine_modules_find("std::testing")
+            if m == null {
+                c->engine_report(at, "unknown-name", own why, own fix)
+                return
+            }
+            let testing: FixModule = try c.engine_fix_module(m)
+            pieces->push(
+                diag::Piece{
+                    start: head.start,
+                    end: head.end,
+                    text: " (sim: ${testing.name}::World)",
+                    ..
+                },
+            )
+            let extra: ?String = testing.engine_import_line()
+            if extra != null {
+                imports->push(extra.clone())
+            }
+        }
+        if imports.len() > 0 {
+            pieces->push(c.engine_import_piece(imports.join("\n")))
+        }
+        let first: u32 = engine_stmt_start(c.file.arena, t.body.start)
+        pieces->push(diag::Piece{ start: first, end: first, text: "${derive}\n    ", .. })
+        c.diags->add_edit(c.src, at, "unknown-name", own why, own fix, own pieces)
+        return
+    }
+    let fix: String
+    if has_io {
+        fix = "derive `let cpu = io.cpu()` in the test and pass `cpu`"
+    } else if has_sim {
+        fix = "bind `let io: std::Io = sim.io()` and `let cpu = io.cpu()` in the test, then pass `cpu`"
+    } else {
+        fix = test_header(t, true)
+    }
+    if t.params.len() > 0 && !has_io {
+        c->engine_report(at, "unknown-name", own why, own fix)
+        return
+    }
+    if !has_io {
+        pieces->push(own head)
+    }
+    var uses = EngineRenames{
+        src: mem::replace(mut c.src, diag::Source.empty()),
+        from: "cpu",
+        to: "io",
+        ..
+    }
+    ast::walk(t.body, c.file.arena, mut uses)
+    c.src = mem::replace(mut uses.src, diag::Source.empty())
+    pieces->append(own uses.pieces)
+    c.diags->add_edit(c.src, at, "unknown-name", own why, own fix, own pieces)
+}
+
+struct EngineRenames implements ast::Visitor {
+    src: diag::Source,
+    from: String,
+    to: String,
+    pieces: List<diag::Piece> = List<diag::Piece>.new(),
+}
+
+// zig: habits/io.zig:Renames.expr
+fn (r: mut EngineRenames)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let node: ast::Expr = arena.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Name => {
+            if r.src.spelling(k.text) == r.from {
+                r.pieces->push(
+                    diag::Piece{ start: node.start, end: node.end, text: r.to.clone(), .. },
+                )
+            }
+        }
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineRenames)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineRenames)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineRenames)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+// zig: habits/io.zig:Passed.held
+fn (p: EnginePassedKey).engine_passed_held() bool {
+    return p.unsure || p.value != null || p.partial || p.stuck.len() > 0
+}
+
+// zig: habits/io.zig:Passed.inTurn
+fn (p: EnginePassedKey).engine_passed_in_turn() String {
+    var out: String = ""
+    if p.callers.len() > 0 {
+        out->append("; so does each caller that lacks it, in turn: ")
+    }
+    for k, x in p.callers {
+        if k > 0 {
+            if k + 1 == p.callers.len() {
+                out->append(" and ")
+            } else {
+                out->append(", ")
+            }
+        }
+        out->append(x)
+    }
+    if p.value != null {
+        out->append(
+            "; `${p.value}` is passed as a value, whose function type changes as its header does",
+        )
+    }
+    for x in p.stuck {
+        out->append("; ${x}")
+    }
+    return out
+}
+
+// zig: habits/io.zig:passAtCalls
+pub fn (c: mut Engine)->engine_pass_at_calls(
+    sig: EngineSignature,
+    decl: ast::FnHeader,
+    name: ?String,
+    fails: bool,
+) EnginePassedKey!BodyError {
+    let cap: EngineCapability
+    match name.clone() ?? "io" {
+        "io" => cap = EngineCapability.Io
+        "cpu" => cap = EngineCapability.Cpu
+        "capability" => cap = EngineCapability.Capability
+        _ => panic("invalid capability word")
+    }
+    var up = EngineChain{ cap: cap, .. }
+    let slot: u32 = c.table_callee(sig).slot
+    let local = usize(slot - c.input.written.start)
+    up.callees->push(
+        EngineChainCallee{ sig: local, decl: decl.clone(), cap: name != null, fails: fails, .. },
+    )
+    up.index->put(u64(slot), 0)
+    up.turns->push(EngineChainTurn{ sig: local, callee: 0, arg: name.clone(), passes: true, .. })
+    up.queue->push(0)
+    var k: usize = 0
+    for k < up.queue.len() {
+        let i: usize = up.queue[k]
+        try c->engine_chain_visit(mut up, i)
+        k += 1
+    }
+    return try c->engine_chain_passed(mut up)
+}
+
+// Signature indices are local to input.sigs. The ordered turns are indexed by
+// global signature slot or, for a test, its file and declaration indices.
+struct EngineChain {
+    cap: EngineCapability,
+    callees: List<EngineChainCallee> = List<EngineChainCallee>.new(),
+    queue: List<usize> = List<usize>.new(),
+    turns: List<EngineChainTurn> = List<EngineChainTurn>.new(),
+    index: Map<u64, usize> = Map<u64, usize>.new(),
+    first: List<diag::Piece> = List<diag::Piece>.new(),
+    headers: List<diag::Piece> = List<diag::Piece>.new(),
+    std_given: Set<usize> = Set<usize>.new(),
+    value: ?String = null,
+    unsure: bool = false,
+    partial: bool = false,
+    stuck: List<String> = List<String>.new(),
+}
+
+struct EngineChainCallee {
+    sig: usize,
+    decl: ast::FnHeader,
+    cap: bool = false,
+    fails: bool = false,
+    calls: ?EngineCallsFound = null,
+}
+
+struct EngineChainTurn {
+    file: usize = 0,
+    test_decl: ?usize = null,
+    sig: ?usize = null,
+    decl: ?ast::FnHeader = null,
+    callee: ?usize = null,
+    arg: ?String = null,
+    from: u32 = 0,
+    passes: bool = false,
+    param: bool = false,
+    ret: ?String = null,
+    derive: ?String = null,
+}
+
+enum EngineChainNeed implements std::Equality {
+    Cap,
+    Fails,
+}
+
+// zig: habits/io.zig:Chain.visit
+fn (c: mut Engine)->engine_chain_visit(up: mut EngineChain, i: usize) !BodyError {
+    let local: usize = up.callees[i].sig
+    if up.callees[i].calls == null {
+        let on_value: bool = c.input.sigs[local].callee.on_value
+        if on_value && up.callees[i].decl.value == null {
+            up.unsure = true
+        }
+        if on_value {
+            let count: u32 = c.engine_sig_count()
+            for candidate in 0..<count {
+                let key: EngineSignature = try c->engine_signature_at(candidate)
+                let other: Callee = c.table_callee(key)
+                let sig: Callee = c.input.sigs[local].callee
+                if other.slot != sig.slot && other.on_value && other.short == sig.short {
+                    up.unsure = true
+                }
+            }
+        }
+        let sig: Callee = c.input.sigs[local].callee
+        let src: SourceRef = sig.access.src
+        let file: usize
+        match src {
+            SourceRef.File => file = usize(src.index)
+            _ => panic("a body signature has no package file")
+        }
+        var arity: usize = sig.types.params.len()
+        if on_value {
+            arity -= 1
+        }
+        let f = EngineGenericCallee{
+            name: sig.short.clone(),
+            owner: up.callees[i].decl.owner.clone(),
+            on_value: on_value,
+            public: sig.access.public,
+            arity: arity,
+            file: file,
+        }
+        let found: EngineCallsFound = engine_calls_of(c.input.units, f)
+        if found.values.len() > 0 && up.value == null {
+            up.value = sig.short.clone()
+        }
+        if found.partial {
+            up.partial = true
+        }
+        up.callees[i].calls = own found
+    }
+    // Growing this same callee can enqueue a second visit. Finish the first
+    // with the requirements it had when the walk started.
+    let needs_cap: bool = up.callees[i].cap
+    let fails: bool = up.callees[i].fails
+    let calls: ?EngineCallsFound = up.callees[i].calls
+    if calls == null {
+        panic("missing call list")
+    }
+    let n: usize = calls.calls.len()
+    for j in 0..<n {
+        let current: ?EngineCallsFound = up.callees[i].calls
+        if current == null {
+            panic("missing call list")
+        }
+        let call: EngineGenericsCall = current.calls[j]
+        if call.anon {
+            let short: String = c.input.sigs[local].callee.short
+            if needs_cap {
+                let param: String = up.cap.engine_param()
+                up->engine_chain_block(
+                    "an anonymous function calls `${short}`, and reads no capability: hand it `${param}` as a parameter, or write the loop in place",
+                )
+            } else {
+                up->engine_chain_block(
+                    "an anonymous function calls `${short}`, whose error it passes up or tests",
+                )
+            }
+            continue
+        }
+        if needs_cap && try c->engine_chain_holds(mut up, call) == null {
+            try c->engine_chain_cant(mut up, call, EngineChainNeed.Cap)
+            continue
+        }
+        if fails && !try c->engine_chain_passes_up(mut up, call) {
+            try c->engine_chain_cant(mut up, call, EngineChainNeed.Fails)
+        }
+    }
+}
+
+// zig: habits/io.zig:Chain.cant
+fn (c: mut Engine)->engine_chain_cant(
+    up: mut EngineChain,
+    call: EngineGenericsCall,
+    what: EngineChainNeed,
+) !BodyError {
+    let needs: String
+    if what == EngineChainNeed.Cap {
+        needs = "take `${up.cap.engine_param()}`"
+    } else {
+        needs = "pass a `std::IoError` up"
+    }
+    let d: ast::Decl = c.input.units[call.file].file.decls[call.decl]
+    match d {
+        ast::Decl.Test => {
+            let x: ast::Test = d.value
+            if x.params.len() == 0 {
+                up->engine_chain_block("the test \"${x.name}\" can't ${needs}")
+                return
+            }
+            let param: String = x.params[0].name.text(c.input.units[call.file].src)
+            let derived: String
+            if up.cap == EngineCapability.Cpu {
+                derived = " and `let cpu = io.cpu()`"
+            } else {
+                derived = ""
+            }
+            up->engine_chain_block(
+                "the test \"${x.name}\" takes a simulated world: bind `let io: std::Io = ${param}.io()`${derived} first in it",
+            )
+        }
+        ast::Decl.Func => {
+            let local: ?usize = try c->engine_chain_sig_of(call)
+            if local == null {
+                return
+            }
+            let s: SignatureRow = c.input.sigs[local]
+            let caller: ast::Decl = c.input.units[call.file].file.decls[call.decl]
+            let f: ast::Fn
+            match caller {
+                ast::Decl.Func => f = caller.value
+                _ => panic("missing caller function")
+            }
+            let why: String
+            if s.exported {
+                why = ": C calls an `export fn` and passes none"
+            } else if s.fixed_by != null {
+                why = ": `${s.fixed_by}` gives it its signature"
+            } else if what == EngineChainNeed.Fails && f.ret != null {
+                why = ": it returns `${f.ret.text(c.input.units[call.file].src)}`"
+            } else if (
+                what == EngineChainNeed.Cap
+                && up.cap == EngineCapability.Io
+                && try c->engine_chain_capability_of(local, EngineCapability.Cpu)
+            ) {
+                why = ": a function that takes `cpu` has no I/O authority"
+            } else {
+                why = ""
+            }
+            let key: EngineSignature = c.signature_scan_key(c.input.sigs[local].callee.slot)
+            let name: String = try c->engine_named(key)
+            up->engine_chain_block("`${name}` can't ${needs}${why}")
+        }
+        _ => panic("call outside a body")
+    }
+}
+
+// zig: habits/io.zig:Chain.block
+fn (up: mut EngineChain)->engine_chain_block(why: own String) {
+    if !up.stuck.contains(why) {
+        up.stuck->push(own why)
+    }
+}
+
+// zig: habits/io.zig:Chain.letOf
+fn (unit: Unit).engine_chain_let_of(body: ast::Stmts, name: String) ?u32 {
+    let arena: ast::Arena = unit.file.arena
+    for i, s in arena.stmts(body) {
+        match s {
+            ast::Stmt.Local => {
+                if s.value.name.text(unit.src) == name {
+                    return engine_stmt_start(arena, body.start + u32(i))
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+// zig: habits/io.zig:Chain.capabilityOf
+fn (c: mut Engine)->engine_chain_capability_of(idx: usize, cap: EngineCapability) bool!BodyError {
+    for i in 0..<c.input.sigs[idx].callee.types.params.len() {
+        let ty: checked::Type = c.input.sigs[idx].callee.types.params[i].type
+        if try c->engine_types_capability(ty) == cap {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: habits/io.zig:Chain.sigOf
+fn (c: mut Engine)->engine_chain_sig_of(call: EngineGenericsCall) ?usize!BodyError {
+    let d: ast::Decl = c.input.units[call.file].file.decls[call.decl]
+    let start: u32
+    match d {
+        ast::Decl.Func => start = d.value.name.start
+        _ => panic("test has no signature")
+    }
+    let src = SourceRef.File{ index: u32(call.file) }
+    let rows: []SignatureRow = try c->engine_local_sigs()
+    for i, s in rows {
+        if s.callee.access.src == src && s.name_start == start {
+            return i
+        }
+    }
+    return null
+}
+
+// zig: habits/io.zig:Chain.turnOf
+fn (c: mut Engine)->engine_chain_turn_of(
+    up: mut EngineChain,
+    call: EngineGenericsCall,
+) ?usize!BodyError {
+    let local: ?usize
+    let key: u64
+    let d: ast::Decl = c.input.units[call.file].file.decls[call.decl]
+    match d {
+        ast::Decl.Func => {
+            local = try c->engine_chain_sig_of(call)
+            if local == null {
+                return null
+            }
+            key = u64(c.input.sigs[local].callee.slot)
+        }
+        ast::Decl.Test => {
+            local = null
+            key = ((u64(call.file) + 1) << 32) | u64(call.decl)
+        }
+        _ => panic("call outside a body")
+    }
+    let known: ?usize = up.index.get(key)
+    if known != null {
+        return known
+    }
+    let at: usize = up.turns.len()
+    var t = EngineChainTurn{ file: call.file, sig: local, .. }
+    let unit: Unit = c.input.units[call.file]
+    let caller: ast::Decl = unit.file.decls[call.decl]
+    match caller {
+        ast::Decl.Func => t.decl = ast::FnHeader.of(caller.value, unit.src)
+        ast::Decl.Test => t.test_decl = call.decl
+        _ => panic("call outside a body")
+    }
+    up.index->put(key, at)
+    up.turns->push(own t)
+    return at
+}
+
+// zig: habits/io.zig:Chain.holds
+fn (c: mut Engine)->engine_chain_holds(
+    up: mut EngineChain,
+    call: EngineGenericsCall,
+) ?String!BodyError {
+    let j: ?usize = try c->engine_chain_turn_of(mut up, call)
+    if j == null {
+        return null
+    }
+
+    if up.turns[j].arg != null {
+        if c.input.units[call.file].file.arena.expr(call.e).start >= up.turns[j].from {
+            return up.turns[j].arg.clone()
+        }
+        return null
+    }
+    let cap: EngineCapability = up.cap
+    let d: ast::Decl = c.input.units[call.file].file.decls[call.decl]
+    match d {
+        ast::Decl.Func => {
+            let idx: ?usize = up.turns[j].sig
+            if idx == null {
+                panic("missing caller signature")
+            }
+            var held_io: ?String = null
+            for i in 0..<c.input.sigs[idx].callee.types.params.len() {
+                let ty: checked::Type = c.input.sigs[idx].callee.types.params[i].type
+                let k: ?EngineCapability = try c->engine_types_capability(ty)
+                let p: ParamType = c.input.sigs[idx].callee.types.params[i]
+                if k == null {
+                    continue
+                }
+                match k {
+                    EngineCapability.Io => {
+                        if cap == EngineCapability.Io {
+                            up.turns[j].arg = p.name.clone()
+                            return p.name.clone()
+                        }
+                        held_io = p.name.clone()
+                    }
+                    EngineCapability.Cpu => {
+                        if cap == EngineCapability.Cpu {
+                            up.turns[j].arg = p.name.clone()
+                            return p.name.clone()
+                        }
+                        return null
+                    }
+                    EngineCapability.Capability => return null
+                }
+            }
+            let unit: Unit = c.input.units[call.file]
+            let s: SignatureRow = c.input.sigs[idx]
+            let caller: ast::Decl = unit.file.decls[call.decl]
+            let f: ast::Fn
+            match caller {
+                ast::Decl.Func => f = caller.value
+                _ => panic("missing caller function")
+            }
+            if held_io != null {
+                return c.engine_chain_derive(mut up, j, call, f.body, "let cpu = ${held_io}.cpu()")
+            }
+            if s.exported || s.fixed_by != null || !c.engine_chain_imports_std(mut up, call.file) {
+                return null
+            }
+            let h: EngineHeader = engine_header_of_fn(unit.src, unit.file.arena, f)
+            up.turns[j].param = true
+            if s.is_main {
+                up.headers->push(c.engine_chain_piece(own h.io, call.file))
+                if cap == EngineCapability.Cpu {
+                    return c.engine_chain_derive(mut up, j, call, f.body, "let cpu = io.cpu()")
+                }
+                up.turns[j].arg = "io"
+                return "io"
+            }
+            let piece = diag::Piece{
+                start: h.io.start,
+                end: h.io.end,
+                text: h.io.text.replace_all("io: std::Io", cap.engine_param()),
+                ..
+            }
+            up.headers->push(c.engine_chain_piece(own piece, call.file))
+            up.turns[j].arg = cap.engine_word()
+            up->engine_chain_grow(j, unit.src, f, EngineChainNeed.Cap)
+            return up.turns[j].arg.clone()
+        }
+        ast::Decl.Test => {
+            let unit: Unit = c.input.units[call.file]
+            let x: ast::Test = d.value
+            if x.params.len() == 0 {
+                if !c.engine_chain_imports_std(mut up, call.file) {
+                    return null
+                }
+                up.turns[j].param = true
+                let h: EngineHeader = engine_header_of_test(unit.file.arena, x)
+                up.headers->push(c.engine_chain_piece(own h.io, call.file))
+                if cap == EngineCapability.Cpu {
+                    return c.engine_chain_derive(mut up, j, call, x.body, "let cpu = io.cpu()")
+                }
+                up.turns[j].arg = "io"
+                return "io"
+            }
+            let p: ast::Param = x.params[0]
+            if engine_capability_named(p.type_name.text(unit.src)) == EngineCapability.Io {
+                if cap == EngineCapability.Io {
+                    up.turns[j].arg = p.name.text(unit.src).clone()
+                    return p.name.text(unit.src).clone()
+                }
+                return c.engine_chain_derive(
+                    mut up,
+                    j,
+                    call,
+                    x.body,
+                    "let cpu = ${p.name.text(unit.src)}.cpu()",
+                )
+            }
+            if cap == EngineCapability.Cpu {
+                if unit.engine_chain_let_of(x.body, "cpu") != null {
+                    return c.engine_chain_derive(mut up, j, call, x.body, "")
+                }
+                return null
+            }
+            if !c.engine_chain_imports_std(mut up, call.file) {
+                return null
+            }
+            return c.engine_chain_derive(
+                mut up,
+                j,
+                call,
+                x.body,
+                "let io: std::Io = ${p.name.text(unit.src)}.io()",
+            )
+        }
+        _ => panic("call outside a body")
+    }
+}
+
+// zig: habits/io.zig:Chain.derive
+fn (c: Engine).engine_chain_derive(
+    up: mut EngineChain,
+    j: usize,
+    call: EngineGenericsCall,
+    body: ast::Stmts,
+    line: String,
+) ?String {
+    let unit: Unit = c.input.units[call.file]
+    let bound: ?u32 = unit.engine_chain_let_of(body, up.cap.engine_word())
+    if bound != null {
+        up.turns[j].arg = up.cap.engine_word()
+        up.turns[j].from = bound
+        if unit.file.arena.expr(call.e).start >= bound {
+            return up.turns[j].arg.clone()
+        }
+        return null
+    }
+    let at: u32 = engine_stmt_start(unit.file.arena, body.start)
+    let p = diag::Piece{ start: at, end: at, text: "${line}\n    ", .. }
+    up.first->push(c.engine_chain_piece(own p, call.file))
+    up.turns[j].derive = line.clone()
+    up.turns[j].arg = up.cap.engine_word()
+    return up.turns[j].arg.clone()
+}
+
+// zig: habits/io.zig:Chain.passesUp
+fn (c: mut Engine)->engine_chain_passes_up(
+    up: mut EngineChain,
+    call: EngineGenericsCall,
+) bool!BodyError {
+    let j: ?usize = try c->engine_chain_turn_of(mut up, call)
+    if j == null {
+        return false
+    }
+    if up.turns[j].passes {
+        return true
+    }
+    let idx: ?usize = up.turns[j].sig
+    if idx == null {
+        up.turns[j].passes = true
+        return true
+    }
+    let r: ?checked::Type = c.input.sigs[idx].callee.types.ret
+    if r != null && r.base().is_union() {
+        up.turns[j].passes = (
+            r.is_union() && r.union_error().named_index() == try c->engine_std_type("std::IoError")
+        )
+        return up.turns[j].passes
+    }
+    let unit: Unit = c.input.units[call.file]
+    let d: ast::Decl = unit.file.decls[call.decl]
+    let f: ast::Fn
+    match d {
+        ast::Decl.Func => f = d.value
+        _ => panic("missing caller function")
+    }
+    let s: SignatureRow = c.input.sigs[idx]
+    let written_error: bool = f.ret != null && f.ret.text(unit.src).contains("!")
+    if (
+        s.exported
+        || s.fixed_by != null
+        || f.view != null
+        || f.place != null
+        || written_error
+        || !c.engine_chain_imports_std(mut up, call.file)
+    ) {
+        return false
+    }
+    let ret: String
+    if f.ret != null {
+        ret = "${f.ret.text(unit.src)}!std::IoError"
+    } else {
+        ret = "!std::IoError"
+    }
+    let h: EngineHeader = engine_header_of_fn(unit.src, unit.file.arena, f)
+    let text: String
+    if h.ret[0] == h.ret[1] {
+        text = " ${ret}"
+    } else {
+        text = ret.clone()
+    }
+    let p = diag::Piece{ start: h.ret[0], end: h.ret[1], text: own text, .. }
+    up.headers->push(c.engine_chain_piece(own p, call.file))
+    up.turns[j].ret = own ret
+    up.turns[j].passes = true
+    if !s.is_main {
+        up->engine_chain_grow(j, unit.src, f, EngineChainNeed.Fails)
+    }
+    return true
+}
+
+// zig: habits/io.zig:Chain.grow
+fn (up: mut EngineChain)->engine_chain_grow(
+    j: usize,
+    src: diag::Source,
+    f: ast::Fn,
+    what: EngineChainNeed,
+) {
+    let i: usize
+    let known: ?usize = up.turns[j].callee
+    if known != null {
+        i = known
+    } else {
+        let sig: ?usize = up.turns[j].sig
+        if sig == null {
+            panic("missing caller signature")
+        }
+        up.callees->push(EngineChainCallee{ sig: sig, decl: ast::FnHeader.of(f, src), .. })
+        i = up.callees.len() - 1
+        up.turns[j].callee = i
+    }
+    match what {
+        EngineChainNeed.Cap => up.callees[i].cap = true
+        EngineChainNeed.Fails => up.callees[i].fails = true
+    }
+    up.queue->push(i)
+}
+
+// zig: habits/io.zig:Chain.piece
+fn (c: Engine).engine_chain_piece(p: own diag::Piece, file: usize) diag::Piece {
+    var q: diag::Piece = own p
+    if c.input.source_ref == SourceRef.File{ index: u32(file) } {
+        q.file = null
+    } else {
+        q.file = c.input.units[file].src.name.clone()
+    }
+    return q
+}
+
+// zig: habits/io.zig:Chain.importsStd
+fn (c: Engine).engine_chain_imports_std(up: mut EngineChain, file: usize) bool {
+    if c.input.source_ref == SourceRef.File{ index: u32(file) } {
+        return true
+    }
+    if file >= c.input.units.len() {
+        return false
+    }
+    let u: ?Unit = c.input.package_file(c.input.units[file].src.name)
+    if u == null {
+        return false
+    }
+    var last: ?u32 = null
+    for item in u.file.imports {
+        let imp: ast::Import = item
+        if imp.path == "std" {
+            return imp.binds(u.src) == "std"
+        }
+        last = imp.start
+    }
+    if up.std_given.contains(file) {
+        return true
+    }
+    up.std_given->add(file)
+    let src: diag::Source = u.src
+    up.headers->push(c.engine_chain_piece(src.import_piece(last, "import std"), file))
+    return true
+}
+
+// zig: habits/io.zig:Chain.passed
+fn (c: mut Engine)->engine_chain_passed(up: mut EngineChain) EnginePassedKey!BodyError {
+    var pieces: List<diag::Piece> = mem::replace(mut up.first, List<diag::Piece>.new())
+    pieces->append(mem::replace(mut up.headers, List<diag::Piece>.new()))
+    var lines: String = ""
+    for i in 0..<up.callees.len() {
+        let callee: EngineChainCallee = up.callees[i]
+        let cap: bool = callee.cap
+        let fails: bool = callee.fails
+        if callee.calls == null {
+            panic("unvisited callee")
+        }
+        let n: usize = callee.calls.calls.len()
+        for k in 0..<n {
+            let found: ?EngineCallsFound = up.callees[i].calls
+            if found == null {
+                panic("unvisited callee")
+            }
+            let call: EngineGenericsCall = found.calls[k]
+            if call.anon {
+                continue
+            }
+            let name: ?String
+            if cap {
+                let j: ?usize = try c->engine_chain_turn_of(mut up, call)
+                if j == null || up.turns[j].arg == null {
+                    continue
+                }
+                name = up.turns[j].arg.clone()
+            } else {
+                name = null
+            }
+            let unit: Unit = c.input.units[call.file]
+            let text: String = unit.src.text
+            let arena: ast::Arena = unit.file.arena
+            let e: ast::Expr = arena.expr(call.e)
+            let file: ?String
+            if c.input.source_ref == SourceRef.File{ index: u32(call.file) } {
+                file = null
+            } else {
+                file = unit.src.name.clone()
+            }
+            let at: u32
+            let insert: String
+            if name == null {
+                at = e.start
+                insert = ""
+            } else if call.args.len() == 0 {
+                at = e.end - 1
+                insert = name.clone()
+            } else {
+                at = arena.expr(arena.operands.get(call.args)[call.args.len() - 1]).end
+                insert = ", ${name}"
+            }
+            let try_word: String
+            if fails {
+                try_word = "try "
+            } else {
+                try_word = ""
+            }
+            if name != null {
+                pieces->push(
+                    diag::Piece{ start: at, end: at, text: insert.clone(), file: file.clone() },
+                )
+            }
+            if fails {
+                pieces->push(
+                    diag::Piece{
+                        start: call.try_at,
+                        end: call.try_at,
+                        text: try_word.clone(),
+                        file: own file,
+                    },
+                )
+            }
+            lines->append(
+                "    ${unit.src.name}:${unit.src.line_col(e.start).line}: ${try_word}${text[usize(call.try_at)..<usize(at)]}${insert}${text[usize(at)..<usize(e.end)]}\n",
+            )
+        }
+    }
+    var callers = List<String>.new()
+    for j in 1..<up.turns.len() {
+        let t: EngineChainTurn = up.turns[j]
+        if !t.param && t.ret == null && t.derive == null {
+            continue
+        }
+        let derivation: String
+        if t.derive != null {
+            derivation = ", which starts with `${t.derive}`"
+        } else {
+            derivation = ""
+        }
+        let said: String
+        if t.sig != null {
+            let s: SignatureRow = c.input.sigs[t.sig]
+            if !t.param && t.ret == null {
+                let key: EngineSignature = c.signature_scan_key(s.callee.slot)
+                said = "`${try c->engine_named(key)}`"
+            } else {
+                if t.decl == null {
+                    panic("missing caller header")
+                }
+                var h: ast::FnHeader = t.decl.clone()
+                var src: diag::Source = c.input.units[t.file].src.clone()
+                if t.param {
+                    let cap: EngineCapability
+                    if s.is_main {
+                        cap = EngineCapability.Io
+                    } else {
+                        cap = up.cap
+                    }
+                    let param = ast::Param{
+                        name: ast::Name{
+                            start: 0,
+                            spelling: src->synthesize_spelling(cap.engine_word()),
+                        },
+                        mode: null,
+                        type_name: ast::Name{
+                            start: 0,
+                            spelling: src->synthesize_spelling(cap.engine_capability_type_name()),
+                        },
+                    }
+                    h.params->push(param)
+                }
+                if t.ret != null {
+                    h.ret = t.ret.clone()
+                }
+                if s.callee.access.public {
+                    said = "`pub ${h.render(src)}`"
+                } else {
+                    said = "`${h.render(src)}`"
+                }
+            }
+        } else {
+            if t.test_decl == null {
+                panic("missing calling test")
+            }
+            let d: ast::Decl = c.input.units[t.file].file.decls[t.test_decl]
+            match d {
+                ast::Decl.Test => {
+                    if t.param {
+                        said = "`test \"${d.value.name}\" (io: std::Io)`"
+                    } else {
+                        said = "the test \"${d.value.name}\""
+                    }
+                }
+                _ => panic("missing calling test")
+            }
+        }
+        callers->push("${said}${derivation}")
+    }
+    return EnginePassedKey{
+        pieces: own pieces,
+        lines: own lines,
+        callers: own callers,
+        value: mem::replace(mut up.value, null),
+        unsure: up.unsure,
+        partial: up.partial,
+        stuck: mem::replace(mut up.stuck, List<String>.new()),
+    }
+}
+
+// zig: habits/io.zig:mainWith
+fn (c: mut Engine)->engine_main_with(ret: ?String) String!BodyError {
+    let key: ?EngineSignature = c.engine_scope(null).signature
+    if key == null {
+        panic("expected main")
+    }
+    let sig: Callee = c.table_callee(key).clone()
+    var out = "fn main("
+    for p in sig.types.params {
+        out->append("${p.name}: ${try c->engine_tn(p.type)}, ")
+    }
+    out->append("io: std::Io)")
+    if ret != null {
+        out->append(" ${ret}")
+    } else if sig.types.ret != null {
+        out->append(" ${try c->engine_tn(sig.types.ret)}")
+    }
+    return out
+}
+
+// zig: habits/io.zig:sigWithout
+pub fn (c: mut Engine)->engine_sig_without(skip: usize) String!BodyError {
+    let header: ?EngineHeader = c.engine_current_header()
+    if header == null {
+        panic("expected a function header")
+    }
+    var h: ?ast::FnHeader = own header.decl
+    if h == null {
+        panic("expected a function declaration")
+    }
+    var k: usize = skip
+    if h.value != null {
+        k -= 1
+    }
+    h.params->remove_at(k)
+    let sig: SignatureRow = try c->signature_declaration(EngineSignature.Current)
+    if sig.callee.access.public {
+        return "pub ${h.render(c.src)}"
+    }
+    return h.render(c.src)
+}
+
+struct EnginePassedKey {
+    pieces: List<diag::Piece>,
+    lines: String,
+    callers: List<String>,
+    value: ?String,
+    unsure: bool,
+    partial: bool,
+    stuck: List<String>,
+}

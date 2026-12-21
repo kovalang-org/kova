@@ -1,5 +1,0 @@
-# habits-io-reject
-
-Each body calls, by a bare name no function of the file has, another language's function for running a program, the environment, a process id, a terminal, the working directory, a lock, a file, a random draw or a URL's encoding: the error is the habit's answer, not that no function has the name, and it stands after the errors of the call's arguments, which are checked alone first (`exit(nope)`). A lock's flag, as `LOCK_EX`, is left unchecked. `fopen` without an update mode and `fprintf` without a stream are no habit's, and get the error of no function. `pread` and `fclose` preserve parentheses in their advice, and `LimitReader` names the limit on an HTTP body read.
-
-Outside the slice, and skipped with their body (their recorded errors skipped with them): a call whose fix passes `io`, which the body would declare (`getpid`, `open`, `open` with the mode `0o600`, `fopen` with `"r+"`, `realpath(p)`, `isatty(1)`, a command made from a list); the rows whose handlers are not ported here (`getenv`, `print`, `mkdir`, `toupper`), and `memcpy`, which a byte-order habit reads first; and a habit's call given a value with `mut`.

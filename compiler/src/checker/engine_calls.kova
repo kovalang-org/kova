@@ -185,12 +185,7 @@ pub fn (c: mut Engine)->engine_check_call(e: ast::ExprRef) ?checked::Call!BodyEr
                 if try c->engine_parse_habit(e, null, false) {
                     return null
                 }
-                let shape: HabitShape = HabitShape.bare(c.src, c.file.arena, e)
-                let want: ?checked::Type = c.ctx.want
                 c.ctx.want = null
-                if try c->engine_habits_call(shape, want) {
-                    return null
-                }
                 if try c->call_rule(e, "call", name, call.callee.start, call.args) {
                     return null
                 }
@@ -495,8 +490,7 @@ pub fn (c: mut Engine)->engine_unknown_type_call(
         return
     }
     let written: String = name[..<(name.index_of("<") ?? name.len())]
-    let imported: bool = c.input.scope.imported(ROOT_MODULE)
-    if try c->engine_type_habit(at, written, imported) {
+    if c->type_rule(at, written) {
         return
     }
     c->engine_report(at, "unknown-type", "there is no type `${name}`", missing_type_fix(written))
@@ -757,53 +751,8 @@ pub fn (c: mut Engine)->engine_iterator_in_loop(
     } else {
         text = c.engine_source(e)
     }
-    if !try c->engine_iterator_value(at, sig, text, args) {
-        try c->engine_iterator_call(at, sig, text)
-    }
+    try c->engine_iterator_call(at, sig, text)
     return false
-}
-
-// zig: calls.zig:readJsonArg
-pub fn (c: mut Engine)->engine_read_json_arg(
-    e: ast::ExprRef,
-    sig: EngineSignature,
-    arg: ast::ExprRef,
-    t: checked::Type,
-    want: checked::Type,
-) ?String!BodyError {
-    if (
-        !try c->engine_body_for_text(want, t)
-        || try c->signature_raw_name(sig) != "json::deserialize"
-    ) {
-        return null
-    }
-    let field: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
-    match field {
-        ast::ExprKind.Field => {
-            let req: ?String = try c->engine_request_named(field.object)
-            if req != null {
-                return try c->engine_read_json_fix(c.engine_source(e), req, null)
-            }
-            let response: ?String = try c->engine_habits_net_local_of(
-                field.object,
-                "http::ClientResponse",
-            )
-            if response == null {
-                return null
-            }
-            let call: String = c.engine_source(e)
-            let paren: usize = call.index_of("(") ?? call.len()
-            let lt: ?usize = call[..<paren].index_of("<")
-            let types: String
-            if lt != null {
-                types = call[lt..<paren]
-            } else {
-                types = "<T>"
-            }
-            return "read it with `try ${response}->read_json${types}(1024 * 1024, io_request)`, in place of `json::deserialize`, through an `io` with a time limit: `std::IoError.TooLarge` past the limit, `BadResponse` for a document `${types[1..<types.len() - 1]}` can't read"
-        }
-        _ => return null
-    }
 }
 
 // zig: calls.zig:checkArgsOf
@@ -914,11 +863,6 @@ fn (c: mut Engine)->engine_start_args_inner(
     let count: usize = arity - skip
     let params = checked::Run<u32>{ start: u32(skip), count: u32(count) }
     if try c->engine_keyword_args(sig, e, name, params, args) {
-        return null
-    }
-    if try c->engine_habits_args(
-        EngineHabitArgs{ e: e, sig: sig, args: args, receiver: receiver },
-    ) {
         return null
     }
     let node: ast::Expr = c.file.arena.expr(e)
@@ -1406,23 +1350,6 @@ fn (c: mut Engine)->engine_check_arguments_inner(
     let result_place: checked::ResultPlace = signature.place
     let iterator_: bool = signature.iterator_
     let in_std: bool = origin.in_std()
-    var math = false
-    var simd = false
-    match origin {
-        SourceRef.Std => {
-            let prefix: ?Prefix = c.input.types.installed()
-            if prefix == null {
-                return c->unported("zig:tables.zig:Table.sigAt")
-            }
-            if usize(origin.index) >= prefix.std_files().len() {
-                return BodyError.PrefixDamage
-            }
-            let module_name: String = prefix.std_files().at(usize(origin.index)).module
-            math = module_name == "std::math"
-            simd = module_name == "std::simd"
-        }
-        _ => {}
-    }
     let variables: List<checked::Type> = try c->engine_call_parameters(sig)
     if variables.len() != usize(bound.count) {
         return BodyError.WrongDeclaration
@@ -1449,7 +1376,6 @@ fn (c: mut Engine)->engine_check_arguments_inner(
         _ => is_method = false
     }
     let pointers_at: usize = c.rows.borrowed_pointers.len()
-    var stop_check = false
     for literals in [false, true] {
         if pass == EngineArgumentPass.ResumeLiterals && !literals {
             continue
@@ -1900,11 +1826,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                 )
                 continue
             }
-            let rotation: bool = generic && math
-            if (
-                (rotation && try c->engine_rotation_amount(e, sig, args, j, p.type, null))
-                || try c->engine_literal_arg(inner, p, name)
-            ) {
+            if try c->engine_literal_arg(inner, p, name) {
                 ok = false
                 let err: checked::ExprId = c->engine_err_expr()
                 c.rows.outputs->put(o, err)
@@ -2069,17 +1991,6 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                 continue
             }
             ok = false
-            if args.len() == 1 && try c->engine_integer_hex(e, sig, arg, t) {
-                continue
-            }
-            if rotation && try c->engine_rotation_amount(e, sig, args, j, p.type, t) {
-                continue
-            }
-            if p.type == checked::TYPE_F64 && (t.is_number() || t.is_vector()) && !generic && math {
-                try c->engine_habits_math_mismatch(e, sig, args, passed_args, j, t)
-                stop_check = true
-                break
-            }
             let key: ?u32 = p.type.named_index()
             let nested: bool = t.depth() > 1 && key != null && try c->engine_walk_iface(key)
             let holds: bool = (
@@ -2105,9 +2016,6 @@ fn (c: mut Engine)->engine_check_arguments_inner(
             }
             if special == null {
                 special = try c->engine_bytes_as_string(arg, t, p.type, moving)
-            }
-            if special == null {
-                special = try c->engine_search_arg_fix(e, sig, arg, t, p.type)
             }
             if special != null {
                 c->engine_report_fix(
@@ -2136,10 +2044,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     fix = "${guard}; or pass a default: `${side} ?? …`"
                 }
             } else {
-                var suggestion: ?String = try c->engine_implement_fix(t, p.type)
-                if suggestion == null {
-                    suggestion = try c->engine_read_json_arg(e, sig, arg, t, p.type)
-                }
+                let suggestion: ?String = try c->engine_implement_fix(t, p.type)
                 let boolean: bool
                 match kind {
                     ast::ExprKind.Bool => boolean = true
@@ -2147,14 +2052,6 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                 }
                 if suggestion != null {
                     fix = own suggestion
-                } else if try c->engine_body_for_text(p.type, t) {
-                    let x: String = try c->engine_text(arg)
-                    let example: String = c.engine_call_example(
-                        e,
-                        arg,
-                        "try ${x}->read_all(1024 * 1024, io_request)",
-                    )
-                    fix = "the body is still on the wire: read it whole, as in `${example}`, through an `io` with a time limit"
                 } else if p.type == checked::TYPE_U8 && boolean {
                     let example: String = c.engine_call_example(e, arg, "','")
                     fix = "pass a `u8`: a byte, as in `${example}`, or a number from 0 to 255"
@@ -2235,9 +2132,6 @@ fn (c: mut Engine)->engine_check_arguments_inner(
         }
         c.rows.borrowed_pointers->keep_first(pointers_at)
         c.ctx.callback_ok = outer_ok
-        if stop_check {
-            break
-        }
     }
     for x in unknown_anons {
         if unknown || c.diags.items.len() > errors {
@@ -2305,16 +2199,6 @@ fn (c: mut Engine)->engine_check_arguments_inner(
         actuals->push(b)
     }
     let type_args: checked::Run<checked::Type> = c.out->add_types(actuals)
-    if (
-        receiver == null
-        && math
-        && try c->engine_habits_math_unmet(e, sig, args, out, tps, type_args)
-    ) {
-        return null
-    }
-    if receiver == null && simd && try c->engine_habits_simd_unmet(e, sig, args, out, type_args) {
-        return null
-    }
     if !try c->engine_constraints_met(node.start, name, tps, type_args, EngineCallUse.Call) {
         return null
     }
@@ -4245,23 +4129,10 @@ pub fn (c: mut Engine)->engine_module_on_local(e: ast::ExprRef, mark: usize) !Bo
     if m == null {
         return
     }
-    let shape = HabitShape{
-        form: HabitForm.Dot,
-        qualifier: q.clone(),
-        name: name.clone(),
-        node: e,
-        at: node.start,
-        name_at: at,
-        module_id: m,
-        ..
-    }
     // Only the last diagnostic of the module interpretation can supply the fix.
     let lines: usize = engine_lines(c.diags)
     let flags: usize = c.rows.typed_fixes.len()
     var found: bool!BodyError = c->engine_receiver_first(e, m)
-    if found.error == null && !found {
-        found = c->engine_habits_call(shape, null)
-    }
     if found.error == null && !found {
         let sig: ?EngineSignature!BodyError = c->engine_module_fn(m, name)
         if sig.error != null {
@@ -4549,21 +4420,6 @@ pub fn (c: mut Engine)->engine_method_call_as(
     if on_type != null && c.engine_is_rejected(on_type, name) {
         return EngineResolvedMethod{ .. }
     }
-    if try c->engine_buffer_string(e) || try c->engine_chain(e, want) {
-        return EngineResolvedMethod{ .. }
-    }
-    if try c->engine_http_header_chain(e) {
-        return EngineResolvedMethod{ .. }
-    }
-    if try c->engine_data_view(e, want) {
-        return EngineResolvedMethod{ .. }
-    }
-    if !(on_type != null && try c->engine_type_has_function(on_type, name)) {
-        let dot: ?HabitShape = try c->engine_shape_dot(e)
-        if dot != null && try c->engine_habits_call(dot, want) {
-            return EngineResolvedMethod{ .. }
-        }
-    }
     if on_type != null {
         if on_type == "std::String" {
             return EngineResolvedMethod{ builtin: try c->engine_string_type_call(e), .. }
@@ -4683,9 +4539,6 @@ pub fn (c: mut Engine)->engine_method_call_as(
             return EngineResolvedMethod{ .. }
         }
     }
-    if try c->engine_iter_chain(e) {
-        return EngineResolvedMethod{ .. }
-    }
     let cf: ?EngineLoopForm = c.ctx.form
     let form: bool = cf != null && cf.call == e
     let arrow: bool = try c.engine_twins_taken(e)
@@ -4789,9 +4642,6 @@ pub fn (c: mut Engine)->engine_method_on_value(
         )
         return EngineResolvedMethod{ builtin: EngineMethod.Value{ expr: receiver }, .. }
     }
-    if try c->engine_js_buffer(e, original, want) {
-        return EngineResolvedMethod{ .. }
-    }
     if try c->engine_types_list_of(original) != null || try c->engine_array_of(original) != null {
         if name == "chunks" {
             return EngineResolvedMethod{ builtin: try c->engine_chunks_form(e, receiver, form), .. }
@@ -4841,16 +4691,6 @@ pub fn (c: mut Engine)->engine_method_on_value(
         has_member = false
     }
     if !has_member && try c->engine_operator_call(e, original, null) {
-        return EngineResolvedMethod{ .. }
-    }
-    let reaches: bool
-    if attached != null {
-        let sig: EngineSignature = try c->engine_signature_at(attached)
-        reaches = try c->engine_reaches(sig)
-    } else {
-        reaches = false
-    }
-    if try c->engine_habits_value(e, t, reaches) {
         return EngineResolvedMethod{ .. }
     }
     if named != null {
@@ -5866,7 +5706,7 @@ pub fn (c: mut Engine)->engine_module_dot(e: ast::ExprRef) bool!BodyError {
             ) {
                 return true
             }
-            let given: EngineArgsAlone = try c->engine_calls_args_alone(call.args)
+            try c->engine_calls_args_alone(call.args)
             let path: String = c.input.modules.path(m).clone()
             let mark: String
             if call.arrow {
@@ -5875,28 +5715,6 @@ pub fn (c: mut Engine)->engine_module_dot(e: ast::ExprRef) bool!BodyError {
                 mark = "."
             }
             let message = "`${q}` is a module, `${path}`, and no value: a module's function is called with `::`, not `${mark}`"
-            if sig != null && path == "std::math" {
-                var args = List<EngineArgKey>.new()
-                for i in 0..<call.args.len() {
-                    let a: ast::ExprRef = c.file.arena.operands.get(call.args)[i]
-                    let t: ?checked::Type
-                    if parser::needs_context(a, c.file.arena) {
-                        t = null
-                    } else {
-                        t = c.out.type_run(given.types)[i]
-                    }
-                    args->push(EngineArgKey{ e: a, t: t, .. })
-                }
-                let f: EngineFixedKey = try c->engine_habits_math_call_fix(e, name, args)
-                let reason: String
-                if f.why.len() > 0 {
-                    reason = "${message}; ${f.why}"
-                } else {
-                    reason = own message
-                }
-                c->engine_report_fix(object.start, "module-dot", own reason, own f.fix)
-                return true
-            }
             if sig != null {
                 let t: checked::Type = (
                     (try c->engine_signature_row(sig)).callee.types.ret ?? checked::VOID
@@ -5949,17 +5767,10 @@ pub fn (c: mut Engine)->engine_module_dot_name(e: ast::ExprRef) bool!BodyError {
             ) {
                 return false
             }
-            if try c->engine_self_field_habit(e) {
-                return true
-            }
             let m: ?u32 = c.input.scope.engine_file_scope_lookup(c.input.modules, q)
             let name: String = field.name.text(c.src).clone()
             if m == null {
-                if q == "filepath" && name == "SkipDir" {
-                    try c->engine_skip_dir_name(node.start, c.engine_source(e))
-                    return true
-                }
-                return try c->engine_stream_field(e)
+                return false
             }
             if m == ROOT_MODULE {
                 return false
@@ -5975,12 +5786,8 @@ pub fn (c: mut Engine)->engine_module_dot_name(e: ast::ExprRef) bool!BodyError {
             } else {
                 what = null
             }
-            if what == null && path == "std::fs" && name == "SkipDir" {
-                try c->engine_skip_dir_name(node.start, c.engine_source(e))
-                return true
-            }
             if what == null && !c.input.scope.imported(m) {
-                return try c->engine_stream_field(e)
+                return false
             }
             let found: bool = what != null
             let description: String = own what ?? "type, constant or function"
@@ -6021,9 +5828,6 @@ pub fn (c: mut Engine)->engine_missing_fix(m: u32, name: String) ?String!BodyErr
         return fix
     }
     let path: String = c.input.modules.path(m).clone()
-    if try c->engine_is_random_module(path) {
-        return "use `random::fill`, `random::below`, `random::token` or `random::seed` through `io`, or `random::PredictableGenerator.new(seed)` for a local stream"
-    }
     if m < c.input.modules.user {
         return "see `kova doc ${path}` for the functions of `${path}`"
     }
@@ -6148,16 +5952,14 @@ pub fn (c: mut Engine)->engine_module_unknown(e: ast::ExprRef, m: u32) !BodyErro
                 try c->engine_calls_args_alone(call.args)
                 return
             }
-            var shape: HabitShape = HabitShape.path(c.src, call, e)
-            shape.module_id = m
-            if try c->engine_habits_call(shape, null) || try c->engine_type_called(e, null) {
+            if try c->engine_type_called(e) {
                 return
             }
             if (
                 m < c.input.modules.user
                 && try c->call_rule(
                     e,
-                    "call",
+                    "module-call",
                     "${c.input.modules.last(m)}::${name}",
                     node.start,
                     call.args,
@@ -6807,7 +6609,6 @@ pub fn (c: mut Engine)->engine_type_path(e: ast::ExprRef) !BodyError {
 
 // zig: calls.zig:pathModule
 pub fn (c: mut Engine)->engine_path_module(e: ast::ExprRef) ?u32!BodyError {
-    let want: ?checked::Type = c.ctx.want
     c.ctx.want = null
     let node: ast::Expr = c.file.arena.expr(e)
     let call: ast::ExprKind = node.kind
@@ -6875,31 +6676,6 @@ pub fn (c: mut Engine)->engine_path_module(e: ast::ExprRef) ?u32!BodyError {
             ) {
                 return null
             }
-            let habit: bool
-            if found == null {
-                habit = true
-            } else if !missing {
-                habit = false
-            } else if c.input.modules.std_only(found) {
-                habit = true
-            } else {
-                let path: String = c.input.modules.path(found).clone()
-                habit = (
-                    !c.input.scope.imported(found)
-                    && (
-                        path == "std::checksum"
-                        || path == "std::utf8"
-                        || (path == "std::ascii" && name == "valid")
-                    )
-                )
-            }
-            if habit {
-                var shape: HabitShape = HabitShape.path(c.src, call, e)
-                shape.module_id = found
-                if try c->engine_habits_call(shape, want) {
-                    return null
-                }
-            }
             if found == null && c->module_rule(at, module) {
                 try c->engine_path_args_alone(call.args)
                 return null
@@ -6961,12 +6737,7 @@ pub fn (c: mut Engine)->engine_path_module(e: ast::ExprRef) ?u32!BodyError {
                 return null
             }
             if module == "std" {
-                var shape: HabitShape = HabitShape.path(c.src, call, e)
-                shape.module_id = ROOT_MODULE
-                if try c->engine_habits_call(shape, null) {
-                    return null
-                }
-                if try c->engine_type_called(e, want) {
+                if try c->engine_type_called(e) {
                     return null
                 }
                 if try c->call_rule(e, "call", "std::${name}", at, call.args) {
@@ -6984,7 +6755,15 @@ pub fn (c: mut Engine)->engine_path_module(e: ast::ExprRef) ?u32!BodyError {
                 let unknown_ptr: bool = (
                     m == PTR_MODULE && !c.src.in_std && !try c->engine_is_form(name)
                 )
-                if !c.input.scope.imported(m) && !unknown_ptr {
+                if (
+                    !c.input.scope.imported(m)
+                    && !unknown_ptr
+                    && !(
+                        missing
+                        && body_lookup_only(c.input.modules.path(m), name, call.value)
+                        && (!call.value || (try c.engine_module_const_slot(m, name)) == null)
+                    )
+                ) {
                     c.input.scope.habit_missing_import(
                         c.input.modules,
                         c.input.packages,
@@ -7051,7 +6830,7 @@ pub fn (c: mut Engine)->engine_std_only_call(e: ast::ExprRef, m: u32) bool!BodyE
 }
 
 // zig: calls.zig:typeCalled
-pub fn (c: mut Engine)->engine_type_called(e: ast::ExprRef, want: ?checked::Type) bool!BodyError {
+pub fn (c: mut Engine)->engine_type_called(e: ast::ExprRef) bool!BodyError {
     let node: ast::Expr = c.file.arena.expr(e)
     let call: ast::ExprKind = node.kind
     match call {
@@ -7066,21 +6845,6 @@ pub fn (c: mut Engine)->engine_type_called(e: ast::ExprRef, want: ?checked::Type
                 return false
             }
             let t: checked::Type = try c->engine_resolve_type(written)
-            if !c.input.source_ref.in_std() && try c->engine_is_std_type(t, "std::Signal") {
-                for j in 0..<call.args.len() {
-                    try c->engine_arg_alone(c.file.arena.operands.get(call.args)[j])
-                }
-                try c->engine_signal_of_number(
-                    e,
-                    node.start,
-                    "enum-call",
-                    "`std::Signal` is an enum, which is not called: a program names a signal by its variant, and there is no conversion to one",
-                    call.args,
-                    t,
-                    want,
-                )
-                return true
-            }
             try c->engine_struct_call(e, t, written, call.args)
             return true
         }

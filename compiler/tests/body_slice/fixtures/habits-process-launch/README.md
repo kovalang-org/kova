@@ -1,1 +1,0 @@
-Compare foreign command construction, launch, and environment setter diagnostics. The arguments distinguish argv, shell text, explicit capability, and ownership in setter advice. Competing failures inside an argv list and nested calls come before the outer suggestion.
