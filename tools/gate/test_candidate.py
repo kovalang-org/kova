@@ -870,6 +870,7 @@ if fault != 'no-report':
         self.assertIn('src/c_build/compile.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/c_build/macos_sdk.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/c_build/object_cache.test.kova', batch.UNIT_TEST_FILES)
+        self.assertIn('src/c_build/std_objects.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/host/io_failure.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/host/launch.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/host/run.test.kova', batch.UNIT_TEST_FILES)
@@ -895,6 +896,8 @@ if fault != 'no-report':
         self.assertIn('src/host/temp.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/parser/format.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/store/blake3.test.kova', batch.UNIT_TEST_FILES)
+        self.assertIn('src/system_cc.test.kova', batch.UNIT_TEST_FILES)
+        self.assertIn('src/target/target.test.kova', batch.UNIT_TEST_FILES)
         g = self.exercise('')
         lane = 'compiler-package'
         self.assertEqual([line.split()[1] for line in g.compilers[lane]], ['candidate', 'package', 'zig-reference'])

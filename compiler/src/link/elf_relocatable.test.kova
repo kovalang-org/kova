@@ -324,3 +324,53 @@ test "a global without a name is refused, a local without one is written" {
         testing::expect(refused.error == ObjectError.InvalidImage)
     }
 }
+
+test "x86-64 PIC calls leave both runtime and C imports for the system linker" {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let code: image::Span = try p->append_bytes([0xe8, 0, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3])
+    let main: image::Name = c_name(mut p, "main")
+    let status: image::Name = try p->runtime("kova_native_status")
+    let body: image::Name = c_name(mut p, "kova_test_body")
+    let sections: [_]image::Section = [
+        image::Section{ permissions: image::Permissions.Code, alignment_log: 4, bytes: code, .. },
+    ]
+    let symbols: [_]image::Symbol = [
+        image::Symbol{
+            linkage: image::Linkage.Exported{
+                definition: image::Definition{
+                    name: main,
+                    range: image::Range{ section: 0, size: 11, .. },
+                },
+            },
+            ..
+        },
+        image::Symbol{ linkage: image::Linkage.Imported{ name: status }, .. },
+        image::Symbol{ linkage: image::Linkage.Imported{ name: body }, .. },
+    ]
+    let kind: u16 = abi::X86Fixup.Plt32.tag()
+    let fixups: [_]image::Fixup = [
+        image::Fixup{ section: 0, offset: 1, symbol: 1, kind: kind, addend: -4 },
+        image::Fixup{ section: 0, offset: 6, symbol: 2, kind: kind, addend: -4 },
+    ]
+    testing::expect(p.rows->append_fragment(sections, symbols, fixups, [], false).error == null)
+    let written: List<u8>!ObjectError = write_elf_object(p, target::Arch.X8664, ObjectNames.new())
+    if written.error != null {
+        panic("the object is refused")
+    }
+    let rela: []u8 = object_section(written, ".rela.text")
+    let table: []u8 = object_section(written, ".symtab")
+    let names: []u8 = object_section(written, ".strtab")
+    testing::expect(rela.len() == 48)
+    for i, name in ["kova_native_status", "kova_test_body"] {
+        let at: usize = i * 24
+        testing::expect(object_wide(rela, at) == u64(1 + i * 5))
+        testing::expect(object_word(rela, at + 8) == 4)  // R_X86_64_PLT32
+        testing::expect(object_wide(rela, at + 16) == 0xffff_ffff_ffff_fffc)
+        let symbol = usize(object_word(rela, at + 12)) * 24
+        testing::expect(table[symbol + 6] == 0 && table[symbol + 7] == 0)
+        let start = usize(object_word(table, symbol))
+        testing::expect(
+            names[start..<(start + name.len())] == name.bytes() && names[start + name.len()] == 0,
+        )
+    }
+}

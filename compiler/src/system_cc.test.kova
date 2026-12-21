@@ -1,0 +1,145 @@
+import std
+import std::fs
+import std::path
+import std::testing
+import kova_selfhost::checker
+import kova_selfhost::core
+import kova_selfhost::host
+import kova_selfhost::package
+import kova_selfhost::std_assets
+import kova_selfhost::target
+
+test "only a configured Clang keeps its options, except under the thread sanitizer" (io: std::Io) {
+    let plain = List<String>.from(["clang"])
+    testing::expect(try host::c_command([], false, false, true, io) == plain)
+    for cc in ["  ", "gcc -Werror", "clang-unknown -Werror", "ccache gcc"] {
+        testing::expect(try host::c_command(["CC=${cc}"], false, false, true, io) == plain)
+    }
+    for driver in ["clang", "/usr/bin/clang", "clang-21", "/usr/bin/clang-21"] {
+        let option = "-DKOVA_CRYPTO_HASH_CHUNK=128"
+        let env: [_]String = ["CC=${driver} ${option}"]
+        testing::expect(
+            try host::c_command(env, false, false, true, io)
+            == List<String>.from([driver.clone(), option.clone()]),
+        )
+        testing::expect(try host::c_command(env, false, true, true, io) == plain)
+    }
+}
+
+test "std C files and manifest sources belong to modules with headers" (io: std::Io) {
+    let root = "${try test_repo(io)}/lib/std"
+    let files: List<String> = try live_std_paths(root, io)
+    let slots: std_assets::HeaderSlots = checker::header_slots(files)
+    let crypto: ?usize = slots.module_of("std/crypto/p384.kova")
+    testing::expect(crypto != null && slots.names()[crypto] == "crypto")
+    testing::expect(slots.module_of("std/os/os.kova") == null)
+    testing::expect(slots.module_of("std/list.kova") == null)
+    let sources: List<String> = package::c_sources(try package::read_file("${root}/kova.toml", io))
+    testing::expect(sources.contains("crypto/hacl/Hacl_P256.c"))
+    for source in sources {
+        testing::expect(files.contains(source))
+    }
+    for file in files {
+        if (
+            sources.contains(file)
+            || file.ends_with(".h")
+            || file.ends_with(".c")
+            || file.ends_with(".S")
+            || file.ends_with(".inc")
+        ) {
+            var dir: String = path::dirname(file).clone()
+            for dir != "." && !slots.names().contains(dir) {
+                dir = path::dirname(dir).clone()
+            }
+            testing::expect(dir != ".")
+            if file == "crypto/hacl/Hacl_P256.c" {
+                testing::expect(dir == "crypto")
+            }
+        }
+    }
+}
+
+test "the native runtime source expands its private includes" (io: std::Io) {
+    let root = "${try test_repo(io)}/lib/runtime"
+    let source: String = try runtime_source(root, core::Sanitizer.None, io)
+    testing::expect(source.contains("kova_pc_register"))
+    testing::expect(!source.contains("#include \"prelude.h\""))
+}
+
+fn run_probe(argv: []String, io: std::Io) {
+    let run: host::RunResult!host::RunError = host::run_tool(argv, host::RunOptions{ .. }, io)
+    if run.error != null {
+        panic("${argv[0]}: ${run.error}")
+    }
+    if run.term != host::Term.Exited{ code: 0 } {
+        panic("${argv[0]}: ${String.over(run.stdout)}${String.over(run.stderr)}")
+    }
+}
+
+test "password KDF: RFC 9106, bounds, allocation failure and wipes" (io: std::Io) {
+    // The allocation and wipe checks require GNU ld's --wrap.
+    if host::runs_on_linux() {
+        let repo: String = try test_repo(io)
+        let dir = "${repo}/lib/std/password_kdf"
+        let tmp: String = try fs::mkdtemp(io)
+        let exe = "${tmp}/test"
+        run_probe(
+            [
+                "cc",
+                "-std=gnu11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-I${dir}",
+                "-Wl,--wrap=malloc,--wrap=free,--wrap=crypto_wipe",
+                "-o",
+                exe.clone(),
+                "${repo}/src/password_kdf_test.c",
+                "${dir}/glue.c",
+                "${dir}/monocypher/monocypher.c",
+            ],
+            io,
+        )
+        run_probe([exe.clone()], io)
+        try fs::remove_tree(tmp, io)
+    }
+}
+
+test "runtime search, comparison and moves agree with byte loops at both optimisation levels" (
+    io: std::Io,
+) {
+    let root = "${try test_repo(io)}/lib/runtime"
+    let arch: String
+    match host::running_target().arch {
+        target::Arch.X8664 => arch = "x86_64"
+        target::Arch.Arm64 => arch = "arm64"
+    }
+    let tmp: String = try fs::mkdtemp(io)
+    let exe = "${tmp}/test"
+    for name in ["compare", "teddy"] {
+        try fs::symlink("${root}/arch/${arch}/${name}.h", "${tmp}/${name}_arch.h", io)
+    }
+    for name in ["find", "teddy", "compare", "move"] {
+        for opt in ["-O0", "-O2"] {
+            run_probe(
+                [
+                    "cc",
+                    "-std=gnu11",
+                    opt.clone(),
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-I${tmp}",
+                    "-I${root}/arch/${arch}",
+                    "-o",
+                    exe.clone(),
+                    "${root}/core/${name}_test.c",
+                ],
+                io,
+            )
+            run_probe([exe.clone()], io)
+        }
+    }
+    try fs::remove_tree(tmp, io)
+}
