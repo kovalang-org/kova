@@ -168,7 +168,7 @@ ITERATION_RECEIPT = f'core casebook: iteration source={ITERATION_DIGEST} command
 
 
 def receipts():
-    return [*scale_receipts(), ITERATION_RECEIPT, WORKLOADS_RECEIPT]
+    return [*scale_receipts(), ITERATION_RECEIPT, WORKLOADS_RECEIPT, COLLECTIONS_RECEIPT]
 
 
 # One-based test positions from the fixtures' `panics` declarations. These
@@ -178,6 +178,21 @@ PANICS = {
     'dev_core_ingest_edges': (4, 5, 6), 'dev_core_chunk_fault': (1,),
     'heaps_nan': (1, 2, 3, 4, 5, 6, 7),
 }
+
+
+def test_snapshot(source):
+    if (source / 'expected.txt').exists():
+        snapshot = (source / 'expected.txt').read_bytes().split(b'\n\n', 1)[0].rstrip()
+        output, status = snapshot.rsplit(b'exit: ', 1)
+    else:
+        # For pinned packages without snapshots, every
+        # top-level test must pass, in file and declaration order.
+        rows = [f'pass  src/{path.name} {title}\n' for path in sorted((source / 'src').glob('*.test.kova'))
+                for title in re.findall(r'^test ("[^"]+")', path.read_text(), re.M)]
+        noun = 'test' if len(rows) == 1 else 'tests'
+        output = (''.join(rows) + f'{len(rows)} {noun}: {len(rows)} passed, 0 failed\n').encode()
+        status = b'0'
+    return output, status
 
 
 class Images:
@@ -191,6 +206,54 @@ class Images:
         self.seen = set()
         self.section = section
         self.sources = {}
+        self.empty_dirs = set()
+
+    def check_sources(self, root, expected):
+        manifest = {str(p.relative_to(root)): digest for p, digest in self.sources.items()}
+        digest = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+        if digest != expected:
+            raise AssertionError(f'changed {self.section} fixtures: {digest}')
+
+    def fixture(self, source, target):
+        if source not in self.sources:
+            self.sources[source] = tree_digest(source)
+        if target != source:
+            self.copies[target] = self.sources[source]
+        if (source / 'kova.toml').is_file():
+            return target, f'package {program_name(source)} at {target}\n'.encode()
+        # A paired standalone program takes its source, not its test file.
+        files = sorted(source.glob('*.kova'))
+        programs = [file for file in files if not file.name.endswith('.test.kova')]
+        entry, = programs or files
+        return target / entry.name, b''
+
+    def tests(self, source, target, flags, cwd, llvm=None, index=None):
+        arg, banner = self.fixture(source, target)
+        output, status = test_snapshot(source)
+        rows = re.findall(rb'^(?:pass|FAIL)  .*$', output, re.M)
+        results = [row.split()[0].lower().decode() for row in rows]
+        if index:
+            row = rows[index - 1]
+            flags = (*flags, '--internal-test=' + row.decode().split('"')[1])
+            output = row + f'\n1 of {len(rows)} tests ({arg}): 1 passed\n'.encode()
+            results = ['expected_panic' if source.name == 'handle_map_other' else 'pass']
+            status = b'0'
+        for directory, command in [(cwd, (self.native, 'test', '--internal-verify-lowered')),
+                                   (llvm, (self.llvm, '--internal-llvm-tests'))]:
+            if directory is None:
+                continue
+            expected = output
+            if status == b'1':
+                expected = output.replace(b'<kova>', os.fsencode(command[0]))
+                for file in {row.split()[1] for row in rows if row.startswith(b'FAIL ')}:
+                    replay = os.fsencode(os.path.relpath(target / os.fsdecode(file), directory))
+                    expected = expected.replace(b"' " + file + b'\n', b"' " + replay + b'\n')
+            local = directory == target
+            path = arg.relative_to(target) if local else arg
+            action = Action(directory, (*command, *flags, str(path)), expected, b'' if local else banner, int(status))
+            self.actions.append(action)
+            if directory == cwd:
+                self.reports[action] = (target, 'tests', results)
 
     def observe(self, action):
         if action not in self.reports:
@@ -233,6 +296,7 @@ class Images:
         directories = {parent for path in [*files, *self.copies] for parent in path.parents if parent.is_relative_to(self.out)}
         # A test can run outside its fixture and leave an empty working directory.
         directories.update(action.cwd for action in self.actions if action.cwd not in self.copies)
+        directories.update(self.empty_dirs)
         allowed_dirs = directories | self.copies.keys() | caches
         for directory in directories:
             for path in directory.iterdir():
@@ -365,10 +429,7 @@ class Workloads(Images):
         scores = {'sieve': b'290478206525644\n', 'sort': b'725857544\n'}
         for name in scores:
             copy(root / f'bench/{name}/kova', f'{name}-source/kova')
-        manifest = {str(p.relative_to(root)): digest for p, digest in self.sources.items()}
-        digest = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
-        if digest != WORKLOADS_DIGEST:
-            raise AssertionError(f'changed workloads fixtures: {digest}')
+        self.check_sources(root, WORKLOADS_DIGEST)
 
         heap, asan = '--internal-checked-heap', '--sanitize'
         release = (heap, '--release')
@@ -424,28 +485,97 @@ class Workloads(Images):
         self.actions.extend((build, Action(llvm, (self.llvm, '--internal-llvm', *args), *streams)))
         return cwd / name, llvm / name
 
-    def tests(self, source, target, flags, cwd, llvm):
-        package = (source / 'kova.toml').is_file()
-        banner = f'package {program_name(source)} at {target}\n'.encode() if package else b''
-        if (source / 'expected.txt').exists():
-            snapshot = (source / 'expected.txt').read_bytes().split(b'\n\n', 1)[0].rstrip()
-            output, status = snapshot.rsplit(b'exit: ', 1)
-        else:
-            # LOC and Lox have no snapshots. In these pinned packages every
-            # top-level test must pass, in file and declaration order.
-            rows = [f'pass  src/{path.name} {title}\n' for path in sorted((source / 'src').glob('*.test.kova'))
-                    for title in re.findall(r'^test ("[^"]+")', path.read_text(), re.M)]
-            output = (''.join(rows) + f'{len(rows)} tests: {len(rows)} passed, 0 failed\n').encode()
-            status = b'0'
-        results = [word.lower().decode() for word in re.findall(rb'^(pass|FAIL)  ', output, re.M)]
-        arg = target if package else target / output.split()[1].decode()
-        for directory, command in [(cwd, (self.native, 'test', '--internal-verify-lowered')),
-                                   (llvm, (self.llvm, '--internal-llvm-tests'))]:
-            expected = output
-            if status == b'1':
-                expected = output.replace(b'<kova>', os.fsencode(command[0])).replace(
-                    b"' residual.test.kova\n", b"' " + os.fsencode(os.path.relpath(arg, directory)) + b'\n')
-            action = Action(directory, (*command, *flags, str(arg)), expected, banner, int(status))
-            self.actions.append(action)
-            if directory == cwd:
-                self.reports[action] = (target, 'tests', results)
+
+# Reviewed against the written snapshots, fixture assertions and the frozen
+# benchmark scoreboard at 535aabdc6cc8. The digest covers whole packages,
+# including the snapshots and the declarations of tests without snapshots.
+COLLECTIONS_DIGEST = '4e4aa11cf98fd7f6aefefb12cda49caf952a9c74f6a7cdcbc75aefafd9d9aad9'
+COLLECTIONS_RECEIPT = f'core casebook: collections source={COLLECTIONS_DIGEST} commands=78 native+LLVM'
+
+
+class Collections(Images):
+    def __init__(self, kova, out, root):
+        super().__init__('collections', kova, out)
+        cases = root / 'tests/cases'
+        fixtures = root / 'tools/core_cases'
+        heap, asan = '--internal-checked-heap', '--sanitize'
+        release = (heap, '--release')
+
+        # One-based positions among the written pass/FAIL rows. The first
+        # cross-map lookup must panic even though the index is in bounds.
+        for case, index in [('written_map_key', 1), ('map', 19), ('map', 4), ('map_optional_owner', 1),
+                            ('handle_map_other', 1), ('set', 3), ('set', 4)]:
+            source = cases / 'collections' / case
+            for mode in (heap, asan):
+                llvm = out / f'{case}-{mode[2:]}-llvm' if case in ('written_map_key', 'map_optional_owner') else None
+                self.tests(source, source, (mode, '--release'), out, llvm, index)
+
+        for label in ('collections/map_reserved', 'collections/set', 'collections/handle_map', 'programs/lru',
+                      'collections/written_map_key'):
+            source = cases / label
+            cwd = out / ('collections-' + label.replace('/', '-'))
+            self.tests(source, cwd / 'source' / source.name, release, cwd, out / (cwd.name + '-llvm'))
+
+        # Fault.format prints f only after the cleanup assertions. Preserve
+        # every frame, including the failed construction of the right leaf.
+        trace = (b'f\nerror trace:\n  main.kova:68:16 in payload (returned)\n'
+                 b'  main.kova:143:33 in assemble_tree (try)\n  main.kova:132:24 in main (try)\n')
+        tree = cases / 'native/dev_core_recursive_tree'
+        cwd = out / 'collections-native-dev_core_recursive_tree'
+        self.build(tree, cwd / 'source' / tree.name, cwd, 'main', heap, stderr=trace, status=1)
+        for name, score in [('map', b'25154809613445\n'), ('lru', b'16659292320711\n'),
+                            ('trees', b'68332206\n'), ('set', b'')]:
+            cwd = out / f'collections-bench-{name}-kova'
+            self.build(root / f'bench/{name}/kova', cwd / 'source/kova', cwd, name, heap, score)
+
+        view = cases / 'collections/map_optional_record_view'
+        self.tests(view, view, ('--release', heap), out)
+        for source in (cases / 'native/native_shape_entries_optmut_get_merge', fixtures / 'map_lookup_backing'):
+            for mode in (heap, asan):
+                cwd = out / f'{source.name}-{mode[2:]}'
+                self.tests(source, cwd, ('--release', mode), cwd, out / (cwd.name + '-llvm'))
+        for source in (cases / 'expressions/dev_core_key_recipes', cases / 'control-flow/dev_core_match_string'):
+            self.tests(source, out / source.name, (heap,), out / source.name)
+        bench = root / 'bench/set/kova'
+        self.build(bench, bench, out / 'set', 'set', heap, native_only=True)
+        members = fixtures / 'written_key_members'
+        self.empty_dirs.add(out / members.name)  # Only the sibling LLVM directory gets a binary.
+        self.run(members, out, heap)
+        llvm = out / 'written_key_members-llvm'
+        arg, banner = self.fixture(members, members)
+        self.actions.append(Action(llvm, (self.llvm, '--internal-llvm', '--out-dir=.', heap, str(arg)),
+                                   b'written_key_members\n', banner))
+        self.actions.append(Action(llvm, (str(llvm / members.name),), b''))
+        temporary = cases / 'expressions/dev_core_key_temporaries'
+        for mode in (heap, asan):
+            self.run(temporary, out / ('key-temporaries-' + mode[2:]), mode)
+        for mode in (heap, asan):
+            dest = out / 'key_projections'
+            self.tests(fixtures / dest.name, dest, ('--release', mode), dest)
+        views = cases / 'native/dev_core_map_views'
+        for mode, suffix in ((asan, 'asan'), (heap, 'heap')):
+            self.build(views, views, out / f'dev-map_views-{suffix}', 'main', mode, repeat=True)
+
+        self.check_sources(root, COLLECTIONS_DIGEST)
+
+    def run(self, source, cwd, mode):
+        arg, banner = self.fixture(source, source)
+        action = Action(cwd, (self.native, 'run', '--internal-verify-lowered', mode, str(arg)), b'', banner)
+        self.reports[action] = (source, 'run', None)
+        self.actions.append(action)
+
+    def build(self, source, target, cwd, name, mode, stdout=b'', stderr=b'', status=0, *,
+              native_only=False, repeat=False):
+        arg, banner = self.fixture(source, target)
+        args = ('--out-dir=.', mode, str(arg))
+        output = f'{name}\n'.encode()
+        native = Action(cwd, (self.native, 'build', '--internal-verify-lowered', *args), output, banner)
+        self.reports[native] = (target, 'build', None)
+        launch = Action(cwd, (str(cwd / name),), stdout, stderr, status)
+        self.actions.extend((native, launch))
+        if not native_only:
+            llvm = self.out / (cwd.name + '-llvm')
+            self.actions.append(Action(llvm, (self.llvm, '--internal-llvm', *args), output, banner))
+            if repeat:
+                self.actions.append(launch)
+            self.actions.append(Action(llvm, (str(llvm / name),), stdout, stderr, status))

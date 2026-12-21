@@ -23,7 +23,7 @@ class Sections(unittest.TestCase):
         self.assertEqual(core_check.routed_sections(('bench/set/kova/src/main.kova',)), ('iteration', 'collections', *core_check.SMOKE))
         self.assertEqual(core_check.routed_sections(('bench/build_scale/gen.py',)), ('scale', *core_check.SMOKE))
         self.assertEqual(core_check.routed_sections(('tools/core_check.py',)), core_check.SMOKE)
-        self.assertEqual(core_check.routed_sections(('tools/core_casebook.py',)), ('scale', 'iteration', 'workloads', *core_check.SMOKE))
+        self.assertEqual(core_check.routed_sections(('tools/core_casebook.py',)), ('scale', 'iteration', 'workloads', 'collections', *core_check.SMOKE))
 
     def test_unregistered_core_route_paths_still_run_smoke(self):
         for path in ('tests/cases/native/dev_core_field_read/main.kova',
@@ -250,6 +250,22 @@ class CasebookTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 launch(lines, bad)
 
+    def test_collections_inventory_and_cleanup_trace(self):
+        pair = core_check.Compilers(Path('native'), Path('llvm'), True)
+        plan = book.Collections(pair, Path('out'), core_check.ROOT)
+        self.assertEqual((len(plan.actions), len(plan.reports), len(plan.copies)), (78, 39, 17))
+        self.assertEqual([i for i, action in enumerate(plan.actions, 1) if action.status], [23, 24, 30, 32])
+        with patch.object(book, 'tree_digest', return_value='changed'), self.assertRaisesRegex(AssertionError, 'changed collections'):
+            book.Collections(pair, Path('out'), core_check.ROOT)
+        for bad in (plan.actions[:-1], plan.actions + plan.actions[-1:]):
+            with self.assertRaisesRegex(AssertionError, 'expected 78 commands'), book.expect('collections', plan.actions):
+                for row in bad:
+                    book.observe(subprocess.CompletedProcess(row.argv, row.status, row.stdout, row.stderr), {'cwd': row.cwd})
+        tree = plan.actions[29]
+        with self.assertRaisesRegex(AssertionError, 'collections command 1'), book.expect('collections', [tree]):
+            wrong = tree.stderr.replace(b'assemble_tree', b'other_function')
+            book.observe(subprocess.CompletedProcess(tree.argv, 1, b'', wrong), {'cwd': tree.cwd})
+
     def test_successful_wrong_product_rejected_by_both_checks(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -258,8 +274,9 @@ class CasebookTests(unittest.TestCase):
             scale = list(book.scale_actions(pair, root))
             iteration = core_check.iteration_book(check).actions
             workloads = book.Workloads(pair, check.out, core_check.ROOT).actions
+            collections = book.Collections(pair, check.out, core_check.ROOT).actions
             for section, (native, other) in [('scale', scale[4:6]), ('iteration', iteration[121:123]),
-                                             ('workloads', workloads[-2:])]:
+                                             ('workloads', workloads[-2:]), ('collections', collections[33:36:2])]:
                 with self.subTest(section=section):
                     for action, output in ((native, b'1\n'), (other, other.stdout)):
                         action.cwd.mkdir()

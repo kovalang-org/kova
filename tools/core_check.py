@@ -1424,6 +1424,14 @@ def workload_images(check):
         agree(source, path / case, flags, run_timeout=120)
 
 
+def collection_section(check):
+    book = core_casebook.Collections(check.kova, check.out, ROOT)
+    with core_casebook.expect('collections', book.actions, book.observe):
+        collection_images(check)
+    book.files()
+    print(core_casebook.COLLECTIONS_RECEIPT, flush=True)
+
+
 def collection_images(check):
     kova, out, env, report = check.kova, check.out, check.env, check.report
     build, execute, short, agree = check.build, check.execute, check.short, check.agree
@@ -1920,7 +1928,6 @@ def map_writable_lookup(kova, out, env, report, test_agreement):
             record, = set(report.iterdir()) - before
             receipt = json.loads(record.read_bytes())
             assert receipt['root_results'] == ['pass'] * roots, (ran, receipt)
-            # LLVM is the oracle where no snapshot exists.
             assert expected is None or outcome(ran) == expected, (ran, expected)
             assert not ran.stderr, ran
             assert receipt['closure_complete'] and not receipt['gaps'], receipt
@@ -2356,7 +2363,8 @@ SECTIONS = {
     'workloads': section(workloads, paths=('tools/core_casebook.py', 'bench/text_walks/kova', 'bench/lox/kova',
                                            'bench/json/kova', 'bench/sieve/kova', 'bench/sort/kova'), hosted=PROGRAM_TESTS,
                          cases=('programs/hello', 'encoding/json', 'encoding/json_error_literal')),
-    'collections': section(collection_images, paths=tuple(f'bench/{name}/kova' for name in ('map', 'lru', 'trees', 'set')),
+    'collections': section(collection_section, paths=('tools/core_casebook.py', 'bench/map/kova', 'bench/lru/kova',
+                                                      'bench/trees/kova', 'bench/set/kova'),
                            cases=('collections/map_reserved', 'collections/set', 'collections/handle_map', 'programs/lru',
                                   'collections/written_map_key', 'collections/map', 'collections/map_optional_owner',
                                   'collections/handle_map_other', 'collections/map_optional_record_view',
