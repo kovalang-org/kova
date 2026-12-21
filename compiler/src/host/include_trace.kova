@@ -3,6 +3,7 @@
 
 import c
 import std
+import std::fs
 
 // GCC can use this stable spelling for the pwd portion of prefix-map flags.
 pub const TRACE_VIRTUAL_CWD: String = "/proc/self/cwd"
@@ -11,6 +12,7 @@ pub const TRACE_PATH_ROOM: usize = 8192
 
 pub struct IncludeTrace implements std::Cleanup, std::AnyThread {
     handle: ?AnyPtr = null,
+    filter_driver: bool = false,
     pub count: usize = 0,
 }
 
@@ -43,24 +45,20 @@ pub fn run_observed(argv: []String, options: RunOptions, io: std::Io) ObservedRu
     if argv.len() == 0 || options.test_timeout != null || options.program {
         panic("expected a compiler command without a test deadline")
     }
-    let exe: String
-    if argv[0].contains("/") {
-        exe = ""
+    let env: List<String>
+    if options.env == null {
+        env = environment()
     } else {
-        let env: List<String>
-        if options.env == null {
-            env = environment()
-        } else {
-            env = options.env.clone()
-        }
-        let found: ?String = find_program(env, argv[0], io)
-        if found == null {
-            return RunError.System{ errno: 2 }
-        }
-        exe = own found
+        env = options.env.clone()
     }
+    let found: ?String = find_program(env, argv[0], io)
+    if found == null {
+        return RunError.System{ errno: 2 }
+    }
+    let exe: String = own found
     var trace = IncludeTrace{ .. }
     if include_trace_supported() {
+        trace.filter_driver = filter_driver(exe, argv, env, io)
         let result: RunResult!RunError = run_process(argv, options, exe, true, mut trace)
         if result.error == null {
             let ran: RunResult = own result
@@ -72,6 +70,74 @@ pub fn run_observed(argv: []String, options: RunOptions, io: std::Io) ObservedRu
     }
     let result: RunResult = try run_process(argv, options, exe, false, mut trace)
     return ObservedRun{ result: own result, trace: own trace }
+}
+
+// A seccomp filter survives detach. Use it only for the system GCC tree,
+// whose driver waits for its helpers. Wrappers may start long-lived servers.
+fn filter_driver(exe: String, argv: []String, env: []String, io: std::Io) bool {
+    // The driver can locate sibling tools relative to its invoked name.
+    if exe != "/usr/bin/cc" && exe != "/usr/bin/gcc" && exe != "/bin/cc" && exe != "/bin/gcc" {
+        return false
+    }
+    // GCC searches PATH again after the launcher changes directory. Empty
+    // entries can mean the current directory, unlike find_program's search.
+    let search: ?String = tool_env_value(env, "PATH")
+    if search == null {
+        return false
+    }
+    for dir in search.split(":") {
+        if !dir.starts_with("/") {
+            return false
+        }
+    }
+    for word in argv {
+        if word.starts_with("-fuse-ld=") || word.starts_with("@") || word.starts_with("-fplugin") {
+            return false
+        }
+        if word.starts_with("--") && !word.starts_with("--include=") {
+            return false
+        }
+        if word.contains(",@") || word.contains("-plugin") {
+            return false
+        }
+        if word.starts_with("-B") || word.starts_with("-wrapper") || word.starts_with("-specs") {
+            return false
+        }
+    }
+    for entry in env {
+        if (
+            entry.starts_with("GCC_")
+            || entry.starts_with("LD_")
+            || entry.starts_with("COLLECT_")
+            || entry.starts_with("COMPILER_PATH=")
+        ) {
+            return false
+        }
+    }
+    let assembler: ?String = find_program(env, "as", io)
+    let linker: ?String = find_program(env, "ld", io)
+    return (
+        assembler != null
+        && linker != null
+        && system_tool(exe, ["/usr/bin/gcc"], io)
+        && system_tool(assembler, ["/usr/bin/as"], io)
+        && system_tool(linker, ["/usr/bin/ld.bfd", "/usr/bin/lld"], io)
+    )
+}
+
+// A system name can point at a wrapper or be a script itself. Helper
+// symlinks are fine when they select a known binary.
+fn system_tool(exe: String, targets: []String, io: std::Io) bool {
+    let real: ?String!std::IoError = fs::realpath(exe, io)
+    if real.error != null || real == null || !targets.contains(real) {
+        return false
+    }
+    let file: fs::FileReader!std::IoError = fs::FileReader.open(real, io)
+    if file.error != null {
+        return false
+    }
+    var magic = [4]u8.filled(0)
+    return file.read_exact_at(0, mut magic, io).error == null && magic == "\x7fELF".bytes()
 }
 
 // Observe a child that stops itself before exec, leaving its exit status for wait.
@@ -88,7 +154,7 @@ pub fn (child: Child).observe_stopped() IncludeTrace {
 
 #c(never_blocks)
 fn (t: mut IncludeTrace)->start(pid: i32) bool {
-    t.handle = c::kova_host_trace_start(pid)
+    t.handle = c::kova_host_trace_start(pid, t.filter_driver)
     return t.handle != null
 }
 

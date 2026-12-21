@@ -7,11 +7,14 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -63,7 +66,7 @@ struct pending {
 struct trace {
     pthread_t thread;
     pid_t root;
-    bool complete;
+    bool filter_driver, filtered, complete;
     size_t count, room, bytes;
     struct event *events;
     struct pending tasks[TRACE_THREADS];
@@ -131,40 +134,57 @@ static struct pending *slot(struct trace *t, pid_t pid, bool add) {
 
 // Calls that need no new pathname observation. Default is to decline caching:
 // an unknown ABI or syscall cannot silently add an untracked input.
-static bool no_lookup(uint64_t nr) {
-    switch (nr) {
-    case SYS_read: case SYS_write: case SYS_readv: case SYS_writev:
-    case SYS_pread64: case SYS_pwrite64: case SYS_close: case SYS_lseek:
-    case SYS_fstat: case SYS_fcntl: case SYS_ioctl: case SYS_ftruncate:
-    case SYS_brk: case SYS_mmap: case SYS_mprotect: case SYS_munmap: case SYS_mremap: case SYS_madvise:
-    case SYS_rt_sigaction: case SYS_rt_sigprocmask: case SYS_rt_sigreturn: case SYS_sigaltstack:
-    case SYS_getpid: case SYS_gettid: case SYS_getppid: case SYS_getuid: case SYS_geteuid:
-    case SYS_getgid: case SYS_getegid: case SYS_clock_gettime: case SYS_gettimeofday: case SYS_getrandom:
-    case SYS_set_tid_address: case SYS_set_robust_list: case SYS_futex: case SYS_prlimit64:
-    case SYS_sched_getaffinity: case SYS_sched_yield: case SYS_nanosleep: case SYS_clock_nanosleep:
-    case SYS_clone: case SYS_wait4: case SYS_waitid: case SYS_exit: case SYS_exit_group:
-    case SYS_pipe2: case SYS_dup: case SYS_dup3: case SYS_ppoll:
-    case SYS_kill: case SYS_tgkill: case SYS_getrusage: case SYS_uname: case SYS_sysinfo:
-    case SYS_getcwd: case SYS_chdir: case SYS_fchdir:
+static const int no_lookup[] = {
+    SYS_read, SYS_write, SYS_readv, SYS_writev,
+    SYS_pread64, SYS_pwrite64, SYS_close, SYS_lseek,
+    SYS_fstat, SYS_fcntl, SYS_ioctl, SYS_ftruncate,
+    SYS_brk, SYS_mmap, SYS_mprotect, SYS_munmap, SYS_mremap, SYS_madvise,
+    SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn, SYS_sigaltstack,
+    SYS_getpid, SYS_gettid, SYS_getppid, SYS_getuid, SYS_geteuid,
+    SYS_getgid, SYS_getegid, SYS_clock_gettime, SYS_gettimeofday, SYS_getrandom,
+    SYS_set_tid_address, SYS_set_robust_list, SYS_futex, SYS_prlimit64,
+    SYS_sched_getaffinity, SYS_sched_yield, SYS_nanosleep, SYS_clock_nanosleep,
+    SYS_clone, SYS_wait4, SYS_waitid, SYS_exit, SYS_exit_group,
+    SYS_pipe2, SYS_dup, SYS_dup3, SYS_ppoll,
+    SYS_kill, SYS_tgkill, SYS_getrusage, SYS_uname, SYS_sysinfo,
+    SYS_getcwd, SYS_chdir, SYS_fchdir,
     // The driver resolves its own install path.
-    case SYS_readlinkat:
+    SYS_readlinkat,
 #ifdef SYS_rseq
-    case SYS_rseq:
+    SYS_rseq,
 #endif
 #ifdef SYS_clone3
-    case SYS_clone3:
+    SYS_clone3,
 #endif
 #ifdef SYS_close_range
-    case SYS_close_range:
+    SYS_close_range,
 #endif
 #ifdef __x86_64__
-    case SYS_poll: case SYS_arch_prctl: case SYS_vfork: case SYS_fork: case SYS_pipe: case SYS_dup2:
-    case SYS_readlink: case SYS_lstat: case SYS_getrlimit:
+    SYS_poll, SYS_arch_prctl, SYS_vfork, SYS_fork, SYS_pipe, SYS_dup2,
+    SYS_readlink, SYS_lstat, SYS_getrlimit,
 #endif
-        return true;
-    default:
-        return false;
-    }
+};
+#define SKIP_COUNT (sizeof no_lookup / sizeof no_lookup[0])
+
+// Only the seized fork of this process is allowed to install RET_TRACE. Without
+// a tracer (e.g. when the compiler itself is traced) it would return ENOSYS.
+static volatile long enable_filter;
+
+void kova_host_trace_filter(void) {
+    if (!enable_filter) return;
+    struct sock_filter code[SKIP_COUNT + 5] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, TRACE_ARCH, 0, SKIP_COUNT + 1),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        [3 + SKIP_COUNT] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    _Static_assert(SKIP_COUNT + 1 <= UINT8_MAX, "seccomp jump too long");
+    for (size_t i = 0; i < SKIP_COUNT; i++)
+        code[3 + i] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, no_lookup[i], SKIP_COUNT - i, 0);
+    struct sock_fprog prog = {sizeof code / sizeof code[0], code};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0)
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0);
 }
 
 static bool read_path(pid_t pid, uint64_t addr, int fd, char *path, int64_t *fixed) {
@@ -247,7 +267,10 @@ static bool enter(struct trace *t, struct pending *p, const struct syscall_info 
         return write_attempt(t, p->pid, a[0], AT_FDCWD) && write_attempt(t, p->pid, a[1], AT_FDCWD);
     case SYS_stat: case SYS_access: how = PROBE; break;
 #endif
-    default: return no_lookup(nr);
+    default:
+        for (size_t i = 0; i < SKIP_COUNT; i++)
+            if (nr == (uint64_t)no_lookup[i]) return true;
+        return false;
     }
     int64_t fixed;
     if (!read_path(p->pid, a[at], at ? (int)a[0] : AT_FDCWD, path, &fixed)) return false;
@@ -262,14 +285,14 @@ static bool enter(struct trace *t, struct pending *p, const struct syscall_info 
     return true;
 }
 
-static bool syscall_stop(struct trace *t, pid_t pid) {
+static bool syscall_stop(struct trace *t, pid_t pid, bool seccomp) {
     struct syscall_info s = {0};
     if (ptrace(PTRACE_GET_SYSCALL_INFO, pid, sizeof s, &s) < 0 || s.arch != TRACE_ARCH) return false;
     struct pending *p = slot(t, pid, false);
     if (p == NULL) return false;
-    if (s.op == 1) {
-        free(p->path);
-        p->path = NULL;
+    // The seccomp record (op 3) starts with the same nr and args as entry.
+    if (seccomp || s.op == 1) {
+        if (s.op != (seccomp ? 3 : 1) || p->path != NULL) return false;
         return enter(t, p, &s);
     }
     if (s.op != 2) return false;
@@ -306,7 +329,8 @@ static void *observe(void *opaque) {
     while (rc != 0 && errno == EINTR);
     if (rc != 0 || stop.si_code != CLD_STOPPED) return NULL;
     const unsigned opts = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK |
-                          PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_TRACEEXIT | PTRACE_O_EXITKILL;
+                          PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_TRACEEXIT |
+                          PTRACE_O_EXITKILL | (t->filter_driver ? PTRACE_O_TRACESECCOMP : 0);
     if (ptrace(PTRACE_SEIZE, t->root, 0, opts) < 0) {
         kill(t->root, SIGCONT);
         return NULL;
@@ -335,6 +359,14 @@ static void *observe(void *opaque) {
         bool forked = event == PTRACE_EVENT_FORK || event == PTRACE_EVENT_VFORK || event == PTRACE_EVENT_CLONE;
         unsigned long related;
         bool lost = false;
+        // The forked launcher has the same address space layout until exec. Failure to
+        // arm it, or to install the filter, leaves full syscall stepping in use.
+        if (t->filter_driver && pid == t->root && !execed && event == PTRACE_EVENT_STOP)
+            ptrace(PTRACE_POKEDATA, pid, &enable_filter, 1L);
+        bool seccomp = event == PTRACE_EVENT_SECCOMP;
+        // Only switch on proof that the launcher installed the filter: its
+        // own execve hits the filter before the driver's first instruction.
+        if (seccomp && !execed && pid == t->root) t->filtered = true;
         if (forked && !detaching) {
             // The new task is already attached, even if we never saw a syscall stop from it.
             struct pending *child = ptrace(PTRACE_GETEVENTMSG, pid, 0, &related) < 0
@@ -342,7 +374,7 @@ static void *observe(void *opaque) {
             lost = child == NULL;
             if (child != NULL && child->parked) {
                 child->parked = false;
-                if (ptrace(PTRACE_SYSCALL, child->pid, 0, 0) < 0) valid = false;
+                if (ptrace(t->filtered ? PTRACE_CONT : PTRACE_SYSCALL, child->pid, 0, 0) < 0) valid = false;
             }
         } else if (event == PTRACE_EVENT_STOP && !detaching && slot(t, pid, false) == NULL) {
             // Keep it stopped until we have paired it with its parent's event, so it cannot
@@ -356,6 +388,8 @@ static void *observe(void *opaque) {
         } else if (event == PTRACE_EVENT_EXEC && !detaching) {
             lost = ptrace(PTRACE_GETEVENTMSG, pid, 0, &related) < 0;
             if (!lost && (pid_t)related != pid) {
+                // A non-leader exec changes pid and loses its pending lookup.
+                valid = false;
                 forget_task(t, (pid_t)related);
                 lost = slot(t, pid, true) == NULL;
             }
@@ -368,12 +402,17 @@ static void *observe(void *opaque) {
                 struct pending *p = t->tasks + i;
                 if (p->pid == 0 || p->pid == pid) continue;
                 valid = false;
+                // A filtered descendant still needs a tracer until it exits.
+                if (t->filtered) {
+                    if (p->parked) ptrace(PTRACE_CONT, p->pid, 0, 0);
+                    continue;
+                }
                 if (p->parked && ptrace(PTRACE_DETACH, p->pid, 0, 0) == 0) forget_task(t, p->pid);
                 else ptrace(PTRACE_INTERRUPT, p->pid, 0, 0);
             }
             detaching = true;
         }
-        if (detaching) {
+        if (detaching && (driver_exit || !t->filtered)) {
             if (ptrace(PTRACE_DETACH, pid, 0, deliver) == 0) {
                 forget_task(t, pid);
                 if (driver_exit) t->complete = valid && !lost && execed;
@@ -381,18 +420,25 @@ static void *observe(void *opaque) {
             }
             valid = false;
         }
-        if (syscall && execed && valid) valid = syscall_stop(t, pid);
-        if (ptrace(PTRACE_SYSCALL, pid, 0, deliver) < 0) valid = false;
+        if (lost) valid = false;
+        if ((syscall || seccomp) && execed && valid) valid = syscall_stop(t, pid, seccomp);
+        // Keep stepping across an exec event if we still need execve's result.
+        struct pending *p = valid && t->filtered ? slot(t, pid, false) : NULL;
+        bool step = !t->filtered || (p != NULL && p->path != NULL);
+        if (ptrace(step ? PTRACE_SYSCALL : PTRACE_CONT, pid, 0, deliver) < 0) valid = false;
     }
     return NULL;
 }
 
 bool kova_host_trace_supported(void) { return true; }
 
-void *kova_host_trace_start(int32_t pid) {
+void *kova_host_trace_start(int32_t pid, bool filter_driver) {
     struct trace *t = calloc(1, sizeof *t);
     if (t == NULL) return NULL;
     t->root = pid;
+    // An inherited sandbox can return ERRNO before TRACE, hiding failed
+    // probes. Keep stepping in that case, including under the core limit filter.
+    t->filter_driver = filter_driver && prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == 0;
     if (pthread_create(&t->thread, NULL, observe, t) != 0) {
         free(t);
         return NULL;
@@ -425,8 +471,9 @@ void kova_host_trace_free(void *trace) {
     free(t);
 }
 #else
+void kova_host_trace_filter(void) {}
 bool kova_host_trace_supported(void) { return false; }
-void *kova_host_trace_start(int32_t pid) { (void)pid; return 0; }
+void *kova_host_trace_start(int32_t pid, bool filter_driver) { (void)pid; (void)filter_driver; return 0; }
 size_t kova_host_trace_join(void *trace) { (void)trace; return 0; }
 size_t kova_host_trace_event(const void *trace, size_t at, uint8_t *path, size_t room, int64_t *words, size_t count) {
     (void)trace; (void)at; (void)path; (void)room; (void)words; (void)count;

@@ -207,7 +207,8 @@ bool kova_host_boot(uint8_t *id, size_t len, int64_t *times, size_t count);
 int32_t kova_host_stat(const uint8_t *path, size_t path_len, int32_t fd, int64_t *out, size_t out_len);
 
 bool kova_host_trace_supported(void);
-void *kova_host_trace_start(int32_t pid);
+void kova_host_trace_filter(void);
+void *kova_host_trace_start(int32_t pid, bool filter_driver);
 size_t kova_host_trace_join(void *trace);
 size_t kova_host_trace_event(const void *trace, size_t at, uint8_t *path, size_t room, int64_t *words, size_t count);
 void kova_host_trace_free(void *trace);

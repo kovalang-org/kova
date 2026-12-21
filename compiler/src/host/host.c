@@ -858,8 +858,10 @@ static int launch_stopped(const char *exe, char **argv, char **envp, const char 
         if (stdio[i] == -3 && from != (int)i) close(from);
         if (err != 0) goto failed;
     }
-    if (sigprocmask(SIG_SETMASK, &kova_host_start_mask, NULL) == 0 && kill(getpid(), SIGSTOP) == 0)
+    if (sigprocmask(SIG_SETMASK, &kova_host_start_mask, NULL) == 0 && kill(getpid(), SIGSTOP) == 0) {
+        kova_host_trace_filter();
         execve(exe, argv, envp);
+    }
     err = errno;
 failed:;
     int32_t failure = err;
