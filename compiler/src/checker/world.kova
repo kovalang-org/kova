@@ -10,26 +10,29 @@ pub struct WorldFile {
     pub scope: [16]u8,
 }
 
+// Semantic identity survives movement. Local world keys and stored packets
+// also need the absolute site because they carry source locations.
+pub struct WorldBody {
+    pub digest: [16]u8,
+    pub site: u64,
+}
+
 pub struct WorldScan {
     pub hint: store::Key,
     pub environment: store::Key,
     pub root: store::Key,
     pub files: List<WorldFile>,
-    pub written: List<[16]u8>,
-    pub tests: List<[16]u8>,
+    pub written: List<WorldBody>,
+    pub tests: List<WorldBody>,
 }
 
 // zig: checker/world.zig:Scan.key
-pub fn (s: WorldScan).key(local: [16]u8) store::Key {
-    return world_body_key(s.root, local)
-}
-
-// zig: checker/world.zig:bodyKey
-fn world_body_key(root: store::Key, local: [16]u8) store::Key {
+pub fn (s: WorldScan).key(local: WorldBody) store::Key {
     var h = store::BodyHash.new()
     h->update("package body")
-    h->update(root)
-    h->update(local)
+    h->update(s.root)
+    h->update(local.digest)
+    h->update(u64.to_little_endian(local.site))
     return h.final_result()
 }
 
@@ -184,8 +187,8 @@ pub fn (options: WorldOptions).scan_world(
     hint->add([roots, fp_bit(request.emit)])
     var exterior = store::BodyKeyBuilder.new(options.compiler, "package exterior", "1")
     var scopes = List<WorldFile>.new()
-    var written = List<[16]u8>.new()
-    var tests = List<[16]u8>.new()
+    var written = List<WorldBody>.new()
+    var tests = List<WorldBody>.new()
     var headers = Map<u32, [16]u8>.new()
     let modules: Modules = input.modules
     var qualified = Set<u32>.new()
@@ -238,6 +241,14 @@ pub fn (options: WorldOptions).scan_world(
             }
             var header_hash: ?[16]u8 = headers.get(file.c)
             if header_hash == null {
+                // C record interning compares real paths. A symlink can give
+                // two logical owners the same header; don't replay that world.
+                for entry in headers.entries() {
+                    let prior: ?ForeignHeader = input.headers[usize(entry.key)]
+                    if prior != null && prior.path == header.path {
+                        return null
+                    }
+                }
                 header_hash = header_fingerprint(header.table)
                 headers->put(file.c, header_hash)
             }
@@ -320,13 +331,12 @@ pub fn (options: WorldOptions).scan_world(
             var h = store::BodyHash.new()
             h->update(origin)
             h->update([fp_bit(d.function), fp_bit(d.twin)])
-            h->update(u32.to_little_endian(loc.line))
-            h->update(u32.to_little_endian(loc.col))
             h->update(body)
+            let local = WorldBody{ digest: h.digest(), site: (u64(loc.line) << 32) | u64(loc.col) }
             if d.function {
-                written->push(h.digest())
+                written->push(local)
             } else {
-                tests->push(h.digest())
+                tests->push(local)
             }
         }
         if at != digests.bodies.len() {

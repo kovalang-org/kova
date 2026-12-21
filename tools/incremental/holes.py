@@ -76,7 +76,7 @@ fn main() u8 {{
 }}
 """
 
-WIRE = """import std::json
+WIRE_TYPES = """import std::json
 import std::serde
 
 pub struct Line implements serde::Serialize, serde::Deserialize {
@@ -89,7 +89,9 @@ pub struct Page<T> implements
 {
     pub item: T #key("item"),
 }
+"""
 
+WIRE = WIRE_TYPES + """
 test "round trip" {
     let text: String = try json::serialize(Page<Line>{ item: Line{ qty: 2 } })
     let page: Page<Line> = try json::deserialize<Page<Line>>(own text)

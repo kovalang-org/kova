@@ -13,6 +13,7 @@ import check_docs
 from checked_bodies import describe, differences, read, read_all
 import core_check
 import core_graphs
+from incremental.holes import WIRE_TYPES
 import target_cases
 from kova_output import Summary, TestRow, build_output_flags, built_targets, replay_commands, test_report
 from no_core_dumps import no_core_dumps
@@ -267,7 +268,7 @@ def packed_replay(kova, work, env):
         # Editing the pack in place is only supported in mutable mode.
         options['KOVA_SELFHOST_STD_SOURCE'] = str(assets / 'snapshot/lib/std')
 
-    def build(value, verify=False, cache=True):
+    def build(value, verify=False, cache=True, *, before_main='', suffix=''):
         source.write_text(f'''import std
 import std::stdout
 
@@ -283,10 +284,10 @@ fn tick(d: std::Duration) std::Duration {{
     return d + 1ns
 }}
 
-fn main(io: std::Io) !std::IoError {{
+{before_main}fn main(io: std::Io) !std::IoError {{
     try stdout::print("${{tick(twice())}}\\n", io)
 }}
-''')
+{suffix}''')
         settings = dict(options, KOVA_CACHE=str(int(cache)), KOVA_CACHE_VERIFY=str(int(verify)))
         result = subprocess.run([compiler, 'build', '--out-dir=out', source.name], cwd=work,
                                 env=settings, capture_output=True, timeout=30)
@@ -308,6 +309,14 @@ fn main(io: std::Io) !std::IoError {{
     assert edited != cold and build(22) == (edited, (early - 1, 0))
     assert build(22, verify=True) == (edited, (0, early))
 
+    # A new declaration changes the slot dictionary, not the symbolic
+    # fragments. Moving main, in contrast, must refresh its absolute sites.
+    for changes, kept in [({'suffix': '\nfn extra() u8 {\n    return 1\n}\n'}, early),
+                          ({'before_main': '// A new source line.\n'}, early - 1)]:
+        fresh, _ = build(22, cache=False, **changes)
+        assert build(22, verify=True, **changes) == (fresh, (0, kept))
+        assert build(22, **changes) == (fresh, (early, 0))
+
     # An unused trailing byte keeps every record intact under the same
     # stamp. A hosted stamp instead forces fallback to source.
     pack.write_bytes(original[:32] + (len(original) + 1).to_bytes(4, 'little') + original[36:] + b'\0')
@@ -324,6 +333,46 @@ fn main(io: std::Io) !std::IoError {{
     assert build(22) == build(22, cache=False)
     pack.write_bytes(original)
     assert build(22) == (edited, (early, 0))
+
+
+def generated_replay(kova, work, env):
+    # Adding slot_0 forces fresh locals in both generated deserializers.
+    # The executable includes their source locations, not just their behavior.
+    work.mkdir()
+    source = work / 'wire.kova'
+    source.write_text(WIRE_TYPES + '''
+fn main() u8 {
+    let text: String!serde::SerializeError = json::serialize(Page<Line>{ item: Line{ qty: 2 } })
+    if text.error != null {
+        return 1
+    }
+    let page: Page<Line>!serde::DocumentError = json::deserialize<Page<Line>>(own text)
+    if page.error != null {
+        return 2
+    }
+    if page.item.qty != 2 {
+        panic("wrong quantity")
+    }
+    return 0
+}
+''')
+
+    def build(cache, verify=False):
+        settings = dict(env, XDG_CACHE_HOME=str(work / 'cache'), KOVA_INTERNAL_CACHE_STATS='1',
+                        KOVA_CACHE=str(int(cache)), KOVA_CACHE_VERIFY=str(int(verify)))
+        result = subprocess.run([kova, 'build', '--out-dir=out', source.name], cwd=work,
+                                env=settings, capture_output=True, timeout=30)
+        assert result.returncode == 0, result
+        stats = re.search(rb'native fragments: probes \d+ early (\d+) verified (\d+) written (\d+)', result.stderr)
+        assert bool(stats) == cache, result
+        return (work / 'out/wire').read_bytes(), tuple(map(int, stats.groups())) if stats else None
+
+    _, (_, _, written) = build(True)
+    source.write_text(source.read_text() + '\npub fn slot_0() u32 {\n    return 1\n}\n')
+    fresh, _ = build(False)
+    assert written > 2
+    assert build(True) == (fresh, (written - 2, 0, 2))
+    assert build(True, verify=True) == (fresh, (0, written, 0))
 
 
 def test_selection(kova, work, env):
@@ -477,6 +526,85 @@ fn main()''').replace(' < 0', ' + read() < 0')
     cross_file('y', 2)
     (work / 'src/reader.kova').rename(work / 'src/early.kova')
     cross_file('z', 2)
+
+    # A named record has the same C spelling across checkouts. Anonymous
+    # typedefs can include the absolute path in the C reader's spelling.
+    (work / 'c.h').write_text(header.replace('struct {', 'struct Pair {'))
+    check('z', 0, 2)
+    work = shutil.copytree(work, work.with_name(work.name + '-copy'))
+    check('z', 2, 2)
+
+    # A changed layout in the second checkout must invalidate its readers.
+    named = (work / 'c.h').read_text()
+    (work / 'c.h').write_text(named.replace('int32_t x; int32_t y;', 'int32_t y; int32_t x;'))
+    cross_file('z', 2)
+
+
+def shared_header(kova, work, env):
+    for name in ('app', 'helper'):
+        root = work / name
+        (root / 'src').mkdir(parents=True)
+        deps = '\n[deps]\nhelper = { path = "../helper" }\n' if name == 'app' else ''
+        (root / 'kova.toml').write_text(f'name = "{name}"\nversion = "0.1.0"\n' + deps)
+        (root / 'c.h').write_text('enum { CODE = 3 };\n')
+    rate = 'fn rate() u8 {\n    return u8(c::CODE)\n}\n'
+    (work / 'helper/src/helper.kova').write_text('import c\n\npub ' + rate)
+    (work / 'app/src/main.kova').write_text('import c\nimport helper\n\n' + rate + '''
+fn main() u8 {
+    return rate() + helper::rate()
+}
+''')
+    options = dict(env, KOVA_CACHE='1', KOVA_CACHE_VERIFY='0', KOVA_INTERNAL_CACHE_STATS='1',
+                   XDG_CACHE_HOME=str(work / 'cache'))
+
+    def check(stats):
+        result = subprocess.run([kova, 'check', 'app'], cwd=work, env=options, capture_output=True, timeout=30)
+        assert result.returncode == 0 and stats in result.stderr, result
+
+    check(b'probes 2 skipped 0')
+    check(b'probes 2 skipped 2')
+    # Equal contents are safe, but interning by real path can now unify owners.
+    header = work / 'helper/c.h'
+    header.unlink()
+    header.symlink_to('../app/c.h')
+    check(b'probes 0 skipped 0')
+
+
+def replay_diagnostics(kova, work, env):
+    work.mkdir()
+    source = '''import std
+
+fn first() u8 {
+    return 1
+}
+
+fn main() u8 {
+    return id(first())
+}
+
+fn id<T: std::Clone>(x: own T) T {
+    return x
+}
+'''
+
+    def build(text, cache):
+        (work / 'main.kova').write_text(text)
+        options = dict(env, XDG_CACHE_HOME=str(work / 'cache'), KOVA_INTERNAL_CACHE_STATS='1',
+                       KOVA_CACHE=str(int(cache)), KOVA_CACHE_VERIFY='0')
+        return subprocess.run([kova, 'build', 'main.kova'], cwd=work, env=options, capture_output=True, timeout=30)
+
+    def diagnostics(result):
+        return re.sub(rb'^check summaries: .*\n', b'', result.stderr, flags=re.M)
+
+    prime = build(source, True)
+    assert prime.returncode == 0, prime
+    moved = source.replace('fn main', '// Moved.\nfn main').replace('id(first())', 'id(missing())')
+    for text, location, hits in [(source.replace('Clone', 'Error'), b'8:12: error[unmet-constraint]', 0),
+                                 (moved, b'9:15: error[unknown-function]', 1)]:
+        warm, cold = build(text, True), build(text, False)
+        assert warm.returncode == cold.returncode == 1 and location in warm.stderr, (warm, cold)
+        assert f'skipped {hits} verified 0'.encode() in warm.stderr, warm
+        assert diagnostics(warm) == diagnostics(cold), (warm, cold)
 
 
 def dump_cache_controls(kova, work, env):
@@ -1508,6 +1636,7 @@ def main(kova, work, recorder):
     if 'KOVA_SELFHOST_STD_SNAPSHOT' in env:
         standalone_install(kova, work / 'standalone', env)
     packed_replay(kova, work / 'packed', env)
+    generated_replay(kova, work / 'generated', env)
     assert build_output_flags(kova) == ('--out-dir=.',), 'build output flag missing from CLI help'
     benchmark('lox', kova, work / 'bench', verify_lowered=False)
     subprocess.run(['bash', ROOT / 'tests/probes/checked-heap/probe.sh', kova, '', '', '--smoke'],
@@ -1519,6 +1648,8 @@ def main(kova, work, recorder):
     soundness(kova, work, env, tested)
     acceptance(kova, work)
     c_summary_history(kova, work / 'c-summary', env)
+    shared_header(kova, work / 'shared-header', env)
+    replay_diagnostics(kova, work / 'replay-diagnostics', env)
     candidate_receipts(kova, work / 'precheck', env)
     apply_receipts(kova, work, env)
     body_cache_probes(kova, work / 'body-cache-probes', env)

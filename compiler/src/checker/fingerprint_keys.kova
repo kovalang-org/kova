@@ -9,6 +9,7 @@ import kova_selfhost::ast
 
 pub struct BodyProbe {
     pub key: store::Key,
+    pub site: u64 = 0,
     pub roots: List<u32> = List<u32>.new(),
     pub label: ?String = null,
     pub pending: bool = false,
@@ -17,6 +18,15 @@ pub struct BodyProbe {
     pub observed_args: ?List<checked::Type> = null,
     pub arguments_start: usize = 0,
     pub publishable: bool = true,
+}
+
+// Packets and diagnostic results retain absolute sites. Bind them here,
+// including on instances and operators inlined into a caller.
+pub fn (p: BodyProbe).packet_key() store::Key {
+    var h = store::BodyHash.new()
+    h->update(p.key)
+    h->update(u64.to_little_endian(p.site))
+    return h.final_result()
 }
 
 pub struct FingerprintKeys {
@@ -329,12 +339,17 @@ fn (options: WorldOptions).compute_keys(
                 }
             }
             var h: store::BodyHash = file_hash
+            var site: u64 = 0
             if locals != null {
+                let local: WorldBody
                 if function {
-                    h->update(locals.written[keys.bodies.len()])
+                    local = locals.written[keys.bodies.len()]
                 } else {
-                    h->update(locals.tests[keys.tests.len()])
+                    local = locals.tests[keys.tests.len()]
                 }
+                site = local.site
+                h->update(locals.files[k].scope)
+                h->update(local.digest)
             } else {
                 let loc: diag::LineCol = unit.src.line_col(start)
                 h->update(u32.to_little_endian(loc.line))
@@ -402,7 +417,7 @@ fn (options: WorldOptions).compute_keys(
                     } else if fps.len() == 1 {
                         digest = fps[0]
                     } else {
-                        fps[0..]->sort_by(less_fp)
+                        // Candidate order is observable in lookup and diagnostics.
                         var combined = store::BodyHash.new()
                         for fp in fps {
                             combined->update(fp)
@@ -432,7 +447,7 @@ fn (options: WorldOptions).compute_keys(
                 direct->append(r.vertices[0..])
                 scope.entries[slot].last = ordinal
             }
-            let probe = BodyProbe{ key: h.final_result(), roots: own direct, .. }
+            let probe = BodyProbe{ key: h.final_result(), site: site, roots: own direct, .. }
             if function {
                 keys.bodies->push(own probe)
             } else {
@@ -455,8 +470,9 @@ fn (options: WorldOptions).compute_keys(
         let v: u32 = keys.graph.sig_vertex(i)
         var b = store::BodyKeyBuilder.new(base, "generated", "1")
         b->add(keys.graph.fp[usize(v)])
-        b->add(u32.to_little_endian(sig.line))
-        keys.bodies->push(BodyProbe{ key: b.finish(), roots: List<u32>.from([v]), .. })
+        keys.bodies->push(
+            BodyProbe{ key: b.finish(), site: u64(sig.line), roots: List<u32>.from([v]), .. },
+        )
     }
     keys.index = own candidates
     keys.index_files = files.len()
