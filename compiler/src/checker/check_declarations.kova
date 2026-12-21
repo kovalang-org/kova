@@ -17,7 +17,7 @@ fn declaration_gap(
     cross_constants: mut List<CrossConstant>,
     inventory: mut CheckInventory,
 ) ?CheckGap!RowError {
-    let reads: List<SiblingReads> = sibling_reads(mut units)
+    let reads: Map<String, SiblingReads> = sibling_reads(mut units)
     var constants = Map<String, ExportSite>.new()
     for k in 0..<units.len() {
         let u: Unit = units[k]
@@ -63,11 +63,30 @@ struct UsageDecl {
     unit: usize,
     self_end: u32,
     constant: bool,
+    used: bool = false,
+}
+
+// Most identifiers name locals. Reject impossible initial bytes before hashing
+// a spelling, using the declarations themselves (including misspelled names).
+struct UsageNames {
+    starts: [256]bool,
+    slots: Map<String, usize> = Map<String, usize>.new(),
+}
+
+fn UsageNames.new() UsageNames {
+    return UsageNames{ starts: [256]bool.filled(false), .. }
+}
+
+fn (names: mut UsageNames)->add(name: String, slot: usize) {
+    if name.len() != 0 {
+        names.starts[usize(name[0])] = true
+    }
+    names.slots->put(name.clone(), slot)
 }
 
 fn check_declaration_usage(units: []Unit, scopes: []FileScope, diags: mut diag::DiagnosticList) {
     // Select a module once per file, not a qualified name per identifier.
-    var modules = Map<String, Map<String, usize>>.new()
+    var modules = Map<String, UsageNames>.new()
     var declarations = List<UsageDecl>.new()
     var ignored = List<Set<u32>>.new()
     for k, u in units {
@@ -113,11 +132,11 @@ fn check_declaration_usage(units: []Unit, scopes: []FileScope, diags: mut diag::
             if hidden && !u.src.in_std && !u.src.in_dependency() {
                 let prefix: String = u.src.prefix()
                 if !modules.contains(prefix) {
-                    modules->put(prefix.clone(), Map<String, usize>.new())
+                    modules->put(prefix.clone(), UsageNames.new())
                 }
-                modules->at(prefix)->put(name.text(u.src).clone(), declarations.len())
+                modules->at(prefix)->add(name.text(u.src), declarations.len())
                 declarations->push(
-                    UsageDecl{ name: name, unit: k, self_end: end, constant: constant },
+                    UsageDecl{ name: name, unit: k, self_end: end, constant: constant, .. },
                 )
             }
         }
@@ -126,9 +145,8 @@ fn check_declaration_usage(units: []Unit, scopes: []FileScope, diags: mut diag::
     if declarations.len() == 0 {
         return
     }
-    var used = Set<usize>.new()
     for k, u in units {
-        let candidates: ?Map<String, usize> = modules.get(u.src.prefix())
+        let candidates: ?UsageNames = modules.get(u.src.prefix())
         if candidates == null {
             continue
         }
@@ -152,23 +170,28 @@ fn check_declaration_usage(units: []Unit, scopes: []FileScope, diags: mut diag::
             if (
                 !bare
                 || t.tag != lexer::Tag.Ident
-                || ignored[k].contains(at)
-                || tokens[next_import_token(tokens, i + 1)].tag == lexer::Tag.ColonColon
+                || t.end <= at
+                || !candidates.starts[usize(text[usize(at)])]
             ) {
                 continue
             }
             let name: String = text[usize(t.start)..<usize(t.end)]
-            let candidate: ?usize = candidates.get(name)
-            if candidate != null {
-                let d: UsageDecl = declarations[candidate]
-                if k != d.unit || at < d.name.start || at > d.self_end {
-                    used->add(candidate)
-                }
+            let candidate: ?usize = candidates.slots.get(name)
+            if candidate == null || declarations[candidate].used {
+                continue
+            }
+            let d: mut UsageDecl = mut declarations[candidate]
+            if (
+                (k != d.unit || at < d.name.start || at > d.self_end)
+                && !ignored[k].contains(at)
+                && tokens[next_import_token(tokens, i + 1)].tag != lexer::Tag.ColonColon
+            ) {
+                d.used = true
             }
         }
     }
-    for i, d in declarations {
-        if used.contains(i) {
+    for d in declarations {
+        if d.used {
             continue
         }
         let src: diag::Source = units[d.unit].src
@@ -199,7 +222,7 @@ fn declaration_form_gap(
     u: Unit,
     file: u32,
     units: []Unit,
-    reads: []SiblingReads,
+    reads: Map<String, SiblingReads>,
     constants: mut Map<String, ExportSite>,
     cross_constants: mut List<CrossConstant>,
     diags: mut diag::DiagnosticList,
@@ -304,29 +327,59 @@ struct CrossConstant {
     qualified: bool = false,
 }
 
-struct SiblingReads {
-    names: Map<String, List<ast::Name>> = Map<String, List<ast::Name>>.new(),
+struct ConstantReader {
+    file: usize,
+    positions: List<ast::Name> = List<ast::Name>.new(),
 }
 
-// Scan only readers that might mention a sibling constant.
-fn sibling_reads(units: mut List<Unit>) List<SiblingReads> {
-    var reads = List<SiblingReads>.new()
-    for _ in units {
-        reads->push(SiblingReads{ .. })
+struct ConstantReaders {
+    // Null when more than one file declares the same spelling.
+    declared_in: ?usize,
+    files: List<ConstantReader> = List<ConstantReader>.new(),
+}
+
+struct SiblingReads {
+    names: UsageNames,
+    constants: List<ConstantReaders> = List<ConstantReaders>.new(),
+}
+
+// Like same_module, distinguish std from user modules even on name errors.
+fn sibling_module(src: diag::Source) String {
+    return "${src.in_std}:${src.module}"
+}
+
+// Indexed std bodies have no complete parser run. Don't request one unless
+// the file could name a constant from another file.
+fn (reads: SiblingReads).needs_tokens(file: usize, text: String) bool {
+    for entry in reads.names.slots.entries() {
+        let home: ?usize = reads.constants[entry.value].declared_in
+        if (home == null || home != file) && text.contains(entry.key) {
+            return true
+        }
     }
+    return false
+}
+
+// Invert the lookup: scan each reader once, appending its references to
+// the module's constant slots in file order. Names can be declared later.
+fn sibling_reads(units: mut List<Unit>) Map<String, SiblingReads> {
+    var modules = Map<String, SiblingReads>.new()
     for file, u in units {
+        let key: String = sibling_module(u.src)
         for d in u.file.decls {
             match d {
                 ast::Decl.Const => {
                     let name: String = d.value.name.text(u.src)
-                    for k, reader in units {
-                        if (
-                            k != file
-                            && same_module(u.src, reader.src)
-                            && reader.src.text.contains(name)
-                        ) {
-                            reads[k].names->put(name.clone(), List<ast::Name>.new())
-                        }
+                    if !modules.contains(key) {
+                        modules->put(key.clone(), SiblingReads{ names: UsageNames.new(), .. })
+                    }
+                    let reads: mut SiblingReads = mut modules->at(key)
+                    let slot: ?usize = reads.names.slots.get(name)
+                    if slot == null {
+                        reads.names->add(name, reads.constants.len())
+                        reads.constants->push(ConstantReaders{ declared_in: file, .. })
+                    } else if reads.constants[slot].declared_in != file {
+                        reads.constants[slot].declared_in = null
                     }
                 }
                 _ => {}
@@ -334,20 +387,27 @@ fn sibling_reads(units: mut List<Unit>) List<SiblingReads> {
         }
     }
     for k, u in mut units {
-        // Indexed std bodies have no complete parser run. Only sibling
-        // constants need their tokens; std has no unused-name warnings.
-        if !u.src.in_std || reads[k].names.len() != 0 {
+        let key: String = sibling_module(u.src)
+        if !u.src.in_std {
             u->ensure_code()
         }
-        if reads[k].names.len() != 0 {
-            reads[k]->scan(u.src.text, u.code)
+        if !modules.contains(key) {
+            continue
         }
+        let reads: mut SiblingReads = mut modules->at(key)
+        if u.src.in_std {
+            if !reads.needs_tokens(k, u.src.text) {
+                continue
+            }
+            u->ensure_code()
+        }
+        reads->scan(k, u.src.text, u.code)
     }
-    return reads
+    return modules
 }
 
 // Qualified reads belong to moduleConst at the use, not the bare-name table.
-fn (reads: mut SiblingReads)->scan(text: String, tokens: []lexer::Token) {
+fn (reads: mut SiblingReads)->scan(file: usize, text: String, tokens: []lexer::Token) {
     var prev: ?lexer::Token = null
     for i, token in tokens {
         if token.tag == lexer::Tag.Newline {
@@ -359,7 +419,11 @@ fn (reads: mut SiblingReads)->scan(text: String, tokens: []lexer::Token) {
             continue
         }
         let name: String = token_text(text, token)
-        if !reads.names.contains(name) {
+        if name.len() == 0 || !reads.names.starts[usize(name[0])] {
+            continue
+        }
+        let slot: ?usize = reads.names.slots.get(name)
+        if slot == null || reads.constants[slot].declared_in == file {
             continue
         }
         if before != null {
@@ -373,7 +437,11 @@ fn (reads: mut SiblingReads)->scan(text: String, tokens: []lexer::Token) {
             }
         }
         if tokens[next_import_token(tokens, i + 1)].tag != lexer::Tag.ColonColon {
-            reads.names->at(name)->push(ast::Name.span(token.start, token.end))
+            let files: mut List<ConstantReader> = mut reads.constants[slot].files
+            if files.len() == 0 || files[files.len() - 1].file != file {
+                files->push(ConstantReader{ file: file, .. })
+            }
+            files[files.len() - 1].positions->push(ast::Name.span(token.start, token.end))
         }
     }
 }
@@ -382,24 +450,24 @@ fn (reads: mut SiblingReads)->scan(text: String, tokens: []lexer::Token) {
 // initializers to inventory projection since we scanned their source.
 fn sibling_constant_reads(
     units: []Unit,
-    reads: []SiblingReads,
+    reads: Map<String, SiblingReads>,
     file: u32,
     c: ast::Const,
     cross_constants: mut List<CrossConstant>,
 ) ?String {
     let src: diag::Source = units[usize(file)].src
     let name: String = c.name.text(src)
-    for k, u in units {
-        if k == usize(file) || !same_module(src, u.src) {
+    let module: SiblingReads = reads.at(sibling_module(src))
+    let slot: usize = module.names.slots.at(name)
+    for reader in module.constants[slot].files {
+        let k: usize = reader.file
+        if k == usize(file) {
             continue
         }
-        let positions: ?List<ast::Name> = reads[k].names.get(name)
-        if positions == null {
-            continue
-        }
+        let u: Unit = units[k]
         var read: ?ast::Name = null
         var initializer = false
-        for at in positions {
+        for at in reader.positions {
             let in_value: bool = inside_constant_value(u.file, at.start)
             // The original source also includes tests removed by selection.
             if !in_value && !inside_checked_body(u.file, at.start) {
