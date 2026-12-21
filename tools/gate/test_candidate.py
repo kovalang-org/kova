@@ -750,6 +750,11 @@ if [ "$FAULT" = empty ]; then : > "$out/kova_format"; fi
         (case / 'expected.txt').touch()
         smoke.with_name('cases-ratchet.tsv').write_text(''.join(
             f'subject/example\tcheck\tprobe\t{i + 1}\n' for i in range(776 if fault == 'floor' else 777)))
+        smoke.with_name('command_io.py').write_text('''
+import os, sys
+assert sys.argv[1].endswith('/candidate/bin/kova')
+print('command I/O: 7 passed' if os.environ['FAULT'] == 'io-short' else 'command I/O: 8 passed')
+''')
         smoke.with_name('cases_runner.py').write_text("""
 import os, sys
 from pathlib import Path
@@ -848,7 +853,7 @@ if fault != 'no-report':
         for fault, message in [('wrong-compiler', 'requires the candidate'), ('missing', 'invalid product'), ('empty', 'invalid product'),
                                ('rewrite', 'rewrites'), ('mismatch', 'formatter builds differ'),
                                ('touch', 'rewrites'), ('silent', 'got 0'), ('conflict', 'got 2'),
-                               ('extra-skip', '14 compared'), ('floor', 'at least 777'), ('short', 'command ratchet:'),
+                               ('extra-skip', '14 compared'), ('floor', 'at least 777'), ('short', 'command ratchet:'), ('io-short', 'command I/O:'),
                                ('inventory', 'check inventory:'), ('skip', 'check inventory:'), ('crash', 'exit 1')]:
             with self.subTest(fault=fault):
                 state, errors = self.exercise(fault).verdicts['compiler-package']
@@ -865,6 +870,7 @@ if fault != 'no-report':
         self.assertIn('src/c_build/compile.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/c_build/macos_sdk.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/c_build/object_cache.test.kova', batch.UNIT_TEST_FILES)
+        self.assertIn('src/host/io_failure.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/host/launch.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/host/run.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/hosted/launch.test.kova', batch.UNIT_TEST_FILES)

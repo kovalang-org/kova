@@ -1893,6 +1893,7 @@ UNIT_TEST_FILES = (
     'src/doc_command.test.kova',
     'src/format_probe.test.kova',
     'src/host/c_tools.test.kova',
+    'src/host/io_failure.test.kova',
     'src/host/launch.test.kova',
     'src/host/run.test.kova',
     'src/host/temp.test.kova',
@@ -1986,6 +1987,14 @@ def compiler_package(g, candidate):
     errors = package_commands(g, lane, reference, rebuilt)
     if errors:
         return fail('commands', errors)
+
+    step = g.run(lane, 'command-io', [sys.executable, '-B', g.root / 'tools/selfhost/command_io.py', candidate],
+                 suite_cap=True)
+    errors = step.errors()
+    if error := verdicts.require(step.summary, 'command I/O: 8 passed', candidates='command I/O:'):
+        errors.append(error)
+    if errors:
+        return fail('command-io', errors)
 
     catalog = g.run(lane, 'list', [candidate, 'test', '--list', package], env=env, suite_cap=True)
     if errors := catalog.errors():
