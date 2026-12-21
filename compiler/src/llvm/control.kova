@@ -1,0 +1,183 @@
+//! Basic blocks and their arguments use the verifier's predecessor index.
+
+import kova_selfhost::core
+
+pub fn (m: mut Module)->body(
+    g: core::Graph,
+    p: core::Payloads,
+    inputs: core::VerifyInputs,
+    ix: core::Index,
+    names: core::Bindings,
+    id: u32,
+    scope: []u8,
+    spelling: []u8,
+    visible: bool,
+    exported: bool,
+) {
+    let shape: core::Shape = inputs.shapes.shape(id)
+    let name: String = m->symbol(String.over(scope), String.over(spelling), exported)
+    var b = Body{ convention: m.convention, .. }
+    if visible {
+        b.out->append("define dso_local ")
+    } else {
+        b.out->append("define internal ")
+    }
+    b->signature(inputs.shapes, shape, name, true)
+    b.out->append(" {\n")
+    for k, block in g.block_rows() {
+        let term: ?core::Term = block.term
+        if term == null {
+            continue
+        }
+        b.out->append("b${k}:\n")
+        for j in 0..<block.params.count {
+            let value = core::ValueId{ index: block.params.start + j }
+            let lane: String = ty(g.lane(value))
+            b.out->append("  %v${value.index} = phi ${lane} ")
+            for pos, pred in ix.preds(core::BlockId{ index: u32(k) }) {
+                let edge: ?core::Term = g.basic(pred).term
+                if edge == null {
+                    panic("missing predecessor")
+                }
+                match edge {
+                    core::Term.Jump => {
+                        if pos != 0 {
+                            b.out->append(", ")
+                        }
+                        let arg: core::Id<core::ValueKey> = p.values(edge.args)[usize(j)]
+                        b.out->append("[ %v${arg.index}, %b${pred.index} ]")
+                    }
+                    _ => panic("argument without jump")
+                }
+            }
+            b.out->append("\n")
+        }
+        if k == 0 {
+            b->frame(mut m, g)
+            if shape.foreign {
+                b->foreign_entry(inputs.shapes, shape)
+            }
+        }
+        for i in g.inst_rows()[usize(block.insts.start)..<block.insts.end()] {
+            b->instruction(mut m, g, p, inputs, names, shape, i)
+        }
+        b->end_block(mut m, g, p, inputs.shapes, shape, term)
+    }
+    b.out->append("}\n")
+    m.chunks->push(own b.out)
+}
+
+fn (b: mut Body)->end_block(
+    m: mut Module,
+    g: core::Graph,
+    p: core::Payloads,
+    x: core::Prototypes,
+    shape: core::Shape,
+    term: core::Term,
+) {
+    match term {
+        core::Term.Jump => b.out->append("  br label %b${term.to.index}\n")
+        core::Term.Branch => {
+            b.out->append(
+                "  br i1 %v${term.cond.index}, label %b${term.yes.index}, label %b${term.no.index}\n",
+            )
+        }
+        core::Term.Check => {
+            let condition: usize = b->predicate(g, p.check(term.pred))
+            b.out->append(
+                "  br i1 %t${condition}, label %b${term.success.index}, label %b${term.failure.index}\n",
+            )
+        }
+        core::Term.Switch => {
+            let lane: String = ty(g.lane(term.value))
+            let keys: []u64 = p.switch_keys(term.keys)
+            let targets: []core::Id<core::BlockKey> = p.edges(term.targets)
+            let other: core::Id<core::BlockKey> = targets[keys.len()]
+            b.out->append("  switch ${lane} %v${term.value.index}, label %b${other.index} [\n")
+            for j, key in keys {
+                b.out->append("    ${lane} ${key}, label %b${targets[j].index}\n")
+            }
+            b.out->append("  ]\n")
+        }
+        core::Term.Ret => {
+            b->leave(mut m, g)
+            let value: ?core::Id<core::ValueKey> = term.value
+            if shape.foreign {
+                b->foreign_return(x, shape, value)
+            } else if value == null {
+                b.out->append("  ret void\n")
+            } else {
+                b.out->append("  ret ${ty(g.lane(value))} %v${value.index}\n")
+            }
+        }
+        core::Term.RetLanes => {
+            b->leave(mut m, g)
+            let result: String = result_type(b.convention, x, shape)
+            var aggregate = "undef"
+            for k, value in p.values(term.values) {
+                let next: usize = b->temp()
+                b.out->append(
+                    "  %t${next} = insertvalue ${result} ${aggregate}, ${ty(g.lane(value))} %v${value.index}, ${k}\n",
+                )
+                aggregate = "%t${next}"
+            }
+            b.out->append("  ret ${result} ${aggregate}\n")
+        }
+        core::Term.Panic => b->fail(mut m, p, shape, p.panic_payload(term.payload))
+    }
+}
+
+fn bound_value(v: ?core::ValueId) String {
+    if v == null {
+        return "0"
+    }
+    return "%v${v.index}"
+}
+
+fn (b: mut Body)->fail(m: mut Module, p: core::Payloads, shape: core::Shape, row: core::PanicRow) {
+    let site: String = m->location(p, row.site, shape, false)
+    let reason: core::PanicReason = row.reason
+    let name: String
+    let params: String
+    let args: String
+    match reason {
+        core::PanicReason.Message => {
+            name = "kova_panic"
+            params = "ptr, ptr"
+            let text: String = m->data(p.data(reason.text))
+            args = "ptr ${text}, ptr ${site}"
+        }
+        core::PanicReason.Dynamic => {
+            name = "kova_panic"
+            params = "ptr, ptr"
+            args = "ptr %v${reason.address.index}, ptr ${site}"
+        }
+        core::PanicReason.InlineMessage => {
+            name = "kova_inline_panic"
+            params = "ptr, ptr, ptr, ptr"
+            let text: String = m->data(p.data(reason.text))
+            let frame: String = m->data(p.data(reason.name))
+            let caller: String = m->location(p, reason.caller, shape, false)
+            args = "ptr ${text}, ptr ${site}, ptr ${frame}, ptr ${caller}"
+        }
+        core::PanicReason.Index => {
+            name = "kova_index_fail"
+            params = "i64, i64, ptr"
+            args = "i64 %v${reason.pair[0].index}, i64 %v${reason.pair[1].index}, ptr ${site}"
+        }
+        core::PanicReason.ByteOrder => {
+            name = "kova_endian_length"
+            params = "i64, i64, ptr"
+            args = "i64 ${reason.width}, i64 %v${reason.count.index}, ptr ${site}"
+        }
+        core::PanicReason.Slice => {
+            name = "kova_native_slice_fail"
+            params = "i64, i64, i64, i64, ptr"
+            let s: core::SliceCheck = reason.bounds
+            let flags = u8(s.start != null) | (u8(s.end != null) << 1) | (u8(s.inclusive) << 2)
+            args = "i64 %v${s.count.index}, i64 ${bound_value(s.start)}, i64 ${bound_value(s.end)}, i64 ${flags}, ptr ${site}"
+        }
+    }
+    let hook: String = m->hook(name, "void", params, " cold noreturn")
+    b.out->append("  call void ${hook}(${args})\n  unreachable\n")
+}

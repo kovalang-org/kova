@@ -1,0 +1,137 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::abi
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::target
+
+test "Clang object names, exports and call relocations survive an image round trip" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let source = r"""
+        extern int k1(void);
+        extern void *memcpy(void *, const void *, unsigned long);
+        int k2(void) { return k1() + 1; }
+        void k3(void *p, void *q, unsigned long n) { memcpy(p, q, n); }
+        """
+    var file = try fs::FileWriter.open("${dir}/calls.c", fs::IfExists.Truncate, io)
+    try file->write(source, io)
+    var names = Map<String, LlvmName>.new()
+    names->put("k1", LlvmName{ scope: "other", spelling: "same", .. })
+    names->put("k2", LlvmName{ scope: "here", spelling: "same", exported: true })
+    names->put("k3", LlvmName{ scope: "here", spelling: "copy", .. })
+    let mac = Machine{ target: target::MACOS_ARM64, libc: target::Libc.System }
+    let triples: [_]String = [
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+        "arm64-apple-macosx15.0",
+    ]
+    for i, machine in [X86_64_LINUX_MUSL, ARM64_LINUX_MUSL, mac] {
+        let result: host::RunResult = try host::run_tool(
+            [
+                "clang",
+                "-target",
+                triples[i],
+                "-c",
+                "calls.c",
+                "-o",
+                "calls.o",
+                "-fno-builtin",
+                "-fno-unwind-tables",
+                "-fno-asynchronous-unwind-tables",
+                "-fno-stack-protector",
+            ],
+            host::RunOptions{ cwd: dir.clone(), .. },
+            io,
+        )
+        if result.term != host::Term.Exited{ code: 0 } {
+            panic("clang failed: ${String.over(result.stderr)}")
+        }
+        let obj = try fs::FileReader.open("${dir}/calls.o", io)
+        let stat: fs::Stat = try obj.stat(io)
+        var bytes = List<u8>.filled(usize(stat.size), 0)
+        try obj.read_exact_at(0, mut bytes[0..<bytes.len()], io)
+        for system in [false, true] {
+            let packet: image::Packet<image::Image> = try machine.llvm_image(
+                bytes.clone(),
+                names,
+                system,
+                !system,
+            )
+            let back: image::Packet<image::Image> = try image::decode_fragment(
+                try image::encode_fragment(packet, 0),
+            )
+            let fragment: image::Fragment = back.rows.fragments()[0]
+            let symbols: []image::Symbol = back.rows.symbols(fragment)
+            var saw_export = false
+            var global = false
+            for sym in symbols {
+                match sym.linkage {
+                    image::Linkage.Exported => {
+                        let name: image::Name = sym.linkage.definition.name
+                        testing::expect(
+                            String.over(back.bytes(name.scope)) == "here"
+                            && String.over(back.bytes(name.spelling)) == "same",
+                        )
+                        saw_export = true
+                    }
+                    image::Linkage.Global => {
+                        let name: image::Name = sym.linkage.definition.name
+                        testing::expect(
+                            String.over(back.bytes(name.scope)) == "here"
+                            && String.over(back.bytes(name.spelling)) == "copy",
+                        )
+                        global = true
+                    }
+                    _ => {}
+                }
+            }
+            testing::expect(saw_export && global)
+            var called = false
+            var copied = false
+            for fix in back.rows.fixups(fragment) {
+                let name: ?image::Name = imported_name(symbols[usize(fix.symbol)])
+                if name == null {
+                    continue
+                }
+                if machine.target == target::LINUX_X86_64 {
+                    if system {
+                        testing::expect(fix.kind == abi::X86Fixup.Plt32.tag())
+                    } else {
+                        testing::expect(fix.kind == abi::X86Fixup.Rel32.tag())
+                    }
+                } else {
+                    testing::expect(fix.kind == abi::ArmFixup.Call26.tag())
+                }
+                let scope = String.over(back.bytes(name.scope))
+                if String.over(back.bytes(name.spelling)) == "same" {
+                    testing::expect(scope == "other")
+                    called = true
+                } else {
+                    testing::expect(String.over(back.bytes(name.spelling)) == "memcpy")
+                    testing::expect((system && scope == "C") || (!system && scope == "runtime"))
+                    copied = true
+                }
+            }
+            testing::expect(called && copied)
+        }
+        testing::expect(
+            machine.llvm_image(bytes.clone(), Map<String, LlvmName>.new(), false, false).error
+            == LinkError.UnsupportedObject,
+        )
+        bytes->keep_first(24)
+        testing::expect(
+            machine.llvm_image(own bytes, names, false, false).error == LinkError.InvalidObject,
+        )
+    }
+}
+
+test "only system links can pass through an x86 GOT address of a C callback" {
+    for kind in [u32(9), u32(41), u32(42)] {
+        testing::expect(
+            relocation(MACHINE_X86_64, kind, false).error == abi::RelocationError.Unsupported,
+        )
+        let got: ?u16 = try relocation(MACHINE_X86_64, kind, true)
+        testing::expect(got == abi::X86Fixup.GotPc32.tag())
+    }
+}

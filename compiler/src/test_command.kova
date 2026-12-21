@@ -24,6 +24,7 @@ import kova_selfhost::store
 import kova_selfhost::target
 
 struct TestOptions {
+    llvm: bool,
     here: target::Target,
     fixes: ?FixReports = null,
     build_for: target::Target,
@@ -42,6 +43,7 @@ struct TestOptions {
 fn test_command(
     exe: String,
     args: []String,
+    llvm: bool,
     started: Started,
     images: own std_assets::Images,
     hashes: mut seam::FragmentHashes,
@@ -69,6 +71,7 @@ fn test_command(
         parsed.test_paths->push(".")
     }
     let opts = TestOptions{
+        llvm: llvm,
         here: parsed.here,
         fixes: parsed.fix_reports(),
         build_for: parsed.build_target(),
@@ -76,7 +79,8 @@ fn test_command(
         release: parsed.release,
         timeout: parsed.test_timeout,
         fragments: parsed.fragments,
-        fresh: parsed.fresh
+        fresh: llvm
+        || parsed.fresh
         || env::get("KOVA_TEST_FRESH", io) == "1"
         || run.seed != null
         || run.checked_heap
@@ -303,6 +307,7 @@ fn test_selected(
         report_format: opts.release,
         inputs: SourceInputs.new(),
         program: true,
+        llvm: opts.llvm,
         tests: true,
         internals: opts.internals.clone(),
         sanitized: opts.sanitizer != core::Sanitizer.None || flags.package_c,
@@ -433,6 +438,7 @@ fn (receipt: mut BackendReceipt)->execute_test_image(
     }
     let system: bool = replay.sanitizer != core::Sanitizer.None || uses_program_c(m, origins.c)
     settings.plan.system_link = system
+    settings.llvm = opts.llvm
     let here: link::Machine = command_host(opts.here)
     let hosted_here: ?link::Machine = hosted_machine(opts.build_for, here)
     var probe: NativeProbe!NativeFault = pipeline->probe_command(
@@ -486,7 +492,11 @@ fn (receipt: mut BackendReceipt)->execute_test_image(
     if machine == null {
         return unported("zig:driver/route.zig:writeGap", io)
     }
-    if in_memory {
+    if settings.llvm {
+        if !try pipeline.native->llvm_object(machine, system, started, mut probe.emitted, io) {
+            return 1
+        }
+    } else if in_memory {
         let code: image::Packet<image::Image>!NativeFault = pipeline.native->hosted_tests(
             m,
             pipeline.plan,
@@ -671,6 +681,13 @@ fn (receipt: mut BackendReceipt)->run_with_core(
     }
     if in_memory {
         run.code = own probe.emitted
+        if settings.llvm {
+            run.entries = llvm_tests(m, run.code)
+            if run.entries == null {
+                stderr::print("error[llvm-oracle]: missing test entry\n", io)
+                return 1
+            }
+        }
         run.graph = hosted::TestGraph.of(run.code)
     } else {
         let file = "${dir}/tests"

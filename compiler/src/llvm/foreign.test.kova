@@ -1,0 +1,173 @@
+import std::testing
+import kova_selfhost::abi
+import kova_selfhost::core
+
+test "private signatures carry site and separate transported results" {
+    var x = core::Prototypes.new()
+    x.lanes->append([core::STATUS, core::Lane.Ptr, core::Lane.F64])
+    let shape = core::Shape{
+        params: core::Run<core::Lane>{ start: 0, count: 1 },
+        result: core::Lane.Bool,
+        results: core::Run<core::Lane>{ start: 1, count: 2 },
+        ..
+    }
+    var b = Body{ convention: abi::Convention.Sysv, .. }
+    b->signature(x, shape, "@f", true)
+    testing::expect(b.out == "{ i1, ptr, double } @f(i8 zeroext %v0, ptr %v1)")
+}
+
+test "SysV exports ignore high argument bytes but callers still extend" {
+    var x = core::Prototypes.new()
+    x.lanes->push(core::STATUS)
+    let shape = core::Shape{
+        params: core::Run<core::Lane>{ start: 0, count: 1 },
+        result: core::STATUS,
+        foreign: true,
+        ..
+    }
+    var decl = Body{ convention: abi::Convention.Sysv, .. }
+    decl->signature(x, shape, "@f", false)
+    testing::expect(decl.out == "zeroext i8 @f(i8 zeroext)")
+    var b = Body{ convention: abi::Convention.Sysv, .. }
+    b->signature(x, shape, "@g", true)
+    testing::expect(b.out == "zeroext i8 @g(i8 %v0) \"stackrealign\"")
+}
+
+test "variadic calls name the bare fixed types and pass the promoted extras" {
+    var x = core::Prototypes.new()
+    x.lanes->push(core::Lane.Int{ bits: 16, signed: true })
+    let shape = core::Shape{
+        params: core::Run<core::Lane>{ start: 0, count: 1 },
+        result: core::STATUS,
+        foreign: true,
+        variadic: true,
+        ..
+    }
+    var b = Body{ convention: abi::Convention.AppleArm64, .. }
+    var g = core::Graph.new()
+    g->start([x.lanes[0], core::Lane.F64])
+    b->signature(x, shape, "@f", false)
+    b.out->append("\n")
+    b->foreign_call(
+        g,
+        x,
+        shape,
+        "%v3",
+        [core::ValueId{ index: 0 }, core::ValueId{ index: 1 }],
+        core::ValueId{ index: 2 },
+    )
+    b->foreign_return(x, shape, core::ValueId{ index: 2 })
+    testing::expect(
+        b.out
+        == "zeroext i8 @f(i16 signext, ...)\n  %v2 = call zeroext i8 (i16, ...) %v3(i16 signext %v0, double %v1)\n  ret i8 %v2\n",
+    )
+    testing::expect(result_type(abi::Convention.Aapcs64, x, shape) == "i8")
+}
+
+// A C-callable wrapper takes a record, calls a C function and returns its result.
+fn wrapper(convention: abi::Convention, size: u32, floating: bool) String {
+    var x = core::Prototypes.new()
+    x.lanes->push(core::Lane.Ptr)
+    for i in 0..<(size / 8) {
+        let kind: abi::LeafKind
+        if !floating && i == 0 {
+            kind = abi::LeafKind.Unsigned
+        } else {
+            kind = abi::LeafKind.Float
+        }
+        x.leaves->push(abi::Leaf{ offset: i * 8, size: 8, kind: kind })
+    }
+    let record = abi::Value{
+        leaves: abi::Span{ start: 0, count: size / 8 },
+        size: size,
+        alignment: 8,
+        record: true,
+        ..
+    }
+    x.records->push(record)
+    let shape = core::Shape{
+        params: core::Run<core::Lane>{ start: 0, count: 1 },
+        result: core::Lane.Ptr,
+        foreign: true,
+        records: core::Run<?abi::Value>{ start: 0, count: 1 },
+        record_result: record,
+        ..
+    }
+    var g = core::Graph.new()
+    g->start([core::Lane.Ptr, core::Lane.Ptr])
+    var b = Body{ convention: convention, out: "declare ", .. }
+    b->signature(x, shape, "@callee${size}", false)
+    b.out->append("\ndefine ")
+    b->signature(x, shape, "@wrapper${size}", true)
+    b.out->append(" {\nb0:\n")
+    b->foreign_entry(x, shape)
+    b.out->append("  %v1 = alloca [${size} x i8], align 8\n")
+    b->foreign_call(
+        g,
+        x,
+        shape,
+        "@callee${size}",
+        [core::ValueId{ index: 1 }, core::ValueId{ index: 0 }],
+        core::ValueId{ index: 2 },
+    )
+    b->foreign_return(x, shape, core::ValueId{ index: 2 })
+    b.out->append("}\n")
+    return b.out.clone()
+}
+
+test "System V mixed register and memory record round trips" {
+    let pair: String = wrapper(abi::Convention.Sysv, 16, false)
+    let big: String = wrapper(abi::Convention.Sysv, 24, false)
+    testing::expect(
+        pair.contains("define { i64, double } @wrapper16({ i64, double } %c0) \"stackrealign\""),
+    )
+    testing::expect(pair.contains("store { i64, double } %c0, ptr %v0"))
+    testing::expect(pair.contains("call { i64, double } @callee16({ i64, double } %t0)"))
+    testing::expect(
+        big.contains(
+            "call void @callee24(ptr sret([24 x i8]) align 8 %v1, ptr byval([24 x i8]) align 8 %v0)",
+        ),
+    )
+    testing::expect(big.contains("ptr %dest, ptr %v2, i64 24"))
+}
+
+test "arm64 keeps homogeneous records together and copies indirect arguments" {
+    for convention in [abi::Convention.Aapcs64, abi::Convention.AppleArm64] {
+        let hfa: String = wrapper(convention, 24, true)
+        testing::expect(hfa.contains("define [3 x double] @wrapper24([3 x double] %c0)"))
+        let big: String = wrapper(convention, 24, false)
+        testing::expect(big.contains("ptr sret([24 x i8]) align 8 %dest, ptr %v0"))
+        testing::expect(big.contains("call ptr @llvm.stacksave.p0()"))
+        testing::expect(big.contains("call void @llvm.stackrestore.p0(ptr %t0)"))
+    }
+}
+
+test "System V spills both words when only one register is left" {
+    var x = core::Prototypes.new()
+    for _ in 0..<5 {
+        x.lanes->push(core::WORD)
+        x.records->push(null)
+    }
+    x.lanes->push(core::Lane.Ptr)
+    for offset in [u32(0), 8] {
+        x.leaves->push(abi::Leaf{ offset: offset, size: 8, kind: abi::LeafKind.Unsigned })
+    }
+    x.records->push(
+        abi::Value{
+            leaves: abi::Span{ start: 0, count: 2 },
+            size: 16,
+            alignment: 8,
+            record: true,
+            ..
+        },
+    )
+    let shape = core::Shape{
+        params: core::Run<core::Lane>{ start: 0, count: 6 },
+        foreign: true,
+        records: core::Run<?abi::Value>{ start: 0, count: 6 },
+        ..
+    }
+    var b = Body{ convention: abi::Convention.Sysv, .. }
+    b->signature(x, shape, "@f", false)
+    testing::expect(b.out == "void @f(i64, i64, i64, i64, i64, ptr byval([16 x i8]) align 8)")
+}

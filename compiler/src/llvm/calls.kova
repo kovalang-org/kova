@@ -1,0 +1,187 @@
+//! Calls share the verified prototypes. The private ABI passes an extra
+//! source location, and can return several scalar lanes in one SSA value.
+
+import kova_selfhost::core
+import kova_selfhost::link
+
+fn required(id: ?u32) u32 {
+    if id == null {
+        panic("missing verified Core prototype")
+    }
+    return id
+}
+
+fn (m: mut Module)->location(
+    p: core::Payloads,
+    site: ?core::SiteId,
+    shape: core::Shape,
+    relay: bool,
+) String {
+    if site != null {
+        let loc: core::Site = p.site(site)
+        if !loc.inherited && !(relay && loc.relayed) {
+            let file: []u8 = p.data(loc.file)
+            if loc.line == 0 {
+                return m->data(file)
+            }
+            let text = "${String.over(file)}:${loc.line}:${loc.col}"
+            return m->data(text)
+        }
+    }
+    return "%v${shape.params.count}"
+}
+
+fn (m: mut Module)->imported(inputs: core::VerifyInputs, names: core::Bindings, row: u32) String {
+    let name: String = m->bound(names, core::BindingSpace.Imports, row)
+    m->declare(inputs.shapes, inputs.shapes.shape(required(inputs.imports.get(row))), name)
+    return name
+}
+
+fn (m: mut Module)->runtime(row: u32, sanitize: bool, hosted: bool) String {
+    let entry: core::RuntimeEntry = core::runtime_entry(row, hosted)
+    if !entry.c {
+        return m->symbol("runtime", entry.spelling, false)
+    }
+    if sanitize {
+        return m->symbol("C", entry.spelling, false)
+    }
+    if !m.names.contains(entry.spelling) {
+        m.names->put(
+            entry.spelling.clone(),
+            link::LlvmName{ scope: "C", spelling: entry.spelling.clone(), .. },
+        )
+    }
+    return "@${entry.spelling}"
+}
+
+fn (b: mut Body)->call(
+    m: mut Module,
+    g: core::Graph,
+    p: core::Payloads,
+    inputs: core::VerifyInputs,
+    names: core::Bindings,
+    entry: core::Shape,
+    i: core::Inst,
+) {
+    let x: core::Prototypes = inputs.shapes
+    let op: core::Op = i.op
+    let row: core::CallRow
+    let target: String
+    let id: u32
+    match op {
+        core::Op.Call => {
+            row = p.call(op.call)
+            target = m->bound(names, core::BindingSpace.Private, row.callee)
+            id = required(inputs.entries.get(row.callee))
+        }
+        core::Op.CallIndirect => {
+            row = p.call(op.call)
+            target = "%v${op.code.index}"
+            id = inputs.prototypes[usize(required(row.prototype))]
+        }
+        core::Op.ForeignCall => {
+            row = p.call(op.call)
+            target = m->imported(inputs, names, row.callee)
+            id = required(inputs.imports.get(row.callee))
+        }
+        core::Op.RuntimeCall => {
+            row = p.call(op.call)
+            target = m->runtime(row.callee, g.sanitizer != core::Sanitizer.None, names.hosted)
+            id = required(inputs.runtime.get(row.callee))
+        }
+        _ => panic("not a call")
+    }
+    var shape: core::Shape = x.shape(id)
+    let args: []core::Id<core::ValueKey> = p.values(row.args)
+    match op {
+        core::Op.RuntimeCall => {
+            if row.callee == core::RUNTIME_MEMMOVE || row.callee == core::RUNTIME_MEMSET {
+                // The C function returns its destination; Core discards it.
+                shape.result = core::Lane.Ptr
+                if g.sanitizer != core::Sanitizer.None {
+                    let width = "%v${args[2].index}"
+                    if row.callee == core::RUNTIME_MEMMOVE {
+                        b->access(mut m, g.sanitizer, false, args[1], width)
+                    }
+                    b->access(mut m, g.sanitizer, true, args[0], width)
+                }
+            }
+            m->declare(x, shape, target)
+        }
+        _ => {}
+    }
+    if shape.foreign {
+        b->foreign_call(g, x, shape, target, args, i.result)
+        return
+    }
+    let ret: String = result_type(b.convention, x, shape)
+    if i.result != null {
+        if shape.results.count > 0 {
+            b.multi->put(i.result.index, id)
+            b.out->append("  %lanes${i.result.index} = ")
+        } else {
+            b.out->append("  %v${i.result.index} = ")
+        }
+    }
+    b.out->append("call ${ret} ${target}(")
+    for arg in args {
+        let lane: String = param_type(b.convention, g.lane(arg))
+        b.out->append("${lane} %v${arg.index}, ")
+    }
+    let site: String = m->location(p, row.site, entry, true)
+    b.out->append("ptr ${site})\n")
+    if shape.results.count > 0 && i.result != null {
+        b.out->append("  %v${i.result.index} = extractvalue ${ret} %lanes${i.result.index}, 0\n")
+    }
+}
+
+fn (b: mut Body)->instruction(
+    m: mut Module,
+    g: core::Graph,
+    p: core::Payloads,
+    inputs: core::VerifyInputs,
+    names: core::Bindings,
+    entry: core::Shape,
+    i: core::Inst,
+) {
+    let op: core::Op = i.op
+    if g.sanitizer != core::Sanitizer.None && b->instrument(mut m, g, i) {
+        return
+    }
+    let address: String
+    match op {
+        core::Op.RuntimeCall, core::Op.ForeignCall, core::Op.Call, core::Op.CallIndirect => {
+            b->call(mut m, g, p, inputs, names, entry, i)
+            return
+        }
+        core::Op.CallLane => {
+            let shape: core::Shape = inputs.shapes.shape(required(b.multi.get(op.call.index)))
+            let ret: String = result_type(b.convention, inputs.shapes, shape)
+            let dest: u32 = value_index(i.result)
+            b.out->append("  %v${dest} = extractvalue ${ret} %lanes${op.call.index}, ${op.lane}\n")
+            return
+        }
+        core::Op.EntryAddr => address = m->bound(names, core::BindingSpace.Private, op.ordinal)
+        core::Op.ClosureAddr => address = m->bound(names, core::BindingSpace.Closures, op.ordinal)
+        core::Op.OutlineAddr => address = m->bound(names, core::BindingSpace.Outlines, op.ordinal)
+        core::Op.WitnessAddr => address = m->bound(names, core::BindingSpace.Witnesses, op.ordinal)
+        core::Op.SymAddr => address = m->bound(names, core::BindingSpace.Callbacks, op.ordinal)
+        core::Op.ImportAddr => address = m->imported(inputs, names, op.ordinal)
+        core::Op.DataAddr => address = m->data(p.data(op.bytes))
+        core::Op.StaticAddr => address = m->object(p, p.static_data(op.data))
+        core::Op.Lifetime => return
+        _ => {
+            b->scalar(g, i)
+            return
+        }
+    }
+    let dest: u32 = value_index(i.result)
+    b.out->append("  %v${dest} = getelementptr i8, ptr ${address}, i64 0\n")
+}
+
+fn value_index(value: ?core::ValueId) u32 {
+    if value == null {
+        panic("missing verified Core value")
+    }
+    return value.index
+}

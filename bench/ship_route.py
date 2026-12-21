@@ -40,7 +40,7 @@ def wrapper(path, script):
     return str(path)
 
 
-def clang_wrapper(out, clang, *flags, probe=None, objcopy=None):
+def clang_wrapper(out, clang, *flags, probe=None, objcopy=None, expected_ir=None):
     obj = shlex.quote(str(out / 'core.o'))
     extra = ''
     if probe == 'cap':
@@ -71,6 +71,13 @@ for last; do
     previous=$last
 done
 '''
+    if expected_ir is not None:
+        # Reject stale input before Clang can consume a profile or publish a binary.
+        check = ('import hashlib, sys\n'
+                 'with open(sys.argv[1], "rb") as f:\n'
+                 '    if hashlib.file_digest(f, "sha256").hexdigest() != sys.argv[2]:\n'
+                 '        sys.exit("training IR differs")')
+        locate += f'{shlex.join([sys.executable, "-c", check])} "$ir" {shlex.quote(expected_ir)}\n'
     compile_ir = f'{shlex.join([str(clang), *flags])} "$@"\n'
     if probe == 'import':
         compile_ir = extra + compile_ir
@@ -82,6 +89,25 @@ done
         compile_ir += f'{shlex.quote(str(clang))} -fprofile-generate "$@" -o instrumented.o\n'
         compile_ir += f'{shlex.quote(str(objcopy))} --redefine-syms=link-names instrumented.o\n'
     return wrapper(out / 'clang', locate + compile_ir + f'cp "$object" {obj}\n')
+
+
+def training_linker(path, driver, runtime):
+    force = '___llvm_profile_runtime' if sys.platform == 'darwin' else '__llvm_profile_runtime'
+    # Reuse the regular system-link command (startup, runtime, C and archives),
+    # substituting Clang's original instrumented object for Kova's code object.
+    return wrapper(path, f'''training=no
+for arg; do
+    shift
+    case "$arg" in
+        */kova-code.o) arg="$PWD/instrumented.o"; training=yes;;
+    esac
+    set -- "$@" "$arg"
+done
+if [ "$training" = yes ]; then
+    set -- "$@" -Wl,-u,{force} {shlex.quote(str(runtime))}
+fi
+exec {shlex.join(driver)} "$@"
+''')
 
 
 def runtime_run(directory, fixture, binary, runner, *, fault=False, train=False):
@@ -151,22 +177,7 @@ def main():
     libraries = [f'-L{install / "lib"}', f'-L{stash}']
     # Kova splits CC on spaces; put flags in scripts so paths are quoted once.
     driver = wrapper(out / 'cc', f'exec {shlex.join([str(cc), *libraries])} "$@"\n')
-    force = '___llvm_profile_runtime' if sys.platform == 'darwin' else '__llvm_profile_runtime'
-    # Reuse the regular system-link command (startup, runtime, C and archives),
-    # substituting Clang's original instrumented object for Kova's code object.
-    train_cc = wrapper(out / 'train-cc', f'''training=no
-for arg; do
-    shift
-    case "$arg" in
-        */kova-code.o) arg="$PWD/instrumented.o"; training=yes;;
-    esac
-    set -- "$@" "$arg"
-done
-if [ "$training" = yes ]; then
-    set -- "$@" -Wl,-u,{force} {shlex.quote(str(runtime))}
-fi
-exec {shlex.quote(driver)} "$@"
-''')
+    train_cc = training_linker(out / 'train-cc', [driver], runtime)
 
     def build(directory, *, llvm=False, release=True, flags=(), probe=None, training=False):
         directory.mkdir()

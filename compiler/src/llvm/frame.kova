@@ -1,0 +1,147 @@
+//! An address sanitizer frame keeps exposed slots together so the runtime
+//! can poison the gaps and track the lifetime of each source variable.
+
+import std::math
+import kova_selfhost::core
+
+fn aligned(n: u32, alignment: u32) u32 {
+    return (n + alignment - 1) & ~(alignment - 1)
+}
+
+fn (b: mut Body)->frame(m: mut Module, g: core::Graph) {
+    var alignment: u32 = 16
+    var size: u32 = 0
+    var addresses = ""
+    for i, slot in g.slot_rows() {
+        let bytes: u32 = math::max(u32(1), slot.size)
+        if g.sanitizer == core::Sanitizer.Address && slot.exposed {
+            alignment = math::max(alignment, slot.alignment)
+            size = aligned(size, slot.alignment)
+            addresses->append("  %s${i} = getelementptr i8, ptr %slab, i64 ${size}\n")
+            size += aligned(bytes, 8)
+        } else {
+            b.out->append("  %s${i} = alloca [${bytes} x i8], align ${slot.alignment}\n")
+        }
+    }
+    if size != 0 {
+        b.slab = true
+        let enter: String = m->hook("kova_asan_frame_enter", "ptr", "i64, i64", "")
+        b.out->append("  %slab = call ptr ${enter}(i64 ${size}, i64 ${alignment})\n")
+        b.out->append(addresses)
+    }
+    if g.sanitizer == core::Sanitizer.Thread {
+        let enter: String = m->hook("kova_tsan_enter", "void", "ptr", "")
+        b.out->append(
+            "  %caller = call ptr @llvm.returnaddress(i32 0)\n  call void ${enter}(ptr %caller)\n",
+        )
+    }
+}
+
+fn (b: mut Body)->leave(m: mut Module, g: core::Graph) {
+    if b.slab {
+        let exit: String = m->hook("kova_asan_frame_leave", "void", "ptr", "")
+        b.out->append("  call void ${exit}(ptr %slab)\n")
+    }
+    if g.sanitizer == core::Sanitizer.Thread {
+        let exit: String = m->hook("kova_tsan_exit", "void", "", "")
+        b.out->append("  call void ${exit}()\n")
+    }
+}
+
+fn (b: mut Body)->lifetime(m: mut Module, g: core::Graph, id: core::SlotId, live: bool) {
+    let slot: core::SlotRow = g.slot_rows()[usize(id.index)]
+    if b.slab && slot.exposed {
+        let size: u32 = aligned(math::max(u32(1), slot.size), 8)
+        let flag: String = param_type(b.convention, core::Lane.Bool)
+        let hook: String = m->hook("kova_asan_lifetime", "void", "ptr, i64, ${flag}", "")
+        b.out->append("  call void ${hook}(ptr %s${id.index}, i64 ${size}, ${flag} ${u8(live)})\n")
+    }
+}
+
+fn (b: mut Body)->access(
+    m: mut Module,
+    sanitizer: core::Sanitizer,
+    write: bool,
+    ptr: core::ValueId,
+    width: String,
+) {
+    let prefix: String
+    if sanitizer == core::Sanitizer.Thread {
+        prefix = "tsan"
+    } else {
+        prefix = "asan"
+    }
+    let action: String
+    if write {
+        action = "write"
+    } else {
+        action = "read"
+    }
+    let hook: String = m->hook("kova_${prefix}_${action}", "void", "ptr, i64", "")
+    b.out->append("  call void ${hook}(ptr %v${ptr.index}, i64 ${width})\n")
+}
+
+fn (b: mut Body)->check_memory(
+    m: mut Module,
+    g: core::Graph,
+    write: bool,
+    ptr: core::ValueId,
+    bytes: u32,
+) {
+    let slot: ?core::Id<core::SlotKey> = g.slot_of(ptr)
+    if slot == null || g.slot_rows()[usize(slot.index)].exposed {
+        b->access(mut m, g.sanitizer, write, ptr, "${bytes}")
+    }
+}
+
+// Return true for bulk operations: use opaque calls so Clang cannot
+// fold away the sanitizer's libc interceptors.
+fn (b: mut Body)->instrument(m: mut Module, g: core::Graph, i: core::Inst) bool {
+    let op: core::Op = i.op
+    match op {
+        core::Op.Lifetime => b->lifetime(mut m, g, op.slot, op.live)
+        core::Op.SlotAddr => {
+            if !g.slot_rows()[usize(op.slot.index)].source {
+                b->lifetime(mut m, g, op.slot, true)
+            }
+        }
+        core::Op.Load => {
+            if i.result != null {
+                b->check_memory(mut m, g, false, op.pointer, g.lane(i.result).bytes())
+            }
+        }
+        core::Op.Store => b->check_memory(mut m, g, true, op.pointer, g.lane(op.value).bytes())
+        core::Op.MemCopy => {
+            if op.bytes != 0 {
+                b->check_memory(mut m, g, false, op.source, op.bytes)
+                b->check_memory(mut m, g, true, op.dest, op.bytes)
+                let sym: String = m->runtime(core::RUNTIME_MEMMOVE, true, false)
+                if !m.declared.contains(sym) {
+                    m.declared->add(sym.clone())
+                    m.chunks->push("declare ptr ${sym}(ptr, ptr, i64)\n")
+                }
+                b.out->append(
+                    "  call ptr ${sym}(ptr %v${op.dest.index}, ptr %v${op.source.index}, i64 ${op.bytes})\n",
+                )
+            }
+            return true
+        }
+        core::Op.MemFill => {
+            if op.bytes != 0 {
+                b->check_memory(mut m, g, true, op.dest, op.bytes)
+                let sym: String = m->runtime(core::RUNTIME_MEMSET, true, false)
+                if !m.declared.contains(sym) {
+                    m.declared->add(sym.clone())
+                    m.chunks->push("declare ptr ${sym}(ptr, i32, i64)\n")
+                }
+                let byte: usize = b->temp()
+                b.out->append(
+                    "  %t${byte} = zext i8 %v${op.byte.index} to i32\n  call ptr ${sym}(ptr %v${op.dest.index}, i32 %t${byte}, i64 ${op.bytes})\n",
+                )
+            }
+            return true
+        }
+        _ => {}
+    }
+    return false
+}

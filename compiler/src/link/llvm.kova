@@ -1,0 +1,181 @@
+//! Restore the binding keys lost when emitting one LLVM module. The object
+//! readers' section spans continue to point into the original Clang output.
+
+import kova_selfhost::image
+import kova_selfhost::target
+
+pub struct LlvmName {
+    pub scope: String,
+    pub spelling: String,
+    pub exported: bool = false,
+}
+
+struct LlvmPolicy {
+    memory_scope: String,
+    darwin: bool,
+}
+
+pub fn (machine: Machine).llvm_image(
+    bytes: own List<u8>,
+    names: Map<String, LlvmName>,
+    system: bool,
+    hosted: bool,
+) image::Packet<image::Image>!LinkError {
+    let made: image::Packet<image::Image>!image::WireError = image::Packet<image::Image>.over(
+        image::Image.new(),
+        own bytes,
+    )
+    if made.error != null {
+        return LinkError.InvalidObject
+    }
+    var packet: image::Packet<image::Image> = own made
+    let scope: String
+    if hosted {
+        scope = "runtime"
+    } else {
+        scope = "C"
+    }
+    let x86: bool = machine.target.arch == target::Arch.X8664
+    let policy = LlvmPolicy{
+        memory_scope: own scope,
+        darwin: machine.target == target::MACOS_ARM64,
+    }
+    // Every named symbol gets a new scope below.
+    let empty = image::Span{ .. }
+    if policy.darwin {
+        var rows: MachoRows = try macho_rows(packet.pool(), 0, empty, empty)
+        if rows.refused != null {
+            return LinkError.UnsupportedRelocation{ name: rows.refused.clone() }
+        }
+        try policy.fragment(
+            mut packet,
+            rows.sections,
+            mut rows.symbols,
+            rows.symbol_metas,
+            mut rows.fixups,
+            names,
+        )
+    } else {
+        if machine.target.os != target::Os.Linux {
+            return LinkError.UnsupportedObject
+        }
+        let expected: u16
+        if x86 {
+            expected = MACHINE_X86_64
+        } else {
+            expected = MACHINE_AARCH64
+        }
+        if packet.pool().len() < 20 || le16(packet.pool(), 18) != expected {
+            return LinkError.InvalidObject
+        }
+        var rows: ElfRows = try elf_rows(packet.pool(), 0, empty, system)
+        if rows.refused != null {
+            return LinkError.UnsupportedRelocation{ name: rows.refused.clone() }
+        }
+        for rewrite in rows.rewrites {
+            let stored: image::Span!image::WireError = packet->append_bytes(rewrite.bytes)
+            if stored.error != null {
+                return LinkError.InvalidObject
+            }
+            rows.sections[usize(rewrite.section)].bytes = stored
+        }
+        try policy.fragment(
+            mut packet,
+            rows.sections,
+            mut rows.symbols,
+            rows.symbol_metas,
+            mut rows.fixups,
+            names,
+        )
+    }
+    return packet
+}
+
+fn (policy: LlvmPolicy).fragment(
+    packet: mut image::Packet<image::Image>,
+    sections: []image::Section,
+    symbols: mut List<image::Symbol>,
+    metas: []SymbolMeta,
+    fixups: mut []image::Fixup,
+    names: Map<String, LlvmName>,
+) !LinkError {
+    // File, null and omitted-section symbols are not imports. Compact in
+    // place and leave a sentinel so a relocation to one cannot be rebound.
+    var indices = List<u32>.filled(symbols.len(), u32.MAX)
+    var count: usize = 0
+    for i in 0..<symbols.len() {
+        if metas[i].value != SymbolValue.Regular {
+            continue
+        }
+        var symbol: image::Symbol = symbols[i]
+        let range: ?image::Range = symbol.range()
+        if range != null {
+            let section: image::Section = sections[usize(range.section)]
+            let extent: u64 = u64(section.bytes.len) + section.zero_fill
+            if range.offset > extent || range.size > extent - range.offset {
+                return LinkError.InvalidObject
+            }
+        }
+        let raw: ?image::Name = symbol_name_of(symbol)
+        if raw != null {
+            symbol.linkage = try policy.restore(mut packet, names, raw, range)
+        }
+        indices[i] = u32(count)
+        symbols[count] = symbol
+        count += 1
+    }
+    symbols->keep_first(count)
+    for i in 0..<fixups.len() {
+        let index: u32 = indices[usize(fixups[i].symbol)]
+        if index == u32.MAX {
+            return LinkError.InvalidObject
+        }
+        fixups[i].symbol = index
+    }
+    if packet.rows->append_fragment(sections, symbols, fixups, [], false).error != null {
+        return LinkError.InvalidObject
+    }
+}
+
+fn (policy: LlvmPolicy).restore(
+    packet: mut image::Packet<image::Image>,
+    names: Map<String, LlvmName>,
+    raw: image::Name,
+    range: ?image::Range,
+) image::Linkage!LinkError {
+    let spelling = String.over(packet.bytes(raw.spelling))
+    let binding: ?LlvmName = names.get(spelling)
+    if binding == null {
+        if range != null || !llvm_memory_import(spelling, policy.darwin) {
+            return LinkError.UnsupportedObject
+        }
+        let scope: image::Span!image::WireError = packet->append_bytes(policy.memory_scope)
+        if scope.error != null {
+            return LinkError.InvalidObject
+        }
+        return image::Linkage.Imported{
+            name: image::Name{ scope: scope, spelling: raw.spelling, hash: raw.hash },
+        }
+    }
+    let name: image::Name!image::WireError = packet->name(binding.scope, binding.spelling)
+    if name.error != null {
+        return LinkError.InvalidObject
+    }
+    if range == null {
+        return image::Linkage.Imported{ name: name }
+    }
+    let def = image::Definition{ name: name, range: range }
+    if binding.exported {
+        return image::Linkage.Exported{ definition: def }
+    }
+    return image::Linkage.Global{ definition: def }
+}
+
+// Clang can synthesize these calls even without a declaration in the IR.
+fn llvm_memory_import(name: String, darwin: bool) bool {
+    match name {
+        "memcpy", "memmove", "memset", "bcmp", "bzero" => return true
+        "memset_pattern4", "memset_pattern8", "memset_pattern16" => return darwin
+        _ => return false
+    }
+}

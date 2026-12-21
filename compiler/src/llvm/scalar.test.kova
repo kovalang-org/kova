@@ -1,0 +1,182 @@
+import std::testing
+import kova_selfhost::abi
+import kova_selfhost::core
+
+fn scalar_body(g: core::Graph) Body {
+    var b = Body{ convention: abi::Convention.Sysv, .. }
+    for inst in g.inst_rows() {
+        b->scalar(g, inst)
+    }
+    return b
+}
+
+test "scalar addresses preserve byte alignment and boolean storage" {
+    var g = core::Graph.new()
+    g->start([core::Lane.Ptr, core::WORD, core::STATUS])
+    let base = core::ValueId{ index: 0 }
+    let offset = core::ValueId{ index: 1 }
+    let byte = core::ValueId{ index: 2 }
+    let slot: core::SlotId = g->add_slot(core::SlotRow{ size: 8, alignment: 8, stored: 0, .. })
+    let dest: core::ValueId = g->emit(core::Lane.Ptr, core::Op.SlotAddr{ slot: slot })
+    let ptr: core::ValueId = g->emit(core::Lane.Ptr, core::Op.PtrAdd{ pair: [base, offset] })
+    let flag: core::ValueId = g->emit(core::Lane.Bool, core::Op.Load{ pointer: ptr })
+    g->effect(core::Op.Store{ pointer: dest, value: flag })
+    let nil: core::ValueId = g->emit(core::Lane.Ptr, core::Op.Pnull)
+    let selected: core::ValueId = g->emit(
+        core::Lane.Ptr,
+        core::Op.Select{ cond: flag, yes: dest, no: nil },
+    )
+    let word: core::ValueId = g->emit(core::WORD, core::Op.Bitcast{ value: selected })
+    g->effect(core::Op.Store{ pointer: ptr, value: word })
+    g->effect(core::Op.MemCopy{ dest: dest, source: ptr, bytes: 8, snapshot: true })
+    g->effect(core::Op.MemFill{ dest: dest, byte: byte, bytes: 8 })
+    let b: Body = scalar_body(g)
+    testing::expect(b.out.contains("getelementptr i8, ptr %s0, i64 0"))
+    testing::expect(b.out.contains("getelementptr i8, ptr %v0, i64 %v1"))
+    testing::expect(b.out.contains("load i8, ptr %v4, align 1\n  %v5 = trunc i8 %t0 to i1"))
+    testing::expect(b.out.contains("zext i1 %v5 to i8\n  store i8 %t1, ptr %v3, align 1"))
+    testing::expect(b.out.contains("store i64 %v8, ptr %v4, align 1"))
+    testing::expect(b.out.contains("@llvm.memmove.p0.p0.i64(ptr %v3, ptr %v4, i64 8"))
+    testing::expect(b.out.contains("@llvm.memset.p0.i64(ptr %v3, i8 %v2, i64 8"))
+}
+
+test "signed division wraps without sending MIN and minus one to LLVM" {
+    let lane = core::Lane.Int{ bits: 8, signed: true }
+    var g = core::Graph.new()
+    g->start([lane, lane])
+    let x = core::ValueId{ index: 0 }
+    let y = core::ValueId{ index: 1 }
+    for kind in [
+        core::Arithmetic.Div,
+        core::Arithmetic.Rem,
+        core::Arithmetic.Shr,
+        core::Arithmetic.Rotl,
+        core::Arithmetic.Add,
+    ] {
+        let v: core::ValueId = g->emit(
+            lane,
+            core::Op.Arithmetic{ kind: kind, pair: [x, y], checked_at: null, overflow_at: null },
+        )
+        testing::expect(g.lane(v) == lane)
+    }
+    let widened: core::ValueId = g->emit(core::WORD, core::Op.Convert{ value: x })
+    let swapped: core::ValueId = g->emit(core::WORD, core::Op.ByteSwap{ value: widened })
+    let literal: core::ValueId = g->emit(lane, core::Op.Iconst{ bits: u64.MAX })
+    var b: Body = scalar_body(g)
+    testing::expect(b.out.contains("sdiv i8 %v0, %t1"))
+    testing::expect(b.out.contains("select i1 %t0, i8 %t3, i8 %t2"))
+    testing::expect(b.out.contains("srem i8 %v0, %t5"))
+    testing::expect(b.out.contains("ashr i8 %v0, %v1"))
+    testing::expect(b.out.contains("@llvm.fshl.i8(i8 %v0, i8 %v0, i8 %v1)"))
+    testing::expect(b.out.contains("add i8 %v0, %v1"))
+    testing::expect(b.out.contains("sext i8 %v0 to i64"))
+    testing::expect(b.out.contains("%v${swapped.index} = call i64 @llvm.bswap.i64"))
+    testing::expect(b.out.contains("%v${literal.index} = add i8 0, 255"))
+    let sum: usize = b->predicate(
+        g,
+        core::Predicate.Fits{ kind: core::Arithmetic.Add, pair: [x, y] },
+    )
+    let div: usize = b->predicate(
+        g,
+        core::Predicate.Fits{ kind: core::Arithmetic.Div, pair: [x, y] },
+    )
+    testing::expect(b.out.contains("@llvm.sadd.with.overflow.i8"))
+    testing::expect(b.out.contains("%t${sum} = xor i1 %t7, true"))
+    testing::expect(b.out.contains("icmp ne i8 %v0, -128"))
+    testing::expect(b.out.contains("%t${div} = or i1 %t9, %t10"))
+}
+
+test "float payloads, unordered inequality and conversion bounds" {
+    var g = core::Graph.new()
+    g->start([core::Lane.F64])
+    let x = core::ValueId{ index: 0 }
+    let nan: core::ValueId = g->emit(core::Lane.F32, core::Op.Fconst{ bits: 0x7fc0_0001 })
+    let root: core::ValueId = g->emit(core::Lane.F32, core::Op.FloatSqrt{ value: nan })
+    let ne: core::ValueId = g->emit(
+        core::Lane.Bool,
+        core::Op.Compare{ kind: core::Comparison.Ne, pair: [nan, root] },
+    )
+    let n: core::ValueId = g->emit(
+        core::STATUS,
+        core::Op.NumericConvert{ value: x, checked_at: null },
+    )
+    let quotient: core::ValueId = g->emit(
+        core::Lane.F32,
+        core::Op.Arithmetic{
+            kind: core::Arithmetic.Div,
+            pair: [root, nan],
+            checked_at: null,
+            overflow_at: null,
+        },
+    )
+    var b: Body = scalar_body(g)
+    testing::expect(b.out.contains("%v${quotient.index} = fdiv float %v2, %v1"))
+    testing::expect(b.out.contains("bitcast i32 2143289345 to float"))
+    testing::expect(b.out.contains("@llvm.sqrt.f32(float %v1)"))
+    testing::expect(b.out.contains("%v${ne.index} = fcmp une float %v1, %v2"))
+    testing::expect(b.out.contains("%v${n.index} = fptoui double %v0 to i8"))
+    let narrow: usize = b->predicate(g, core::Predicate.Conversion{ value: x, to: core::Lane.F32 })
+    let byte: usize = b->predicate(g, core::Predicate.Conversion{ value: x, to: core::STATUS })
+    let signed = core::Lane.Int{ bits: 64, signed: true }
+    let wide: usize = b->predicate(g, core::Predicate.Conversion{ value: root, to: signed })
+    testing::expect(b.out.contains("%t${narrow} = icmp uge i64"))
+    testing::expect(
+        b.out.contains("fcmp ogt double %v0, bitcast (i64 ${f64.to_bits(-1.0)} to double)"),
+    )
+    testing::expect(b.out.contains("%t${byte} = and i1"))
+    testing::expect(b.out.contains("fcmp oge double %t7"))
+    testing::expect(b.out.contains("%t${wide} = and i1"))
+}
+
+test "bounds predicates return the successful edge" {
+    let signed = core::Lane.Int{ bits: 32, signed: true }
+    var g = core::Graph.new()
+    g->start([core::WORD, core::WORD, core::WORD, signed])
+    let count = core::ValueId{ index: 0 }
+    let start = core::ValueId{ index: 1 }
+    let end = core::ValueId{ index: 2 }
+    let amount = core::ValueId{ index: 3 }
+    let one: core::ValueId = g->emit(core::WORD, core::Op.Iconst{ bits: 1 })
+    let stop: core::ValueId = g->emit(
+        core::WORD,
+        core::Op.Arithmetic{
+            kind: core::Arithmetic.Add,
+            pair: [end, one],
+            checked_at: null,
+            overflow_at: null,
+        },
+    )
+    var b: Body = scalar_body(g)
+    let bounds = core::SliceCheck{
+        count: count,
+        start: start,
+        end: end,
+        stop: stop,
+        inclusive: true,
+    }
+    let slice: usize = b->predicate(g, core::Predicate.Slice{ bounds: bounds })
+    let index: usize = b->predicate(g, core::Predicate.Index{ pair: [start, count] })
+    let width: usize = b->predicate(g, core::Predicate.ByteOrder{ count: count, width: 8 })
+    let nonzero: usize = b->predicate(g, core::Predicate.Nonzero{ value: amount })
+    let limit: usize = b->predicate(g, core::Predicate.UnsignedLimit{ value: amount, bound: 63 })
+    let byte: usize = b->predicate(g, core::Predicate.Conversion{ value: amount, to: core::STATUS })
+    let short = core::Lane.Int{ bits: 16, signed: true }
+    let narrow: usize = b->predicate(g, core::Predicate.Conversion{ value: amount, to: short })
+    testing::expect(b.out.contains("icmp ult i64 %v2, %v0"))
+    testing::expect(b.out.contains("icmp ule i64 %v1, %v5"))
+    testing::expect(b.out.contains("%t${slice} = and i1 %t0, %t1"))
+    testing::expect(b.out.contains("%t${index} = icmp ult i64 %v1, %v0"))
+    testing::expect(b.out.contains("%t${width} = icmp eq i64 %v0, 8"))
+    testing::expect(b.out.contains("%t${nonzero} = icmp ne i32 %v3, 0"))
+    testing::expect(b.out.contains("sext i32 %v3 to i64"))
+    testing::expect(b.out.contains("%t${limit} = icmp ule i64 %t6, 63"))
+    testing::expect(b.out.contains("%t${byte} = icmp ule i32 %v3, 255"))
+    testing::expect(b.out.contains("sub i32 %v3, -32768"))
+    testing::expect(b.out.contains("%t${narrow} = icmp ule i32 %t10, 65535"))
+    let product: usize = b->predicate(
+        g,
+        core::Predicate.Fits{ kind: core::Arithmetic.Mul, pair: [count, start] },
+    )
+    testing::expect(b.out.contains("@llvm.umul.with.overflow.i64(i64 %v0, i64 %v1)"))
+    testing::expect(b.out.contains("%t${product} = xor i1 %t12, true"))
+}

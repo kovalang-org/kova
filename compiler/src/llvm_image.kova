@@ -1,0 +1,191 @@
+//! The internal compiler build replaces instruction selection, not the
+//! frontend, runtime or linker. Clang sees the verified package as one IR
+//! module. Its object rejoins the ordinary image path under Core names.
+
+import std
+import std::env
+import std::fs
+import std::mem
+import std::stderr
+import kova_selfhost::checked
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::link
+import kova_selfhost::llvm
+import kova_selfhost::target
+
+fn llvm_triple(machine: link::Machine) String {
+    if machine.target == target::MACOS_ARM64 {
+        return "arm64-apple-macosx${target::MACOS_MIN}"
+    }
+    let arch: String = machine.target.arch.triple()
+    if machine.libc == target::Libc.Musl {
+        return "${arch}-unknown-linux-musl"
+    }
+    return "${arch}-unknown-linux-gnu"
+}
+
+fn write_ir(module: mut llvm::Module, path: String, triple: String, io: std::Io) !std::IoError {
+    module->finish()
+    var file = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+    try file->write("source_filename = \"core\"\ntarget triple = \"${triple}\"\n", io)
+    for chunk in module.chunks {
+        try file->write(chunk, io)
+    }
+    // Release the text before starting Clang on a whole compiler.
+    module.chunks->clear()
+}
+
+fn write_link_map(module: llvm::Module, path: String, darwin: bool, io: std::Io) !std::IoError {
+    let symbol_prefix: String
+    if darwin {
+        symbol_prefix = "_"
+    } else {
+        symbol_prefix = ""
+    }
+    let names = link::ObjectNames.new()
+    var rows = List<String>.new()
+    for item in module.names.entries() {
+        let spelling: ?String = names.external(item.value.scope, item.value.spelling)
+        if spelling != null && spelling != item.key {
+            rows->push("${symbol_prefix}${item.key} ${symbol_prefix}${spelling}\n")
+        }
+    }
+    rows[0..]->sort()
+    var file = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+    for row in rows {
+        try file->write(row, io)
+    }
+}
+
+fn (b: mut NativeBackend)->llvm_object(
+    machine: link::Machine,
+    system: bool,
+    started: Started,
+    packet: mut image::Packet<image::Image>,
+    io: std::Io,
+) bool!std::IoError {
+    let ir: String = env::get("KOVA_INTERNAL_LLVM_IR", io) ?? ""
+    let clang: String = env::get("KOVA_INTERNAL_LLVM_CLANG", io) ?? "clang"
+    let triple: String = llvm_triple(machine)
+    let darwin: bool = machine.target == target::MACOS_ARM64
+    var module: ?llvm::Module = mem::replace(mut b.ir, null)
+    if module == null {
+        panic("missing LLVM module")
+    }
+    try write_ir(mut module, ir, triple, io)
+    let map: ?String = env::get("KOVA_INTERNAL_LLVM_LINK_MAP", io)
+    if system && map != null {
+        try write_link_map(module, map, darwin, io)
+    }
+    let temp = try host::Temp.make(started.program_env, "kova-llvm", io)
+    let obj = "${temp.path}/core.o"
+    let input: String
+    if ir.starts_with("-") || ir.starts_with("@") {
+        input = "./${ir}"
+    } else {
+        input = ir
+    }
+    var args = List<String>.from([
+        clang.clone(),
+        "-O2",
+        "-target",
+        triple.clone(),
+        "-x",
+        "ir",
+        "-c",
+        input.clone(),
+        "-o",
+        obj.clone(),
+        "-fno-unwind-tables",
+        "-fno-asynchronous-unwind-tables",
+        "-fno-stack-protector",
+    ])
+    if !darwin {
+        if system || b.bindings.hosted {
+            args->push("-fPIC")
+        } else {
+            args->push("-fno-pic")
+        }
+        args->append(["-ffunction-sections", "-fdata-sections"])
+    }
+    let ran: host::RunResult!host::RunError = host::run_tool(args, host::RunOptions{ .. }, io)
+    if ran.error != null {
+        (own temp).finish(io)
+        stderr::print("error[llvm-oracle]: cannot run ${clang}: ${ran.error}\n", io)
+        return false
+    }
+    if ran.term != host::Term.Exited{ code: 0 } {
+        (own temp).finish(io)
+        stderr::print(
+            "error[llvm-oracle]: Clang could not compile ${ir}\n${String.over(ran.stdout)}${String.over(ran.stderr)}",
+            io,
+        )
+        return false
+    }
+    let bytes: List<u8>!std::IoError = read_llvm_object(obj, io)
+    (own temp).finish(io)
+    if bytes.error != null {
+        return bytes.error
+    }
+    let code: image::Packet<image::Image>!link::LinkError = machine.llvm_image(
+        own bytes,
+        module.names,
+        system,
+        b.bindings.hosted,
+    )
+    if code.error != null {
+        stderr::print("error[llvm-oracle]: cannot read the Clang object (${code.error})\n", io)
+        return false
+    }
+    packet.* = own code
+    return true
+}
+
+// A large number of function sections alone can exceed 64 MiB. Allocate
+// exactly the file size, bounded only by the packet's span representation.
+fn read_llvm_object(path: String, io: std::Io) List<u8>!std::IoError {
+    let file = try fs::FileReader.open(path, io)
+    let stat: fs::Stat = try file.stat(io)
+    if stat.size > u64(u32.MAX) {
+        return std::IoError.TooLarge
+    }
+    var bytes = List<u8>.filled(usize(stat.size), 0)
+    try file.read_exact_at(0, mut bytes, io)
+    return bytes
+}
+
+// Native tests have one fragment per entry. Clang puts all test roots in
+// one fragment and can reorder them, so recover the explicit entry refs.
+fn llvm_tests(m: checked::Module, packet: image::Packet<image::Image>) ?List<image::Ref> {
+    var refs = Map<String, image::Ref>.new()
+    for f, fragment in packet.rows.fragments() {
+        for i, symbol in packet.rows.symbols(fragment) {
+            let binding: image::Linkage = symbol.linkage
+            match binding {
+                image::Linkage.Global => {
+                    let name: image::Name = binding.definition.name
+                    if String.over(packet.bytes(name.scope)) == "core test" {
+                        refs->put(
+                            String.over(packet.bytes(name.spelling)).clone(),
+                            image::Ref{ fragment: u32(f), symbol: u32(i) },
+                        )
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    var out = List<image::Ref>.new()
+    for row in m.test_rows() {
+        if row.identity == null {
+            return null
+        }
+        let entry: ?image::Ref = refs.get(String.over(m.text(row.identity)))
+        if entry == null {
+            return null
+        }
+        out->push(entry)
+    }
+    return out
+}

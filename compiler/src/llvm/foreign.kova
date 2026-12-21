@@ -1,0 +1,408 @@
+//! LLVM places scalar arguments itself. For records, use the native ABI plan
+//! to choose what LLVM sees: one register value, a stack copy or an address.
+
+import std
+import std::math
+import kova_selfhost::abi
+import kova_selfhost::core
+
+fn extension(convention: abi::Convention, lane: core::Lane) String {
+    if convention == abi::Convention.Aapcs64 {
+        return ""
+    }
+    match lane {
+        core::Lane.Bool => return "zeroext"
+        core::Lane.Int => {
+            if lane.bits >= 32 {
+                return ""
+            }
+            if lane.signed {
+                return "signext"
+            }
+            return "zeroext"
+        }
+        _ => return ""
+    }
+}
+
+fn param_type(convention: abi::Convention, lane: core::Lane) String {
+    let ext: String = extension(convention, lane)
+    if ext.len() == 0 {
+        return ty(lane)
+    }
+    return "${ty(lane)} ${ext}"
+}
+
+fn place(convention: abi::Convention, sig: abi::Signature) abi::Plan {
+    var plan = abi::Plan.new()
+    if convention.place_call(sig, mut plan).error != null {
+        panic("a checked C prototype must have an ABI placement")
+    }
+    return plan
+}
+
+// Only System V needs the preceding arguments: when either bank runs
+// out the entire record becomes byval. Extras follow all named records.
+fn parameter_plan(convention: abi::Convention, x: core::Prototypes, shape: core::Shape) abi::Plan {
+    if convention != abi::Convention.Sysv || shape.records == null {
+        return abi::Plan.new()
+    }
+    var sig = abi::Signature.new()
+    let rr: ?abi::Value = shape.record_result
+    if rr != null {
+        sig.result = sig->adopt(x.leaves[0..], rr)
+    }
+    for i, lane in x.param_lanes(shape) {
+        let r: ?abi::Value = x.record_at(shape, i)
+        let v: abi::Value
+        if r != null {
+            v = sig->adopt(x.leaves[0..], r)
+        } else {
+            // Only the bank matters to the placement of later records.
+            match lane {
+                core::Lane.F32, core::Lane.F64 => v = sig->scalar(abi::LeafKind.Float, 8)
+                _ => v = sig->scalar(abi::LeafKind.Unsigned, 8)
+            }
+        }
+        sig.params->push(v)
+    }
+    return place(convention, sig)
+}
+
+fn register_type(part: abi::Part) String {
+    match part.loc {
+        abi::Loc.Stack => panic("a stack copy has no register type")
+        abi::Loc.InReg => {
+            match part.loc.reg {
+                abi::Reg.Gpr => return "i64"
+                abi::Reg.X87 => return "x86_fp80"
+                abi::Reg.Fpr => {
+                    if part.size <= 4 {
+                        return "float"
+                    }
+                    if part.size <= 8 {
+                        return "double"
+                    }
+                    return "fp128"
+                }
+            }
+        }
+    }
+}
+
+enum Passage implements std::Equality {
+    Scalar,
+    Registers,
+    Stack,
+    Address,
+}
+
+struct Parameter {
+    kind: Passage = Passage.Scalar,
+    bare: String,
+    attrs: String = "",
+}
+
+// Core rounds C homes to whole words. System V's two eightbytes start
+// at offsets 0 and 8, exactly the layout of the corresponding LLVM pair.
+fn registers(convention: abi::Convention, r: abi::Value, parts: []abi::Part) Parameter {
+    let first: String = register_type(parts[0])
+    var p = Parameter{ kind: Passage.Registers, bare: first.clone(), .. }
+    if convention == abi::Convention.Sysv {
+        if parts.len() == 2 {
+            p.bare = "{ ${first}, ${register_type(parts[1])} }"
+        }
+        return p
+    }
+    // AAPCS64 takes the whole group or spills it and closes the bank.
+    // An aligned pair of words starts at an even register on Linux.
+    var alignment: u32 = r.alignment
+    if convention == abi::Convention.Aapcs64 {
+        alignment = r.natural()
+        if first != "i64" && alignment >= 16 {
+            p.attrs = " alignstack(16)"
+        }
+    }
+    if parts.len() == 2 && first == "i64" && alignment == 16 {
+        p.bare = "i128"
+    } else if parts.len() > 1 {
+        p.bare = "[${parts.len()} x ${first}]"
+    }
+    return p
+}
+
+// AAPCS64 arguments have the same grouping as results, even when the
+// argument registers are exhausted. Let LLVM decide where the group lands.
+fn record_type(convention: abi::Convention, x: core::Prototypes, r: abi::Value) Parameter {
+    var sig = abi::Signature.new()
+    sig.result = sig->adopt(x.leaves[0..], r)
+    let plan: abi::Plan = place(convention, sig)
+    match plan.ret {
+        abi::Ret.None => panic("a C record has a result placement")
+        abi::Ret.Indirect => return Parameter{ kind: Passage.Address, bare: "ptr", .. }
+        abi::Ret.Direct => return registers(convention, r, plan.parts_of(plan.ret.parts))
+    }
+}
+
+fn parameter(
+    convention: abi::Convention,
+    x: core::Prototypes,
+    shape: core::Shape,
+    plan: abi::Plan,
+    i: usize,
+) Parameter {
+    let r: ?abi::Value = x.record_at(shape, i)
+    if r == null {
+        let lane: core::Lane = x.param_lanes(shape)[i]
+        var p = Parameter{ bare: ty(lane), .. }
+        let ext: String = extension(convention, lane)
+        if ext.len() != 0 {
+            p.attrs = " ${ext}"
+        }
+        return p
+    }
+    if convention != abi::Convention.Sysv {
+        return record_type(convention, x, r)
+    }
+    let arg: abi::Arg = plan.args[i]
+    match arg {
+        abi::Arg.Indirect => panic("System V passes records by value")
+        abi::Arg.Direct => {
+            let parts: []abi::Part = plan.parts_of(arg.parts)
+            match parts[0].loc {
+                abi::Loc.InReg => return registers(convention, r, parts)
+                abi::Loc.Stack => {
+                    return Parameter{
+                        kind: Passage.Stack,
+                        bare: "ptr",
+                        attrs: " byval([${r.size} x i8]) align ${math::max(8, r.alignment)}",
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn result_type(convention: abi::Convention, x: core::Prototypes, shape: core::Shape) String {
+    let r: ?abi::Value = shape.record_result
+    if r != null {
+        let p: Parameter = record_type(convention, x, r)
+        if p.kind == Passage.Address {
+            return "void"
+        }
+        return p.bare.clone()
+    }
+    let lane: ?core::Lane = shape.result
+    if lane == null {
+        return "void"
+    }
+    if shape.results.count != 0 {
+        var out = "{ ${ty(lane)}"
+        for more in x.result_lanes(shape) {
+            out->append(", ${ty(more)}")
+        }
+        out->append(" }")
+        return out
+    }
+    let ext: String = extension(convention, lane)
+    if ext.len() != 0 {
+        return "${ext} ${ty(lane)}"
+    }
+    return ty(lane)
+}
+
+fn sret(shape: core::Shape) String {
+    let r: ?abi::Value = shape.record_result
+    if r == null {
+        panic("sret requires a record destination")
+    }
+    return "ptr sret([${r.size} x i8]) align ${r.alignment}"
+}
+
+fn (b: mut Body)->signature(
+    x: core::Prototypes,
+    shape: core::Shape,
+    symbol: String,
+    definition: bool,
+) {
+    let ret: String = result_type(b.convention, x, shape)
+    let sysv_entry: bool = definition && shape.foreign && b.convention == abi::Convention.Sysv
+    b.out->append("${ret} ${symbol}(")
+    let plan: abi::Plan = parameter_plan(b.convention, x, shape)
+    let dest: bool = shape.record_result != null && ret == "void"
+    if dest {
+        b.out->append(sret(shape))
+        if definition {
+            b.out->append(" %dest")
+        }
+    }
+    for i in 0..<shape.inputs() {
+        if i != 0 || dest {
+            b.out->append(", ")
+        }
+        if i == usize(shape.params.count) {
+            b.out->append("ptr")
+        } else {
+            let p: Parameter = parameter(b.convention, x, shape, plan, i)
+            b.out->append(p.bare)
+            // A SysV caller may leave the high bytes dirty. Keep extension
+            // on outgoing calls, but don't assume it on a C entry.
+            if !sysv_entry || p.kind != Passage.Scalar {
+                b.out->append(p.attrs)
+            }
+            if definition && p.kind == Passage.Registers {
+                b.out->append(" %c${i}")
+                continue
+            }
+        }
+        if definition {
+            b.out->append(" %v${i}")
+        }
+    }
+    if shape.variadic {
+        if shape.inputs() != 0 || dest {
+            b.out->append(", ")
+        }
+        b.out->append("...")
+    }
+    b.out->append(")")
+    if sysv_entry {
+        b.out->append(" \"stackrealign\"")
+    }
+}
+
+fn (b: mut Body)->foreign_entry(x: core::Prototypes, shape: core::Shape) {
+    let plan: abi::Plan = parameter_plan(b.convention, x, shape)
+    for i in 0..<usize(shape.params.count) {
+        let r: ?abi::Value = x.record_at(shape, i)
+        if r == null {
+            continue
+        }
+        let p: Parameter = parameter(b.convention, x, shape, plan, i)
+        if p.kind == Passage.Registers {
+            let bytes: u32 = (r.size + 7) / 8 * 8
+            b.out->append("  %v${i} = alloca [${bytes} x i8], align ${math::max(8, r.alignment)}\n")
+            b.out->append("  store ${p.bare} %c${i}, ptr %v${i}, align 1\n")
+        }
+    }
+}
+
+fn (b: mut Body)->foreign_call(
+    g: core::Graph,
+    x: core::Prototypes,
+    shape: core::Shape,
+    callee: String,
+    args: []core::ValueId,
+    result: ?core::ValueId,
+) {
+    let plan: abi::Plan = parameter_plan(b.convention, x, shape)
+    let ret: String = result_type(b.convention, x, shape)
+    let record: bool = shape.record_result != null
+    let dest: bool = record && ret == "void"
+    var saved: ?usize = null
+    var operands = ""
+    // The explicit function type of a variadic call has no attributes.
+    var fixed = ""
+    if dest {
+        operands->append("${sret(shape)} %v${args[0].index}")
+        fixed->append("ptr")
+    }
+    for i, arg in args[shape.hidden()..] {
+        if i != 0 || dest {
+            operands->append(", ")
+        }
+        if i >= usize(shape.params.count) {
+            operands->append("${param_type(b.convention, g.lane(arg))} %v${arg.index}")
+            continue
+        }
+        let p: Parameter = parameter(b.convention, x, shape, plan, i)
+        if shape.variadic {
+            if i != 0 || dest {
+                fixed->append(", ")
+            }
+            fixed->append(p.bare)
+        }
+        operands->append("${p.bare}${p.attrs} ")
+        match p.kind {
+            Passage.Scalar, Passage.Stack => operands->append("%v${arg.index}")
+            Passage.Registers => {
+                let id: usize = b->temp()
+                b.out->append("  %t${id} = load ${p.bare}, ptr %v${arg.index}, align 1\n")
+                operands->append("%t${id}")
+            }
+            Passage.Address => {
+                // A caller-owned copy must not accumulate in a loop.
+                if saved == null {
+                    let id: usize = b->temp()
+                    b.out->append("  %t${id} = call ptr @llvm.stacksave.p0()\n")
+                    saved = id
+                }
+                let r: ?abi::Value = x.record_at(shape, i)
+                if r == null {
+                    panic("only a record travels by reference")
+                }
+                let id: usize = b->temp()
+                b.out->append(
+                    "  %t${id} = alloca [${r.size} x i8], align ${math::max(16, r.alignment)}\n",
+                )
+                b.out->append(
+                    "  call void @llvm.memmove.p0.p0.i64(ptr %t${id}, ptr %v${arg.index}, i64 ${r.size}, i1 false)\n",
+                )
+                operands->append("%t${id}")
+            }
+        }
+    }
+    b.out->append("  ")
+    var returned: ?usize = null
+    if record && !dest {
+        let id: usize = b->temp()
+        returned = id
+        b.out->append("%t${id} = ")
+    } else if !record && result != null {
+        b.out->append("%v${result.index} = ")
+    }
+    b.out->append("call ${ret} ")
+    if shape.variadic {
+        if fixed.len() != 0 {
+            fixed->append(", ")
+        }
+        b.out->append("(${fixed}...) ")
+    }
+    b.out->append("${callee}(${operands})\n")
+    if saved != null {
+        b.out->append("  call void @llvm.stackrestore.p0(ptr %t${saved})\n")
+    }
+    if returned != null {
+        b.out->append("  store ${ret} %t${returned}, ptr %v${args[0].index}, align 1\n")
+    }
+    if record && result != null {
+        b.out->append("  %v${result.index} = getelementptr i8, ptr %v${args[0].index}, i64 0\n")
+    }
+}
+
+fn (b: mut Body)->foreign_return(x: core::Prototypes, shape: core::Shape, value: ?core::ValueId) {
+    if value == null {
+        b.out->append("  ret void\n")
+        return
+    }
+    let r: ?abi::Value = shape.record_result
+    if r == null {
+        let lane: ?core::Lane = shape.result
+        if lane == null {
+            panic("a scalar return needs a lane")
+        }
+        b.out->append("  ret ${ty(lane)} %v${value.index}\n")
+        return
+    }
+    let ret: String = result_type(b.convention, x, shape)
+    if ret == "void" {
+        b.out->append(
+            "  call void @llvm.memmove.p0.p0.i64(ptr %dest, ptr %v${value.index}, i64 ${r.size}, i1 false)\n",
+        )
+        b.out->append("  ret void\n")
+        return
+    }
+    let id: usize = b->temp()
+    b.out->append("  %t${id} = load ${ret}, ptr %v${value.index}, align 1\n")
+    b.out->append("  ret ${ret} %t${id}\n")
+}

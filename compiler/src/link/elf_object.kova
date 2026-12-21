@@ -269,13 +269,22 @@ fn priority_of(name: []u8) ?u16!LinkError {
 
 // The image fixup kind of a relocation, null for `NONE`; an error for one
 // the writer doesn't encode.
-fn relocation(machine: u16, kind: u32) ?u16!abi::RelocationError {
+fn relocation(machine: u16, kind: u32, system: bool) ?u16!abi::RelocationError {
     if machine == MACHINE_AARCH64 {
         let k: ?abi::ArmFixup = try abi::ArmFixup.from_elf(kind)
         if k == null {
             return null
         }
         return k.tag()
+    }
+    // Preserve dynamic indirection only on the way to a system linker.
+    // GOTPCRELX and REX_GOTPCRELX also permit the unrelaxed encoding.
+    if system {
+        match kind {
+            4 => return abi::X86Fixup.Plt32.tag()
+            9, 41, 42 => return abi::X86Fixup.GotPc32.tag()
+            _ => {}
+        }
     }
     match kind {
         0 => return null  // NONE
@@ -348,7 +357,7 @@ pub fn (l: mut Link)->read_elf(
     size: usize,
 ) u32!LinkError {
     let pool: []u8 = l.sources[usize(source)].packet.pool()
-    var rows: ElfRows = try elf_rows(pool[base..<(base + size)], base, c_scope)
+    var rows: ElfRows = try elf_rows(pool[base..<(base + size)], base, c_scope, false)
     let src: mut Source = mut l.sources[usize(source)]
     for rw in rows.rewrites {
         let made: image::Span!image::WireError = src.packet->append_bytes(rw.bytes)
@@ -382,7 +391,7 @@ pub fn (l: mut Link)->read_elf(
     return added
 }
 
-fn elf_rows(file: []u8, base: usize, c_scope: image::Span) ElfRows!LinkError {
+fn elf_rows(file: []u8, base: usize, c_scope: image::Span, system: bool) ElfRows!LinkError {
     let parsed: Parsed = try parse(file)
     let machine: u16 = parsed.machine
     if machine != MACHINE_X86_64 && machine != MACHINE_AARCH64 {
@@ -494,7 +503,7 @@ fn elf_rows(file: []u8, base: usize, c_scope: image::Span) ElfRows!LinkError {
     }
     let sym_index: usize = parsed.symtab
     try out->symbols_of(file, base, c_scope, parsed, by_index)
-    try out->relocations(file, base, machine, parsed, by_index, sym_index)
+    try out->relocations(file, base, machine, parsed, by_index, sym_index, system)
     return out
 }
 
@@ -602,6 +611,7 @@ fn (out: mut ElfRows)->relocations(
     parsed: Parsed,
     by_index: []u32,
     sym_index: usize,
+    system: bool,
 ) !LinkError {
     let headers: []Shdr = parsed.headers
     let count: usize = headers.len()
@@ -630,7 +640,7 @@ fn (out: mut ElfRows)->relocations(
                     let r: usize = entries + off
                     off += 24
                     let typ: u32 = le32(file, r + 8)
-                    let tagged: ?u16!abi::RelocationError = relocation(machine, typ)
+                    let tagged: ?u16!abi::RelocationError = relocation(machine, typ, system)
                     if tagged.error != null {
                         // Refused when the object is linked, by name.
                         if out.refused == null {
@@ -648,7 +658,9 @@ fn (out: mut ElfRows)->relocations(
                     }
                     let offset: u64 = le64(file, r)
                     let dst: image::Section = out.sections[usize(dest)]
-                    let width: u64 = kind_width(machine == MACHINE_AARCH64, kind) ?? 0
+                    // The only accepted fixups without a static file width
+                    // are the system linker's x86 PLT and GOT displacements.
+                    let width: u64 = kind_width(machine == MACHINE_AARCH64, kind) ?? 4
                     let extent: ?u64 = math::checked_add(u64(dst.bytes.len), dst.zero_fill)
                     if extent == null || offset > extent || width > extent - offset {
                         return LinkError.InvalidObject

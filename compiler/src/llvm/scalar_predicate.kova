@@ -1,0 +1,179 @@
+//! A predicate names the successful edge of a Core check. Its failure
+//! path, including any panic, is already part of the graph.
+
+import kova_selfhost::core
+
+fn (b: mut Body)->predicate(g: core::Graph, pred: core::Predicate) usize {
+    match pred {
+        core::Predicate.Fits => return b->fits(g.lane(pred.pair[0]), pred.kind, pred.pair)
+        core::Predicate.Conversion => {
+            return b->conversion_fits(g.lane(pred.value), pred.to, pred.value.index)
+        }
+        core::Predicate.Slice => return b->slice_fits(pred.bounds)
+        core::Predicate.UnsignedLimit => {
+            let from: core::Lane = g.lane(pred.value)
+            var src = "%v${pred.value.index}"
+            if from.bytes() < 8 {
+                let wide: usize = b->temp()
+                b.out->append(
+                    "  %t${wide} = ${scalar_cast(from, core::WORD)} ${ty(from)} ${src} to i64\n",
+                )
+                src = "%t${wide}"
+            }
+            let ok: usize = b->temp()
+            b.out->append("  %t${ok} = icmp ule i64 ${src}, ${pred.bound}\n")
+            return ok
+        }
+        core::Predicate.Nonzero => {
+            let ok: usize = b->temp()
+            b.out->append(
+                "  %t${ok} = icmp ne ${ty(g.lane(pred.value))} %v${pred.value.index}, 0\n",
+            )
+            return ok
+        }
+        core::Predicate.Index => {
+            let ok: usize = b->temp()
+            b.out->append(
+                "  %t${ok} = icmp ult i64 %v${pred.pair[0].index}, %v${pred.pair[1].index}\n",
+            )
+            return ok
+        }
+        core::Predicate.ByteOrder => {
+            let ok: usize = b->temp()
+            b.out->append("  %t${ok} = icmp eq i64 %v${pred.count.index}, ${pred.width}\n")
+            return ok
+        }
+    }
+}
+
+fn (b: mut Body)->both(left: usize, right: usize) usize {
+    let ok: usize = b->temp()
+    b.out->append("  %t${ok} = and i1 %t${left}, %t${right}\n")
+    return ok
+}
+
+fn (b: mut Body)->slice_fits(bounds: core::SliceCheck) usize {
+    let end: ?core::ValueId = bounds.end
+    let start: ?core::ValueId = bounds.start
+    let ok: usize = b->temp()
+    if end != null {
+        let cmp: String
+        if bounds.inclusive {
+            cmp = "ult"
+        } else {
+            cmp = "ule"
+        }
+        b.out->append("  %t${ok} = icmp ${cmp} i64 %v${end.index}, %v${bounds.count.index}\n")
+        if start != null {
+            let ordered: usize = b->temp()
+            b.out->append(
+                "  %t${ordered} = icmp ule i64 %v${start.index}, %v${bounds.stop.index}\n",
+            )
+            return b->both(ok, ordered)
+        }
+    } else if start != null {
+        b.out->append("  %t${ok} = icmp ule i64 %v${start.index}, %v${bounds.stop.index}\n")
+    } else {
+        panic("slice check without bounds")
+    }
+    return ok
+}
+
+fn (b: mut Body)->fits(lane: core::Lane, kind: core::Arithmetic, pair: [2]core::ValueId) usize {
+    let t: String = ty(lane)
+    let x: u32 = pair[0].index
+    let y: u32 = pair[1].index
+    let first: usize = b->temp()
+    let second: usize = b->temp()
+    let ok: usize = b->temp()
+    if kind == core::Arithmetic.Div {
+        // Nonzero is a separate guard. Only MIN / -1 overflows.
+        b.out->append("  %t${first} = icmp ne ${t} %v${x}, ${lane.signed_min()}\n")
+        b.out->append("  %t${second} = icmp ne ${t} %v${y}, -1\n")
+        b.out->append("  %t${ok} = or i1 %t${first}, %t${second}\n")
+    } else {
+        let prefix: String
+        if scalar_signed(lane) {
+            prefix = "s"
+        } else {
+            prefix = "u"
+        }
+        let name = "llvm.${prefix}${arithmetic_op(kind, lane)}.with.overflow.${t}"
+        let aggregate = "{ ${t}, i1 }"
+        b.out->append("  %t${first} = call ${aggregate} @${name}(${t} %v${x}, ${t} %v${y})\n")
+        b.out->append("  %t${second} = extractvalue ${aggregate} %t${first}, 1\n")
+        b.out->append("  %t${ok} = xor i1 %t${second}, true\n")
+    }
+    return ok
+}
+
+fn (b: mut Body)->conversion_fits(from: core::Lane, to: core::Lane, src: u32) usize {
+    if to == core::Lane.F32 {
+        // Only finite values whose magnitude rounds to infinity fail.
+        let rounds: u64 = 0x47ef_ffff_f000_0000
+        let infinity: u64 = 0x7ff0_0000_0000_0000
+        let bits: usize = b->temp()
+        let magnitude: usize = b->temp()
+        let distance: usize = b->temp()
+        let ok: usize = b->temp()
+        b.out->append("  %t${bits} = bitcast double %v${src} to i64\n")
+        b.out->append("  %t${magnitude} = and i64 %t${bits}, ${i64.MAX}\n")
+        b.out->append("  %t${distance} = sub i64 %t${magnitude}, ${rounds}\n")
+        b.out->append("  %t${ok} = icmp uge i64 %t${distance}, ${infinity - rounds}\n")
+        return ok
+    }
+    if from.is_float() {
+        return b->truncation_fits(from, to, src)
+    }
+    let t: String = ty(from)
+    let ok: usize = b->temp()
+    if scalar_signed(from) && to.bytes() >= from.bytes() {
+        // Only a negative source can fail a non-narrowing conversion.
+        b.out->append("  %t${ok} = icmp sge ${t} %v${src}, 0\n")
+    } else if scalar_signed(from) && scalar_signed(to) {
+        // Translate the signed interval to [0, mask] with wrapping subtraction.
+        let offset: usize = b->temp()
+        b.out->append("  %t${offset} = sub ${t} %v${src}, ${to.signed_min()}\n")
+        b.out->append("  %t${ok} = icmp ule ${t} %t${offset}, ${to.mask()}\n")
+    } else {
+        var max: u64 = to.mask()
+        if scalar_signed(to) {
+            max = u64(to.signed_max())
+        }
+        b.out->append("  %t${ok} = icmp ule ${t} %v${src}, ${max}\n")
+    }
+    return ok
+}
+
+// Compare in double precision so the open lower bound includes fractions
+// that truncate to the minimum. Below i64.MIN there is no such double.
+fn (b: mut Body)->truncation_fits(from: core::Lane, to: core::Lane, src: u32) usize {
+    var value = "%v${src}"
+    if from == core::Lane.F32 {
+        let wide: usize = b->temp()
+        b.out->append("  %t${wide} = fpext float ${value} to double\n")
+        value = "%t${wide}"
+    }
+    var exponent = u64(to.bytes()) * 8
+    if scalar_signed(to) {
+        exponent -= 1
+    }
+    let upper: u64 = (1023 + exponent) << 52
+    var lower: f64 = -1.0
+    var cmp = "ogt"
+    if scalar_signed(to) {
+        lower = -f64.from_bits(upper)
+        if to.bytes() == 8 {
+            cmp = "oge"
+        } else {
+            lower -= 1.0
+        }
+    }
+    let lo: usize = b->temp()
+    let hi: usize = b->temp()
+    b.out->append(
+        "  %t${lo} = fcmp ${cmp} double ${value}, bitcast (i64 ${f64.to_bits(lower)} to double)\n",
+    )
+    b.out->append("  %t${hi} = fcmp olt double ${value}, bitcast (i64 ${upper} to double)\n")
+    return b->both(lo, hi)
+}

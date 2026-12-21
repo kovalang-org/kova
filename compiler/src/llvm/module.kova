@@ -1,0 +1,155 @@
+//! A module owns only the text and names that survive a verified body.
+//! Numeric labels keep the LLVM namespace separate from C and runtime
+//! spellings. The object reader reverses the mapping after optimisation.
+
+import kova_selfhost::abi
+import kova_selfhost::core
+import kova_selfhost::link
+
+pub struct Module {
+    convention: abi::Convention,
+    pub names: Map<String, link::LlvmName> = Map<String, link::LlvmName>.new(),
+    labels: Map<String, usize> = Map<String, usize>.new(),
+    declared: Set<String> = Set<String>.new(),
+    data_count: usize = 0,
+    pub chunks: List<String> = List<String>.new(),
+}
+
+pub fn Module.new(convention: abi::Convention) Module {
+    return Module{ convention: convention, .. }
+}
+
+fn (m: mut Module)->symbol(scope: String, name: String, exported: bool) String {
+    let key = "${scope.len()}:${scope}${name}"
+    let prior: ?usize = m.labels.get(key)
+    let id: usize = prior ?? m.labels.len()
+    if prior == null || exported {
+        m.labels->put(own key, id)
+        m.names->put(
+            "kova.${id}",
+            link::LlvmName{ scope: scope.clone(), spelling: name.clone(), exported: exported },
+        )
+    }
+    return "@kova.${id}"
+}
+
+fn (m: mut Module)->bound(names: core::Bindings, space: core::BindingSpace, row: u32) String {
+    let name: core::BindingName = names.name(space, row)
+    return m->symbol(
+        String.over(names.text_of(name.scope)),
+        String.over(names.text_of(name.spelling)),
+        false,
+    )
+}
+
+fn (m: mut Module)->declare(x: core::Prototypes, shape: core::Shape, symbol: String) {
+    if !m.declared.contains(symbol) {
+        var b = Body{ convention: m.convention, out: "declare ", .. }
+        b->signature(x, shape, symbol, false)
+        b.out->append("\n")
+        m.chunks->push(own b.out)
+        m.declared->add(symbol.clone())
+    }
+}
+
+fn (m: mut Module)->hook(name: String, result: String, args: String, attributes: String) String {
+    let sym: String = m->symbol("runtime", name, false)
+    if !m.declared.contains(sym) {
+        m.declared->add(sym.clone())
+        m.chunks->push("declare ${result} ${sym}(${args})${attributes}\n")
+    }
+    return sym
+}
+
+pub fn (m: mut Module)->finish() {
+    for line in SCALAR_INTRINSICS {
+        m.chunks->push("${line}\n")
+    }
+    m.chunks->push(
+        "declare ptr @llvm.returnaddress(i32 immarg)\ndeclare ptr @llvm.stacksave.p0()\ndeclare void @llvm.stackrestore.p0(ptr)\n",
+    )
+}
+
+pub fn (m: mut Module)->table(scope: String, name: String, slots: []?core::WitnessSlot) {
+    let sym: String = m->symbol(scope, name, false)
+    var text = "${sym} = internal constant [${slots.len()} x ptr] ["
+    for i, slot in slots {
+        if i != 0 {
+            text->append(", ")
+        }
+        if slot == null {
+            text->append("ptr null")
+        } else {
+            let target: String = m->symbol(slot.scope, slot.spelling, false)
+            text->append("ptr ${target}")
+        }
+    }
+    text->append("], align 8\n")
+    m.chunks->push(own text)
+}
+
+fn bytes_literal(text: mut String, bytes: []u8) {
+    let digits = "0123456789ABCDEF"
+    for byte in bytes {
+        if byte >= 32 && byte < 127 && byte != 34 && byte != 92 {
+            text->push(byte)
+        } else {
+            text->append("\\")
+            text->push(digits[usize(byte >> 4)])
+            text->push(digits[usize(byte & 15)])
+        }
+    }
+}
+
+// Even equal strings may be compared by address. Only byte constants
+// have a trailing zero; the byte runs of a packed object are exact.
+fn (m: mut Module)->data(bytes: []u8) String {
+    let name = "@.data.${m.data_count}"
+    m.data_count += 1
+    var text = "${name} = private constant [${bytes.len() + 1} x i8] c\""
+    bytes_literal(mut text, bytes)
+    text->append("\\00\", align 1\n")
+    m.chunks->push(own text)
+    return name
+}
+
+fn (m: mut Module)->object(p: core::Payloads, row: core::StaticRow) String {
+    let bytes: []u8 = p.data(row.bytes)
+    let texts: []core::StaticText = p.static_texts(row.texts)
+    var types = ""
+    var values = ""
+    var at: usize = 0
+    for i in 0..<(texts.len() + 1) {
+        var stop: usize = bytes.len()
+        if i < texts.len() {
+            stop = usize(texts[i].offset)
+        }
+        if stop > at {
+            if at != 0 {
+                types->append(", ")
+                values->append(", ")
+            }
+            let part = "[${stop - at} x i8]"
+            types->append(part)
+            values->append("${part} c\"")
+            bytes_literal(mut values, bytes[at..<stop])
+            values->append("\"")
+        }
+        if i < texts.len() {
+            if stop != 0 {
+                types->append(", ")
+                values->append(", ")
+            }
+            let pointer: String = m->data(p.data(texts[i].bytes))
+            types->append("ptr")
+            values->append("ptr ${pointer}")
+            at = stop + 8
+        }
+    }
+    let name = "@.data.${m.data_count}"
+    m.data_count += 1
+    m.chunks->push(
+        "${name} = private constant <{ ${types} }> <{ ${values} }>, align ${row.alignment}\n",
+    )
+    return name
+}
