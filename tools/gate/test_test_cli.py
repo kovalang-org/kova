@@ -462,6 +462,14 @@ class Fast(unittest.TestCase):
         self.assertEqual(receipts.argv[7:], ['--queue', '--fit-memory', '--driver=symbols'])
         self.assertEqual(receipts.env['KOVA_SLICE_TRACE_LINES'], '1')
 
+    def test_graph_rows_route_the_byte_comparisons(self):
+        for module in ('rows', 'graph'):
+            path = f'compiler/src/core/{module}.kova'
+            receipts = steps(Diff((path,)))[0]['compiler-receipts']
+            self.assertEqual([arg for arg in receipts.argv if arg.startswith('--driver=')], [
+                '--driver=lower_slice', '--driver=memory_slice', '--driver=native_pipeline',
+                '--driver=rewrite_slice', '--driver=transport_slice'])
+
     def test_pipeline_fields_route_the_drivers_that_construct_settings(self):
         native = 'compiler/src/native_pipeline.kova'
         plan = 'compiler/src/core/plan.kova'

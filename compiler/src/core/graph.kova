@@ -69,6 +69,9 @@ pub struct Graph {
     pub sanitizer: Sanitizer = Sanitizer.None,
     pub trace: Trace = Trace.None,
     pub checked: bool = true,
+    // The reference recorder materializes every address. Keep this builder
+    // policy across resets; it is not a row in the graph format.
+    explicit_addresses: bool = false,
     pub compact_copies: bool = false,
     pub snapshot_copies: bool = false,
     // Slots reserved now hold a call-scoped argument's copies: a large one
@@ -185,6 +188,7 @@ pub fn (g: mut Graph)->start_rewrite(source: Graph) {
     g.items->append(source.item_rows())
     g.homes->append(source.home_rows())
     g.projections->append(source.projection_rows())
+    g.explicit_addresses = source.explicit_addresses
     g.sanitizer = source.sanitizer
     g.trace = source.trace
     g.checked = source.checked
@@ -251,21 +255,40 @@ pub fn (g: Graph).admission_size() usize {
     return g.insts.len() + 2 * g.folded_pairs
 }
 
-// Keep explicit addresses for sanitizer hooks and displacements outside
-// the signed machine operand range.
-pub fn (g: mut Graph)->read_at(lane: Lane, base: ValueId, disp: u32) ValueId {
-    if g.sanitizer != Sanitizer.None || disp > u32(i32.MAX) {
-        return g->read(lane, g->byte_address(base, disp))
+// Prepare the destination before evaluating the value when instruction
+// order matters. A compact destination emits no instructions.
+struct MemoryOperand {
+    base: ValueId,
+    disp: u32,
+}
+
+fn (g: mut Graph)->operand_at(base: ValueId, disp: u32) MemoryOperand {
+    if !g.fold_disp(disp, 0) {
+        return MemoryOperand{ base: g->byte_address(base, disp), disp: 0 }
     }
-    return g->emit(lane, Op.Load{ disp: disp, pointer: base })
+    return MemoryOperand{ base: base, disp: disp }
+}
+
+fn (g: mut Graph)->read_operand(lane: Lane, from: MemoryOperand) ValueId {
+    return g->emit(lane, Op.Load{ disp: from.disp, pointer: from.base })
+}
+
+fn (g: mut Graph)->store(to: MemoryOperand, value: ValueId) {
+    g->effect(Op.Store{ disp: to.disp, pointer: to.base, value: value })
+}
+
+pub fn (g: mut Graph)->read_at(lane: Lane, base: ValueId, disp: u32) ValueId {
+    return g->read_operand(lane, g->operand_at(base, disp))
 }
 
 pub fn (g: mut Graph)->write_at(base: ValueId, disp: u32, value: ValueId) {
-    if g.sanitizer != Sanitizer.None || disp > u32(i32.MAX) {
-        g->write(g->byte_address(base, disp), value)
-        return
-    }
-    g->effect(Op.Store{ disp: disp, pointer: base, value: value })
+    g->store(g->operand_at(base, disp), value)
+}
+
+// Replay chooses the same explicit operands as sanitizer hooks and large
+// offsets. This is a builder choice, not a restriction on verified inputs.
+fn (g: Graph).fold_disp(disp: u32, bytes: u32) bool {
+    return !g.explicit_addresses && g.bulk_disp(disp, bytes)
 }
 
 // Keep enough room to split a range into scalar accesses. Snapshot
@@ -281,7 +304,7 @@ pub fn (g: mut Graph)->copy_at(
     from_disp: u32,
     bytes: u32,
 ) {
-    if !g.bulk_disp(disp, bytes) || !g.bulk_disp(from_disp, bytes) {
+    if !g.fold_disp(disp, bytes) || !g.fold_disp(from_disp, bytes) {
         let to: ValueId = g->byte_address(dest, disp)
         let from: ValueId = g->byte_address(source, from_disp)
         g->effect(
@@ -309,7 +332,7 @@ pub fn (g: mut Graph)->copy_at(
 }
 
 pub fn (g: mut Graph)->fill_at(dest: ValueId, disp: u32, byte: ValueId, bytes: u32) {
-    if !g.bulk_disp(disp, bytes) {
+    if !g.fold_disp(disp, bytes) {
         g->effect(
             Op.MemFill{ disp: 0, dest: g->byte_address(dest, disp), byte: byte, bytes: bytes },
         )

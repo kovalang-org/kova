@@ -185,6 +185,9 @@ ROUTES = (
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
     # Run edited drivers locally; main checks every driver against compiler changes.
     Route('receipt driver', r'compiler/tests/([^/]+)/'),
+    # Core operations are the shared wire contract for lowering, transport and rewrites.
+    Route('Core graph rows', r'compiler/src/core/(?:rows|graph)\.kova$',
+          drivers=('lower_slice', 'memory_slice', 'native_pipeline', 'rewrite_slice', 'transport_slice')),
     # Public field changes can invalidate settings literals outside the compiler package.
     Route('native settings', r'compiler/src/native_pipeline\.kova$', lines=r'\s*pub \w+:',
           drivers=('body_slice', 'native_pipeline')),
