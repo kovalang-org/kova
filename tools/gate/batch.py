@@ -1888,6 +1888,7 @@ UNIT_TEST_FILES = (
     'src/c_objects.test.kova',
     'src/c_table/reader.test.kova',
     'src/c_table/wire.test.kova',
+    'src/diag/diag.test.kova',
     'src/doc/doc.test.kova',
     'src/doc_api.test.kova',
     'src/doc_command.test.kova',
