@@ -893,7 +893,9 @@ if fault != 'no-report':
                      'doc_command', 'format_probe', 'host/c_tools', 'host/io_failure', 'link/elf_keep',
                      'native_report', 'output_products', 'package_io', 'test_cache', 'test_command'):
             self.assertIn(f'src/{unit}.test.kova', batch.UNIT_TEST_FILES)
-        self.assertIn('src/host/temp.test.kova', batch.UNIT_TEST_FILES)
+        for unit in ('c_build/namespace', 'c_table/wire', 'diff', 'host/temp', 'parser/std_index',
+                     'seam/native_replay', 'std_assets/assets', 'store/body'):
+            self.assertIn(f'src/{unit}.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/parser/format.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/store/blake3.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/system_cc.test.kova', batch.UNIT_TEST_FILES)

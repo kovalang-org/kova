@@ -190,3 +190,101 @@ test "cache budget: default, decimal shares, zero and invalid" {
     testing::expect(cache_share("5_") == 1024 * SMALL_BUDGET)
     testing::expect(cache_share("4294967296") == 1024 * SMALL_BUDGET)
 }
+
+test "a failed body store open never stages later writes" (io: std::Io) {
+    var db = Bodies.open("", BIG_BUDGET, io)
+    testing::expect(!db.enabled())
+    for i in 0..<3 {
+        db->stage(fixture_key(u8(i)), "abc", io)
+    }
+    testing::expect(db.staged == 0 && db.keys.len() == 0 && db.lengths.len() == 0)
+    testing::expect(db.pending.len() == 0 && db.lost() == 0)
+    testing::expect(db->stats(io).written == 0)
+}
+
+test "body staging bounds empty records and leaves room for a full record" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    var db = Bodies.open(root, BIG_BUDGET, io)
+    for i in 0..<4095 {
+        var key: Key = fixture_key(0)
+        key[..<4] = u32.to_little_endian(u32(i))
+        db->stage(key, "", io)
+    }
+    testing::expect(db.lengths.len() == 4095)
+    db->stage(fixture_key(1), "", io)
+    testing::expect(db.lengths.len() == 0 && db.keys.len() == 0)
+    db->expect_hit(fixture_key(1), "", io)
+    let full = List<u8>.filled(MAX_VALUE, 42)
+    for i in 2..<5 {
+        db->stage(fixture_key(u8(i)), full, io)
+    }
+    testing::expect(db.pending.len() == 3 * MAX_VALUE)
+    db->stage(fixture_key(5), full, io)
+    testing::expect(db.pending.len() == 0 && db.lengths.len() == 0)
+    db->stage(fixture_key(6), List<u8>.filled(MAX_VALUE + 1, 0), io)
+    db->stage(fixture_key(7), "abc", io)
+    testing::expect(db.pending == "abc".bytes() && db.lengths.len() == 1)
+    db->flush(io)
+    var out = List<u8>.filled(MAX_VALUE, 0)
+    var lengths = [3]u32.filled(0)
+    let keys: [_]Key = [fixture_key(6), fixture_key(5), fixture_key(7)]
+    testing::expect(db->read(keys, mut out, mut lengths, io) == 2)
+    testing::expect(lengths[0] == MISS && lengths[1] == u32(MAX_VALUE) && out == full)
+    db->expect_hit(keys[2], "abc", io)
+    (own db).finish(io)
+    try fs::remove_tree(root, io)
+}
+
+test "body cache defaults on and respects opt-outs before making directories" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    sim.set_env("XDG_CACHE_HOME", "/cache")
+    sim.set_env("KOVA_CACHE_VERIFY", "1")
+    testing::expect(!Bodies.for_build(true, io).enabled())
+    sim.set_env("KOVA_CACHE", "0")
+    testing::expect(!Bodies.for_build(false, io).enabled())
+    sim.set_env("KOVA_CACHE", "")
+    sim.set_env("KOVA_CACHE_VERIFY", "")
+    sim.set_env("KOVA_CACHE_MIB", "0")
+    testing::expect(!Bodies.for_build(false, io).enabled())
+    testing::expect((try fs::lstat("/cache/kova", io)) == null)
+    sim.set_env("KOVA_CACHE_MIB", "1280")
+    testing::expect(Bodies.for_build(false, io).enabled())
+    try fs::mkdir("/case/kova", io)
+    try fs::symlink("../../cache/kova/bodies", "/case/kova/bodies", io)
+    sim.set_env("XDG_CACHE_HOME", "/case")
+    sim.set_env("KOVA_CACHE", "yes")
+    testing::expect(Bodies.for_build(false, io).enabled())
+}
+
+test "body cache shares packed hits through a link and retries short reads" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    var writer = Bodies.open("${root}/bodies", BIG_BUDGET, io)
+    let keys: [_]Key = [fixture_key(1), fixture_key(2), fixture_key(3)]
+    writer->stage(keys[0], "", io)
+    writer->stage(keys[2], "abc", io)
+    testing::expect(writer->stats(io).written == 2)
+    var out = [3]u8.filled(0)
+    var lengths = [3]u32.filled(0)
+    testing::expect(writer->read(keys[2..], mut out[..<2], mut lengths, io) == 0)
+    testing::expect(writer->read(keys[2..], mut out, mut lengths, io) == 1)
+    testing::expect(lengths[0] == 3 && out == "abc".bytes())
+    testing::expect(writer->read(keys, mut out[..<0], mut lengths, io) == 2)
+    testing::expect(lengths[0] == 0 && lengths[1] == MISS)
+    testing::expect(writer->read(keys, mut out, mut lengths[..<2], io) == 2)
+    testing::expect(lengths[0] == MISS && lengths[1] == MISS)
+    (own writer).finish(io)
+    try fs::symlink("bodies", "${root}/link", io)
+    let linked: ?String = try fs::realpath("${root}/link", io)
+    if linked == null {
+        panic("missing shared cache")
+    }
+    var reader = Bodies.open(linked, BIG_BUDGET, io)
+    out = [3]u8.filled(0)
+    testing::expect(reader->read(keys, mut out, mut lengths, io) == 3)
+    testing::expect(lengths == [0, MISS, 3] && out == "abc".bytes())
+    testing::expect(reader->stats(io).hits == 2)
+    (own reader).finish(io)
+    try fs::remove_tree(root, io)
+}
