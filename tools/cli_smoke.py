@@ -330,7 +330,7 @@ def packed_replay(kova, work, env):
         # Editing the pack in place is only supported in mutable mode.
         options['KOVA_SELFHOST_STD_SOURCE'] = str(assets / 'snapshot/lib/std')
 
-    def build(value, verify=False, cache=True, *, before_main='', suffix=''):
+    def build(value, verify=False, cache=True, *, before_main='', suffix='', scale=2):
         source.write_text(f'''import std
 import std::stdout
 
@@ -355,7 +355,7 @@ fn tick(d: std::Duration) std::Duration {{
                                 env=settings, capture_output=True, timeout=30)
         assert result.returncode == 0, result
         product = work / 'out/answer'
-        assert subprocess.check_output([product], timeout=10) == f'{value * 2 + 1}ns\n'.encode()
+        assert subprocess.check_output([product], timeout=10) == f'{value * scale + 1}ns\n'.encode()
         stats = re.search(rb'native fragments: probes \d+ early (\d+) verified (\d+)', result.stderr)
         assert bool(stats) == cache, result
         return product.read_bytes(), tuple(map(int, stats.groups())) if stats else (0, 0)
@@ -391,10 +391,24 @@ fn tick(d: std::Duration) std::Duration {{
         f.write(b'\x01')
     os.utime(pack, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert build(22) == (edited, (0, 0))
-    pack.write_bytes((runtime / 'std-hosted.pack').read_bytes())
-    assert build(22) == build(22, cache=False)
+    pack.unlink()
+    unpacked = build(22, cache=False)
+    assert unpacked[0] != edited
+    for invalid in ((runtime / 'std-hosted.pack').read_bytes(), original[:-1]):
+        pack.write_bytes(invalid)
+        assert build(22)[0] == unpacked[0]
     pack.write_bytes(original)
     assert build(22) == (edited, (early, 0))
+
+    # Same function identity and signature, different live implementation.
+    # Neither the restored pack nor warm native fragments may supply scaled.
+    live = work / 'std'
+    shutil.copytree(options.get('KOVA_SELFHOST_STD_SOURCE', ROOT / 'lib/std'), live)
+    duration = live / 'duration.kova'
+    duration.chmod(0o644)
+    duration.write_text(duration.read_text().replace('f64(d.nanos) * k', 'f64(d.nanos) * (k + 1.0)'))
+    options['KOVA_SELFHOST_STD_SOURCE'] = str(live)
+    build(22, scale=3)
 
 
 def generated_replay(kova, work, env):

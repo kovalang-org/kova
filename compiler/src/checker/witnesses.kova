@@ -143,7 +143,7 @@ pub struct WitnessReplay {
     pending: List<usize> = List<usize>.new(),
     selections: List<WitnessSelection> = List<WitnessSelection>.new(),
     resolved_calls: List<ResolvedWitnessCall> = List<ResolvedWitnessCall>.new(),
-    held: Set<u32> = Set<u32>.new(),
+    held: HeldTypes = HeldTypes{ .. },
     pending_types: List<u32> = List<u32>.new(),
     // The types a reached body formats, in the order found (type_functions).
     formats: List<checked::Type> = List<checked::Type>.new(),
@@ -679,9 +679,65 @@ fn (w: mut WitnessReplay)->hold_type(t: checked::Type) {
     }
 }
 
+// Holding a type queues its hooks once. Keep membership after the hook
+// walk: layout still needs to distinguish held values from pointees.
+struct HeldWord {
+    held: u64 = 0,
+    pending: u64 = 0,
+}
+
+struct HeldTypes {
+    words: List<HeldWord> = List<HeldWord>.new(),
+}
+
+fn (h: HeldTypes).contains(slot: u32) bool {
+    let i = usize(slot / 64)
+    return i < h.words.len() && (h.words[i].held & (u64(1) << u64(slot % 64))) != 0
+}
+
+fn (h: mut HeldTypes)->add(slot: u32) bool {
+    let i = usize(slot / 64)
+    for i >= h.words.len() {
+        h.words->push(HeldWord{ .. })
+    }
+    let bit: u64 = u64(1) << u64(slot % 64)
+    if (h.words[i].held & bit) != 0 {
+        return false
+    }
+    h.words[i].held |= bit
+    h.words[i].pending |= bit
+    return true
+}
+
+// Re-read the current word and bound after each hook. New higher slots
+// run in this sweep; slots below the cursor wait for the next one.
+fn (h: mut HeldTypes)->take_next(start: u32, end: u32) ?u32 {
+    var slot: u32 = start
+    for slot < end {
+        let i = usize(slot / 64)
+        if i >= h.words.len() {
+            return null
+        }
+        var bits: u64 = h.words[i].pending >> u64(slot % 64)
+        if bits == 0 {
+            slot = u32(i + 1) * 64
+            continue
+        }
+        for (bits & 1) == 0 {
+            slot += 1
+            bits >>= 1
+        }
+        if slot >= end {
+            return null
+        }
+        h.words[i].pending &= ~(u64(1) << u64(slot % 64))
+        return slot
+    }
+    return null
+}
+
 fn (w: mut WitnessReplay)->hold_named(i: ?u32) {
-    if i != null && !w.held.contains(i) {
-        w.held->add(i)
+    if i != null && w.held->add(i) {
         w.pending_types->push(i)
     }
 }

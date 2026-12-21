@@ -1,3 +1,4 @@
+import std::math
 import kova_selfhost::ast
 import kova_selfhost::store
 
@@ -36,29 +37,36 @@ struct ReadSet {
     expanded: bool = false,
 }
 
-fn (memo: mut ReadClosures)->from_roots(
-    roots: []u32,
-    graph: FingerprintGraph,
-    common: Set<u32>,
-) ReadSet {
-    let n: usize = (graph.fp.len() + 63) / 64
+fn ReadSet.empty(vertices: usize) ReadSet {
+    return ReadSet{ reached: List<u64>.filled((vertices + 63) / 64, 0), .. }
+}
+
+// Frozen vertices fill the gaps between the graph's local runs. The
+// first and last words may also contain locals or another frozen run.
+fn (body: mut ReadSet)->add_range(start: u32, end: u32) {
+    var at: u32 = start
+    for at < end {
+        let offset: u32 = at % 64
+        let count: u32 = math::min(64 - offset, end - at)
+        body.reached[usize(at / 64)] |= (u64.MAX >> u64(64 - count)) << u64(offset)
+        at += count
+    }
+}
+
+fn (memo: mut ReadClosures)->from_roots(roots: []u32, common: ReadSet) ReadSet {
     if memo.common.len() == 0 {
-        var mask = ReadSet{ reached: List<u64>.filled(n, 0), .. }
-        for v in common.items() {
-            mask->mark(v)
-        }
-        memo.common = own mask.reached
+        memo.common->append(common.reached[0..])
     }
     var body = ReadSet{ reached: memo.spare->pop() ?? List<u64>.new(), .. }
     body.reached->clear()
     body.reached->append(memo.common[0..])
     for v in roots {
-        body->mark(v)
+        body->add(v)
     }
     return body
 }
 
-fn (body: mut ReadSet)->mark(v: u32) bool {
+fn (body: mut ReadSet)->add(v: u32) bool {
     let word: usize = usize(v) / 64
     let bit: u64 = u64(1) << u64(v % 64)
     if (body.reached[word] & bit) != 0 {
@@ -74,7 +82,7 @@ fn (body: ReadSet).contains(v: u32) bool {
 }
 
 fn (memo: mut ReadClosures)->reach(body: mut ReadSet, v: u32) {
-    if !body->mark(v) {
+    if !body->add(v) {
         return
     }
     let cut: ReadCut = memo.cuts[usize(v)]
@@ -186,7 +194,7 @@ fn (memo: ReadClosures).reference(roots: []u32, graph: FingerprintGraph) ReadSet
     var result = ReadSet{ reached: List<u64>.filled(memo.common.len(), 0), .. }
     var pending: List<u32> = roots.clone()
     for let v = pending->pop() {
-        if result->mark(v) {
+        if result->add(v) {
             pending->append(graph.deps(v))
         }
     }
@@ -222,9 +230,7 @@ fn (keys: mut FingerprintKeys)->init_common(engine: mut Engine, units: []Unit) !
     let g: FingerprintGraph = keys.graph
     var start: u32 = 0
     for run in g.runs() {
-        for i in start..<run.start {
-            keys.common->add(i)
-        }
+        keys.common->add_range(start, run.start)
         start = run.end
     }
     for i in g.types.start..<g.types.end {

@@ -344,12 +344,56 @@ pub fn read_prefix_function(
     template: []u8,
     c_tables: []?u32,
 ) PrefixRead!WireError {
+    let row: ?PrefixRead = try read_unpacked_function(
+        mut m,
+        objects,
+        stub,
+        template,
+        c_tables,
+        null,
+    )
+    if row == null {
+        return WireError.BadFixture
+    }
+    return row
+}
+
+// Both reachability and executable publication use the declared identity.
+// Publication also validates the selected record's modes and result view.
+pub fn written_record(
+    m: checked::Module,
+    pack: std_assets::Pack,
+    stub: checked::Function,
+) ?std_assets::PackRecord {
+    let name: ?checked::Text = stub.identity
+    if name == null || stub.declared_operator || stub.generic || stub.dispatch {
+        return null
+    }
+    let spelling: []u8 = m.text(name)
+    return pack.find("kova", spelling, image::spelling_hash(spelling))
+}
+
+// A pack hit ends the declaration walk at the stub. On a miss the same
+// reader continues into the template with the stub's object identities.
+pub fn read_unpacked_function(
+    m: mut checked::Module,
+    objects: []u8,
+    stub: []u8,
+    template: []u8,
+    c_tables: []?u32,
+    pack: ?std_assets::Pack,
+) ?PrefixRead!WireError {
     var form = ImageForm{ .. }
     for t in c_tables {
         form.c_tables->push(t)
     }
     var r = Reader{ m: mem::replace(mut m, checked::Module.new()), form: own form, .. }
-    let function: PrefixRead!WireError = r->prefix_function(prefix_objects(objects), stub, template)
+    let function: ?PrefixRead!WireError = r->prefix_function(
+        prefix_objects(objects),
+        stub,
+        template,
+        pack,
+    )
     m.* = own r.m
     if function.error != null {
         return function.error
@@ -409,12 +453,18 @@ fn (r: mut Reader)->prefix_function(
     f: ObjectView,
     stub: []u8,
     template: []u8,
-) PrefixRead!WireError {
+    pack: ?std_assets::Pack,
+) ?PrefixRead!WireError {
     let first: u32 = r.m.bodies.expr_count()
     let first_stmt: u32 = r.m.bodies.stmt_count()
     var c = Cursor{ .. }
     var row = PrefixRead{ function: try r->function(f, mut c, stub), .. }
     try c.done(stub)
+    if pack != null && written_record(r.m, pack, row.function) != null {
+        try r->drain(f)
+        try r.validate_overlays()
+        return null
+    }
     var t = Cursor{ .. }
     if try t->flag(template) {
         row.function.body = try r->body(f, mut t, template)
