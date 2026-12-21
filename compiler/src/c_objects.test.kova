@@ -1,0 +1,143 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::c_build
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::package
+import kova_selfhost::target
+
+test "only a preprocessor target mismatch diagnoses a foreign C compiler" (io: std::Io) {
+    if host::running_target() != target::LINUX_X86_64 {
+        return
+    }
+    let dir: String = try fs::mkdtemp(io)
+    let batch = c_build::Objects.new(dir.clone(), host::environment())
+    var flags = c_build::Flags{ cc: List<String>.from(["cc"]), release: false, .. }
+    testing::expect(!try other_target(batch, flags, io))
+    try fs::remove("${dir}/target.check.c", io)
+    flags.cc->push("-m32")
+    testing::expect(try other_target(batch, flags, io))
+    try fs::remove("${dir}/target.check.c", io)
+    flags.cc = List<String>.from(["kova-no-such-cc"])
+    testing::expect(!try other_target(batch, flags, io))
+    try fs::remove_tree(dir, io)
+}
+
+fn expect_long_long(t: checked::ExternType) {
+    match t {
+        checked::ExternType.Int => {
+            testing::expect(
+                t.int.signed && t.int.bits == 64 && t.int.rank == checked::ForeignRank.LongLong,
+            )
+        }
+        _ => panic("expected long long")
+    }
+}
+
+test "C wrappers preserve the header's integer rank through pointer adapters" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try fs::mkdir("${dir}/src", io)
+    try put_product("${dir}/kova.toml", "name = \"ranks\"\nversion = \"0.1.0\"\n", io)
+    let header = r"""
+        typedef long long wide;
+        typedef long native;
+        typedef unsigned long long u_wide;
+        typedef unsigned long u_native;
+        typedef wide (*wide_fn)(wide);
+        static inline wide shift(wide n) { return n + 3; }
+        static inline wide_fn get_shift(void) { return shift; }
+        static inline const wide *location(void) { return 0; }
+        u_wide step(u_wide n);
+        native keep(native n);
+        u_native keep_unsigned(u_native n);
+        wide from_ptr(const wide *n);
+        """
+    let source = r"""
+        import c
+        import std::ptr
+
+        #c(never_blocks)
+        fn main() {
+            let x: i64 = c::shift(-4)
+            let y: u64 = c::step(10000000000000000000)
+            c::keep_unsigned(y)
+            c::from_ptr(c::location())
+            let adapted: export fn(i64) i64 = c::shift
+            let z = ptr::call(adapted, x)
+            let f = c::get_shift()
+            if f != null {
+                c::keep(ptr::call(f, z))
+            }
+        }
+        """
+    try put_product("${dir}/c.h", header, io)
+    try put_product("${dir}/src/main.kova", source, io)
+    var layout = package::Layout.new()
+    var reports = diag::DiagnosticList{ .. }
+    let local: package::Local = try package::local_files(
+        dir,
+        package::Programs.None,
+        mut layout,
+        mut reports,
+        io,
+    )
+    let input = CheckInput{
+        dir: dir.clone(),
+        local: own local,
+        release: false,
+        report_format: false,
+        inputs: SourceInputs.new(),
+        program: true,
+        build_for: host::running_target(),
+        ..
+    }
+    var inv = checker::CheckInventory{ .. }
+    let result: CheckAttempt = input.run(mut inv, io)
+    try fs::remove_tree(dir, io)
+    match result {
+        CheckAttempt.Checked => {
+            let m: ?checked::Module = result.module
+            if m == null {
+                panic("no checked module: ${result.note}")
+            }
+            let h: checked::HeaderUse = m.header_rows()[0]
+            let side = c_build::Side.of(
+                m,
+                h,
+                result.tables[usize(h.table)],
+                "c.h",
+                c_build::Reserved.of(m, m.header_rows(), result.tables).finish(),
+            )
+            testing::expect(
+                side.text.contains("wide kova_c_call_5_ranksshift(wide a0) { return shift(a0); }"),
+            )
+            testing::expect(
+                side.text.contains(
+                    "const wide *kova_c_call_5_rankslocation(void) { return location(); }",
+                ),
+            )
+            testing::expect(m.pointer_call_run(h.pointer_calls).len() == 2)
+            var adapters: usize = 0
+            for call in m.pointer_call_run(h.pointer_calls) {
+                let params: []checked::ExternType = m.extern_type_run(call.params)
+                testing::expect(params.len() == 1)
+                expect_long_long(params[0])
+                expect_long_long(call.ret)
+                let symbol = String.over(m.text(call.symbol))
+                if call.native != null {
+                    adapters += 1
+                    testing::expect(
+                        side.text.contains("wide ${symbol}(wide a0) { return shift(a0); }"),
+                    )
+                } else {
+                    testing::expect(!side.text.contains(symbol))
+                }
+            }
+            testing::expect(adapters == 1)
+        }
+        _ => panic("could not check rank fixture")
+    }
+}

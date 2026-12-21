@@ -1,0 +1,82 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::host
+import kova_selfhost::target
+
+fn run_elf_step(dir: String, argv: []String, io: std::Io) !host::RunError {
+    let result: host::RunResult = try host::run_tool(
+        argv,
+        host::RunOptions{ cwd: dir.clone(), .. },
+        io,
+    )
+    if result.term != host::Term.Exited{ code: 0 } {
+        panic("${argv[0]} failed: ${String.over(result.stderr)}")
+    }
+}
+
+fn write_elf_fixture(path: String, bytes: []u8, io: std::Io) !std::IoError {
+    var file = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+    try file->write(bytes, io)
+}
+
+test "ELF localization preserves unique symbols and redirects relocations to private definitions" (
+    io: std::Io,
+) {
+    if host::running_target() == target::MACOS_ARM64 {
+        return
+    }
+    let dir: String = try fs::mkdtemp(io)
+    let lib = r"""
+        __attribute__((visibility("hidden"))) int helper(void) { return 1; }
+        int table = 2;
+        __attribute__((weak)) int fallback(void) { return 3; }
+        __asm__(".pushsection .bss.once,\"aw\",%nobits\n.type once, %gnu_unique_object\nonce: .zero 4\n.popsection");
+        extern int once;
+        int api(void) { return 100 * helper() + 10 * table + fallback() + once; }
+        """
+    let caller = r"""
+        int api(void);
+        int helper(void) { return 5; }
+        int table = 6;
+        int fallback(void) { return 7; }
+        int main(void) { return api() == 123 && helper() + table + fallback() == 18 ? 0 : 1; }
+        """
+    try write_elf_fixture("${dir}/lib.c", lib, io)
+    try write_elf_fixture("${dir}/main.c", caller, io)
+    try run_elf_step(
+        dir,
+        ["cc", "-c", "-fPIC", "-ffunction-sections", "-fdata-sections", "lib.c"],
+        io,
+    )
+    try run_elf_step(dir, ["cc", "-r", "-nostdlib", "-o", "joined.o", "lib.o"], io)
+    let path = "${dir}/joined.o"
+    let file = try fs::FileReader.open(path, io)
+    let stat: fs::Stat = try file.stat(io)
+    var bytes = List<u8>.filled(usize(stat.size), 0)
+    try file.read_exact_at(0, mut bytes[0..<bytes.len()], io)
+    var keep = Set<String>.new()
+    keep->add("api")
+    try keep_elf_globals(mut bytes[0..<bytes.len()], keep)
+    let parsed: Parsed = try parse(bytes)
+    let table: ?usize = parsed.symtab
+    if table == null {
+        panic("missing symbol table")
+    }
+    let first = usize(parsed.headers[table].info)
+    var globals = List<String>.new()
+    for i, s in parsed.symbols {
+        testing::expect((i < first) == (s.bind == 0))
+        if s.bind != 0 && s.shndx != 0 {
+            let end: usize = try string_end(bytes, parsed.strings, parsed.strings_len, s.name)
+            let name = String.over(bytes[(parsed.strings + usize(s.name))..<end])
+            testing::expect((name == "api" && s.bind == 1) || (name == "once" && s.bind == 10))
+            globals->push(name.clone())
+        }
+    }
+    testing::expect(globals.len() == 2 && globals.contains("api") && globals.contains("once"))
+    try write_elf_fixture(path, bytes, io)
+    try run_elf_step(dir, ["cc", "-o", "main", "main.c", "joined.o"], io)
+    try run_elf_step(dir, ["./main"], io)
+    try fs::remove_tree(dir, io)
+}

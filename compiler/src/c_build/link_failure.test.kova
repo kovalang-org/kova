@@ -1,0 +1,161 @@
+import std::testing
+import kova_selfhost::checked
+import kova_selfhost::host
+import kova_selfhost::package
+
+// A line that cannot be attributed to a declaration must survive verbatim.
+fn expect_raw_link_failure(raw: String) {
+    let program = LinkObjects{
+        runtime: "",
+        package_objects: List<String>.new(),
+        std_objects: List<StdObject>.new(),
+    }
+    let origins = LinkOrigins{ packages: package::Packages{ .. }, c: package::Cbuild{ .. }, .. }
+    let ran: host::RunResult!host::RunError = host::run(
+        ["/bin/sh", "-c", "printf '%s' \"$1\" >&2; exit 1", "ld", raw],
+        host::RunOptions{ .. },
+    )
+    if ran.error != null {
+        panic("cannot run linker fixture")
+    }
+    var definitions = Map<String, Definitions>.new()
+    let failure: SystemLinkError = program.link_failure(
+        origins,
+        checked::Module.new(),
+        [],
+        [],
+        ran,
+        [],
+        mut definitions,
+    )
+    match failure {
+        SystemLinkError.Diagnostic => {
+            testing::expect(failure.text == "error[c-link]: cannot link the native program\n${raw}")
+        }
+        _ => panic("lost linker output")
+    }
+}
+
+test "unresolved runtime libraries retain the linker's path or library flag" {
+    for lib in ["/usr/lib64/libubsan.so.1.0.0", "-lubsan", "-lz"] {
+        expect_raw_link_failure(
+            "/usr/bin/ld: cannot find ${lib}: No such file or directory\ncollect2: error: ld returned 1 exit status\n",
+        )
+    }
+}
+
+test "duplicate definitions match whole symbols and account for every matching line" {
+    let phrases: [2]String = [GNU_DUPLICATE, LLD_DUPLICATE]
+    let gnu = "/usr/bin/ld: b.o:(.bss+0x0): multiple definition of `counter'; a.o: first defined here\n"
+    let lld = "ld.lld: error: duplicate symbol: counter\n>>> defined at b.c\n>>> defined at a.c\n"
+    let reports: [2]String = ["${gnu}${lld}${lld}", "${lld}${gnu}"]
+    for raw in reports {
+        var lines: List<LinkLine> = link_lines(raw)
+        testing::expect(find_link_note(mut lines, raw, phrases, "count") == null)
+        testing::expect(has_unreported(lines, raw))
+        let note: ?String = find_link_note(mut lines, raw, phrases, "counter")
+        if note == null {
+            panic("missing duplicate")
+        }
+        if raw.starts_with(gnu) {
+            testing::expect(duplicate_detail(note) == "multiple definition of `counter'")
+        } else {
+            testing::expect(duplicate_detail(note) == "duplicate symbol: counter")
+        }
+        testing::expect(!has_unreported(lines, raw))
+    }
+    for extra in [
+        "ld.lld: error: duplicate symbol: __odr_asan_gen_counter\n",
+        "b.o: multiple definition of `__odr_asan.counter'; a.o: first defined here\n",
+        "b.c:(.text+0x1): undefined reference to `unrelated'\n",
+        "duplicate symbol '_count' in:\n    /tmp/b.o\n    /tmp/a.o\nld: 1 duplicate symbol for architecture arm64\n",
+    ] {
+        let raw = "${gnu}${extra}"
+        var lines: List<LinkLine> = link_lines(raw)
+        testing::expect(find_link_note(mut lines, raw, phrases, "counter") != null)
+        testing::expect(has_unreported(lines, raw))
+        expect_raw_link_failure(extra)
+    }
+}
+
+test "GNU and LLD duplicates group only requested archive members in library order" {
+    let libs: [2]package::Clib = [
+        package::Clib{ name: "tally", asked: List<package::Asked>.new() },
+        package::Clib{ name: "more", asked: List<package::Asked>.new() },
+    ]
+    let gnu = r"""
+        /usr/bin/ld: /l/libmore.a(more.o): in function `shared':
+        more.c:(.text+0x0): multiple definition of `shared'; /l/libtally.a(tally.o):tally.c:(.text+0x9): first defined here
+        /usr/bin/ld: /l/libtally.a(tally.o):(.bss+0x0): multiple definition of `count'; /tmp/k/main.o:(.bss+0x0): first defined here
+        /usr/bin/ld: /l/libz.a(z.o):(.bss+0x0): multiple definition of `unlisted'; /tmp/k/main.o:(.bss+0x0): first defined here
+        /usr/bin/ld: /l/libmore.a(other.o): multiple definition of `truncated
+        """
+    let lld = r"""
+        ld.lld: error: duplicate symbol: count
+        >>> defined at main.c
+        >>>            /tmp/k/main.o:(count)
+        >>> defined at tally.c
+        >>>            tally.o:(.bss+0x0) in archive /l/libtally.a
+
+        ld.lld: error: duplicate symbol: shared
+        >>> defined at tally.c
+        >>>            tally.o:(shared) in archive /l/libtally.a
+        >>> defined at more.c
+        >>>            more.o:(.text+0x0) in archive /l/libmore.a
+        ld.lld: warning: unrelated
+        >>>            other.o:(.text+0x0) in archive /l/libmore.a
+        """
+    for raw in [gnu, lld] {
+        let members: List<LinkMember> = reported_members(link_lines(raw), raw, libs)
+        testing::expect(members.len() == 2)
+        testing::expect(members[0].lib == 0 && members[0].name == "tally.o")
+        let names: List<String> = members[0].symbols
+        testing::expect(names.len() == 2 && names.contains("shared") && names.contains("count"))
+        testing::expect(members[1].lib == 1 && members[1].name == "more.o")
+        testing::expect(members[1].symbols.join(",") == "shared")
+    }
+}
+
+test "linker reports distinguish missing names, warnings and driver summaries" {
+    let phrases: [3]String = ["cannot find -l", "unable to find library -l", "library '"]
+    let gnu = "/usr/bin/ld: cannot find -lzz: No such file or directory\n/usr/bin/ld: cannot find -lz: No such file or directory\ncollect2: error: ld returned 1 exit status\n"
+    var lines: List<LinkLine> = link_lines(gnu)
+    testing::expect(
+        find_link_note(mut lines, gnu, phrases, "z")
+        == "cannot find -lz: No such file or directory",
+    )
+    testing::expect(find_link_note(mut lines, gnu, phrases, "m") == null)
+    testing::expect(has_unreported(lines, gnu))
+    testing::expect(find_link_note(mut lines, gnu, phrases, "zz") != null)
+    testing::expect(!has_unreported(lines, gnu))
+    let raw = "ld.lld: error: unable to find library -lz\nld: library 'kova_absent' not found\nclang: error: linker command failed with exit code 1 (use -v to see invocation)\n"
+    lines = link_lines(raw)
+    testing::expect(find_link_note(mut lines, raw, phrases, "z") == "unable to find library -lz")
+    testing::expect(find_link_note(mut lines, raw, phrases, "kova") == null)
+    testing::expect(
+        find_link_note(mut lines, raw, phrases, "kova_absent") == "library 'kova_absent' not found",
+    )
+    testing::expect(!has_unreported(lines, raw))
+    let undef = "/usr/bin/ld: /tmp/x.o: in function `f':\nmain.c:(.text+0x1): undefined reference to `crc_of'\n"
+    let warning = "ld: warning: ignoring duplicate libraries: '-lc'\n"
+    for text in [undef, "${warning}${undef}"] {
+        lines = link_lines(text)
+        testing::expect(
+            find_link_note(mut lines, text, ["undefined reference to `"], "crc") == null,
+        )
+        testing::expect(
+            find_link_note(mut lines, text, ["undefined reference to `"], "crc_of")
+            == "undefined reference to `crc_of'",
+        )
+        testing::expect(has_unreported(lines, text) == text.starts_with(warning))
+    }
+    let heading = "Undefined symbols for architecture arm64:\n"
+    let symbol = "  \"_crc_of\", referenced from:\n"
+    for report in [
+        symbol,
+        "${heading}  \"_crc_of",
+        "${heading}${symbol}      kova.f in kova-code.o\n",
+    ] {
+        expect_raw_link_failure(report)
+    }
+}

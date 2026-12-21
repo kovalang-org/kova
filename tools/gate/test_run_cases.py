@@ -215,8 +215,12 @@ class RunCases(unittest.TestCase):
         first = b'native test blocked: first\tlabel'
         text = b'earlier diagnostics\n' + first + b'\nnative test blocked: next\tlabel\n'
         located = b'source:part.kova:21:6: native build blocked in first: cannot call this function (native build blocked)'
+        missing = b'native build blocked: the installed static runtime bundle is missing'
+        note = (b"note: kova checked this code but can't build it; this is a bug in kova: please report it at "
+                b'https://github.com/kovalang-org/kova/issues with the source, the command and what `kova version` prints\n')
         reject = run_cases.Case.reject_blocked
-        for kind, err, want in [('test', text, first), ('build', located + b'\n', located)]:
+        for kind, err, want in [('test', text, first), ('build', located + b'\n', located),
+                                ('build', missing + b'\n' + note, missing)]:
             with self.assertRaises(run_cases.NativeDecline) as caught:
                 reject(kind, 125, err)
             self.assertEqual(caught.exception.blocker, want.decode())
