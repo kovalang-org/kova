@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -269,6 +270,23 @@ def standalone_install(kova, work, env):
         file.write_bytes(bytes([original[0] ^ 1]) + original[1:])
         launch(exe, 'build', '--out-dir=out', 'app.kova', refused=True)
         file.write_bytes(original)
+    # Layouts are consumed after checking, when constructing the executable.
+    # Damage their row checks, not the frame: the source retry must not reuse
+    # the failed image or its packs, even if checking already returned them.
+    prefix = assets / 'std-prefix.image'
+    original = prefix.read_bytes()
+    damaged = bytearray(original)
+    directory = 40 + 16 * len(list((snapshot / 'lib/std').rglob('c.h')))
+    layouts = struct.unpack_from('<I', original, directory + 17 * 4)[0]
+    count = struct.unpack_from('<I', original, layouts)[0]
+    start = layouts + 4 * (count + 1)
+    for i in range(count):
+        damaged[start] ^= 1
+        start = layouts + struct.unpack_from('<I', original, layouts + 4 * (i + 1))[0]
+    prefix.write_bytes(damaged)
+    launch(exe, 'build', '--out-dir=retry', 'app.kova', options=dict(clean, XDG_CACHE_HOME=str(work / 'retry-cache')))
+    launch(work / 'retry/app')
+    prefix.write_bytes(original)
     launch(exe, 'verify')
 
 

@@ -15,6 +15,7 @@ import kova_selfhost::checked
 import kova_selfhost::checker
 import kova_selfhost::diag
 import kova_selfhost::host
+import kova_selfhost::image
 import kova_selfhost::lexer
 import kova_selfhost::package
 import kova_selfhost::parser
@@ -314,6 +315,7 @@ fn (t: CheckTarget).discover(
             local.files = own files
         }
         // zig: driver/diagnose.zig:formatProbe
+        var assets = CommandStd{ .. }
         if seam::checking_bodies(io) {
             if local.files.len() == 0 {
                 seam::empty_checked_bodies(io)
@@ -328,10 +330,11 @@ fn (t: CheckTarget).discover(
                     build_for: t.build_for,
                     ..
                 }
-                (own probe).record_probe(io)
+                (own probe).record_probe(mut assets, io)
             }
         }
-        return Discovery.Done{ status: format_probe(dir, local, selection, mut inv, io) }
+        let status: u8 = assets->format_probe(dir, local, selection, mut inv, io)
+        return Discovery.Done{ status: status }
     }
     if local.files.len() == 0 || (read != null && read.sources.len() == 0) {
         seam::empty_checked_bodies(io)
@@ -372,6 +375,7 @@ struct ApplyTarget implements ApplyPackage {
     internals: List<String>,
     std_texts: ?List<String> = null,
     pins: package::Pins,
+    assets: CommandStd = CommandStd{ .. },
     trial: ?CheckTrial = null,
     gap: ?checker::CheckGap = null,
 }
@@ -379,6 +383,9 @@ struct ApplyTarget implements ApplyPackage {
 // zig: driver/fixes.zig:newFound
 fn (p: mut ApplyTarget)->new_found(as_release: bool, io: std::Io) CheckTarget {
     (mem::replace(mut p.pins, package::Pins.new())).finish(io)
+    if p.trial != null {
+        p.assets = mem::replace(mut p.trial.assets, CommandStd{ .. })
+    }
     p.trial = null
     return CheckTarget{
         audit: p.audit,
@@ -429,8 +436,11 @@ fn (p: mut ApplyTarget)->diagnose_apply(
     trial.input.prior_lanes = lanes
     trial.input.report_format = formatting == ApplyFormatting.Report
     trial.input.skip_format = formatting == ApplyFormatting.Off
+    trial.assets = mem::replace(mut p.assets, CommandStd{ .. })
+    let installed: ?checker::Prefix = trial.assets->take_prefix(trial.input, io)
     let d: CheckAttempt!checker::RowError = trial.input.attempt(
-        trial.input.read_prefix(io),
+        mut trial.assets,
+        own installed,
         own read,
         mut normal,
         io,
@@ -507,8 +517,10 @@ fn (t: CheckTarget).check(
         }
     }
     var trial: CheckTrial = own prepared
+    let installed: ?checker::Prefix = trial.assets->take_prefix(trial.input, io)
     let checked_: CheckAttempt!checker::RowError = trial.input.attempt(
-        trial.input.read_prefix(io),
+        mut trial.assets,
+        own installed,
         own read,
         mut inv,
         io,
@@ -571,7 +583,28 @@ fn show_gap(gap: checker::CheckGap, inv: mut checker::CheckInventory, io: std::I
     return refuse(gap.reason, gap.site(), mut inv, io)
 }
 
+// Move the installed prefix through each check and back. Only the bytes and
+// immutable directories survive; verification and decoding are per program.
+struct CommandStd {
+    loaded: bool = false,
+    prefix: ?checker::Prefix = null,
+    packs: std_assets::InstalledPacks = std_assets::InstalledPacks{ .. },
+    packs_loaded: bool = false,
+}
+
+fn (assets: mut CommandStd)->take_prefix(input: CheckInput, io: std::Io) ?checker::Prefix {
+    if !assets.loaded {
+        assets.loaded = true
+        return input.read_prefix(io)
+    }
+    if assets.prefix != null {
+        assets.prefix->reset_checks()
+    }
+    return mem::replace(mut assets.prefix, null)
+}
+
 struct CheckTrial implements EditRechecker {
+    assets: CommandStd = CommandStd{ .. },
     input: CheckInput,
     gap: ?checker::CheckGap = null,
 }
@@ -586,7 +619,7 @@ fn (trial: mut CheckTrial)->recheck(
     trial.input.report_format = true
     trial.input.inputs.replaced = inputs.replaced.clone()
     var normal = checker::CheckInventory{ .. }
-    let tried: CheckAttempt = trial.input.run(mut normal, io)
+    let tried: CheckAttempt = trial.input.run_with_library(mut trial.assets, null, mut normal, io)
     match tried {
         CheckAttempt.Checked => {
             trial.input.prior_lanes = tried.lanes
@@ -649,7 +682,7 @@ enum CheckAttempt {
         has_main: bool,
         origins: c_build::LinkOrigins,
         tables: List<c_table::Table>,
-        packs: std_assets::InstalledPacks,
+        use_packs: bool,
     },
     Refused {
         gap: checker::CheckGap,
@@ -678,23 +711,21 @@ fn check_refusal(file: String, reason: own String) CheckAttempt {
     }
 }
 
-fn (input: CheckInput).run(inv: mut checker::CheckInventory, io: std::Io) CheckAttempt {
-    return input.run_with_library(input.read_prefix(io), null, mut inv, io)
-}
-
 fn (input: CheckInput).run_with_library(
-    installed: own ?checker::Prefix,
+    assets: mut CommandStd,
     prepared: own ?Read,
     inv: mut checker::CheckInventory,
     io: std::Io,
 ) CheckAttempt {
+    let installed: ?checker::Prefix = assets->take_prefix(input, io)
     let attempt: CheckAttempt!checker::RowError
     if inv.enabled {
         // An inventory can keep the gaps recorded before a damaged row, but
         // cannot resume the body or keep using that prefix.
-        attempt = input.attempt(own installed, own prepared, mut inv, io)
+        attempt = input.attempt(mut assets, own installed, own prepared, mut inv, io)
     } else {
         attempt = check_with_library(
+            mut assets,
             own installed,
             input,
             own prepared,
@@ -731,13 +762,13 @@ fn (input: CheckInput).main_roots() checker::MainRoots {
 
 // A test whose program check stopped at what only its image lacks shows the
 // errors `kova check` finds, if any.
-fn (input: CheckInput).errors_before_image(io: std::Io) ?CheckAttempt {
+fn (input: CheckInput).errors_before_image(assets: mut CommandStd, io: std::Io) ?CheckAttempt {
     var plain: CheckInput = input.clone()
     plain.program = false
     plain.tests = false
     plain.diagnostic_test = true
     var normal = checker::CheckInventory{ .. }
-    let tried: CheckAttempt = plain.run(mut normal, io)
+    let tried: CheckAttempt = plain.run_with_library(mut assets, null, mut normal, io)
     match tried {
         CheckAttempt.Checked => {
             if checker::has_error(tried.snapshot.diags) {
@@ -750,12 +781,25 @@ fn (input: CheckInput).errors_before_image(io: std::Io) ?CheckAttempt {
 }
 
 fn (input: CheckInput).normal_attempt(
+    assets: mut CommandStd,
     stdlib: own ?checker::Prefix,
     prepared: own ?Read,
     io: std::Io,
 ) CheckAttempt!checker::RowError {
     var normal = checker::CheckInventory{ .. }
-    let result: CheckAttempt = try input.attempt(own stdlib, own prepared, mut normal, io)
+    let result: CheckAttempt!checker::RowError = input.attempt(
+        mut assets,
+        own stdlib,
+        own prepared,
+        mut normal,
+        io,
+    )
+    if result.error != null {
+        // Executable layout and template reads can fail after the checker
+        // returned the prefix. A source retry must see none of that image.
+        assets.* = CommandStd{ loaded: true, .. }
+        return result.error
+    }
     if input.written_only {
         report_summary_stats(normal, io)
     }
@@ -764,6 +808,7 @@ fn (input: CheckInput).normal_attempt(
 
 // zig: driver/diagnose.zig:diagnoseWith
 fn (input: CheckInput).attempt(
+    assets: mut CommandStd,
     installed: own ?checker::Prefix,
     prepared: own ?Read,
     inv: mut checker::CheckInventory,
@@ -797,6 +842,7 @@ fn (input: CheckInput).attempt(
         )
     }
     if read.error != null {
+        assets.prefix = own installed
         return CheckAttempt.ReadFailed{ cause: read.error }
     }
     if read.projection_failed {
@@ -978,6 +1024,7 @@ fn (input: CheckInput).attempt(
             }
         }
         if imports_c {
+            assets.prefix = own installed
             diag::sort(mut reports.items)
             diag::drop_hidden(mut reports.items)
             for k in 0..<units.len() {
@@ -1000,7 +1047,7 @@ fn (input: CheckInput).attempt(
                     ..
                 },
                 tables: List<c_table::Table>.new(),
-                packs: std_assets::InstalledPacks{ .. },
+                use_packs: false,
             }
         }
     }
@@ -1127,7 +1174,7 @@ fn (input: CheckInput).attempt(
             has_main: false,
             origins: c_build::LinkOrigins{ packages: own request.packages, c: own c, .. },
             tables: List<c_table::Table>.new(),
-            packs: std_assets::InstalledPacks{ .. },
+            use_packs: false,
         }
     }
     request.std_modules = stdlib.std_files().modules().clone()
@@ -1136,7 +1183,7 @@ fn (input: CheckInput).attempt(
     }
     let c_headers: List<?checker::ForeignHeader> = headers->checker_headers(mut request)
     var templates = PrefixTemplates{ .. }
-    var packs = std_assets::InstalledPacks{ .. }
+    let use_packs: bool
     if (
         input.program
         && !input.llvm
@@ -1146,8 +1193,12 @@ fn (input: CheckInput).attempt(
         && !request.c_tables.contains(true)
     ) {
         // Instances link from the written pack as they are made (std_instances).
-        packs = input.executable_std_packs(stdlib, io)
-        image.pack = mem::replace(mut packs.written, null)
+        use_packs = assets->select_packs(input, stdlib, io)
+        if use_packs {
+            image.pack = mem::replace(mut assets.packs.written, null)
+        }
+    } else {
+        use_packs = false
     }
     var receipt: seam::CheckedDump = seam::begin_checked_bodies(
         stdlib,
@@ -1235,6 +1286,12 @@ fn (input: CheckInput).attempt(
         seam::CheckedDump.publish_body,
         io,
     )
+    if image.library != null && image.library.pack_stamps != null {
+        assets.prefix = mem::replace(mut image.library, null)
+    }
+    if use_packs {
+        assets.packs.written = mem::replace(mut image.pack, null)
+    }
     if census != null {
         let written: !std::IoError = receipt->write_census(census, image.module.bodies, io)
         if written.error != null {
@@ -1243,7 +1300,7 @@ fn (input: CheckInput).attempt(
     }
     if gap != null {
         if input.program && input.tests && !inv.enabled && input.selected_tests() == null {
-            let shown: ?CheckAttempt = input.errors_before_image(io)
+            let shown: ?CheckAttempt = input.errors_before_image(mut assets, io)
             if shown != null {
                 return shown
             }
@@ -1254,7 +1311,7 @@ fn (input: CheckInput).attempt(
         receipt->observe_reads(reads, io)
     }
     if input.audit.dumping && needs_error_check(reports.items[before..]) {
-        let library: ?checker::Prefix = input.read_prefix(io)
+        let library: ?checker::Prefix = assets->take_prefix(input, io)
         if library == null {
             return checker::RowError.Malformed
         }
@@ -1302,6 +1359,7 @@ fn (input: CheckInput).attempt(
         if failure != null {
             return CheckAttempt.Refused{ gap: failure.clone() }
         }
+        assets.prefix = mem::replace(mut retry_image.library, null)
         for reads in retry_image.read_outcomes {
             retry->observe_reads(reads, io)
         }
@@ -1351,6 +1409,7 @@ fn (input: CheckInput).attempt(
         } else if input.inputs.replaced.len() == 0 && can_type(reports.items, before) {
             if !input.release && !input.report_format {
                 var again: ?CheckAttempt = input.write_types(
+                    mut assets,
                     typed.edits(sources),
                     sources,
                     mut reports,
@@ -1406,10 +1465,21 @@ fn (input: CheckInput).attempt(
     // input slots (which can include missing headers). Take them before finish.
     let tables: List<c_table::Table>
     if input.program && inv.records == "" && !checker::has_error(reports.items) {
-        let library: ?checker::Prefix = mem::replace(mut image.library, null)
-        if library != null {
-            packs.written = mem::replace(mut image.pack, null)
-            try publish_executable_library(mut image, library, packs.written, mut templates)
+        let live: ?checker::Prefix = mem::replace(mut image.library, null)
+        let library: ?checker::Prefix
+        if assets.prefix != null {
+            library = assets.prefix
+        } else {
+            library = live
+        }
+        if library != null && image.has_executable_types() {
+            let written: ?std_assets::Pack
+            if use_packs {
+                written = assets.packs.written
+            } else {
+                written = null
+            }
+            try publish_executable_library(mut image, library, written, mut templates)
             try templates.publish_headers(
                 mut image,
                 library,
@@ -1467,7 +1537,7 @@ fn (input: CheckInput).attempt(
         has_main: has_main,
         origins: c_build::LinkOrigins{ packages: own request.packages, c: own c, .. },
         tables: own tables,
-        packs: own packs,
+        use_packs: use_packs,
     }
 }
 
@@ -1647,8 +1717,8 @@ fn installed_std(fresh: bool, io: std::Io) ?checker::Prefix {
     if bytes.error != null {
         return null
     }
-    let opened: checker::Prefix!checker::RowError = checker::Prefix.read(
-        own bytes,
+    let opened: checker::Prefix!checker::RowError = checker::Prefix.decode(
+        image::Backing.of(own bytes),
         stamp,
         inputs.paths,
     )
@@ -1789,6 +1859,7 @@ fn can_type(diags: []diag::Diagnostic, before: usize) bool {
 
 // zig: driver/diagnose.zig:writeTypes
 fn (input: CheckInput).write_types(
+    assets: mut CommandStd,
     files: []checker::TypedFile,
     sources: []diag::Source,
     reports: mut diag::DiagnosticList,
@@ -1819,7 +1890,7 @@ fn (input: CheckInput).write_types(
     // The shared check formats each proposed file before checking it. No
     // rewrite reaches disk until the whole package passes with those texts.
     var normal = checker::CheckInventory{ .. }
-    var again: CheckAttempt = trial.run(mut normal, io)
+    var again: CheckAttempt = trial.run_with_library(mut assets, null, mut normal, io)
     match again {
         CheckAttempt.Checked => {
             if !checker::unreached_or_error(again.snapshot.diags) {

@@ -15,6 +15,7 @@
 
 import std
 import std::fs
+import std::mem
 import kova_selfhost::host
 import kova_selfhost::image
 import kova_selfhost::store
@@ -73,12 +74,72 @@ fn name_order(scope: []u8, spelling: []u8, other_scope: []u8, other_spelling: []
     return byte_order(spelling, other_spelling)
 }
 
+struct RuntimeIndex {
+    file: String,
+    stamp: fs::FileSnapshot,
+    data: image::Backing,
+}
+
+// A command can link several programs, possibly with different backends.
+// A hit moves the file into the link until its last use. A miss leaves it
+// here: the next program has a different set of imports.
+pub struct RuntimeIndexes {
+    files: List<RuntimeIndex> = List<RuntimeIndex>.new(),
+}
+
+pub fn RuntimeIndexes.new() RuntimeIndexes {
+    return RuntimeIndexes{ .. }
+}
+
+pub fn (indexes: mut RuntimeIndexes)->reclaim(program: mut Link) {
+    for i in 0..<program.sources.len() {
+        let file: ?RuntimeIndex = mem::replace(mut program.sources[i].index, null)
+        if file != null {
+            indexes.files->push(own file)
+        }
+    }
+}
+
+fn (indexes: mut RuntimeIndexes)->acquire(path: String, io: std::Io) ?usize {
+    for i, file in indexes.files {
+        if file.file == path {
+            return i
+        }
+    }
+    let opened: fs::FileReader!std::IoError = fs::FileReader.open(path, io)
+    if opened.error != null {
+        return null
+    }
+    let file: fs::FileReader = own opened
+    let stamp: fs::FileSnapshot!std::IoError = file.snapshot(io)
+    if stamp.error != null || stamp.size == 0 || stamp.size > u64(0xffff_ffff) {
+        return null
+    }
+    var read = List<u8>.filled(usize(stamp.size), 0)
+    if file.read_exact_at(0, mut read, io).error != null {
+        return null
+    }
+    let after: fs::FileSnapshot!std::IoError = file.snapshot(io)
+    if after.error != null || after.size != stamp.size {
+        return null
+    }
+    let slot: usize = indexes.files.len()
+    indexes.files->push(
+        RuntimeIndex{
+            file: path.clone(),
+            stamp: stamp,
+            data: image::Backing.of(String.from(own read)),
+        },
+    )
+    return slot
+}
+
 // The runtime's objects the index at `path` under `bin` keeps for a program
 // of `face`, linked with the inputs at `inputs` (paths under `bin` in
 // binding order); null where the index doesn't answer for them (missing,
 // stale, another compiler's, an import it doesn't know or one that pulls
 // nothing), which the link binds from the archives instead.
-pub fn load_index(
+pub fn (indexes: mut RuntimeIndexes)->load_index(
     bin: String,
     path: String,
     inputs: []String,
@@ -88,25 +149,12 @@ pub fn load_index(
     published: bool,
     io: std::Io,
 ) ?Source!LinkError {
-    let opened: fs::FileReader!std::IoError = fs::FileReader.open("${bin}/${path}", io)
-    if opened.error != null {
+    let slot: ?usize = indexes->acquire("${bin}/${path}", io)
+    if slot == null {
         return null
     }
-    let file: fs::FileReader = own opened
-    let stamp: fs::FileSnapshot!std::IoError = file.snapshot(io)
-    if stamp.error != null || stamp.size == 0 || stamp.size > u64(0xffff_ffff) {
-        return null
-    }
-    // Read straight into the packet's pool. The decoder borrows only this
-    // private snapshot, never storage that a later truncate could invalidate.
-    var read = List<u8>.filled(usize(stamp.size), 0)
-    if file.read_exact_at(0, mut read, io).error != null {
-        return null
-    }
-    let after: fs::FileSnapshot!std::IoError = file.snapshot(io)
-    if after.error != null || after.size != stamp.size {
-        return null
-    }
+    let stamp: fs::FileSnapshot = indexes.files[slot].stamp
+    let read: []u8 = indexes.files[slot].data.bytes()
     if (
         published
         && (
@@ -138,17 +186,20 @@ pub fn load_index(
             },
         )
     }
-    let selected: ?Source!LinkError = select_index(own read, stamps, checked, compiler, face)
+    var selected: ?Source!LinkError = select_index(read, stamps, checked, compiler, face)
     if selected.error != null {
         return null
+    }
+    if selected != null {
+        selected.index = indexes.files->remove_at(slot)
     }
     return selected
 }
 
-// The objects the index `bytes` keeps for `face` (see `load_index`), as one
+// The objects the index `data` keeps for `face` (see `load_index`), as one
 // source whose rows name the index's bytes in place.
-pub fn select_index(
-    bytes: own List<u8>,
+fn select_index(
+    data: []u8,
     inputs: []IndexInput,
     checked: bool,
     compiler: [32]u8,
@@ -161,15 +212,7 @@ pub fn select_index(
     ) {
         return null
     }
-    let packet: image::Packet<image::Image>!image::WireError = image::Packet<image::Image>.over(
-        image::Image.new(),
-        own bytes,
-    )
-    if packet.error != null {
-        return null
-    }
-    var source = Source.of(own packet)
-    let data: []u8 = source.packet.pool()
+    var source = Source.of(image::Packet<image::Image>.new(image::Image.new()))
     var r = IndexReader{ at: 0 }
     let magic: usize = try r->take(data, INDEX_MAGIC.len())
     let digest: usize = try r->take(data, 32)
@@ -273,7 +316,13 @@ pub fn select_index(
     var base: usize = 1
     var scratch = IndexObject{ .. }
     for body in records {
-        base = try source->read_index_object(body[0], body[0] + body[1], mask, base, mut scratch)
+        base = try source->read_index_object(
+            data[..<(body[0] + body[1])],
+            body[0],
+            mask,
+            base,
+            mut scratch,
+        )
     }
     if base != count {
         return LinkError.InvalidObject
@@ -298,17 +347,16 @@ struct IndexObject {
     fixups: List<image::Fixup> = List<image::Fixup>.new(),
 }
 
-// Reads the object record from `at` to `end` of the source's pool, keeping
+// Reads the object record from `at` to the end of `data`, keeping
 // what `mask` keeps of its sections from bit `base` on, and appends it as
 // the next fragment; returns the first bit after its sections.
 fn (source: mut Source)->read_index_object(
+    data: []u8,
     at: usize,
-    end: usize,
     mask: []u8,
     base: usize,
     scratch: mut IndexObject,
 ) usize!LinkError {
-    let data: []u8 = source.packet.pool()[0..<end]
     var r = IndexReader{ at: at }
     scratch.groups->clear()
     let group_count = usize(try r->int32(data))
@@ -409,7 +457,7 @@ fn (source: mut Source)->read_index_object(
             scratch.fixups->push(rel)
         }
     }
-    if r.at != end {
+    if r.at != data.len() {
         return LinkError.InvalidObject
     }
     let inlined = List<[32]u8>.new()
@@ -435,12 +483,12 @@ pub fn (s: Source).encode_objects() List<u8>!LinkError {
     let im: image::Image = s.packet.rows
     let fragments: []image::Fragment = im.fragments()
     put_count(mut out, fragments.len())
-    let pool: []u8 = s.packet.pool()
+    let pool: []u8 = s.pool()
     for fi in 0..<fragments.len() {
         if s.meta(u32(fi)).refused != null {
             return LinkError.UnsupportedObject
         }
-        let wire: List<u8>!image::WireError = image::encode_fragment(s.packet, u32(fi))
+        let wire: List<u8>!image::WireError = im.encode_fragment_in(pool, u32(fi))
         if wire.error != null {
             return LinkError.InvalidObject
         }
@@ -772,7 +820,7 @@ fn write_heap(
 // and absolutes have no section and stay in every cut.
 fn (l: Link).index_record(o: ObjectRef) List<u8>!LinkError {
     var out = List<u8>.new()
-    let data: []u8 = l.source(o.source).packet.pool()
+    let data: []u8 = l.source(o.source).pool()
     let groups: []image::Span = l.groups(o)
     put_count(mut out, groups.len())
     for g in groups {

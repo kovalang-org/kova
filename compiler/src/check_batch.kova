@@ -32,16 +32,11 @@ fn (row: mut BatchRow)->errors(items: []diag::Diagnostic) {
 fn check_batch(paths: []String, io: std::Io) u8 {
     var from = fs::FileReader.stdin(io)
     var permit = [1]u8.filled(0)
-    var library: ?checker::Prefix = null
+    var assets = CommandStd{ .. }
     for index, input in paths {
         let got: ?[]u8!std::IoError = from->read(mut permit, io)
         if got.error != null || got == null || got[0] != '\n' {
             return 2
-        }
-        // Validate the installed image once. Each check owns its copy and
-        // all of the state it builds from it, including its facts census.
-        if index == 0 {
-            library = installed_std(true, io)
         }
         var row = BatchRow{ index: index, .. }
         let info: ?fs::Stat!std::IoError = fs::stat(input, io)
@@ -50,7 +45,7 @@ fn check_batch(paths: []String, io: std::Io) u8 {
             cause = host::Cause.of(info.error ?? std::IoError.NotFound)
         } else {
             let folder: bool = info.kind == fs::Kind.Dir
-            var request = BatchRequest{ row: own row, library: library.clone(), .. }
+            var request = BatchRequest{ row: own row, assets: own assets, .. }
             if !folder {
                 request.target = path::basename(input).clone()
             }
@@ -60,6 +55,7 @@ fn check_batch(paths: []String, io: std::Io) u8 {
                 BatchRequest.check,
                 io,
             )
+            assets = own request.assets
             row = own request.row
             if checked.error != null {
                 cause = host::Cause.system(checked.error)
@@ -92,7 +88,7 @@ fn (row: BatchRow).write(io: std::Io) bool {
 struct BatchRequest {
     target: String = ".",
     row: BatchRow,
-    library: ?checker::Prefix,
+    assets: CommandStd,
 }
 
 fn (r: mut BatchRequest)->check(io: std::Io) bool {
@@ -134,14 +130,18 @@ fn (r: mut BatchRequest)->diagnose(pins: mut package::Pins, io: std::Io) bool!st
     }
     var trial: CheckTrial = own prepared
     trial.input.batch = true
+    trial.assets = mem::replace(mut r.assets, CommandStd{ .. })
     let checked_: CheckAttempt = trial.input.run_with_library(
-        mem::replace(mut r.library, null),
+        mut trial.assets,
         own read,
         mut inv,
         io,
     )
     match checked_ {
-        CheckAttempt.ReadFailed => return checked_.cause
+        CheckAttempt.ReadFailed => {
+            r.assets = own trial.assets
+            return checked_.cause
+        }
         CheckAttempt.Refused => return false
         CheckAttempt.Checked => {
             // Use the ordinary check's fix trials and rendering before writing
@@ -157,6 +157,7 @@ fn (r: mut BatchRequest)->diagnose(pins: mut package::Pins, io: std::Io) bool!st
                 null,
                 io,
             )
+            r.assets = own trial.assets
             r.row.output = own checked_.note
             match result {
                 TestCheck.Refused => return false
