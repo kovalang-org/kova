@@ -21,7 +21,7 @@ Each job has one form, and the forms other languages use for it don't compile, e
 | Creating a value | A literal where every field is visible, with `..` for fields that declare constant defaults; a function on the type otherwise | Zero values, calling the type, silent omission of defaulted fields, `..other` struct update |
 | Building text | `${}` interpolation in a string literal | A format function with placeholders |
 | Reaching the data in a `std::Mutex` | `lock m { }` to read, `lock mut m { }` to change; `m` is the data in the block | `lock()` and `unlock()` calls, guard values, a callback |
-| Changing a place where it lies, through a name | `let slot = mut m.slots[i]` ([Memory](memory.md#names-for-places)); `for x in mut xs`; a narrowed variant's fields through the subject; a container that hands out a place, `tree->at(k).n += 1` | Rust's `let mut slot = …` (a copy there) and `&mut`, `match mut`, a pointer |
+| Changing a place where it lies, through a name | `let slot = mut m.slots[i]` ([Memory](memory.md#names-for-places)); `for x in mut xs`; a narrowed variant's fields through the subject; a container that hands out a place, `tree->at(k).n += 1` | Rust's `let mut slot = …` (a copy there) and `&mut`, a pointer |
 | Keeping a value for a stretch of code, for its drop | `hold try fs::Lock.open(p, io) { }` ([Memory](memory.md)) | A local named for its drop, `let _ = …`, `defer`, Python's `with`, C#'s `using` |
 
 ## Canonical forms
@@ -181,7 +181,7 @@ for x in a.entries() {
 - **A `match` on a `bool`, a float or a `??T` doesn't compile.** A `bool` takes `if`.
 - **A `match` on an optional names `null`**, in its own arm before `_` or grouped last as `null, _ =>`. `_` never covers `null`, so turning `T` into `?T`, or a `match r.error` that forgets success, is a coverage error rather than a silent route into `_`. On `r.error` of a `T!E`, `r` holds its value in the `null` arm and its error in the others.
 - **A `match` on an optional whose only arms are `null` and `_` doesn't compile**: it matches no value of `T`, and is `if x == null`. A `match` with one variant or constant and `_` stays: an enum without `std::Equality` can't be tested with `==`.
-- **Variant narrowing replaces destructuring and `match mut`.** An arm whose sole pattern is one `Enum.Variant` narrows the subject to that variant for the arm, and the variant's fields are read, moved with `own`, and written through the subject as ordinary fields: `t.val += by`, `keep(own end.wire)`. Enum variants narrow as optionals and error unions do ([Errors](errors.md#errors-and-absence)), and in `std` and the dry run most bound fields only repeated `name: name`. The rules start strict, to loosen later without breaking code:
+- **Variant narrowing.** An arm whose sole pattern is one `Enum.Variant` narrows the subject to that variant for the arm, and the variant's fields are read, moved with `own`, and written through the subject as ordinary fields: `t.val += by`, `keep(own end.wire)`. Enum variants narrow as optionals and error unions do ([Errors](errors.md#errors-and-absence)), and in `std` and the dry run most bound fields only repeated `name: name`. The rules start strict, to loosen later without breaking code:
   - the subject is a local, a parameter, a writable view, or a field path from one; a call or `xs[i]` whose payload an arm reads is bound with `let` first;
   - the narrowing ends at the arm's end, or where the subject is assigned or borrowed whole with `mut` or `->`; borrowing a field keeps it, since the callee can't change the variant;
   - a grouped arm and `_` read no payload.
@@ -295,7 +295,7 @@ The standard library's one way per job is in [The standard library](collections.
 | `const` for a local that never changes, as in JavaScript | A `const` is worked out at compile time ([Modules](modules.md)); a local runs when its line is reached |
 | `switch` and `case` | In every language with a statement `switch` (C, Java, TypeScript, Go, Swift, C#), `break` inside it leaves the switch; here it leaves the loop, so a habit would be wrong with no error. `case` repeats a keyword on every arm |
 | `A \| B` for grouped patterns | Alternatives are a list, and a list is separated by commas |
-| Destructuring patterns, Rust's `Enum::V { a, b: x }`, with `..` rest and `match mut` | Most bound fields repeat `name: name`, and binding needs its own rules for views, moves and grouped arms; variant narrowing reuses the narrowing optionals have. A rest form lets every `match` ignore a new field without a word |
+| Destructuring patterns, Rust's `Enum::V { a, b: x }`, with `..` rest | Most bound fields repeat `name: name`, and binding needs its own rules for views, moves and grouped arms; variant narrowing reuses the narrowing optionals have. A rest form lets every `match` ignore a new field without a word |
 | `_` covering `null`, as Rust's `_` covers `None` | `match r.error { E.A => …, _ => fail() }` would silently send success to `fail()` |
 | Overlapping patterns, the first match running, as in Rust | Likely a mistake, and the order of explicit patterns would carry meaning |
 | A guard on an arm, `n if n > 5 => …` | A second place to branch, and an arm that looks as if it covers a value but may not |

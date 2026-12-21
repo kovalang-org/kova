@@ -470,7 +470,7 @@ fn (db: mut Db)->transfer(amount: u64, io: std::Io) !DbError {
 | A span literal in days, `1d` | A calendar day is 23 or 25 hours across a daylight-saving change. |
 | A bare number of milliseconds for a span | Nothing at the call shows the unit. |
 | A span as a distinct integer type with unit constants, Go's `time.Duration` and `5 * time.Second` | It keeps the number's rules: `time.Sleep(5)` is 5 ns and `d * d` compiles. The literal is the same idiom, shorter, with nothing to import. |
-| Constructors and methods, `Duration.from_millis(n)`, `d.as_millis()`, `a.plus(b)`, as Rust, Zig and Java | A method tells the reader nothing `+` doesn't, and a writer computed a backoff in bare milliseconds to avoid them. |
+| Constructors and methods, Rust’s `Duration::from_millis(n)`, `d.as_millis()` and `a.checked_add(b)` | A method tells the reader nothing `+` doesn't, and a writer computed a backoff in bare milliseconds to avoid them. |
 | An unsigned span, as Rust's | `budget - elapsed` panics only when the clocks land one way; Rust made `Instant - Instant` saturate for the same reason. |
 | `1.5s`, or `m` for minutes | Two forms for one value (`1500ms` is the one); `m` is minutes, metres or months, so `min`, as C++'s `chrono`. |
 | Compiler-defined time arithmetic at run time alongside `std` declarations | Two definitions of the same run-time operation would need to agree. The compiler's table is only needed to fold `Duration` constants. |

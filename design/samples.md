@@ -54,7 +54,7 @@ struct Page {
 
 // The page at `url`, its head and its body within five seconds.
 fn fetch(url: String, client: http::Client, io: std::Io) Page!std::IoError {
-    let io_request: std::NarrowedIo = io.within(5s)  // five seconds from here, for the head and the body
+    let io_request: std::Io = io.within(5s)  // five seconds from here, for the head and the body
     let request = http::ClientRequest.new(http::Method.Get, url.clone())
     var response: http::ClientResponse = try client.send(request, io_request)  // returns at the head
     let body: String = try response.body->read_all(1024 * 1024, io_request)

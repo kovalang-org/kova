@@ -391,7 +391,7 @@ fn (p: mut Parser)->task_group_inner(word: GroupWord) ast::TaskGroup!Error {
         "`taskgroup` block",
         "`{` after the block's header",
     )
-    return ast::TaskGroup{ start: kw.start, cap: cap, limit: limit, body: body, .. }
+    return ast::TaskGroup{ start: kw.start, cap: cap, limit: limit, body: body }
 }
 
 fn (p: Parser).cap_name(cap: ast::ExprRef) String in p {
@@ -478,73 +478,6 @@ fn (p: mut Parser)->header_items_inner(open: Token, close: Tag, quiet: bool) Gro
     }
     p->advance()
     return items
-}
-
-// Reads the rejected named `group` form as a task group, retaining its name.
-pub fn (p: mut Parser)->parse_old_group() ast::TaskGroup!Error {
-    let kw: Token = p->advance()
-    let n: Token = p->advance()
-    let name = ast::Name.span(n.start, n.end)
-    let items: GroupHeader = try p->header_items(Tag.Rparen, false)
-    let in_header: bool = p.in_header
-    p.in_header = true
-    let result: ?ast::Name
-    if p->peek().tag == Tag.Lbrace {
-        result = null
-        p.in_header = in_header
-    } else {
-        let read: ast::Name!Error = p->parse_type("the type each task gives, or `{`")
-        p.in_header = in_header
-        if read.error != null {
-            return read.error
-        }
-        result = read
-    }
-    let cap: String = p.cap_name(items.cap)
-    let message: String = "there is no `group`: tasks run in a `taskgroup` block, which has no name, no result type and no `wait_all`, and each task's result goes to a place declared above the block, written at its `}`"
-    let fix: String
-    if result != null {
-        let t: String = p.src.text[usize(result.start)..<usize(p.last_end())]
-        let bang: ?usize = t.index_of("!")
-        let value: String
-        let try_: String
-        if bang != null {
-            value = t[..<bang]
-            try_ = "try "
-        } else {
-            value = t
-            try_ = ""
-        }
-        if value.len() == 0 || value == "void" {
-            fix = "write `taskgroup (${cap}) {`, and `${try_}spawn f(x)` for each task"
-        } else {
-            fix = "write `taskgroup (${cap}) {`; declare the results above it, `var results = List<${value}>.new()`, write `results->push(${try_}spawn f(x))` for each task, and use `results` after the `}`, where `${name.text(p.src)}.wait_all(${cap})` gave them; a single result is `let r: ${value}` above the block and `r = ${try_}spawn f(x)`"
-        }
-    } else {
-        fix = "write `taskgroup (${cap}) {`, and `spawn f(x)` for each task"
-    }
-    let limit: ?ast::ExprRef = items.limit
-    let limit_fix: String
-    if limit != null {
-        limit_fix = "write `taskgroup (${cap}, limit: ${p.source(limit)}) {`"
-    } else {
-        limit_fix = ""
-    }
-    p->report(kw.start, "taskgroup-form", message, fix)
-    if limit != null {
-        p->report(
-            p.arena.expr(limit).start,
-            "taskgroup-limit",
-            "the old `group` form has no limit",
-            limit_fix,
-        )
-    }
-    let body: ast::Block!Error = p->parse_block(kw, "`group` block", "`{` after the group's header")
-    p.in_header = in_header
-    if body.error != null {
-        return body.error
-    }
-    return ast::TaskGroup{ start: kw.start, cap: items.cap, body: body, old: name, .. }
 }
 
 // Reads a lock and its body, with an optional writable borrow of the mutex data.
@@ -837,24 +770,11 @@ pub fn (p: mut Parser)->with_block() ast::ExprRef!Error {
     return p->new_expr(word.start, p.last_end(), ast::ExprKind.Bad)
 }
 
-// Reads a spawned call or reports a group name, misplaced `try`, or block after `spawn`.
+// Reads a spawned call or reports misplaced `try`, or block after `spawn`.
 pub fn (p: mut Parser)->parse_spawn() ast::ExprRef!Error {
     let kw: Token = p->advance()
     let n: Token = p->peek()
     match n.tag {
-        Tag.KwIn => {
-            p->advance()
-            let g: Token = try p->expect(Tag.Ident, "the group's name after `spawn in`")
-            let call: ast::ExprRef = try p->parse_unary()
-            let written: String = p.source(call)
-            p->report(
-                n.start,
-                "spawn-form",
-                "`${p.src.text[usize(kw.start)..<usize(g.end)]}` is not valid: `spawn` starts a task in the innermost enclosing `taskgroup` block without naming the group",
-                "write `spawn ${written}`, its result to a place declared above the block, written at its `}`, as `results->push(spawn ${written})`; `try spawn` passes up an error of the function's own type",
-            )
-            return p->new_expr(kw.start, p.arena.expr(call).end, ast::ExprKind.Bad)
-        }
         Tag.KwTry => {
             p->advance()
             let call: ast::ExprRef = try p->parse_unary()
@@ -918,12 +838,7 @@ pub fn (p: mut Parser)->task_group_value(kw: Token) ast::ExprRef!Error {
     } else {
         fix = "write the block where the tasks start: `taskgroup (${cap}) { spawn f(x) }`; a result goes to a place declared above it"
     }
-    let message: String
-    if p.text(kw) == "taskgroup" {
-        message = "a `taskgroup` is a block, not a value: no `let`, `var` or argument holds one, and its `}` waits for its tasks"
-    } else {
-        message = "there is no `${p.text(kw)}`, and a `taskgroup` is a block, not a value: no `let`, `var` or argument holds one, and its `}` waits for its tasks"
-    }
+    let message: String = "a `taskgroup` is a block, not a value: no `let`, `var` or argument holds one, and its `}` waits for its tasks"
     p->report(kw.start, "taskgroup-form", message, fix)
     if !header {
         return Error.Syntax

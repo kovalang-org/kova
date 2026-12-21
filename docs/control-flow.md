@@ -46,7 +46,7 @@ section_aliases:
 - **Exhaustive**: cover every value or add `_` (`incomplete-match`); a `String` match always needs `_`. Patterns never share a value (`overlapping-arms`), so arm order doesn't matter. `_` is the last arm (`wildcard-last`).
 - **Optionals**: name `null` explicitly, in its own arm or as `null, _ =>`; `_` never covers `null`. Only `null` and `_` is `match-null` (use `if`). An arm without `null` narrows the subject to `T`.
 - **Arm bodies**: one simple statement inline (`Pattern => stmt`), otherwise `Pattern => { ... }`; an `if`, `for` or `match` needs the braces. An empty arm is `=> {}`.
-- **Variant narrowing**: an arm whose only pattern is one variant narrows the subject to it, so payload fields are read, written and moved through the subject (`t.val += by`). The subject must be a local, a parameter or a field path: bind a call's result with `let` first. A grouped arm or `_` reads no payload. There is no `match mut`.
+- **Variant narrowing**: an arm whose only pattern is one variant narrows the subject to it, so payload fields are read, written and moved through the subject (`t.val += by`). The subject must be a local, a parameter or a field path: bind a call's result with `let` first. A grouped arm or `_` reads no payload.
 
 ```kova
 pub enum Tree {

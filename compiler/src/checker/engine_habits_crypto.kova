@@ -6,40 +6,6 @@ import kova_selfhost::diag
 import kova_selfhost::parser
 import kova_selfhost::checked
 
-// zig: habits/crypto.zig:renamedType
-fn engine_renamed_type(last: String) ?EngineTypeReplacement {
-    if last == "Hash" {
-        return EngineTypeReplacement{
-            name: "HashAlgorithm",
-            why: "the hash of a keyed or negotiated job, as an HMAC's or a TLS suite's, is a `crypto::HashAlgorithm`, and `std::Hash` a map key's",
-        }
-    }
-    if last == "Aead" {
-        return EngineTypeReplacement{
-            name: "AeadAlgorithm",
-            why: "an authenticated cipher chosen where it runs, as a TLS suite's, is a `crypto::AeadAlgorithm`, as such a hash is a `crypto::HashAlgorithm`",
-        }
-    }
-    return null
-}
-
-// zig: habits/crypto.zig:movedType
-fn engine_moved_type(last: String) ?EngineTypeReplacement {
-    if last == "PublicKey" {
-        return EngineTypeReplacement{
-            name: "PublicKey",
-            why: "a key that checks signatures is a `crypto::PublicKey`, made by `crypto::PublicKey.rsa`, `p256` or `p384`, and a certificate's `public_key` a `?crypto::PublicKey`, null for a key `std::crypto` doesn't verify with",
-        }
-    }
-    if last == "SignatureAlgorithm" {
-        return EngineTypeReplacement{
-            name: "SignatureAlgorithm",
-            why: "a signature's algorithm is a `crypto::SignatureAlgorithm`, which `key.verify(alg, message, signature)` takes, and a certificate's `signature_algorithm` a `?crypto::SignatureAlgorithm`, null for one `std::crypto` doesn't verify",
-        }
-    }
-    return null
-}
-
 // zig: habits/crypto.zig:passwordCall
 pub fn (c: mut Engine)->engine_password_call(
     s: HabitShape,
@@ -566,101 +532,6 @@ fn (c: mut Engine)->engine_variant_habit(s: u32, name: ast::Name) bool!BodyError
     return true
 }
 
-// zig: habits/crypto.zig:isSecret
-fn (c: mut Engine)->engine_is_secret(t: checked::Type) bool!BodyError {
-    let s: ?u32 = t.named_index()
-    if s == null {
-        return false
-    }
-    let info: TypeRow = try c->engine_table_type_at(s)
-    return c.engine_source_in_std(info.src) && info.name == "crypto::Secret"
-}
-
-struct EngineKeyedJob {
-    name: String,
-    count: usize,
-    key: usize = 0,
-    rest: String,
-}
-
-// zig: habits/crypto.zig:keyed
-fn engine_keyed_jobs() [5]EngineKeyedJob {
-    return [
-        EngineKeyedJob{ name: "hmac", count: 2, rest: "message", .. },
-        EngineKeyedJob{ name: "verify_hmac", count: 3, rest: "message, tag", .. },
-        EngineKeyedJob{ name: "hkdf", count: 4, rest: "salt, info, n", .. },
-        EngineKeyedJob{ name: "hkdf_extract", count: 2, key: 1, rest: "salt" },
-        EngineKeyedJob{ name: "hkdf_expand", count: 3, rest: "info, n", .. },
-    ]
-}
-
-// zig: habits/crypto.zig:keyedOnAlgorithm
-fn (c: mut Engine)->engine_keyed_on_algorithm(m: EngineHabitMethod) bool!BodyError {
-    let info: TypeRow = try c->engine_table_type_at(m.s)
-    if !c.engine_source_in_std(info.src) || info.name != "crypto::HashAlgorithm" {
-        return false
-    }
-    var job: ?EngineKeyedJob = null
-    for k in engine_keyed_jobs() {
-        if k.name == m.name.text(c.src) {
-            job = k.clone()
-            break
-        }
-    }
-    if job == null {
-        return false
-    }
-    let given: EngineArgsAlone = try c->engine_calls_args_alone(m.args)
-    let key: usize = job.key
-    let alg: String
-    if m.on_type {
-        alg = "alg"
-    } else {
-        alg = try c->engine_receiver_text(m.object)
-    }
-    let message = "`crypto::HashAlgorithm` has no function `${job.name}`: a keyed job is a function of its key, a `crypto::Secret`, and the algorithm its first argument, as in `key.${job.name}(alg, ${job.rest})`"
-    let t: checked::Type
-    if m.args.len() == job.count {
-        t = c.out.type_run(given.types)[key]
-    } else {
-        t = checked::ERR
-    }
-    let bytes: bool = t == checked::STRING || try c->engine_run_items_of(t) == checked::TYPE_U8
-    if m.on_type || (!try c->engine_is_secret(t) && !bytes) {
-        c->engine_report(
-            m.name.start,
-            "unknown-function",
-            own message,
-            "write `key.${job.name}(${alg}, ${job.rest})`, `key` a `crypto::Secret`: `crypto::Secret.from(bytes)` makes one of bytes",
-        )
-        return true
-    }
-    var text = ""
-    let arg: ast::ExprRef = c.file.arena.operands.get(m.args)[key]
-    let written: String = c.engine_source(arg)
-    if bytes {
-        text->append("crypto::Secret.from(${written})")
-    } else {
-        text->append(try c->engine_receiver_text(arg))
-    }
-    text->append(".${job.name}(${alg}")
-    for i in 0..<m.args.len() {
-        if i != key {
-            text->append(", ${c.engine_source(c.file.arena.operands.get(m.args)[i])}")
-        }
-    }
-    text->append(")")
-    let edit = EngineEdit{
-        start: c.file.arena.expr(m.e).start,
-        end: c.file.arena.expr(m.e).end,
-        text: own text,
-        import_: "std::crypto",
-        ..
-    }
-    try c->engine_report_edit(m.name.start, "unknown-function", own message, own edit)
-    return true
-}
-
 // zig: habits/crypto.zig:pastViews
 pub fn (c: Engine).engine_past_views(v: checked::ExprId) checked::ExprId {
     var x: checked::ExprId = v
@@ -869,83 +740,6 @@ fn (c: Engine).engine_arg_text(s: HabitShape, k: usize, fallback: String) String
         return c.engine_source(c.file.arena.operands.get(args)[k]).clone()
     }
     return fallback.clone()
-}
-
-// zig: habits/crypto.zig:partsVerifyCall
-fn (c: mut Engine)->engine_parts_verify_call(s: HabitShape) bool!BodyError {
-    if c.src.in_std {
-        return false
-    }
-    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
-    for i in 0..<args.len() {
-        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
-    }
-    let name: String = s.name
-    let message = "${try c->engine_shape_missing(s)}: a signature is checked by its key, a `crypto::PublicKey` made once by a constructor that checks it, then `key.verify(alg, message, signature)`, whose algorithm names the hash and the signature's form"
-    let ecdsa: bool = name.starts_with("verify_ecdsa_")
-    let make: String
-    let hash_at: usize
-    let rest: usize
-    if ecdsa {
-        let point: String = c.engine_arg_text(s, 0, "point")
-        let half: String
-        let curve: String
-        if name.ends_with("p384") {
-            half = "49"
-            curve = "p384"
-        } else {
-            half = "33"
-            curve = "p256"
-        }
-        make = "crypto::PublicKey.${curve}(${point}[1..<${half}], ${point}[${half}..])"
-        hash_at = 1
-        rest = 2
-    } else {
-        let modulus: String = c.engine_arg_text(s, 0, "modulus")
-        let exponent: String = c.engine_arg_text(s, 1, "exponent")
-        make = "crypto::PublicKey.rsa(${modulus}, ${exponent})"
-        hash_at = 2
-        if name == "verify_rsa_pss" {
-            rest = 4
-        } else {
-            rest = 3
-        }
-    }
-    let hash: ?String
-    if hash_at < args.len() {
-        hash = engine_hash_bits(c.engine_source(c.file.arena.operands.get(args)[hash_at]))
-    } else {
-        hash = null
-    }
-    let alg: EngineAlgorithmKey
-    if ecdsa {
-        alg = engine_algorithm_text("Ecdsa", hash, "Der")
-    } else if name == "verify_rsa_pss" {
-        alg = engine_algorithm_text("RsaPss", hash, "")
-    } else {
-        alg = engine_algorithm_text("RsaPkcs1", hash, "")
-    }
-    let why: String
-    if ecdsa {
-        why = ", x then y after the point's `0x04`"
-    } else {
-        why = ""
-    }
-    let salt: String
-    if name == "verify_rsa_pss" {
-        salt = ", RSA-PSS's salt the hash's length"
-    } else {
-        salt = ""
-    }
-    let msg: String = c.engine_arg_text(s, rest, "message")
-    let sig: String = c.engine_arg_text(s, rest + 1, "signature")
-    c->engine_report(
-        s.engine_shape_missing_at(),
-        "unknown-function",
-        own message,
-        "make the key, `let key = try ${make}`${why}, then write `try key.verify(${alg.code}, ${msg}, ${sig})`${alg.note}${salt}",
-    )
-    return true
 }
 
 // zig: habits/crypto.zig:goVerifyCall
@@ -1236,11 +1030,6 @@ struct EngineNamedAlgorithm {
 struct EngineAlgorithmKey {
     code: String,
     note: String,
-}
-
-struct EngineTypeReplacement {
-    name: String,
-    why: String,
 }
 
 // struct { encoded: bool }

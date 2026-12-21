@@ -1098,7 +1098,7 @@ def file_and_clock(kova, out, env, report):
     for selected, expected, tiers in (
         ('a file the real OS opened, used through a simulated world',
          b'a file the real OS opened is used through a testing::World, another world', ([],)),
-        ('a SimulatedIo dropped before a file it opened',
+        ('a world dropped before a file it opened',
          b'is still open: open a file through an `io` that outlives it, or let the file go out of scope first'
          b' at src/simulated.test.kova:95:5\n', ([], ['--release'])),
     ):

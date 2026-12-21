@@ -252,7 +252,7 @@ HTTP has two messages. Each side sends one and receives the other. An outgoing m
 | A returned body that `std` pulls from, as in axum, fetch and Rack's `each` | It needs owned interface values, and the body couldn't see the app or the shutdown. A loop turns into a struct's fields |
 | The program owns the connection loop and `std` provides only the protocol | Keep-alive and limits in every program, and HTTP/2 can't come in underneath |
 | The method in the pattern, `"GET /items/{id}"`, as in Go 1.22 | `"GTE /items"` compiles. Go kept the string only to keep `Handle`'s signature |
-| `table->get(…)`, `table->post(…)`, as in Express and Gin | `get` and `put` are what `std::Map` calls a lookup and an insert, and it means seven functions for one job |
+| `table->get(…)`, `table->post(…)`, as in Express and Gin | `get` and `put` are what `Map` calls a lookup and an insert, and it means seven functions for one job |
 | Programs marking their own types `#used_up` or `#must_use`, as Rust's `#[must_use]` | It is public syntax for a job that is rare outside `std` |
 | Every result must be used unless marked, as in Swift | Most calls, such as `seen->remove(key)`, have no result a caller must read |
 | A limit on the whole exchange, set by the server | It ends streams and long transfers, and a handler can't widen it |

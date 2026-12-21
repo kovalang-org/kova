@@ -1843,280 +1843,6 @@ fn (c: Engine).engine_arm_references_expr(
     return ast::Walked.Descend
 }
 
-// zig: match.zig:removedHabits
-pub fn (c: mut Engine)->engine_removed_habits(
-    e: ast::ExprRef,
-    m: ast::Match,
-    t: checked::Type,
-    old_mut: ?u32,
-) EngineRemovedKey!BodyError {
-    let start: u32 = c.file.arena.expr(e).start
-    var destructuring: bool = false
-    var needs_payload: bool = false
-    var tested: ?ast::FieldInit = null
-    var at: u32 = old_mut ?? start
-    for i in 0..<usize(m.arms.count) {
-        let patterns: ast::Run<ast::Pattern> = c.file.arena.arms.get(m.arms)[i].patterns
-        for pat in c.file.arena.patterns.get(patterns) {
-            let value: ast::ExprRef
-            match pat.kind {
-                ast::PatternKind.Value => value = pat.kind.value
-                ast::PatternKind.Range => continue
-            }
-            let p: ast::ExprRef = parser::strip_parens(value, c.file.arena)
-            let kind: ast::ExprKind = c.file.arena.expr(p).kind
-            match kind {
-                ast::ExprKind.StructLit => {
-                    if kind.value.variant == null {
-                        continue
-                    }
-                    if !destructuring && old_mut == null {
-                        at = kind.value.open
-                    }
-                    destructuring = true
-                    for field in c.file.arena.field_inits.get(kind.value.fields) {
-                        let v: ast::ExprRef = parser::strip_parens(field.value, c.file.arena)
-                        let form: ast::ExprKind = c.file.arena.expr(v).kind
-                        let compares: bool
-                        match form {
-                            ast::ExprKind.Name => {
-                                let name: String = c.src.spelling(form.text)
-                                if name != "_" {
-                                    needs_payload = true
-                                }
-                                compares = (
-                                    ast::is_type_shaped(name)
-                                    || (try c.engine_find_const(name)) != null
-                                )
-                            }
-                            _ => {
-                                needs_payload = true
-                                compares = true
-                            }
-                        }
-                        if compares && tested == null {
-                            tested = field
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    if old_mut == null && !destructuring {
-        return EngineRemovedKey.None
-    }
-    let source: String = c.engine_source(parser::strip_parens(m.subject, c.file.arena))
-    let original: EnginePath = try c->engine_path_of(m.subject)
-    let path: EnginePath = try c.engine_path_narrowable(original)
-    let name_first: bool = path.local == null && (needs_payload || old_mut != null)
-    let root: ?u32 = path.local
-    let root_writable: bool
-    if root != null {
-        let local: EngineLocal = c.rows.locals.rows[usize(root)]
-        root_writable = (
-            local.mutable
-            || c.engine_mut_param(local)
-            || local.param == ParamMode.Own
-            || c.engine_writable(local)
-        )
-    } else {
-        root_writable = false
-    }
-    let new_name: String
-    if name_first {
-        if old_mut != null {
-            new_name = try c.engine_fresh_named("slot")
-        } else {
-            new_name = try c.engine_fresh_named("matched")
-        }
-    } else {
-        new_name = source.clone()
-    }
-    var pieces = List<diag::Piece>.new()
-    var sure: bool = t != checked::ERR && !m.skipped
-    var changed: bool = false
-    let subject: ast::Expr = c.file.arena.expr(m.subject)
-    if name_first {
-        let file: String = c.src.text.clone()
-        let line: u32 = engine_line_start(file, start)
-        let indent: String = file[usize(line)..<usize(start)]
-        for byte in indent.bytes() {
-            if byte != ' ' && byte != '\t' {
-                sure = false
-                break
-            }
-        }
-        if c.engine_match_error_of(m.subject) != null {
-            sure = false
-        }
-        let bind: String
-        if old_mut != null {
-            bind = "let ${new_name}: mut ${try c->engine_tn(t)} = mut ${source}"
-        } else {
-            let written: String = try c->engine_typed_name(new_name, t, source, start)
-            bind = "let ${written} = ${source}"
-        }
-        pieces->push(
-            diag::Piece{
-                start: start,
-                end: subject.end,
-                text: "${bind}\n${indent}match ${new_name}",
-                ..
-            },
-        )
-    } else if old_mut != null {
-        if !root_writable && needs_payload {
-            sure = false
-        }
-        pieces->push(diag::Piece{ start: old_mut, end: subject.start, text: "", .. })
-    }
-    for i in 0..<usize(m.arms.count) {
-        let arm: ast::Arm = c.file.arena.arms.get(m.arms)[i]
-        for j in 0..<usize(arm.patterns.count) {
-            let pat: ast::PatternKind = c.file.arena.patterns.get(arm.patterns)[j].kind
-            let value: ast::ExprRef
-            match pat {
-                ast::PatternKind.Value => value = pat.value
-                ast::PatternKind.Range => continue
-            }
-            let p: ast::Expr = c.file.arena.expr(parser::strip_parens(value, c.file.arena))
-            let form: ast::ExprKind = p.kind
-            match form {
-                ast::ExprKind.StructLit => {
-                    let lit: ast::StructLit = form.value
-                    let variant: ?ast::Name = lit.variant
-                    if variant == null {
-                        continue
-                    }
-                    let bindings: EngineVariantBindingsResultKey = try c.engine_variant_bindings(
-                        lit.fields,
-                    )
-                    sure = sure && bindings.sure
-                    if c.src.text[usize(lit.open)..<usize(p.end)].contains("//") {
-                        sure = false
-                    }
-                    let end: u32 = variant.start + u32(variant.text(c.src).len())
-                    pieces->push(diag::Piece{ start: end, end: p.end, text: "", .. })
-                    if bindings.binds && arm.patterns.count == 1 {
-                        var refs = EngineArmReferencesKey{
-                            subject: new_name.clone(),
-                            fields: lit.fields,
-                            ..
-                        }
-                        var visit = RemovedArmReferences{ .. }
-                        ast::walk(arm.body.stmts, c.file.arena, mut visit)
-                        visit.pending->reverse()
-                        for {
-                            let action: ?EngineArmVisit = visit.pending->pop()
-                            if action == null {
-                                break
-                            }
-                            let base: usize = visit.pending.len()
-                            match action {
-                                EngineArmVisit.Assign => {
-                                    let assign: fn(
-                                        Engine,
-                                        mut EngineArmReferencesKey,
-                                        ast::Assign,
-                                        mut RemovedArmReferences,
-                                    ) = action.hook
-                                    assign(c, mut refs, action.a, mut visit)
-                                }
-                                EngineArmVisit.Expr => {
-                                    let expr: fn(
-                                        Engine,
-                                        mut EngineArmReferencesKey,
-                                        ast::ExprRef,
-                                        mut List<diag::Piece>,
-                                    ) ast::Walked = action.hook
-                                    if (
-                                        expr(c, mut refs, action.e, mut pieces)
-                                        == ast::Walked.Descend
-                                    ) {
-                                        c.file.arena.expr(action.e).children(
-                                            c.file.arena,
-                                            mut visit,
-                                        )
-                                    }
-                                }
-                            }
-                            // Process this node's children before its next sibling.
-                            visit.pending[base..]->reverse()
-                        }
-                        sure = sure && refs.sure && !refs.changed
-                        changed = changed || refs.changed
-                    } else if bindings.binds {
-                        sure = false
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let code: String
-    let message: String
-    let instruction: String
-    if old_mut != null {
-        code = "match-mut"
-        message = "`match mut` is not a match form: a single-variant arm reads or changes fields through the subject"
-        if name_first {
-            instruction = "bind a writable `let slot: mut T = mut …` first, then write `match slot` and use `slot.field` in its variant arm"
-        } else {
-            instruction = "write `match` without `mut` and use the writable subject's fields in the variant arm"
-        }
-    } else {
-        code = "pattern-destructure"
-        message = "a match pattern names the variant alone and binds no fields"
-        if name_first {
-            instruction = "name the subject in a `let` first, then match that name and use its fields in the variant arm"
-        } else {
-            instruction = "remove the pattern's braces and read the fields through the subject inside its single-variant arm"
-        }
-    }
-    if tested != null {
-        let value: String = c.engine_source(parser::strip_parens(tested.value, c.file.arena))
-        let name: String = tested.name.text(c.src).clone()
-        c->engine_report(
-            at,
-            own code,
-            own message,
-            "${instruction}; a comparison of a field moves into the arm as an `if`, as `if ${new_name}.${name} == ${value} {`, and the arms of one variant become one",
-        )
-        return EngineRemovedKey.SkipArms
-    }
-    let removed: EngineRemovedKey
-    if old_mut != null {
-        removed = EngineRemovedKey.SkipArms
-    } else {
-        removed = EngineRemovedKey.CheckArms
-    }
-    if changed {
-        c->engine_report(
-            at,
-            own code,
-            own message,
-            "${instruction}; the arm changes `${new_name}`, so read each field it needs after that into a `let` before the change",
-        )
-    } else if sure && pieces.len() > 0 {
-        var edit = EngineEdit{
-            start: pieces[0].start,
-            end: pieces[0].end,
-            text: pieces[0].text.clone(),
-            ..
-        }
-        for piece in pieces[1..] {
-            edit.also->push(piece.clone())
-        }
-        var fix: EngineFix = try c->fix_of(own edit)
-        fix.text = own instruction
-        c->engine_report_fix(at, own code, own message, own fix)
-    } else {
-        c->engine_report(at, own code, own message, own instruction)
-    }
-    return removed
-}
-
 // The AST visitor borrows the arena, not the checker. Resume each hook
 // with its source and edit buffer before scheduling any children.
 enum EngineArmVisit {
@@ -2451,20 +2177,10 @@ pub fn (c: mut Engine)->engine_if_let_edit(
 // zig: match.zig:matchArms
 pub fn (c: mut Engine)->engine_match_arms(e: ast::ExprRef) EngineMatchPartsKey!BodyError {
     let node: ast::Expr = c.file.arena.expr(e)
-    let match_: ast::Match
+    let m: ast::Match
     match node.kind {
-        ast::ExprKind.Match => match_ = node.kind.value
+        ast::ExprKind.Match => m = node.kind.value
         _ => panic("expected a match")
-    }
-    var m: ast::Match = match_
-    var old_mut: ?u32 = null
-    let written: ast::Expr = c.file.arena.expr(m.subject)
-    match written.kind {
-        ast::ExprKind.BorrowMut => {
-            old_mut = written.start
-            m.subject = written.kind.value
-        }
-        _ => {}
     }
     if parser::needs_context(m.subject, c.file.arena) {
         if m.if_let != null {
@@ -2485,7 +2201,7 @@ pub fn (c: mut Engine)->engine_match_arms(e: ast::ExprRef) EngineMatchPartsKey!B
     let before: usize = c.diags.items.len()
     // Rust's Ok/Err arms match the whole error union, not its error alone.
     let ok_err: bool
-    if m.if_let == null && old_mut == null {
+    if m.if_let == null {
         let arms: bool!BodyError = c->engine_ok_err_arms(m)
         if arms.error != null {
             c.ctx.error_reader = reader
@@ -2515,13 +2231,10 @@ pub fn (c: mut Engine)->engine_match_arms(e: ast::ExprRef) EngineMatchPartsKey!B
     let ref: ?ast::Ref<ast::IfLet> = m.if_let
     if ref != null {
         let indent: ?u32 = c.file.arena.if_lets.get(ref).indent
-        if indent != null && old_mut == null && t != checked::ERR && !c.engine_erred_since(before) {
+        if indent != null && t != checked::ERR && !c.engine_erred_since(before) {
             let edit: List<diag::Piece> = try c->engine_if_let_edit(e, m, t, indent)
             c->patch_if_let(ref, own edit)
         }
-        return EngineMatchPartsKey{ habit: true, .. }
-    }
-    if (try c->engine_removed_habits(e, m, t, old_mut)) == EngineRemovedKey.SkipArms {
         return EngineMatchPartsKey{ habit: true, .. }
     }
     if t == checked::ERR {
@@ -4753,27 +4466,6 @@ fn (c: mut Engine)->engine_variant_pattern_scoped(
                 return try c->engine_variant_call(e, name.start, own message, v, s, args, subject)
             }
         }
-        // `removedHabits` reports destructuring; the arm still matches the variant.
-        ast::ExprKind.StructLit => {
-            let lit: ast::StructLit = kind.value
-            let name: ast::Name = lit.type_name
-            let variant: ?ast::Name = lit.variant
-            if variant != null {
-                let word: String = name.text(c.src).clone()
-                if (
-                    c.engine_find_local(word) == null
-                    && try c->engine_written_types_names_type(word)
-                ) {
-                    let ty: checked::Type = try c->engine_resolve_type(name)
-                    if ty == t {
-                        let v: ?u32 = c.input.types.row(s).engine_variant(variant.text(c.src))
-                        if v != null {
-                            return engine_one_pattern(v)
-                        }
-                    }
-                }
-            }
-        }
         _ => {}
     }
     let text: String = c.engine_source(e)
@@ -5353,13 +5045,6 @@ enum EnginePatternKey {
 struct EngineCoveragePiece {
     values: checked::Values,
     line: u32,
-}
-
-// Removed
-enum EngineRemovedKey implements std::Equality {
-    None,
-    CheckArms,
-    SkipArms,
 }
 
 // struct { from: u32, to: u32, note: ?u32 }

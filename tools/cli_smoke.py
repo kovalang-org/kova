@@ -882,7 +882,7 @@ fn main() {}
     # The loop counter must be renamed because a later local uses i. Its
     # rejected header leaves a checked tree; the skipped statement does not.
     (work / 'recovery.kova').write_text('''pub fn first_pass(n: usize) usize {
-    for var i: usize = 0; i < n; i += 2 {
+    for (size_t i = 0; i < n; i += 2) {
         return i
     }
     let i: usize = 9
@@ -1026,9 +1026,9 @@ EMPTY_EDITS = 'af1349b9f5f9a1a6a0404dea36dcc949'
 def loop_recovery(data):
     lanes, bodies, events, cache = read_all(data)
     assert not cache and lanes == {0: [target_cases.host_target(), 'fast', 'true', 'all', 'false',
-                                      'b7d1a76860ea3db5eeff905cb22b5a3e', '2', '1', '1', '0', '0', '0', '5', '0']}
-    main = 'lane 0 root:recovery.kova[138,157) function ordinary'
-    loop = 'lane 0 root:recovery.kova[4,136) function ordinary'
+                                      '866941d27129cf949398be6eb9b846f3', '2', '1', '1', '0', '0', '0', '5', '0']}
+    main = 'lane 0 root:recovery.kova[136,155) function ordinary'
+    loop = 'lane 0 root:recovery.kova[4,134) function ordinary'
     assert list(map(describe, bodies)) == [main, loop]
     incomplete, recovered = bodies.values()
     assert incomplete == ['incomplete'] + ['-'] * 6
@@ -1046,13 +1046,13 @@ def loop_recovery(data):
 def loop_counters(data):
     lanes, bodies, events, cache = read_all(data)
     assert not cache and lanes == {0: [target_cases.host_target(), 'fast', 'false', 'all', 'false',
-                                      'c8f0674024758fd40fcab0920016bf0f', '14', '12', '2', '0', '0', '0', '26', '0']}
+                                      'a52eb960c80dbb9f271d66a377e6c26b', '14', '12', '2', '0', '0', '0', '26', '0']}
     # All ten declarations survive, including nested loops and calls to
     # testing::expect. Parser fixes do not enter the body edit stream.
     spans = {
-        'main': [(328, 484), (561, 772), (778, 962), (1043, 1232), (1280, 1536),
-                 (1542, 1674), (1680, 1824), (1830, 2025)],
-        'words': [(155, 356), (362, 549)],
+        'main': [(328, 482), (559, 766), (772, 952), (1033, 1220), (1268, 1520),
+                 (1526, 1656), (1662, 1806), (1812, 2007)],
+        'words': [(155, 354), (360, 545)],
     }
     roots = [f'lane 0 root:src/{file}.kova[{start},{end}) function ordinary'
              for file, ranges in spans.items() for start, end in ranges]

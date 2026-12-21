@@ -236,7 +236,7 @@ Its choices, which another format needn't copy: a struct and a map are both a ma
 | The format handing each key to the type as a `String` to compare | A `String` a key: 68–73% more allocator calls |
 | An options struct at each call (`json::Options{ .. }`) | Seven tokens of "the usual" at nearly every call; none of its knobs varies between programs |
 | A second entry point taking a reader, `json::deserialize_with(own text, read)` | Two ways to read a type, and the reader passed would most often be the type's own; a wrapper type does it, as in Go |
-| Separate typed `serde::read_*` helpers such as `serde::read_u32` | They duplicate `T.deserialize` for the same type, even as callbacks; a custom reader remains useful when it accepts a different wire form |
+| Separate typed helpers for scalars implementing `serde::Deserialize` | They duplicate `T.deserialize` for the same type, even as callbacks; a custom reader remains useful when it accepts a different wire form |
 | `omit_default`, Go's `omitempty`, serde's `skip_serializing_if` (a value equal to its default left out) | Needs `==` and a list of types; the default becomes part of the wire; can't leave out an empty list |
 | `json::Value`'s number as an `f64` (Go's default `any`) | `12345678901234567890.1` and a 64-bit id past 2^53 change on their way through; the text costs a `String` a number |
 | A bytes variant in `json::Value` | JSON has no bytes: a `Value` written as JSON couldn't be read back as itself |

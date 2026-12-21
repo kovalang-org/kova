@@ -756,37 +756,28 @@ pub fn (c: mut Engine)->engine_task_group_stmt(g: ast::TaskGroup) ?checked::Stmt
     } else {
         limit = null
     }
-    // A rejected named group is still visible for the wait_all diagnostic.
-    let legacy: ?ast::Name = g.old
     let line: u32 = c.engine_line_of(g.start)
-    let i: u32
-    if legacy != null {
-        i = try c->engine_declare(legacy, checked::VOID, false, EngineDeclareKind.Local)
-    } else {
-        i = u32(c.rows.locals.rows.len())
-        let name: diag::Spelling = c.src->synthesize_spelling("${i}taskgroup")
-        try c->engine_append_local(
-            EngineLocal{
-                local: c.out.next_local(),
-                name: name,
-                type: checked::VOID,
-                start: g.start,
-                line: line,
-                block_start: c.ctx.block_start,
-                ..
-            },
-        )
-    }
+    let i = u32(c.rows.locals.rows.len())
+    let name: diag::Spelling = c.src->synthesize_spelling("${i}taskgroup")
+    try c->engine_append_local(
+        EngineLocal{
+            local: c.out.next_local(),
+            name: name,
+            type: checked::VOID,
+            start: g.start,
+            line: line,
+            block_start: c.ctx.block_start,
+            ..
+        },
+    )
     let shown_cap: checked::Text = c.out->intern(cap_text)
     c.rows.locals->edit(i).group = EngineGroup{
         cap: shown_cap,
         loops: c.rows.loops.rows.len(),
         body: g.body.stmts,
         enclosing: c.ctx.block_start,
-        old: legacy != null,
         ..
     }
-    c.rows.locals->edit(i).line = line
     c.rows.locals->edit(i).reads = 1
     if cap != null && c.out.expr(cap).type != checked::ERR {
         let paths: checked::Run<EnginePath> = try c->engine_within_of(cap_e)
@@ -835,19 +826,16 @@ pub fn (c: mut Engine)->engine_task_group_stmt(g: ast::TaskGroup) ?checked::Stmt
     if pending == null {
         panic("taskgroup block without a group local")
     }
-    var group: EngineGroup = pending
     c.rows.bindings->hide(i, c.rows.locals.rows)
     c.rows.locals->edit(i).hidden = true
-    group.end_line = c.engine_line_of(g.body.end)
-    c.rows.locals->edit(i).group = group
-    if !ok || legacy != null {
+    if !ok {
         return null
     }
     if cap == null {
         panic("valid taskgroup without a capability")
     }
     let end: checked::Loc = c.engine_loc(g.body.end)
-    let errors: checked::Run<checked::Type> = group.errors
+    let errors: checked::Run<checked::Type> = pending.errors
     let fail: ?checked::ExprId
     if errors.count != 0 {
         let ret: ?checked::Type = c.engine_current_result()
@@ -895,59 +883,6 @@ pub fn (c: Engine).engine_inner_block_index() ?u32 {
         }
     }
     return null
-}
-
-// zig: concurrency.zig:groupNamed
-pub fn (c: Engine).engine_group_named(e: ast::ExprRef) ?u32!BodyError {
-    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
-    let k: ast::ExprKind = c.file.arena.expr(x).kind
-    match k {
-        ast::ExprKind.Name => {
-            let i: ?u32 = c.local_token(x)
-            if i != null && c.rows.locals.rows[usize(i)].group != null {
-                return i
-            }
-            return null
-        }
-        _ => return null
-    }
-}
-
-// zig: concurrency.zig:noWaitAll
-pub fn (c: mut Engine)->engine_no_wait_all(e: ast::ExprRef, _: ?u32) !BodyError {
-    let expr: ast::Expr = c.file.arena.expr(e)
-    let call: ast::ExprKind = expr.kind
-    match call {
-        ast::ExprKind.MethodCall => {
-            for j in 0..<usize(call.args.count) {
-                try c->engine_arg_alone(c.file.arena.operands.get(call.args)[j])
-            }
-            let word: String = call.name.text(c.src)
-            let name: String = c.engine_source(parser::strip_parens(call.object, c.file.arena))
-            if engine_is_cancel_call(word) {
-                c->engine_report(
-                    call.name.start,
-                    "taskgroup-form",
-                    "there is no `${name}.${word}()`: a `taskgroup` block is no value, and leaving it before the `}` cancels the tasks still at work; the first task under `try` that fails cancels the rest",
-                    "to cancel a block's tasks, leave it: a `return`, a `try` or a `break` between the `spawn` and the `}` cancels the tasks still at work, and the `}` waits for them to end",
-                )
-                return
-            }
-            let message: String
-            if word == "wait_all" {
-                message = "there is no `${name}.wait_all`: the `}` of a `taskgroup` waits for its tasks, and writes each task's result to its place, declared above the block"
-            } else {
-                message = "`${name}` is no value with functions: a `taskgroup` block is no value, its `}` waits for its tasks, and each result goes to a place"
-            }
-            c->engine_report(
-                expr.start,
-                "taskgroup-form",
-                own message,
-                "remove it: declare the results above the block, as `var results = List<T>.new()`, write `results->push(spawn f(x))` in it, `try spawn` for an error of the function's own type, and use `results` after its `}`; a single result is `let r: T` above and `r = spawn f(x)`",
-            )
-        }
-        _ => panic("expected a method call")
-    }
 }
 
 // zig: concurrency.zig:blockCaptured
@@ -1151,10 +1086,6 @@ fn (c: mut Engine)->engine_spawn_stmt_scoped(
     let g: ?EngineGroup = c.rows.locals.rows[usize(gi)].group
     if g == null {
         panic("missing spawn group")
-    }
-    if g.old {
-        try c->engine_task_args_alone(call_e)
-        return null
     }
     c.ctx.spawn_at = at
     c.ctx.spawn_out = null
