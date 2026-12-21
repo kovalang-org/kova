@@ -2,6 +2,7 @@ import std
 import std::fs
 import std::hex
 import std::testing
+import kova_selfhost::image
 
 // Output of the Zig fragment consumer fixture: one read-only section, its
 // imported pooled object and fixup, and the optional test digest. No fragment
@@ -57,6 +58,58 @@ fn (p: Package).publish_fragment(
 fn (records: Records).expect_record(key: Key, expected: []u8) {
     let actual: ?[]u8 = records.get(key)
     testing::expect(actual != null && actual == expected)
+}
+
+// The loader wire ends before the pooled constant. A test pass hashes only
+// that prefix, unlike the whole-record digest in the snapshot fixture.
+const WIRE_END: usize = 157
+
+fn check_fragment_record(record: []u8, frozen: []u8, has_digest: bool) !image::WireError {
+    var rows = image::Image.new()
+    let end: usize = try rows->read_fragment(record, 0, false)
+    testing::expect(end == WIRE_END)
+    let f: image::Fragment = rows.fragments()[0]
+    let payload: image::Span = rows.sections(f)[0].bytes
+    testing::expect(payload.start == 28 && payload.view(record) == "payload".bytes())
+    let encoded: List<u8> = try image::encode_fragment_rows(
+        record,
+        rows.sections(f),
+        rows.symbols(f),
+        rows.fixups(f),
+    )
+    testing::expect(encoded == frozen[..<end])
+    testing::expect(record[end..<frozen.len()] == frozen[end..])
+    let trailer: []u8 = record[frozen.len()..]
+    if has_digest {
+        testing::expect(trailer == blake3(encoded))
+    } else {
+        testing::expect(trailer.len() == 0)
+    }
+}
+
+fn test_fragment_records(root: String, io: std::Io) !std::IoError {
+    let heads: Blobs = require(Blobs.open(root, BIG_BUDGET, io))
+    let path = "${root}/bodies"
+    try fs::mkdir(path, io)
+    let p: Package = fixture_package(fixture_key(0), fixture_key(7), Form.Check)
+    let a: Key = fixture_key(1)
+    let frozen: List<u8> = unhex(ZIG_WIRE)
+    var full: List<u8> = frozen.clone()
+    full->append(blake3(frozen[..<WIRE_END]))
+    p.publish_fragment(heads, path, a, full, frozen, io)
+    var db = Bodies.open(path, BIG_BUDGET, io)
+    let snapshot: Snapshot = require(p.open(heads, mut db, a, io))
+    let records: Records = snapshot.load(mut db, RecordKind.Fragment, io)
+    for key in [u8(3), u8(4)] {
+        let record: ?[]u8 = records.get(fixture_key(key))
+        testing::expect(
+            record != null && check_fragment_record(record, frozen, key == 3).error == null,
+        )
+    }
+}
+
+test "package blocks: borrow a fragment with its pool and optional wire digest" (io: std::Io) {
+    try isolated(test_fragment_records, io)
 }
 
 fn test_snapshot(root: String, io: std::Io) !std::IoError {
