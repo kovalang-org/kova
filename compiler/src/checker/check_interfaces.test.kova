@@ -526,3 +526,67 @@ fn (s: TypeStore).numeric_bounds(t: checked::Type) u8 {
     }
     return 0
 }
+
+test "a failed qualified interface read leaves the next file its own imports" (io: std::Io) {
+    var bad = diag::Source.init("bad.kova", "struct Bad implements missing::Show {}\n")
+    var good = diag::Source.init(
+        "good.kova",
+        "import shop::display\nstruct Good implements display::Show {}\n",
+    )
+    var home = diag::Source.init(
+        "display.kova",
+        "pub interface Show { fn (s: Self).show() String }\n",
+    )
+    home.module = "shop::display"
+    home.root = false
+    var diags = diag::DiagnosticList{ .. }
+    let first: ast::File = try parser::parse(mut bad, mut diags, io)
+    let second: ast::File = try parser::parse(mut good, mut diags, io)
+    let display: ast::File = try parser::parse(mut home, mut diags, io)
+    let units: [_]Unit = [
+        Unit{ src: own bad, file: own first, .. },
+        Unit{ src: own good, file: own second, .. },
+        Unit{ src: own home, file: own display, .. },
+    ]
+    var d: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
+    var types = TypeStore.new(null)
+    try d->collect_types(units, mut types, mut diags)
+    testing::expect(d.collection_gap == null && diags.items.len() == 1)
+    testing::expect(diags.items[0].file == "bad.kova")
+    testing::expect(types.row(1).implemented.len() == 1 && types.row(1).implemented[0] == 2)
+}
+
+test "the same qualified interface follows each file's imports and test visibility" (io: std::Io) {
+    let first = diag::Source.init(
+        "first.test.kova",
+        "import shop::display\nstruct First implements display::Show {}\n",
+    )
+    let second = diag::Source.init(
+        "second.kova",
+        "import shop::display\nstruct Second implements display::Show {}\n",
+    )
+    let third = diag::Source.init(
+        "third.kova",
+        "import other::display\nstruct Third implements display::Show {}\n",
+    )
+    let show: String = "pub interface Show { fn (s: Self).show() String }\n"
+    var shop = diag::Source.init("shop.test.kova", show.clone())
+    shop.module = "shop::display"
+    shop.root = false
+    var other = diag::Source.init("other.kova", show.clone())
+    other.module = "other::display"
+    other.root = false
+    var diags = diag::DiagnosticList{ .. }
+    var units = List<Unit>.new()
+    for source in [first, second, third, shop, other] {
+        var src: diag::Source = source.clone()
+        let file: ast::File = try parser::parse(mut src, mut diags, io)
+        units->push(Unit{ src: own src, file: own file, .. })
+    }
+    var d: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
+    var types = TypeStore.new(null)
+    try d->collect_types(units, mut types, mut diags)
+    testing::expect(d.collection_gap == null && diags.items.len() == 1)
+    testing::expect(diags.items[0].file == "second.kova" && diags.items[0].name == "test-only")
+    testing::expect(types.row(0).implemented[0] == 3 && types.row(2).implemented[0] == 4)
+}

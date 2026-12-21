@@ -2,6 +2,7 @@
 //! substituting partial signatures for forms it does not yet check.
 
 import std
+import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -31,11 +32,27 @@ fn unported_signature(reason: own String) FunctionAdmission {
 fn (types: mut TypeStore)->take_signature_reader(
     src: diag::Source,
     file: u32,
-    names: Declared,
+    names: mut Declared,
     diags: mut diag::DiagnosticList,
 ) Engine {
     let parsed = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
-    return types->take_declaration_file(src.clone(), own parsed, file, names, mut diags)
+    var c: Engine = types->take_type_reader(src.clone(), own parsed, file, mut diags)
+    if names.signature_units.len() == 0 {
+        names.signature_units = names.module_units()
+    }
+    c.input.scope = names.files[usize(file)].clone()
+    c.input->exchange_signature_names(mut names)
+    return c
+}
+
+// Lend the package tables for a single diagnostic read. Only the file scope
+// varies between readers. Return the tables before inspecting the result.
+fn (input: mut BodyInput)->exchange_signature_names(names: mut Declared) {
+    mem::swap(mut input.units, mut names.signature_units)
+    mem::swap(mut input.modules, mut names.modules)
+    mem::swap(mut input.type_names, mut names.types)
+    mem::swap(mut input.alias_targets, mut names.aliases)
+    mem::swap(mut input.packages, mut names.packages)
 }
 
 fn check_function_signature(
@@ -219,8 +236,9 @@ fn check_function_signature(
     let sig: SignatureTypes = resolved.types
     let local: ?ast::Hoisted = f.local
     if local != null {
-        var c: Engine = types->take_signature_reader(src, file, names, mut diags)
+        var c: Engine = types->take_signature_reader(src, file, mut names, mut diags)
         let result: !BodyError = c->local_function_fix(f, local, sig, scope)
+        c.input->exchange_signature_names(mut names)
         types.* = own c.input.types
         diags.* = own c.diags
         if result.error != null {
