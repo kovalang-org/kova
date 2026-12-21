@@ -675,7 +675,8 @@ fn id<T: std::Clone>(x: own T) T {
     prime = build(source, True)
     assert prime.returncode == 0, prime
     moved = source.replace('fn main', '// Moved.\nfn main').replace('id(first())', 'id(missing())')
-    for text, location, hits in [(source.replace('Clone', 'Error'), b'8:12: error[unmet-constraint]', 0),
+    # Changing `id`'s bound re-checks its caller `main`; `first` does not depend on it.
+    for text, location, hits in [(source.replace('Clone', 'Error'), b'8:12: error[unmet-constraint]', 1),
                                  (moved, b'9:15: error[unknown-function]', 1)]:
         warm, cold = build(text, True), build(text, False)
         assert warm.returncode == cold.returncode == 1 and location in warm.stderr, (warm, cold)

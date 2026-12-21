@@ -20,6 +20,8 @@ pub struct FingerprintGraph {
     // when the whole component is complete and every dependency is known.
     fp: List<[16]u8>,
     edges: List<List<u32>>,
+    // Checked trees retain raw slots; native fragments only need fp.
+    layout: List<[16]u8> = List<[16]u8>.new(),
     identities: List<?[16]u8> = List<?[16]u8>.new(),
 }
 
@@ -115,6 +117,7 @@ struct FingerprintFrame {
 // zig: checker/fingerprints.zig:merkle
 fn (g: mut FingerprintGraph)->merkle() {
     let n: usize = g.fp.len()
+    g.layout = List<[16]u8>.filled(n, [16]u8.filled(0))
     var visit = List<u32>.filled(n, 0)
     var low = List<u32>.filled(n, 0)
     var on_stack = List<bool>.filled(n, false)
@@ -122,6 +125,8 @@ fn (g: mut FingerprintGraph)->merkle() {
         for v in usize(run.start)..<usize(run.end) {
             if g.edges[v].len() != 0 {
                 visit[v] = u32.MAX
+            } else {
+                g.layout[v] = g.fp[v]
             }
         }
     }
@@ -186,13 +191,27 @@ fn (g: mut FingerprintGraph)->merkle() {
                 }
                 members->clear()
                 outside->clear()
+                // In child-first order bind each slot to its own fingerprint
+                // and ordered edges. An internal edge names a member of this
+                // same packet; an external edge also binds its child packet.
+                var layout = store::BodyHash.new()
                 for x in scc {
+                    layout->update(u32.to_little_endian(x))
+                    layout->update(g.fp[usize(x)])
+                    layout->update(u32.to_little_endian(u32(g.edges[usize(x)].len())))
                     members->push(g.fp[usize(x)])
                     for u in g.edges[usize(x)] {
+                        layout->update(u32.to_little_endian(u))
+                        // Internal edges still have their initial zero digest.
+                        layout->update(g.layout[usize(u)])
                         if component[usize(u)] != count {
                             outside->push(g.vertex_digest(u))
                         }
                     }
+                }
+                let packet: [16]u8 = layout.digest()
+                for x in scc {
+                    g.layout[usize(x)] = packet
                 }
                 members[0..]->sort_by(less_fp)
                 outside[0..]->sort_by(less_fp)
@@ -272,7 +291,7 @@ pub fn (input: BodyInput).positional() FingerprintGraph {
         constants: VertexRun{ start: nt + ns + input.consts.frozen, end: nt + ns + nc },
         fp: List<[16]u8>.filled(n, [16]u8.filled(0)),
         edges: List<List<u32>>.new(),
-        identities: List<?[16]u8>.new(),
+        ..
     }
     for run in g.runs() {
         for v in run.start..<run.end {
@@ -324,7 +343,7 @@ fn (engine: mut Engine)->fingerprints(units: []Unit, carried: bool) ?Fingerprint
         constants: VertexRun{ start: nt + ns + engine.input.consts.frozen, end: nt + ns + nc },
         fp: List<[16]u8>.filled(n, [16]u8.filled(0)),
         edges: List<List<u32>>.new(),
-        identities: List<?[16]u8>.new(),
+        ..
     }
     g.identities = List<?[16]u8>.filled(usize(nt), null)
     g.edges->reserve(n)

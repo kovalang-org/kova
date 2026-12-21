@@ -1,7 +1,7 @@
 //! Replay inputs to reachability and warning decisions, not the decisions.
 //! A diagnostic check drops the arena. A build also needs the checked body
 //! and its facts, with fresh arena references for specialization.
-//! Slots are relative to the exact declaration world. Body-created rows,
+//! Slots are relative to the keyed declaration closures. Body-created rows,
 //! templates and callback inference still need a real walk.
 
 import std
@@ -112,18 +112,43 @@ pub fn (input: mut BodyInput)->allow_summaries(scan: WorldScan, verify: bool, gu
             guard && !verify && !input.audit.no_roots && !input.audit.sampling.sampling()
         )
         input.audit.fragment_root = scan.environment
-        // Checked packets use raw declaration slots. Bind the ordered table,
-        // including run boundaries and file scopes, but not exterior text.
+        // Every body can read common slots, even without a spelling root.
+        // Installed leaves are already bound by the environment and runs.
         let g: FingerprintGraph = input.audit.keys.graph
         var slots = store::BodyHash.new()
         slots->update(scan.environment)
         for run in g.runs() {
             slots->update(u32.to_little_endian(run.start))
             slots->update(u32.to_little_endian(run.end))
-            for v in run.start..<run.end {
-                slots->update(g.fp[usize(v)])
+        }
+        // Ascending slot order; the member count is bound after them.
+        var count: u64 = 0
+        let common: []u64 = input.audit.keys.common.reached[0..]
+        for word in 0..<common.len() {
+            if common[word] == 0 {
+                continue
+            }
+            for bit in 0..<64 {
+                if (common[word] & (u64(1) << u64(bit))) != 0 {
+                    count += 1
+                    let v = u32(word * 64 + bit)
+                    if g.leaf(v) == null {
+                        g.bind_slot(mut slots, v)
+                    }
+                }
             }
         }
+        slots->update(u64.to_little_endian(count))
+        // A construction proof covers the generic and its arguments, not
+        // the slot where an unrelated signature first interned the instance.
+        // Bind those slots without making the instances common reads.
+        var instances = store::BodyHash.new()
+        for v in g.types.start..<g.types.end {
+            if input.types.row(v).is_instance(v) {
+                g.bind_slot(mut instances, v)
+            }
+        }
+        slots->update(instances.digest())
         for file in scan.files {
             slots->update(file.scope)
         }
@@ -165,10 +190,14 @@ fn (input: mut BodyInput)->summary_probe(test_: bool, slot: u32) ?store::Key {
 
 fn (audit: mut DeclarationAudit)->summary_probe(test_: bool, slot: u32) ?store::Key {
     let p: BodyProbe = audit.keys->subject_probe(test_, slot)
-    if !p.publishable || p.pending {
+    if !p.publishable || p.pending || p.layout == null {
         return null
     }
-    return p.packet_key()
+    var h = store::BodyHash.new()
+    h->update(p.key)
+    h->update(u64.to_little_endian(p.site))
+    h->update(p.layout)
+    return h.final_result()
 }
 
 struct SummaryLookup {
@@ -190,7 +219,7 @@ fn (s: mut CheckSummaries)->lookup(
     } else {
         domain = "diagnostic body"
     }
-    var key = store::BodyKeyBuilder.new(s.root, domain, "3")
+    var key = store::BodyKeyBuilder.new(s.root, domain, "4")
     key->add(probe)
     key->add(u64.to_little_endian(job.read_subject()))
     key->add(u32.to_little_endian(job.span.start))

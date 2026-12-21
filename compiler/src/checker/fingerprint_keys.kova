@@ -10,6 +10,7 @@ import kova_selfhost::ast
 pub struct BodyProbe {
     pub key: store::Key,
     pub site: u64 = 0,
+    pub layout: ?[16]u8 = null,
     pub roots: List<u32> = List<u32>.new(),
     pub label: ?String = null,
     pub pending: bool = false,
@@ -67,8 +68,16 @@ fn FingerprintKeys.init(
     }
 }
 
+// Keep the ordinal and closure together: two members of one cycle
+// share a layout digest, but cannot replace one another in a tree.
+fn (g: FingerprintGraph).bind_slot(h: mut store::BodyHash, v: u32) {
+    h->update(u32.to_little_endian(v))
+    h->update(g.layout[usize(v)])
+}
+
 struct SpellingResolution {
     digest: [16]u8,
+    layout: [16]u8,
     // With no top-level candidates, even an empty result is good across files.
     file: ?usize,
     vertices: List<u32>,
@@ -364,7 +373,9 @@ fn (options: WorldOptions).compute_keys(
                 h->update(text[usize(start)..<end])
             }
             h->update(u64.to_little_endian(u64(direct.len())))
+            var layout = store::BodyHash.new()
             for v in direct {
+                keys.graph.bind_slot(mut layout, v)
                 h->update(keys.graph.vertex_digest(v))
             }
             let spans: [][2]u32
@@ -409,7 +420,9 @@ fn (options: WorldOptions).compute_keys(
                     if scoped.error != null {
                         return BodyError.PrefixDamage
                     }
+                    var slots = store::BodyHash.new()
                     for v in vertices {
+                        keys.graph.bind_slot(mut slots, v)
                         fps->push(keys.graph.vertex_digest(v))
                     }
                     let digest: [16]u8
@@ -427,6 +440,7 @@ fn (options: WorldOptions).compute_keys(
                     }
                     var resolution = SpellingResolution{
                         digest: digest,
+                        layout: slots.digest(),
                         file: null,
                         vertices: own vertices,
                         last: 0,
@@ -445,10 +459,19 @@ fn (options: WorldOptions).compute_keys(
                     continue
                 }
                 h->update(r.digest)
+                if r.vertices.len() != 0 {
+                    layout->update(r.layout)
+                }
                 direct->append(r.vertices[0..])
                 scope.entries[slot].last = ordinal
             }
-            let probe = BodyProbe{ key: h.final_result(), site: site, roots: own direct, .. }
+            let probe = BodyProbe{
+                key: h.final_result(),
+                site: site,
+                layout: layout.digest(),
+                roots: own direct,
+                ..
+            }
             if function {
                 keys.bodies->push(own probe)
             } else {
