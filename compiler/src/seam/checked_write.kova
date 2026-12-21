@@ -30,6 +30,7 @@ struct Section {
 struct Writer {
     // A single cached body may only name types in the declaration world.
     declared: ?u32 = null,
+    last_file: checked::Text = checked::EMPTY_TEXT,
     outside: bool = false,
     // Checked fixtures refer to objects by ordinal. The installed library
     // uses byte offsets. Remember which words need resolving.
@@ -134,22 +135,26 @@ fn (w: Writer).object_file() List<u8> {
     return file
 }
 
-// Reuse the image object graph, with a single body as its only root.
+// A body is a single checked stream. First references assign dense local
+// ordinals; their objects follow the root in exactly that order. A kind byte
+// binds each object to its reference. No directory, lengths or backpatches.
 fn (_: CheckedDump).encode_checked(m: checked::Module, id: checked::BodyId, types: u32) ?List<u8> {
     var w = Writer{ declared: types, .. }
-    var rows = Section{ .. }
+    w.out->append(checker::BODY_MAGIC)
     w->body(m, id)
+    var i: usize = 0
+    for !w.outside && i < w.queue.len() {
+        let next: Owed = w.queue[i]
+        w->byte(u8(next.kind.rank()))
+        w->write_object(m, next)
+        i += 1
+    }
     if w.outside {
         return null
     }
-    w->finish(mut rows, checker::row_kind("checked.Body"))
-    w->drain(m)
-    if w.outside {
-        return null
-    }
-    var file: List<u8> = w.object_file()
-    put_section(mut file, rows)
-    return file
+    let check: u64 = image::wyhash(checker::row_kind("checked.Body"), w.out[0..])
+    w.out->append(u64.to_little_endian(check))
+    return w.out
 }
 
 // A dispatch row has an ABI boundary but no body key or object references.
@@ -380,7 +385,7 @@ fn (w: mut Writer)->ref(k: ObjectKind, id: u32) {
 
 // An expression item run: one object per run, and one for every empty run.
 fn (w: mut Writer)->items(m: checked::Module, run: checked::ExprRun) {
-    if w.prefix {
+    if w.prefix || w.declared != null {
         w->expr_list(m, run)
         return
     }
@@ -462,11 +467,35 @@ fn (w: mut Writer)->flag(v: bool) {
     }
 }
 
+// Counts, fact indices, type words and object ordinals are usually small.
+// One byte below 192, two below 15872, then the original full-width field.
+// Reserve one tag for the frequent absent occurrence value.
+fn (w: mut Writer)->small(v: u64) bool {
+    if v < 192 {
+        w.out->push(u8(v))
+    } else if v < 62 * 256 {
+        w.out->push(192 + u8(v >> 8))
+        w.out->push(u8(v & 255))
+    } else if v == u64(NO_VALUE) {
+        w.out->push(254)
+    } else {
+        w.out->push(255)
+        return false
+    }
+    return true
+}
+
 fn (w: mut Writer)->word(v: u32) {
+    if w.declared != null && w->small(u64(v)) {
+        return
+    }
     w.out->append(u32.to_little_endian(v))
 }
 
 fn (w: mut Writer)->wide(v: u64) {
+    if w.declared != null && w->small(v) {
+        return
+    }
     w.out->append(u64.to_little_endian(v))
 }
 
@@ -547,7 +576,15 @@ fn (w: mut Writer)->types(m: checked::Module, run: checked::Run<checked::Type>) 
 }
 
 fn (w: mut Writer)->loc(m: checked::Module, at: checked::Loc) {
-    w->text(m, at.file)
+    if w.declared == null {
+        w->text(m, at.file)
+    } else {
+        w->flag(at.file != w.last_file)
+        if at.file != w.last_file {
+            w->text(m, at.file)
+            w.last_file = at.file
+        }
+    }
     w->word(at.line)
     w->word(at.col)
     w->flag(at.in_std)
@@ -1656,6 +1693,16 @@ fn (w: mut Writer)->pieces(m: checked::Module, run: checked::Run<checked::Piece>
 fn (w: mut Writer)->expr(m: checked::Module, node: checked::Expr) {
     w->ty(node.type)
     w->expr_kind(m, node.kind)
+    if w.declared != null {
+        let ordinary: bool = (
+            !node.constant_array && node.run_item == null && node.intent == checked::Intent{ .. }
+        )
+        w->flag(ordinary)
+        if ordinary {
+            w->maybe_loc_ref(node.origin)
+            return
+        }
+    }
     w->flag(node.constant_array)
     let run_item: ?checked::RunItem = node.run_item
     if run_item == null {

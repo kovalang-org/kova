@@ -81,3 +81,60 @@ test "private replay needs lowering approval, rebases fixups and verifies PC byt
     try exercise_replay(root, io)
     try fs::remove_tree(root, io)
 }
+
+test "cached imports alias only equal qualified names and preserve local ranges" {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let callee: image::Name = try p->name("one", "same")
+    let other: image::Name = try p->name("two", "same")
+    let first = image::Symbol{ linkage: image::Linkage.Imported{ name: callee }, .. }
+    let second = image::Symbol{ linkage: image::Linkage.Imported{ name: other }, .. }
+    let local = image::Range{ section: 0, offset: 65535, size: 65535 }
+    let large = image::Range{ section: 0, offset: 65536, size: 65536 }
+    let row: u32 = try p.rows->append_fragment(
+        [image::Section{ permissions: image::Permissions.Writable, zero_fill: 131072, .. }],
+        [
+            image::Symbol{ linkage: image::Linkage.Local{ range: local }, .. },
+            image::Symbol{ linkage: image::Linkage.Local{ range: large }, .. },
+            first,
+            second,
+            first,
+            first,
+        ],
+        [
+            image::Fixup{ section: 0, offset: 65535, symbol: 5, kind: 255, addend: -4 },
+            image::Fixup{ section: 0, offset: 65536, symbol: 4, kind: 7, .. },
+            image::Fixup{ section: 0, offset: 1, symbol: 3, kind: 256, addend: i64.MIN },
+        ],
+        [],
+        false,
+    )
+    let original: List<u8> = try image::encode_fragment(p, row)
+    var bytes: List<u8> = try image::encode_cached_fragment(p, usize(row), original.len())
+    testing::expect(bytes.len() < original.len())
+    testing::expect(
+        image::decode_cached_fragment(bytes.clone(), original.len() - 1).error
+        == image::WireError.TooLarge,
+    )
+    for i in 0..<bytes.len() {
+        testing::expect(
+            image::decode_cached_fragment(List<u8>.from(bytes[..<i]), store::MAX_VALUE).error
+            != null,
+        )
+    }
+    let restored: image::Packet<image::Image> = try image::decode_cached_fragment(
+        bytes.clone(),
+        original.len(),
+    )
+    testing::expect(try image::encode_fragment(restored, 0) == original)
+    testing::expect(
+        image::decode_cached_fragment(own original, store::MAX_VALUE).error
+        == image::WireError.BadWire,
+    )
+    // The final import precedes one short and two wide fixups.
+    let last: usize = bytes.len() - (6 + 2 * 26) - 1
+    bytes[last] = 255
+    testing::expect(
+        image::decode_cached_fragment(own bytes, store::MAX_VALUE).error
+        == image::WireError.BadWire,
+    )
+}

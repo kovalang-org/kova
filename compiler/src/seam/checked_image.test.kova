@@ -1,5 +1,6 @@
 import std::testing
 import kova_selfhost::checked
+import kova_selfhost::checker
 import kova_selfhost::image
 
 // A one-function image whose body nests `nesting` blocks and `anons`
@@ -231,7 +232,7 @@ test "anonymous bodies nested past the format's depth refuse the file" {
 }
 
 test "a cached body checks its template values before traversing objects" {
-    let image: CheckedImage = try sample_with_signature(
+    var image: CheckedImage = try sample_with_signature(
         0,
         0,
         checked::Type.of_named(1),
@@ -243,7 +244,15 @@ test "a cached body checks its template values before traversing objects" {
     testing::expect(w.outside && w.objects.len() == 0)
     let codec = CheckedDump.disabled()
     testing::expect(codec.encode_checked(image.module, id, 1) == null)
-    testing::expect(codec.encode_checked(image.module, id, 2) != null)
+    let encoded: ?List<u8> = codec.encode_checked(image.module, id, 2)
+    if encoded == null {
+        panic("refused an in-range type")
+    }
+    let before: checked::BodyMark = image.module.bodies.extent()
+    testing::expect(
+        codec.restore_checked(mut image.module.bodies, String.over(encoded).clone(), 1) == null,
+    )
+    testing::expect(image.module.bodies.extent() == before)
 }
 
 test "a cached body still rejects references discovered only in its template signature" {
@@ -278,12 +287,23 @@ test "a cached body rebases its objects and rolls back a damaged template" {
         panic("refused a closed body")
     }
     let before: checked::BodyMark = image.module.bodies.extent()
-    let bad: String = patched(String.over(encoded), 1, ObjectKind.Template, 4 + 13, 5)
-    testing::expect(codec.restore_checked(mut image.module.bodies, own bad) == null)
+    // Damage inside the stream, then truncate the final template with a valid
+    // check so that failure must unwind the already restored rows.
+    var broken = List<u8>.from(encoded[0..])
+    broken[4] ^= 1
+    testing::expect(
+        codec.restore_checked(mut image.module.bodies, String.from(own broken), 0) == null,
+    )
+    var short = List<u8>.from(encoded[..<(encoded.len() - 9)])
+    let sum: u64 = image::wyhash(checker::row_kind("checked.Body"), short[0..])
+    short->append(u64.to_little_endian(sum))
+    let bad = String.from(own short)
+    testing::expect(codec.restore_checked(mut image.module.bodies, own bad, 0) == null)
     testing::expect(image.module.bodies.extent() == before)
     let restored: ?checked::BodyId = codec.restore_checked(
         mut image.module.bodies,
         String.over(encoded).clone(),
+        0,
     )
     if restored == null {
         panic("lost the body")
@@ -326,4 +346,89 @@ test "object keys match the wire type names" {
     testing::expect(ObjectKind.Prototype.key() == image::wyhash(0, "c_header_table.Function"))
     testing::expect(ObjectKind.Source.key() == image::wyhash(0, "diag.Source"))
     testing::expect(ObjectKind.SpecName.key() == image::wyhash(0, "ast.Expr"))
+}
+
+test "body columns keep the full domain across narrow field boundaries" {
+    var w = Writer{ declared: 0, .. }
+    let values: [8]u32 = [0, 191, 192, 15871, 15872, NO_VALUE, NO_VALUE + 1, u32.MAX]
+    for v in values {
+        w->word(v)
+    }
+    w->wide(u64.MAX)
+    var c = Cursor{ declared: 0, .. }
+    for v in values {
+        testing::expect(try c->word(w.out) == v)
+    }
+    let at: usize = c.at
+    testing::expect(try c->wide(w.out) == u64.MAX)
+    try c.done(w.out)
+    c.at = at
+    testing::expect(c->wide(w.out[..<(w.out.len() - 1)]).error == WireError.BadFixture)
+}
+
+test "compact expressions preserve shared items, origins and nondefault intent" {
+    var m = checked::Module.new()
+    let file: checked::Text = m->intern("one.kova")
+    let at = checked::Loc{ file: file, line: 191, col: 192, in_std: true }
+    let origin: checked::LocId = m.bodies->add_loc(at)
+    let leaf: checked::ExprId = m.bodies->add_expr(
+        checked::Expr{
+            type: checked::TYPE_U64,
+            kind: checked::ExprKind.Int{ value: checked::Int128{ low: u64.MAX, high: 15872 } },
+            origin: origin,
+            ..
+        },
+    )
+    let items: checked::ExprRun = m.bodies->add_items([leaf, leaf])
+    let array: checked::ExprId = m.bodies->add_expr(
+        checked::Expr{
+            type: checked::TYPE_U64,
+            kind: checked::ExprKind.ArrayLit{ items: items },
+            constant_array: true,
+            run_item: checked::RunItem{ run: 15871, index: 192 },
+            intent: checked::Intent{
+                items: checked::ItemsIntent.Array,
+                output: checked::OutputIntent.BorrowSuccess,
+                static_string: true,
+                write_back: true,
+                take: true,
+                run_base: true,
+                copied_at_turn: true,
+            },
+            origin: origin,
+        },
+    )
+    let stmts: checked::Run<checked::Stmt> = m.bodies->add_stmts([
+        checked::Stmt.Ret{ value: array, loc: at },
+    ])
+    let id: checked::BodyId = m.bodies->add_body(
+        checked::Body{ locals: checked::Run<checked::Local>{ .. }, stmts: stmts, end: at, .. },
+    )
+    let codec = CheckedDump.disabled()
+    let encoded: ?List<u8> = codec.encode_checked(m, id, 0)
+    if encoded == null {
+        panic("refused a closed body")
+    }
+    let restored: ?checked::BodyId = codec.restore_checked(
+        mut m.bodies,
+        String.over(encoded).clone(),
+        0,
+    )
+    if restored == null {
+        panic("lost the body")
+    }
+    testing::expect(codec.encode_checked(m, restored, 0) == encoded)
+}
+
+test "compact scalars reject short and overlong forms and cumulative reservations" {
+    var c = Cursor{ declared: 0, .. }
+    testing::expect(c->word([192]).error == WireError.BadFixture)
+    c.at = 0
+    testing::expect(c->word([192, 1]).error == WireError.BadFixture)
+    c.at = 0
+    testing::expect(c->word([255, 192, 0, 0, 0]).error == WireError.BadFixture)
+    c.at = 0
+    testing::expect(c->count([255, 255, 255, 255, 255], 1).error == WireError.BadFixture)
+    try c->reserve_rows([0, 0, 0], 2)
+    testing::expect(c->reserve_rows([0, 0, 0], 2).error == WireError.BadFixture)
 }

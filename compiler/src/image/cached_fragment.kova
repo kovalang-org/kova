@@ -1,0 +1,221 @@
+//! Private body records, not the launch or installed pack wire. Sections and
+//! uncommon symbols use that wire directly. Keep symbol order: a fixup names
+//! the local ordinal and replay must reproduce even duplicate symbol rows.
+
+// Table budget bounds the section count below 2^24. Use the spare byte
+// for a version so even an all-wide record never grows.
+const CACHE_VERSION: u8 = 0xc2
+const CACHE_FIXUP: Shape = Shape{ min_width: 6, charge: 40 }
+const CACHE_SYMBOL: Shape = Shape{ min_width: 3, charge: 120 }
+
+pub fn encode_cached_fragment(p: Packet<Image>, index: usize, limit: usize) List<u8>!WireError {
+    let im: Image = p.rows
+    if index >= im.fragments().len() {
+        return WireError.BadWire
+    }
+    let f: Fragment = im.fragments()[index]
+    try im.validate_fragment(f, p.data.len())
+    var out = Writer{ .. }
+    try out->records(f.sections.len, SECTION_ROW)
+    out.bytes[3] = CACHE_VERSION
+    try out->records(f.symbols.len, CACHE_SYMBOL)
+    try out->records(f.fixups.len, CACHE_FIXUP)
+    for section in im.sections(f) {
+        try out->section_row(p.data, section)
+    }
+    // Admission is still bounded by the size of the expanded launch wire.
+    var expanded: usize = out.bytes.len() + FIXUP_ROW.min_width * f.fixups.len
+    let symbols: []Symbol = im.symbols(f)
+    var recent = [64]u32.filled(u32.MAX)
+    for i, s in symbols {
+        match s.linkage {
+            Linkage.Local => {
+                let range: Range = s.linkage.range
+                if range.section <= 255 && range.offset <= 65535 && range.size <= 65535 {
+                    // Storage follows from the section (validated above).
+                    out.bytes->push(2)
+                    out.bytes->push(u8(range.section))
+                    out.bytes->append(u16.to_little_endian(u16(range.offset)))
+                    out.bytes->append(u16.to_little_endian(u16(range.size)))
+                    expanded += 22
+                    continue
+                }
+            }
+            Linkage.Imported => {
+                let name: Name = s.linkage.name
+                let slot = usize(name.hash & 63)
+                let prior: u32 = recent[slot]
+                // Hashes select a candidate only. The first full row checked
+                // its spans, spelling hash and terminator.
+                if prior <= 65535 && same_import(p.data, symbols[usize(prior)], name, s.storage) {
+                    out.bytes->push(3)
+                    out.bytes->append(u16.to_little_endian(u16(prior)))
+                    expanded += name.import_width()
+                    continue
+                }
+                recent[slot] = u32(i)
+            }
+            _ => {}
+        }
+        let start: usize = out.bytes.len()
+        try out->symbol_row(p.data, s)
+        expanded += out.bytes.len() - start
+    }
+    if expanded > limit {
+        return WireError.TooLarge
+    }
+    for fixup in im.fixups(f) {
+        out->cached_fixup(fixup)
+    }
+    return try (own out).finish()
+}
+
+fn same_import(data: []u8, prior: Symbol, name: Name, storage: Storage) bool {
+    if (
+        prior.storage != storage
+        || !name.scope.within(data.len())
+        || !name.spelling.within(data.len())
+    ) {
+        return false
+    }
+    match prior.linkage {
+        Linkage.Imported => {
+            let old: Name = prior.linkage.name
+            return (
+                old.hash == name.hash
+                && old.scope.view(data) == name.scope.view(data)
+                && old.spelling.view(data) == name.spelling.view(data)
+            )
+        }
+        _ => return false
+    }
+}
+
+fn (name: Name).import_width() usize {
+    return 19 + usize(name.scope.len) + usize(name.spelling.len)
+}
+
+pub fn decode_cached_fragment(bytes: own List<u8>, limit: usize) Packet<Image>!WireError {
+    try fits(bytes)
+    if bytes.len() < 4 || bytes[3] != CACHE_VERSION {
+        return WireError.BadWire
+    }
+    var r = Reader{ .. }
+    let ns = usize(try r->dword(bytes) & 0xffffff)
+    try r->charge(bytes, ns, SECTION_ROW)
+    let ny: usize = try r->count(bytes, CACHE_SYMBOL)
+    let nf: usize = try r->count(bytes, CACHE_FIXUP)
+    var im = Image.new()
+    im.sections_->reserve(ns)
+    im.symbols_->reserve(ny)
+    im.fixups_->reserve(nf)
+    for _ in 0..<ns {
+        im.sections_->push(try r->section(bytes))
+    }
+    // Bound expansion too: many short references can name one large import.
+    var expanded: usize = r.at + nf * FIXUP_ROW.min_width
+    for _ in 0..<ny {
+        let s: Symbol = try r->cached_symbol(bytes, im, mut expanded)
+        im.symbols_->push(s)
+    }
+    if expanded > limit {
+        return WireError.TooLarge
+    }
+    for _ in 0..<nf {
+        im.fixups_->push(try r->cached_fixup(bytes))
+    }
+    try r.finish(bytes)
+    let f = Fragment{
+        sections: Run{ start: 0, len: ns },
+        symbols: Run{ start: 0, len: ny },
+        fixups: Run{ start: 0, len: nf },
+        inlined: Run{ start: 0, len: 0 },
+        from_pack: false,
+    }
+    try im.validate_fragment(f, bytes.len())
+    im.fragments_->push(f)
+    return Packet<Image>{ rows: own im, data: own bytes }
+}
+
+fn (r: mut Reader)->cached_symbol(data: []u8, im: Image, expanded: mut usize) Symbol!WireError {
+    match try r->byte(data) {
+        2 => {
+            expanded.* += 22
+            let section = usize(try r->byte(data))
+            if section >= im.sections_.len() {
+                return WireError.BadWire
+            }
+            let range = Range{
+                section: u32(section),
+                offset: u64(try r->word(data)),
+                size: u64(try r->word(data)),
+            }
+            return Symbol{
+                linkage: Linkage.Local{ range: range },
+                storage: im.sections_[section].storage,
+                ..
+            }
+        }
+        3 => {
+            let prior = usize(try r->word(data))
+            if prior >= im.symbols_.len() {
+                return WireError.BadWire
+            }
+            let s: Symbol = im.symbols_[prior]
+            match s.linkage {
+                Linkage.Imported => {
+                    expanded.* += s.linkage.name.import_width()
+                    return s
+                }
+                _ => return WireError.BadWire
+            }
+        }
+        _ => {
+            r.at -= 1
+            let start: usize = r.at
+            let symbol: Symbol = try r->symbol(data)
+            expanded.* += r.at - start
+            return symbol
+        }
+    }
+}
+
+// The high bit is impossible in a validated section ordinal. Clear means
+// the complete launch row; set means section:6, addend:1, kind:8, symbol:16
+// followed by the 16-bit site. Neither form depends on the target ISA.
+fn (out: mut Writer)->cached_fixup(f: Fixup) {
+    if (
+        f.section >= 64
+        || f.symbol > 65535
+        || f.offset > 65535
+        || f.kind > 255
+        || (f.addend != -4 && f.addend != 0)
+    ) {
+        out->fixup_row(f)
+        return
+    }
+    let head: u32 = (
+        0x80000000
+        | (f.section << 25)
+        | (u32(f.addend == -4) << 24)
+        | (u32(f.kind) << 16)
+        | f.symbol
+    )
+    out.bytes->append(u32.to_little_endian(head))
+    out.bytes->append(u16.to_little_endian(u16(f.offset)))
+}
+
+fn (r: mut Reader)->cached_fixup(data: []u8) Fixup!WireError {
+    let head: u32 = try r->dword(data)
+    if (head & 0x80000000) == 0 {
+        r.at -= 4
+        return try r->fixup(data)
+    }
+    return Fixup{
+        section: (head >> 25) & 63,
+        offset: u64(try r->word(data)),
+        symbol: head & 65535,
+        kind: u16((head >> 16) & 255),
+        addend: -4 * i64((head >> 24) & 1),
+    }
+}
