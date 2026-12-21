@@ -1064,6 +1064,12 @@ def loop_counters(data):
         *([key, 'resolve', 'walked'] for key in roots)], visits
 
 
+def max_labels(lane):
+    key = std_key('math', 'max', 'template')
+    base = (lane, *key[1:-1])
+    return describe((*base, 'template')), describe((*base, 'concrete' + b'1:B3:i64'.hex()))
+
+
 def missing_import_lanes(data, *, apply):
     lanes, bodies, events, cache = read_all(data)
     assert list(lanes) == ([0, 1, 2] if apply else [0, 1]) and not cache, (lanes, cache)
@@ -1084,9 +1090,7 @@ def missing_import_lanes(data, *, apply):
         if lane == 0:
             assert rows == [(key, ['deferred'] + ['-'] * 6) for key in (total, price, half)], rows
             continue
-        maximum = prefix + 'std:math/math.kova[1289,1468) function '
-        instance = maximum + "concrete '1:B3:i64'"
-        template = maximum + 'template'
+        template, instance = max_labels(lane)
         # One missing-import piece each: insert "import shop::prices\n"
         # at byte 12 of orders, and "import shop\n" at byte 88 of prices.
         edits = ['cbc37b41a61191d41c6406259de3a6a8', '2f32062a21e9d8e8381b191687e1580d']
@@ -1121,9 +1125,7 @@ def unused_import_lanes(data):
         roots = [prefix + 'root:src/shop.kova[22,83) function ordinary']
         for suffix, start, size in zip(('', '_std', '_two'), starts, (29, 29, 31)):
             roots.append(prefix + f'root:src/spare/spare{suffix}.kova[{start},{start + size}) function ordinary')
-        maximum = prefix + 'std:math/math.kova[1289,1468) function '
-        instance = maximum + "concrete '1:B3:i64'"
-        template = maximum + 'template'
+        template, instance = max_labels(lane)
         rows = [(describe(key), row[0], row[-1]) for key, row in bodies.items() if key[0] == lane]
         assert rows == [(key, 'checked', EMPTY_EDITS) for key in roots] + [
             (instance, 'validated', '-'), (template, 'checked', EMPTY_EDITS)], rows
@@ -1150,23 +1152,22 @@ def test_call_identity(data):
         assert lanes[lane][6:] == ['6', '5', '1', '0', '0', '0', '15' if emitted else '11', '0']
         prefix = f'lane {lane} '
         caller = prefix + 'root:src/shop.kova[22,83) function ordinary'
-        maximum = prefix + 'std:math/math.kova[1289,1468) function '
-        instance = maximum + "concrete '1:B3:i64'"
+        template, instance = max_labels(lane)
         rows = {describe(key): row for key, row in bodies.items() if key[0] == lane}
         assert rows[caller] == [
             'specialized' if emitted else 'checked',
             '6218ccc332e908fbb583e56d1e42cf3c' if emitted else 'b2977393d655ea6a49bba55f113eac0e',
-            '2a9fec282f27ce1135c4b1ad79c64ad7' if emitted else 'bd799f3b07953c6f37f29eb7595e1852',
+            '719b07822d710b7e5f5221cb8a56995c' if emitted else '04fa0de524492edc8a54006dee9170e0',
             '147fd54aa611fc6a8c11884d008c1527' if emitted else '-',
-            'd87f3af62f023304e11bc8001da81a48',
+            'd87f3af62f023304e11bc8001da81a48' if emitted else 'df30df4bb400b7f4f50702fc6c731786',
             'dcb57ba67fe5550f4c3e45d2b33074ba' if emitted else '-',
             'af1349b9f5f9a1a6a0404dea36dcc949'], rows[caller]
         assert rows[instance] == ['validated'] + ['-'] * 6
         visits = [row for (number, _), row in events.items() if number == lane]
         assert visits[4:9 if emitted else 8] == [
-            [maximum + 'template', 'publish', 'published', '-'],
+            [template, 'publish', 'published', '-'],
             [instance, 'discover', 'discovered', '-'],
-            [caller, 'resolve', 'walked', 'd1bde6a79add7e918c3019f5d154bec7'],
+            [caller, 'resolve', 'walked', 'b8d63205ccb8d97d3976a1a4dc159d18'],
             *([[caller, 'publish', 'published', '-']] if emitted else []),
             [instance, 'resolve', 'walked', 'b0e826a5da506a26ed128a87d49a6471']], visits
 

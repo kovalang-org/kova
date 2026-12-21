@@ -1,0 +1,111 @@
+//! Library lookup is best effort. Read the same public declarations as `doc`
+//! once, and only if a surviving diagnostic needs them.
+
+import std
+import kova_selfhost::diag
+import kova_selfhost::std_assets
+
+fn std_index(io: std::Io) DocSearchIndex!std::IoError {
+    let dir: ?String = std_assets::source_dir(io)
+    if dir == null {
+        return std::IoError.NotFound
+    }
+    let assets = DocAssets{ guides: List<RawDoc>.new(), std_dir: dir.clone(), .. }
+    var ws = DocWorkspace{ .. }
+    try assets.load_std_embedded(mut ws, io)
+    var builder = DocSearchBuilder{ .. }
+    builder->index_modules(ws.modules, false)
+    return builder->finish()
+}
+
+fn suggest_std_matches(diags: mut []diag::Diagnostic, io: std::Io) {
+    var first: usize = 0
+    for first < diags.len() && diags[first].std_query.len() == 0 {
+        first += 1
+    }
+    if first == diags.len() {
+        return
+    }
+    let index: DocSearchIndex!std::IoError = std_index(io)
+    if index.error != null {
+        return
+    }
+    for item in mut diags[first..] {
+        if item.std_query.len() == 0 {
+            continue
+        }
+        let matches: String = index.std_suggestions(item.std_query, item.name == "unknown-type")
+        if matches.len() != 0 {
+            item.detail = "${matches}${item.detail.clone() ?? ""}"
+        }
+    }
+}
+
+// Don't fill a diagnostic with hits for just the qualifier (or a mention
+// buried in an unrelated example). Require evidence for the member itself.
+fn (ix: DocSearchIndex).matches_name(id: usize, name: String) bool {
+    var words = SearchTokens{ .. }
+    for {
+        let word: ?String = words->next(name)
+        if word == null {
+            return false
+        }
+        for p in ix.find(word).get(ix.postings) {
+            if usize(p.doc) == id && p.counts[0] != 0 {
+                return true
+            }
+        }
+    }
+}
+
+fn (ix: DocSearchIndex).std_suggestions(written: String, types_only: bool) String {
+    // SearchTokens separates qualifiers, snake case and camel case. Keeping
+    // the punctuation also gives an exact foreign spelling its usual bonus.
+    let query: String = written.trim_prefix("std::")
+    let name: String = search_final_name(query)
+    var out = ""
+    var count: usize = 0
+    for hit in ix.ranked(DocSearchIndex{ .. }, query) {
+        let row: SearchRow = ix.rows[hit.id]
+        let kind: String = row.kind.text(ix)
+        let target: String = row.target.text(ix)
+        let is_type: bool = (
+            kind == "struct"
+            || kind == "enum"
+            || kind == "interface"
+            || kind == "alias"
+            || kind == "builtin"
+        )
+        // Fields and variants only make sense on their enclosing type. Don't
+        // offer recursive deletion as a nearby spelling of a file operation.
+        if (
+            !is_type
+            && (types_only || (kind != "function" && kind != "iterator" && kind != "const"))
+        ) {
+            continue
+        }
+        if target == "fs::remove_tree" {
+            continue
+        }
+        // A partial word match can find related operations, but not a type:
+        // a missing variable named `key` should not suggest `UnknownKeys`.
+        if (
+            hit.target_match == SEARCH_NONE
+            && hit.name_match == SEARCH_NONE
+            && (is_type || !ix.matches_name(hit.id, name))
+        ) {
+            continue
+        }
+        out->append("  std: `${target}`  `${row.summary.text(ix)}`")
+        let lead: String = row.lead.text(ix)
+        if lead.len() != 0 {
+            out->append("  ${lead}")
+        }
+        out->append("\n")
+        count += 1
+        if count == 3 {
+            break
+        }
+    }
+    return out
+}

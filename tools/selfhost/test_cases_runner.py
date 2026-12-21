@@ -722,11 +722,19 @@ class CheckContract(unittest.TestCase):
         all_paths = [self.case, shutil.copytree(self.case, self.case.with_name('unratcheted'))]
         visits = []
 
+        live = {'KOVA_SELFHOST_STD_SOURCE': 'live', 'KOVA_SELFHOST_STD_PREFIX': 'prefix'}
+
         def observer(paths, jobs, *, candidate_inputs, reference=None, inventory=False):
             self.assertEqual(paths, all_paths if inventory else [self.case])
             if inventory:
                 self.assertIsNone(reference)
+                self.assertEqual(candidate_inputs, live)
             else:
+                self.assertNotIn('KOVA_SELFHOST_STD_PREFIX', candidate_inputs)
+                self.assertEqual(candidate_inputs['KOVA_INTERNAL_NO_STD_PREFIX_IMAGE'], '1')
+                std = Path(candidate_inputs['KOVA_SELFHOST_STD_SOURCE'])
+                self.assertEqual(std, reference.parent / 'lib/std')
+                self.assertTrue((std / 'slice.kova').is_file())
                 self.assertEqual((reference / self.case.name / 'run-eligible').read_bytes(), b'1')
 
             def capture(side, _):
@@ -743,6 +751,7 @@ class CheckContract(unittest.TestCase):
             return capture
 
         with (patch.object(oracle, 'CASES', self.case.parents[1]), patch.object(frozen, 'load', return_value={name: frozen_case}),
+              patch.object(qualification.runner, 'bootstrap_inputs', return_value=live.copy()),
               patch.object(oracle, 'check_observer', observer), patch.object(reference_cache, 'lease', side_effect=AssertionError)):
             rows, failures, _ = qualification.qualify(args, [self.case], all_paths, self.keys)
             self.assertEqual(visits, [False, True])
@@ -802,10 +811,10 @@ class CheckBaseline(unittest.TestCase):
     def test_covers_ratchet_and_matches_reviewed_examples(self):
         root = Path('/cold')
         cases = frozen.load(root)
-        self.assertEqual(len(cases), 684)
-        self.assertEqual(sum(len(case.required) for case in cases.values()), 744)
-        self.assertEqual(sum(len(case.expectations) for case in cases.values()), 744 + 611)
-        self.assertEqual(sum(case.run_eligible for case in cases.values()), 313)
+        self.assertEqual(len(cases), 671)
+        self.assertEqual(sum(len(case.required) for case in cases.values()), 730)
+        self.assertEqual(sum(len(case.expectations) for case in cases.values()), 730 + 599)
+        self.assertEqual(sum(case.run_eligible for case in cases.values()), 312)
         for name, expected in vectors.examples().items():
             self.assertEqual(cases[name].expectations, expected)
         for step in cases['effects/files_cwd'].expectations:

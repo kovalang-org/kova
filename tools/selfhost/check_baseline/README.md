@@ -2,13 +2,19 @@
 
 These are independent expectations, not a cache. Only the frozen Zig ReleaseFast compiler and case runner from `2dabda44b17ed670bff1783f3aec3f1e72bf2d24` produced them. The fixtures and command ratchet are from `8d1a0694ee3884a9fa05050fb304464f0d4fdd36`, except `security/err_der_std_only`, recaptured after `59b97a39562685b8f1452fa5661601914bc1bff5` added two declaration diagnostics. The producer hashes are in `check_baseline.py`. The runtime hash covers `tree_inputs` of the adjacent runtime as staged: directory permissions 0755, no commit receipt, std image or packs. The compiler used its embedded std. No bootstrap overrides or results from the compiler under test enter these expectations.
 
+Frozen parity reads `lib/std` from the producer commit above (`git archive`, so the commit must be available locally). Checked-body records include byte spans: even a comment in the checkout's std can move them without a compiler change. Only parity uses those sources, without a prefix image. The independent inventory sweep still checks the checkout's std.
+
 Two fresh installations in different directories ran all four commands through `record_case.sh`, with pinned fixture times, isolated homes, empty caches and umask 022. The absent-sidecar probe checked the std origin and both link forms. Both recordings agreed on every field below, including the default test exits (314 successes, 403 failures), which also matched the ordinary snapshots. Only successful default tests authorize runs and C hosts. No case was skipped.
 
 Retired `collections/err_list`, `effects/err_fs_create_mode`, `effects/err_process`, `effects/err_reading`, `expressions/err_geometry_vector_habits`, `expressions/err_math_squares`, `http/err_http`, `security/err_random`, `strings/err_strings_build`, `strings/err_utf8_alias`, `strings/parse_radix_ascii`, `tooling/err_fix_let_types`: diagnostics deliberately changed after the frozen reference: std rules that refused valid code were removed.
 
 Retired `collections/err_list`, `concurrency/err_mutex`, `effects/err_fs_lock`, `expressions/err_go_declarations`, `modules/err_cmd_test_roots`, `modules/err_names`, `modules/err_type_habit_sites`, `strings/err_strings_build`, `tooling/err_syntax_declared_types`: advice for failed lookups changed after the frozen recording.
 
-Retired another 14 fixtures after removing migration diagnostics, including two with comment-only changes. The retained checks cover 684 cases.
+Retired another 14 fixtures after removing migration diagnostics, including two with comment-only changes.
+
+Retired `c-abi/err_c_call_mark_unreached`, `c-abi/err_c_structs`, `doc/err_doc_broken_manifest`, `effects/path_matches`, `errors/err_errors`, `expressions/err_floats`, `expressions/err_geometry_vector_constraints`, `expressions/err_type_path_calls`, `memory/err_arrays`, `memory/err_writable_let`, `modules/err_near_names`, `tooling/err_habit_receivers`: failed lookups now show matching standard library declarations; new search terms also change documentation and source line numbers.
+
+Retired `tooling/err_habit_forms` after removing its example of the retired concurrent loop spelling. The retained checks cover 671 cases.
 
 ## Reading the index
 
@@ -17,11 +23,11 @@ Retired another 14 fixtures after removing migration diagnostics, including two 
 | Command shape | Equal | Prerequisite state |
 | --- | ---: | ---: |
 | Explicit `tests.txt` check | 3 | 17 |
-| Default release check | 49 | 594 |
+| Default release check | 48 | 582 |
 | Formatter writes | 18 | 0 |
-| Format probe | 674 | 0 |
+| Format probe | 661 | 0 |
 
-All 744 equality results and 611 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
+All 730 equality results and 599 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
 
 `-` means empty bytes. Other stdout, stderr and bodies cells are SHA-256 keys into `streams.tsv.xz`: each line is the key, a tab and a JSON string encoding the exact UTF-8 bytes. Only `world` and `cache` observations were removed from checked-bodies v3. To inspect a stream from this directory:
 
@@ -35,8 +41,8 @@ xzcat streams.tsv.xz | grep "^$key" | cut -f2- | python3 -c 'import json,sys; sy
 ## Cross-checks
 
 - All 20 explicit checks agree with their snapshot sections. `tooling/other_target` reports the invalid `linux-amd64` spelling on stderr with exit 2. The other checks have empty stderr.
-- Of 643 default checks, 305 succeed silently. The other 338 report the default snapshot diagnostics: 137 complete sections and 201 before the additional `fix of` reports made by `test --fixes`.
-- Three probes name a file with a format diagnostic: `effects/err_fs_lock_try`, `tooling/err_fix_kept_code` and `tooling/err_format_first_line`. The other 671 are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
+- Of 630 default checks, 304 succeed silently. The other 326 report the default snapshot diagnostics: 134 complete sections and 192 before the additional `fix of` reports made by `test --fixes`.
+- Three probes name a file with a format diagnostic: `effects/err_fs_lock_try`, `tooling/err_fix_kept_code` and `tooling/err_format_first_line`. The other 658 are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
 - `modules/err_import_apply` adds three imports, `modules/err_import_apply_unused` removes unused imports in three files and `tooling/err_apply_in_copy` adds `own`. The next check sees each repair, the fresh formatter copy does not. `modules/err_import_apply_words` declines the repair without writing.
 - Both observations in `c-abi/c_cc_unstartable` preserve the bytes of `cc` and `not-a-program` without their executable bits. `c-abi/err_c_left_out_link` records a regular copy of the linked header. The cwd link above is the only scratch change.
 

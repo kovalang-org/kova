@@ -1,9 +1,12 @@
 """Cold, independently selectable replacements for the absent-sidecar check comparison."""
 
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import tarfile
 import tempfile
 import time
 
@@ -62,6 +65,17 @@ def collect(compiler, receipt, observer, *, record=False):
     oracle.collect(exe, root, observe, receipt)
 
 
+def frozen_inputs(root, inputs):
+    # Checked-body spans refer to the exact std sources embedded in the producer.
+    producer = '2dabda44b17ed670bff1783f3aec3f1e72bf2d24'
+    archive = subprocess.check_output(['git', 'archive', producer, 'lib/std'], cwd=oracle.ROOT)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as sources:
+        sources.extractall(root, filter='data')
+    env = inputs | {'KOVA_SELFHOST_STD_SOURCE': str(root / 'lib/std'), 'KOVA_INTERNAL_NO_STD_PREFIX_IMAGE': '1'}
+    env.pop('KOVA_SELFHOST_STD_PREFIX', None)
+    return env
+
+
 def qualify(args, paths, health_paths, ratchet):
     started = time.monotonic()
     os.umask(0o022)
@@ -84,7 +98,9 @@ def qualify(args, paths, health_paths, ratchet):
             }), record=True)
             validate(paths, left)
             frozen = None
+            parity_inputs = inputs
         else:
+            parity_inputs = frozen_inputs(root, inputs)
             for path in paths:
                 case = frozen[path.relative_to(oracle.CASES).as_posix()]
                 decision = left / path.name / 'run-eligible'
@@ -92,12 +108,13 @@ def qualify(args, paths, health_paths, ratchet):
                 decision.write_bytes(b'1' if case.run_eligible else b'0')
 
         if args.qualify == 'baseline-runner':
-            env = inputs | {'KOVA_CASE_TRACE_COMMANDS': 'check'}
-            parity = oracle.case_observer(tool, paths, args.jobs, 'command', env | {'KOVA_CASE_TRACE_REFERENCE': str(left)})
+            env = {'KOVA_CASE_TRACE_COMMANDS': 'check'}
+            parity = oracle.case_observer(tool, paths, args.jobs, 'command',
+                                          parity_inputs | env | {'KOVA_CASE_TRACE_REFERENCE': str(left)})
             inventory = oracle.case_observer(tool, health_paths, args.jobs, 'command',
-                                             env | {'KOVA_SELFHOST_INVENTORY': '/dev/stderr'})
+                                             inputs | env | {'KOVA_SELFHOST_INVENTORY': '/dev/stderr'})
         else:
-            parity = oracle.check_observer(paths, args.jobs, reference=left, candidate_inputs=inputs)
+            parity = oracle.check_observer(paths, args.jobs, reference=left, candidate_inputs=parity_inputs)
             inventory = oracle.check_observer(health_paths, args.jobs, inventory=True, candidate_inputs=inputs)
         collect(args.candidate, right, parity, record=args.qualify == 'baseline-runner')
         _, rows = validate(paths, right, frozen=frozen)

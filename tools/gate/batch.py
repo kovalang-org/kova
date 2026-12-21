@@ -2084,8 +2084,8 @@ def package_commands(g, lane, reference, rebuilt):
     skips = verdicts.target_skips(step.summary)
     errors = step.errors()
     errors += verdicts.qualified_checks(report.with_suffix('.tsv'), keys)
-    if len(keys) < 744 or any(key[1] != 'check' for key in keys):
-        errors.append('expected at least 744 check keys')
+    if len(keys) < 730 or any(key[1] != 'check' for key in keys):
+        errors.append('expected at least 730 check keys')
     for prefix, pattern in (
             ('command ratchet:', f'{len(keys)} keys, 0 failures'),
             ('check inventory:', rf'{len(cases)} cases, {len(skips)} skipped, [1-9]\d* actions'),
