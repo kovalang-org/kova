@@ -35,10 +35,10 @@ def digest(path):
 # Only the compiler's pinned Git input crosses into a fresh build cache. The
 # seed checks BLAKE3 on every resolution; SHA-256 also checks transfers and
 # shared build hits without executing a compiler or allowing a repair fetch.
-KSTASH = dict(git='https://github.com/kovalang-org/kstash', version='0.1.0',
-              hash='b3:3d09c20c9fe4a3ade59fddde4a84a5b1e00430f709d99a89b620aab7a31ca9b3')
+KSTASH = dict(git='https://github.com/kovalang-org/kstash', version='0.1.1',
+              hash='b3:70050bf1337b3d3169d6c028b0949b13f3a9408e1be29fb12f9638bea0c8da9d')
 KSTASH_ENTRY = Path('kova/deps') / (KSTASH['hash'].replace(':', '-') + '-d7a61deb1c7f8bab')
-KSTASH_TREE = '69896ae184dbc1817ca797a6852a146331a7ec1a6626a6a4e8f2e1cfc414c7a8'
+KSTASH_TREE = 'b5ec08d92bca2f272d603bef5042e84320d907c7ca68e222aedcccf85f1ce603'
 
 
 def cache_home(env):
