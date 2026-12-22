@@ -1681,7 +1681,8 @@ def compiler_package(g, candidate):
     lane = 'compiler-package'
     g.start(lane)
     out = g.artifacts / lane
-    package = g.tmp / 'compiler'
+    # Inside the run's checkout: tests of std's sources and the runtime look for lib/ in the directories above.
+    package = g.root / 'kova-out/package-tests/compiler'
     env = routing().package_environment(g.root)
     routing().mirror(g.root, package)
     products = {}
