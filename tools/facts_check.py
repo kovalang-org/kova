@@ -202,9 +202,9 @@ CHECK_REPORTS = {
         err_manifest_quotes err_manifest_reserved_name err_path_deps_cycle err_path_deps_fields
         err_path_deps_from_git err_path_deps_layout'''.split(), 0),
     'err_c_pointers': 2, 'err_const_names': 3, 'err_struct_rename_scope': 3, 'err_as_cast': 13,
-    'err_comparison_fixes': 2, 'err_eq': 4, 'err_http': 2, 'err_optional_indirect_repair': 2,
+    'err_comparison_fixes': 2, 'err_eq': 3, 'err_http': 2, 'err_optional_indirect_repair': 2,
     'err_expression_module_dot': 13, 'err_fix_beside_unformatted': 3, 'err_fix_beside_warning': 2,
-    'err_type_module_dot': 30, 'err_field_mode': 4, 'err_parse': 4,
+    'err_type_module_dot': 30, 'err_field_mode': 4, 'err_parse': 3, 'err_fix_over_unread': 4,
 }
 
 
