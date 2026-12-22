@@ -1,0 +1,468 @@
+import c
+import kova_selfhost::host
+import kova_selfhost::diag
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+enum EngineHoldTest {
+    None,
+    NullTest,
+    One {
+        rhs: ast::ExprRef,
+    },
+    Match,
+}
+
+// zig: held.zig:heldOnly
+pub fn (c: mut Engine)->engine_held_only(t: checked::Type) bool!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null || !(try c->engine_table_type_at(i)).drops {
+        return false
+    }
+    return try c->engine_held_why(t) == null
+}
+
+// zig: held.zig:heldWhy
+pub fn (c: mut Engine)->engine_held_why(t: checked::Type) ?String!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return "it is no struct"
+    }
+    let info: TypeRow = try c->engine_table_type_at(i)
+    if info.param {
+        return "it is a type parameter, which may be any type"
+    }
+    if info.engine_types_is_enum() {
+        return "its variant is read by a `match`"
+    }
+    if try c->engine_mutex_of(t) != null {
+        return "its data is reached by `lock`"
+    }
+    for f in c.input.types.row(i).fields {
+        if f.public {
+            return "its field `${f.name}` is read"
+        }
+    }
+    if c.input.types.row(i).fields.len() > 0 && !try c->engine_hidden(i) {
+        return "its module reads its field `${c.input.types.row(i).fields[0].name}`"
+    }
+    let named: u8 = c.input.types.row(i).std_ifaces & ~ANY_THREAD
+    for tag in 0..<STD_TAG_NAMES.len() {
+        if (named & (u8(1) << u8(tag))) != 0 {
+            let name: String = engine_std_iface_name(u8(tag))
+            return "it implements `${name}`, whose functions read it"
+        }
+    }
+    let decl: u32 = c.input.types.row(i).engine_types_decl(i)
+    let slot: ?u32 = c.input.methods.value_fns.get(decl)
+    if slot != null {
+        let sig: EngineSignature = try c->engine_signature_at(slot)
+        let row: SignatureRow = try c->signature_declaration(sig)
+        return "its function `${row.callee.short}` reads it"
+    }
+    return null
+}
+
+#c(blocks)
+// zig: held.zig:holdsHeld
+fn (c: mut Engine)->engine_holds_held(
+    t: checked::Type,
+    walk: mut EngineCleanupWalk,
+) bool!BodyError {
+    if host::stack_low() {
+        let request = EngineCleanupRequest.Held{ type: t }
+        let err: i32 = c::kova_host_fresh_stack(engine_cleanup_continue, mut c, request, mut walk)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if walk.failure != null {
+            return walk.failure
+        }
+        return walk.answer
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return false
+    }
+    if try c->engine_held_only(b) {
+        return true
+    }
+    let i: ?u32 = b.named_index()
+    if i == null || walk.seen[usize(i)] {
+        return false
+    }
+    walk.seen[usize(i)] = true
+    let info: TypeRow = try c->engine_table_type_at(i)
+    let decl: u32 = info.engine_types_decl(i)
+    if (try c->engine_table_type_at(decl)).name == SLICE_DECL {
+        return false
+    }
+    for j in 0..<c.input.types.row(i).args.len() {
+        let arg: checked::Type = c.input.types.row(i).args[j]
+        if try c->engine_holds_held(arg, mut walk) {
+            return true
+        }
+    }
+    for k in 0..<c.input.types.row(i).lists() {
+        let count: usize = c.input.types.row(i).list(k).len()
+        for j in 0..<count {
+            let field: checked::Type = c.input.types.row(i).list(k)[j].type
+            if try c->engine_holds_held(field, mut walk) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+struct EngineCleanupWalk {
+    seen: List<bool> = List<bool>.new(),
+    answer: bool = false,
+    failure: ?BodyError = null,
+}
+
+enum EngineCleanupRequest {
+    Held {
+        type: checked::Type,
+    },
+    Cleanup {
+        type: checked::Type,
+        items: bool,
+    },
+}
+
+export fn engine_cleanup_continue(
+    c: mut Engine,
+    request: EngineCleanupRequest,
+    walk: mut EngineCleanupWalk,
+) {
+    let answer: bool!BodyError
+    match request {
+        EngineCleanupRequest.Held => answer = c->engine_holds_held(request.type, mut walk)
+        EngineCleanupRequest.Cleanup => {
+            answer = c->engine_runs_cleanup(request.type, mut walk, request.items)
+        }
+    }
+    if answer.error != null {
+        walk.failure = answer.error
+    } else {
+        walk.answer = answer
+    }
+}
+
+#c(blocks)
+// zig: held.zig:runsCleanup
+fn (c: mut Engine)->engine_runs_cleanup(
+    t: checked::Type,
+    walk: mut EngineCleanupWalk,
+    items: bool,
+) bool!BodyError {
+    if host::stack_low() {
+        let request = EngineCleanupRequest.Cleanup{ type: t, items: items }
+        let err: i32 = c::kova_host_fresh_stack(engine_cleanup_continue, mut c, request, mut walk)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if walk.failure != null {
+            return walk.failure
+        }
+        return walk.answer
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return (
+            !items
+            && (
+                try c->engine_runs_cleanup(b.union_value(), mut walk, items)
+                || try c->engine_runs_cleanup(b.union_error(), mut walk, items)
+            )
+        )
+    }
+    let i: ?u32 = b.named_index()
+    if i == null || walk.seen[usize(i)] {
+        return false
+    }
+    walk.seen[usize(i)] = true
+    let info: TypeRow = try c->engine_info_at(i)
+    let d: u32 = info.engine_types_decl(i)
+    let decl: String = (try c->engine_info_at(d)).name
+    let row: TypeRow = c.input.types.row(i)
+    if decl == SLICE_DECL {
+        return false
+    }
+    if items && row.cleanup_through_items(decl) {
+        for j in 0..<row.args.len() {
+            let a: checked::Type = c.input.types.row(i).args[j]
+            if try c->engine_runs_cleanup(a, mut walk, items) {
+                return true
+            }
+        }
+        return false
+    }
+    if c.input.types.row(i).drops || c.input.types.row(i).param {
+        return true
+    }
+    for k in 0..<c.input.types.row(i).lists() {
+        let count: usize = c.input.types.row(i).list(k).len()
+        for j in 0..<count {
+            let field: checked::Type = c.input.types.row(i).list(k)[j].type
+            if try c->engine_runs_cleanup(field, mut walk, items) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn (row: TypeRow).cleanup_through_items(decl: String) bool {
+    return (
+        row.src.in_std()
+        && (
+            decl == "List"
+            || decl == "std::HandleMap"
+            || decl == "std::Mutex"
+            || decl == "std::ReadWriteMutex"
+        )
+    )
+}
+
+fn held_parameter_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    start: u32,
+    name: String,
+    t: String,
+    given: bool,
+) {
+    if !given {
+        reports->add(
+            src,
+            start,
+            "hold-type",
+            "`${name}` is a parameter, ${diag::an(t)} the caller holds and lets go of: this function's `hold` can't",
+            "remove the `hold`, and write its lines in its place: the caller holds `${name}` until the call returns",
+        )
+    } else {
+        reports->add(
+            src,
+            start,
+            "hold-type",
+            "`${name}` is a parameter, ${diag::an(t)} given with `own`, held from the call until this function returns: a `hold` can't hold it again",
+            "remove the `hold`, and write its lines in its place: `${name}` lets go as this function returns",
+        )
+    }
+}
+
+fn hold_inside(after: bool) String {
+    let inside: String
+    if after {
+        inside = "move the lines after it that need the value into its block: they run only once it is held, and it lets go at its `}`"
+    } else {
+        inside = "write the lines that need the value inside its block, which it lets go of at its `}`"
+    }
+    return inside
+}
+
+fn hold_error_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    start: u32,
+    name: String,
+    leave: String,
+    tested: EngineHoldTest,
+    tried: bool,
+) {
+    let written: String
+    if tried {
+        written = ", and hold it with `hold own ${name} {`"
+    } else {
+        written = ""
+    }
+    match tested {
+        EngineHoldTest.Match => {
+            reports->add(
+                src,
+                start,
+                "hold-type",
+                "`${name}` may still hold an error here: the `match` on the line before tests it, and an arm where it holds one doesn't leave",
+                "leave in each arm but `null`, as `_ => ${leave}`${written}",
+            )
+        }
+        _ => {
+            reports->add(
+                src,
+                start,
+                "hold-type",
+                "`${name}` may still hold an error here: the `if` on the line before tests it, and its block doesn't leave",
+                "leave in that block, as `if ${name}.error != null { ${leave} }`, so `${name}` holds the value here${written}",
+            )
+        }
+    }
+}
+
+fn narrowed_hold_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    start: u32,
+    name: String,
+    line: u32,
+    first: bool,
+) {
+    if first {
+        reports->add(
+            src,
+            start,
+            "hold-late",
+            "`${name}` is held from its `let` on line ${line}, and this `hold` is the first line of a block, not the line after the test of its error: a local is held there, outside any block",
+            "write this `hold` on the line after the `if` or `match` that tests `${name}.error`, with the lines that need it, and leave in its branches where `${name}` holds an error; a `match` keeps its `null` arm, as `null => {}`",
+        )
+        return
+    }
+    reports->add(
+        src,
+        start,
+        "hold-late",
+        "`${name}` is held from its `let` on line ${line}, and lines run between the test of its error and this `hold`: they hold it with nothing to show it",
+        "hold it on the line straight after the `if` that tests `${name}.error`, and move the lines between them into its block",
+    )
+}
+
+fn held_since_binding(name: String, line: u32) String {
+    return "`${name}` is held from its `let` on line ${line}, before this `hold`: a value is held where it is made, with no name"
+}
+
+fn hold_around(fixed: String, line: u32) String {
+    return "write `${fixed}` in place of the `let` on line ${line}, around the lines that need it, and remove the line of this `hold`"
+}
+
+fn hold_at_binding(src: diag::Source, a: ast::Arena, lv: ast::ExprRef, result: bool) String {
+    let text: String = source_of(src, a, lv)
+    if result {
+        match a.expr(lv).kind {
+            ast::ExprKind.Try => {}
+            _ => return "hold try ${text} {"
+        }
+    }
+    return "hold ${text} {"
+}
+
+fn move_hold_edit(
+    src: diag::Source,
+    at: u32,
+    start: u32,
+    end: u32,
+    line: u32,
+    fixed: own String,
+) EngineEdit {
+    let first: u32 = src.line_starts[usize(src.line_col(at).line - 1)]
+    var after: usize = usize(at)
+    for after < src.text.len() {
+        after += 1
+        if src.text[after - 1] == '\n' {
+            break
+        }
+    }
+    return EngineEdit{
+        start: start,
+        end: end,
+        text: own fixed,
+        lead: "write ",
+        note: " on line ${line}, and remove this line",
+        also: List<diag::Piece>.from([diag::Piece{ start: first, end: u32(after), text: "", .. }]),
+        ..
+    }
+}
+
+fn slice_hold_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    start: u32,
+    x: String,
+    name: String,
+) {
+    reports->add(
+        src,
+        start,
+        "hold-type",
+        "`${x}` is ${diag::an(name)}, a view of items it doesn't own, so its drop runs nothing to hold it for",
+        "remove the `hold`, and write its lines in its place",
+    )
+}
+
+fn readable_hold_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    start: u32,
+    x: String,
+    name: String,
+    reads: String,
+    y: ?String,
+) {
+    if y == null {
+        reports->add(
+            src,
+            start,
+            "hold-type",
+            "`${x}` is ${diag::an(name)}, which is read through its name, and a `hold` gives its value none: ${reads}",
+            "remove the `hold`, and write its lines in its place: `${x}` is dropped as it goes out of scope",
+        )
+    } else {
+        reports->add(
+            src,
+            start,
+            "hold-type",
+            "`${x}` is ${diag::an(name)}, which is read through a name, and a `hold` gives its value none: ${reads}",
+            "bind it, `let ${y} = ${x}`, and read `${y}`: it is dropped as it goes out of scope",
+        )
+    }
+}
+
+fn plain_hold_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    start: u32,
+    x: String,
+    name: String,
+    frees: bool,
+) {
+    let why: String
+    if frees {
+        why = "it only frees memory, as `std`'s containers do"
+    } else {
+        why = "neither it nor anything it holds implements `std::Cleanup`"
+    }
+    reports->add(
+        src,
+        start,
+        "hold-type",
+        "`${x}` is ${diag::an(name)}, whose drop runs no `cleanup` to hold it for: ${why}",
+        "remove the `hold`, and write its lines in its place; a value they read is bound with `let`",
+    )
+}
+
+fn one_hold_message(name: String, error_text: String) String {
+    return "`${name}` may still hold an error here: the `if` on the line before leaves only where it holds `${error_text}`"
+}
+
+fn one_hold_edit(
+    src: diag::Source,
+    at: u32,
+    start: u32,
+    end: u32,
+    name: String,
+    leave: String,
+    tried: bool,
+) EngineEdit {
+    let line: u32 = src.line_starts[usize(src.line_col(at).line - 1)]
+    let indent: String = src.text[usize(line)..<usize(at)]
+    let test_text = "${indent}if ${name}.error != null {\n${indent}    ${leave}\n${indent}}\n"
+    let tests = "test the rest of its errors on the line before: `if ${name}.error != null { ${leave} }`"
+    var edit = EngineEdit{ start: start, end: end, text: "own ${name}", .. }
+    edit.also->push(diag::Piece{ start: line, end: line, text: own test_text, .. })
+    if tried {
+        edit.note = ", and ${tests}"
+    } else {
+        edit.lead = "${tests}, and keep "
+    }
+    return edit
+}

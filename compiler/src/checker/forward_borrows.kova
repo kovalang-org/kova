@@ -1,0 +1,2380 @@
+//! Call argument lifetimes, moves, invalidation and stored views.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// Arguments of the same call overlap. A nested reader finishes before
+// the enclosing call starts. Iteration loans span the entire body.
+struct ForwardLoan {
+    depth: usize,
+    path: u32,
+    write: bool,
+    stable: bool = false,
+    // A place spelled out: only what `moves_item` tells moves it. `stable`: not
+    // even that, so never an item's or one in an `indirect` field.
+    located: bool = false,
+    // The result lies in it, so only parts of it may change meanwhile.
+    lent: bool = false,
+    items_only: bool = false,
+    // The call gets a raw address of the place, not what lies there: a later
+    // argument that changes it leaves nothing stale.
+    address: bool = false,
+    // The type of the value that is only read there, if the walk just gave it.
+    reads: checked::Type = checked::ERR,
+    part: ?ast::ExprRef = null,
+    part_call: ?ast::ExprRef = null,
+    indexing: checked::Type = checked::ERR,
+    item_slot: usize = 0,
+    // A read-only loop over a part of a writable name holds all of it.
+    whole: bool = false,
+    // The place a loop reads its items from, item by item and field by
+    // field. Zero if only `path`, which may be more, is known.
+    place: u32 = 0,
+    // `path` may be more than the loop reads, so a write below it is no proof.
+    vague: bool = false,
+    // What is written there, if a call or a slice of it is what the loop reads.
+    source: ?ast::ExprRef = null,
+    binding: u32 = 0,
+    direct: bool = false,
+    handed: bool = false,
+    streaming: bool = false,
+    replace: bool = false,
+    // What the list there is after the call, or before it if the call puts its
+    // last argument in the list.
+    listed: ?ForwardSender = null,
+    fills: bool = false,
+    until_group: ?u32 = null,
+    sender_spawn: ?ast::ExprRef = null,
+    repeated_sender: bool = false,
+    capture: u32 = 0,
+    // Group header or spawn and its parameter ordinal. The address
+    // that hit this loan survives unwinding the failed expression.
+    worker: u32 = 0,
+    argument: u32 = 0,
+    conflict: u32 = 0,
+    // What a nested call borrowed with `mut` over this pending place, and as
+    // which type.
+    ended_by: u32 = 0,
+    ended_as: checked::Type = checked::ERR,
+    through: u32 = 0,
+    publication: bool = false,
+    // One more than the index in `results` of what a `spawn` writes there.
+    given: u32 = 0,
+    read_reported: bool = false,
+    // The `spawn` that took it, counted through the body. 0 if none did.
+    task: u32 = 0,
+    // The number of the loop whose next pass is the first to meet it here.
+    pass: u32 = 0,
+    // The arm it was taken in left the pass.
+    left: bool = false,
+    returned: bool = false,
+    // Which loop's next pass meets it isn't followed.
+    unsure: bool = false,
+}
+
+// A writable path is a place, never a joined view. The read may be
+// rooted at a divergent let or at another view borrowing from it.
+fn (s: Forward).overlap(write: u32, read: u32) bool {
+    if s.within(write, read) || s.within(read, write) || s.unions_meet(write, read) {
+        return true
+    }
+    var sources: u32 = s.locals[s.root(read) - 1].state.sources
+    for sources != 0 {
+        let link: ForwardOmission = s.field_link(sources)
+        if (
+            s.within(write, link.field)
+            || s.within(link.field, write)
+            || s.unions_meet(write, link.field)
+        ) {
+            return true
+        }
+        sources = link.prior
+    }
+    return false
+}
+
+// An item has its own lifetime but still aliases the collection when
+// passed to a call. Walk inner loops first so a nested item also holds
+// its outer collection. The loop freeze itself permits item writes.
+fn (s: Forward).argument_overlap(write: u32, read: u32) bool {
+    if s.overlap(write, read) {
+        return true
+    }
+    var slot: usize = s.root(write)
+    for i in (0..<s.loans.len()).reversed() {
+        let loan: ForwardLoan = s.loans[i]
+        if loan.item_slot == slot {
+            if s.overlap(loan.path, read) {
+                return true
+            }
+            slot = s.root(loan.path)
+        }
+    }
+    return false
+}
+
+// Whether `e` spells out the place it is. What a call hands out lies somewhere
+// in the call's argument, at any depth, so a change there can move it.
+fn names_place(a: ast::Arena, e: ast::ExprRef) bool {
+    var at: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = a.expr(at).kind
+        match k {
+            ast::ExprKind.Name => return true
+            ast::ExprKind.Paren => at = k.value
+            ast::ExprKind.BorrowMut => at = k.value
+            ast::ExprKind.Field => at = k.object
+            ast::ExprKind.Index => at = k.object
+            _ => return false
+        }
+    }
+}
+
+fn names_receiver(a: ast::Arena, call: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(call).kind
+    match k {
+        ast::ExprKind.MethodCall => return names_place(a, k.object)
+        _ => return false
+    }
+}
+
+// Whether a write to `path` can move `held` elsewhere: it changes a list that
+// holds it as an item, or something above that list or above an `indirect`
+// field `held` lies in. A new value for the `indirect` field itself goes where
+// the old one was.
+fn (s: Forward).moves_item(path: u32, held: u32) bool {
+    if s.unions_meet(path, held) {
+        return true
+    }
+    if path == held || !s.within(held, path) {
+        return false
+    }
+    var at: u32 = held
+    for at != path {
+        if s.parents[usize(at >> 1)].apart {
+            return true
+        }
+        if s.step(at) != ForwardStep.Field{ name: s.parents[usize(at >> 1)].field } {
+            return true
+        }
+        at = s.parent(at)
+    }
+    return false
+}
+
+// An item also lies in whatever holds its list since its own loop began,
+// as an inner loop over the same list does. Its own loop, and those around
+// it, let items be written.
+fn (s: mut Forward)->item_overlap(write: u32, held: usize) bool {
+    let loan: ForwardLoan = s.loans[held]
+    if loan.whole {
+        let whole: usize = s.root(loan.path)
+        var slot: usize = s.root(write)
+        for i in (0..<held).reversed() {
+            let outer: ForwardLoan = s.loans[i]
+            if slot == whole {
+                return true
+            }
+            if outer.item_slot == slot || usize(outer.binding) == slot {
+                slot = s.root(outer.path)
+            }
+        }
+        if slot == whole {
+            return true
+        }
+    }
+    return s->item_meets(write, held)
+}
+
+// Whether the place in an item, told as one in its list, meets what the loop reads.
+fn (s: mut Forward)->item_meets(write: u32, held: usize) bool {
+    let loan: ForwardLoan = s.loans[held]
+    var path: u32 = write
+    for i in (0..<held).reversed() {
+        let outer: ForwardLoan = s.loans[i]
+        if outer.item_slot == s.root(path) {
+            path = s->in_list(path, outer.path)
+            if (loan.place == 0 || loan.source != null) && s.overlap(path, loan.path) {
+                s->stop(52)
+                return false
+            }
+            if loan.place != 0 && s.overlap(path, loan.place) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// A place in an item, as a place in the list the loop is over.
+fn (s: mut Forward)->in_list(path: u32, list: u32) u32 {
+    if (path & 1) == 0 {
+        return s->project(list, u32.MAX)
+    }
+    let outer: u32 = s->in_list(s.parent(path), list)
+    let step: ForwardStep = s.step(path)
+    match step {
+        ForwardStep.Field => {
+            return s->project_field(outer, step.name, s.parents[usize(path >> 1)].apart)
+        }
+        ForwardStep.Item => return s->project(outer, u32.MAX)
+        ForwardStep.Union => return s->project(outer, UNION_FIELD)
+        // What a variant holds lies in the place of the whole.
+        ForwardStep.Tag => return outer
+    }
+}
+
+// Before held rows have been memoized, use the body classifier's distinction
+// between a raw data pointer and an exported function address.
+// A failed plain check alone does not prove a move: damaged and recursive
+// declarations also return false. Move diagnostics require Plainness.Not.
+fn (types: TypeStore).body_plainness(t: checked::Type) Plainness {
+    var walk = PlainWalk{ callbacks: true, .. }
+    return types.plain_at(t, mut walk)
+}
+
+fn (types: TypeStore).body_plain(t: checked::Type) bool {
+    return types.body_plainness(t) == Plainness.Plain
+}
+
+fn (s: mut Forward)->plain(b: BodyInput, t: checked::Type) bool {
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        return s->plain(b, base.union_value()) && s->plain(b, base.union_error())
+    }
+    let id: ?u32 = base.named_index()
+    if id == null {
+        return base != checked::STRING
+    }
+    if !s->indexed(b.types, id) {
+        s->stop(50)
+        return false
+    }
+    let cached: ?bool = s.records[usize(id)]
+    if cached != null {
+        return cached
+    }
+    let plain: bool = b.types.body_plain(base)
+    s.records[usize(id)] = plain
+    return plain
+}
+
+// Whether a type holds one its own declaration rejected. Nothing then says
+// who owns the value: it is moved and dropped as an owner, with no error for
+// where it came from or for a later use. Only a check that failed asks.
+fn (types: TypeStore).unjudged(t: checked::Type) bool {
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        return types.unjudged(base.union_value()) || types.unjudged(base.union_error())
+    }
+    let id: ?u32 = base.named_index()
+    if id == null || !types.holds(id) {
+        return false
+    }
+    let known: Plainness = types.body_plainness(base)
+    return known == Plainness.Unknown || known == Plainness.Cycle
+}
+
+// A single missing field is its (odd) projection. Even nonzero handles
+// name immutable extensions, so fork rollback and cleanup can keep the
+// same one-word exclusion even after more fields move out.
+struct ForwardOmission {
+    prior: u32,
+    field: u32,
+}
+
+fn (s: Forward).missing_read(missing: u32, path: u32, base: bool) bool {
+    var next: u32 = missing
+    for (next & 1) == 0 {
+        let entry: ForwardOmission = s.omissions[usize(next >> 1) - 1]
+        if s.within(path, entry.field) || (!base && s.within(entry.field, path)) {
+            return true
+        }
+        next = entry.prior
+    }
+    return s.within(path, next) || (!base && s.within(next, path))
+}
+
+fn (s: mut Forward)->omit(prior: u32, field: u32) u32 {
+    if prior == 0 {
+        return field
+    }
+    s.omissions->push(ForwardOmission{ prior: prior, field: field })
+    return u32(s.omissions.len()) * 2
+}
+
+// Replacing a parent restores every moved child. Never edit a chain in
+// place: an earlier fork or cleanup may still refer to the old version.
+fn (s: mut Forward)->refill(missing: u32, target: u32) u32 {
+    var next: u32 = missing
+    var kept: u32 = 0
+    for next != 0 {
+        let field: u32
+        if (next & 1) != 0 {
+            field = next
+            next = 0
+        } else {
+            let entry: ForwardOmission = s.omissions[usize(next >> 1) - 1]
+            field = entry.field
+            next = entry.prior
+        }
+        if !s.within(field, target) && !s.unions_meet(field, target) {
+            kept = s->omit(kept, field)
+        }
+    }
+    return kept
+}
+
+// A use of a writable `let` uses the places it names too.
+fn (s: mut Forward)->named_access(slot: usize) {
+    var at: usize = slot
+    for s.writable_binding(at) {
+        let place: u32 = s.named_by(at)
+        if place == 0 {
+            return
+        }
+        at = s.root(place)
+        s.locals[at - 1].group_access = s.loop_number
+    }
+}
+
+fn (s: mut Forward)->read_path(path: u32, base: bool, used: bool) {
+    if !s->record_read(path, base, used) {
+        s->stop(51)
+    }
+}
+
+fn (s: mut Forward)->record_read(path: u32, base: bool, used: bool) bool {
+    let slot: usize = s.root(path)
+    let state: ForwardState = s.locals[slot - 1].state
+    if (
+        // No earlier statement leaves dead code without a value to read.
+        (!state.live && s.locals[slot - 1].once_issue == 0 && !(s.dead && state.once == 1))
+        || state.invalid
+        || (state.missing != 0 && s.missing_read(state.missing, path, base))
+    ) {
+        return false
+    }
+    if s.group != null {
+        let owner: usize = s.root(s.origin(path))
+        s.locals[owner - 1].group_access = s.loop_number
+        s->named_access(slot)
+        var sources: u32 = s.locals[owner - 1].state.sources
+        for sources != 0 {
+            let link: ForwardOmission = s.field_link(sources)
+            let other: usize = s.root(link.field)
+            s.locals[other - 1].group_access = s.loop_number
+            sources = link.prior
+        }
+    }
+    if (state.loan != 0 || s.writable_binding(slot)) && !s->read_carried(slot) {
+        return false
+    }
+    // What an assignment writes meets the loans once its right side has run.
+    if !base && used {
+        for i in 0..<s.loans.len() {
+            let loan: ForwardLoan = s.loans[i]
+            // Only a streaming append or an exclusive iteration is already
+            // writing. Other pending receivers start after argument evaluation.
+            if (
+                (
+                    loan.streaming
+                    || (loan.depth == 0 && loan.write && loan.item_slot == 0 && !s.dead)
+                )
+                && s.argument_overlap(loan.path, s.origin(path))
+                && !(s.addressing && loan.binding != 0)
+                && !s.own_result(loan)
+            ) {
+                s.reads_owner = true
+                let ended: bool = s->end_binding(loan, s.origin(path), true)
+                s.reads_owner = false
+                if !ended {
+                    s->stop(100)
+                    return false
+                }
+                s.binding_read = true
+            }
+        }
+        for i in 0..<s.loans.len() {
+            let loan: ForwardLoan = s.loans[i]
+            if loan.streaming && s->meets_behind(loan.path, path) {
+                s->stop(100)
+                return false
+            }
+        }
+    }
+    let choice: u32 = s.locals[slot - 1].branch
+    if choice > 1 && state.stores != ForwardStores.Set && choice == s.declaring_statement(slot) {
+        s.locals[slot - 1].branch = 0
+    }
+    if used {
+        // The root Name already recorded the read for a field chain.
+        // Keep the capture state from before that Name for a later take.
+        if s.iteration.outline.active && (path & 1) == 0 {
+            s->pass_use(slot, true, false, false)
+        }
+        s.locals[slot - 1].reread = s.locals[slot - 1].read
+        s.locals[slot - 1].read = true
+        s.locals[slot - 1].guard_last = false
+    }
+    return true
+}
+
+// Invalidate views now and reject a later read, rather than predicting
+// the last use by a backward pass. Calls additionally hold temporary loans.
+fn (s: mut Forward)->invalidate(path: u32, depth: usize) {
+    s->invalidate_place(path, depth, false)
+}
+
+fn (s: mut Forward)->invalidate_place(path: u32, depth: usize, items_only: bool) {
+    if s.locals[s.root(path) - 1].frozen_world {
+        s->stop(1753)
+        return
+    }
+    if s.publishing != 0 && !s.within(path, s.publishing) && !s.within(s.publishing, path) {
+        // The result goes somewhere else than what was reserved for it.
+        s->stop(1751)
+        return
+    }
+    s->refilled(path)
+    if s.group != null {
+        let slot: usize = s.root(path)
+        s.locals[slot - 1].group_access = s.loop_number
+        s->named_access(slot)
+        s->group_change(path)
+    }
+    s->meet_loans(path, depth, items_only, false)
+    // A writable name is still there while a call is pending, so what it
+    // stands for is compared with the call's other places, too.
+    var behind: u32 = s->behind(path)
+    for behind != 0 && depth != 0 && s.reason == 0 {
+        s->meet_loans(behind, depth, items_only, true)
+        behind = s->behind(behind)
+    }
+    if depth == 0 && s.reason == 0 {
+        s->invalidate_views(path)
+    }
+}
+
+// The same place written without the writable `let` it begins with, or all of
+// what the name lies in if that can't be told. 0 if it begins with no such name.
+fn (s: mut Forward)->behind(path: u32) u32 {
+    let slot: usize = s.root(path)
+    for i in 0..<s.loans.len() {
+        let loan: ForwardLoan = s.loans[i]
+        if loan.binding != 0 && usize(loan.binding) == slot {
+            if loan.handed {
+                return loan.path
+            }
+            return s->rebased(path, loan.path)
+        }
+    }
+    return 0
+}
+
+// The place `loan` stands for, where `slot` outlives the writable `let` it
+// begins with. 0 if that ends too, or if the name is used after `e`: a change
+// through it isn't seen as one of the place.
+fn (s: mut Forward)->outside_name(
+    src: diag::Source,
+    a: ast::Arena,
+    slot: usize,
+    loan: u32,
+    e: ast::ExprRef,
+) u32 {
+    var place: u32 = loan
+    for s.reason == 0 {
+        let name: usize = s.root(place)
+        for held in s.loans {
+            if usize(held.binding) == name && held.handed {
+                return 0
+            }
+        }
+        place = s->behind(place)
+        if place == 0 || s.used_later(src, a, name, e) {
+            return 0
+        }
+        place = s.origin(place)
+        if s->loan_lives(slot, place) {
+            return place
+        }
+    }
+    return 0
+}
+
+// `path`, given to a call before a later argument read what its writable name
+// stands for: that read ended the name, and the call still has the place.
+fn (s: mut Forward)->past_names(path: u32) u32 {
+    var at: u32 = path
+    for at != 0 && s.writable_binding(s.root(at)) && s.locals[s.root(at) - 1].state.invalid {
+        let place: u32 = s->behind(at)
+        if place == 0 {
+            break
+        }
+        at = place
+    }
+    return at
+}
+
+fn (s: mut Forward)->rebased(path: u32, base: u32) u32 {
+    if (path & 1) == 0 {
+        return base
+    }
+    let above: u32 = s->rebased(s.parent(path), base)
+    match s.step(path) {
+        ForwardStep.Tag => return above
+        _ => return s->project(above, s.parents[usize(path >> 1)].field)
+    }
+}
+
+// Stops if a write to `path` meets a loan, of a pending call only with
+// `pending`. A name it may end is ended if the write happens now.
+fn (s: mut Forward)->meet_loans(path: u32, depth: usize, items_only: bool, pending: bool) {
+    for i in 0..<s.loans.len() {
+        let prior: ForwardLoan = s.loans[i]
+        if pending && prior.depth == 0 {
+            continue
+        }
+        // What a loop, an earlier statement or an outer call holds never
+        // reaches dead code.
+        if s.dead && (prior.depth == 0 || depth != prior.depth) {
+            continue
+        }
+        if depth > prior.depth && s.nested_apart(prior, path, items_only) {
+            continue
+        }
+        let clashes: bool = s->write_clashes(path, i)
+        if s.reason != 0 {
+            return
+        }
+        // A pending argument has changed nothing yet: a later one may still
+        // read a plain value through the name.
+        if (
+            clashes
+            && !s.own_result(prior)
+            && !(
+                s->end_binding(prior, path, false)
+                && (depth != 0 || s->end_binding(prior, path, true))
+            )
+        ) {
+            if (prior.worker != 0 || prior.part != null) && s.reason == 0 && !prior.unsure {
+                s.loans[i].conflict = path
+            }
+            // The name can't end because a task reads through it.
+            if prior.binding != 0 && s.reason == 0 {
+                for j in (i + 1)..<s.loans.len() {
+                    let task: ForwardLoan = s.loans[j]
+                    if task.worker != 0 && !task.unsure && s.argument_overlap(path, task.path) {
+                        s.loans[j].conflict = path
+                        break
+                    }
+                }
+            }
+            if depth > prior.depth && s.reason == 0 {
+                s.loans[i].ended_by = path
+                s.loans[i].ended_as = s.actual
+            }
+            if prior.depth == 0 && s.edges.len() != 0 && s.reason == 0 && !prior.unsure {
+                s.edges[s.edges.len() - 1].changed_loan = i + 1
+            }
+            s->stop(52)
+            return
+        }
+    }
+}
+
+// A nested mutation finishes before the outer call starts. A
+// pending write to a fixed address will use its new contents.
+// Reads, moves, iteration loans and same-call aliases still conflict.
+fn (s: Forward).nested_apart(prior: ForwardLoan, path: u32, items_only: bool) bool {
+    // Two C run arguments can write the same bytes in sequence.
+    // Neither receives the header, so neither can relocate them.
+    if prior.stable || (items_only && prior.items_only && prior.path == path) {
+        return true
+    }
+    if (
+        prior.located
+        && !s.moves_item(path, prior.path)
+        && !(prior.lent && s.within(prior.path, path))
+    ) {
+        return true
+    }
+    // The item address is found only after the index runs. A
+    // nested call can grow the very same list but cannot replace
+    // the optional or result whose payload contains its header.
+    return prior.indexing != checked::ERR && prior.path == path && prior.indexing == s.actual
+}
+
+// Whether a pending call may already hold what lies at `place`, whose address
+// is about to leave the walk: C may write there while the call reads it. Only
+// two names of this body that each own their value are certainly apart, so no
+// other name for a place has to be followed.
+fn (s: Forward).address_lent(b: BodyInput, place: u32, item: checked::Type) bool {
+    let own_place: bool = s.owns_place(b, place)
+    for prior in s.loans {
+        // A write to an address that stays put leaves nothing stale.
+        let settled: bool = (
+            s.depth > prior.depth
+            && prior.indexing == checked::ERR
+            && s.nested_apart(prior, place, false)
+        )
+        if prior.depth == 0 || prior.address || settled {
+            continue
+        }
+        if (
+            b.types.pointee(prior.reads.base()) != null
+            && s.pointer_apart(prior.path, place, own_place, item)
+        ) {
+            continue
+        }
+        if !own_place || s.root(place) == s.root(prior.path) || !s.owns_place(b, prior.path) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a write of an `item` at `place` leaves the raw pointer at `path` as
+// it is: a number holds no pointer, another part of the same value is apart,
+// and so is what the caller lent from a value made here.
+fn (s: Forward).pointer_apart(path: u32, place: u32, own_place: bool, item: checked::Type) bool {
+    if item.is_number() {
+        return true
+    }
+    if !own_place {
+        return false
+    }
+    if s.root(path) == s.root(place) {
+        return !s.overlap(place, path)
+    }
+    return s.root(path) <= s.parameters && s.root(place) > s.parameters
+}
+
+// Whether `path` begins with a name that owns its value and lies in no other
+// place: no view, writable `let`, loop item or borrowed parameter.
+fn (s: Forward).owns_place(b: BodyInput, path: u32) bool {
+    if path == 0 {
+        return false
+    }
+    let slot: usize = s.root(path)
+    let local: ForwardLocal = s.locals[slot - 1]
+    return (
+        local.owned
+        && !local.initial_view
+        && !local.outer_view
+        && !local.static_loan
+        && local.state.loan == 0
+        && local.state.sources == 0
+        && local.item_of == 0
+        && local.lies_in == 0
+        && local.unnamed == 0
+        && local.walked == null
+        && !b.types.is_slice(local.type.base())
+        && !s.writable_binding(slot)
+        && s.lies_in(path) == 0
+    )
+}
+
+// Whether a write to `path` meets the loan at `i`.
+fn (s: mut Forward)->write_clashes(path: u32, i: usize) bool {
+    let prior: ForwardLoan = s.loans[i]
+    if prior.depth != 0 {
+        return s.argument_overlap(path, prior.path)
+    }
+    let held: u32
+    if prior.place != 0 {
+        held = prior.place
+    } else {
+        held = prior.path
+    }
+    let clashes: bool = s.overlap(path, held) || s->item_overlap(path, i)
+    if clashes && prior.vague && path != held && s.within(path, held) {
+        s->stop(52)
+    }
+    return clashes
+}
+
+// A result lent from a literal can refer to any of its non-copy parts.
+// Keep those loans with the consuming expression, including across a
+// chain of views. All writes and ordinary inputs still end at invocation.
+// What a loop walks is read in every pass, so the loop keeps them.
+fn (s: mut Forward)->carry_parts(a: ast::Arena, start: usize, e: ast::ExprRef) usize {
+    let walked: bool = s.walked_items == e.strip_parens(a).index
+    if !s.view || s.path != 0 || (s.depth <= 1 && !walked) {
+        return start
+    }
+    var keep: usize = start
+    for i in start..<s.loans.len() {
+        let loan: ForwardLoan = s.loans[i]
+        if loan.part == null {
+            continue
+        }
+        for j in 0..<start {
+            if (
+                s.loans[j].write
+                && s.loans[j].item_slot == 0
+                && s.argument_overlap(s.loans[j].path, loan.path)
+            ) {
+                s->stop(52)
+                return start
+            }
+        }
+        s.loans[i] = s.loans[keep]
+        s.loans[keep] = loan
+        keep += 1
+    }
+    return keep
+}
+
+fn (s: Forward).matched_local(path: u32) bool {
+    if path != 0 && (path & 1) == 0 {
+        for arm in s.cases {
+            if arm.path == path && arm.proof != 0 && s.case_live(arm) {
+                let t: checked::Type = s.locals[s.root(path) - 1].type
+                return !t.is_optional() && !t.is_union()
+            }
+        }
+    }
+    return false
+}
+
+// A pending writable argument reserves its address now but writes only
+// after all arguments have been evaluated. A nested call finishes first.
+// A direct alias still conflicts at reservation; a computed scalar does not.
+fn (s: mut Forward)->release_loans(start: usize) {
+    s->release_at(start, null)
+}
+
+fn (s: mut Forward)->release_at(start: usize, call: ?ast::ExprRef) {
+    s->end_changed(start, call)
+    // No loan of a group can be here: only a statement holds a `spawn`, and it
+    // lends to the task once the task's arguments have run.
+    s.loans->keep_first(start)
+}
+
+// The call changes what it borrows with `mut` or `->`, so the views of it
+// taken before end here.
+fn (s: mut Forward)->end_changed(start: usize, call: ?ast::ExprRef) {
+    for i in start..<s.loans.len() {
+        let loan: ForwardLoan = s.loans[i]
+        if loan.write {
+            // The wrapper may be replaced by the call, not by taking its
+            // address. Later arguments still see its original payload.
+            if loan.replace {
+                let slot: usize = s.root(loan.path)
+                var state: ForwardState = s.locals[slot - 1].state
+                state.present = 0
+                state.present_field = s->refill(state.present_field, loan.path)
+                state.writer_done = false
+                s->update(slot, state)
+            } else if s.matched_local(loan.path) {
+                s->write_place(loan.path, ForwardWrite.Borrow)
+            }
+            s->end_bindings(loan.path, start)
+            s->changed_views(loan.path, call)
+            s->listed(loan)
+        }
+    }
+}
+
+// The writable names over what a call changed. `invalidate_place` has asked
+// before the call whether they may end.
+fn (s: mut Forward)->end_bindings(path: u32, start: usize) {
+    if s.reason != 0 || s.dead {
+        return
+    }
+    for i in 0..<start {
+        let held: ForwardLoan = s.loans[i]
+        if held.binding != 0 && s->write_clashes(path, i) {
+            s->end_binding(held, path, true)
+        }
+    }
+}
+
+fn (s: mut Forward)->invalidate_views(path: u32) {
+    s->changed_views(path, null)
+}
+
+fn (s: mut Forward)->changed_views(path: u32, call: ?ast::ExprRef) {
+    let first: usize
+    // A loop item can alias a collection declared before the item's
+    // slot, including views taken before the loop began.
+    if s.reverse_loans || s.loops != 0 {
+        first = 0
+    } else {
+        first = s.root(path)
+    }
+    for i in first..<s.locals.len() {
+        var state: ForwardState = s.locals[i].state
+        if state.loan != 0 && s.argument_overlap(path, state.loan) {
+            // A task's result ends a view where its place is reserved.
+            let told: bool = s.publishing != 0 && state.invalid
+            if s.drops.scopes.len() != 0 && !told {
+                s.changes->push(
+                    ForwardChange{
+                        local: s.locals[i].index,
+                        path: path,
+                        statement: s.drops.scopes[s.drops.scopes.len() - 1].statement,
+                        call: call,
+                        replaceable: call == null
+                        && !s.locals[i].read
+                        && i >= s.drops.scopes[s.drops.scopes.len() - 1].base
+                        && s.fixed_address(path),
+                        ..
+                    },
+                )
+            }
+            if state.invalid {
+                continue
+            }
+            state.invalid = true
+            s->update(i + 1, state)
+        }
+    }
+}
+
+// The place that the view in `slot` was taken from. Null if there is none to
+// go on to: an owner, or a view whose loan is its own path, as static text, an
+// unnamed raw item and a `let` of several views have it (`local_loan`).
+// Whoever follows a loan takes this step.
+fn (s: Forward).taken_from(slot: usize) ?u32 {
+    let loan: u32 = s.locals[slot - 1].state.loan
+    if loan == 0 || s.root(loan) == slot {
+        return null
+    }
+    return loan
+}
+
+fn (s: Forward).origin(path: u32) u32 {
+    if path == 0 {
+        return 0
+    }
+    let slot: usize = s.root(path)
+    let local: ForwardLocal = s.locals[slot - 1]
+    if local.state.loan == 0 || (local.owned_error != 0 && s.within(path, local.owned_error)) {
+        return path
+    }
+    return s.taken_from(slot) ?? (u32(slot) * 2)
+}
+
+fn (s: mut Forward)->reserve(place: u32, write: bool, depth: usize) {
+    if s.reason != 0 {
+        return
+    }
+    let path: u32 = s.origin(place)
+    s->reserve_path(place, path, write, depth, false)
+}
+
+fn (s: mut Forward)->reserve_path(
+    place: u32,
+    path: u32,
+    write: bool,
+    depth: usize,
+    items_only: bool,
+) {
+    if s.dead && path != 0 && place == path && s.locals[s.root(path) - 1].writable {
+        // No earlier loan ends a writable name here. Compare the places
+        // behind the names of this call instead.
+        let held: u32 = s.named_by(s.root(path))
+        if held != 0 && held != path {
+            // The pass uses the name alone; what it names is only compared.
+            let active: bool = s.iteration.outline.active
+            if write {
+                s.locals[s.root(path) - 1].changed = true
+                s.locals[s.root(path) - 1].only_locked = false
+                if active {
+                    s->pass_use(s.root(path), true, true, true)
+                    s->pass_wrote(s.root(path), true)
+                }
+            }
+            s.iteration.outline.active = false
+            s->reserve_path(held, held, write, depth, items_only)
+            s.iteration.outline.active = active
+            return
+        }
+    }
+    if path == 0 {
+        if write {
+            s->stop(53)
+        } else if s.reads_place() {
+            s->stop(52)
+        }
+        return
+    }
+    let slot: usize = s.root(path)
+    if write {
+        if s.iteration.outline.active {
+            s->pass_use(slot, true, true, true)
+        }
+        if place != path || !s.locals[slot - 1].writable {
+            s->stop(53)
+            return
+        }
+        s->invalidate_place(path, depth, items_only)
+        s->wrote(slot)
+        s.locals[slot - 1].branch = 0
+    } else {
+        for i in 0..<s.loans.len() {
+            let prior: ForwardLoan = s.loans[i]
+            // Finding an item to write reads no other part of the list. The
+            // write itself meets a name of the same place, or a task's result for it.
+            if s.locating && (prior.binding != 0 || prior.publication) {
+                continue
+            }
+            if (
+                prior.write
+                && prior.item_slot == 0
+                && ((prior.depth == 0 && !s.dead) || depth == prior.depth)
+                && s.argument_overlap(prior.path, path)
+                && !(s.addressing && prior.binding != 0)
+                && !s.own_result(prior)
+                && !s->end_binding(prior, path, true)
+            ) {
+                // Reading a receiver already diagnosed this loan. The
+                // call's later reservation is not another occurrence.
+                if prior.read_reported {
+                    s.loans[i].read_reported = false
+                    continue
+                }
+                if prior.worker != 0 && !prior.unsure {
+                    s.loans[i].conflict = prior.path
+                }
+                s->stop(52)
+                return
+            }
+        }
+    }
+    if !write && s->read_behind(path, depth) {
+        s->stop(52)
+        return
+    }
+    s.loans->push(ForwardLoan{ depth: depth, path: path, write: write, items_only: items_only, .. })
+    let value: ?checked::ExprId = s.value
+    if !write && value != null {
+        s.loans[s.loans.len() - 1].reads = s.out.expr(value).type
+        s.loans[s.loans.len() - 1].address = s.gives_address()
+    }
+}
+
+// Whether the value just read is the address of a place.
+fn (s: Forward).gives_address() bool {
+    var at: ?checked::ExprId = s.value
+    for at != null {
+        let k: checked::ExprKind = s.out.expr(at).kind
+        match k {
+            checked::ExprKind.PtrOf => return true
+            checked::ExprKind.Wrap => at = k.operand
+            _ => return false
+        }
+    }
+    return false
+}
+
+// Whether this call already lends for writing what `path`, read through a
+// writable `let`, stands for.
+fn (s: mut Forward)->read_behind(path: u32, depth: usize) bool {
+    if depth == 0 || s.locating || s.addressing {
+        return false
+    }
+    for i in 0..<s.loans.len() {
+        let prior: ForwardLoan = s.loans[i]
+        if (
+            prior.write
+            && prior.item_slot == 0
+            && prior.depth == depth
+            && s->meets_behind(prior.path, path)
+            && !s.own_result(prior)
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the value just read is a local, or a part of one. It has a path then.
+fn (s: Forward).reads_place() bool {
+    var at: ?checked::ExprId = s.value
+    for at != null {
+        let k: checked::ExprKind = s.out.expr(at).kind
+        match k {
+            checked::ExprKind.Local => return true
+            checked::ExprKind.Field => at = k.object
+            checked::ExprKind.ListIndex => at = k.object
+            checked::ExprKind.StrSlice => at = k.slice.object
+            checked::ExprKind.ListSlice => at = k.slice.object
+            _ => return false
+        }
+    }
+    return false
+}
+
+// Holds for this call the binding `path` lies in, and what that lies in when
+// it is a loop's item or a writable `let`. Those names' own loans let them be
+// used, so of what they lie in only the call itself can change anything. A
+// view chosen from several places holds what each of them lies in.
+// Returns the outermost binding, or the one that conflicts.
+fn (s: mut Forward)->hold_owners(path: u32) usize {
+    var root: usize = s->hold_free(path, s.lies_in(path))
+    var rest: u32 = s.locals[s.root(path) - 1].state.sources
+    for rest != 0 && s.reason == 0 {
+        let link: ForwardOmission = s.field_link(rest)
+        root = s->hold_free(path, link.field)
+        rest = link.prior
+    }
+    if s.reason != 0 {
+        return root
+    }
+    s->reserve(u32(s.root(path)) * 2, false, s.depth)
+    if s.reason != 0 {
+        return s.root(path)
+    }
+    s->hold_chain(s.lies_in(path))
+    rest = s.locals[s.root(path) - 1].state.sources
+    for rest != 0 {
+        let link: ForwardOmission = s.field_link(rest)
+        s->hold_chain(link.field)
+        rest = link.prior
+    }
+    return root
+}
+
+// Stops if the call already lends one of the bindings that `owner` lies in
+// for writing, and returns that one; or else the outermost.
+fn (s: mut Forward)->hold_free(path: u32, owner: u32) usize {
+    var root: usize = s.root(path)
+    var place: u32 = owner
+    for place != 0 {
+        root = s.root(place)
+        for i in 0..<s.loans.len() {
+            let prior: ForwardLoan = s.loans[i]
+            if (
+                prior.write
+                && prior.depth == s.depth
+                && s.argument_overlap(prior.path, u32(root) * 2)
+            ) {
+                s->stop(52)
+                return root
+            }
+        }
+        place = s.lies_in(place)
+    }
+    return root
+}
+
+fn (s: mut Forward)->hold_chain(owner: u32) {
+    var place: u32 = owner
+    for place != 0 {
+        s.loans->push(ForwardLoan{ depth: s.depth, path: u32(s.root(place)) * 2, write: false, .. })
+        place = s.lies_in(place)
+    }
+}
+
+// A changed discriminant can replace a projected payload. Index and
+// slice expressions already carry the view bit, including under fields.
+fn (s: Forward).fixed_address(path: u32) bool {
+    return s.address_stays(path, false)
+}
+
+// With `whole`, `path` is the optional itself. What is proven of its value
+// says nothing of its address.
+fn (s: Forward).address_stays(path: u32, whole: bool) bool {
+    let itself: bool = whole && (path & 1) == 0
+    if path == 0 || (s.locals[s.root(path) - 1].state.present != 0 && !itself) {
+        return false
+    }
+    var fields: u32 = s.locals[s.root(path) - 1].state.present_field
+    for fields != 0 {
+        let entry: ForwardOmission = s.field_link(fields)
+        if s.within(path, entry.field) && !(whole && path == entry.field) {
+            return false
+        }
+        fields = entry.prior
+    }
+    for guard in s.refinements {
+        if s.within(path, guard.path) && !(whole && path == guard.path) {
+            return false
+        }
+    }
+    for arm in s.cases {
+        if (path != arm.path || (path & 1) != 0) && s.within(path, arm.path) {
+            return false
+        }
+    }
+    return true
+}
+
+// Resolve only the already interned parent chain of a moved field. An
+// intermediate cleanup needs the whole value. Stop at a payload in the
+// middle of a chain: it cannot be put back through that projection.
+fn (s: Forward).move_path(
+    b: BodyInput,
+    root: checked::Type,
+    path: u32,
+    steps: mut List<checked::Part>,
+) checked::Type {
+    if (path & 1) == 0 {
+        return s.narrow(path, root)
+    }
+    let parent: u32 = s.parent(path)
+    let t: checked::Type = s.move_path(b, root, parent, mut steps)
+    let id: ?u32 = t.named_index()
+    if id == null || usize(id) >= s.records.len() || !b.types.holds(id) || b.types.row(id).drops {
+        return checked::ERR
+    }
+    let variants: ?List<Variant> = b.types.row(id).variants
+    if variants != null {
+        var remaining: usize = s.cases.len()
+        for remaining != 0 {
+            remaining -= 1
+            let arm: ForwardCase = s.cases[remaining]
+            if arm.path == parent && arm.owner == id {
+                if !s.case_live(arm) {
+                    return checked::ERR
+                }
+                for j, f in variants[arm.variant].fields {
+                    let name: u32 = s.names.find(f.name).index
+                    if s.projections.get((u64(parent) << 32) | u64(name)) == path {
+                        steps->push(checked::Part{ variant: u32(arm.variant), field: u32(j) })
+                        return f.type
+                    }
+                }
+                break
+            }
+        }
+        return checked::ERR
+    }
+    for i, f in b.types.row(id).fields {
+        let name: u32 = s.names.find(f.name).index
+        if s.projections.get((u64(parent) << 32) | u64(name)) == path {
+            steps->push(checked::Part{ field: u32(i), .. })
+            return f.type
+        }
+    }
+    return checked::ERR
+}
+
+fn (s: mut Forward)->take(b: BodyInput, t: checked::Type, explicit: bool) {
+    if s.reason != 0 {
+        return
+    }
+    let p: u32 = s.path
+    if s->plain(b, t) {
+        if explicit {
+            s->stop(54)
+        }
+        return
+    }
+    if s.view {
+        if !explicit && p == 0 && s->take_temporary(b) {
+            return
+        }
+        s->stop(55)
+        return
+    }
+    if p == 0 {
+        if explicit && !b.types.unjudged(t) {
+            s->stop(55)
+        }
+        return
+    }
+    let slot: usize = s.root(p)
+    let local: ForwardLocal = s.locals[slot - 1]
+    let borrowed: bool = !local.owned || (local.state.loan != 0 && local.owned_error != p)
+    let whole: bool = p == u32(slot) * 2 && local.state.loan == 0
+    if borrowed && !(whole && b.types.unjudged(t)) {
+        s->stop(55)
+        return
+    }
+    if local.state.loan != 0 {
+        // A pending whole-result read can be reserved at the success
+        // backing. Don't bypass that reservation by taking the failure.
+        for i in 0..<s.loans.len() {
+            if s.overlap(local.state.loan, s.loans[i].path) {
+                s->stop(52)
+                return
+            }
+        }
+    }
+    let read: ?checked::ExprId = s->move_read()
+    if read == null {
+        s->missing(1506)
+        return
+    }
+    // `.error` is a synthetic projection, not a separately owned field.
+    // Moving it consumes the whole result and invalidates both arms.
+    var taken: u32 = p
+    var owner: checked::ExprId = read
+    if (p & 1) != 0 && local.type.is_union() {
+        var arm: checked::Expr = s.out.expr(read)
+        match arm.kind {
+            checked::ExprKind.ErrorOf => {
+                // When the error arm is proven, no part of the success
+                // can be live. A joined omission belongs to the other arm.
+                if (
+                    s.parent(p) != u32(slot) * 2
+                    || (
+                        local.state.missing != 0
+                        && s.narrow(p, local.type.union_error().optional())
+                            != local.type.union_error()
+                    )
+                ) {
+                    s->stop(56)
+                    return
+                }
+                owner = arm.kind.operand
+                taken = u32(slot) * 2
+                arm.intent.take = true
+                s.out->set_expr(read, arm)
+            }
+            _ => {}
+        }
+    }
+    let at: usize = s.iteration.outline.start + usize(local.index)
+    if s.iteration.outline.active && at < s.iteration.uses.len() {
+        // A whole move replaces the last Local, not earlier reads.
+        if (taken & 1) == 0 {
+            s.iteration.uses[at].read = s.iteration.prior_read
+        }
+        s.iteration.uses[at].move = true
+    }
+    if explicit && taken == u32(slot) * 2 {
+        // Give transfers a narrowed stop and its world together. The
+        // operand id survives the mark, unlike its consumed place.
+        if local.narrowed {
+            s.narrowed = s.value
+            s.narrowed_world = local.world
+            s.narrowed_limit = local.limited
+        }
+        if local.frozen_world && s.depth == 1 && s.pointer_cast != null {
+            s->replace_world(slot, taken)
+        }
+    }
+    // A move in a loop fails at its next pass, which has nothing to say here.
+    let repeated: bool = s.edges.len() != 0 && slot <= s.edges[s.edges.len() - 1].limit
+    if !repeated || !b.types.unjudged(t) {
+        // A move puts nothing in the place.
+        let written: bool = s.locals[slot - 1].written
+        s->invalidate(taken, 0)
+        s.locals[slot - 1].written = written
+    }
+    s.locals[slot - 1].taken = true
+    // A bare name moves at a `yield` too.
+    if (explicit || s.iterator_) && s.drops.scopes.len() != 0 {
+        s.locals[slot - 1].take_round = false
+        s.locals[slot - 1].take_leaves = false
+        s.locals[slot - 1].take_loop = repeated
+        s.locals[slot - 1].take_statement = s.drops.scopes[s.drops.scopes.len() - 1].statement + 1
+    }
+    if (
+        s.sender_clones.len() != 0
+        && slot > s.limit
+        && s.pointer_cast != null
+        && b.channel_kind(t, "std::Sender")
+    ) {
+        s->transfer_clone(slot, read)
+    }
+    var state: ForwardState = local.state
+    if (taken & 1) == 0 {
+        state.live = false
+        state.writer_done = local.writer
+        var row: checked::Expr = s.out.expr(owner)
+        match row.kind {
+            checked::ExprKind.Local => {
+                row.kind = checked::ExprKind.Moved{ local: local.index }
+                row.intent.take = true
+                s.out->set_expr(owner, row)
+                if owner == read {
+                    s->move_fact(owner, local.index, borrowed)
+                } else if s.events.enabled {
+                    let drop: bool = local.state.loan == 0 && !s->plain(b, local.type.union_value())
+                    if (
+                        !s.events->move_error(read, owner, local.index, local.state.loan != 0, drop)
+                    ) {
+                        s->missing(1609)
+                    }
+                }
+            }
+            _ => s->missing(1506)
+        }
+    } else {
+        var steps = List<checked::Part>.new()
+        let field: checked::Type = s.move_path(b, local.type, p, mut steps)
+        if field != s.out.expr(read).type || field == checked::ERR {
+            s->stop(56)
+            return
+        }
+        let is_indirect: bool = s.events.enabled && b.types.indirect_part(local.type, steps)
+        if state.sender == ForwardSender.Held && steps.len() == 1 && steps[0].field == 0 {
+            state.sender = ForwardSender.Moved
+        }
+        s->take_field(local.index, steps, read, is_indirect)
+        state.missing = s->omit(state.missing, p)
+        state.gone = s->omit(state.gone, p)
+    }
+    s->update(slot, state)
+    s.path = 0
+}
+
+// Called only after resolution found no local path. These forms have
+// static backing, unlike calls and array literals.
+fn forward_constant_name(a: ast::Arena, e: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Name => return true
+        ast::ExprKind.PathCall => return k.value
+        _ => return false
+    }
+}
+
+fn (s: mut Forward)->local_loan(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    decl: ast::Local,
+    t: checked::Type,
+) u32 {
+    let value: ?ast::ExprRef = decl.value
+    if value == null || s.reason != 0 {
+        return 0
+    }
+    if s->slice_storage(b, t) {
+        return u32(s.locals.len() + 1) * 2
+    }
+    if s->slice_ends(b, src, a, 0, decl.name.text(src), t, value) {
+        return 0
+    }
+    if !decl.mutable && s.view && s.path == 0 {
+        // The raw item is a static view of unnamed memory. Its pointer
+        // and offset are inputs, not the backing local.
+        if s.value != null {
+            match s.out.expr(s.value).kind {
+                checked::ExprKind.PtrAt => return u32(s.locals.len() + 1) * 2
+                checked::ExprKind.Call => {
+                    if t.is_union() && s.null_lender(s.out.expr(s.value)) && !s->plain(b, t) {
+                        return u32(s.locals.len() + 1) * 2
+                    }
+                }
+                _ => {}
+            }
+        }
+        let k: ast::ExprKind = a.expr(value.strip_parens(a)).kind
+        if s.static_return(b, src, a, k) && !s->plain(b, t) {
+            return u32(s.locals.len() + 1) * 2
+        }
+        if s.static_view(b, src, a, value) && !s->plain(b, t) {
+            return u32(s.locals.len() + 1) * 2
+        }
+        if !decl.pull && s->unnamed_view(b, src, a, 0, decl.name.text(src), t, value) {
+            return 0
+        }
+    }
+    // A `for let` owns what each pass gives it: it can be a view that a call
+    // hands out, but never another name for a place.
+    let names: bool = !decl.mutable && (!decl.pull || handed_out(a, value))
+    let loan: u32 = s->store(b, t, names)
+    if s.reason == 57 && decl.mutable && t == checked::STRING {
+        s->view_variable(b, src, a, decl, value)
+    }
+    if s.reason == 57 && decl.mutable {
+        s->kept_value(b, src, a, value, t, "into `${decl.name.text(src)}`", KeptSink.Var)
+    }
+    if s.reason == 57 && names {
+        s->view_ends(b, src, a, 0, decl.name.text(src), t, value)
+    }
+    if loan != 0 {
+        if s.beside == 0 {
+            s->pass_view()
+        } else {
+            if s.field_present(s.beside, 0) || s.unnamed_in(s.beside) != 0 {
+                s->stop(57)
+                return 0
+            }
+            // As a `let` that its arms gave different views.
+            return u32(s.locals.len() + 1) * 2
+        }
+    }
+    return loan
+}
+
+// Whether `e` is worked out by a call, with any default for it, and so is no
+// place that keeps its value.
+fn handed_out(a: ast::Arena, e: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Call, ast::ExprKind.MethodCall, ast::ExprKind.PathCall => return true
+        ast::ExprKind.Try => return handed_out(a, k.value)
+        ast::ExprKind.Binary => {
+            return k.op == ast::BinOp.Default && handed_out(a, k.lhs) && handed_out(a, k.rhs)
+        }
+        _ => return false
+    }
+}
+
+fn (s: mut Forward)->store(b: BodyInput, t: checked::Type, allow_view: bool) u32 {
+    if s.reason != 0 || (s.path == 0 && !s.view) || s->plain(b, t) {
+        return 0
+    }
+    // A lifted plain error does not borrow anything from the source
+    // result, even when the absent success arm would own its value.
+    if t.is_union() && s.actual == t.union_error() && s->plain(b, t.union_error()) {
+        return 0
+    }
+    if s.path == 0 && s->take_temporary(b) {
+        return 0
+    }
+    if s.path != 0 && !s.view && b.types.unjudged(t) {
+        // The place is taken as if `own` stood before it.
+        s->take(b, t, true)
+        return 0
+    }
+    if !allow_view || s.path == 0 {
+        s->stop(57)
+        return 0
+    }
+    let loan: u32 = s.origin(s.path)
+    if s.locals[s.root(loan) - 1].unnamed != 0 {
+        s->stop(57)
+        return 0
+    }
+    return loan
+}
+
+// The places a `let` may view, if it was given one of several, or 0. One that
+// some path gave an owner lies in itself there.
+fn (s: Forward).places_of(slot: usize) u32 {
+    let local: ForwardLocal = s.locals[slot - 1]
+    if slot > s.parameters && local.state.loan == u32(slot) * 2 && !local.state.maybe {
+        return local.state.sources
+    }
+    return 0
+}
+
+// The list for a `let` at `slot`. Null if one of the places ends before it.
+fn (s: mut Forward)->outside_places(slot: usize, places: u32) ?u32 {
+    var kept: u32 = 0
+    var rest: u32 = places
+    for rest != 0 {
+        let link: ForwardOmission = s.field_link(rest)
+        let more: ?u32 = s->with_source(slot, kept, link.field, s.merged.len())
+        if more == null {
+            return null
+        }
+        kept = more
+        rest = link.prior
+    }
+    return kept
+}
+
+fn (s: mut Forward)->assign(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    target: u32,
+    t: checked::Type,
+    statement: u32,
+    // The places, if several, that the value may lie in.
+    several: u32,
+) {
+    if s.reason != 0 {
+        return
+    }
+    if target == 0 {
+        s->stop(53)
+        return
+    }
+    let slot: usize = s.root(target)
+    let local: ForwardLocal = s.locals[slot - 1]
+    let whole: bool = target == u32(slot) * 2
+    // A capability replacement must not export a block-local world.
+    // Keep rebinding straight-line until world dependencies join as well.
+    let id: ?u32 = t.named_index()
+    var world: u32 = 0
+    if id != null && b.types.holds(id) && b.types.capability_of(t) != null {
+        if s.value != null && s.value == s.narrowed && whole && slot > s.limit {
+            world = s.narrowed_world
+            if world != 0 && !s->loan_lives(slot, world) {
+                s->stop(1753)
+                return
+            }
+        } else {
+            for i in 0..<s.locals.len() {
+                if s.locals[i].frozen_world {
+                    s->stop(1753)
+                    return
+                }
+            }
+        }
+    }
+    // A rejected write to an outer let is not a loop-carried definition.
+    if local.once_issue != 0 && s.edges.len() != 0 && slot <= s.edges[s.edges.len() - 1].limit {
+        return
+    }
+    let first: bool = local.state.once == 1 || (local.state.once != 0 && s.dead)
+    if !local.writable && (!whole || (!first && local.once_issue == 0)) {
+        s->stop(53)
+        return
+    }
+    let views: bool = whole && !local.writable
+    var loan: u32 = s->store(b, t, views)
+    if !views && s.reason == 57 {
+        let into = "into `${source_of(src, a, write.target)}`"
+        s->kept_value(b, src, a, write.value, t, into, KeptSink.Owner)
+    }
+    if loan != 0 && several == 0 {
+        s->pass_view()
+    }
+    var places: u32 = several
+    let ends: bool = loan != 0 && loan != target && !s->loan_lives(slot, loan)
+    if ends && places == 0 {
+        // The places of a `let` that ends here outlive it.
+        places = s.places_of(s.root(loan))
+    }
+    var sources: u32 = 0
+    if places != 0 && s.reason == 0 {
+        let joined: ?u32 = s->outside_places(slot, places)
+        if joined == null || s.unnamed_in(places) != 0 {
+            s->stop(57)
+        } else {
+            sources = joined
+            loan = target
+        }
+    } else if ends {
+        if s.locals[s.root(loan) - 1].static_loan {
+            // It views text or a constant, whatever name it had.
+            loan = u32(slot) * 2
+        } else {
+            loan = s->outside_name(src, a, slot, loan, write.value)
+        }
+        if loan == 0 {
+            s->stop(57)
+        }
+    }
+    if s.reason == 57 && views {
+        s->view_ends(b, src, a, slot, source_of(src, a, write.target), t, write.value)
+        loan = 0
+    }
+    if s.reason != 0 {
+        return
+    }
+    s.drops->transfer()
+    let missing: u32 = local.state.missing
+    let empty: bool = !whole && missing != 0 && s.missing_read(missing, target, true)
+    // The right-hand side might have moved the target's parent after
+    // its address was checked. Only the moved field itself is fillable.
+    if empty && s.missing_read(missing, s.parent(target), true) {
+        s->moved_target(b, src, a, write.target)
+        return
+    }
+    if (
+        (local.state.live || local.state.maybe)
+        && !empty
+        && s->droppable(b, t, local.state.loan != 0)
+    ) {
+        s.drops->action(3, target, t, local.state.missing, local.state.maybe)
+    }
+    if local.frozen_world && whole {
+        s->replace_world(slot, target)
+    }
+    s->invalidate(target, 0)
+    s->wrote(slot)
+    if whole {
+        s.locals[slot - 1].world = world
+        let stores: ForwardStores
+        if local.branch > 1 {
+            stores = ForwardStores.Set
+        } else {
+            stores = local.state.stores
+        }
+        var state = ForwardState{ stores: stores, loan: loan, sources: sources, .. }
+        if local.state.once != 0 {
+            state.once = statement + 2
+        }
+        s->update(slot, state)
+    } else if !local.state.live {
+        s->moved_target(b, src, a, write.target)
+    } else if missing != 0 && (empty || s.missing_read(missing, target, false)) {
+        var state: ForwardState = local.state
+        state.missing = s->refill(missing, target)
+        state.gone = s->refill(state.gone, target)
+        s->update(slot, state)
+    }
+}
+
+// An own-slice formal takes the items, not the slice descriptor. A
+// borrowed slice of plain items gives up nothing. An own-slice parameter
+// instead forwards its items (a move), which is not this adaptation.
+fn (s: mut Forward)->copies_items(
+    b: BodyInput,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+    t: checked::Type,
+    formal: checked::Type,
+) bool {
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return false
+    }
+    let row: TypeRow = b.types.row(id)
+    if row.generic == null || !b.types.holds(row.generic) || !b.types.is_slice(t) {
+        return false
+    }
+    let written: ?u32 = formal.named_index()
+    if written == null || !b.types.holds(written) || b.types.row(written).generic != row.generic {
+        return false
+    }
+    let k: ast::ExprKind = a.expr(arg.strip_parens(a)).kind
+    // A String in a byte-slice position lends its bytes. Nothing moves.
+    if s.actual == checked::STRING && row.args[0] == checked::TYPE_U8 {
+        match k {
+            ast::ExprKind.Give => {
+                s->stop(58)
+                return false
+            }
+            _ => return true
+        }
+    }
+    if s.actual != t {
+        // A plain array contributes an item run by value. The emitted
+        // descriptor isn't itself an owner to be moved from the place.
+        let actual: checked::Type = s.actual
+        let value: ?checked::ExprId = s.value
+        return (
+            value != null
+            && s.out.expr(value).intent.items == checked::ItemsIntent.Array
+            && s->plain(b, actual)
+        )
+    }
+    match k {
+        ast::ExprKind.Name => {
+            if s.path != 0 {
+                let slot: usize = s.root(s.path)
+                if slot <= s.parameters && s.locals[slot - 1].owned {
+                    return false
+                }
+            }
+        }
+        ast::ExprKind.Give => {
+            // The explicit move already consumed the local. Forward the
+            // parameter’s item run rather than copying its descriptor.
+            let moved: ?checked::ExprId = s.value
+            if moved != null && s.outer == 0 {
+                var value: checked::Expr = s.out.expr(moved)
+                match value.kind {
+                    checked::ExprKind.Moved => {
+                        if usize(value.kind.local) < b.params.len() {
+                            value.intent.items = checked::ItemsIntent.Forward
+                            s.out->set_expr(moved, value)
+                            return false
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            s->stop(58)
+            return false
+        }
+        _ => {}
+    }
+    return s->plain(b, row.args[0])
+}
+
+fn (s: mut Forward)->argument(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+    t: checked::Type,
+    p: ParamType,
+    source: bool,
+) checked::Type {
+    return s->argument_for(mut b, src, a, arg, t, p, source, null)
+}
+
+fn (s: mut Forward)->argument_for(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+    t: checked::Type,
+    p: ParamType,
+    source: bool,
+    callee: ?u32,
+) checked::Type {
+    return s->call_argument(mut b, src, a, arg, t, p, source, callee, null)
+}
+
+fn (s: mut Forward)->call_argument(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+    t: checked::Type,
+    p: ParamType,
+    source: bool,
+    callee: ?u32,
+    call: ?ast::ExprRef,
+) checked::Type {
+    var value: ast::ExprRef = arg
+    let kind: ast::ExprKind = a.expr(arg).kind
+    match kind {
+        ast::ExprKind.Anon => {
+            return s->callback(mut b, src, a, a.expr(arg), kind.value, t, p, call, callee)
+        }
+        ast::ExprKind.BorrowMut => {
+            if !p.writable {
+                return s->stop(58)
+            }
+        }
+        ast::ExprKind.Give => {
+            if !p.owned {
+                if callee == null || p.writable || s.spawn_depth == s.depth {
+                    return s->stop(58)
+                }
+                let sig: SignatureRow!RowError = b.sig_at(callee)
+                if sig.error != null || sig.callee.on_value {
+                    return s->stop(58)
+                }
+                s->borrowed_mark(src, a, arg, kind.value, sig.name)
+                value = kind.value
+            }
+        }
+        _ => {
+            if p.writable {
+                return s->stop(58)
+            }
+        }
+    }
+    let outer_depth: usize = s.borrow_depth
+    let outer: ?u32 = s.borrow_literal
+    let formal: checked::Type = s.borrow_formal
+    // A lending call checks the same operand as any other borrow.
+    // Its result carries the origin (or temporary part loans) onward.
+    let id: ?u32 = t.named_index()
+    if (
+        !p.owned
+        && !p.writable
+        && (
+            s.spawn_depth != s.depth
+            || (id != null && b.types.holds(id) && b.types.row(id).iface != null)
+            || s.worker_callback_parameter(src, kind)
+            || (b.forward_is_slice(t) && worker_slice_source(kind))
+        )
+    ) {
+        let inner: ast::ExprRef = arg.strip_parens(a)
+        match a.expr(inner).kind {
+            ast::ExprKind.ArrayLit, ast::ExprKind.StructLit => value = inner
+            _ => {}
+        }
+        s.borrow_literal = value.index
+        s.borrow_depth = s.depth
+        s.borrow_formal = p.type
+    }
+    let outer_items: ?u32 = s.own_items_arg
+    let items: bool = p.owned && b.forward_is_slice(p.type)
+    if items {
+        s.own_items_arg = arg.strip_parens(a).index
+    }
+    // Only ?? bypasses the read origin during inference. Other
+    // borrowed operands still need their backing, even before binding T.
+    var direct: bool = p.owned && !items
+    if !p.owned && t == checked::ERR {
+        let inner: ast::ExprKind = a.expr(value.strip_parens(a)).kind
+        match inner {
+            ast::ExprKind.Binary => direct = inner.op == ast::BinOp.Default
+            _ => {}
+        }
+    }
+    let lending: ?u32 = s.lending_literal
+    if source {
+        s.lending_literal = value.index
+    }
+    let told: usize = s.reports.items.len()
+    let actual: checked::Type = s->sink_expr(mut b, src, a, value, t, direct)
+    s.lending_literal = lending
+    s.own_items_arg = outer_items
+    s.borrow_literal = outer
+    s.borrow_formal = formal
+    s.borrow_depth = outer_depth
+    if (s.reason == 55 || s.reason == 56) && p.owned && call != null && callee != null {
+        let sig: SignatureRow!RowError = b.sig_at(callee)
+        if sig.error == null {
+            let sink: OwnerSink = call_sink(a, call, sig.name)
+            if items {
+                let held: ForwardUnmoved = s.unmoved
+                s->items_view(b, src, a, arg, held.type, sink, sig.name)
+                s->kept_given(b, src, a, arg, sink.into, KeptSink.Items)
+            } else {
+                s->argument_stays(b, src, a, taken_place(a, arg), sink)
+                s->kept_given(b, src, a, arg, sink.into, KeptSink.Owner)
+            }
+        }
+    }
+    if s.reason == 0 {
+        // Such an `own` has had its report: there are no items to follow.
+        let refused: bool = items && taken_place(a, arg) != arg && s.reports.items.len() > told
+        let copies: bool = p.owned && !refused && s->copies_items(b, a, arg, actual, p.type)
+        if items {
+            s->pending_run()
+        }
+        let before: usize = s.loans.len()
+        if refused {
+            s.path = 0
+            s.view = false
+        } else if copies {
+            let item: checked::Type = s->item(b, actual)
+            s->move_plain(mut b, item)
+            s->reserve(s.path, false, s.depth)
+            // Same-call aliasing still applies (e.g. appending a list
+            // to itself). A nested write in a later argument is safe:
+            // the plain items have already been copied at this turn.
+            if before < s.loans.len() {
+                s.loans[before].stable = true
+            }
+        } else if p.owned {
+            if actual == checked::STRING && s.path != 0 && callee != null {
+                let sig: SignatureRow!RowError = b.sig_at(callee)
+                if sig.error == null && s.unmarked_string(a, arg) {
+                    if s.reports.items.len() == 0 && sig.callee.types.params.len() == 1 {
+                        s.missing_sink = call
+                    }
+                    s->unmarked(b, src, a, arg, "into `${sig.name}`")
+                }
+            }
+            // A named list where its items are taken: only an error follows.
+            let unmarked: bool = items && !b.forward_is_slice(actual)
+            let before_store: usize = s.reports.items.len()
+            if s.path != 0 && call != null && callee != null {
+                s->parameter_call(b, src, a, call, arg, actual, callee)
+            }
+            s->store(b, actual, false)
+            // An `own []T` parameter is no view: it only misses its own word.
+            let owner: bool = !s.view && s.in_own_items(b) && s.path == u32(s.root(s.path)) * 2
+            if s.reason == 57 && items && !owner && call != null && callee != null {
+                let sig: SignatureRow!RowError = b.sig_at(callee)
+                if sig.error == null {
+                    s->items_view(b, src, a, arg, actual, call_sink(a, call, sig.name), sig.name)
+                }
+            }
+            if s.reason == 57 && callee != null {
+                let sig: SignatureRow!RowError = b.sig_at(callee)
+                if sig.error == null {
+                    let sink: KeptSink
+                    if items {
+                        sink = KeptSink.Items
+                    } else {
+                        sink = KeptSink.Owner
+                    }
+                    s->kept_value(b, src, a, arg, actual, "into `${sig.name}`", sink)
+                }
+            }
+            if unmarked && s.reason == 0 && s.reports.items.len() == before_store {
+                s->stop(1011)
+            }
+            // claim clears result before the caller records the pending
+            // home. Don't also unwind this owner if a later argument fails.
+            if (
+                s.drops.result != 0 && s.events.completed != 0 && s.events.enabled && s.pending == 0
+            ) {
+                if s.events.uses[usize(s.events.completed - 1)].owner == ForwardOwner.Value {
+                    s.drops.stack[s.drops.result - 1].recorded = true
+                }
+            }
+            s.drops->claim()
+        } else if p.writable || source || !b.types.primitive(actual) {
+            s->pass_argument(b, actual)
+            if (
+                !p.writable
+                && !source
+                && s.view
+                && s.path != 0
+                && s.indirect_item(a, arg)
+                && s->plain(b, actual)
+            ) {
+                // The subscript was checked with its backing reserved. An
+                // item of a call result or a bound view is not a named
+                // place on the pending receiver. Later argument evaluation
+                // must still leave its backing alone until the call.
+                let path: u32 = s.origin(s.path)
+                s.loans->push(ForwardLoan{ depth: s.depth, path: path, write: false, .. })
+            } else if !p.writable && !source && s.failure_argument() {
+                // The successful payload borrows the backing; the error
+                // resides in the result local, not in that backing.
+                s->reserve_path(s.path, s.path, false, s.depth, false)
+            } else {
+                if p.writable && s.path != 0 && !s.locals[s.root(s.path) - 1].writable {
+                    match kind {
+                        ast::ExprKind.BorrowMut => {
+                            // A subscript of a returned view can keep its backing
+                            // alive without naming a writable place on that backing.
+                            if (
+                                s.view
+                                && (
+                                    s.indirect_item(a, kind.value)
+                                    || binding_root(src, a, kind.value) == null
+                                )
+                            ) {
+                                if s->read_only_place(b, src, a, kind.value) {
+                                    return checked::ERR
+                                }
+                                return s->stop(53)
+                            }
+                            let at: u32 = a.expr(kind.value.strip_parens(a)).start
+                            s->immutable(b, src, a, s.path, at, "mut", false)
+                        }
+                        _ => s->stop(53)
+                    }
+                    s->reserve(s.path, false, s.depth)
+                } else {
+                    s->reserve(s.path, p.writable, s.depth)
+                }
+                if p.writable && actual.is_optional() && s.reason == 0 && (s.path & 1) == 0 {
+                    s.loans[s.loans.len() - 1].replace = (
+                        s.locals[s.root(s.path) - 1].state.present != 0
+                    )
+                }
+            }
+        }
+    }
+    return actual
+}
+
+fn (s: Forward).failure_argument() bool {
+    if (s.path & 1) == 0 || s.value == null {
+        return false
+    }
+    let parent: u32 = s.parent(s.path)
+    if (parent & 1) != 0 || s.locals[s.root(parent) - 1].state.loan == 0 {
+        return false
+    }
+    let value: checked::ExprKind = s.out.expr(s.value).kind
+    match value {
+        checked::ExprKind.Payload => {
+            match s.out.expr(value.operand).kind {
+                checked::ExprKind.ErrorOf => return true
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+fn (s: Forward).indirect_item(a: ast::Arena, arg: ast::ExprRef) bool {
+    var base: ast::ExprRef = arg
+    var indexed = false
+    for {
+        let k: ast::ExprKind = a.expr(base.strip_parens(a)).kind
+        match k {
+            ast::ExprKind.Field => base = k.object
+            ast::ExprKind.Index => {
+                if s.locals[s.root(s.path) - 1].state.loan != 0 {
+                    return true
+                }
+                indexed = true
+                base = k.object
+            }
+            ast::ExprKind.MethodCall, ast::ExprKind.Call => return indexed
+            _ => return false
+        }
+    }
+}
+
+fn (s: mut Forward)->part(
+    b: BodyInput,
+    expr: ast::ExprRef,
+    t: checked::Type,
+    borrowed: bool,
+    more: bool,
+) {
+    if borrowed && !b.types.primitive(t) {
+        s->pending_argument(false)
+        s->pass_view()
+        // Plain fields are copied into the aggregate before the call.
+        if s.path != 0 && !s->plain(b, t) {
+            s->reserve(s.path, false, s.borrow_depth)
+            if s.reason == 0 {
+                s.loans[s.loans.len() - 1].part = expr
+            }
+        }
+    } else {
+        s->store(b, t, false)
+        // A store can take a field from a temporary. Claim the resulting
+        // owner, not its borrowed projection, across later initializers.
+        if more {
+            s->pending_argument(true)
+        }
+        s.drops->claim()
+    }
+}
+
+// Record a path once per local, even if the same field moves again after
+// a refill. The expression keeps its original source and ownership intent.
+fn (s: mut Forward)->take_field(
+    number: u32,
+    steps: []checked::Part,
+    id: checked::ExprId,
+    is_indirect: bool,
+) {
+    var row: checked::Expr = s.out.expr(id)
+    match row.kind {
+        checked::ExprKind.Field => {}
+        _ => {
+            s->missing(1505)
+            return
+        }
+    }
+    let local_id: checked::LocalId = checked::LocalId.of(s.local_base + number)
+    var local: checked::Local = s.out.local_row(local_id)
+    var path = checked::Run<checked::Part>{ .. }
+    var ordinal: u32 = local.parts.count
+    for i, prior in s.out.path_run(local.parts) {
+        if engine_part_eql_path(s.out.part_run(prior), steps) {
+            ordinal = u32(i)
+            path = prior
+            break
+        }
+    }
+    if path.count == 0 {
+        path = s.out->add_parts(steps)
+        var paths = List<checked::Run<checked::Part>>.new()
+        paths->append(s.out.path_run(local.parts))
+        paths->push(path)
+        local.parts = s.out->add_part_paths(paths)
+        s.out->set_local(local_id, local)
+    }
+    // Variant layout needs the original projection. Preserve its arm and
+    // origin, and patch the read in place even under a payload or lift.
+    var projection: ?checked::ExprId = null
+    for step in steps {
+        if step.variant != null {
+            let result: ?checked::ExprId = s.value
+            s->emit(row.type, row.kind)
+            projection = s.value
+            s.value = result
+            if projection != null {
+                s.out->set_expr(projection, row)
+            }
+            break
+        }
+    }
+    // Only variant takes keep the projection (and its read) in the body.
+    if projection == null && s.iteration.outline.active {
+        let at: usize = s.iteration.outline.start + usize(number)
+        if at < s.iteration.uses.len() {
+            s.iteration.uses[at].read = s.iteration.prior_read
+        }
+    }
+    if s.events.enabled && s.pending == 0 {
+        s->part_fact(id, projection, number, ordinal, steps.len(), is_indirect)
+    }
+    s->take_demands(id, row.type, projection)
+    row.kind = checked::ExprKind.Taken{ local: number, path: path, projection: projection }
+    row.intent.take = true
+    s.out->set_expr(id, row)
+}
+
+// The sink may have just lifted a read to an optional or result. Its
+// constructor is not moved. A refinement, in contrast, takes its source
+// whole and carries the take intent on the payload too.
+fn (s: mut Forward)->move_read() ?checked::ExprId {
+    let value: ?checked::ExprId = s.value
+    if value == null {
+        return null
+    }
+    var read: checked::ExprId = value
+    for {
+        var row: checked::Expr = s.out.expr(read)
+        match row.kind {
+            checked::ExprKind.Ok => {
+                if row.kind.operand == null {
+                    return null
+                }
+                read = row.kind.operand
+            }
+            checked::ExprKind.Fail => read = row.kind.operand
+            checked::ExprKind.Wrap => read = row.kind.operand
+            checked::ExprKind.Payload => {
+                row.intent.take = true
+                s.out->set_expr(read, row)
+                read = row.kind.operand
+            }
+            _ => return read
+        }
+    }
+}
+
+// A stored loan or lending call supplies a view to `??`. A borrowed parameter
+// or a raw item access is not: those still require a move diagnostic.
+fn (s: Forward).default_loan(src: diag::Source, a: ast::Arena, e: ast::ExprRef, path: u32) bool {
+    if path == 0 {
+        return false
+    }
+    var base: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = s.access_kind(src, a, base.strip_parens(a))
+        match k {
+            ast::ExprKind.Name => {
+                if s.path_of(src, a, e) != path {
+                    return false
+                }
+                let slot: usize = s.root(path)
+                let local: ForwardLocal = s.locals[slot - 1]
+                if local.state.loan != 0 {
+                    return true
+                }
+                // A read-only loop item borrows its collection. An
+                // ordinary borrowed parameter does not give this proof.
+                return (
+                    slot > s.parameters
+                    && !local.writable
+                    && s.out.local_row(checked::LocalId.of(s.local_base + local.index)).read_only
+                )
+            }
+            ast::ExprKind.Field => base = k.object
+            ast::ExprKind.Binary => return k.op == ast::BinOp.Default && s.view
+            ast::ExprKind.Call, ast::ExprKind.MethodCall, ast::ExprKind.PathCall => return s.view
+            _ => return false
+        }
+    }
+}
+
+// Whether `e` is an item, or a field of it, of what a call hands out.
+fn item_of_lent(a: ast::Arena, e: ast::ExprRef) bool {
+    var at: ast::ExprRef = e
+    var item = false
+    for {
+        let k: ast::ExprKind = a.expr(at.strip_parens(a)).kind
+        match k {
+            ast::ExprKind.Field => at = k.object
+            ast::ExprKind.Index => {
+                at = k.object
+                item = true
+            }
+            ast::ExprKind.Call, ast::ExprKind.MethodCall, ast::ExprKind.PathCall => return item
+            _ => return false
+        }
+    }
+}
+
+fn lends_out(a: ast::Arena, e: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Call,
+        ast::ExprKind.MethodCall,
+        ast::ExprKind.PathCall,
+        ast::ExprKind.Slice => return true
+        ast::ExprKind.Binary => return k.op == ast::BinOp.Default
+        _ => return false
+    }
+}
+
+// A named fallback lends its storage too. Keep both roots on the
+// immutable left origin. As for a branch join, a later backing is safe
+// only in the same block, with reverse invalidation enabled.
+fn (s: mut Forward)->default_sources(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    rhs: ast::ExprRef,
+    left: u32,
+    e: ast::ExprRef,
+) bool {
+    if s.path == 0 {
+        if (
+            (s.value != null && s.out.expr(s.value).intent.static_string)
+            || s.static_view(b, src, a, rhs)
+        ) {
+            return true
+        }
+        // A view of a new value lasts as long as the statement, so only a call or an
+        // operator may read it. An item or a field of that value would be moved out.
+        if !s.view || s.child || s.dead || s.passed != e.index || !lends_out(a, rhs) {
+            return false
+        }
+        s->keep_beside(s.origin(left))
+        s->keep_beside(0)
+        return true
+    }
+    let first: u32 = s.origin(left)
+    let other: u32 = s.origin(s.path)
+    if s.within(other, first) {
+        return true
+    }
+    if (
+        !s.default_loan(src, a, rhs, s.path)
+        && s.path_of(src, a, rhs) != s.path
+        && !(names_place(a, rhs) || (s.view && item_of_lent(a, rhs)))
+    ) {
+        return false
+    }
+    return s->view_beside(e, first, other) || s->common_backing(first, other)
+}
+
+// A `let` may view several places, as it may after an `if` that gives it one
+// or the other. Only the binding itself keeps them all: anything else that
+// takes such a value follows one place.
+fn (s: mut Forward)->view_beside(e: ast::ExprRef, first: u32, other: u32) bool {
+    if s.child || s.dead || !s.hands_on(e) {
+        return false
+    }
+    s->keep_beside(first)
+    s->keep_beside(other)
+    return true
+}
+
+struct ForwardPassed {
+    beside: u32,
+    passed: ?u32,
+}
+
+// Before an operand that is read, and not handed on: `reserve_passed` comes
+// after it, and keeps every place it may view until its call or operator ends.
+fn (s: mut Forward)->passing(a: ast::Arena, e: ast::ExprRef) ForwardPassed {
+    let held = ForwardPassed{ beside: s.beside, passed: s.passed }
+    s.beside = 0
+    s.passed = e.strip_parens(a).index
+    return held
+}
+
+// Returns the list of places, or 0 if there is only one.
+fn (s: mut Forward)->reserve_passed(held: ForwardPassed) u32 {
+    let places: u32 = s->read_places(held)
+    if places != 0 {
+        s->reserve_all(places, s.depth)
+    }
+    return places
+}
+
+// The same, for one that keeps the places by itself, and so can't keep a value
+// that nothing names, which ends sooner. Such a value is place 0 of the list.
+fn (s: mut Forward)->passed_places(held: ForwardPassed) u32 {
+    let places: u32 = s->read_places(held)
+    if s.field_present(places, 0) {
+        s->stop(57)
+    }
+    return places
+}
+
+fn (s: mut Forward)->read_places(held: ForwardPassed) u32 {
+    let places: u32 = s.beside
+    s.beside = held.beside
+    s.passed = held.passed
+    return places
+}
+
+fn (s: mut Forward)->reserve_all(places: u32, depth: usize) {
+    var rest: u32 = places
+    for rest != 0 && s.reason == 0 {
+        let link: ForwardOmission = s.field_link(rest)
+        if link.field != 0 {
+            s->reserve(link.field, false, depth)
+        }
+        rest = link.prior
+    }
+}
+
+// Whether what takes the value of `e` keeps every place it may view.
+fn (s: Forward).hands_on(e: ast::ExprRef) bool {
+    return s.passed == e.index || s.pointer_cast == e.index || s.lent_part == e.index
+}
+
+// After a call or an index of type `t` that read a value of several places:
+// a view that it gives lies in all of them, and any other value in none.
+fn (s: mut Forward)->hand_on(
+    b: BodyInput,
+    e: ast::ExprRef,
+    t: checked::Type,
+    loans: usize,
+    copied: bool,
+) {
+    if s.reason != 0 {
+        return
+    }
+    // An iterator reads them in every pass, whatever it gives.
+    let walks: bool = s.iteration.found && s.passed == e.index
+    if !walks && ((!s.view && s.path == 0) || copied || s->plain(b, t)) {
+        s->release_loans(loans)
+        return
+    }
+    let unnamed: bool = s.field_present(s.lenders, 0)
+    if s.child || s.dead || !s.hands_on(e) || (unnamed && s.passed != e.index) {
+        s->stop(57)
+        return
+    }
+    var rest: u32 = s.lenders
+    for rest != 0 {
+        let link: ForwardOmission = s.field_link(rest)
+        s->keep_beside(link.field)
+        rest = link.prior
+    }
+}
+
+// The loop item, if any, of a value nothing names that a place in the list lies in.
+fn (s: Forward).unnamed_in(places: u32) usize {
+    var rest: u32 = places
+    for rest != 0 {
+        let link: ForwardOmission = s.field_link(rest)
+        let home: usize = s.locals[s.root(s.origin(link.field)) - 1].unnamed
+        if home != 0 {
+            return home
+        }
+        rest = link.prior
+    }
+    return 0
+}
+
+fn (s: mut Forward)->keep_beside(path: u32) {
+    if !s.field_present(s.beside, path) {
+        // Its own link, as the chain can go on to another.
+        s.omissions->push(ForwardOmission{ prior: s.beside, field: path })
+        s.beside = u32(s.omissions.len()) * 2
+    }
+}
+
+fn (s: mut Forward)->common_backing(first: u32, other: u32) bool {
+    let slot: usize = s.root(first)
+    let local: ForwardLocal = s.locals[slot - 1]
+    return (
+        slot > s.parameters
+        && !local.writable
+        && !local.static_loan
+        && !local.return_item
+        && s->join_source(slot, other)
+    )
+}
+
+// A place read isn't enough: an ordinary owner requires an explicit
+// move. Only a view expression or a local already holding a loan lends.
+fn (s: Forward).record_loan(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    if s.path == 0 {
+        return false
+    }
+    match a.expr(e.strip_parens(a)).kind {
+        ast::ExprKind.Name, ast::ExprKind.Field => {
+            // A name for a list doesn't make its items views.
+            if s.item_of(src, a, e) != null {
+                return false
+            }
+            // A field of what a call hands out is a view, as the whole is.
+            match s.access_kind(src, a, s.field_base(src, a, e)) {
+                ast::ExprKind.Name => {}
+                _ => return s.view
+            }
+            let slot: usize = s.root(s.path)
+            let local: ForwardLocal = s.locals[slot - 1]
+            return (
+                (local.state.loan != 0 && !local.static_loan)
+                || local.outer_view
+                || s.loop_item(slot) == false
+            )
+        }
+        ast::ExprKind.StructLit,
+        ast::ExprKind.Binary,
+        ast::ExprKind.Call,
+        ast::ExprKind.PathCall,
+        ast::ExprKind.MethodCall,
+        ast::ExprKind.Slice => return s.view
+        _ => return false
+    }
+}

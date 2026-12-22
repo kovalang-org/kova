@@ -350,6 +350,18 @@ fn (values: Constants).literal(out: mut checked::Bodies, root: u32) checked::Exp
 
 // Copy a fully folded tree out of the scratch expression and text stores.
 fn (values: mut Constants)->store_literal(out: checked::Bodies, id: checked::ExprId) u32 {
+    var unused = List<checked::Type>.new()
+    return values->fold_literal(out, id, null, mut unused)
+}
+
+// A bound default collects channel ends through non-plain aggregates only.
+// Save those type dependencies in field order as the folded parts are made.
+fn (values: mut Constants)->fold_literal(
+    out: checked::Bodies,
+    id: checked::ExprId,
+    types: ?TypeStore,
+    ends: mut List<checked::Type>,
+) u32 {
     let row: checked::Expr = out.expr(id)
     let t: checked::Type = row.type
     let k: checked::ExprKind = row.kind
@@ -377,16 +389,30 @@ fn (values: mut Constants)->store_literal(out: checked::Bodies, id: checked::Exp
         }
         checked::ExprKind.PtrNull => part = ConstPart.Pointer{ type: t }
         checked::ExprKind.ArrayLit => {
+            let nested: bool
+            if types != null {
+                ends->push(t)
+                nested = !types.body_plain(t)
+            } else {
+                nested = false
+            }
             part = ConstPart.Array{
                 type: t,
-                first: values->store_items(out, k.items),
+                first: values->store_items(out, k.items, types, nested, mut ends),
                 count: k.items.count,
             }
         }
         checked::ExprKind.StructLit => {
+            let nested: bool
+            if types != null && !k.view && !k.borrowed {
+                ends->push(t)
+                nested = !types.body_plain(t)
+            } else {
+                nested = false
+            }
             part = ConstPart.Record{
                 type: t,
-                first: values->store_items(out, k.fields),
+                first: values->store_items(out, k.fields, types, nested, mut ends),
                 count: k.fields.count,
                 file: String.over(out.text(k.loc.file)).clone(),
                 line: k.loc.line,
@@ -395,7 +421,7 @@ fn (values: mut Constants)->store_literal(out: checked::Bodies, id: checked::Exp
             }
         }
         checked::ExprKind.Variant => {
-            let first: u32 = values->store_items(out, k.fields)
+            let first: u32 = values->store_items(out, k.fields, null, false, mut ends)
             let loc: ?checked::Loc = k.loc
             if loc == null {
                 part = ConstPart.Variant{
@@ -427,10 +453,20 @@ fn (values: mut Constants)->store_literal(out: checked::Bodies, id: checked::Exp
     return u32(values.parts.len() - 1)
 }
 
-fn (values: mut Constants)->store_items(out: checked::Bodies, run: checked::ExprRun) u32 {
+fn (values: mut Constants)->store_items(
+    out: checked::Bodies,
+    run: checked::ExprRun,
+    types: ?TypeStore,
+    nested: bool,
+    ends: mut List<checked::Type>,
+) u32 {
     var roots = List<u32>.new()
     for id in out.item_run(run) {
-        roots->push(values->store_literal(out, id))
+        if nested {
+            roots->push(values->fold_literal(out, id, types, mut ends))
+        } else {
+            roots->push(values->fold_literal(out, id, null, mut ends))
+        }
     }
     let first: u32 = u32(values.kids.len())
     values.kids->append(own roots)

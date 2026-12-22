@@ -1,0 +1,242 @@
+//! Reports belong to the job, not the package. A diagnostic's index stays
+//! valid through later refinements; pending warnings have their own order.
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// Errors refuse the body. Warnings alone leave it accepted: they go out with
+// a complete row.
+fn (s: mut Forward)->finish_reports(b: BodyInput, src: diag::Source, prior: []diag::Diagnostic) {
+    if s.reports.items.len() != 0 {
+        s.walked = s.pending == 0
+        s->refuse(2000)
+        return
+    }
+    // Suppression hides the reports, not the job's pending warnings:
+    // package checking still uses them to mark the body diagnosed.
+    for i in 0..<s.warnings.items.len() {
+        s.warnings.items[i].warning = true
+    }
+    if !b.allows_warnings(src, prior) {
+        return
+    }
+    mem::swap(mut s.reports.items, mut s.warnings.items)
+    s.warning_only = true
+}
+
+// A terminal statement stops its block. Only the final statement can
+// explain how a successfully checked, nonterminal block falls through.
+// At a choice the join has already selected its first live arrival.
+fn (s: Forward).fall_off(a: ast::Arena, block: ast::Block) ?FallOff {
+    let stmts: []ast::Stmt = a.stmts(block.stmts)
+    if stmts.len() != 0 {
+        let stmt: ast::Stmt = stmts[stmts.len() - 1]
+        match stmt {
+            ast::Stmt.Local, ast::Stmt.Assign => {}
+            ast::Stmt.Expr => {
+                let expr: ast::Expr = a.expr(stmt.value)
+                match expr.kind {
+                    ast::ExprKind.If => {
+                        if expr.kind.value.else_block == null {
+                            return FallOff{ at: expr.start, kind: FallKind.NoElse }
+                        }
+                        return s.fall
+                    }
+                    ast::ExprKind.Match => return s.fall
+                    ast::ExprKind.Bad => return null
+                    _ => {}
+                }
+            }
+            ast::Stmt.For => {
+                match stmt.value.header {
+                    ast::ForHeader.Endless => {
+                        if stmt.value.pull(a) == null {
+                            if !stmt.value.has_break {
+                                return null
+                            }
+                            return FallOff{ at: stmt.value.start, kind: FallKind.LoopBreaks }
+                        }
+                    }
+                    _ => {}
+                }
+                return FallOff{ at: stmt.value.start, kind: FallKind.LoopEnds }
+            }
+            _ => return null
+        }
+    }
+    return FallOff{ at: block.end, kind: FallKind.BlockEnd }
+}
+
+fn (s: mut Forward)->missing_result(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    block: ast::Block,
+    t: checked::Type,
+) {
+    let fall: ?FallOff = s.fall_off(a, block)
+    if fall == null {
+        s->stop(61)
+        return
+    }
+    if !b.display_ready(t, 0) {
+        s->stop(2003)
+        return
+    }
+    missing_return(src, b.name, b.table_type_name(t, src, b.units), fall, block.end, mut s.reports)
+    s->refuse(1901)
+}
+
+// The declaration printer reads the generic declaration and the spelling
+// of every argument. Do not demand lazy rows from a speculative body.
+fn (b: BodyInput).display_ready(t: checked::Type, depth: usize) bool {
+    return b.spelling_ready(t, depth, false)
+}
+
+fn (b: BodyInput).spelling_ready(t: checked::Type, depth: usize, pointers: bool) bool {
+    if depth >= 64 {
+        return false
+    }
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        let err: ?u32 = base.union_error().named_index()
+        return (
+            err != null
+            && b.types.holds(err)
+            && b.spelling_ready(base.union_value(), depth + 1, pointers)
+        )
+    }
+    let id: ?u32 = base.named_index()
+    if id == null {
+        return true
+    }
+    if !b.types.holds(id) {
+        return false
+    }
+    let row: TypeRow = b.types.row(id)
+    if row.pointer {
+        // The declaration printer knows nullable C data typedefs. A
+        // callback can instead require reader-relative signature text.
+        if !pointers || row.args.len() != 1 {
+            return false
+        }
+        let layout: ?ForeignLayout = b.types.record_layout(row.args[0])
+        if layout != null && layout.callback != null {
+            return false
+        }
+    }
+    if row.generic != null && !b.types.holds(row.generic) {
+        return false
+    }
+    for arg in row.args {
+        if !b.spelling_ready(arg, depth + 1, pointers) {
+            return false
+        }
+    }
+    return true
+}
+
+// An unreachable suffix still participates in name resolution and may
+// contain errors. Check it once in a child scope, keeping reads of earlier
+// locals but never warning about declarations introduced after the exit.
+fn (s: mut Forward)->dead_tail(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    block: ast::Block,
+    first: u32,
+) {
+    if first == 0 {
+        s->stop(61)
+        return
+    }
+    let at: u32 = block.stmts.start + first
+    let prior: ast::Stmt = a.all_statements()[usize(at - 1)]
+    let kind: LeaveKind
+    match prior {
+        ast::Stmt.Ret => kind = LeaveKind.Return
+        ast::Stmt.Break => kind = LeaveKind.Break
+        ast::Stmt.Continue => kind = LeaveKind.Continue
+        ast::Stmt.Panic => kind = LeaveKind.Panic
+        ast::Stmt.For => kind = LeaveKind.Loop
+        ast::Stmt.Expr => {
+            match a.expr(prior.value).kind {
+                ast::ExprKind.If => kind = LeaveKind.If
+                ast::ExprKind.Match => kind = LeaveKind.Match
+                _ => {
+                    s->stop(61)
+                    return
+                }
+            }
+        }
+        _ => {
+            s->stop(61)
+            return
+        }
+    }
+    let left = Leave{ at: engine_stmt_start(a, at - 1), kind: kind }
+    left.warn_unreachable(src, engine_stmt_start(a, at), mut s.warnings)
+    var tail: ast::Block = block
+    tail.stmts = ast::Stmts{ start: at, count: block.stmts.count - first }
+    let outer_dead: bool = s.dead
+    s.terminal = false
+    s.dead = true
+    s->block(mut b, src, a, tail)
+    s.dead = outer_dead
+    s.terminal = true
+}
+
+// What earlier statements moved, borrowed or changed never reaches a
+// statement that can't run. Each starts with every value in its place, and
+// only what it does itself can still conflict.
+fn (s: mut Forward)->dead_statement() {
+    for i in 0..<s.locals.len() {
+        var state: ForwardState = s.locals[i].state
+        if state.once == 1 || (state.live && !state.maybe && state.missing == 0 && !state.invalid) {
+            continue
+        }
+        state.live = true
+        state.maybe = false
+        state.missing = 0
+        state.gone = 0
+        state.invalid = false
+        s->update(i + 1, state)
+    }
+}
+
+// The ban replaces the ordinary C mark check. Report after the statements,
+// but in the order calls were entered, not the order arguments completed.
+fn (s: mut Forward)->foreign_operator_reports(src: diag::Source) {
+    if s.reason != 0 || s.pending != 0 {
+        s.refusal = 0
+        s->stop(1810)
+        return
+    }
+    for at in s.operator_calls {
+        s.reports->add(
+            src,
+            at,
+            "operator-foreign-call",
+            "an operator can't call `c::` or `ptr::` directly; unchecked work must be named",
+            "put the call in a named function and call that function from the operator",
+        )
+    }
+}
+
+// Only a fully checked child can lend its reports to the parent. Other
+// repairs may depend on the parent's signature or change its captures.
+fn (s: Forward).self_contained_reports() bool {
+    for d in s.reports.items {
+        if d.edit.len() != 0 {
+            return false
+        }
+        match d.name {
+            "discard", "shadowing", "spawn-outside" => {}
+            // What another place keeps, whatever the outer body does.
+            "capture-move", "move-item", "view-store", "view-var" => {}
+            _ => return false
+        }
+    }
+    return true
+}

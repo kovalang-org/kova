@@ -164,8 +164,11 @@ class Job:
             finally:
                 if group:
                     kernel.drain(group, None, deadline)
-                if self.ctl('print', self.service).returncode != 113:
-                    raise RuntimeError(f'cannot verify removal of {self.service}')
+                # bootout can return while launchd is still removing the service.
+                while self.ctl('print', self.service).returncode != 113:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f'cannot verify removal of {self.service}')
+                    time.sleep(.1)
 
     def watch(self, cpu_us, wall_us):
         group, parked = self.start()
@@ -257,7 +260,12 @@ def guarded(jobs, cases, run, cpu_us, wall_us):
         ready = {}
         sent = 0
         for future in as_completed(pending):
-            ready[pending[future]] = future.result()
+            try:
+                result = future.result()
+            except Exception as exc:  # this case has no result; the others still run
+                print(f'FAIL {cases[pending[future]].name}: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
+                result = None
+            ready[pending[future]] = result
             while sent in ready:
                 yield cases[sent], ready.pop(sent)
                 sent += 1

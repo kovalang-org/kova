@@ -1,0 +1,219 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// The code of the first error of a one-function file, or `accepted`.
+fn habit_outcome(text: String, io: std::Io) String!parser::Error {
+    var c: Engine = trial_engine()
+    c.input.types = boxed()
+    var f: Callee = call_reader(checked::TYPE_U32)
+    f.types.params[0].name = "count"
+    f.types.ret = checked::TYPE_U32
+    c.input.callees->put("double", own f)
+    c->call_table()
+    c.input.params->push(checked::TYPE_U32)
+    c.input.result = checked::TYPE_U32
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_body(mut c, text, io)
+    if s.accepted != null {
+        return "accepted"
+    }
+    if s.refusal == 0 {
+        return "undecided ${s.reason}"
+    }
+    return s.reports.items[0].name.clone()
+}
+
+fn expect_habit(code: String, wrong: String, right: String, io: std::Io) !parser::Error {
+    let head = "fn f(n: u32) u32 {\n"
+    let refused: String = try habit_outcome("${head}${wrong}\n}", io)
+    if refused != code {
+        panic("${refused}, not ${code}: ${wrong}")
+    }
+    let accepted: String = try habit_outcome("${head}${right}\n}", io)
+    if accepted != "accepted" {
+        panic("${accepted}: ${right}")
+    }
+}
+
+test "a keyword argument is refused, and the same value by position is not" (io: std::Io) {
+    try expect_habit("named-argument", "return double(count = n)", "return double(n)", io)
+    // Too many of them are still keyword arguments, not a wrong count.
+    try expect_habit(
+        "named-argument",
+        "return double(count = n, more = n)",
+        "let count = n\nreturn double(count)",
+        io,
+    )
+    try expect_habit("named-argument", "return u32(value = n)", "return u32(n)", io)
+    try expect_habit("assignment-value", "return u32(n = 1)", "return u32(n)", io)
+}
+
+test "a repeated item is refused, and a written array is not" (io: std::Io) {
+    try expect_habit(
+        "array-repeat",
+        "let xs: [2]u32 = [n; 2]\nreturn xs[0]",
+        "let xs: [2]u32 = [n, 2]\nreturn xs[0]",
+        io,
+    )
+}
+
+test "braces and lists without a type are refused, and an array is not" (io: std::Io) {
+    try expect_habit(
+        "positional-literal",
+        "let xs: [2]u32 = {n, 2}\nreturn xs[0]",
+        "let xs: [2]u32 = [n, 2]\nreturn xs[0]",
+        io,
+    )
+    try expect_habit("tuple", "let xs = .{n, 2}\nreturn n", "let xs = [n, 2]\nreturn xs[0]", io)
+}
+
+test "`?` after a value is refused, and the value alone is not" (io: std::Io) {
+    try expect_habit("unwrap", "return double(n)?", "return double(n)", io)
+}
+
+test "a variant without its enum is refused, and with it is not" (io: std::Io) {
+    for i, value in [".Add", "Op.Add"] {
+        var c: Engine = trial_engine()
+        c.input.types = boxed()
+        let t: checked::Type = c.input.types->append(
+            TypeRow{
+                name: "Op",
+                src: c.input.source_ref,
+                public: true,
+                variants: List<Variant>.from([
+                    Variant{ name: Name{ text: "Add", start: 0 }, .. },
+                    Variant{ name: Name{ text: "Mul", start: 0 }, .. },
+                ]),
+                std_ifaces: EQUALITY_IFACE,
+                ..
+            },
+        )
+        testing::expect(c.input.type_names->claim(null, "Op", t.named_index() ?? 0).error == null)
+        c.input.params->push(t)
+        c.input.result = checked::BOOL
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(mut c, "fn f(op: Op) bool {\nreturn op == ${value}\n}", io)
+        if i == 0 {
+            testing::expect(s.refusal == 29 && s.reports.items.len() == 1)
+            testing::expect(s.reports.items[0].name == "bare-variant")
+        } else {
+            testing::expect(s.reports.items.len() == 0 && s.refusal == 0)
+        }
+    }
+}
+
+test "`::` and `->` before a constant are refused, and `.` is not" (io: std::Io) {
+    try expect_habit("type-constant", "return n + u32::MAX", "return n + u32.MAX", io)
+    try expect_habit("type-constant", "return n + u32::min", "return n + u32.MIN", io)
+    try expect_habit("arrow-field", "return n + u32->max", "return n + u32.MAX", io)
+}
+
+test "a short declaration is refused, and a `let` of the name is not" (io: std::Io) {
+    try expect_habit("short-decl", "x := n\nreturn x", "let x = n\nreturn x", io)
+    try expect_habit(
+        "short-decl",
+        "if x := n + 1; x > 3 {\nreturn x\n}\nlet x = n * 3\nreturn x",
+        "if n + 1 > 3 {\nreturn n\n}\nlet x = n * 3\nreturn x",
+        io,
+    )
+}
+
+test "Go's error pair is refused, and `try` is not" (io: std::Io) {
+    for i, text in [
+        "n, err := parse(s)\nif err != nil {\nreturn 0, err\n}\nreturn n * 2",
+        "n, err := parse(s)\nif err != nil {\nreturn err\n}\nreturn n",
+        "_, err := parse(s)\nif err != nil {\nreturn 0, err\n}\nreturn 1",
+        "if err := parse(s); err != nil {\nreturn 0, err\n}\nreturn 1",
+        "let n: u32 = try parse(s)\nreturn n * 2",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.types = boxed()
+        let err: checked::Type = c.input.types->append(
+            TypeRow{ name: "E", src: c.input.source_ref, is_error: true, .. },
+        )
+        let failed: checked::Type = checked::TYPE_U32.error_union(err)
+        var f: Callee = call_reader(checked::TYPE_U32)
+        f.types.params[0].type = checked::STRING
+        f.types.ret = failed
+        c.input.callees->put("parse", own f)
+        c->call_table()
+        c.input.params->push(checked::STRING)
+        c.input.result = failed
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(mut c, "fn f(s: String) u32!E {\n${text}\n}", io)
+        if i == 4 {
+            if s.accepted == null {
+                panic("${s.reason} ${s.pending} ${s.reports.items.len()}")
+            }
+        } else {
+            if s.refusal == 0 || s.reports.items[0].name != "short-decl" {
+                panic("${i} ${s.reason} ${s.pending} ${s.unsure} ${s.reports.items.len()}")
+            }
+        }
+    }
+}
+
+test "a writable `let` of a worked-out value is refused, and a `var` is not" (io: std::Io) {
+    try expect_habit(
+        "borrow-value",
+        "let s = mut n + 1\nreturn s",
+        "var s = n + 1\ns += 1\nreturn s",
+        io,
+    )
+}
+
+test "a writable `let` of a default is refused, and a `var` is not" (io: std::Io) {
+    try expect_habit(
+        "borrow-value",
+        "let xs: [1]?u32 = [n]\nlet s = mut xs[0] ?? 0\ns += 1\nreturn s",
+        "let xs: [1]?u32 = [n]\nvar s = xs[0] ?? 0\ns += 1\nreturn s",
+        io,
+    )
+}
+
+test "a spread's length is refused at the bracket, and `len` is not" (io: std::Io) {
+    try expect_habit(
+        "pack",
+        "let xs: [2]u32 = [n, 2]\nreturn u32([...xs].length)",
+        "let xs: [2]u32 = [n, 2]\nreturn xs[0]",
+        io,
+    )
+    try expect_habit(
+        "utf8-habit",
+        "let s = \"é\"\nlet k = [...s].length\nreturn n",
+        "let s = \"é\"\nlet k = s.len()\nreturn n + u32(k)",
+        io,
+    )
+}
+
+test "a loop's printed error gets the type of its counter from the bound" (io: std::Io) {
+    for text in ["for (let i = 0; i < n; i += 2) {\n}", "for i in (0..<n).step_by(2) {\n}"] {
+        var c: Engine = trial_engine()
+        c.input.types = boxed()
+        c.input.params->push(checked::TYPE_U32)
+        c.src = diag::Source.init("loop.kova", "fn f(n: u32) {\n${text}\n}")
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        let d: ast::Decl = c.file.decls[0]
+        let block: ast::Block
+        match d {
+            ast::Decl.Func => {
+                block = ast::Block{ stmts: d.value.body, start: d.value.open, end: d.value.end, .. }
+            }
+            _ => panic("expected a function")
+        }
+        let whole = checked::Span{ start: 0, end: u32(c.src.text.len()) }
+        var s = Forward{ recover_syntax: true, out: checked::Bodies.new(), .. }
+        s.printed = printed_first(c.src, c.file, block, whole, c.diags.items)
+        s->attempt(mut c.input, c.src, c.file.arena, d, block, false, c.diags.items)
+        if s.printed == null {
+            panic("nothing printed")
+        }
+        let counter: ?ForwardCounter = s.printed.counter
+        testing::expect(s.refusal != 0)
+        testing::expect(counter != null && counter.written == "var i: u32 = 0")
+    }
+}

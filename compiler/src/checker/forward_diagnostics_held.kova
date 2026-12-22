@@ -1,0 +1,352 @@
+//! A value useful only for its cleanup needs a hold, not a suggestion to
+//! discard the call. Its checked type, not the callee's name, proves this.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (b: BodyInput).held_result(src: diag::Source, t: checked::Type) bool {
+    if t.is_union() {
+        return b.forward_held(src, t.union_value())
+    }
+    return b.forward_held(src, t)
+}
+
+// A hold is illustrative (the block has no contents yet), never an edit.
+// Only reuse the written expression if its module bindings stay unchanged.
+fn (b: BodyInput).hold_advice(src: diag::Source, text: String, t: checked::Type) ?String {
+    if !b.stable_qualifiers(text) {
+        return null
+    }
+    if !t.is_union() {
+        return "hold it by a block around the lines that need it: `hold ${text} { … }`"
+    }
+    let header: ?String = b.pass_header(src, t)
+    if header == null {
+        return null
+    }
+    return "hold it by a block around the lines that need it: `hold try ${text} { … }`${header}"
+}
+
+// What `try` on a call that gives a `t` asks of the header. Null where the
+// function can't pass the error up.
+fn (b: BodyInput).pass_header(src: diag::Source, t: checked::Type) ?String {
+    if (
+        b.fact_key.test_
+        || (b.result != null && b.result.is_union() && b.result.union_error() == t.union_error())
+    ) {
+        return ""
+    }
+    let ret: checked::Type = b.result ?? checked::VOID
+    let sig: ?SignatureRow = b.written_signature(b.fact_key.ordinal)
+    if (
+        ret.base().is_union()
+        || b.place != checked::ResultPlace.None
+        || b.fixed_by != null
+        || (sig != null && sig.exported)
+        || !b.imported_io_error(t)
+    ) {
+        return null
+    }
+    let wanted: String = b.result_text(ret.error_union(t.union_error()), src)
+    return ", and declare `${b.name}` to return `${wanted}`"
+}
+
+fn (b: BodyInput).imported_io_error(t: checked::Type) bool {
+    let id: ?u32 = t.union_error().named_index()
+    return (
+        id != null
+        && b.types.holds(id)
+        && b.types.row(id).src.in_std()
+        && b.types.row(id).name == "std::IoError"
+        && b.scope.imports.len() != 0
+        && b.scope.engine_imported(0)
+    )
+}
+
+// A callback cannot change its signature. With no matching error exit,
+// the value must be bound and tested before entering the hold.
+fn (s: Forward).held_call_advice(
+    b: BodyInput,
+    src: diag::Source,
+    text: String,
+    t: checked::Type,
+    value: checked::Type,
+) ?String {
+    if !t.is_union() {
+        return b.hold_advice(src, text, t)
+    }
+    if !s.child {
+        let fix: ?String = b.hold_advice(src, text, t)
+        if fix != null {
+            return fix
+        }
+        if b.result == null || !b.result.is_union() || b.result.union_error() == t.union_error() {
+            return null
+        }
+    } else if b.result != null || b.fact_key.test_ {
+        return null
+    }
+    if (
+        !b.imported_io_error(t)
+        || !text.starts_with("${b.table_type_name(value, src, b.units)}.")
+        || !b.stable_qualifiers(text)
+    ) {
+        return null
+    }
+    let y: ?String = s.fresh_name(b, src, "y")
+    if y == null {
+        return null
+    }
+    let ty: String = b.table_type_name(t, src, b.units)
+    let busy: String = b.lock_wait(t.union_value(), text)
+    return typed_hold_advice(y, text, ty, busy)
+}
+
+fn (b: BodyInput).tested_guard(src: diag::Source, text: String, t: checked::Type) String {
+    let ty: String = b.table_type_name(t, src, b.units)
+    let busy: String = b.lock_wait(t.union_value(), text)
+    return typed_hold_advice("y", text, ty, busy)
+}
+
+fn typed_hold_advice(y: String, text: String, ty: String, busy: String) String {
+    return "bind it and test its error, then hold it on the line after the test: `let ${y}: ${ty} = ${text}`, `if ${y}.error != null { … }`, whose block leaves${busy}, then `hold own ${y} { … }`"
+}
+
+// The name a reader writes for the function a call names.
+fn (b: BodyInput).made_by(src: diag::Source, call: checked::Call) ?String {
+    if call.through != null {
+        return null
+    }
+    let sig: SignatureRow!RowError = b.sig_at(call.func)
+    if sig.error != null || sig.callee.kind != SignatureKind.Declared || sig.operator != null {
+        return null
+    }
+    if call.func < b.written.start {
+        return sig.name.clone()
+    }
+    if sig.callee.owner == null && b.sees_module(src, sig.callee.access.src) {
+        return sig.callee.short.clone()
+    }
+    return null
+}
+
+// Reading only the error of a call that makes a held value or a writer
+// drops the value where it is made. Returns false where the repair can't
+// be written.
+fn (s: mut Forward)->dropped_error_read(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    call: checked::Call,
+    t: checked::Type,
+) bool {
+    let value: checked::Type = t.union_value()
+    let text: String = source_of(src, a, e)
+    if s.dead || s.child || !b.display_ready(t, 0) || !b.stable_qualifiers(text) {
+        return false
+    }
+    // Discarding the error itself is reported too, and its order differs.
+    let scope: ForwardScope = s.drops.scopes[s.drops.scopes.len() - 1]
+    let stmt: ast::Stmt = a.all_statements()[usize(scope.statement)]
+    match stmt {
+        ast::Stmt.Expr => {
+            match a.expr(stmt.value.strip_parens(a)).kind {
+                ast::ExprKind.Field => return false
+                _ => {}
+            }
+        }
+        ast::Stmt.Local => {
+            if stmt.value.name.text(src) == "_" {
+                return false
+            }
+        }
+        _ => {}
+    }
+    let spelled: ?String = b.insertion_type(src, t, 0)
+    if spelled == null {
+        return false
+    }
+    if b.forward_writer(value) {
+        return s->unended_error_read(b, src, a.expr(e).start, text, spelled, t)
+    }
+    let name: ?String = b.made_by(src, call)
+    let y: ?String = s.fresh_name(b, src, "y")
+    if name == null || y == null || !b.forward_held(src, value) {
+        return false
+    }
+    let busy: String = b.lock_wait(value, text)
+    let tested: String = typed_hold_advice(y, text, spelled, busy)
+    let fix: String
+    if b.scope.is_test_file && busy != "" {
+        fix = "to check that the lock is free, with nothing to run under it, write `testing::expect(${text}.error == null)`, which lets go of it at once; or ${tested}"
+    } else {
+        fix = own tested
+    }
+    let ty: String = b.table_type_name(value, src, b.units)
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "dropped-result",
+        "`${name}` gives ${diag::an(ty)}, which can't be dropped: it is bound, returned or passed, and this reads its `error` and drops it",
+        own fix,
+    )
+    return true
+}
+
+fn (s: mut Forward)->unended_error_read(
+    b: BodyInput,
+    src: diag::Source,
+    at: u32,
+    text: String,
+    spelled: String,
+    t: checked::Type,
+) bool {
+    let id: ?u32 = t.union_value().named_index()
+    if id == null || !b.types.holds(id) || src.in_std || s.iterator_ {
+        return false
+    }
+    let row: TypeRow = b.types.row(id)
+    if row.used_up == null || row.generic != null {
+        return false
+    }
+    let mark: UsedUp!RowError = b.types.used_up_mark(row.used_up)
+    let x: ?String = s.fresh_name(b, src, ast::to_snake_case(last_name(row.name)))
+    if mark.error != null || x == null {
+        return false
+    }
+    let leave: String
+    if b.scope.is_test_file {
+        leave = "panic(\"${x} holds an error\")"
+    } else if b.result != null {
+        leave = "return …"
+    } else {
+        leave = "return"
+    }
+    // The ending words use `try` only where the body passes an I/O error up.
+    let end: String
+    if !b.fact_key.test_ && mark.fix_without_try != null && !b.passes_io_error() {
+        end = engine_used_up_fill(mark.fix_without_try, x, 0)
+    } else {
+        end = engine_used_up_fill(mark.fix, x, 0)
+    }
+    s.reports->add(
+        src,
+        at,
+        "unfinished-writer",
+        mark.read_writer_message(text, "error"),
+        "bind it, `let ${x}: ${spelled} = ${text}`, and read `${x}.error` in place of `${text}.error`; then end it where it holds no error, after `if ${x}.error != null { ${leave} }` or inside `if ${x}.error == null { … }`: ${end}",
+    )
+    return true
+}
+
+fn (b: BodyInput).passes_io_error() bool {
+    if b.result == null || !b.result.is_union() {
+        return false
+    }
+    let id: ?u32 = b.result.union_error().named_index()
+    return (
+        id != null
+        && b.types.holds(id)
+        && b.types.row(id).src.in_std()
+        && b.types.row(id).name == "std::IoError"
+    )
+}
+
+fn (s: mut Forward)->dropped_held(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    id: checked::ExprId,
+    t: checked::Type,
+) {
+    var operand: checked::ExprId = id
+    let node: ast::Expr = a.expr(e)
+    let outer: checked::ExprKind = s.out.expr(id).kind
+    match outer {
+        checked::ExprKind.Try => operand = outer.operand
+        _ => {}
+    }
+    let k: checked::ExprKind = s.out.expr(operand).kind
+    let call: checked::Call
+    match k {
+        checked::ExprKind.Call => call = k.call
+        _ => {
+            s->stop(2008)
+            return
+        }
+    }
+    var value: checked::Type = t
+    if t.is_union() {
+        value = t.union_value()
+    }
+    if call.through != null || !b.display_ready(value, 0) {
+        s->stop(2008)
+        return
+    }
+    let name: ?String = b.made_by(src, call)
+    if name == null {
+        s->stop(2008)
+        return
+    }
+    let text: String = source_of(src, a, e)
+    let fix: ?String = s.held_call_advice(b, src, text, t, value)
+    if fix == null {
+        s->stop(2008)
+        return
+    }
+    let ty: String = b.table_type_name(value, src, b.units)
+    s.reports->add(
+        src,
+        node.start,
+        "dropped-result",
+        "`${name}` gives ${diag::an(ty)}, held until it is dropped, and this line drops it at once: its `cleanup` runs here",
+        own fix,
+    )
+}
+
+fn (s: mut Forward)->unheld_binding(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    d: ast::Local,
+    value: ast::ExprRef,
+    t: checked::Type,
+) {
+    let name: String = d.name.text(src)
+    let text: String = source_of(src, a, value)
+    let fix: ?String = b.hold_advice(src, text, t)
+    if fix == null || !b.display_ready(t, 0) || d.type_name != null {
+        s->stop(2008)
+        return
+    }
+    var held: checked::Type = t
+    var advice: String = own fix
+    if t.is_union() {
+        held = t.union_value()
+        let busy: String = b.lock_wait(held, text)
+        advice->append(
+            "; or, to test its error by hand, test it in an `if` whose block leaves, `if ${name}.error != null { … }`${busy}, and hold it on the line after the test, `hold own ${name} { … }`",
+        )
+    }
+    let ty: String = b.table_type_name(held, src, b.units)
+    s.reports->add(
+        src,
+        d.name.start,
+        "dropped-result",
+        "`${name}` holds ${diag::an(ty)}, held only for its drop, and is never held, returned or given on: it lets go where it goes out of scope, with nothing to show it",
+        own advice,
+    )
+}
+
+fn (b: BodyInput).lock_wait(t: checked::Type, text: String) String {
+    let idx: ?u32 = t.named_index()
+    if idx != null && text.contains(".within(") {
+        let row: TypeRow = b.types.row(idx)
+        if row.name == "fs::Lock" && b.forward_std(row.src) {
+            return " (its error is `std::IoError.TimedOut` while another holds the lock)"
+        }
+    }
+    return ""
+}

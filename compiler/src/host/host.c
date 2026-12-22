@@ -1923,3 +1923,20 @@ int32_t kova_host_fresh_written(kova_written_resume resume, void *reader, const 
     struct written_borrows b = {resume, reader, names, store, diags};
     return kova_host_fresh_stack(resume_written, &b, source, call);
 }
+
+struct forward_borrows {
+    kova_forward_resume resume;
+    void *state, *input;
+    const void *arena;
+};
+
+static void resume_forward(void *state, const void *source, void *call) {
+    struct forward_borrows *b = state;
+    b->resume(b->state, source, b->arena, b->input, call);
+}
+
+int32_t kova_host_fresh_forward(kova_forward_resume resume, void *state, const void *source,
+                                const void *arena, void *input, void *call) {
+    struct forward_borrows b = {resume, state, input, arena};
+    return kova_host_fresh_stack(resume_forward, &b, source, call);
+}

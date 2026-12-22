@@ -41,9 +41,22 @@ OWNERSHIP = frozenset({
     "borrowed", "borrow-counter", "borrow-item", "borrow-let", "borrow-parameter", "loop-borrow",
     "loop-change", "same-place", "same-value", "place-return",
     "view-lies", "view-outlives", "view-owner", "view-return", "view-store", "view-temp", "view-var",
-    "narrowing-ended", "narrowing-loop", "narrowing-scope",
+    "narrowing-ended", "narrowing-loop", "narrowing-scope", "maybe-null", "maybe-error",
     "borrowed-by-task", "spawn-borrow", "spawn-view",
 })
+
+# The checker can't decide the program and refuses it: right where it must be rejected, whatever the rule, a failure where it must be accepted.
+UNDECIDED = 'cannot-check'
+
+
+def too_many_undecided(undecided, valid, accepted, limit):
+    """What is wrong with a run of random valid programs, or ''. Some are rarer than what the checker can decide, so up to `limit` of
+    them may be given up; without a limit, a checker that gives up on everything would pass."""
+    if valid and not accepted:
+        return f'none of {valid} valid programs was accepted'
+    if undecided > limit * valid:
+        return f'{undecided} of {valid} valid programs given up as {UNDECIDED}, {undecided / valid:.1%}: the limit is {limit:.1%}'
+    return ''
 
 SAN = re.compile(r'(?:ERROR|WARNING|SUMMARY): (?:Address|Leak|UndefinedBehavior|Thread)Sanitizer'
                  r'|AddressSanitizer:DEADLYSIGNAL|runtime error: |^      heap check:', re.M)
@@ -288,7 +301,9 @@ def verdict(row, expect, checked):
         if rc != 1 or not codes:
             return result('fail', 'CHECKTIMEOUT' if rc is None else f'CHECKEXIT{1 if rc == "PANIC" else rc}')
         verdict = 'reject'
-        if codes - OWNERSHIP - set().union(*named) or not all(g & codes for g in named):
+        if UNDECIDED in codes and expected in ('reject', 'either'):
+            return result('expected-reject', 'ok')
+        if codes - {UNDECIDED} - OWNERSHIP - set().union(*named) or not all(g & codes for g in named):
             return result('fail', 'SLIP')
         if expected in ('reject', 'either'):
             return result('expected-reject', 'ok')

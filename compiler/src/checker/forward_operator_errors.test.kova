@@ -1,0 +1,225 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// The first error in `fn f(a: t, b: t) { … }`, and "stop …" where the walk
+// decides nothing. `ERR` stands for a struct
+// `Pair` of two `u8`s, `x` and `y`. A struct `Spot` with one `u8` is there too.
+fn first_error(given: checked::Type, body: String, io: std::Io) String!parser::Error {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    let decl = Field{ name: "x", start: 7, type: checked::TYPE_U8, public: true, .. }
+    let other = Field{ name: "y", start: 14, type: checked::TYPE_U8, public: true, .. }
+    let pair = TypeRow{
+        name: "Pair",
+        src: SourceRef.Std{ index: 0 },
+        public: true,
+        fields: List<Field>.from([own decl, own other]),
+        ..
+    }
+    let record: checked::Type = c.input.types->append(own pair)
+    testing::expect(c.input.type_names->claim(null, "Pair", 0).error == null)
+    let x = Field{ name: "x", start: 7, type: checked::TYPE_U8, public: true, .. }
+    let spot = TypeRow{
+        name: "Spot",
+        src: SourceRef.Std{ index: 0 },
+        public: true,
+        fields: List<Field>.from([own x]),
+        ..
+    }
+    c.input.types->append(own spot)
+    testing::expect(c.input.type_names->claim(null, "Spot", 1).error == null)
+    var t: checked::Type = given
+    if t == checked::ERR {
+        t = record
+    }
+    c.input.params->push(t)
+    c.input.params->push(t)
+    let ty: String = c.input.table_type_name(t, c.src, c.input.units)
+    c.src = diag::Source.init("ops.kova", "fn f(a: ${ty}, b: ${ty}) {\n    ${body}\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->index(c.input.types)
+    s->diagnostic_job(mut c)
+    if s.reports.items.len() != 0 {
+        return s.reports.items[0].name.clone()
+    }
+    return "stop ${s.reason}"
+}
+
+// Each row is a statement the walk refuses, its code, and one whose operator is
+// valid: the walk types its value, and objects only to throwing it away.
+fn expect_refusals(t: checked::Type, rows: [][3]String, io: std::Io) !parser::Error {
+    for row in rows {
+        let code: String = try first_error(t, row[0], io)
+        if code != row[1] {
+            panic("`${row[0]}` gives `${code}`, not `${row[1]}`")
+        }
+        let near: String = try first_error(t, row[2], io)
+        if near != "discard" {
+            panic("`${row[2]}` gives `${near}`")
+        }
+    }
+}
+
+test "an operator on `bool`s is refused beside the one they have" (io: std::Io) {
+    try expect_refusals(
+        checked::BOOL,
+        [
+            ["let _ = a & b", "operand-type", "let _ = a && b"],
+            ["let _ = a | b", "operand-type", "let _ = a || b"],
+            ["let _ = a ^ b", "operand-type", "let _ = a != b"],
+            ["let _ = a + b", "operand-type", "let _ = a == b"],
+            ["let _ = a < b", "operand-type", "let _ = !a && b"],
+            ["let _ = ~a", "operand-type", "let _ = !a"],
+            ["let _ = -a", "operand-type", "let _ = !a"],
+        ],
+        io,
+    )
+}
+
+test "an operator on numbers is refused only where their kind lacks it" (io: std::Io) {
+    try expect_refusals(
+        checked::TYPE_F64,
+        [
+            ["let _ = a & b", "operand-type", "let _ = a * b"],
+            ["let _ = a << b", "operand-type", "let _ = a / b"],
+            ["let _ = ~a", "operand-type", "let _ = -a"],
+            ["let _ = a +% b", "operand-type", "let _ = a + b"],
+            ["let _ = a == a", "nan-test", "let _ = a == b"],
+        ],
+        io,
+    )
+    try expect_refusals(
+        checked::TYPE_U8,
+        [
+            ["let _ = a < 0", "fixed-comparison", "let _ = a < 1"],
+            ["let _ = a >= 0", "fixed-comparison", "let _ = a > 0"],
+            ["let _ = a > 255", "fixed-comparison", "let _ = a >= 255"],
+            ["let _ = a <= 255", "fixed-comparison", "let _ = a <= 254"],
+        ],
+        io,
+    )
+}
+
+test "vectors and masks are refused only what has no lane form" (io: std::Io) {
+    try expect_refusals(
+        checked::U32_X4,
+        [
+            ["let _ = a * b", "vector-overflow", "let _ = a *% b"],
+            ["let _ = a / b", "operand-type", "let _ = a ^ b"],
+        ],
+        io,
+    )
+    try expect_refusals(
+        checked::MASK32X4,
+        [
+            ["let _ = a && b", "mask-condition", "let _ = a & b"],
+            ["let _ = a + b", "operand-type", "let _ = a | b"],
+        ],
+        io,
+    )
+}
+
+test "`*` is refused on a value nothing points through" (io: std::Io) {
+    try expect_refusals(
+        checked::TYPE_U8,
+        [
+            ["let _ = *a", "dereference", "let _ = a"],
+            ["let _ = a.*", "dereference", "let _ = a"],
+            ["let _ = a * *b", "dereference", "let _ = a * b"],
+        ],
+        io,
+    )
+}
+
+test "a struct without `==` compares by its fields" (io: std::Io) {
+    try expect_refusals(
+        checked::ERR,
+        [
+            ["let _ = a == b", "operand-type", "let _ = a.x == b.x && a.y == b.y"],
+            ["let _ = a < b", "operand-type", "let _ = a.x < b.x"],
+        ],
+        io,
+    )
+}
+
+test "a literal's fields stand once each, in the declaration's order" (io: std::Io) {
+    try expect_refusals(
+        checked::ERR,
+        [
+            ["let _ = Pair{ y: b.y, x: a.x }", "field-order", "let _ = Pair{ x: a.x, y: b.y }"],
+            ["let _ = Pair{ x: 1, y: 2, z: 3 }", "unknown-field", "let _ = Pair{ x: 1, y: 2 }"],
+            ["let _ = Pair{ x: 1, y: 2, x: 3 }", "repeated-field", "let _ = Pair{ x: 3, y: 2 }"],
+            ["let _ = Pair{ x: 1, x: 3 }", "repeated-field", "let _ = Pair{ x: 3, y: 2 }"],
+            ["let _ = Pair{ x: 1 }", "missing-field", "let _ = Pair{ x: 1, y: 2 }"],
+            ["let _ = Pair{}", "missing-field", "let _ = Pair{ x: a.x, y: 2 }"],
+        ],
+        io,
+    )
+}
+
+test "`==` on two types that don't meet isn't blamed on the one without `==`" (io: std::Io) {
+    testing::expect(try first_error(checked::ERR, "let _ = a == b", io) == "operand-type")
+    testing::expect(
+        try first_error(checked::ERR, "let c = Spot{ x: 1 }\n    let _ = a == c", io)
+        == "type-mismatch",
+    )
+}
+
+test "text decides `+` and `%` from either side" (io: std::Io) {
+    try expect_refusals(
+        checked::TYPE_I64,
+        [
+            ["let _ = \"n: \" + a", "string-join", "let _ = 1 + a"],
+            ["let _ = \"n: \" + 1", "string-join", "let _ = a + 1"],
+            ["let _ = \"ab\" * 3", "operand-type", "let _ = a * 3"],
+            ["let _ = 3 * \"ab\"", "operand-type", "let _ = 3 * a"],
+            ["let _ = \"%d\" % a", "string-format", "let _ = 7 % a"],
+        ],
+        io,
+    )
+}
+
+test "a vector decides an operation from either side" (io: std::Io) {
+    try expect_refusals(
+        checked::U32_X4,
+        [
+            [
+                "let c = Pair{ x: 1, y: 2 }\n    let _ = c & a",
+                "operand-type",
+                "let c = Pair{ x: 1, y: 2 }\n    let _ = a & b",
+            ],
+        ],
+        io,
+    )
+}
+
+test "`!` takes a `bool` alone" (io: std::Io) {
+    try expect_refusals(checked::ERR, [["let _ = !a", "operand-type", "let _ = !(a.x == b.x)"]], io)
+}
+
+test "`&&` and `||` take `bool`s alone" (io: std::Io) {
+    try expect_refusals(
+        checked::ERR,
+        [
+            ["let _ = a && b", "operand-type", "let _ = a.x == 1 && b.x == 1"],
+            ["let _ = a.x == 1 || b", "operand-type", "let _ = a.x == 1 || b.x == 1"],
+            ["let _ = a.x && 1", "operand-type", "let _ = a.x == 1 && b.y == 1"],
+        ],
+        io,
+    )
+}
+
+test "a character literal is written as a string in double quotes" {
+    let char = ast::ExprKind.Char{ value: 44 }
+    testing::expect(double_quoted(char, "','") == "\",\"")
+    testing::expect(double_quoted(char, "'\"'") == "\"\\\"\"")
+    testing::expect(double_quoted(char, "'\\''") == "\"'\"")
+    testing::expect(double_quoted(char, "'\\n'") == "\"\\n\"")
+}

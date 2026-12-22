@@ -1,0 +1,106 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+// What the walk knows of the value whose field was not found.
+struct FailedField {
+    // Its type holds here for sure: no test, change or arm may have said more.
+    typed: bool,
+    // A test has unwrapped it.
+    unwrapped: bool,
+    write: bool,
+    // It is borrowed with `mut` or `->`.
+    lent: bool,
+    // The `let` that names it, where a call hands out its place.
+    handed: ?ast::Local,
+}
+
+// Explains why `e` reads or writes no field, once the walk found none that
+// this module sees.
+fn (c: mut Engine)->failed_field(e: ast::ExprRef, known: FailedField) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Field => {
+            let value: checked::ExprId = try c->lent_value(k.object)
+            let t: checked::Type = c.out.expr(value).type
+            if !known.write && try c->engine_field_word(e, t) != EngineFieldWord.None {
+                return
+            }
+            if !known.typed {
+                return BodyError.OutsideSlice
+            }
+            let name: String = k.name.text(c.src).clone()
+            let made: checked::ExprKind = c.out.expr(value).kind
+            match made {
+                checked::ExprKind.Call => {
+                    if (
+                        try c->engine_read_used_up(k.object, t, name)
+                        || try c->engine_drops_marked(k.object, made.call, name)
+                    ) {
+                        return
+                    }
+                }
+                _ => {}
+            }
+            if t.is_union() {
+                if known.lent {
+                    c.ctx.borrowed_place = k.object
+                    c->lend_place(known.handed)
+                }
+                try c->engine_result_use(k.object, t)
+                return
+            }
+            if name == "error" {
+                try c->engine_no_error(k.object, t, k.name)
+                return
+            }
+            let id: ?u32 = t.named_index()
+            if (
+                name == "value"
+                && known.unwrapped
+                && try c->engine_types_pointee(t) == null
+                // A field of a variant is none of the value itself.
+                && (
+                    id == null
+                    || (
+                        (try c->engine_table_type_at(id)).c_record == null
+                        && c.engine_types_field(id, name) == null
+                        && (try c->engine_find_attached(id, name)) == null
+                    )
+                )
+            ) {
+                let x: String = c.engine_source(k.object)
+                let message = "`${x}` is already narrowed to `${try c->engine_tn(t)}` here: no `.value` is needed to unwrap it"
+                try c->engine_report_edit(
+                    k.name.start,
+                    "already-narrowed",
+                    own message,
+                    EngineEdit.of(node, x.clone()),
+                )
+                return
+            }
+            if try c->engine_pointer_field(e, t, known.write) {
+                return
+            }
+            let owner: ?u32 = try c->engine_struct_of(k.object, t, k.name)
+            if owner != null && try c->engine_field_of(owner, e, known.write) != null {
+                return BodyError.OutsideSlice
+            }
+        }
+        _ => panic("expected a field")
+    }
+}
+
+// The rules find a name's binding, and the calls that hand out a place, in
+// what the full checker notes as it reads them.
+fn (c: mut Engine)->lend_place(decl: ?ast::Local) {
+    if decl == null || decl.value == null {
+        return
+    }
+    for i in 0..<c.rows.locals.rows.len() {
+        if c.rows.locals.rows[i].start == decl.name.start {
+            c.rows.locals.rows[i].bound_decl = decl
+        }
+    }
+    c.rows.called->push(EngineEntry<EnginePath>{ key: decl.value.index, value: EnginePath{ .. } })
+}

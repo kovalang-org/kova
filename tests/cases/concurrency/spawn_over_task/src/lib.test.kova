@@ -1,0 +1,97 @@
+// A spawned result is written at the `}`, when the tasks that borrow its place have ended.
+import std
+import std::testing
+
+struct W {
+    name: String,
+    items: List<String>,
+}
+
+fn rd(s: String) u64 {
+    var n: u64 = 0
+    for _ in 0..<200000 {
+        for c in s.bytes() {
+            n = (n * 31 + u64(c)) % 1000003
+        }
+    }
+    return n
+}
+
+fn mk(n: u64) String {
+    return "made ${n} and long enough to live on the heap for sure"
+}
+
+fn try_mk(n: u64) String!std::IoError {
+    if n > 100 {
+        return std::IoError.TimedOut
+    }
+    return mk(n)
+}
+
+fn grow(xs: mut List<String>) {
+    for i in 0..<u64(1000) {
+        xs->push(mk(i))
+    }
+}
+
+fn redo(s: mut String) {
+    for i in 0..<u64(100) {
+        s.* = mk(i)
+    }
+}
+
+fn (w: mut W)->field(cpu: std::Cpu) u64 {
+    var t: u64 = 0
+    taskgroup (cpu) {
+        t += spawn rd(w.name)
+        w.name = spawn mk(1)
+    }
+    return t
+}
+
+fn grown(xs: mut List<String>, cpu: std::Cpu) {
+    taskgroup (cpu) {
+        spawn grow(mut xs)
+        xs[0] = spawn mk(2)
+        xs->push(spawn mk(3))
+    }
+}
+
+fn each(xs: mut List<String>, cpu: std::Cpu) !std::IoError {
+    taskgroup (cpu) {
+        for s in mut xs {
+            spawn redo(mut s)
+        }
+        xs[0] = try spawn try_mk(1)
+    }
+}
+
+fn (w: mut W)->item(n: u64, cpu: std::Cpu) u64!std::IoError {
+    var t: u64 = 0
+    taskgroup (cpu) {
+        t += spawn rd(w.items[1])
+        for s in w.items {
+            t += spawn rd(s)
+        }
+        w.items[1] = try spawn try_mk(n)
+        w.items->push(spawn mk(5))
+    }
+    return t
+}
+
+test "race" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var w = W{ name: mk(7), items: List<String>.from([mk(8), mk(9)]) }
+    let want: u64 = rd(w.name)
+    testing::expect(w->field(cpu) == want && w.name == mk(1))
+    grown(mut w.items, cpu)
+    testing::expect(w.items[0] == mk(2) && w.items.len() == 1003 && w.items[1002] == mk(3))
+    w.items->keep_first(4)
+    let done: !std::IoError = each(mut w.items, cpu)
+    testing::expect(done.error == null)
+    testing::expect(w.items[0] == mk(1) && w.items[1] == mk(99))
+    let n: u64!std::IoError = w->item(3, cpu)
+    testing::expect(n.error == null && w.items[1] == mk(3) && w.items.len() == 5)
+    let bad: u64!std::IoError = w->item(300, cpu)
+    testing::expect(bad.error != null && w.items[1] == mk(3) && w.items.len() == 5)
+}

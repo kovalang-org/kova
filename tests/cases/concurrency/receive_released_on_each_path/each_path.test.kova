@@ -1,0 +1,381 @@
+import std
+import std::testing
+
+fn feed(out: own std::Sender<u32>, n: u32, cpu: std::Cpu) {
+    for i in 0..<n {
+        if out.send(i, cpu).error != null {
+            return
+        }
+    }
+}
+
+fn both_arms(n: u32, ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    var sum: u32 = 0
+    taskgroup (cpu) {
+        if n > 2 {
+            spawn feed(own ch.sender, n, cpu)
+        } else {
+            (own ch.sender).close()
+        }
+        for let v = ch.receiver.receive(cpu) {
+            sum += v
+        }
+    }
+    return sum
+}
+
+fn each_match_arm(n: u32, ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    var sum: u32 = 0
+    taskgroup (cpu) {
+        match n {
+            0 => (own ch.sender).close()
+            1 => return 100
+            _ => spawn feed(own ch.sender, n, cpu)
+        }
+        for let v = ch.receiver.receive(cpu) {
+            sum += v
+        }
+    }
+    return sum
+}
+
+// The paths that keep the sender leave before the receive.
+fn others_return(n: u32, ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    var sum: u32 = 0
+    if n > 2 {
+        (own ch.sender).close()
+    } else {
+        if n > 1 {
+            (own ch.sender).close()
+        }
+        return n
+    }
+    for let v = ch.receiver.receive(cpu) {
+        sum += v
+    }
+    return sum
+}
+
+fn closed_after_a_return(n: u32, ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    if n > 2 {
+        if n > 3 {
+            (own ch.sender).close()
+        }
+        return n
+    }
+    (own ch.sender).close()
+    return ch.receiver.receive(cpu) ?? 50
+}
+
+// Each way out of the loop has given it away.
+fn each_break(n: u32, ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    var sum: u32 = 0
+    taskgroup (cpu) {
+        for {
+            if n > 2 {
+                spawn feed(own ch.sender, n, cpu)
+                break
+            }
+            (own ch.sender).close()
+            break
+        }
+        for let v = ch.receiver.receive(cpu) {
+            sum += v
+        }
+    }
+    return sum
+}
+
+test "a sender given away on every path that receives" (sim: testing::World) {
+    let cpu = sim.io().cpu()
+    testing::expect(both_arms(1, std::Channel<u32>.new(1), cpu) == 0)
+    testing::expect(both_arms(5, std::Channel<u32>.new(1), cpu) == 10)
+    testing::expect(each_match_arm(0, std::Channel<u32>.new(1), cpu) == 0)
+    testing::expect(each_match_arm(1, std::Channel<u32>.new(1), cpu) == 100)
+    testing::expect(each_match_arm(4, std::Channel<u32>.new(1), cpu) == 6)
+    testing::expect(each_break(1, std::Channel<u32>.new(1), cpu) == 0)
+    testing::expect(each_break(5, std::Channel<u32>.new(1), cpu) == 10)
+}
+
+test "a path that returns may keep it" (sim: testing::World) {
+    let cpu = sim.io().cpu()
+    testing::expect(others_return(1, std::Channel<u32>.new(1), cpu) == 1)
+    testing::expect(others_return(2, std::Channel<u32>.new(1), cpu) == 2)
+    testing::expect(others_return(5, std::Channel<u32>.new(1), cpu) == 0)
+    testing::expect(closed_after_a_return(1, std::Channel<u32>.new(1), cpu) == 50)
+    testing::expect(closed_after_a_return(3, std::Channel<u32>.new(1), cpu) == 3)
+}
+
+fn emptied_first(n: u32, cpu: std::Cpu) u32!std::ChannelError {
+    let ch = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    for i in 0..<n {
+        try ch.sender.send(i, cpu)
+    }
+    (own ch.sender).close()
+    var sum: u32 = 0
+    for let v = ch.receiver.receive(cpu) {
+        spares->clear()
+        if v == 1 {
+            continue
+        }
+        sum += v
+    }
+    return sum
+}
+
+// What a pass puts in the list before it clears it goes with the rest.
+fn filled_then_emptied(n: u32, cpu: std::Cpu) u32!std::ChannelError {
+    let ch = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    for i in 0..<n {
+        try ch.sender.send(i, cpu)
+    }
+    (own ch.sender).close()
+    var sum: u32 = 0
+    for let v = ch.receiver.receive(cpu) {
+        if spares.len() > 0 {
+            spares->push(spares[0].clone())
+        }
+        spares->clear()
+        sum += v
+    }
+    return sum
+}
+
+// The same with a channel the caller made, and a clone that has no name.
+fn given_and_emptied(ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    (own ch.sender).close()
+    var sum: u32 = 0
+    for let v = ch.receiver.receive(cpu) {
+        if spares.len() > 0 {
+            put(mut spares, spares[0].clone())
+        }
+        spares->clear()
+        sum += v
+    }
+    return sum
+}
+
+fn put(all: mut List<std::Sender<u32>>, one: own std::Sender<u32>) {
+    all->push(own one)
+}
+
+test "a list of clones is empty at the end of each pass" (sim: testing::World) {
+    let cpu = sim.io().cpu()
+    testing::expect(try emptied_first(4, cpu) == 5)
+    testing::expect(try filled_then_emptied(4, cpu) == 6)
+    let ch = std::Channel<u32>.new(4)
+    try ch.sender.send(7, cpu)
+    testing::expect(given_and_emptied(own ch, cpu) == 7)
+}
+
+// A clone of a given channel's sender that is gone when the loop waits.
+fn clone_closed_before(ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    let extra: std::Sender<u32> = ch.sender.clone()
+    (own ch.sender).close()
+    (own extra).close()
+    var sum: u32 = 0
+    for let v = ch.receiver.receive(cpu) {
+        sum += v
+    }
+    return sum
+}
+
+fn clone_given_to_a_task(n: u32, ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    let extra: std::Sender<u32> = ch.sender.clone()
+    var sum: u32 = 0
+    taskgroup (cpu) {
+        spawn feed(ch.sender.clone(), n, cpu)
+        spawn feed(own extra, n, cpu)
+        (own ch.sender).close()
+        for let v = ch.receiver.receive(cpu) {
+            sum += v
+        }
+    }
+    return sum
+}
+
+// Empty on every path that goes round: `continue` as well as the end.
+fn cleared_on_each_path(ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    (own ch.sender).close()
+    var sum: u32 = 0
+    for let v = ch.receiver.receive(cpu) {
+        spares->clear()
+        if v == 1 {
+            continue
+        }
+        sum += v
+    }
+    return sum
+}
+
+// One receive takes what is there. It doesn't wait for the close.
+fn one_receive(ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    let extra: std::Sender<u32> = ch.sender.clone()
+    (own ch.sender).close()
+    let got: u32 = ch.receiver.receive(cpu) ?? 50
+    (own extra).close()
+    return got
+}
+
+fn filled(cpu: std::Cpu) std::Channel<u32>!std::ChannelError {
+    let ch = std::Channel<u32>.new(4)
+    try ch.sender.send(1, cpu)
+    try ch.sender.send(6, cpu)
+    return ch
+}
+
+test "a clone of a given channel is gone before the wait" (sim: testing::World) {
+    let cpu = sim.io().cpu()
+    testing::expect(clone_closed_before(try filled(cpu), cpu) == 7)
+    testing::expect(clone_given_to_a_task(3, std::Channel<u32>.new(1), cpu) == 6)
+    testing::expect(cleared_on_each_path(try filled(cpu), cpu) == 6)
+    testing::expect(one_receive(try filled(cpu), cpu) == 1)
+}
+
+// Room for more senders is no sender.
+fn room_made(ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    spares->clear()
+    spares->reserve(4)
+    (own ch.sender).close()
+    var sum: u32 = 0
+    for let v = ch.receiver.receive(cpu) {
+        sum += v
+    }
+    return sum
+}
+
+// Another channel's sender keeps only that one open.
+fn another_put_in(ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    let two = std::Channel<u32>.new(1)
+    spares->clear()
+    spares->push(two.sender.clone())
+    (own ch.sender).close()
+    var sum: u32 = 0
+    for let v = ch.receiver.receive(cpu) {
+        sum += v
+    }
+    return sum
+}
+
+// The only one is taken out and dropped.
+fn only_one_removed(ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    spares->remove_at(0)
+    (own ch.sender).close()
+    var sum: u32 = 0
+    for let v = ch.receiver.receive(cpu) {
+        sum += v
+    }
+    return sum
+}
+
+struct Ends {
+    tx: std::Sender<u32>,
+    rx: std::Receiver<u32>,
+}
+
+struct Kept {
+    ch: std::Channel<u32>,
+    n: u32,
+}
+
+// The record's own sender is closed.
+fn closed_in_a_record(ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    let e = Ends{ tx: own ch.sender, rx: own ch.receiver }
+    (own e.tx).close()
+    var sum: u32 = 0
+    for let v = e.rx.receive(cpu) {
+        sum += v
+    }
+    return sum
+}
+
+// The record's sender belongs to another channel.
+fn another_in_a_record(ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    let two = std::Channel<u32>.new(1)
+    let e = Ends{ tx: own two.sender, rx: own ch.receiver }
+    (own ch.sender).close()
+    var sum: u32 = 0
+    for let v = e.rx.receive(cpu) {
+        sum += v
+    }
+    return sum
+}
+
+fn channel_in_a_record(cpu: std::Cpu) u32!std::ChannelError {
+    let ch = std::Channel<u32>.new(4)
+    try ch.sender.send(7, cpu)
+    let kept = Kept{ ch: own ch, n: 0 }
+    (own kept.ch.sender).close()
+    var sum: u32 = kept.n
+    for let v = kept.ch.receiver.receive(cpu) {
+        sum += v
+    }
+    return sum
+}
+
+test "a list that changed before the loop holds no sender of the channel" (sim: testing::World) {
+    let cpu = sim.io().cpu()
+    testing::expect(room_made(try filled(cpu), cpu) == 7)
+    testing::expect(another_put_in(try filled(cpu), cpu) == 7)
+    testing::expect(only_one_removed(try filled(cpu), cpu) == 7)
+}
+
+test "a record holds no sender of the channel" (sim: testing::World) {
+    let cpu = sim.io().cpu()
+    testing::expect(closed_in_a_record(try filled(cpu), cpu) == 7)
+    testing::expect(another_in_a_record(try filled(cpu), cpu) == 7)
+    testing::expect(try channel_in_a_record(cpu) == 7)
+}
+
+// A receive loop in the pass of another: each empties its own list.
+fn loop_in_a_loop(ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    (own ch.sender).close()
+    var sum: u32 = 0
+    for let v = ch.receiver.receive(cpu) {
+        spares->clear()
+        let two = std::Channel<bool>.new(1)
+        (own two.sender).close()
+        for two.receiver.receive(cpu) != null {
+            sum += 100
+        }
+        sum += v
+    }
+    return sum
+}
+
+test "a receive loop lies in the pass of another" (sim: testing::World) {
+    let cpu = sim.io().cpu()
+    testing::expect(loop_in_a_loop(try filled(cpu), cpu) == 7)
+}
+
+struct Spares {
+    list: List<std::Sender<u32>>,
+    used: u32,
+}
+
+// The list lies in a field.
+fn cleared_in_a_field(ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    var kept = Spares{ list: List<std::Sender<u32>>.from([ch.sender.clone()]), used: 0 }
+    kept.list->push(ch.sender.clone())
+    kept.list->clear()
+    kept.used += 1
+    (own ch.sender).close()
+    var sum: u32 = 0
+    for let v = ch.receiver.receive(cpu) {
+        sum += v
+    }
+    return sum * kept.used
+}
+
+test "a list in a field is empty after its clear" (sim: testing::World) {
+    let cpu = sim.io().cpu()
+    testing::expect(cleared_in_a_field(try filled(cpu), cpu) == 7)
+}

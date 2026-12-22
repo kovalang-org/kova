@@ -1,33 +1,8 @@
-import std::testing
 import kova_selfhost::ast
+import std::testing
 import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::diag
-
-test "alignment visits an optional payload before its field without keeping scratch steps" {
-    var c: Engine = trial_engine()
-    let record: checked::Type = c.input.types->append(
-        TypeRow{
-            name: "Flags",
-            src: SourceRef.File{ index: 0 },
-            fields: List<Field>.from([Field{ name: "ok", start: 0, type: checked::BOOL, .. }]),
-            ..
-        },
-    )
-    let base: checked::ExprId = c->engine_new(record.optional(), checked::ExprKind.Null)
-    let object: checked::ExprId = c->engine_new(record, checked::ExprKind.Payload{ operand: base })
-    let field: checked::ExprId = c->engine_new(
-        checked::BOOL,
-        checked::ExprKind.Field{ object: object, index: 0, arm: null },
-    )
-    let before: checked::BodyMark = c.out.extent()
-    testing::expect(try c->engine_off_align_of(field) == null)
-    testing::expect(c.out.extent() == before)
-    let place: ast::ExprRef = c.file.arena->add_expr(
-        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Null },
-    )
-    testing::expect(!try c->engine_borrowed_bool(place, field))
-}
 
 fn node_engine() Engine!c_table::ReadError {
     var c: Engine = trial_engine()
@@ -178,26 +153,6 @@ test "a packed record can cross a bit-field boundary but cannot skip bits" {
     testing::expect(engine_representable_layout(record))
 }
 
-test "ordinary C fields keep their declaration index for reads and writes" {
-    var c: Engine = try node_engine()
-    c.src = diag::Source.init("body.kova", "p.x")
-    let object: ast::ExprRef = c.file.arena->add_expr(
-        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Null },
-    )
-    let layout = ForeignLayout{ header: 1, spelling: "struct node", record: null, .. }
-    var members = List<Field>.new()
-    for n in ["a", "x"] {
-        members->push(Field{ name: n.clone(), start: 0, type: checked::TYPE_U8, public: true, .. })
-    }
-    c.input.types->finish_record(1, own layout, own members)
-    for write in [false, true] {
-        testing::expect(
-            try c->engine_field(1, ObjectRef{ id: 1 }, object, ast::Name.span(2, 3), write) == 1,
-        )
-    }
-    testing::expect(c.diags.items.len() == 0)
-}
-
 fn packed_node_engine() Engine!c_table::ReadError {
     // KCR1: packed struct node { volatile _Bool busy; struct node *next; }.
     var wire = List<u8>.from(['K', 'C', 'R', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
@@ -239,31 +194,6 @@ fn packed_node_engine() Engine!c_table::ReadError {
     return c
 }
 
-test "a reserved C record sees itself and rolls back its layout, pointer and use" {
-    var c: Engine = try packed_node_engine()
-    c.input.types.spot = Spot{ src: c.input.source_ref, at: 37 }
-    let before: EngineSnapshot = c->snapshot()
-    let t: checked::Type = try c->engine_record_type(1, "struct node")
-    testing::expect(t == checked::Type.of_named(0))
-    let row: TypeRow = c.input.types.row(0)
-    testing::expect(row.settled && row.seen != null && row.seen.at == 37)
-    testing::expect(row.identity_header != null && row.identity_header.package == "sample")
-    testing::expect(row.fields.len() == 1 && row.fields[0].name == "next")
-    let p: checked::Type = row.fields[0].type
-    testing::expect(p.is_optional() && try c->engine_types_pointee(p.item()) == t)
-    testing::expect(c.input.types.c_name_use(1, "struct_node") == true)
-    let steps: checked::Run<checked::PathStep> = c.out->add_steps([
-        checked::PathStep.Field{ field: 0 },
-    ])
-    let off: ?EngineOffAlign = try c->engine_off_align_steps(t, steps)
-    testing::expect(off != null && off.known == 1 && off.need == 8)
-    try c->rollback(before)
-    testing::expect(c.input.types.len() == 0 && c.input.types.record_layout(t) == null)
-    testing::expect(c.input.types.c_name_use(1, "struct_node") == null)
-    testing::expect(try c->engine_record_type(1, "struct node") == t)
-    testing::expect(c.input.types.row(0).settled)
-}
-
 test "an incomplete C record keeps pointer identity without declaring a layout" {
     var c: Engine = try node_engine()
     let t: checked::Type = try c->engine_record_type(1, "struct file")
@@ -282,100 +212,49 @@ test "only members without a Kova field explain a held C member" {
     testing::expect(try c->engine_held_member(0, "missing") == null)
 }
 
-test "a field macro retains the packed place and rolls back with its header entry" {
-    var c: Engine = try packed_node_engine()
-    c.src = diag::Source.init("body.kova", "p.link")
+test "ordinary C fields keep their declaration index for reads and writes" {
+    var c: Engine = try node_engine()
+    c.src = diag::Source.init("body.kova", "p.x")
     let object: ast::ExprRef = c.file.arena->add_expr(
         ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Null },
     )
-    try c->engine_record_type(1, "struct node")
-    let before: EngineSnapshot = c->snapshot()
+    let layout = ForeignLayout{ header: 1, spelling: "struct node", record: null, .. }
+    var members = List<Field>.new()
+    for n in ["a", "x"] {
+        members->push(Field{ name: n.clone(), start: 0, type: checked::TYPE_U8, public: true, .. })
+    }
+    c.input.types->finish_record(1, own layout, own members)
     for write in [false, true] {
         testing::expect(
-            try c->engine_field(0, ObjectRef{ id: 0 }, object, ast::Name.span(2, 6), write) == 1,
+            try c->engine_field(1, ObjectRef{ id: 1 }, object, ast::Name.span(2, 3), write) == 1,
         )
     }
-    let place: ?EngineCfieldKey = try c->record_field_place(0, 1)
-    testing::expect(place != null && place.offset == 1 && place.place[0] == "next")
-    testing::expect(c.input.types.c_count(1, HeaderList.MacroFields) == 1)
-    var m = checked::Module.new()
-    let decl: ?checked::TypeDecl = c.input.types.c_layout_row(
-        ForeignHeader.bound(c.input.c),
-        0,
-        mut m,
-    )
-    if decl == null || decl.fields.count != 2 {
-        panic("the layout lost the field macro")
-    }
-    let alias: checked::Field = m.field_run(decl.fields)[1]
-    testing::expect(String.over(m.text(alias.name)) == "link")
-    testing::expect(alias.c_at != null && alias.c_at.offset == 1 && alias.c_at.alignment == 8)
-    try c->rollback(before)
-    testing::expect(c.input.types.row(0).fields.len() == 1)
-    testing::expect(c.input.types.c_count(1, HeaderList.MacroFields) == 0)
+    testing::expect(c.diags.items.len() == 0)
 }
 
-test "an oversized C record reports its first body expression, not the enclosing spot" {
-    // KCR1: struct big { _Bool bytes[1ULL << 55]; }.
-    let bytes: u64 = 1 << 55
-    var wire = List<u8>.from(['K', 'C', 'R', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-    wire->append([1, 0, 0, 0, 10, 0, 0, 0])
-    wire->append("struct big")
-    wire->push(0)
-    for n in [bytes, u64(1), u64(1)] {
-        wire->append(u64.to_little_endian(n))
-    }
-    wire->append([1, 0, 0, 0, 5, 0, 0, 0])
-    wire->append("bytes")
-    wire->push(7)
-    wire->append(u64.to_little_endian(bytes))
-    wire->push(1)
-    wire->append([9]u8.filled(0))
-    wire->append(u64.to_little_endian(bytes))
-    wire->append(u64.to_little_endian(1))
-    wire->append([52]u8.filled(0))
-    let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
-    let size: usize = wire.len()
-    let table: c_table::Table = try c_table::decode(".", target, own wire, size)
+test "alignment visits an optional payload before its field without keeping scratch steps" {
     var c: Engine = trial_engine()
-    c.src = diag::Source.init("big.kova", "let b = c::struct_big.zero()")
-    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
-    c.input.c = ForeignHeader.of(1, "sample", "sample/c.h", "c.h", null, own table)
-    c.input.types.spot = Spot{ src: c.input.source_ref, at: 0 }
-    c.ctx.spot = 8
-    let t: checked::Type = try c->engine_record_type(1, "struct big")
-    c.ctx.spot = 4
-    testing::expect(try c->engine_record_type(1, "struct big") == t)
-    testing::expect(c.input.types.spot != null && c.input.types.spot.at == 0)
-    c.input.request_types = true
-    c->push_local(
-        EngineLocal{
-            local: checked::LocalId.of(0),
-            name: null,
-            type: t,
-            start: 4,
-            line: 1,
-            writable_in: 0,
+    let record: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Flags",
+            src: SourceRef.File{ index: 0 },
+            fields: List<Field>.from([Field{ name: "ok", start: 0, type: checked::BOOL, .. }]),
             ..
         },
     )
-    let value: ast::ExprRef = c.file.arena->add_expr(
-        ast::Expr{ start: 8, end: u32(c.src.text.len()), kind: ast::ExprKind.Null },
+    let base: checked::ExprId = c->engine_new(record.optional(), checked::ExprKind.Null)
+    let object: checked::ExprId = c->engine_new(record, checked::ExprKind.Payload{ operand: base })
+    let field: checked::ExprId = c->engine_new(
+        checked::BOOL,
+        checked::ExprKind.Field{ object: object, index: 0, arm: null },
     )
-    let local = ast::Local{
-        start: 0,
-        mutable: false,
-        name: ast::Name.span(4, 5),
-        type_name: null,
-        value: value,
-        ..
-    }
-    try c->engine_record(local)
-    c.input.types.report_c_sizes(c.src, c.input.source_ref, mut c.diags)
-    testing::expect(c.diags.items.len() == 1)
-    let d: diag::Diagnostic = c.diags.items[0]
-    testing::expect(d.name == "type-too-big" && d.col == 9)
-    testing::expect(d.fix == "hold the pointer C hands over, `?Ptr<c::struct_big>`")
+    let before: checked::BodyMark = c.out.extent()
+    testing::expect(try c->engine_off_align_of(field) == null)
+    testing::expect(c.out.extent() == before)
+    let place: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Null },
+    )
+    testing::expect(!try c->engine_borrowed_bool(place, field))
 }
 
 test "extern records by value reuse the checked call slot from the declaring header" {

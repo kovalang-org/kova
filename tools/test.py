@@ -342,6 +342,7 @@ LINTS = {
     'core-lint': Lint('tools/core_lint.py'),  # checked expression tags, MIR stores' readers
     'table-reads': Lint('tools/table_reads.py'),  # shared declarations through accessors
     'host-lint': Lint('tools/host_lint.py'),  # host code only under src/host/
+    'body-state': Lint('tools/body_state.py'),  # no body starts with what the one before it left
     'runtime-layout': Lint('tools/runtime_layout.py'),  # the runtime's OS and processor code where they belong
     'std-c-names': Lint('tools/std_c_names.py', ('--check',)),  # each std module's names header is current
     'heap-names': Lint('tools/heap_names.py', ('--check',)),  # the macOS runtime heap's names header is current

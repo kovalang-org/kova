@@ -1,0 +1,1021 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+test "forward yield resumes before a bare iterator return" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "yield true\nreturn")
+    c.input.result = checked::BOOL
+    let value: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 6, end: 10, kind: ast::ExprKind.Bool{ value: true } },
+    )
+    var s = Forward{ out: checked::Bodies.new(), iterator_: true, .. }
+    s->yield_item(mut c.input, c.src, c.file.arena, ast::Yield{ start: 0, value: value })
+    testing::expect(!s.terminal && s.reason == 0 && s.rows.len() == 1)
+    let row: checked::Stmt = s.rows[0]
+    match row {
+        checked::Stmt.Yield => testing::expect(s.out.expr(row.value).type == checked::BOOL)
+        _ => testing::expect(false)
+    }
+    s->iterator_return(mut c.input, c.src, c.file.arena, ast::Return{ start: 11, value: null, .. })
+    testing::expect(s.terminal && s.reason == 0 && s.rows.len() == 2)
+}
+
+test "forward debug literal carries its source prefix and trailing newline" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "\ndebug_print(\"hi\")")
+    let value: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{
+            start: 13,
+            end: 17,
+            kind: ast::ExprKind.String{ bytes: diag::Spelling.span(14, 16) },
+        },
+    )
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->debug_print_line(
+        mut c.input,
+        c.src,
+        c.file.arena,
+        ast::DebugPrint{ start: 1, value: value, end: 18 },
+    )
+    let row: checked::Stmt = s.rows[0]
+    match row {
+        checked::Stmt.DebugPrint => {
+            let k: checked::ExprKind = s.out.expr(row.line).kind
+            match k {
+                checked::ExprKind.Interp => {
+                    let p: checked::Piece = s.out.piece_run(k.pieces)[0]
+                    match p {
+                        checked::Piece.Bytes => {
+                            testing::expect(String.over(s.out.text(p.text)) == "body.kova:2: hi\n")
+                        }
+                        _ => testing::expect(false)
+                    }
+                }
+                _ => testing::expect(false)
+            }
+        }
+        _ => testing::expect(false)
+    }
+}
+
+test "forward iterator capture records only earlier slots and joins repeated uses" {
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.iteration.uses->push(checked::Uses{ .. })
+    s.locals->push(ForwardLocal{ index: 0, start: 0, id: 1, type: checked::BOOL, .. })
+    s.locals->push(ForwardLocal{ index: 1, start: 1, id: 2, type: checked::STRING, .. })
+    s->pass_use(1, false, true, false)
+    s->pass_use(1, true, false, false)
+    s->pass_use(2, true, false, false)
+    testing::expect(s.reason == 0 && s.iteration.uses.len() == 1)
+    let uses: checked::Uses = s.iteration.uses[0]
+    testing::expect(uses.read && uses.write && !uses.borrow && !uses.move)
+}
+
+test "an iterator borrows its receiver without a result expression" {
+    iterator_receiver(false, checked::Mode.ReadPlace)
+    iterator_receiver(true, checked::Mode.WritePlace)
+}
+
+fn iterator_receiver(writable: bool, mode: checked::Mode) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "s.parts()")
+    var f: Callee = call_reader(checked::STRING)
+    f.iterator_ = true
+    f.view = 0
+    if writable {
+        f.place = checked::ResultPlace.Whole
+        f.types.params[0].writable = true
+    }
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s.events->reset(true)
+    let site: u32 = s.events->reserve()
+    let input: u32 = s.events->reserve()
+    s->emit(checked::STRING, checked::ExprKind.Local{ local: 0 })
+    s->call_item()
+    s.events->finish(input)
+    s.events.uses[usize(input - 1)].expr = s.value
+    s.events.uses[usize(input - 1)].value = checked::ValueRow{
+        source: checked::STRING,
+        mode: mode,
+        backing: checked::Backing.Place,
+        ..
+    }
+    s->call_result(c.src, 0, f.slot, 0, checked::Run<checked::Type>{ .. }, checked::STRING)
+    let call: ?checked::ExprId = s.value
+    s->call_fact(c.input, site, f, call, true)
+    testing::expect(s.pending == 0 && s.events.arguments.len() == 1)
+    let arg: ForwardArgument = s.events.arguments[0]
+    testing::expect(arg.mode == mode && !arg.lends)
+}
+
+test "forward worker publication records the result before its destination" {
+    var f = ForwardEvents{ .. }
+    f->reset(true)
+    let result = checked::ExprId.of(3)
+    let row = checked::Assign{
+        local: 2,
+        type: checked::BOOL,
+        op: null,
+        value: result,
+        loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
+        ..
+    }
+    let local = checked::Local{ name: checked::EMPTY_TEXT, type: checked::BOOL, once: true, .. }
+    let site: u32 = f->reserve()
+    let input: u32 = f->reserve()
+    f.uses[usize(input - 1)].expr = result
+    f.uses[usize(input - 1)].value.source = row.type
+    f->finish(input)
+    f->finish(site)
+    testing::expect(f->assignment(site, row, false, local, []))
+    testing::expect(f.uses.len() == 3 && f.uses[0].end == 4)
+    testing::expect(f.uses[1].expr == result && f.uses[1].value.source == checked::BOOL)
+    let edge: ForwardEdge = f.uses[0].edge
+    match edge {
+        ForwardEdge.Store => testing::expect(edge.target == 3 && edge.input == 2)
+        _ => testing::expect(false)
+    }
+}
+
+test "a temporary iterator argument survives the backedge until call return" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::STRING)
+    c.input.result = checked::BOOL
+    var stream: Callee = call_reader(checked::STRING)
+    stream.types.ret = checked::BOOL
+    stream.iterator_ = true
+    c.input.callees->put("stream", own stream)
+    let text = "fn main(x: String) bool { for item in stream(x.clone()) { if item { break } }\nreturn false }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(t.temporary_homes.count == 1)
+    testing::expect(t.storage.count == 3 && rows.storage_rows(t)[2].extent == checked::Extent.Call)
+    var returned = false
+    for point in rows.point_rows(t) {
+        if point.point.role == checked::PointRole.CallReturn {
+            testing::expect(point.head != null && point.stop == null)
+            returned = true
+        } else if point.point.role == checked::PointRole.LoopBackedge {
+            testing::expect(point.stop != null)
+        }
+    }
+    testing::expect(returned)
+}
+
+test "forward failed group takes the error before closing and never publishes" {
+    var out = checked::Bodies.new()
+    let rows: mut checked::FactRows = mut out->fact_rows()
+    var packet = ForwardPacket{ mark: rows.mark(), .. }
+    packet->open_workers(mut rows, 1)
+    let opened: ?checked::TailId = packet.tail
+    packet->join_workers(mut rows, checked::OccId{ index: 2 }, 1, opened, true)
+    let sig = checked::Signature{
+        formals: checked::Range{ .. },
+        result: checked::ValueType{ source: checked::VOID, .. },
+        ..
+    }
+    let t: checked::Template = rows.since(packet.mark, 2, sig)
+    let points: []checked::Cleanup = rows.point_rows(t)
+    let actions: []checked::Action = rows.action_rows(t)
+    testing::expect(points.len() == 2 && points[0].point.role == checked::PointRole.GroupSuccess)
+    testing::expect(points[1].point.role == checked::PointRole.GroupFailure)
+    testing::expect(points[1].head == packet.tail && points[1].stop == packet.tail)
+    testing::expect(points[1].after.start == points[0].after.start)
+    testing::expect(actions[usize(points[1].after.start)].kind == checked::ActionKind.Close)
+    let start = usize(points[1].actions.start)
+    testing::expect(actions[start].kind == checked::ActionKind.Wait)
+    testing::expect(actions[start + 1].kind == checked::ActionKind.TakeError)
+}
+
+test "forward list publication outlives the range but not the taskgroup" {
+    var s = Forward{ out: checked::Bodies.new(), group: 4, .. }
+    s.loans->push(ForwardLoan{ depth: 0, path: 2, write: false, .. })
+    s.loans->push(ForwardLoan{ depth: 0, path: 4, write: false, .. })
+    s.loans->push(ForwardLoan{ depth: 0, path: 6, write: true, until_group: 4, .. })
+    s->close_scope_loans(1)
+    testing::expect(s.loans.len() == 2 && s.loans[1].path == 6)
+    s.group = null
+    s->close_scope_loans(0)
+    testing::expect(s.loans.len() == 0)
+}
+
+test "an unnamed owned item drops at install without extending the pass tail" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::BOOL)
+    c.input.result = checked::BOOL
+    var stream: Callee = call_reader(checked::BOOL)
+    stream.types.ret = checked::STRING
+    stream.iterator_ = true
+    c.input.callees->put("stream", own stream)
+    let text = "fn main(x: bool) bool { for _ in stream(x) { break }\nreturn false }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(t.temporary_homes.count == 1)
+    var installed = false
+    for point in rows.point_rows(t) {
+        if point.point.role == checked::PointRole.Install {
+            testing::expect(point.head == point.stop && point.actions.len == 1)
+            let action: checked::Action = rows.action_rows(t)[usize(point.actions.start)]
+            testing::expect(action.kind == checked::ActionKind.Drop)
+            installed = true
+        }
+    }
+    testing::expect(installed)
+}
+
+test "only a projected receiver identifies a local sender" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let direct: ast::ExprRef = try c->parse_name_call("rx.receive(io)", io)
+    testing::expect(standalone_receiver(c.file.arena, direct))
+    let field: ast::ExprRef = try c->parse_name_call("ch.receiver.receive(io)", io)
+    testing::expect(!standalone_receiver(c.file.arena, field))
+}
+
+test "a receive needs sender release on every incoming edge" {
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let held = ForwardState{ sender: ForwardSender.Held, .. }
+    let released = ForwardState{ sender: ForwardSender.Released, .. }
+    let fork = ForwardFork{ start: 0, saved: 0, outer: 0, .. }
+    testing::expect(s->combine(1, held, released, fork).sender == ForwardSender.Unknown)
+    testing::expect(s->combine(1, released, held, fork).sender == ForwardSender.Unknown)
+    testing::expect(s->combine(1, released, released, fork).sender == ForwardSender.Released)
+
+    let src = diag::Source.init("body.kova", "")
+    let a = ast::Arena.new()
+    s.locals->push(
+        ForwardLocal{ index: 0, start: 0, state: released, id: 1, type: checked::STRING, .. },
+    )
+    s.path = s->child_path(2)
+    testing::expect(s.receivable(src, a, checked::STRING, []))
+    // An end moved into a record is no longer the original holder,
+    // unless another channel pair could have taken it back.
+    s.locals[0].state.sender = ForwardSender.Moved
+    testing::expect(s.receivable(src, a, checked::STRING, []))
+    s.paired_ends = true
+    testing::expect(!s.receivable(src, a, checked::STRING, []))
+    s.locals[0].state = released
+    // A pull inside the body is still a drain, not a single receive.
+    s.edges->push(ForwardLoop{ exits: fork, limit: 1, scopes: 1, guards: 0, .. })
+    testing::expect(!s.receivable(src, a, checked::STRING, []))
+}
+
+test "retire sender clones only on proven release or untouched scope drop" {
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let value: checked::ExprId = s->put_expr(
+        checked::Expr{ type: checked::STRING, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let held = ForwardState{ sender: ForwardSender.Held, .. }
+    s.locals->push(
+        ForwardLocal{ index: 1, start: 0, state: held, id: 1, type: checked::STRING, .. },
+    )
+    let copy = ForwardClone{ value: value, slot: 1, local: 1, .. }
+    s.sender_clones->push(copy)
+    s->retire_clones(1)
+    testing::expect(s.sender_clones.len() == 1)
+    s->retire_clones(0)
+    testing::expect(s.sender_clones.len() == 0)
+    s.sender_clones->push(copy)
+    s.locals[0].taken = true
+    s->retire_clones(0)
+    testing::expect(s.sender_clones.len() == 1)
+    s.locals[0].state.sender = ForwardSender.Released
+    s->retire_clones(0)
+    testing::expect(s.sender_clones.len() == 0)
+}
+
+test "a worker sees previous pass accesses even across a view or nested loop" {
+    var s = Forward{ out: checked::Bodies.new(), loop_number: 4, group: 3, group_scope: 1, .. }
+    s.locals->push(ForwardLocal{ index: 0, start: 0, id: 1, type: checked::STRING, .. })
+    s.locals->push(
+        ForwardLocal{
+            index: 1,
+            start: 1,
+            state: ForwardState{ loan: 2, .. },
+            id: 2,
+            type: checked::STRING,
+            ..
+        },
+    )
+    let loop = ForwardLoop{
+        number: 3,
+        exits: ForwardFork{ start: 0, saved: 0, outer: 0, .. },
+        limit: 2,
+        scopes: 1,
+        guards: 0,
+        ..
+    }
+    testing::expect(s.unused_on_pass(1, loop))
+    s->read_path(4, false, true)
+    testing::expect(s.reason == 0 && !s.unused_on_pass(1, loop))
+    s->invalidate(4, 0)
+    testing::expect(s.reason == 0 && !s.unused_on_pass(2, loop))
+}
+
+test "a list worker owns a record until invocation and a backing until completion" {
+    var out = checked::Bodies.new()
+    let rows: mut checked::FactRows = mut out->fact_rows()
+    let mark: checked::FactMark = rows.mark()
+    let run = ForwardRun{ input: 3, call: 2, home: 0, items: checked::ItemsIntent.List, worker: 2 }
+    let layout = ForwardLayout{ prefix: 0, .. }
+    run.storage(mut rows, mark, layout, checked::SyntheticRole.PendingOwner)
+    run.storage(mut rows, mark, layout, checked::SyntheticRole.TaskArgument)
+    run.storage(mut rows, mark, layout, checked::SyntheticRole.ItemBacking)
+    run.worker_list(mut rows, mark, layout, checked::OccId{ index: 1 })
+    let sig = checked::Signature{
+        formals: checked::Range{ .. },
+        result: checked::ValueType{ source: checked::VOID, .. },
+        ..
+    }
+    let t: checked::Template = rows.since(mark, 0, sig)
+    let points: []checked::Cleanup = rows.point_rows(t)
+    let actions: []checked::Action = rows.action_rows(t)
+    let storage: []checked::Storage = rows.storage_rows(t)
+    testing::expect(points.len() == 4 && storage.len() == 3 && actions.len() == 4)
+    testing::expect(storage[1].begin == points[0].point && storage[2].begin == points[2].point)
+    testing::expect(
+        points[1].point.ordinal == 2 && points[1].point.role == checked::PointRole.TaskUnstarted,
+    )
+    testing::expect(
+        actions[1].kind == checked::ActionKind.Drop
+        && actions[2].kind == checked::ActionKind.Transfer,
+    )
+    testing::expect(actions[3].kind == checked::ActionKind.ReleaseStorage)
+    let items: checked::ItemAdaptation = run.adapt(layout)
+    match items {
+        checked::ItemAdaptation.List => {
+            testing::expect(
+                items.items.record == storage[1].place && items.items.backing == storage[2].place,
+            )
+        }
+        _ => testing::expect(false)
+    }
+}
+
+test "a worker saves the entire reduction index before the join" {
+    var f = ForwardEvents{ .. }
+    let slot = checked::ExprId.of(1)
+    let result = checked::ExprId.of(2)
+    let read = checked::ExprId.of(3)
+    let edge = ForwardEdge.Store{ local: 0, take: false, target: 4, input: 8 }
+    // Spawn, call, store, destination, (i % 3), i, 3, result.
+    f.uses->push(ForwardUse{ parent: 0, end: 9, .. })
+    f.uses->push(ForwardUse{ parent: 1, end: 3, .. })
+    f.uses->push(ForwardUse{ edge: edge, parent: 1, end: 9, .. })
+    f.uses->push(ForwardUse{ parent: 3, end: 8, .. })
+    f.uses->push(ForwardUse{ parent: 4, end: 8, expr: slot, .. })
+    f.uses->push(ForwardUse{ parent: 5, end: 7, .. })
+    f.uses->push(ForwardUse{ parent: 5, end: 8, .. })
+    f.uses->push(ForwardUse{ parent: 3, end: 9, expr: result, .. })
+    let ix = checked::Index{
+        index: read,
+        of: checked::IndexOf.Array,
+        loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
+    }
+    f.projections->push(
+        ForwardProjection{
+            site: 4,
+            step: checked::Step.Item{ index: checked::OccId{ index: 5 } },
+            ..
+        },
+    )
+    testing::expect(f->saved_indices(1, [slot], [checked::PathStep.Item{ at: ix }]))
+    testing::expect(f.uses[4].expr == read && f.uses[4].end == 6)
+    testing::expect(f.uses[5].expr == result && f.uses[2].end == 7)
+    testing::expect(f.uses[6].expr == slot && f.uses[6].parent == 1 && f.uses[6].end == 10)
+    testing::expect(f.uses[7].parent == 7 && f.uses[8].parent == 7)
+}
+
+test "a worker receives only outer formals and only declared function values" {
+    var s = Forward{ out: checked::Bodies.new(), spawn_depth: 1, depth: 2, .. }
+    s->emit(checked::BOOL, checked::ExprKind.Local{ local: 0 })
+    let f: Callee = call_reader(checked::BOOL)
+    s->declared_item(checked::BOOL, f.types.params[0])
+    testing::expect(s.worker_inputs.len() == 0)
+    s.depth = 1
+    s.path = 2
+    s->declared_item(checked::STRING, f.types.params[0])
+    testing::expect(s.worker_inputs.len() == 1)
+    let input: WorkerInput = s.worker_inputs[0]
+    testing::expect(input.path == 2 && input.formal == checked::STRING)
+    s.locals->push(
+        ForwardLocal{ index: 0, start: 0, callback: true, id: 1, type: checked::BOOL, .. },
+    )
+    testing::expect(!s.worker_function(s.call_items[1], input.path))
+    s.locals[0].owned = true
+    testing::expect(s.worker_function(s.call_items[1], input.path))
+}
+
+test "forward iterator snapshots a borrow-only group handle" {
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let c: Engine = trial_engine()
+    s->add_local(checked::Local{ name: checked::EMPTY_TEXT, type: checked::VOID, group: true, .. })
+    s.events->reset(true)
+    testing::expect(s.events->reserve() == 1)
+    s.iteration.uses->push(checked::Uses{ borrow: true, .. })
+    s.iteration.wrote->push(false)
+    let header = checked::Iterate{
+        occurrence: 0,
+        call: checked::Call{ func: 0, args: checked::Run<checked::ExprId>{ .. }, .. },
+        item: null,
+        index: null,
+        first: 1,
+        captures: checked::Run<checked::IterCapture>{ .. },
+        body: checked::Run<checked::Stmt>{ .. },
+        item_loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
+        ..
+    }
+    let block = checked::Block{ stmts: header.body, .. }
+    s->finish_iteration(c.input, header, block, ForwardOutline{ .. })
+    testing::expect(s.events.passes.len() == 1)
+    let capture: checked::Capture = s.events.passes[0]
+    testing::expect(capture.uses.borrow && !capture.uses.read)
+    testing::expect(capture.action == checked::CaptureAction.Snapshot)
+    testing::expect(capture.type.mode == checked::Mode.GroupHandle)
+}
+
+test "a worker taking a fresh sender does not release a sibling clone" {
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let channel: checked::ExprId = s->put_expr(
+        checked::Expr{ type: checked::STRING, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    s.channel = channel
+    let clone = checked::ExprKind.Clone{
+        operand: channel,
+        loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
+    }
+    let first: checked::ExprId = s->put_expr(
+        checked::Expr{ type: checked::STRING, kind: clone, .. },
+    )
+    let next: checked::ExprId = s->put_expr(checked::Expr{ type: checked::STRING, kind: clone, .. })
+    s.sender_clones->push(ForwardClone{ value: first, .. })
+    s.sender_clones->push(ForwardClone{ value: next, slot: 2, local: 1, .. })
+    s->release_sender(first)
+    testing::expect(s.sender_clones.len() == 1 && s.sender_clones[0].value == next)
+    testing::expect(s.sender_clones[0].slot == 2)
+}
+
+test "a live taskgroup blocks suspension before the yielded value is fitted" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "taskgroup (io) {\n    yield true\n}")
+    c.input.result = checked::STRING
+    let value: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 27, end: 31, kind: ast::ExprKind.Bool{ value: true } },
+    )
+    var s = Forward{ out: checked::Bodies.new(), iterator_: true, .. }
+    s->block_yield("taskgroup", 0)
+    s->yield_item(mut c.input, c.src, c.file.arena, ast::Yield{ start: 21, value: value })
+    testing::expect(s.rows.len() == 0 && s.reports.items.len() == 1)
+    testing::expect(s.reports.items[0].name == "yield-place")
+}
+
+// With `field`, the list is a field: that step has no use of its own.
+fn indexed_push(field: bool) {
+    var f = ForwardEvents{ .. }
+    let slot = checked::ExprId.of(1)
+    let result = checked::ExprId.of(2)
+    let read = checked::ExprId.of(3)
+    // Spawn, worker, statement, push, receiver, index, result.
+    f.uses->push(ForwardUse{ parent: 0, end: 8, .. })
+    f.uses->push(ForwardUse{ parent: 1, end: 3, .. })
+    f.uses->push(ForwardUse{ parent: 1, end: 8, .. })
+    let call = ForwardEdge.Call{ first: 0, count: 2 }
+    f.uses->push(ForwardUse{ edge: call, parent: 3, end: 8, .. })
+    f.uses->push(ForwardUse{ parent: 4, end: 7, .. })
+    f.uses->push(ForwardUse{ parent: 5, end: 7, expr: slot, .. })
+    f.uses->push(ForwardUse{ parent: 4, end: 8, expr: result, .. })
+    for input in [u32(5), u32(7)] {
+        f.arguments->push(
+            ForwardArgument{
+                input: input,
+                mode: checked::Mode.Value,
+                materialize: false,
+                pending: false,
+                copied_at_turn: false,
+                lends: false,
+                ..
+            },
+        )
+    }
+    let ix = checked::Index{
+        index: read,
+        of: checked::IndexOf.Array,
+        loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
+    }
+    f.projections->push(
+        ForwardProjection{
+            site: 5,
+            step: checked::Step.Item{ index: checked::OccId{ index: 6 } },
+            ..
+        },
+    )
+    var steps = List<checked::PathStep>.new()
+    if field {
+        steps->push(checked::PathStep.Field{ field: 0 })
+    }
+    steps->push(checked::PathStep.Item{ at: ix })
+    testing::expect(f->saved_indices(1, [slot], steps))
+    testing::expect(f.uses[5].expr == read && f.uses[6].expr == result)
+    testing::expect(f.uses[7].expr == slot && f.uses[7].parent == 1)
+    testing::expect(f.uses[3].end == 8 && f.uses[0].end == 9)
+}
+
+test "an indexed push keeps the result after the receiver and the index at spawn" {
+    indexed_push(false)
+    indexed_push(true)
+}
+
+test "a worker can retain a repeated view only through a stable backing" {
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.locals->push(
+        ForwardLocal{ index: 0, start: 0, owned: true, id: 1, type: checked::STRING, .. },
+    )
+    testing::expect(s.worker_stable(1, false))
+    s.locals[0].writable = true
+    testing::expect(!s.worker_stable(1, false))
+    s.locals[0].writable = false
+    s.locals[0].state.loan = 2
+    testing::expect(!s.worker_stable(1, false))
+    s.locals[0].state.loan = 0
+    s.locals[0].state.sources = 1
+    testing::expect(!s.worker_stable(1, false))
+}
+
+test "a worker retains its private owner through invocation and drops it on completion" {
+    var out = checked::Bodies.new()
+    let rows: mut checked::FactRows = mut out->fact_rows()
+    let mark: checked::FactMark = rows.mark()
+    var packet = ForwardPacket{ mark: mark, .. }
+    let args: [_]ForwardArgument = [
+        ForwardArgument{
+            input: 3,
+            mode: checked::Mode.ReadView,
+            materialize: true,
+            pending: true,
+            copied_at_turn: false,
+            retained: true,
+            backing: true,
+            lends: false,
+            ..
+        },
+        ForwardArgument{
+            input: 5,
+            mode: checked::Mode.Value,
+            materialize: false,
+            pending: true,
+            copied_at_turn: false,
+            lends: false,
+            ..
+        },
+    ]
+    packet->worker_points(
+        mut rows,
+        checked::OccId{ index: 1 },
+        ForwardLayout{ prefix: 0, .. },
+        args,
+    )
+    let sig = checked::Signature{
+        formals: checked::Range{ .. },
+        result: checked::ValueType{ source: checked::VOID, .. },
+        ..
+    }
+    let t: checked::Template = rows.since(mark, 0, sig)
+    let points: []checked::Cleanup = rows.point_rows(t)
+    let actions: []checked::Action = rows.action_rows(t)
+    testing::expect(points.len() == 3 && actions.len() == 4)
+    let backing = checked::Target.Temporary{ site: checked::OccId{ index: 4 } }
+    testing::expect(actions[3].target == backing)
+    testing::expect(
+        points[0].actions.len == 2 && points[1].actions.len == 1 && points[2].actions.len == 1,
+    )
+    testing::expect(
+        actions[2].kind == checked::ActionKind.Transfer
+        && actions[3].kind == checked::ActionKind.Drop,
+    )
+    testing::expect(
+        actions[0].target == actions[2].target && actions[1].target == actions[3].target,
+    )
+}
+
+test "a saved try index can fail before pending worker operands are retired" {
+    var f = ForwardEvents{ .. }
+    let slot = checked::ExprId.of(1)
+    let read = checked::ExprId.of(2)
+    let edge = ForwardEdge.Store{ local: 0, take: false, target: 5, input: 4 }
+    // Spawn, worker call, store, result, destination, try, index call.
+    f.uses->push(ForwardUse{ parent: 0, end: 8, .. })
+    f.uses->push(ForwardUse{ parent: 1, end: 3, .. })
+    f.uses->push(ForwardUse{ edge: edge, parent: 1, end: 8, .. })
+    f.uses->push(ForwardUse{ parent: 3, end: 5, .. })
+    f.uses->push(ForwardUse{ parent: 3, end: 8, .. })
+    f.uses->push(ForwardUse{ parent: 5, end: 8, expr: slot, .. })
+    f.uses->push(ForwardUse{ parent: 6, end: 8, .. })
+    f.cleanup->push(ForwardDebt{ site: 2, role: checked::PointRole.CallInvoke, retire: 2, .. })
+    f.cleanup->push(ForwardDebt{ site: 6, role: checked::PointRole.FailedTry, .. })
+    let ix = checked::Index{
+        index: read,
+        of: checked::IndexOf.Array,
+        loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
+    }
+    f.projections->push(
+        ForwardProjection{
+            site: 5,
+            step: checked::Step.Item{ index: checked::OccId{ index: 6 } },
+            ..
+        },
+    )
+    testing::expect(f->saved_indices(1, [slot], [checked::PathStep.Item{ at: ix }]))
+    testing::expect(f.uses[6].expr == slot && f.uses[6].parent == 1)
+    testing::expect(f.cleanup[0].site == 7 && f.cleanup[0].role == checked::PointRole.FailedTry)
+    testing::expect(f.cleanup[1].site == 2 && f.cleanup[1].retire == 2)
+}
+
+test "a saved index fails after the points of its assignment, with no result left to drop" {
+    var f = ForwardEvents{ .. }
+    let edge = ForwardEdge.Store{ local: 0, take: true, target: 5, input: 4 }
+    // Spawn, worker call, store, result, destination, index.
+    for row in [_][2]u32([[0, 7], [1, 3], [1, 7], [3, 5], [3, 7], [5, 7]]) {
+        f.uses->push(ForwardUse{ parent: row[0], end: row[1], .. })
+    }
+    let slot = checked::ExprId.of(1)
+    f.uses[2].edge = edge
+    f.uses[5].expr = slot
+    f.cleanup->push(ForwardDebt{ site: 4, role: checked::PointRole.Acquisition, owner: true, .. })
+    f.cleanup->push(ForwardDebt{ site: 3, role: checked::PointRole.BeforeReplace, .. })
+    f.cleanup->push(ForwardDebt{ site: 6, role: checked::PointRole.FailedTry, .. })
+    f.projections->push(
+        ForwardProjection{
+            site: 5,
+            step: checked::Step.Item{ index: checked::OccId{ index: 6 } },
+            ..
+        },
+    )
+    let ix = checked::Index{
+        index: checked::ExprId.of(2),
+        of: checked::IndexOf.Array,
+        loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
+    }
+    testing::expect(f->saved_indices(1, [slot], [checked::PathStep.Item{ at: ix }]))
+    testing::expect(f.cleanup[2].role == checked::PointRole.FailedTry && f.cleanup[2].site == 7)
+    testing::expect(f.cleanup[1].role == checked::PointRole.BeforeReplace)
+}
+
+test "saved indices of a longer place keep their rows and their places" {
+    // `boxes[i % 2].items[n].count += spawn …`: spawn, call, store,
+    // destination, `%` and its two operands, the second index, result.
+    var f = ForwardEvents{ .. }
+    let first = checked::ExprId.of(1)
+    let second = checked::ExprId.of(2)
+    let edge = ForwardEdge.Store{ local: 0, take: false, target: 4, input: 9 }
+    let rows: [_][2]u32 = [
+        [0, 10],
+        [1, 3],
+        [1, 10],
+        [3, 9],
+        [4, 8],
+        [5, 7],
+        [5, 8],
+        [4, 9],
+        [3, 10],
+    ]
+    for row in rows {
+        f.uses->push(ForwardUse{ parent: row[0], end: row[1], .. })
+    }
+    f.uses[2].edge = edge
+    f.uses[4].expr = first
+    f.uses[7].expr = second
+    f.uses[7].edge = ForwardEdge.Projected
+    // The second index is a field, and each step of the destination a place.
+    let field = checked::Step.Field{ field: 0 }
+    let items: [_]checked::Step = [
+        checked::Step.Item{ index: checked::OccId{ index: 5 } },
+        field,
+        checked::Step.Item{ index: checked::OccId{ index: 8 } },
+        field,
+    ]
+    f.projections->push(ForwardProjection{ site: 8, step: field, .. })
+    for i, step in items {
+        f.projections->push(
+            ForwardProjection{
+                site: 4,
+                step: step,
+                target: checked::PlaceId{ index: u32(i) },
+                previous: i != 0,
+                ..
+            },
+        )
+    }
+    f.uses[3].value.place.index = 4
+    let ix = checked::Index{
+        index: checked::ExprId.of(3),
+        of: checked::IndexOf.Array,
+        loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
+    }
+    let name = checked::PathStep.Field{ field: 0 }
+    let at = checked::PathStep.Item{ at: ix }
+    testing::expect(f->saved_indices(1, [first, second], [at, name, at, name]))
+    // Two slot reads, the result, and then the operands under the `spawn`.
+    testing::expect(f.uses.len() == 11 && f.uses[0].end == 12)
+    testing::expect(f.uses[3].end == 7 && f.uses[4].parent == 4 && f.uses[5].parent == 4)
+    testing::expect(f.uses[6].parent == 3 && f.uses[2].end == 8)
+    testing::expect(f.uses[7].expr == first && f.uses[7].parent == 1 && f.uses[8].parent == 8)
+    testing::expect(f.uses[10].expr == second && f.uses[10].parent == 1)
+    testing::expect(f.uses[3].value.place.index == 3 && f.uses[10].value.place.index == 4)
+    for i, slot in [_]u32([5, 6]) {
+        let step: ?checked::Step = f.projections[i * 2].step
+        match step {
+            checked::Step.Item => testing::expect(step.index.index == slot)
+            null, _ => testing::expect(false)
+        }
+    }
+    testing::expect(f.projections[4].site == 11)
+}
+
+test "a reconstructed channel takes each end from its own original pair" {
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let src = diag::Source.init("body.kova", "")
+    let a = ast::Arena.new()
+    for i in 0..<3 {
+        s.locals->push(
+            ForwardLocal{ index: u32(i), start: 0, id: u32(i), type: checked::STRING, .. },
+        )
+    }
+    s.locals[0].state.sender = ForwardSender.Moved
+    s.locals[1].state.sender = ForwardSender.Released
+    s.channel_pairs->push(
+        ForwardPair{ value: checked::ExprId.of(0), local: 2, sender: 1, receiver: 2 },
+    )
+    s.path = s->child_path(6)
+    testing::expect(s.clone_channel() == 0)
+    testing::expect(s.receivable(src, a, checked::STRING, []))
+    s.locals[1].state.sender = ForwardSender.Held
+    testing::expect(!s.receivable(src, a, checked::STRING, []))
+    s.locals[2].index = 3
+    testing::expect(s.clone_channel() == null)
+}
+
+test "a clone in a drain list must be cleared on each back edge" {
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let value: checked::ExprId = s->put_expr(
+        checked::Expr{ type: checked::STRING, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let held = ForwardState{ sender: ForwardSender.Stored, .. }
+    s.locals->push(
+        ForwardLocal{ index: 1, start: 0, state: held, id: 1, type: checked::STRING, .. },
+    )
+    // The channel's own sender, given away.
+    s.locals->push(ForwardLocal{ index: 0, start: 0, id: 2, type: checked::STRING, .. })
+    s.locals[1].state.live = false
+    s.sender_clones->push(ForwardClone{ source: 0, value: value, slot: 1, local: 1, .. })
+    let fork = ForwardFork{ start: 0, saved: 0, outer: 0, .. }
+    let holder = ForwardDrainHolder{
+        e: ast::ExprRef{ index: 0 },
+        original: 4,
+        channel: 0,
+        beside: 4,
+        first: 0,
+        ..
+    }
+    s.edges->push(ForwardLoop{ holder: holder, exits: fork, limit: 1, scopes: 1, guards: 0, .. })
+    s.changed_before->push(ForwardPassLocal{ changed: false, .. })
+    s.locals[0].state.sender = ForwardSender.Released
+    s->edge()
+    let cleared: ?ForwardDrainHolder = s.edges[0].holder
+    testing::expect(s.reason == 0 && cleared != null && cleared.drained)
+    testing::expect(s.sender_clones[0].kept == 0)
+    s.locals[0].state = held
+    s->edge()
+    testing::expect(s.sender_clones[0].kept == 1)
+}
+
+test "a conditional sender release follows only the matching guard" {
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let value: checked::ExprId = s->put_expr(
+        checked::Expr{ type: checked::STRING, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let open = ForwardState{ sender: ForwardSender.Held, .. }
+    let shut = ForwardState{ sender: ForwardSender.Released, .. }
+    s.locals->push(ForwardLocal{ index: 2, start: 0, id: 1, type: checked::STRING, .. })
+    s.sender_clones->push(ForwardClone{ value: value, slot: 1, local: 2, .. })
+    let fork = ForwardFork{ start: 0, saved: 0, outer: 0, implicit: true, sender_guard: 1, .. }
+    let joined: ForwardState = s->combine(1, shut, open, fork)
+    s.locals[0].state = joined
+    s->release_guarded(2)
+    testing::expect(!s.clones_released(0))
+    s->release_guarded(1)
+    testing::expect(s.clones_released(0))
+}
+
+test "each nested constant argument keeps its own worker proof" {
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let a = ast::Arena.new()
+    let row: checked::ExprId = s->put_expr(
+        checked::Expr{ type: checked::STRING, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let item: checked::ExprId = s->put_expr(
+        checked::Expr{
+            type: checked::STRING,
+            kind: checked::ExprKind.ListIndex{
+                object: row,
+                at: checked::Index{
+                    index: row,
+                    of: checked::IndexOf.Array,
+                    loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
+                },
+            },
+            ..
+        },
+    )
+    s.worker_constants->push(item)
+    s.worker_constants->push(row)
+    s->worker_loan(a, 1, item, 0, false, false)
+    testing::expect(s.reason == 0 && s.loans.len() == 0)
+    s.worker_constants->clear()
+    s->worker_loan(a, 1, item, 0, false, false)
+    testing::expect(s.reason == 1750)
+}
+
+test "worker commit keeps the caller temporary but hands off the guarded backing" {
+    var out = checked::Bodies.new()
+    let rows: mut checked::FactRows = mut out->fact_rows()
+    var packet = ForwardPacket{ mark: rows.mark(), .. }
+    packet->borrow_owner(mut rows, checked::OccId{ index: 3 }, null, false, false)
+    let caller: ?checked::TailId = packet.tail
+    if caller == null {
+        panic("missing caller home")
+    }
+    let actions: checked::Range = rows.open_tail(packet.mark, caller).actions
+    packet->borrow_owner(mut rows, checked::OccId{ index: 2 }, null, false, true)
+    let debt = ForwardDebt{ site: 1, role: checked::PointRole.CallInvoke, retire: 1, keep: 1, .. }
+    packet->end_inputs(mut rows, checked::OccId{ index: 1 }, debt)
+    let kept: ?checked::TailId = packet.tail
+    if kept == null {
+        panic("missing retained caller")
+    }
+    let tail: checked::Tail = rows.open_tail(packet.mark, kept)
+    testing::expect(tail.parent == null && tail.actions.start == actions.start)
+}
+
+fn (s: mut Forward)->arm_task() {
+    s.tasks += 1
+    s.loans->push(ForwardLoan{ depth: 0, path: 2, write: true, until_group: 3, task: s.tasks, .. })
+}
+
+test "a task is held where the arms join, not in the other arm or after a return" {
+    var s = Forward{ out: checked::Bodies.new(), group: 3, group_scope: 1, .. }
+    s.locals->push(ForwardLocal{ index: 0, start: 0, id: 1, type: checked::STRING, .. })
+    var fork: ForwardFork = s->fork()
+    fork.blocks = true
+    s->arm_task()
+    s->arm(mut fork)
+    testing::expect(s.loans.len() == 0 && s.apart.len() == 1)
+    s->arm(mut fork)
+    s->join(fork)
+    testing::expect(s.loans.len() == 1 && s.apart.len() == 0 && s.loans[0].pass == 0)
+    // A task from before the branch stays when an arm with another returns.
+    fork = s->fork()
+    fork.blocks = true
+    s->arm_task()
+    s.terminal = true
+    s->arm(mut fork)
+    testing::expect(s.loans.len() == 1 && s.loans[0].task == 1)
+    s->arm(mut fork)
+    s->join(fork)
+    testing::expect(s.loans.len() == 1 && s.apart.len() == 0)
+}
+
+test "in a loop the next pass meets the task of any arm" {
+    var s = Forward{ out: checked::Bodies.new(), group: 3, group_scope: 1, .. }
+    s.locals->push(ForwardLocal{ index: 0, start: 0, id: 1, type: checked::STRING, .. })
+    let loop = ForwardLoop{
+        number: 5,
+        exits: ForwardFork{ start: 0, saved: 0, outer: 0, .. },
+        limit: 1,
+        scopes: 1,
+        guards: 0,
+        ..
+    }
+    s.edges->push(loop)
+    var fork: ForwardFork = s->fork()
+    fork.blocks = true
+    s->arm_task()
+    s->arm(mut fork)
+    testing::expect(s.loans.len() == 1 && s.loans[0].pass == 5)
+    s->arm(mut fork)
+    s->join(fork)
+    testing::expect(s.loans.len() == 1 && s.loans[0].pass == 0)
+    // An arm that returns ends its tasks, which only shows after the loop. One
+    // that breaks doesn't.
+    for returns in [true, false] {
+        fork = s->fork()
+        fork.blocks = true
+        s->arm_task()
+        if !returns {
+            s.jumps += 1
+        }
+        s.terminal = true
+        s->arm(mut fork)
+        s->arm(mut fork)
+        s->join(fork)
+    }
+    testing::expect(s.loans.len() == 3 && s.loans[1].pass == 5 && s.loans[2].pass == 5)
+    s.edges->pop()
+    s->leave_loop_tasks(loop, 1, false)
+    testing::expect(s.loans.len() == 2 && s.loans[0].task == 1 && s.loans[1].task == 3)
+    testing::expect(!s.loans[1].left && s.loans[1].pass == 0)
+}
+
+test "the next pass meets a task with what its own pass did before the spawn" {
+    // The path of the change, and when it was made: before the loop, in it, or
+    // in it and already reported. Or the result of a task, written at the end of
+    // the same group (7) or of one inside it (8).
+    for at in [_]u32([1, 5, 6, 7, 8]) {
+        for left in [false, true] {
+            var s = Forward{ out: checked::Bodies.new(), group: 3, group_scope: 1, .. }
+            s.locals->push(ForwardLocal{ index: 0, start: 0, id: 1, type: checked::STRING, .. })
+            let loop = ForwardLoop{
+                number: 5,
+                exits: ForwardFork{ start: 0, saved: 0, outer: 0, .. },
+                limit: 1,
+                scopes: 1,
+                guards: 0,
+                ..
+            }
+            s.edges->push(loop)
+            s.group_writes->push(
+                ForwardGroupWrite{ path: 2, named: 2, statement: 0, loop: at, told: at == 6, .. },
+            )
+            if at > 6 {
+                s.group_writes[0].joined = at - 4
+            }
+            let meets: bool = at == 5 || at == 8
+            testing::expect(s.changed_earlier(2) == meets)
+            s.loans->push(
+                ForwardLoan{ depth: 0, path: 2, write: false, until_group: 3, task: 1, .. },
+            )
+            // Its arm left the loop, so the task isn't there in the next pass.
+            s.loans[0].left = left
+            s.loans[0].pass = 5
+            let c: Engine = trial_engine()
+            s->meet_round(c.input, c.src, c.file.arena)
+            testing::expect((s.reason == 1750) == (meets && !left))
+        }
+    }
+}
+
+test "a member of a union has one path, and a result goes only to what was reserved" {
+    for shared in [true, false] {
+        let c: Engine = trial_engine()
+        var s = Forward{ out: checked::Bodies.new(), group: 3, .. }
+        s->bind(c.input, "number", 0, checked::STRING, true, false, true, 0)
+        let named: u32 = s.names->identify("whole").index
+        let mark: String
+        if shared {
+            mark = "|"
+        } else {
+            mark = ""
+        }
+        let path: u32 = s->steps_path(2, ["${mark}whole"], "whole")
+        // Looked up by its name, it is the same place.
+        testing::expect(s.known_field(2, named) == path && s->project(2, named) == path)
+        testing::expect(s.union_step(s.parent(path)) == shared)
+        // A macro may call it something else.
+        testing::expect(s->steps_path(2, ["${mark}whole"], "renamed") == path)
+        let renamed: u32 = s.names->identify("renamed").index
+        testing::expect(s.known_field(2, renamed) == path)
+        let other: u32 = s->steps_path(2, ["${mark}part"], "part")
+        testing::expect(s.overlap(other, path) == shared)
+        s.publishing = path
+        s->invalidate_place(path, 0, false)
+        testing::expect(s.reason == 0)
+        s->invalidate_place(other, 0, false)
+        testing::expect(s.reason == 1751)
+    }
+}
+
+test "a result for a field of an item reserves that field, and to find another one reads the list" {
+    // Read to find an item, read otherwise, and then what a write meets: the
+    // field beside it, the field itself, its item and the list.
+    let stops: [_]u32 = [0, 52, 0, 52, 52, 52]
+    for i, stop in stops {
+        let c: Engine = trial_engine()
+        var s = Forward{ out: checked::Bodies.new(), group: 3, .. }
+        s->bind(c.input, "items", 0, checked::STRING, true, false, true, 0)
+        let item: u32 = s->project(2, u32.MAX)
+        let count: u32 = s->project(item, s.names->identify("count").index)
+        let beside: u32 = s->project(item, s.names->identify("name").index)
+        s.loans->push(ForwardLoan{ depth: 0, path: count, write: true, publication: true, .. })
+        if i < 2 {
+            s.locating = i == 0
+            s->reserve(2, false, 0)
+        } else {
+            s->invalidate_place([beside, count, item, u32(2)][i - 2], 0, false)
+        }
+        if u32(s.reason) != stop {
+            panic("row ${i}: stop ${s.reason}")
+        }
+    }
+}

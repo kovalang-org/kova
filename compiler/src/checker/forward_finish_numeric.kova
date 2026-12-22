@@ -1,0 +1,858 @@
+//! Numeric literals already carry their value. Record only derived constants,
+//! as each operation finishes, so a consumer never walks its operands again.
+import std::math
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (s: Forward).float_number(id: checked::ExprId) ?f64 {
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Float => return f64.from_bits(k.bits)
+        checked::ExprKind.Binary, checked::ExprKind.Neg, checked::ExprKind.Convert => {
+            return s.floats.get(id.index)
+        }
+        _ => return null
+    }
+}
+
+fn (s: mut Forward)->float_result(t: checked::Type, n: f64) checked::Type {
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        return s->stop(330)
+    }
+    s.floats->put(id.index, n)
+    return t
+}
+
+// A nonfinite parent supersedes its operands. Keep the folded value for
+// that decision, but never publish an unreported child (a finite parent
+// or a runtime operand can hide it). A narrowing failure has no value.
+fn (s: mut Forward)->float_failure(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    t: checked::Type,
+    n: f64,
+) checked::Type {
+    if (
+        (!s.lone_return && !(s.single_read_input() && s.sole_result(a) != null))
+        || s.drops.scopes.len() != 1
+        || s.reason != 0
+        || (s.pending != 0 && s.pending != 330)
+    ) {
+        return s->stop(330)
+    }
+    if s.depth != 1 {
+        if math::is_finite(n) {
+            return s->stop(330)
+        }
+        s->missing(330)
+        return s->float_result(t, n)
+    }
+    let root: ?ast::ExprRef = s.sole_result(a)
+    if root == null || b.result != t {
+        return s->stop(330)
+    }
+    let node: ast::Expr = a.expr(root)
+    let at: u32
+    match node.kind {
+        ast::ExprKind.Binary => at = node.kind.op_start
+        ast::ExprKind.Unary => at = node.kind.op_start
+        ast::ExprKind.Call => {
+            if checked::Type.from_name(node.kind.callee.text(src)) != t {
+                return s->stop(330)
+            }
+            at = node.kind.callee.start
+        }
+        _ => return s->stop(330)
+    }
+    if math::is_finite(n) {
+        s.reports->add(
+            src,
+            at,
+            "constant-range",
+            f32_message(n),
+            "correct the value, or keep it an `f64`",
+        )
+    } else {
+        s->nonfinite_report(src, node, at, t, n)
+    }
+    return s->refuse(1910)
+}
+
+fn (s: mut Forward)->nonfinite_report(
+    src: diag::Source,
+    node: ast::Expr,
+    at: u32,
+    t: checked::Type,
+    n: f64,
+) {
+    let ty: String = SPELLINGS[usize(t.word())]
+    let name: String = float_name(n, ty)
+    let edit = diag::Piece{ start: node.start, end: node.end, text: name.clone(), .. }
+    s.reports->add_edit(
+        src,
+        at,
+        "not-finite",
+        float_message(n, ty),
+        "write `${name}`",
+        List<diag::Piece>.from([own edit]),
+    )
+}
+
+// Conversions are constant only when their source already has a value.
+// Round an integer directly to the target width, not via a wider float.
+fn (s: mut Forward)->float_conversion(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    t: checked::Type,
+    from: checked::Type,
+    operand: checked::ExprId,
+) checked::Type {
+    if from.is_int() {
+        let n: ?Exact = s.integer_operand(operand)
+        if n == null {
+            return t
+        }
+        if n.hi != 0 {
+            // Preserve one rounding, including for a wide integer.
+            let digits: String = n.text()
+            if t == checked::TYPE_F32 {
+                let rounded: ?f32 = f32.parse(digits)
+                if rounded != null {
+                    return s->float_result(t, f64(rounded))
+                }
+            } else {
+                let rounded: ?f64 = f64.parse(digits)
+                if rounded != null {
+                    return s->float_result(t, rounded)
+                }
+            }
+            return s->stop(330)
+        }
+        let magnitude: f64
+        if t == checked::TYPE_F32 {
+            magnitude = f64(f32(n.lo))
+        } else {
+            magnitude = f64(n.lo)
+        }
+        if n.negative {
+            return s->float_result(t, -magnitude)
+        }
+        return s->float_result(t, magnitude)
+    }
+    if s.float_operand(operand, false) {
+        return t
+    }
+    let n: ?f64 = s.float_number(operand)
+    if n == null {
+        return s->stop(330)
+    }
+    if !math::is_finite(n) {
+        if !s.named_float(operand, n) {
+            return s->float_failure(b, src, a, t, n)
+        }
+        return s->float_result(t, n)
+    }
+    if t == checked::TYPE_F32 {
+        let value: ?f32 = f32.checked(n)
+        if value == null {
+            return s->float_failure(b, src, a, t, n)
+        }
+        return s->float_result(t, f64(value))
+    }
+    return s->float_result(t, n)
+}
+
+// Every completed float binary either has a finite result or a
+// proven runtime input. Unknown conversions are not runtime evidence.
+fn (s: mut Forward)->float_binary(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    op: ast::BinOp,
+    lhs: checked::ExprId,
+    rhs: checked::ExprId,
+) checked::Type {
+    let runtime: bool = s.float_operand(lhs, false) || s.float_operand(rhs, false)
+    if !runtime {
+        let x: ?f64 = s.float_number(lhs)
+        let y: ?f64 = s.float_number(rhs)
+        if x == null || y == null {
+            return s->stop(330)
+        }
+        let result: f64 = float_operation(t, op, x, y)
+        if !math::is_finite(result) {
+            if s.depth == 1 && s.let_initializer == e && s.pending == 0 {
+                let node: ast::Expr = a.expr(e)
+                match node.kind {
+                    ast::ExprKind.Binary => {
+                        s->nonfinite_report(src, node, node.kind.op_start, t, result)
+                    }
+                    _ => return s->stop(330)
+                }
+            } else {
+                return s->float_failure(b, src, a, t, result)
+            }
+        }
+        s->float_result(t, result)
+    }
+    // A finite or runtime parent cannot replace its nonfinite operand.
+    // Use the two completed values, never a second fold of either tree.
+    if s.pending == 330 && s.depth == 1 && b.result == t && s.sole_result(a) == e {
+        let k: ast::ExprKind = a.expr(e).kind
+        match k {
+            ast::ExprKind.Binary => {
+                let before: usize = s.reports.items.len()
+                s->nonfinite_child(src, a, k.lhs, lhs, t)
+                s->nonfinite_child(src, a, k.rhs, rhs, t)
+                if s.reports.items.len() > before && s.reason == 0 {
+                    return s->refuse(1910)
+                }
+            }
+            _ => {}
+        }
+    }
+    return t
+}
+
+fn (s: mut Forward)->nonfinite_child(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    id: checked::ExprId,
+    t: checked::Type,
+) {
+    let n: ?f64 = s.float_number(id)
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    let at: u32
+    match k {
+        ast::ExprKind.Binary => at = k.op_start
+        ast::ExprKind.Call => at = k.callee.start
+        ast::ExprKind.Name, ast::ExprKind.Int, ast::ExprKind.Float => return
+        _ => {
+            s->stop(330)
+            return
+        }
+    }
+    // A deeper failure might be hidden by another finite child.
+    if n == null || math::is_finite(n) || s.floats.get(id.index) == null {
+        s->stop(330)
+        return
+    }
+    s->nonfinite_report(src, a.expr(e), at, t, n)
+}
+
+// A folded named operand keeps an enclosing failure out of the
+// literal-only diagnostic, even through intermediate wrapping steps.
+struct ForwardInteger {
+    value: Exact,
+    named: bool = false,
+}
+
+fn (s: Forward).integer_operand(id: checked::ExprId) ?Exact {
+    let n: ?ForwardInteger = s.integer_input(id)
+    if n != null {
+        return n.value
+    }
+    return null
+}
+
+fn (s: Forward).integer_input(id: checked::ExprId) ?ForwardInteger {
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Int => return ForwardInteger{ value: Exact.of_bits(k.value), .. }
+        checked::ExprKind.Binary,
+        checked::ExprKind.Convert,
+        checked::ExprKind.WrapConvert,
+        checked::ExprKind.Neg,
+        checked::ExprKind.BitNot => return s.integers.get(id.index)
+        _ => return null
+    }
+}
+
+fn (s: mut Forward)->integer_result(t: checked::Type, n: ?Exact) checked::Type {
+    let id: ?checked::ExprId = s.value
+    if n != null && id != null {
+        s.integers->put(id.index, ForwardInteger{ value: n, .. })
+    }
+    return t
+}
+
+fn (s: mut Forward)->integer_unary(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    operand: checked::ExprId,
+    invert: bool,
+) checked::Type {
+    let n: ?Exact = s.integer_operand(operand)
+    if n == null {
+        if s.literal_fixes.len() != 0 {
+            let k: ast::ExprKind = a.expr(e).kind
+            match k {
+                ast::ExprKind.Unary => s->extend_step(a, k.operand, e)
+                _ => {}
+            }
+        }
+        return t
+    }
+    if invert {
+        return s->integer_result(t, (-n - Exact.of_u64(1)).wrapped_to(t))
+    }
+    if !(-n).fits(t) {
+        if s.folds_later {
+            return t
+        }
+        s->constant_range(src, a, e, t, n, -n)
+        return t
+    }
+    return s->integer_result(t, -n)
+}
+
+// A place read or call cannot supply a compile-time number. For integer
+// operators the decision has already recorded any exact result at emission.
+fn (s: Forward).runtime_operand(id: checked::ExprId) bool {
+    let row: checked::Expr = s.out.expr(id)
+    match row.kind {
+        checked::ExprKind.Local,
+        checked::ExprKind.Parse,
+        checked::ExprKind.PtrRead,
+        checked::ExprKind.ForeignCall,
+        checked::ExprKind.Field,
+        checked::ExprKind.ListIndex,
+        checked::ExprKind.Try,
+        checked::ExprKind.StrLen,
+        checked::ExprKind.Call => return true
+        checked::ExprKind.Binary, checked::ExprKind.Convert => {
+            if row.type.is_float() {
+                return s.floats.get(id.index) == null
+            }
+            return row.type.is_int() && s.integers.get(id.index) == null
+        }
+        checked::ExprKind.WrapConvert, checked::ExprKind.Neg, checked::ExprKind.BitNot => {
+            return row.type.is_int() && s.integers.get(id.index) == null
+        }
+        _ => return false
+    }
+}
+
+// The first comparison in a short-circuit expression is always evaluated.
+// Its operands can establish a runtime result even when the RHS cannot.
+fn (s: Forward).runtime_test(id: checked::ExprId) bool {
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Binary => {
+            if k.op == ast::BinOp.And || k.op == ast::BinOp.Or {
+                return s.runtime_comparison(k.lhs)
+            }
+        }
+        _ => {}
+    }
+    return s.runtime_comparison(id)
+}
+
+fn (s: Forward).runtime_comparison(id: checked::ExprId) bool {
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Binary => {
+            if k.op.is_comparison() {
+                return s.runtime_operand(k.lhs) || s.runtime_operand(k.rhs)
+            }
+        }
+        _ => {}
+    }
+    return s.runtime_operand(id)
+}
+
+fn (s: mut Forward)->integer_conversion(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    operand: checked::ExprId,
+    wrap: bool,
+) checked::Type {
+    let row: checked::Expr = s.out.expr(operand)
+    if !row.type.is_int() {
+        if row.type.is_float() {
+            let n: ?f64 = s.float_number(operand)
+            if n != null {
+                let bits: ?checked::Int128 = float_to_int(n, t)
+                if bits == null {
+                    if s.folds_later {
+                        return t
+                    }
+                    if wrap {
+                        return s->stop(331)
+                    }
+                    let ty: String = SPELLINGS[usize(t.word())]
+                    let from: String = SPELLINGS[usize(row.type.word())]
+                    s.reports->add(
+                        src,
+                        a.expr(e).start,
+                        "constant-range",
+                        float_int_message(n, t, ty, from),
+                        float_int_fix(n),
+                    )
+                    return t
+                }
+                return s->integer_result(t, Exact.of_bits(bits))
+            }
+        }
+        if s.folds_later && s.float_number(operand) == null {
+            return t
+        }
+        match row.kind {
+            checked::ExprKind.Bool => return s->integer_result(t, Exact.of_u64(u64(row.kind.value)))
+            // A compound float or predicate can still fold to a zero divisor.
+            // A short-circuited RHS is not evidence of a runtime result.
+            checked::ExprKind.Binary => {
+                if (
+                    (row.type.is_float() && s.float_operand(operand, false))
+                    || s.runtime_test(row.kind.lhs)
+                    || (row.kind.op.is_comparison() && s.runtime_operand(row.kind.rhs))
+                ) {
+                    return t
+                }
+                return s->stop(331)
+            }
+            checked::ExprKind.Not => {
+                if s.runtime_test(row.kind.operand) {
+                    return t
+                }
+                return s->stop(331)
+            }
+            checked::ExprKind.Neg, checked::ExprKind.Convert => {
+                if row.type.is_float() && s.float_operand(operand, false) {
+                    return t
+                }
+                return s->stop(331)
+            }
+            _ => return t
+        }
+    }
+    let n: ?Exact = s.integer_operand(operand)
+    if n == null {
+        return t
+    }
+    if wrap {
+        return s->integer_result(t, n.wrapped_to(t))
+    }
+    if !n.fits(t) {
+        if s.folds_later {
+            return t
+        }
+        s->constant_range(src, a, e, t, n, n)
+        return t
+    }
+    return s->integer_result(t, n)
+}
+
+// A checked conversion reports the folded integer. A leading minus on
+// literal syntax instead belongs to literal inference, with a different fix.
+fn (s: mut Forward)->constant_range(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    input: Exact,
+    value: Exact,
+) {
+    let text: String
+    match a.expr(e).kind {
+        ast::ExprKind.Unary => text = "-(${input.text()})"
+        _ => text = "${SPELLINGS[usize(t.word())]}(${input.text()})"
+    }
+    s->range_failure(src, a.expr(e).start, t, text, [input], value, null)
+}
+
+fn (s: mut Forward)->range_failure(
+    src: diag::Source,
+    at: u32,
+    t: checked::Type,
+    text: String,
+    operands: []Exact,
+    value: Exact,
+    wrapping: ?ast::BinOp,
+) {
+    var lo: Exact = value
+    var hi: Exact = value
+    for n in operands {
+        if n < lo {
+            lo = n
+        }
+        if hi < n {
+            hi = n
+        }
+    }
+    let wider: ?checked::Type = wider_type(t, lo, hi)
+    let name: String = SPELLINGS[usize(t.word())]
+    var fix = "correct the value: no integer type holds it and its operands"
+    if wider != null {
+        fix = "correct the value, or use a type that holds it, such as `${SPELLINGS[usize(wider.word())]}`"
+    }
+    if wrapping != null {
+        fix->append("; if wrapping is intended, use `${wrapping.symbol()}`")
+    }
+    s.reports->add(
+        src,
+        at,
+        "constant-range",
+        "`${text}` is ${value.text()}, which doesn't fit in `${name}`, which holds ${Exact.of_bound(t.min()).text()} to ${Exact.of_bound(t.max()).text()}",
+        own fix,
+    )
+}
+
+fn (s: mut Forward)->integer_binary(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ?ast::ExprRef,
+    left: ast::ExprRef,
+    start: u32,
+    t: checked::Type,
+    at: ast::ExprRef,
+    op: ast::BinOp,
+    lhs: ?checked::ExprId,
+    rhs: checked::ExprId,
+) checked::Type {
+    let r: ?ForwardInteger = s.integer_input(rhs)
+    if r == null && s.literal_fixes.len() == 0 {
+        return t
+    }
+    let l: ?ForwardInteger
+    if lhs == null {
+        l = null
+    } else {
+        l = s.integer_input(lhs)
+    }
+    if s.literal_fixes.len() != 0 && e != null && (l == null || r == null) {
+        if r != null && !r.named && !named_step(a, at) {
+            if s->extend_step(a, left, e) {
+                return t
+            }
+        } else if l != null && !l.named && !named_step(a, left) {
+            s->extend_step(a, at, e)
+        } else if l == null && r == null {
+            s->join_steps(a, left, at, e)
+        }
+    }
+    if r == null {
+        return t
+    }
+    let y: Exact = r.value
+    let zero: bool = (op == ast::BinOp.Div || op == ast::BinOp.Rem) && y.is_zero()
+    let shift: bool = (
+        (op == ast::BinOp.Shl || op == ast::BinOp.Shr) && (y.negative || y.lo >= u64(t.bits()))
+    )
+    if zero || shift {
+        let literal: bool = !r.named && !named_step(a, at)
+        if (
+            s.folds_later
+            && !(literal && (shift || (l != null && !l.named && !named_step(a, left))))
+        ) {
+            return t
+        }
+        if s.reason != 0 || s.pending != 0 {
+            return s->stop(330)
+        }
+        // The operation still has a type but contributes no folded value.
+        // Keep checking siblings; only the completed job can be refused.
+        if (
+            zero
+            && e != null
+            && l != null
+            && !l.named
+            && !r.named
+            && !named_step(a, left)
+            && !named_step(a, at)
+        ) {
+            return s->step_error(src, a, e, t, null)
+        }
+        return s->amount_error(src, a, left, start, at, op, t, y, lhs == null)
+    }
+    if l == null {
+        return t
+    }
+    let x: Exact = l.value
+    let named: bool = l.named || r.named || named_step(a, left) || named_step(a, at)
+    var over: ?Over = null
+    let result: ?Exact = literal_binary(mut over, at, op, x, y, Range.of(t))
+    if result == null {
+        if named && s.folds_later {
+            return t
+        }
+        if over != null && s.reason == 0 && s.pending == 0 {
+            let value: ?Exact = over.value
+            if value != null && named {
+                let text = "${x.text()} ${op.symbol()} ${y.text()}"
+                s->range_failure(src, start, t, text, [x, y], value, wrapping_op(op))
+                return t
+            } else if e != null && value != null {
+                return s->step_error(src, a, e, t, value)
+            }
+        }
+        return s->stop(330)
+    }
+    let id: ?checked::ExprId = s.value
+    if id != null {
+        s.integers->put(id.index, ForwardInteger{ value: result, named: named })
+    }
+    return t
+}
+
+fn (s: mut Forward)->amount_error(
+    src: diag::Source,
+    a: ast::Arena,
+    lhs: ast::ExprRef,
+    start: u32,
+    right: ast::ExprRef,
+    op: ast::BinOp,
+    t: checked::Type,
+    y: Exact,
+    compound: bool,
+) checked::Type {
+    let suffix: String
+    if compound {
+        suffix = "="
+    } else {
+        suffix = ""
+    }
+    if op == ast::BinOp.Div || op == ast::BinOp.Rem {
+        report_zero_divisor(mut s.reports, src, a, op, right, "${op.symbol()}${suffix}")
+        return t
+    }
+    let literal: bool
+    let k: ast::ExprKind = a.expr(right.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Int => literal = true
+        ast::ExprKind.Unary => {
+            literal = (
+                k.op == ast::UnaryOp.Neg
+                && step_literal(a.expr(k.operand.strip_parens(a)).kind) != null
+            )
+        }
+        _ => literal = false
+    }
+    let amount = EngineShiftAmountKey{ magnitude: y.lo, negative: y.negative }
+    amount.report(
+        mut s.reports,
+        src,
+        start,
+        op,
+        suffix,
+        literal,
+        SPELLINGS[usize(t.word())],
+        u64(t.bits()),
+        t.is_signed(),
+        source_of(src, a, lhs),
+        a.expr(right),
+    )
+    return t
+}
+
+// A written amount that the shifted type can't even hold, as in `n << -1`.
+fn (s: mut Forward)->unfit_shift(
+    src: diag::Source,
+    a: ast::Arena,
+    lhs: ast::ExprRef,
+    start: u32,
+    right: ast::ExprRef,
+    op: ast::BinOp,
+    t: checked::Type,
+) bool {
+    if s.reason != 13 || !t.is_int() || (op != ast::BinOp.Shl && op != ast::BinOp.Shr) {
+        return false
+    }
+    let k: ast::ExprKind = a.expr(right.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Int => {
+            s.reason = 0
+            let amount = Exact.literal(k.magnitude, k.negative)
+            s->amount_error(src, a, lhs, start, right, op, t, amount, false)
+            s->missing_value(t)
+            return true
+        }
+        _ => return false
+    }
+}
+
+fn (s: Forward).single_read_input() bool {
+    return s.parameters == 1 && s.locals[0].read && !s.locals[0].writable
+}
+
+fn named_step(a: ast::Arena, e: ast::ExprRef) bool {
+    var next: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = a.expr(next).kind
+        match k {
+            ast::ExprKind.Int, ast::ExprKind.Binary => return false
+            ast::ExprKind.Paren => next = k.value
+            ast::ExprKind.Unary => next = k.operand
+            _ => return true
+        }
+    }
+}
+
+// The decision has already found the first bad step. Keep its report
+// there, but let enclosing literal operators extend the suggested edit.
+struct LiteralFix {
+    root: ast::ExprRef,
+    report: usize,
+    t: checked::Type,
+    value: ?Exact,
+    nested: bool = false,
+}
+
+fn (s: mut Forward)->extend_step(a: ast::Arena, child: ast::ExprRef, parent: ast::ExprRef) bool {
+    let last: usize = s.literal_fixes.len() - 1
+    if s.literal_fixes[last].root == child.strip_parens(a) {
+        s.literal_fixes[last].root = parent
+        s.literal_fixes[last].nested = true
+        return true
+    }
+    return false
+}
+
+// In a single literal expression only the first failing step is reported.
+fn (s: mut Forward)->join_steps(
+    a: ast::Arena,
+    left: ast::ExprRef,
+    right: ast::ExprRef,
+    e: ast::ExprRef,
+) {
+    let last: usize = s.literal_fixes.len() - 1
+    if (
+        last == 0
+        || s.literal_fixes[last].root != right.strip_parens(a)
+        || s.literal_fixes[last - 1].root != left.strip_parens(a)
+    ) {
+        return
+    }
+    if s.literal_fixes[last].report + 1 != s.reports.items.len() {
+        s->stop(330)
+        return
+    }
+    s.reports.items->pop()
+    s.literal_fixes->pop()
+    s->extend_step(a, left, e)
+}
+
+fn (s: mut Forward)->step_error(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    value: ?Exact,
+) checked::Type {
+    let start: u32 = a.expr(e).start
+    let text: String = source_of(src, a, e)
+    s.literal_fixes->push(
+        LiteralFix{ root: e, report: s.reports.items.len(), t: t, value: value, .. },
+    )
+    if value == null {
+        s.reports->add(
+            src,
+            start,
+            "literal-range",
+            "`${text}` divides by zero",
+            "correct the value",
+        )
+    } else {
+        let name: String = number_name(t)
+        s.reports->add(
+            src,
+            start,
+            "literal-range",
+            "`${text}` is ${value.text()}, which doesn't fit in `${name}`, which holds ${Exact.of_bound(t.min()).text()} to ${Exact.of_bound(t.max()).text()}",
+            "correct the value",
+        )
+    }
+    return t
+}
+
+// Only on an error: test proposed replacements on the source syntax.
+// Wrapping and bitwise operations can change at every candidate width.
+fn (s: mut Forward)->literal_advice(a: ast::Arena) {
+    var work = FoldWork.new()
+    for fix in s.literal_fixes {
+        if fix.value == null {
+            continue
+        }
+        let t: checked::Type = fix.t
+        let name: String = number_name(t)
+        if fix.nested {
+            s.reports.items[fix.report].message->append(
+                ": each step is worked out in `${name}`, as the program would run it",
+            )
+            let exact: ?Exact = work->literal(a, fix.root, Range.whole())
+            if exact != null && exact.fits(t) {
+                s.reports.items[fix.report].fix = "order the steps so that each fits in `${name}`, or write the value it comes to, `${exact.text()}`"
+                continue
+            }
+        }
+        let floors: [4]checked::Type
+        if t.is_signed() {
+            floors = [checked::TYPE_I8, checked::TYPE_I16, checked::TYPE_I32, checked::TYPE_I64]
+        } else {
+            floors = [checked::TYPE_U8, checked::TYPE_U16, checked::TYPE_U32, checked::TYPE_U64]
+        }
+        for floor in floors {
+            if floor.bits() >= t.bits() {
+                let w: ?checked::Type = wider_type(floor, fix.value, fix.value)
+                if w != null && work->literal(a, fix.root, Range.of(w)) != null {
+                    s.reports.items[fix.report].fix = "use a type that holds it, such as `${number_name(w)}`"
+                    break
+                }
+            }
+        }
+    }
+}
+
+fn step_literal(k: ast::ExprKind) ?Exact {
+    match k {
+        ast::ExprKind.Int => {
+            if k.c == null && !(k.negative && k.magnitude == 0) {
+                return Exact.literal(k.magnitude, k.negative)
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// A nonfinite Float leaf comes from a named constant. A negation can
+// preserve infinity, but not NaN. Converting a name is legal; the
+// conversion itself is no longer a name for an enclosing operation.
+fn (s: Forward).named_float(operand: checked::ExprId, n: f64) bool {
+    match s.out.expr(operand).kind {
+        checked::ExprKind.Float => return true
+        checked::ExprKind.Neg => return !math::is_nan(n)
+        _ => return false
+    }
+}
+
+fn (s: mut Forward)->float_negation(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    t: checked::Type,
+    operand: checked::ExprId,
+) checked::Type {
+    let n: ?f64 = s.float_number(operand)
+    if n == null {
+        if s.float_operand(operand, false) {
+            return t
+        }
+        return s->stop(330)
+    }
+    if !math::is_finite(n) && (math::is_nan(n) || !s.named_float(operand, n)) {
+        return s->float_failure(b, src, a, t, -n)
+    }
+    return s->float_result(t, -n)
+}

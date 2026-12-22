@@ -759,18 +759,22 @@ pub fn (s: TypeStore).c_entry(header: u32, l: HeaderList, k: u32) HeaderItem in 
 
 // Adds `item` to `header`'s list `l`; returns its index.
 pub fn (s: mut TypeStore)->add_c(header: u32, l: HeaderList, item: ObjectRef) u32 {
+    return s->add_c_item(header, l, HeaderItem{ id: item.id, .. })
+}
+
+fn (s: mut TypeStore)->add_c_item(header: u32, l: HeaderList, item: own HeaderItem) u32 {
     let n: u32 = s.c_count(header, l)
     if s.jobs.len() == 0 {
         for s.headers.len() <= usize(header) {
             s.headers->push(HeaderUse{ .. })
         }
-        s.headers[usize(header)].lists[l.index()]->push(HeaderItem{ id: item.id, .. })
+        s.headers[usize(header)].lists[l.index()]->push(own item)
         return n
     }
     let below: [3]u32 = s.c_counts_below(header)
     let k: usize = s.jobs.len() - 1
     let u: u32 = s.jobs[k].c->usage(header, below)
-    s.jobs[k].c.layer[usize(u)].added[l.index()]->push(HeaderItem{ id: item.id, .. })
+    s.jobs[k].c.layer[usize(u)].added[l.index()]->push(own item)
     return n
 }
 
@@ -1067,6 +1071,7 @@ pub fn (s: TypeStore).is_plain(t: checked::Type) bool {
 // none, and a type held on many branches is walked once (as Zig's `heldOf`
 // keeps it), not once per path.
 struct PlainWalk {
+    callbacks: bool = false,
     path: List<u32> = List<u32>.new(),
     known: Map<u32, Plainness> = Map<u32, Plainness>.new(),
 }
@@ -1149,7 +1154,7 @@ fn (s: TypeStore).plain_named(i: u32, walk: mut PlainWalk) Plainness {
             }
         }
     }
-    if s.handle(i) || s.c_owner(i) {
+    if s.has_handle(i, walk.callbacks) || s.c_owner(i) {
         return Plainness.Not
     }
     var unknown = false
@@ -1191,6 +1196,10 @@ fn (r: TypeRow).list(k: usize) []Field in r {
 // A struct or enum of the package that holds a raw pointer in place: it
 // has one owner, as the C object the pointer reaches has.
 fn (s: TypeStore).handle(i: u32) bool {
+    return s.has_handle(i, false)
+}
+
+fn (s: TypeStore).has_handle(i: u32, callbacks: bool) bool {
     let r: TypeRow = s.row(i)
     if s.producing || r.src.in_std() || r.exported || r.param || r.c_record != null {
         return false
@@ -1198,7 +1207,7 @@ fn (s: TypeStore).handle(i: u32) bool {
     for k in 0..<r.lists() {
         for f in r.list(k) {
             var met = List<u32>.new()
-            if s.holds_pointer(f.type, mut met) {
+            if s.pointer_within(f.type, mut met, callbacks) {
                 return true
             }
         }
@@ -1207,9 +1216,13 @@ fn (s: TypeStore).handle(i: u32) bool {
 }
 
 // Whether a value of `t` holds a raw pointer in place: is one, an array of
-// them, or an `export struct` or C struct holding one. A C function
-// pointer, which is none, is not told apart from the others here.
+// them, or an `export struct` or C struct holding one. A function
+// pointer is a callable address, not ownership of a C object.
 fn (s: TypeStore).holds_pointer(t: checked::Type, met: mut List<u32>) bool {
+    return s.pointer_within(t, mut met, false)
+}
+
+fn (s: TypeStore).pointer_within(t: checked::Type, met: mut List<u32>, callbacks: bool) bool {
     let i: ?u32 = t.base().named_index()
     if i == null || met.contains(i) {
         return false
@@ -1217,16 +1230,16 @@ fn (s: TypeStore).holds_pointer(t: checked::Type, met: mut List<u32>) bool {
     met->push(i)
     let r: TypeRow = s.row(i)
     if r.pointer && r.generic != i {
-        return true
+        return !callbacks || s.callback_function(r.args[0]) == null
     }
     if r.array != null && r.generic != i {
-        return s.holds_pointer(r.args[0], mut met)
+        return s.pointer_within(r.args[0], mut met, callbacks)
     }
     if !r.exported && r.c_record == null {
         return false
     }
     for f in r.fields {
-        if s.holds_pointer(f.type, mut met) {
+        if s.pointer_within(f.type, mut met, callbacks) {
             return true
         }
     }
@@ -1461,6 +1474,13 @@ pub fn (s: mut TypeStore)->instance(generic: u32, args: []checked::Type) checked
         return checked::Type.of_named(g)
     }
     if s.blame != null && s.growing(g, args) {
+        // The store has no diagnostics. A type that grows does so in its own
+        // declaration, where `report_growth` finds this claim.
+        if s.blame.kind == BlameKind.Type {
+            let src: SourceRef = s.blame.src
+            let at: u32 = s.blame.at
+            s->engine_types_claim(src, at)
+        }
         return checked::ERR
     }
     let key = Made.Instance{ generic: g, args: List<checked::Type>.from(args) }

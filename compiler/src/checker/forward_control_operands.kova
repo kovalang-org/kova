@@ -1,0 +1,268 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// A declared ratio or difference can return a number without taking one.
+// Keep numeric context for literal expressions, not typed values and calls.
+fn independent_operand(k: ast::ExprKind) bool {
+    match k {
+        ast::ExprKind.Name,
+        ast::ExprKind.Field,
+        ast::ExprKind.StructLit,
+        ast::ExprKind.Call,
+        ast::ExprKind.MethodCall,
+        ast::ExprKind.PathCall => return true
+        _ => return false
+    }
+}
+
+fn ForwardBindings.operator(f: Callee) ForwardBindings {
+    return ForwardBindings{
+        args: List<checked::Type>.filled(f.type_params.len(), checked::ERR),
+        inherited: f.type_params.len(),
+        ..
+    }
+}
+
+// Select on the bare pair before instantiating a generic declaration.
+// The installed table uses the same numeric scaling slot as the package.
+fn (b: mut BodyInput)->operator_signature(key: EngineOperatorKey) SignatureRow!RowError {
+    let local: ?usize = b.types.find_operator_key(b.operators, key)
+    if local != null {
+        return try b.sig_at(b.operators[local].callee.slot)
+    }
+    let prefix: ?Prefix = b.types.installed()
+    if prefix == null {
+        return RowError.Malformed
+    }
+    let slot: ?u32 = try prefix.operator_slot(operator_key_tag(key.op), key.left, key.right)
+    if slot == null {
+        return RowError.Malformed
+    }
+    let sig: SignatureRow = try b.sig_at(slot)
+    b.types->demand_signature_types(sig.callee.types)
+    for param in sig.callee.type_params {
+        b.types->demand_type(param)
+    }
+    return sig
+}
+
+// Only a literal needs the scaling parameter before both types are known.
+fn (b: mut BodyInput)->scale_hint(op: ast::BinOp, on: checked::Type) checked::Type {
+    let kind: ?ast::Operator = ast::Operator.from_binary(op)
+    if kind == null || (kind != ast::Operator.Mul && kind != ast::Operator.Div) {
+        return checked::ERR
+    }
+    let key: EngineOperatorKey = b.types.operator_key(kind, on, checked::ERR)
+    let sig: SignatureRow!RowError = b->operator_signature(key)
+    if sig.error != null {
+        return checked::ERR
+    }
+    return b->operator_operand(sig.callee, on)
+}
+
+fn (b: mut BodyInput)->operand_hint(
+    a: ast::Arena,
+    op: ast::BinOp,
+    left: checked::Type,
+    rhs: ast::ExprRef,
+) checked::Type {
+    if forward_literal(a.expr(rhs).kind) {
+        return b->scale_hint(op, left)
+    }
+    return checked::ERR
+}
+
+struct ForwardOperation {
+    callee: Callee,
+    result: checked::Type,
+    args: checked::Run<checked::Type>,
+}
+
+// The bare pair selects a declaration. Check the instantiated types exactly:
+// in particular, every numeric type selects the same scaling slot.
+fn (s: mut Forward)->operation(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ?ast::ExprRef,
+    op: ast::Operator,
+    left: checked::Type,
+    right: checked::Type,
+) ?ForwardOperation {
+    if (
+        s.reason != 0
+        || (b.fixed_by != null && !s.progresses)
+        || (
+            !op.is_comparison()
+            && (!s->plain(b, left) || (right != checked::VOID && !s->plain(b, right)))
+        )
+    ) {
+        return null
+    }
+    let key: EngineOperatorKey = b.types.operator_key(op, left, b.types.operator_right_key(right))
+    let sig: SignatureRow!RowError = b->operator_signature(key)
+    if sig.error != null {
+        return null
+    }
+    let f: Callee = sig.callee
+    let ret: ?checked::Type = f.types.ret
+    if ret == null || (!b.fact_key.test_ && b.fact_key.ordinal == f.slot && !s.progresses) {
+        return null
+    }
+    if op.is_comparison() && sig.fixed_by != null {
+        if !b.scope.is_test_file && f.access.in_test_file {
+            return null
+        }
+    } else if !b.forward_reaches(src, f) {
+        return null
+    }
+    if f.type_params.len() == 0 {
+        let params: []ParamType = f.types.params
+        if params[0].type != left || right_operand(params) != right || !s->plain(b, ret) {
+            return null
+        }
+        return ForwardOperation{
+            callee: own sig.callee,
+            result: ret,
+            args: checked::Run<checked::Type>{ .. },
+        }
+    }
+    if !op.is_comparison() && s.aliases.tracking && f.slot >= b.written.start {
+        return null
+    }
+    var g = ForwardBindings.operator(f)
+    if (
+        !g->bind(mut b, f, f.types.params[0].type, left)
+        || (right != checked::VOID && !g->bind(mut b, f, f.types.params[1].type, right))
+    ) {
+        return null
+    }
+    let result: checked::Type = g.applied(mut b, f, ret)
+    if result == checked::ERR || !s->plain(b, result) {
+        return null
+    }
+    let args: checked::Run<checked::Type> = s->finish_generics(b, src, a, e, f, g, result)
+    return ForwardOperation{ callee: own sig.callee, result: result, args: args }
+}
+
+fn (s: mut Forward)->arithmetic_call(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    left: checked::Type,
+    op: ast::Operator,
+    lhs: checked::ExprId,
+    rhs: ?checked::ExprId,
+    loc: checked::Loc,
+    commute: bool,
+) checked::Type {
+    let right: checked::Type
+    if commute {
+        right = s.out.expr(lhs).type
+    } else if rhs != null {
+        right = s.out.expr(rhs).type
+    } else {
+        right = checked::VOID
+    }
+    if !commute && s.out.expr(lhs).type != left {
+        return s->stop(1001)
+    }
+    let call: ?ForwardOperation = s->operation(mut b, src, a, e, op, left, right)
+    if call == null {
+        let key: EngineOperatorKey = b.types.operator_key(
+            op,
+            left,
+            b.types.operator_right_key(right),
+        )
+        return s->arithmetic_fault(mut b, src, a, e, key, commute, lhs, rhs)
+    }
+    if (
+        s.aliases.tracking
+        && call.callee.slot >= b.written.start
+        && (commute || right != left || s.aliases.values.contains(lhs.index))
+    ) {
+        return s->stop(1001)
+    }
+    // Commute parameter positions, never the evaluated arguments.
+    let args: checked::ExprRun
+    if rhs == null {
+        args = s.out->add_items([lhs])
+    } else {
+        args = s.out->add_items([lhs, rhs])
+    }
+    let f: Callee = call.callee
+    return s->operator_call(b, f, args, call.result, loc, null, commute, call.args)
+}
+
+// The argument walk completed, but its contextual fit failed. A direct
+// returned conversion has no remaining operands or enclosing operations.
+fn (s: mut Forward)->bits_operand(
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+    t: checked::Type,
+    name: String,
+    result: checked::Type,
+) {
+    let e: ?ast::ExprRef = s.returned_value(a)
+    let got: checked::Type = s.actual
+    let id: ?checked::ExprId = s.value
+    if (
+        e == null
+        || s.pending != 0
+        || id == null
+        || s.out.expr(id).type != got
+        || s.path == 0
+        || (!got.is_number() && got != checked::STRING && got != checked::BOOL)
+    ) {
+        return
+    }
+    let node: ast::Expr = a.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            if k.args.len() != 1 || a.operands.get(k.args)[0] != arg {
+                return
+            }
+        }
+        _ => return
+    }
+    let input: ast::Expr = a.expr(arg)
+    match input.kind {
+        ast::ExprKind.Name => {}
+        _ => return
+    }
+    let pair: ?checked::Type = t.bits_pair()
+    if pair == null {
+        return
+    }
+    let from: bool = name == "from_bits"
+    let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+    let integer: String = checked::BUILTIN_NAMES[usize(pair.word())]
+    let actual: String = SPELLINGS[usize(got.word())]
+    let x: String = source_of(src, a, arg)
+    let message: String = bits_mismatch("${ty}.${name}", ty, integer, x, actual, from)
+    let edit: ?EngineEdit
+    if !from && got == pair {
+        edit = bits_reversed(node, ty, integer, x)
+    } else {
+        edit = bits_edit(node, result, got, x, actual)
+    }
+    if edit == null {
+        s.reports->add(src, input.start, "type-mismatch", own message, bits_number_hint(result))
+    } else {
+        let fix: String = "${edit.lead}`${edit.text}`${edit.note}"
+        let piece = diag::Piece{ start: node.start, end: node.end, text: edit.text.clone(), .. }
+        s.reports->add_edit(
+            src,
+            input.start,
+            "type-mismatch",
+            own message,
+            own fix,
+            List<diag::Piece>.from([own piece]),
+        )
+    }
+    s.refusal = s.reason
+}

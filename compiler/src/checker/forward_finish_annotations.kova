@@ -1,0 +1,456 @@
+//! Keep proposed edits private until the entire body is accepted. In particular,
+//! a later decline must not leak a partial list into the package's edit set.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn scalar_spelling(t: checked::Type) ?String {
+    let base: checked::Type = t.base()
+    if base.word() >= u64(SPELLINGS.len()) {
+        return null
+    }
+    var text: String = SPELLINGS[usize(base.word())].clone()
+    for _ in 0..<t.depth() {
+        text = "?${text}"
+    }
+    return text
+}
+
+// Re-resolve a proposed name in the reader's scope: a declaration can
+// belong to another module or be shadowed by a local type parameter.
+fn (b: BodyInput).insertion_name(src: diag::Source, id: u32) ?String {
+    var imports = List<String>.new()
+    let name: ?String = b.reach_name(src, id, mut imports)
+    if imports.len() != 0 {
+        return null
+    }
+    return name
+}
+
+// The same, where the reader's file may gain the imports that the name needs.
+fn (b: BodyInput).reach_name(src: diag::Source, id: u32, imports: mut List<String>) ?String {
+    if !b.types.holds(id) {
+        return null
+    }
+    let row: TypeRow = b.types.row(id)
+    if row.in_test_file && !b.scope.is_test_file {
+        return null
+    }
+    let short: String = last_name(row.name)
+    if b.sees_module(src, row.src) || engine_is_builtin_name(row.name) {
+        return short.clone()
+    }
+    let module: ?u32 = b.modules.type_module(row.src, b.types.installed_files())
+    if module == null {
+        return null
+    }
+    if b.scope.imported(module) {
+        let bind: ?String = b.scope.binds[usize(module)]
+        if bind == null {
+            return null
+        }
+        return "${bind}::${short}"
+    }
+    if (
+        !row.public
+        || b.in_root(row.src)
+        || (b.modules.std_only(module) && !src.in_std)
+        || !can_import(src, b.modules, module, b.packages)
+    ) {
+        return null
+    }
+    // A local import can own the qualifier; no other name is made up for it.
+    let bind: String = b.modules.last(module)
+    if b.scope.binds.contains(bind) {
+        return null
+    }
+    let path: String = b.modules.path(module)
+    if !imports.contains(path) {
+        imports->push(path.clone())
+    }
+    return "${bind}::${short}"
+}
+
+// Nothing imports a program's root file.
+fn (b: BodyInput).in_root(origin: SourceRef) bool {
+    match origin {
+        SourceRef.File => {
+            let file: usize = usize(origin.index)
+            return file < b.units.len() && b.units[file].src.root
+        }
+        _ => return false
+    }
+}
+
+fn (types: TypeStore).c_row(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    return id != null && types.holds(id) && types.row(id).c_record != null
+}
+
+fn (b: BodyInput).insertion_type(src: diag::Source, t: checked::Type, depth: usize) ?String {
+    var imports = List<String>.new()
+    let text: ?String = b.reach_type(src, t, depth, mut imports)
+    if imports.len() != 0 {
+        return null
+    }
+    return text
+}
+
+fn (b: BodyInput).reach_type(
+    src: diag::Source,
+    t: checked::Type,
+    depth: usize,
+    imports: mut List<String>,
+) ?String {
+    if depth >= 16 {
+        return null
+    }
+    if t.is_union() {
+        let v: checked::Type = t.union_value()
+        let err: ?String = b.reach_type(src, t.union_error(), depth + 1, mut imports)
+        if err == null {
+            return null
+        }
+        if v == checked::VOID {
+            return result_spelling(v, "", err)
+        }
+        let value: ?String = b.reach_type(src, v, depth + 1, mut imports)
+        if value == null {
+            return null
+        }
+        return result_spelling(v, value, err)
+    }
+    let id: ?u32 = t.base().named_index()
+    if id == null {
+        return scalar_spelling(t)
+    }
+    if !b.types.holds(id) {
+        return null
+    }
+    let row: TypeRow = b.types.row(id)
+    var text: String = ""
+    if row.func != null {
+        if row.generic == id {
+            return null
+        }
+        text = "fn("
+        for i, mode in row.func.modes {
+            let part: ?String = b.reach_type(src, row.args[i], depth + 1, mut imports)
+            if part == null {
+                return null
+            }
+            if i != 0 {
+                text->append(", ")
+            }
+            text->append("${mode.word()}${part}")
+        }
+        text->append(")")
+        if row.func.ret {
+            let ret: ?String = b.reach_type(
+                src,
+                row.args[row.func.modes.len()],
+                depth + 1,
+                mut imports,
+            )
+            if ret == null {
+                return null
+            }
+            text->append(" ${ret}")
+        }
+        for _ in 0..<t.depth() {
+            text = "?${text}"
+        }
+        return text
+    }
+    if row.pointer && row.generic != id && b.types.c_row(row.args[0]) {
+        // The header can have a name for the pointer, null included. One to a
+        // function without a typedef only has its C spelling.
+        let name: String = b.table_type_name(t, src, b.units)
+        if !name.contains("c::") {
+            return null
+        }
+        return name
+    }
+    if row.c_record != null {
+        text = b.table_type_name(t.base(), src, b.units)
+    } else if row.generic == null {
+        let name: ?String = b.reach_name(src, id, mut imports)
+        if name == null {
+            return null
+        }
+        text = own name
+    } else if row.generic == id || row.args.len() == 0 {
+        return null
+    } else if row.pointer {
+        if row.args[0] == checked::VOID {
+            text = "AnyPtr"
+        } else {
+            let item: ?String = b.reach_type(src, row.args[0], depth + 1, mut imports)
+            if item == null {
+                return null
+            }
+            text = "Ptr<${item}>"
+        }
+    } else if b.types.is_slice(t.base()) || row.array != null {
+        let item: ?String = b.reach_type(src, row.args[0], depth + 1, mut imports)
+        if item == null {
+            return null
+        }
+        let length: ?u64 = row.array
+        if length != null {
+            text = "[${length}]${item}"
+        } else {
+            text = "[]${item}"
+        }
+    } else {
+        let decl: ?String = b.reach_name(src, row.generic, mut imports)
+        if decl == null {
+            return null
+        }
+        text = "${decl}<"
+        for i, arg in row.args {
+            let part: ?String = b.reach_type(src, arg, depth + 1, mut imports)
+            if part == null {
+                return null
+            }
+            if i != 0 {
+                text->append(", ")
+            }
+            text->append(part)
+        }
+        text->append(">")
+    }
+    for _ in 0..<t.depth() {
+        text = "?${text}"
+    }
+    return text
+}
+
+fn (s: mut Forward)->annotate_local(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    d: ast::Local,
+    t: checked::Type,
+    place: checked::ResultPlace,
+) {
+    let value: ?checked::ExprId = s.value
+    if value == null {
+        s->stop(305)
+        return
+    }
+    let alias: ?ForwardAlias
+    if place == checked::ResultPlace.Maybe {
+        alias = null
+    } else {
+        alias = s.aliases.values.get(value.index)
+    }
+    // Leave an unspellable pointer inferred, just as for a written type trial.
+    if alias == null && !src.in_std && b.types.forward_known(t.base()) {
+        let to: ?checked::Type = b.types.pointee(t.base())
+        if to != null && b.types.forward_known(to) && !b.types.written_pointee(to) {
+            return
+        }
+    }
+    let text: ?String
+    var imports = List<String>.new()
+    if alias == null {
+        let k: checked::ExprKind = s.out.expr(value).kind
+        match k {
+            checked::ExprKind.Func => {
+                let slot: u32 = k.func
+                if slot >= b.written.start && b.written_signature(slot) == null {
+                    s->stop(305)
+                    return
+                }
+                let named: ?String = b.function_insertion(src, t, slot)
+                if named == null {
+                    text = b.reach_type(src, t, 0, mut imports)
+                } else {
+                    text = own named
+                }
+            }
+            _ => text = b.reach_type(src, t, 0, mut imports)
+        }
+        // A type that has no name here stays inferred.
+        if (text == null || imports.len() > 2) && b.types.wholly_known(t) {
+            return
+        }
+    } else {
+        text = b.alias_insertion(src, t, alias)
+        s.aliases.locals->put(s.next_local, alias)
+    }
+    if text == null || (imports.len() == 0 && b->named_type(src, text, d.name.start) != t) {
+        s->stop(305)
+        return
+    }
+    var insertion = ": ${text}"
+    if alias == null && d.value != null && text.starts_with("[") && !text.starts_with("[]") {
+        // A literal supplies the outer length; inner lengths stay explicit.
+        match a.expr(d.value.strip_parens(a)).kind {
+            ast::ExprKind.ArrayLit => {
+                let close: ?usize = text.index_of("]")
+                if close != null {
+                    insertion = ": [_${text[close..]}"
+                }
+            }
+            _ => {}
+        }
+    }
+    if place == checked::ResultPlace.Maybe {
+        insertion = ": ?mut ${text}"
+    } else if place == checked::ResultPlace.Whole {
+        insertion = ": mut ${text}"
+    }
+    var bytes: ?diag::Piece = null
+    match s.out.expr(value).kind {
+        checked::ExprKind.StrBytes => {
+            if d.value != null {
+                let node: ast::Expr = a.expr(d.value.strip_parens(a))
+                match node.kind {
+                    ast::ExprKind.MethodCall => {
+                        if node.kind.name.text(src) == "bytes" {
+                            bytes = diag::Piece{
+                                start: node.start,
+                                end: node.end,
+                                text: source_of(src, a, node.kind.object).clone(),
+                                ..
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    let end: u32 = d.name.start + u32(d.name.text(src).len())
+    s.typed->push(
+        TypedEntry{
+            file: src.source_index,
+            start: d.name.start,
+            mutable: d.mutable,
+            insertion: diag::Piece{ start: end, end: end, text: own insertion, .. },
+            bytes: own bytes,
+            imports: own imports,
+            last_import: b.scope.last_import,
+            ..
+        },
+    )
+}
+
+// Equal underlying types don't make aliases interchangeable. Every name
+// in a repeated spelling must still resolve to its original declaration.
+fn (b: BodyInput).can_repeat(src: diag::Source, w: EngineAliasSpelling) bool {
+    if !w.repeatable {
+        return false
+    }
+    let prefix: ?Prefix = b.types.installed()
+    for r in w.references {
+        let resolved: ?u32!RowError
+        if r.constant {
+            resolved = b.consts.by_name.get(prefix, key_of(src.prefix(), r.text))
+        } else {
+            let sep: ?usize = r.text.last_index_of("::")
+            if sep != null {
+                let m: ?u32 = b.scope.engine_file_scope_lookup(b.modules, r.text[..<sep])
+                if m == null || !b.scope.engine_imported(m) {
+                    return false
+                }
+            }
+            resolved = b.type_names.type_index(prefix, b.modules, src, b.scope, r.text)
+        }
+        if resolved.error != null || resolved != r.index {
+            return false
+        }
+    }
+    return true
+}
+
+// A function's own type repeats the names its signature is written with.
+// Null where a part of it has none here.
+fn (b: BodyInput).function_insertion(src: diag::Source, t: checked::Type, slot: u32) ?String {
+    let sig: ?SignatureRow = b.written_signature(slot)
+    let row: ?TypeRow = b.types.func_of(t)
+    if sig == null || row == null || row.func == null || t.is_optional() {
+        return null
+    }
+    let n: usize = row.func.modes.len()
+    let f: Callee = sig.callee
+    if f.types.params.len() != n {
+        return null
+    }
+    var text = "fn("
+    for i, part in row.args {
+        let at: ?u32
+        if i == n {
+            text->append(") ")
+            at = f.types.ret_at
+        } else {
+            if i != 0 {
+                text->append(", ")
+            }
+            text->append(row.func.modes[i].word())
+            at = f.types.params[i].start
+        }
+        let name: ?String = b.signature_part(src, part, f, at)
+        if name == null {
+            return null
+        }
+        text->append(name)
+    }
+    if !row.func.ret {
+        text->append(")")
+    }
+    return text
+}
+
+fn (b: BodyInput).signature_part(
+    src: diag::Source,
+    part: checked::Type,
+    f: Callee,
+    at: ?u32,
+) ?String {
+    if at != null {
+        let site = EngineTypeSite{ src: f.access.src, start: at }
+        let w: ?EngineAliasSpelling = b.types.type_spellings.get(site)
+        if w != null {
+            if w.declaration != null {
+                let name: ?String = b.insertion_name(src, w.declaration)
+                if name != null && b.alias_targets.get(w.declaration) == part {
+                    return name
+                }
+            } else if f.type_params.len() == 0 && b.can_repeat(src, w) {
+                return w.text.clone()
+            }
+        }
+    }
+    return b.insertion_type(src, part, 1)
+}
+
+fn (b: BodyInput).alias_insertion(
+    src: diag::Source,
+    t: checked::Type,
+    alias: ForwardAlias,
+) ?String {
+    match alias {
+        ForwardAlias.Named => {
+            if b.alias_targets.get(alias.id) != t {
+                return null
+            }
+            return b.insertion_name(src, alias.id)
+        }
+        ForwardAlias.Written => return src.spelling(alias.spelling).clone()
+        ForwardAlias.Declared => {
+            let spelling: ?EngineAliasSpelling = b.types.type_spellings.get(alias.site)
+            if spelling == null {
+                return null
+            }
+            if b.can_repeat(src, spelling) {
+                return spelling.text.clone()
+            }
+            return b.insertion_type(src, t, 0)
+        }
+        ForwardAlias.Unknown => return null
+    }
+}

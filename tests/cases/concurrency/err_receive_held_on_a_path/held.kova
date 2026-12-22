@@ -1,4 +1,5 @@
 import std
+import std::mem
 
 // Closed on one path only: the receive hangs where `release` is false.
 pub fn one_path(release: bool, cpu: std::Cpu) {
@@ -152,4 +153,282 @@ pub fn body_sends_a_copy(cpu: std::Cpu) !std::ChannelError {
         spares->clear()
     }
     (own parked.sender).close()
+}
+
+fn feed(out: own std::Sender<u32>, n: u32, cpu: std::Cpu) {
+    for i in 0..<n {
+        if out.send(i, cpu).error != null {
+            return
+        }
+    }
+}
+
+// The channel is the caller's: a sender given away in one arm stays here in the other.
+pub fn given_in_one_arm(n: u32, ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    var sum: u32 = 0
+    taskgroup (cpu) {
+        if n > 2 {
+            spawn feed(own ch.sender, n, cpu)
+        }
+        for let v = ch.receiver.receive(cpu) {
+            sum += v
+        }
+    }
+    return sum
+}
+
+pub fn given_in_one_match_arm(n: u32, ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    var sum: u32 = 0
+    taskgroup (cpu) {
+        match n {
+            0 => spawn feed(own ch.sender, n, cpu)
+            _ => {}
+        }
+        for let v = ch.receiver.receive(cpu) {
+            sum += v
+        }
+    }
+    return sum
+}
+
+// No pass may run.
+pub fn given_in_a_loop(n: u32, ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    var sum: u32 = 0
+    taskgroup (cpu) {
+        for i in 0..<n {
+            spawn feed(own ch.sender, i, cpu)
+            break
+        }
+        for let v = ch.receiver.receive(cpu) {
+            sum += v
+        }
+    }
+    return sum
+}
+
+pub fn closed_in_one_arm(n: u32, ch: own std::Channel<u32>, cpu: std::Cpu) u32 {
+    var sum: u32 = 0
+    if n > 2 {
+        (own ch.sender).close()
+    }
+    for let v = ch.receiver.receive(cpu) {
+        sum += v
+    }
+    return sum
+}
+
+pub struct Line {
+    ch: std::Channel<u32>,
+    n: u32,
+}
+
+// Given away on two of three paths.
+pub fn (line: own Line).given_in_nested_arms(cpu: std::Cpu) u32 {
+    var sum: u32 = 0
+    taskgroup (cpu) {
+        if line.n > 2 {
+            spawn feed(own line.ch.sender, line.n, cpu)
+        } else {
+            if line.n > 1 {
+                (own line.ch.sender).close()
+            }
+        }
+        for let v = line.ch.receiver.receive(cpu) {
+            sum += v
+        }
+    }
+    return sum
+}
+
+// The clear counts only until the list changes.
+pub fn body_puts_it_back(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    (own ch.sender).close()
+    for ch.receiver.receive(cpu) != null {
+        let one: std::Sender<u32> = spares[0].clone()
+        spares->clear()
+        spares->push(own one)
+    }
+}
+
+// Also where only one path changes it.
+pub fn body_puts_it_back_on_a_path(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    (own ch.sender).close()
+    for let n = ch.receiver.receive(cpu) {
+        let one: std::Sender<u32> = spares[0].clone()
+        spares->clear()
+        if n > 2 {
+            spares->push(own one)
+            continue
+        }
+    }
+}
+
+// A new list is a change.
+pub fn body_makes_a_new_list(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    (own ch.sender).close()
+    for ch.receiver.receive(cpu) != null {
+        let one: std::Sender<u32> = spares[0].clone()
+        spares->clear()
+        spares = List<std::Sender<u32>>.from([own one])
+    }
+}
+
+fn put(all: mut List<std::Sender<u32>>, one: own std::Sender<u32>) {
+    all->push(own one)
+}
+
+// So is a call of a function given the list.
+pub fn body_lends_the_list(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    (own ch.sender).close()
+    for ch.receiver.receive(cpu) != null {
+        let one: std::Sender<u32> = spares[0].clone()
+        spares->clear()
+        put(mut spares, own one)
+    }
+}
+
+// And a push through a writable name.
+pub fn body_names_the_list(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    (own ch.sender).close()
+    for ch.receiver.receive(cpu) != null {
+        let one: std::Sender<u32> = spares[0].clone()
+        spares->clear()
+        let all: mut List<std::Sender<u32>> = mut spares
+        all->push(own one)
+    }
+}
+
+// The clear of another list empties only that one.
+pub fn body_clears_another(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    let two = std::Channel<u32>.new(4)
+    var others = List<std::Sender<u32>>.from([two.sender.clone()])
+    (own ch.sender).close()
+    for ch.receiver.receive(cpu) != null {
+        others->clear()
+    }
+}
+
+// A channel the caller made: the list still holds a clone where `n` is small.
+pub fn given_clears_on_some_passes(ch: own std::Channel<u32>, cpu: std::Cpu) {
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    (own ch.sender).close()
+    for let n = ch.receiver.receive(cpu) {
+        if n > 2 {
+            spares->clear()
+        }
+    }
+}
+
+pub fn given_puts_it_back(ch: own std::Channel<u32>, cpu: std::Cpu) {
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    (own ch.sender).close()
+    for ch.receiver.receive(cpu) != null {
+        let one: std::Sender<u32> = spares[0].clone()
+        spares->clear()
+        spares->push(own one)
+    }
+}
+
+// Clears its own list, but not the one it puts another clone in.
+pub fn body_fills_another(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    var others = List<std::Sender<u32>>.new()
+    (own ch.sender).close()
+    for ch.receiver.receive(cpu) != null {
+        if spares.len() > 0 {
+            put(mut others, spares[0].clone())
+        }
+        spares->clear()
+    }
+}
+
+// The list that gets the clone held only another channel's sender before.
+pub fn body_pushes_it_beside(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    let two = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    var others = List<std::Sender<u32>>.from([two.sender.clone()])
+    (own ch.sender).close()
+    for ch.receiver.receive(cpu) != null {
+        if spares.len() > 0 {
+            others->push(spares[0].clone())
+        }
+        spares->clear()
+    }
+}
+
+pub fn body_gives_it_beside(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    let two = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    var others = List<std::Sender<u32>>.from([two.sender.clone()])
+    (own ch.sender).close()
+    for ch.receiver.receive(cpu) != null {
+        if spares.len() > 0 {
+            put(mut others, spares[0].clone())
+        }
+        spares->clear()
+    }
+}
+
+pub fn body_swaps_it_beside(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    let two = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    var others = List<std::Sender<u32>>.from([two.sender.clone()])
+    (own ch.sender).close()
+    for ch.receiver.receive(cpu) != null {
+        mem::swap(mut spares, mut others)
+        spares->clear()
+    }
+}
+
+// A receive loop in the pass says nothing of the way that skipped the clear.
+pub fn another_loop_inside(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    var spares = List<std::Sender<u32>>.from([ch.sender.clone()])
+    (own ch.sender).close()
+    for let n = ch.receiver.receive(cpu) {
+        if n > 2 {
+            continue
+        }
+        spares->clear()
+        let two = std::Channel<bool>.new(1)
+        var others = List<std::Sender<bool>>.from([two.sender.clone()])
+        (own two.sender).close()
+        for two.receiver.receive(cpu) != null {
+            others->clear()
+        }
+    }
+}
+
+struct Spares {
+    list: List<std::Sender<u32>>,
+    used: u32,
+}
+
+// The list in a field is filled again after its clear.
+pub fn body_fills_the_field_again(cpu: std::Cpu) {
+    let ch = std::Channel<u32>.new(4)
+    var kept = Spares{ list: List<std::Sender<u32>>.from([ch.sender.clone()]), used: 0 }
+    (own ch.sender).close()
+    for ch.receiver.receive(cpu) != null {
+        let one: std::Sender<u32> = kept.list[0].clone()
+        kept.list->clear()
+        kept.list->push(own one)
+        kept.used += 1
+    }
 }

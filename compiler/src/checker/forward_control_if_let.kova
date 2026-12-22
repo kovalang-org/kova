@@ -1,0 +1,278 @@
+//! The parser has already reported `if-let`. Only its suggested source
+//! changes here. The recovered choice reads a subject but emits no arms.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// An empty edit is a decision too: retain the parser's advice unchanged.
+struct ForwardIfLet {
+    at: u32,
+    edit: List<diag::Piece>,
+}
+
+fn parser_report(src: diag::Source, items: []diag::Diagnostic, at: u32, name: String) ?usize {
+    let lc: diag::LineCol = src.line_col(at)
+    for i, d in items {
+        if d.line == lc.line && d.col == lc.col && d.name == name && d.file == src.name {
+            return i
+        }
+    }
+    return null
+}
+
+fn (s: mut Forward)->recover_if_let(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    m: ast::Match,
+    initial: bool,
+) bool {
+    let want: ?checked::Type = b.result
+    if (
+        s.if_let_fix != null
+        || !m.skipped
+        || m.if_let == null
+        || s.child
+        || s.iterator_
+        || s.drops.scopes.len() != 1
+        || b.view != null
+        || b.type_parameters.len() != 0
+        || want == null
+        || !(want.is_number() || want == checked::BOOL)
+    ) {
+        return false
+    }
+    let indent: ?u32 = a.if_lets.get(m.if_let).indent
+    let subject: ast::ExprKind = a.expr(m.subject.strip_parens(a)).kind
+    let name: String
+    match subject {
+        ast::ExprKind.Name => name = src.spelling(subject.text)
+        _ => return false
+    }
+    let slot: usize = s.slot(name)
+    if slot == 0 || !s.locals[slot - 1].state.live {
+        return false
+    }
+    let t: checked::Type = s.locals[slot - 1].type
+    let id: ?u32 = t.named_index()
+    if id == null || !s->plain(b, t) {
+        return false
+    }
+    let origin: SourceRef = b.types.row(id).src
+    if origin != b.source_ref && (src.in_std || !b.sees_module(src, origin)) {
+        return false
+    }
+    let arms: []ast::Arm = a.arms.get(m.arms)
+    let body: []ast::Stmt = a.stmts(arms[0].body.stmts)
+    let no: []ast::Stmt = a.stmts(arms[1].body.stmts)
+    // Without an else, the empty synthesized block always falls through.
+    // Other than a sole return, no body is eligible for substitutions.
+    var result: ?ast::ExprRef = null
+    if body.len() == 1 {
+        let first: ast::Stmt = body[0]
+        match first {
+            ast::Stmt.Ret => result = first.value.value
+            _ => {}
+        }
+    }
+    if no.len() > 1 || (no.len() == 1 && (result == null || !forward_return_stmt(no[0]))) {
+        return false
+    }
+    // Non-returning arms cannot offer an edit. Other cases need a plain
+    // input at entry: later bindings may change the suggested spelling.
+    if result != null && (!initial || s.locals[slot - 1].owned || s.locals[slot - 1].writable) {
+        return false
+    }
+    let edit: ?List<diag::Piece> = s.recovered_fix(b, src, a, e, m, name, id, want, result, indent)
+    if edit == null {
+        return false
+    }
+    s.if_let_fix = ForwardIfLet{ at: a.expr(e).start, edit: own edit }
+    s->read_path(u32(slot) * 2, false, true)
+    s.terminal = no.len() == 1
+    return true
+}
+
+// A null result delegates an uncertain edit; an empty list proves that
+// the written pattern or returns cannot be safely rewritten.
+fn (s: Forward).recovered_fix(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    m: ast::Match,
+    name: String,
+    id: u32,
+    want: checked::Type,
+    result: ?ast::ExprRef,
+    indent: ?u32,
+) ?List<diag::Piece> {
+    let none = List<diag::Piece>.new()
+    if indent == null || result == null {
+        return none
+    }
+    match a.expr(result.strip_parens(a)).kind {
+        ast::ExprKind.Name, ast::ExprKind.Binary => {}
+        _ => return none
+    }
+    let arms: []ast::Arm = a.arms.get(m.arms)
+    let no: []ast::Stmt = a.stmts(arms[1].body.stmts)
+    let pat: ast::Pattern = a.patterns.get(arms[0].patterns)[0]
+    if src.text[usize(pat.start)..<usize(pat.end)].contains("//") {
+        return none
+    }
+    let start: ast::Expr
+    match pat.kind {
+        ast::PatternKind.Value => start = a.expr(pat.kind.value.strip_parens(a))
+        _ => return null
+    }
+    let lit: ast::StructLit
+    match start.kind {
+        ast::ExprKind.StructLit => lit = start.kind.value
+        _ => return null
+    }
+    let ty: String = lit.type_name.text(src)
+    let row: TypeRow = b.types.row(id)
+    let variant: ?ast::Name = lit.variant
+    if (
+        variant == null
+        || lit.rest != null
+        || row.name != ty
+        || s.slot(ty) != 0
+        || row.variants == null
+        || row.variants.len() < 2
+        || row.generic != null
+    ) {
+        return null
+    }
+    let v: ?u32 = row.engine_variant(variant.text(src))
+    if v == null {
+        return null
+    }
+    let fields: []Field = row.list(usize(v) + 1)
+    var reads = Map<String, String>.new()
+    var seen = Set<u32>.new()
+    for f in a.field_inits.get(lit.fields) {
+        let k: ast::ExprKind = a.expr(f.value.strip_parens(a)).kind
+        let x: String
+        match k {
+            ast::ExprKind.Name => x = src.spelling(k.text)
+            _ => return null
+        }
+        let part: String = f.name.text(src)
+        let i: ?u32 = engine_record_field(fields, part)
+        if i == null || s.slot(x) != 0 || (x[0] >= 'A' && x[0] <= 'Z') {
+            return none
+        }
+        if fields[usize(i)].is_indirect || reads.contains(x) || seen.contains(i) {
+            return none
+        }
+        if x == "_" || !s.fresh_result(b, src, x) {
+            return null
+        }
+        if fields[usize(i)].type != want {
+            if lit.fields.len() != 1 {
+                return null
+            }
+            return none
+        }
+        seen->add(i)
+        reads->put(x.clone(), "${name}.${part}")
+    }
+    if no.len() == 1 {
+        let other: ast::Stmt = no[0]
+        match other {
+            ast::Stmt.Ret => {
+                let fallback: ?ast::ExprRef = other.value.value
+                if fallback == null {
+                    return null
+                }
+                let k: ast::ExprKind = a.expr(fallback.strip_parens(a)).kind
+                match k {
+                    ast::ExprKind.Name => {
+                        let n: usize = s.slot(src.spelling(k.text))
+                        if n == 0 {
+                            return none
+                        }
+                        if (
+                            s.locals[n - 1].type != want
+                            || s.locals[n - 1].owned
+                            || s.locals[n - 1].writable
+                        ) {
+                            return null
+                        }
+                    }
+                    _ => {
+                        if !forward_scalar_fits(k, want) {
+                            return null
+                        }
+                    }
+                }
+            }
+            _ => return null
+        }
+    }
+    var pieces = List<diag::Piece>.new()
+    if !if_let_reads(src, a, result, reads, want, mut pieces, 0) {
+        return null
+    }
+    return if_let_replacement(src, a, e, m, indent, start.start, variant, own pieces)
+}
+
+fn if_let_reads(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    reads: Map<String, String>,
+    want: checked::Type,
+    pieces: mut List<diag::Piece>,
+    depth: usize,
+) bool {
+    let node: ast::Expr = a.expr(e.strip_parens(a))
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Name => {
+            let text: ?String = reads.get(src.spelling(k.text))
+            if text == null {
+                return false
+            }
+            pieces->push(diag::Piece{ start: node.start, end: node.end, text: text.clone(), .. })
+            return true
+        }
+        ast::ExprKind.Binary => {
+            return (
+                depth < 64
+                && want.is_number()
+                && (k.op == ast::BinOp.Add || k.op == ast::BinOp.Sub || k.op == ast::BinOp.Mul)
+                && if_let_reads(src, a, k.lhs, reads, want, mut pieces, depth + 1)
+                && if_let_reads(src, a, k.rhs, reads, want, mut pieces, depth + 1)
+            )
+        }
+        _ => return false
+    }
+}
+
+// Null and plain-variant recovery has no field substitutions. The parser
+// supplies the edit, but both arms still need ordinary match checking.
+fn parser_if_let(a: ast::Arena, e: ast::ExprRef, m: ast::Match) bool {
+    let arms: []ast::Arm = a.arms.get(m.arms)
+    if arms.len() != 2 || arms[0].patterns.count != 1 || arms[1].patterns.count != 1 {
+        return false
+    }
+    let wildcard: ast::Pattern = a.patterns.get(arms[1].patterns)[0]
+    if wildcard.start != a.expr(e).start || wildcard.end != wildcard.start {
+        return false
+    }
+    let p: ast::Pattern = a.patterns.get(arms[0].patterns)[0]
+    match p.kind {
+        ast::PatternKind.Value => {
+            match a.expr(p.kind.value).kind {
+                ast::ExprKind.Field, ast::ExprKind.Null, ast::ExprKind.MethodCall => return true
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return false
+}

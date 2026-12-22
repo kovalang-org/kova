@@ -1,0 +1,467 @@
+//! A literal whose shape its place doesn't take: a number, `null` or an array.
+//! The walk stops at the literal; the caller that knows what the place takes
+//! reports it here.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// Stops at a literal that the type wanted of it can't hold.
+fn (s: mut Forward)->unfit(why: usize) checked::Type {
+    if s.reason == 0 {
+        s.misfit_depth = s.depth
+    }
+    return s->stop(why)
+}
+
+// Whether the walk stopped at a literal that has no type of its own.
+fn (s: Forward).untyped_stop() bool {
+    return s.reason == 39 || s.reason == 12 || s.reason == 37
+}
+
+// A literal where its type never goes, one with a fraction where an integer
+// goes, or an array of another length.
+fn (s: mut Forward)->literal_misfit(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    want: checked::Type,
+) bool {
+    if (
+        s.misfit_depth != s.depth + 1
+        || s.poisoned
+        || s.child
+        || s.refusal != 0
+        || s.literals.len() != 0
+        || !s.result_evidence()
+    ) {
+        return false
+    }
+    let node: ast::Expr = a.expr(e.strip_parens(a))
+    // An interface that whole numbers implement doesn't pick one of them.
+    if want.named_index() != null && b.interface_type(want) {
+        let number: bool = b.takes_number(want)
+        match node.kind {
+            ast::ExprKind.Null => return number && s->untyped_null(src, a, e)
+            _ => {}
+        }
+        if number {
+            return s->untyped_literal(b, src, a, e, null, null)
+        }
+    }
+    let arithmetic: bool
+    match node.kind {
+        ast::ExprKind.Unary, ast::ExprKind.Binary => arithmetic = true
+        _ => arithmetic = false
+    }
+    if (arithmetic && !parser::needs_context(e, a)) || !b.takes_no_literal(want, node.kind) {
+        return false
+    }
+    // A number is told with its parentheses, as an operand is.
+    let at: u32
+    if forward_literal(node.kind) || arithmetic {
+        at = a.expr(e).start
+    } else {
+        at = node.start
+    }
+    let x: String = source_of(src, a, e)
+    let shown: String
+    if x.contains("\n") {
+        shown = "…"
+    } else {
+        shown = x
+    }
+    var held: checked::Type = want
+    if held.is_union() {
+        held = held.union_value()
+    }
+    let to: String = b.table_type_name(want, src, b.units)
+    let code: String
+    let message: String
+    let fix: String
+    match node.kind {
+        ast::ExprKind.Null => {
+            code = "type-mismatch"
+            message = "`null` is a value only of an optional, and ${diag::an(to)} is wanted here"
+            if held == checked::VOID {
+                fix = "write `return` alone, or return an error"
+            } else {
+                fix = "give ${diag::an(to)}; to allow null, make the type `?${b.table_type_name(held, src, b.units)}` where it is declared"
+            }
+        }
+        ast::ExprKind.ArrayLit => {
+            let ty: String = b.table_type_name(held.base(), src, b.units)
+            let len: u64 = u64(node.kind.items.len())
+            let expected: ?u64 = b.array_length(held.base())
+            if expected != null {
+                code = "array-length"
+                message = "${diag::an(ty)} is wanted here, and this literal has ${len} item${array_plural(len)}"
+                fix = "give ${expected} item${array_plural(expected)}; ${expected} of one value is `${ty}.filled(x)`"
+            } else {
+                code = "type-mismatch"
+                message = "`${shown}` is an array, and ${diag::an(to)} is wanted here"
+                fix = b.array_fix(held.base(), ty, s.given_items(b, src, a, node), len == 0)
+            }
+        }
+        _ => {
+            code = "type-mismatch"
+            let kind: String
+            if held.base().is_int() {
+                kind = "has a fraction"
+                fix = "write a whole number, or change the type wanted here to `f64`"
+            } else {
+                kind = "is a number"
+                if held == checked::VOID {
+                    fix = "write `return` alone, or return an error"
+                } else if to == "std::Duration" {
+                    var number = "100"
+                    match node.kind {
+                        ast::ExprKind.Int => number = x.clone()
+                        _ => {}
+                    }
+                    fix = "a span of time is never a bare number, so its unit shows: write `${number}s` or `${number}ms`"
+                } else if to.starts_with("std::Handle<") {
+                    fix = "a handle map's values are reached by the handles its `add` gives, never by position: keep the one `add` gives, as in `let h = m->add(x)`, and pass `h`"
+                } else if b.parameter_type(held.base()) {
+                    let t: String = b.table_type_name(held.base(), src, b.units)
+                    fix = "`${t}` is a type parameter, which may be any type: pass a value of it from a parameter, or constrain it by `std::Number`, as in `${t}: std::Number`, whose types each hold 0 to 127"
+                } else if b.types.pointee(held.base()) != null {
+                    fix = "an address comes from C or from `ptr::of(place)`; one that points nowhere is `null`, in a `${b.table_type_name(held.base().optional(), src, b.units)}`"
+                } else if held.is_vector() {
+                    fix = "a number in every lane is a vector: write `${to}.filled(${shown})`"
+                } else {
+                    fix = "give ${diag::an(to)} here, or change the type wanted here"
+                }
+            }
+            message = "`${shown}` ${kind}, and ${diag::an(to)} is wanted here"
+        }
+    }
+    s.reports->add(src, at, own code, own message, own fix)
+    s->reported()
+    return true
+}
+
+fn (b: BodyInput).parameter_type(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    return id != null && b.types.holds(id) && b.types.row(id).param
+}
+
+fn (b: BodyInput).takes_number(iface: checked::Type) bool {
+    let id: ?u32 = iface.named_index()
+    return (
+        id != null
+        && (
+            b.types.satisfies(checked::TYPE_U32, id) == Has.Yes
+            || b.types.wire_proof(checked::TYPE_U32, id)
+        )
+    )
+}
+
+fn (b: BodyInput).array_length(t: checked::Type) ?u64 {
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return null
+    }
+    return b.types.row(id).array
+}
+
+// An array literal as it is written where its items are given away: an owner
+// that this body holds goes with `own`.
+fn (s: Forward).given_items(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    node: ast::Expr,
+) String {
+    let text: String = src.text[usize(node.start)..<usize(node.end)]
+    if text.contains("\n") {
+        return "…"
+    }
+    var out: String = ""
+    var from: usize = usize(node.start)
+    match node.kind {
+        ast::ExprKind.ArrayLit => {
+            for item in a.operands.get(node.kind.items) {
+                let x: ast::Expr = a.expr(item)
+                match x.kind {
+                    ast::ExprKind.Name => {
+                        let slot: usize = s.slot(source_of(src, a, item))
+                        if (
+                            slot != 0
+                            && s.locals[slot - 1].owned
+                            && s.locals[slot - 1].state.loan == 0
+                            && b.types.moves(s.locals[slot - 1].type)
+                        ) {
+                            out->append("${src.text[from..<usize(x.start)]}own ")
+                            from = usize(x.start)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out->append(src.text[from..<usize(node.end)])
+    return out
+}
+
+// How to make what `t` is of the array literal `x`.
+fn (b: BodyInput).array_fix(t: checked::Type, ty: String, x: String, empty: bool) String {
+    if t.is_vector() {
+        return "a vector is loaded from an array: write `${ty}.load(${x})`"
+    }
+    let id: ?u32 = t.named_index()
+    if id != null && b.types.holds(id) && b.forward_std(b.types.row(id).src) {
+        let name: String = b.types.row(b.types.row(id).decl(id)).name
+        if empty && (name == "List" || name == "Set" || name == "Map") {
+            return "an empty one is made by `new`: write `${ty}.new()`"
+        }
+        if name == "List" || name == "Set" {
+            return "it is made of items by `from`: write `${ty}.from(${x})`"
+        }
+    }
+    return "give ${diag::an(ty)} here, or change the type wanted here"
+}
+
+// `null` in a place that says nothing of its type.
+fn (s: mut Forward)->untyped_null(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    s.reports->add(
+        src,
+        a.expr(e.strip_parens(a)).start,
+        "untyped-null",
+        "`null` needs an optional type from its context",
+        "give it one, as in `let x: ?u32 = null`",
+    )
+    s->reported()
+    return true
+}
+
+// Whether `k` is a literal that `want`, a known type, can never hold. What an
+// interface or a pointer makes of a number or an array isn't known here.
+fn (b: BodyInput).takes_no_literal(want: checked::Type, k: ast::ExprKind) bool {
+    if want == checked::ERR || !b.types.forward_known(want) {
+        return false
+    }
+    var held: checked::Type = want
+    if want.is_union() {
+        // An error is a struct or an enum, which no literal without a name is.
+        let error: checked::Type = want.union_error()
+        held = want.union_value()
+        if error.is_optional() || error.is_number() || error == checked::STRING {
+            return false
+        }
+        let id: ?u32 = error.named_index()
+        if id == null || b.interface_type(error) || b.types.row(id).param {
+            return false
+        }
+    }
+    if held.is_union() {
+        return false
+    }
+    match k {
+        ast::ExprKind.Null => return !held.is_optional() && !b.interface_type(held)
+        _ => {}
+    }
+    let to: checked::Type = held.base()
+    if to.is_union() || b.interface_type(to) || b.types.forward_numeric(to) != 0 {
+        return false
+    }
+    if b.types.pointee(to) != null {
+        // C may take the address of an array, never a number.
+        match k {
+            ast::ExprKind.ArrayLit => return false
+            _ => {}
+        }
+    }
+    match k {
+        ast::ExprKind.Int => return !to.is_number()
+        // Arithmetic on numbers alone, as the caller has checked.
+        ast::ExprKind.Unary, ast::ExprKind.Binary => return !to.is_number()
+        ast::ExprKind.Float => return !to.is_float()
+        ast::ExprKind.ArrayLit => {
+            let expected: ?u64 = b.array_length(to)
+            if expected != null {
+                return expected != u64(k.items.len())
+            }
+            return b.items_of(to) == checked::ERR || !b.types.is_slice(to)
+        }
+        _ => return false
+    }
+}
+
+// The literal `e` as an operand that the value on the other side can't work
+// with. `other` is null where that side has no value.
+fn (s: mut Forward)->literal_operand(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    at: u32,
+    other: ?checked::ExprId,
+    e: ast::ExprRef,
+) bool {
+    if (
+        !s.untyped_stop()
+        || s.misfit_depth != s.depth + 1
+        || s.poisoned
+        || s.child
+        || s.refusal != 0
+        || s.literals.len() != 0
+        || !s.result_evidence()
+    ) {
+        return false
+    }
+    let node: ast::Expr = a.expr(e.strip_parens(a))
+    let x: String = source_of(src, a, e)
+    if forward_null_literal(node.kind) {
+        if op == ast::BinOp.Default {
+            s.reports->add(
+                src,
+                node.start,
+                "null-default",
+                "the left side of `??` is `null`, so the value is always the right side",
+                "write the right side alone, without `null ??`",
+            )
+            s->reported()
+            return true
+        }
+        return op != ast::BinOp.Eq && op != ast::BinOp.Ne && s->untyped_null(src, a, e)
+    }
+    if other == null || op == ast::BinOp.Default {
+        return false
+    }
+    let t: checked::Type = s.out.expr(other).type
+    if t.is_lanes() && forward_literal(node.kind) && op != ast::BinOp.Eq && op != ast::BinOp.Ne {
+        let ty: String = b.table_type_name(t, src, b.units)
+        let fix: String
+        if t.is_vector() {
+            fix = "a number in every lane is a vector: write `${ty}.filled(${source_of(src, a, e.strip_parens(a))})`"
+        } else {
+            fix = "give ${diag::an(ty)} here, as a comparison of two vectors does"
+        }
+        s.reports->add(
+            src,
+            a.expr(e).start,
+            "operand-type",
+            "`${op.symbol()}` works lane by lane on two `${ty}`s, and `${x}` is a number",
+            own fix,
+        )
+        s->reported()
+        return true
+    }
+    if b.time_value(t) && !op.is_comparison() {
+        let right: bool = node.start > at
+        if op == ast::BinOp.Add || op == ast::BinOp.Sub || (op == ast::BinOp.Div && !right) {
+            let id: ?u32!RowError = b.types.std_decl("std::Duration")
+            if id.error != null || id == null || b.types->demand(id) == null {
+                return false
+            }
+            return s->literal_misfit(b, src, a, e, checked::Type.of_named(id))
+        }
+        if !right || !forward_literal(node.kind) {
+            return false
+        }
+        s->time_pair(b, src, at, op.symbol(), t, checked::TYPE_I64)
+        s->reported()
+        return true
+    }
+    // Other types may declare an operator that takes a number.
+    if !op.is_comparison() && !t.is_number() {
+        return false
+    }
+    return s->literal_misfit(b, src, a, e, t)
+}
+
+// `[2]u32(x)` of a value that isn't an array literal. Null where the type
+// itself may be wrong, which is told first.
+fn (s: mut Forward)->array_conversion(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    name: String,
+    at: u32,
+    args: []ast::ExprRef,
+) ?checked::Type {
+    let close: ?usize = name.index_of("]")
+    if close == null || s.reason != 0 || s.constant || s.child {
+        return null
+    }
+    let whole: String
+    if name.starts_with("[_]") {
+        whole = "[4]${name[3..]}"
+    } else {
+        whole = name.clone()
+    }
+    let t: checked::Type = b->forward_initialized_type(src, a, whole, null, null)
+    if t == checked::ERR || b.array_length(t) == null {
+        return null
+    }
+    if args.len() != 1 {
+        s.reports->add(
+            src,
+            at,
+            "argument-count",
+            "a conversion takes one value, but is given ${args.len()}",
+            "give the items in one literal: `${name}([a, b])`",
+        )
+        return s->proven_part(b, src, a, e, 26)
+    }
+    let given: usize = s.reports.items.len()
+    let fix: String
+    if parser::needs_context(args[0], a) {
+        if array_literal(a, args[0]) {
+            return null
+        }
+        fix = "for an array of one value, write `${whole}.filled(${source_of(src, a, args[0])})`"
+    } else {
+        s->expr(mut b, src, a, args[0], checked::ERR)
+        if s.reason != 0 || s.reports.items.len() != given {
+            return s->stop(26)
+        }
+        fix = "convert each item in a loop, and put it into a `List` or into an array made by `${whole}.filled(…)`"
+    }
+    s.reports->add(
+        src,
+        a.expr(args[0]).start,
+        "array-conversion",
+        "`${name}(…)` gives a type to an array literal directly inside it, and `${source_of(src, a, args[0])}` is none: an array is not converted whole",
+        own fix,
+    )
+    return s->proven_part(b, src, a, e, 26)
+}
+
+// `[]` in a place that says nothing of its items.
+fn (s: mut Forward)->untyped_empty(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    d: ?ast::Local,
+) bool {
+    let node: ast::Expr = a.expr(e.strip_parens(a))
+    match node.kind {
+        ast::ExprKind.ArrayLit => {
+            if node.kind.items.len() != 0 {
+                return false
+            }
+        }
+        _ => return false
+    }
+    let name: String
+    if d != null {
+        name = literal_declaration(src, d)
+    } else {
+        name = "let xs"
+    }
+    s.reports->add(
+        src,
+        node.start,
+        "untyped-literal",
+        "an empty array literal, `[]`, needs the type of its items from where it goes",
+        "write the type where it goes, as in `${name}: [0]u32 = []`; an empty list is `List<u32>.new()`",
+    )
+    s->reported()
+    return true
+}

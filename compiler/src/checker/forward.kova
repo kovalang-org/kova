@@ -1,0 +1,1598 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+import kova_selfhost::host
+
+// What a loop walks: as written, without `.reversed()` or `.chunks(n)`, and as checked.
+struct ForwardWalked {
+    place: ast::ExprRef,
+    value: checked::ExprId,
+}
+
+struct ForwardLocal {
+    index: u32,
+    start: u32,
+    once_issue: u32 = 0,
+    owned_error: u32 = 0,
+    state: ForwardState = ForwardState{ .. },
+    owned: bool = false,
+    callback: bool = false,
+    // A parameter of an anonymous function.
+    anon_param: bool = false,
+    writable: bool = false,
+    read: bool = false,
+    guard_last: bool = false,
+    static_loan: bool = false,
+    initial_view: bool = false,
+    // In an anonymous function: a name outside it that holds a view.
+    outer_view: bool = false,
+    limited: bool = false,
+    unlimited: ?EngineUnlimited = null,
+    narrowed: bool = false,
+    // An optional that was once declared with, or assigned, a value.
+    given_value: bool = false,
+    frozen_world: bool = false,
+    return_item: bool = false,
+    // The place whose items a loop gives it, in a function that returns a view.
+    item_of: u32 = 0,
+    // An item of a value nothing names, or of such an item: the slot of the
+    // outermost one, and what its loop walks. No view of it can be bound.
+    unnamed: usize = 0,
+    walked: ?ForwardWalked = null,
+    reread: bool = false,
+    changed: bool = false,
+    // Only a `lock mut` of a mutex in it changed something, which needs no `mut`.
+    only_locked: bool = false,
+    // Something was put in it or in a part of it, also through another name.
+    written: bool = false,
+    // The receive loops, one bit each, where some way to the next pass doesn't
+    // show that it holds no sender of the channel.
+    unproven: u32 = 0,
+    wrote_inside: bool = false,
+    // What a writable item of an iterator lies in. No loan: see `pass_wrote`.
+    lies_in: u32 = 0,
+    taken: bool = false,
+    take_loop: bool = false,
+    // It was still gone when that loop came round.
+    take_round: bool = false,
+    // A `break` left that loop after the move, in the same pass.
+    take_leaves: bool = false,
+    held: bool = false,
+    // What a reader's `read` filled, bound by `let`.
+    piece: bool = false,
+    lock_data: bool = false,
+    // What a loop gives each pass, and whether it counts a range.
+    passing: bool = false,
+    counter: bool = false,
+    writer: bool = false,
+    tested: bool = false,
+    world: u32 = 0,
+    branch: u32 = 0,
+    take_statement: u32 = 0,
+    carried_read: u32 = 0,
+    group_access: u32 = 0,
+    id: u32,
+    type: checked::Type,
+}
+
+// Place identity for type refinements. Even: local slot * 2. Odd: a
+// projection in `parents`. Zero: temporary. Intern only distinct paths,
+// not an entry per expression. A path is meaningful only in its scope.
+struct Forward {
+    child: bool = false,
+    // Checks a constant's value or a field default: no call can run.
+    constant: bool = false,
+    supplied: List<SuppliedDefault> = List<SuppliedDefault>.new(),
+    needed: ?NeededDefault = null,
+    needed_constant: ?u32 = null,
+    captured_cap: ?CapturedCapability = null,
+    // Each `let` without a value where the anonymous function is made, and
+    // where it is first read.
+    captured_unset: List<CapturedCapability> = List<CapturedCapability>.new(),
+    // The anonymous function lies in the body of an iterator.
+    in_iterator: bool = false,
+    outer: u32 = 0,
+    lexical_demands: DemandRun = DemandRun{ .. },
+    hidden_places: List<ForwardHiddenPlace> = List<ForwardHiddenPlace>.new(),
+    fact_proofs: List<checked::Type> = List<checked::Type>.new(),
+    field_proof: ForwardFieldProof = ForwardFieldProof{ .. },
+    active_place: u32 = 0,
+    place_read: ?u32 = null,
+    static_variant: ?checked::ExprId = null,
+    binding_read: bool = false,
+    anons: List<checked::Anon> = List<checked::Anon>.new(),
+    start: u32 = 0,
+    end: u32 = 0,
+    traversal: ForwardTraversal = ForwardTraversal{ .. },
+    append_run: bool = false,
+    pointer_input: ?u32 = null,
+    // `ptr::of(place)` reads nothing in the place, so it ends no writable binding.
+    address_of: ?ast::ExprRef = null,
+    addressing: bool = false,
+    observed_field: ?u32 = null,
+    // The place that `==`, `!=` or `??` reads as it is declared, or 0.
+    whole_read: u32 = 0,
+    // Where the proofs of the test being checked begin in `refinements`.
+    test_from: usize = usize.MAX,
+    // The operand of `ptr::of` or `ptr::cast`, whose result is another way to it.
+    copied_pointer: ?u32 = null,
+    // Where `ptr::of` stands, which is what its error names.
+    copied_at: ?u32 = null,
+    // The field that ended the walk: a raw pointer of a handle, read by value.
+    handle_field: ?ForwardHandleField = null,
+    returning: bool = false,
+    pointer_write: bool = false,
+    // The read-only local whose pointer was to be changed through.
+    changed_handle: usize = 0,
+    // A returned value holds a `ptr::of` of a place that isn't the caller's.
+    returns_address: bool = false,
+    pointer_cast: ?u32 = null,
+    cast_type: checked::Type = checked::ERR,
+    recover_syntax: bool = false,
+    if_let_fix: ?ForwardIfLet = null,
+    // The call that ended the walk: it was to hand out a place and does not.
+    unplaced: ?ForwardUnplaced = null,
+    // The walk ended at a write of a whole place that may be absent.
+    absent_place: bool = false,
+    // `mut z` was given for an optional, and `z` is a `?mut T`.
+    absent_lent: bool = false,
+    anon_fixes: List<ForwardAnonFix> = List<ForwardAnonFix>.new(),
+    bad_expression: bool = false,
+    c_marked: bool = false,
+    // Calls with `->` whose place is only read.
+    read_arrows: List<ast::ExprRef> = List<ast::ExprRef>.new(),
+    // The body belongs to a generic function.
+    generic: bool = false,
+    exported: bool = false,
+    operator_calls: List<u32> = List<u32>.new(),
+    c_name_count: u32 = 0,
+    foreign_call: ?checked::ForeignCall = null,
+    accepted: ?checked::BodyId = null,
+    cast_checked: bool = false,
+    inherited: ?checked::BodyId = null,
+    refused: ?checked::BodyId = null,
+    // The row this job published, whichever of the three it is.
+    published: ?checked::BodyId = null,
+    // The walk reached the end of the body with its output intact.
+    walked: bool = false,
+    // A report cut a statement short, though the walk went on after it.
+    skipped: bool = false,
+    warning_only: bool = false,
+    // The capabilities already reported missing, as `EngineContext.lacks`.
+    lacks: u64 = 0,
+    poisoned: bool = false,
+    // A parameter `_: own T` whose cleanup nobody waits for.
+    discarded_owner: bool = false,
+    error_value: ?checked::ExprId = null,
+    out: checked::Bodies,
+    demands: ForwardDemands = ForwardDemands{ .. },
+    file: checked::Text = checked::EMPTY_TEXT,
+    line_hint: usize = 0,
+    formats: List<checked::Type> = List<checked::Type>.new(),
+    rows: List<checked::Stmt> = List<checked::Stmt>.new(),
+    value: ?checked::ExprId = null,
+    adapted_name: ?checked::Type = null,
+    function_values: List<u32> = List<u32>.new(),
+    confirm_site: ?usize = null,
+    generic_uses: List<EngineGenericUse> = List<EngineGenericUse>.new(),
+    lexical_confirmed: List<EngineGenericUse> = List<EngineGenericUse>.new(),
+    confirmed: List<EngineGenericUse> = List<EngineGenericUse>.new(),
+    aliases: ForwardAliases = ForwardAliases{ .. },
+    typed: List<TypedEntry> = List<TypedEntry>.new(),
+    called: List<u32> = List<u32>.new(),
+    // The expressions that gave a number or a `bool`, which hold no place.
+    scalars: List<u32> = List<u32>.new(),
+    call_items: List<checked::ExprId> = List<checked::ExprId>.new(),
+    literal_fixes: List<LiteralFix> = List<LiteralFix>.new(),
+    integers: Map<u32, ForwardInteger> = Map<u32, ForwardInteger>.new(),
+    floats: Map<u32, f64> = Map<u32, f64>.new(),
+    // Set for a constant's value: the folder judges its integer steps unless
+    // they are all literal, as `&&` and `||` can skip one. Floats are judged here.
+    folds_later: bool = false,
+    constants: Map<u32, checked::ExprId> = Map<u32, checked::ExprId>.new(),
+    // The `own` whose value is being read, where that may be a call.
+    given_call: ?ast::ExprRef = null,
+    pending: usize = 0,
+    refusal: usize = 0,
+    // What came before the first held error is unresolved, or its text is
+    // not final: a stop then declines instead of refusing with it.
+    unsure: bool = false,
+    // An initializer reads a constant or a default that has failed itself.
+    inherits: bool = false,
+    failure: ForwardFailure = ForwardFailure{ .. },
+    // The operand left of the one being read, and its type.
+    left_operand: ?ast::ExprRef = null,
+    left_type: checked::Type = checked::ERR,
+    stopped: ForwardStopped = ForwardStopped{ .. },
+    // The `match`es whose patterns leave nothing to report at their start.
+    covered: List<u32> = List<u32>.new(),
+    // The first error already printed on this body before it was walked.
+    printed: ?ForwardPrinted = null,
+    inline_move: ForwardInline = ForwardInline{ .. },
+    missing_sink: ?ast::ExprRef = null,
+    reports: diag::DiagnosticList = diag::DiagnosticList{ .. },
+    // Errors a later pass of an open loop can still disprove. They become
+    // reports once the outermost loop has closed.
+    loop_reports: diag::DiagnosticList = diag::DiagnosticList{ .. },
+    literal_poison: ?ast::ExprRef = null,
+    literals: List<ForwardLiteralRepair> = List<ForwardLiteralRepair>.new(),
+    unread: List<ForwardStore> = List<ForwardStore>.new(),
+    unused: List<ForwardWarning> = List<ForwardWarning>.new(),
+    warnings: diag::DiagnosticList = diag::DiagnosticList{ .. },
+    events: ForwardEvents = ForwardEvents{ .. },
+    drops: ForwardCleanup = ForwardCleanup{ .. },
+    limit: usize = 0,
+    // Forks that are not joined yet.
+    forks: usize = 0,
+    parameters: usize = 0,
+    method: ?ast::Name = null,
+    io_reads: List<LocalDecl> = List<LocalDecl>.new(),
+    pull_at: ?ForwardPull = null,
+    let_initializer: ?ast::ExprRef = null,
+    branch_slot: usize = 0,
+    branch_pure: bool = false,
+    local_base: u32 = 0,
+    next_local: u32 = 0,
+    standing: List<ForwardStanding> = List<ForwardStanding>.new(),
+    undo: List<ForwardDelta> = List<ForwardDelta>.new(),
+    merged: List<ForwardDelta> = List<ForwardDelta>.new(),
+    breaks: List<ForwardDelta> = List<ForwardDelta>.new(),
+    // What the tasks of an arm hold while its other arms are checked.
+    apart: List<ForwardLoan> = List<ForwardLoan>.new(),
+    // A task reads a place that its loop changed before the `spawn`, and no
+    // later pass has met it.
+    unmet: bool = false,
+    // The changes made in the loops of the open groups, in order.
+    group_writes: List<ForwardGroupWrite> = List<ForwardGroupWrite>.new(),
+    // The places that tasks of the open groups write at the `}`.
+    results: List<ForwardResult> = List<ForwardResult>.new(),
+    // The `spawn`s, and the `break`s and `continue`s, walked so far.
+    tasks: u32 = 0,
+    jumps: u32 = 0,
+    loop_number: u32 = 0,
+    retirements: List<ForwardRetirement> = List<ForwardRetirement>.new(),
+    // Who started the job walks the body again when a loop lost a proof.
+    rewalks: bool = false,
+    lost: List<ForwardLost> = List<ForwardLost>.new(),
+    // This walk found a loss, so nothing it made stands.
+    again: bool = false,
+    // How often the job walked its body.
+    walks: u32 = 0,
+    // What a test for null found to hold none: such a test proves nothing.
+    idle_tests: List<u32> = List<u32>.new(),
+    // The proofs read by inside a loop.
+    rested: List<u32> = List<u32>.new(),
+    // The walk stopped in a loop that may lose a proof it read by.
+    doubted: bool = false,
+    edges: List<ForwardLoop> = List<ForwardLoop>.new(),
+    loans: List<ForwardLoan> = List<ForwardLoan>.new(),
+    // Set while a list is reserved to find the item that is written.
+    locating: bool = false,
+    changes: List<ForwardChange> = List<ForwardChange>.new(),
+    omissions: List<ForwardOmission> = List<ForwardOmission>.new(),
+    unsets: List<ForwardUnset> = List<ForwardUnset>.new(),
+    terminal: bool = false,
+    dead: bool = false,
+    // The place a task's result is written to, during that write.
+    publishing: u32 = 0,
+    // While a `spawn` works out what it gives its task, the number of that
+    // `spawn`: nothing is written yet to the place it alone gives a result.
+    giving: u32 = 0,
+    // While a read ends the writable names of what it reads.
+    reads_owner: bool = false,
+    fall: ?FallOff = null,
+    root_stmts: ast::Stmts = ast::Stmts{ .. },
+    iteration: ForwardIteration = ForwardIteration{ .. },
+    iterator_: bool = false,
+    lone_return: bool = false,
+    try_guards: List<ForwardTryGuard> = List<ForwardTryGuard>.new(),
+    void_try: ?ast::ExprRef = null,
+    marked_drop: ?u32 = null,
+    comparing: bool = false,
+    tagged: ?ForwardTag = null,
+    // The last `if` or `match` met where a value goes.
+    choice: ?ast::ExprRef = null,
+    marked_assertion: ?ast::ExprRef = null,
+    null_asserted: ?ast::ExprRef = null,
+    // The right operand of an equality, inside its parentheses.
+    compared: ?u32 = null,
+    error_probe: ?ast::ExprRef = null,
+    tested_call: ?ast::ExprRef = null,
+    in_arm: bool = false,
+    discard_depth: usize = 0,
+    spawn_depth: ?usize = null,
+    group: ?u32 = null,
+    locked_places: List<ast::ExprRef> = List<ast::ExprRef>.new(),
+    group_scope: usize = 0,
+    hold_scope: usize = 0,
+    outer_group_at: ?u32 = null,
+    forwarded_types: checked::Run<checked::Type> = checked::Run<checked::Type>{ .. },
+    group_errors: checked::Run<checked::Type> = checked::Run<checked::Type>{ .. },
+    worker_value: ?checked::Type = null,
+    channel: ?checked::ExprId = null,
+    paired_ends: bool = false,
+    channel_pairs: List<ForwardPair> = List<ForwardPair>.new(),
+    sender_clones: List<ForwardClone> = List<ForwardClone>.new(),
+    // The locals before each loop over a receive, and at the end of its passes.
+    changed_before: List<ForwardPassLocal> = List<ForwardPassLocal>.new(),
+    narrowed: ?checked::ExprId = null,
+    narrowed_limit: bool = false,
+    narrowed_world: u32 = 0,
+    // The body narrows a `Cpu`. The result doesn't say whose world it runs on.
+    cpu_narrowed: bool = false,
+    worker_constants: List<checked::ExprId> = List<checked::ExprId>.new(),
+    worker_inputs: List<WorkerInput> = List<WorkerInput>.new(),
+    worker_slots: List<checked::ExprId> = List<checked::ExprId>.new(),
+    condition: usize = 0,
+    write_expr: ?u32 = null,
+    // A place given to the call being checked with `mut`: its proofs end when
+    // the call runs, not here. Taken by the first that defers.
+    late_expr: ?u32 = null,
+    late_path: u32 = 0,
+    retained_place: ?u32 = null,
+    address_index: ?u32 = null,
+    borrow_wrapper: ?u32 = null,
+    reverse_loans: bool = false,
+    assigning: bool = false,
+    steps: List<checked::PathStep> = List<checked::PathStep>.new(),
+    test_position: bool = false,
+    target: ?u32 = null,
+    base_expr: ?u32 = null,
+    view: bool = false,
+    names: PackageNames = PackageNames{ .. },
+    builtins: PackageBuiltins = PackageBuiltins{ .. },
+    records: List<?bool> = List<?bool>.new(),
+    locals: List<ForwardLocal> = List<ForwardLocal>.new(),
+    slots: List<usize> = List<usize>.new(),
+    reason: usize = 0,
+    // One more than the depth at which the last failed fit left `value`.
+    misfit_depth: usize = 0,
+    fitting: ForwardFitting = ForwardFitting.Used,
+    depth: usize = 0,
+    place_expr: ?u32 = null,
+    // Null asks a writable call to supply the inferred binding kind.
+    place_kind: ?checked::ResultPlace = checked::ResultPlace.None,
+    moving: bool = false,
+    own_items_arg: ?u32 = null,
+    unmoved: ForwardUnmoved = ForwardUnmoved{ .. },
+    takes_address: bool = false,
+    lending_literal: ?u32 = null,
+    // The collection that the loop being entered walks.
+    walked_items: ?u32 = null,
+    returned_field: ?u32 = null,
+    bound_part: ?u32 = null,
+    // The places the value of the `let` being read views, if more than one.
+    beside: u32 = 0,
+    // The last argument of the call a `let` is given, where the result lies.
+    lent_part: ?u32 = null,
+    // The operand being checked, if it is only read until its call or
+    // operator ends: `??` may then view a place on each side of it.
+    passed: ?u32 = null,
+    // The places, if several, of the receiver or list that is being read.
+    lenders: u32 = 0,
+    end_proofs: List<checked::Type> = List<checked::Type>.new(),
+    borrow_literal: ?u32 = null,
+    borrow_formal: checked::Type = checked::ERR,
+    borrow_depth: usize = 0,
+    part_owner: ?u32 = null,
+    actual: checked::Type = checked::ERR,
+    loops: usize = 0,
+    optional_writer: bool = false,
+    cases: List<ForwardCase> = List<ForwardCase>.new(),
+    refinements: List<ForwardGuard> = List<ForwardGuard>.new(),
+    // Proofs a callback's body took over from the body around it.
+    outer_proofs: List<ForwardOuterProof> = List<ForwardOuterProof>.new(),
+    path: u32 = 0,
+    defaults: EngineDefaultState = EngineDefaultState{ .. },
+    lifted_call: ?u32 = null,
+    // Whether the operator being applied has an operand it wasn't given.
+    progresses: bool = false,
+    // Operations of a type parameter on constants alone.
+    parameter_constants: Set<u32> = Set<u32>.new(),
+    // A generic body whose literals take defaults: set before its walk.
+    open_defaults: bool = false,
+    // Float constants whose value differs with the width of a parameter.
+    width_constants: Set<u32> = Set<u32>.new(),
+    projections: Map<u64, u32> = Map<u64, u32>.new(),
+    parents: List<ForwardPath> = List<ForwardPath>.new(),
+    unions: bool = false,
+}
+
+// A body can create more types after the initial indexing. Extend the
+// plainness cache only when one of those types is actually inspected.
+fn (s: mut Forward)->indexed(types: TypeStore, id: u32) bool {
+    if usize(id) >= s.records.len() {
+        s->index(types)
+    }
+    return usize(id) < s.records.len() && types.holds(id)
+}
+
+fn (s: mut Forward)->index(types: TypeStore) {
+    // The first body indexes the entire installed library. Fill its empty
+    // memo in one allocation; later bodies only append newly made types.
+    if s.records.len() == 0 {
+        s.records = List<?bool>.filled(usize(types.len()), null)
+        return
+    }
+    for _ in s.records.len()..<usize(types.len()) {
+        s.records->push(null)
+    }
+}
+
+// Drop the previous job's rows. An initializer runs with the same empty state.
+// tools/body_state.py checks that no field of the body before is left.
+fn (s: mut Forward)->start_job(b: BodyInput, stmts: ast::Stmts) {
+    s.hidden_places->clear()
+    s.results->clear()
+    s.group_writes->clear()
+    s.unmet = false
+    s.fact_proofs->clear()
+    s.field_proof = ForwardFieldProof{ .. }
+    s.end_proofs->clear()
+    s.active_place = 0
+    s.place_read = null
+    s.static_variant = null
+    s.poisoned = b.poisoned_signature()
+    s.discarded_owner = false
+    s.error_value = null
+    s.anons->clear()
+    s.lexical_demands = DemandRun{ .. }
+    s.root_stmts = stmts
+    s.tested_call = null
+    s.null_asserted = null
+    s.compared = null
+    s.demands->reset(s.out.expr_count(), s.out.stmt_count())
+    s.rows->clear()
+    s.try_guards->clear()
+    s.channel = null
+    s.paired_ends = false
+    s.channel_pairs->clear()
+    s.sender_clones->clear()
+    s.changed_before->clear()
+    s.narrowed = null
+    s.io_reads->clear()
+    s.pull_at = null
+    s.let_initializer = null
+    s.reverse_loans = false
+    s.adapted_name = null
+    s.function_values->clear()
+    s.confirm_site = null
+    s.generic_uses->clear()
+    s.lexical_confirmed->clear()
+    s.confirmed->clear()
+    s.formats->clear()
+    s.aliases->reset()
+    s.typed->clear()
+    s.c_name_count = 0
+    s.foreign_call = null
+    s.bad_expression = false
+    s.c_marked = false
+    s.read_arrows->clear()
+    s.generic = b.type_parameters.len() != 0
+    s.exported = false
+    s.operator_calls->clear()
+    s.called->clear()
+    s.scalars->clear()
+    s.method = null
+    s.left_operand = null
+    s.call_items->clear()
+    s.loop_reports.items->clear()
+    s.integers->clear()
+    s.literal_fixes->clear()
+    s.floats->clear()
+    s.constants->clear()
+    s.worker_constants->clear()
+    s.defaults = EngineDefaultState{ .. }
+    s.lifted_call = null
+    s.parameter_constants->clear()
+    s.width_constants->clear()
+    s.events->reset(
+        !s.poisoned && (b.export_facts || b.demand == BodyDemand.Packet || s.open_defaults),
+    )
+    s.missing_sink = null
+    s.inline_move = ForwardInline{ .. }
+    s.reports.items->clear()
+    s.warnings.items->clear()
+    s.unread->clear()
+    s.unused->clear()
+    s.literal_poison = null
+    s.literals->clear()
+    s.value = null
+    s.pending = 0
+    s.refusal = 0
+    s.walked = false
+    s.warning_only = false
+    s.lacks = 0
+    s.unsure = false
+    s.inherits = false
+    s.failure = ForwardFailure{ .. }
+    s.stopped = ForwardStopped{ .. }
+    s.walked = false
+    s.skipped = false
+    s.warning_only = false
+    s.lacks = 0
+    s.covered->clear()
+    s.drops->reset()
+    s.reason = 0
+    s.misfit_depth = 0
+    s.path = 0
+    s.terminal = false
+    s.fall = null
+    s.target = null
+    s.takes_address = false
+    s.borrow_literal = null
+    s.borrow_formal = checked::ERR
+    s.borrow_depth = 0
+    s.part_owner = null
+    s.base_expr = null
+    s.limit = 0
+    s.forks = 0
+    s.local_base = s.out.next_local().index
+    s.next_local = 0
+    s.undo->clear()
+    s.merged->clear()
+    s.breaks->clear()
+    s.apart->clear()
+    s.tasks = 0
+    s.jumps = 0
+    s.retirements->clear()
+    s.again = false
+    s.rested->clear()
+    s.idle_tests->clear()
+    s.doubted = false
+    s.loop_number = 0
+    s.edges->clear()
+    s.test_from = usize.MAX
+    s.loans->clear()
+    s.changes->clear()
+    s.omissions->clear()
+    s.unsets->clear()
+    s.loops = 0
+    s.optional_writer = false
+    s.iteration->reset()
+    s.depth = 0
+    s.cases->clear()
+    s.standing->clear()
+    s.projections->clear()
+    s.parents->clear()
+    s.unions = false
+    s.needed = null
+    s.needed_constant = null
+    s.captured_cap = null
+    s.captured_unset->clear()
+    s.in_iterator = false
+    s.outer = 0
+    s.binding_read = false
+    s.traversal = ForwardTraversal{ .. }
+    s.append_run = false
+    s.pointer_input = null
+    s.address_of = null
+    s.addressing = false
+    s.observed_field = null
+    s.whole_read = 0
+    s.copied_pointer = null
+    s.copied_at = null
+    s.handle_field = null
+    s.returning = false
+    s.pointer_write = false
+    s.changed_handle = 0
+    s.returns_address = false
+    s.pointer_cast = null
+    s.cast_type = checked::ERR
+    s.if_let_fix = null
+    s.unplaced = null
+    s.absent_place = false
+    s.absent_lent = false
+    s.anon_fixes->clear()
+    s.accepted = null
+    s.cast_checked = false
+    s.inherited = null
+    s.refused = null
+    s.published = null
+    s.line_hint = 0
+    s.folds_later = false
+    s.given_call = null
+    s.left_type = checked::ERR
+    s.parameters = 0
+    s.branch_slot = 0
+    s.branch_pure = false
+    s.locating = false
+    s.dead = false
+    s.publishing = 0
+    s.giving = 0
+    s.reads_owner = false
+    s.iterator_ = false
+    s.lone_return = false
+    s.void_try = null
+    s.marked_drop = null
+    s.comparing = false
+    s.tagged = null
+    s.choice = null
+    s.marked_assertion = null
+    s.error_probe = null
+    s.in_arm = false
+    s.discard_depth = 0
+    s.spawn_depth = null
+    s.group = null
+    s.locked_places->clear()
+    s.group_scope = 0
+    s.hold_scope = 0
+    s.outer_group_at = null
+    s.forwarded_types = checked::Run<checked::Type>{ .. }
+    s.group_errors = checked::Run<checked::Type>{ .. }
+    s.worker_value = null
+    s.narrowed_limit = false
+    s.narrowed_world = 0
+    s.cpu_narrowed = false
+    s.worker_inputs->clear()
+    s.worker_slots->clear()
+    s.condition = 0
+    s.write_expr = null
+    s.late_expr = null
+    s.late_path = 0
+    s.retained_place = null
+    s.address_index = null
+    s.borrow_wrapper = null
+    s.assigning = false
+    s.steps->clear()
+    s.test_position = false
+    s.view = false
+    s.locals->clear()
+    s.fitting = ForwardFitting.Used
+    s.place_expr = null
+    s.place_kind = checked::ResultPlace.None
+    s.moving = false
+    s.own_items_arg = null
+    s.unmoved = ForwardUnmoved{ .. }
+    s.lending_literal = null
+    s.walked_items = null
+    s.returned_field = null
+    s.bound_part = null
+    s.beside = 0
+    s.lent_part = null
+    s.passed = null
+    s.lenders = 0
+    s.actual = checked::ERR
+    s.refinements->clear()
+    s.outer_proofs->clear()
+    s.progresses = false
+}
+
+fn (s: mut Forward)->decide(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    d: ast::Decl,
+    block: ast::Block,
+    recovered: bool,
+) {
+    s->index(b.types)
+    if b.audit != null {
+        for i in 0..<b.params.len() {
+            let param: checked::Type = b.params[i]
+            b->decision_type(param)
+        }
+        let result: ?checked::Type = b.result
+        if result != null {
+            b->decision_type(result)
+        }
+    }
+    s->start_job(b, block.stmts)
+    let name_start: u32
+    match d {
+        ast::Decl.Test => {
+            let t: ast::Test = d.value
+            if (
+                recovered
+                || !b.fact_key.test_
+                || b.twin
+                || b.result != null
+                || b.view != null
+                || b.place != checked::ResultPlace.None
+                || b.name != t.name
+            ) {
+                s->stop(2100)
+                return
+            }
+            s.c_marked = ast::CcallMark.of(t.marks, src) != null
+            if t.params.len() != b.params.len() || (t.params.len() > 1 && !s.poisoned) {
+                s->stop(2102)
+                return
+            }
+            name_start = t.name_start
+            s.iterator_ = false
+            s.lone_return = false
+            // Even a rejected header introduces its parameters. Check the
+            // body with their error types, never a guessed capability.
+            for i, param in t.params {
+                let p: ast::Name = param.name
+                let name: String = p.text(src)
+                s->bind(b, name, p.start, b.params[i], false, false, true, 0)
+                let text: checked::Text = s.out->intern(name)
+                s->add_local(checked::Local{ name: text, type: b.params[i], .. })
+            }
+            s.parameters = s.locals.len()
+            s->block(mut b, src, a, block)
+        }
+        ast::Decl.Func => {
+            name_start = d.value.name.start
+            // Rejected result types provide no return context. Only a
+            // complete body with prior header evidence can inherit them.
+            if recovered || (b.result == checked::ERR && d.value.iterator_) {
+                s->stop(300)
+            } else {
+                s->signature_rules(b, src, d.value)
+            }
+            if d.value.params.len() != b.params.len() {
+                s->stop(300)
+                return
+            }
+            if d.value.type_params.len() > b.type_parameters.len() {
+                s->stop(1201)
+            }
+            s.iterator_ = d.value.iterator_
+            s.exported = d.value.exported != null
+            if s.iterator_ && b.result != null && b.result.is_union() {
+                s->missing(1702)
+            }
+            // A mark can cover a transitive call. Only direct calls publish
+            // foreign metadata here; c_reach checks the marked call graph.
+            // The header owns unknown, repeated and conflicting marks.
+            // Only a unique C mark changes the body, even beside #also_mut.
+            s.c_marked = ast::CcallMark.of(d.value.marks, src) != null
+            if b.twin && (b.view != 0 || !d.value.synthetic_twin || d.value.also_mut(src) == null) {
+                s->missing(1900)
+            }
+            s->parameters_for(mut b, src, d.value)
+            if s.reason == 0 {
+                s.parameters = s.locals.len()
+                if (
+                    block.stmts.count == 1
+                    && !s.iterator_
+                    && b.params.len() == 0
+                    && d.value.owner == null
+                    && s.pending == 0
+                ) {
+                    s->outside_task(b, src, a, a.stmts(block.stmts)[0])
+                }
+                s.lone_return = (
+                    block.stmts.count == 1
+                    && forward_return_stmt(a.stmts(block.stmts)[0])
+                    && !b.fact_key.test_
+                    && b.params.len() == 0
+                    && !d.value.iterator_
+                    && b.name == d.value.name.text(src)
+                )
+                s->block(mut b, src, a, block)
+                if s.operator_calls.len() != 0 {
+                    s->foreign_operator_reports(src)
+                }
+                if s.reason == 0 && b.result != null && error_only(b.result) && !b.fact_key.test_ {
+                    let ret: checked::Type = b.result
+                    s->implicit_success(b, src, block.end, ret)
+                }
+                if (
+                    s.reason == 0
+                    && !s.terminal
+                    && !d.value.iterator_
+                    && b.result != null
+                    && b.result != checked::ERR
+                    && !(b.result.is_union() && b.result.union_value() == checked::VOID)
+                ) {
+                    s->missing_result(b, src, a, block, b.result)
+                }
+            }
+        }
+        _ => {
+            s.reason = 1
+            return
+        }
+    }
+    if !s.terminal && s.reason == 0 {
+        s->drop_locals(b, 0, s.locals.len(), 2)
+        if s.reason == 329 {
+            s->writer_exit(mut b, src, a, block.end, EngineWriterExit.End, null)
+        }
+    }
+    let warning: usize = s->hide_locals(0, true)
+    s->only_read_arrows(src, a)
+    if (
+        s.reason == 0
+        && !s.poisoned
+        && (warning != 0 || s.discarded_owner)
+        && s.reports.items.len() == 0
+    ) {
+        match d {
+            ast::Decl.Func => s->parameter_warnings(b, src, d.value)
+            ast::Decl.Test => {
+                let p: ast::Name = d.value.params[0].name
+                s.warnings->add(
+                    src,
+                    p.start,
+                    "unused-parameter",
+                    "the test's parameter `${p.text(src)}` is never read",
+                    "remove it, and the parentheses: a test that takes no `io` can't reach the OS",
+                )
+            }
+            _ => panic("expected a function or test")
+        }
+    }
+    s.locals->clear()
+    if s.reason == 0 && s.literal_fixes.len() != 0 {
+        s->literal_advice(a)
+    }
+    if s.reason == 0 && s.unused.len() != 0 {
+        s->binding_warnings(mut b, src, a)
+    }
+    // The missing mark is an error of its own, beside any the body has.
+    if s.operator_calls.len() == 0 {
+        s->require_c_mark(b, src, a, block, name_start)
+    }
+}
+
+fn (s: Forward).slot(name: String) usize {
+    let id = usize(s.names.find(name).index)
+    if id < s.slots.len() {
+        return s.slots[id]
+    }
+    return 0
+}
+
+fn (s: mut Forward)->block(b: mut BodyInput, src: diag::Source, a: ast::Arena, block: ast::Block) {
+    if s.reason != 0 {
+        return
+    }
+    // Loops recurse without an enclosing expression.
+    if s.drops.scopes.len() % 16 == 15 && host::stack_low() {
+        s->resume_forward(mut b, src, a, ForwardDescent.Block{ block: block })
+        return
+    }
+    let base: usize = s.locals.len()
+    let active: u32 = s.active_place
+    let mark: usize = s.refinements.len()
+    let temps: usize = s.drops.stack.len()
+    let loans: usize = s.loans.len()
+    s.drops.scopes->push(
+        ForwardScope{
+            base: base,
+            temps: temps,
+            statement: 0,
+            statement_start: block.stmts.start,
+            statement_end: block.stmts.start + block.stmts.count,
+            end: block.end,
+        },
+    )
+    let before: usize = s.reports.items.len()
+    var visible: ast::Stmts = block.stmts
+    var short: ?usize = null
+    var short_clear = false
+    let guards: usize = s.try_guards.len()
+    let stmts: []ast::Stmt = a.stmts(block.stmts)
+    let pull: ?ForwardPull = s.pull_at
+    s.pull_at = null
+    for i, stmt in stmts {
+        s.literal_poison = null
+        if s.terminal {
+            if !s.dead {
+                s->dead_tail(mut b, src, a, block, u32(i))
+                visible.count = u32(i)
+                break
+            }
+            s.terminal = false
+        }
+        if s.dead {
+            s->dead_statement()
+        }
+        // A rejected written pull has no value to test. Its synthetic
+        // null break is still an exit, including for missing-return.
+        if (
+            i == 1
+            && pull != null
+            && pull.written
+            && s.pending == 1315
+            && s.locals.len() > base
+            && s.locals[base].type == checked::ERR
+        ) {
+            s->break_edge()
+            s.locals[base].read = true
+            continue
+        }
+        if s->statement_rules(a, stmts, i) {
+            if short != null {
+                s->stop(304)
+                s->undecided(src, a, stmt, block.stmts.start + u32(i), block.stmts.start, short)
+                break
+            }
+            short = i
+            short_clear = s.pending == 0 && !s.unsure
+        }
+        if s.reason != 0 {
+            s->undecided(src, a, stmt, block.stmts.start + u32(i), block.stmts.start, short)
+            break
+        }
+        if s.recover_syntax && s->bad_statement(mut b, src, a, stmt, i == 0) {
+            continue
+        }
+        let first: usize = s.rows.len()
+        let site: u32 = s.events->reserve()
+        s.drops.scopes[s.drops.scopes.len() - 1].statement = block.stmts.start + u32(i)
+        let outer: ?Spot = b.types.spot
+        b.types.spot = Spot{
+            src: b.source_ref,
+            at: engine_stmt_start(a, block.stmts.start + u32(i)),
+        }
+        let marks = ForwardMarks{
+            forks: s.forks,
+            limit: s.limit,
+            undo: s.undo.len(),
+            merged: s.merged.len(),
+            tasks: s.tasks,
+            apart: s.apart.len(),
+        }
+        let told: usize = s.reports.items.len()
+        s.failure.stuck = null
+        if !s->foreign_statement(mut b, src, a, stmt) {
+            s->statement(mut b, src, a, stmt)
+        }
+        if s.reason == 52 && s.edges.len() != 0 {
+            s->loop_change(b, src, a, stmt)
+        }
+        if s.reason == 52 && s.group != null {
+            s->worker_change(b, src, a, stmt)
+        }
+        if (s.reason == 52 || s.reason == 100) && s.reports.items.len() == told {
+            s->plain_conflict(b, src, a, stmt)
+        }
+        if s.reason == 1302 {
+            s->stray_choice(b, src, a)
+        }
+        if s.reason == 60 {
+            s->loop_binding(b, src, a, stmt)
+        }
+        if (s.reason == 302 || s.reason == 304) && s.refusal == 0 {
+            s->no_place_statement(src, a, stmt)
+        }
+        b.types.spot = outer
+        s->close_forks(marks)
+        s->statement_fact(b, site, first)
+        if pull != null && i == 1 && s.reason == 0 {
+            // Count only reads after the null guard for this one binding.
+            if s.locals.len() <= base || !s.locals[base].type.is_optional() {
+                s->stop(315)
+            } else {
+                s.locals[base].read = false
+            }
+        }
+        s.drops->finish(temps, !s.terminal && s.reason == 0)
+        if s.reason != 0 {
+            s->undecided(src, a, stmt, block.stmts.start + u32(i), block.stmts.start, short)
+            break
+        }
+        if i != 0 && b.result != null && b.result.is_union() {
+            s->try_guard(b, src, a, stmts, i)
+            if s.reason != 0 {
+                s->undecided(src, a, stmt, block.stmts.start + u32(i), block.stmts.start, short)
+                break
+            }
+        }
+    }
+    if short != null && s.reason == 0 {
+        s->short_declaration(mut b, src, a, stmts[short])
+    }
+    if short != null && s.reason != 0 && s.refusal == 0 && short_clear {
+        s->short_error(b, src, a, stmts[short], block.stmts.start + u32(short))
+    }
+    if s.reason == 0 && s.try_guards.len() != guards {
+        s->report_guards(b, src, a, stmts, guards)
+    }
+    s.drops.scopes->pop()
+    if !s.terminal && s.reason == 0 {
+        s->drop_locals(b, base, s.locals.len(), 2)
+        if s.reason == 329 {
+            s->writer_exit(mut b, src, a, block.end, EngineWriterExit.End, null)
+        }
+    }
+    s->restore(mark)
+    if pull != null && s.reason == 0 {
+        s->pull_report(src, a, pull, base)
+    }
+    s->close_scope_loans(loans)
+    if s.inline_move.slot > base {
+        s->finish_inline(src, a)
+    }
+    s.active_place = active
+    s->leave_block(b, base, src, a, visible, before)
+}
+
+fn (s: mut Forward)->statement(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    stmt: ast::Stmt,
+) {
+    match stmt {
+        ast::Stmt.Expr => {
+            let k: ast::ExprKind = a.expr(stmt.value).kind
+            let group: ?u32 = s.group
+            if group != null {
+                let arg: ?ast::ExprRef = push_spawn(src, a, k)
+                if arg != null {
+                    s->spawn_line(mut b, src, a, arg, group, stmt)
+                    return
+                }
+                if spawn_of(a, stmt.value) != null {
+                    s->spawn_line(mut b, src, a, stmt.value, group, null)
+                    return
+                }
+                if s->spawn_method_arguments(mut b, src, a, stmt.value, k) {
+                    return
+                }
+            } else if s.outer_group_at != null && spawn_of(a, stmt.value) != null {
+                if s->outer_spawn(mut b, src, a, stmt.value, s.outer_group_at) {
+                    return
+                }
+            }
+            match k {
+                ast::ExprKind.If, ast::ExprKind.Match => {
+                    s->control_statement(mut b, src, a, stmt.value, k)
+                }
+                _ => s->binding_statement(mut b, src, a, stmt)
+            }
+        }
+        ast::Stmt.Local => {
+            if (
+                s.group != null && stmt.value.value != null && spawn_of(a, stmt.value.value) != null
+            ) {
+                s->bound_spawn(mut b, src, a, stmt.value, stmt.value.value)
+                return
+            }
+            if !s.poisoned || !s->poison_binding(b, src, a, stmt.value) {
+                s->binding_statement(mut b, src, a, stmt)
+            }
+        }
+        ast::Stmt.Assign => {
+            let group: ?u32 = s.group
+            if group != null && spawn_of(a, stmt.value.value) != null {
+                s->spawn_line(mut b, src, a, stmt.value.value, group, stmt)
+            } else {
+                s->binding_statement(mut b, src, a, stmt)
+            }
+        }
+        ast::Stmt.Ret => {
+            if s.iterator_ {
+                s->iterator_return(mut b, src, a, stmt.value)
+            } else {
+                s->exit_statement(mut b, src, a, stmt)
+            }
+        }
+        ast::Stmt.Panic => s->exit_statement(mut b, src, a, stmt)
+        ast::Stmt.For, ast::Stmt.Break, ast::Stmt.Continue => s->loop_statement(mut b, src, a, stmt)
+        ast::Stmt.Unsafe => s->unsafe_statement(mut b, src, a, stmt)
+        _ => s->task_statement(mut b, src, a, stmt)
+    }
+}
+
+fn (s: mut Forward)->expr(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    want: checked::Type,
+) checked::Type {
+    s.path = 0
+    if s.reason != 0 {
+        return checked::ERR
+    }
+    if s.depth % 16 == 15 && host::stack_low() {
+        return s->resume_forward(mut b, src, a, ForwardDescent.Expr{ e: e, want: want })
+    }
+    s.depth += 1
+    let k: ast::ExprKind
+    if s.locked_places.len() == 0 {
+        k = a.expr(e).kind
+    } else {
+        k = s.access_kind(src, a, e)
+    }
+    var hint: checked::Type = want
+    if want.is_union() {
+        hint = want.union_value()
+    }
+    // A number requiring context is lifted inside the source expression,
+    // unlike a typed value coerced by its consumer. Parentheses belong to
+    // the outer lift, not to the underlying literal.
+    var lift: bool = (want.is_union() || want.is_optional()) && parser::needs_context(e, a)
+    // Parentheses are transparent to a typed result. Passing only the
+    // payload hint would try to fit a fallible call to its success type.
+    // The value in them has been fitted, and `s.actual` stays its own type:
+    // a `u64` given to a `?u64` in parentheses is known not to be null.
+    var inner_fit_result = false
+    if !lift {
+        match k {
+            ast::ExprKind.Paren => {
+                hint = want
+                inner_fit_result = true
+            }
+            _ => {}
+        }
+    }
+    if lift && hint.is_optional() {
+        hint = hint.item()
+    }
+    s.view = false
+    let loans: usize = s.loans.len()
+    let claims: usize = s.drops.claims.len()
+    s.drops.result = 0
+    s->syntax_rules(src, a, e, k)
+    if s.reason != 0 {
+        s.depth -= 1
+        return checked::ERR
+    }
+    let site: u32
+    if s.events.contextual_number == e.index || s.events.comparison == e.index {
+        site = 0
+    } else {
+        match k {
+            ast::ExprKind.Paren, ast::ExprKind.BorrowMut, ast::ExprKind.Give => site = 0
+            ast::ExprKind.PathCall => {
+                if b.types_callback(src, k) {
+                    site = 0
+                } else {
+                    site = s.events->reserve()
+                }
+            }
+            _ => site = s.events->reserve()
+        }
+    }
+    s.value = null
+    let moving: bool = s.moving
+    if moving {
+        match k {
+            ast::ExprKind.Paren, ast::ExprKind.Give => {}
+            _ => s.moving = false
+        }
+    }
+    let writing: bool = s.write_expr == e.index
+    let retained: bool = s.retained_place == e.index
+    if writing {
+        s->write_base(k)
+        if retained {
+            s.retained_place = s.write_expr
+        }
+    }
+    let parts: bool
+    match k {
+        ast::ExprKind.ArrayLit, ast::ExprKind.StructLit => parts = s.borrow_literal == e.index
+        _ => parts = false
+    }
+    // A borrowed literal is checked as parts of its enclosing call or
+    // loop. Its implicit array instance belongs to that site, not `[`.
+    let outer: ?Spot = b.types.spot
+    if !parts {
+        b.types.spot = Spot{ src: b.source_ref, at: a.expr(e).start }
+    }
+    let test_position: bool = s.test_position
+    s.test_position = forward_test_inputs(k, test_position)
+    let enclosing: ?usize = s.confirm_site
+    if b.type_parameters.len() != 0 {
+        s->reserve_confirmation(k)
+    }
+    var projection: usize = 0
+    if b.export_facts && (!writing || retained) && site != 0 {
+        match k {
+            ast::ExprKind.Field, ast::ExprKind.Index => {
+                s.fact_proofs->push(checked::VOID)
+                projection = s.fact_proofs.len()
+            }
+            _ => {}
+        }
+    }
+    let t: checked::Type = s->infer(mut b, src, a, e, k, hint, s.borrow_literal == e.index)
+    if projection != 0 && b.types.callback_slots.len() != 0 {
+        b->observe_callback(t)
+    }
+    // So is a free call that took its type from here, as its literals did.
+    if s.lifted_call == e.index {
+        s.lifted_call = null
+        lift = want.is_optional()
+    }
+    if t == checked::ERR && b.facts_census != null {
+        // An inherited error can prevent sealing without a new report.
+        s.bad_expression = true
+    }
+    if b.audit != null {
+        b->decision_type(t)
+        if hint != t {
+            b->decision_type(hint)
+        }
+    }
+    s.confirm_site = enclosing
+    s.test_position = test_position
+    let value: ?checked::ExprId = s.value
+    var actual: checked::Type = t
+    var default_wrap = false
+    if value == null && s.reason == 0 {
+        s->missing(1001)
+    }
+    if value != null && t != checked::ERR && s.reason == 0 {
+        var row: checked::Expr = s.out.expr(value)
+        if s.branch_pure && !s.branch_initializer(b, src, a, e, row.kind) {
+            s.branch_pure = false
+        }
+        // Moving the array or its items ends the static borrow before
+        // recording the operand. A borrowed slice still needs backing.
+        if (
+            row.constant_array
+            && (s.own_items_arg == e.index || (moving && (want == t || want == checked::ERR)))
+            && b.types.moves(t)
+        ) {
+            row.constant_array = false
+            s.out->set_expr(value, row)
+        }
+        if s.aliases.tracking {
+            s.aliases->record(b, src, s.out, value, row.kind, k)
+        }
+        // Borrowed literals are constructed directly by argument checking,
+        // outside the ordinary expression-origin hook.
+        let direct: bool
+        match row.kind {
+            // A typed inner expression was already fitted by its consumer.
+            // Parentheses do not give that synthetic lift a source location.
+            checked::ExprKind.Wrap, checked::ExprKind.Ok, checked::ExprKind.Fail => {
+                match k {
+                    ast::ExprKind.Paren => direct = true
+                    _ => direct = false
+                }
+            }
+            // Coalescing fits its optional result before a read receives
+            // its location. A moving default bypasses that hook entirely,
+            // and an equality fits its operands after both have one.
+            checked::ExprKind.Default => {
+                default_wrap = (
+                    !moving && s.compared != e.index && hint.is_optional() && hint.item() == t
+                )
+                direct = moving || default_wrap
+            }
+            checked::ExprKind.BorrowedItems => direct = true
+            // The consumer adapts a callback after the source name has
+            // received its location. The replacement is not another use.
+            checked::ExprKind.Func => {
+                // A move also checks the unconverted operand for a
+                // misfit. That conversion publishes the callback again
+                // but does not replace the value handed to the caller.
+                if s.adapted_name != null && moving {
+                    actual = s.adapted_name
+                    s->function_name(b, t, row.kind.func, row.kind.type_args)
+                    s.value = value
+                }
+                direct = s.adapted_name != null
+                s.adapted_name = null
+            }
+            // A discarded std move_out is checked as a pointer statement.
+            checked::ExprKind.PtrRead => direct = s.discard_depth == s.depth
+            checked::ExprKind.Interp => direct = t == checked::VOID
+            _ => direct = false
+        }
+        if (
+            row.origin == null
+            && !has_loc(row.kind)
+            && !direct
+            && !(test_position && forward_negation(row.kind) && forward_test_inputs(k, true))
+        ) {
+            let loc: checked::Loc = s->location(src, a.expr(e).start)
+            s.out->set_origin(value, loc)
+        }
+    }
+    if s.reason == 0 && (t == checked::BOOL || t.is_number()) {
+        s.scalars->push(e.index)
+    }
+    if writing && s.reason == 0 {
+        s->write_step(k)
+    }
+    if s.reason != 0 {
+        s->stuck_in(a, e)
+    }
+    if s.reason == 0 && s.drops.claims.len() != claims {
+        s.drops->commit(claims)
+    }
+    // A directly borrowed literal leaves its part loans with the call.
+    // A nested view without a single origin can still borrow those parts.
+    if s.iteration.header == e.index && s.iteration.found {
+        // A writable iterator keeps its borrow for the whole loop.
+        s->end_changed(loans, e)
+        for i in loans..<s.loans.len() {
+            s.loans[i].depth = 0
+            // The call held all of what its function's view lies in. The
+            // loop holds only the place the function goes on reading.
+            let slot: usize = usize(s.loans[i].capture)
+            if slot != 0 && s.locals[slot - 1].state.sources == 0 {
+                s.loans[i].path = s.origin(u32(slot) * 2)
+            }
+        }
+        s->source_places(b, src, a, e, loans)
+    } else if !parts && loans != s.loans.len() {
+        let release: usize = s->carry_parts(a, loans, e)
+        s->release_at(release, e)
+    }
+    if s.inline_move.slot != 0 && s.inline_move.slot <= s.locals.len() && s.reason == 0 {
+        s->inline_use(src, a, e, k)
+    }
+    match k {
+        ast::ExprKind.Name, ast::ExprKind.Field => {
+            if s.path != 0 && s.target != e.index && s.reason == 0 {
+                s.binding_read = false
+                s.addressing = s.address_of != null && projects_from(a, s.address_of, e)
+                // A compound assignment must be able to read the old value,
+                // but updating a place does not count as using the result.
+                // A field of a view has the whole backing as its path. What it
+                // was made of has recorded its reads; the backing has none.
+                var backing: bool = false
+                match k {
+                    ast::ExprKind.Field => backing = (s.path & 1) == 0
+                    _ => {}
+                }
+                let used: bool = !backing && (!writing || !s.assigning)
+                if (
+                    !s->record_read(s.path, s.base_expr == e.index, used)
+                    && !(s.reason == 0 && b.types.unjudged(t))
+                    && !s->report_move(b, src, a, e, t, false)
+                ) {
+                    s->stop(51)
+                }
+                s.addressing = false
+                if s.binding_read && !writing && !s.dead && s.reason == 0 {
+                    s.place_read = a.expr(e).start
+                    let root: checked::Type = s.locals[s.root(s.path) - 1].type
+                    if root != t {
+                        s->move_plain(mut b, root)
+                    }
+                }
+            }
+        }
+        ast::ExprKind.Paren,
+        ast::ExprKind.BorrowMut,
+        ast::ExprKind.StructLit,
+        ast::ExprKind.Try,
+        ast::ExprKind.Index,
+        ast::ExprKind.Slice => {}
+        ast::ExprKind.Binary => {
+            if k.op != ast::BinOp.Default {
+                s.path = 0
+                s.view = false
+            }
+        }
+        ast::ExprKind.Call, ast::ExprKind.MethodCall, ast::ExprKind.PathCall => {
+            if !s.view {
+                s.path = 0
+            }
+        }
+        _ => {
+            s.path = 0
+            s.view = false
+        }
+    }
+    s.view = s.view || parts
+    // A value in parentheses that fits nothing keeps its own type.
+    if !inner_fit_result && !(s.reason == 11 && s.misfit_depth == s.depth) {
+        s.actual = actual
+    }
+    s->temporary(b, e, k, t)
+    s.depth -= 1
+    // The fit can borrow an owned result (for example a defaulted String
+    // passed as bytes). Finish the input before changing its view mode.
+    if (s.active_place != 0 || s.place_read != null) && !writing && !s.dead && s.reason == 0 {
+        let base: bool = s.base_expr == e.index
+        s->hidden_read(mut b, a.expr(e).start, k, t, base)
+    }
+    // Returns and writable iteration retain the path; references replace it.
+    if b.export_facts && (!writing || retained) && site != 0 && value != null && s.reason == 0 {
+        s->fact_reads(b, value, projection)
+    }
+    s->expression_fact(b, site, value)
+    // An exact fit needs no injection. With no hint only an open item or
+    // borrow argument can still infer a target. Keep contextual result
+    // proofs on the full path, even when the result already fits.
+    if (
+        t != checked::ERR
+        && value == s.value
+        && (
+            (want == checked::ERR && s.own_items_arg != e.index && s.borrow_literal != e.index)
+            || (want == t && !want.is_union())
+        )
+    ) {
+        b.types.spot = outer
+        return t
+    }
+    // Each contextual lift denotes the source expression. In ?T!E this
+    // applies both to the optional payload and to the successful result.
+    var payload: checked::Type = t
+    if (
+        want.is_union()
+        && want.union_value().is_optional()
+        && (lift || (t != want.union_error() && t != want))
+    ) {
+        payload = s->fit(b, t, want.union_value())
+        if (lift || default_wrap) && payload != t {
+            s->lift_origin(src, a.expr(e).start)
+        }
+    }
+    // Borrow the collection before wrapping the view. Both adjustments
+    // belong to the same occurrence and retain the original backing path.
+    if (
+        s.borrow_literal == e.index
+        && want.is_optional()
+        && !t.is_optional()
+        && t != want.item()
+        && b.forward_is_slice(want.item())
+        && s.reason == 0
+    ) {
+        payload = s->fit_value(b, t, want.item(), true)
+    }
+    let inner_fit: ?checked::ExprId = s.value
+    var target: checked::Type = want
+    if (
+        s.own_items_arg != e.index
+        && want == checked::ERR
+        && s.borrow_literal == e.index
+        && s.reason == 0
+    ) {
+        target = b->inferred_borrow(s.borrow_formal, payload)
+    }
+    let fit: checked::Type
+    if s.own_items_arg == e.index && payload != want {
+        fit = s->fit_items(mut b, payload, target)
+    } else {
+        fit = s->fit_value(b, payload, target, s.borrow_literal == e.index)
+    }
+    let fitted: ?checked::ExprId = s.value
+    // A contextual number or null creates the success wrapper in the
+    // expression itself, before the sink makes its move decision.
+    if moving && want.is_union() && (lift || forward_null_literal(k)) && s.reason == 0 {
+        s->move_plain(mut b, want)
+    }
+    if (lift || (default_wrap && !want.is_union())) && fit != payload {
+        s->lift_origin(src, a.expr(e).start)
+    }
+    if value != fitted {
+        if b.export_facts && fitted != null && s.reason == 0 {
+            s->fact_reads(b, fitted, 0)
+        }
+        // Neither parentheses nor `own` reserve an occurrence. A fit
+        // applied outside them wraps the completed operand.
+        var input: u32 = site
+        match k {
+            ast::ExprKind.Paren, ast::ExprKind.Give => input = s.events.completed
+            _ => {}
+        }
+        if value != inner_fit {
+            s->injection_fact(b, input, inner_fit)
+        }
+        if inner_fit != fitted {
+            s->injection_fact(b, input, fitted)
+        }
+    }
+    b.types.spot = outer
+    return fit
+}
+
+fn (s: mut Forward)->infer(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    k: ast::ExprKind,
+    want: checked::Type,
+    borrowed: bool,
+) checked::Type {
+    match k {
+        ast::ExprKind.Bool,
+        ast::ExprKind.String,
+        ast::ExprKind.Char,
+        ast::ExprKind.Null,
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Span,
+        ast::ExprKind.Paren,
+        ast::ExprKind.Unary,
+        ast::ExprKind.StructLit,
+        ast::ExprKind.Slice,
+        ast::ExprKind.ArrayLit,
+        ast::ExprKind.Index => {
+            let loans: usize = s.loans.len()
+            let outer: u32 = s.lenders
+            s.lenders = 0
+            let t: checked::Type = s->types_expr(mut b, src, a, e, k, want, borrowed)
+            if s.lenders != 0 {
+                s->hand_on(b, e, t, loans, false)
+            }
+            s.lenders = outer
+            return t
+        }
+        ast::ExprKind.Binary => {
+            // An encoded authentication tag may be nested inside either side.
+            let outer: bool = s.comparing
+            s.comparing = outer || k.op == ast::BinOp.Eq || k.op == ast::BinOp.Ne
+            let t: checked::Type = s->types_expr(mut b, src, a, e, k, want, borrowed)
+            s.comparing = outer
+            if s.tagged != null && (k.op == ast::BinOp.Eq || k.op == ast::BinOp.Ne) {
+                let tag: ForwardTag = s.tagged
+                s.tagged = null
+                if s.reason == 0 && !s->tag_compare(b, src, a, e, tag) {
+                    s->stop(329)
+                }
+            }
+            return t
+        }
+        ast::ExprKind.Name, ast::ExprKind.Field, ast::ExprKind.Call, ast::ExprKind.PathCall => {
+            return s->names_expr(mut b, src, a, e, k, want)
+        }
+        ast::ExprKind.MethodCall => {
+            // #also_mut uses the same source body twice. Only the head
+            // selected for this writable result receives the arrow; the
+            // receiver and the argument expressions remain ordinary.
+            if (
+                b.twin
+                && !k.arrow
+                && s.place_expr == e.index
+                && (s.returning || (s.iterator_ && s.iteration.header == e.index))
+            ) {
+                return s->names_expr(mut b, src, a, e, arrow_method(k, true), want)
+            }
+            let loans: usize = s.loans.len()
+            let outer: u32 = s.lenders
+            s.lenders = 0
+            let t: checked::Type = s->names_expr(mut b, src, a, e, k, want)
+            if s.lenders != 0 {
+                let copied: bool = !s.view && k.name.text(src) == "clone"
+                s->hand_on(b, e, t, loans, copied)
+            }
+            s.lenders = outer
+            return t
+        }
+        ast::ExprKind.Give => {
+            let outer: ?ast::ExprRef = s.given_call
+            s.given_call = e
+            let t: checked::Type = s->marked_place(mut b, src, a, e, k.value, want)
+            s.given_call = outer
+            return t
+        }
+        ast::ExprKind.BorrowMut => return s->places_expr(mut b, src, a, e, k, want)
+        ast::ExprKind.Try => {
+            if s.worker_value != null && spawn_of(a, e) != null {
+                return s->task_result(true)
+            }
+            s.demands.tried = ForwardPeer{ root: k.value, hint: want }
+            return s->errors_expr(mut b, src, a, e, k.value)
+        }
+        ast::ExprKind.Interp, ast::ExprKind.If, ast::ExprKind.Match => {
+            return s->control_expr(mut b, src, a, e, k)
+        }
+        ast::ExprKind.TypedValue => return s->generic_expr(mut b, src, a, e, k, want)
+        ast::ExprKind.Spawn => return s->task_result(false)
+        ast::ExprKind.Anon => return s->misplaced_anon(src, a, e)
+        ast::ExprKind.Bad => return s->malformed(a, e)
+        _ => return s->foreign_form(mut b, src, a, e, k, want)
+    }
+}
+
+// Keeps the innermost expression the walk stopped in.
+fn (s: mut Forward)->stuck_in(a: ast::Arena, e: ast::ExprRef) {
+    let inner: ?ast::ExprRef = s.failure.stuck
+    if inner != null {
+        let x: ast::Expr = a.expr(inner)
+        if x.start >= a.expr(e).start && x.end <= a.expr(e).end {
+            return
+        }
+    }
+    s.failure.stuck = e
+}
+
+// The parser's own error stands at `e`, and nothing more is said of it.
+fn (s: mut Forward)->malformed(a: ast::Arena, e: ast::ExprRef) checked::Type {
+    if s.reason == 0 {
+        s.failure.malformed = a.expr(e).end
+        s.failure.empty = a.expr(e).start == a.expr(e).end
+        s.failure.settled = s.pending == 0 && !s.unsure
+    }
+    return s->stop(29)
+}

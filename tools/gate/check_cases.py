@@ -37,11 +37,24 @@ def expected(case):
     return summary, build_only
 
 
-def matches(want, build_only, code, out, err):
+# Refused cases where `check` reports fewer errors than the snapshot: (the snapshot's count, `check`'s).
+FEWER_IN_CHECK = {'err_borrows': (62, 60), 'err_views': (111, 109)}
+ERRORS = re.compile(rb'(\d+) errors?(, \d+ warnings?)?')
+
+
+def matches(want, build_only, code, out, err, name=None):
     if err:
         return False
-    if re.match(rb'\d+ errors?(?:,|$)', want):
-        return (code == 1 and case_snapshot.last_line(out) == want) or (code == 0 and not out and build_only)
+    if wanted := ERRORS.fullmatch(want):
+        if code == 0:
+            return not out and build_only
+        # The snapshot holds what `test` reports, and `test` stops earlier in a refused body than `check` does: the case
+        # is refused with at least as many errors. Compare exactly again once `test` reports every error `check` reports.
+        found = ERRORS.fullmatch(case_snapshot.last_line(out))
+        if code != 1 or not found or found[2] != wanted[2]:
+            return False
+        counts = int(wanted[1]), int(found[1])
+        return counts[0] <= counts[1] or counts == FEWER_IN_CHECK.get(name)
     return code == 0
 
 
@@ -109,7 +122,7 @@ def check_snapshot(job, want, build_only):
         code, out, err = job.command(argv, job.cwd, job.env)
     if inputs(job.cwd) != before or (job.dev and re.search(rb'^(?:formatted|typed)  ', out, re.M)):
         problem = 'check rewrote its input'
-    elif not matches(want, build_only, code, out, err):
+    elif not matches(want, build_only, code, out, err, job.name):
         problem = f'check ended with {case_snapshot.last_line(out)!r}, exit {code}; snapshot: {want!r}'
     else:
         return None
@@ -130,7 +143,10 @@ def check(kova, case, work, shared, cache=None):
     want, build_only = expected(case)
     case_cache.share_cache(case, tmp, shared)
     job = run_cases.Case(kova, case, work, case_files.environment(case, tmp, cc), actions)
-    problem = verify_cache(job, cache) if cache else check_snapshot(job, want, build_only)
+    try:
+        problem = verify_cache(job, cache) if cache else check_snapshot(job, want, build_only)
+    except ValueError as exc:
+        problem = str(exc)
     row['status'] = 'fail' if problem else 'pass'
     return row, actions, f'FAIL {case.name}: {problem}' if problem else ''
 

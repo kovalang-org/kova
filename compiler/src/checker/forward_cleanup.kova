@@ -1,0 +1,327 @@
+//! Decide cleanup edges in the same descent. A temporary belongs to its
+//! statement. An operand remains live until the enclosing constructor or
+//! call succeeds: an intervening `try` must still see earlier operands.
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+struct ForwardTemp {
+    expr: u32,
+    type: checked::Type,
+    live: bool = true,
+    recorded: bool = false,
+    taken: ?checked::ExprId = null,
+}
+
+struct ForwardScope {
+    base: usize,
+    temps: usize,
+    statement: u32,
+    statement_start: u32 = 0,
+    statement_end: u32 = 0,
+    end: u32 = 0,
+}
+
+struct ForwardCleanup {
+    unfinished: List<usize> = List<usize>.new(),
+    stack: List<ForwardTemp> = List<ForwardTemp>.new(),
+    scopes: List<ForwardScope> = List<ForwardScope>.new(),
+    claims: List<usize> = List<usize>.new(),
+    result: usize = 0,
+    projection: ?checked::ExprId = null,
+    member: u32 = 0,
+    owner: ?checked::ExprId = null,
+    fields: List<checked::Part> = List<checked::Part>.new(),
+    actions: List<ForwardDrop> = List<ForwardDrop>.new(),
+}
+
+fn (d: mut ForwardCleanup)->reset() {
+    d.stack->clear()
+    d.scopes->clear()
+    d.claims->clear()
+    d.result = 0
+    d.projection = null
+    d.actions->clear()
+    d.unfinished->clear()
+    d.member = 0
+    d.owner = null
+    d.fields->clear()
+}
+
+struct ForwardDrop {
+    tag: u64,
+    id: u32,
+    type: checked::Type,
+    missing: u32,
+    guarded: bool,
+    taken: ?checked::ExprId = null,
+}
+
+fn (d: mut ForwardCleanup)->action(
+    tag: u64,
+    id: u32,
+    t: checked::Type,
+    missing: u32,
+    guarded: bool,
+) {
+    d.actions->push(
+        ForwardDrop{ tag: tag, id: id, type: t, missing: missing, guarded: guarded, .. },
+    )
+}
+
+fn (d: mut ForwardCleanup)->transfer() {
+    if d.result != 0 {
+        d.stack[d.result - 1].live = false
+        d.result = 0
+    }
+}
+
+fn (d: mut ForwardCleanup)->claim() {
+    if d.result != 0 {
+        d.claims->push(d.result - 1)
+        d.result = 0
+    }
+}
+
+fn (d: mut ForwardCleanup)->commit(base: usize) {
+    for i in base..<d.claims.len() {
+        d.stack[d.claims[i]].live = false
+    }
+    d.claims->keep_first(base)
+}
+
+fn (s: mut Forward)->droppable(b: BodyInput, t: checked::Type, view: bool) bool {
+    if view {
+        return t.is_union() && !s->plain(b, t.union_error())
+    }
+    if s->plain(b, t) {
+        return false
+    }
+    let id: ?u32 = t.named_index()
+    if id != null {
+        if !b.types.holds(id) {
+            s->stop(50)
+            return false
+        }
+        let row: TypeRow = b.types.row(id)
+        if row.generic != null && !b.types.holds(row.generic) {
+            s->stop(50)
+            return false
+        }
+        if b.types.is_slice(t) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (s: mut Forward)->temporary(b: BodyInput, e: ast::ExprRef, k: ast::ExprKind, t: checked::Type) {
+    if s.reason != 0 {
+        return
+    }
+    match k {
+        ast::ExprKind.Paren, ast::ExprKind.BorrowMut => return
+        ast::ExprKind.String, ast::ExprKind.Null => {
+            s.drops.result = 0
+            return
+        }
+        ast::ExprKind.Field => {
+            // A read leaves the owner live. Only a consuming sink will
+            // turn the pending projection into a take and exclude it.
+            if s.drops.result != 0 || (s.view && s.path == 0) {
+                s->temporary_field(b, e.index)
+            }
+            if s.drops.result != 0 {
+                s.view = true
+            }
+            s.drops.result = 0
+            return
+        }
+        _ => {}
+    }
+    s.drops.result = 0
+    if t == checked::VOID || (s.path != 0 && !s.view) || !s->droppable(b, t, s.view) {
+        return
+    }
+    // A constant name can denote the same static storage as a literal.
+    // Moving a nonplain array has already cleared its static marker.
+    let id: ?checked::ExprId = s.value
+    if id != null {
+        let value: checked::Expr = s.out.expr(id)
+        if value.constant_array {
+            return
+        }
+        match value.kind {
+            checked::ExprKind.String => return
+            _ => {}
+        }
+    }
+    s.drops.stack->push(ForwardTemp{ expr: e.index, type: t, .. })
+    s.drops.result = s.drops.stack.len()
+}
+
+fn (d: mut ForwardCleanup)->temps(first: usize, end: usize, tag: u64) {
+    var i: usize = end
+    for i > first {
+        i -= 1
+        let temp: ForwardTemp = d.stack[i]
+        if temp.live && !temp.recorded {
+            d->action(tag, temp.expr, temp.type, 0, false)
+            if temp.taken != null {
+                d.actions[d.actions.len() - 1].taken = temp.taken
+            }
+        }
+    }
+}
+
+fn (d: mut ForwardCleanup)->finish(mark: usize, emit: bool) {
+    if emit {
+        d->temps(mark, d.stack.len(), 1)
+    }
+    d.stack->keep_first(mark)
+    d.result = 0
+}
+
+// A stored failure carries no writer. A success still owes its finish
+// until consumed; a mixed join may include an unfinished success.
+fn (s: Forward).writer_open(slot: usize) bool {
+    let local: ForwardLocal = s.locals[slot - 1]
+    return !local.state.writer_done && (local.state.live || local.state.maybe)
+}
+
+fn (s: mut Forward)->drop_locals(b: BodyInput, first: usize, end: usize, tag: u64) {
+    var i: usize = end
+    for i > first {
+        i -= 1
+        let l: ForwardLocal = s.locals[i]
+        // An unfinished writer may leave only along a failure edge
+        // (temporary tag 6, local tag 7). All other live exits
+        // are reported as an unfinished writer.
+        if l.writer && tag != 7 && s.writer_open(i + 1) {
+            s.drops.unfinished->push(i + 1)
+            s->stop(329)
+        }
+        let mixed: bool = l.state.loan == u32(i + 1) * 2 && l.state.maybe
+        if (
+            l.owned
+            && (l.state.live || l.state.maybe)
+            && s->droppable(b, l.type, l.state.loan != 0 && !mixed)
+        ) {
+            s.drops->action(tag, u32(i + 1) * 2, l.type, l.state.missing, l.state.maybe)
+        }
+    }
+}
+
+// Alternate exits inspect live state without consuming the fallthrough
+// stack. Temps of an outer match outlive the locals of the selected arm.
+fn (s: mut Forward)->unwind(b: BodyInput, through: usize, tag: u64) {
+    if s.reason != 0 {
+        return
+    }
+    var top: usize = s.locals.len()
+    var end: usize = s.drops.stack.len()
+    var i: usize = s.drops.scopes.len()
+    for i > through {
+        i -= 1
+        let scope: ForwardScope = s.drops.scopes[i]
+        s.drops->temps(scope.temps, end, tag)
+        s->drop_locals(b, scope.base, top, tag + 1)
+        top = scope.base
+        end = scope.temps
+    }
+    if through == 0 {
+        s->drop_locals(b, 0, top, tag + 1)
+    }
+}
+
+fn (p: mut ForwardPacket)->storage(
+    rows: mut checked::FactRows,
+    site: checked::OccId,
+    role: checked::PointRole,
+    local: u32,
+    extent: checked::Extent,
+) {
+    if extent != checked::Extent.Caller {
+        let end = checked::Action{
+            target: checked::Target.Binding{ binding: checked::BindingId{ index: local } },
+            kind: checked::ActionKind.EndStorage,
+            ..
+        }
+        let actions: checked::Range = rows->add_actions(p.mark, [end])
+        if p.census != null {
+            p.census->keep(p.tail, null)
+        }
+        p.tail = rows->add_tail(p.mark, p.tail, actions)
+    }
+    rows->add_storage(
+        checked::Storage{
+            place: checked::PlaceId{ index: local },
+            begin: checked::Point{ site: site, role: role, ordinal: local },
+            extent: extent,
+            ..
+        },
+    )
+}
+
+fn (p: mut ForwardPacket)->point(
+    rows: mut checked::FactRows,
+    site: checked::OccId,
+    role: checked::PointRole,
+) {
+    let stop: ?checked::TailId
+    if (
+        role == checked::PointRole.Bypass
+        || role == checked::PointRole.Present
+        || role == checked::PointRole.Absent
+    ) {
+        stop = p.tail
+    } else {
+        stop = null
+    }
+    p->until(mut rows, site, role, stop)
+}
+
+fn (p: mut ForwardPacket)->until(
+    rows: mut checked::FactRows,
+    site: checked::OccId,
+    role: checked::PointRole,
+    stop: ?checked::TailId,
+) {
+    p->until_with(mut rows, site, role, stop, [])
+}
+
+fn (p: mut ForwardPacket)->until_with(
+    rows: mut checked::FactRows,
+    site: checked::OccId,
+    role: checked::PointRole,
+    stop: ?checked::TailId,
+    end: []checked::Action,
+) {
+    if p.census != null {
+        p.census->edge(site, role, p.tail, stop)
+        for action in end {
+            if ownership_action(action.kind) {
+                p.census->effect(site, role, action)
+            }
+        }
+    }
+    let actions: checked::Range = rows->add_actions(p.mark, end)
+    rows->add_point(
+        checked::Cleanup{
+            point: checked::Point{ site: site, role: role, .. },
+            actions: actions,
+            head: p.tail,
+            stop: stop,
+            ..
+        },
+    )
+}
+
+fn (p: mut ForwardPacket)->transition(
+    rows: mut checked::FactRows,
+    site: checked::OccId,
+    role: checked::PointRole,
+    actions: []checked::Action,
+) {
+    let stop: ?checked::TailId = p.tail
+    p->until_with(mut rows, site, role, stop, actions)
+}

@@ -1,0 +1,492 @@
+//! A named export passed to a native C prototype is a side-file symbol,
+//! not an indirect call through a module-owned export signature.
+import std
+import std::hex
+import kova_selfhost::ast
+import kova_selfhost::c_table
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (b: BodyInput).callback_handle(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return false
+    }
+    let row: TypeRow = b.types.row(id)
+    if (
+        row.generic != null
+        || row.param
+        || row.iface != null
+        || row.exported
+        || row.c_record != null
+    ) {
+        return false
+    }
+    match row.src {
+        SourceRef.File => {
+            let i = usize(row.src.index)
+            return i < b.units.len() && !b.units[i].src.in_std
+        }
+        _ => return false
+    }
+}
+
+// C passes one by value, and `mut` by its address.
+fn (b: BodyInput).exported_struct(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return false
+    }
+    let row: TypeRow = b.types.row(id)
+    return row.exported && row.variants == null && row.generic == null && !row.param
+}
+
+fn (b: BodyInput).qualified_callback(src: diag::Source, k: ast::ExprKind) ?u32 {
+    match k {
+        ast::ExprKind.PathCall => {
+            let name: String = k.module.text(src)
+            let m: ?u32 = b.scope.lookup(b.modules, name)
+            if (
+                !k.value
+                || k.type_args != null
+                || m == null
+                || !b.scope.imported(m)
+                || b.scope.binds[usize(m)] != name
+                || b.modules.std_only(m)
+            ) {
+                return null
+            }
+            let slot: ?u32!RowError = b.function_names.in_module(
+                b.types.installed(),
+                b.modules,
+                m,
+                k.name.text(src),
+            )
+            if slot.error != null {
+                return null
+            }
+            return slot
+        }
+        _ => return null
+    }
+}
+
+// Match each argument in C order. A user handle crosses this boundary by
+// address only; in particular, a const pointer cannot supply a mut formal.
+fn (b: BodyInput).adapter_slot(src: diag::Source, slot: u32, signature: u32) ?u32 {
+    if slot < b.written.start || slot >= b.written.end || !b.loaded_declaration(slot).exported {
+        return null
+    }
+    let f: Callee = b.loaded_declaration(slot).callee
+    if (
+        !b.forward_reaches(src, f)
+        || f.kind != SignatureKind.Declared
+        || f.owner != null
+        || f.iterator_
+        || f.type_params.len() != 0
+        || !f.access.visible_from(src)
+    ) {
+        return null
+    }
+    let h: ForeignHeader = ForeignHeader.bound(b.c)
+    let sig: c_table::Signature = h.table.signature(signature)
+    if (
+        sig.variadic
+        || sig.convention
+        || sig.params.len < f.types.params.len()
+        || b.c_value(h, sig.result) != (f.types.ret ?? checked::VOID)
+    ) {
+        return null
+    }
+    var i: usize = 0
+    let params: []c_table::TypeId = h.table.parameters(sig.params)
+    for p in f.types.params {
+        if p.owned || i >= params.len() {
+            return null
+        }
+        let id: c_table::TypeId = params[i]
+        i += 1
+        let arg: c_table::Ctype = h.table.type_at(id)
+        match arg {
+            c_table::Ctype.Pointer => {
+                // A raw data pointer passes unchanged. The adapter can
+                // convert integer ranks by value, never through a pointer.
+                let element: ?checked::Type
+                if p.type == checked::STRING || b.forward_is_slice(p.type) {
+                    // A buffer consumes two adjacent C arguments.
+                    if (
+                        i >= params.len()
+                        || !h.engine_is_length(params[i])
+                        || (arg.const_ && p.writable)
+                    ) {
+                        return null
+                    }
+                    i += 1
+                    element = b.types.slice_item(p.type) ?? checked::TYPE_U8
+                } else if !p.writable && p.type.depth() <= 1 && b.types.forward_known(p.type) {
+                    element = b.types.pointee(p.type.base())
+                } else {
+                    element = null
+                }
+                if element != null {
+                    if h.type_of(arg.to) == checked::VOID {
+                        continue
+                    }
+                    var to: c_table::TypeId = arg.to
+                    var item: checked::Type = element
+                    // Every inner C pointer occupies a nullable pointer slot.
+                    // Rank must agree at the leaf, not just at the first hop.
+                    for {
+                        let layer: c_table::Ctype = h.table.type_at(to)
+                        match layer {
+                            c_table::Ctype.Pointer => {
+                                if (
+                                    !item.is_optional()
+                                    || item.depth() != 1
+                                    || !b.types.forward_known(item)
+                                ) {
+                                    return null
+                                }
+                                let next: ?checked::Type = b.types.pointee(item.item())
+                                if next == null {
+                                    return null
+                                }
+                                item = next
+                                to = layer.to
+                            }
+                            _ => break
+                        }
+                    }
+                    if b.c_pointee(h, to) != item {
+                        return null
+                    }
+                    let inner: c_table::Ctype = h.table.type_at(to)
+                    match inner {
+                        c_table::Ctype.Int => {
+                            let n: c_table::IntType = inner.value
+                            match n.bits {
+                                8, 16, 32, 64 => {}
+                                _ => return null
+                            }
+                            let rank: c_table::Rank = callback_abi_rank(
+                                n.bits,
+                                n.size,
+                                b.types.build_for.c_data_model(),
+                            )
+                            if engine_abi_rank(n.rank) != engine_abi_rank(rank) {
+                                return null
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue
+                }
+                if (
+                    h.type_of(arg.to) != checked::VOID
+                    || (arg.const_ && p.writable)
+                    || !(
+                        b.callback_handle(p.type)
+                        || (
+                            p.writable
+                            && (
+                                p.type.is_number()
+                                || b.exported_struct(p.type)
+                                || b.types.sized_record(p.type)
+                            )
+                        )
+                    )
+                ) {
+                    return null
+                }
+            }
+            _ => {
+                if p.writable || p.type == checked::VOID || b.c_value(h, id) != p.type {
+                    return null
+                }
+            }
+        }
+    }
+    if i != params.len() {
+        return null
+    }
+    for entry in b.entries.roots {
+        if entry.sig == f.slot && !entry.info.io {
+            return f.slot
+        }
+    }
+    return null
+}
+
+// Keep the first equivalent row, not necessarily the same typedef or
+// declaration. A match never needs the expanded symbol spelling.
+fn (h: ForeignHeader).prior_callback(records: Map<u32, ForeignLayout>, signature: u32) ?u32 {
+    for entry in records.entries() {
+        let prior: ?u32 = entry.value.signature
+        if prior == null || entry.value.header != h.number {
+            continue
+        }
+        if h.table.same_signature(prior, signature) {
+            return entry.key
+        }
+    }
+    return null
+}
+
+fn (types: TypeStore).native_record(h: ForeignHeader, signature: u32) ?u32 {
+    let known: ?u32 = h.prior_callback(types.records, signature)
+    if known != null {
+        return known
+    }
+    for job in types.jobs {
+        let id: ?u32 = h.prior_callback(job.records, signature)
+        if id != null {
+            return id
+        }
+    }
+    return null
+}
+
+fn (b: mut BodyInput)->native_pointee(src: diag::Source, signature: u32) checked::Type {
+    return b.types->function_record(ForeignHeader.bound(b.c), b.source_ref, src.in_std, signature)
+}
+
+fn (types: mut TypeStore)->function_record(
+    h: ForeignHeader,
+    src: SourceRef,
+    standard: bool,
+    signature: u32,
+) checked::Type {
+    if types.jobs.len() == 0 {
+        return checked::ERR
+    }
+    let known: ?u32 = types.native_record(h, signature)
+    if known != null {
+        return checked::Type.of_named(known)
+    }
+    let shown: String = h.engine_shown_name(signature)
+    let layout = ForeignLayout{
+        header: h.number,
+        spelling: h.text(h.table.signature(signature).spelling),
+        record: null,
+        pointer_shown: shown.clone(),
+        signature: signature,
+        unbuilt: "`${shown}` is a pointer to a C function, which no value of the program is, and reading through one is",
+        ..
+    }
+    let id: u32 = types.len()
+    let row = TypeRow{
+        name: own shown,
+        src: src,
+        public: true,
+        c_record: ObjectRef{ id: id },
+        identity_header: h.logical_header(),
+        settled: true,
+        ..
+    }
+    let t: checked::Type = types->append_type(own row, standard)
+    if t == checked::ERR {
+        return t
+    }
+    let last: usize = types.jobs.len() - 1
+    types.jobs[last].records->put(id, own layout)
+    return t
+}
+
+fn (b: mut BodyInput)->callback_symbol(
+    module: String,
+    name: String,
+    slot: u32,
+    signature: u32,
+) ?String {
+    let h: ForeignHeader = ForeignHeader.bound(b.c)
+    let number: u32 = h.number
+    let spelling: c_table::Span = h.table.signature(signature).spelling
+    let count: u32 = b.types.c_count(number, HeaderList.Callbacks)
+    for i in 0..<count {
+        let item: HeaderItem = b.types.c_entry(number, HeaderList.Callbacks, i)
+        if (
+            item.callback != null
+            && item.callback.func == slot
+            && h.table.bytes(h.table.signature(item.id).spelling) == h.table.bytes(spelling)
+        ) {
+            return item.callback.symbol.clone()
+        }
+    }
+    var key = ""
+    if !h.engine_write_foreign_function(mut key, signature) {
+        return null
+    }
+    let header: IdentityHeader = h.logical_header()
+    let identity = "*Q${identity_part(header.package)}${identity_part(header.name)}${key}"
+    let symbol: String = c_table::SymbolRole.CallbackSide.internal_symbol([
+        h.prefix,
+        engine_c_module(module),
+        name,
+        hex::encode(identity),
+    ])
+    let callback = EngineCallback{ func: slot, symbol: symbol.clone() }
+    b.types->add_c_item(
+        number,
+        HeaderList.Callbacks,
+        HeaderItem{ id: signature, callback: own callback, .. },
+    )
+    return symbol
+}
+
+fn (s: mut Forward)->native_argument(
+    b: mut BodyInput,
+    src: diag::Source,
+    at: u32,
+    named: u32,
+    signature: u32,
+    pointer: checked::Type,
+) ?u32 {
+    let slot: ?u32 = b.adapter_slot(src, named, signature)
+    // Check the formal above, but name the adapter by the interned
+    // pointee. Equivalent C declarations can have different table slots.
+    let layout: ?ForeignLayout = b.types.c_function(pointer)
+    if slot == null || layout == null || layout.signature == null {
+        return null
+    }
+    // A prototype stores the symbol, not the slot used for package reachability.
+    let f: Callee = b.loaded_declaration(slot).callee
+    let file: ?u32 = f.access.src.declaration_unit()
+    if file == null || usize(file) >= b.units.len() {
+        return null
+    }
+    let module: String = b.units[usize(file)].src.module.clone()
+    s.called->push(slot)
+    let symbol: ?String = b->callback_symbol(module, f.short.clone(), slot, layout.signature)
+    if symbol == null {
+        return null
+    }
+    let text: checked::Text = s.out->intern(symbol)
+    let site: u32 = s.events->reserve()
+    let origin: checked::LocId = s.out->add_loc(source_loc(src, s.file, at))
+    let id: checked::ExprId = s->put_expr(
+        checked::Expr{
+            type: pointer.optional(),
+            kind: checked::ExprKind.Prototype{ name: text },
+            origin: origin,
+            ..
+        },
+    )
+    s.value = id
+    s->expression_fact(b, site, id)
+    return slot
+}
+
+// A local or a field of one: an item of a list could move while C holds it.
+fn (s: Forward).fields_only(src: diag::Source, a: ast::Arena, place: ast::ExprRef) bool {
+    var root: ast::ExprRef = place.strip_parens(a)
+    for {
+        let k: ast::ExprKind = a.expr(root).kind
+        match k {
+            ast::ExprKind.Name => return s.path_of(src, a, root) != 0
+            ast::ExprKind.Field => root = k.object.strip_parens(a)
+            _ => return false
+        }
+    }
+}
+
+// The place of one of our own types passed as a callback's opaque context.
+fn (s: Forward).context_place(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+) ?ast::ExprRef {
+    let kind: ast::ExprKind = a.expr(arg).kind
+    let place: ast::ExprRef
+    match kind {
+        ast::ExprKind.BorrowMut => place = kind.value
+        _ => place = arg
+    }
+    if !s.fields_only(src, a, place) || !b.callback_handle(s.declared_type(b, src, a, place)) {
+        return null
+    }
+    return place
+}
+
+// Only a callback in the same call that takes this type in this mode lets C
+// have the address of a value whose layout is the compiler's.
+fn (s: Forward).context_taken(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    args: []ast::ExprRef,
+    t: checked::Type,
+    write: bool,
+) ForwardContext {
+    var beside = false
+    for arg in args {
+        let slot: ?u32 = s.function_meant(b, src, a, arg.strip_parens(a))
+        if slot == null {
+            continue
+        }
+        let sig: SignatureRow!RowError = b.sig_at(slot)
+        if sig.error != null {
+            return ForwardContext.Unknown
+        }
+        if !sig.exported {
+            continue
+        }
+        beside = true
+        for p in sig.callee.types.params {
+            if p.type.base() == t && p.writable == write && !p.owned {
+                return ForwardContext.Taken
+            }
+        }
+    }
+    if beside {
+        return ForwardContext.Refused
+    }
+    return ForwardContext.Alone
+}
+
+enum ForwardContext implements std::Equality {
+    // By a callback of the call.
+    Taken,
+    // The call's callbacks take something else.
+    Refused,
+    // The call has no callback.
+    Alone,
+    Unknown,
+}
+
+fn (s: mut Forward)->native_context(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    place: ast::ExprRef,
+    write: bool,
+) ?checked::ForeignArg {
+    let first: usize = s.steps.len()
+    if write {
+        s.write_expr = place.index
+    }
+    let t: checked::Type = s->expr(mut b, src, a, place, checked::ERR)
+    s.write_expr = null
+    let value: ?checked::ExprId = s.value
+    if value == null || s.reason != 0 || !s.fixed_address(s.path) || !b.callback_handle(t) {
+        return null
+    }
+    if write {
+        s->write_place(s.path, ForwardWrite.Borrow)
+    }
+    let held: usize = s.loans.len()
+    s->reserve(s.path, write, s.depth)
+    if held < s.loans.len() {
+        // The callback reads the place itself, once every argument has run.
+        s.loans[s.loans.len() - 1].address = true
+    }
+    if write {
+        s->reference(first, t)
+        let ref: ?checked::ExprId = s.value
+        if ref == null {
+            return null
+        }
+        return checked::ForeignArg.Borrowed{ value: ref }
+    }
+    return checked::ForeignArg.Context{ value: value }
+}

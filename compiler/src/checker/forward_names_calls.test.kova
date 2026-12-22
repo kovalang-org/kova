@@ -1,0 +1,1561 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+fn (c: mut Engine)->parse_name_call(text: String, io: std::Io) ast::ExprRef!parser::Error {
+    c.src = diag::Source.init("calls.kova", "fn main() { ${text} }")
+    c.input.span.end = u32(c.src.text.len())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let decl: ast::Decl = c.file.decls[0]
+    let stmt: ast::Stmt
+    match decl {
+        ast::Decl.Func => stmt = c.file.arena.stmts(decl.value.body)[0]
+        _ => panic("expected a function")
+    }
+    match stmt {
+        ast::Stmt.Expr => return stmt.value
+        _ => panic("expected a call")
+    }
+}
+
+test "nested calls keep argument order and record demands before operands" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("pair(true, flip(false))", io)
+    var flip: Callee = call_reader(checked::BOOL)
+    flip.types.ret = checked::BOOL
+    var pair: Callee = flip.clone()
+    pair.slot = 2
+    pair.types.params->push(call_param(checked::BOOL, false))
+    c.input.callees->put("flip", own flip)
+    c.input.callees->put("pair", own pair)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    let t: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+    let id: ?checked::ExprId = s.value
+    testing::expect(t == checked::BOOL && s.reason == 0 && s.pending == 0)
+    testing::expect(s.called.len() == 2 && s.called[0] == 2 && s.called[1] == 1)
+    testing::expect(s.call_items.len() == 0)
+    if id == null {
+        panic("expected a result")
+    }
+    let outer: checked::ExprKind = s.out.expr(id).kind
+    match outer {
+        checked::ExprKind.Call => {
+            let items: []checked::ExprId = s.out.item_run(outer.call.args)
+            testing::expect(outer.call.func == 2 && items.len() == 2)
+            let first: checked::ExprKind = s.out.expr(items[0]).kind
+            match first {
+                checked::ExprKind.Bool => testing::expect(first.value)
+                _ => panic("expected the first argument")
+            }
+            let inner: checked::ExprKind = s.out.expr(items[1]).kind
+            match inner {
+                checked::ExprKind.Call => {
+                    testing::expect(inner.call.func == 1 && inner.call.args.count == 1)
+                    let loc: ?checked::LocId = inner.call.loc
+                    testing::expect(loc != null && s.out.loc(loc).col == 24)
+                }
+                _ => panic("expected the nested call")
+            }
+        }
+        _ => panic("expected the outer call")
+    }
+}
+
+test "bad argument count, argument type and argument mode never publish a call" (io: std::Io) {
+    for text in ["flip()", "flip(true, false)", "flip(u8(1))", "flip(mut x)"] {
+        var c: Engine = trial_engine()
+        let e: ast::ExprRef = try c->parse_name_call(text, io)
+        var flip: Callee = call_reader(checked::BOOL)
+        flip.types.ret = checked::BOOL
+        c.input.callees->put("flip", own flip)
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s.file = s.out->intern(c.src.name)
+        s.drops.scopes->push(ForwardScope{ base: 0, temps: 0, statement: 0, .. })
+        let d: ast::Decl = c.file.decls[0]
+        match d {
+            ast::Decl.Func => s.root_stmts = d.value.body
+            _ => panic("expected a function")
+        }
+        s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+        testing::expect(s.reason != 0 || s.pending != 0)
+    }
+}
+
+test "static operators type the operand and emit no call demand" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    let array: checked::Type = c.input.types->array(2, checked::BOOL)
+    let cases: [_]String = [
+        "f64.to_bits(x)",
+        "f64.from_bits(x)",
+        "f64.parse(x)",
+        "[2]bool.filled(x)",
+        "x.hash()",
+    ]
+    let inputs: [_]checked::Type = [
+        checked::TYPE_F64,
+        checked::TYPE_U64,
+        checked::STRING,
+        checked::BOOL,
+        checked::STRING,
+    ]
+    let outputs: [_]checked::Type = [
+        checked::TYPE_U64,
+        checked::TYPE_F64,
+        checked::TYPE_F64.optional(),
+        array,
+        checked::TYPE_U64,
+    ]
+    for i, text in cases {
+        let e: ast::ExprRef = try c->parse_name_call(text, io)
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s.file = s.out->intern(c.src.name)
+        s->index(c.input.types)
+        s->bind(c.input, "x", 0, inputs[i], false, false, true, 0)
+        let t: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
+        testing::expect(t == outputs[i] && s.reason == 0 && s.pending == 0)
+        testing::expect(s.called.len() == 0 && s.out.expr_count() == 2)
+        let result: ?checked::ExprId = s.value
+        if result == null {
+            panic("expected a checked operator")
+        }
+        let kind: checked::ExprKind = s.out.expr(result).kind
+        match kind {
+            checked::ExprKind.BitsConvert => testing::expect(i < 2)
+            checked::ExprKind.Parse => testing::expect(i == 2)
+            checked::ExprKind.ArrayFilled => testing::expect(i == 3 && kind.loc.col == 21)
+            checked::ExprKind.Hash => testing::expect(i == 4 && kind.loc.col == 15)
+            _ => panic("expected a static operator")
+        }
+    }
+}
+
+test "writable arguments point to their local rather than passing a read" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("change(mut x)", io)
+    var change: Callee = call_reader(checked::BOOL)
+    change.types.params[0].writable = true
+    change.types.ret = checked::BOOL
+    c.input.callees->put("change", own change)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s->bind(c.input, "x", 0, checked::BOOL, false, true, true, 0)
+    let t: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+    testing::expect(t == checked::BOOL && s.reason == 0 && s.pending == 0)
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        panic("expected a call")
+    }
+    let kind: checked::ExprKind = s.out.expr(id).kind
+    match kind {
+        checked::ExprKind.Call => {
+            let arg: checked::ExprId = s.out.item_run(kind.call.args)[0]
+            let k: checked::ExprKind = s.out.expr(arg).kind
+            match k {
+                checked::ExprKind.Ref => {
+                    testing::expect(k.local == 0 && !k.copied && k.path.count == 0)
+                }
+                _ => panic("expected a reference")
+            }
+        }
+        _ => panic("expected a call")
+    }
+}
+
+test "a recursive record is not evidence that a clone is legal" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("x.clone()", io)
+    let t: checked::Type = checked::Type.of_named(c.input.types.len())
+    var node = TypeRow{ name: "Node", src: SourceRef.File{ index: 0 }, .. }
+    node.fields->push(Field{ name: "next", start: 0, type: t, .. })
+    c.input.types->append(own node)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s->index(c.input.types)
+    s->bind(c.input, "x", 0, t, false, false, true, 0)
+    s->expr(mut c.input, c.src, c.file.arena, e, t)
+    testing::expect(s.reason == 42)
+}
+
+test "a writable field uses the field ordinal, not the interned name" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("change(mut x.flag)", io)
+    let t: checked::Type = checked::Type.of_named(c.input.types.len())
+    var pair = TypeRow{ name: "Pair", src: SourceRef.File{ index: 0 }, .. }
+    for name in ["first", "flag"] {
+        pair.fields->push(
+            Field{ name: name.clone(), start: 0, type: checked::BOOL, public: true, .. },
+        )
+    }
+    c.input.types->append(own pair)
+    var change: Callee = call_reader(checked::BOOL)
+    change.types.params[0].writable = true
+    change.types.ret = checked::BOOL
+    c.input.callees->put("change", own change)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s->index(c.input.types)
+    s->bind(c.input, "x", 0, t, false, true, true, 0)
+    s->add_local(checked::Local{ name: checked::EMPTY_TEXT, type: t, by_ref: true, .. })
+    s.events->reset(true)
+    s.events->reserve()
+    s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+    testing::expect(s.reason == 0 && s.pending == 0 && s.steps.len() == 0)
+    testing::expect(s.events.uses.len() == 4 && s.events.projections.len() == 1)
+    testing::expect(s.events.uses[3].value.mode == checked::Mode.WritePlace)
+    testing::expect(s.events.projections[0].target == checked::PlaceId{ index: 0 })
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        panic("expected a call")
+    }
+    let kind: checked::ExprKind = s.out.expr(id).kind
+    match kind {
+        checked::ExprKind.Call => {
+            let arg: checked::ExprId = s.out.item_run(kind.call.args)[0]
+            let k: checked::ExprKind = s.out.expr(arg).kind
+            match k {
+                checked::ExprKind.Ref => {
+                    testing::expect(k.local == 0 && !k.copied && k.path.count == 1)
+                    let step: checked::PathStep = s.out.step_run(k.path)[0]
+                    match step {
+                        checked::PathStep.Field => testing::expect(step.field == 1)
+                        _ => panic("expected a field")
+                    }
+                }
+                _ => panic("expected a reference")
+            }
+        }
+        _ => panic("expected a call")
+    }
+}
+
+test "a borrowed byte argument keeps its string backing through the call" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("read(x)", io)
+    let slice: checked::Type = c->call_bytes()
+    var read: Callee = call_reader(slice)
+    read.types.ret = checked::BOOL
+    c.input.callees->put("read", own read)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s->index(c.input.types)
+    s->bind(c.input, "x", 0, checked::STRING, false, false, true, 0)
+    let t: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+    testing::expect(t == checked::BOOL && s.reason == 0 && s.pending == 0)
+    testing::expect(s.loans.len() == 0 && s.out.expr_count() == 3)
+    let kind: checked::ExprKind = s.out.expr(checked::ExprId.of(1)).kind
+    match kind {
+        checked::ExprKind.StrBytes => testing::expect(kind.operand.index == 0)
+        _ => panic("expected borrowed bytes")
+    }
+}
+
+test "streaming append writes the checked destination during each hole" (io: std::Io) {
+    for i, text in ["x->append(\"a\${true}\")", "x->append(\"a\${x}\")"] {
+        var c: Engine = trial_engine()
+        let e: ast::ExprRef = try c->parse_name_call(text, io)
+        var append: Callee = call_reader(checked::STRING)
+        append.on_value = true
+        append.short = "append"
+        append.access.src = SourceRef.Std{ index: 0 }
+        append.access.public = true
+        append.types.params[0].writable = true
+        append.types.params->push(call_param(checked::STRING, false))
+        let slot: u32 = c.input.written.start
+        append.slot = slot
+        c.input->replay_signature(own append, ReplaySignature{ name: "append", at: 0, .. })
+        c.input.sigs[0].owner_type = checked::STRING
+        c.input.types.source_indexes.builtins->push(slot)
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s.builtins->index_package_builtins(c.input)
+        s.file = s.out->intern(c.src.name)
+        s->bind(c.input, "x", 0, checked::STRING, false, true, true, 0)
+        s.discard_depth = 1
+        let result: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
+        if i == 0 {
+            testing::expect(result == checked::VOID && s.reason == 0 && s.pending == 0)
+            testing::expect(s.call_items.len() == 0)
+            let id: ?checked::ExprId = s.value
+            if id == null {
+                panic("expected direct interpolation")
+            }
+            let row: checked::ExprKind = s.out.expr(id).kind
+            match row {
+                checked::ExprKind.Interp => testing::expect(row.out != null)
+                _ => panic("expected direct interpolation")
+            }
+        } else {
+            testing::expect(s.reason == 100)
+        }
+    }
+}
+
+test "plain arity errors use the formal's writable spelling" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("change()", io)
+    var change: Callee = call_reader(checked::BOOL)
+    change.types.params[0].writable = true
+    change.types.ret = checked::BOOL
+    c.input.callees->put("change", own change)
+    c->call_table()
+    c.input.result = checked::BOOL
+    c.input.source_modules->push(c.src.module.clone())
+    var s = Forward{ out: checked::Bodies.new(), lone_return: true, .. }
+    s.file = s.out->intern(c.src.name)
+    s.drops.scopes->push(ForwardScope{ base: 0, temps: 0, statement: 0, .. })
+    let d: ast::Decl = c.file.decls[0]
+    match d {
+        ast::Decl.Func => s.root_stmts = d.value.body
+        _ => panic("expected a function")
+    }
+    s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+    testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+}
+
+test "a number type's name converts even where a function takes its name" (io: std::Io) {
+    // One value converts; two are refused, never given to the function.
+    for i, text in ["f32(2)", "f32(true, true)"] {
+        let into: checked::Type = [checked::TYPE_F32, checked::BOOL][i]
+        var c: Engine = trial_engine()
+        let e: ast::ExprRef = try c->parse_name_call(text, io)
+        var pair: Callee = call_reader(checked::BOOL)
+        let first: ParamType = pair.types.params[0].clone()
+        pair.types.params->push(first.clone())
+        pair.types.ret = into
+        c.input.callees->put("f32", own pair)
+        c->call_table()
+        c.input.result = into
+        c.input.source_modules->push(c.src.module.clone())
+        var s = Forward{ out: checked::Bodies.new(), lone_return: true, .. }
+        s.file = s.out->intern(c.src.name)
+        s.drops.scopes->push(ForwardScope{ base: 0, temps: 0, statement: 0, .. })
+        let d: ast::Decl = c.file.decls[0]
+        match d {
+            ast::Decl.Func => s.root_stmts = d.value.body
+            _ => panic("expected a function")
+        }
+        let t: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, into)
+        if i == 0 {
+            testing::expect(t == checked::TYPE_F32 && s.refusal == 0 && s.reports.items.len() == 0)
+        } else {
+            testing::expect(t == checked::ERR && s.reason != 0)
+            testing::expect(
+                s.reports.items.len() == 1 && s.reports.items[0].name == "argument-count",
+            )
+        }
+    }
+}
+
+test "a nested block discards only its statement call, never its arguments" (io: std::Io) {
+    for i, text in ["log(true)", "log(log(true))"] {
+        var c: Engine = trial_engine()
+        let e: ast::ExprRef = try c->parse_name_call(text, io)
+        c.input.callees->put("log", call_reader(checked::BOOL))
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), depth: 2, .. }
+        s.file = s.out->intern(c.src.name)
+        s.drops.scopes->push(ForwardScope{ base: 0, temps: 0, statement: 0, .. })
+        s->binding_statement(mut c.input, c.src, c.file.arena, ast::Stmt.Expr{ value: e })
+        testing::expect(s.depth == 2 && s.discard_depth == 0)
+        if i == 0 {
+            testing::expect(s.reason == 0 && s.pending == 0 && s.rows.len() == 1)
+            testing::expect(s.reports.items.len() == 0)
+        } else {
+            // The inner call has nothing to give its caller.
+            testing::expect(s.reports.items.len() == 1 && s.reports.items[0].name == "no-value")
+            testing::expect(s.reports.items[0].col == 17 && s.pending != 0)
+        }
+    }
+}
+
+test "a writable item retains its single evaluated index in the reference" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("change(mut xs[i])", io)
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    let t: checked::Type = c.input.types->array(2, checked::BOOL)
+    var change: Callee = call_reader(checked::BOOL)
+    change.types.params[0].writable = true
+    change.types.ret = checked::BOOL
+    c.input.callees->put("change", own change)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s->index(c.input.types)
+    s->bind(c.input, "xs", 0, t, false, true, true, 0)
+    s->bind(c.input, "i", 0, checked::USIZE, false, false, true, 0)
+    s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+    testing::expect(s.reason == 0 && s.pending == 0 && s.steps.len() == 0)
+    let kind: checked::ExprKind = s.out.expr(checked::ExprId.of(3)).kind
+    match kind {
+        checked::ExprKind.Ref => {
+            testing::expect(kind.local == 0 && kind.path.count == 1)
+            let step: checked::PathStep = s.out.step_run(kind.path)[0]
+            match step {
+                checked::PathStep.Item => testing::expect(step.at.index.index == 1)
+                _ => panic("expected an item")
+            }
+        }
+        _ => panic("expected a reference")
+    }
+}
+
+fn (c: mut Engine)->call_bytes() checked::Type {
+    let origin = SourceRef.Std{ index: 0 }
+    let item: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: origin, param: true, open: true, .. },
+    )
+    let decl: u32 = c.input.types.len()
+    c.input.types->append(
+        TypeRow{
+            name: SLICE_DECL,
+            src: origin,
+            generic: decl,
+            args: List<checked::Type>.from([item]),
+            open: true,
+            ..
+        },
+    )
+    c.input.type_names.package->put(SLICE_DECL, decl)
+    return c.input.types->instance(decl, [checked::TYPE_U8])
+}
+
+test "a writable slice borrows the evaluated collection, not its header" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("change(mut xs)", io)
+    c.input.export_facts = false
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    let slice: checked::Type = c->call_bytes()
+    let array: checked::Type = c.input.types->array(2, checked::TYPE_U8)
+    var change: Callee = call_reader(slice)
+    change.types.params[0].writable = true
+    change.types.ret = checked::BOOL
+    c.input.callees->put("change", own change)
+    c->call_table()
+    for i, t in [array, slice, checked::STRING] {
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s.file = s.out->intern(c.src.name)
+        s->index(c.input.types)
+        s->bind(c.input, "xs", 0, t, false, true, true, 0)
+        s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+        if i == 2 {
+            testing::expect(s.reason != 0)
+            continue
+        }
+        testing::expect(s.reason == 0 && s.pending == 0 && s.steps.len() == 0)
+        let call: checked::ExprKind = s.out.expr(checked::ExprId.of(s.out.expr_count() - 1)).kind
+        let arg: checked::ExprKind
+        match call {
+            checked::ExprKind.Call => arg = s.out.expr(s.out.item_run(call.call.args)[0]).kind
+            _ => panic("expected call")
+        }
+        match arg {
+            checked::ExprKind.Ref => testing::expect(i == 1)
+            checked::ExprKind.BorrowedSlice => {
+                let view: checked::ExprKind = s.out.expr(arg.operand).kind
+                match view {
+                    checked::ExprKind.ArraySlice => {
+                        testing::expect(i == 0 && view.operand.index == 0)
+                    }
+                    _ => panic("expected array view")
+                }
+            }
+            _ => panic("expected writable argument")
+        }
+    }
+}
+
+test "String.over keeps the collection behind the byte view" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("String.over(xs)", io)
+    c.input.export_facts = false
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    let slice: checked::Type = c->call_bytes()
+    let array: checked::Type = c.input.types->array(2, checked::TYPE_U8)
+    for i, t in [array, slice, checked::STRING] {
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s.file = s.out->intern(c.src.name)
+        s->index(c.input.types)
+        s->bind(c.input, "xs", 0, t, false, false, true, 0)
+        s->expr(mut c.input, c.src, c.file.arena, e, checked::STRING)
+        if i == 2 {
+            testing::expect(s.reason != 0)
+            continue
+        }
+        testing::expect(s.reason == 0 && s.pending == 0 && s.view && s.path == 2)
+        let last: checked::ExprKind = s.out.expr(checked::ExprId.of(s.out.expr_count() - 1)).kind
+        match last {
+            checked::ExprKind.BytesStr => testing::expect(s.out.expr(last.operand).type == slice)
+            _ => panic("expected byte view")
+        }
+    }
+}
+
+test "string intrinsics reject arguments and writable receivers at distinct sites" (io: std::Io) {
+    for i, text in ["x.len(1)", "x.bytes(1)", "x->len()", "x->bytes()"] {
+        var c: Engine = trial_engine()
+        c.src = diag::Source.init("calls.kova", "fn f(x: String) usize { return ${text} }")
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        let decl: ast::Decl = c.file.decls[0]
+        c.input.params->push(checked::STRING)
+        c.input.result = checked::USIZE
+        c.input.demand = BodyDemand.Tree
+        c.input.export_facts = false
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s.file = s.out->intern(c.src.name)
+        match decl {
+            ast::Decl.Func => {
+                let block = ast::Block{
+                    stmts: decl.value.body,
+                    start: 0,
+                    end: u32(c.src.text.len()),
+                    ..
+                }
+                s->decide(mut c.input, c.src, c.file.arena, decl, block, false)
+            }
+            _ => panic("expected function")
+        }
+        testing::expect(s.reports.items.len() == 1)
+        let d: diag::Diagnostic = s.reports.items[0]
+        testing::expect(s.refusal == 1121 && (d.name == "extra-arrow") == (i >= 2))
+    }
+}
+
+test "an assertion helper receives the operands, operator and source labels" (io: std::Io) {
+    for i, text in ["check(x == 1)", "check(x <= 1)", "check(true)", "check(x != null)"] {
+        var c: Engine = trial_engine()
+        let e: ast::ExprRef = try c->parse_name_call(text, io)
+        c.input.export_facts = false
+        var f: Callee = call_reader(checked::BOOL)
+        f.short = "expect"
+        f.access.src = SourceRef.Std{ index: 0 }
+        f.access.public = true
+        c.input.callees->put("check", own f)
+        c->call_table()
+        c.input.modules = Modules.of(["std::testing"], c.input.units)
+        c.input.function_names.package->put("std::testing::expect_equality", 2)
+        c.input.function_names.package->put("std::testing::expect_order", 3)
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s.file = s.out->intern(c.src.name)
+        var t: checked::Type = checked::TYPE_U32
+        if i == 3 {
+            t = t.optional()
+        }
+        s->bind(c.input, "x", 0, t, false, false, true, 0)
+        s->binding_statement(mut c.input, c.src, c.file.arena, ast::Stmt.Expr{ value: e })
+        testing::expect(s.reason == 0 && s.pending == 0 && s.rows.len() == 1)
+        let row: checked::Stmt = s.rows[0]
+        match row {
+            checked::Stmt.Call => {
+                if i >= 2 {
+                    testing::expect(s.called.len() == 1 && row.call.func == 1)
+                    continue
+                }
+                testing::expect(s.called.len() == 2 && row.call.func == 2 + u32(i))
+                let args: []checked::ExprId = s.out.item_run(row.call.args)
+                testing::expect(args.len() == 4 && args[0].index == 0 && args[1].index == 1)
+                let k: checked::ExprKind = s.out.expr(args[3]).kind
+                match k {
+                    checked::ExprKind.String => {
+                        let labels = String.over(s.out.text(k.text))
+                        testing::expect(labels == "${text[6..<text.len() - 1]}\x00x: \x00")
+                    }
+                    _ => panic("expected labels")
+                }
+            }
+            _ => panic("expected helper call")
+        }
+    }
+}
+
+test "a borrowed result names the call expression, not the call occurrence" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::STRING)
+    c.input.result = checked::USIZE
+    var part: Callee = call_reader(checked::STRING)
+    part.types.ret = checked::STRING
+    part.view = 0
+    c.input.callees->put("part", own part)
+    let text = "fn main(x: String) usize { return part(x).len() }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    let arg: checked::Boundary = rows.boundary_rows(t)[1]
+    testing::expect(arg.role == checked::BoundaryRole.Argument)
+    testing::expect(arg.borrow_result == checked::OccId{ index: arg.site.index - 1 })
+    testing::expect(!arg.materialize_argument && t.temporary_homes.count == 0)
+    let result: ?checked::ValueId = rows.occurrence_rows(t)[usize(arg.site.index - 1)].value
+    testing::expect(
+        result != null && rows.value_rows(t)[usize(result.index)].mode == checked::Mode.ReadView,
+    )
+}
+
+test "an inferred length cast gives the array one site at the written type" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("[_]u32([1, 2])", io)
+    c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+    let array: checked::Type = c.input.types->array(2, checked::TYPE_U32)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s.events->reset(true)
+    s.events->reserve()
+    let t: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
+    testing::expect(t == array && s.reason == 0 && s.events.uses.len() == 4)
+    testing::expect(s.events.uses[1].expr == s.value && s.called.len() == 0)
+}
+
+test "an empty array loses static backing only when its elements move" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("[]", io)
+    c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+    c.input.types.ready = true
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    for item in [checked::TYPE_U32, checked::STRING] {
+        let array: checked::Type = c.input.types->array(0, item)
+        let t: checked::Type = s->sink_expr(mut c.input, c.src, c.file.arena, e, array, true)
+        testing::expect(t == array && s.reason == 0)
+        let id: ?checked::ExprId = s.value
+        testing::expect(id != null && s.out.expr(id).constant_array == (item == checked::TYPE_U32))
+    }
+}
+
+test "assertion labels hide literal arrays but show named elements, slices and error reads" (
+    io: std::Io,
+) {
+    for i, text in ["[1, (2)]", "[1, x]", "items[1..]", "result.error"] {
+        var c: Engine = trial_engine()
+        let side: ast::ExprRef = try c->parse_name_call(text, io)
+        let label: ?String = assertion_label(c.src, c.file.arena, side)
+        if i == 0 {
+            testing::expect(label == "")
+        } else {
+            testing::expect(label == text)
+        }
+    }
+}
+
+test "a source std file can see sibling declarations but not another module" {
+    var c: Engine = trial_engine()
+    c.src.module = "std::text"
+    c.src.in_std = true
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let other = SourceRef.File{ index: 1 }
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    testing::expect(c.input.forward_sees(c.src, other))
+    c.src.module = "std::net"
+    testing::expect(!c.input.forward_sees(c.src, other))
+    var callee: Callee = call_reader(checked::BOOL)
+    callee.access.src = other
+    callee.access.public = false
+    testing::expect(c.input.forward_reaches(c.src, callee))
+    c.src.in_std = false
+    testing::expect(!c.input.forward_sees(c.src, other))
+    testing::expect(!c.input.forward_reaches(c.src, callee))
+    callee.kind = SignatureKind.Dispatch
+    testing::expect(c.input.forward_reaches(c.src, callee))
+}
+
+test "a byte-order read takes a whole array with its written origin" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("u16.from_big_endian([1, 2])", io)
+    let slice: checked::Type = c->call_bytes()
+    c.input.types->array(2, checked::TYPE_U8)
+    var read: Callee = call_reader(slice)
+    read.short = "from_big_endian"
+    read.access.src = SourceRef.Std{ index: 0 }
+    read.access.public = true
+    read.types.ret = checked::TYPE_U16
+    let slot: u32 = c.input.written.start
+    read.slot = slot
+    c.input->replay_signature(own read, ReplaySignature{ name: "from_big_endian", at: 0, .. })
+    c.input.sigs[0].owner_type = checked::TYPE_U16
+    c.input.types.source_indexes.builtins->push(slot)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.builtins->index_package_builtins(c.input)
+    s.file = s.out->intern(c.src.name)
+    s->index(c.input.types)
+    let result: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
+    testing::expect(result == checked::TYPE_U16 && s.reason == 0 && s.pending == 0)
+    let array: checked::Expr = s.out.expr(checked::ExprId.of(2))
+    match array.kind {
+        checked::ExprKind.ArrayLit => testing::expect(array.origin != null)
+        _ => panic("expected an array")
+    }
+}
+
+test "a read view can originate in a writable argument" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::STRING)
+    c.input.result = checked::USIZE
+    var part: Callee = call_reader(checked::STRING)
+    part.types.params[0].writable = true
+    part.types.ret = checked::STRING
+    part.view = 0
+    c.input.callees->put("part", own part)
+    let text = "fn main(x: mut String) usize { return part(mut x).len() }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let arg: checked::Boundary = c.out.fact_rows().boundary_rows(t)[1]
+    testing::expect(arg.borrow_result == checked::OccId{ index: arg.site.index - 1 })
+    testing::expect(!arg.materialize_argument && t.temporary_homes.count == 0)
+    match arg.destination {
+        checked::Destination.Mode => {
+            testing::expect(arg.destination.mode == checked::Mode.WritePlace)
+        }
+        _ => panic("expected an argument mode")
+    }
+}
+
+test "a lending optional argument uses a cell for a copy but not for null" (io: std::Io) {
+    for i, text in [
+        "fn main() usize { return part(null).len() }",
+        "fn main() usize { return part(\"a\").len() }",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.result = checked::USIZE
+        var part: Callee = call_reader(checked::STRING.optional())
+        part.types.ret = checked::STRING
+        part.view = 0
+        c.input.callees->put("part", own part)
+        let t: checked::Template = try c->trial_packet(text, io)
+        let rows: checked::FactRows = c.out.fact_rows()
+        let arg: checked::Boundary = rows.boundary_rows(t)[1]
+        testing::expect(arg.borrow_result != null && !arg.materialize_argument)
+        testing::expect(t.temporary_homes.count == u32(i))
+        if i == 0 {
+            let id: ?checked::ValueId = rows.occurrence_rows(t)[usize(arg.input.index)].value
+            testing::expect(
+                id != null
+                && rows.value_rows(t)[usize(id.index)].mode == checked::Mode.ReadPlaceLeaf,
+            )
+        }
+    }
+}
+
+test "an optional projection of a constant array needs no argument cell" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    let t: checked::Type = c.input.types->array(1, checked::TYPE_U32)
+    c.input.consts.values.parts->push(
+        ConstPart.Scalar{ type: checked::TYPE_U32, bits: checked::Int128.of_u64(7) },
+    )
+    c.input.consts.values.kids->push(0)
+    c.input.consts.values.parts->push(ConstPart.Array{ type: t, first: 0, count: 1 })
+    c.input.consts.by_name.package->put("NUMBERS", 0)
+    c.input.consts.rows->push(
+        ConstantRow{
+            start: 0,
+            name_start: 0,
+            access: MemberAccess{ src: SourceRef.File{ index: 0 }, public: true, .. },
+            type: t,
+            value: 1,
+            state: ConstState.Checked,
+            line: 1,
+            ..
+        },
+    )
+    c.input.result = checked::USIZE
+    var part: Callee = call_reader(checked::TYPE_U32.optional())
+    part.types.ret = checked::STRING
+    part.view = 0
+    c.input.callees->put("part", own part)
+    let text = "fn main() usize { return part(NUMBERS[0]).len() }"
+    let body: checked::Template = try c->trial_packet(text, io)
+    let arg: checked::Boundary = c.out.fact_rows().boundary_rows(body)[1]
+    testing::expect(arg.borrow_result != null && !arg.materialize_argument)
+    testing::expect(body.temporary_homes.count == 0)
+}
+
+test "builtin format evaluates the value before its writable destination" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("x.format(mut out)", io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s->bind(c.input, "x", 0, checked::TYPE_U32, false, false, true, 0)
+    s->bind(c.input, "out", 1, checked::STRING, false, true, true, 0)
+    s.discard_depth = 1
+    let result: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
+    testing::expect(result == checked::VOID && s.reason == 0 && s.pending == 0)
+    testing::expect(s.formats.len() == 1 && s.formats[0] == checked::TYPE_U32)
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        panic("missing format")
+    }
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Format => {
+            testing::expect(k.value.index < k.out.index && k.loc.col == 15)
+            match s.out.expr(k.out).kind {
+                checked::ExprKind.Ref => {}
+                _ => panic("expected destination reference")
+            }
+        }
+        _ => panic("expected builtin format")
+    }
+}
+
+test "parameter conversions and bounds retain their generic result" (io: std::Io) {
+    for text in [
+        "T(1)",
+        "T.MAX",
+        "T(f64.MAX)",
+        "T.NAN != T.MAX",
+        "T.MAX + T(u16.MAX)",
+        "T.MAX + T(i8.MAX)",
+    ] {
+        let bounds: u8
+        if !text.starts_with("T.MAX +") {
+            bounds = FLOAT_BOUND
+        } else {
+            bounds = INTEGER_BOUND
+        }
+        var c: Engine = trial_engine()
+        let e: ast::ExprRef = try c->parse_name_call(text, io)
+        let t: checked::Type = c.input.types->append(
+            TypeRow{
+                name: "T",
+                src: SourceRef.File{ index: 0 },
+                param: true,
+                open: true,
+                std_ifaces: EQUALITY_IFACE,
+                numeric: bounds,
+                ..
+            },
+        )
+        c.input.type_parameters->put("T", t)
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s.file = s.out->intern(c.src.name)
+        let result: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
+        if text == "T.NAN != T.MAX" {
+            testing::expect(s.reports.items[0].name == "nan-test")
+        } else if text == "T.MAX + T(i8.MAX)" {
+            // 127 fits every type, so the sum fits none.
+            testing::expect(s.reports.items[0].name == "constant-range")
+        } else if text == "T(f64.MAX)" {
+            testing::expect(s.reason != 0)
+        } else {
+            testing::expect(result == t && s.reason == 0 && s.pending == 0)
+        }
+    }
+}
+
+test "a comparison of a float parameter is refused only beside a NaN" (io: std::Io) {
+    for row in [
+        ["n > 1", "n > T.NAN"],
+        ["T(4) / 1 != 2.0", "T(4) != -(T.NAN)"],
+        ["-1 < n", "-(T.NAN) < n"],
+        ["n == T(3)", "n == T.NAN"],
+        ["1 <= n", "n <= n"],
+        ["n == -(4 - T(1))", "n == -(T.NAN)"],
+    ] {
+        let good: String = try parameter_error(FLOAT_BOUND, row[0], io)
+        let bad: String = try parameter_error(FLOAT_BOUND, row[1], io)
+        if good != "discard" || bad == "discard" {
+            panic("${row[0]}: ${good}, ${row[1]}: ${bad}")
+        }
+    }
+}
+
+test "an operand that was reported gives no second error" (io: std::Io) {
+    // `<<` isn't granted to a number: its result is still no `bool`.
+    for row in [["(n << n) < n", "type-parameter"], ["T.NAN <= -(T.NAN)", "not-finite"]] {
+        let bounds: u8
+        if row[1] == "not-finite" {
+            bounds = FLOAT_BOUND
+        } else {
+            bounds = 1
+        }
+        testing::expect(try parameter_error(bounds, row[0], io) == row[1])
+    }
+}
+
+test "a constant converted to a parameter is worked out for each type" (io: std::Io) {
+    for row in [
+        ["T(u8.MAX) | 1", "discard"],
+        ["n == T(i32.MAX)", "discard"],
+        ["T.MAX - T(i8.MAX)", "discard"],
+        ["T.MAX + T(i8.MAX)", "constant-range"],
+        ["n % T(u8(2) - 1)", "discard"],
+    ] {
+        let found: String = try parameter_error(INTEGER_BOUND, row[0], io)
+        if found != row[1] {
+            panic("${row[0]}: ${found}")
+        }
+    }
+}
+
+test "a parameter shifts by a negation of what the program computes" (io: std::Io) {
+    for row in [["n << -(n)", "discard"], ["n >> ~n", "discard"], ["n << 8", "shift-amount"]] {
+        let found: String = try parameter_error(INTEGER_BOUND | SIGNED_BOUND, row[0], io)
+        if found != row[1] {
+            panic("${row[0]}: ${found}")
+        }
+    }
+}
+
+// The first error in `fn f<T: …>(n: T) { let _ = value }`, "discard" where only
+// throwing the value away is wrong.
+fn parameter_error(bounds: u8, value: String, io: std::Io) String!parser::Error {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "T",
+            src: SourceRef.File{ index: 0 },
+            param: true,
+            open: true,
+            std_ifaces: EQUALITY_IFACE | ORDER_IFACE,
+            numeric: bounds,
+            ..
+        },
+    )
+    c.input.type_parameters->put("T", t)
+    c.input.params->push(t)
+    c.src = diag::Source.init("constants.kova", "fn f(n: T) {\n    let _ = ${value}\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    if s.reports.items.len() == 0 {
+        return "stop ${s.reason}"
+    }
+    return s.reports.items[0].name.clone()
+}
+
+test "constants of a parameter are refused only where no instance or a float width fails" (
+    io: std::Io,
+) {
+    let integers: [_][3]String = [
+        ["T.MAX + 1", "constant-range", "T.MAX - 1"],
+        ["T.MIN - 1", "constant-range", "T.MIN + 1"],
+        ["n / 0", "constant-range", "n / 1"],
+        ["n % (2 - 2)", "constant-range", "n % (2 - 1)"],
+        ["n + (100 + 100)", "literal-range", "n + (100 + 27)"],
+        ["n + (50 + 100 - 30)", "literal-range", "n + (50 + 50 - 30)"],
+        ["n << 8", "shift-amount", "n << 7"],
+    ]
+    for row in integers {
+        testing::expect(try parameter_error(INTEGER_BOUND, row[0], io) == row[1])
+        testing::expect(try parameter_error(INTEGER_BOUND, row[2], io) == "discard")
+    }
+    let floats: [_][3]String = [
+        ["n + 1.0 / 0.0", "not-finite", "n + 1.0 / 0.5"],
+        ["n + 1e30 * 1e10", "not-finite", "n + 1e30 * 1e-10"],
+        ["n * (T.INF - T.INF)", "not-finite", "n * T.INF"],
+    ]
+    for row in floats {
+        testing::expect(try parameter_error(FLOAT_BOUND, row[0], io) == row[1])
+        testing::expect(try parameter_error(FLOAT_BOUND, row[2], io) == "discard")
+    }
+}
+
+test "stored function types keep nested argument lists together" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("apply(true, false)", io)
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    let t: checked::Type = c.input->forward_written(c.src, "fn(bool, bool) u32")
+    let nested: checked::Type = c.input->forward_written(c.src, "fn(fn(bool, bool) u32, mut u32)")
+    let id: ?u32 = nested.named_index()
+    if id == null {
+        panic("missing function type")
+    }
+    let row: TypeRow = c.input.types.row(id)
+    testing::expect(
+        row.args.len() == 2 && row.args[0] == t && row.shape().modes[1] == ParamMode.Mut,
+    )
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s->bind(c.input, "apply", 0, t, false, false, true, 0)
+    let result: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
+    testing::expect(result == checked::TYPE_U32 && s.reason == 0)
+}
+
+test "a view of a temporary literal keeps its parts borrowed through the consuming call" (
+    io: std::Io,
+) {
+    for text in ["pair(first([x]), mut x)", "pair(first([x]), mut y)"] {
+        var c: Engine = trial_engine()
+        let e: ast::ExprRef = try c->parse_name_call(text, io)
+        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        let array: checked::Type = c.input.types->array(1, checked::STRING)
+        var first: Callee = call_reader(array)
+        first.view = 0
+        first.types.ret = checked::STRING
+        var pair: Callee = call_reader(checked::STRING)
+        pair.slot = 2
+        pair.types.params->push(call_param(checked::STRING, true))
+        pair.types.ret = checked::BOOL
+        c.input.callees->put("first", own first)
+        c.input.callees->put("pair", own pair)
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s.file = s.out->intern(c.src.name)
+        s->index(c.input.types)
+        s->bind(c.input, "x", 0, checked::STRING, true, true, true, 0)
+        s->bind(c.input, "y", 0, checked::STRING, true, true, true, 0)
+        let result: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+        if text.ends_with("mut x)") {
+            testing::expect(s.reason == 52)
+        } else {
+            testing::expect(result == checked::BOOL && s.reason == 0 && s.loans.len() == 0)
+        }
+    }
+}
+
+test "only an Io from a known root has no time limit" (io: std::Io) {
+    var c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "std::Io", src: SourceRef.Std{ index: 0 }, .. },
+    )
+    s->bind(c.input, "io_root", 0, t, false, false, true, 0)
+    s.parameters = 1
+    c.input.is_main = true
+    for i, text in ["io_root", "io_root.until(stop)", "io_root.within(1s)", "io_request"] {
+        let arg: ast::ExprRef = try c->parse_name_call(text, io)
+        if i == 3 {
+            s->bind(c.input, "io_request", 0, t, true, false, true, 0)
+        }
+        let known: ?EngineUnlimited = s.unlimited_io(c.input, c.src, c.file.arena, arg, null)
+        testing::expect((known != null) == (i < 2))
+        testing::expect(known == null || known.until == (i == 1))
+    }
+    // An ordinary function's Io is its caller's to narrow.
+    c.input.is_main = false
+    let arg: ast::ExprRef = try c->parse_name_call("io_root.until(stop)", io)
+    testing::expect(s.unlimited_io(c.input, c.src, c.file.arena, arg, null) == null)
+    s.locals[1].unlimited = EngineUnlimited{ from: EngineLimitSource.Simulated, .. }
+    let alias: ast::ExprRef = try c->parse_name_call("io_request.until(stop)", io)
+    let kept: ?EngineUnlimited = s.unlimited_io(c.input, c.src, c.file.arena, alias, null)
+    testing::expect(kept != null && kept.until)
+}
+
+test "mask selection checks matching vectors and orders all three inputs" (io: std::Io) {
+    for vector in [checked::U8_X16, checked::U8_X32] {
+        var c: Engine = trial_engine()
+        let e: ast::ExprRef = try c->parse_name_call("mask.select(x, y)", io)
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s.file = s.out->intern(c.src.name)
+        s->bind(c.input, "mask", 0, checked::MASK8X16, false, false, true, 0)
+        s->bind(c.input, "x", 1, vector, false, false, true, 0)
+        s->bind(c.input, "y", 2, vector, false, false, true, 0)
+        let result: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
+        if vector != checked::U8_X16 {
+            testing::expect(s.reason != 0)
+            continue
+        }
+        testing::expect(result == vector && s.reason == 0)
+        let id: ?checked::ExprId = s.value
+        if id == null {
+            panic("missing selection")
+        }
+        let k: checked::ExprKind = s.out.expr(id).kind
+        match k {
+            checked::ExprKind.Select => {
+                testing::expect(k.mask.index < k.a.index && k.a.index < k.b.index)
+            }
+            _ => panic("expected selection")
+        }
+    }
+}
+
+test "checked conversions judge a literal before narrowing it" (io: std::Io) {
+    for i, text in ["u8.checked(300)", "u8.checked(-1)", "u8.checked(1.5)"] {
+        var c: Engine = trial_engine()
+        let e: ast::ExprRef = try c->parse_name_call(text, io)
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s.file = s.out->intern(c.src.name)
+        let result: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
+        testing::expect(result == checked::TYPE_U8.optional() && s.reason == 0)
+        let types: [_]checked::Type = [checked::TYPE_U64, checked::TYPE_I64, checked::TYPE_F64]
+        testing::expect(s.out.expr(checked::ExprId.of(0)).type == types[i])
+    }
+}
+
+test "a borrowed byte default takes a view of its string fallback" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("String.over(bytes ?? text)", io)
+    c.input.export_facts = false
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    let slice: checked::Type = c->call_bytes()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s->index(c.input.types)
+    s->bind(c.input, "text", 0, checked::STRING, false, false, true, 0)
+    s->bind(c.input, "bytes", 0, slice.optional(), false, false, true, 2)
+    s->expr(mut c.input, c.src, c.file.arena, e, checked::STRING)
+    testing::expect(s.reason == 0 && s.pending == 0 && s.view)
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        panic("expected a string view")
+    }
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.BytesStr => testing::expect(s.out.expr(k.operand).type == slice)
+        _ => panic("expected a byte view")
+    }
+}
+
+test "an inferred procedure call checks its arguments before claiming a poisoned name" (
+    io: std::Io,
+) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("calls.kova", "fn main() { let result = log(true) }")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    c.input.callees->put("log", call_reader(checked::BOOL))
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    let d: ast::Decl = c.file.decls[0]
+    match d {
+        ast::Decl.Func => {
+            let stmt: ast::Stmt = c.file.arena.stmts(d.value.body)[0]
+            s->binding_statement(mut c.input, c.src, c.file.arena, stmt)
+        }
+        _ => panic("expected a function")
+    }
+    testing::expect(s.reason == 0 && s.reports.items.len() == 1)
+    testing::expect(s.reports.items[0].message == "`log` returns nothing, so its call has no value")
+    testing::expect(s.slot("result") == 1 && s.locals[0].type == checked::ERR)
+}
+
+test "failed lookups retain the full spelling for standard suggestions" (io: std::Io) {
+    for i, text in [
+        "missing()",
+        "missing.open()",
+        "u32.missing(1)",
+        "\"test\".missing()",
+        "Widget<u32>.new()",
+        "Vec<u32>.new()",
+        "i64.parse_hex(1)",
+        "u32.parse_binary(1)",
+        "String.from_utf8(1)",
+        "missing.path.open()",
+    ] {
+        var c: Engine = trial_engine()
+        let e: ast::ExprRef = try c->parse_name_call(text, io)
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s.file = s.out->intern(c.src.name)
+        s.drops.scopes->push(ForwardScope{ base: 0, temps: 0, statement: 0, .. })
+        let d: ast::Decl = c.file.decls[0]
+        match d {
+            ast::Decl.Func => s.root_stmts = d.value.body
+            _ => panic("expected a function")
+        }
+        s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
+        testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+        if i == 0 {
+            testing::expect(s.reports.items[0].std_query == "missing")
+        } else if i == 1 {
+            testing::expect(s.reports.items[0].std_query == "missing.open")
+        } else if i == 2 {
+            testing::expect(s.reports.items[0].std_query == "u32.missing")
+        } else if i == 3 {
+            testing::expect(s.reports.items[0].std_query == "String.missing")
+        } else if i == 4 {
+            testing::expect(s.reports.items[0].std_query == "Widget")
+            testing::expect(s.reports.items[0].message == "there is no `Widget<u32>` here")
+        } else if i == 5 {
+            testing::expect(s.reports.items[0].message == "there is no type `Vec`")
+        } else if i == 6 {
+            testing::expect(s.reports.items[0].std_query == "i64.parse_hex")
+        } else if i == 7 {
+            testing::expect(s.reports.items[0].std_query == "u32.parse_binary")
+        } else if i == 8 {
+            testing::expect(s.reports.items[0].std_query == "String.from_utf8")
+        } else {
+            testing::expect(s.reports.items[0].std_query == "missing.path.open")
+        }
+    }
+}
+
+test "extension warnings require a dotted literal and the extension call" (io: std::Io) {
+    var c: Engine = trial_engine()
+    for i, text in [
+        "(path::extension(p)) == (\".md\")",
+        "path::extension(p) == \"md\"",
+        "other(p) == \".md\"",
+    ] {
+        let e: ast::ExprRef = try c->parse_name_call(text, io)
+        let k: ast::ExprKind = c.file.arena.expr(e).kind
+        match k {
+            ast::ExprKind.Binary => {
+                testing::expect(forward_dotted(c.src, c.file.arena, k.lhs, k.rhs) == (i == 0))
+            }
+            _ => panic("expected comparison")
+        }
+    }
+}
+
+test "numeric parser records its implementation after the text provider" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("u32.parse(text(true))", io)
+    var text: Callee = call_reader(checked::BOOL)
+    text.types.ret = checked::STRING
+    c.input.callees->put("text", own text)
+    var parse: Callee = call_reader(checked::STRING)
+    parse.short = "parse"
+    parse.slot = 2
+    parse.types.ret = checked::TYPE_U32.optional()
+    c.input.callees->put("parse", own parse)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    c.input.sigs[1].owner_type = checked::TYPE_U32
+    s.builtins->index_builtin(c.input.sigs[1], 2)
+    let result: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
+    testing::expect(s.reason == 0 && result == checked::TYPE_U32.optional())
+    testing::expect(s.called == [1, 2])
+}
+
+test "a failed initializer reserves its local before later lookup reports" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("calls.kova", "fn main() {\nlet x = missing()\nother()\n}")
+    c.input.span.end = u32(c.src.text.len())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    let d: ast::Decl = c.file.decls[0]
+    match d {
+        ast::Decl.Func => s.root_stmts = d.value.body
+        _ => panic("expected a function")
+    }
+    s.drops.scopes->push(ForwardScope{ base: 0, temps: 0, statement: s.root_stmts.start, .. })
+    let stmts: []ast::Stmt = c.file.arena.stmts(s.root_stmts)
+    s->binding_statement(mut c.input, c.src, c.file.arena, stmts[0])
+    testing::expect(s.reason == 0 && s.slot("x") == 1 && s.next_local == 1)
+    s.drops.scopes[0].statement += 1
+    s->binding_statement(mut c.input, c.src, c.file.arena, stmts[1])
+    testing::expect(s.refusal != 0 && s.reports.items.len() == 2)
+    testing::expect(s.reports.items[0].std_query == "missing")
+    testing::expect(s.reports.items[1].std_query == "other")
+}
+
+test "a matched variant's field is read until its proof is lost" (io: std::Io) {
+    for i in 0..<2 {
+        var c: Engine = trial_engine()
+        let e: ast::ExprRef = try c->parse_name_call("x.flag", io)
+        let arm = Variant{
+            name: Name{ text: "Full", start: 0 },
+            fields: List<Field>.from([Field{ name: "flag", start: 0, type: checked::BOOL, .. }]),
+            ..
+        }
+        let t: checked::Type = c.input.types->append(
+            TypeRow{
+                name: "Item",
+                src: SourceRef.File{ index: 0 },
+                variants: List<Variant>.from([own arm]),
+                ..
+            },
+        )
+        let owner: ?u32 = t.named_index()
+        if owner == null {
+            panic("missing item type")
+        }
+        c.input.source_modules->push(c.src.module.clone())
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s.file = s.out->intern(c.src.name)
+        let d: ast::Decl = c.file.decls[0]
+        match d {
+            ast::Decl.Func => s.root_stmts = d.value.body
+            _ => panic("expected a function")
+        }
+        s.drops.scopes->push(ForwardScope{ base: 0, temps: 0, statement: s.root_stmts.start, .. })
+        s->index(c.input.types)
+        s->bind(c.input, "x", 0, t, true, true, true, 0)
+        let matched: checked::ArmId = s.out->add_arm(checked::VariantArm{ index: 0 })
+        let tag: u32 = s->case_proof(2)
+        s.cases->push(ForwardCase{ proof: tag, path: 2, owner: owner, variant: 0, arm: matched })
+        if i == 1 {
+            // Changed inside the arm: the proof is lost, which is another error.
+            s->write_place(2, ForwardWrite.Replace)
+        }
+        let got: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
+        if i == 0 {
+            testing::expect(got == checked::BOOL && s.reason == 0 && s.reports.items.len() == 0)
+        } else {
+            testing::expect(got == checked::ERR && s.reports.items.len() == 1)
+            testing::expect(s.reports.items[0].name == "narrowing-ended")
+        }
+    }
+}
+
+test "a pending enum argument retires the matched arm at invocation" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("replace(mut x, x.flag)", io)
+    let arm = Variant{
+        name: Name{ text: "Full", start: 0 },
+        fields: List<Field>.from([Field{ name: "flag", start: 0, type: checked::BOOL, .. }]),
+        ..
+    }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Item",
+            src: SourceRef.Std{ index: 0 },
+            variants: List<Variant>.from([own arm]),
+            ..
+        },
+    )
+    let owner: ?u32 = t.named_index()
+    if owner == null {
+        panic("missing item type")
+    }
+    var f: Callee = call_reader(t)
+    f.types.params[0].writable = true
+    f.types.params->push(call_param(checked::BOOL, false))
+    f.types.ret = checked::BOOL
+    c.input.callees->put("replace", own f)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s->index(c.input.types)
+    s->bind(c.input, "x", 0, t, true, true, true, 0)
+    let matched: checked::ArmId = s.out->add_arm(checked::VariantArm{ index: 0 })
+    let tag: u32 = s->case_proof(2)
+    s.cases->push(ForwardCase{ proof: tag, path: 2, owner: owner, variant: 0, arm: matched })
+    testing::expect(s.fixed_address(2))
+    let field_key: u32 = s.names->identify("flag").index
+    let field: u32 = s->project(2, field_key)
+    testing::expect(!s.fixed_address(field))
+    let got: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+    testing::expect(got == checked::BOOL && s.reason == 0 && s.pending == 0)
+    testing::expect(!s.case_live(s.cases[0]))
+}
+
+test "a redundant error match still checks its arms and never publishes" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let failure: checked::Type = c.input.types->append(
+        TypeRow{ name: "Bad", src: SourceRef.File{ index: 0 }, .. },
+    )
+    var get: Callee = call_reader(checked::BOOL)
+    get.types.ret = checked::TYPE_U32.error_union(failure)
+    c.input.callees->put("get", own get)
+    c.input.demand = BodyDemand.Tree
+    c.input.export_facts = false
+    c.input.result = checked::TYPE_U32
+    c->call_table()
+    c.input.request_types = false
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    for i, arm in ["return x", "{}"] {
+        let text = "fn main() u32 {\n    let x = get(true)\n    if x.error != null { return 0 }\n    match x.error {\n        null => ${arm}\n        _ => return 2\n    }\n}\n"
+        c.src = diag::Source.init("guard.kova", own text)
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        let d: ast::Decl = c.file.decls[0]
+        let block: ast::Block
+        match d {
+            ast::Decl.Func => {
+                block = ast::Block{ stmts: d.value.body, start: d.value.open, end: d.value.end, .. }
+            }
+            _ => panic("expected function")
+        }
+        s->attempt_held(mut c.input, c.src, c.file.arena, d, block, false, [])
+        testing::expect(s.accepted == null && s.refusal != 0)
+        testing::expect(s.reports.items.len() == i + 1)
+        testing::expect(s.reports.items[0].name == "never-error")
+        if i == 0 {
+            testing::expect(s.reports.items[0].edit[0].text == "    return x\n")
+        } else {
+            testing::expect(s.reports.items[1].name == "missing-return")
+        }
+    }
+}
+
+test "an error read is refused only once a test has shown there is none" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let failure: checked::Type = c.input.types->append(
+        TypeRow{ name: "Bad", src: SourceRef.File{ index: 0 }, .. },
+    )
+    var get: Callee = call_reader(checked::BOOL)
+    get.types.ret = checked::TYPE_U32.error_union(failure)
+    c.input.callees->put("get", own get)
+    c.input.demand = BodyDemand.Tree
+    c.input.export_facts = false
+    c.input.result = checked::TYPE_U32
+    c->call_table()
+    c.input.request_types = false
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let guard = "if x.error != null { return 0 }"
+    for i, rest in [
+        // Valid: the same reads, with nothing shown yet.
+        "if x.error == null { return x }\n    return 1",
+        "if x.error != null { return 0 }\n    return x",
+        "${guard}\n    let y = x\n    if x.error == null { return y }\n    return 1",
+        "${guard}\n    let y = x\n    if y == 1 {\n        if x.error != null { return 2 }\n    }\n    return y",
+        "${guard}\n    let y = x\n    if y == 1 && x.error == null { return y }\n    return 1",
+        // The operand to its left is wrong too, and shown first.
+        "${guard}\n    let y = x\n    if y && x.error == null { return y }\n    return 1",
+    ] {
+        c.src = diag::Source.init(
+            "guard.kova",
+            "fn main() u32 {\n    let x = get(true)\n    ${rest}\n}\n",
+        )
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        let d: ast::Decl = c.file.decls[0]
+        let block: ast::Block
+        match d {
+            ast::Decl.Func => {
+                block = ast::Block{ stmts: d.value.body, start: d.value.open, end: d.value.end, .. }
+            }
+            _ => panic("expected function")
+        }
+        s->attempt_held(mut c.input, c.src, c.file.arena, d, block, false, [])
+        testing::expect((s.reports.items.len() == 0) == (i < 2))
+        testing::expect((s.refusal != 0) == (i >= 2 && i != 5))
+        testing::expect((s.accepted != null) == (i < 2))
+        if i >= 2 {
+            testing::expect(s.reports.items[0].name == "never-error")
+        }
+    }
+}
+
+test "a failed call in a condition is reported before its argument" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.demand = BodyDemand.Tree
+    c.input.export_facts = false
+    c.src = diag::Source.init(
+        "check.kova",
+        "fn main() {\n    if missing(unknown()) {\n        return\n    }\n    later()\n}\n",
+    )
+    c.input.span.end = u32(c.src.text.len())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    c->call_table()
+    let d: ast::Decl = c.file.decls[0]
+    let block: ast::Block
+    match d {
+        ast::Decl.Func => {
+            block = ast::Block{ stmts: d.value.body, start: d.value.open, end: d.value.end, .. }
+        }
+        _ => panic("expected function")
+    }
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->attempt_held(mut c.input, c.src, c.file.arena, d, block, false, [])
+    testing::expect(s.accepted == null && s.refusal != 0 && s.reports.items.len() != 0)
+    testing::expect(s.reports.items[0].std_query == "missing")
+}
+
+test "positional record repairs do not guess a field by elimination" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("Reading(1.5, 2)", io)
+    var row = TypeRow{ name: "Reading", src: SourceRef.File{ index: 0 }, .. }
+    row.fields->push(Field{ name: "count", start: 0, type: checked::TYPE_I32, .. })
+    row.fields->push(Field{ name: "mean", start: 0, type: checked::TYPE_F64, .. })
+    let t: checked::Type = c.input.types->append(own row)
+    c->call_table()
+    c.input.type_names.package->put("Reading", t.named_index() ?? 0)
+    c.input.source_modules->push("")
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    let decl: ast::Decl = c.file.decls[0]
+    match decl {
+        ast::Decl.Func => s.root_stmts = decl.value.body
+        _ => panic("expected a function")
+    }
+    s.drops.scopes->push(ForwardScope{ base: 0, temps: 0, statement: s.root_stmts.start, .. })
+    s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
+    testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+    testing::expect(s.reports.items[0].edit.len() == 0)
+    testing::expect(
+        s.reports.items[0].fix
+        == "write `Reading{ count: …, mean: 1.5 }`, with `2` after the field it is for: the order of the arguments doesn't say which",
+    )
+}
+
+test "lane advice distinguishes reductions from missing functions" {
+    let sum: LaneAdvice = lane_advice(checked::F32_X4, "f32x4", "hsum", "v", "v")
+    testing::expect(sum.arity == 0 && sum.text == "v.sum()")
+    let pair: LaneAdvice = lane_advice(checked::F32_X4, "f32x4", "max", "(a + b)", "a + b")
+    testing::expect(pair.arity == null && pair.text.ends_with("call it `max(a + b)`"))
+    let load: LaneAdvice = lane_type_advice(checked::F32_X4, "f32x4", "load_or", 1, "ys")
+    testing::expect(load.arity == 2 && load.text == "f32x4.load_padded(xs, fill)")
+    let empty: LaneAdvice = lane_advice(checked::MASK32X4, "mask32x4", "none", "m", "m")
+    testing::expect(empty.arity == 0 && empty.text == "!m.any()")
+}
+
+test "empty text advice replaces a preceding negation with the call" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("!s.is_empty()", io)
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Unary => {
+            let node: ast::Expr = c.file.arena.expr(k.operand)
+            let advice: ?StringAdvice = string_advice(c.src, node, "is_empty", "s", null)
+            testing::expect(
+                advice != null
+                && advice.edit != null
+                && advice.edit.start == node.start - 1
+                && advice.edit.text == "s.len() != 0",
+            )
+        }
+        _ => panic("expected a negation")
+    }
+}
+
+test "numeric parse advice keeps the written radix prefix and strips one pair of parentheses" (
+    io: std::Io,
+) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("u8.parse((\"0X80\"))", io)
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            let arg: ast::ExprRef = c.file.arena.operands.get(k.args)[0]
+            testing::expect(
+                hex_parse_call(checked::TYPE_U8, "0X80", c.src, c.file.arena, arg)
+                == "u8.parse_hex(\"0X80\".trim_prefix(\"0X\"))",
+            )
+            testing::expect(
+                hex_parse_call(checked::TYPE_U8, "0x", c.src, c.file.arena, arg) == null,
+            )
+            testing::expect(
+                hex_parse_call(checked::TYPE_U8, "0XG", c.src, c.file.arena, arg) == null,
+            )
+        }
+        _ => panic("expected a parse call")
+    }
+}
+
+test "only a C call on numbers alone lends nothing to a raw pointer" (io: std::Io) {
+    var c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "n", 0, checked::TYPE_I32, false, false, true, 0)
+    s->bind(c.input, "p", 0, checked::BOOL, false, false, true, 0)
+    for i, text in [
+        "c::f",
+        "c::f(1)",
+        "c::f(1, n)",
+        "c::f(p)",
+        "c::f(1, p)",
+        "c::f(ptr::of(mut n))",
+        "c::f(c::g(p))",
+        "c::f(gone)",
+        "ptr::of(mut n)",
+        "p",
+    ] {
+        let e: ast::ExprRef = try c->parse_name_call(text, io)
+        testing::expect(s.lends_nothing(c.src, c.file.arena, e) == (i < 3))
+    }
+}
+
+test "a type the direct reader leaves is read as declared, and a wrong one is not" {
+    var c: Engine = trial_engine()
+    c.input.types->append(TypeRow{ name: "Item", src: SourceRef.File{ index: 0 }, .. })
+    c.input.source_ref = SourceRef.File{ index: 0 }
+    let s = Forward{ out: checked::Bodies.new(), .. }
+    for i, text in ["export fn(?AnyPtr) bool", "export fn(Missing) bool", "Missing"] {
+        c.src = diag::Source.init("body.kova", text.clone())
+        let name = ast::Name{ start: 0, spelling: diag::Spelling.span(0, u32(text.len())) }
+        let t: checked::Type = s.written_literal(mut c.input, c.src, name)
+        testing::expect((t != checked::ERR) == (i == 0))
+    }
+}

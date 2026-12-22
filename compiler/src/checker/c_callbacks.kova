@@ -1,0 +1,438 @@
+import c
+import kova_selfhost::host
+import kova_selfhost::c_table
+import kova_selfhost::checked
+
+// The header's table supplies the signature before a pointee record exists.
+// zig: c_callbacks.zig:fnType
+pub fn (c: mut Engine)->engine_fn_type(
+    ft: EngineHeaderFnType,
+    src: SourceRef,
+) checked::Type!BodyError {
+    // Native signatures in the layout journal are the ordered c_fns run.
+    let end: u32 = c.input.types.len()
+    for i in 0..<end {
+        let r: ?ForeignLayout = c.input.types.record_layout(checked::Type.of_named(i))
+        if r == null || r.signature == null {
+            continue
+        }
+        let header: u32 = r.header
+        let prior = EngineAbiKey.Native{ header: header, signature: r.signature }
+        try c->engine_stored_type_at(i)
+        if header == ft.header {
+            let wanted = EngineAbiKey.Native{ header: ft.header, signature: ft.signature }
+            if try c->engine_one(prior, wanted) {
+                return checked::Type.of_named(i)
+            }
+        }
+    }
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let shown: String = h.engine_shown_name(ft.signature)
+    let layout = ForeignLayout{
+        header: ft.header,
+        spelling: h.text(h.table.signature(ft.signature).spelling),
+        record: null,
+        pointer_shown: shown.clone(),
+        signature: ft.signature,
+        unbuilt: "`${shown}` is a pointer to a C function, which no value of the program is, and reading through one is",
+        ..
+    }
+    let name: String
+    if h.prefix == "std" {
+        name = h.shown.clone()
+    } else {
+        name = "c.h"
+    }
+    let i: u32 = c.input.types.len()
+    let row = TypeRow{
+        name: own shown,
+        src: src,
+        public: true,
+        c_record: ObjectRef{ id: i },
+        identity_header: IdentityHeader{
+            package: h.prefix.clone(),
+            name: own name,
+            table: ObjectRef{ id: ft.header },
+        },
+        settled: true,
+        ..
+    }
+    // A declaration reader has the source directly, without the unit table.
+    let standard: bool
+    match src {
+        SourceRef.File => {
+            if src == c.input.source_ref {
+                standard = c.src.in_std
+            } else {
+                standard = c.engine_source_in_std(src)
+            }
+        }
+        SourceRef.Std, SourceRef.Object => standard = true
+    }
+    if c.input.types->append_type(own row, standard) == checked::ERR {
+        return BodyError.PrefixDamage
+    }
+    let job: ?usize = c.input.types.engine_book_job()
+    if job != null {
+        c.input.types.jobs[job].records->put(i, own layout)
+    } else {
+        c.input.types.records->put(i, own layout)
+    }
+    return checked::Type.of_named(i)
+}
+
+// zig: c_callbacks.zig:shownName
+fn (h: ForeignHeader).engine_shown_name(signature: u32) String {
+    let spelling: []u8 = h.table.bytes(h.table.signature(signature).spelling)
+    for row in h.table.typedefs() {
+        let name: []u8 = h.table.bytes(row.name)
+        if name.len() == 0 || name[0] == '_' {
+            continue
+        }
+        let f: ?u32 = h.engine_typedef_signature(row.value)
+        if f == null {
+            continue
+        }
+        if h.table.bytes(h.table.signature(f).spelling) == spelling {
+            return "c::${String.over(name)}"
+        }
+    }
+    return String.over(spelling).clone()
+}
+
+// zig: c_callbacks.zig:typedefFn
+fn (h: ForeignHeader).engine_typedef_signature(td: c_table::Typedef) ?u32 {
+    let t: c_table::Ctype = h.table.type_at(td.type_)
+    match t {
+        c_table::Ctype.Pointer => {
+            let to: c_table::Ctype = h.table.type_at(t.to)
+            match to {
+                c_table::Ctype.Function => return to.signature
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+// zig: c_callbacks.zig:cFunction
+pub fn (c: mut Engine)->engine_c_function(t: checked::Type) ?EngineFnTypeKey!BodyError {
+    var p: checked::Type = t
+    if t.is_optional() && t.depth() == 1 {
+        p = t.item()
+    }
+    let i: ?u32 = p.named_index()
+    if i == null {
+        return null
+    }
+    let info: TypeRow = try c->engine_info_at(i)
+    if !info.pointer || (try c->engine_info_at(i)).generic == i {
+        return null
+    }
+    let to: checked::Type = (try c->engine_info_at(i)).args[0]
+    return try c->engine_function(to)
+}
+
+// zig: c_callbacks.zig:function
+pub fn (c: mut Engine)->engine_function(t: checked::Type) ?EngineFnTypeKey!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    if (try c->engine_info_at(i)).c_record == null {
+        return null
+    }
+    let layout: ?ForeignLayout = c.input.types.record_layout(t)
+    if layout == null {
+        return c->unported("zig:c_callbacks.zig:function")
+    }
+    if layout.signature == null && layout.callback == null {
+        return null
+    }
+    return EngineFnTypeKey{ record: t }
+}
+
+// zig: c_callbacks.zig:isLength
+fn (h: ForeignHeader).engine_is_length(id: c_table::TypeId) bool {
+    let ct: c_table::Ctype = h.table.type_at(id)
+    match ct {
+        c_table::Ctype.Int => return !ct.value.signed && ct.value.bits == u16(checked::USIZE.bits())
+        _ => return false
+    }
+}
+
+// zig: exports.zig:handleOf
+fn (c: mut Engine)->engine_handle_of(t: checked::Type) ?u32!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let r: TypeRow = try c->engine_info_at(i)
+    if (
+        c.engine_source_in_std(r.src)
+        || r.generic != null
+        || r.param
+        || r.iface != null
+        || r.exported
+        || r.c_record != null
+    ) {
+        return null
+    }
+    return i
+}
+
+// zig: exports.zig:optionalHandle
+fn (c: mut Engine)->engine_optional_handle(t: checked::Type) ?u32!BodyError {
+    if t.is_optional() {
+        if t.depth() != 1 {
+            return null
+        }
+        return try c->engine_handle_of(t.item())
+    }
+    return try c->engine_handle_of(t)
+}
+
+enum EngineCallbackTarget {
+    Native {
+        to: c_table::TypeId,
+    },
+    Export {
+        record: checked::Type,
+        to: usize,
+    },
+}
+
+struct EnginePointeeResult {
+    type: ?checked::Type = null,
+    failure: ?BodyError = null,
+}
+
+export fn engine_pointee_continue(
+    c: mut Engine,
+    target_: EngineCallbackTarget,
+    out: mut EnginePointeeResult,
+) {
+    let result: ?checked::Type!BodyError = c->engine_pointee_inner(target_)
+    if result.error != null {
+        out.failure = result.error
+    } else {
+        out.type = result
+    }
+}
+
+#c(blocks)
+// zig: c_callbacks.zig:pointee
+fn (c: mut Engine)->engine_pointee(q: EngineCallbackTarget) ?checked::Type!BodyError {
+    if host::stack_low() {
+        var out = EnginePointeeResult{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_pointee_continue, mut c, q, mut out)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if out.failure != null {
+            return out.failure
+        }
+        return out.type
+    }
+    return try c->engine_pointee_inner(q)
+}
+
+fn (c: mut Engine)->engine_pointee_inner(q: EngineCallbackTarget) ?checked::Type!BodyError {
+    match q {
+        EngineCallbackTarget.Native => {
+            let number: u32 = ForeignHeader.bound(c.input.c).number
+            return try c->engine_pointer_here(number, q.to)
+        }
+        EngineCallbackTarget.Export => {
+            let r: ?ForeignLayout = c.input.types.record_layout(q.record)
+            if r == null || r.callback == null {
+                panic("missing callback record")
+            }
+            let ct: CallbackCtype = r.callback.signature.pointees[q.to]
+            let to: ?checked::Type
+            match ct {
+                CallbackCtype.Record => {
+                    let i: ?u32 = engine_marked_type(ct.name)
+                    if i == null {
+                        return null
+                    }
+                    to = checked::Type.of_named(i)
+                }
+                // The signature retains the type row, not a function pointer to search for.
+                CallbackCtype.Function => {
+                    // The stored key gives the stopping point, not the dependencies of the search.
+                    let last: u32 = ct.row
+                    for i in 0..=last {
+                        try c->engine_table_type_at(i)
+                    }
+                    to = checked::Type.of_named(last)
+                }
+                CallbackCtype.Pointer => {
+                    to = try c->engine_pointee(
+                        EngineCallbackTarget.Export{ record: q.record, to: ct.to },
+                    )
+                }
+                _ => to = ct.engine_type_of()
+            }
+            if to == null {
+                return null
+            }
+            return (try c->engine_c_pointer(to)).optional()
+        }
+    }
+}
+
+// zig: c_names.zig:typeOf
+fn (ct: CallbackCtype).engine_type_of() ?checked::Type {
+    match ct {
+        CallbackCtype.Void => return checked::VOID
+        CallbackCtype.Bool => return checked::BOOL
+        CallbackCtype.Int => {
+            if ct.value.size {
+                return checked::USIZE
+            }
+            if ct.value.char {
+                return checked::TYPE_U8
+            }
+            return checked::Type.int_of(ct.value.bits, ct.value.signed)
+        }
+        CallbackCtype.Float => {
+            match ct.bits {
+                32 => return checked::TYPE_F32
+                64 => return checked::TYPE_F64
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+struct EngineCtext {
+    value: checked::Type,
+    borrowed: bool,
+    read_only: bool,
+}
+
+struct EngineCtextResult {
+    failure: ?BodyError = null,
+    text: String = "",
+}
+
+export fn engine_c_text_continue(c: mut Engine, job: EngineCtext, out: mut EngineCtextResult) {
+    let result: String!BodyError = c->engine_c_text_inner(job.value, job.borrowed, job.read_only)
+    if result.error != null {
+        out.failure = result.error
+    } else {
+        out.text = own result
+    }
+}
+
+#c(blocks)
+// zig: c_callbacks.zig:cText
+fn (c: mut Engine)->engine_c_text(
+    value: checked::Type,
+    borrowed: bool,
+    read_only: bool,
+) String!BodyError {
+    if host::stack_low() {
+        var out = EngineCtextResult{ .. }
+        let job = EngineCtext{ value: value, borrowed: borrowed, read_only: read_only }
+        let err: i32 = c::kova_host_fresh_stack(engine_c_text_continue, mut c, job, mut out)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if out.failure != null {
+            return out.failure
+        }
+        return out.text
+    }
+    return try c->engine_c_text_inner(value, borrowed, read_only)
+}
+
+fn (c: mut Engine)->engine_c_text_inner(
+    value: checked::Type,
+    borrowed: bool,
+    read_only: bool,
+) String!BodyError {
+    let handle: ?u32 = try c->engine_optional_handle(value)
+    if handle != null {
+        let name: String = last_name((try c->engine_info_at(handle)).name)
+        if read_only {
+            return "const ${name} *"
+        }
+        return "${name} *"
+    }
+    let base: checked::Type
+    if value.is_optional() && value.depth() == 1 {
+        base = value.item()
+    } else {
+        base = value
+    }
+    let to: ?checked::Type = try c->engine_types_pointee(base)
+    if to != null {
+        let ft: ?EngineFnTypeKey = try c->engine_c_function(base)
+        if ft != null {
+            let layout: ?ForeignLayout = c.input.types.record_layout(ft.record)
+            if layout == null {
+                panic("missing callback record")
+            }
+            return layout.spelling.clone()
+        }
+        let inner: String
+        if to == checked::VOID {
+            inner = "void"
+        } else {
+            inner = try c->engine_c_text(to, false, false)
+        }
+        if inner.ends_with("*") {
+            return "${inner}*"
+        }
+        return "${inner} *"
+    }
+    let text: String
+    if value == checked::TYPE_U8 {
+        text = "uint8_t"
+    } else if value == checked::TYPE_U16 {
+        text = "uint16_t"
+    } else if value == checked::TYPE_U32 {
+        text = "uint32_t"
+    } else if value == checked::TYPE_U64 {
+        text = "uint64_t"
+    } else if value == checked::USIZE {
+        text = "size_t"
+    } else if value == checked::TYPE_I8 {
+        text = "int8_t"
+    } else if value == checked::TYPE_I16 {
+        text = "int16_t"
+    } else if value == checked::TYPE_I32 {
+        text = "int32_t"
+    } else if value == checked::TYPE_I64 {
+        text = "int64_t"
+    } else if value == checked::ISIZE {
+        text = "ptrdiff_t"
+    } else if value == checked::TYPE_F32 {
+        text = "float"
+    } else if value == checked::TYPE_F64 {
+        text = "double"
+    } else if value == checked::BOOL {
+        text = "bool"
+    } else {
+        let i: ?u32 = value.named_index()
+        if i == null {
+            text = try c->engine_tn(value)
+        } else {
+            try c->engine_info_at(i)
+            let r: ?ForeignLayout = c.input.types.record_layout(value)
+            if r != null {
+                text = r.spelling.clone()
+            } else {
+                text = last_name((try c->engine_info_at(i)).name).clone()
+            }
+        }
+    }
+
+    if borrowed {
+        return "${text} *"
+    }
+    return text
+}

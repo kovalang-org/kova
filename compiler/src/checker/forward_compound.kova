@@ -1,0 +1,81 @@
+//! An operator with `=`, as in `x += 1`, whose target its operator can't work on.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// The target's own type is the error, whatever the value is; the value is read
+// first, for the errors within it.
+fn (s: mut Forward)->compound_fault(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    op: ast::BinOp,
+    t: checked::Type,
+    target: u32,
+) bool {
+    if s.reason != 5 || target == 0 || !s.locals[s.root(target) - 1].writable {
+        return false
+    }
+    let list: bool = b.types.list_item(t) != null
+    let param: ?OperatorAdvice = b.operand_advice(src, a, op, write.target, t, null)
+    let id: ?u32 = t.named_index()
+    let generic: bool = param != null && id != null && b.types.row(id).param
+    if !(t.is_optional() || t == checked::BOOL || list || generic) || !b.display_ready(t, 0) {
+        return false
+    }
+    s.reason = 0
+    if id == null {
+        // The operands of a declared type have been read for its operator.
+        s->expr(mut b, src, a, write.value, t.base())
+        if s.reason == 11 {
+            s.reason = 0
+            s.misfit_depth = 0
+        }
+        if s.reason != 0 {
+            return false
+        }
+    }
+    if s->lost_proof(b, src, a, write.target, t) {
+        return true
+    }
+    let x: String = source_of(src, a, write.target)
+    let symbol = "${op.symbol()}="
+    if generic && param != null {
+        let grant: ?EngineGrantKey = binary_grant(op)
+        if grant == null {
+            s.reason = 5
+            return false
+        }
+        let bounds: u8 = b.types.forward_numeric(t)
+        let ty: String = b.table_type_name(t, src, b.units)
+        let advice: OperatorAdvice = grant.grant_advice("`${symbol}`", x, ty, bounds)
+        s.reports->add(src, write.op_start, "type-parameter", own advice.message, own advice.fix)
+        return true
+    }
+    let value: String = source_of(src, a, write.value)
+    let fix: String
+    if t.is_optional() {
+        fix = "test it for null first, as in `if ${x} == null { ${s.null_leave(b, x)} }`, then write `${x} ${symbol} ${value}`, which keeps it narrowed"
+    } else if t == checked::BOOL {
+        fix = "`bool`s take `&&`, `||` and `!`, as in `flag = flag && other`"
+    } else if op == ast::BinOp.Add && !b.types.is_slice(t) {
+        fix = "items are added at the end with `append`: `${x}->append(${value})`"
+    } else {
+        fix = "arithmetic works on numbers only; assign a new `${b.table_type_name(t, src, b.units)}` with `=`"
+    }
+    let need: String
+    if op.is_integer_only() {
+        need = "an integer"
+    } else {
+        need = "a number"
+    }
+    s.reports->add(
+        src,
+        write.op_start,
+        "operand-type",
+        "`${symbol}` needs ${need}, but `${x}` is ${diag::an(b.table_type_name(t, src, b.units))}",
+        own fix,
+    )
+    return true
+}

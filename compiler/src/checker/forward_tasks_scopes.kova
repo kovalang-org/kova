@@ -1,0 +1,695 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// A hold owns the whole container if any component is an opaque guard.
+// A slice only views its items; a result must be tested before the hold.
+fn (b: BodyInput).contains_guard(src: diag::Source, t: checked::Type) bool {
+    var pending = List<checked::Type>.from([t])
+    var seen = Set<u32>.new()
+    for let next = pending->pop() {
+        let base: checked::Type = next.base()
+        let id: ?u32 = base.named_index()
+        if base.is_union() || id == null || seen.contains(id) || !b.types.holds(id) {
+            continue
+        }
+        if b.forward_held(src, base) {
+            return true
+        }
+        seen->add(id)
+        let row: TypeRow = b.types.row(id)
+        if !b.types.holds(row.decl(id)) || b.types.row(row.decl(id)).name == SLICE_DECL {
+            continue
+        }
+        pending->append(row.args[0..])
+        for k in 0..<row.lists() {
+            for field in row.list(k) {
+                pending->push(field.type)
+            }
+        }
+    }
+    return false
+}
+
+fn (b: BodyInput).forward_held(src: diag::Source, t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    if i == null || !b.types.holds(i) {
+        return false
+    }
+    let row: TypeRow = b.types.row(i)
+    if !row.drops || row.param || row.variants != null || (row.std_ifaces & ~ANY_THREAD) != 0 {
+        return false
+    }
+    let decl: u32 = row.decl(i)
+    if !b.types.holds(decl) || b.methods.value_fns.get(decl) != null {
+        return false
+    }
+    if row.fields.len() == 0 {
+        return true
+    }
+    if src.in_std || src.internals.len() != 0 || b.sees_module(src, row.src) {
+        return false
+    }
+    let name: String = b.types.row(decl).name
+    if name == "std::Mutex" || name == "std::ReadWriteMutex" {
+        return false
+    }
+    for field in row.fields {
+        if field.public {
+            return false
+        }
+    }
+    return true
+}
+
+// The test must immediately precede the transfer. The ordinary move
+// checks the success proof and invalidates the owner, as for any payload.
+fn (s: Forward).tested_hold(src: diag::Source, a: ast::Arena, value: ast::ExprRef) ?EngineHoldTest {
+    let scope: ForwardScope = s.drops.scopes[s.drops.scopes.len() - 1]
+    let at: u32 = scope.statement
+    if at == 0 {
+        return null
+    }
+    let inner: ast::ExprKind = a.expr(value.strip_parens(a)).kind
+    let name: String
+    match inner {
+        ast::ExprKind.Name => name = src.spelling(inner.text)
+        _ => return null
+    }
+    let slot: usize = s.slot(name)
+    if slot <= scope.base || !s.locals[slot - 1].type.is_union() {
+        return null
+    }
+    let stmt: ast::Stmt = a.all_statements()[usize(at - 1)]
+    match stmt {
+        ast::Stmt.Expr => {
+            let k: ast::ExprKind = a.expr(stmt.value).kind
+            match k {
+                ast::ExprKind.If => {
+                    let cond: ast::ExprRef = a.branches.get(k.value.branches)[0].cond
+                    if error_test(src, a, cond, name, ast::BinOp.Ne) {
+                        return EngineHoldTest.NullTest
+                    }
+                    let comparison: ast::ExprKind = a.expr(cond.strip_parens(a)).kind
+                    match comparison {
+                        ast::ExprKind.Binary => {
+                            if (
+                                comparison.op == ast::BinOp.Eq
+                                && forward_error_of(src, a, comparison.lhs, name)
+                            ) {
+                                match a.expr(comparison.rhs.strip_parens(a)).kind {
+                                    ast::ExprKind.Null => return null
+                                    _ => return EngineHoldTest.One{ rhs: comparison.rhs }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    return null
+                }
+                ast::ExprKind.Match => {
+                    if forward_error_of(src, a, k.value.subject, name) {
+                        return EngineHoldTest.Match
+                    }
+                    return null
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+fn (s: mut Forward)->hold_block(b: mut BodyInput, src: diag::Source, a: ast::Arena, h: ast::Hold) {
+    if s.try_guards.len() != 0 && s->guarded_hold(mut b, src, a, h) {
+        return
+    }
+
+    var tested: ?EngineHoldTest = null
+    let k: ast::ExprKind = a.expr(h.value.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Name => {
+            let name: String = src.spelling(k.text)
+            let slot: usize = s.slot(name)
+            if slot > s.parameters && s.tested_hold(src, a, h.value) != null {
+                let t: checked::Type = s->sink_expr(mut b, src, a, h.value, checked::ERR, true)
+                s->store(b, t, false)
+                if s.reason == 57 && b.forward_held(src, t) && h.body.stmts.count != 0 {
+                    s->kept_value(b, src, a, h.value, t, "into the `hold`", KeptSink.Owner)
+                    if s.reason == 0 {
+                        s->block(mut b, src, a, h.body)
+                        return
+                    }
+                }
+                s->stop(1713)
+                return
+            }
+            if s.child || slot == 0 || h.body.stmts.count == 0 {
+                s->stop(1713)
+                return
+            }
+            let t: checked::Type = s->expr(mut b, src, a, h.value, checked::ERR)
+            if s.reason != 0 || t != s.locals[slot - 1].type || t == checked::ERR {
+                s->stop(1713)
+                return
+            }
+            if slot > s.parameters {
+                if s->not_held(b, src, a, h, t, true) {
+                    s->block(mut b, src, a, h.body)
+                } else {
+                    s->stop(1713)
+                }
+                return
+            }
+            held_parameter_report(
+                mut s.reports,
+                src,
+                a.expr(h.value).start,
+                name,
+                b.table_type_name(t, src, b.units),
+                s.locals[slot - 1].owned,
+            )
+            s->block(mut b, src, a, h.body)
+            return
+        }
+        ast::ExprKind.Give => {
+            tested = s.tested_hold(src, a, k.value)
+            if tested == null {
+                if s->late_hold(mut b, src, a, h, k.value, false) {
+                    s->block(mut b, src, a, h.body)
+                    return
+                }
+                s->stop(1713)
+                return
+            }
+        }
+        ast::ExprKind.Try => {
+            if s->tried_name(mut b, src, a, h, k.value) {
+                s->block(mut b, src, a, h.body)
+                return
+            }
+        }
+        ast::ExprKind.Call,
+        ast::ExprKind.PathCall,
+        ast::ExprKind.MethodCall,
+        ast::ExprKind.ArrayLit,
+        ast::ExprKind.Slice,
+        ast::ExprKind.Field,
+        ast::ExprKind.StructLit => {}
+        _ => {
+            // A named guard must transfer at its declaration or error test.
+            s->stop(1713)
+            return
+        }
+    }
+    let block: u32 = s.events->begin_block()
+    let binding: u32 = s.events->reserve()
+    s.events.holding = binding
+    let ty: checked::Type = s->sink_expr(mut b, src, a, h.value, checked::ERR, true)
+    s.events.holding = 0
+    if s.reason == 0 && ty.is_union() && !s.view && s.path == 0 {
+        if s->unchecked_hold(b, src, a, h, ty, tested) {
+            s->block(mut b, src, a, h.body)
+            return
+        }
+    }
+    if s.reason == 0 && !ty.is_union() && !b.contains_guard(src, ty) {
+        if s->not_held(b, src, a, h, ty, false) {
+            s->block(mut b, src, a, h.body)
+        } else {
+            s->stop(1714)
+        }
+        return
+    }
+    match k {
+        ast::ExprKind.Slice, ast::ExprKind.Field => {
+            s->stop(1714)
+            return
+        }
+        _ => {}
+    }
+    if s.reason != 0 || s.view || s.path != 0 || ty.is_union() {
+        s->stop(1714)
+        return
+    }
+    let value: ?checked::ExprId = s.value
+    if value == null || s.out.expr(value).type != ty {
+        s->stop(1715)
+        return
+    }
+    if h.body.stmts.count == 0 && !s->empty_hold(b, src, a, h, ty) {
+        s->stop(1705)
+        return
+    }
+    s.drops->transfer()
+    let base: usize = s.rows.len()
+    let slot: usize = s.locals.len()
+    let i: u32 = s.next_local
+    let name: checked::Text = s.out->intern("${i}hold")
+    s->add_local(checked::Local{ name: name, type: ty, .. })
+    // The hidden owner has no name slot. Keep it on a surrounding scope so
+    // a break or continue out of this block also drops it.
+    s.locals->push(ForwardLocal{ index: i, start: 0, owned: true, read: true, id: 0, type: ty, .. })
+    s.drops.scopes->push(
+        ForwardScope{ base: slot, temps: s.drops.stack.len(), statement: h.body.stmts.start, .. },
+    )
+    s.rows->push(checked::Stmt.Local{ local: i, value: value })
+    if binding != 0 {
+        s.events.held->push(i)
+        s->statement_fact(b, binding, base)
+    }
+    // The first guard opened after the join scope is the one that
+    // would expire too soon. An inner group joins before it expires.
+    let outer: usize = s.hold_scope
+    if s.group != null && outer < s.group_scope {
+        s.hold_scope = s.drops.scopes.len() - 1
+    }
+    let proofs: usize = s->begin_proof_scope()
+    s->block(mut b, src, a, h.body)
+    s->end_proof_scope(proofs)
+    s.hold_scope = outer
+    s.drops.scopes->pop()
+    if !s.terminal && s.reason == 0 {
+        s->drop_locals(b, slot, slot + 1, 2)
+    }
+    s.locals->keep_first(slot)
+    let rows: checked::Run<checked::Stmt> = s->task_rows(base)
+    s->end_block(block, rows)
+    if s.reason == 0 {
+        s.rows->push(checked::Stmt.Block{ stmts: rows, end: source_loc(src, s.file, h.body.end) })
+    }
+}
+
+fn (s: mut Forward)->task_rows(base: usize) checked::Run<checked::Stmt> {
+    let rows: checked::Run<checked::Stmt> = s->put_stmts(base)
+    s.rows->keep_first(base)
+    return rows
+}
+
+fn (b: BodyInput).forward_mutex(ty: checked::Type) ?MutexInfo {
+    let i: ?u32 = ty.named_index()
+    if i == null || !b.types.holds(i) {
+        return null
+    }
+    let row: TypeRow = b.types.row(i)
+    let decl: u32 = row.decl(i)
+    if row.param || row.args.len() != 1 || !b.types.holds(decl) {
+        return null
+    }
+    match row.src {
+        SourceRef.File => {
+            let file = usize(row.src.index)
+            if file >= b.units.len() || !b.units[file].src.in_std {
+                return null
+            }
+        }
+        _ => {}
+    }
+    let name: String = b.types.row(decl).name
+    let rw: bool = name == "std::ReadWriteMutex"
+    if !rw && name != "std::Mutex" {
+        return null
+    }
+    let state: ?u32 = engine_record_field(row.fields, "state")
+    let value: ?u32 = engine_record_field(row.fields, "value")
+    if state == null || value == null {
+        return null
+    }
+    return MutexInfo{ item: row.args[0], state: state, value: value, rw: rw }
+}
+
+// A use of the locked place is one local, not a fresh projection. Resolve
+// it on entry to the expression (including writes), without rewriting ASTs.
+fn (s: Forward).access_kind(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ast::ExprKind {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Field, ast::ExprKind.Index => {
+            for place in s.locked_places {
+                if parser::same_expr(src, a, e, place) {
+                    let node: ast::Expr = a.expr(place)
+                    return ast::ExprKind.Name{ text: diag::Spelling.span(node.start, node.end) }
+                }
+            }
+        }
+        _ => {}
+    }
+    return k
+}
+
+// Do not recompute a locked subscript inside the body: nothing in it may change
+// before the `lock` ends. Decline a subscript that does more than read places.
+fn (s: mut Forward)->freeze_index(src: diag::Source, a: ast::Arena, e: ast::ExprRef) {
+    let k: ast::ExprKind = s.access_kind(src, a, e)
+    match k {
+        ast::ExprKind.Int => return
+        ast::ExprKind.Paren => s->freeze_index(src, a, k.value)
+        ast::ExprKind.Binary => {
+            s->freeze_index(src, a, k.lhs)
+            s->freeze_index(src, a, k.rhs)
+        }
+        ast::ExprKind.Name, ast::ExprKind.Field => {
+            let path: u32 = s.path_of(src, a, e)
+            if path == 0 {
+                s->stop(1704)
+            } else {
+                s->reserve(path, false, 0)
+            }
+        }
+        _ => s->stop(1704)
+    }
+}
+
+// Each subscript on the way to the mutex. A call in one is told.
+fn (s: mut Forward)->freeze_place(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    l: ast::Lock,
+    e: ast::ExprRef,
+) {
+    var at: ast::ExprRef = e
+    for s.reason == 0 {
+        let k: ast::ExprKind = s.access_kind(src, a, at)
+        match k {
+            ast::ExprKind.Paren => at = k.value
+            ast::ExprKind.Field => at = k.object
+            ast::ExprKind.Index => {
+                match a.expr(k.index.strip_parens(a)).kind {
+                    ast::ExprKind.Call, ast::ExprKind.PathCall, ast::ExprKind.MethodCall => {
+                        s->called_index(b, src, a, l, e, k.index)
+                    }
+                    _ => {}
+                }
+                s->freeze_index(src, a, k.index)
+                at = k.object
+            }
+            ast::ExprKind.Name => return
+            _ => s->stop(1704)
+        }
+    }
+}
+
+fn (s: mut Forward)->lock_block(b: mut BodyInput, src: diag::Source, a: ast::Arena, l: ast::Lock) {
+    let e: ast::ExprRef = l.mutex.strip_parens(a)
+    let k: ast::ExprKind = a.expr(e).kind
+    let object: ?ast::ExprRef
+    match k {
+        ast::ExprKind.Name => object = null
+        ast::ExprKind.Field => object = k.object
+        ast::ExprKind.Index => object = k.object
+        _ => {
+            s->unnamed_mutex(mut b, src, a, l, e)
+            s->stop(1704)
+            return
+        }
+    }
+    if object != null && s.iteration.outline.active {
+        s->stop(1704)
+        return
+    }
+    let ty: checked::Type = s->expr(mut b, src, a, e, checked::ERR)
+    if s.reason != 0 || s.path == 0 {
+        s->stop(1716)
+        return
+    }
+    let path: u32 = s.path
+    let slot: usize = s.root(path)
+    let mutex: ?MutexInfo = b.forward_mutex(ty)
+    let v: ?checked::ExprId = s.value
+    // The name of a locked mutex is its data, even where that is a mutex too.
+    if s.locals[slot - 1].lock_data && s.path == u32(slot) * 2 {
+        s->locked_twice(src, a, l, slot)
+        s->stop(1717)
+        return
+    }
+    if mutex == null {
+        s->no_mutex(b, src, a, l, ty)
+    }
+    if mutex == null || v == null {
+        s->stop(1717)
+        return
+    }
+    let loans: usize = s.loans.len()
+    let places: usize = s.locked_places.len()
+    if object != null {
+        s->freeze_place(b, src, a, l, e)
+        s.locked_places->push(e)
+    }
+    if s.reason == 0 {
+        s->lock_data(mut b, src, a, l, path, mutex, v)
+    }
+    s.locked_places->keep_first(places)
+    s->close_scope_loans(loans)
+}
+
+// A `let` that writes the type unless the value starts with it.
+fn typed_let(name: String, ty: String, value: String) String {
+    if value.starts_with("${ty}.") || value.starts_with("${ty}{") {
+        return "let ${name} = ${value}"
+    }
+    return "let ${name}: ${ty} = ${value}"
+}
+
+fn lock_word(l: ast::Lock) String {
+    if l.mut_ != null {
+        return "lock mut"
+    }
+    return "lock"
+}
+
+// The last report is about the head of the `lock`, which its block can't change.
+fn (s: mut Forward)->told_head() {
+    let last: diag::Diagnostic = s.reports.items[s.reports.items.len() - 1]
+    s.failure.told = diag::LineCol{ line: last.line, col: last.col }
+}
+
+// Inside the block of a `lock`, the mutex's name is its data.
+fn (s: mut Forward)->locked_twice(src: diag::Source, a: ast::Arena, l: ast::Lock, slot: usize) {
+    let data: ForwardLocal = s.locals[slot - 1]
+    let text: String = source_of(src, a, l.mutex.strip_parens(a))
+    let line: u32 = src.line_col(data.start).line
+    let fix: String
+    if l.mut_ != null && !data.writable {
+        fix = "remove this `lock`, and write `lock mut ${text} {` on line ${line}: inside its block `${text}` is the data already"
+    } else {
+        fix = "remove this `lock`: inside the block of the `lock` on line ${line}, `${text}` is the data already"
+    }
+    s.reports->add(
+        src,
+        l.start,
+        "lock-twice",
+        "`${text}` is locked already, by the `lock` on line ${line} around this one, and a task that locks a mutex it holds would wait for itself",
+        own fix,
+    )
+    s->told_head()
+}
+
+fn (s: mut Forward)->no_mutex(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    l: ast::Lock,
+    ty: checked::Type,
+) {
+    let t: String = b.table_type_name(ty, src, b.units)
+    let text: String = source_of(src, a, l.mutex.strip_parens(a))
+    s.reports->add(
+        src,
+        a.expr(l.mutex).start,
+        "lock-type",
+        "`lock` reaches the data of a `std::Mutex` or a `std::ReadWriteMutex`, and `${text}` is ${diag::an(t)}",
+        "keep the value in a `std::Mutex<${t}>`, made with `std::Mutex<${t}>.new(value)`, and lock that; a value that tasks only read needs no lock",
+    )
+    s->told_head()
+}
+
+// A mutex a call makes, which no name holds. A view a call returns may stand
+// in a place that has one.
+fn (s: mut Forward)->unnamed_mutex(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    l: ast::Lock,
+    e: ast::ExprRef,
+) {
+    let ty: checked::Type = s->expr(mut b, src, a, e, checked::ERR)
+    if s.reason != 0 || s.path != 0 || s.view || ty == checked::ERR {
+        return
+    }
+    if b.forward_mutex(ty) == null {
+        s->no_mutex(b, src, a, l, ty)
+        return
+    }
+    let text: String = source_of(src, a, e)
+    s.reports->add(
+        src,
+        a.expr(l.mutex).start,
+        "lock-place",
+        "`${text}` is a mutex that nothing names, which no other task can reach, dropped at the end of the statement",
+        "name it first, `${typed_let("m", b.table_type_name(ty, src, b.units), text)}`, share it with the tasks that change its data, and lock it there: `${lock_word(l)} m {`",
+    )
+    s->told_head()
+}
+
+// The place would be found again, and the call made again, at each mention.
+fn (s: mut Forward)->called_index(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    l: ast::Lock,
+    e: ast::ExprRef,
+    key: ast::ExprRef,
+) {
+    let m: ast::Expr = a.expr(e)
+    let x: ast::Expr = a.expr(key)
+    let text: String = source_of(src, a, e)
+    let call: ast::ExprRef = key.strip_parens(a)
+    var t: checked::Type = s.declared_type(b, src, a, call)
+    if t == checked::ERR && s.value != null {
+        let read: checked::ExprKind = s.out.expr(s.value).kind
+        match read {
+            checked::ExprKind.ListIndex => t = s.out.expr(read.at.index).type
+            _ => {}
+        }
+    }
+    if t == checked::ERR {
+        return
+    }
+    let ty: String = b.table_type_name(t, src, b.units)
+    let head: String = src.text[usize(m.start)..<usize(x.start)]
+    let tail: String = src.text[usize(x.end)..<usize(m.end)]
+    s.reports->add(
+        src,
+        a.expr(call).start,
+        "lock-place",
+        "`${source_of(src, a, call)}` is a call in the index of `${text}`, which the `lock` makes once: a mention of `${text}` in the block is the same data, and calls nothing",
+        "copy the index into a `let` before the `lock`, and index with that: `${typed_let("k", ty, source_of(src, a, key))}`, then `${lock_word(l)} ${head}k${tail} {`",
+    )
+    s->told_head()
+}
+
+fn (s: mut Forward)->lock_data(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    l: ast::Lock,
+    path: u32,
+    mutex: MutexInfo,
+    v: checked::ExprId,
+) {
+    // A mutex and the storage it borrows must both outlive its guard.
+    // The protected data gets a separate lexical slot, not a write loan
+    // against the mutex: even an immutable mutex supports lock mut.
+    // Only the mutex is held, not what lies beside it in its record.
+    let slot: usize = s.root(path)
+    s->pass_borrow(path)
+    s->reserve(path, false, 0)
+    if s.origin(path) != path {
+        s.loans->push(ForwardLoan{ depth: 0, path: path, write: false, .. })
+    }
+    let kind: checked::LockKind
+    if !mutex.rw {
+        kind = checked::LockKind.Mutex
+    } else if l.mut_ != null {
+        kind = checked::LockKind.Write
+    } else {
+        kind = checked::LockKind.Read
+    }
+    let hold_: u32 = s.next_local
+    let hidden: checked::Text = s.out->intern("${hold_}lock")
+    s->add_local(checked::Local{ name: hidden, type: checked::VOID, lock_: kind, .. })
+    let item: u32 = s.next_local
+    let name: checked::Text = s.out->intern("${item}data")
+    s->add_local(checked::Local{ name: name, type: mutex.item, mutable: true, by_ref: true, .. })
+    let node: ast::Expr = a.expr(l.mutex.strip_parens(a))
+    let id: u32 = s.names->identify(src.spelling(diag::Spelling.span(node.start, node.end))).index
+    for s.slots.len() <= usize(id) {
+        s.slots->push(0)
+    }
+    let previous: usize = s.slots[usize(id)]
+    s.locals->push(
+        ForwardLocal{
+            index: item,
+            start: l.start,
+            writable: l.mut_ != null,
+            lock_data: true,
+            id: id,
+            type: mutex.item,
+            ..
+        },
+    )
+    s.slots[usize(id)] = s.locals.len()
+    s.events->enter_lock(hold_)
+    let body: checked::Block = s->scoped_block(mut b, src, a, l.body)
+    let data: ForwardLocal = s.locals[s.locals.len() - 1]
+    if !s.dead && !data.changed {
+        lock_data_warning(
+            mut s.warnings,
+            src,
+            src.spelling(diag::Spelling.span(node.start, node.end)),
+            node.start,
+            l.mut_,
+            kind == checked::LockKind.Write,
+            data.read,
+            mutex.item,
+        )
+    }
+    s.slots[usize(id)] = previous
+    s.locals->pop()
+    if l.mut_ != null {
+        if !s.locals[slot - 1].changed {
+            s.locals[slot - 1].only_locked = true
+        }
+        s.locals[slot - 1].changed = true
+        s->wrote_inside(slot)
+    }
+    if s.reason == 0 {
+        s.rows->push(
+            checked::Stmt.Lock{
+                lock_: checked::Lock{
+                    hold_: hold_,
+                    item: item,
+                    mutex: v,
+                    state: mutex.state,
+                    value: mutex.value,
+                    read_only: l.mut_ == null,
+                    body: body.stmts,
+                    loc: source_loc(src, s.file, l.start),
+                    end: source_loc(src, s.file, l.body.end),
+                },
+            },
+        )
+    }
+}
+
+// `hold try x`, where `x` is a local with a result: `try` takes a call, and
+// the value was held from its `let` on.
+fn (s: mut Forward)->tried_name(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    h: ast::Hold,
+    value: ast::ExprRef,
+) bool {
+    let k: ast::ExprKind = a.expr(value.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Name => {
+            let slot: usize = s.slot(src.spelling(k.text))
+            if slot <= s.parameters || !s.locals[slot - 1].type.is_union() {
+                return false
+            }
+            let tested: ?EngineHoldTest = s.tested_hold(src, a, value)
+            if tested == null {
+                return s->late_hold(mut b, src, a, h, value, true)
+            }
+            let t: checked::Type = s->expr(mut b, src, a, value, checked::ERR)
+            if s.reason != 0 || !t.is_union() {
+                return false
+            }
+            s.locals[slot - 1].taken = true
+            return s->unchecked_hold(b, src, a, h, t, tested)
+        }
+        _ => return false
+    }
+}

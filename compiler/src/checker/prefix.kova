@@ -407,19 +407,41 @@ struct AttachedHeader {
     static_: bool,
 }
 
-// Read the fields common to access-only lookups and signature consumers.
-fn (sig: mut In)->attached_header(row: []u8, owner: u32, name: String) AttachedHeader!RowError {
+struct SignatureOwner {
+    public: bool,
+    owner: ?u32,
+}
+
+// Check the owner before decoding parameters, constraints and results
+// when only a particular type's declarations can be relevant.
+fn (sig: mut In)->signature_head(row: []u8, name: ?String) SignatureOwner!RowError {
     try sig->bytes(row)  // name
     let public: bool = try sig->flag(row)
     try sig->flag(row)  // exported
-    if try sig->bytes(row) != name.bytes() {
+    let short: []u8 = try sig->bytes(row)
+    if name != null && short != name.bytes() {
         return RowError.Malformed
     }
     try sig->flag(row)  // is_main
     if try sig->flag(row) {  // operator
         try sig->byte(row)
     }
-    if try sig->maybe_word(row) != owner {
+    return SignatureOwner{ public: public, owner: try sig->maybe_word(row) }
+}
+
+fn (p: Prefix).signature_owner(slot: u32) ?u32!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].sigs[usize(slot)].callee.owner
+    }
+    var cursor = In{ form: RefForm.Image, .. }
+    let head: SignatureOwner = try cursor->signature_head(try p.signature_bytes(slot), null)
+    return head.owner
+}
+
+// Read the fields common to access-only lookups and signature consumers.
+fn (sig: mut In)->attached_header(row: []u8, owner: u32, name: String) AttachedHeader!RowError {
+    let head: SignatureOwner = try sig->signature_head(row, name)
+    if head.owner != owner {
         return RowError.Malformed
     }
     if try sig->flag(row) {  // owner_text
@@ -433,7 +455,7 @@ fn (sig: mut In)->attached_header(row: []u8, owner: u32, name: String) AttachedH
     try sig->word(row)  // line
     let in_test_file: bool = try sig->flag(row)
     return AttachedHeader{
-        access: MemberAccess{ src: src, public: public, in_test_file: in_test_file },
+        access: MemberAccess{ src: src, public: head.public, in_test_file: in_test_file },
         static_: !on_value && !misdeclared && !shape_error,
     }
 }

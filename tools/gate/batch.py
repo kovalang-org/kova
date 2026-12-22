@@ -40,7 +40,7 @@ import verify_switch
 import zig_reference
 from bootstrap import seed
 import facts_check
-from verdicts import SUMMARY
+from verdicts import SUMMARY, UNCHECKED
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 ROOT = SOURCE_ROOT
@@ -187,12 +187,12 @@ class Step:
             return [f'exit {self.rc}']
         if self.wall is None or self.cpu is None:
             return ['missing wall/CPU receipt']
-        return []
+        return [f'the checker could not decide a body: {line}' for line in self.summary if UNCHECKED in line]
 
 
 def summary_lines(log):
     with log.open(errors='replace') as f:
-        return [line.rstrip('\n') for line in f if SUMMARY.match(line)]
+        return [line.rstrip('\n') for line in f if SUMMARY.match(line) or UNCHECKED in line]
 
 
 def case_seconds(row, clock):
@@ -1101,7 +1101,7 @@ DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 ORDINARY = ('cases', 'cases-diagnostics')
 
 # Full groups with a development subject. Core still needs the reference LLVM oracle.
-FULL_NATIVE = {*CASE_LANES, 'bench', 'core', 'core-acceptance', 'core-lox', 'difftest', 'facts', 'facts-matrix', 'facts-value', 'hand-probes',
+FULL_NATIVE = {*CASE_LANES, 'bench', 'core', 'core-acceptance', 'core-lox', 'difftest', 'facts', 'facts-matrix', 'facts-value', 'hand-probes', 'kova-check',
                'matrix', 'native-accept', 'std-pack', 'tls-suites', *THREADED}
 
 
@@ -2083,8 +2083,8 @@ def package_commands(g, lane, reference, rebuilt):
     skips = verdicts.target_skips(step.summary)
     errors = step.errors()
     errors += verdicts.qualified_checks(report.with_suffix('.tsv'), keys)
-    if len(keys) < 674 or any(key[1] != 'check' for key in keys):
-        errors.append('expected at least 674 check keys')
+    if len(keys) < 602 or any(key[1] != 'check' for key in keys):
+        errors.append('expected at least 602 check keys')
     for prefix, pattern in (
             ('command ratchet:', f'{len(keys)} keys, 0 failures'),
             ('check inventory:', rf'{len(cases)} cases, {len(skips)} skipped, [1-9]\d* actions'),

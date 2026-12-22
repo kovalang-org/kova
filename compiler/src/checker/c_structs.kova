@@ -460,6 +460,17 @@ fn (w: mut BodyWorkspace)->c_record_with_header(
     spelling: String,
     at: u32,
 ) checked::Type!BodyError {
+    return try types->make_c_record(h, src, spelling, at, src.in_std(), mut w.refused)
+}
+
+fn (types: mut TypeStore)->make_c_record(
+    h: ForeignHeader,
+    src: SourceRef,
+    spelling: String,
+    at: u32,
+    standard: bool,
+    refused: mut String,
+) checked::Type!BodyError {
     var turns = List<RecordTurn>.new()
     let root: u32 = try types->start_record(h, src, spelling, at, mut turns)
     var layers = List<MemberLayer>.new()
@@ -504,11 +515,7 @@ fn (w: mut BodyWorkspace)->c_record_with_header(
         }
         let form: MemberForm = h.member_form(f)
         match form {
-            MemberForm.Reachable => {}
-            MemberForm.Callback => {
-                w.refused = "a C callback member"
-                return BodyError.OutsideSlice
-            }
+            MemberForm.Reachable, MemberForm.Callback => {}
             MemberForm.Unsupported => {
                 var pending: ?RecordTurn = turns->pop()
                 if pending == null {
@@ -534,10 +541,6 @@ fn (w: mut BodyWorkspace)->c_record_with_header(
                 continue
             }
         }
-        if f.name.len == 0 {
-            w.refused = "an anonymous C member"
-            return BodyError.OutsideSlice
-        }
         layers->clear()
         var inner: c_table::TypeId = f.type_
         var pointer = false
@@ -553,6 +556,17 @@ fn (w: mut BodyWorkspace)->c_record_with_header(
                 c_table::Ctype.Array => {
                     layers->push(MemberLayer.Array{ count: ct.len })
                     inner = ct.item
+                }
+                c_table::Ctype.Function => {
+                    if !pointer {
+                        return BodyError.OutsideSlice
+                    }
+                    t = types->function_record(h, src, standard, ct.signature)
+                    if t == checked::ERR {
+                        refused.* = "a C callback member"
+                        return BodyError.OutsideSlice
+                    }
+                    break
                 }
                 c_table::Ctype.Record => {
                     let named: String = h.text(ct.name)
@@ -571,7 +585,7 @@ fn (w: mut BodyWorkspace)->c_record_with_header(
             continue
         }
         if t == null || (!pointer && t == checked::VOID) {
-            w.refused = "a C member of a type with no supported form"
+            refused.* = "a C member of a type with no supported form"
             return BodyError.OutsideSlice
         }
         var value: checked::Type = t
@@ -583,7 +597,11 @@ fn (w: mut BodyWorkspace)->c_record_with_header(
                     panic("a C record turn was lost")
                 }
                 let name: String = types.row(row).name
-                pending.data.unbuilt = "`${name}` holds a C struct in its field `${h.text(f.name)}`, and ${nested.unbuilt}"
+                if f.name.len == 0 {
+                    pending.data.unbuilt = "`${name}` holds a C struct or union with no name, and ${nested.unbuilt}"
+                } else {
+                    pending.data.unbuilt = "`${name}` holds a C struct in its field `${h.text(f.name)}`, and ${nested.unbuilt}"
+                }
                 types->finish_record(row, own pending.data, List<Field>.new())
                 continue
             }
@@ -595,12 +613,62 @@ fn (w: mut BodyWorkspace)->c_record_with_header(
                 MemberLayer.Array => value = types->array(layer.count, value)
             }
         }
-        turns[k].fields->push(
-            Field{ name: h.text(f.name), start: 0, type: value, public: true, .. },
-        )
         turns[k].next += 1
+        if f.name.len == 0 {
+            types.anonymous_fields(next, value, mut turns[k].fields)
+            continue
+        }
+        turns[k].fields->push(
+            Field{
+                name: h.text(f.name),
+                start: 0,
+                type: value,
+                public: true,
+                c: engine_placed(next, false),
+                ..
+            },
+        )
     }
     return checked::Type.of_named(root)
+}
+
+// A member with no name keeps a row of its own, which no program can write,
+// then lends the record each of its named fields.
+fn (types: TypeStore).anonymous_fields(slot: usize, t: checked::Type, fields: mut List<Field>) {
+    var number: u32 = 1
+    for f in fields {
+        if f.c != null && (f.c.id & 1) != 0 {
+            number += 1
+        }
+    }
+    fields->push(
+        Field{
+            name: "kova_anon${number}",
+            start: 0,
+            type: t,
+            public: true,
+            c: engine_placed(slot, true),
+            ..
+        },
+    )
+    let id: ?u32 = t.named_index()
+    if id == null {
+        panic("a C member with no name is not a record")
+    }
+    for f in types.row(id).fields {
+        if f.declared_c_field() {
+            fields->push(
+                Field{
+                    name: f.name.clone(),
+                    start: 0,
+                    type: f.type,
+                    public: true,
+                    c: engine_placed(slot, false),
+                    ..
+                },
+            )
+        }
+    }
 }
 
 // Report oversized records after checking bodies, in first-use order.

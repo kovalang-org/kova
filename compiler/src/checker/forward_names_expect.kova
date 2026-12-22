@@ -1,0 +1,272 @@
+//! Comparison assertions borrow their two operands in place of the boolean.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// Only written literals suppress the source label. An array of names
+// has a label even when each name resolves to a constant.
+fn assertion_literal(a: ast::Arena, side: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(parser::strip_parens(side, a)).kind
+    match k {
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Span,
+        ast::ExprKind.Bool,
+        ast::ExprKind.String,
+        ast::ExprKind.Char => return true
+        ast::ExprKind.ArrayLit => {
+            for item in a.operands.get(k.items) {
+                if !assertion_literal(a, item) {
+                    return false
+                }
+            }
+            return true
+        }
+        _ => return false
+    }
+}
+
+fn assertion_label(src: diag::Source, a: ast::Arena, side: ast::ExprRef) ?String {
+    if assertion_literal(a, side) {
+        return ""
+    }
+    let k: ast::ExprKind = a.expr(parser::strip_parens(side, a)).kind
+    match k {
+        ast::ExprKind.If, ast::ExprKind.Match => return null
+        ast::ExprKind.Slice => {
+            if k.colon != null {
+                return null
+            }
+        }
+        _ => {}
+    }
+    let outer: ast::ExprKind = a.expr(side).kind
+    match outer {
+        ast::ExprKind.Paren => return parser::one_line(source_of(src, a, outer.value))
+        _ => return parser::one_line(source_of(src, a, side))
+    }
+}
+
+fn (s: mut Forward)->expect_comparison(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    at: u32,
+    condition: ast::ExprRef,
+    op: ast::BinOp,
+    written: [2]ast::ExprRef,
+) checked::Type {
+    let module: ?u32 = b.modules.find("std::testing")
+    if module == null {
+        return s->stop(1116)
+    }
+    let ordered: bool = op != ast::BinOp.Eq && op != ast::BinOp.Ne
+    let name: String
+    if ordered {
+        name = "expect_order"
+    } else {
+        name = "expect_equality"
+    }
+    let helper: ?u32!RowError = b.function_names.in_module(
+        b.types.installed(),
+        b.modules,
+        module,
+        name,
+    )
+    if helper.error != null || helper == null {
+        return s->stop(1116)
+    }
+    // Only the operands survive as arguments; the comparison has no site.
+    let site: u32 = s.events.current
+    let previous: ?u32 = s.events.comparison
+    let outer: u32 = s.events.comparison_site
+    let saved: ?ast::ExprRef = s.marked_assertion
+    s.marked_assertion = null
+    s.events.comparison_site = site
+    s.events.comparison = condition.index
+    let before: usize = s.reports.items.len()
+    s->expr(mut b, src, a, condition, checked::BOOL)
+    s->misfit(b, src, a, condition, checked::BOOL, null)
+    let marked: ?ast::ExprRef = s.marked_assertion
+    s.marked_assertion = saved
+    s.events.comparison = previous
+    s.events.comparison_site = outer
+    let value: ?checked::ExprId = s.value
+    if (
+        s.reason == 2007
+        && (s.pending == 1321 || s.pending == 1314)
+        && s.failed_loop_comparison(src, a, op, written[0], written[1])
+    ) {
+        s.reason = 0
+        return s->missing_value(checked::VOID)
+    }
+    // An operand's own report explains the comparison; the call adds nothing.
+    if value == null && s.reason == 0 && s.reports.items.len() != before {
+        return s->missing_value(checked::VOID)
+    }
+    if s.reason == 1128 {
+        return checked::ERR
+    }
+    // Without a packet for an operand there is no comparison to unpack.
+    // Retain its first missing fact rather than blaming the helper.
+    if value == null && s.pending != 0 {
+        return s->stop(s.pending)
+    }
+    if s.reason != 0 || value == null {
+        return s->stop(1116)
+    }
+    let sides: ?[2]checked::ExprId = assertion_operands(s.out, value)
+    if sides == null {
+        return s->stop(1116)
+    }
+    if (
+        marked != null
+        && (op != ast::BinOp.Eq || !s.asserted_error(src, a, written, sides, marked))
+        && (
+            s.reports.items.len() != before
+            || !s->unasserted_error(b, src, a, written, sides, marked)
+        )
+    ) {
+        return s->stop(311)
+    }
+    let t: checked::Type = s.out.expr(sides[0]).type
+    if t != s.out.expr(sides[1]).type {
+        return s->stop(1116)
+    }
+    let base: usize = s.call_items.len()
+    s.call_items->append(sides)
+    var labels: [2]String = ["", ""]
+    for i, side in written {
+        if s.iteration.outline.active && !b.types.primitive(t) {
+            // The helper borrows nonprimitive operands, unlike a plain ==.
+            // Indexing has no stable field path but still captures its root.
+            let root_name: ?String = binding_root(src, a, side)
+            if root_name != null {
+                s->pass_borrow(u32(s.slot(root_name)) * 2)
+            }
+        }
+        let label: ?String = assertion_label(src, a, side)
+        if label == null {
+            return s->stop(1116)
+        }
+        if !bare_variant(s.out, s.call_items[base + i]) {
+            labels[i] = own label
+        }
+    }
+    let texts: [2]String = padded_labels(own labels)
+    let how: u32 = s.events->reserve()
+    if ordered {
+        let code: u64 = expect_order_code(op)
+        s->emit(checked::TYPE_U8, checked::ExprKind.Int{ value: checked::Int128.of_u64(code) })
+    } else {
+        s->emit(checked::BOOL, checked::ExprKind.Bool{ value: op == ast::BinOp.Eq })
+    }
+    s->call_item()
+    let operation: ?checked::ExprId = s.value
+    s->expression_fact(b, how, operation)
+    let text: u32 = s.events->reserve()
+    let shown: String = parser::one_line(source_of(src, a, condition))
+    s->static_text("${shown}\x00${texts[0]}\x00${texts[1]}")
+    s->call_item()
+    let description: ?checked::ExprId = s.value
+    s->expression_fact(b, text, description)
+    s.called->push(helper)
+    let types: checked::Run<checked::Type> = s.out->add_types([t])
+    if b.type_parameters.len() != 0 {
+        let use = EngineGenericUse{ callee: helper, args: types, callback: false }
+        if !s->confirm_use(use) {
+            return checked::ERR
+        }
+    }
+    let result: checked::Type = s->call_result(src, at, helper, base, types, checked::VOID)
+    if site != 0 {
+        let prefix: ?Prefix = b.types.installed()
+        if prefix == null || helper >= b.written.start {
+            return s->stop(1116)
+        }
+        let row: SignatureRow!BodyError = prefix.engine_frozen_signature(helper)
+        if row.error != null {
+            return s->stop(1116)
+        }
+        b.types->demand_signature_types(row.callee.types)
+        let id: ?checked::ExprId = s.value
+        s->end_call_fact(b, site, row.callee, id)
+    }
+    return result
+}
+
+// The comparison doesn't show that the call failed, so its value is dropped.
+fn (s: mut Forward)->unasserted_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    written: [2]ast::ExprRef,
+    sides: [2]checked::ExprId,
+    call: ast::ExprRef,
+) bool {
+    for i, side in written {
+        let k: ast::ExprKind = a.expr(side.strip_parens(a)).kind
+        match k {
+            ast::ExprKind.Field => {
+                if k.name.text(src) == "error" && k.object.strip_parens(a) == call {
+                    let read: checked::ExprKind = s.out.expr(sides[i]).kind
+                    match read {
+                        checked::ExprKind.ErrorOf => {
+                            let made: checked::Expr = s.out.expr(read.operand)
+                            match made.kind {
+                                checked::ExprKind.Call => {
+                                    return s->dropped_error_read(
+                                        b,
+                                        src,
+                                        a,
+                                        k.object,
+                                        made.kind.call,
+                                        made.type,
+                                    )
+                                }
+                                _ => return false
+                            }
+                        }
+                        _ => return false
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+// As in engine_expect_check, only the first .error can be tested, and
+// only against an actual error (wrapped to match the optional field).
+fn (s: Forward).asserted_error(
+    src: diag::Source,
+    a: ast::Arena,
+    written: [2]ast::ExprRef,
+    sides: [2]checked::ExprId,
+    call: ast::ExprRef,
+) bool {
+    for i, side in written {
+        let k: ast::ExprKind = a.expr(side.strip_parens(a)).kind
+        match k {
+            ast::ExprKind.Field => {
+                if k.name.text(src) == "error" {
+                    if k.object.strip_parens(a) != call {
+                        return false
+                    }
+                    match s.out.expr(sides[i]).kind {
+                        checked::ExprKind.ErrorOf => {}
+                        _ => return false
+                    }
+                    match s.out.expr(sides[1 - i]).kind {
+                        checked::ExprKind.Wrap => return true
+                        _ => return false
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}

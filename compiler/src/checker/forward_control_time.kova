@@ -1,0 +1,319 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (b: BodyInput).time_value(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return false
+    }
+    let row: TypeRow = b.types.row(id)
+    return (
+        b.forward_std(row.src)
+        && (
+            row.name == "std::Duration"
+            || row.name == "std::Instant"
+            || row.name == "std::Timestamp"
+        )
+    )
+}
+
+fn (s: mut Forward)->span_literal(b: mut BodyInput, nanos: Exact, loc: checked::Loc) checked::Type {
+    let id: ?u32!RowError = b.types.std_decl("std::Duration")
+    if (
+        id.error != null
+        || id == null
+        || !nanos.fits(checked::TYPE_I64)
+        || b.types->demand(id) == null
+    ) {
+        return s->stop(1318)
+    }
+    let site: u32 = s.events->reserve()
+    s->emit(checked::TYPE_I64, checked::ExprKind.Int{ value: nanos.bits() })
+    let field: ?checked::ExprId = s.value
+    if field == null {
+        return s->stop(1318)
+    }
+    s->expression_fact(b, site, field)
+    let fields: checked::ExprRun = s.out->add_items([field])
+    return s->emit(
+        checked::Type.of_named(id),
+        checked::ExprKind.StructLit{ fields: fields, loc: loc, view: false, borrowed: false },
+    )
+}
+
+// The two operands and result can all have different types. Use the
+// registered operator pair rather than a second table of clock rules.
+fn (s: mut Forward)->time_binary(
+    b: mut BodyInput,
+    first: checked::Type,
+    op: ast::Operator,
+    lhs: checked::ExprId,
+    rhs: checked::ExprId,
+    loc: checked::Loc,
+    form: ?ast::Comparison,
+) checked::Type {
+    if s.constant {
+        return s->constant_time(b, op, lhs, rhs, loc)
+    }
+    let commute: bool = first == checked::TYPE_I64 && op == ast::Operator.Mul
+    let left: checked::Type
+    let right: checked::Type
+    if commute {
+        left = s.out.expr(rhs).type
+        right = first
+    } else {
+        left = first
+        right = s.out.expr(rhs).type
+    }
+    if (
+        s.reason != 0
+        || (right != checked::TYPE_I64 && !b.time_value(right))
+        || s.out.expr(lhs).type != first
+    ) {
+        return s->stop(1318)
+    }
+    let sig: SignatureRow!RowError = b->time_operator(op, left, right)
+    if sig.error != null || sig.callee.types.ret == null {
+        return s->stop(1318)
+    }
+    let args: checked::ExprRun = s.out->add_items([lhs, rhs])
+    return s->operator_call(
+        b,
+        sig.callee,
+        args,
+        sig.callee.types.ret,
+        loc,
+        form,
+        commute,
+        checked::Run<checked::Type>{ .. },
+    )
+}
+
+// Both a binary expression and a compound store call the registered
+// operator. Only the former needs a separate checked Call expression.
+fn (b: mut BodyInput)->time_operator(
+    op: ast::Operator,
+    left: checked::Type,
+    right: checked::Type,
+) SignatureRow!RowError {
+    let key: EngineOperatorKey = b.types.operator_key(op, left, b.types.operator_right_key(right))
+    let sig: SignatureRow = try b->operator_signature(key)
+    let slot: u32 = sig.callee.slot
+    if !b.fact_key.test_ && b.fact_key.ordinal == slot {
+        return RowError.Malformed
+    }
+    let f: Callee = sig.callee
+    let result: ?checked::Type = f.types.ret
+    if (
+        f.type_params.len() != 0
+        || (op == ast::Operator.Neg && f.types.params.len() != 1)
+        || (op != ast::Operator.Neg && f.types.params.len() != 2)
+        || f.types.params[0].type != left
+        || right_operand(f.types.params) != right
+        || result == null
+        || b.types->demand_type(result) == checked::ERR
+    ) {
+        return RowError.Malformed
+    }
+    return sig
+}
+
+// A floating factor is typed before the operator rejects it. Do not
+// diagnose an integer-literal conversion or invent a scaling operator.
+fn time_factor(k: ast::ExprKind) checked::Type {
+    if forward_float(k) {
+        return checked::TYPE_F64
+    }
+    return checked::TYPE_I64
+}
+
+fn (s: mut Forward)->scale_product(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    left: checked::Type,
+    right: checked::Type,
+) checked::Type {
+    if !s.final_return(a, e) {
+        return s->stop(1318)
+    }
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Binary => {
+            return s->scaled_span(b, src, a, k.lhs, k.rhs, k.op_start, left, right, false)
+        }
+        _ => return s->stop(1318)
+    }
+}
+
+fn (s: mut Forward)->scaled_span(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    left: ast::ExprRef,
+    right: ast::ExprRef,
+    at: u32,
+    lt: checked::Type,
+    rt: checked::Type,
+    assign: bool,
+) checked::Type {
+    let span: checked::Type
+    let factor: checked::Type
+    let arg: ast::ExprRef
+    let receiver: ast::ExprRef
+    if lt.is_float() {
+        span = rt
+        factor = lt
+        arg = left
+        receiver = right
+    } else {
+        span = lt
+        factor = rt
+        arg = right
+        receiver = left
+    }
+    let id: ?u32 = span.named_index()
+    if (
+        s.reason != 0
+        || s.pending != 0
+        || id == null
+        || !b.time_value(span)
+        || b.types.row(id).name != "std::Duration"
+    ) {
+        return s->stop(1318)
+    }
+    let inner: ast::ExprRef = receiver.strip_parens(a)
+    let text: String
+    match a.expr(inner).kind {
+        ast::ExprKind.Name => text = source_of(src, a, inner)
+        ast::ExprKind.Binary => {
+            if assign {
+                return s->stop(1318)
+            }
+            text = "(${source_of(src, a, inner)})"
+        }
+        _ => return s->stop(1318)
+    }
+    let scaled: String = scaled_duration(text, source_of(src, a, arg), factor)
+    if lt.is_float() && !forward_float(a.expr(left).kind) {
+        // A nonliteral factor cannot silently move past the span.
+        match a.expr(left).kind {
+            ast::ExprKind.Name => {
+                s.reports->add(src, at, "operand-type", scale_message("*"), scale_order(scaled))
+                return s->refuse(1318)
+            }
+            _ => return s->stop(1318)
+        }
+    }
+    let replacement: String
+    let symbol: String
+    if assign {
+        replacement = "${source_of(src, a, left)} = ${scaled}"
+        symbol = "*="
+    } else {
+        replacement = own scaled
+        symbol = "*"
+    }
+    let edit = EngineEdit{
+        start: a.expr(left).start,
+        end: a.expr(right).end,
+        text: own replacement,
+        ..
+    }
+    s->control_fix(b, src, at, "operand-type", scale_message(symbol), own edit)
+    if assign {
+        s->missing(1318)
+        return checked::ERR
+    }
+    return s->refuse(1318)
+}
+
+const TIME_OPERATORS: String = "spans and points of time take `D + D`, `D - D`, `-D`, `D * i64`, `i64 * D`, `D / i64`, `D / D` (an `i64`), `P - P` (a span), `P + D`, `P - D` for a point `P` of one clock, a `std::Instant` or a `std::Timestamp`, and `==` and `<` on two spans or two points of one clock"
+
+// Reports two operands that no operator of spans and points of time takes.
+// `symbol` is `op` as written: a compound assignment keeps the left type.
+fn (s: mut Forward)->time_misuse(
+    b: BodyInput,
+    src: diag::Source,
+    at: u32,
+    symbol: String,
+    op: ast::BinOp,
+    left: checked::Type,
+    right: checked::Type,
+) bool {
+    if (
+        s.reason != 0
+        || s.poisoned
+        || s.constant
+        || (!right.is_int() && !b.time_value(right))
+        || b.takes_time(op, left, right, symbol != op.symbol())
+    ) {
+        return false
+    }
+    s->time_pair(b, src, at, symbol, left, right)
+    return true
+}
+
+fn (s: mut Forward)->time_pair(
+    b: BodyInput,
+    src: diag::Source,
+    at: u32,
+    symbol: String,
+    left: checked::Type,
+    right: checked::Type,
+) {
+    let x: String = b.table_type_name(left, src, b.units)
+    let y: String = b.table_type_name(right, src, b.units)
+    s.reports->add(
+        src,
+        at,
+        "operand-type",
+        "`${symbol}` doesn't take ${diag::an(x)} and ${diag::an(y)}",
+        TIME_OPERATORS,
+    )
+}
+
+fn (b: BodyInput).takes_time(
+    op: ast::BinOp,
+    left: checked::Type,
+    right: checked::Type,
+    assign: bool,
+) bool {
+    let span: bool = b.is_span(left)
+    let by_span: bool = b.is_span(right)
+    match op {
+        ast::BinOp.Add => return by_span
+        ast::BinOp.Sub => return by_span || (left == right && !assign)
+        ast::BinOp.Mul => return span && right == checked::TYPE_I64
+        ast::BinOp.Div => return span && (right == checked::TYPE_I64 || (by_span && !assign))
+        _ => return op.is_comparison() && left == right
+    }
+}
+
+fn (b: BodyInput).is_span(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    return id != null && b.time_value(t) && b.types.row(id).name == "std::Duration"
+}
+
+fn (s: mut Forward)->negated_point(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    operand: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    if s.reason != 0 || s.poisoned || s.constant || b.is_span(t) {
+        return false
+    }
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "operand-type",
+        "`-` doesn't negate a point in time, ${diag::an(b.table_type_name(t, src, b.units))}",
+        "negate the span since another point, as in `-(${source_of(src, a, operand)} - origin)`; ${TIME_OPERATORS}",
+    )
+    return true
+}

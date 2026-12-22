@@ -14,6 +14,7 @@ import sys
 import termios
 
 
+
 def lines(path):
     if path.exists():
         for line in path.read_bytes().decode().split('\n'):
@@ -233,7 +234,8 @@ def command(argv, cwd, env, *, stdin=subprocess.DEVNULL, stdout=None, head=None,
                             break
     if head is not None:
         del out[head_end:]
-    return child.wait(), bytes(out), bytes(err)
+    code = child.wait()
+    return code, bytes(out), bytes(err)
 
 
 def run_args(line):

@@ -1,0 +1,598 @@
+//! The recursive walk's scratch rows. A path, flow or prepared call contains
+//! only handles and plain values, even when it survives a recursive call.
+import std
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct EnginePath {
+    kind: EngineWithinKind = EngineWithinKind.Place,
+    local: ?u32 = null,
+    fields: checked::Run<checked::Text> = checked::Run<checked::Text>{ .. },
+    text: checked::Text = checked::EMPTY_TEXT,
+    temp_start: ?u32 = null,
+    via: ?checked::Text = null,
+}
+
+struct EngineGuard {
+    local: u32,
+    value: bool,
+}
+
+struct EngineMove {
+    at: u32,
+    end: u32,
+    into: checked::Text,
+    span: checked::Span,
+    ended: ?EngineEnder = null,
+    could_borrow: bool = false,
+    string_from: bool = false,
+    earlier_pass: bool = false,
+}
+
+struct EnginePartMove {
+    names: checked::Run<checked::Text>,
+    moved: EngineMove,
+    text: checked::Text,
+    type: checked::Type,
+    assignable: bool,
+    every: bool = true,
+}
+
+struct EngineFlow {
+    moved: ?EngineMove = null,
+    parts: checked::Run<EnginePartMove> = checked::Run<EnginePartMove>{ .. },
+    fresh: checked::Run<EngineFresh> = checked::Run<EngineFresh>{ .. },
+    pending: ?u32 = null,
+    unset: ?Unset = null,
+    set: ?u32 = null,
+    changed: checked::Run<EngineChange> = checked::Run<EngineChange>{ .. },
+    bound: checked::Run<EngineBound> = checked::Run<EngineBound>{ .. },
+    borrows: checked::Run<EngineTaskBorrow> = checked::Run<EngineTaskBorrow>{ .. },
+    gone: bool = false,
+    given: ?u32 = null,
+    gone_if: ?EngineGuard = null,
+    cleared: ?u32 = null,
+}
+
+struct EngineChange {
+    at: u32,
+    place: checked::Text,
+    through: ?checked::Text = null,
+    how: checked::Text,
+    root: ?u32 = null,
+    owner: checked::Text,
+    read: bool = false,
+    plain: ?checked::Text = null,
+    bound: checked::Run<u32> = checked::Run<u32>{ .. },
+    owner_fix: ?checked::Text = null,
+    replaceable: bool = false,
+    string_from: bool = false,
+}
+
+struct EngineBorrow {
+    path: EnginePath,
+    at: u32,
+    keep: u32,
+    end: EngineEnd,
+    // The same checked path as the Ref, before sealing assigns occurrences.
+    steps: checked::Run<checked::PathStep>,
+}
+
+struct EngineErrorReader {
+    at: ast::ExprRef,
+    side: ast::ExprRef,
+}
+
+struct EngineState {
+    dead: bool,
+    flows: checked::Run<checked::Id<EngineFlow>>,
+}
+
+enum EngineItemRole implements std::Equality {
+    Item,
+    Index,
+    Yielded,
+}
+
+struct EngineCopied {
+    place: ?checked::Text,
+}
+
+struct EngineLocal {
+    // One past this slot’s live displacement, or zero outside a trial.
+    dirty: usize = 0,
+    local: checked::LocalId,
+    name: ?diag::Spelling,
+    type: checked::Type,
+    start: u32,
+    line: u32,
+    mutable: bool = false,
+    param: ?ParamMode = null,
+    discard: bool = false,
+    alias: ?u32 = null,
+    var_start: ?u32 = null,
+    short_decl: ?EngineShortDecl = null,
+    decl_start: ?u32 = null,
+    decl_end: u32 = 0,
+    call: ?checked::Text = null,
+    bound: ?checked::ExprId = null,
+    bound_decl: ?ast::Local = null,
+    assigned_call: ?checked::Text = null,
+    first_use: ?u32 = null,
+    in_unreachable_code: bool = false,
+    reads: u32 = 0,
+    hidden: bool = false,
+    writes: u32 = 0,
+    indirect_writes: u32 = 0,
+    moves: u32 = 0,
+    flow: checked::Id<EngineFlow> = checked::Id<EngineFlow>{ index: 0 },
+    binding: ?EngineBinding = null,
+    once: bool = false,
+    once_failed: bool = false,
+    parts: checked::Run<checked::Run<checked::Part>> = checked::Run<checked::Run<checked::Part>>{
+        ..
+    },
+    list: ?ast::Stmts = null,
+    after: ast::Stmts = ast::Stmts{ .. },
+    read_error: ?usize = null,
+    unset_error: ?usize = null,
+    unset_borrowed: bool = false,
+    copied_from: ?checked::Text = null,
+    first_change: ?checked::Text = null,
+    unlimited: ?EngineUnlimited = null,
+    block_start: usize = 0,
+    counter: ?Counter = null,
+    item: ?checked::Text = null,
+    role: EngineItemRole = EngineItemRole.Item,
+    other: ?checked::Text = null,
+    literal_item: bool = false,
+    each: ?EngineEachItem = null,
+    in_header: bool = false,
+    within: checked::Run<EnginePath> = checked::Run<EnginePath>{ .. },
+    owned_at: ?u32 = null,
+    copied: ?EngineCopied = null,
+    holds: checked::Run<EnginePath> = checked::Run<EnginePath>{ .. },
+    narrowed: bool = false,
+    owner_fix: checked::Text = checked::EMPTY_TEXT,
+    tried: bool = false,
+    lies: checked::Run<EnginePath> = checked::Run<EnginePath>{ .. },
+    origin: ?EnginePlaceOrigin = null,
+    outlives: ?EngineOutlives = null,
+    taken_over: checked::Run<EngineTakenOver> = checked::Run<EngineTakenOver>{ .. },
+    borrow: ?EngineLetBorrow = null,
+    named: ?ast::ExprRef = null,
+    group: ?EngineGroup = null,
+    locked: ?EnginePath = null,
+    lock_: ?checked::LockKind = null,
+    ends: checked::Run<EngineEndHold> = checked::Run<EngineEndHold>{ .. },
+    callback: bool = false,
+    anon_param: bool = false,
+    capture: bool = false,
+    hold_: ?checked::Text = null,
+    open: bool = false,
+    writer: bool = false,
+    wraps: u32 = 0,
+    literal: ?EngineLiteral = null,
+    value: ?ast::ExprRef = null,
+    assigned_expr: ?ast::ExprRef = null,
+    writable_in: ?u32 = null,
+    locked_data: ?LockData = null,
+}
+
+enum EngineNoteKind implements std::Equality {
+    Narrowed,
+    Variant,
+    Partial,
+    AfterBlock,
+    AfterOperand,
+    NullHere,
+    MaybeNull,
+    NotPath,
+    AfterLoop,
+    LoopExit,
+}
+
+struct EngineNote {
+    path: EnginePath,
+    test_: ast::ExprRef,
+    kind: EngineNoteKind,
+    variant: ?checked::ArmId = null,
+    ended: ?EngineEnd = null,
+    after: ?EngineAfter = null,
+    by: NoteBy = NoteBy.Tested,
+    exit: ?u32 = null,
+}
+
+struct EnginePendingUse {
+    local: u32,
+    at: u32,
+    depth: u32,
+    names: checked::Run<checked::Text> = checked::Run<checked::Text>{ .. },
+    assign: bool = false,
+    capture: bool = false,
+}
+
+struct EngineLoop {
+    receive_drain: ?EngineReceiveDrainKey = null,
+    depth: u32,
+    at: u32,
+    changes: usize = 0,
+    borrows: checked::Run<EngineLoopBorrow> = checked::Run<EngineLoopBorrow>{ .. },
+    locals: usize,
+    uses: usize,
+    breaks: ?EngineState = null,
+    continues: ?EngineState = null,
+    exits: usize,
+    is_range: bool,
+    passes: usize,
+    ended: checked::Run<u32> = checked::Run<u32>{ .. },
+    none: checked::Run<u32> = checked::Run<u32>{ .. },
+}
+
+struct EngineGenericUse {
+    callee: u32,
+    args: checked::Run<checked::Type>,
+    callback: bool = false,
+}
+
+// A reference into BodyInput; no signature payload crosses a call.
+enum EngineSignature {
+    Candidate {
+        slot: u32,
+    },
+    Current,
+    Named {
+        name: checked::Text,
+    },
+    Attached {
+        slot: u32,
+    },
+    Installed {
+        slot: u32,
+    },
+    Qualified {
+        key: u64,
+    },
+    Function {
+        type: checked::Type,
+    },
+    ProjectedFunction {
+        projection: u32,
+        type: ?checked::Type,
+    },
+}
+
+struct EnginePrepared {
+    expr: ast::ExprRef,
+    resolved: ?EngineResolvedMethod = null,
+    head: ?EngineLiteralCallee = null,
+    args: ?EnginePreparedArgs = null,
+    errors: usize,
+}
+
+struct EngineArguments {
+    sig: EngineSignature,
+    callee: EngineCallee,
+    e: ast::ExprRef,
+    receiver: ?checked::ExprId,
+    args: ast::Run<ast::ExprRef>,
+    mark: usize,
+    given: checked::Run<EngineGiven>,
+    errors: usize,
+    deferred: checked::Run<bool>,
+    inlines: checked::Run<EngineLetBorrow>,
+    ok: bool = true,
+    failed: bool = false,
+    out: checked::Run<checked::ExprId>,
+    bound: checked::Run<?checked::Type>,
+}
+
+struct EngineLock {
+    path: EnginePath,
+    at: u32,
+    data: checked::Text,
+    mutable: bool,
+    field: ?checked::Text = null,
+}
+
+struct EngineUntyped {
+    value: ast::ExprRef,
+    decl: checked::Text,
+    span: checked::Span,
+}
+
+// The current body's parameters are live locals. Suspended bodies keep their
+// original parameter rows, not the captures rewritten by anonFunction.
+struct EngineScope {
+    body: ast::Stmts,
+    enclosing: ?usize,
+    signature: ?EngineSignature,
+    params: checked::Run<EngineLocal>,
+    view: ?u32,
+    anon: bool,
+    public: bool,
+    is_main: bool,
+}
+
+struct EngineOuter {
+    scope: EngineScope,
+    params: List<EngineLocal>,
+    fixed_by: ?String,
+}
+
+struct EngineStatement {
+    body: ast::Stmts = ast::Stmts{ .. },
+    // The outer declaration in Engine.src, shared by nested functions.
+    repair: checked::Span = checked::Span{ start: 0, end: 0 },
+    first_param: u32 = 0,
+    anon_signature: ?EngineSignature = null,
+    anon_params: u32 = 0,
+    enclosing: ?usize = null,
+    try_at: ?EngineTryAt = null,
+    alone: ?ast::ExprRef = null,
+    alone_ret: bool = false,
+    value: ?ast::ExprRef = null,
+    untyped_let: ?EngineUntyped = null,
+    defaulted: ?ast::ExprRef = null,
+    typed: bool = false,
+    go_try: ?ast::ExprRef = null,
+    unfit: ?checked::Type = null,
+    returning: bool = false,
+    returned: ?ast::ExprRef = null,
+    before: ?ast::Ref<ast::Stmt> = null,
+    after: ast::Stmts = ast::Stmts{ .. },
+    current: ?ast::Ref<ast::Stmt> = null,
+}
+
+// Scalar walk state is restored as one plain value. Append-only and
+// replaceable rows are kept separately so no list is copied here.
+struct EngineContext {
+    folding: bool = false,
+    export_facts: bool = true,
+    in_constant: bool = false,
+    const_diags: ?usize = null,
+    trial: bool = false,
+    // Diagnostic trials suppress recursive suggestions; loop retries do not.
+    diagnostic_trial: bool = false,
+    typed_left: usize = 0,
+    default_start: ?u32 = null,
+    field_scope: checked::Run<checked::Type> = checked::Run<checked::Type>{ .. },
+    err_expr: ?checked::ExprId = null,
+    c_call: ?checked::Text = null,
+    foreign_call: ?checked::ForeignCall = null,
+    test_c_mark: ?ast::CcallMark = null,
+    unreachable_code: bool = false,
+    list: ?ast::Stmts = null,
+    type_hint: ?checked::Type = null,
+    cpu_initializer: ?ast::ExprRef = null,
+    anon: bool = false,
+    outline_count: u32 = 0,
+    callback_ok: bool = false,
+    block_start: usize = 0,
+    header: ?usize = null,
+    statement: EngineStatement = EngineStatement{ .. },
+    spawn_at: ?EngineSpawnAt = null,
+    spawn_out: ?EngineSpawnOut = null,
+    spawn_dest: ?EngineSpawnDest = null,
+    spawn_group: ?EngineGroup = null,
+    spawn_give: ?EngineSpawnGive = null,
+    spawn_call: ?ast::ExprRef = null,
+    borrowed_place: ?ast::ExprRef = null,
+    read_address: ?ast::ExprRef = null,
+    append_use: ?usize = null,
+    held_read: ?u32 = null,
+    standing: ?EngineStanding = null,
+    tried: ?ast::ExprRef = null,
+    dead: bool = false,
+    error_reader: ?EngineErrorReader = null,
+    test_root: ?EngineTestRoot = null,
+    depth: u32 = 0,
+    in_header: bool = false,
+    form: ?EngineLoopForm = null,
+    range_end: ?ast::Range = null,
+    fresh: ?[2]u32 = null,
+    in_arm: bool = false,
+    reading: ?checked::Run<checked::Text> = null,
+    own_call: ?ast::ExprRef = null,
+    own_call_reported: bool = false,
+    taking: ?ast::ExprRef = null,
+    met_err: bool = false,
+    initializer: ?EngineInitializer = null,
+    outermost: ?ast::ExprRef = null,
+    lacks: u64 = 0,
+    conversion: ?ast::ExprRef = null,
+    conversion_arg: ?ast::ExprRef = null,
+    conversion_target: ?checked::Type = null,
+    search_test: ?EngineSearchTestKey = null,
+    want: ?checked::Type = null,
+    written: ?ast::ExprRef = null,
+    tried_call: ?ast::ExprRef = null,
+    tried_want: ?checked::Type = null,
+    error_tested: ?ast::ExprRef = null,
+    passed: ?ast::ExprRef = null,
+    passed_value: ?checked::ExprId = null,
+    probe: ?ast::ExprRef = null,
+    iter_sig: ?EngineSignature = null,
+    yielding: bool = false,
+    // An anonymous function nested in an iterator, not an iterator itself.
+    iter_in_anon: bool = false,
+    spot: ?u32 = null,
+    blocked: ?EngineIteratorBlock = null,
+}
+
+// storage: Project the live statement header or a suspended lexical parent.
+fn (c: Engine).engine_scope(key: ?usize) EngineScope {
+    if key != null {
+        return c.rows.enclosing[key].scope
+    }
+    let st: EngineStatement = c.ctx.statement
+    var scope = EngineScope{
+        body: st.body,
+        enclosing: st.enclosing,
+        signature: st.anon_signature,
+        params: checked::Run<EngineLocal>{ start: st.first_param, count: st.anon_params },
+        view: null,
+        anon: c.ctx.anon,
+        public: false,
+        is_main: false,
+    }
+    if !c.ctx.anon && c.file.decls.len() != 0 {
+        let d: ast::Decl = c.file.decls[c.decl]
+        match d {
+            ast::Decl.Func => {
+                scope.signature = EngineSignature.Current
+                scope.params.count = u32(c.input.params.len())
+                scope.view = c.input.view
+                scope.public = d.value.public
+                scope.is_main = c.input.is_main
+            }
+            _ => {}
+        }
+    }
+    return scope
+}
+
+// storage: Read the parameter at its original local index in this scope.
+pub fn (c: Engine).engine_scope_param(key: ?usize, i: u32) EngineLocal {
+    if key == null {
+        return c.rows.locals.rows[usize(i)]
+    }
+    let outer: EngineOuter = c.rows.enclosing[key]
+    return outer.params[usize(i - outer.scope.params.start)]
+}
+
+// storage: Signature keys in lexical order, starting with the current body.
+pub fn (c: Engine).engine_enclosing_signatures() List<EngineSignature> {
+    var result = List<EngineSignature>.new()
+    var scope: EngineScope = c.engine_scope(null)
+    for {
+        let sig: ?EngineSignature = scope.signature
+        if sig != null {
+            result->push(sig)
+        }
+        if scope.enclosing == null {
+            return result
+        }
+        scope = c.engine_scope(scope.enclosing)
+    }
+}
+
+struct EngineSpawnDest {
+    path: EnginePath,
+    gi: u32,
+}
+
+// A condition can update either the current locals or a saved failure path.
+pub fn (c: Engine).flow_at(i: u32, flows: ?checked::Run<checked::Id<EngineFlow>>) EngineFlow {
+    let id: checked::Id<EngineFlow>
+    if flows != null {
+        id = c.rows.flow_refs[usize(flows.start + i)]
+    } else {
+        id = c.rows.locals.rows[usize(i)].flow
+    }
+    return c.rows.flows[usize(id.index)]
+}
+
+// storage: Store an immutable flow and replace its ID in a private run or journaled local.
+pub fn (c: mut Engine)->put_flow_at(
+    i: u32,
+    flows: ?checked::Run<checked::Id<EngineFlow>>,
+    flow: EngineFlow,
+) {
+    let id = checked::Id<EngineFlow>.of(u32(c.rows.flows.len()))
+    c.rows.flows->push(flow)
+    if flows != null {
+        c.rows.flow_refs[usize(flows.start + i)] = id
+    } else {
+        c.rows.locals->edit(i).flow = id
+    }
+}
+
+// The iterator body returns nothing. A yield checks a return against the
+// declared item, even after iterator-error rejected an error union.
+// storage: Read the active signature result from the stored declaration and iterator context.
+fn (c: Engine).engine_current_result() ?checked::Type {
+    let ret: ?checked::Type = c.input.result
+    if c.ctx.iter_sig == null {
+        return ret
+    }
+    if !c.ctx.yielding {
+        return null
+    }
+    if ret != null && ret.is_union() {
+        return ret.union_value()
+    }
+    return ret
+}
+
+// storage: Swap the active C header with its slot in the file table.
+fn (input: mut BodyInput)->bind_header(number: ?u32) {
+    let current: ?ForeignHeader = input.c
+    if current != null {
+        if current.number == number {
+            return
+        }
+        let old: usize = usize(current.number)
+        mem::swap(mut input.c, mut input.headers[old])
+    }
+    if number != null {
+        mem::swap(mut input.c, mut input.headers[usize(number)])
+    }
+}
+
+// The syntax, import bindings and header all belong to the declaring file.
+// Keep the one dependency stack and folded value store across the switch.
+struct ConstantScope {
+    tokens: NameTokens,
+    active: ?usize,
+    src: diag::Source,
+    file: ast::File,
+    scope: FileScope,
+    origin: SourceRef,
+    name: checked::Text,
+}
+
+// storage: Bind the source, syntax and scope stored for a constant row.
+fn (c: mut Engine)->enter_constant(k: usize) ?ConstantScope {
+    let origin: SourceRef = c.input.consts.rows[k].access.src
+    if origin == c.input.source_ref {
+        return null
+    }
+    let home: u32
+    match origin {
+        SourceRef.File => home = origin.index
+        _ => panic("unchecked constant without a declaring file")
+    }
+    let active: ?usize = c.rows.defaults.active
+    c->select_default_file(null)
+    let unit: Unit = c.input.units[usize(home)].clone()
+    let scope: FileScope = c.input.file_scopes[usize(home)].clone()
+    let name: checked::Text = c.out->intern(unit.src.name)
+    c.input->bind_header(scope.c)
+    return ConstantScope{
+        tokens: mem::replace(mut c.tokens, NameTokens{ .. }),
+        active: active,
+        src: mem::replace(mut c.src, own unit.src),
+        file: mem::replace(mut c.file, own unit.file),
+        scope: mem::replace(mut c.input.scope, own scope),
+        origin: mem::replace(mut c.input.source_ref, origin),
+        name: mem::replace(mut c.file_name, name),
+    }
+}
+
+// storage: Restore the caller's file bindings.
+fn (c: mut Engine)->leave_constant(outer: own ?ConstantScope) {
+    if outer != null {
+        c.tokens = own outer.tokens
+        let active: ?usize = outer.active
+        c.src = own outer.src
+        c.file = own outer.file
+        c.input.scope = own outer.scope
+        c.input.source_ref = outer.origin
+        c.file_name = outer.name
+        c->select_default_file(active)
+        c.input->bind_header(c.input.scope.c)
+    }
+}

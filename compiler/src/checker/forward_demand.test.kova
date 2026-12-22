@@ -1,0 +1,341 @@
+import std::testing
+import kova_selfhost::checked
+
+test "a statement call owns the operands, not its trial result, and a table follows its operand" {
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.demands.c_marked = true
+    let ty: checked::Type = checked::Type.of_named(1)
+    let args: checked::Run<checked::Type> = s.out->add_types([ty])
+    let value: checked::ExprId = s->put_expr(
+        checked::Expr{ type: ty, kind: checked::ExprKind.Func{ func: 3, type_args: args }, .. },
+    )
+    let nested = checked::Call{
+        func: 2,
+        args: s.out->add_items([value]),
+        loc: s.out->add_loc(checked::Loc{ file: checked::EMPTY_TEXT, line: 2, col: 3, .. }),
+        ..
+    }
+    let inner: checked::ExprId = s->put_expr(
+        checked::Expr{ type: ty, kind: checked::ExprKind.Call{ call: nested }, .. },
+    )
+    let table: checked::ExprId = s->put_expr(
+        checked::Expr{
+            type: checked::Type.of_named(4),
+            kind: checked::ExprKind.Dyn{ operand: inner, table: 0, borrowed: false },
+            ..
+        },
+    )
+    let outer = checked::Call{
+        func: 1,
+        args: s.out->add_items([table]),
+        type_args: args,
+        loc: s.out->add_loc(checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 4, .. }),
+        ..
+    }
+    s.depth = 1
+    s.discard_depth = 1
+    s->emit(ty, checked::ExprKind.Call{ call: outer })
+    s.rows->push(checked::Stmt.Call{ call: outer })
+    let run: checked::Run<checked::Stmt> = s->put_stmts(0)
+    let body: checked::BodyId = s.out->add_body(
+        checked::Body{ locals: checked::Run<checked::Local>{ .. }, stmts: run, formats: args, .. },
+    )
+    var reach = ErrorReach{ .. }
+    let job = PackageJob{
+        unit: 0,
+        decl: 0,
+        span: checked::Span{ start: 0, end: 0 },
+        test_: true,
+        slot: 0,
+        ..
+    }
+    reach->note(job, "trial", false, [1, 2], s.demands, s.out, 0, 0, 0, 0)
+    testing::expect(reach.roots == [1, 2, 3, 2, 1])
+    for local in [false, true] {
+        var r = WitnessReplay.new(0, 0)
+        var w = WitnessReplay.new(0, 0)
+        r.c_edges = ForeignEdges{ .. }
+        w.c_edges = ForeignEdges{ .. }
+        r.source_unit = 7
+        w.source_unit = 7
+        r->collect_demands(s.out, body, local)
+        w->publish_demands(s.out, body, s.demands, local)
+        testing::expect(w.demand_difference(r) == "")
+        testing::expect(w.demands.len() == 7 && w.args_of == null)
+        let argument: ?InstanceSite = w.sites.get(5)
+        let borrow: ?InstanceSite = w.sites.get(6)
+        testing::expect(
+            argument != null && argument.line == 2 && borrow != null && borrow.line == 1,
+        )
+        if local {
+            var image = WitnessReplay.new(0, 1)
+            var fresh = WitnessReplay.new(0, 1)
+            let row = VisitRow{
+                body: body,
+                demands: checked::Range{ len: u32(w.demands.len()), .. },
+                ..
+            }
+            image->image_demands(w, row, false)
+            fresh->add_body(0, s.out, body, true)
+            testing::expect(image.demand_difference(fresh) == "")
+        }
+    }
+}
+
+test "folded children shared within a literal and across reads count once per owning edge" {
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let ty: checked::Type = checked::Type.of_named(1)
+    let child: checked::ExprId = s.out->add_expr(
+        checked::Expr{ type: ty, kind: checked::ExprKind.ZeroRecord, .. },
+    )
+    let array = checked::Expr{
+        type: checked::Type.of_named(2),
+        kind: checked::ExprKind.ArrayLit{ items: s.out->add_items([child, child]) },
+        ..
+    }
+    for _ in 0..<2 {
+        let id: checked::ExprId = s->put_expr(array)
+        s.rows->push(checked::Stmt.Eval{ value: id })
+    }
+    let run: checked::Run<checked::Stmt> = s->put_stmts(0)
+    let body: checked::BodyId = s.out->add_body(
+        checked::Body{ locals: checked::Run<checked::Local>{ .. }, stmts: run, .. },
+    )
+    var r = WitnessReplay.new(0, 0)
+    var w = WitnessReplay.new(0, 0)
+    r->collect_demands(s.out, body, false)
+    w->publish_demands(s.out, body, s.demands, false)
+    testing::expect(w.demands.len() == 6 && w.demand_difference(r) == "")
+}
+
+test "a taken field owns only its retained projection, even under a lift" {
+    for variant in [false, true] {
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s.demands.c_marked = true
+        let owner: checked::Type = checked::Type.of_named(1)
+        let field: checked::Type = checked::Type.of_named(2)
+        s->add_local(checked::Local{ name: checked::EMPTY_TEXT, type: owner, .. })
+        let root: checked::ExprId = s->put_expr(
+            checked::Expr{ type: owner, kind: checked::ExprKind.Local{ local: 0 }, .. },
+        )
+        var step = checked::Part{ field: 0, .. }
+        let arm: ?checked::ArmId
+        if variant {
+            step.variant = 0
+            arm = s.out->add_arm(checked::VariantArm{ index: 0 })
+        } else {
+            arm = null
+        }
+        let read: checked::ExprId = s->put_expr(
+            checked::Expr{
+                type: field,
+                kind: checked::ExprKind.Field{ object: root, index: 0, arm: arm },
+                ..
+            },
+        )
+        s->emit(field.optional(), checked::ExprKind.Wrap{ operand: read })
+        s->take_field(0, [step], read, false)
+        s.rows->push(
+            checked::Stmt.Ret{
+                value: s.value,
+                loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
+            },
+        )
+        let stmts: checked::Run<checked::Stmt> = s->put_stmts(0)
+        let body: checked::BodyId = s.out->add_body(
+            checked::Body{ locals: checked::Run<checked::Local>{ count: 1, .. }, stmts: stmts, .. },
+        )
+        var r = WitnessReplay.new(0, 0)
+        var w = WitnessReplay.new(0, 0)
+        r.c_edges = ForeignEdges{ .. }
+        w.c_edges = ForeignEdges{ .. }
+        r->collect_demands(s.out, body, false)
+        w->publish_demands(s.out, body, s.demands, false)
+        testing::expect(w.demand_difference(r) == "")
+    }
+}
+
+test "a shared null and variant arm contributes demands for both edges" {
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let ty: checked::Type = checked::Type.of_named(1)
+    let subject: checked::ExprId = s->put_expr(
+        checked::Expr{ type: ty.optional(), kind: checked::ExprKind.Null, .. },
+    )
+    let value: checked::ExprId = s->put_expr(
+        checked::Expr{ type: ty, kind: checked::ExprKind.ZeroRecord, .. },
+    )
+    s.rows->push(checked::Stmt.Eval{ value: value })
+    let block = checked::Block{ stmts: s->put_stmts(0), .. }
+    s.rows->clear()
+    var p = ForwardPatterns{ null_arm: block, .. }
+    p->alternative(checked::Int128.of_u64(0))
+    p.blocks->push(block)
+    s.rows->push(p.match_row(mut s.out, subject))
+    let stmts: checked::Run<checked::Stmt> = s->put_stmts(0)
+    let body: checked::BodyId = s.out->add_body(
+        checked::Body{ locals: checked::Run<checked::Local>{ .. }, stmts: stmts, .. },
+    )
+    var r = WitnessReplay.new(0, 0)
+    var w = WitnessReplay.new(0, 0)
+    r->collect_demands(s.out, body, false)
+    w->publish_demands(s.out, body, s.demands, false)
+    testing::expect(w.demand_difference(r) == "")
+}
+
+test "a nested constructor reaches its slot once per body at the first default" {
+    var d = ForwardDemands{ .. }
+    let first = DefaultCall{ ordinal: 1, slot: 11 }
+    let inner = DefaultCall{ ordinal: 3, slot: 12 }
+    let last = DefaultCall{ ordinal: 5, slot: 11 }
+    let nested = Set<DefaultCall>.from([inner])
+    let outer = Set<DefaultCall>.from([first, inner, last])
+    d->default_reach(nested)
+    d.reach->push(23)
+    d->default_reach(outer)
+    d->default_reach(nested)
+    testing::expect(d.reach == [12, 23, 11, 11])
+    d->reset(0, 0)
+    d->default_reach(outer)
+    testing::expect(d.reach == [11, 12, 11])
+}
+
+test "rows made while a reported stop stood keep their place in the demand columns" {
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let ty: checked::Type = checked::Type.of_named(1)
+    let none = checked::Run<checked::Type>{ .. }
+    let func = checked::Expr{
+        type: ty,
+        kind: checked::ExprKind.Func{ func: 3, type_args: none },
+        ..
+    }
+    s->stop(1128)
+    let refused: checked::ExprId = s->put_expr(func)
+    s->put_stmts(0)
+    s.reason = 0
+    s->emit(ty, checked::ExprKind.Dyn{ operand: refused, table: 0, borrowed: false })
+    testing::expect(s.demands.exprs.len() == 2 && s.out.expr_count() == 2)
+    s->stop(1128)
+    let last: checked::ExprId = s->put_expr(func)
+    s.reason = 0
+    s.rows->push(checked::Stmt.Eval{ value: last })
+    s->put_stmts(0)
+    testing::expect(s.demands.exprs.len() == 3 && s.demands.stmts.len() == 1)
+}
+
+test "a body's start keeps that its package has a C call mark" {
+    var d = ForwardDemands{ c_marked: true, .. }
+    d->reset(0, 0)
+    // Without it the types of assignments, ranges and copies are left out of what can reach C.
+    testing::expect(d.c_marked)
+}
+
+// What the two producers of the same demands disagree on.
+fn (w: WitnessReplay).demand_difference(r: WitnessReplay) String {
+    if w.demands.len() != r.demands.len() {
+        return "demand count ${w.demands.len()} vs ${r.demands.len()}"
+    }
+    if w.type_words != r.type_words {
+        return "type arguments"
+    }
+    for i, d in w.demands {
+        if !d.same_demand(r.demands[i]) {
+            return "demand ${i}"
+        }
+        let x: ?InstanceSite = w.sites.get(u32(i))
+        let y: ?InstanceSite = r.sites.get(u32(i))
+        if (
+            (x == null) != (y == null)
+            || (x != null && y != null && (x.unit != y.unit || x.line != y.line || x.col != y.col))
+        ) {
+            return "demand location ${i}"
+        }
+    }
+    let a: ?ForeignEdges = w.c_edges
+    let b: ?ForeignEdges = r.c_edges
+    if (
+        a != null
+        && b != null
+        && (
+            a.unknown != b.unknown
+            || a.specialize != b.specialize
+            || a.witness != b.witness
+            || a.formatted != b.formatted
+            || a.call_order() != b.call_order()
+            || a.held_order() != b.held_order()
+        )
+    ) {
+        return "C edges"
+    }
+    return ""
+}
+
+fn (d: WitnessDemand).same_demand(other: WitnessDemand) bool {
+    match d {
+        WitnessDemand.Hash => {
+            match other {
+                WitnessDemand.Hash => return true
+                _ => {}
+            }
+        }
+        WitnessDemand.Format => {
+            match other {
+                WitnessDemand.Format => return d.type == other.type
+                _ => {}
+            }
+        }
+        WitnessDemand.Held => {
+            match other {
+                WitnessDemand.Held => return d.type == other.type
+                _ => {}
+            }
+        }
+        WitnessDemand.Borrow => {
+            match other {
+                WitnessDemand.Borrow => {
+                    return d.iface == other.iface && d.impl == other.impl && d.site == other.site
+                }
+                _ => {}
+            }
+        }
+        WitnessDemand.Call => {
+            match other {
+                WitnessDemand.Call => {
+                    let x: WitnessCall = d.call
+                    let y: WitnessCall = other.call
+                    let a: ?DirectSite = d.site
+                    let b: ?DirectSite = other.site
+                    return (
+                        x.slot == y.slot
+                        && x.operands == y.operands
+                        && x.loc == y.loc
+                        && d.value_type == other.value_type
+                        && x.type_args.start == y.type_args.start
+                        && x.type_args.len == y.type_args.len
+                        && (
+                            (a == null && b == null)
+                            || (a != null && b != null && a.key() == b.key())
+                        )
+                    )
+                }
+                _ => {}
+            }
+        }
+    }
+    return false
+}
+
+fn (a: ForeignEdges).call_order() List<u32> {
+    var result = List<u32>.new()
+    for v in a.calls.items() {
+        result->push(v)
+    }
+    return result
+}
+
+fn (a: ForeignEdges).held_order() List<u64> {
+    var result = List<u64>.new()
+    for v in a.held.items() {
+        result->push(v)
+    }
+    return result
+}

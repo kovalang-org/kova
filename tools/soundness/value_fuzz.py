@@ -43,7 +43,8 @@ A run checks and tests each program (`kova test --release --internal-checked-hea
     value_fuzz.py replay SEED [--kova PATH] [--out DIR]
     value_fuzz.py declines [--kova PATH] [-j 2]  run the decline set (below)
 
-Exit status of `run` and `replay`: 1 for a finding; else 3 for a slip; else 2 if a program declined
+Exit status of `run` and `replay`: 1 for a finding, and for a `run` in which the checker gave up on more
+programs than `UNDECIDED_LIMIT` or accepted none; else 3 for a slip; else 2 if a program declined
 with a known reason; else 0. `run` prints one line per finding as found, then a summary: programs,
 passes, declines by reason (count, lowest seed), findings by signature, slips, CPU seconds of every
 child, the seed range, and `value-fuzz: the next run starts at --start N`. A seed replays exactly
@@ -86,6 +87,7 @@ sys.path.insert(0, str(HERE.parent))
 
 from dev_compiler import KOVA  # noqa: E402
 from difftest import Random  # noqa: E402  SplitMix64: the seed-to-source mapping needs no Python RNG
+from driver import UNDECIDED, too_many_undecided  # noqa: E402
 from fuzz import call, classify, HEAP, SAN_KIND  # noqa: E402
 from kova_output import PANIC, blockers, diagnostic_codes  # noqa: E402
 from no_core_dumps import no_core_dumps  # noqa: E402
@@ -93,6 +95,8 @@ from no_core_dumps import no_core_dumps  # noqa: E402
 DECLINES = HERE / "declines"
 STAMP = hashlib.sha256(Path(__file__).read_bytes() + inspect.getsource(Random).encode()).hexdigest()[:12]
 TIMEOUT = 60
+# The share of the programs that the checker may give up on, all of them valid. Measured: 0 of 1,000, seeds 0..999, 2026-12-22.
+UNDECIDED_LIMIT = 0.01
 # How each program is built: the flags given to every `kova test` and `kova run`.
 ROUTES = {"default": ()}
 
@@ -1164,6 +1168,8 @@ def check_and_run(kova, pkg, env, files, spawns, has_main, route, known, facts=N
     rc, out = invoke(["check", "."])
     log = f"$ kova check .\n{out}\n"
     codes = sorted(diagnostic_codes(out))
+    if rc == 1 and set(codes) == {UNDECIDED}:
+        return Outcome("undecided", UNDECIDED, log)  # a valid program the checker can't decide: a gap, no wrong value
     if rc != 0 or codes:
         return Outcome("SLIP", "slip: " + ",".join(codes or ["timeout" if rc is None else f"exit{rc}"]), log)
     flags = list(ROUTES[route])
@@ -1394,19 +1400,23 @@ def summarise(rows, done, t0, c0, known):
     for seed, _, cls, sig in rows:
         n = by.setdefault((cls, sig), [0, seed])
         n[0] += 1
-    count = {c: sum(n for (k, _), (n, _) in by.items() if k == c) for c in ("pass", "declined", "FINDING", "SLIP")}
+    count = {c: sum(n for (k, _), (n, _) in by.items() if k == c) for c in ("pass", "undecided", "declined", "FINDING", "SLIP")}
     lo, hi = (min(done), max(done)) if done else (0, -1)
     print(f"value-fuzz: generator {STAMP}, seeds {lo}..{hi}: {len(done)} programs, {count['pass']} passed, "
           f"{count['declined']} declined (known), {count['FINDING']} findings, {count['SLIP']} slips; "
           f"{cpu_seconds() - c0:.0f} CPU-s, {time.monotonic() - t0:.0f} s wall", flush=True)
-    for cls, what in (("FINDING", "finding"), ("SLIP", "slip"), ("declined", "declined")):
+    for cls, what in (("FINDING", "finding"), ("SLIP", "slip"), ("undecided", "given up"), ("declined", "declined")):
         for (c, sig), (n, seed) in sorted(by.items(), key=lambda kv: (-kv[1][0], kv[1][1])):
             if c == cls:
                 extra = f" (repro: declines/{known[site(sig[9:])]})" if cls == "declined" else ""
                 print(f"value-fuzz: {what} {n} (seed {seed}): {sig}{extra}", flush=True)
+    print(f"value-fuzz: given up as {UNDECIDED}: {count['undecided']} of {len(rows)} valid programs", flush=True)
+    failed = too_many_undecided(count["undecided"], len(rows), count["pass"] + count["declined"] + count["FINDING"], UNDECIDED_LIMIT)
+    if failed:
+        print(f"value-fuzz: FAILED: {failed}", flush=True)
     if done:
         print(f"value-fuzz: the next run starts at --start {hi + 1}", flush=True)
-    return 1 if count["FINDING"] else 3 if count["SLIP"] else 2 if count["declined"] else 0
+    return 1 if count["FINDING"] or failed else 3 if count["SLIP"] else 2 if count["declined"] else 0
 
 
 def cmd_replay(a):
@@ -1425,7 +1435,7 @@ def cmd_replay(a):
             if o.cls == "FINDING" and a.out:
                 mini, mo = minimise(kova, scratch, prog, route, known, o.sig)
                 print(f"saved {save(Path(a.out).resolve(), a.seed, prog, o, mini, mo)}")
-            worst = max(worst, {"pass": 0, "declined": 2, "SLIP": 3, "FINDING": 4}[o.cls])
+            worst = max(worst, {"pass": 0, "undecided": 2, "declined": 2, "SLIP": 3, "FINDING": 4}[o.cls])
     finally:
         scratch.close()
     return {4: 1}.get(worst, worst)

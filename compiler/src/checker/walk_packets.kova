@@ -1,0 +1,535 @@
+//! Values that survive recursive calls. Mutable packets live in journalled
+//! columns; links between packets are ordinals or immutable runs.
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+enum EngineCallee {
+    Function {
+        slot: u32,
+    },
+    Value {
+        expr: checked::ExprId,
+    },
+}
+
+enum EngineMethod {
+    Call {
+        call: checked::Call,
+    },
+    Value {
+        expr: checked::ExprId,
+    },
+}
+
+struct EngineMethodTarget {
+    func: EngineSignature,
+    receiver: ?checked::ExprId,
+    borrowing: ?EngineBorrow = null,
+    bound: checked::Run<?checked::Type>,
+}
+
+struct EngineResolvedMethod {
+    target: ?EngineMethodTarget = null,
+    builtin: ?EngineMethod = null,
+}
+
+struct EngineLiteralCallee {
+    sig: EngineSignature,
+    args: ast::Run<ast::ExprRef>,
+    result: checked::Type,
+}
+
+enum EnginePreparedArgs {
+    Pending {
+        id: checked::Id<EngineArguments>,
+        name: checked::Text,
+    },
+    Done {
+        call: ?checked::Call,
+    },
+}
+
+enum EngineCallUse implements std::Equality {
+    Call,
+    Value,
+}
+
+struct EngineNumericUnmet {
+    message: String,
+    fix: String,
+}
+
+// Type from views.zig: How
+struct EngineHow {
+    type_at: ?u32 = null,
+    type_src: ?SourceRef = null,
+    arrow: bool,
+    match_: bool = false,
+    each: ?checked::Text = null,
+    let_: ?checked::Text = null,
+    callee: checked::Text,
+    param: checked::Text,
+    short: checked::Text,
+    want: checked::Type,
+    change: ?checked::Text = null,
+}
+
+// Type from views.zig: Borrow
+struct EngineBorrowResult {
+    value: checked::ExprId,
+    borrowing: EngineBorrow,
+}
+
+struct EngineBinding {
+    subject: checked::Text,
+    match_at: u32,
+    call: ?u32 = null,
+    maybe: bool = false,
+    stands: bool = false,
+    missing: checked::Run<u32> = checked::Run<u32>{ .. },
+}
+
+struct EngineStanding {
+    local: u32,
+    call: checked::ExprId,
+    value: ?checked::ExprId,
+}
+
+struct EngineLiteral {
+    diag: usize,
+    literal: ast::ExprRef,
+    decl: ?checked::Text = null,
+    start: u32 = 0,
+    words: ?checked::Text = null,
+    typed: ?checked::Text = null,
+}
+
+enum EngineFloatCheckKind implements std::Equality {
+    Binary,
+    Neg,
+    TypedLiteral,
+    Convert,
+}
+
+struct EngineCheck {
+    source: ast::ExprRef,
+    checked: checked::ExprId,
+    kind: EngineFloatCheckKind,
+    at: u32,
+}
+
+struct EngineWidths {
+    params: [2]?checked::Type = [null, null],
+    more: bool = false,
+    bits: u8 = 0,
+}
+
+enum EngineFailure {
+    Range {
+        value: f64,
+    },
+    NonFinite {
+        value: f64,
+    },
+}
+
+enum EngineFloatValue {
+    Int {
+        value: Exact,
+    },
+    Float {
+        value: f64,
+    },
+}
+
+enum EngineFolded {
+    Int {
+        value: Exact,
+    },
+    Float {
+        value: f64,
+    },
+    Bool {
+        value: bool,
+    },
+    StringValue {
+        value: checked::Text,
+    },
+    Span {
+        value: i64,
+    },
+    Deferred {
+        param: checked::Type,
+    },
+    Overflow,
+}
+
+struct EngineFoldBinding {
+    parent: usize,
+    param: checked::Type,
+    member: checked::Type,
+}
+
+struct EngineFold {
+    binding: ?usize,
+    expr: checked::ExprId,
+    value: ?EngineFolded,
+}
+
+struct EngineFoldTypes {
+    body: bool = false,
+    binding: usize = 0,
+    from: checked::Run<checked::Type> = checked::Run<checked::Type>{ .. },
+    to: checked::Run<checked::Type> = checked::Run<checked::Type>{ .. },
+    needed: ?u32 = null,
+}
+
+struct EngineProof {
+    name: checked::Text,
+    dead_arms: checked::Run<u32>,
+    stores: u32 = 0,
+}
+
+struct EngineInit {
+    removing: bool,
+    observable: bool = false,
+    reads: bool = false,
+    views: bool = false,
+    external_read: bool = false,
+    uses: checked::Run<EngineEntry<u32>> = checked::Run<EngineEntry<u32>>{ .. },
+}
+
+struct EngineEnd {
+    at: u32,
+    borrowed: ?[2]u32 = null,
+    arrow: bool = false,
+    loop_span: ?[2]u32 = null,
+    via: ?EngineVia = null,
+    yielded: bool = false,
+}
+
+enum EngineVia {
+    End {
+        at: u32,
+    },
+    Continue {
+        at: u32,
+    },
+}
+
+// flow.zig:Pass
+struct EnginePass {
+    notes: checked::Run<EngineNote>,
+    via: EngineVia,
+}
+
+enum EngineExitWay {
+    Condition {
+        expr: ast::ExprRef,
+    },
+    Break {
+        at: u32,
+    },
+    Zero,
+    Last {
+        at: ?u32,
+    },
+}
+
+struct EngineExit {
+    way: EngineExitWay,
+    null_there: bool = false,
+}
+
+struct EngineArrival {
+    notes: checked::Run<EngineNote>,
+    exit: ?EngineExit = null,
+}
+
+struct EngineBranches {
+    after: EngineAfter,
+    outer: usize,
+    before: checked::Run<?EngineEnd>,
+    chain: checked::Run<?EngineEnd> = checked::Run<?EngineEnd>{ .. },
+    narrowed: checked::Run<EngineTested> = checked::Run<EngineTested>{ .. },
+    pending: checked::Run<EngineTested> = checked::Run<EngineTested>{ .. },
+    paths: checked::Run<EngineArrival> = checked::Run<EngineArrival>{ .. },
+}
+
+struct EngineAppendUse {
+    outer: ?usize,
+    out: EnginePath,
+    argument: ast::ExprRef,
+}
+
+struct EngineBorrowedLiteral {
+    parts: checked::ExprRun,
+    mark: usize,
+}
+
+struct EngineBorrowedPlace {
+    path: EnginePath,
+    written: EnginePath,
+    at: u32,
+    callee: checked::Text,
+    arrow: bool,
+}
+
+struct EngineRecordKey {
+    index: u32,
+    variant: ?u32 = null,
+}
+
+// storage: Borrow Record.fields in declaration order for a struct or selected variant.
+fn (c: Engine).engine_record_fields(r: EngineRecordKey) []Field in c {
+    let row: TypeRow = c.input.types.row(r.index)
+    let arm: ?u32 = r.variant
+    if arm == null {
+        return row.fields
+    }
+    let variants: ?List<Variant> = row.variants
+    if variants == null {
+        panic("variant literal of a non-enum")
+    }
+    return variants[usize(arm)].fields
+}
+
+struct EngineNarrowedCapability {
+    held: checked::Run<EnginePath>,
+    unnamed_world: ?ast::ExprRef = null,
+}
+
+struct EngineLetBorrow {
+    use: ast::ExprRef,
+    literal: ast::ExprRef,
+    diags: checked::Run<usize>,
+    line: checked::Span,
+}
+
+struct EngineOutlives {
+    diagnostic: usize,
+    fix: checked::Text,
+    holder: u32,
+    uses: ?u32 = null,
+}
+
+struct EngineTakenOver {
+    copy_text: checked::Text,
+    copy_edit: checked::Run<diag::Piece>,
+    diagnostic: usize,
+    warning: bool,
+    uses: u32,
+    viewers: checked::Run<[2]u32>,
+}
+
+enum EngineHold implements std::Equality {
+    Read,
+    Write,
+    Own,
+    None,
+}
+
+struct EngineGivenParam {
+    sig: EngineSignature,
+    index: u32,
+}
+
+struct EngineGiven {
+    expr: ast::ExprRef,
+    at: u32,
+    param: ?EngineGivenParam,
+    held: EngineHold,
+    receiver: bool,
+    type: ?checked::Type = null,
+    view: bool = false,
+    copied_at_turn: bool = false,
+    label: ?checked::Text = null,
+}
+
+enum EngineWithinKind implements std::Equality {
+    Place,
+    Static,
+    Temp,
+    Copy,
+}
+
+struct EngineTurnWithin {
+    lies: checked::Run<EnginePath>,
+    type: checked::Type,
+}
+
+struct EngineTaskBorrow {
+    path: EnginePath,
+    at: u32,
+    task: checked::Text,
+    arg: checked::Text,
+    writable: bool,
+    slice: bool = false,
+    item_loop: ?usize = null,
+    through: ?u32 = null,
+    write: bool = false,
+    header: bool = false,
+    narrowed: bool = false,
+    arg_site: ?u32 = null,
+    repeated: bool = false,
+}
+
+enum EngineSpawnPlace {
+    Line,
+    Assign,
+    Method,
+}
+
+struct EngineSpawnAt {
+    e: ast::ExprRef,
+    spawn_: ast::ExprRef,
+    place: EngineSpawnPlace,
+}
+
+struct EngineSpawnGive {
+    args: ast::Run<ast::ExprRef>,
+    words: checked::Run<u32>,
+    into: checked::Text,
+    call: ast::ExprRef,
+}
+
+struct EngineSpawnOut {
+    gi: u32,
+    at: u32,
+    call: checked::Call,
+    given: checked::Run<bool>,
+    caps: checked::Run<bool>,
+    borrows: checked::Run<EngineTaskBorrow>,
+    ret: ?checked::Type,
+    fails: bool,
+    callee: checked::Text,
+    written: ast::Run<ast::ExprRef>,
+}
+
+struct EngineGroup {
+    errors: checked::Run<checked::Type> = checked::Run<checked::Type>{ .. },
+    cap: checked::Text,
+    loops: usize,
+    body: ast::Stmts,
+    enclosing: usize,
+}
+
+struct EngineEachItem {
+    writable: bool,
+    run: bool,
+    list: EnginePath,
+    loop: usize,
+    at: u32,
+    distinct: bool = true,
+}
+
+struct EngineLoopForm {
+    call: ast::ExprRef,
+    item: checked::Text,
+    writable: bool,
+    n: ?checked::ExprId = null,
+    reversed: bool = false,
+    at: u32,
+}
+
+enum EngineOver implements std::Equality {
+    ListValue,
+    Mutex,
+    Iterated,
+    Literal,
+}
+
+struct EngineFrozen {
+    path: EnginePath,
+    list: checked::Text,
+    at: u32,
+    over: EngineOver,
+    held: bool = false,
+    read_only_list: bool = false,
+    exclusive: bool = false,
+    capture: ?u32 = null,
+    index: bool = false,
+    part: ?ast::ExprRef = null,
+    part_type: ?checked::Type = null,
+}
+
+enum EngineFloatBits {
+    Bin {
+        op: ast::BinOp,
+    },
+    BitNot,
+}
+
+struct EngineConstParts {
+    outer_at: u32,
+    valid: bool = true,
+}
+
+// Only construction reads the values. They may be assembled arguments,
+// not a run in the syntax arena. Keep just the derived scratch.
+struct EngineOrder {
+    taken: List<?usize> = List<?usize>.new(),
+    free: List<bool> = List<bool>.new(),
+    uses: List<EngineUses> = List<EngineUses>.new(),
+}
+
+struct EngineClash {
+    first: usize,
+    then: usize,
+    name: checked::Text,
+}
+
+struct EngineUses {
+    names: List<checked::Text> = List<checked::Text>.new(),
+    writes: List<EngineWrite> = List<EngineWrite>.new(),
+}
+
+struct EngineWrite {
+    name: checked::Text,
+    moves: bool,
+}
+
+struct EngineViewUses implements ast::Visitor {
+    src: diag::Source,
+    name: String,
+    root: ?String,
+    owner: bool,
+    given: bool = false,
+    read: u32 = 0,
+    changed: u32 = 4294967295,
+    loop_start: ?u32 = null,
+    call: ?u32 = null,
+}
+
+struct EngineSpawnChange {
+    path: EnginePath,
+    at: u32,
+    how: ?checked::Text = null,
+    shown: ?checked::Text = null,
+    through: ?u32 = null,
+    write: ?u32 = null,
+}
+
+enum EngineGrantKey implements std::Equality {
+    Arithmetic,
+    Divide,
+    Convert,
+    Max,
+    Bits,
+    Integer,
+    Float,
+    Negate,
+}
+
+enum EngineAfterKind implements std::Equality {
+    If,
+    Match,
+    Loop,
+}
+
+struct EngineAfter {
+    at: u32,
+    kind: EngineAfterKind,
+}

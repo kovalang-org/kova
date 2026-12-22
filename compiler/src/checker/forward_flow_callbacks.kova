@@ -1,0 +1,182 @@
+//! A callback holds the whole owner, even if the name it captures is
+//! only a view into one field. Keep the name for the reader's repair.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (s: mut Forward)->callback_conflict(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    f: Callee,
+    args: []ast::ExprRef,
+    j: usize,
+) bool {
+    if (
+        s.child
+        || s.spawn_depth != null
+        || s.loans.len() == 0
+        || j != 1
+        || f.types.params.len() != 2
+    ) {
+        return false
+    }
+    let held: ForwardLoan = s.loans[s.loans.len() - 1]
+    let slot: usize = usize(held.capture)
+    if held.depth != s.depth || slot == 0 || slot > s.locals.len() {
+        return false
+    }
+    let id: checked::LocalId = checked::LocalId.of(s.local_base + s.locals[slot - 1].index)
+    let name: String = s.source_name(id)
+    var origin: u32 = s.origin(u32(slot) * 2)
+    let place: u32 = s.lies_in(origin)
+    if place != 0 {
+        origin = place
+    }
+    var root: usize = s.root(origin)
+    var holder: u32 = s.lies_in(origin)
+    for holder != 0 {
+        root = s.root(holder)
+        holder = s.lies_in(holder)
+    }
+    let sig: SignatureRow!RowError = b.sig_at(f.slot)
+    if sig.error != null {
+        return false
+    }
+    let cb: usize = usize(held.write)
+    if cb < usize(f.on_value) || args.len() + usize(f.on_value) != 2 {
+        return false
+    }
+    match a.expr(args[cb - usize(f.on_value)]).kind {
+        ast::ExprKind.Anon => {}
+        _ => return false
+    }
+    let label: String = flow_label(f.types.params[cb].name, cb - usize(f.on_value))
+    let reader = "the anonymous function ${label}"
+    if held.write {
+        let at: u32
+        let borrow: String
+        if f.on_value {
+            let k: ast::ExprKind = a.expr(call).kind
+            match k {
+                ast::ExprKind.MethodCall => {
+                    if !k.arrow || s.path_of(src, a, k.object) != held.path {
+                        return false
+                    }
+                    at = a.expr(call).start
+                    borrow = "`${source_of(src,a,k.object)}` with `->`"
+                }
+                _ => return false
+            }
+        } else {
+            let first: ast::Expr = a.expr(args[0])
+            match first.kind {
+                ast::ExprKind.BorrowMut => {
+                    if s.path_of(src, a, first.kind.value) != held.path {
+                        return false
+                    }
+                    at = first.start
+                    borrow = "`${source_of(src,a,first.kind.value)}` with `mut` ${flow_label(f.types.params[0].name,0)}"
+                }
+                _ => return false
+            }
+        }
+        let what: String
+        if slot == root {
+            what = "`${name}`"
+        } else if place != 0 {
+            let text: ?String = s.place_text(place)
+            if text == null {
+                return false
+            }
+            what = "`${name}`, a view of `${text}`"
+        } else {
+            let init: ?ast::ExprRef = s.binding_value(a, slot)
+            if init == null {
+                return false
+            }
+            let base: ast::ExprRef
+            let k: ast::ExprKind = a.expr(init).kind
+            match k {
+                ast::ExprKind.MethodCall => base = k.object
+                ast::ExprKind.Field, ast::ExprKind.Name => base = init
+                _ => return false
+            }
+            if s.path_of(src, a, base) != origin {
+                return false
+            }
+            what = "`${name}`, a view of `${source_of(src,a,base)}`"
+        }
+        let why: String
+        if s.overlap(held.path, origin) {
+            why = "the call would change it while the function reads it"
+        } else {
+            let owner: checked::LocalId = checked::LocalId.of(
+                s.local_base + s.locals[root - 1].index,
+            )
+            let x: String = s.source_name(owner)
+            why = "an anonymous function holds the whole of what a name it reads lies in, `${x}`, for the call, and the call changes a part of it"
+        }
+        let message = "`${sig.name}` borrows ${borrow}, and ${reader} reads ${what}: ${why}"
+        let fix = "bind what the anonymous function needs of `${name}` with `let` before the call, and read that in it"
+        s.reports->add(src, at, "same-value", own message, own fix)
+        return true
+    }
+    if root != slot || f.on_value {
+        return false
+    }
+    let last: ast::Expr = a.expr(args[1])
+    let held_place = FlowPlace{ path: held.path, text: name.clone(), .. }
+    let taken: ?FlowTaken = s.later_mark(b, src, a, args[1], held_place)
+    let delayed = "${reader}, which the call runs once every argument is evaluated, reads `${name}`"
+    if taken != null && taken.name != null {
+        let mark: FlowMark = taken.mark
+        let by: String = taken.name
+        let at: u32 = a.expr(mark.place).start
+        if source_of(src, a, mark.place) != name {
+            return false
+        }
+        if mark.owned {
+            let fix: ?String = s.later_keep(b, src, a, mark, by)
+            if fix == null {
+                return false
+            }
+            let message = "`${name}` is moved into ${by} by a later argument, and ${delayed}"
+            s.reports->add(src, at, "moved", own message, own fix)
+            return true
+        }
+        let how: String
+        if mark.arrow {
+            how = "->"
+        } else {
+            how = "mut"
+        }
+        let message = "`${name}` is borrowed with `${how}` by ${by} in a later argument, and ${delayed}: it holds it borrowed for the call"
+        let fix = "make the change on a line before the call: bind what ${by} gives with `let`, and pass that"
+        s.reports->add(src, at, "same-value", own message, own fix)
+        return true
+    }
+    var seen = Set<u32>.new()
+    if b.types.cloned_of(s.locals[slot - 1].type, mut seen) != Has.Yes {
+        return false
+    }
+    match last.kind {
+        ast::ExprKind.Give => {
+            if s.path_of(src, a, last.kind.value) != held.path || !f.types.params[1].owned {
+                return false
+            }
+            let take: String = flow_label(f.types.params[1].name, 1)
+            let message = "`${sig.name}` takes `${name}` with `own` ${take}, and ${reader} reads `${name}`: the call would read a value it had given away"
+            s.reports->add(
+                src,
+                last.start,
+                "same-value",
+                own message,
+                "pass a copy: `${name}.clone()`",
+            )
+        }
+        _ => return false
+    }
+    return true
+}

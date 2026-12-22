@@ -1,0 +1,573 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "warning publication preserves insertion order and structured edits" {
+    let src: diag::Source = diag::Source.init("body.kova", "a\nb\n")
+    var b: BodyInput = BodyInput.new(TypeStore.new(null))
+    b.span = checked::Span{ start: 0, end: 4 }
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let cut = diag::Piece{ start: 2, end: 4, text: "", .. }
+    s.warnings->add_edit(
+        src,
+        2,
+        "unused-local",
+        "second line",
+        "remove",
+        List<diag::Piece>.from([own cut]),
+    )
+    s.warnings.items[0].verify_edit = diag::VerifyEdit.Compile
+    s.warnings->add(src, 0, "unused-local", "first line", null)
+    var prior = diag::DiagnosticList{ .. }
+    prior->add(src, 0, "format", "reformatted", null)
+    s->finish_reports(b, src, prior.items)
+    testing::expect(s.refusal == 0 && s.warning_only && s.warnings.items.len() == 0)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(rows.len() == 2 && rows[0].line == 2 && rows[1].line == 1)
+    testing::expect(rows[0].warning && rows[1].warning)
+    testing::expect(diag::apply_edit(src.text, rows[0].edit) == "a\n")
+}
+
+test "prior errors suppress warnings and body errors take precedence" {
+    let src: diag::Source = diag::Source.init("body.kova", "x")
+    var b: BodyInput = BodyInput.new(TypeStore.new(null))
+    b.span = checked::Span{ start: 0, end: 1 }
+    var prior = diag::DiagnosticList{ .. }
+    prior->add(src, 0, "naming", "bad parameter", null)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.warnings->add(src, 0, "unused-local", "unused", null)
+    s->finish_reports(b, src, prior.items)
+    testing::expect(s.reason == 0 && s.refusal == 0 && s.reports.items.len() == 0)
+    testing::expect(
+        s.warnings.items.len() == 1
+        && s.warnings.items[0].warning
+        && !b.allows_warnings(src, prior.items),
+    )
+    s.reports->add(src, 0, "missing-return", "missing", null)
+    s->finish_reports(b, src, prior.items)
+    testing::expect(s.refusal != 0 && s.reports.items.len() == 1 && !s.reports.items[0].warning)
+}
+
+test "a nested warning follows earlier declarations, not scope exits" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.params->push(checked::BOOL)
+    c.input.params->push(checked::BOOL)
+    c.src = diag::Source.init(
+        "body.kova",
+        "fn f(x: bool, y: bool) {\n    let a = true\n    if x {\n        let b: bool = !x\n    }\n    let c = false\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(s.warning_only && rows.len() == 4)
+    testing::expect(rows[0].name == "unused-parameter" && rows[0].warning)
+    testing::expect(rows[1].line == 2 && rows[2].line == 4 && rows[3].line == 6)
+    testing::expect(rows[2].edit.len() == 1 && rows[2].warning)
+}
+
+// `attempt`, and after a body it can't decide the reports the walk held, which
+// the checker drops: a test of one rule needs no complete program.
+fn (s: mut Forward)->attempt_held(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    d: ast::Decl,
+    block: ast::Block,
+    recovered: bool,
+    prior: []diag::Diagnostic,
+) {
+    s->attempt(mut b, src, a, d, block, recovered, prior)
+    if s.reports.items.len() == 1 && s.reports.items[0].name == "cannot-check" {
+        s.refused = null
+        s->decide(mut b, src, a, d, block, recovered)
+    }
+}
+
+fn (s: mut Forward)->diagnostic_job(c: mut Engine) {
+    testing::expect(c.diags.items.len() == 0)
+    let d: ast::Decl = c.file.decls[0]
+    match d {
+        ast::Decl.Func => {
+            let block = ast::Block{
+                stmts: d.value.body,
+                start: d.value.start,
+                end: d.value.end,
+                ..
+            }
+            s->attempt_held(mut c.input, c.src, c.file.arena, d, block, false, c.diags.items)
+        }
+        _ => panic("expected a function")
+    }
+}
+
+test "a nested falling arm keeps its own witness and a new job starts clean" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.params->push(checked::BOOL)
+    c.input.result = checked::BOOL
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    c.src = diag::Source.init(
+        "body.kova",
+        "fn f(x: bool) bool {\n    if x {\n        return x\n    } else {\n        if !x { return false }\n    }\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    s->diagnostic_job(mut c)
+    testing::expect(s.refusal == 1901 && s.reports.items.len() == 1 && s.reports.items[0].line == 5)
+    c.input.result = null
+    c.src = diag::Source.init("body.kova", "fn f(x: bool) {\n    let a = x\n    let a = false\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    s->diagnostic_job(mut c)
+    testing::expect(s.refusal == 2000 && s.reports.items.len() == 1)
+    testing::expect(s.reports.items[0].message == "`a` is already declared on line 2")
+}
+
+test "invalid declarations still resolve in later initializers and returns" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.params->push(checked::BOOL)
+    c.input.result = checked::BOOL
+    c.src = diag::Source.init(
+        "body.kova",
+        "fn f(Value: bool) bool {\n    let firstValue = Value\n    var io_copy = firstValue\n    return io_copy\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(s.refusal == 2000 && rows.len() == 3)
+    testing::expect(rows[0].name == "naming" && rows[0].line == 1)
+    testing::expect(rows[1].name == "naming" && rows[1].line == 2)
+    testing::expect(rows[2].name == "reserved-name" && rows[2].line == 3)
+}
+
+test "a compound update is a write, not a reader of the resulting value" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.src = diag::Source.init("body.kova", "fn f() {\n    var n: u32 = 0\n    n += 2\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(s.warning_only && rows.len() == 1)
+    testing::expect(rows[0].name == "unused-local" && rows[0].edit.len() == 0)
+    testing::expect(rows[0].fix == "remove it, and the assignments to it")
+}
+
+test "an unreachable suffix is checked but only its first line warns" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.result = checked::BOOL
+    c.src = diag::Source.init(
+        "body.kova",
+        "fn f() bool {\n    return true\n    let x = true\n    return false\n    return true\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(s.warning_only && rows.len() == 1 && !s.dead)
+    testing::expect(s.pending == 0)
+    testing::expect(rows[0].name == "unreachable" && rows[0].line == 3)
+    testing::expect(rows[0].fix == "remove it, or move it before the `return` on line 2")
+}
+
+test "a discarded binding reports in place without binding the underscore" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.src = diag::Source.init("body.kova", "fn f() {\n    let _ = true\n    var _ = false\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(s.refusal == 2000 && rows.len() == 2 && s.slot("_") == 0)
+    testing::expect(rows[0].line == 2 && rows[1].line == 3 && rows[1].name == "discard")
+    testing::expect(rows[0].fix == "remove the line: the value is not kept")
+    testing::expect(
+        diag::apply_edit(c.src.text, rows[0].edit) == "fn f() {\n    var _ = false\n}\n",
+    )
+}
+
+test "a discard without a tailored repair leaves the earlier report alone" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.src = diag::Source.init("body.kova", "fn f() {\n    let _ = true\n    let _ = try false\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    testing::expect(s.refusal != 0 && s.accepted == null && s.refused != null)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(rows.len() == 2 && rows[0].line == 2 && rows[0].edit.len() == 1)
+    testing::expect(rows[1].name == "discard" && rows[1].line == 3 && rows[1].edit.len() == 0)
+    testing::expect(
+        diag::apply_edit(c.src.text, rows[0].edit) == "fn f() {\n    let _ = try false\n}\n",
+    )
+}
+
+test "context-free discards and bare expressions preserve error order" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.src = diag::Source.init("body.kova", "fn f() {\n    let _ = 5\n    true\n    let _: u32\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(s.refusal == 2000 && rows.len() == 3)
+    testing::expect(rows[0].name == "discard" && rows[1].name == "unused-value")
+    testing::expect(rows[2].name == "discard" && rows[2].fix == "remove the line")
+}
+
+test "a literal use edits its original report and conflicting uses undo the edit" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.result = checked::TYPE_U8
+    c.src = diag::Source.init(
+        "body.kova",
+        "fn f() u8 {\n    let x = 5\n    let z = 300\n    let y = 2\n    let a: u32 = x\n    let b: u8 = z\n    let c: u8 = x\n    return y\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(s.refusal == 2000 && rows.len() == 3 && s.accepted == null)
+    testing::expect(
+        rows[0].edit.len() == 0 && rows[0].fix == "write the type, as in `let x: u32 = 5`",
+    )
+    testing::expect(
+        rows[1].edit.len() == 0 && rows[1].fix == "write the type, as in `let z: u32 = 300`",
+    )
+    testing::expect(rows[2].edit.len() == 1 && rows[2].edit[0].text == "let y: u8 = 2")
+}
+
+test "a rejected inner declaration shadows only until its block ends" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.result = checked::BOOL
+    c.src = diag::Source.init(
+        "body.kova",
+        "fn f() bool {\n    let x = true\n    if x {\n        let x: u32 = 2\n        let Bad: u32 = x\n    }\n    return x\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(s.refusal == 2000 && rows.len() == 2 && s.slot("x") == 0)
+    testing::expect(rows[0].message == "`x` is already declared on line 2")
+    testing::expect(rows[1].name == "naming" && rows[1].line == 5)
+}
+
+test "a use in parentheses still says which type the literal needs" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.result = checked::TYPE_U8
+    c.src = diag::Source.init("body.kova", "fn f() u8 {\n    let x = 5\n    return (x)\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    testing::expect(s.refusal == 2000 && s.accepted == null)
+    testing::expect(s.reports.items.len() == 1 && s.reports.items[0].edit.len() == 1)
+}
+
+test "shadowing names the active declaration in a nested block" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.params->push(checked::BOOL)
+    c.src = diag::Source.init(
+        "body.kova",
+        "fn f(x: bool) {\n    if x {\n        let a = x\n        if a {\n            let a = true\n        }\n    }\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    testing::expect(s.refusal == 2000 && s.reports.items.len() == 1)
+    testing::expect(s.reports.items[0].message == "`a` is already declared on line 3")
+}
+
+test "assignments in both arms count even when their states are joined" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.params->push(checked::BOOL)
+    c.src = diag::Source.init(
+        "body.kova",
+        "fn f(p: bool) {\n    let size: u8\n    if p { size = 1 } else { size = 2 }\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(s.warning_only && rows.len() == 1)
+    testing::expect(rows[0].message == "`size` is assigned, but its value is never read")
+    testing::expect(rows[0].fix == "remove it, and the assignments to it")
+}
+
+test "a string initializer still shows its type after changing var to let" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.result = checked::STRING
+    c.src = diag::Source.init("body.kova", "fn f() String {\n    var x = \"ok\"\n    return x\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(s.warning_only && rows.len() == 1)
+    testing::expect(rows[0].fix == "declare it with `let`: `let x = \"ok\"`")
+}
+
+test "an unchanged variable of an inferred type is told which type to write" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.params->push(checked::USIZE)
+    c.input.result = checked::USIZE
+    c.src = diag::Source.init(
+        "body.kova",
+        "fn f(n: usize) usize {\n    var a = n + 1\n    var d = n\n    d += 1\n    return a + d\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(s.warning_only && rows.len() == 1 && rows[0].name == "unchanged-var")
+    testing::expect(rows[0].fix == "declare it with `let`: `let a: usize = n + 1`")
+}
+
+test "unused values inherit match wording only inside an arm" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.params->push(checked::TYPE_U8)
+    c.input.params->push(checked::BOOL)
+    c.src = diag::Source.init(
+        "body.kova",
+        "fn f(n: u8, ready: bool) {\n    match n {\n        1 => {\n            if ready {\n                n\n            }\n        }\n        _ => n\n    }\n    if ready {\n        n\n    }\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(s.refusal == 2000 && rows.len() == 3)
+    testing::expect(rows[0].fix == unused_value_fix(true) && rows[1].fix == rows[0].fix)
+    testing::expect(rows[2].fix == unused_value_fix(false))
+}
+
+test "a borrowed interface has no writable copy alternative" {
+    var b: BodyInput = BodyInput.new(TypeStore.new(null))
+    let writer: checked::Type = b.types->append(
+        TypeRow{ name: "Writer", src: SourceRef.File{ index: 0 }, iface: ObjectRef{ id: 1 }, .. },
+    )
+    testing::expect(!b.suggest_parameter_copy(writer))
+}
+
+test "only the standard generator suppresses the copy alternative" {
+    var b: BodyInput = BodyInput.new(TypeStore.new(null))
+    let generator: checked::Type = b.types->append(
+        TypeRow{ name: "random::PredictableGenerator", src: SourceRef.Std{ index: 0 }, .. },
+    )
+    let other: checked::Type = b.types->append(
+        TypeRow{ name: "random::PredictableGenerator", src: SourceRef.File{ index: 0 }, .. },
+    )
+    testing::expect(!b.suggest_parameter_copy(generator))
+    testing::expect(b.suggest_parameter_copy(other))
+}
+
+test "nested foreign calls are reported after the argument checks in entry order" {
+    let src: diag::Source = diag::Source.init("body.kova", "c::f(c::g())")
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.operator_calls->push(0)
+    s.operator_calls->push(5)
+    s.reports->add(src, 5, "argument-count", "argument", null)
+    s->foreign_operator_reports(src)
+    testing::expect(s.reports.items.len() == 3)
+    testing::expect(s.reports.items[0].name == "argument-count")
+    testing::expect(s.reports.items[1].name == "operator-foreign-call")
+    testing::expect(s.reports.items[1].col == 1 && s.reports.items[2].col == 6)
+    s->refuse(2000)
+    s->foreign_operator_reports(src)
+    testing::expect(s.reason != 0 && s.refusal == 0 && s.reports.items.len() == 3)
+}
+
+test "a borrowed item of a returned view is not a write to the backing parameter" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("change(mut s.bytes()[1])", io)
+    c.input.export_facts = false
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    let slice: checked::Type = c->call_bytes()
+    let id: ?u32 = slice.named_index()
+    if id == null {
+        panic("expected a slice")
+    }
+    let ptr: checked::Type = c.input.types->pointer(checked::TYPE_U8)
+    var row: TypeRow = c.input.types.row(id).clone()
+    row.fields->push(Field{ name: "items", start: 0, type: ptr, .. })
+    row.fields->push(Field{ name: "count", start: 0, type: checked::USIZE, .. })
+    c.input.types->edit(id, own row)
+    var change: Callee = call_reader(checked::TYPE_U8)
+    change.types.params[0].writable = true
+    change.types.ret = checked::BOOL
+    c.input.callees->put("change", own change)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s->index(c.input.types)
+    s->bind(c.input, "s", 0, checked::STRING, false, false, true, 0)
+    s.parameters = 1
+    s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+    testing::expect(s.reports.items.len() == 1)
+    testing::expect(s.reports.items[0].name == "borrow-value")
+}
+
+test "poisoned comparisons refine a literal without manufacturing a call result" (io: std::Io) {
+    for i, text in [
+        "check(byte(x) > 0 && long(x) > 0)",
+        "check(byte(x) > 0 && byte(x) > 0)",
+        "check(byte(x) > 0 && long(x) > 0)\n    false",
+        "check(byte(x) > 0 && unknown)",
+        "check(byte(x) > 0 && long(x) > 0)",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.name = "f"
+        c.input.export_facts = i == 4
+        c.input.demand = BodyDemand.Tree
+        c.src = diag::Source.init("body.kova", "fn f() {\n    let x = 5\n    ${text}\n}\n")
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        var byte: Callee = call_reader(checked::TYPE_U8)
+        byte.types.ret = checked::TYPE_U8
+        var long: Callee = call_reader(checked::TYPE_I64)
+        long.slot = 2
+        long.types.ret = checked::TYPE_I64
+        var check: Callee = call_reader(checked::BOOL)
+        check.slot = 3
+        c.input.callees->put("byte", own byte)
+        c.input.callees->put("long", own long)
+        c.input.callees->put("check", own check)
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s->diagnostic_job(mut c)
+        testing::expect(s.refusal == [_]usize([2000, 2000, 2000, 14, 2000])[i])
+        testing::expect(s.reports.items.len() == [_]usize([1, 1, 2, 1, 1])[i])
+        testing::expect(s.reports.items[0].edit.len() == [_]usize([0, 1, 0, 1, 0])[i])
+    }
+}
+
+test "sibling formals may revoke the first literal edit" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.result = checked::TYPE_U8
+    c.src = diag::Source.init("body.kova", "fn f() u8 {\n    let x = 5\n    return both(x, x)\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var both: Callee = call_reader(checked::TYPE_U8)
+    both.types.params->push(call_param(checked::TYPE_I64, false))
+    both.types.ret = checked::TYPE_U8
+    c.input.callees->put("both", own both)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    testing::expect(s.refusal == 2000 && s.reports.items.len() == 1)
+    testing::expect(s.reports.items[0].edit.len() == 0)
+}
+
+test "a misnamed capability keeps its type and later reports stay in order" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    let pool: checked::Type = c.input.types->append(
+        TypeRow{ name: "std::Cpu", src: SourceRef.Std{ index: 0 }, .. },
+    )
+    c.input.params->push(pool)
+    c.src = diag::Source.init("body.kova", "fn f(pool: std::Cpu) {\n    let Bad = true\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    testing::expect(s.refusal == 2000 && s.reports.items.len() == 2)
+    testing::expect(s.reports.items[0].name == "capability-name")
+    testing::expect(s.reports.items[0].fix == "rename it `cpu`")
+    testing::expect(s.reports.items[1].name == "naming")
+}
+
+test "an assignment subscript reads the variable it passes with mut" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("xs[next(mut n)]", io)
+    c.input.export_facts = false
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    let array: checked::Type = c.input.types->array(4, checked::TYPE_U8)
+    var next: Callee = call_reader(checked::USIZE)
+    next.types.params[0].writable = true
+    next.types.ret = checked::USIZE
+    c.input.callees->put("next", own next)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s->index(c.input.types)
+    s->bind(c.input, "xs", 0, array, true, true, true, 0)
+    s->bind(c.input, "n", 0, checked::USIZE, true, true, true, 0)
+    s.assigning = true
+    s.write_expr = e.index
+    s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
+    testing::expect(s.reason == 0 && s.assigning)
+    testing::expect(!s.locals[0].read && s.locals[1].read && s.locals[1].changed)
+}
+
+test "a shadowing callback parameter does not capture or consume the outer name" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.export_facts = false
+    c.input.fact_key.test_ = true
+    c.input.types = boxed()
+    let e: ast::ExprRef = try c->parse_name_call("apply(fn(x: bool) bool { return x })", io)
+    let t: checked::Type = c.input.types->function(
+        FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true },
+        [checked::BOOL, checked::BOOL],
+    )
+    var apply: Callee = call_reader(t)
+    apply.types.ret = checked::BOOL
+    c.input.callees->put("apply", own apply)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s->bind(c.input, "x", 0, checked::BOOL, false, false, true, 0)
+    s->add_local(checked::Local{ name: s.out->intern("x"), type: checked::BOOL, .. })
+    s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+    testing::expect(s.reason == 0 && s.reports.items.len() == 1)
+    testing::expect(s.reports.items[0].name == "shadowing")
+    testing::expect(
+        s.reports.items[0].fix
+        == "choose another name: a name means one thing throughout a function",
+    )
+    testing::expect(!s.locals[0].read && s.anons[0].captures.count == 0 && s.slot("x") == 1)
+}

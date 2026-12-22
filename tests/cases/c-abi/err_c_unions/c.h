@@ -52,3 +52,38 @@ struct __attribute__((packed)) samples {
     uint32_t vals[3];
 };
 void samples_fill(uint32_t *v);
+
+// An array of structs over another struct: an item's field shares a byte with one of `q`'s.
+struct pair {
+    uint8_t a, b;
+};
+struct quad {
+    uint8_t w, x, y, z;
+};
+union over {
+    struct pair ps[2];
+    struct quad q;
+};
+
+// Members that go by several names: macros, a macro of a macro, and members with no name.
+struct named {
+    int32_t arr[2];
+    union {
+        int64_t whole;
+        int32_t half[2];
+    };
+    struct {
+        union {
+            struct {
+                int32_t left[2];
+                int32_t right[2];
+            };
+            int64_t wide;
+        };
+    };
+};
+#define m_arr arr
+#define mm_arr m_arr
+#define m_half half
+#define mm_half m_half
+#define m_wide wide

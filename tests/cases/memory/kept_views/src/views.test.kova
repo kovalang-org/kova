@@ -1,0 +1,653 @@
+import std::testing
+import std::mem
+
+struct Rec {
+    name: String,
+    size: u32,
+}
+
+struct Deep {
+    rec: Rec,
+    names: List<String>,
+}
+
+struct Label {
+    text: String,
+}
+
+fn (deep: Deep).part_of() Rec in deep {
+    return deep.rec
+}
+
+fn apply(f: fn(u32) u32) u32 {
+    return f(1)
+}
+
+fn sample() Deep {
+    return Deep{
+        rec: Rec{ name: "a longer name than a short string holds", size: 1 },
+        names: List<String>.from(["first of the names in the list", "second of the names"]),
+    }
+}
+
+test "a record of views is made from a loop's item, a call's field and a captured view" {
+    let d: Deep = sample()
+    var seen: usize = 0
+    for name in d.names {
+        let box = Label{ text: name }
+        seen += box.text.len()
+    }
+    testing::expect(seen == d.names[0].len() + d.names[1].len())
+    let box = Label{ text: d.part_of().name }
+    testing::expect(box.text == d.rec.name)
+    let view: String = d.rec.name
+    let size: u32 = apply(fn(n: u32) u32 {
+        let inner = Label{ text: view }
+        return n + u32(inner.text.len())
+    })
+    testing::expect(usize(size) == d.rec.name.len() + 1)
+}
+
+test "an item is cloned, or replaced where it lies" {
+    var d: Deep = sample()
+    let copy: String = d.names[0].clone()
+    let taken: String = mem::replace(mut d.names[0], "new")
+    testing::expect(copy == taken && d.names[0] == "new")
+    for name in mut d.names {
+        let old: String = mem::replace(mut name, "x")
+        testing::expect(old != "x")
+    }
+    testing::expect(d.names[1] == "x")
+}
+
+fn front(xs: []String) String in xs {
+    return xs[0]
+}
+
+fn whole(text: ?String) ?String in text {
+    return text
+}
+
+test "a view of a constant, or of a value with a name, stays" {
+    let text: String = " a longer text than a short string holds ".clone()
+    let one: String = " b ".trim()[0..].trim()
+    let two: ?String = whole("two")
+    let names: [_]String = [text.clone(), "b".clone()]
+    let three: String = front(names)
+    let label = Label{ text: text.trim() }
+    let late: ?String
+    if one == "b" {
+        let inner: String = text.trim()
+        late = whole(inner)
+    } else {
+        late = null
+    }
+    testing::expect(one == "b" && two == "two" && three == text)
+    testing::expect(label.text == text.trim() && late == text.trim())
+}
+
+struct Pair {
+    key: String,
+    value: String,
+}
+
+struct Shelf {
+    pair: Pair,
+    size: u32,
+}
+
+fn (p: own Pair).size() usize {
+    let key: String = own p.key
+    return key.len() + p.value.len()
+}
+
+fn shelf_of(text: String) Shelf {
+    return Shelf{ pair: Pair{ key: text.clone(), value: "${text}!" }, size: 1 }
+}
+
+fn key_of(n: u32, pair: Pair) String in pair {
+    if n == 9 {
+        return pair.value
+    }
+    return pair.key
+}
+
+fn stays(text: String) String in text {
+    if text == "" {
+        return " none ".trim()[1..].trim()
+    }
+    return text
+}
+
+test "a record of views may hold constants, and a lent one ends with the call" {
+    let text: String = " a longer text than a short string holds ".clone()
+    let fixed = Pair{ key: " a ".trim(), value: "b".trim().trim() }
+    let mixed = Pair{ key: fixed.value, value: text.trim() }
+    let lent: String = key_of(1, Pair{ key: text, value: "" })
+    let kept: Pair
+    if text == "" {
+        kept = Pair{ key: " a ".trim(), value: "" }
+    } else {
+        kept = Pair{ key: text.trim(), value: "" }
+    }
+    testing::expect(fixed.key == "a" && mixed.key == "b" && mixed.value == text.trim())
+    testing::expect(lent == text && kept.key == text.trim() && stays("") == "one")
+}
+
+test "a field of a new value is given away with it" {
+    let text = "a longer text than a short string holds"
+    testing::expect(shelf_of(text).pair.size() == 2 * text.len() + 1)
+}
+
+const WORDS: [2]String = ["a word", " another "]
+
+test "a default may be any view of a constant" {
+    let text: String = "a longer text than a short string holds".clone()
+    let one: String = whole(text) ?? " none ".trim()
+    let two: String = whole(null) ?? WORDS[1].trim()
+    let three: String = whole(WORDS[0].trim()) ?? WORDS[1]
+    testing::expect(one == text && two == "another" && three == "a word")
+}
+
+test "a let may view several places, which stay as they are while it is read" {
+    var one: String = " one of the longer texts ".clone()
+    var two: String = " two of the longer texts ".clone()
+    var seen: usize = 0
+    for _ in 0..<2 {
+        let pair = Pair{ key: one.trim(), value: two.trim() }
+        let either: String = whole(one) ?? two
+        let inner: String = pair.value
+        seen += pair.key.len() + inner.len() + either.len()
+        one->append("x")
+        two = "a new and longer second text".clone()
+    }
+    testing::expect(seen > 100 && one != two)
+}
+
+fn put(to: mut String, from: own String) {
+    var all: String = own from
+    all->append(to)
+    to.* = own all
+}
+
+fn same_place(text: String) String in text {
+    return whole(text) ?? text
+}
+
+test "a slice is bound with a let, and a copy goes back into its own list" {
+    var names = List<String>.from(["one longer than a short string holds", "b"])
+    names->push(names[0].clone())
+    put(mut names[1], names[1].clone())
+    let part: []String = names[1..]
+    var owned: List<String> = part.clone()
+    owned->push("c")
+    testing::expect(part.len() == 2 && owned.len() == 3 && names[1] == "bb")
+    testing::expect(same_place(names[0]) == names[2])
+    let all: List<String> = names.clone()
+    let rows: []String = all
+    let more: []String
+    if part.len() == 2 {
+        more = all
+    } else {
+        more = part
+    }
+    testing::expect(rows.len() == more.len())
+}
+
+fn side_of(n: u32, p: Pair) String in p {
+    if n == 2 {
+        return p.value
+    }
+    return p.key
+}
+
+test "a call may be lent a record of views of several places" {
+    let one: String = "one longer than a short string holds".clone()
+    var two: String = " two ".clone()
+    let first: String = side_of(1, Pair{ key: one, value: two })
+    let second: String = side_of(2, Pair{ key: one[1..], value: two.trim() })
+    testing::expect(first == one && second == "two")
+    two = "changed once both are read"
+    testing::expect(two.len() == 26)
+}
+
+fn made(text: String) Pair {
+    return Pair{ key: " ${text}, longer than a short string holds ".clone(), value: "v ${text}" }
+}
+
+struct Pairs {
+    one: Pair,
+    name: String,
+}
+
+test "a field of a new value goes into a literal as an owner, also beside a text" {
+    let first = Pair{ key: made("a").key, value: "b" }
+    let second = Pair{ key: "b", value: made("c").value }
+    var third = Pairs{ one: Pair{ key: made("d").key, value: made("e").value }, name: "x" }
+    third.one.key->append("!")
+    let fourth: Pair
+    if first.key.len() > 3 {
+        fourth = Pair{ key: made("f").value, value: "b" }
+    } else {
+        fourth = Pair{ key: "short", value: "b" }
+    }
+    testing::expect(first.key.trim() == "a, longer than a short string holds" && first.value == "b")
+    testing::expect(second.value == "v c" && third.one.key.ends_with("holds !"))
+    testing::expect(third.one.value == "v e" && fourth.key == "v f")
+}
+
+test "a view taken through a writable name lies in the place it names" {
+    for long in [true, false] {
+        var all = Pairs{ one: made("g"), name: "all".clone() }
+        let part: String
+        let deeper: String
+        if long {
+            let name: mut Pairs = mut all
+            name.one.value->append("!")
+            part = name.one.key.trim()
+            deeper = "none"
+        } else {
+            let name: mut Pairs = mut all
+            let inner: mut Pair = mut name.one
+            inner.value->append(" and more than a short string")
+            deeper = inner.value
+            part = "k"
+        }
+        all.name->append(".")
+        if long {
+            testing::expect(part.starts_with("g, longer") && deeper == "none")
+            testing::expect(all.one.value == "v g!")
+        } else {
+            testing::expect(deeper == "v g and more than a short string" && part == "k")
+        }
+    }
+}
+
+test "a view of a text or of an outer place leaves the block of its name" {
+    let outer: String = "outer and longer than a short string holds".clone()
+    let one: String
+    let two: String
+    if outer.len() > 3 {
+        let text: String = " x y ".trim()
+        one = text
+        let pair = Pair{ key: outer.trim(), value: outer.trim() }
+        two = pair.value
+    } else {
+        one = "a"
+        two = "b"
+    }
+    testing::expect(one == "x y" && two == outer)
+}
+
+struct Bag {
+    items: List<String>,
+}
+
+struct Two {
+    one: Bag,
+    two: Bag,
+}
+
+// A program's own `len` may give a view: it is no number.
+fn (b: Bag).len() List<String> in b {
+    return b.items
+}
+
+fn (b: Bag).reversed() List<String> in b {
+    return b.items
+}
+
+fn other_list(a: List<String>, b: List<String>) List<String> in b {
+    if a.len() > 9 {
+        panic("many")
+    }
+    return b
+}
+
+fn most(a: List<String>, n: usize) List<String> in a {
+    if n > 90 {
+        panic("many")
+    }
+    return a
+}
+
+fn two_bags() Two {
+    return Two{
+        one: Bag{ items: List<String>.from(["the first text of the first bag"]) },
+        two: Bag{ items: List<String>.from(["a text of the second bag", "and one more of them"]) },
+    }
+}
+
+test "a loop holds only what its call was lent, and a length lends nothing" {
+    var d: Two = two_bags()
+    var n: usize = 0
+    for x in most(d.two.items, d.one.items.len()) {
+        d.one.items = List<String>.from([x.clone()])
+        n += x.len()
+    }
+    testing::expect(n == 44 && d.one.items[0] == "and one more of them")
+    for x in most(d.one.items, d.one.items[0].len()) {
+        d.two.items = List<String>.new()
+        n += x.len()
+    }
+    testing::expect(n == 64 && d.two.items.len() == 0)
+    d = two_bags()
+    for x in other_list(d.one.items, d.two.len()) {
+        d.one.items = List<String>.from([x.clone()])
+        n += x.len()
+    }
+    testing::expect(n == 108)
+    for x in d.two.reversed() {
+        d.one.items = List<String>.new()
+        n += x.len()
+    }
+    testing::expect(n == 152 && d.one.items.len() == 0)
+}
+
+fn trim(s: String) usize {
+    return s.len()
+}
+
+fn bytes_after(s: String, n: usize) []u8 in s {
+    return s.bytes()[n..]
+}
+
+test "a number lends a loop nothing, though a method that lends has the name" {
+    var d: Two = two_bags()
+    var n: usize = 0
+    for c in bytes_after(d.two.items[1].trim(), trim(d.one.items[0]) - 25) {
+        d.one.items = List<String>.new()
+        n += usize(c == 'e')
+    }
+    testing::expect(n == 3 && d.one.items.len() == 0)
+}
+
+struct Maybe {
+    name: ?String,
+    other: String,
+}
+
+fn maybe(long: bool) Maybe {
+    if long {
+        return Maybe{ name: "a name longer than a short string ${long}", other: "o ${long}" }
+    }
+    return Maybe{ name: null, other: "o ${long}" }
+}
+
+test "a field of a new value is an owner beside its default" {
+    for long in [true, false] {
+        let name: String = maybe(long).name ?? "none"
+        var other: String = maybe(long).name ?? maybe(long).other
+        other->append("!")
+        let pair = Pair{ key: maybe(long).name ?? "k", value: "v" }
+        if long {
+            testing::expect(name.ends_with("true") && other.ends_with("true!"))
+        } else {
+            testing::expect(name == "none" && other == "o false!")
+        }
+        testing::expect(pair.key.len() == (maybe(long).name ?? "k").len())
+    }
+}
+
+struct Drawer {
+    pair: Pair,
+    counts: List<u32>,
+}
+
+fn emptied(text: mut String) {
+    text.* = ""
+}
+
+// `name` is a view through `held`, which a read of `drawer` ends.
+fn read_and_leave(n: u32) usize {
+    var drawer = Drawer{
+        pair: made("a key longer than a short string"),
+        counts: List<u32>.from([n]),
+    }
+    let held: mut Drawer = mut drawer
+    let name: String
+    if n > 1 {
+        name = held.pair.key
+    } else {
+        name = "k"
+    }
+    if n > 3 {
+        return drawer.counts.len()
+    }
+    emptied(mut held.pair.value)
+    return name.len() + held.pair.value.len()
+}
+
+test "a read of the owner in a branch that returns ends no view on the other path" {
+    let pair: Pair = made("a key longer than a short string")
+    testing::expect(read_and_leave(4) == 1)
+    testing::expect(read_and_leave(2) == pair.key.len())
+    testing::expect(read_and_leave(0) == 1)
+}
+
+fn (d: mut Deep)->changed_name(name: String) String in d {
+    let place: mut String = mut d.rec.name
+    place.* = name.clone()
+    return place
+}
+
+fn (d: mut Deep)->last_name() String in d {
+    let names: mut List<String> = mut d.names
+    names->push("pushed after the others, on the heap")
+    return names[names.len() - 1]
+}
+
+fn (d: Deep).either_name(first: bool) String in d {
+    let name: String
+    if first {
+        name = d.names[0]
+    } else {
+        name = d.rec.name
+    }
+    return name
+}
+
+fn chunk_with(names: []String, size: usize, want: String) ?[]String in names {
+    for run in names.chunks(size) {
+        let head: String = run[0]
+        if head == want {
+            return run
+        }
+    }
+    return null
+}
+
+test "a view is returned through a writable name, a name given in branches and a chunk" {
+    var d: Deep = sample()
+    testing::expect(d->changed_name("another name, as long as the first") == d.rec.name)
+    testing::expect(d->last_name() == d.names[2])
+    testing::expect(d.either_name(true) == d.names[0])
+    testing::expect(d.either_name(false) == d.rec.name)
+    let want: String = d.names[2]
+    let run: ?[]String = chunk_with(d.names, d.names.len() - 1, want)
+    testing::expect(run != null && run.len() == 1 && run[0] == want)
+}
+
+struct Places {
+    name: String,
+    by: Map<String, String>,
+    lists: Map<String, List<String>>,
+}
+
+fn places() Places {
+    var by = Map<String, String>.new()
+    by->put("a", " a value longer than a short string, x,y ")
+    var lists = Map<String, List<String>>.new()
+    lists->put("a", List<String>.from(["one", "a second item longer than a short string", "3"]))
+    return Places{ name: " the name ", by: own by, lists: own lists }
+}
+
+fn labels(raw: String, known: Map<String, String>) List<String> {
+    var out = List<String>.new()
+    for word in raw.split(" ") {
+        let label: ?String = known.get(word)
+        out->push((label ?? word).clone())
+    }
+    return out
+}
+
+fn (p: Places).either(key: String) String in p {
+    let chosen: String = (p.by.get(key) ?? p.name).trim()
+    return chosen
+}
+
+fn (p: Places).first(key: String, rest: List<String>) String {
+    for item in p.lists.get(key) ?? rest {
+        return item.clone()
+    }
+    return "none"
+}
+
+fn (p: Places).lengths(raw: String, rest: List<String>) usize {
+    let nick: ?String = p.by.get("a")
+    var n: usize = 0
+    for word in raw.split(" ") {
+        let text: String = p.by.get(word) ?? (nick ?? word)
+        n += text.len() + "${p.by.get(word) ?? word}".len()
+        for part in (p.by.get(word) ?? word).split(",") {
+            let inner: String = p.by.get(part) ?? part
+            n += inner.trim().len()
+        }
+        for byte in (p.by.get(word) ?? word).bytes() {
+            n += usize(byte == 120)
+        }
+        for item in p.lists.get(word) ?? rest {
+            n += (nick ?? item).len() + item.len()
+        }
+        if (p.by.get(word) ?? word) == "b" {
+            n += 1000
+        }
+    }
+    return n
+}
+
+test "a default beside a view may lie in another place, also in a loop over an iterator" {
+    let p: Places = places()
+    let words: List<String> = labels("a b", p.by)
+    testing::expect(words[0] == " a value longer than a short string, x,y ")
+    testing::expect(words[1] == "b")
+    testing::expect(p.either("a") == "a value longer than a short string, x,y")
+    testing::expect(p.either("b") == "the name")
+    let rest: List<String> = List<String>.from(["zz"])
+    testing::expect(p.first("a", rest) == "one")
+    testing::expect(p.first("b", rest) == "zz")
+    testing::expect(p.lengths("a b", rest) == 1372)
+}
+
+fn chunk_ends(rows: List<String>) usize {
+    var n: usize = 0
+    for pair in rows.chunks(2) {
+        let last: String = pair[pair.len() - 1]
+        n = n * 10 + last.len()
+    }
+    return n
+}
+
+fn (p: Places).pair_of(key: String) []String in p {
+    for pair in (p.lists.get(key) ?? p.lists.at("a")).chunks(2) {
+        return pair
+    }
+    return []
+}
+
+test "an item of a chunk lies in the list" {
+    testing::expect(chunk_ends(List<String>.from(["a", "bb", "ccc"])) == 23)
+    testing::expect(places().pair_of("k").len() == 2)
+}
+
+fn (p: Places).late(key: String, other: String) usize {
+    let text: String
+    if key != "" {
+        text = p.by.get(key) ?? other
+    } else {
+        text = "none"
+    }
+    let inner: String
+    if key == "a" {
+        let found: String = p.by.get(key) ?? p.name
+        inner = found.trim()
+    } else {
+        let owned: String = "${key}!"
+        inner = p.by.get(owned) ?? "no"
+    }
+    return text.len() * 100 + inner.len()
+}
+
+test "a let is given a default in one arm, or a let of its arm that has one" {
+    let p: Places = places()
+    testing::expect(p.late("a", "zz") == 4139)
+    testing::expect(p.late("b", "zz") == 202)
+    testing::expect(p.late("", "zz") == 402)
+}
+
+struct Halves {
+    left: String,
+    right: String,
+}
+
+fn (h: Halves).larger() String in h {
+    if h.left.len() > h.right.len() {
+        return h.left
+    }
+    return h.right
+}
+
+fn pick(at: usize, texts: []String) String in texts {
+    return texts[at]
+}
+
+// The loop keeps what the literal in its header holds, and nothing else. Once
+// it ends, all of it may change.
+fn walked_literals(rows: mut List<String>, spare: mut List<String>) u64 {
+    var t: u64 = 0
+    for c in Halves{ left: rows[0], right: "b".repeat(20) }.larger().bytes() {
+        spare->push("other".clone())
+        t += u64(c)
+    }
+    rows[0] = "a second text of some length".clone()
+    for c in pick(1, [spare[0], rows[0]]).bytes().reversed() {
+        t += u64(c)
+        if t % 7 == 0 {
+            break
+        }
+    }
+    rows->clear()
+    for c in ([rows.get(0) ?? "no row", "z"].get(0) ?? "").bytes() {
+        t += u64(c)
+    }
+    spare->clear()
+    let long: usize = Halves{ left: "ab", right: "abc" }.larger().len()
+    return t * 10 + u64(long)
+}
+
+test "a loop reads what a literal in its header holds" {
+    var rows = List<String>.from(["a first text that is longer than the other"])
+    var spare = List<String>.new()
+    let t: u64 = walked_literals(mut rows, mut spare)
+    testing::expect(rows.len() == 0 && spare.len() == 0)
+    testing::expect(t % 10 == 3)
+}
+
+fn made_names() List<String> {
+    return List<String>.from(["a text long enough that it lives on the heap".clone()])
+}
+
+fn made_default(xs: List<String>, reads: mut usize) usize {
+    if (xs.get(0) ?? (made_names().get(0) ?? "x")) == "ab" {
+        reads.* += 1
+    }
+    let kept: String = (xs.get(0) ?? (made_names().get(0) ?? "x")).trim().clone()
+    return (xs.get(0) ?? (made_names().get(0) ?? "x")).len() + kept.len()
+}
+
+test "a default that lies in a new value, read in the same statement" {
+    var reads: usize = 0
+    testing::expect(made_default(List<String>.new(), mut reads) == 88)
+    testing::expect(made_default(List<String>.from(["ab".clone()]), mut reads) == 4)
+    testing::expect(reads == 1)
+}

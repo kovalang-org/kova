@@ -22,69 +22,8 @@ fn trial_engine() Engine {
         out: checked::Bodies.new(),
         diags: diag::DiagnosticList{ .. },
         warnings: diag::DiagnosticList{ .. },
-        seal: SealWork.new(),
         ..
     }
-}
-
-test "nested trials restore flow identities, prepared arguments and diagnostic order" {
-    var c: Engine = trial_engine()
-    let pending = EnginePendingUse{ local: 0, at: 7, depth: 1, .. }
-    c.rows.pending_uses.rows->push(pending)
-    let packet = EnginePrepared{ expr: ast::ExprRef{ index: 1 }, errors: 0, .. }
-    c.rows.prepared.rows->push(packet)
-    c.rows.flows->push(EngineFlow{ .. })
-    c->push_local(
-        EngineLocal{
-            local: checked::LocalId.of(0),
-            name: null,
-            type: checked::TYPE_U8,
-            start: 0,
-            line: 1,
-            ..
-        },
-    )
-    let outer: EngineSnapshot = c->snapshot()
-    c.rows.flows->push(EngineFlow{ gone: true, .. })
-    var l: EngineLocal = c.rows.locals.rows[0]
-    l.flow = checked::Id<EngineFlow>.of(1)
-    c.rows.locals->put(0, l)
-    c.ctx.lacks = 2
-    c.rows.calls->push(13)
-    c.diags->add(c.src, 0, "outer", "one", null)
-    let inner: EngineSnapshot = c->snapshot()
-    c.ctx.lacks = 3
-    c.ctx.dead = true
-    var next: EnginePendingUse = pending
-    next.depth = 2
-    c.rows.pending_uses->put(0, next)
-    var prepared: EnginePrepared = packet
-    prepared.args = EnginePreparedArgs.Pending{
-        id: checked::Id<EngineArguments>.of(0),
-        name: checked::EMPTY_TEXT,
-    }
-    c.rows.prepared->put(0, prepared)
-    c.rows.calls->push(42)
-    c.rows.drain_tracked->push(true)
-    c.rows.drain_uses->push(EngineDrainUses{ reads: 1, writes: 2 })
-    c.rows.narrowed->push(
-        EngineNote{ path: EnginePath{ .. }, test_: packet.expr, kind: EngineNoteKind.Narrowed, .. },
-    )
-    c.diags->add(c.src, 0, "inner", "two", null)
-    c.warnings->add(c.src, 0, "trial", "three", null)
-    try c->rollback(inner)
-    testing::expect(c.ctx.lacks == 2 && !c.ctx.dead && c.ctx.trial)
-    testing::expect(c.rows.locals.rows[0].flow.index == 1)
-    testing::expect(c.rows.prepared.rows[0].args == null)
-    testing::expect(c.rows.pending_uses.rows[0].depth == 1)
-    testing::expect(c.rows.calls.len() == 1 && c.rows.calls[0] == 13)
-    testing::expect(c.rows.narrowed.len() == 0)
-    testing::expect(c.rows.drain_tracked.len() == 0 && c.rows.drain_uses.len() == 0)
-    testing::expect(c.diags.items.len() == 1 && c.warnings.items.len() == 0)
-    try c->rollback(outer)
-    testing::expect(c.rows.flows.len() == 1 && c.rows.locals.rows[0].flow.index == 0)
-    testing::expect(c.rows.calls.len() == 0 && !c.ctx.trial && c.ctx.lacks == 0)
-    testing::expect(c.diags.items.len() == 0)
 }
 
 test "a local type resolves against the body job and prints in its file" {
@@ -98,73 +37,6 @@ test "a local type resolves against the body job and prints in its file" {
     testing::expect(
         try c->engine_type_name_in(ty, type_reader) == "?u32" && c.diags.items.len() == 0,
     )
-}
-
-test "optional coercion keeps the original local read" {
-    var c: Engine = trial_engine()
-    let t: checked::Type = checked::TYPE_U8
-    let v: checked::ExprId = c->engine_new(t, checked::ExprKind.Local{ local: 0 })
-    let sink = EngineSink{ .. }
-    let bad: bool = try c->misfit(v, t.optional(), sink)
-    testing::expect(!bad)
-    let wrapped: checked::ExprId = try c->coerce(v, t.optional())
-    let kind: checked::ExprKind = c.out.expr(wrapped).kind
-    match kind {
-        checked::ExprKind.Wrap => testing::expect(kind.operand == v)
-        _ => panic("expected optional wrapping")
-    }
-    let e: ast::ExprRef = c.file.arena->add_expr(
-        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Bool{ value: false } },
-    )
-    try c->move_out(e, v, sink)
-}
-
-test "a committed inner trial remains reversible in its open body" {
-    var c: Engine = trial_engine()
-    c.diags = diag::DiagnosticList.capturing_lines()
-    c->engine_report(0, "base", "before", null)
-    let job: checked::BodyMark = c.out->mark()
-    let base: checked::ExprId = c->engine_new(checked::TYPE_U8, checked::ExprKind.Local{ local: 0 })
-    let before: checked::BodyMark = c.out.extent()
-    let outer: EngineSnapshot = c->snapshot()
-    let trial: checked::ExprId = c->engine_new(
-        checked::TYPE_U8,
-        checked::ExprKind.Local{ local: 1 },
-    )
-    let inner: EngineSnapshot = c->snapshot()
-    c->patch_expr(
-        base,
-        checked::Expr{ type: checked::ERR, kind: checked::ExprKind.Wrap{ operand: trial }, .. },
-    )
-    c->engine_report(0, "trial", "inside", null)
-    c->patch_diagnostic(
-        false,
-        0,
-        diag::Diagnostic{
-            name: "changed",
-            file: "body.kova",
-            line: 1,
-            col: 1,
-            message: "new",
-            fix: null,
-            ..
-        },
-    )
-    c->commit_trial(inner)
-    testing::expect(c.ctx.trial && c.out.expr(base).type == checked::ERR)
-    testing::expect(c.diags.items[0].name == "changed")
-    try c->rollback(outer)
-    testing::expect(c.out.extent() == before && c.out.expr(base).type == checked::TYPE_U8)
-    testing::expect(
-        c.diags.items.len() == 1 && c.diags.items[0].name == "base" && engine_lines(c.diags) == 1,
-    )
-    let reused: checked::ExprId = c->engine_new(
-        checked::TYPE_U8,
-        checked::ExprKind.Local{ local: 2 },
-    )
-    testing::expect(reused == trial)
-    c.out->rollback(job)
-    testing::expect(c.out.extent() == job)
 }
 
 test "the body walk publishes the empty function and its facts" (io: std::Io) {
@@ -211,169 +83,6 @@ test "the body walk publishes the empty function and its facts" (io: std::Io) {
     testing::expect(counts[0] == counts[1])
 }
 
-test "final local flags and binding modes use the surviving provenance" {
-    var c: Engine = trial_engine()
-    c.input.view = 0
-    let p = EngineLocal{
-        local: c.out.next_local(),
-        name: diag::Spelling.span(0, 1),
-        type: checked::TYPE_U8,
-        start: 0,
-        line: 1,
-        param: ParamMode.Borrow,
-        ..
-    }
-    try c->engine_append_local(p)
-    let l = EngineLocal{
-        local: c.out.next_local(),
-        name: null,
-        type: checked::TYPE_U8,
-        start: 0,
-        line: 1,
-        binding: EngineBinding{
-            subject: checked::EMPTY_TEXT,
-            match_at: 0,
-            maybe: true,
-            stands: true,
-            ..
-        },
-        ..
-    }
-    try c->engine_append_local(l)
-    let trial: EngineSnapshot = c->snapshot()
-    var changed: EngineLocal = l
-    changed.binding = null
-    c.rows.locals->put(1, changed)
-    try c->rollback(trial)
-    let locals: checked::Run<checked::Local> = try c->engine_checked_locals()
-    testing::expect(locals.count == 2 && c.out.local_row(p.local).read_only)
-    testing::expect(c.out.local_row(l.local).by_ref && !c.out.local_row(l.local).read_only)
-    testing::expect(String.over(c.out.text(c.out.local_row(l.local).name)) == "1place")
-    testing::expect(try c->engine_local_mode(p, 0) == checked::Mode.ReadPlace)
-    let leaf: EngineLocal = c.rows.locals.rows[1]
-    testing::expect(try c->engine_local_mode(leaf, 1) == checked::Mode.WritePlaceLeaf)
-}
-
-test "a returned value leaves the body only along its own branch" (io: std::Io) {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init(
-        "body.kova",
-        "fn f(b: bool) u8 { if b { return 1 } else { return 2 } }\nfn g(b: bool) u8 { if b { return 1 } }\n",
-    )
-    c.file = try parser::parse(mut c.src, mut c.diags, io)
-    testing::expect(c.diags.items.len() == 0)
-    for i, d in c.file.decls {
-        match d {
-            ast::Decl.Func => {
-                let fall: ?FallOff = c.engine_fall_off(d.value.body, d.value.end)
-                if i == 0 {
-                    testing::expect(fall == null)
-                } else {
-                    testing::expect(fall != null && fall.kind == FallKind.NoElse)
-                }
-            }
-            _ => panic("expected function")
-        }
-    }
-}
-
-test "literal suggestions include inner lengths, nulls and intermediate overflow" (io: std::Io) {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init(
-        "body.kova",
-        "fn f() {\nlet x = [[1, null], [2, 3]]\nlet y = 4294967295 + 1 - 1\nlet z = -1\n}\n",
-    )
-    c.file = try parser::parse(mut c.src, mut c.diags, io)
-    testing::expect(c.diags.items.len() == 0)
-    let d: ast::Decl = c.file.decls[0]
-    match d {
-        ast::Decl.Func => {
-            for i, s in c.file.arena.stmts(d.value.body) {
-                match s {
-                    ast::Stmt.Local => {
-                        let e: ?ast::ExprRef = s.value.value
-                        if e == null {
-                            panic("expected initializer")
-                        }
-                        if i == 0 {
-                            testing::expect(try c.engine_takes_type(e))
-                            testing::expect((try c.engine_array_example(e)) == "[_][2]?u32")
-                        } else if i == 1 {
-                            testing::expect((try c.engine_example_type(e)) == "u64")
-                        } else {
-                            testing::expect((try c.engine_example_type(e)) == "i32")
-                        }
-                    }
-                    _ => panic("expected binding")
-                }
-            }
-        }
-        _ => panic("expected function")
-    }
-}
-
-test "taking an error projection rewinds the entire wrapper chain on rollback" {
-    var c: Engine = trial_engine()
-    let base: checked::ExprId = c->engine_new(checked::STRING, checked::ExprKind.Local{ local: 0 })
-    let inner: checked::ExprId = c->engine_new(
-        checked::STRING,
-        checked::ExprKind.Payload{ operand: base },
-    )
-    let err: checked::ExprId = c->engine_new(
-        checked::STRING,
-        checked::ExprKind.ErrorOf{ operand: inner },
-    )
-    let top: checked::ExprId = c->engine_new(
-        checked::STRING,
-        checked::ExprKind.Payload{ operand: err },
-    )
-    testing::expect((try c.engine_taken_read(top)) == base)
-    let trial: EngineSnapshot = c->snapshot()
-    try c->engine_mark_take_through(top)
-    for id in [top, err, inner, base] {
-        testing::expect(c.out.expr(id).intent.take)
-    }
-    try c->rollback(trial)
-    for id in [top, err, inner, base] {
-        testing::expect(!c.out.expr(id).intent.take)
-    }
-}
-
-test "missing formals distinguish a function value from a missing table row" {
-    var c: Engine = trial_engine()
-    let absent = EngineSignature.Named{ name: c.out->intern("absent") }
-    let named: checked::Run<?checked::Type>!BodyError = c->engine_unbound(absent)
-    testing::expect(named.error != null && c.refused == "zig:tables.zig:Table.sigAt")
-    c.refused = ""
-    let value = EngineSignature.Function{ type: checked::ERR }
-    let through: checked::Run<?checked::Type>!BodyError = c->engine_unbound(value)
-    testing::expect(through.error != null && c.refused == "zig:calls.zig:callThrough")
-}
-
-test "loop moves track owned parameters but not caller storage or discards" {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init("body.kova", "a b m _")
-    c.rows.flows->push(EngineFlow{ .. })
-    try c->engine_declare_param(ast::Name.span(0, 1), checked::STRING, ParamMode.Own)
-    try c->engine_declare_param(ast::Name.span(2, 3), checked::STRING, ParamMode.Borrow)
-    try c->engine_declare_param(ast::Name.span(4, 5), checked::STRING, ParamMode.Mut)
-    try c->engine_declare_param(ast::Name.span(6, 7), checked::STRING, ParamMode.Own)
-    let discard: EngineLocal = c.rows.locals.rows[3]
-    testing::expect(
-        discard.hidden && discard.discard && !discard.mutable && discard.param == ParamMode.Own,
-    )
-    try c->engine_loop_start(
-        7,
-        checked::Id<EngineBranches>.of(0),
-        false,
-        EnginePlan{ passes: 0, .. },
-    )
-    testing::expect(c.flow_at(0, null).pending == 1)
-    for i in 1..<4 {
-        testing::expect(c.flow_at(u32(i), null).pending == null)
-    }
-}
-
 test "only a qualified constant lookup is bounded by the prefix buffer" {
     var c: Engine = trial_engine()
     c.src.root = false
@@ -393,77 +102,19 @@ test "only a qualified constant lookup is bounded by the prefix buffer" {
     testing::expect((try c.engine_find_const(name)) == 6)
 }
 
-test "only the rejected receiver and method together suppress lookup" {
-    var c: Engine = trial_engine()
-    c.input.rejected->push(RejectedAttachment{ receiver: "Missing", name: "make" })
-    testing::expect(c.engine_is_rejected("Missing", "make"))
-    testing::expect(!c.engine_is_rejected("Missing", "new"))
-    testing::expect(!c.engine_is_rejected("Other", "make"))
-}
-
-test "only a direct array loop captures its own diagnostic for an item read" (io: std::Io) {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init("body.kova", "fn f() { let xs = [1, 2] }")
-    c.file = try parser::parse(mut c.src, mut c.diags, io)
-    let d: ast::Decl = c.file.decls[0]
-    let e: ?ast::ExprRef
-    match d {
-        ast::Decl.Func => {
-            let s: ast::Stmt = c.file.arena.stmts(d.value.body)[0]
-            match s {
-                ast::Stmt.Local => e = s.value.value
-                _ => panic("expected a local")
-            }
-        }
-        _ => panic("expected a function")
-    }
-    if e == null {
-        panic("expected a literal")
-    }
-    c.input.types->append(
-        TypeRow{ name: SLICE_DECL, src: SourceRef.Std{ index: 0 }, generic: 0, .. },
-    )
-    let loop = EngineLiteralLoopKey{ at: 0, array: e }
-    var absent: ?EngineLiteralOut = null
-    try c->engine_loop_array_literal(e, loop, mut absent)
-    testing::expect(absent == null && c.diags.items.len() == 1)
-    var direct: ?EngineLiteralOut = EngineLiteralOut{ .. }
-    try c->engine_loop_array_literal(e, loop, mut direct)
-    testing::expect(direct != null && direct.diag == 1)
-    let local = EngineLocal{
-        local: c.out.next_local(),
-        name: null,
-        type: checked::ERR,
-        start: 0,
-        line: 1,
-        ..
-    }
-    try c->engine_append_local(local)
-    try c->engine_literal_uses_bind(0, EngineLiteral{ diag: 1, literal: e, .. })
-    let before: EngineSnapshot = c->snapshot()
-    try c->engine_literal_uses_use(0, checked::TYPE_U8)
-    testing::expect(c.diags.items[0].edit.len() == 0)
-    testing::expect(c.diags.items[1].edit[0].text == "[_]u8([1, 2])")
-    try c->engine_literal_uses_use(0, checked::TYPE_U16)
-    testing::expect(c.diags.items[1].edit.len() == 0)
-    try c->rollback(before)
-    try c->engine_literal_uses_use(0, checked::TYPE_U16)
-    testing::expect(c.diags.items[1].edit[0].text == "[_]u16([1, 2])")
-}
-
 test "a capability edit adds the missing import once in the calling file" (io: std::Io) {
     var c: Engine = trial_engine()
     var src: diag::Source = diag::Source.init("caller.kova", "fn caller() {}\n")
     let file: ast::File = try parser::parse(mut src, mut c.diags, io)
     c.input.units->push(Unit{ src: src.clone(), file: own file, .. })
     c.input.source_ref = SourceRef.File{ index: 1 }
-    var up = EngineChain{ cap: EngineCapability.Io, .. }
-    testing::expect(c.engine_chain_imports_std(mut up, 0))
-    testing::expect(c.engine_chain_imports_std(mut up, 0))
+    var up = RepairChain{ cap: EngineCapability.Io, .. }
+    testing::expect(c.input.chain_imports_std(mut up, 0))
+    testing::expect(c.input.chain_imports_std(mut up, 0))
     testing::expect(up.headers.len() == 1 && up.headers[0].file == src.name)
 }
 
-test "a folded field default writes the caller slot and rewinds with the literal" {
+test "a folded field default writes the caller slot" {
     var c: Engine = trial_engine()
     let owner: checked::Type = c.input.types->append(
         TypeRow{ name: "Flags", src: SourceRef.File{ index: 0 }, .. },
@@ -479,64 +130,10 @@ test "a folded field default writes the caller slot and rewinds with the literal
         record_field_key(0, 3),
         RecordFieldSource{ line: 1, leaf: RecordDefault.Boolean{ value: true } },
     )
-    let before: EngineSnapshot = c->snapshot()
     var slot: checked::ExprId = c->engine_err_expr()
     try c->engine_use(owner, field, 0, 0, mut slot)
     testing::expect(c.out.expr(slot).type == checked::BOOL)
     testing::expect(c.rows.defaults.values.len() == 1)
-    try c->rollback(before)
-    testing::expect(c.rows.defaults.values.len() == 0)
-}
-
-test "callback export lookup returns a recipe backed by its package" (io: std::Io) {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init(
-        "export.kova",
-        "// Twice.\npub export fn twice(n: u8) u8 { return n + n }\n",
-    )
-    c.file = try parser::parse(mut c.src, mut c.diags, io)
-    let d: ast::Decl = c.file.decls[0]
-    match d {
-        ast::Decl.Func => {
-            var callee = Callee{ slot: 7, types: SignatureTypes{ .. }, .. }
-            callee.types.params->push(
-                ParamType{
-                    name: "n",
-                    type: checked::TYPE_U8,
-                    writable: false,
-                    owned: false,
-                    start: 0,
-                },
-            )
-            c.input.entries->recipe(c.src, d.value, callee, c.input.types, true, false)
-            let info: ?checked::Export = c.engine_exported_of(7)
-            if c.input.entries.storage == null {
-                panic("missing export storage")
-            }
-            testing::expect(
-                info != null && c.input.entries.storage.export_param_run(info.params).len() == 1,
-            )
-            testing::expect(
-                info != null && c.input.entries.storage.bodies.text_run(info.doc).len() == 1,
-            )
-            testing::expect(c.engine_exported_of(8) == null)
-        }
-        _ => panic("missing export")
-    }
-}
-
-test "function values distinguish a diagnostic trial from a retry" {
-    var c: Engine = trial_engine()
-    c.input.written.start = 5
-    let value = checked::ExprKind.Func{ func: 4, type_args: checked::Run<checked::Type>{ .. } }
-    let before: EngineSnapshot = c->snapshot()
-    c->engine_new(checked::TYPE_U8, value)
-    testing::expect(c.rows.function_values.len() == 1)
-    try c->rollback(before)
-    testing::expect(c.rows.function_values.len() == 0)
-    c.ctx.diagnostic_trial = true
-    c->engine_new(checked::TYPE_U8, value)
-    testing::expect(c.rows.function_values.len() == 0)
 }
 
 test "a written array length carries the constant slot as well as the value" {
@@ -596,97 +193,6 @@ test "a tree observer cannot waive another consumer's fact packet" {
     testing::expect(request.body_demand(image, inventory, false, false) == BodyDemand.Packet)
 }
 
-test "only a tree consumer skips the non-export packet" (io: std::Io) {
-    var w = BodyWorkspace.new()
-    for pass in 0..<3 {
-        let tree: bool = pass != 2
-        var c: Engine = trial_engine()
-        c.input.export_facts = false
-        if tree {
-            c.input.demand = BodyDemand.Tree
-        }
-        c.input.result = checked::TYPE_U8
-        c.src = diag::Source.init(
-            "body.kova",
-            "fn main() u8 {\n    let x = u8(42)\n    return x\n}\n",
-        )
-        c.input.span.end = u32(c.src.text.len() - 1)
-        c.file = try parser::parse(mut c.src, mut c.diags, io)
-        if pass == 0 {
-            // Reject the first publication, then reuse the worker with fresh stores.
-            c.input.types.damage = 0
-            c.diags->add(c.src, 0, "earlier", "one", null)
-            let earlier: checked::Run<u32> = c.out->add_words([42])
-            testing::expect(earlier.count == 1)
-        }
-        let before: checked::BodyMark = c.out.extent()
-        let walk: BodyOutcome!BodyError = w->check_deferred(
-            mut c.out,
-            mut c.src,
-            mut c.file,
-            0,
-            mut c.input,
-            mut c.diags,
-            io,
-        )
-        if pass == 0 {
-            if walk.error == null {
-                panic("expected prefix damage")
-            }
-            match walk.error {
-                BodyError.PrefixDamage => {}
-                _ => panic("unexpected body failure")
-            }
-            testing::expect(c.src.name == "body.kova" && c.file.decls.len() == 1)
-            testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "earlier")
-            testing::expect(c.input.result == checked::TYPE_U8 && c.out.extent() == before)
-            testing::expect(c.out.body_count() == 0 && w.engine.rows.locals.rows.len() == 0)
-            testing::expect(w.engine.rows.bindings.links.len() == 0 && w.engine.read_scope == null)
-            continue
-        }
-        if walk.error != null {
-            panic("worker failed after prefix damage")
-        }
-        let result: BodyOutcome = walk
-        match result {
-            BodyOutcome.Unparsed => panic("missing checked tree")
-            BodyOutcome.Published => {
-                let body: checked::Body = c.out.body(result.body)
-                testing::expect(!body.erred && body.fact_gap == null && body.locals.count == 1)
-                testing::expect((body.facts == null) == tree)
-                testing::expect((w.peak_seal_rows() == 0) == tree)
-            }
-        }
-    }
-}
-
-test "a discarded local mode still demands its prefix row before abort" {
-    var c: Engine = trial_engine()
-    c.input.demand = BodyDemand.Tree
-    c.input.export_facts = false
-    // Simulate an unread row whose section is missing.
-    c.input.types.prefix = Prefix{ files: StdFiles.of([]), n_types: 1, .. }
-    c.input.types.read->push(UNREAD)
-    let job: JobMark = c.input.types->begin()
-    c.input->cache_qualified(3, call_reader(checked::TYPE_U8))
-    let local = EngineLocal{
-        local: c.out.next_local(),
-        name: null,
-        type: checked::Type.of_named(0),
-        start: 0,
-        line: 1,
-        param: ParamMode.Own,
-        ..
-    }
-    testing::expect(c.input.types.damaged() == null)
-    try c->engine_append_local(local)
-    var modes = List<checked::Mode>.new()
-    let result: !BodyError = c->prepare_local_modes(mut modes)
-    testing::expect(result.error != null && modes.len() == 0)
-    c.input->abort_body_types(job)
-    testing::expect(c.input.types.damaged() == 0 && c.input.qualified.get(3) == null)
-}
-
 test "package name chains preserve spelling identity across growth" {
     var names = PackageNames{ .. }
     for i in 0..<128 {
@@ -699,67 +205,47 @@ test "package name chains preserve spelling identity across growth" {
     testing::expect(names.find("item").index == 0)
 }
 
-test "binding tops follow trial visibility and reused local slots" {
+test "only the rejected receiver and method together suppress lookup" {
     var c: Engine = trial_engine()
-    var local = EngineLocal{
-        local: checked::LocalId.of(0),
-        name: diag::Spelling.span(0, 1),
-        type: checked::TYPE_I32,
-        start: 0,
-        line: 1,
-        ..
-    }
-    c->push_local(local)
-    let outer: EngineSnapshot = c->snapshot()
-    local.name = c.src->synthesize_spelling("x")
-    c->push_local(local)
-    testing::expect(c.engine_find_local("x") == 1)
-    // Closing in declaration order hides a non-top link before its shadow.
-    let inner: EngineSnapshot = c->snapshot()
-    c->push_local(local)
-    try c->engine_close_scope(1)
-    testing::expect(c.engine_find_local("x") == 0)
-    try c->rollback(inner)
-    testing::expect(c.engine_find_local("x") == 1)
-    try c->engine_close_scope(1)
-    testing::expect(c.engine_find_local("x") == 0)
-    try c->engine_close_scope(0)
-    testing::expect(c.engine_find_local("x") == null)
-    try c->rollback(outer)
-    testing::expect(c.engine_find_local("x") == 0)
-    local.name = c.src->synthesize_spelling("y")
-    c->push_local(local)
-    testing::expect(c.engine_find_local("y") == 1)
-    try c->engine_close_scope(1)
-    let before: EngineSnapshot = c->snapshot()
-    let sites: List<?EngineTypingKey> = try c->engine_trial_scoped([], [], true)
-    testing::expect(sites.len() == 0 && c.engine_find_local("y") == 1)
-    try c->rollback(before)
-    testing::expect(c.engine_find_local("y") == null && c.engine_find_local("x") == 0)
+    c.input.rejected->push(RejectedAttachment{ receiver: "Missing", name: "make" })
+    testing::expect(c.engine_is_rejected("Missing", "make"))
+    testing::expect(!c.engine_is_rejected("Missing", "new"))
+    testing::expect(!c.engine_is_rejected("Other", "make"))
 }
 
-test "a trial can replace a name token and then restore its spelling" {
+test "callback export lookup returns a recipe backed by its package" (io: std::Io) {
     var c: Engine = trial_engine()
-    let name = diag::Spelling.span(0, 1)
-    let e: ast::ExprRef = c.file.arena->add_expr(
-        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Name{ text: name } },
+    c.src = diag::Source.init(
+        "export.kova",
+        "// Twice.\npub export fn twice(n: u8) u8 { return n + n }\n",
     )
-    c.tokens->read(mut c.input.names, c.src, c.file.arena, c.file.arena.exprs_since(0))
-    c->push_local(
-        EngineLocal{
-            local: checked::LocalId.of(0),
-            name: c.src->synthesize_spelling("x"),
-            type: checked::TYPE_I32,
-            start: 0,
-            line: 1,
-            ..
-        },
-    )
-    testing::expect(c.local_token(e) == 0)
-    let before: EngineSnapshot = c->snapshot()
-    let other: diag::Spelling = c.src->synthesize_spelling("other")
-    c->patch_ast_expr(e, ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Name{ text: other } })
-    testing::expect(c.local_token(e) == null)
-    try c->rollback(before)
-    testing::expect(c.local_token(e) == 0)
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let d: ast::Decl = c.file.decls[0]
+    match d {
+        ast::Decl.Func => {
+            var callee = Callee{ slot: 7, types: SignatureTypes{ .. }, .. }
+            callee.types.params->push(
+                ParamType{
+                    name: "n",
+                    type: checked::TYPE_U8,
+                    writable: false,
+                    owned: false,
+                    start: 0,
+                },
+            )
+            c.input.entries->recipe(c.src, d.value, callee, c.input.types, true, false)
+            let info: ?checked::Export = c.engine_exported_of(7)
+            if c.input.entries.storage == null {
+                panic("missing export storage")
+            }
+            testing::expect(
+                info != null && c.input.entries.storage.export_param_run(info.params).len() == 1,
+            )
+            testing::expect(
+                info != null && c.input.entries.storage.bodies.text_run(info.doc).len() == 1,
+            )
+            testing::expect(c.engine_exported_of(8) == null)
+        }
+        _ => panic("missing export")
+    }
 }

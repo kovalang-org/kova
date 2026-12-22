@@ -1,0 +1,443 @@
+//! Conversions and constants of number types and of type parameters that
+//! stand for them. What a constraint grants depends on its bounds alone.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+fn in_place_of(s: u8) String {
+    if s == 0 {
+        return ""
+    }
+    return " in place of `${engine_spelled_in(s)}`"
+}
+
+const FREE_PARAMETER: String = "a body can move or drop a value of a type parameter, and use what its constraints grant"
+
+// Why a value `x` of the parameter `p` can't be converted by `callee`.
+fn converts_out_advice(s: u8, callee: String, x: String, p: String) StringAdvice {
+    let why: String
+    if s == 0 {
+        why = FREE_PARAMETER
+    } else {
+        why = "`${engine_spelled_in(s)}` admits integers and floats, so a conversion out of `${p}` would mean two things by its caller: `u8(${x})` drops a fraction for one and none for another"
+    }
+    let one: String = numeric_integer_of(s)
+    return StringAdvice{
+        message: "`${callee}(${x})` can't convert `${x}`, ${diag::an(p)}: ${why}",
+        fix: "constrain `${p}` by `${one}` or `std::Float`${in_place_of(s)}, as in `${p}: ${one}`: each converts a `${p}` to any number type, as its type does",
+        ..
+    }
+}
+
+fn (b: BodyInput).is_parameter(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    return id != null && b.types.holds(id) && b.types.row(id).param
+}
+
+// `T(x)`, where the constraints of `T` don't grant it.
+fn (s: mut Forward)->ungranted_conversion(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    at: u32,
+    name: String,
+    t: checked::Type,
+) checked::Type {
+    if s.reason != 0 || src.in_std || !b.is_parameter(t) {
+        return s->stop(25)
+    }
+    let advice: OperatorAdvice = EngineGrantKey.Convert.grant_advice(
+        "`${name}(x)`",
+        null,
+        name,
+        b.types.forward_numeric(t),
+    )
+    s.reports->add(src, at, "type-parameter", own advice.message, own advice.fix)
+    return s->proven_part(b, src, a, e, 2204)
+}
+
+// `u8(o)` of an optional that no test has unwrapped.
+fn (s: mut Forward)->optional_conversion(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+    from: checked::Type,
+    callee: String,
+) checked::Type {
+    if s.reason != 0 || !s.typed_for_sure(b, src, a, arg, from, "") {
+        return s->stop(25)
+    }
+    let value = LentValue{ expr: arg, type: from, .. }
+    return s->advise(mut b, src, a, arg, "", value, [], 25, fn(c: mut Engine) !BodyError {
+        try c->engine_optional_use(
+            arg,
+            from,
+            "it can't be converted",
+            ["write `${callee}(", ")`"],
+            false,
+        )
+    })
+}
+
+// `cast(x)`, where nothing converts the type `t` of `x`. `name` is the cast
+// as written.
+fn (s: mut Forward)->failed_conversion(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+    t: checked::Type,
+    cast: checked::Type,
+    name: String,
+) checked::Type {
+    if t.is_optional() && (cast.is_number() || b.is_parameter(cast)) {
+        return s->optional_conversion(mut b, src, a, arg, t, name)
+    }
+    if (
+        s.reason != 0
+        || src.in_std
+        || t == checked::ERR
+        || t == checked::VOID
+        || t.is_union()
+        || !b.display_ready(t, 0)
+        || !(cast.is_number() || b.is_parameter(cast))
+    ) {
+        return s->stop(25)
+    }
+    let at: u32 = a.expr(arg).start
+    let x: String = source_of(src, a, arg)
+    let ty: String = b.table_type_name(t, src, b.units)
+    if b.is_parameter(t) {
+        let bounds: u8 = b.types.forward_numeric(t)
+        if engine_granted(bounds, EngineGrantKey.Convert) {
+            return s->stop(25)
+        }
+        let advice: StringAdvice = converts_out_advice(bounds, name, x, ty)
+        s.reports->add(src, at, "type-parameter", own advice.message, own advice.fix)
+        return s->proven_part(b, src, a, arg, 2204)
+    }
+    if converts(t, cast) || t.is_number() {
+        return s->stop(25)
+    }
+    let id: ?u32 = t.named_index()
+    var message = "there is no conversion from `${ty}`"
+    let fix: String
+    if id != null && b.types.row(id).variants != null && cast.is_number() {
+        message = "there is no conversion from `${ty}`, an enum, to a number"
+        fix = "write a `match` with an assignment or `return` on the line inside each arm, or a function on `${ty}` that returns the number, as in `fn (${value_name(ty)}: ${ty}).code() ${name}`"
+    } else if t == checked::BOOL {
+        if !cast.is_float() {
+            return s->stop(25)
+        }
+        message = "there is no conversion from `bool` to a float"
+        match a.expr(arg).kind {
+            ast::ExprKind.Bool => return s->stop(25)
+            _ => {}
+        }
+        fix = "convert it to an integer first, as in `${name}(u8(${x}))`, which gives 0 or 1"
+    } else if t == checked::STRING && cast.is_number() {
+        fix = "a conversion takes a number; to convert a byte, write `${name}(${x}[i])`"
+    } else {
+        if !cast.is_number() {
+            message = "there is no conversion from `${ty}` to `${name}`: `${name}(x)` converts a number"
+        }
+        fix = "a conversion takes a number; to convert a field, write it, as in `${name}(${x}.x)`"
+    }
+    s.reports->add(src, at, "operand-type", own message, own fix)
+    return s->proven_part(b, src, a, arg, 2204)
+}
+
+// `T.wrap(x)` and `T.checked(x)` of a value they don't convert.
+fn (s: mut Forward)->failed_checked(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    t: checked::Type,
+    from: checked::Type,
+) checked::Type {
+    let callee: String = called_on_type(src, a, e)
+    let wrap: bool = callee.ends_with(".wrap")
+    if (
+        s.reason != 0
+        || src.in_std
+        || from == checked::ERR
+        || from == checked::VOID
+        || from.is_union()
+        || !t.is_number()
+        || !b.display_ready(from, 0)
+    ) {
+        return s->stop(25)
+    }
+    let at: u32 = a.expr(arg).start
+    let x: String = source_of(src, a, arg)
+    let ty: String = b.table_type_name(from, src, b.units)
+    let bounds: u8 = b.types.forward_numeric(from)
+    let target: String = b.table_type_name(t, src, b.units)
+    if from.is_optional() {
+        return s->optional_conversion(mut b, src, a, arg, from, callee)
+    }
+    if !wrap && b.is_parameter(from) {
+        if engine_granted(bounds, EngineGrantKey.Convert) {
+            return s->stop(25)
+        }
+        let advice: StringAdvice = converts_out_advice(bounds, callee, x, ty)
+        s.reports->add(src, at, "type-parameter", own advice.message, own advice.fix)
+        return s->proven_part(b, src, a, arg, 2204)
+    }
+    if !wrap {
+        if from.is_number() {
+            return s->stop(25)
+        }
+        let message = "`${callee}` converts a number, and `${x}` is ${diag::an(ty)}"
+        let edit: String
+        let lead: String
+        if from == checked::STRING {
+            edit = "${target}.parse(${x})"
+            lead = "text becomes a number through `${target}.parse(text)`: write "
+        } else if from == checked::BOOL {
+            if t == checked::TYPE_F32 {
+                edit = "f32(u8(${x}))"
+            } else {
+                edit = "${target}(${x})"
+            }
+            lead = "a `bool` always fits, as 0 or 1: write "
+        } else {
+            s.reports->add(
+                src,
+                at,
+                "type-mismatch",
+                own message,
+                "convert a field that holds a number, as in `${callee}(${x}.x)`",
+            )
+            return s->proven_part(b, src, a, arg, 2205)
+        }
+        s->lookup_edit(
+            b,
+            src,
+            at,
+            "type-mismatch",
+            own message,
+            EngineEdit{ start: a.expr(e).start, end: a.expr(e).end, text: edit, lead: lead, .. },
+        )
+        return s->proven_part(b, src, a, arg, 2205)
+    }
+    if from.is_int() || engine_granted(bounds, EngineGrantKey.Integer) {
+        return s->stop(25)
+    }
+    let given: String
+    let fix: String
+    if bounds != 0 && !engine_granted(bounds, EngineGrantKey.Float) {
+        given = "${diag::an(ty)} under `${engine_spelled_in(bounds)}`"
+        let to: String = numeric_integer_of(bounds)
+        fix = "constrain `${ty}` by `${to}`${in_place_of(bounds)}, as in `${ty}: ${to}`: `${callee}(${x})` of a `${ty}` then keeps its low bits"
+    } else if bounds != 0 || from.is_float() {
+        if bounds != 0 {
+            given = "${diag::an(ty)} under `${engine_spelled_in(bounds)}`"
+        } else {
+            given = "${diag::an(ty)}"
+        }
+        fix = "convert it to an integer first, which drops its fraction and checks that it fits: `${callee}(i64(${x}))`; or `${target}(${x})` alone, which checks that it fits in ${diag::an(target)}"
+    } else {
+        return s->stop(25)
+    }
+    s.reports->add(
+        src,
+        at,
+        "type-mismatch",
+        "`${callee}` keeps the low bits of an integer, and `${x}` is ${given}",
+        own fix,
+    )
+    return s->proven_part(b, src, a, arg, 2205)
+}
+
+fn called_on_type(src: diag::Source, a: ast::Arena, e: ast::ExprRef) String {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.MethodCall => return "${source_of(src, a, k.object)}.${k.name.text(src)}"
+        _ => return source_of(src, a, e).clone()
+    }
+}
+
+// `u8.wrap(1 + 2)`: nothing gives the literal's steps a type.
+fn (s: mut Forward)->untyped_conversion(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+) checked::Type {
+    if s.reason != 0 || src.in_std || parser::from_c(arg, a) != null {
+        return s->stop(25)
+    }
+    let x: String = source_of(src, a, arg.strip_parens(a))
+    s.reports->add(
+        src,
+        a.expr(arg).start,
+        "untyped-literal",
+        "a number literal needs a type here",
+        "give it a type first, as in `let x: i64 = ${x}`, then write `${called_on_type(src, a, e)}(x)`",
+    )
+    return s->proven_part(b, src, a, arg, 2205)
+}
+
+// `f32x8(x)` and `bool(x)`: nothing converts to these.
+fn (s: mut Forward)->no_conversion_to(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+    cast: checked::Type,
+    at: u32,
+    name: String,
+) checked::Type {
+    if s.reason != 0 || src.in_std || !(cast == checked::BOOL || cast.is_lanes()) {
+        return s->stop(25)
+    }
+    let x: String = source_of(src, a, arg)
+    if cast == checked::BOOL {
+        s.reports->add(
+            src,
+            at,
+            "operand-type",
+            "there is no conversion to `bool`",
+            "compare instead, as in `${x} != 0`",
+        )
+        return s->proven_part(b, src, a, arg, 2204)
+    }
+    let message = "there is no conversion to `${name}`: conversions between lane types are not built yet"
+    if !cast.is_vector() {
+        s.reports->add(
+            src,
+            at,
+            "operand-type",
+            own message,
+            "a mask is what a comparison of two vectors gives, as `a < b`",
+        )
+        return s->proven_part(b, src, a, arg, 2204)
+    }
+    s->lookup_edit(
+        b,
+        src,
+        at,
+        "operand-type",
+        "${message}, and a vector with every lane `x` is `${name}.filled(x)`",
+        EngineEdit{
+            start: at,
+            end: lone_call_end(a, arg, at),
+            text: "${name}.filled(${x})",
+            lead: "for every lane `x`, write ",
+            ..
+        },
+    )
+    return s->proven_part(b, src, a, arg, 2204)
+}
+
+// Where the call with `arg` as its only argument ends.
+fn lone_call_end(a: ast::Arena, arg: ast::ExprRef, at: u32) u32 {
+    for i in 0..<a.expr_count() {
+        let e: ast::Expr = a.expr(ast::ExprRef{ index: i })
+        match e.kind {
+            ast::ExprKind.Call => {
+                if e.kind.callee.start == at && a.operands.get(e.kind.args)[0] == arg {
+                    return e.end
+                }
+            }
+            _ => {}
+        }
+    }
+    return a.expr(arg).end
+}
+
+// A bound with a type no range counts in, `t`, or a literal with a fraction,
+// which has none. The loop is still checked, with a counter of no type.
+fn (s: mut Forward)->range_bound(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    r: ast::Range,
+    bound: ast::ExprRef,
+    t: ?checked::Type,
+) bool {
+    if s.reason != 0 || s.poisoned || s.child || s.refusal != 0 || !s.result_evidence() {
+        return false
+    }
+    let what: String
+    let float: bool
+    if t != null {
+        float = t.is_float()
+        if !float && t != checked::BOOL && t != checked::STRING {
+            return false
+        }
+        what = "${diag::an(b.table_type_name(t, src, b.units))}"
+    } else {
+        if literal_sites(a, bound) == 0 || !floats_default(a, [bound]) {
+            return false
+        }
+        float = true
+        what = "the float `${source_of(src, a, bound)}`"
+    }
+    let fix: String
+    if float {
+        fix = "count with an integer and convert it in the body, as in `for i in 0..<10 {` and `let x = f64(i) / 10`"
+    } else {
+        fix = "give both bounds one integer type, as in `0..<n`"
+    }
+    s.reports->add(
+        src,
+        a.expr(bound).start,
+        "range-type",
+        "a range counts integers, so a bound can't be ${what}",
+        own fix,
+    )
+    s.skipped = true
+    if r.counter.text(src) != "_" && !s->poison_name(b, src, r.counter, false) {
+        s->stop(6)
+        return true
+    }
+    s->missing(1321)
+    return true
+}
+
+// A bound of a range that isn't an integer in every instance.
+fn (s: mut Forward)->range_parameter(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    r: ast::Range,
+    t: checked::Type,
+) {
+    if s.reason != 0 || src.in_std || !b.is_parameter(t) || !b.display_ready(t, 0) {
+        s->stop(6)
+        return
+    }
+    // A number written as the first bound takes the type of the second.
+    var bound: ast::ExprRef = r.start
+    if parser::needs_context(r.start, a) {
+        bound = r.end
+    }
+    let bounds: u8 = b.types.forward_numeric(t)
+    let p: String = b.table_type_name(t, src, b.units)
+    var message = "a range counts integers, so a bound can't be ${diag::an(p)}"
+    let fix: String
+    if bounds == 0 {
+        message->append(", a type parameter")
+    } else {
+        message->append(" under `${engine_spelled_in(bounds)}`")
+    }
+    if (bounds & FLOAT_BOUND) != 0 {
+        fix = "count with an integer and convert it in the body, as in `for i in 0..<10 {` and `let x = ${p}(i) / 10.0`; a range counts in a `${p}` under `std::Integer`"
+    } else {
+        if bounds != 0 {
+            message->append(", which admits floats")
+        }
+        let to: String = numeric_integer_of(bounds)
+        fix = "constrain `${p}` by `${to}`${in_place_of(bounds)}, as in `${p}: ${to}`: a range then counts in `${p}`"
+    }
+    s.reports->add(src, a.expr(bound).start, "range-type", own message, own fix)
+    s->proven_part(b, src, a, bound, 2206)
+}

@@ -1,0 +1,2941 @@
+//! Flow joins, guarded places, contextual fit and interpolation.
+import std
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// An uninitialized let can be declared before its backing in the same
+// block. Neither may escape the block; invalidation must also look back.
+fn (s: mut Forward)->loan_lives(slot: usize, loan: u32) bool {
+    let root: usize = s.root(loan)
+    if root < slot {
+        return true
+    }
+    // lock_data installs its slot before opening the block and pops it
+    // on unlock. It cannot back an earlier let in the enclosing scope.
+    if s.locals[root - 1].lock_data {
+        return false
+    }
+    if root == slot || s.declaring_statement(slot) != s.declaring_statement(root) {
+        return false
+    }
+    s.reverse_loans = true
+    return true
+}
+
+// Keep all possible backing paths at a divergent let. Flatten a prior
+// join once when storing it, not on every later read.
+fn (s: mut Forward)->join_source(slot: usize, loan: u32) bool {
+    let paths: ?u32 = s->with_source(slot, s.locals[slot - 1].state.sources, loan, s.merged.len())
+    if paths == null {
+        return false
+    }
+    var state: ForwardState = s.locals[slot - 1].state
+    if state.sources != paths {
+        state.sources = paths
+        s->update(slot, state)
+    }
+    return true
+}
+
+// The places in `paths`, and what `loan` lies in. Null if that ends before
+// the local at `slot`. The arms merged from `saved` on count too: the loan may
+// be from one of them, of a name that is a choice of places in that arm alone.
+fn (s: mut Forward)->with_source(slot: usize, paths: u32, loan: u32, saved: usize) ?u32 {
+    if loan == 0 || loan == u32(slot) * 2 {
+        return paths
+    }
+    if !s->loan_lives(slot, loan) {
+        return null
+    }
+    let root: usize = s.root(loan)
+    var more: u32 = s.locals[root - 1].state.sources
+    for i in saved..<s.merged.len() {
+        if s.merged[i].slot == root {
+            more = s->either_fields(more, s.merged[i].state.sources)
+        }
+    }
+    if s.field_present(paths, loan) {
+        return s->either_fields(paths, more)
+    }
+    return s->either_fields(s->add_proof(paths, loan), more)
+}
+
+fn (s: mut Forward)->either_fields(left: u32, right: u32) u32 {
+    if left == 0 || left == right {
+        return right
+    }
+    var paths: u32 = left
+    var rest: u32 = right
+    for rest != 0 {
+        let link: ForwardOmission = s.field_link(rest)
+        if !s.field_present(paths, link.field) {
+            paths = s->add_proof(paths, link.field)
+        }
+        rest = link.prior
+    }
+    return paths
+}
+
+// What has moved whichever of two paths ran.
+fn (s: mut Forward)->gone_fields(left: ForwardState, right: ForwardState) u32 {
+    if left.gone == right.gone || (!left.live && !left.maybe) {
+        return right.gone
+    }
+    if !right.live && !right.maybe {
+        return left.gone
+    }
+    return s->gone_within(right.gone, left.gone, s->gone_within(left.gone, right.gone, 0))
+}
+
+// Adds to `to` the fields of `some` that went with one of `others`.
+fn (s: mut Forward)->gone_within(some: u32, others: u32, to: u32) u32 {
+    var kept: u32 = to
+    var rest: u32 = some
+    for rest != 0 {
+        let link: ForwardOmission = s.field_link(rest)
+        if (
+            others != 0
+            && s.missing_read(others, link.field, true)
+            && !s.field_present(kept, link.field)
+        ) {
+            kept = s->add_proof(kept, link.field)
+        }
+        rest = link.prior
+    }
+    return kept
+}
+
+// Projection singletons fit inline. Local roots and larger sets use
+// the same immutable chain as partial moves; snapshots cost one word.
+fn (s: Forward).field_link(fields: u32) ForwardOmission {
+    if (fields & 1) != 0 {
+        return ForwardOmission{ prior: 0, field: fields }
+    }
+    return s.omissions[usize(fields >> 1) - 1]
+}
+
+fn (s: Forward).field_present(fields: u32, path: u32) bool {
+    var rest: u32 = fields
+    for rest != 0 {
+        let entry: ForwardOmission = s.field_link(rest)
+        if entry.field == path {
+            return true
+        }
+        rest = entry.prior
+    }
+    return false
+}
+
+fn (s: mut Forward)->add_proof(fields: u32, path: u32) u32 {
+    if fields == 0 && (path & 1) != 0 {
+        return path
+    }
+    s.omissions->push(ForwardOmission{ prior: fields, field: path })
+    return u32(s.omissions.len()) * 2
+}
+
+fn (s: mut Forward)->common_fields(left: u32, right: u32) u32 {
+    if left == right || right == 0 {
+        return right
+    }
+    var result: u32 = 0
+    var rest: u32 = left
+    for rest != 0 {
+        let entry: ForwardOmission = s.field_link(rest)
+        if s.field_present(right, entry.field) {
+            result = s->add_proof(result, entry.field)
+        }
+        rest = entry.prior
+    }
+    return result
+}
+
+fn (s: mut Forward)->combine(
+    slot: usize,
+    left: ForwardState,
+    right: ForwardState,
+    fork: ForwardFork,
+) ForwardState {
+    // Explicit arms must agree on replacing the initializer. Only an
+    // omitted final else at the declaring level can inherit the default.
+    var settled: ForwardStores = left.stores
+    if left.stores != right.stores {
+        settled = ForwardStores.Mixed
+        let choice: u32 = s.locals[slot - 1].branch
+        if choice > 1 && s.drops.scopes[s.drops.scopes.len() - 1].statement + 2 == choice {
+            if fork.implicit {
+                settled = left.stores
+            } else {
+                s.locals[slot - 1].branch = 0
+            }
+        }
+    }
+    var loan: u32 = left.loan
+    var sources: u32 = s->either_fields(left.sources, right.sources)
+    var guarded: bool = left.maybe || right.maybe || left.live != right.live
+    var missing: u32 = left.missing
+    if left.missing != right.missing {
+        // Reads require the field on every path; per-member live bits
+        // retain the branch-specific information needed for cleanup.
+        missing = s->either_fields(left.missing, right.missing)
+    }
+    if left.loan != right.loan && s->stands_for(left.loan, right.loan) {
+        loan = right.loan
+    } else if left.loan != right.loan && !s->stands_for(right.loan, left.loan) {
+        var chosen: ?u32 = null
+        if left.live && right.live && missing == 0 && !s.locals[slot - 1].writable {
+            chosen = s->with_source(slot, sources, left.loan, fork.saved)
+            if chosen != null {
+                chosen = s->with_source(slot, chosen, right.loan, fork.saved)
+            }
+        }
+        // A choice of two fields does not borrow unrelated fields of
+        // the same record. Keep the exact alternatives through the join.
+        if chosen != null {
+            sources = chosen
+            loan = u32(slot) * 2
+            guarded = guarded || left.loan == 0 || right.loan == 0
+        } else if left.once != 0 && (!left.live || !right.live) {
+            // A `let` that some path leaves unset is never read again, so what
+            // the other paths lent it isn't held.
+            loan = 0
+        } else {
+            s->stop(59)
+        }
+    }
+    var once: u32 = left.once
+    if once == 1 {
+        once = right.once
+    }
+    let unset: u32
+    if once > 1 && (!left.live || !right.live) {
+        if left.once == 1 {
+            unset = s->unset_arm(fork.first_arm)
+        } else if left.unset != 0 {
+            unset = left.unset
+        } else if right.once == 1 {
+            unset = s->unset_arm(fork.current_arm)
+        } else {
+            unset = right.unset
+        }
+    } else {
+        unset = 0
+    }
+    var present: u8 = left.present
+    if right.present < present {
+        present = right.present
+    }
+    let field: u32 = s->common_fields(left.present_field, right.present_field)
+    var sender: ForwardSender = left.sender
+    if sender != right.sender {
+        if (
+            fork.implicit
+            && fork.sender_guard != 0
+            && sender == ForwardSender.Released
+            && right.sender == ForwardSender.Held
+        ) {
+            sender = ForwardSender.Guarded{ by: fork.sender_guard }
+        } else {
+            sender = ForwardSender.Unknown
+        }
+    }
+    return ForwardState{
+        live: left.live && right.live,
+        maybe: guarded,
+        once: once,
+        unset: unset,
+        stores: settled,
+        present: present,
+        writer_done: left.writer_done && right.writer_done,
+        present_field: field,
+        loan: loan,
+        sources: sources,
+        invalid: left.invalid || right.invalid,
+        missing: missing,
+        gone: s->gone_fields(left, right),
+        sender: sender,
+        emptied: s->common_fields(left.emptied, right.emptied),
+    }
+}
+
+// Coalesce repeated writes before rolling back. Only the last state of
+// each slot participates, never transient moves inside an arm.
+fn (s: mut Forward)->arm(f: mut ForwardFork) {
+    let start: usize = f.start
+    s->arm_from(mut f, start)
+}
+
+fn (s: mut Forward)->arm_from(f: mut ForwardFork, start: usize) {
+    if s.reason != 0 {
+        return
+    }
+    if f.blocks && s.tasks != f.arm_tasks {
+        s->part_tasks(f)
+    }
+    if s.dead && f.blocks {
+        // No path arrives, so what a block changes or proves ends with it.
+        f.arms += 1
+    } else if !s.terminal {
+        s->arrival(mut f, s.limit)
+    }
+    f.current_arm += 1
+    f.arm_tasks = s.tasks
+    f.jumps = s.jumps
+    s->rollback(start)
+    s.terminal = false
+}
+
+fn (s: mut Forward)->arrival(f: mut ForwardFork, limit: usize) {
+    if f.arms == 0 {
+        f.first_arm = f.current_arm
+    }
+    let prior: usize = s.merged.len()
+    for i in f.saved..<prior {
+        let slot: usize = s.merged[i].slot
+        let state: ForwardState = s.locals[slot - 1].state
+        let old: ForwardState = s.merged[i].state
+        let combined: ForwardState = s->combine(slot, old, state, f)
+        s.merged[i].state = combined
+    }
+    for i in f.start..<s.undo.len() {
+        let slot: usize = s.undo[i].slot
+        if slot > limit {
+            continue
+        }
+        var known = false
+        for j in f.saved..<s.merged.len() {
+            if s.merged[j].slot == slot {
+                known = true
+                break
+            }
+        }
+        if !known {
+            var state: ForwardState = s.locals[slot - 1].state
+            if f.arms > 0 {
+                let old: ForwardState = s.undo[i].state
+                state = s->combine(slot, old, state, f)
+            }
+            s.merged->push(ForwardDelta{ slot: slot, state: state })
+        }
+    }
+    f.arms += 1
+}
+
+// A break crosses any number of unfinished branches. Keep its arrivals
+// apart from those branches, but use the same sparse join for both.
+fn (s: mut Forward)->break_edge() {
+    if s.reason != 0 {
+        return
+    }
+    let i: usize = s.edges.len() - 1
+    if s.dead {
+        s.edges[i].dead_break = true
+        return
+    }
+    s->drop_results()
+    s->guard_arrival(s.edges[i].guards, true)
+    var exits: ForwardFork = s.edges[i].exits
+    for d in s.undo[exits.start..] {
+        let l: ForwardLocal = s.locals[d.slot - 1]
+        if d.slot <= s.edges[i].limit && !l.take_round && (!l.state.live || l.state.missing != 0) {
+            s.locals[d.slot - 1].take_leaves = true
+        }
+    }
+    mem::swap(mut s.breaks, mut s.merged)
+    s->arrival(mut exits, s.edges[i].limit)
+    mem::swap(mut s.breaks, mut s.merged)
+    s.edges[i].exits = exits
+}
+
+struct ForwardRetirement {
+    loop: u32,
+    path: u32,
+    // What it named changed, so it ends with the loop. The outer read is
+    // repeated only if a pass of its own loop comes round again.
+    outer_read: ?u32 = null,
+}
+
+fn (s: mut Forward)->join_loop() {
+    let loop: ForwardLoop = s.edges[s.edges.len() - 1]
+    let exits: ForwardFork = loop.exits
+    s.edges->pop()
+    s.limit = exits.outer
+    if s.reason != 0 {
+        // The walk can go on once it is reported. An outer loop may not
+        // count these arrivals as its own.
+        s.breaks->keep_first(exits.saved)
+        return
+    }
+    s->rollback(exits.start)
+    if exits.saved == s.breaks.len() {
+        s.forks -= 1
+        s.terminal = exits.arms == 0
+        if s.terminal && loop.dead_break && !s.dead {
+            // Nothing leaves it, but code after it isn't reported as unreachable.
+            s->stop(61)
+            return
+        }
+    } else {
+        mem::swap(mut s.breaks, mut s.merged)
+        s->join(exits)
+        mem::swap(mut s.breaks, mut s.merged)
+    }
+    // Only a `break` leaves an endless loop. One above the move does it in the
+    // pass after, one below it in the same pass.
+    for lost in s.lost {
+        if lost.kind != ForwardLoss.Value || lost.loop != loop.start {
+            continue
+        }
+        for slot in 1..=loop.limit {
+            if s.locals[slot - 1].start == lost.declared {
+                s.locals[slot - 1].take_round = !(loop.endless && s.locals[slot - 1].take_leaves)
+                s.locals[slot - 1].take_leaves = false
+            }
+        }
+    }
+    // A break or the header test may follow an invalidating pass. On
+    // leaving the loop transfer that restriction into ordinary flow so
+    // a terminal arm can roll it back. No enclosing pass relied on it.
+    for s.retirements.len() > 0 {
+        let last: usize = s.retirements.len() - 1
+        let retired: ForwardRetirement = s.retirements[last]
+        if retired.loop != loop.number {
+            break
+        }
+        s.retirements->keep_first(last)
+        let slot: usize = s.root(retired.path)
+        var state: ForwardState = s.locals[slot - 1].state
+        if retired.outer_read != null {
+            s.locals[slot - 1].carried_read = retired.outer_read
+        } else {
+            s.locals[slot - 1].carried_read = 0
+        }
+        state.invalid = true
+        s->update(slot, state)
+    }
+}
+
+fn (s: mut Forward)->join(f: ForwardFork) {
+    s->join_tasks(f.tasks, f.apart)
+    if s.reason != 0 {
+        return
+    }
+    s.limit = f.outer
+    s.forks -= 1
+    for i in f.saved..<s.merged.len() {
+        let d: ForwardDelta = s.merged[i]
+        if d.state != s.locals[d.slot - 1].state {
+            s->update(d.slot, d.state)
+        }
+    }
+    s.merged->keep_first(f.saved)
+    s.terminal = f.arms == 0
+}
+
+fn (s: Forward).writable_binding(slot: usize) bool {
+    return slot > s.parameters && !s.locals[slot - 1].owned && s.locals[slot - 1].writable
+}
+
+// A loan is a fact about a binding's incoming value: a read of it prevents
+// forgetting it on re-entry.
+fn (s: mut Forward)->read_carried(slot: usize) bool {
+    if s.dead {
+        return true
+    }
+    if s.locals[slot - 1].carried_read == u32.MAX {
+        s->stop(60)
+        return false
+    }
+    s.locals[slot - 1].carried_read = s.loop_number
+    return true
+}
+
+// A loan created in the outer loop is fresh on every outer pass. Only
+// loops whose header already contains the loan can repeat an earlier read.
+// Epochs increase even in nested loops, so the oldest such header covers
+// all its descendants (including already finished siblings).
+fn (s: Forward).repeated_read(slot: usize, read: u32) bool {
+    for loop in s.edges {
+        if slot <= loop.limit {
+            return read >= loop.number
+        }
+    }
+    return false
+}
+
+// What `lose_proofs` doesn't compare must be at the end of a pass as it was at
+// the header.
+fn (s: mut Forward)->edge() {
+    if s.reason != 0 || s.dead {
+        return
+    }
+    let loop: ForwardLoop = s.edges[s.edges.len() - 1]
+    if loop.holder != null {
+        s.edges[s.edges.len() - 1].holder = s->pass_holds(loop, loop.holder)
+    }
+    // An inherited guard may be consumed on an exit. Only a back edge
+    // would run the earlier narrowed read again with the new value.
+    for i in 0..<loop.guards {
+        let guard: ForwardGuard = s.refinements[i]
+        if guard.ended && !guard.settled && guard.read_in >= loop.number {
+            s->stop(40)
+            return
+        }
+    }
+    for i in loop.exits.start..<s.undo.len() {
+        let d: ForwardDelta = s.undo[i]
+        if d.slot > loop.limit {
+            continue
+        }
+        var first = true
+        for j in loop.exits.start..<i {
+            if s.undo[j].slot == d.slot {
+                first = false
+                break
+            }
+        }
+        if first {
+            var back: ForwardState = s.locals[d.slot - 1].state
+            // `lose_proofs` compared the values and the proofs. One gained here
+            // can't strengthen the header: the first pass did not have it.
+            if d.state.once == 0 && s.locals[d.slot - 1].owned {
+                back.live = d.state.live
+                back.maybe = d.state.maybe
+                back.missing = d.state.missing
+                back.gone = d.state.gone
+            }
+            back.present = d.state.present
+            back.present_field = d.state.present_field
+            back.emptied = d.state.emptied
+            // A name that ended in the pass can't be used in the next one, and
+            // a change of what it stood for ends the view either way.
+            if back.loan != d.state.loan && s->stands_for(d.state.loan, back.loan) {
+                back.loan = d.state.loan
+            }
+            // A `let` is given its value once, so a pass adds only what a name in
+            // the list stood for, or the other side of a `??` that reads it. No
+            // view from an earlier pass lies there.
+            back.sources = d.state.sources
+            // An invalidated loan is harmless only if no pass reads it. The
+            // marker must survive sibling and loop rollback.
+            if (
+                back.invalid
+                && !d.state.invalid
+                && (d.state.loan != 0 || s.writable_binding(d.slot))
+            ) {
+                let read: u32 = s.locals[d.slot - 1].carried_read
+                if read != u32.MAX {
+                    let outer_read: ?u32
+                    if s.repeated_read(d.slot, read) {
+                        // A read in the current pass is final. An enclosing
+                        // one ends with what was read.
+                        if read >= loop.number {
+                            s->stop(60)
+                            return
+                        }
+                        outer_read = read
+                    } else {
+                        outer_read = null
+                    }
+                    s.retirements->push(
+                        ForwardRetirement{
+                            loop: loop.number,
+                            path: u32(d.slot) * 2,
+                            outer_read: outer_read,
+                        },
+                    )
+                }
+                s.locals[d.slot - 1].carried_read = u32.MAX
+                back.invalid = false
+            }
+            if s.clone_list(d.slot) && !d.state.sender.tells() {
+                // The header takes the list to hold one, whatever a pass does.
+                back.sender = d.state.sender
+            }
+            if d.state != back {
+                s->stop(60)
+                return
+            }
+        }
+    }
+}
+
+fn forward_fits(t: checked::Type, want: checked::Type) bool {
+    if t == checked::ERR {
+        return false
+    }
+    if t == want || want == checked::ERR {
+        return true
+    }
+    if want.is_union() {
+        return t == want.union_error() || forward_fits(t, want.union_value())
+    }
+    return want.is_optional() && t == want.item()
+}
+
+// A narrowed name or field may be passed at an intermediate optional
+// depth. Recover its existing payload operand; never synthesize an extra
+// layer merely because two types have the same base.
+fn (s: mut Forward)->recover_optional(want: checked::Type) checked::Type {
+    var id: ?checked::ExprId = s.value
+    for id != null {
+        let row: checked::Expr = s.out.expr(id)
+        if row.type == want {
+            s.value = id
+            return want
+        }
+        if row.type == want.item() {
+            return s->emit(want, checked::ExprKind.Wrap{ operand: id })
+        }
+        match row.kind {
+            checked::ExprKind.Payload => id = row.kind.operand
+            _ => break
+        }
+    }
+    if s.reason == 0 {
+        s.misfit_depth = s.depth + 1
+    }
+    return s->stop(11)
+}
+
+// Builtin lines and closed declarations both attach conditions to a
+// specific implementation. Follow direct interface bounds down the
+// actual type arguments, including Map's separate key and value bounds.
+fn (types: TypeStore).wire_proof(t: checked::Type, to: u32) bool {
+    if t == checked::ERR || t.depth() > 1 {
+        return false
+    }
+    let id: ?u32 = t.named_index()
+    if id == null {
+        let prefix: ?Prefix = types.installed()
+        if prefix == null {
+            return types.line_proof(t, to, types.source_indexes)
+        }
+        if types.prefix_indexes.len() != 0 {
+            return types.line_proof(t, to, types.prefix_indexes[0])
+        }
+        // A first builtin use may be an interface conversion, including a
+        // condition on a nested argument. Do not prime the old lookup cache.
+        if prefix.live.len() != 0 {
+            return types.line_proof(t, to, prefix.live[0].indexes)
+        }
+        let indexes: EngineTypeIndexes!RowError = prefix.engine_type_indexes()
+        return indexes.error == null && types.line_proof(t, to, indexes)
+    }
+    if !types.holds(id) {
+        return false
+    }
+    let row: TypeRow = types.row(id)
+    if row.iface != null {
+        return false
+    }
+    if row.param {
+        for bound in row.constraints {
+            if types.holds(bound) && types.reaches(bound, to) {
+                return true
+            }
+        }
+        return false
+    }
+    let decl: u32 = row.decl(id)
+    if !types.holds(decl) {
+        return false
+    }
+    for k in types.row(decl).implemented {
+        if (
+            types.holds(k)
+            && types.reaches(k, to)
+            && types.wire_bounds(types.row(decl).conditions, row.args, k)
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (types: TypeStore).line_proof(t: checked::Type, to: u32, indexes: EngineTypeIndexes) bool {
+    let line: ?EngineLineOf = indexes.line_of(t)
+    if line == null {
+        return false
+    }
+    let row: EngineBuiltinLine = indexes.lines[usize(line.line)]
+    if !row.implemented.contains(to) {
+        return false
+    }
+    return line.arg == null || types.wire_bounds(row.conditions, [line.arg], to)
+}
+
+fn (types: TypeStore).wire_bounds(conditions: []Condition, args: []checked::Type, to: u32) bool {
+    for cond in conditions {
+        if cond.on != Target.Iface{ index: to } {
+            continue
+        }
+        let i = usize(cond.parameter)
+        if i >= args.len() || args[i] == checked::ERR {
+            return false
+        }
+        let bound: Target = cond.bound
+        match bound {
+            Target.Iface => {
+                if !types.holds(bound.index) || !types.wire_proof(args[i], bound.index) {
+                    return false
+                }
+            }
+            Target.Std => {
+                if types.meets(args[i], bound) != Has.Yes {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+fn (b: BodyInput).forward_interface(t: checked::Type, to: u32) ?EngineBorrowAs {
+    let target: TypeRow = b.types.row(to)
+    let standard: bool = b.forward_std(target.src)
+    let from: ?u32 = t.named_index()
+    if from != null && b.types.holds(from) && b.types.row(from).iface != null {
+        if b.types.reaches(from, to) {
+            return EngineBorrowAs.Upcast
+        }
+        if (
+            standard
+            && (
+                target.name == "std::Format"
+                || (
+                    target.name == "std::AnyThread"
+                    && (b.types.row(from).std_ifaces & ANY_THREAD) != 0
+                )
+            )
+        ) {
+            return EngineBorrowAs.Dyn
+        }
+        return null
+    }
+    // A direct interface adapts its witness above. A concrete value can
+    // only supply a structural witness when it holds no interface.
+    if standard && (target.name == "std::Format" || target.name == "std::AnyThread") {
+        let base: ?u32 = t.base().named_index()
+        if (
+            !t.base().is_union()
+            && (base == null || b.types.holds(base))
+            && b.types.satisfies(t, to) == Has.Yes
+        ) {
+            return EngineBorrowAs.Dyn
+        }
+        return null
+    }
+    if standard && target.name == "std::Error" {
+        if from != null && b.types.holds(from) && b.types.row(from).is_error {
+            return EngineBorrowAs.Dyn
+        }
+        return null
+    }
+    if b.types.wire_proof(t, to) {
+        return EngineBorrowAs.Dyn
+    }
+    return null
+}
+
+fn (s: mut Forward)->interface_value(
+    want: checked::Type,
+    how: EngineBorrowAs,
+    id: checked::ExprId,
+    writable: bool,
+) checked::Type {
+    if how == EngineBorrowAs.Upcast {
+        return s->emit(want, checked::ExprKind.Upcast{ operand: id, borrowed: writable })
+    }
+    return s->emit(want, checked::ExprKind.Dyn{ operand: id, table: 0, borrowed: writable })
+}
+
+// A function's own name can still need an adapter, which an address
+// already held by a local or a field cannot.
+fn (s: Forward).named_value(id: checked::ExprId) bool {
+    match s.out.expr(id).kind {
+        checked::ExprKind.Func => return true
+        _ => return false
+    }
+}
+
+fn (s: mut Forward)->fit(b: BodyInput, t: checked::Type, want: checked::Type) checked::Type {
+    return s->fit_value(b, t, want, false)
+}
+
+fn (s: mut Forward)->fit_value(
+    b: BodyInput,
+    t: checked::Type,
+    want: checked::Type,
+    borrowed: bool,
+) checked::Type {
+    if !forward_fits(t, want) {
+        // Erasure to AnyPtr preserves nullability. Even when the target
+        // adds a nullable layer this is one AsVoid, not an optional wrap.
+        if (
+            b.types.foreign_pointer(want)
+            && b.types.pointee(want.base()) == checked::VOID
+            && (!t.is_optional() || want.is_optional())
+            && b.types.raw_pointer(t)
+            && b.types.pointee(t.base()) != checked::VOID
+            && s.value != null
+            && s.out.expr(s.value).type == t
+        ) {
+            return s->emit(want, checked::ExprKind.AsVoid{ operand: s.value })
+        }
+        if t != checked::ERR && s.value != null && s.out.expr(s.value).type == t {
+            if b.c != null && b.native_callback_fit(t, want) && !s.named_value(s.value) {
+                return s->emit(want, checked::ExprKind.AsVoid{ operand: s.value })
+            }
+            if want.is_optional() {
+                return s->recover_optional(want)
+            }
+        }
+        let expected: ?u32 = want.named_index()
+        if (
+            borrowed
+            && expected != null
+            && b.types.holds(expected)
+            && b.types.row(expected).iface != null
+        ) {
+            let how: ?EngineBorrowAs = b.forward_interface(t, expected)
+            let id: ?checked::ExprId = s.value
+            if how != null && id != null && s.out.expr(id).type == t {
+                return s->interface_value(want, how, id, false)
+            }
+        }
+        if expected != null && b.types.holds(expected) && b.types.is_slice(want) {
+            let item: checked::Type
+            if t == checked::STRING {
+                item = checked::TYPE_U8
+            } else {
+                item = b.run_item(t)
+            }
+            let value: ?checked::ExprId = s.value
+            if item != checked::ERR && item == b.types.row(expected).args[0] {
+                // A prior missing operand (e.g. an unfinished interpolation)
+                // prevents emitting the view. It is not an item type mismatch.
+                if value == null {
+                    if s.pending != 0 {
+                        return s->stop(s.pending)
+                    }
+                    return s->stop(11)
+                }
+                // A slice consumes a view of the complete collection, not
+                // the array or list value used to form that view.
+                let id: ?u32 = t.named_index()
+                if id != null && b.types.holds(id) && b.types.row(id).array != null {
+                    return s->emit(want, checked::ExprKind.ArraySlice{ operand: value })
+                }
+                // A read-only argument keeps its backing path until the
+                // call releases its loans. An escaping or owning parameter
+                // needs a separate decision about the items' lifetime.
+                if borrowed {
+                    if t == checked::STRING {
+                        s.view = true
+                        return s->emit(want, checked::ExprKind.StrBytes{ operand: value })
+                    }
+                    if id != null && b.types.holds(id) {
+                        let row: TypeRow = b.types.row(id)
+                        if b.forward_std(row.src) && !b.types.is_slice(t) {
+                            s.view = true
+                            return s->emit(want, checked::ExprKind.AsSlice{ operand: value })
+                        }
+                    }
+                }
+                s->missing(1010)
+                return t
+            }
+        }
+        if s.reason == 0 {
+            s.misfit_depth = s.depth + 1
+        }
+        return s->stop(11)
+    }
+    if want == checked::ERR || want == t {
+        return t
+    }
+    let operand: ?checked::ExprId = s.value
+    if want.is_union() {
+        s->wrap_result(want)
+    } else if operand != null && s.out.expr(operand).type == t {
+        return s->emit(want, checked::ExprKind.Wrap{ operand: operand })
+    } else {
+        s->missing(1306)
+    }
+    return want
+}
+
+fn (s: mut Forward)->restore(mark: usize) {
+    s.refinements->keep_first(mark)
+}
+
+fn (b: BodyInput).run_item(t: checked::Type) checked::Type {
+    let id: ?u32 = t.named_index()
+    if id != null && b.types.holds(id) {
+        let row: TypeRow = b.types.row(id)
+        if (
+            row.args.len() == 1
+            && row.generic != null
+            && b.types.holds(row.generic)
+            && (row.array != null || b.types.is_slice(t) || b.types.list_fields(row, false) != null)
+        ) {
+            return row.args[0]
+        }
+    }
+    return checked::ERR
+}
+
+fn (s: mut Forward)->comparison_view(
+    b: BodyInput,
+    id: checked::ExprId,
+    view: checked::Type,
+    site: u32,
+) checked::ExprId {
+    let t: checked::Type = s.out.expr(id).type
+    if t == view {
+        return id
+    }
+    s->fact_input(b, id)
+    s.value = id
+    s->fit_value(b, t, view, true)
+    let value: ?checked::ExprId = s.value
+    s->injection_fact(b, site, value)
+    return value ?? id
+}
+
+// A nested literal can take a hint only if every leaf needs one.
+fn contextual_operand(a: ast::Arena, e: ast::ExprRef, depth: usize) bool {
+    if depth > 32 {
+        return false
+    }
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.ArrayLit => {
+            for part in a.operands.get(k.items) {
+                if !contextual_operand(a, part, depth + 1) {
+                    return false
+                }
+            }
+            return true
+        }
+        ast::ExprKind.Null => return true
+        _ => return parser::needs_context(e, a)
+    }
+}
+
+// Equality can lift the left value to the right optional. Keep the
+// normal left-to-right hint for literals and other contextual operands.
+fn (s: mut Forward)->equality_type(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    rhs: ast::ExprRef,
+    left: checked::Type,
+) checked::Type {
+    if !left.is_optional() && !left.is_union() {
+        let k: ast::ExprKind = a.expr(rhs.strip_parens(a)).kind
+        match k {
+            ast::ExprKind.ArrayLit => {
+                // A typed element fixes the array independently. In particular,
+                // comparing List<?T> with [x] must not implicitly lift x: T.
+                let item: checked::Type = b.run_item(left)
+                if item == checked::ERR {
+                    // The caller knows the operator.
+                    s.misfit_depth = s.depth + 1
+                    return s->stop(37)
+                }
+                let hint: checked::Type
+                if contextual_operand(a, rhs, 0) {
+                    hint = b->forward_slice(item)
+                } else {
+                    hint = checked::ERR
+                }
+                let right: checked::Type = s->expr(mut b, src, a, rhs, hint)
+                // Equal array types follow the normal array comparison path:
+                // check equality on the array, then convert both whole views.
+                if right == left {
+                    return left
+                }
+                if b.run_item(right) != item {
+                    if s.reason == 0 && right != checked::ERR {
+                        // Its items have a type of their own, another one.
+                        s.actual = right
+                        s.misfit_depth = s.depth + 1
+                        return s->stop(11)
+                    }
+                    return s->stop(37)
+                }
+                let view: checked::Type = b->forward_slice(item)
+                if view == checked::ERR {
+                    return s->stop(36)
+                }
+                return view
+            }
+            ast::ExprKind.Name,
+            ast::ExprKind.Field,
+            ast::ExprKind.Index,
+            ast::ExprKind.Try,
+            ast::ExprKind.Slice,
+            ast::ExprKind.Call,
+            ast::ExprKind.PathCall,
+            ast::ExprKind.MethodCall => {
+                let hint: checked::Type
+                if left.is_number() && s.literal_like(b, src, a, rhs, 0) {
+                    hint = left
+                } else {
+                    hint = checked::ERR
+                }
+                let right: checked::Type = s->expr(mut b, src, a, rhs, hint)
+                if right.is_optional() && right.item() == left {
+                    return right
+                }
+                // Run equality compares matching items through one slice
+                // type. Argument-only conversions (notably String to bytes)
+                // are not valid here.
+                if right != left && left.named_index() != null && right.named_index() != null {
+                    let item: checked::Type = b.run_item(left)
+                    if item != checked::ERR && b.run_item(right) == item {
+                        if b.forward_is_slice(left) {
+                            return left
+                        }
+                        if b.forward_is_slice(right) {
+                            return right
+                        }
+                        let view: checked::Type = b->forward_slice(item)
+                        if view == checked::ERR {
+                            return s->stop(36)
+                        }
+                        return view
+                    }
+                }
+                if right == checked::STRING && b.forward_is_slice(left) {
+                    s.misfit_depth = s.depth + 1
+                    return s->stop(11)
+                }
+                let value: ?checked::ExprId = s.value
+                s->fit(b, right, left)
+                if s.value != value {
+                    let fitted: ?checked::ExprId = s.value
+                    s->injection_fact(b, s.events.completed, fitted)
+                }
+                return left
+            }
+            _ => {}
+        }
+    }
+    let compared: ?u32 = s.compared
+    s.compared = rhs.strip_parens(a).index
+    s->expr(mut b, src, a, rhs, left)
+    s.compared = compared
+    return left
+}
+
+// `path::extension` returns a suffix without the dot. Only equality
+// against a literal can trigger its dotted-extension diagnostic.
+fn forward_dotted(src: diag::Source, a: ast::Arena, call: ast::ExprRef, other: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(other.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.String => {
+            if !dotted_literal(src.spelling(k.bytes)) {
+                return false
+            }
+        }
+        _ => return false
+    }
+    let f: ast::ExprKind = a.expr(call.strip_parens(a)).kind
+    match f {
+        ast::ExprKind.PathCall => return f.name.text(src) == "extension"
+        ast::ExprKind.Call => return f.callee.text(src) == "extension"
+        _ => return false
+    }
+}
+
+// Both operands have checked. Only the resolved standard function, not
+// another module's identically named call, can supply this diagnosis.
+fn (s: mut Forward)->dotted_extension(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    lhs: ?checked::ExprId,
+    rhs: ?checked::ExprId,
+) {
+    let k: ast::ExprKind = a.expr(e).kind
+    let id: ?checked::ExprId
+    let call: ast::ExprRef
+    let other: ast::ExprRef
+    let op: ast::BinOp
+    match k {
+        ast::ExprKind.Binary => {
+            op = k.op
+            if forward_dotted(src, a, k.lhs, k.rhs) {
+                id = lhs
+                call = k.lhs
+                other = k.rhs
+            } else if forward_dotted(src, a, k.rhs, k.lhs) {
+                id = rhs
+                call = k.rhs
+                other = k.lhs
+            } else {
+                return
+            }
+        }
+        _ => return
+    }
+    if id == null || s.reason != 0 || s.pending != 0 {
+        s->stop(201)
+        return
+    }
+    let value: checked::ExprKind = s.out.expr(id).kind
+    match value {
+        checked::ExprKind.Call => {
+            if value.call.through != null {
+                return
+            }
+            let sig: SignatureRow!RowError = b.sig_at(value.call.func)
+            if sig.error != null {
+                s->stop(201)
+                return
+            }
+            if sig.name != "path::extension" || !sig.callee.access.src.in_std() {
+                return
+            }
+        }
+        _ => return
+    }
+    if b.result != checked::BOOL || !s.final_return(a, e) {
+        s->stop(201)
+        return
+    }
+    let lit: ast::ExprRef = other.strip_parens(a)
+    let node: ast::Expr = a.expr(lit)
+    let bytes: String
+    match node.kind {
+        ast::ExprKind.String => bytes = src.spelling(node.kind.bytes)
+        _ => {
+            s->stop(201)
+            return
+        }
+    }
+    let receiver: ?String
+    if compound_extension(bytes) {
+        let x: ast::ExprKind = a.expr(call.strip_parens(a)).kind
+        match x {
+            ast::ExprKind.PathCall => {
+                if x.args.len() != 1 {
+                    s->stop(201)
+                    return
+                }
+                let arg: ast::ExprRef = a.operands.get(x.args)[0]
+                match a.expr(arg).kind {
+                    ast::ExprKind.Name, ast::ExprKind.String, ast::ExprKind.Interp => {
+                        receiver = source_of(src, a, arg).clone()
+                    }
+                    _ => {
+                        s->stop(201)
+                        return
+                    }
+                }
+            }
+            _ => {
+                s->stop(201)
+                return
+            }
+        }
+    } else {
+        receiver = null
+    }
+    let message: String = dotted_message(source_of(src, a, e), op, receiver != null)
+    let edit: EngineEdit = dotted_edit(
+        a.expr(e),
+        node,
+        source_of(src, a, lit),
+        op,
+        receiver,
+        bytes[0] == '.',
+    )
+    if edit.text.contains("…") {
+        s->stop(201)
+        return
+    }
+    s->control_fix(b, src, node.start, "dotted-extension", own message, own edit)
+    s->refuse(201)
+}
+
+fn (s: Forward).narrow(path: u32, t: checked::Type) checked::Type {
+    var result: checked::Type = t
+    if path != 0 && (path & 1) == 0 && (t.is_optional() || t.is_union()) {
+        let present: u8 = s.locals[usize(path >> 1) - 1].state.present
+        if present != 0 {
+            if t.is_union() {
+                result = t.union_value()
+            } else {
+                for _ in 0..<present {
+                    result = result.item()
+                }
+            }
+        }
+    }
+    if (
+        (path & 1) != 0
+        && t.is_optional()
+        && s.field_present(s.locals[s.root(path) - 1].state.present_field, path)
+    ) {
+        // The joined field proof unwraps the outer tag only. Further
+        // tests are lexical guards, applied below in source order.
+        result = t.item()
+    }
+    if path != 0 && (t.is_optional() || t.is_union()) {
+        var ended = false
+        for guard in s.refinements {
+            if guard.path == path && !guard.settled {
+                if guard.ended {
+                    // `==`, `!=` and `??` take the place as it is declared,
+                    // whichever operand wrote it.
+                    if path != s.whole_read || guard.retested || result != t || t.depth() != 1 {
+                        return checked::ERR
+                    }
+                    ended = true
+                    continue
+                }
+                if ended {
+                    return checked::ERR
+                }
+                if result.is_union() {
+                    result = result.union_value()
+                } else if result.is_optional() {
+                    result = result.item()
+                }
+            }
+        }
+    }
+    return result
+}
+
+// Look up an existing place at a branch boundary, without resolving its
+// type again. Index projections are not stable narrowing subjects.
+fn (s: Forward).path_of(src: diag::Source, a: ast::Arena, e: ast::ExprRef) u32 {
+    let k: ast::ExprKind = s.access_kind(src, a, e)
+    match k {
+        ast::ExprKind.Name => return u32(s.slot(src.spelling(k.text))) * 2
+        ast::ExprKind.Paren => return s.path_of(src, a, k.value)
+        ast::ExprKind.Field => {
+            let parent: u32 = s.path_of(src, a, k.object)
+            let name: u32 = s.names.find(k.name.text(src)).index
+            return s.known_field(parent, name)
+        }
+        _ => return 0
+    }
+}
+
+fn (s: Forward).known_field(parent: u32, name: u32) u32 {
+    let direct: ?u32 = s.projections.get((u64(parent) << 32) | u64(name))
+    if direct != null || !s.unions {
+        return direct ?? 0
+    }
+    let shared: ?u32 = s.projections.get((u64(parent) << 32) | u64(UNION_FIELD))
+    if shared == null {
+        return 0
+    }
+    return s.projections.get((u64(shared) << 32) | u64(name)) ?? 0
+}
+
+// The place an expression names, its items included: they share one path,
+// so this can report an overlap and never narrow.
+fn (s: Forward).place_of(src: diag::Source, a: ast::Arena, e: ast::ExprRef) u32 {
+    let k: ast::ExprKind = s.access_kind(src, a, e)
+    match k {
+        ast::ExprKind.Paren => return s.place_of(src, a, k.value)
+        ast::ExprKind.Field => {
+            let parent: u32 = s.place_of(src, a, k.object)
+            return s.known_field(parent, s.names.find(k.name.text(src)).index)
+        }
+        ast::ExprKind.Index => {
+            let object: u32 = s.place_of(src, a, k.object)
+            return s.projections.get((u64(object) << 32) | u64(u32.MAX)) ?? 0
+        }
+        _ => return s.path_of(src, a, e)
+    }
+}
+
+// Each implicit wrap proves one arm. Storing that evidence alongside
+// the assignment means a join retains it only on unanimous arrivals.
+fn (s: mut Forward)->wrapped(slot: usize, t: checked::Type) {
+    if s.reason != 0 {
+        return
+    }
+    if s.locals[slot - 1].writer && s.value != null {
+        match s.out.expr(s.value).kind {
+            checked::ExprKind.Null => s.locals[slot - 1].state.writer_done = true
+            _ => {}
+        }
+    }
+    if t.is_optional() && !t.item().is_optional() {
+        // A payload write needs no wrapper. A whole binding can wrap a
+        // conversion (array to slice), so its source type alone is not proof.
+        if s.actual != t.item() {
+            let value: ?checked::ExprId = s.value
+            if value == null {
+                return
+            }
+            match s.out.expr(value).kind {
+                checked::ExprKind.Wrap => {}
+                _ => return
+            }
+        }
+        s.locals[slot - 1].state.present = 1
+        s.locals[slot - 1].given_value = true
+    } else if t.is_union() && s.actual != t {
+        s->result_proof(slot)
+    }
+}
+
+struct ForwardGuard {
+    read_in: u32 = 0,
+    path: u32,
+    ended: bool = false,
+    // The operand that was tested for null.
+    by: u32 = 0,
+    // Proven again after it ended, which isn't followed.
+    retested: bool = false,
+    // It ended in the test it is part of. Whatever that came to, the place
+    // holds what it is declared to after it.
+    settled: bool = false,
+}
+
+enum ForwardWrite implements std::Equality {
+    Replace,
+    Payload,
+    Borrow,
+}
+
+// A kill is monotone, even across sibling arms. Refuse a later read that
+// could depend on which arm wrote the place, rather than assuming either
+// type. Loop back edges also check earlier reads of the killed proof.
+fn (s: mut Forward)->write_place(path: u32, mode: ForwardWrite) {
+    if s.reason != 0 {
+        return
+    }
+    if (
+        mode == ForwardWrite.Borrow
+        && path != 0
+        && (path & 1) == 0
+        && s.locals[usize(path >> 1) - 1].state.present != 0
+    ) {
+        s->stop(40)
+        return
+    }
+    // A nullable binding has no writable wrapper, even after a test.
+    if (
+        path != 0
+        && (path & 1) == 0
+        && mode != ForwardWrite.Payload
+        && s.events.leaves.len() != 0
+        && s.events.leaves.contains(s.locals[usize(path >> 1) - 1].index)
+    ) {
+        s.absent_place = mode == ForwardWrite.Replace
+        s->stop(304)
+        return
+    }
+    // Joined proofs are part of the local state. A write retires only
+    // proofs beneath its target, and arm rollback restores them with the
+    // other fields of that local. A payload loan keeps the wrapper itself.
+    if path != 0 {
+        let slot: usize = s.root(path)
+        // A whole replacement need not have read the target first.
+        if (
+            s.writable_binding(slot) && (s.locals[slot - 1].state.invalid || !s->read_carried(slot))
+        ) {
+            s->stop(100)
+            return
+        }
+        // A writable name or argument can replace an empty wrapper.
+        if mode == ForwardWrite.Borrow && s.locals[slot - 1].state.writer_done {
+            var state: ForwardState = s.locals[slot - 1].state
+            state.writer_done = false
+            s->update(slot, state)
+        }
+        var fields: u32 = s.locals[slot - 1].state.present_field
+        for fields != 0 {
+            let entry: ForwardOmission = s.field_link(fields)
+            if (
+                (s.within(entry.field, path) || s.unions_meet(entry.field, path))
+                && !(entry.field == path && mode == ForwardWrite.Payload)
+            ) {
+                if s.unions_meet_inside(entry.field, path) {
+                    s->missing(1115)
+                }
+                var state: ForwardState = s.locals[slot - 1].state
+                let before: u32 = state.present_field
+                state.present_field = s->refill(before, path)
+                if mode == ForwardWrite.Payload {
+                    if s.field_present(before, path) {
+                        state.present_field = s->add_proof(state.present_field, path)
+                    }
+                    state.present_field = s->keep_standing(before, state.present_field, path)
+                }
+                s->update(slot, state)
+                break
+            }
+            fields = entry.prior
+        }
+    }
+    if s.refinements.len() == 0 {
+        return
+    }
+    if path == 0 {
+        s->stop(40)
+        return
+    }
+    for i in 0..<s.refinements.len() {
+        if s.refinements[i].settled {
+            continue
+        }
+        let guard: u32 = s.refinements[i].path
+        if (
+            s.refinements[i].ended
+            && s.within(path, guard)
+            && !(guard == path && mode == ForwardWrite.Replace)
+        ) {
+            s->stop(40)
+            return
+        }
+        if guard == path {
+            if mode == ForwardWrite.Payload {
+                continue
+            }
+            if mode != ForwardWrite.Replace {
+                s->stop(40)
+                return
+            }
+        }
+        if s.unions_meet_inside(guard, path) {
+            s->missing(1115)
+        }
+        if s.within(guard, path) || s.unions_meet(guard, path) {
+            s.refinements[i].ended = true
+            // The operands of one test run one after another, with no arm
+            // beside them where the proof could still stand.
+            s.refinements[i].settled = i >= s.test_from
+        }
+    }
+}
+
+// A right operand can invalidate a proof from the left. Keep that kill
+// through the enclosing test so refining its selected arm cannot recreate
+// the proof.
+fn (s: mut Forward)->finish_test(mark: usize) {
+    var kept: usize = mark
+    for i in mark..<s.refinements.len() {
+        if s.refinements[i].ended {
+            s.refinements[kept] = s.refinements[i]
+            s.refinements[kept].settled = !s.refinements[i].retested
+            kept += 1
+        }
+    }
+    s->restore(kept)
+}
+
+// An arm refines the same tests again after the write that ended one, so
+// only a test by another `operand` counts as a new proof. Within the test
+// where the first one ended, that isn't followed.
+fn (s: mut Forward)->prove_test(path: u32, operand: u32) {
+    for i in 0..<s.refinements.len() {
+        if s.refinements[i].ended && s.refinements[i].path == path {
+            if s.refinements[i].by != operand {
+                if s.refinements[i].settled {
+                    continue
+                }
+                s.refinements[i].retested = true
+            }
+            return
+        }
+    }
+    s.refinements->push(ForwardGuard{ path: path, by: operand, .. })
+}
+
+fn (s: mut Forward)->refine(src: diag::Source, a: ast::Arena, cond: ast::ExprRef, yes: bool) {
+    s->refine_test(src, a, cond, yes, false)
+}
+
+// Only a complete branch test establishes absence on the arm. A
+// short-circuit operand or loop probe may not reach that arm at all.
+fn (s: mut Forward)->refine_test(
+    src: diag::Source,
+    a: ast::Arena,
+    cond: ast::ExprRef,
+    yes: bool,
+    branch: bool,
+) {
+    if s.reason != 0 {
+        return
+    }
+    let k: ast::ExprKind = a.expr(cond.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Unary => {
+            if k.op == ast::UnaryOp.Not {
+                s->refine(src, a, k.operand, !yes)
+            }
+        }
+        ast::ExprKind.Binary => {
+            if (k.op == ast::BinOp.And && yes) || (k.op == ast::BinOp.Or && !yes) {
+                s->refine(src, a, k.lhs, yes)
+                s->refine(src, a, k.rhs, yes)
+                return
+            }
+            if k.op == ast::BinOp.And || k.op == ast::BinOp.Or {
+                // Either operand can decide this outcome. Keep only the
+                // paths proved by both, in left operand order.
+                let start: usize = s.refinements.len()
+                s->refine(src, a, k.lhs, yes)
+                let middle: usize = s.refinements.len()
+                if middle == start {
+                    return
+                }
+                s->refine(src, a, k.rhs, yes)
+                // Each test proves one layer. Consume its counterpart so
+                // a single right test cannot justify two left tests.
+                var next: usize = middle
+                var kept: usize = start
+                for i in start..<middle {
+                    let guard: ForwardGuard = s.refinements[i]
+                    for j in next..<s.refinements.len() {
+                        if guard.path == s.refinements[j].path {
+                            s.refinements[j] = s.refinements[next]
+                            next += 1
+                            s.refinements[kept] = guard
+                            kept += 1
+                            break
+                        }
+                    }
+                }
+                s->restore(kept)
+                return
+            }
+            if k.op != ast::BinOp.Ne && k.op != ast::BinOp.Eq {
+                return
+            }
+            let side: ast::ExprRef
+            if forward_null_literal(a.expr(k.rhs).kind) {
+                side = k.lhs
+            } else if forward_null_literal(a.expr(k.lhs).kind) {
+                side = k.rhs
+            } else {
+                return
+            }
+            if s.idle_tests.contains(side.index) {
+                return
+            }
+            let nonnull: bool = (k.op == ast::BinOp.Ne) == yes
+            let path: u32 = s.path_of(src, a, side)
+            if path == 0 {
+                return
+            }
+            // A failed test of the whole result proves neither arm.
+            if (
+                s.reports.items.len() != 0
+                && (path & 1) == 0
+                && s.narrow(path, s.locals[usize(path >> 1) - 1].type).is_union()
+            ) {
+                return
+            }
+            if nonnull {
+                s->prove_test(path, side.index)
+            } else {
+                if branch && (path & 1) == 0 {
+                    let slot: usize = usize(path >> 1)
+                    if s.locals[slot - 1].writer {
+                        var state: ForwardState = s.locals[slot - 1].state
+                        state.writer_done = true
+                        s->update(slot, state)
+                    }
+                }
+                s->success(src, a, side.strip_parens(a), path)
+            }
+        }
+        _ => {}
+    }
+}
+
+// A null error projection proves that the union holds its value.
+fn (s: mut Forward)->success(src: diag::Source, a: ast::Arena, e: ast::ExprRef, path: u32) {
+    let lhs: ast::ExprKind = a.expr(e).kind
+    match lhs {
+        ast::ExprKind.Field => {
+            if (path & 1) != 0 && lhs.name.text(src) == "error" {
+                let parent: u32 = s.parent(path)
+                if (parent & 1) == 0 && s.locals[usize(parent / 2) - 1].type.is_union() {
+                    s->prove_test(parent, e.index)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// Enter each arm with the proof already in the local journal. A sibling
+// rolls back both the test and writes to the tested place. Keep lexical
+// guards for deeper field tests and optional success payloads.
+fn (s: mut Forward)->branch_proofs(mark: usize) {
+    if s.reason != 0 || mark == s.refinements.len() {
+        return
+    }
+    var kept: usize = mark
+    for i in mark..<s.refinements.len() {
+        let guard: ForwardGuard = s.refinements[i]
+        if !s->record_guard(guard, false) {
+            s.refinements[kept] = guard
+            kept += 1
+        }
+    }
+    s->restore(kept)
+}
+
+fn (s: mut Forward)->branch_choice(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    choice: ast::If,
+) checked::Type {
+    let mark: usize = s.refinements.len()
+    var fork = ForwardFork{ start: 0, saved: 0, outer: 0, .. }
+    var conds = List<checked::ExprId>.new()
+    let reorder: bool = s.events.enabled && choice.branches.len() > 1
+    var cuts = List<ForwardCut>.new()
+    var blocks = List<checked::Block>.new()
+    var fall: ?FallOff = null
+    var exits = true
+    var first = true
+    // The growth graph sees all tests before any block, even though
+    // checking must alternate tests and blocks for flow. Delay just the
+    // block confirmations until the last test, not the candidate uses.
+    var delayed = List<EngineGenericUse>.new()
+    var block_proofs = List<checked::Type>.new()
+    for i, arm in a.branches.get(choice.branches) {
+        // A Go header local precedes the entire choice in the parser's
+        // statement stream; the enclosing block owns its replacement.
+        if reorder && !first {
+            cuts->push(s.events.cut())
+        }
+        let cond: ?checked::ExprId = s->loop_or_branch_test(mut b, src, a, arm.cond, false)
+        if cond != null {
+            conds->push(cond)
+        }
+        if reorder {
+            cuts->push(s.events.cut())
+        }
+        // The first condition runs on every path. Later conditions
+        // may depend on earlier arms not being selected.
+        if first {
+            fork = s->fork()
+            fork.blocks = true
+            first = false
+        }
+        // A false exit retains the effects of every test so far, not the
+        // selected block. Arrivals still compare against the original fork.
+        let tested: usize = s.undo.len()
+        let entry: usize = s.refinements.len()
+        if s.sender_clones.len() != 0 && choice.branches.len() == 1 {
+            fork.sender_guard = s.sender_guard(src, a, arm.cond, true)
+            s->release_guarded(fork.sender_guard)
+        }
+        s->refine_test(src, a, arm.cond, true, true)
+        s->branch_proofs(entry)
+        let last: bool = i + 1 == choice.branches.len()
+        if last && delayed.len() != 0 {
+            s.confirmed->append(delayed[0..])
+        }
+        // Like the occurrences, the proof stream has all tests first.
+        if last && block_proofs.len() != 0 {
+            s.fact_proofs->append(block_proofs[0..])
+        }
+        let proofs: usize = s.fact_proofs.len()
+        let start: usize = s.confirmed.len()
+        blocks->push(s->nested_block(mut b, src, a, arm.block))
+        if !last {
+            s->hold_proofs(proofs, mut block_proofs)
+        }
+        if !last && s.confirmed.len() != start {
+            delayed->append(s.confirmed[start..])
+            s.confirmed->keep_first(start)
+        }
+        s->restore(entry)
+        if !s.terminal {
+            if exits && b.result != null && choice.else_block != null && s.reason == 0 {
+                fall = s.fall_off(a, arm.block)
+            }
+            exits = false
+        }
+        s->arm_from(mut fork, tested)
+        if s.sender_clones.len() != 0 && choice.branches.len() == 1 {
+            let guard: u32 = s.sender_guard(src, a, arm.cond, false)
+            s->release_guarded(guard)
+        }
+        s->refine_test(src, a, arm.cond, false, true)
+        s->branch_proofs(entry)
+    }
+    if choice.else_block != null {
+        blocks->push(s->nested_block(mut b, src, a, choice.else_block))
+        if exits && !s.terminal && b.result != null && s.reason == 0 {
+            fall = s.fall_off(a, choice.else_block)
+        }
+        s.fall = fall
+    }
+    fork.implicit = choice.else_block == null
+    if !fork.implicit || !exits || s.dead {
+        s->restore(mark)
+    }
+    s->arm(mut fork)
+    s->join(fork)
+    if s.reason == 0 && s.pending == 0 {
+        if reorder {
+            s.events->order_tests(cuts)
+        }
+        s.rows->push(
+            checked::Stmt.If{ conds: s.out->add_items(conds), blocks: s.out->add_blocks(blocks) },
+        )
+    }
+    return checked::VOID
+}
+
+// A wildcard covers only the remaining non-null alternatives. A
+// single-variant arm can also use the subject's payload fields.
+fn (s: mut Forward)->match_choice(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    choice: ast::Match,
+) checked::Type {
+    if choice.if_let != null {
+        return s->stop(24)
+    }
+    if choice.skipped {
+        if (
+            !s.recover_syntax
+            || s.events.enabled
+            || !(parser_if_let(a, e, choice) || bare_match_range(a, choice))
+        ) {
+            return s->stop(24)
+        }
+    }
+    let t: checked::Type = s->expr(mut b, src, a, choice.subject, checked::ERR)
+    // A narrowed result's error read already reported its failure. It
+    // supplies no operand or arm proof, but the arms still need checking.
+    let rejected: bool = s.reason == 1136
+    let value_id: ?checked::ExprId
+    if rejected {
+        s.reason = 0
+        value_id = null
+    } else if s.reason != 0 {
+        s->untyped_literal(b, src, a, choice.subject, null, null)
+        return checked::ERR
+    } else {
+        value_id = s->control_operand(t)
+    }
+    if b.export_facts && value_id != null && s.events.current != 0 && s.pending == 0 {
+        let site: u32 = s.events.current + 1
+        if (
+            usize(site) <= s.events.uses.len()
+            && s.events.outer_value(site).backing != checked::Backing.Place
+        ) {
+            s->fact_input(b, value_id)
+        }
+    }
+    if s.events.enabled && value_id != null && s.pending == 0 && !s->plain(b, t) {
+        s->match_storage(value_id)
+    }
+    // Subject operands outlive every arm but belong to the surrounding
+    // expression, not the first statement of the first block.
+    let retained: u32 = s.events->detach_inputs(s.events.current)
+    var subject: u32 = s.path
+    let id: ?u32 = t.base().named_index()
+    var variants: usize = 0
+    if id != null && b.types.holds(id) {
+        let choices: ?List<Variant> = b.types.row(id).variants
+        if choices != null {
+            variants = choices.len()
+        }
+    }
+    let base: checked::Type = t.base()
+    let optional: bool = t.is_optional()
+    let invalid: bool = (
+        (optional && t.depth() != 1) || (variants == 0 && base != checked::STRING && !base.is_int())
+    )
+    if invalid && !rejected && !s->invalid_subject(b, src, a, e, choice.subject, t) {
+        return s->result_match(b, src, a, e, choice, t)
+    }
+    if !invalid && !choice.skipped && b.covers_type(src, a, choice.arms, t) {
+        s.covered->push(e.index)
+    }
+    var patterns = ForwardPatterns{ .. }
+    // A loan origin is not necessarily the stable place being matched.
+    if (optional || variants != 0) && subject != 0 && s.path_of(src, a, choice.subject) != subject {
+        subject = 0
+    }
+    var null_cuts = List<ForwardCut>.new()
+    var null_proofs = List<checked::Type>.new()
+    var null_at: ?u32 = null
+    var bad: bool = invalid
+    var bad_pattern = false
+    // A `_` stood before the last arm: what the others cover is no matter.
+    var early = false
+    var seen = List<u32>.filled(variants, 0)
+    var fork: ForwardFork = s->fork()
+    fork.blocks = true
+    var wildcard = false
+    var some = false
+    var absent = false
+    var covered: usize = 0
+    var fall: ?FallOff = null
+    for i, arm in a.arms.get(choice.arms) {
+        // A rejected guard is read for diagnostics and uses, never as a
+        // branch condition. Binding patterns need a separate guard scope.
+        if arm.guard != null {
+            // The pattern is wrong before its guard is.
+            let only: []ast::Pattern = a.patterns.get(arm.patterns)
+            if variants != 0 && only.len() == 1 {
+                let kind: ast::PatternKind = only[0].kind
+                match kind {
+                    ast::PatternKind.Value => {
+                        let key: ast::ExprRef = kind.value.strip_parens(a)
+                        if (
+                            s->tuple_variant(mut b, src, a, key, choice.subject, subject, t) != null
+                        ) {
+                            return s->settled(b, src, a, e, 24)
+                        }
+                    }
+                    ast::PatternKind.Range => {}
+                }
+            }
+            if !s.recover_syntax || !t.is_int() {
+                return s->stop(24)
+            }
+            for pattern in a.patterns.get(arm.patterns) {
+                if !unbound_pattern(src, a, pattern) {
+                    return s->stop(24)
+                }
+            }
+            let enabled: bool = s.events.enabled
+            s.events.enabled = false
+            let guard: checked::Type = s->expr(mut b, src, a, arm.guard, checked::BOOL)
+            s.events.enabled = enabled
+            if guard != checked::BOOL {
+                return s->stop(24)
+            }
+        }
+        let mark: usize = s.cases.len()
+        let scope: usize = s.locals.len()
+        var takes_null = false
+        var dead_default = false
+        for j, p in a.patterns.get(arm.patterns) {
+            // A rejected subject supplies neither coverage nor arm proofs.
+            // Still check every arm, including its own return path.
+            if invalid {
+                if !unbound_pattern(src, a, p) {
+                    if rejected {
+                        return s->stop(321)
+                    }
+                    return s->settled(b, src, a, e, 321)
+                }
+                continue
+            }
+            // `_` covers non-null values only. A later integer alternative
+            // is dead, but its shared body is still reachable.
+            if wildcard {
+                match p.kind {
+                    ast::PatternKind.Value => {
+                        let next: ast::ExprKind = a.expr(p.kind.value.strip_parens(a)).kind
+                        if some {
+                            // Some(name) already covers every non-null value.
+                            if null_at != null || arm.patterns.len() != 1 {
+                                return s->stop(321)
+                            }
+                            match next {
+                                ast::ExprKind.Name => {
+                                    if choice.arms.len() == 2 && src.spelling(next.text) == "_" {
+                                        dead_default = true
+                                    } else if s->absent_pattern(
+                                        b,
+                                        src,
+                                        a.expr(p.kind.value.strip_parens(a)),
+                                    ) {
+                                        null_at = p.start
+                                        takes_null = true
+                                    } else {
+                                        return s->stop(321)
+                                    }
+                                    continue
+                                }
+                                ast::ExprKind.Null => {}
+                                _ => return s->stop(321)
+                            }
+                        }
+                        if base.is_int() && pattern_literal(base, next) != null {
+                            let line: u32 = (
+                                src.line_col(a.patterns.get(arm.patterns)[j - 1].start).line
+                            )
+                            s.warnings->add(
+                                src,
+                                p.start,
+                                "unreachable-arm",
+                                "this alternative never matches: the `_` on line ${line} matches every value first",
+                                "remove it, or move it before the `_` on line ${line}",
+                            )
+                            continue
+                        }
+                        if !optional || !forward_null_literal(next) {
+                            return s->stop(38)
+                        }
+                    }
+                    _ => return s->stop(38)
+                }
+            }
+            match p.kind {
+                ast::PatternKind.Value => {
+                    let raw: ast::ExprRef = p.kind.value.strip_parens(a)
+                    let key: ast::ExprRef
+                    match a.expr(raw).kind {
+                        ast::ExprKind.Give => {
+                            s->pattern_own(src, a, p)
+                            key = parser::strip_parens(raw, a)
+                        }
+                        _ => key = raw
+                    }
+                    let value: ast::ExprKind = a.expr(key).kind
+                    match value {
+                        ast::ExprKind.Null => {
+                            if optional {
+                                if null_at != null {
+                                    let line: u32 = src.line_col(null_at).line
+                                    s.reports->add(
+                                        src,
+                                        p.start,
+                                        "overlapping-arms",
+                                        "this arm shares `null` with the arm on line ${line}: two explicit patterns of a `match` never share a value",
+                                        "remove it",
+                                    )
+                                    bad = true
+                                } else {
+                                    null_at = p.start
+                                }
+                                takes_null = true
+                            } else {
+                                match a.expr(choice.subject).kind {
+                                    ast::ExprKind.Name, ast::ExprKind.Field => {}
+                                    _ => return s->stop(321)
+                                }
+                                let proven: bool = s.may_rest_on_proof(subject, t)
+                                if subject == 0 || t == checked::BOOL || (proven && s.child) {
+                                    return s->stop(321)
+                                }
+                                let x: String = source_of(src, a, choice.subject)
+                                let ty: String = b.table_type_name(t, src, b.units)
+                                let state: String
+                                if proven {
+                                    state = " here, never null"
+                                } else {
+                                    state = ", which is never null"
+                                }
+                                var told = diag::DiagnosticList{ .. }
+                                never_null_pattern(
+                                    mut told,
+                                    src,
+                                    a,
+                                    choice,
+                                    arm,
+                                    j,
+                                    "`null` is not a pattern of this `match`: `${x}` is ${diag::an(ty)}${state}",
+                                )
+                                if proven && s.edges.len() != 0 {
+                                    s.loop_reports.items->append(own told.items)
+                                } else {
+                                    s.reports.items->append(own told.items)
+                                }
+                                bad = true
+                            }
+                            continue
+                        }
+                        ast::ExprKind.Name => {
+                            if src.spelling(value.text) == "_" {
+                                if (
+                                    arm.patterns.len() != 1
+                                    && !(
+                                        arm.patterns.len() == 2
+                                        && (
+                                            (optional && (takes_null || j == 0))
+                                            || (
+                                                base.is_int()
+                                                && j == 0
+                                                && i + 1 == choice.arms.len()
+                                            )
+                                            // After a `null` that was refused.
+                                            || (!optional && bad && j == 1)
+                                        )
+                                    )
+                                ) {
+                                    return s->stop(38)
+                                }
+                                if (variants != 0 && covered == variants) || patterns.covers(base) {
+                                    if optional || i + 1 != choice.arms.len() {
+                                        return s->stop(38)
+                                    }
+                                    s->unreachable_default(b, src, p.start, base, variants != 0)
+                                    dead_default = true
+                                    continue
+                                }
+                                if i + 1 < choice.arms.len() {
+                                    wildcard_last(
+                                        mut s.reports,
+                                        src,
+                                        a,
+                                        ast::Run<ast::Arm>{
+                                            start: choice.arms.start + u32(i),
+                                            count: choice.arms.count - u32(i),
+                                        },
+                                    )
+                                    bad = true
+                                    early = true
+                                } else {
+                                    wildcard = true
+                                }
+                                continue
+                            }
+                            if (
+                                optional
+                                && base.is_int()
+                                && null_at == null
+                                && arm.patterns.len() == 1
+                                && s->absent_pattern(b, src, a.expr(key))
+                            ) {
+                                null_at = p.start
+                                takes_null = true
+                                absent = true
+                                continue
+                            }
+                            if variants == 0 && s.slot(src.spelling(value.text)) == 0 {
+                                let valid: ?bool = s->constant_key(
+                                    mut b,
+                                    src,
+                                    a,
+                                    key,
+                                    choice.subject,
+                                    t,
+                                    mut patterns,
+                                )
+                                if valid == null {
+                                    return s->stop(321)
+                                }
+                                if !valid {
+                                    bad_pattern = true
+                                }
+                                continue
+                            }
+                        }
+                        _ => {}
+                    }
+                    s->pattern_rules(src, a, key, variants != 0)
+                    if variants != 0 {
+                        var which: ?usize = s->variant(
+                            mut b,
+                            src,
+                            a,
+                            value,
+                            subject,
+                            t.base(),
+                            arm.patterns.len() == 1,
+                        )
+                        if which == null && arm.patterns.len() == 1 {
+                            let told: usize = s.reports.items.len()
+                            which = s->tuple_variant(mut b, src, a, key, choice.subject, subject, t)
+                            if which == null && s.reports.items.len() != told {
+                                bad_pattern = true
+                                continue
+                            }
+                        }
+                        if which == null {
+                            if (
+                                !optional
+                                && arm.patterns.len() == 1
+                                && s->invalid_enum_key(b, src, a, p, choice.subject, base)
+                            ) {
+                                bad_pattern = true
+                                continue
+                            }
+                            return s->enum_pattern(mut b, src, a, e, key, base)
+                        }
+                        if seen[which] != 0 {
+                            if id == null || optional || b.types.row(id).generic != null {
+                                return s->stop(38)
+                            }
+                            let line: u32 = src.line_col(seen[which]).line
+                            let name: String = b.table_type_name(base, src, b.units)
+                            let choices: ?List<Variant> = b.types.row(id).variants
+                            if choices == null {
+                                return s->stop(38)
+                            }
+                            let label: String = "${name}.${choices[which].name.text}"
+                            s.reports->add(
+                                src,
+                                p.start,
+                                "overlapping-arms",
+                                "this arm shares `${label}` with the arm on line ${line}: two explicit patterns of a `match` never share a value",
+                                "remove it",
+                            )
+                            bad = true
+                            continue
+                        }
+                        seen[which] = p.start
+                        covered += 1
+                        patterns->alternative(checked::Int128.of_u64(u64(which)))
+                    } else if s->arrow_field(src, a, key) {
+                        return s->settled(b, src, a, e, 24)
+                    } else if s->limit_misfit(b, src, a, key, base) {
+                        bad_pattern = true
+                        continue
+                    } else {
+                        // Integer type limits have the same literal output
+                        // and spelling checks here as in a range bound.
+                        match value {
+                            ast::ExprKind.Field => {
+                                if base.is_int() {
+                                    let limit: ?Exact = s->pattern_bound(
+                                        mut b,
+                                        src,
+                                        a,
+                                        key,
+                                        base,
+                                        p,
+                                    )
+                                    if limit != null {
+                                        if !patterns->integer_key(limit.bits()) {
+                                            return s->stop(321)
+                                        }
+                                        continue
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        if (
+                            !patterns->admit(mut s.out, src, base, value)
+                            && !patterns->repeat_literal(base, value)
+                        ) {
+                            if optional && base.is_int() && arm.patterns.len() == 1 {
+                                let all: ?bool = s->some_pattern(
+                                    b,
+                                    src,
+                                    a,
+                                    a.expr(key),
+                                    choice,
+                                    i + 1 == choice.arms.len(),
+                                    t,
+                                    mut patterns,
+                                )
+                                if all != null {
+                                    if all && null_at == null && i + 1 == choice.arms.len() {
+                                        return s->stop(321)
+                                    }
+                                    s->missing(1322)
+                                    some = all
+                                    wildcard = all
+                                    continue
+                                }
+                            }
+                            if (
+                                t == checked::STRING
+                                && s->invalid_string_key(src, a, p, key, choice.subject)
+                            ) {
+                                bad_pattern = true
+                                continue
+                            }
+                            if t.is_int() && s->invalid_integer_key(b, src, a, key, t) {
+                                bad_pattern = true
+                                continue
+                            }
+                            if !s->misfit_number(b, src, a, key, base) {
+                                return s->stop(321)
+                            }
+                            bad = true
+                        }
+                    }
+                }
+                ast::PatternKind.Range => {
+                    if (
+                        variants != 0
+                        && !optional
+                        && s->invalid_enum_key(b, src, a, p, choice.subject, base)
+                    ) {
+                        bad_pattern = true
+                        continue
+                    }
+                    if t == checked::STRING && !wildcard && literal_string_range(a, p.kind.value) {
+                        match a.expr(choice.subject).kind {
+                            ast::ExprKind.Name => {}
+                            _ => return s->stop(24)
+                        }
+                        s->pattern_own(src, a, p)
+                        string_range(
+                            mut s.reports,
+                            src,
+                            a,
+                            p,
+                            p.kind.value,
+                            source_of(src, a, choice.subject),
+                        )
+                        bad_pattern = true
+                        continue
+                    }
+                    let before: usize = patterns.values.len()
+                    let known: usize = s.reports.items.len()
+                    if !patterns->range_key(mut s, mut b, src, a, base, p.kind.value, p) {
+                        if s.reports.items.len() == known {
+                            return s->stop(24)
+                        }
+                        bad_pattern = true
+                    }
+                    if patterns.values.len() == before {
+                        bad = true
+                    }
+                }
+            }
+        }
+        let entry: usize = s.refinements.len()
+        if optional && !invalid && subject != 0 {
+            if !takes_null {
+                s.refinements->push(ForwardGuard{ path: subject, .. })
+            } else if arm.patterns.len() == 1 {
+                s->success(src, a, choice.subject, subject)
+            }
+            // As in an `if`: a write on one way through the arm joins the
+            // proof on the other.
+            s->branch_proofs(entry)
+        }
+        // Match numbers the null block after all ordinary alternatives.
+        let proof_start: usize = s.fact_proofs.len()
+        let move_null: bool = takes_null && i + 1 != choice.arms.len() && s.events.enabled
+        if move_null && arm.patterns.len() == 1 {
+            null_cuts->push(s.events.cut())
+        }
+        let shared: ?ForwardCut
+        if takes_null && arm.patterns.len() > 1 && s.events.enabled {
+            shared = s.events.cut()
+        } else {
+            shared = null
+        }
+        let outer_arm: bool = s.in_arm
+        s.in_arm = true
+        let outer_dead: bool = s.dead
+        s.dead = outer_dead || dead_default
+        // No block of the match holds what a dead arm does.
+        let enabled: bool = s.events.enabled
+        s.events.enabled = enabled && !dead_default
+        let block: checked::Block = s->nested_block(mut b, src, a, arm.body)
+        s.events.enabled = enabled
+        if s.locals.len() > scope {
+            // Apparent pattern bindings are discarded, not unused locals.
+            s->hide_locals(scope, false)
+            s->restore_bindings(scope)
+        }
+        s.dead = outer_dead
+        s.in_arm = outer_arm
+        if dead_default {
+            // Check the body for diagnostics but never join it as a live exit.
+            s.terminal = true
+            s->arm(mut fork)
+            continue
+        }
+        // Only disjoint, unguarded alternatives survive the coverage checks.
+        if fork.arms == 0 && !s.terminal && b.result != null && s.reason == 0 {
+            let path: ?FallOff = s.fall_off(a, arm.body)
+            if path != null {
+                fall = match_arm_fall(a, choice.arms, i, path)
+            }
+        }
+        if takes_null {
+            patterns.null_arm = block
+            if move_null && arm.patterns.len() == 1 {
+                s->hold_proofs(proof_start, mut null_proofs)
+            }
+            if s.events.enabled && s.reason == 0 && s.pending == 0 {
+                if shared != null {
+                    if move_null {
+                        null_cuts->push(s.events.cut())
+                    }
+                    if !s.events->repeat_arm(shared) {
+                        s->missing(1608)
+                    }
+                }
+                if move_null {
+                    null_cuts->push(s.events.cut())
+                }
+            }
+        }
+        if !takes_null || arm.patterns.len() > 1 {
+            patterns.blocks->push(block)
+        }
+        // A sole null pattern on x.error proves success. The arm join
+        // intersects this proof over the alternatives that fall through.
+        s->guard_arrival(entry, takes_null && arm.patterns.len() == 1)
+        s->restore(entry)
+        if s.cases.len() > mark {
+            let proof: u32 = s.cases[mark].proof
+            s.cases->keep_first(mark)
+            if proof != 0 && s.reason == 0 && !s.terminal {
+                let slot: usize = s.root(proof)
+                var state: ForwardState = s.locals[slot - 1].state
+                state.present_field = s->refill(state.present_field, proof)
+                s->update(slot, state)
+            }
+        }
+        s->arm(mut fork)
+    }
+    s->join(fork)
+    s.fall = fall
+    if bad_pattern {
+        if patterns.overlap {
+            return s->stop(24)
+        }
+        // A rejected pattern suppresses coverage, but not its arm's exits.
+        return s->bad_match()
+    }
+    if choice.skipped && !bad && !patterns.overlap {
+        // Recovered heads check the arms, but emit no match or coverage advice.
+        return checked::VOID
+    }
+    if patterns.overlap {
+        if (
+            optional
+            || bad
+            || s.reports.items.len() != 0
+            || (!base.is_int() && base != checked::STRING)
+        ) {
+            return s->stop(24)
+        }
+        return s->pattern_overlap(b, src, a, choice, base, patterns, wildcard)
+    }
+    if bad {
+        if variants != 0 && !wildcard && !early && covered != variants {
+            return s->stop(38)
+        }
+        return s->bad_match()
+    }
+    let saw_null: bool = null_at != null
+    if !wildcard && !((variants != 0 && covered == variants) || patterns.covers(base)) {
+        let at: u32 = a.expr(e).start
+        let missing: bool = optional && !saw_null
+        if base.is_int() {
+            return s->incomplete_number(src, at, base, patterns, missing)
+        }
+        if base == checked::STRING {
+            incomplete_string(mut s.reports, src, at, missing)
+            return s->bad_match()
+        }
+        if id != null {
+            return s->incomplete_enum(b, src, at, base, id, seen, missing)
+        }
+        return s->stop(38)
+    }
+    if some || absent {
+        return checked::VOID
+    }
+    if optional && (!saw_null || (patterns.values.len() == 0 && choice.arms.len() == 2)) {
+        return s->optional_match_error(b, src, a, e, t, saw_null, wildcard)
+    }
+    if value_id != null && s.reason == 0 && s.pending == 0 {
+        if null_cuts.len() == 2 {
+            null_cuts->push(s.events.cut())
+            s.events->order_tests(null_cuts)
+            if null_proofs.len() != 0 {
+                s.fact_proofs->append(null_proofs[0..])
+            }
+        }
+        if s.events.enabled {
+            let site: u32 = s.events.current
+            s.events.cleanup->push(ForwardDebt{ site: site, role: checked::PointRole.ScopeEnd, .. })
+            s.events->end_detached(site, retained)
+        }
+        s.rows->push(patterns.match_row(mut s.out, value_id))
+    }
+    return checked::VOID
+}
+
+// A mutable variant's tag is an unnamed child of the matched place. A
+// write to that place clears it, a field write does not, and the existing
+// field-proof journal handles siblings, joins and loop exits. Each arm gets
+// a distinct child: matching the place again cannot revive an outer tag.
+fn (s: mut Forward)->case_proof(path: u32) u32 {
+    let slot: usize = s.root(path)
+    if !s.locals[slot - 1].writable {
+        return 0
+    }
+    let tag: u32 = s->child_path(path)
+    var state: ForwardState = s.locals[slot - 1].state
+    state.present_field = s->add_proof(state.present_field, tag)
+    s->update(slot, state)
+    return tag
+}
+
+fn (s: Forward).case_live(arm: ForwardCase) bool {
+    return (
+        arm.proof == 0
+        || s.field_present(s.locals[s.root(arm.path) - 1].state.present_field, arm.proof)
+    )
+}
+
+// Capture the wrapper, not its payload. The child emits its own payload
+// reads using the layers proven where the callback is made. Only roots
+// share slot numbers: loans and projected paths are frame-local, so the
+// proofs of fields are walked again from their root.
+fn (s: Forward).capture_proofs(child: mut Forward) {
+    for i, l in s.locals {
+        var local = ForwardLocal{
+            index: l.index,
+            start: l.start,
+            // The captured slot is read-only, but a declared function
+            // stays keepable when read from inside a callback.
+            owned: l.callback && l.owned,
+            callback: l.callback,
+            anon_param: l.anon_param,
+            outer_view: l.outer_view || l.state.loan != 0 || s.loop_item(i + 1) == false,
+            id: l.id,
+            type: l.type,
+            ..
+        }
+        if l.state.once == 1 && !l.state.live {
+            child.captured_unset->push(CapturedCapability{ local: l.index, at: 0 })
+        }
+        if l.type.is_optional() {
+            let inner: checked::Type = s.narrow(u32(i + 1) * 2, l.type)
+            if inner != checked::ERR {
+                local.state.present = l.type.depth() - inner.depth()
+            }
+        } else if l.type.is_union() && s.narrow(u32(i + 1) * 2, l.type) == l.type.union_value() {
+            // A value that may be null and was tested too stays undecided.
+            local.state.present = 1
+        }
+        child.locals->push(local)
+    }
+    for arm in s.cases {
+        let path: u32 = s.path_in(mut child, arm.path)
+        if path != 0 && s.case_live(arm) {
+            // Nothing in there can replace the value the arm was chosen for.
+            child.cases->push(
+                ForwardCase{ path: path, owner: arm.owner, variant: arm.variant, arm: arm.arm, .. },
+            )
+        }
+    }
+    for i, l in s.locals {
+        var rest: u32 = l.state.present_field
+        for rest != 0 {
+            let link: ForwardOmission = s.field_link(rest)
+            let path: u32 = s.path_in(mut child, link.field)
+            if path != 0 {
+                let fields: u32 = child.locals[i].state.present_field
+                child.locals[i].state.present_field = child->add_proof(fields, path)
+                child.outer_proofs->push(ForwardOuterProof{ path: path, outer: link.field, .. })
+            }
+            rest = link.prior
+        }
+    }
+    for guard in s.refinements {
+        if (guard.path & 1) != 0 {
+            let path: u32 = s.path_in(mut child, guard.path)
+            if path != 0 {
+                child.refinements->push(
+                    ForwardGuard{
+                        path: path,
+                        ended: guard.ended,
+                        by: guard.by,
+                        retested: guard.retested,
+                        settled: guard.settled,
+                        ..
+                    },
+                )
+                child.outer_proofs->push(ForwardOuterProof{ path: path, outer: guard.path, .. })
+            }
+        }
+    }
+}
+
+// A proof of the enclosing body about a field, and whether the callback
+// read the field by it.
+struct ForwardOuterProof {
+    path: u32,
+    outer: u32,
+    read: bool = false,
+}
+
+// The same field in the callback's own table; 0 for the tag of a match arm,
+// which has no name.
+fn (s: Forward).path_in(child: mut Forward, path: u32) u32 {
+    var fields = List<ForwardPath>.new()
+    var at: u32 = path
+    for (at & 1) != 0 {
+        let step: ForwardPath = s.parents[usize(at >> 1)]
+        if step.field == u32.MAX || step.field == UNION_FIELD {
+            return 0
+        }
+        fields->push(step)
+        at = step.parent
+    }
+    for i in 0..<fields.len() {
+        let step: ForwardPath = fields[fields.len() - 1 - i]
+        at = child->project_field(at, step.field, step.apart)
+    }
+    return at
+}
+
+struct ForwardCase {
+    proof: u32 = 0,
+    path: u32,
+    owner: u32,
+    variant: usize,
+    arm: checked::ArmId,
+}
+
+fn (s: mut Forward)->select_variant(subject: u32, id: u32, i: usize) {
+    let arm: checked::ArmId = s.out->add_arm(checked::VariantArm{ index: u32(i) })
+    if subject != 0 {
+        let proof: u32 = s->case_proof(subject)
+        s.cases->push(ForwardCase{ proof: proof, path: subject, owner: id, variant: i, arm: arm })
+    }
+}
+
+fn (s: mut Forward)->variant(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    value: ast::ExprKind,
+    subject: u32,
+    t: checked::Type,
+    single: bool,
+) ?usize {
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return null
+    }
+    match value {
+        ast::ExprKind.Field => {
+            if value.arrow != null || value.colons {
+                return null
+            }
+            let obj: ast::ExprKind = a.expr(value.object).kind
+            match obj {
+                ast::ExprKind.Name => {
+                    let at: u32 = a.expr(value.object).start
+                    if b->spelled_type(src, src.spelling(obj.text), at) != t {
+                        return null
+                    }
+                }
+                _ => return null
+            }
+            let variants: ?List<Variant> = b.types.row(id).variants
+            if variants != null {
+                for i, v in variants {
+                    if v.name.text == value.name.text(src) {
+                        if single {
+                            s->select_variant(subject, id, i)
+                        }
+                        return i
+                    }
+                }
+            }
+            return null
+        }
+        _ => return null
+    }
+}
+
+// Through a writable parameter or loop item the whole place is spelled `x.*`.
+// Do not treat a pointer, a slice, or an owned parameter as that place.
+fn (s: mut Forward)->write_target(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+) ast::ExprRef {
+    let target: ast::ExprRef = write.target
+    match a.expr(target.strip_parens(a)).kind {
+        ast::ExprKind.Unary => {
+            let star: ?ast::ExprRef = starred(a, target)
+            if star != null {
+                if !s->whole_fault(mut b, src, a, write, star, true) {
+                    s->stop(16)
+                }
+                return star
+            }
+        }
+        _ => {}
+    }
+    let through: ?ast::ExprRef = target.whole_write(a)
+    let e: ast::ExprRef = through ?? target
+    let k: ast::ExprKind = s.access_kind(src, a, e)
+    match k {
+        ast::ExprKind.Name => {
+            let slot: usize = s.slot(src.spelling(k.text))
+            if slot != 0 {
+                let local: ForwardLocal = s.locals[slot - 1]
+                if local.writable && !local.owned {
+                    let id: ?u32 = local.type.named_index()
+                    if id != null {
+                        let generic: ?u32 = b.types.row(id).generic
+                        if generic != null && !b.types.holds(generic) {
+                            s->stop(203)
+                            return e
+                        }
+                    }
+                    return e
+                }
+            }
+        }
+        _ => {}
+    }
+    if through != null {
+        if !s->whole_fault(mut b, src, a, write, through, false) {
+            s->stop(16)
+        }
+        return through
+    }
+    return target
+}
+
+// The `x` of a target written `*x`, as in C.
+fn starred(a: ast::Arena, target: ast::ExprRef) ?ast::ExprRef {
+    let k: ast::ExprKind = a.expr(target.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Unary => {
+            if k.op == ast::UnaryOp.Deref {
+                return k.operand.strip_parens(a)
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (b: BodyInput).forward_unit_enum(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return false
+    }
+    let variants: ?List<Variant> = b.types.row(id).variants
+    if variants == null {
+        return false
+    }
+    for variant in variants {
+        if variant.fields.len() != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+// Literal and structural formatting can reach a mutex through a record,
+// a variant, or a collection element. Prove the closed type graph safe,
+// without materializing lazy rows. The work list doubles as the visited
+// set for recursive declarations. A user formatter stops the search only
+// for a text interpolation of that value, not debug or literal output.
+fn (b: BodyInput).display_safe(t: checked::Type, text: bool) bool {
+    if t.is_lanes() {
+        return true
+    }
+    let root: ?u32 = t.named_index()
+    if root == null {
+        return false
+    }
+    var ids = List<u32>.new()
+    ids->push(root)
+    var i: usize = 0
+    for i < ids.len() {
+        let id: u32 = ids[i]
+        if !b.types.holds(id) {
+            return false
+        }
+        let row: TypeRow = b.types.row(id)
+        // The generic body records the formal; its instantiation checks
+        // the concrete formatter. A parameter has no fields to traverse.
+        if row.param {
+            i += 1
+            continue
+        }
+        if (row.open && !row.is_instance(id)) || row.pending || !b.types.holds(row.decl(id)) {
+            return false
+        }
+        let ty: checked::Type = checked::Type.of_named(id)
+        if b.forward_mutex(ty) != null {
+            return false
+        }
+        if i == 0 && text && !row.src.in_std() && b.forward_formatter(ty) {
+            return true
+        }
+        i += 1
+        if row.pointer || row.func != null || row.iface != null {
+            continue
+        }
+        for arg in row.args {
+            if !display_member(mut ids, arg) {
+                return false
+            }
+        }
+        for field in row.fields {
+            if !display_member(mut ids, field.type) {
+                return false
+            }
+        }
+        let variants: ?List<Variant> = row.variants
+        if variants != null {
+            for variant in variants {
+                for field in variant.fields {
+                    if !display_member(mut ids, field.type) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    return true
+}
+
+fn display_member(ids: mut List<u32>, t: checked::Type) bool {
+    let base: checked::Type = t.base()
+    if base == checked::ERR || base.is_union() {
+        return false
+    }
+    let next: ?u32 = base.named_index()
+    if next != null && !ids.contains(next) {
+        ids->push(next)
+    }
+    return true
+}
+
+fn (s: mut Forward)->format_count(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    name: ?ast::ExprRef,
+    e: ast::ExprRef,
+    what: String,
+    at: u32,
+) ?checked::ExprId {
+    if name == null {
+        return null
+    }
+    let ty: checked::Type = s->expr(mut b, src, a, name, checked::ERR)
+    if ty != checked::USIZE {
+        if ty != checked::ERR && s.reason == 0 {
+            bad_format_count(
+                src,
+                a,
+                e,
+                name,
+                what,
+                at,
+                ty,
+                b.table_type_name(ty, src, b.units),
+            ).report_format(mut s.reports, src)
+        }
+        s->missing(1310)
+        return null
+    }
+    return s->control_operand(checked::USIZE)
+}
+
+fn (s: mut Forward)->formatted(t: checked::Type) {
+    if !s.formats.contains(t) {
+        s.formats->push(t)
+    }
+}
+
+fn (s: mut Forward)->interpolation(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    pieces: ast::Run<ast::Piece>,
+    destination: ?checked::ExprId,
+    debug_prefix: ?String,
+) checked::Type {
+    let builder: ?ForwardDebt
+    if debug_prefix == null {
+        builder = s.events->begin_text(destination)
+    } else {
+        builder = null
+    }
+    var out = List<checked::Piece>.new()
+    if debug_prefix != null {
+        out->push(checked::Piece.Bytes{ text: s.out->intern("${debug_prefix} ") })
+    }
+    for piece in a.pieces.get(pieces) {
+        match piece {
+            ast::Piece.Bytes => {
+                let text: checked::Text = s.out->intern(src.spelling(piece.bytes))
+                out->push(checked::Piece.Bytes{ text: text })
+            }
+            ast::Piece.Value => {
+                // A format operand reads the temporary, but neither tests
+                // its discriminant nor supplies a formal for type inference.
+                let probe: ?ast::ExprRef = s.error_probe
+                let tested: ?ast::ExprRef = s.tested_call
+                var hint: checked::Type = checked::ERR
+                s.error_probe = null
+                match a.expr(piece.expr).kind {
+                    ast::ExprKind.Field => s.error_probe = piece.expr
+                    ast::ExprKind.Float => hint = checked::TYPE_F64
+                    _ => {}
+                }
+                let held: ForwardPassed = s->passing(a, piece.expr)
+                let t: checked::Type = s->expr(mut b, src, a, piece.expr, hint)
+                s->reserve_passed(held)
+                s->pending_argument(false)
+                s.error_probe = probe
+                s.tested_call = tested
+                if (
+                    (s.untyped_stop() || t.is_union())
+                    && debug_prefix == null
+                    && destination == null
+                    && s->failed_hole(b, src, a, piece.expr, t)
+                ) {
+                    continue
+                }
+                let value: ?checked::ExprId = s->control_operand(t)
+                s->fact_input(b, value)
+                let base: checked::Type = t.base()
+                if !base.is_number() && base != checked::BOOL && base != checked::STRING {
+                    if (
+                        !b.forward_unit_enum(base)
+                        && !b.display_safe(base, !piece.spec.literal && debug_prefix == null)
+                    ) {
+                        let use: EngineFormatUseKey
+                        if piece.spec.literal {
+                            use = EngineFormatUseKey.Literal
+                        } else {
+                            use = EngineFormatUseKey.Interp
+                        }
+                        if (
+                            debug_prefix == null
+                            && s->mutex_interpolation(b, src, a, piece.expr, t, use)
+                        ) {
+                            s->missing(1310)
+                            continue
+                        }
+                        return s->stop(1310)
+                    }
+                }
+                if s->bad_spec(b, src, a, piece.expr, t, piece.spec, piece.spec_start) {
+                    continue
+                }
+                // Only the receiver itself, or a copy of it, calls this
+                // formatter again. A part of it has a value of its own.
+                if (
+                    !piece.spec.literal
+                    && b.fixed_by == "std::Format"
+                    && s.formats_receiver(src, a, piece.expr)
+                ) {
+                    if s->self_format(b, src, a, piece.expr, a.expr(piece.expr).start, true) {
+                        continue
+                    }
+                    return s->stop(23)
+                }
+                // The formatter reads all non-primitive operands after
+                // evaluation. Later operands must not invalidate them.
+                if s.path != 0 && !b.types.primitive(t) {
+                    s->reserve(s.path, false, s.depth)
+                }
+                let width: ?checked::ExprId = s->format_count(
+                    mut b,
+                    src,
+                    a,
+                    piece.spec.width_name,
+                    piece.expr,
+                    "width",
+                    piece.spec_start,
+                )
+                if piece.spec.width_name != null && width == null {
+                    continue
+                }
+                let places: ?checked::ExprId = s->format_count(
+                    mut b,
+                    src,
+                    a,
+                    piece.spec.places_name,
+                    piece.expr,
+                    "places",
+                    piece.spec_start,
+                )
+                if piece.spec.places_name != null && places == null {
+                    continue
+                }
+                // Named counts take precedence over conflicting options.
+                if piece.spec.form == ast::SpecForm.NoDotZero && piece.spec.has_places() {
+                    conflicting_places(
+                        src,
+                        a,
+                        piece.expr,
+                        piece.spec,
+                        piece.spec_start,
+                    ).report_format(mut s.reports, src)
+                    s->missing(1310)
+                    continue
+                }
+                if value != null && s.reason == 0 && s.pending == 0 {
+                    s->formatted(t)
+                    var at: u32 = piece.spec_start
+                    if at == 0 {
+                        at = a.expr(piece.expr).start
+                    }
+                    out->push(
+                        checked::Piece.Value{
+                            expr: value,
+                            spec: resolved_spec(mut s.out, src, a, piece.spec),
+                            width: width,
+                            places: places,
+                            loc: s->location(src, at),
+                        },
+                    )
+                }
+            }
+        }
+    }
+    if s.reason != 0 || s.pending != 0 {
+        // The last hole is not the string. A comparison must never
+        // borrow it in place of an interpolation we could not emit.
+        s.value = null
+        if destination != null && s.pending == 1323 {
+            return checked::VOID
+        }
+        return checked::STRING
+    }
+    s.events->finish_text(builder)
+    if debug_prefix != null {
+        out->push(checked::Piece.Bytes{ text: s.out->intern("\n") })
+    }
+    let run: checked::Run<checked::Piece> = s.out->add_pieces(out)
+    let kind = checked::ExprKind.Interp{ out: destination, pieces: run }
+    if destination != null {
+        return s->emit(checked::VOID, kind)
+    }
+    return s->emit(checked::STRING, kind)
+}
+
+// Package checking has already admitted the Format signature.
+fn (b: BodyInput).forward_formatter(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return false
+    }
+    let decl: u32 = b.types.row(id).decl(id)
+    let bucket: ?usize = b.methods.owners.get(decl)
+    if bucket != null && b.methods.by_owner[bucket].names.get("format") != null {
+        return true
+    }
+    let prefix: ?Prefix = b.types.installed()
+    if prefix != null && decl < prefix.type_count() {
+        let attached: ?u32!RowError = prefix.attached_slot(decl, "format")
+        return attached.error == null && attached != null
+    }
+    return false
+}

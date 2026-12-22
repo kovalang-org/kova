@@ -1,0 +1,221 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (s: mut Forward)->errors_expr(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    operand: ast::ExprRef,
+) checked::Type {
+    let direct: bool = s.void_try == e
+    let k: ast::ExprKind = a.expr(operand.strip_parens(a)).kind
+    let outer_mark: ?u32 = s.marked_drop
+    s.marked_drop = null
+    let t: checked::Type = s->expr(mut b, src, a, operand, checked::ERR)
+    let marked: ?u32 = s.marked_drop
+    s.marked_drop = outer_mark
+    if s.reason != 0 {
+        if s.untyped_stop() {
+            s->untyped_literal(b, src, a, operand, null, null)
+        }
+        return checked::ERR
+    }
+    if (
+        marked != null
+        && (
+            !direct
+            || !t.is_union()
+            || b.result == null
+            || !b.result.is_union()
+            || t.union_error() != b.result.union_error()
+        )
+    ) {
+        return s->stop(311)
+    }
+    match k {
+        ast::ExprKind.MethodCall, ast::ExprKind.Call => {}
+        ast::ExprKind.PathCall => {
+            if k.value {
+                return s->stop(313)
+            }
+        }
+        _ => return s->bad_try_operand(b, src, a, e, operand, t, false)
+    }
+    if !t.is_union() {
+        let id: ?checked::ExprId = s.value
+        if id != null {
+            match s.out.expr(id).kind {
+                checked::ExprKind.Call => return s->bad_try_operand(b, src, a, e, operand, t, true)
+                _ => {}
+            }
+        }
+        // Written as a call, as a conversion or a variant is.
+        return s->bad_try_operand(b, src, a, e, operand, t, false)
+    }
+    let result: ?checked::Type
+    if b.fact_key.test_ && !s.child {
+        result = null
+    } else {
+        let ret: checked::Type = b.result ?? checked::VOID
+        if !ret.is_union() || t.union_error() != ret.union_error() {
+            let made: checked::Type = t.union_value()
+            if !direct || made == checked::VOID || !b.forward_writer(made) || src.in_std || s.dead {
+                return s->try_mismatch(b, src, a, e, operand, t, ret)
+            }
+            // A dropped writer is reported as unfinished instead, whatever
+            // this function returns.
+            s->missing(15)
+        }
+        result = ret
+    }
+    let value: checked::Type = t.union_value()
+    if value == checked::VOID && !direct {
+        return s->void_operand(b, src, a, e, operand, t)
+    }
+    if result == null {
+        s->formatted(t.union_error())
+    }
+    s.drops->transfer()
+    s->unwind(b, 0, 6)
+    let call: ?checked::ExprId = s.value
+    if call == null || s.out.expr(call).type != t {
+        if marked != null {
+            return s->stop(311)
+        }
+        s->missing(1405)
+        return value
+    }
+    let row: checked::ExprKind = s.out.expr(call).kind
+    match row {
+        checked::ExprKind.Call => {
+            if marked != null {
+                if row.call.through != null || row.call.func != marked {
+                    return s->stop(311)
+                }
+                s->dropped_mark(b, src, a, e, marked, t, true, null)
+            }
+            let loc: checked::Loc = s->location(src, a.expr(e).start)
+            return s->emit(value, checked::ExprKind.Try{ operand: call, ret: result, loc: loc })
+        }
+        _ => return s->stop(1404)
+    }
+}
+
+// A whole union is already fitted. An error payload from a narrowed
+// optional can instead be the success value, unless it came from .error.
+fn (s: mut Forward)->wrap_result(want: checked::Type) {
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        s->missing(1402)
+        return
+    }
+    let row: checked::Expr = s.out.expr(id)
+    if row.type.is_union() {
+        return
+    }
+    let value: checked::Type = want.union_value()
+    if row.type == want.union_error() {
+        match row.kind {
+            checked::ExprKind.Payload => {
+                let inner: checked::Expr = s.out.expr(row.kind.operand)
+                if inner.type == value && value.is_optional() {
+                    match inner.kind {
+                        checked::ExprKind.ErrorOf => {}
+                        _ => {
+                            s->emit(want, checked::ExprKind.Ok{ operand: row.kind.operand })
+                            return
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        s->emit(want, checked::ExprKind.Fail{ operand: id })
+        return
+    }
+    if value.is_optional() && row.type == value.item() {
+        s->emit(value, checked::ExprKind.Wrap{ operand: id })
+    } else if row.type != value {
+        s->missing(1406)
+        return
+    }
+    // In ?T!E the source literal denotes the entire success. Only the
+    // outer row gets its location; the absent payload is synthetic.
+    if is_null_value(s.out, id) && row.type == value {
+        var payload: checked::Expr = row
+        payload.origin = null
+        s.out->set_expr(id, payload)
+        s.value = s->put_expr(
+            checked::Expr{
+                type: want,
+                kind: checked::ExprKind.Ok{ operand: id },
+                origin: row.origin,
+                ..
+            },
+        )
+        return
+    }
+    let success: ?checked::ExprId = s.value
+    s->emit(want, checked::ExprKind.Ok{ operand: success })
+}
+
+fn (s: mut Forward)->bad_try_operand(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    operand: ast::ExprRef,
+    t: checked::Type,
+    call: bool,
+) checked::Type {
+    if t.is_union() && marks_call(a, operand) && s.reports.items.len() != 0 {
+        // The mark on the call was reported; there is no value to go on with.
+        s->reported()
+        return checked::ERR
+    }
+    if t.is_union() {
+        return s->try_stored(b, src, a, e, operand, t)
+    }
+    // An optional result has its own help.
+    if t.base() == checked::ERR || (t.is_optional() && t.item().is_union()) {
+        return s->stop(313)
+    }
+    let ty: String = b.table_type_name(t, src, b.units)
+    let node: ast::ExprKind = a.expr(operand).kind
+    let inner: ast::ExprRef
+    match node {
+        ast::ExprKind.Paren => inner = node.value
+        _ => inner = operand
+    }
+    match a.expr(inner).kind {
+        ast::ExprKind.If, ast::ExprKind.Match, ast::ExprKind.Slice, ast::ExprKind.Give => {
+            return s->stop(313)
+        }
+        _ => {}
+    }
+    let x: String = source_of(src, a, inner)
+    let message: String
+    if call {
+        message = "`${x}` is ${diag::an(ty)}, which holds no error, so there is nothing for `try` to pass up"
+    } else {
+        message = "`try` takes a call that returns a value or an error, and `${x}` is ${diag::an(ty)}"
+    }
+    s.reports->add(src, a.expr(e).start, "try-operand", own message, "remove `try`: `${x}`")
+    return s->refuse(1413)
+}
+
+// Whether `e` is `own` before a call.
+fn marks_call(a: ast::Arena, e: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Give => {
+            match a.expr(k.value.strip_parens(a)).kind {
+                ast::ExprKind.Call, ast::ExprKind.PathCall, ast::ExprKind.MethodCall => return true
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
