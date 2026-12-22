@@ -220,13 +220,19 @@ pub fn moved(p: Ptr<u32>) u32 {
 pub fn put(p: Ptr<u32>) {
     ptr::move_in(p, 1)
 }
+
+pub fn (c: Cell<T>).copied(to: mut []T) {
+    ptr::copy(mut to, c.at)
+}
 ''')
         shown = self.rejected('--release', flag, std)
         self.assertEqual([x.split('[')[1].split(',')[0] for x in shown.splitlines() if 'error[' in x],
                          ['pointer-owner]: `ptr::read` copies what it points to',
                           'pointer-owner]: `ptr::write` copies a value there',
                           'pointer-plain]: `ptr::move_out` moves a value that owns',
-                          'pointer-plain]: `ptr::move_in` moves a value that owns'], shown)
+                          'pointer-plain]: `ptr::move_in` moves a value that owns',
+                          'pointer-owner]: `ptr::copy` copies items bit for bit'], shown)
+        self.assertIn('`ptr::move_items(to, from, count)`', shown)
         hex_file.write_text(hex_text)
         # A release check reports std's formatting and leaves the file.
         untidy = text.replace('{\n    ', '{\n     ', 1)

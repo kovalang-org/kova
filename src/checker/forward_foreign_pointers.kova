@@ -62,6 +62,13 @@ fn (s: mut Forward)->not_followed(
     t: checked::Type,
     name: String,
 ) checked::Type {
+    if src.in_std && (name == "read" || name == "write") {
+        let to: ?checked::Type = b.types.pointee(t)
+        if to != null && !s.child && !s.poisoned && s->owner_copied(b, src, at, to, name) {
+            s.skipped = true
+            return s->settled(b, src, a, args[0], 1806)
+        }
+    }
     if s->unfollowed(mut b, src, a, at, args, t, name) {
         s.skipped = true
         return s->settled(b, src, a, args[0], 1806)
@@ -209,12 +216,18 @@ fn (s: mut Forward)->owner_copied(
         what = "${diag::an(ty)} owns what it holds"
     }
     if name == "copy" {
+        let fix: String
+        if src.in_std {
+            fix = "move items that own between two raw pointers with `ptr::move_items(to, from, count)`"
+        } else {
+            fix = "copy only plain data through a pointer; build a list of values that own in the program, each with `.clone()`"
+        }
         s.reports->add(
             src,
             at,
             "pointer-owner",
             "`ptr::copy` copies items bit for bit, and ${what}: a second owner would free it twice",
-            "copy only plain data through a pointer; build a list of values that own in the program, each with `.clone()`",
+            own fix,
         )
         return true
     }
@@ -224,6 +237,27 @@ fn (s: mut Forward)->owner_copied(
     } else {
         verb = "copies a value there"
     }
+    if src.in_std {
+        let move: String
+        let does: String
+        if name == "read" {
+            move = "move_out"
+            does = "moves it out and leaves the place holding nothing"
+        } else {
+            move = "move_in"
+            does = "moves it into a place that holds nothing"
+        }
+        s->other_pointer_call(
+            src,
+            at,
+            name,
+            move,
+            "pointer-owner",
+            "`ptr::${name}` ${verb}, and ${what}: a second owner would free it twice",
+            ", which ${does}",
+        )
+        return true
+    }
     s.reports->add(
         src,
         at,
@@ -231,6 +265,57 @@ fn (s: mut Forward)->owner_copied(
         "`ptr::${name}` ${verb}, and ${what}: a second owner would free it twice",
         "take the value with a parameter mode, not a pointer: `x: ${ty}`, `x: mut ${ty}` or `x: own ${ty}`",
     )
+    return true
+}
+
+// `ptr::name` at `at` is `ptr::other` for the type it is used on. Only `std`
+// has the forms that move an owner, so only its bodies are told of them.
+fn (s: mut Forward)->other_pointer_call(
+    src: diag::Source,
+    at: u32,
+    name: String,
+    other: String,
+    code: String,
+    message: own String,
+    note: String,
+) {
+    let start: u32 = at + u32("ptr::".len())
+    let piece = diag::Piece{ start: start, end: start + u32(name.len()), text: other.clone(), .. }
+    s.reports->add_edit(
+        src,
+        at,
+        code.clone(),
+        own message,
+        "write `ptr::${other}`${note}",
+        List<diag::Piece>.from([own piece]),
+    )
+}
+
+// Whether `ptr::name` at `at` moves plain data, which `ptr::other` copies.
+fn (s: mut Forward)->plain_moved(
+    b: BodyInput,
+    src: diag::Source,
+    at: u32,
+    item: checked::Type,
+    name: String,
+    other: String,
+) bool {
+    if (
+        s.child || s.poisoned || s.reason != 0 || !b.types.forward_known(item) || !s->plain(b, item)
+    ) {
+        return false
+    }
+    let ty: String = b.table_type_name(item, src, b.units)
+    s->other_pointer_call(
+        src,
+        at,
+        name,
+        other,
+        "pointer-plain",
+        "`ptr::${name}` moves a value that owns, and ${diag::an(ty)} is plain data, which `ptr::${other}` copies",
+        "",
+    )
+    s.skipped = true
     return true
 }
 
