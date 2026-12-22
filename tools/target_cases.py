@@ -927,6 +927,11 @@ def main(argv=None):
             p.error("--kova: only on the lane's own machine")
         return remote(args.lane, args.report, tls=args.tls, record=args.record, first=args.first, selected=selected,
                       sampled=args.sample, candidate=args.kova)
+    if not args.kova and DEV_COMPILER.is_file():
+        # Name the install to every check, as the gate does with `--kova`: a check that runs a copy of `kova` then
+        # finds the original's runtime and std, whose files this install pins by identity.
+        import verify_switch
+        os.environ.update(verify_switch.runtime(ROOT, DEV_COMPILER.with_name('kova-runtime').resolve(strict=True).parents[1]))
     return run_native(args.target, args.jobs, args.tls, selected, args.sample, args.kova)
 
 
