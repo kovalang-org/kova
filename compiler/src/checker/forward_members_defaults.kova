@@ -1,0 +1,249 @@
+//! `x ?? y` where `x` is never null, and `x catch y`, which Kova has no form
+//! for. The left operand's type decides which of them this is.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+const NO_DEFAULT: String = "remove `??` and what follows it"
+
+fn (s: mut Forward)->needless_default(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    lhs: ast::ExprRef,
+    rhs: ast::ExprRef,
+    op: u32,
+    t: checked::Type,
+) checked::Type {
+    if (
+        s.reason != 0
+        || t == checked::ERR
+        || t == checked::VOID
+        || t.is_optional()
+        || t.is_union()
+        || !b.display_ready(t, 0)
+    ) {
+        return s->stop(17)
+    }
+    let x: String = source_of(src, a, lhs)
+    if parser::needs_context(lhs, a) {
+        s.reports->add(
+            src,
+            a.expr(lhs).start,
+            "not-optional",
+            "`${x}` is a number, which is never null, so `??` has nothing to default",
+            NO_DEFAULT,
+        )
+        return s->proven_part(b, src, a, e, 2211)
+    }
+    let ty: String = b.table_type_name(t, src, b.units)
+    // A test, a match or an assignment showed that it holds a value here.
+    let shown: bool
+    match a.expr(lhs.strip_parens(a)).kind {
+        ast::ExprKind.Name => {
+            let slot: usize = s.slot(x)
+            shown = slot != 0 && s.locals[slot - 1].type.is_optional()
+        }
+        ast::ExprKind.Field => shown = true
+        _ => shown = false
+    }
+    let message: String
+    if shown {
+        message = "`${x}` is ${diag::an(ty)} here, never null, so `??` has nothing to default"
+    } else {
+        message = "`${x}` is ${diag::an(ty)}, which is never null, so `??` has nothing to default"
+    }
+    if s.edges.len() != 0 && s.may_rest_on_proof(s.path_of(src, a, lhs), t) {
+        if s.child {
+            return s->stop(2211)
+        }
+        s.loop_reports->add(src, op, "not-optional", own message, NO_DEFAULT)
+        // What the default changes is changed on a later pass, where it runs.
+        s->expr(mut b, src, a, rhs, t)
+        return s->missing_value(t)
+    }
+    s.reports->add(src, op, "not-optional", own message, NO_DEFAULT)
+    return s->proven_part(b, src, a, e, 2211)
+}
+
+fn (s: mut Forward)->catch_default(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    lhs: ast::ExprRef,
+    rhs: ast::ExprRef,
+    op: u32,
+) checked::Type {
+    let t: checked::Type = s->expr(mut b, src, a, lhs, checked::ERR)
+    if s.reason != 0 || t == checked::ERR || t == checked::VOID || !b.display_ready(t, 0) {
+        return s->stop(17)
+    }
+    let node: ast::Expr = a.expr(e)
+    let x: String = source_of(src, a, lhs)
+    let ty: String = b.table_type_name(t, src, b.units)
+    let edit: EngineEdit
+    let message: String
+    if t.is_union() {
+        s.reports->add(
+            src,
+            op,
+            "result-default",
+            "`${x}` is ${diag::an(ty)}, a value or an error, and there is no `catch`: a default would throw the error away",
+            "bind it and test its error first, as in `let y = ${x}`, then `if y.error != null { … }`; or pass the error up with `try ${x}`",
+        )
+        return s->proven_part(b, src, a, e, 2212)
+    } else if t.is_optional() {
+        message = "there is no `catch`: `${x}` is ${diag::an(ty)}, and `??` gives what to use when it is null"
+        edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: "${x} ?? ${source_of(src, a, rhs)}",
+            ..
+        }
+    } else {
+        message = "there is no `catch`, and `${x}` is ${diag::an(ty)}, which is never an error or null, so there is nothing to default"
+        edit = EngineEdit{ start: node.start, end: node.end, text: x.clone(), note: " alone", .. }
+    }
+    s->lookup_edit(b, src, op, "catch", own message, edit)
+    return s->proven_part(b, src, a, e, 2212)
+}
+
+// `T{ a: 1 }` where every field it leaves out has a default.
+fn (s: mut Forward)->missing_defaults(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    lit: ast::StructLit,
+    t: checked::Type,
+    id: u32,
+    variant: ?u32,
+) checked::Type {
+    let written: []ast::FieldInit = a.field_inits.get(lit.fields)
+    if s.reason != 0 || src.in_std {
+        return s->stop(320)
+    }
+    var next: usize = 0
+    var shaped = true
+    for field in b.types.row(id).literal_members(variant) {
+        if next < written.len() && written[next].name.text(src) == field.name {
+            next += 1
+        } else if field.default == null {
+            shaped = false
+        }
+    }
+    if !shaped || next != written.len() {
+        return s->shape_fault(mut b, src, a, lit, t, id, variant, 0)
+    }
+    missing_rest(mut s.reports, src, a, e, lit)
+    return s->proven_part(b, src, a, e, 2213)
+}
+
+fn (s: mut Forward)->redundant_defaults(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    lit: ast::StructLit,
+) {
+    let at: ?u32 = lit.rest
+    if at == null || s.reason != 0 || src.in_std {
+        s->stop(320)
+        return
+    }
+    redundant_rest(mut s.reports, src, a, e, lit, at)
+    s->missing(2213)
+}
+
+fn redundant_rest(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    lit: ast::StructLit,
+    at: u32,
+) {
+    let end: u32 = at + 2
+    let fields: []ast::FieldInit = a.field_inits.get(lit.fields)
+    var before: u32 = lit.open + 1
+    if fields.len() != 0 {
+        before = a.expr(fields[fields.len() - 1].value).end
+    }
+    let close: u32 = a.expr(e).end - 1
+    let gap: String = src.text[usize(before)..<usize(at)]
+    let tail: String = src.text[usize(end)..<usize(close)]
+    var fix = EngineFix{ text: "remove `..`", .. }
+    var plain = true
+    for s in [gap, tail] {
+        for b in s.bytes() {
+            if b != ',' && b != ' ' && b != '\r' && b != '\n' && b != '\t' {
+                plain = false
+                break
+            }
+        }
+    }
+    let prior: ?usize = gap.last_index_of("\n")
+    let next: ?usize = tail.index_of("\n")
+    if plain && (fields.len() == 0 || prior == null) {
+        let text: String
+        if fields.len() != 0 {
+            text = " "
+        } else {
+            text = ""
+        }
+        fix.edit->push(diag::Piece{ start: before, end: close, text: own text, .. })
+    } else if plain && prior != null && next != null {
+        fix.edit->push(
+            diag::Piece{ start: before + u32(prior), end: end + u32(next), text: "", .. },
+        )
+    } else {
+        // Don't drop a comment with the marker.
+        fix.edit->push(diag::Piece{ start: at, end: end, text: "", .. })
+        if lit.rest_comma != 0 {
+            fix.edit->push(
+                diag::Piece{ start: lit.rest_comma, end: lit.rest_comma + 1, text: "", .. },
+            )
+        }
+    }
+    reports->add_edit(
+        src,
+        at,
+        "redundant-defaults",
+        "`..` has no omitted field default to fill",
+        own fix.text,
+        own fix.edit,
+    )
+}
+
+fn missing_rest(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    lit: ast::StructLit,
+) {
+    let close: u32 = a.expr(e).end - 1
+    let fields: []ast::FieldInit = a.field_inits.get(lit.fields)
+    var before: u32 = lit.open + 1
+    if fields.len() != 0 {
+        before = a.expr(fields[fields.len() - 1].value).end
+    }
+    let gap: String = src.text[usize(before)..<usize(close)]
+    let line: ?usize = gap.last_index_of("\n")
+    var edit = diag::Piece{ start: before, end: before, text: ", ..", .. }
+    if line != null {
+        edit = diag::Piece{ start: close, end: close, text: "    ..\n${gap[line + 1..]}", .. }
+    } else if fields.len() == 0 {
+        edit.text = " .. "
+    }
+    reports->add_edit(
+        src,
+        lit.type_name.start,
+        "missing-defaults",
+        "this literal omits fields with defaults; taking them must be explicit",
+        "add `..` at the end of the literal, or give the omitted fields explicitly",
+        List<diag::Piece>.from([own edit]),
+    )
+}

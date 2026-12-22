@@ -1,0 +1,330 @@
+//! Turn one proposed replacement into a fix that also adds the imports, the
+//! capability and the error result its new text needs.
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::lexer
+import kova_selfhost::parser
+
+// The `let` without a written type that the statement checks.
+struct UntypedBinding {
+    value: [2]u32,
+    whole: [2]u32,
+    // Its keyword and name.
+    written: String,
+}
+
+// The report's words and the edit that does what they say. Text that names a
+// module follows the file's imports, and a missing one is added.
+fn (b: mut BodyInput)->fix_of(
+    src: diag::Source,
+    scope: RepairScope,
+    edit: own EngineEdit,
+    binding: ?UntypedBinding,
+) EngineFix!RowError {
+    var e: EngineEdit = own edit
+    var lines = List<String>.new()
+    let renames: List<EngineRename> = b.renames(e, mut lines)
+    let file: String = src.text
+    let value: bool = binding != null && binding.value == [e.start, e.end]
+    let keep: ?[2]u32 = e.keep
+    let kept: String
+    if keep != null {
+        kept = file[usize(keep[0])..<usize(keep[1])].clone()
+        var renamed: bool = false
+        for r in renames {
+            let last: String = b.modules.last(r.m)
+            if r.to != last && engine_qualified_by(kept, last).len() > 0 {
+                renamed = true
+                break
+            }
+        }
+        let word: String = "try "
+        let starts_try: bool = (
+            e.text.len() < 4
+            && (e.text == "" || word.starts_with(e.text))
+            && kept.starts_with(word[e.text.len()..])
+        )
+        if renamed || value || starts_try || kept.contains("let ") || kept.contains("var ") {
+            e.text = "${e.text}${kept}${e.after}"
+            e.keep = null
+            e.after = ""
+        }
+    } else {
+        kept = ""
+    }
+    let unsure: bool = try b.rename_edit(src, mut e, renames)
+    let left: String = trim_spaces_end(file[..<usize(e.start)])
+    if (
+        e.text.starts_with("try ")
+        && left.ends_with("try")
+        && (left.len() == 3 || !engine_helpers_is_name_byte(left[left.len() - 4]))
+    ) {
+        e.text = e.text[4..].clone()
+    }
+    if binding != null && value {
+        let literal: ?[2]String = typed_literal_text(src.name, e.text)
+        if literal != null {
+            e.start = binding.whole[0]
+            e.end = binding.whole[1]
+            e.text = "${binding.written}: ${literal[0]} = ${literal[1]}"
+        }
+    }
+    e->group(file, left, kept)
+    var pieces = List<diag::Piece>.new()
+    let k: ?[2]u32 = e.keep
+    if k != null {
+        if e.start < k[0] || e.text.len() > 0 {
+            pieces->push(diag::Piece{ start: e.start, end: k[0], text: e.text.clone(), .. })
+        }
+        if k[1] < e.end || e.after.len() > 0 {
+            pieces->push(diag::Piece{ start: k[1], end: e.end, text: e.after.clone(), .. })
+        }
+    } else {
+        pieces->push(diag::Piece{ start: e.start, end: e.end, text: e.text.clone(), .. })
+    }
+    pieces->append(own e.also)
+    let header: EngineHeaderEditResult
+    if e.io || e.cpu || e.fails {
+        let need: ?EngineCapability
+        if e.io {
+            need = EngineCapability.Io
+        } else if e.cpu {
+            need = EngineCapability.Cpu
+        } else {
+            need = null
+        }
+        header = try b->header_edit(src, scope, need, e.fails)
+    } else {
+        header = EngineHeaderEditResult{ text: "", pieces: List<diag::Piece>.new(), .. }
+    }
+    if header.instead != null {
+        return EngineFix{ text: own header.instead, typed: e.typed, .. }
+    }
+    // Insert the derivation before edits to the first statement at the same offset.
+    if header.pieces.len() > 0 {
+        var ordered: List<diag::Piece> = own header.pieces
+        ordered->append(own pieces)
+        pieces = own ordered
+        if !b.scope.engine_imported(0) && e.import_ != "std" {
+            lines->push("import std")
+        }
+    }
+    let imports: String
+    if lines.len() > 0 {
+        let joined: String = lines.join("\n")
+        let names: String
+        if lines.len() == 1 {
+            names = "`${lines[0]}`"
+        } else if lines.len() == 2 {
+            names = "`${lines[0]}` and `${lines[1]}`"
+        } else {
+            names = "`${lines[0]}`, `${lines[1]}` and `${lines[2]}`"
+        }
+        imports = ", with ${names} at the top of the file"
+        pieces->push(src.import_piece(b.scope.last_import, joined))
+    } else {
+        imports = ""
+    }
+    let unused: String = b.scope.left_unused(src, mut pieces)
+    let code: String
+    if k != null {
+        code = diag::quote_parts([e.text, kept, e.after])
+    } else {
+        code = e.text
+    }
+    let words: String = "${e.lead}`${code}`${e.note}${imports}${unused}${header.text}"
+    if e.text.contains("…") || e.after.contains("…") || !header.edit || unsure {
+        return EngineFix{ text: own words, typed: e.typed, .. }
+    }
+    return EngineFix{ text: own words, edit: own pieces, typed: e.typed, kept: k }
+}
+
+// Parentheses around new text with an operator, where an operator beside it
+// would take part of it.
+fn (e: mut EngineEdit)->group(file: String, left: String, kept: String) {
+    let right: String = trim_spaces_start(file[usize(e.end)..])
+    let wrap: bool
+    if e.product {
+        let last: u8 = byte_before(left, 1)
+        wrap = (
+            last == '*'
+            || last == '/'
+            || last == '%'
+            || right.starts_with(".")
+            || right.starts_with("[")
+            || engine_bitwise_beside(left, right)
+        )
+    } else {
+        wrap = after_operator(left) || before_operator(right)
+    }
+    if !e.fragment && wrap && writes_operator(e.text, kept, e.keep != null, e.after) {
+        if e.keep != null {
+            e.text = "(${e.text}"
+            e.after = "${e.after})"
+        } else {
+            e.text = "(${e.text})"
+        }
+    }
+}
+
+fn (b: BodyInput).renames(e: EngineEdit, lines: mut List<String>) List<EngineRename> {
+    var renames = List<EngineRename>.new()
+    for k in 0..<2 {
+        let path: ?String
+        if k == 0 {
+            path = e.import_
+        } else {
+            path = e.import_also
+        }
+        if path == null {
+            continue
+        }
+        let m: ?u32 = b.modules.find(path)
+        if m == null {
+            panic("a fix names an unknown module")
+        }
+        let bind: FixModule = b.scope.fix_module(b.modules, path)
+        if bind.import_line != null {
+            lines->push(bind.import_line.clone())
+        }
+        renames->push(EngineRename{ m: m, to: own bind.name })
+    }
+    for k, bind in b.scope.binds {
+        if bind == null {
+            continue
+        }
+        let m = u32(k)
+        var known: bool = false
+        for r in renames {
+            if r.m == m || b.modules.last(r.m) == b.modules.last(m) {
+                known = true
+                break
+            }
+        }
+        if !known {
+            renames->push(EngineRename{ m: m, to: bind.clone() })
+        }
+    }
+    return renames
+}
+
+fn (b: BodyInput).rename_edit(
+    src: diag::Source,
+    e: mut EngineEdit,
+    renames: []EngineRename,
+) bool!RowError {
+    var index_: ?usize = null
+    let file: String = src.text
+    let replaced: String = file[usize(e.start)..<usize(e.end)]
+    e.text = try b.requalify(e.text, replaced, renames, mut index_)
+    e.after = try b.requalify(e.after, replaced, renames, mut index_)
+    for i in 0..<e.also.len() {
+        let p: diag::Piece = e.also[i]
+        let old: String = file[usize(p.start)..<usize(p.end)]
+        let changed: String = try b.requalify(p.text, old, renames, mut index_)
+        e.also[i].text = own changed
+    }
+    var either: ?usize = null
+    e.note = try b.requalify(e.note, "", renames, mut either)
+    if index_ != null {
+        let r: EngineRename = renames[index_]
+        e.note->append(
+            ", in which each `${b.modules.last(r.m)}::` that names `${b.modules.path(r.m)}` is `${r.to}::`",
+        )
+        return true
+    }
+    return false
+}
+
+fn (b: BodyInput).requalify(
+    code: String,
+    kept: String,
+    renames: []EngineRename,
+    unsure: mut ?usize,
+) String!RowError {
+    var changes = List<EngineRenameAt>.new()
+    for i, r in renames {
+        let last: String = b.modules.last(r.m)
+        if last == r.to {
+            continue
+        }
+        let other: ?u32 = b.scope.engine_file_scope_lookup(b.modules, last)
+        for k in engine_qualified_by(code, last) {
+            if other != null && other != r.m {
+                let after: String = code[(k + last.len() + 2)..]
+                var end: usize = 0
+                for end < after.len() && engine_helpers_is_name_byte(after[end]) {
+                    end += 1
+                }
+                let mine: bool = try b.module_has(r.m, after[..<end])
+                if mine == (try b.module_has(other, after[..<end])) {
+                    if engine_qualified_by(kept, last).len() > 0 {
+                        unsure.* = i
+                        continue
+                    }
+                } else if !mine {
+                    continue
+                }
+            }
+            changes->push(EngineRenameAt{ offset: k, rename: i })
+        }
+    }
+    if changes.len() == 0 {
+        return code.clone()
+    }
+    changes[0..]->sort_by(EngineRenameAt.before)
+    var out: String = ""
+    var start: usize = 0
+    for change in changes {
+        let r: EngineRename = renames[change.rename]
+        out->append(code[start..<change.offset])
+        out->append(r.to)
+        start = change.offset + b.modules.last(r.m).len()
+    }
+    out->append(code[start..])
+    return out
+}
+
+fn (b: BodyInput).module_has(m: u32, name: String) bool!RowError {
+    let prefix: ?Prefix = b.types.installed()
+    let f: ?u32 = try b.function_names.in_module(prefix, b.modules, m, name)
+    if f != null {
+        return true
+    }
+    if (try b.consts.by_name.in_module(prefix, b.modules, m, name)) != null {
+        return true
+    }
+    let t: ?u32 = try b.type_names.in_module(prefix, b.modules, m, name)
+    return t != null
+}
+
+fn typed_literal_text(file: String, code: String) ?[2]String {
+    if !code.contains("(") {
+        return null
+    }
+    let line = "let x = ${code}"
+    let lexed: lexer::Lexed = lexer::tokenize(line)
+    var src = diag::Source.init(file.clone(), own line)
+    var diags = diag::DiagnosticList{ .. }
+    var arena = ast::Arena.new()
+    let l: ?ast::Local = parser::parse_local_alone(mut arena, mut src, own lexed.tokens, mut diags)
+    if l == null {
+        return null
+    }
+    let v: ?ast::ExprRef = l.value
+    if v == null || usize(arena.expr(v).end) != src.text.len() {
+        return null
+    }
+    let call: ?ast::ExprRef = parser::typed_literal(v, arena, src)
+    if call == null {
+        return null
+    }
+    let k: ast::ExprKind = arena.expr(call).kind
+    match k {
+        ast::ExprKind.Call => {
+            let arg: ast::Expr = arena.expr(arena.operands.get(k.args)[0].strip_parens(arena))
+            return [k.callee.text(src).clone(), src.text[usize(arg.start)..<usize(arg.end)].clone()]
+        }
+        _ => panic("a typed literal must be a call")
+    }
+}

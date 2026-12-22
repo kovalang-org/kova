@@ -1,0 +1,98 @@
+import kova_selfhost::checked
+
+struct PackageBuiltins {
+    receivers: List<OwnerMethods> = List<OwnerMethods>.new(),
+    pending: Map<String, List<u32>> = Map<String, List<u32>>.new(),
+}
+
+// Forward cannot rely on a previous job having looked up the same method.
+// Keep the audited reader's cursor and the body signature cache untouched.
+fn (m: mut PackageBuiltins)->index_package_builtins(b: BodyInput) {
+    let prefix: ?Prefix = b.types.installed()
+    if prefix == null {
+        for slot in b.types.source_indexes.builtins {
+            if slot < b.written.start || usize(slot - b.written.start) >= b.sigs.len() {
+                break
+            }
+            m->index_builtin(b.sigs[usize(slot - b.written.start)], slot)
+        }
+    } else if prefix.live.len() != 0 {
+        let live: LivePrefix = prefix.live[0]
+        for slot in live.indexes.builtins {
+            if slot >= b.written.start || usize(slot) >= live.sigs.len() {
+                break
+            }
+            m->index_builtin(live.sigs[usize(slot)], slot)
+        }
+    } else {
+        let bytes: []u8!RowError = prefix.index_bytes()
+        if bytes.error != null {
+            return
+        }
+        var r = In{ form: RefForm.Image, .. }
+        let slots: List<u32>!RowError = r->builtin_slots(bytes)
+        if slots.error != null {
+            return
+        }
+        for slot in slots {
+            if slot >= b.written.start {
+                break
+            }
+            let name: String!RowError = prefix.builtin_name(slot)
+            if name.error != null {
+                break
+            }
+            var run: List<u32> = m.pending->remove(name) ?? List<u32>.new()
+            run->push(slot)
+            m.pending->put(own name, own run)
+        }
+    }
+}
+
+// Only the short name is needed to exclude unrelated installed methods.
+// The receiver is near the end of the row; defer decoding until a match.
+fn (p: Prefix).builtin_name(slot: u32) String!RowError {
+    let row: []u8 = try p.signature_bytes(slot)
+    var r = In{ form: RefForm.Image, .. }
+    try r->bytes(row)
+    try r->flag(row)
+    try r->flag(row)
+    return try r->text(row)
+}
+
+fn (m: mut PackageBuiltins)->index_builtin(sig: SignatureRow, slot: u32) {
+    let t: ?checked::Type = sig.builtin()
+    if t == null || t.word() >= checked::ERR.word() {
+        return
+    }
+    let i = usize(t.word())
+    for m.receivers.len() <= i {
+        m.receivers->push(OwnerMethods{ .. })
+    }
+    if !m.receivers[i].names.contains(sig.callee.short) {
+        m.receivers[i].names->put(sig.callee.short.clone(), slot)
+    }
+}
+
+// A short-name run contributes only keys from immutable prefix slots, so
+// resolving it once is independent of speculative acceptance or rollback.
+fn (m: mut PackageBuiltins)->package_builtin(b: BodyInput, t: checked::Type, name: String) ?u32 {
+    let slots: ?List<u32> = m.pending->remove(name)
+    if slots != null {
+        let prefix: ?Prefix = b.types.installed()
+        if prefix == null {
+            return null
+        }
+        for slot in slots {
+            let sig: SignatureRow!RowError = prefix.signature_row(slot)
+            if sig.error != null {
+                break
+            }
+            m->index_builtin(sig, slot)
+        }
+    }
+    if t.word() >= u64(m.receivers.len()) {
+        return null
+    }
+    return m.receivers[usize(t.word())].names.get(name)
+}

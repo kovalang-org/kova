@@ -1,0 +1,870 @@
+//! An unnamed value backing a stored view dies at the statement boundary.
+//! Recover the written lending input only for a rejected binding.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (s: mut Forward)->unnamed_view(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    slot: usize,
+    name: String,
+    t: checked::Type,
+    value: ast::ExprRef,
+) bool {
+    if s.child || (slot == 0 && (!s.can_suggest_y(b, src) || name == "y")) {
+        return false
+    }
+    let inner: ast::ExprRef = value.strip_parens(a)
+    let k: ast::ExprKind = a.expr(inner).kind
+    let input: ast::ExprRef
+    let held: String
+    match k {
+        ast::ExprKind.Index => {
+            if t != checked::STRING || name == "items" || !s.fresh_result(b, src, "items") {
+                return false
+            }
+            let base: ast::Expr = a.expr(k.object)
+            match base.kind {
+                ast::ExprKind.Call => {
+                    let callee: String = base.kind.callee.text(src)
+                    let f: ?Callee = b.callees.get(callee)
+                    if f == null || f.view != null || f.types.ret == null || s.slot(callee) != 0 {
+                        return false
+                    }
+                    let ty: checked::Type = f.types.ret
+                    let id: ?u32 = ty.named_index()
+                    if (
+                        id == null
+                        || !b.types.holds(id)
+                        || b.types.list_fields(b.types.row(id), false) == null
+                        || b.run_item(ty) != t
+                    ) {
+                        return false
+                    }
+                }
+                _ => return false
+            }
+            let x: String = source_of(src, a, inner)
+            let temp: String = source_of(src, a, k.object)
+            let tail: String = src.text[usize(base.end)..<usize(a.expr(inner).end)]
+            let first: String
+            let bind: String
+            if slot == 0 {
+                first = "name the value first"
+                bind = "let ${name}: String"
+            } else {
+                first = "name the value beside `${name}`'s declaration"
+                bind = name.clone()
+            }
+            let message = "`${x}` is a view of `${temp}`, a value that nothing names, which is dropped at the end of this statement, so `${name}` can't hold it"
+            let fix = "${first}, `let items: List<String> = ${temp}`, then `${bind} = items${tail}`; or make an owner: `${bind} = ${test_receiver(a, inner, x)}.clone()`"
+            s.reports->add(src, a.expr(value).start, "view-temp", own message, own fix)
+            return true
+        }
+        ast::ExprKind.Slice => {
+            input = k.object.strip_parens(a)
+            let base: ast::ExprKind = a.expr(input).kind
+            match base {
+                ast::ExprKind.Call => {
+                    let name_: String = base.callee.text(src)
+                    let f: ?Callee = b.callees.get(name_)
+                    if (
+                        f == null
+                        || f.view != null
+                        || f.types.ret == null
+                        || s.slot(name_) != 0
+                        || !b.forward_is_slice(t)
+                    ) {
+                        return false
+                    }
+                    let ty: checked::Type = f.types.ret
+                    let item: checked::Type = b.run_item(t)
+                    if !item.is_number() || b.run_item(ty) != item || b.forward_is_slice(ty) {
+                        return false
+                    }
+                    let id: ?u32 = ty.named_index()
+                    if id == null || b.types.row(id).array != null {
+                        return false
+                    }
+                    held = "let y: ${b.table_type_name(ty, src, b.units)} = ${source_of(src, a, input)}"
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Call => {
+            if t != checked::STRING {
+                return false
+            }
+            let f: ?Callee = b.callees.get(k.callee.text(src))
+            if (
+                f == null
+                || f.view == null
+                || f.view >= k.args.count
+                || s.slot(k.callee.text(src)) != 0
+            ) {
+                return false
+            }
+            let param: checked::Type = f.types.params[usize(f.view)].type
+            if !b.forward_is_slice(param) || b.run_item(param) != checked::STRING {
+                return false
+            }
+            input = a.operands.get(k.args)[usize(f.view)].strip_parens(a)
+            let literal: ast::ExprKind = a.expr(input).kind
+            match literal {
+                ast::ExprKind.ArrayLit => {
+                    let text: ?String = s.owned_strings(src, a, input, literal.items)
+                    if text == null {
+                        return false
+                    }
+                    held = "let y: [_]String = ${text}"
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.MethodCall => {
+            if t != checked::STRING || k.name.text(src) != "trim" || k.args.count != 0 {
+                return false
+            }
+            input = k.object.strip_parens(a)
+            let base: ast::ExprKind = a.expr(input).kind
+            match base {
+                ast::ExprKind.MethodCall => {
+                    if base.name.text(src) != "clone" || base.args.count != 0 {
+                        return false
+                    }
+                }
+                _ => return false
+            }
+            held = "let y: String = ${source_of(src, a, input)}"
+        }
+        _ => return false
+    }
+    let x: String = source_of(src, a, inner)
+    let temp: String = source_of(src, a, input)
+    let message = "`${x}` is a view of `${temp}`, a value that nothing names, which is dropped at the end of this statement, so `${name}` can't hold it"
+    let advice: String
+    if t == checked::STRING {
+        advice = "make an owner: `${test_receiver(a, inner, x)}.clone()`"
+    } else if slot == 0 {
+        let ty: String = b.table_type_name(b.run_item(t), src, b.units)
+        advice = "make an owner: `let ${name}: List<${ty}> = ${test_receiver(a, inner, x)}.clone()`"
+    } else {
+        let line: u32 = src.line_col(s.locals[slot - 1].start).line
+        advice = b.slice_owner_edit(src, t, name, test_receiver(a, inner, x), line)
+    }
+    let fix: String
+    if slot == 0 {
+        fix = "name the value first, as in `${held}`, and take the view of `y`; or ${advice}"
+    } else {
+        fix = own advice
+    }
+    s.reports->add(src, a.expr(value).start, "view-temp", own message, own fix)
+    return true
+}
+
+// What a view without a place lies in.
+enum ViewFrom {
+    Unknown,
+    // Text or a constant, which stays.
+    Static,
+    // What a call makes, or a literal, which ends with the statement.
+    Unnamed {
+        part: ast::ExprRef,
+    },
+}
+
+// What `e`, checked as `v`, is a view of. `lent` says `e` is itself borrowed.
+fn (s: Forward).view_from(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    lent: bool,
+) ViewFrom {
+    var at: ast::ExprRef = e.strip_parens(a)
+    var value: checked::ExprId = v
+    var viewed: bool = lent
+    // Every step so far read a field. Out of a new value that takes the field,
+    // an owner, and is no view: whether it was taken is the store's to say.
+    var taken: bool = !lent
+    for {
+        let row: checked::ExprKind = s.out.expr(value).kind
+        let k: ast::ExprKind = s.access_kind(src, a, at)
+        if taken && viewed {
+            match row {
+                checked::ExprKind.Clone, checked::ExprKind.Default, checked::ExprKind.StructLit => {
+                    return ViewFrom.Unknown
+                }
+                _ => {}
+            }
+        }
+        // `AsSlice`, `ArraySlice` and `Wrap` are conversions, which nothing in the source shows.
+        match k {
+            // A written one is a value of its own, also when it is empty.
+            ast::ExprKind.ArrayLit => {}
+            _ => {
+                if s.out.expr(value).constant_array && viewed {
+                    return ViewFrom.Static
+                }
+            }
+        }
+        match row {
+            checked::ExprKind.String, checked::ExprKind.Null => return ViewFrom.Static
+            checked::ExprKind.Local => {
+                match k {
+                    ast::ExprKind.Name => {
+                        let slot: usize = s.slot(src.spelling(k.text))
+                        if slot != 0 && s.locals[slot - 1].static_loan {
+                            return ViewFrom.Static
+                        }
+                    }
+                    _ => {}
+                }
+                return ViewFrom.Unknown
+            }
+            checked::ExprKind.AsSlice => {
+                value = row.operand
+                viewed = true
+                taken = false
+                continue
+            }
+            checked::ExprKind.ArraySlice => {
+                value = row.operand
+                viewed = true
+                taken = false
+                continue
+            }
+            checked::ExprKind.Wrap => {
+                value = row.operand
+                continue
+            }
+            checked::ExprKind.Field => {
+                match k {
+                    ast::ExprKind.Field => at = k.object.strip_parens(a)
+                    _ => return ViewFrom.Unknown
+                }
+                value = row.object
+                // A value with a cleanup keeps its fields.
+                let id: ?u32 = s.out.expr(value).type.named_index()
+                if id == null || !b.types.holds(id) {
+                    return ViewFrom.Unknown
+                }
+                viewed = true
+                taken = taken && !b.types.row(id).drops
+                continue
+            }
+            checked::ExprKind.ListIndex => {
+                match k {
+                    ast::ExprKind.Index => at = k.object.strip_parens(a)
+                    _ => return ViewFrom.Unknown
+                }
+                value = row.object
+            }
+            checked::ExprKind.StrSlice => {
+                match k {
+                    ast::ExprKind.Slice => at = k.object.strip_parens(a)
+                    _ => return ViewFrom.Unknown
+                }
+                value = row.slice.object
+            }
+            checked::ExprKind.ListSlice => {
+                match k {
+                    ast::ExprKind.Slice => at = k.object.strip_parens(a)
+                    _ => return ViewFrom.Unknown
+                }
+                value = row.slice.object
+            }
+            checked::ExprKind.StrBytes => {
+                match k {
+                    ast::ExprKind.MethodCall => at = k.object.strip_parens(a)
+                    _ => return ViewFrom.Unknown
+                }
+                value = row.operand
+            }
+            checked::ExprKind.Try => {
+                match k {
+                    ast::ExprKind.Try => at = k.value.strip_parens(a)
+                    _ => return ViewFrom.Unknown
+                }
+                value = row.operand
+                continue
+            }
+            checked::ExprKind.Call => {
+                let sig: SignatureRow!RowError = b.sig_at(row.call.func)
+                if (
+                    sig.error != null
+                    || row.call.through != null
+                    || row.call.reversed
+                    || sig.callee.place != checked::ResultPlace.None
+                ) {
+                    return ViewFrom.Unknown
+                }
+                let pos: ?u32 = sig.callee.view
+                if pos == null {
+                    if viewed && !taken {
+                        return ViewFrom.Unnamed{ part: at }
+                    }
+                    return ViewFrom.Unknown
+                }
+                let given: []checked::ExprId = s.out.item_run(row.call.args)
+                var from: usize = usize(pos)
+                var object: ?ast::ExprRef = null
+                let written: []ast::ExprRef
+                match k {
+                    ast::ExprKind.Call => written = a.operands.get(k.args)
+                    ast::ExprKind.PathCall => written = a.operands.get(k.args)
+                    ast::ExprKind.MethodCall => {
+                        written = a.operands.get(k.args)
+                        if sig.callee.on_value {
+                            if from == 0 {
+                                object = k.object
+                            } else {
+                                from -= 1
+                            }
+                        }
+                    }
+                    _ => return ViewFrom.Unknown
+                }
+                if usize(pos) >= given.len() || (object == null && from >= written.len()) {
+                    return ViewFrom.Unknown
+                }
+                at = (object ?? written[from]).strip_parens(a)
+                value = given[usize(pos)]
+            }
+            checked::ExprKind.Default => {
+                let left: ast::ExprRef
+                let right: ast::ExprRef
+                match k {
+                    ast::ExprKind.Binary => {
+                        left = k.lhs
+                        right = k.rhs
+                    }
+                    _ => return ViewFrom.Unknown
+                }
+                if viewed && (s.kept_from(src, a, left) || s.kept_from(src, a, right)) {
+                    return ViewFrom.Unnamed{ part: at }
+                }
+                let first: ViewFrom = s.view_from(b, src, a, left, row.optional, viewed)
+                match first {
+                    ViewFrom.Static => return s.view_from(b, src, a, right, row.alt, viewed)
+                    _ => return first
+                }
+            }
+            checked::ExprKind.Clone => {
+                if viewed {
+                    return ViewFrom.Unnamed{ part: at }
+                }
+                return ViewFrom.Unknown
+            }
+            checked::ExprKind.Interp => {
+                if viewed {
+                    return ViewFrom.Unnamed{ part: at }
+                }
+                return ViewFrom.Unknown
+            }
+            checked::ExprKind.ArrayLit => {
+                if viewed && !s.worker_constants.contains(value) {
+                    return ViewFrom.Unnamed{ part: at }
+                }
+                return ViewFrom.Unknown
+            }
+            checked::ExprKind.BorrowedItems => {
+                if viewed {
+                    return ViewFrom.Unnamed{ part: at }
+                }
+                return ViewFrom.Unknown
+            }
+            checked::ExprKind.StructLit => {
+                let t: checked::Type = s.out.expr(value).type
+                let id: ?u32 = t.named_index()
+                if id == null || !b.types.holds(id) {
+                    return ViewFrom.Unknown
+                }
+                let given: []checked::ExprId = s.out.item_run(row.fields)
+                match k {
+                    ast::ExprKind.StructLit => {
+                        // Only a record of plain values and views is itself one.
+                        if !b.types.view_copies(t, 0) {
+                            if viewed {
+                                return ViewFrom.Unnamed{ part: at }
+                            }
+                            return ViewFrom.Unknown
+                        }
+                        var stays: bool = k.value.rest == null
+                        for init in a.field_inits.get(k.value.fields) {
+                            let pos: ?u32 = engine_record_field(
+                                b.types.row(id).fields,
+                                init.name.text(src),
+                            )
+                            if pos == null || usize(pos) >= given.len() {
+                                return ViewFrom.Unknown
+                            }
+                            let part: checked::ExprId = given[usize(pos)]
+                            let ft: checked::Type = s.out.expr(part).type
+                            if ft.is_number() || ft == checked::BOOL {
+                                continue
+                            }
+                            let from: ViewFrom = s.view_from(b, src, a, init.value, part, viewed)
+                            match from {
+                                ViewFrom.Unnamed => return from
+                                ViewFrom.Static => {}
+                                ViewFrom.Unknown => stays = false
+                            }
+                        }
+                        if stays || s.constant_view(value) {
+                            return ViewFrom.Static
+                        }
+                    }
+                    _ => {}
+                }
+                return ViewFrom.Unknown
+            }
+            _ => return ViewFrom.Unknown
+        }
+        viewed = true
+        taken = false
+    }
+}
+
+// Whether `e`, a side of a `??`, was just reported as no value to move into it:
+// the value of that `??` is an owner nothing names.
+fn (s: Forward).kept_from(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    if s.reports.items.len() == 0 {
+        return false
+    }
+    let last: diag::Diagnostic = s.reports.items[s.reports.items.len() - 1]
+    let at: diag::LineCol = src.line_col(a.expr(e).start)
+    return (
+        (last.name == "move-parameter" || last.name == "move-field")
+        && last.line == at.line
+        && last.col == at.col
+    )
+}
+
+// Whether the view just made, which has no place, is of text or constants
+// alone, through any number of calls and parts.
+fn (s: Forward).static_view(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    let value: ?checked::ExprId = s.value
+    if value == null || !s.view || s.path != 0 {
+        return false
+    }
+    match s.view_from(b, src, a, e, value, false) {
+        ViewFrom.Static => return true
+        _ => return false
+    }
+}
+
+// A slice stopped at 306 for its storage: a new collection's, if it's certain.
+// An array literal has a fix of its own.
+fn (s: mut Forward)->slice_ends(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    slot: usize,
+    name: String,
+    t: checked::Type,
+    e: ast::ExprRef,
+) bool {
+    if s.reason != 306 || s.path != 0 {
+        return false
+    }
+    match a.expr(e.strip_parens(a)).kind {
+        ast::ExprKind.ArrayLit => return false
+        _ => {}
+    }
+    s.reason = 57
+    s.view = true
+    s->view_ends(b, src, a, slot, name, t, e)
+    if s.reason == 57 {
+        s.reason = 306
+        return false
+    }
+    return true
+}
+
+// `name` would hold a view of something that ends first: a value nothing
+// names, or a place declared in a block inside the one of `name`. `slot` is
+// the local assigned to, 0 for one declared here. The plain form, for what
+// `unnamed_view` and `check_escape` have no closer fix for.
+fn (s: mut Forward)->view_ends(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    slot: usize,
+    name: String,
+    t: checked::Type,
+    e: ast::ExprRef,
+) {
+    let value: ?checked::ExprId = s.value
+    if s.reason != 57 || s.dead || value == null || !b.display_ready(t, 0) {
+        return
+    }
+    let sink: ?OwnerSink = s.statement_sink(b, src, a, e, t)
+    if s.path == 0 && sink != null {
+        s->made_field(b, src, a, e.strip_parens(a), t, sink)
+        if s.reason == 0 {
+            return
+        }
+    }
+    let x: String = source_of(src, a, e.strip_parens(a))
+    let code: String
+    let message: String
+    var fix = ""
+    let home: usize
+    if s.path == 0 {
+        home = 0
+    } else {
+        home = s.locals[s.root(s.origin(s.path)) - 1].unnamed
+    }
+    if s.path == 0 || home != 0 {
+        if home == 0 && !s.view {
+            return
+        }
+        let from: ViewFrom
+        if home == 0 {
+            from = s.view_from(b, src, a, e, value, false)
+        } else {
+            let walked: ?ForwardWalked = s.locals[home - 1].walked
+            if walked == null {
+                return
+            }
+            from = s.view_from(b, src, a, walked.place, walked.value, true)
+        }
+        let temp: String
+        match from {
+            ViewFrom.Unnamed => temp = source_of(src, a, from.part)
+            _ => return
+        }
+        code = "view-temp"
+        if temp == x {
+            message = "`${x}` is a value that nothing names, borrowed as a slice, which is dropped at the end of this statement, so `${name}` can't hold a view of it"
+        } else {
+            message = "`${x}` is a view of `${temp}`, a value that nothing names, which is dropped at the end of this statement, so `${name}` can't hold it"
+        }
+        if home != 0 {
+            fix = "bind `${temp}` with a `let` before the loop, and write that name in its place"
+        } else if slot == 0 {
+            fix = "bind `${temp}` with a `let` of its own first, and take the view of that name"
+        } else {
+            fix = "bind `${temp}` with a `let` of its own beside `${name}`'s declaration, and take the view of that name"
+        }
+    } else {
+        let path: u32 = s.origin(s.path)
+        let root: usize = s.root(path)
+        let whole: ?String = s.place_text(u32(root) * 2)
+        if slot == 0 || root <= slot || s->loan_lives(slot, path) || whole == null {
+            return
+        }
+        if !s.ends_inside(slot, path) {
+            return
+        }
+        let holder: String = own whole
+        // An item has no name of its own.
+        let place: String = s.place_text(path) ?? holder.clone()
+        let line: u32 = src.line_col(s.locals[slot - 1].start).line
+        code = "view-outlives"
+        message = "`${x}` is a view of `${place}`, and `${name}`, declared on line ${line}, would outlive `${holder}`, which ends with a block inside that one"
+        fix = "use the view inside the block that has `${holder}`"
+    }
+    var seen = Set<u32>.new()
+    if b.forward_is_slice(t.base()) {
+        let ty: String = b.table_type_name(b.run_item(t.base()), src, b.units)
+        if b.types.cloned_of(b.run_item(t.base()), mut seen) == Has.Yes {
+            fix->append(
+                "; or make `${name}` an owner, a `List<${ty}>`, and give it `${test_receiver(a, e, x)}.clone()`",
+            )
+        }
+    } else if !t.is_union() && b.types.cloned_of(t, mut seen) == Has.Yes {
+        fix->append("; or make an owner: `${test_receiver(a, e, x)}.clone()`")
+    }
+    s.reports->add(src, a.expr(e).start, own code, own message, own fix)
+    s.reason = 0
+    s.path = 0
+    s.view = false
+}
+
+// Whether `path` certainly lies in a value that a block inside the one of
+// `slot` drops. A name for another place ends without it: a writable one, a
+// view, a record of views.
+fn (s: Forward).ends_inside(slot: usize, path: u32) bool {
+    var root: usize = s.root(path)
+    for {
+        let local: ForwardLocal = s.locals[root - 1]
+        if local.lock_data {
+            return true
+        }
+        let named: u32 = s.named_by(root)
+        if named == 0 {
+            return (
+                local.owned
+                && local.state.loan == 0
+                && local.state.sources == 0
+                && local.lies_in == 0
+            )
+        }
+        let next: usize = s.root(s.origin(named))
+        if next <= slot || next >= root {
+            return false
+        }
+        root = next
+    }
+}
+
+// Keep punctuation and whitespace from the original literal, changing
+// only those items that would need ownership in a separate declaration.
+fn (s: Forward).owned_strings(
+    src: diag::Source,
+    a: ast::Arena,
+    literal: ast::ExprRef,
+    items: ast::Run<ast::ExprRef>,
+) ?String {
+    let node: ast::Expr = a.expr(literal)
+    var start: usize = usize(node.start)
+    var text = ""
+    for item in a.operands.get(items) {
+        let part: ast::Expr = a.expr(item)
+        var take = false
+        match part.kind {
+            ast::ExprKind.String => continue
+            ast::ExprKind.Name => {
+                let slot: usize = s.slot(src.spelling(part.kind.text))
+                if slot == 0 || s.locals[slot - 1].type != checked::STRING {
+                    return null
+                }
+                let local: ForwardLocal = s.locals[slot - 1]
+                if local.owned && local.state.loan == 0 && s.edges.len() == 0 {
+                    let stmt: u32 = s.drops.scopes[s.drops.scopes.len() - 1].statement
+                    take = !s.used_beside(src, a, slot, item, engine_stmt_start(a, stmt))
+                }
+            }
+            ast::ExprKind.Field => {}
+            _ => return null
+        }
+        text->append(src.text[start..<usize(part.start)])
+        let x: String = source_of(src, a, item)
+        if take {
+            text->append("own ${x}")
+        } else {
+            text->append("${test_receiver(a, item, x)}.clone()")
+        }
+        start = usize(part.end)
+    }
+    text->append(src.text[start..<usize(node.end)])
+    return text
+}
+
+// A repair moves the literal before the call. Even an earlier argument
+// of that same call may still need the owner or one of its views.
+fn (s: Forward).used_beside(
+    src: diag::Source,
+    a: ast::Arena,
+    slot: usize,
+    item: ast::ExprRef,
+    from: u32,
+) bool {
+    return s.used_between(src, a, slot, item, from, u32(src.text.len()))
+}
+
+// Whether `slot` is used after `e` in the block that declares it. Behind that
+// block another name may be spelled the same.
+fn (s: Forward).used_later(src: diag::Source, a: ast::Arena, slot: usize, e: ast::ExprRef) bool {
+    var depth: usize = s.drops.scopes.len()
+    for depth != 0 && slot <= s.drops.scopes[depth - 1].base {
+        depth -= 1
+    }
+    if depth == 0 || s.drops.scopes[depth - 1].end == 0 {
+        return true
+    }
+    return s.used_between(src, a, slot, e, a.expr(e).end, s.drops.scopes[depth - 1].end)
+}
+
+fn (s: Forward).used_between(
+    src: diag::Source,
+    a: ast::Arena,
+    slot: usize,
+    item: ast::ExprRef,
+    from: u32,
+    to: u32,
+) bool {
+    var v = EngineExprCursor{ current: item }
+    var w = ast::Walker.new()
+    s.root_stmts.parts(mut w, a, mut v)
+    for w->visit(a, mut v) == ast::Walked.Stop {
+        let node: ast::Expr = a.expr(v.current)
+        if node.end <= from || node.start >= to || v.current == item {
+            continue
+        }
+        match node.kind {
+            ast::ExprKind.Name => {
+                let seen: usize = s.slot(src.spelling(node.kind.text))
+                if seen != 0 && s.root(s.origin(u32(seen) * 2)) == slot {
+                    return true
+                }
+            }
+            _ => node.parts(mut w, a, mut v)
+        }
+    }
+    return false
+}
+
+// The declaration may precede its backing in the same block. Only a
+// binding in a strictly shorter scope makes this assignment invalid.
+fn (s: mut Forward)->check_escape(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    slot: usize,
+    t: checked::Type,
+) {
+    if s.child || (t != checked::STRING && !b.forward_is_slice(t)) {
+        return
+    }
+    if s.path == 0 {
+        let name: String = source_of(src, a, write.target)
+        if s->unnamed_view(b, src, a, slot, name, t, write.value) {
+            s.view = false
+        }
+        return
+    }
+    let path: u32 = s.origin(s.path)
+    if (path & 1) != 0 || s.root(path) <= slot || s->loan_lives(slot, path) {
+        return
+    }
+    if !s.ends_inside(slot, path) {
+        return
+    }
+    let root: usize = s.root(path)
+    let holder: ForwardLocal = s.locals[root - 1]
+    let target: ForwardLocal = s.locals[slot - 1]
+    if holder.lock_data || holder.state.loan != 0 || target.type != t {
+        return
+    }
+    let inner: ast::ExprRef = write.value.strip_parens(a)
+    let k: ast::ExprKind = a.expr(inner).kind
+    let base: ast::ExprRef
+    match k {
+        ast::ExprKind.Name => {
+            if !holder.owned || holder.type != checked::STRING || t != holder.type {
+                return
+            }
+            base = inner
+        }
+        ast::ExprKind.Slice => base = k.object
+        ast::ExprKind.MethodCall => base = k.object
+        _ => return
+    }
+    match a.expr(base).kind {
+        ast::ExprKind.Name => {}
+        _ => return
+    }
+    if (base != inner && !s.view) || s.path_of(src, a, base) != path {
+        return
+    }
+    let x: String = source_of(src, a, inner)
+    let other: String = source_of(src, a, base)
+    let name: String = source_of(src, a, write.target)
+    let line: u32 = src.line_col(target.start).line
+    let owner_line: u32 = src.line_col(holder.start).line
+    let message: String
+    if base == inner {
+        message = "`${name}`, declared on line ${line}, would be a view of `${x}` and outlive it: `${x}` is declared on line ${owner_line}, in a block inside it"
+    } else {
+        message = "`${x}` is a view of `${other}`, and `${name}`, declared on line ${line}, would outlive `${other}`, declared on line ${owner_line} in a block inside it"
+    }
+    let advice: String
+    if base == inner {
+        advice = "move it in: `${name} = own ${x}`; or assign an owner: `${name} = ${test_receiver(a, inner, x)}.clone()`"
+    } else if t == checked::STRING {
+        advice = "assign an owner: `${name} = ${test_receiver(a, inner, x)}.clone()`"
+    } else {
+        let item: checked::Type = b.run_item(t)
+        if !item.is_number() {
+            return
+        }
+        advice = b.slice_owner_edit(src, t, name, test_receiver(a, inner, x), line)
+    }
+    var fix: String = own advice
+    if !target.changed && !target.read {
+        var depth: usize = s.drops.scopes.len()
+        for depth != 0 && root <= s.drops.scopes[depth - 1].base {
+            depth -= 1
+        }
+        if depth == 0 || s.drops.scopes[depth - 1].end == 0 {
+            return
+        }
+        if !s.used_beside(src, a, slot, write.target, s.drops.scopes[depth - 1].end) {
+            fix->append("; or, as `${name}` is used only in that block, ")
+            if depth == s.drops.scopes.len() {
+                let ty: String = b.table_type_name(t, src, b.units)
+                fix->append(
+                    "bind it here, `let ${name}: ${ty} = ${x}`, and remove its declaration on line ${line}",
+                )
+            } else {
+                fix->append("declare `${name}` inside the block that declares `${other}`")
+            }
+        }
+    }
+    s.reports->add(src, a.expr(write.value).start, "view-outlives", own message, own fix)
+    // Keep checking sibling assignments without exporting a dangling slot.
+    s.path = 0
+    s.view = false
+}
+
+fn (b: BodyInput).slice_owner_edit(
+    src: diag::Source,
+    t: checked::Type,
+    name: String,
+    x: String,
+    line: u32,
+) String {
+    let ty: String = b.table_type_name(b.run_item(t), src, b.units)
+    return "make `${name}` an owner: declare it `let ${name}: List<${ty}>` on line ${line}, and assign it owners, as `${name} = ${x}.clone()`"
+}
+
+// A named fallible view can be bound but not assigned to a delayed let.
+fn (s: mut Forward)->result_loan(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    slot: usize,
+    t: checked::Type,
+) bool {
+    let source: u32 = s.locals[slot - 1].state.loan
+    if s.child || s.root(source) >= slot || !b.display_ready(t, 0) {
+        return false
+    }
+    var called: bool = false
+    match a.expr(write.value.strip_parens(a)).kind {
+        ast::ExprKind.Call, ast::ExprKind.MethodCall, ast::ExprKind.PathCall => called = true
+        _ => {}
+    }
+    if !called && ((source & 1) != 0 || s.path_of(src, a, write.value) != source) {
+        return false
+    }
+    let local: ForwardLocal = s.locals[s.root(source) - 1]
+    if (
+        !called
+        && (!local.owned || local.type != t || local.state.loan != 0 || local.state.missing != 0)
+    ) {
+        return false
+    }
+    let x: String = source_of(src, a, write.value)
+    let name: String = source_of(src, a, write.target)
+    let ty: String = b.table_type_name(t, src, b.units)
+    let message = "`${name}` is declared without a value, and a view that may hold an error, `${x}`, can't be assigned to one yet"
+    // What a call lends has no name here that could give it away.
+    let take: String
+    if called {
+        take = ""
+    } else {
+        take = "move it in: `${name} = own ${x}`; or "
+    }
+    let fix = "${take}bind it where it is declared, as in `let ${name}: ${ty} = ${x}`, or pass the error up with `try`"
+    s.reports->add(src, a.expr(write.value).start, "not-built", own message, own fix)
+    return true
+}

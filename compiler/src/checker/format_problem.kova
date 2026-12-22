@@ -1,0 +1,356 @@
+import kova_selfhost::diag
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+// The checkers supply their own type names and guard advice. Option order,
+// source spans, and edits are independent of inference and output storage.
+struct FormatProblem {
+    at: u32,
+    message: String,
+    fix: String,
+    edit: List<diag::Piece> = List<diag::Piece>.new(),
+    guard: bool = false,
+}
+
+fn (problem: own FormatProblem).report_format(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+) {
+    reports->add_edit(
+        src,
+        problem.at,
+        "format-spec",
+        own problem.message,
+        own problem.fix,
+        own problem.edit,
+    )
+}
+
+fn needs_format_guard(t: checked::Type) bool {
+    return t.is_optional() && (t.base().is_number() || t.base() == checked::STRING)
+}
+
+fn format_guard(t: checked::Type, guard: String) String {
+    let what: String
+    if t.base() == checked::STRING {
+        what = "string"
+    } else {
+        what = "number"
+    }
+    return "${guard}: the options for a ${what} take the ${what}, not an optional"
+}
+
+// zig: format.zig:unsignedOf
+fn format_unsigned_of(t: checked::Type) String {
+    if t == checked::ISIZE {
+        return "usize"
+    }
+    return "u${t.bits()}"
+}
+
+fn signed_format_fix(t: checked::Type, x: String, options: String) String {
+    let unsigned: String = format_unsigned_of(t)
+    return "convert it: `\${${unsigned}(${x}):${options}}` where `${x}` is never negative, which checks that; or `\${${unsigned}.wrap(${x}):${options}}` for its bits, where -1 is all ones"
+}
+
+fn format_problem(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    s: ast::Spec,
+    at: u32,
+    type_name: String,
+    pointer: bool,
+) ?FormatProblem {
+    let x: String = source_of(src, a, e.strip_parens(a))
+    let what = "`${x}` is ${diag::an(type_name)}"
+    let tail: String = src.text[usize(at)..]
+    let options: String = tail[..<(tail.index_of("}") ?? 0)].clone()
+    if s.literal {
+        if s.form == ast::SpecForm.Plain || !t.is_signed() {
+            return null
+        }
+        return FormatProblem{
+            at: at,
+            message: "`${options}` writes the integers of a literal form in hex, and ${what}, which may be negative: hex has no one way to write a sign",
+            fix: signed_format_fix(t, x, options),
+            ..
+        }
+    }
+    match s.form {
+        ast::SpecForm.Plain => {}
+        ast::SpecForm.Hex, ast::SpecForm.UpperHex, ast::SpecForm.Octal, ast::SpecForm.Bin => {
+            let letter: String = options[(options.len() - 1)..]
+            let base: String
+            match s.form {
+                ast::SpecForm.Octal => base = "octal"
+                ast::SpecForm.Bin => base = "binary"
+                _ => base = "hex"
+            }
+            if !t.is_int() {
+                let fix: String
+                if t.is_float() {
+                    fix = "convert it, as in `\${u64(${x}):${letter}}`, which drops the fraction; or remove `${letter}`"
+                } else {
+                    fix = "remove `${letter}`"
+                }
+                return FormatProblem{
+                    at: at,
+                    message: "`${letter}` writes an unsigned integer in ${base}, and ${what}",
+                    fix: own fix,
+                    guard: needs_format_guard(t),
+                    ..
+                }
+            }
+            if t.is_signed() {
+                return FormatProblem{
+                    at: at,
+                    message: "`${letter}` writes an unsigned integer in ${base}, and ${what}, which may be negative: ${base} has no one way to write a sign",
+                    fix: signed_format_fix(t, x, options),
+                    ..
+                }
+            }
+        }
+        ast::SpecForm.Exp, ast::SpecForm.UpperExp => {
+            if !t.is_number() {
+                let letter: String = options[(options.len() - 1)..]
+                return FormatProblem{
+                    at: at,
+                    message: "`${letter}` writes a number with an exponent, and ${what}",
+                    fix: "remove `${letter}`",
+                    guard: needs_format_guard(t),
+                    ..
+                }
+            }
+        }
+        ast::SpecForm.Pointer => {
+            if !pointer {
+                return FormatProblem{
+                    at: at,
+                    message: "`p` writes the address a raw pointer holds, and ${what}",
+                    fix: "remove `p`",
+                    ..
+                }
+            }
+        }
+        ast::SpecForm.NoDotZero => {
+            if t.is_float() {
+                return null
+            }
+            let end: u32 = at + u32(options.len())
+            let suffix: u32 = end - u32("no_dot_zero".len())
+            let message: String = "`no_dot_zero` is only for floats; ${what}"
+            if (
+                (!t.is_number() && (s.plus || (s.zero && !pointer)))
+                || (s.has_places() && t != checked::STRING)
+            ) {
+                let fix: String = "write `\${${x}}` with no options; to pad it, write a side and width, as in `\${${x}:>6}`"
+                var edit = List<diag::Piece>.new()
+                if s.width_name == null && s.places_name == null {
+                    edit->push(diag::Piece{ start: at - 1, end: end, text: "", .. })
+                }
+                return FormatProblem{
+                    at: suffix,
+                    message: own message,
+                    fix: own fix,
+                    edit: own edit,
+                    ..
+                }
+            } else {
+                let fixed: String
+                let start: u32
+                if suffix == at {
+                    fixed = "`\${${x}}`"
+                    start = at - 1
+                } else {
+                    fixed = "`\${${x}:${options[0..<usize(suffix - at)]}}`"
+                    start = suffix
+                }
+                return FormatProblem{
+                    at: suffix,
+                    message: own message,
+                    fix: "remove `no_dot_zero`: ${fixed}",
+                    edit: List<diag::Piece>.from([
+                        diag::Piece{ start: start, end: end, text: "", .. },
+                    ]),
+                    ..
+                }
+            }
+        }
+    }
+    if s.plus && !t.is_number() {
+        return FormatProblem{
+            at: at,
+            message: "`+` writes a sign before a number that isn't negative, and ${what}",
+            fix: "remove `+`",
+            guard: needs_format_guard(t),
+            ..
+        }
+    }
+    if s.zero && !t.is_number() && !pointer {
+        let i: ?usize = options.index_of("0")
+        if i == null {
+            panic("missing zero in format options")
+        }
+        let spaced: String = "${options[0..<i]}${options[(i + 1)..]}"
+        return FormatProblem{
+            at: at,
+            message: "`0` pads a number with zeros after its sign, and ${what}",
+            fix: "write a side in place of the `0`, as in `\${${x}:<${spaced}}` or `\${${x}:>${spaced}}`: a width pads any other value with spaces",
+            guard: needs_format_guard(t),
+            ..
+        }
+    }
+    if s.has_places() {
+        let places: String
+        if s.places != null {
+            places = ".${s.places}"
+        } else {
+            let name: ?ast::ExprRef = s.places_name
+            if name == null {
+                panic("missing places in format options")
+            }
+            places = ".${source_of(src, a, name)}$"
+        }
+        let number: bool = (
+            t.is_float()
+            || (t.is_int() && (s.form == ast::SpecForm.Exp || s.form == ast::SpecForm.UpperExp))
+        )
+        if !number && !(t == checked::STRING && s.form == ast::SpecForm.Plain) {
+            let fix: String
+            if t.is_int() {
+                fix = "convert it, as in `\${f64(${x}):${places}}`; an integer has no places after the point"
+            } else {
+                fix = "remove `${places}`"
+            }
+            return FormatProblem{
+                at: at,
+                message: "`${places}` sets the places after the point of a float, or the columns of a `String` to keep, and ${what}",
+                fix: own fix,
+                guard: needs_format_guard(t),
+                ..
+            }
+        }
+        if number && (s.places ?? 0) > 100 {
+            return FormatProblem{
+                at: at,
+                message: "`${places}` is more places after the point than a number holds",
+                fix: "write at most 100; an `f64` holds about 17 significant digits",
+                ..
+            }
+        }
+    }
+    return null
+}
+
+// zig: format.zig:noDotZeroPlaces
+fn conflicting_places(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    spec: ast::Spec,
+    at: u32,
+) FormatProblem {
+    let options: String = src.text[usize(at)..]
+    let close: ?usize = options.index_of("}")
+    if close == null {
+        panic("unterminated interpolation with a format spec")
+    }
+    let end: u32 = at + u32(close)
+    let suffix: u32 = end - u32("no_dot_zero".len())
+    let dot_pos: ?usize = options[..<usize(suffix - at)].last_index_of(".")
+    if dot_pos == null {
+        panic("format places without a dot")
+    }
+    let dot: u32 = at + u32(dot_pos)
+    let x: String = source_of(src, a, e.strip_parens(a))
+    let places: String = src.text[usize(dot)..<usize(suffix)].clone()
+    let message = "`${places}` sets the number of decimal places; `no_dot_zero` can't be used with it"
+    let edit: diag::Piece
+    let fix: String
+    if spec.places_name != null {
+        edit = diag::Piece{ start: suffix, end: end, text: "", .. }
+        let prefix: String = src.text[usize(at)..<usize(suffix)]
+        fix = "remove `no_dot_zero`: `\${${x}:${prefix}}` keeps the named places"
+    } else {
+        edit = diag::Piece{ start: dot, end: suffix, text: "", .. }
+        let prefix: String = src.text[usize(at)..<usize(dot)]
+        fix = "remove `${places}`: `\${${x}:${prefix}no_dot_zero}` drops only a whole float's `.0`"
+    }
+    return FormatProblem{
+        at: suffix,
+        message: own message,
+        fix: own fix,
+        edit: List<diag::Piece>.from([own edit]),
+        ..
+    }
+}
+
+fn bad_format_count(
+    src: diag::Source,
+    a: ast::Arena,
+    x: ast::ExprRef,
+    name: ast::ExprRef,
+    what: String,
+    at: u32,
+    ty: checked::Type,
+    t: String,
+) FormatProblem {
+    let n: String = source_of(src, a, name)
+    let value: String = source_of(src, a, x.strip_parens(a))
+    let start: u32 = a.expr(name).start
+    let tail: String = src.text[usize(at)..]
+    let end: usize = tail.index_of("}") ?? 0
+    let options: String = tail[..<end].clone()
+    let subject: String
+    let verb: String
+    if what == "width" {
+        subject = "a width"
+        verb = "is"
+    } else {
+        subject = "places"
+        verb = "are"
+    }
+    let message = "${subject} from a name ${verb} a `usize`, and `${n}` is ${diag::an(t)}"
+    if what == "places" && options.ends_with("no_dot_zero") {
+        let dot: ?usize = options.last_index_of(".")
+        if dot == null {
+            panic("named places without a dot")
+        }
+        let prefix: String = options[..<dot]
+        return FormatProblem{
+            at: start,
+            message: "a name that sets places must be a `usize`; `${n}` is ${diag::an(t)}",
+            fix: "for fixed places, omit `no_dot_zero` and use a `usize`; to omit `.0` instead, write `\${${value}:${prefix}no_dot_zero}`",
+            ..
+        }
+    }
+    if !ty.is_int() {
+        let example: String
+        if what == "width" {
+            example = "<6"
+        } else {
+            example = ".2"
+        }
+        return FormatProblem{
+            at: start,
+            message: own message,
+            fix: "name a `usize` before the `$`, or write a number, as in `\${${value}:${example}}`",
+            ..
+        }
+    }
+    let local: String
+    if n == what {
+        local = "${n}_usize"
+    } else {
+        local = what.clone()
+    }
+    let named: String = options.replace_all("${n}$", "${local}$")
+    return FormatProblem{
+        at: start,
+        message: own message,
+        fix: "convert it in a `let` before the string, `let ${local} = usize(${n})`, and write `\${${value}:${named}}`",
+        ..
+    }
+}

@@ -32,96 +32,28 @@ test "chunks advice names the receiver under parentheses and own" {
     )
 }
 
-test "removing a redundant default marker leaves the surrounding comments" {
+test "a call moved to a value wraps a numeric receiver and restores argument modes" {
     var c: Engine = trial_engine()
-    c.src = diag::Source.init("body.kova", "X{ .., // keep\n}")
-    let lit = ast::StructLit{
-        type_name: ast::Name{ start: 0, spelling: diag::Spelling.span(0, 1) },
-        fields: ast::Run<ast::FieldInit>{ .. },
-        rest: 3,
-        rest_comma: 5,
-        open: 1,
-        ..
-    }
-    let e: ast::ExprRef = c.file.arena->add_expr(
-        ast::Expr{
-            start: 0,
-            end: u32(c.src.text.len()),
-            kind: ast::ExprKind.StructLit{ value: lit },
-        },
-    )
-    try c->engine_remove_rest(e, lit)
-    testing::expect(c.diags.items.len() == 1)
-    let edit: []diag::Piece = c.diags.items[0].edit
-    testing::expect(edit.len() == 2)
-    testing::expect(diag::apply_edit(c.src.text, edit) == "X{  // keep\n}")
-}
-
-test "field order fixes attach trailing and standalone comments to different fields" {
-    let gap = ", // after x \t\r\n  // before y\t\n    "
-    testing::expect(engine_line_comment(gap) == "// after x")
-    var lines = ""
-    engine_comment_lines(mut lines, gap, false, "  ")
-    testing::expect(lines == "      // before y\n")
-    var leading = ""
-    engine_comment_lines(mut leading, gap, true, "")
-    testing::expect(leading == "    // after x\n    // before y\n")
-}
-
-test "a typed lookup repair keeps surrounding parentheses and imports" {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init("body.kova", "let x = (m[k])")
-    let value: ast::ExprRef = c.file.arena->add_expr(
-        ast::Expr{ start: 8, end: 14, kind: ast::ExprKind.Null },
-    )
-    let l = ast::Local{
-        start: 0,
-        mutable: false,
-        name: ast::Name{ start: 4, spelling: diag::Spelling.span(4, 5) },
-        type_name: null,
-        value: value,
-        ..
-    }
-    let spelling = EngineSpelling{ text: "a::V", imports: List<String>.from(["a"]) }
-    let initial = EngineEdit{ start: 9, end: 13, text: "m.at(k)", .. }
-    let edit: EngineEdit = try c->engine_spelling_for_local(spelling, l, initial)
-    testing::expect(edit.start == 0 && edit.end == 14 && edit.import_ == "a")
-    testing::expect(edit.text == "let x: a::V = (m.at(k))")
-}
-
-test "a map repair distinguishes a key failure from an invalid update operand" {
-    var c: Engine = trial_engine()
-    let lit = ast::ExprKind.Int{ magnitude: 0, negative: false, c: null }
-    let key_expr: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 0, end: 1, kind: lit })
-    let types = EngineTypesMapOfKey{ key: checked::USIZE, value: checked::USIZE }
-    for at in [u32(7), u32(8)] {
-        let failure = EngineRepairFailure{ code: "constant-range", at: at }
-        try c->engine_map_store_failure(
-            0,
-            types,
-            key_expr,
-            "lookup",
-            failure,
-            7,
-            "0",
-            ast::BinOp.Div,
+    c.src = diag::Source.init("body.kova", "1 x")
+    let lit = ast::ExprKind.Int{ magnitude: 1, negative: false, c: null }
+    let first: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 0, end: 1, kind: lit })
+    let name = ast::ExprKind.Name{ text: diag::Spelling.span(2, 3) }
+    let x: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 2, end: 3, kind: name })
+    var sig: SignatureRow = dispatch_row(0, 0, "use", SignatureKind.Dispatch, 1)
+    for n in ["self", "out"] {
+        sig.callee.types.params->push(
+            ParamType{
+                name: n.clone(),
+                type: checked::USIZE,
+                writable: true,
+                owned: false,
+                start: 0,
+            },
         )
     }
     testing::expect(
-        c.diags.items[0].fix
-        == "first use a key that fits in `usize`, then use `->get` to update an entry or `->put` to add one",
+        c.engine_members_value_call(sig, "<T>", first, [x, x]) == "(1)->use<T>(mut x, x)",
     )
-    testing::expect(
-        c.diags.items[1].fix
-        == "give `/=` a valid, nonzero divisor before updating the entry found by `->get`",
-    )
-    var nested: ast::ExprRef = key_expr
-    for _ in 0..<1500 {
-        nested = c.file.arena->add_expr(
-            ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Paren{ value: nested } },
-        )
-    }
-    testing::expect(try c->engine_repeatable_lookup(nested))
 }
 
 test "field advice preserves the visible subsequence without changing the declaration" {
@@ -147,28 +79,4 @@ test "field advice preserves the visible subsequence without changing the declar
     testing::expect(try c->engine_field_list(seen) == "the fields of `other::T` are `z` and `a`")
     testing::expect(c.engine_record_fields(seen.key).len() == 3)
     testing::expect(try c->engine_sliceable_field(t) == "z")
-}
-
-test "a call moved to a value wraps a numeric receiver and restores argument modes" {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init("body.kova", "1 x")
-    let lit = ast::ExprKind.Int{ magnitude: 1, negative: false, c: null }
-    let first: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 0, end: 1, kind: lit })
-    let name = ast::ExprKind.Name{ text: diag::Spelling.span(2, 3) }
-    let x: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 2, end: 3, kind: name })
-    var sig: SignatureRow = dispatch_row(0, 0, "use", SignatureKind.Dispatch, 1)
-    for n in ["self", "out"] {
-        sig.callee.types.params->push(
-            ParamType{
-                name: n.clone(),
-                type: checked::USIZE,
-                writable: true,
-                owned: false,
-                start: 0,
-            },
-        )
-    }
-    testing::expect(
-        c.engine_members_value_call(sig, "<T>", first, [x, x]) == "(1)->use<T>(mut x, x)",
-    )
 }

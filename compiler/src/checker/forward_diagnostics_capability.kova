@@ -1,0 +1,116 @@
+//! Capability errors do not manufacture a capability value. Keep the
+//! declaration's checked type and resolve each use at its actual slot.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (b: BodyInput).plain_capability(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    return id != null && b.types.holds(id) && b.types.capability_of(t) != null
+}
+
+// The argument-mode check rejected `own` before reading its operand.
+// Only finish a lone void worker at the end of the root block. The edit
+// requires an existing capability declared outside that worker's group.
+fn (s: mut Forward)->given_capability(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    f: Callee,
+    arg: ast::ExprRef,
+) {
+    if (
+        s.depth != 1
+        || s.drops.scopes.len() != 2
+        || s.child
+        || s.iterator_
+        || s.root_stmts.count == 0
+        || s.try_guards.len() != 0
+        || s.refusal != 0
+        || !s.result_evidence()
+        || b.result != null
+        || f.types.ret != null
+        || f.type_params.len() != 0
+        || f.owner != null
+        || f.types.params.len() != 1
+    ) {
+        return
+    }
+    let p: ParamType = f.types.params[0]
+    if p.owned || p.writable || !b.plain_capability(p.type) {
+        return
+    }
+    let root: []ast::Stmt = a.stmts(s.root_stmts)
+    let last: ast::Stmt = root[root.len() - 1]
+    let statement: ast::Stmt
+    match last {
+        ast::Stmt.Taskgroup => {
+            let body: ast::Stmts = last.value.body.stmts
+            if body.count != 1 || body.start != s.drops.scopes[1].statement {
+                return
+            }
+            statement = a.stmts(body)[0]
+        }
+        _ => return
+    }
+    let spawned: ast::ExprKind
+    match statement {
+        ast::Stmt.Expr => spawned = a.expr(statement.value).kind
+        _ => return
+    }
+    let call: ast::Expr
+    match spawned {
+        ast::ExprKind.Spawn => call = a.expr(spawned.value)
+        _ => return
+    }
+    match call.kind {
+        ast::ExprKind.Call => {
+            if call.kind.args.count != 1 || a.operands.get(call.kind.args)[0] != arg {
+                return
+            }
+        }
+        _ => return
+    }
+    let give: ast::Expr = a.expr(arg)
+    let inner: ast::ExprRef
+    match give.kind {
+        ast::ExprKind.Give => inner = give.kind.value
+        _ => return
+    }
+    let value: ast::Expr = a.expr(inner)
+    let name: String
+    match value.kind {
+        ast::ExprKind.Name => name = src.spelling(value.kind.text).clone()
+        _ => return
+    }
+    let slot: usize = s.slot(name)
+    if slot == 0 || slot > s.drops.scopes[1].base || s.locals[slot - 1].type != p.type {
+        return
+    }
+    let before: String = src.text[usize(call.start)..<usize(give.start)]
+    let after: String = src.text[usize(value.start)..<usize(call.end)]
+    let text = "${before}${after}"
+    if !b.stable_qualifiers(text) {
+        return
+    }
+    let count: usize = s.reports.items.len()
+    s.reason = 0
+    let actual: checked::Type = s->argument_for(mut b, src, a, inner, p.type, p, false, f.slot)
+    if s.reason != 0 || actual != p.type || !s.result_evidence() || s.reports.items.len() != count {
+        s.refusal = 0
+        s->stop(58)
+        return
+    }
+    let edit = diag::Piece{ start: call.start, end: call.end, text: text.clone(), .. }
+    var pieces = List<diag::Piece>.from([own edit])
+    let unused: String = b.scope.left_unused(src, mut pieces)
+    s.reports->add_edit(
+        src,
+        give.start,
+        "own-capability",
+        "`${name}` is a capability, which a task borrows as it does any argument, and a capability is never given away: it outlives whatever holds it",
+        "write `${text}`, with `${name}` declared outside the block${unused}",
+        own pieces,
+    )
+    s->refuse(2011)
+}

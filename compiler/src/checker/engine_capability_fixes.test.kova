@@ -13,37 +13,6 @@ test "standard type checks track named types but not primitives" {
     testing::expect(found.error != null && c.refused == "zig:checked.zig:Reads.record")
 }
 
-test "generator recognition tracks named types but not primitives" {
-    var c: Engine = trial_engine()
-    c.read_scope = 0
-    testing::expect(!try c->engine_is_generator(checked::STRING))
-    let found: bool!BodyError = c->engine_is_generator(checked::Type.of_named(0))
-    testing::expect(found.error != null && c.refused == "zig:checked.zig:Reads.record")
-}
-
-test "a missing test capability edits the header and every matching use once per trial" (
-    io: std::Io,
-) {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init("body.test.kova", "test \"a\" { f(cpu, cpus, cpu) }\n")
-    c.file = try parser::parse(mut c.src, mut c.diags, io)
-    c.ctx.header = 0
-    let before: EngineSnapshot = c->snapshot()
-    try c->engine_missing_capability(13, EngineCapability.Cpu)
-    try c->engine_missing_capability(24, EngineCapability.Cpu)
-    testing::expect(c.diags.items.len() == 1)
-    let pieces: List<diag::Piece> = c.diags.items[0].edit
-    testing::expect(pieces.len() == 3 && pieces[0].start == 8 && pieces[0].text == " (io: std::Io)")
-    testing::expect(pieces[1].start == 13 && pieces[1].end == 16 && pieces[1].text == "io")
-    testing::expect(pieces[2].start == 24 && pieces[2].end == 27 && pieces[2].text == "io")
-    try c->rollback(before)
-    testing::expect(c.ctx.lacks == 0 && c.diags.items.len() == 0)
-    c.ctx.header = null
-    c.ctx.anon = true
-    try c->engine_missing_capability(13, EngineCapability.Cpu)
-    testing::expect(c.diags.items[0].message.contains("an anonymous function reads no capability"))
-}
-
 fn (c: mut Engine)->repair_signatures(io: std::Io) !parser::Error {
     c.file = try parser::parse(mut c.src, mut c.diags, io)
     c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
@@ -140,13 +109,8 @@ test "capability and error repairs revisit callers without duplicating their edi
     if h == null || h.decl == null {
         panic("missing header")
     }
-    let p: EnginePassedKey = try c->engine_pass_at_calls(
-        EngineSignature.Current,
-        h.decl,
-        "cpu",
-        true,
-    )
-    testing::expect(!p.engine_passed_held())
+    let p: PassedCapability = try c.input->pass_at_calls(c.input.written.start, h.decl, "cpu", true)
+    testing::expect(!p.held())
     testing::expect(p.lines == "    body.kova:2: try leaf(cpu)\n    body.kova:3: try middle(cpu)\n")
     testing::expect(p.pieces.len() == 9)
     testing::expect(p.pieces[0].text == "let cpu = io.cpu()\n    ")
@@ -167,14 +131,21 @@ test "the caller walk distinguishes anonymous bodies, spawned calls and function
     var c: Engine = trial_engine()
     c.src = diag::Source.init(
         "body.kova",
-        "fn run() {\n    use(fn() { work() })\n    spawn work()\n    use(work)\n    work(2)\n}\n",
+        "fn work() {}\nfn run() {\n    use(fn() { work() })\n    spawn work()\n    use(work)\n    work(2)\n}\n",
     )
-    c.file = try parser::parse(mut c.src, mut c.diags, io)
     c.src.partial_module = true
-    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
-    let f = EngineGenericCallee{ name: "work", public: false, arity: 0, file: 0, .. }
-    let found: EngineCallsFound = engine_calls_of(c.input.units, f)
-    testing::expect(found.partial && found.values.len() == 1 && found.calls.len() == 2)
+    try c->repair_signatures(io)
+    let f = CallTarget{ name: "work", public: false, arity: 0, file: 0, .. }
+    let found: FoundCallers = c.input->callers_of(f)
+    testing::expect(found.partial && found.named && found.calls.len() == 2)
     testing::expect(found.calls[0].anon && !found.calls[1].anon)
     testing::expect(c.src.text[usize(found.calls[1].try_at)..].starts_with("spawn work()"))
+}
+
+test "generator recognition tracks named types but not primitives" {
+    var c: Engine = trial_engine()
+    c.read_scope = 0
+    testing::expect(!try c->engine_is_generator(checked::STRING))
+    let found: bool!BodyError = c->engine_is_generator(checked::Type.of_named(0))
+    testing::expect(found.error != null && c.refused == "zig:checked.zig:Reads.record")
 }

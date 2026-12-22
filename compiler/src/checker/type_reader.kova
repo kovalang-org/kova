@@ -1,0 +1,3593 @@
+import kova_selfhost::lexer
+import std::math
+import c
+import kova_selfhost::host
+import std::ascii
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+import kova_selfhost::std_assets
+
+// zig: written_types.zig:declaredName
+fn engine_declared_name(src: diag::Source, name: String) String {
+    if !src.in_std {
+        if src.root {
+            return name.clone()
+        }
+        return "${engine_path_last(src.module)}::${name}"
+    }
+    if checked::Type.from_name(name) != null {
+        return name.clone()
+    }
+    if src.module != "std" {
+        return "${engine_path_last(src.module)}::${name}"
+    }
+    if name.starts_with("Slice<") && name.ends_with(">") {
+        return "[]${name[6..<(name.len()-1)]}"
+    }
+    let end: usize = name.index_of("<") ?? name.len()
+    if engine_is_builtin_name(name[..<end]) {
+        return name.clone()
+    }
+    return "std::${name}"
+}
+
+// zig: written_types.zig:ownName
+fn (c: mut Engine)->engine_own_name(key: EngineOwnNameArg0Key) String!BodyError {
+    if c.input.types->demand(key.index) == null {
+        return BodyError.PrefixDamage
+    }
+    let row: TypeRow = c.input.types.row(key.index)
+    return c.spelled_in(row, row.src)
+}
+
+// zig: written_types.zig:isBuiltinName
+fn engine_is_builtin_name(name: String) bool {
+    for b in ["String", "List", "Map", "Set"] {
+        if b == name {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: written_types.zig:isPointerName
+fn engine_is_pointer_name(name: String) bool {
+    return name == "Ptr" || name == "AnyPtr"
+}
+
+// zig: written_types.zig:bareBuiltins
+fn (_: mut Engine)->engine_bare_builtins(text: String) String!BodyError {
+    if !text.contains("std::") {
+        return text.clone()
+    }
+    var out = ""
+    var i: usize = 0
+    var from: usize = 0
+    for i < text.len() {
+        let at_name: bool = (
+            i == 0
+            || !(
+                ascii::is_letter(text[i - 1])
+                || ascii::is_digit(text[i - 1])
+                || text[i - 1] == '_'
+                || text[i - 1] == ':'
+            )
+        )
+        if at_name && text[i..].starts_with("std::") {
+            var end: usize = i + 5
+            for end < text.len() && (ascii::is_letter(text[end]) || ascii::is_digit(text[end])) {
+                end += 1
+            }
+            if engine_is_builtin_name(text[(i + 5)..<end]) {
+                out->append(text[from..<i])
+                from = i + 5
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    out->append(text[from..])
+    return out
+}
+
+fn std_only_type(
+    path: String,
+    src: diag::Source,
+    at: u32,
+    name: String,
+    report_missing: bool,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if src.in_std {
+        return false
+    }
+    let only: ?StdOnly = std_only_of(path)
+    if only == null {
+        return false
+    }
+    if report_missing {
+        report(
+            mut diags,
+            src,
+            at,
+            "not-built",
+            "`${name}` is a type of `${only.path}`, which only `std` imports so far: it holds ${only.holds}",
+            own only.instead,
+        )
+    }
+    return true
+}
+
+// zig: written_types.zig:moduleType
+fn (c: mut Engine)->engine_module_type(
+    at: u32,
+    name: String,
+    diagnostics: EngineNameDiagnostics,
+) ?checked::Type!BodyError {
+    let report_missing: bool = diagnostics == EngineNameDiagnostics.All
+    var bound: ?u8 = engine_std_iface_of(name)
+    if bound == null {
+        let i: ?u32 = try c.engine_type_index(name)
+        if i != null {
+            let source: SourceRef = (try c->engine_info_at(i)).src
+            if c.engine_source_in_std(source) {
+                bound = engine_std_iface_of((try c->engine_info_at(i)).name)
+            }
+        }
+    }
+    if bound != null && bound != FORMAT_TAG && bound != THREAD_TAG {
+        let hint: String = c.input.scope.engine_import_it(c.input.modules, ROOT_MODULE)
+        let label: String = engine_std_iface_name(bound)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "constraint-type",
+            "`${label}` is a constraint, not a type: it grants ${engine_std_iface_grants(bound)} to a type parameter, not to an interface value",
+            "write the concrete type if it is known; if two parameters must share a type, put the bound on their shared type parameter, as in `fn f<T: ${label}>(_: T, _: T)`${hint}",
+        )
+        return checked::ERR
+    }
+    let k: ?usize = name.index_of("::")
+    if k == null {
+        if !engine_is_builtin_name(name) {
+            return null
+        }
+        let builtin: ?u32 = try c.input.type_names.engine_slot(
+            c.input.types.installed(),
+            "std::${name}",
+        )
+        let i: ?u32 = try c.engine_type_index(name)
+        if i != null {
+            if i == builtin {
+                return null
+            }
+            return checked::ERR
+        }
+        if name == "String" {
+            return checked::STRING
+        }
+        return null
+    }
+    let head: String = name[..<k]
+    let bad: ?RejectedImport = c.input.scope.rejected_import(head)
+    if bad != null && bad.handles_uses {
+        return checked::ERR
+    }
+    if engine_numeric_of(name) != null {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "numeric-type",
+            "`${name}` is a numeric constraint, not a type: it constrains a type parameter, as an interface value would have no arithmetic",
+            "declare a type parameter constrained by it, as `<T: ${name}>` after the name of the function or the struct, and write `T` here",
+        )
+        return checked::ERR
+    }
+    let lanes: ?u8 = engine_lanes_of(name)
+    if lanes != null && lanes != 0 {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "std-constraint",
+            "`${name}` is `std`'s own constraint, for the functions of `std::simd`, not a type",
+            "write one vector type, as `f32x8`",
+        )
+        return checked::ERR
+    }
+    let bare: ?String = c.input.scope.engine_std_builtin(c.input.modules, name)
+    if bare != null {
+        c->engine_builtin_path(at, bare)
+        if bare == "String" {
+            return checked::STRING
+        }
+        if (try c.input.type_names.engine_slot(c.input.types.installed(), "std::${bare}")) != null {
+            return null
+        }
+        return checked::ERR
+    }
+    if head != "std" {
+        let written: String = name[..<(name.index_of("<") ?? name.len())]
+        let m: ?u32 = c.input.scope.engine_file_scope_lookup(c.input.modules, head)
+        let imported: bool = m != null && c.input.scope.engine_imported(m)
+        var dotted: bool = false
+        var added: bool = false
+        if !imported {
+            let repair: ?ast::Qualified = c.input.scope.dotted_repair(at)
+            dotted = repair != null
+            if repair != null && repair.repair == ast::Repair.AddImport {
+                added = true
+                if m == null || repair.module != c.input.modules.path(m) {
+                    return checked::ERR
+                }
+            }
+        }
+        if m == null {
+            if diagnostics == EngineNameDiagnostics.Speculative {
+                return checked::ERR
+            }
+            if c->module_rule(at, head) {
+                return checked::ERR
+            }
+            let near: ?String = c.engine_near_module(head)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "unknown-type",
+                "there is no type `${name}`: there is no module `${head}`",
+                own near,
+            )
+            c.diags->suggest_std("", written)
+            return checked::ERR
+        }
+        let slot_id: ?u32 = try c.engine_type_index(name)
+        if slot_id == null && diagnostics == EngineNameDiagnostics.Speculative {
+            return checked::ERR
+        }
+        if slot_id != null {
+            try c->engine_info_at(slot_id)
+        }
+        if slot_id == null || !try c->engine_sees_type(checked::Type.of_named(slot_id)) {
+            if imported {
+                dotted = c.input.scope.dotted_repair(at) != null
+            }
+            if dotted {
+                return checked::ERR
+            }
+        }
+        let path: String = c.input.modules.path(m).clone()
+        if std_only_type(path, c.src, at, name, report_missing, mut c.diags) {
+            return checked::ERR
+        }
+        if !imported && report_missing && !added {
+            c.input.scope.missing_import(
+                c.src,
+                at,
+                "`${head}` is not imported in this file",
+                m,
+                c.input.modules,
+                c.input.packages,
+                mut c.diags,
+            )
+        }
+        if slot_id != null {
+            return null
+        }
+        let last: String = name[(k + 2)..]
+        if c.input.modules.engine_erred_in(m, last) {
+            return checked::ERR
+        }
+        var near = Nearest{ name: last.clone(), .. }
+        try c->engine_near_module_types(mut near, m)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "unknown-type",
+            "`${path}` has no type `${last}`",
+            near.fix(),
+        )
+        c.diags->suggest_std(path, last)
+        return checked::ERR
+    }
+    if !c.input.scope.engine_imported(ROOT_MODULE) && report_missing {
+        c.input.scope.missing_import(
+            c.src,
+            at,
+            "`std` is not imported in this file",
+            ROOT_MODULE,
+            c.input.modules,
+            c.input.packages,
+            mut c.diags,
+        )
+    }
+    if (try c.input.type_names.engine_slot(c.input.types.installed(), name)) != null {
+        return null
+    }
+    if diagnostics == EngineNameDiagnostics.Speculative {
+        return checked::ERR
+    }
+    if c->type_rule(at, name) {
+        return checked::ERR
+    }
+    let near: ?String = try c->engine_near_std_type_fix(name)
+    report(mut c.diags, c.src, at, "unknown-type", "there is no type `${name}`", own near)
+    c.diags->suggest_std("", name)
+    return checked::ERR
+}
+
+// zig: written_types.zig:reportName
+fn (c: mut Engine)->engine_report_name(
+    at: u32,
+    name: String,
+    code: String,
+    message: own String,
+    text: String,
+) {
+    c->engine_report_span(at, [at, at + u32(name.len())], code, own message, text)
+}
+
+// zig: written_types.zig:reportSpan
+fn (c: mut Engine)->engine_report_span(
+    at: u32,
+    span: [2]u32,
+    code: String,
+    message: own String,
+    text: String,
+) {
+    let piece = diag::Piece{ start: span[0], end: span[1], text: text.clone(), .. }
+    c.diags->add_edit(
+        c.src,
+        at,
+        code.clone(),
+        own message,
+        "write `${text}`",
+        List<diag::Piece>.from([own piece]),
+    )
+}
+
+// zig: written_types.zig:writtenEnd
+fn engine_written_end(src: diag::Source, start: u32, name: String) u32 {
+    var k: usize = usize(start) + name.len()
+    if k >= src.text.len() || src.text[k] != '<' {
+        return u32(k)
+    }
+    var depth: usize = 0
+    for k < src.text.len() {
+        match src.text[k] {
+            '<' => depth += 1
+            '>' => {
+                depth -= 1
+                if depth == 0 {
+                    return u32(k + 1)
+                }
+            }
+            _ => {}
+        }
+        k += 1
+    }
+    return u32(k)
+}
+
+// zig: written_types.zig:builtinPath
+fn (c: mut Engine)->engine_builtin_path(at: u32, bare: String) {
+    report(
+        mut c.diags,
+        c.src,
+        at,
+        "builtin-path",
+        "`${bare}` is a built-in container, written bare in every file: there is no `std::${bare}`",
+        "write `${bare}`",
+    )
+}
+
+struct EngineTypeArgs {
+    types: List<checked::Type>,
+    texts: List<String>,
+}
+
+// zig: written_types.zig:scoped
+fn (c: mut Engine)->engine_scoped(
+    scope: []Scoped,
+    start: u32,
+    name: String,
+    args: ?EngineTypeArgs,
+) ?checked::Type {
+    for p in scope {
+        if p.name != name {
+            continue
+        }
+        if args != null {
+            let end: u32 = engine_written_end(c.src, start, name)
+            c->engine_report_span(
+                start,
+                [start, end],
+                "type-arguments",
+                "`${name}` is a type parameter, so it takes no type arguments",
+                name,
+            )
+            return checked::ERR
+        }
+        return p.type
+    }
+    return null
+}
+
+// zig: interfaces.zig:StdIface.meeting
+fn engine_std_meeting(tag: u8) String {
+    match tag {
+        EQ_TAG => return "implements `std::Equality`"
+        ORD_TAG => return "implements `std::Order`"
+        HASH_TAG => return "implements `std::Hash`"
+        FORMAT_TAG => return "implements `std::Format`"
+        THREAD_TAG => return "has `std::AnyThread`"
+        CLONE_TAG => return "has `clone`"
+        _ => panic("unknown standard interface")
+    }
+}
+
+// zig: helpers.zig:cTypedefArgument
+fn (c: mut Engine)->engine_c_typedef_argument(
+    decl: u32,
+    arg: checked::Type,
+    written: String,
+) bool!BodyError {
+    return (
+        try c->engine_pointer_param(decl)
+        && names_c(written)
+        && !try c->engine_names_c_record(arg)
+        && !try c->engine_holds_pointer(arg)
+    )
+}
+
+// zig: types.zig:Types.pointerArg
+fn (c: mut Engine)->engine_types_pointer_arg(
+    start: u32,
+    decl: u32,
+    param: checked::Type,
+    arg: checked::Type,
+) bool!BodyError {
+    if !try c->engine_pointer_param(decl) || !try c->engine_holds_pointer(arg) {
+        return true
+    }
+    let t: EnginePointerArgText = try c->engine_pointer_arg_text(decl, param, arg, null)
+    report(mut c.diags, c.src, start, "pointer-argument", own t.message, own t.fix)
+    return false
+}
+
+// zig: written_types.zig:withArgs
+fn (c: mut Engine)->engine_with_args(
+    start: u32,
+    name: String,
+    i: u32,
+    args: ?EngineTypeArgs,
+    hint: ?checked::Type,
+) checked::Type!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
+    let d: TypeRow = try c->engine_stored_type_at(i)
+    let d_name: String = c.spelled_in(d, c.input.source_ref)
+    let given: usize
+    if args != null {
+        given = args.types.len()
+    } else {
+        given = 0
+    }
+    let count: usize
+    if d.generic != null {
+        count = d.args.len()
+    } else {
+        count = 0
+    }
+    if given == count && given > 0 && args != null {
+        for at, a in args.types {
+            let p: checked::Type = c.input.types.row(i).args[at]
+            let written: String = args.texts[at]
+            if a == checked::ERR || written.contains(": ") {
+                continue
+            }
+            let text: String = try c->engine_bare_builtins(written)
+            let idx: ?u32 = p.named_index()
+            if idx == null || c.input.types->demand(idx) == null {
+                return BodyError.PrefixDamage
+            }
+            let param: String = (try c->engine_stored_type_at(idx)).name.clone()
+            let n: usize = c.input.types.row(idx).constraints.len()
+            for j in 0..<n {
+                let k: u32 = c.input.types.row(idx).constraints[j]
+                if !try c->engine_satisfies(a, k) {
+                    try c->engine_stored_type_at(k)
+                    let row: TypeRow = try c->engine_stored_type_at(k)
+                    let iface: String = c.spelled_in(row, c.input.source_ref)
+                    let prefix: ?Prefix = c.input.types.installed()
+                    let indexes: EngineTypeIndexes
+                    if prefix != null {
+                        let loaded: EngineTypeIndexes!RowError = prefix.engine_type_indexes()
+                        if loaded.error != null {
+                            return BodyError.PrefixDamage
+                        }
+                        indexes = own loaded
+                    } else {
+                        indexes = EngineTypeIndexes{ .. }
+                    }
+                    let fix: String = try c->engine_unmet_fix_in(a, k, indexes)
+                    report(
+                        mut c.diags,
+                        c.src,
+                        start,
+                        "unmet-constraint",
+                        "`${d_name}` takes ${diag::an(param)} that implements `${iface}`, and `${text}` doesn't",
+                        own fix,
+                    )
+                    return checked::ERR
+                }
+            }
+            let numeric: u8 = c.input.types.row(idx).numeric
+            if numeric != 0 && !try c->engine_meets_all(numeric, a) {
+                let u: EngineNumericUnmet = try c->engine_numeric_unmet(
+                    numeric,
+                    d_name,
+                    param,
+                    a,
+                    text,
+                    "`${text}` isn't",
+                )
+                report(mut c.diags, c.src, start, "unmet-constraint", own u.message, own u.fix)
+                return checked::ERR
+            }
+            for tag in [HASH_TAG, EQ_TAG, ORD_TAG, THREAD_TAG, CLONE_TAG] {
+                if (c.input.types.row(idx).std_ifaces & (u8(1) << tag)) == 0 {
+                    continue
+                }
+                if c.deferred_args != null && tag != ORD_TAG {
+                    c.deferred_args.standard->push(
+                        EngineStdCheck{
+                            src: c.input.source_ref,
+                            at: start,
+                            decl: d_name.clone(),
+                            param: param.clone(),
+                            text: text.clone(),
+                            arg: a,
+                            tag: tag,
+                            ..
+                        },
+                    )
+                    continue
+                }
+                let u: ?EngineStdUnmet = try c->engine_std_unmet_fix(a, tag)
+                if u != null {
+                    report(
+                        mut c.diags,
+                        c.src,
+                        start,
+                        "unmet-constraint",
+                        "`${d_name}` takes ${diag::an(param)} that ${engine_std_meeting(tag)}, and `${text}` doesn't${u.why}",
+                        own u.fix,
+                    )
+                    return checked::ERR
+                }
+            }
+            let key: ?u32 = a.named_index()
+            if (
+                c.input.types.row(idx).is_error
+                && !(key != null && (try c->engine_stored_type_at(key)).is_error)
+            ) {
+                report(
+                    mut c.diags,
+                    c.src,
+                    start,
+                    "unmet-constraint",
+                    "`${d_name}` takes ${diag::an(param)} that implements `std::Error`, and `${text}` doesn't",
+                    "give an error type, an enum or a struct that declares `implements std::Error`",
+                )
+                return checked::ERR
+            }
+            if try c->engine_c_typedef_argument(i, a, text) {
+                let here: String = try c->engine_type_name_in(a, type_reader)
+                var as_here = ""
+                var held = ""
+                for j, x in args.texts {
+                    if j > 0 {
+                        as_here->append(", ")
+                        held->append(", ")
+                    }
+                    if j == at {
+                        as_here->append(here)
+                        held->append("Held")
+                    } else {
+                        as_here->append(x)
+                        held->append(x)
+                    }
+                }
+                report(
+                    mut c.diags,
+                    c.src,
+                    start,
+                    "c-argument",
+                    "`${text}` names a type of `c.h`, given for `${param}` of `${d_name}`, a generic type of this package: it is `${here}` here, so this is `${d_name}<${as_here}>`, as if no C type were named, and on another target it may be a pointer, which is no type argument",
+                    "hold it in a struct of this package's, as `struct Held { value: ${text} }`, and give `${d_name}<${held}>`: a struct that holds a type of `c.h` has one owner on every target",
+                )
+                return checked::ERR
+            }
+            if c.deferred_args != null {
+                c.deferred_args.pointers->push(
+                    EnginePointerCheck{
+                        src: c.input.source_ref,
+                        at: start,
+                        decl: i,
+                        param: p,
+                        arg: a,
+                    },
+                )
+            } else if !try c->engine_types_pointer_arg(start, i, p, a) {
+                return checked::ERR
+            }
+        }
+    }
+    if given == count {
+        if given == 0 {
+            return checked::Type.of_named(i)
+        }
+        if args == null {
+            panic("nonzero argument count without written types")
+        }
+        return try c->engine_types_instance(i, args.types)
+    }
+    if count == 0 {
+        let end: u32 = engine_written_end(c.src, start, name)
+        c->engine_report_span(
+            start,
+            [start, end],
+            "type-arguments",
+            "`${d_name}` is not generic, so it takes no type arguments",
+            name,
+        )
+        return checked::ERR
+    }
+    var names = ""
+    for k in 0..<count {
+        let idx: ?u32 = c.input.types.row(i).args[k].named_index()
+        if idx == null || c.input.types->demand(idx) == null {
+            return BodyError.PrefixDamage
+        }
+        if k > 0 {
+            if k + 1 == count {
+                names->append(" and ")
+            } else {
+                names->append(", ")
+            }
+        }
+        names->append("`${(try c->engine_stored_type_at(idx)).name}`")
+    }
+    var fixed = ""
+    for k in 0..<count {
+        if k > 0 {
+            fixed->append(", ")
+        }
+        if k < given && args != null {
+            fixed->append(args.texts[k])
+        } else if given == 0 {
+            fixed->append("u32")
+        } else {
+            fixed->append("…")
+        }
+    }
+    let plural: String
+    if count == 1 {
+        plural = ""
+    } else {
+        plural = "s"
+    }
+    let detail = "${count} type argument${plural}, for ${names}"
+    if given == 0 {
+        let message = "`${d_name}` is generic, so its name is followed by its ${detail}"
+        if hint != null {
+            let k: ?u32 = hint.named_index()
+            if k != null && k != i && (try c->engine_stored_type_at(k)).generic == i {
+                let local_reader: SourceRef = c.input.source_ref
+                let shown: String = try c->engine_type_name_in(
+                    checked::Type.of_named(k),
+                    local_reader,
+                )
+                report(
+                    mut c.diags,
+                    c.src,
+                    start,
+                    "type-arguments",
+                    own message,
+                    "write `${shown}`, the type the value has here",
+                )
+                return checked::ERR
+            }
+        }
+        report(
+            mut c.diags,
+            c.src,
+            start,
+            "type-arguments",
+            own message,
+            "write them after it, as in `${d_name}<${fixed}>`",
+        )
+    } else {
+        report(
+            mut c.diags,
+            c.src,
+            start,
+            "type-arguments",
+            "`${d_name}` takes ${detail}, and is given ${given}",
+            "write `${d_name}<${fixed}>`",
+        )
+    }
+    return checked::ERR
+}
+
+// zig: written_types.zig:cReads
+fn (c: mut Engine)->engine_c_reads(t: checked::Type) bool!BodyError {
+    if t == checked::VOID || t == checked::BOOL || t.is_number() {
+        return true
+    }
+    let i: ?u32 = t.base().named_index()
+    if i == null {
+        return false
+    }
+    let info: TypeRow = try c->engine_info_at(i)
+    if t.depth() > 0 {
+        return t.depth() == 1 && info.pointer
+    }
+    return info.param || info.pointer || info.exported || info.c_record != null
+}
+
+// zig: written_types.zig:resolveWritten
+fn (c: mut Engine)->engine_resolve_written(
+    text: String,
+    start: u32,
+    at: TypeAt,
+    options: EngineResolveOptions,
+) checked::Type!BodyError {
+    var w = EngineWkey.init(start, text.len(), at, options)
+    let t: checked::Type = try c->engine_written_resolve(mut w, 0, text)
+    if options.remember_spelling && t != checked::ERR && w.alias != null {
+        let plain: bool = w.references.len() == 0
+        var spelling = EngineAliasSpelling{
+            text: text.clone(),
+            declaration: null,
+            references: own w.references,
+            repeatable: plain || (!try c->engine_types_is_open(t) && !w.names_c),
+        }
+        if plain {
+            spelling.declaration = w.alias
+        }
+        let site = EngineTypeSite{ src: c.input.source_ref, start: start }
+        let id: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(own spelling)
+        c->set_body_type_spelling(site, id)
+    }
+    if t == checked::ERR {
+        return checked::ERR
+    }
+    let b: checked::Type = t.base()
+    let type_reader: SourceRef = c.input.source_ref
+    if at == TypeAt.Field && !c.src.in_std {
+        let of: ?checked::Type = try c->engine_slice_in(t)
+        if of != null {
+            var name = EngineTypeText{ resolved: try c->engine_type_name_in(t, type_reader), .. }
+            if w.alias != null {
+                name.written = text.clone()
+            }
+            let item: String = try c->engine_type_name_in(of, type_reader)
+            report(
+                mut c.diags,
+                c.src,
+                start,
+                "view-field",
+                "a field can't hold a slice, ${name.quoted()}: a slice is a view of items another value holds, and a field holds what it owns",
+                "hold the items, `List<${item}>`, and give the field `.clone()` of the slice",
+            )
+            return checked::ERR
+        }
+    }
+    if !c.src.in_std {
+        let cap: ?EngineCapability = try c->engine_types_capability_in(t)
+        if (
+            cap != null
+            && !(
+                (at == TypeAt.Param || at == TypeAt.Local)
+                && try c->engine_types_capability(t) != null
+            )
+        ) {
+            try c->engine_capability_place(start, t, cap, at)
+            return checked::ERR
+        }
+    }
+    if !b.is_union() || at != TypeAt.Param {
+        return t
+    }
+    let name: String = try c->engine_type_name_in(t, type_reader)
+    let value: String = try c->engine_type_name_in(b.union_value(), type_reader)
+    let fix: String
+    if b.union_value() == checked::VOID {
+        fix = "test the result before the call, and pass nothing"
+    } else {
+        fix = "take ${diag::an(value)}, and test the result before the call, as in `if r.error != null { … }`"
+    }
+    report(
+        mut c.diags,
+        c.src,
+        start,
+        "result-place",
+        "a parameter can't be ${diag::an(name)}: a value or an error is only the return type of a function or the type of a local",
+        own fix,
+    )
+    return checked::ERR
+}
+
+// zig: written_types.zig:sliceReturnOwner
+fn (c: mut Engine)->engine_slice_return_owner(
+    ret: checked::Type,
+    item: checked::Type,
+) String!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
+    let name: String = try c->engine_type_name_in(item, type_reader)
+    if try c->engine_types_is_slice(ret) {
+        return "return an owner, `List<${name}>`, and `.clone()` of the slice"
+    }
+    if ret.is_optional() && try c->engine_types_is_slice(ret.item()) {
+        return "if the items can be cloned, return `?List<${name}>`: clone the present slice and return `null` unchanged"
+    }
+    return "if the items can be cloned, return `List<${name}>` in place of the slice: clone the slice itself and keep any absence or error unchanged"
+}
+
+// zig: types.zig:Capability.source
+fn (k: EngineCapability).engine_capability_source() String {
+    match k {
+        EngineCapability.Io => {
+            return "start-up gives `main` one, and the test runner a test that takes one"
+        }
+        EngineCapability.Cpu => return "a program derives one with `let cpu = io.cpu()`"
+        EngineCapability.Capability => {
+            return "a program uses `io: std::Io` or derives `let cpu = io.cpu()`"
+        }
+    }
+}
+
+// zig: written_types.zig:capabilityPlace
+fn (c: mut Engine)->engine_capability_place(
+    start: u32,
+    t: checked::Type,
+    cap: EngineCapability,
+    at: TypeAt,
+) !BodyError {
+    let type_reader: SourceRef = c.input.source_ref
+    let name: String = try c->engine_type_name_in(t, type_reader)
+    let fix: String = cap.engine_pass_fix()
+    let source: String = cap.engine_capability_source()
+    let ty: String = cap.engine_capability_type_name()
+    match at {
+        TypeAt.Field => {
+            report(
+                mut c.diags,
+                c.src,
+                start,
+                "capability-place",
+                "a field can't hold `${name}`: `${ty}` is a capability, which only a parameter or a local holds, so a call shows what it can reach",
+                own fix,
+            )
+        }
+        TypeAt.Ret => {
+            report(
+                mut c.diags,
+                c.src,
+                start,
+                "capability-place",
+                "a function can't return `${name}`: `${ty}` is a capability, which only a parameter or a local holds, and ${source}",
+                own fix,
+            )
+        }
+        TypeAt.Param, TypeAt.Local => {
+            report(
+                mut c.diags,
+                c.src,
+                start,
+                "capability-place",
+                "`${name}` holds `${ty}`, a capability, which only a parameter or a local holds, whole",
+                "take `${cap.engine_param()}` itself",
+            )
+        }
+    }
+}
+
+// zig: written_types.zig:Written.named
+fn (c: mut Engine)->engine_written_named(
+    w: mut EngineWkey,
+    start: u32,
+    name: String,
+    args: ?EngineTypeArgs,
+) checked::Type!BodyError {
+    w.names_c = w.names_c || name.starts_with("c::")
+    var found: ?EngineNamedDecl = null
+    let t: checked::Type = try c->engine_resolve_local_type_names_named(
+        w.diagnostics,
+        start,
+        name,
+        args,
+        mut found,
+    )
+    if found != null {
+        if found.alias {
+            w.alias = found.index
+        }
+        if name.len() != w.len {
+            w.references->push(
+                EngineAliasReference{ text: name.clone(), index: found.index, constant: false },
+            )
+        }
+    }
+    return t
+}
+
+struct EngineWrittenPart {
+    text: String,
+    offset: usize,
+}
+
+export fn engine_written_resolve_continue(
+    c: mut Engine,
+    part: EngineWrittenPart,
+    w: mut EngineWkey,
+) {
+    let answer: checked::Type!BodyError = c->engine_written_resolve(mut w, part.offset, part.text)
+    w.failure = answer.error
+    if answer.error == null {
+        w.answer = answer
+    }
+}
+
+#c(blocks)
+// zig: written_types.zig:Written.resolve
+fn (c: mut Engine)->engine_written_resolve(
+    w: mut EngineWkey,
+    offset: usize,
+    text: String,
+) checked::Type!BodyError {
+    if host::stack_low() {
+        let part = EngineWrittenPart{ text: text.clone(), offset: offset }
+        let err: i32 = c::kova_host_fresh_stack(engine_written_resolve_continue, mut c, part, mut w)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if w.failure != null {
+            return w.failure
+        }
+        return w.answer
+    }
+    var d: usize = 0
+    for d < text.len() && text[d] == '?' {
+        d += 1
+    }
+    let rest: String = text[d..]
+    let pos: usize = offset + d
+    let behind: bool = w.pointee
+    w.pointee = false
+    var t: checked::Type = checked::ERR
+    // A bang after a function belongs to its return type, even under brackets.
+    let of_fn: bool = (
+        rest.starts_with("fn(")
+        || rest.starts_with("export fn(")
+        || (rest.starts_with("[") && engine_brackets_of_fn(rest))
+    )
+    if !of_fn {
+        let k: ?usize = engine_top_bang(text)
+        if k != null {
+            let v: String = engine_unparen(text[..<k])
+            let e: String = engine_unparen(text[(k + 1)..])
+            return try c->engine_written_result(mut w, offset, text, k, v, e)
+        }
+    }
+    if rest.starts_with("fn(") {
+        t = try c->engine_written_func(mut w, pos, rest)
+    } else if rest.starts_with("export fn(") {
+        t = try c->engine_written_export_fn(mut w, pos, rest)
+    } else if rest.starts_with("[]") {
+        t = try c->engine_written_slice(mut w, pos + 2, rest[2..])
+    } else if rest.starts_with("...") {
+        t = try c->engine_written_variadic(mut w, pos, rest)
+    } else if rest[0] == '[' {
+        t = try c->engine_written_array(mut w, pos, rest)
+    } else if rest[0] == '(' {
+        t = try c->engine_written_resolve(mut w, pos + 1, rest[1..<(rest.len() - 1)])
+        if d > 0 && t != checked::ERR && t.is_union() {
+            return try c->engine_written_optional_result(w, offset, text, text[..<d], t)
+        }
+    } else if rest == "Ptr<void>" {
+        let at: u32 = c.engine_written_part_start(w, rest)
+        let message = "there is no `void`: a pointer to what the program can't name, C's `void*`, is `AnyPtr`"
+        if c.src.text[usize(at)..].starts_with(rest) {
+            let piece = diag::Piece{ start: at, end: at + u32(rest.len()), text: "AnyPtr", .. }
+            c.diags->add_edit(
+                c.src,
+                at,
+                "void-type",
+                own message,
+                "write `AnyPtr`",
+                List<diag::Piece>.from([own piece]),
+            )
+        } else {
+            report(mut c.diags, c.src, at, "void-type", own message, "write `AnyPtr`")
+        }
+        return checked::ERR
+    } else if rest.starts_with("Ptr<") && rest.ends_with(">") {
+        let inner: String = rest[4..<(rest.len() - 1)]
+        if engine_arg_count(inner) != 1 {
+            let at: u32 = c.engine_written_part_start(w, rest)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "type-arguments",
+                "`Ptr` takes one type argument, the type it points to, and `${rest}` gives another count",
+                "write `Ptr<T>` with the one type the pointer points to, as `Ptr<u8>`; a pointer to what the program can't name, C's `void*`, is `AnyPtr`",
+            )
+            return checked::ERR
+        }
+        w.pointee = true
+        let to: checked::Type = try c->engine_written_resolve(mut w, pos + 4, inner)
+        if to == checked::ERR || try c->engine_written_value_meant(w, pos, text[..<d], rest, to) {
+            t = checked::ERR
+        } else {
+            t = try c->engine_c_pointer(to)
+        }
+    } else if rest == "AnyPtr" {
+        t = try c->engine_c_pointer(checked::VOID)
+    } else if rest == "Ptr" || rest.starts_with("AnyPtr<") {
+        let message: String
+        if rest.len() != 3 {
+            message = "`AnyPtr` points to what the program can't name, so it takes no type argument, and `${rest}` gives one"
+        } else {
+            message = "`Ptr` takes one type argument, the type it points to"
+        }
+        let at: u32 = c.engine_written_part_start(w, rest)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "type-arguments",
+            own message,
+            "write `Ptr<T>` with the type the pointer points to, as `Ptr<u8>`, or `AnyPtr` for C's `void*`",
+        )
+        return checked::ERR
+    } else if rest == "void" {
+        let at: u32 = c.engine_written_part_start(w, rest)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "void-type",
+            "there is no `void`: a function that returns nothing has no return type, one that may fail writes the error type alone, as `!ParseError`, and C's `void*` is `AnyPtr`",
+            "write the type of a value, or leave the type out where none is needed",
+        )
+        return checked::ERR
+    } else {
+        let lt: ?usize = rest.index_of("<")
+        if lt != null {
+            t = try c->engine_written_generic(
+                mut w,
+                pos + lt + 1,
+                rest[..<lt],
+                rest[(lt + 1)..<(rest.len() - 1)],
+            )
+        } else {
+            let at: u32 = c.engine_written_part_start(w, rest)
+            t = try c->engine_written_named(mut w, at, rest, null)
+            if t != checked::ERR && rest.starts_with("c::") {
+                t = try c->engine_written_c_named(w, offset, text, rest, t, behind && d == 0)
+            }
+        }
+    }
+    if !c.src.in_std && try c->engine_types_capability(t) == EngineCapability.Capability {
+        let at: u32 = c.engine_written_part_start(w, rest)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "sealed-capability",
+            "`std::Capability` is sealed: only `std` names it in a signature",
+            "take `cpu: std::Cpu` for compute or channel waits, or `io: std::Io` for I/O",
+        )
+        return checked::ERR
+    }
+    let depth: usize = usize(t.depth()) + d
+    if t != checked::ERR && depth > usize(checked::MAX_DEPTH) {
+        let at: u32 = c.engine_written_part_start(w, text)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "optional-depth",
+            "this type has ${depth} `?`, and a type has at most ${checked::MAX_DEPTH}",
+            "write at most ${checked::MAX_DEPTH}; to tell apart more kinds of nothing than a few `?` do, hold an enum with a variant for each",
+        )
+        return checked::ERR
+    }
+    if t != checked::ERR && !t.is_union() {
+        let i: ?u32 = t.named_index()
+        if i != null {
+            c.input->require_mark(i, FirstUse.Written)
+            let seen: ?Seen = (try c->engine_stored_type_at(i)).seen
+            if i >= c.input.types.frozen_len() && (seen == null || !seen.written) {
+                let at: u32 = (
+                    w.engine_written_inner_start(pos, rest) ?? c.engine_written_part_start(w, rest)
+                )
+                var row: TypeRow = c.input.types.row(i).clone()
+                row.seen = Seen{ src: c.input.source_ref, at: at, written: true }
+                c.input.types->edit(i, own row)
+            }
+        }
+    }
+    for _ in 0..<d {
+        t = t.optional()
+    }
+    return t
+}
+
+// zig: written_types.zig:Written.slice
+fn (c: mut Engine)->engine_written_slice(
+    w: mut EngineWkey,
+    offset: usize,
+    text: String,
+) checked::Type!BodyError {
+    let inner: String = engine_unparen(text)
+    let t: checked::Type = try c->engine_written_resolve(
+        mut w,
+        offset + (text.len() - inner.len()) / 2,
+        inner,
+    )
+    if t == checked::ERR {
+        return checked::ERR
+    }
+    let start: u32 = c.engine_written_part_start(w, text)
+    return try c->engine_written_slice_of(t, start - math::min(start, 2))
+}
+
+// zig: written_types.zig:Written.variadic
+fn (c: mut Engine)->engine_written_variadic(
+    w: mut EngineWkey,
+    offset: usize,
+    text: String,
+) checked::Type!BodyError {
+    let item: String = text[3..]
+    let at: u32 = c.engine_written_part_start(w, text)
+    let before: usize = c.diags.items.len()
+    let inner: String = engine_unparen(item)
+    let t: checked::Type = try c->engine_written_resolve(
+        mut w,
+        offset + 3 + (item.len() - inner.len()) / 2,
+        inner,
+    )
+    var unknown: bool = c.diags.items.len() > before
+    for d in c.diags.items[before..] {
+        if d.name != "unknown-type" || (d.fix != null && d.fix.starts_with(NEAREST_LEAD)) {
+            unknown = false
+            break
+        }
+    }
+    if t == checked::ERR && unknown {
+        var word = true
+        for ch in item.bytes() {
+            if !ascii::is_letter(ch) && !ascii::is_digit(ch) && ch != '_' {
+                word = false
+                break
+            }
+        }
+        if word {
+            c.diags.items->keep_first(before)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "pack",
+                "there are no packs, as `${text}`: a callback gets no arguments passed beside it, so a call always shows the call that runs",
+                ast::PACK_TAKE_FIX.clone(),
+            )
+            return checked::ERR
+        }
+    }
+    let message = "there are no variadic parameters, as `${text}`: a function takes many values of one type as one slice, `[]${item}`, which a call passes as one value"
+    let code = "[]${item}"
+    if c.src.text[usize(at)..].starts_with(text) {
+        c->engine_report_span(at, [at, at + u32(text.len())], "variadic", own message, code)
+    } else {
+        report(mut c.diags, c.src, at, "variadic", own message, "write `${code}`")
+    }
+    if t == checked::ERR {
+        return checked::ERR
+    }
+    return try c->engine_written_slice_of(t, at)
+}
+
+// zig: written_types.zig:Written.sliceOf
+fn (c: mut Engine)->engine_written_slice_of(t: checked::Type, at: u32) checked::Type!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
+    let shown: String = try c->engine_type_name_in(t, type_reader)
+    if t.base().is_union() {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "result-place",
+            "a slice can't view items of `${shown}`: a value or an error is only the return type of a function or the type of a local",
+            "test each result as it comes, and keep the values, or the errors, in a `List`",
+        )
+        return checked::ERR
+    }
+    if !c.src.in_std {
+        let cap: ?EngineCapability = try c->engine_types_capability_in(t)
+        if cap != null {
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "capability-place",
+                "a slice can't view items of `${shown}`: `${cap.engine_capability_type_name()}` is a capability, which only a parameter or a local holds, whole",
+                "take `${cap.engine_param()}` itself",
+            )
+            return checked::ERR
+        }
+    }
+    let i: ?u32 = try c->engine_iface_in(t)
+    if i != null {
+        try c->engine_stored_type_at(i)
+        let row: TypeRow = try c->engine_stored_type_at(i)
+        let iface: String = c.spelled_in(row, c.input.source_ref)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "interface-place",
+            "a slice can't view items of `${shown}`: an interface value is a borrow of a value that implements `${iface}`, which only a parameter holds",
+            "view items of the type that implements `${iface}`, or of a type parameter, as `W` with `${any_of(iface)}` after the function's name",
+        )
+        return checked::ERR
+    }
+    let of: ?checked::Type = try c->engine_slice_in(t)
+    if of != null {
+        let item: String = try c->engine_type_name_in(of, type_reader)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "view-place",
+            "a slice can't view items of `${shown}`: a slice is a view, which no list holds, so there are no items of it to view",
+            "view the lists that hold the items, `[]List<${item}>`: a list of lists is borrowed as one, and each of its lists as a `[]${item}`",
+        )
+        return checked::ERR
+    }
+    return try c->engine_slice(t)
+}
+
+// zig: written_types.zig:Written.array
+fn (c: mut Engine)->engine_written_array(
+    w: mut EngineWkey,
+    offset: usize,
+    text: String,
+) checked::Type!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
+    let hole: ?u64 = w.hole
+    w.hole = null
+    let close: ?usize = text.index_of("]")
+    if close == null {
+        panic("missing array length delimiter")
+    }
+    let len_text: String = text[1..<close]
+    let inner: ?u32 = w.engine_written_inner_start(offset, text)
+    let at: u32
+    if inner != null {
+        at = inner
+    } else {
+        let part: u32 = c.engine_written_part_start(w, len_text)
+        at = part - math::min(part, 1)
+    }
+    let item_text: String = text[(close + 1)..]
+    let item: String = engine_unparen(item_text)
+    let pos: usize = offset + close + 1 + (item_text.len() - item.len()) / 2
+    let t: checked::Type = try c->engine_written_resolve(mut w, pos, item)
+    let n: ?u64
+    if len_text == "_" {
+        n = c->engine_written_hole_length(w, text, item_text, at, hole)
+    } else {
+        n = try c->engine_written_length(mut w, len_text, at)
+    }
+    if n == null || t == checked::ERR {
+        return checked::ERR
+    }
+    let shown: String = try c->engine_type_name_in(t, type_reader)
+    if t.base().is_union() {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "result-place",
+            "an array can't hold items of `${shown}`: a value or an error is only the return type of a function or the type of a local",
+            "test each result as it comes, and keep the values, or the errors, in the array",
+        )
+        return checked::ERR
+    }
+    if !c.src.in_std {
+        let cap: ?EngineCapability = try c->engine_types_capability_in(t)
+        if cap != null {
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "capability-place",
+                "an array can't hold items of `${shown}`: `${cap.engine_capability_type_name()}` is a capability, which only a parameter or a local holds, whole",
+                "take `${cap.engine_param()}` itself",
+            )
+            return checked::ERR
+        }
+    }
+    let i: ?u32 = try c->engine_iface_in(t)
+    if i != null {
+        try c->engine_stored_type_at(i)
+        let row: TypeRow = try c->engine_stored_type_at(i)
+        let iface: String = c.spelled_in(row, c.input.source_ref)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "interface-place",
+            "an array can't hold items of `${shown}`: an interface value is a borrow of a value that implements `${iface}`, which only a parameter holds",
+            "hold items of the type that implements `${iface}`, or of an enum with a variant for each such type",
+        )
+        return checked::ERR
+    }
+    let of: ?checked::Type = try c->engine_slice_in(t)
+    if of != null {
+        let name: String = try c->engine_type_name_in(of, type_reader)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "view-place",
+            "an array can't hold slices, `${shown}`: a slice is a view of items another value holds, and an array holds what it owns",
+            "hold the items' owners, `[${len_text}]List<${name}>`, and give each `.clone()` of its slice",
+        )
+        return checked::ERR
+    }
+    return try c->engine_types_array(n, t)
+}
+
+// zig: written_types.zig:Written.holeLength
+fn (c: mut Engine)->engine_written_hole_length(
+    w: EngineWkey,
+    text: String,
+    item: String,
+    at: u32,
+    hole: ?u64,
+) ?u64 {
+    if hole != null {
+        return hole
+    }
+    if w.given {
+        report(
+            mut c.diags,
+            c.src,
+            at + 1,
+            "array-length",
+            "`_` stands only for the length of the outer array, the literal's own, and `${text}` is inside it",
+            "write the inner length, as in `[_][2]u8`",
+        )
+        return null
+    }
+    report(
+        mut c.diags,
+        c.src,
+        at + 1,
+        "array-length",
+        "`_` in `${text}` is the length of the array literal the type is given for, and there is none here",
+        "write the length, as in `[4]${item}`; for a length known only as the program runs, hold the items in a `List<${item}>`",
+    )
+    return null
+}
+
+// zig: written_types.zig:Written.length
+fn (c: mut Engine)->engine_written_length(w: mut EngineWkey, text: String, at: u32) ?u64!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
+    if ascii::is_digit(text[0]) {
+        if lexer::span_literal(text) != lexer::SpanLiteral.None {
+            report(
+                mut c.diags,
+                c.src,
+                at + 1,
+                "array-length",
+                "the length of an array is an integer, and `${text}` is a span of time, a `std::Duration`",
+                "write the number of items, as `[4]`; or declare a count of the span in a unit, as `const COUNT: usize = usize(${text} / 1ms)`, and write `[COUNT]`",
+            )
+            return null
+        }
+        let parsed: lexer::IntLiteral = lexer::parse_int(text)
+        match parsed {
+            lexer::IntLiteral.Value => return parsed.value
+            lexer::IntLiteral.TooLarge => {
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "array-length",
+                    "`${text}` is too long a length for an array",
+                    "hold so many items in a `List`",
+                )
+                return null
+            }
+            _ => return null
+        }
+    }
+    let start: u32 = at + 1
+    let spelling: diag::Spelling = c.src->save_spelling(start, text)
+    let name = ast::Name{ start: start, spelling: spelling }
+    let found: ?EngineLength = try c->engine_resolve_local_type_names_length(name)
+    if found == null {
+        report(
+            mut c.diags,
+            c.src,
+            at + 1,
+            "array-length",
+            "the length of an array is an integer literal or a constant, and there is no constant `${text}`",
+            length_fix(text),
+        )
+        return null
+    }
+    if found.type == checked::ERR {
+        return null
+    }
+    if found.declaration != null {
+        w.references->push(
+            EngineAliasReference{ text: text.clone(), index: found.declaration, constant: true },
+        )
+    }
+    if !found.type.is_int() {
+        let ty: String = try c->engine_type_name_in(found.type, type_reader)
+        let fix: String
+        if ty == "std::Duration" {
+            fix = "declare a count of it in a unit, as `const ${text}_SECONDS: usize = usize(${text} / 1s)`, and write `[${text}_SECONDS]`"
+        } else {
+            fix = "declare `${text}` with an integer type, as `const ${text}: usize = …`"
+        }
+        report(
+            mut c.diags,
+            c.src,
+            at + 1,
+            "array-length",
+            "the length of an array is an integer, and `${text}` is ${diag::an(ty)}",
+            own fix,
+        )
+        return null
+    }
+    let bits: ?checked::Int128 = found.value
+    if bits == null {
+        return null
+    }
+    if (bits.high >> 63) != 0 {
+        // The diagnostic prints the magnitude of this two's-complement integer.
+        let low: u64 = ~bits.low +% 1
+        let n = Exact{ negative: true, hi: ~bits.high +% u64(low == 0), lo: low }
+        report(
+            mut c.diags,
+            c.src,
+            at + 1,
+            "array-length",
+            "`${text}` is ${n.text()}, and an array's length is 0 or more",
+            "give `${text}` a value of 0 or more",
+        )
+        return null
+    }
+    return bits.low
+}
+
+// zig: written_types.zig:Written.generic
+fn (c: mut Engine)->engine_written_generic(
+    w: mut EngineWkey,
+    offset: usize,
+    name: String,
+    inner: String,
+) checked::Type!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
+    var args = EngineTypeArgs{ types: List<checked::Type>.new(), texts: List<String>.new() }
+    var ok = true
+    var depth: usize = 0
+    var from: usize = 0
+    for k, ch in inner.bytes() {
+        match ch {
+            '<', '(' => depth += 1
+            '>', ')' => depth -= 1
+            _ => {}
+        }
+        let last: bool = k + 1 == inner.len()
+        if !last && (ch != ',' || depth != 0) {
+            continue
+        }
+        let end: usize
+        if last {
+            end = k + 1
+        } else {
+            end = k
+        }
+        let arg: String = inner[from..<end]
+        let pos: usize = offset + from
+        from = k + 2
+        let colon: ?usize = arg.index_of(": ")
+        if colon != null {
+            ok = false
+            let at: u32 = c.engine_written_part_start(w, arg)
+            let param: String = arg[..<colon]
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "constraint-place",
+                "a constraint, as `${arg}` here, is written where the type parameter is declared, or after the type of the value a function attached to a generic type is declared on, which adds one",
+                "write `${param}` here, and the constraint after `${param}` where it is declared, as in `<${arg}>`",
+            )
+        }
+        let t: checked::Type = try c->engine_written_resolve(
+            mut w,
+            pos,
+            arg[..<(colon ?? arg.len())],
+        )
+        args.texts->push(arg.clone())
+        args.types->push(t)
+        if t == checked::ERR {
+            ok = false
+            continue
+        }
+        if !t.base().is_union() && try c->engine_slice_in(t) != null {
+            ok = false
+            let item: ?checked::Type = try c->engine_slice_item(t.base())
+            if item == null {
+                panic("missing slice item")
+            }
+            let shown: String = try c->engine_type_name_in(item, type_reader)
+            let at: u32 = c.engine_written_part_start(w, arg)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "view-place",
+                "a type argument can't be a slice, `${arg}`: a slice is a view of items another value holds, and a value of `${name}` may hold what it is given",
+                "give the items' owner, `List<${shown}>`, and `.clone()` of each slice",
+            )
+            continue
+        }
+        if !c.src.in_std {
+            let cap: ?EngineCapability = try c->engine_types_capability_in(t)
+            if cap != null {
+                ok = false
+                let at: u32 = c.engine_written_part_start(w, arg)
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "capability-place",
+                    "a type argument can't be `${arg}`: `${cap.engine_capability_type_name()}` is a capability, which only a parameter or a local holds",
+                    cap.engine_pass_fix(),
+                )
+                continue
+            }
+        }
+        let i: ?u32 = try c->engine_iface_in(t)
+        if i != null {
+            ok = false
+            try c->engine_stored_type_at(i)
+            let row: TypeRow = try c->engine_stored_type_at(i)
+            let iface: String = c.spelled_in(row, c.input.source_ref)
+            let what: String
+            if iface == engine_std_iface_name(FORMAT_TAG) {
+                what = "of any type"
+            } else {
+                what = "constrained by it"
+            }
+            let at: u32 = c.engine_written_part_start(w, arg)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "interface-place",
+                "a type argument can't be ${diag::an(arg)}: an interface value is a borrow of a value that implements `${iface}`, which only a parameter holds",
+                "give the type that implements `${iface}`, or a type parameter ${what}, as `W` in `${any_of(iface)}`",
+            )
+        } else if t.base().is_union() {
+            ok = false
+            let b: checked::Type = t.base()
+            let err: String = try c->engine_type_name_in(b.union_error(), type_reader)
+            let fix: String
+            if b.union_value() == checked::VOID {
+                fix = "give the error, `?${err}`"
+            } else {
+                fix = "give the value's type, `${try c->engine_type_name_in(b.union_value(), type_reader)}`, or the error's, `?${err}`"
+            }
+            let at: u32 = c.engine_written_part_start(w, arg)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "result-place",
+                "a type argument can't be ${diag::an(arg)}: a value or an error is only the return type of a function or the type of a local",
+                own fix,
+            )
+        }
+    }
+    let at: u32 = c.engine_written_part_start(w, name)
+    let t: checked::Type = try c->engine_written_named(mut w, at, name, args)
+    if ok {
+        return t
+    }
+    return checked::ERR
+}
+
+// zig: written_types.zig:Written.func
+fn (c: mut Engine)->engine_written_func(
+    w: mut EngineWkey,
+    offset: usize,
+    text: String,
+) checked::Type!BodyError {
+    var depth: usize = 0
+    var close: usize = 2
+    for close < text.len() {
+        match text[close] {
+            '(', '<' => depth += 1
+            ')', '>' => {
+                depth -= 1
+                if depth == 0 {
+                    break
+                }
+            }
+            _ => {}
+        }
+        close += 1
+    }
+    var modes = List<ParamMode>.new()
+    var args = List<checked::Type>.new()
+    // Keep offsets into the spelling, including each mode prefix.
+    var written = List<[2]usize>.new()
+    var ok = true
+    var from: usize = 3
+    depth = 0
+    for k in 3..<close {
+        let ch: u8 = text[k]
+        match ch {
+            '<', '(' => depth += 1
+            '>', ')' => depth -= 1
+            _ => {}
+        }
+        let last: bool = k + 1 == close
+        if !last && !(ch == ',' && depth == 0) {
+            continue
+        }
+        let start: usize = from
+        var end: usize = k
+        if last {
+            end += 1
+        }
+        written->push([start, end])
+        from = k + 2
+        let full: String = text[start..<end]
+        var mode = ParamMode.Borrow
+        if full.starts_with("mut ") {
+            mode = ParamMode.Mut
+        }
+        if full.starts_with("own ") {
+            mode = ParamMode.Own
+        }
+        var arg_start: usize = start
+        if mode != ParamMode.Borrow {
+            arg_start += 4
+        }
+        let arg: String = text[arg_start..<end]
+        let t: checked::Type = try c->engine_written_resolve(mut w, offset + arg_start, arg)
+        modes->push(mode)
+        args->push(t)
+        if t == checked::ERR {
+            ok = false
+            continue
+        }
+        if !try c->engine_written_func_inner(w, text, [start, end], mode, t) {
+            ok = false
+        }
+    }
+    if ok {
+        ok = try c->engine_written_func_scoped(w, text, close, written, args)
+    }
+    let has_result: bool = close + 1 < text.len()
+    if has_result {
+        let ret_text: String = text[(close + 2)..]
+        let r: checked::Type
+        if ret_text == "void" {
+            let at: u32 = c.engine_written_part_start(w, ret_text)
+            r = checked::ERR
+            ok = false
+            var cut: u32 = at
+            if at > 0 && c.src.text[usize(at) - 1] == ' ' {
+                cut -= 1
+            }
+            let piece = diag::Piece{ start: cut, end: at + 4, text: "", .. }
+            c.diags->add_edit(
+                c.src,
+                at,
+                "void-return",
+                "there is no `void`: a function that returns nothing has no return type, and one that may fail writes the error type alone, as `!ParseError`",
+                "leave the return type out: `${text[..<(close+1)]}`",
+                List<diag::Piece>.from([own piece]),
+            )
+        } else {
+            r = try c->engine_written_resolve(mut w, offset + close + 2, ret_text)
+            if !try c->engine_written_func_inner(w, text, [close + 2, text.len()], null, r) {
+                ok = false
+            }
+        }
+        args->push(r)
+    }
+    if !ok {
+        return checked::ERR
+    }
+    return try c->engine_types_function(
+        FuncShape{ modes: own modes, ret: close + 1 < text.len() },
+        args,
+    )
+}
+
+// Check each resolved component before continuing. A result has no parameter mode.
+fn (c: mut Engine)->engine_written_func_inner(
+    w: EngineWkey,
+    text: String,
+    span: [2]usize,
+    mode: ?ParamMode,
+    t: checked::Type,
+) bool!BodyError {
+    let start: usize = span[0]
+    let full: String = text[start..<span[1]]
+    if mode == null {
+        let at: u32 = c.engine_written_part_start(w, full)
+        if t == checked::ERR {
+            return false
+        }
+        if !c.src.in_std {
+            let cap: ?EngineCapability = try c->engine_types_capability_in(t)
+            if cap != null {
+                try c->engine_capability_place(at, t, cap, TypeAt.Ret)
+                return false
+            }
+        }
+        let i: ?u32 = try c->engine_iface_in(t)
+        if i != null {
+            try c->engine_stored_type_at(i)
+            let row: TypeRow = try c->engine_stored_type_at(i)
+            let reader: SourceRef = c.input.source_ref
+            let iface: String = c.spelled_in(row, reader)
+            let name: String = try c->engine_type_name_in(t, reader)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "interface-place",
+                "a function can't return ${diag::an(name)}: an interface value is a borrow of a value that implements `${iface}`, which ends with the call it is passed to",
+                "return the type that implements `${iface}`",
+            )
+            return false
+        }
+        let item: ?checked::Type = try c->engine_slice_in(t)
+        if item != null {
+            let fix: String = try c->engine_slice_return_owner(t, item)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "slice-return",
+                "a function type can't return a slice, `${full}`: a function returns one only inside a parameter that `in` names, and a function type names no parameters",
+                own fix,
+            )
+            return false
+        }
+        return true
+    }
+    let arg: String
+    if mode == ParamMode.Borrow {
+        arg = full
+    } else {
+        arg = full[4..]
+    }
+    var ok = true
+    let type_reader: SourceRef = c.input.source_ref
+    let at: u32 = c.engine_written_part_start(w, arg)
+    let name: String = try c->engine_type_name_in(t, type_reader)
+    if t.base().is_union() {
+        ok = false
+        let v: checked::Type = t.base().union_value()
+        let fix: String
+        if v == checked::VOID {
+            fix = "test the result before the call, and pass nothing"
+        } else {
+            fix = "take ${diag::an(try c->engine_type_name_in(v, type_reader))}, and test the result before the call"
+        }
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "result-place",
+            "a parameter can't be ${diag::an(name)}: a value or an error is only the return type of a function or the type of a local",
+            own fix,
+        )
+    } else if (
+        mode != ParamMode.Borrow && !c.src.in_std && try c->engine_types_capability(t) != null
+    ) {
+        ok = false
+        let site: u32 = c.engine_written_part_start(w, full)
+        report(
+            mut c.diags,
+            c.src,
+            site,
+            "capability-mode",
+            engine_capability_mode("", mode == ParamMode.Mut),
+            "write `${text[..<start]}${text[(start+4)..]}`",
+        )
+    } else {
+        let i: ?u32 = try c->engine_iface_in(t)
+        if i != null {
+            try c->engine_stored_type_at(i)
+            let row: TypeRow = try c->engine_stored_type_at(i)
+            let iface: String = c.spelled_in(row, c.input.source_ref)
+            if t != checked::Type.of_named(i) {
+                ok = false
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "interface-place",
+                    "a parameter can't be ${diag::an(name)}: an interface is the whole of a parameter's type, a borrow of a value that implements `${iface}`",
+                    "take `${iface}` itself, and pass the value it holds",
+                )
+            } else if mode == ParamMode.Own {
+                ok = false
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "not-built",
+                    "an owned interface value, `own ${iface}`, is not built yet: an interface value is a borrow of a value that implements `${iface}`",
+                    "take it read-only, `${iface}`, or `mut ${iface}`",
+                )
+            }
+        } else if mode == ParamMode.Own && try c->engine_types_func_of(t) == null {
+            let item: ?checked::Type = try c->engine_slice_item(t)
+            if item != null {
+                ok = false
+                let elem: String = try c->engine_type_name_in(item, type_reader)
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "not-built",
+                    "a function type that takes items with `own`, `own ${name}`, is not built yet",
+                    "take a list with `own`: `own List<${elem}>`",
+                )
+            } else if try c->engine_types_primitive(t) {
+                ok = false
+                c->engine_own_plain_at(
+                    at,
+                    "`own` means nothing on ${diag::an(name)}, which is copied without a word",
+                    "remove it: `${text[..<start]}${text[(start+4)..]}`",
+                )
+            } else if !c.input.types.ready && c.deferred_args != null {
+                c.deferred_args.ownership->push(
+                    EngineOwnCheck{
+                        src: c.input.source_ref,
+                        at: at,
+                        t: t,
+                        text: text.clone(),
+                        start: start,
+                    },
+                )
+            } else if !try c->engine_own_plain(at, t, text, start) {
+                ok = false
+            }
+        }
+    }
+    return ok
+}
+
+// Only a valid parameter list reaches the capability order and count checks.
+fn (c: mut Engine)->engine_written_func_scoped(
+    w: EngineWkey,
+    text: String,
+    close: usize,
+    written: [][2]usize,
+    args: []checked::Type,
+) bool!BodyError {
+    var ok = true
+    if !c.src.in_std {
+        var highest: u8 = 0
+        var ranks = List<u8>.new()
+        for t in args {
+            let rank: u8
+            if try c->engine_types_capability(t) != null {
+                rank = 1
+            } else {
+                rank = 0
+            }
+            ranks->push(rank)
+        }
+        for k, r in ranks {
+            if r >= highest {
+                highest = r
+                continue
+            }
+            var fixed = "fn("
+            var n: usize = 0
+            for rank in 0..<2 {
+                for q, span in written {
+                    if usize(ranks[q]) != rank {
+                        continue
+                    }
+                    if n > 0 {
+                        fixed->append(", ")
+                    }
+                    fixed->append(text[span[0]..<span[1]])
+                    n += 1
+                }
+            }
+            fixed->append(text[close..])
+            let x: String = text[written[k][0]..<written[k][1]]
+            let at: u32 = c.engine_written_part_start(w, x)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "parameter-order",
+                "`${x}` comes after a capability in `${text}`: a function takes its capability last",
+                "write `${fixed}`, and each function given for it in that order",
+            )
+            ok = false
+            break
+        }
+    }
+    if ok && !c.src.in_std {
+        var first: ?EngineCapability = null
+        for k, t in args {
+            let cap: ?EngineCapability = try c->engine_types_capability(t)
+            if cap == null {
+                continue
+            }
+            if first == null {
+                first = cap
+                continue
+            }
+            if first == EngineCapability.Io && cap == EngineCapability.Io {
+                break
+            }
+            let fix: String
+            if first != cap {
+                fix = "keep only `std::Io`, last, and derive `let cpu = io.cpu()` in the function"
+            } else {
+                fix = "keep one `std::Cpu`, last; take a `std::Stop` before it if the function needs to narrow `cpu.until(stop)`"
+            }
+            let at: u32 = c.engine_written_part_start(w, text[written[k][0]..<written[k][1]])
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "second-capability",
+                "`${text}` takes more than one capability",
+                own fix,
+            )
+            ok = false
+            break
+        }
+    }
+    if ok && !c.src.in_std {
+        var ios: usize = 0
+        for k, t in args {
+            if try c->engine_types_capability(t) != EngineCapability.Io {
+                continue
+            }
+            ios += 1
+            if ios < 2 {
+                continue
+            }
+            var fixed = "fn("
+            var n: usize = 0
+            var placed = false
+            for q, span in written {
+                if q == k {
+                    continue
+                }
+                if !placed && try c->engine_types_capability(args[q]) != null {
+                    if n > 0 {
+                        fixed->append(", ")
+                    }
+                    fixed->append("std::Stop")
+                    n += 1
+                    placed = true
+                }
+                if n > 0 {
+                    fixed->append(", ")
+                }
+                fixed->append(text[span[0]..<span[1]])
+                n += 1
+            }
+            fixed->append(text[close..])
+            let x: String = text[written[k][0]..<written[k][1]]
+            let at: u32 = c.engine_written_part_start(w, x)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "second-io",
+                engine_second_io_message("${x}` in `${text}"),
+                "take a `std::Stop` in its place, before the capabilities, `${fixed}`, and narrow `io` where a wait ends at it, `io.until(stop)`; for a time limit, take a `std::Duration` and pass `io.within(limit)`; a function that needs two worlds is two functions",
+            )
+            ok = false
+            break
+        }
+    }
+    return ok
+}
+
+// zig: written_types.zig:Written.exportFn
+fn (c: mut Engine)->engine_written_export_fn(
+    w: mut EngineWkey,
+    offset: usize,
+    text: String,
+) checked::Type!BodyError {
+    let f: checked::Type = try c->engine_written_func(mut w, offset + 7, text[7..])
+    if f == checked::ERR {
+        return checked::ERR
+    }
+    return try c->engine_fn_pointers_written(c.engine_written_part_start(w, text), text, f)
+}
+
+// zig: written_types.zig:Written.optionalResult
+fn (c: mut Engine)->engine_written_optional_result(
+    w: EngineWkey,
+    offset: usize,
+    text: String,
+    q: String,
+    t: checked::Type,
+) checked::Type!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
+    let v: checked::Type = t.union_value()
+    let e_name: String = try c->engine_type_name_in(t.union_error(), type_reader)
+    let fix: String
+    if v == checked::VOID {
+        fix = "write `!${e_name}` where nothing and success are one outcome; to tell the three apart, return an enum with a variant for each"
+    } else {
+        fix = "write `${q}${try c->engine_type_name_in(v, type_reader)}!${e_name}`, nothing, a value or an error, whose error is tested first"
+    }
+    let at: u32 = w.engine_written_inner_start(offset, text) ?? w.start
+    let name: String = try c->engine_type_name_in(t, type_reader)
+    report(
+        mut c.diags,
+        c.src,
+        at,
+        "result-place",
+        "an optional can't hold `${name}`: a value or an error is only the return type of a function or the type of a local",
+        own fix,
+    )
+    return checked::ERR
+}
+
+// zig: written_types.zig:Written.result
+fn (c: mut Engine)->engine_written_result(
+    w: mut EngineWkey,
+    offset: usize,
+    text: String,
+    bang: usize,
+    value_text: String,
+    err_text: String,
+) checked::Type!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
+    let v: checked::Type
+    if value_text.len() != 0 {
+        let pos: usize = offset + (bang - value_text.len()) / 2
+        v = try c->engine_written_resolve(mut w, pos, value_text)
+    } else {
+        v = checked::VOID
+    }
+    let pos: usize = offset + bang + 1 + (text.len() - bang - 1 - err_text.len()) / 2
+    let e: checked::Type = try c->engine_written_resolve(mut w, pos, err_text)
+    if v == checked::ERR || e == checked::ERR {
+        return checked::ERR
+    }
+    let at: u32 = w.start
+    let v_name: String = try c->engine_type_name_in(v, type_reader)
+    let e_name: String = try c->engine_type_name_in(e, type_reader)
+    if !try c->engine_written_is_error(e) {
+        let iface: ?u32 = try c->engine_types_iface(e)
+        let i: ?u32 = e.named_index()
+        if value_text.len() == 0 && iface == null {
+            let declare: String
+            let local: bool
+            if i != null {
+                let src: SourceRef = (try c->engine_stored_type_at(i)).src
+                local = !c.engine_source_in_std(src)
+            } else {
+                local = false
+            }
+            if i != null && local {
+                let kind: String
+                if (try c->engine_stored_type_at(i)).engine_types_is_enum() {
+                    kind = "enum"
+                } else {
+                    kind = "struct"
+                }
+                try c->engine_stored_type_at(i)
+                let name: String = try c->engine_own_name(EngineOwnNameArg0Key{ index: i })
+                declare = "; or, if `${e_name}` is the error, declare it one: `${kind} ${name} implements std::Error {`"
+            } else {
+                declare = ""
+            }
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "error-order",
+                "`${text}` has no error type: the value comes before `!` and the error type after it, and no error type is inferred",
+                "write `${e_name}!E`, with `E` the error type the function fails with${declare}",
+            )
+        } else if try c->engine_written_is_error(v) {
+            let fixed: String = result_spelling(e, e_name, v_name)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "error-order",
+                "`${text}` has the error type first: the value comes before `!`, and the error type after it",
+                "write `${fixed}`",
+            )
+        } else {
+            let site: u32 = c.engine_written_part_start(w, err_text)
+            if iface != null {
+                let info: TypeRow = c.input.types.row(iface)
+                let message: String
+                if c.engine_source_in_std(info.src) && info.name == "std::Error" {
+                    message = "`std::Error` is the interface every error type implements, not an error type: the right of `!` is one error type, and there is no catch-all error type"
+                } else {
+                    message = "`${e_name}` is an interface, not an error type, so it can't be on the right of `!`"
+                }
+                report(
+                    mut c.diags,
+                    c.src,
+                    site,
+                    "error-type",
+                    own message,
+                    "put the error type the function fails with after `!`, an enum or a struct that declares `implements std::Error`, as in `enum ParseError implements std::Error { … }`; in a generic function, a type parameter it constrains, as `E` with `<E: std::Error>`",
+                )
+            } else if i != null {
+                try c->engine_stored_type_at(i)
+                let shown: String = try c->engine_named_in(i, type_reader)
+                let kind: String
+                if c.input.types.row(i).engine_types_is_enum() {
+                    kind = "enum"
+                } else {
+                    kind = "struct"
+                }
+                let name: String = try c->engine_own_name(EngineOwnNameArg0Key{ index: i })
+                report(
+                    mut c.diags,
+                    c.src,
+                    site,
+                    "error-type",
+                    "`${shown}` is not an error type, so it can't be on the right of `!`",
+                    "declare it an error type, `${kind} ${name} implements std::Error {`, or put an error type after `!`",
+                )
+            } else if e.is_optional() && try c->engine_written_is_error(e.base()) {
+                let fixed: String = result_spelling(
+                    v,
+                    v_name,
+                    try c->engine_type_name_in(e.base(), type_reader),
+                )
+                report(
+                    mut c.diags,
+                    c.src,
+                    site,
+                    "error-type",
+                    "`${e_name}` is an optional, not an error type, so it can't be on the right of `!`: where there is an error, it is never null",
+                    "write `${fixed}`",
+                )
+            } else {
+                report(
+                    mut c.diags,
+                    c.src,
+                    site,
+                    "error-type",
+                    "`${e_name}` is not an error type, so it can't be on the right of `!`",
+                    "an error type is an enum or a struct that declares `implements std::Error`, as in `enum ParseError implements std::Error { … }`",
+                )
+            }
+        }
+        return checked::ERR
+    }
+    if try c->engine_written_is_error(v) {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "error-type",
+            "`${v_name}` is an error type, so it can't be the value before `!`",
+            "a function that fails with one error or another returns one error type that holds both: an enum with a variant for each",
+        )
+        return checked::ERR
+    }
+    if v.base().is_union() {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "nested-error",
+            "the value before `!` can't be ${diag::an(v_name)} itself",
+            "give one error type after `!`, with a variant for each kind of error",
+        )
+        return checked::ERR
+    }
+    return v.error_union(e)
+}
+
+// zig: written_types.zig:Written.cNamed
+fn (c: mut Engine)->engine_written_c_named(
+    w: EngineWkey,
+    offset: usize,
+    text: String,
+    rest: String,
+    t: checked::Type,
+    pointed: bool,
+) checked::Type!BodyError {
+    let pos: usize = offset + text.len() - rest.len()
+    let at: u32 = w.engine_written_inner_start(pos, rest) ?? c.engine_written_part_start(w, rest)
+    if !pointed {
+        let why: ?EngineUnbuilt = try c->engine_unbuilt(t)
+        if why != null {
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "not-built",
+                "${why.why} not built yet",
+                "hold the pointer C hands over: `?Ptr<${rest}>`, null where C gives none",
+            )
+            return checked::ERR
+        }
+    }
+    if text.len() > rest.len() && t.is_optional() && try c->engine_types_pointee(t.item()) != null {
+        let start: u32 = w.engine_written_inner_start(offset, text) ?? at
+        c->engine_report_span(
+            start,
+            [start, start + u32(text.len())],
+            "optional-pointer",
+            "`${rest}` is C's pointer under its name, and may be null as C's pointer may, so it takes no `?`",
+            rest,
+        )
+        return checked::ERR
+    }
+    return t
+}
+
+// zig: written_types.zig:Written.isError
+fn (c: mut Engine)->engine_written_is_error(t: checked::Type) bool!BodyError {
+    let i: ?u32 = t.named_index()
+    return i != null && (try c->engine_stored_type_at(i)).is_error
+}
+
+// zig: written_types.zig:Written.valueMeant
+fn (c: mut Engine)->engine_written_value_meant(
+    w: EngineWkey,
+    pos: usize,
+    q: String,
+    written: String,
+    to: checked::Type,
+) bool!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
+    if c.src.in_std || try c->engine_c_reads(to) {
+        return false
+    }
+    let shown: String = try c->engine_type_name_in(to, type_reader)
+    let at: u32 = (
+        w.engine_written_inner_start(pos, written) ?? c.engine_written_part_start(w, written)
+    )
+    if w.at == TypeAt.Field {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "pointer-type",
+            "a field doesn't hold a raw pointer to ${diag::an(shown)}: a raw pointer, `Ptr<T>`, is for C, which can't read ${diag::an(shown)}, and a field that holds its value elsewhere is marked `indirect`",
+            "write `indirect ${q}${shown}` for the field's type",
+        )
+    } else {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "pointer-type",
+            "a raw pointer, `${q}${written}`, is for C, which can't read ${diag::an(shown)}: a value is passed and returned as itself",
+            "write `${q}${shown}`",
+        )
+    }
+    return true
+}
+
+// zig: written_types.zig:Written.innerStart
+fn (w: EngineWkey).engine_written_inner_start(offset: ?usize, part: String) ?u32 {
+    // A synthesized spelling has no offset into the original text.
+    if offset == null || offset + part.len() > w.len {
+        return null
+    }
+    return w.start + u32(offset)
+}
+
+// zig: written_types.zig:Written.partStart
+fn (c: Engine).engine_written_part_start(w: EngineWkey, name: String) u32 {
+    let text: String = c.src.text
+    var i: usize = usize(w.start)
+    for i <= text.len() {
+        let p: ?usize = text[i..].index_of(name)
+        if p == null {
+            break
+        }
+        let k: usize = i + p
+        i = k + 1
+        let end: usize = k + name.len()
+        if (
+            end < text.len()
+            && (ascii::is_letter(text[end]) || ascii::is_digit(text[end]) || text[end] == '_')
+        ) {
+            continue
+        }
+        if (
+            k > 0
+            && (ascii::is_letter(text[k - 1]) || ascii::is_digit(text[k - 1]) || text[k - 1] == '_')
+        ) {
+            continue
+        }
+        return u32(k)
+    }
+    return w.start
+}
+
+// zig: written_types.zig:argCount
+fn engine_arg_count(inner: String) usize {
+    var n: usize = 1
+    var depth: usize = 0
+    for ch in inner.bytes() {
+        match ch {
+            '<', '(' => depth += 1
+            '>', ')' => depth -= 1
+            ',' => {
+                if depth == 0 {
+                    n += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    return n
+}
+
+// zig: written_types.zig:bracketsOfFn
+fn engine_brackets_of_fn(text: String) bool {
+    var i: usize = 0
+    for i < text.len() {
+        if text[i] == '?' {
+            i += 1
+        } else if text[i] == '[' {
+            let end: ?usize = text[i..].index_of("]")
+            if end == null {
+                return false
+            }
+            i += end + 1
+        } else {
+            break
+        }
+    }
+    return text[i..].starts_with("fn(")
+}
+
+// zig: written_types.zig:topBang
+fn engine_top_bang(text: String) ?usize {
+    var depth: usize = 0
+    for k, ch in text.bytes() {
+        match ch {
+            '(', '<' => depth += 1
+            ')', '>' => depth -= 1
+            '!' => {
+                if depth == 0 {
+                    return k
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+// zig: written_types.zig:unparen
+fn engine_unparen(text: String) String in text {
+    if text.len() < 2 || !text.starts_with("(") || !text.ends_with(")") {
+        return text
+    }
+    var depth: usize = 0
+    for k, ch in text.bytes() {
+        match ch {
+            '(' => depth += 1
+            ')' => {
+                depth -= 1
+                if depth == 0 && k + 1 < text.len() {
+                    return text
+                }
+            }
+            _ => {}
+        }
+    }
+    return text[1..<(text.len() - 1)]
+}
+
+// zig: written_types.zig:selfType
+fn (c: mut Engine)->engine_self_type(at: u32, iface: ?String, on_self: bool) {
+    if iface != null && on_self {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "not-built",
+            "`Self` in a function an interface requires of the type itself, `fn Self.f(…)`, is written only as its result, `Self` or `Self!E`: anywhere else it is not built yet",
+            "name a concrete type here; a function that takes a value of the type that implements `${iface}` is declared on that value, as `fn (x: Self).f(…)`",
+        )
+    } else if iface != null {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "not-built",
+            "`Self` beside the value a function of an interface is declared on, as a parameter's type or the result's, is not built yet",
+            "name a concrete type; a function that takes two values of one type that implements `${iface}` is a plain function with a type parameter, as `fn same<T: ${iface}>(a: T, b: T) bool`",
+        )
+    } else {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "self-type",
+            "`Self` names the type that implements an interface, and only inside the interface, as in `fn (x: Self).f(…)` or `fn Self.f(…) Self` there: outside one it names no type",
+            "name the type itself, as `Point` in `fn (p: Point).len() u32` or `fn Point.new() Point`",
+        )
+    }
+}
+
+// zig: written_types.zig:selfOwner
+fn (c: mut Engine)->engine_self_owner(f: ast::Fn, known: ?String) {
+    let owner: ?ast::Name = f.owner
+    if owner == null {
+        panic("self owner without attachment")
+    }
+    let into: String = known.clone() ?? "Point"
+    let src: String = c.src.text
+    let to: usize = math::min(usize(f.end) + 1, src.len())
+    let lexed: lexer::Lexed = lexer::tokenize(src[usize(f.start)..<to])
+    var edit = List<diag::Piece>.new()
+    var header = ""
+    var from = usize(f.start)
+    var header_end: ?usize = null
+    for t in lexed.tokens {
+        let at: u32 = f.start + t.start
+        if t.tag == lexer::Tag.Lbrace && header_end == null {
+            header_end = usize(at)
+        }
+        if t.tag != lexer::Tag.Keyword || src[usize(at)..<usize(f.start + t.end)] != "Self" {
+            continue
+        }
+        edit->push(diag::Piece{ start: at, end: at + 4, text: into.clone(), .. })
+        if header_end != null {
+            continue
+        }
+        header->append(src[from..<usize(at)])
+        header->append(into)
+        from = usize(at) + 4
+    }
+    header->append(src[from..<(header_end ?? to)])
+    var fixed = ""
+    var k: usize = 0
+    for k < header.len() {
+        if header[k] != ' ' && header[k] != '\n' {
+            fixed->push(header[k])
+            k += 1
+            continue
+        }
+        var next: usize = k
+        var broken = false
+        for next < header.len() && (header[next] == ' ' || header[next] == '\n') {
+            broken = broken || header[next] == '\n'
+            next += 1
+        }
+        if next == header.len() {
+            break
+        }
+        if !broken {
+            fixed->append(header[k..<next])
+        } else {
+            let last: u8
+            if fixed.len() > 0 {
+                last = fixed[fixed.len() - 1]
+            } else {
+                last = '('
+            }
+            if last == ',' && header[next] == ')' {
+                fixed->pop()
+            } else if last != '(' && header[next] != ')' {
+                fixed->append(" ")
+            }
+        }
+        k = next
+    }
+    let name: String = f.name.text(c.src)
+    let message = "`Self` names the type that implements an interface, and only inside the interface, as in `fn (x: Self).f(…)` or `fn Self.f(…) Self` there: outside one it names no type"
+    if known != null {
+        c.diags->add_edit(
+            c.src,
+            owner.start,
+            "self-type",
+            own message,
+            "attach `${name}` to `${known}`, the type it returns: `${fixed}`",
+            own edit,
+        )
+    } else {
+        report(
+            mut c.diags,
+            c.src,
+            owner.start,
+            "self-type",
+            own message,
+            "write the type `${name}` belongs to for `Self`, as in `${fixed}` for a `struct Point`",
+        )
+    }
+}
+
+// zig: written_types.zig:seesType
+fn (c: mut Engine)->engine_sees_type(t: checked::Type) bool!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        panic("type visibility needs a declaration")
+    }
+    let s: TypeRow = c.input.types.row(i)
+    let src: SourceRef = s.src
+    return s.public || s.param || try c->engine_sees_own(src)
+}
+
+// zig: types.zig:TypeInfo.isDecl
+fn (s: TypeRow).engine_is_decl(i: u32) bool {
+    return !s.param && (s.generic == null || s.generic == i)
+}
+
+// zig: written_types.zig:privateType
+fn (c: mut Engine)->engine_private_type(start: u32, i: u32) !BodyError {
+    let origin: SourceRef = c.input.types.row(i).src
+    let module: ?String = c.engine_source_module(origin)
+    if module == null {
+        return BodyError.PrefixDamage
+    }
+    var source = diag::Source.empty()
+    source.in_std = c.engine_source_in_std(origin)
+    source.module = module.clone()
+    let dependency: bool
+    match origin {
+        SourceRef.File => dependency = engine_of_dep(c.declaration_source(usize(origin.index)))
+        _ => dependency = false
+    }
+    let fix: ?String
+    if source.in_std && source.module == "std" {
+        var near = Nearest{ name: engine_path_last(c.input.types.row(i).name).clone(), .. }
+        let end: u32 = c.input.types.len()
+        try c->engine_near_std_types(mut near, end)
+        fix = near.fix()
+    } else if source.in_std || dependency {
+        var list = ""
+        let end: u32 = try c->engine_all_infos(c.input.types.len())
+        for k in 0..<end {
+            let row: TypeRow = c.input.types.row(k)
+            if !row.public || !row.engine_is_decl(k) {
+                continue
+            }
+            let other: ?String = c.engine_source_module(row.src)
+            if other == null {
+                return BodyError.PrefixDamage
+            }
+            var src = diag::Source.empty()
+            src.in_std = c.engine_source_in_std(row.src)
+            src.module = other.clone()
+            if !same_module(src, source) {
+                continue
+            }
+            if list.len() != 0 {
+                list->append(", ")
+            }
+            list->append("`${c.spelled_in(row, c.input.source_ref)}`")
+        }
+        if list.len() == 0 {
+            fix = "`${engine_module_name(source)}` marks no type `pub`: use its functions"
+        } else {
+            fix = "use a type `${engine_module_name(source)}` marks `pub`: ${list}"
+        }
+    } else {
+        let file: String = try c->engine_source_file(origin)
+        fix = "write `pub` before its declaration, at ${file}:${c.input.types.row(i).line}"
+    }
+    let message: String
+    if source.in_std {
+        message = "`${c.input.types.row(i).name}` is `std`'s own, and a program can't name it"
+    } else {
+        message = "`${c.spelled_in(c.input.types.row(i), c.input.source_ref)}` has no `pub`, so only its own module, `${engine_module_name(source)}`, sees it"
+    }
+    report(mut c.diags, c.src, start, "private", own message, own fix)
+}
+
+// zig: written_types.zig:testOnlyType
+fn (c: mut Engine)->engine_test_only_type(start: u32, i: u32) !BodyError {
+    let origin: SourceRef = c.input.types.row(i).src
+    let file: String = try c->engine_source_file(origin)
+    let shown: String = c.spelled_in(c.input.types.row(i), c.input.source_ref)
+    report(
+        mut c.diags,
+        c.src,
+        start,
+        "test-only",
+        "`${shown}` is declared in the test file ${file}, and an ordinary file can't use what a test file declares",
+        "move `${shown}` to an ordinary file of the module",
+    )
+}
+
+// zig: written_types.zig:otherModuleType
+fn (c: mut Engine)->engine_other_module_type(name: String) ?u32!BodyError {
+    var found: ?u32 = null
+    for k in 0..<c.input.modules.prefixes.len() {
+        let prefix: String = c.input.modules.prefixes[k]
+        let m = u32(k)
+        if (
+            c.input.modules.std_only(m)
+            || c.input.modules.of_file(c.src) == m
+            || !c.engine_lookup_can_import(m)
+        ) {
+            continue
+        }
+        if prefix.len() != 0 && prefix.len() + 2 + name.len() > 256 {
+            continue
+        }
+        let key: String
+        if prefix.len() == 0 {
+            key = name.clone()
+        } else {
+            key = "${prefix}::${name}"
+        }
+        let i: ?u32 = try c.input.type_names.engine_slot(c.input.types.installed(), key)
+        if i == null {
+            continue
+        }
+        let info: TypeRow = try c->engine_info_at(i)
+        if (
+            !info.public || ((try c->engine_info_at(i)).in_test_file && !c.input.scope.is_test_file)
+        ) {
+            continue
+        }
+        if c.input.scope.engine_imported(m) {
+            return m
+        }
+        if found == null {
+            found = m
+        }
+    }
+    return found
+}
+
+// zig: written_types.zig:unknownType
+fn (c: mut Engine)->engine_unknown_type(at: u32, name: String) !BodyError {
+    if c.engine_file_erred(name) {
+        return
+    }
+    if c->type_rule(at, name) {
+        return
+    }
+    let m: ?u32 = try c->engine_other_module_type(name)
+    if m != null {
+        let bind: FixModule = try c.engine_fix_module(m)
+        let written: String = "${bind.name}::${name}"
+        var pieces = List<diag::Piece>.new()
+        pieces->push(diag::Piece{ start: at, end: at + u32(name.len()), text: written.clone(), .. })
+        let line: ?String = bind.engine_import_line()
+        if line != null {
+            pieces->push(c.engine_import_piece(line))
+        }
+        let path: String = c.input.modules.engine_module_path(m)
+        c.diags->add_edit(
+            c.src,
+            at,
+            "unknown-type",
+            "there is no type `${name}` in this module, and `${path}` has one",
+            "write `${written}`${bind.engine_hint()}",
+            own pieces,
+        )
+        return
+    }
+    var near = Nearest{ name: name.clone(), .. }
+    let nominal: DeclarationRuns = c.input.nominal
+    let end: u32
+    if nominal.start == 0 {
+        end = nominal.end
+    } else {
+        end = nominal.prefix_end
+    }
+    try c->engine_near_std_types(mut near, end)
+    var names = List<String>.new()
+    var i: u32 = c.input.types.frozen_len()
+    for i < nominal.end {
+        let origin: SourceRef = c.input.types.row(i).src
+        if try c->engine_same_module(origin) {
+            let row: TypeRow = c.input.types.row(i)
+            let short: String = last_name(row.name)
+            near->add(short, short)
+            if row.iface == null && !parser::is_one_of(short, names) {
+                names->push(short.clone())
+            }
+        }
+        i += 1
+    }
+    let message: String = "there is no type `${name}`"
+    let nearest: ?String = near.fix()
+    if nearest != null {
+        report(mut c.diags, c.src, at, "unknown-type", own message, own nearest)
+        c.diags->suggest_std("", name)
+        return
+    }
+    let fix: ?String
+    if names.len() > 0 {
+        var text = "this module's types: "
+        for k, n in names {
+            if k != 0 {
+                if k + 1 == names.len() {
+                    text->append(" and ")
+                } else {
+                    text->append(", ")
+                }
+            }
+            text->append("`${n}`")
+        }
+        fix = own text
+    } else if ast::is_type_shaped(name) {
+        fix = missing_type_fix(name)
+    } else {
+        fix = null
+    }
+    report(mut c.diags, c.src, at, "unknown-type", own message, own fix)
+    c.diags->suggest_std("", name)
+}
+
+// zig: written_types.zig:writeNames
+fn engine_write_names(items: []String) String {
+    return names_list(items)
+}
+
+// zig: written_types.zig:resolveType
+fn (c: mut Engine)->engine_resolve_type(written: ast::Name) checked::Type!BodyError {
+    return try c->engine_resolve_type_over(written, null)
+}
+
+// zig: written_types.zig:resolveTypeOver
+fn (c: mut Engine)->engine_resolve_type_over(
+    written: ast::Name,
+    hole: ?u64,
+) checked::Type!BodyError {
+    return try c->resolve_local_type(written, EngineResolveOptions{ hole: hole, .. })
+}
+
+// zig: written_types.zig:resolveLocalType.Names.named
+fn (c: mut Engine)->engine_resolve_local_type_names_named(
+    diagnostics: EngineNameDiagnostics,
+    start: u32,
+    name: String,
+    args: ?EngineTypeArgs,
+    decl: mut ?EngineNamedDecl,
+) checked::Type!BodyError {
+    let scope: List<Scoped> = try c->engine_type_scope()
+    let scoped: ?checked::Type = c->engine_scoped(scope, start, name, args)
+    if scoped != null {
+        return scoped
+    }
+    let primitive: ?checked::Type = checked::Type.from_name(name)
+    if primitive != null {
+        return primitive
+    }
+    if name == "Self" {
+        c->engine_self_type(start, null, false)
+        return checked::ERR
+    }
+    if name.starts_with("c::") {
+        return try c->engine_written(name, start, null)
+    }
+    let k: ?usize = name.index_of("::")
+    if k != null {
+        let m: ?u32 = c.input.scope.engine_file_scope_lookup(c.input.modules, name[..<k])
+        if m != null && (c.input.scope.engine_std_builtin(c.input.modules, name)) == null {
+            c.rows.names->push(m)
+        }
+    }
+    let module: ?checked::Type = try c->engine_module_type(start, name, diagnostics)
+    if module != null {
+        return module
+    }
+    let i: ?u32 = try c.engine_table_find_type(name)
+    if i != null {
+        if (try c->engine_use_type(i, start, diagnostics)) == checked::ERR {
+            return checked::ERR
+        }
+        let alias: bool = args == null && (try c->engine_table_type_at(i)).alias != null
+        decl.* = EngineNamedDecl{ index: i, alias: alias }
+        if alias {
+            // Body jobs read the declaration checker's resolved targets.
+            let target: ?checked::Type = c.input.alias_targets.get(i)
+            if target == null {
+                return BodyError.PrefixDamage
+            }
+            return target
+        }
+        let hint: ?checked::Type = c.ctx.type_hint
+        return try c->engine_with_args(start, name, i, args, hint)
+    }
+    if diagnostics != EngineNameDiagnostics.Speculative {
+        try c->engine_unknown_type(start, name)
+    }
+    return checked::ERR
+}
+
+// zig: written_types.zig:resolveLocalType.Names.length
+fn (c: mut Engine)->engine_resolve_local_type_names_length(
+    name: ast::Name,
+) ?EngineLength!BodyError {
+    let text: String = name.text(c.src)
+    if c.engine_find_local(text) != null {
+        c->engine_report(
+            name.start,
+            "array-length",
+            "`${text}` is a local, known only as the program runs, and the length of an array is known before it runs: an integer literal or a constant",
+            "for a length known only as the program runs, hold the items in a `List`, as `List<T>.filled(${text}, x)`",
+        )
+        return EngineLength{ type: checked::ERR, .. }
+    }
+    let k: ?u32 = try c.engine_find_const(text)
+    if k == null {
+        return null
+    }
+    return try c->engine_length_of(name, k)
+}
+
+// zig: written_types.zig:lengthOf
+fn (c: mut Engine)->engine_length_of(name: ast::Name, k: u32) EngineLength!BodyError {
+    let text: String = name.text(c.src).clone()
+    let id: checked::ExprId = try c->constant_named(name.start, text, k)
+    let v: checked::Expr = c.out.expr(id)
+    if v.type != checked::ERR {
+        match v.kind {
+            checked::ExprKind.Int => {
+                return EngineLength{ value: v.kind.value, type: v.type, declaration: k }
+            }
+            _ => {}
+        }
+    }
+    return EngineLength{ type: v.type, .. }
+}
+
+// zig: written_types.zig:namesType
+fn (c: mut Engine)->engine_written_types_names_type(written: String) bool!BodyError {
+    if engine_is_array_type(written) {
+        return true
+    }
+    let base: String = written[..<(written.index_of("<") ?? written.len())]
+    let scope: List<Scoped> = try c->engine_type_scope()
+    for param in scope {
+        if param.name == base {
+            return true
+        }
+    }
+    return (try c.engine_table_find_type(base)) != null
+}
+
+// zig: written_types.zig:primitiveNamed
+fn (c: mut Engine)->engine_primitive_named(object: ast::ExprRef) ?checked::Type!BodyError {
+    let expr: ast::Expr = c.file.arena.expr(object)
+    match expr.kind {
+        ast::ExprKind.Name => {
+            return try c->primitive_named(ast::Name{ start: expr.start, spelling: expr.kind.text })
+        }
+        _ => return null
+    }
+}
+
+// The number type or `bool` that `name` or its alias means, if any.
+fn (c: mut Engine)->primitive_named(name: ast::Name) ?checked::Type!BodyError {
+    let written: String = name.text(c.src)
+    let primitive: ?checked::Type = checked::Type.from_name(written)
+    if primitive != null {
+        return primitive
+    }
+    if c.engine_find_local(written) != null {
+        return null
+    }
+    let i: ?u32 = try c.input.alias_type_row(c.src, written)
+    if i == null {
+        return null
+    }
+    c.input.types->demand_type(checked::Type.of_named(i))
+    if c.input.types.prefix_status().error != null {
+        return BodyError.PrefixDamage
+    }
+    if (try c->engine_table_type_at(i)).alias == null {
+        return null
+    }
+    let t: checked::Type = try c->engine_resolve_type(name)
+    if t.is_number() || t.is_lanes() || t == checked::BOOL || t == checked::ERR {
+        return t
+    }
+    return null
+}
+
+// The spelling belongs to the declaring file, not the caller's imports.
+fn (c: mut Engine)->engine_type_at(
+    t: checked::Type,
+    sig: EngineSignature,
+    at: ?u32,
+) EngineTypeText!BodyError {
+    let src: SourceRef
+    match sig {
+        EngineSignature.Current => src = c.input.source_ref
+        _ => {
+            try c->project_signature(sig)
+            let callee: ?Callee = c.signature_callee(sig)
+            if callee == null {
+                return c->missing_callee(sig)
+            }
+            src = callee.access.src
+        }
+    }
+    return try c->engine_type_at_source(t, src, at)
+}
+
+// zig: written_types.zig:typeAt
+fn (c: mut Engine)->engine_type_at_source(
+    t: checked::Type,
+    src: SourceRef,
+    at: ?u32,
+) EngineTypeText!BodyError {
+    let resolved: String = try c->engine_tn(t)
+    let written: ?String = try c->engine_written_types_spelling(src, at)
+    return EngineTypeText{ resolved: own resolved, written: own written }
+}
+
+// zig: written_types.zig:aliasSpelling
+fn (c: mut Engine)->engine_alias_spelling(src: SourceRef, at: ?u32) ?EngineAliasSpelling!BodyError {
+    if at == null {
+        return null
+    }
+    let site = EngineTypeSite{ src: src, start: at }
+    let spelling: ?checked::Id<EngineAliasSpelling> = try c->engine_spelling_at(site)
+    if spelling == null {
+        return null
+    }
+    return c.alias_spelling_row(spelling).clone()
+}
+
+// zig: type_job.zig:Overlay.get
+fn (c: mut Engine)->engine_spelling_at(
+    site: EngineTypeSite,
+) ?checked::Id<EngineAliasSpelling>!BodyError {
+    let local: ?checked::Id<EngineAliasSpelling> = c.body_type_spelling(site)
+    if local != null {
+        return local
+    }
+    match site.src {
+        SourceRef.Std => {
+            let indexes: EngineTypeIndexes = try c->engine_indexes()
+            let key: u64 = (u64(site.src.index) << 32) | u64(site.start)
+            let found: ?EngineAliasSpelling = indexes.type_spellings.get(key)
+            if found != null {
+                return c->add_alias_spelling(found.clone())
+            }
+        }
+        SourceRef.File => {
+            let found: ?EngineAliasSpelling = c.input.types.type_spellings.get(site)
+            if found != null {
+                return c->add_alias_spelling(found.clone())
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// zig: written_types.zig:spelling
+fn (c: mut Engine)->engine_written_types_spelling(src: SourceRef, at: ?u32) ?String!BodyError {
+    let alias: ?EngineAliasSpelling = try c->engine_alias_spelling(src, at)
+    if alias == null {
+        return null
+    }
+    return alias.text.clone()
+}
+
+// zig: written_types.zig:localType
+pub fn (c: mut Engine)->engine_local_type(
+    t: checked::Type,
+    l: EngineLocal,
+) EngineTypeText!BodyError {
+    let at: ?u32
+    if t == l.type {
+        at = l.start
+    } else {
+        at = null
+    }
+    let src: SourceRef = c.input.source_ref
+    return try c->engine_type_at_source(t, src, at)
+}
+
+// zig: written_types.zig:signatureType
+fn (c: mut Engine)->engine_signature_type(
+    t: checked::Type,
+    sig: EngineSignature,
+) EngineTypeText!BodyError {
+    let src: SourceRef = c.input.source_ref
+    var text: EngineTypeText = try c->engine_type_at_source(t, src, null)
+    if !try c->engine_type_spellings_any() {
+        return text
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return text
+    }
+    let f: ?FuncShape = (try c->engine_table_type_at(i)).func
+    if f == null {
+        return text
+    }
+    let n: usize = f.modes.len()
+    let result: EngineResultType = try c->signature_result(sig)
+    let ret: ?String = try c->engine_written_types_spelling(result.src, result.ret_at)
+    var has_alias: bool = ret != null
+    for k in 0..<n {
+        let at: u32 = try c->signature_param_start(sig, k)
+        if try c->engine_written_types_spelling(result.src, at) != null {
+            has_alias = true
+            break
+        }
+    }
+    if !has_alias {
+        return text
+    }
+    var parts = List<?String>.new()
+    for k in 0..<n {
+        let at: u32 = try c->signature_param_start(sig, k)
+        parts->push(try c->engine_written_types_spelling(result.src, at))
+    }
+    let info: TypeRow = c.input.types.row(i).clone()
+    let shape: ?FuncShape = info.func
+    if shape == null {
+        panic("a function type lost its shape")
+    }
+    if shape.ret {
+        parts->push(own ret)
+    }
+    let local_reader: SourceRef = c.input.source_ref
+    text.written = try c->engine_function_name(shape, info.args, parts, local_reader)
+    return text
+}
+
+// zig: written_types.zig:valueSpelling
+fn (c: mut Engine)->engine_value_spelling(v: checked::ExprId) ?EngineAliasSpelling!BodyError {
+    if !try c->engine_type_spellings_any() {
+        return null
+    }
+    let constant: ?checked::Id<EngineAliasSpelling> = c.constant_spelling(v)
+    if constant != null {
+        return c.alias_spelling_row(constant).clone()
+    }
+    let value: checked::Expr = c.out.expr(v)
+    let k: checked::ExprKind = value.kind
+    let slot: u32
+    match k {
+        checked::ExprKind.Local => slot = k.local
+        checked::ExprKind.Moved => slot = k.local
+        checked::ExprKind.Call => {
+            if k.call.through != null {
+                return null
+            }
+            let sig: EngineSignature = try c->engine_signature_at(k.call.func)
+            let result: EngineResultType = try c->signature_result(sig)
+            return try c->engine_alias_spelling(result.src, result.ret_at)
+        }
+        checked::ExprKind.Field => {
+            let i: ?u32 = c.out.expr(k.object).type.base().named_index()
+            if i == null {
+                return null
+            }
+            if c.input.types->demand(i) == null {
+                return BodyError.PrefixDamage
+            }
+            let arm: ?checked::ArmId = k.arm
+            let record: EngineRecordKey
+            if arm != null {
+                record = engine_types_variant_record(i, c.out.arm(arm).index)
+            } else {
+                record = engine_types_record(i)
+            }
+            let src: SourceRef = (try c->engine_table_type_at(i)).src
+            let at: u32 = c.engine_record_fields(record)[usize(k.index)].start
+            return try c->engine_alias_spelling(src, at)
+        }
+        checked::ExprKind.Taken => {
+            let root: checked::Type = c.rows.locals.rows[usize(k.local)].type
+            return try c->engine_part_spelling(root, k.path)
+        }
+        checked::ExprKind.TakenFrom => {
+            let root: checked::Type = c.out.expr(k.object).type
+            return try c->engine_part_spelling(root, k.path)
+        }
+        _ => return null
+    }
+    let local: EngineLocal = c.rows.locals.rows[usize(slot)]
+    let at: ?u32
+    if value.type == local.type {
+        at = local.start
+    } else {
+        at = null
+    }
+    let src: SourceRef = c.input.source_ref
+    return try c->engine_alias_spelling(src, at)
+}
+
+// zig: written_types.zig:valueType
+fn (c: mut Engine)->engine_value_type(v: checked::ExprId) EngineTypeText!BodyError {
+    let row: checked::Expr = c.out.expr(v)
+    let t: checked::Type = row.type
+    match row.kind {
+        checked::ExprKind.Func => {
+            let sig: EngineSignature = try c->engine_signature_at(row.kind.func)
+            return try c->engine_signature_type(t, sig)
+        }
+        _ => {}
+    }
+    var text = EngineTypeText{ resolved: try c->engine_tn(t), .. }
+    let spelling: ?EngineAliasSpelling = try c->engine_value_spelling(v)
+    if spelling != null {
+        text.written = own spelling.text
+    }
+    return text
+}
+
+// zig: written_types.zig:placeType
+pub fn (c: mut Engine)->engine_place_type(
+    local: u32,
+    steps: checked::Run<checked::PathStep>,
+    t: checked::Type,
+) EngineTypeText!BodyError {
+    let src: SourceRef = c.input.source_ref
+    if !try c->engine_type_spellings_any() {
+        return try c->engine_type_at_source(t, src, null)
+    }
+    if steps.count == 0 {
+        let l: EngineLocal = c.rows.locals.rows[usize(local)]
+        return try c->engine_local_type(t, l)
+    }
+    let n: usize = usize(steps.count) - 1
+    let last: checked::PathStep = c.out.step_run(steps)[n]
+    match last {
+        checked::PathStep.Field, checked::PathStep.VariantField => {
+            let prefix = List<checked::PathStep>.from(c.out.step_run(steps)[..<n])
+            let parent: checked::Type = try c->engine_unnarrowed(prefix, local, n)
+            let i: ?u32 = parent.base().named_index()
+            if i != null {
+                let info: TypeRow = try c->engine_table_type_at(i)
+                let field: Field
+                match last {
+                    checked::PathStep.Field => field = info.fields[usize(last.field)]
+                    checked::PathStep.VariantField => {
+                        field = (
+                            info.engine_variant_record(c.out.arm(last.arm).index)[usize(last.index)]
+                        )
+                    }
+                    _ => panic("expected a field step")
+                }
+                let site: SourceRef = info.src
+                let at: u32 = field.start
+                return try c->engine_type_at_source(t, site, at)
+            }
+        }
+        _ => {}
+    }
+    return try c->engine_type_at_source(t, src, null)
+}
+
+// zig: written_types.zig:partSpelling
+fn (c: mut Engine)->engine_part_spelling(
+    root: checked::Type,
+    path: checked::Run<checked::Part>,
+) ?EngineAliasSpelling!BodyError {
+    var parent: checked::Type = root
+    var site: ?EngineTypeSite = null
+    for k in 0..<usize(path.count) {
+        let p: checked::Part = c.out.part_run(path)[k]
+        let i: ?u32 = parent.base().named_index()
+        if i == null {
+            break
+        }
+        try c->engine_table_type_at(i)
+        let record: EngineRecordKey
+        if p.variant != null {
+            record = engine_types_variant_record(i, p.variant)
+        } else {
+            record = engine_types_record(i)
+        }
+        let f: Field = c.engine_record_fields(record)[usize(p.field)]
+        site = EngineTypeSite{ src: c.input.types.row(i).src, start: f.start }
+        parent = f.type
+    }
+    if site == null {
+        return null
+    }
+    return try c->engine_alias_spelling(site.src, site.start)
+}
+
+// zig: written_types.zig:moves
+fn (c: mut Engine)->engine_moves(t: checked::Type) bool!BodyError {
+    return try c->engine_types_moves(t)
+}
+
+// zig: written_types.zig:primitive
+pub fn (c: mut Engine)->engine_primitive(t: checked::Type) bool!BodyError {
+    return try c->engine_types_primitive(t)
+}
+
+// zig: written_types.zig:viewType
+fn (c: mut Engine)->engine_view_type(t: checked::Type) bool!BodyError {
+    return try c->engine_view_type_in(t)
+}
+
+// zig: written_types.zig:isParam
+pub fn (c: mut Engine)->engine_is_param(t: checked::Type) bool!BodyError {
+    let i: ?u32 = t.named_index()
+    return i != null && (try c->engine_table_type_at(i)).param
+}
+
+// zig: written_types.zig:typeScope
+fn (c: mut Engine)->engine_type_scope() List<Scoped>!BodyError {
+    // A function indexes all its parameters, including the receiver's. Read
+    // the declaration itself for their order. A default clears that index
+    // and carries the declaring type's parameter run instead.
+    if c.input.type_parameters.len() != 0 {
+        let sig: SignatureRow = try c->signature_declaration(EngineSignature.Current)
+        return sig.scope.clone()
+    }
+    var scope = List<Scoped>.new()
+    for t in c.out.type_run(c.ctx.field_scope) {
+        let i: ?u32 = t.named_index()
+        if i == null {
+            panic("a type parameter has no row")
+        }
+        scope->push(Scoped{ name: c.input.types.row(i).name.clone(), type: t })
+    }
+    return scope
+}
+
+// zig: written_types.zig:typeNamed
+pub fn (c: mut Engine)->engine_type_named(e: ast::ExprRef) ?checked::Type!BodyError {
+    let kind: ast::ExprKind = c.file.arena.expr(e).kind
+    let name: ast::Name
+    match kind {
+        ast::ExprKind.Name => {
+            name = ast::Name{ start: c.file.arena.expr(e).start, spelling: kind.text }
+        }
+        _ => return null
+    }
+    let written: String = name.text(c.src).clone()
+    if c.engine_find_local(written) != null || !try c->engine_written_types_names_type(written) {
+        return null
+    }
+    return try c->engine_resolve_type(name)
+}
+
+// zig: written_types.zig:useType
+fn (c: mut Engine)->engine_use_type(
+    i: u32,
+    start: u32,
+    diagnostics: EngineNameDiagnostics,
+) checked::Type!BodyError {
+    c.rows.types->push(i)
+    if (try c->engine_table_type_at(i)).in_test_file && !c.input.scope.is_test_file {
+        if diagnostics != EngineNameDiagnostics.Speculative {
+            try c->engine_test_only_type(start, i)
+        }
+        return checked::ERR
+    }
+    let t: checked::Type = checked::Type.of_named(i)
+    if !try c->engine_sees_type(t) {
+        if diagnostics != EngineNameDiagnostics.Speculative {
+            try c->engine_private_type(start, i)
+        }
+        return checked::ERR
+    }
+    return t
+}
+
+// zig: written_types.zig:Length
+struct EngineLength {
+    value: ?checked::Int128 = null,
+    type: checked::Type,
+    declaration: ?u32 = null,
+}
+
+// zig: written_types.zig:NamedDecl
+struct EngineNamedDecl {
+    index: u32,
+    alias: bool,
+}
+
+// anytype
+struct EngineOwnNameArg0Key {
+    index: u32,
+}
+
+// zig: written_types.zig:Written
+fn EngineWkey.init(start: u32, len: usize, at: TypeAt, options: EngineResolveOptions) EngineWkey {
+    return EngineWkey{
+        start: start,
+        len: len,
+        at: at,
+        diagnostics: options.name_diagnostics,
+        hole: options.hole,
+        given: options.hole != null,
+        ..
+    }
+}
+
+struct EngineWkey {
+    start: u32,
+    len: usize,
+    at: TypeAt = TypeAt.Local,
+    diagnostics: EngineNameDiagnostics = EngineNameDiagnostics.All,
+    hole: ?u64 = null,
+    given: bool = false,
+    names_c: bool = false,
+    pointee: bool = false,
+    alias: ?u32 = null,
+    references: List<EngineAliasReference> = List<EngineAliasReference>.new(),
+    failure: ?BodyError = null,
+    answer: checked::Type = checked::ERR,
+}
+
+struct EngineOwnCheck {
+    src: SourceRef,
+    at: u32,
+    t: checked::Type,
+    text: String,
+    start: usize,
+}
+
+// zig: types.zig:Types.checkOwnPlain
+fn (c: mut Engine)->engine_check_own_plain(checks: []EngineOwnCheck) !BodyError {
+    for x in checks {
+        c->argument_source(x.src)
+        try c->engine_own_plain(x.at, x.t, x.text, x.start)
+    }
+}
+
+struct EngineDeferredArgs {
+    ownership: List<EngineOwnCheck> = List<EngineOwnCheck>.new(),
+    standard: List<EngineStdCheck> = List<EngineStdCheck>.new(),
+    pointers: List<EnginePointerCheck> = List<EnginePointerCheck>.new(),
+}
+
+struct EngineStdCheck {
+    src: SourceRef,
+    at: u32,
+    decl: String,
+    param: String,
+    text: String,
+    arg: checked::Type,
+    tag: u8,
+    failed: bool = false,
+}
+
+struct EnginePointerCheck {
+    src: SourceRef,
+    at: u32,
+    decl: u32,
+    param: checked::Type,
+    arg: checked::Type,
+}
+
+// zig: types.zig:Types.checkStdLater
+fn (c: mut Engine)->engine_check_std_later(checks: mut List<EngineStdCheck>, tag: u8) !BodyError {
+    for k in 0..<checks.len() {
+        let x: EngineStdCheck = checks[k]
+        if x.tag != tag {
+            continue
+        }
+        c->argument_source(x.src)
+        let unmet: ?EngineStdUnmet = try c->engine_std_unmet_fix(x.arg, tag)
+        if unmet == null {
+            continue
+        }
+        var already = false
+        for y in checks {
+            if y.failed && y.src == x.src && y.at == x.at {
+                already = true
+                break
+            }
+        }
+        if !already {
+            report(
+                mut c.diags,
+                c.src,
+                x.at,
+                "unmet-constraint",
+                "`${x.decl}` takes ${diag::an(x.param)} that ${engine_std_meeting(tag)}, and `${x.text}` doesn't${unmet.why}",
+                own unmet.fix,
+            )
+        }
+        checks[k].failed = true
+    }
+}
+
+// zig: types.zig:Types.checkPointerArgs
+fn (c: mut Engine)->engine_check_pointer_args(checks: []EnginePointerCheck) !BodyError {
+    for x in checks {
+        c->argument_source(x.src)
+        try c->engine_types_pointer_arg(x.at, x.decl, x.param, x.arg)
+    }
+}
+
+fn (c: mut Engine)->engine_near_std_type_fix(name: String) ?String!BodyError {
+    var near = Nearest{ name: name[5..].clone(), .. }
+    let end: u32 = c.input.types.len()
+    try c->engine_near_std_types(mut near, end)
+    return near.fix()
+}
+
+struct EngineTypeNameEntry {
+    key: String,
+    value: u32,
+}
+
+fn (p: Prefix).engine_type_name_bucket(b: usize) List<EngineTypeNameEntry>!RowError {
+    if p.live.len() != 0 {
+        var out = List<EngineTypeNameEntry>.new()
+        for e in p.live[0].type_names.entries() {
+            out->push(EngineTypeNameEntry{ key: e.key.clone(), value: e.value })
+        }
+        return out
+    }
+    let bucket: []u8 = try p.row(std_assets::PrefixSection.TypeByName, b, NAME_BUCKET)
+    var cursor = In{ form: RefForm.Image, .. }
+    var entries = List<EngineTypeNameEntry>.new()
+    for _ in 0..<try cursor->count(bucket) {
+        let key: []u8 = try cursor->bytes(bucket)
+        let value: u32 = try cursor->word(bucket)
+        if value >= p.type_count() {
+            return RowError.Malformed
+        }
+        entries->push(EngineTypeNameEntry{ key: String.over(key).clone(), value: value })
+    }
+    if cursor.at != bucket.len() {
+        return RowError.Malformed
+    }
+    return entries
+}
+
+fn (c: mut Engine)->engine_near_module_types(near: mut Nearest, m: u32) !BodyError {
+    // The package's map contains only user names when std is installed.
+    if m >= c.input.modules.user || c.input.types.installed() == null {
+        var names = List<EngineTypeNameEntry>.new()
+        for entry in c.input.type_names.package.entries() {
+            names->push(EngineTypeNameEntry{ key: entry.key.clone(), value: entry.value })
+        }
+        for entry in names {
+            try c->engine_near_module_type(mut near, m, entry.key, entry.value)
+        }
+    }
+    let installed: ?Prefix = c.input.types.installed()
+    if installed == null {
+        return
+    }
+    let count: usize!RowError = installed.count(std_assets::PrefixSection.TypeByName)
+    if count.error != null {
+        return BodyError.PrefixDamage
+    }
+    for b in 0..<count {
+        let p: ?Prefix = c.input.types.installed()
+        if p == null {
+            panic("expected installed type index")
+        }
+        let entries: List<EngineTypeNameEntry>!RowError = p.engine_type_name_bucket(b)
+        if entries.error != null {
+            return BodyError.PrefixDamage
+        }
+        for entry in entries {
+            try c->engine_near_module_type(mut near, m, entry.key, entry.value)
+        }
+    }
+}
+
+fn (c: mut Engine)->engine_near_module_type(
+    near: mut Nearest,
+    m: u32,
+    key: String,
+    t: u32,
+) !BodyError {
+    let prefix: String = c.input.modules.prefixes[usize(m)]
+    if prefix.len() > 0 {
+        let start: usize = prefix.len() + 2
+        if (
+            !key.starts_with(prefix)
+            || key.len() <= start
+            || key[prefix.len()..<start] != "::"
+            || key[start..].contains("::")
+        ) {
+            return
+        }
+    } else if key.contains("::") {
+        return
+    }
+    try c->engine_info_at(t)
+    if !try c->engine_sees_type(checked::Type.of_named(t)) {
+        return
+    }
+    let last: String = engine_path_last(key)
+    near->add(last, "${c.input.modules.engine_module_last(m)}::${last}")
+}
+
+fn (c: mut Engine)->engine_near_std_types(near: mut Nearest, end: u32) !BodyError {
+    for t in checked::INTEGERS {
+        let name: String = SPELLINGS[usize(t.word())]
+        near->add(name, name)
+    }
+    for t in checked::FLOATS {
+        let name: String = SPELLINGS[usize(t.word())]
+        near->add(name, name)
+    }
+    near->add("bool", "bool")
+    near->add("String", "String")
+    let limit: u32 = try c->engine_all_infos(end)
+    for i in 0..<limit {
+        let t: TypeRow = c.input.types.row(i)
+        if (
+            !c.engine_source_in_std(t.src)
+            || !t.public
+            || !t.engine_is_decl(i)
+            || c.engine_source_module(t.src) != "std"
+            || t.name == SLICE_DECL
+        ) {
+            continue
+        }
+        let short: String = engine_path_last(t.name).clone()
+        if engine_is_builtin_name(short) {
+            near->add(short, short)
+        } else {
+            near->add(short, c.input.types.row(i).name)
+        }
+    }
+}
+
+fn (input: BodyInput).alias_type_row(src: diag::Source, name: String) ?u32!BodyError {
+    let found: ?u32!RowError = input.type_names.type_index(
+        input.types.installed(),
+        input.modules,
+        src,
+        input.scope,
+        name,
+    )
+    if found.error != null {
+        return BodyError.PrefixDamage
+    }
+    return found
+}

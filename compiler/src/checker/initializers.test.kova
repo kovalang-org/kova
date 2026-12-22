@@ -1,0 +1,73 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+struct WrongConstant {
+    text: String,
+    cause: String,
+}
+
+// The names of the errors in the constants of `text`, checked in order.
+fn constant_errors(text: String, io: std::Io) List<String>!BodyError {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("values.kova", text.clone())
+    let file: ast::File!parser::Error = parser::parse(mut c.src, mut c.diags, io)
+    if file.error != null {
+        panic("the constants don't parse")
+    }
+    c.file = own file
+    c.input.consts.values = Constants.of(c.file, c.src, mut c.input)
+    try c->prepare_constant_rows()
+    // No package here says which file declares them.
+    for i in 0..<c.input.consts.rows.len() {
+        c.input.consts.rows[i].access.public = true
+    }
+    for i in 0..<c.input.consts.values.rows.len() {
+        if c.input.consts.values.rows[i].state == ConstState.Unchecked {
+            try c->check_constant(i)
+        }
+    }
+    var names = List<String>.new()
+    for d in c.diags.items {
+        names->push(d.name.clone())
+    }
+    return names
+}
+
+test "a constant's value is refused by the walk's own reports" (io: std::Io) {
+    let wrong: [_]WrongConstant = [
+        WrongConstant{ text: "const A: u32 = \"a\"\n", cause: "type-mismatch" },
+        WrongConstant{ text: "const A: u32 = true\n", cause: "type-mismatch" },
+        WrongConstant{ text: "const A: bool = 1\n", cause: "type-mismatch" },
+        WrongConstant{ text: "const A: u32 = NONE\n", cause: "constant-value" },
+        WrongConstant{ text: "const A: u8 = 300\n", cause: "literal-range" },
+    ]
+    for w in wrong {
+        let errors: List<String> = try constant_errors(w.text, io)
+        testing::expect(errors.len() == 1)
+        testing::expect(errors[0] == w.cause)
+    }
+}
+
+test "a constant's value that fits is accepted" (io: std::Io) {
+    let valid: [_]String = [
+        "const A: u32 = 1\n",
+        "const A: u8 = 255\n",
+        "const A: bool = !false\n",
+        "const A: f64 = 1.5 * 2\n",
+        "const A: u32 = B + 1\nconst B: u32 = 2\n",
+    ]
+    for text in valid {
+        let errors: List<String> = try constant_errors(text, io)
+        testing::expect(errors.len() == 0)
+    }
+}
+
+test "a constant that reads a failed one adds no error" (io: std::Io) {
+    let text = "const A: u32 = B + 1\nconst B: u32 = \"a\"\nconst C: u32 = A\n"
+    let errors: List<String> = try constant_errors(text, io)
+    testing::expect(errors.len() == 1)
+    testing::expect(errors[0] == "type-mismatch")
+}

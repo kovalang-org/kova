@@ -35,6 +35,11 @@ struct RunItems {
 }
 
 fn (types: TypeStore).run_items(t: checked::Type) ?RunItems {
+    return types.run_items_in(t, [])
+}
+
+// In a source build of std the List declaration belongs to a file.
+fn (types: TypeStore).run_items_in(t: checked::Type, units: []Unit) ?RunItems {
     let i: ?u32 = t.named_index()
     if i == null {
         return null
@@ -45,7 +50,7 @@ fn (types: TypeStore).run_items(t: checked::Type) ?RunItems {
         return null
     }
     let decl: TypeRow = types.row(g)
-    if !types.is_slice(t) && !(decl.name == "List" && decl.src.in_std()) {
+    if !types.is_slice(t) && !(decl.name == "List" && decl.src.in_std_units(units)) {
         return null
     }
     var items: ?u32 = null
@@ -74,4 +79,457 @@ fn (types: TypeStore).array_item(t: checked::Type) ?checked::Type {
         return null
     }
     return row.args[0]
+}
+
+fn unused_item(
+    warnings: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    name: String,
+    role_: EngineItemRole,
+    list: String,
+    other: String,
+) {
+    let fix: String
+    let role: String
+    if role_ == EngineItemRole.Index {
+        role = "index"
+        fix = "remove it: `for ${other} in ${list} {`"
+    } else {
+        role = "item"
+        if other == "" || other == "_" {
+            fix = "name it `_`: `for _ in ${list} {`"
+        } else if role_ == EngineItemRole.Item {
+            fix = "count the indices with a range: `for ${other} in 0..<${list}.len() {`"
+        } else {
+            fix = "name it `_`: `for ${other}, _ in ${list} {`"
+        }
+    }
+    warnings->add(src, at, "unused-item", "the ${role} `${name}` is never read", own fix)
+    warnings.items[warnings.items.len() - 1].warning = true
+}
+
+fn unused_counter(
+    warnings: mut diag::DiagnosticList,
+    src: diag::Source,
+    a: ast::Arena,
+    at: u32,
+    name: String,
+    counter: Counter,
+) {
+    let fix = "name it `_`: `for _ in ${counter.range_text(src, a)} {`"
+    warnings->add(src, at, "unused-counter", "the counter `${name}` is never read", own fix)
+    warnings.items[warnings.items.len() - 1].warning = true
+}
+
+// zig: checked.zig:Iterate.Uses.merge
+fn engine_merge_uses(a: checked::Uses, b: checked::Uses) checked::Uses {
+    return checked::Uses{
+        read: a.read || b.read,
+        write: a.write || b.write,
+        borrow: a.borrow || b.borrow,
+        move: a.move || b.move,
+    }
+}
+
+fn blocked_yield(
+    list: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    word: String,
+    line: u32,
+) {
+    list->add(
+        src,
+        at,
+        "yield-place",
+        "`yield` runs the loop's body before the next line, and here it would run it inside the `${word}` block on line ${line}, which holds what it holds until its `}`",
+        "copy out what the item needs into a `let` before the block's `}`, and `yield` after the block",
+    )
+}
+
+fn loop_order_message(name: String) String {
+    return "`${name}` names the item here, and reads as the index: in a loop the index comes first, and its item second"
+}
+
+fn two_indices_fix(first_text: String, fresh: String, text: String) String {
+    return "give the item a name that doesn't read as an index, as in `for ${first_text}, ${fresh} in ${text}`: `${first_text}` reads as one too"
+}
+
+fn count_alone_edit(start: u32, end: u32, name: String, text: String, counted: bool) EngineEdit {
+    let fix: String
+    let note: String
+    if counted {
+        fix = "for ${name}, _ in ${text}"
+        note = ", for the count alone"
+    } else {
+        fix = "for ${name} in 0..<${text}.len()"
+        note = ", for the indices alone"
+    }
+    return EngineEdit{ start: start, end: end, text: own fix, note: own note, .. }
+}
+
+// zig: loops.zig:goRangeMessage
+fn engine_go_range_message(x: ast::Each, reason: String) String {
+    let at: ?u32 = x.go_range
+    if at == null {
+        panic("expected Go range")
+    }
+    let written: String
+    if x.item.start == at {
+        written = "`range`"
+    } else {
+        written = "`:= range`"
+    }
+    return "there is no ${written} in a `for`: ${reason}"
+}
+
+fn not_iterable_message(text: String, ty: String) String {
+    return "`${text}` is ${diag::an(ty)}, and a `for` loops over the items of an array, a `List` or a slice, counts over a range, or names an iterator after `in`"
+}
+
+fn set_loop_edit(
+    src: diag::Source,
+    start: u32,
+    at: u32,
+    end: u32,
+    x: ast::Each,
+    item: String,
+    text: String,
+) EngineEdit {
+    let note: String
+    if x.position != null {
+        note = ", whose first name counts the passes"
+    } else {
+        note = ""
+    }
+    let lead = "loop over its items, read in place: write "
+    if x.go_range != null {
+        let prefix: String
+        if x.position != null {
+            prefix = "${x.position.text(src)}, "
+        } else {
+            prefix = ""
+        }
+        let edit = EngineEdit{
+            start: start,
+            end: end,
+            text: "for ${prefix}${item} in ${text}.items()",
+            lead: own lead,
+            note: own note,
+            ..
+        }
+        return edit
+    }
+    let edit = EngineEdit{
+        start: at,
+        end: end,
+        text: "${text}.items()",
+        lead: own lead,
+        note: own note,
+        ..
+    }
+    return edit
+}
+
+fn receiver_loop_edit(
+    start: u32,
+    end: u32,
+    item: String,
+    text: String,
+    capability: String,
+) EngineEdit {
+    let head: String
+    if item == "_" {
+        head = "for ${text}.receive(${capability}) != null"
+    } else {
+        head = "for let ${item} = ${text}.receive(${capability})"
+    }
+    let edit = EngineEdit{
+        start: start,
+        end: end,
+        text: own head,
+        lead: "receive until null: write ",
+        ..
+    }
+    return edit
+}
+
+fn lanes_loop_fix(t: checked::Type, text: String) String {
+    if t.is_vector() {
+        let lane: String = checked::BUILTIN_NAMES[usize(t.lane().word())]
+        return "work on all the lanes at once, as `${text}.sum()`; or store them in an array, `${text}.store(mut lanes)` with `var lanes: [${t.lane_count()}]${lane} = …`, and loop over that"
+    }
+    return "read it with `${text}.any()`, `${text}.all()`, `${text}.count()` or `${text}.first()`"
+}
+
+fn map_loop_words(text: String) String {
+    return "loop over its entries, `for e in ${text}.entries() {`, each `e.key` and `e.value`, read in place"
+}
+
+fn ambiguous_key_fix(words: String, item: String) String {
+    return "${words}; `${item}` reads as the key, and a loop's first name was its key: `e.key` for the one meant as the key, `e.value` for the other"
+}
+
+fn changed_entry_fix(text: String) String {
+    return "entries are read-only: for a local change, walk `for e in ${text}.entries() {` and copy `e.key` or `e.value` into a `var` (use `.clone()` if needed); to update values in a writable map, use `for v in mut ${text}->values() {`, assigning the whole value with `v.* = …`; to replace a key, remove the old key and insert the new one after the loop"
+}
+
+// An anonymous function in the body names a part of the entry again.
+fn shadowed_entry_fix(text: String, key: ?String, value: ?String) String {
+    let key_part: String
+    if key != null {
+        key_part = "`e.key` for `${key}`"
+    } else {
+        key_part = ""
+    }
+    let value_part: String
+    if value != null {
+        value_part = "`e.value` for `${value}`"
+    } else {
+        value_part = ""
+    }
+    let both: String
+    if key != null && value != null {
+        both = " and "
+    } else {
+        both = ""
+    }
+    return "${map_loop_words(text)}; then ${key_part}${both}${value_part} in the body, but not in the anonymous function that names it again"
+}
+
+fn single_entry_fix(text: String, item: String) String {
+    return "loop over its entries, `for e in ${text}.entries() {`, each `e.key` and `e.value`, read in place; then `e.key` for `${item}` where it means the key, `e.value` where it means the value"
+}
+
+fn entries_loop_edit(
+    a: ast::Arena,
+    start: u32,
+    end: u32,
+    text: String,
+    e: String,
+    uses: EngineEntryUses,
+) EngineEdit {
+    let key: ?String = uses.key
+    let value: ?String = uses.value
+    let both: String
+    if key != null && value != null {
+        both = " and "
+    } else {
+        both = ""
+    }
+    let fixed: String = "for ${e} in ${text}.entries()"
+    var pieces = List<diag::Piece>.new()
+    for u in uses.found {
+        let written: ast::Expr = a.expr(u)
+        let name: String = source_of(uses.src, a, u)
+        let part: String
+        if key != null && name == key {
+            part = "key"
+        } else {
+            part = "value"
+        }
+        pieces->push(
+            diag::Piece{ start: written.start, end: written.end, text: "${e}.${part}", .. },
+        )
+    }
+    let note: String
+    if uses.found.len() == 0 {
+        note = ""
+    } else {
+        let k: String
+        if key != null {
+            k = "`${e}.key` for `${key}`"
+        } else {
+            k = ""
+        }
+        let v: String
+        if value != null {
+            v = "`${e}.value` for `${value}`"
+        } else {
+            v = ""
+        }
+        note = ", then ${k}${both}${v} in the body"
+    }
+    return EngineEdit{
+        start: start,
+        end: end,
+        text: own fixed,
+        lead: "loop over its entries, each `e.key` and `e.value`, read in place: write ",
+        note: own note,
+        also: own pieces,
+        ..
+    }
+}
+
+struct EngineEntryUses implements ast::Visitor {
+    // The file's text, which the names spell.
+    src: diag::Source,
+    key: ?String,
+    value: ?String,
+    single: bool,
+    found: List<ast::ExprRef>,
+    // Forward can rule out a change to the collection when the pass
+    // never names it. The reference already has its complete write log.
+    receiver: ?String = null,
+    changed: bool = false,
+    reads_entry: bool = false,
+    anon: bool = false,
+}
+
+// zig: loops.zig:EntryUses.binds
+fn (u: EngineEntryUses).binds(name: String) bool {
+    let key: ?String = u.key
+    let value: ?String = u.value
+    return (key != null && key == name) || (value != null && value == name)
+}
+
+// zig: loops.zig:EntryUses.changes
+fn (u: mut EngineEntryUses)->changes(place: ast::ExprRef, arena: ast::Arena) {
+    let root: ast::ExprRef = engine_part_root(place.whole_write(arena) ?? place, arena)
+    let kind: ast::ExprKind = arena.expr(root).kind
+    match kind {
+        ast::ExprKind.Name => {
+            if u.binds(u.src.spelling(kind.text)) {
+                u.changed = true
+            }
+        }
+        _ => {}
+    }
+}
+
+// zig: loops.zig:EntryUses.expr
+fn (u: mut EngineEntryUses)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    if u.changed {
+        return ast::Walked.Next
+    }
+    let kind: ast::ExprKind = arena.expr(e).kind
+    match kind {
+        ast::ExprKind.Name => {
+            if u.receiver != null && u.receiver == u.src.spelling(kind.text) {
+                u.changed = true
+            }
+            if !u.single && u.binds(u.src.spelling(kind.text)) {
+                u.found->push(e)
+            }
+        }
+        ast::ExprKind.Field => {
+            if u.single {
+                let object: ast::ExprKind = (
+                    arena.expr(parser::strip_parens(kind.object, arena)).kind
+                )
+                match object {
+                    ast::ExprKind.Name => {
+                        let field: String = u.src.spelling(kind.name.spelling)
+                        if (
+                            u.binds(u.src.spelling(object.text))
+                            && (field == "key" || field == "value")
+                        ) {
+                            u.reads_entry = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ast::ExprKind.BorrowMut => u->changes(kind.value, arena)
+        ast::ExprKind.MethodCall => {
+            if kind.arrow {
+                u->changes(kind.object, arena)
+            }
+        }
+        ast::ExprKind.Anon => {
+            for p in arena.anon_params.get(kind.value.params) {
+                if u.binds(u.src.spelling(p.name.spelling)) {
+                    u.anon = true
+                    return ast::Walked.Next
+                }
+            }
+        }
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+// zig: loops.zig:EntryUses.assign
+fn (u: mut EngineEntryUses)->assign(a: ast::Assign, arena: ast::Arena) ast::Walked {
+    u->changes(a.target, arena)
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineEntryUses)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineEntryUses)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (b: FixModule).string_loop_fix(text: String) String {
+    return "loop over its bytes, `for b in ${text}.bytes() {`, or its pieces, as `for line in ${text}.lines() {`, `.split(sep)` or `.words()`; for code points write `for cp in ${b.name}::code_points(${text}) {`${b.engine_hint()}"
+}
+
+fn (b: FixModule).offset_loop_fix(
+    text: String,
+    position: String,
+    item: ?String,
+    next: String,
+    u: String,
+) String {
+    let read: String
+    if item != null {
+        read = ", and `${u}.code_point` for `${item}`"
+    } else {
+        read = ""
+    }
+    return "for the byte offset each code point starts at, `${position}`, write `var ${next}: usize = 0` and `for let ${u} = ${b.name}::get(${text}, ${next}) {`, whose body starts `let ${position} = ${next}` and `${next} += ${u}.encoded_length`${read}${b.engine_hint()}"
+}
+
+fn go_string_message(text: String) String {
+    return "a loop over `${text}`, a `String`, says whether it walks its bytes or its code points, and Go's walks its code points"
+}
+
+fn single_entry_edit(start: u32, end: u32, item: String, text: String) EngineEdit {
+    let fixed: String = "for ${item} in ${text}.entries()"
+    return EngineEdit{
+        start: start,
+        end: end,
+        text: own fixed,
+        lead: "loop over its entries, read in place: write ",
+        ..
+    }
+}
+
+fn offer_walk(walks: mut String, count: usize, callee: Callee, item: String, text: String) bool {
+    if count == 3 {
+        walks->append(", or another of its iterators")
+        return false
+    }
+    if count != 0 {
+        walks->append(", or ")
+    }
+    let args: String
+    if callee.types.params.len() > 1 {
+        args = "…"
+    } else {
+        args = ""
+    }
+    walks->append("`for ${item} in ${text}.${callee.short}(${args}) {`")
+    return true
+}
+
+fn step_in_place(short: String, item: String, text: String) String {
+    return "step it with `${short}` in a `for let`: `for let ${item} = ${text}->${short}() {`"
+}
+
+fn step_copy(short: String, item: String, text: String, binding: String) String {
+    return "step it with `${short}` in a `for let`: `var ${binding} = ${text}`, then `for let ${item} = at->${short}() {`"
+}
+
+fn step_position(short: String, item: String, text: String, start: String, binding: String) String {
+    return "walk it with a position, stepped by `${short}` in a `for let`: `var ${binding} = ${start}`, then `for let ${item} = ${text}.${short}(mut at) {`"
+}
+
+fn step_plain(type_name: String, item: String, text: String) String {
+    return "walk it with a position of plain data, as an index or a handle, and a function of `${type_name}` that steps it, as `fn (t: ${type_name}).next(at: mut Pos) ?V in t`, null at the end; then `var at = …` and `for let ${item} = ${text}.next(mut at) {`"
 }

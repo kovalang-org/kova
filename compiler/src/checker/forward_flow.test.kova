@@ -1,0 +1,1663 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "checked local ordinals survive discard parameters and lexical slot reuse" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "fn f(_: bool, x: mut u8, y: own String) {}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    testing::expect(c.diags.items.len() == 0)
+    c.input.params = List<checked::Type>.from([checked::BOOL, checked::TYPE_U8, checked::STRING])
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let d: ast::Decl = c.file.decls[0]
+    match d {
+        ast::Decl.Func => s->parameters_for(mut c.input, c.src, d.value)
+        _ => panic("expected a function")
+    }
+    testing::expect(s.reason == 0 && s.next_local == 3)
+    testing::expect(s.locals[s.slot("x") - 1].index == 1)
+    testing::expect(s.locals[s.slot("y") - 1].index == 2)
+    let x: checked::Local = s.out.local_row(checked::LocalId.of(1))
+    let y: checked::Local = s.out.local_row(checked::LocalId.of(2))
+    testing::expect(x.mutable && x.by_ref && !x.read_only && !x.own_)
+    testing::expect(y.mutable && !y.by_ref && y.own_)
+    let base: usize = s.locals.len()
+    for i in 3..<5 {
+        s->bind(c.input, "tmp", 0, checked::BOOL, true, false, true, 0)
+        s->add_local(checked::Local{ name: checked::EMPTY_TEXT, type: checked::BOOL, .. })
+        testing::expect(s.locals[base].index == u32(i))
+        s->read_path(u32(base + 1) * 2, false, true)
+        testing::expect(s->hide_locals(base, false) == 0)
+        s.locals->keep_first(base)
+    }
+    testing::expect(s.reason == 0)
+}
+
+test "a move marks the emitted read and a second read cannot commit" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "x", 0, checked::STRING, true, false, true, 0)
+    s.path = 2
+    s->emit(checked::STRING, checked::ExprKind.Local{ local: 0 })
+    s->take(c.input, checked::STRING, true)
+    testing::expect(s.reason == 0)
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        panic("missing move")
+    }
+    let row: checked::Expr = s.out.expr(id)
+    match row.kind {
+        checked::ExprKind.Moved => testing::expect(row.kind.local == 0 && row.intent.take)
+        _ => panic("expected a move")
+    }
+    s->read_path(2, false, true)
+    testing::expect(s.reason == 51)
+}
+
+test "a field assignment records the path from its root and only the right-hand value" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "x", 0, checked::BOOL, true, true, true, 0)
+    let root: checked::ExprId = s->put_expr(
+        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let object: checked::ExprId = s->put_expr(
+        checked::Expr{
+            type: checked::BOOL,
+            kind: checked::ExprKind.Field{ object: root, index: 2, arm: null },
+            ..
+        },
+    )
+    let place: checked::ExprId = s->put_expr(
+        checked::Expr{
+            type: checked::BOOL,
+            kind: checked::ExprKind.Field{ object: object, index: 1, arm: null },
+            ..
+        },
+    )
+    let outer: checked::ExprKind = s.out.expr(object).kind
+    s->projection_step(outer)
+    let inner: checked::ExprKind = s.out.expr(place).kind
+    s->projection_step(inner)
+    let path: checked::Run<checked::PathStep> = s.out->add_steps(s.steps)
+    s->emit(checked::BOOL, checked::ExprKind.Bool{ value: true })
+    let a = ast::Assign{
+        target: ast::ExprRef{ index: 0 },
+        op: null,
+        op_start: 0,
+        value: ast::ExprRef{ index: 1 },
+        ..
+    }
+    let first: u32 = s->project(2, 5)
+    let target: u32 = s->project(first, 6)
+    s->assignment_row(
+        c.src,
+        a,
+        checked::BOOL,
+        target,
+        path,
+        null,
+        checked::Run<checked::Type>{ .. },
+    )
+    testing::expect(s.pending == 0 && s.rows.len() == 1)
+    let stmt: checked::Stmt = s.rows[0]
+    match stmt {
+        checked::Stmt.Assign => {
+            testing::expect(stmt.assign.local == 0 && stmt.assign.value == s.value)
+            let steps: []checked::PathStep = s.out.step_run(stmt.assign.path)
+            testing::expect(steps.len() == 2)
+            for i, step in steps {
+                match step {
+                    checked::PathStep.Field => testing::expect(step.field == 2 - u32(i))
+                    _ => panic("expected a field")
+                }
+            }
+        }
+        _ => panic("expected an assignment")
+    }
+}
+
+test "pending receivers allow reads but streaming and iteration writes do not" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "x", 0, checked::STRING, true, true, true, 0)
+    s->reserve(2, true, 1)
+    s->read_path(2, false, true)
+    testing::expect(s.reason == 0)
+    s.loans[0].streaming = true
+    s->read_path(2, false, true)
+    testing::expect(s.reason == 100)
+    s.reason = 0
+    s.loans->clear()
+    s->reserve(2, true, 0)
+    s->read_path(2, false, true)
+    testing::expect(s.reason == 100)
+}
+
+test "a nested write invalidates stored views only once its arguments complete" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "x", 0, checked::STRING, true, true, true, 0)
+    s->bind(c.input, "slice", 0, checked::STRING, true, false, true, 2)
+    s->reserve(2, true, 1)
+    s.loans[0].stable = true
+    s->reserve(2, true, 2)
+    s->read_path(4, false, true)
+    testing::expect(s.reason == 0)
+    s->release_loans(1)
+    s->read_path(4, false, true)
+    testing::expect(s.reason == 51)
+}
+
+test "branch stores in sibling arms share a candidate but a later store rules it out" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "x", 0, checked::BOOL, true, true, true, 0)
+    s.drops.scopes->push(ForwardScope{ base: 0, temps: 0, statement: 3, .. })
+    s.drops.scopes->push(ForwardScope{ base: 1, temps: 0, statement: 10, .. })
+    var local: ForwardLocal = s.locals[0]
+    local.branch = 1
+    local.branch = s.branch_store(1, local, true)
+    testing::expect(local.branch > 1)
+    local.changed = true
+    s.drops.scopes[1].statement = 11
+    testing::expect(s.branch_store(1, local, true) == local.branch)
+    s.drops.scopes[0].statement = 4
+    testing::expect(s.branch_store(1, local, true) == 0)
+}
+
+test "taking a field publishes one path in the current body and keeps its sibling live" {
+    var c: Engine = trial_engine()
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Pair",
+            src: SourceRef.Std{ index: 0 },
+            fields: List<Field>.from([
+                Field{ name: "left", start: 0, type: checked::STRING, .. },
+                Field{ name: "right", start: 0, type: checked::STRING, .. },
+            ]),
+            ..
+        },
+    )
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->index(c.input.types)
+    let row = checked::Local{ name: checked::EMPTY_TEXT, type: t, .. }
+    s.out->add_local(row)
+    s->bind(c.input, "p", 0, t, true, true, true, 0)
+    s->add_local(row)
+    let l: u32 = s.names->identify("left").index
+    let r: u32 = s.names->identify("right").index
+    let left: u32 = s->project(2, l)
+    let right: u32 = s->project(2, r)
+    let root: checked::ExprId = s->put_expr(
+        checked::Expr{ type: t, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    for _ in 0..<2 {
+        s.path = right
+        s->emit(checked::STRING, checked::ExprKind.Field{ object: root, index: 1, arm: null })
+        s->take(c.input, checked::STRING, true)
+        s->read_path(left, false, true)
+        testing::expect(s.reason == 0 && s.pending == 0)
+        let id: ?checked::ExprId = s.value
+        if id == null {
+            panic("missing move")
+        }
+        let moved: checked::Expr = s.out.expr(id)
+        match moved.kind {
+            checked::ExprKind.Taken => {
+                testing::expect(moved.intent.take && moved.kind.local == 0)
+                testing::expect(s.out.part_run(moved.kind.path)[0].field == 1)
+            }
+            _ => panic("expected a field move")
+        }
+        s->assigned(c, right, checked::STRING, 0)
+        s->read_path(right, false, true)
+    }
+    testing::expect(s.reason == 0)
+    testing::expect(s.out.local_row(checked::LocalId.of(0)).parts.count == 0)
+    testing::expect(s.out.local_row(checked::LocalId.of(1)).parts.count == 1)
+}
+
+test "single-assignment reports preserve the first write or the missing path" (io: std::Io) {
+    for i, text in [
+        "fn main(n: u8) u8 {\n    let size: u8\n    size = 12\n    return size + n\n}",
+        "fn main(n: u8) u8 {\n    let size: u8\n    for i in 0..<n {\n        if i > 5 {\n            size = 1\n        } else {\n            size = 2\n        }\n    }\n    return n\n}",
+        "fn main(n: u8) u8 {\n    let size: u8\n    if n == 0 {\n        size = 1\n        size = 2\n    } else {\n        size = 3\n    }\n    return size\n}",
+        "fn main(n: u8) u8 {\n    let size: u8\n    if n == 0 {\n        size = 1\n    }\n    size = 2\n    return size\n}",
+        "fn main(n: u8) u8 {\n    let size: u8\n    if n == 0 {\n        size = 1\n    } else {\n        size = 3\n    }\n    size += 1\n    return size\n}",
+        "fn main(n: u8) u8 {\n    let size: u8\n    return size + n\n}",
+        "fn main(n: u8) u8 {\n    let size: u8\n    if n == 0 {\n        size = 1\n    }\n    return size\n}",
+        "fn main(n: u8) u8 {\n    let size: u8\n    if n == 0 {\n        size = 1\n    } else {\n    }\n    return size\n}",
+        "fn main(n: u8) u8 {\n    let size: u8\n    let copy: u8 = size\n    if n == 0 {\n        size = 1\n    } else {\n        size = 2\n    }\n    return copy + size\n}",
+        "fn main(n: u8) u8 {\n    let size: u8\n    match n {\n        0 => size = 1\n        _ => {}\n    }\n    return size\n}",
+    ] {
+        var w = BodyWorkspace.new()
+        var c: Engine = trial_engine()
+        c.src = diag::Source.init("body.kova", text.clone())
+        c.input.span.end = u32(text.len())
+        c.input.params->push(checked::TYPE_U8)
+        c.input.result = checked::TYPE_U8
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+        testing::expect(c.diags.items.len() == 1)
+        if i == 0 {
+            testing::expect(c.diags.items[0].name == "assigned-at-declaration")
+        } else if i == 1 {
+            testing::expect(c.diags.items[0].name == "assigned-in-loop")
+        } else if i < 5 {
+            testing::expect(c.diags.items[0].name == "assigned-twice")
+        } else {
+            testing::expect(c.diags.items[0].name == "unassigned")
+        }
+        if w.forward.refusal == 0 {
+            panic("${i}: ${w.forward.reason} pending ${w.forward.pending}")
+        }
+    }
+}
+
+test "branch let edits agree with checking the complete and defaulted forms" (io: std::Io) {
+    for i, text in [
+        "fn main(n: u8) u8 {\n    var x: u8 = n\n    if true {\n        x = 2\n    } else {\n        x = 3\n    }\n    return x\n}",
+        "fn main(n: u8) u8 {\n    var x: u8 = n\n    if n == 1 {\n        x = 2\n    } else {\n        x = 3\n    }\n    return x\n}",
+        "fn main(n: u8) u8 {\n    var x: u8 = n\n    if n == 1 {\n        x = 2\n    }\n    return x\n}",
+        "fn main(n: u8) u8 {\n    var x: u8 = 1\n    if n == 1 {\n        x = 2\n    } else {\n        x = 3\n    }\n    return x\n}",
+        "fn main(n: u8) u8 {\n    var x: u8 = 1\n    if n == 1 {\n        x = 2\n    }\n    return x\n}",
+        "fn main(n: u8) u8 {\n    var x: u8 = 1\n    var y: u8 = 2\n    if n == 1 {\n        x = 2\n        y = 3\n    }\n    return x + y\n}",
+        "fn main(n: u8) u8 {\n    var x: u8 = 1\n    if n == 1 {\n        x = 2\n    } else {\n        return x\n    }\n    return x\n}",
+        "fn main(n: u8) u8 {\n    var x: u8 = 1\n    if n == 1 {\n        x += 2\n    }\n    return x\n}",
+        "fn main(n: u8) u8 {\n    var x: u8 = n + 1\n    if n == 1 {\n        x = 2\n    }\n    return x\n}",
+        "fn main(n: u8) u8 {\n    var x: u8 = 0\n    if n != 0 {\n        if n == 1 {\n            x = 1\n        }\n        x = 2\n    }\n    return x\n}",
+        "fn main(n: u8) u8 {\n    var x: u8 = 8 / n\n    if n == 1 {\n        x = 2\n    }\n    return x\n}",
+        "fn main(n: u8) u8 {\n    var x: u8 = n\n    var y: u8 = x\n    x = 2\n    if n == 1 {\n        y = 2\n    }\n    return x + y\n}",
+        "fn main(n: u8) u8 {\n    var x: u8 = 1\n    if n != 0 {\n        if n == 1 {\n            x = 2\n        }\n    }\n    return x\n}",
+    ] {
+        var w = BodyWorkspace.new()
+        var c: Engine = trial_engine()
+        c.src = diag::Source.init("body.kova", text.clone())
+        c.input.span.end = u32(text.len())
+        c.input.params->push(checked::TYPE_U8)
+        c.input.result = checked::TYPE_U8
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+        if i < 6 {
+            testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "branch-let")
+            testing::expect(w.forward.refusal != 0)
+        } else {
+            testing::expect(c.diags.items.len() == 0 && w.forward.reason != 307)
+        }
+    }
+}
+
+test "refilling a record restores moved children but not a sibling or a saved branch" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "p", 0, checked::STRING, true, true, true, 0)
+    let pair: u32 = s->project(2, 1)
+    let left: u32 = s->project(pair, 2)
+    let right: u32 = s->project(pair, 3)
+    let other: u32 = s->project(2, 4)
+    let first: u32 = s->omit(left, other)
+    let all: u32 = s->omit(first, right)
+    s.locals[0].state.missing = all
+    let fork: ForwardFork = s->fork()
+    s->assigned(c, pair, checked::STRING, 0)
+    testing::expect(s.locals[0].state.missing == other && s.drops.actions.len() == 1)
+    s->assigned(c, other, checked::STRING, 0)
+    testing::expect(s.locals[0].state.missing == 0 && s.drops.actions.len() == 1)
+    s->rollback(fork.start)
+    testing::expect(s.locals[0].state.missing == all)
+    s->assigned(c, left, checked::STRING, 0)
+    let kept: u32 = s.locals[0].state.missing
+    testing::expect(!s.missing_read(kept, left, false) && s.missing_read(kept, right, false))
+    testing::expect(s.missing_read(kept, other, false) && s.reason == 0)
+}
+
+test "a payload moves its source without taking a contextual wrap" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let t: checked::Type = checked::STRING.optional()
+    s->bind(c.input, "x", 0, t, true, false, true, 0)
+    s.path = 2
+    let root: checked::ExprId = s->put_expr(
+        checked::Expr{ type: t, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let payload: checked::ExprId = s->put_expr(
+        checked::Expr{
+            type: checked::STRING,
+            kind: checked::ExprKind.Payload{ operand: root },
+            ..
+        },
+    )
+    s->emit(t, checked::ExprKind.Wrap{ operand: payload })
+    let wrap: ?checked::ExprId = s.value
+    if wrap == null {
+        panic("missing wrap")
+    }
+    s->wrap_result(t.error_union(checked::Type.of_named(0)))
+    s->take(c.input, t, false)
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        panic("missing success")
+    }
+    testing::expect(!s.out.expr(wrap).intent.take)
+    testing::expect(s.reason == 0 && s.pending == 0 && !s.locals[0].state.live)
+    testing::expect(s.out.expr(root).intent.take && s.out.expr(payload).intent.take)
+    testing::expect(!s.out.expr(id).intent.take)
+}
+
+test "moving a variant field preserves the matched projection" {
+    var c: Engine = trial_engine()
+    let arm = Variant{
+        name: Name{ text: "Label", start: 0 },
+        fields: List<Field>.from([Field{ name: "text", start: 0, type: checked::STRING, .. }]),
+        ..
+    }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Item",
+            src: SourceRef.Std{ index: 0 },
+            variants: List<Variant>.from([own arm]),
+            ..
+        },
+    )
+    let owner: ?u32 = t.named_index()
+    if owner == null {
+        panic("missing item type")
+    }
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->index(c.input.types)
+    s->bind(c.input, "item", 0, t, true, false, true, 0)
+    s->add_local(checked::Local{ name: checked::EMPTY_TEXT, type: t, .. })
+    let matched: checked::ArmId = s.out->add_arm(checked::VariantArm{ index: 0 })
+    s.cases->push(ForwardCase{ path: 2, owner: owner, variant: 0, arm: matched, .. })
+    let text_key: u32 = s.names->identify("text").index
+    s.path = s->project(2, text_key)
+    let root: checked::ExprId = s->put_expr(
+        checked::Expr{ type: t, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    s->emit(checked::STRING, checked::ExprKind.Field{ object: root, index: 0, arm: matched })
+    s->take(c.input, checked::STRING, false)
+    let result: ?checked::ExprId = s.value
+    if result == null {
+        panic("missing result")
+    }
+    testing::expect(s.reason == 0 && s.pending == 0)
+    let k: checked::ExprKind = s.out.expr(result).kind
+    match k {
+        checked::ExprKind.Taken => {
+            testing::expect(s.out.part_run(k.path)[0].variant == 0)
+            if k.projection == null {
+                panic("missing projection")
+            }
+            let field: checked::Expr = s.out.expr(k.projection)
+            match field.kind {
+                checked::ExprKind.Field => {
+                    testing::expect(field.kind.arm == matched && !field.intent.take)
+                }
+                _ => panic("missing variant field")
+            }
+        }
+        _ => panic("missing take")
+    }
+}
+
+test "own moves the named value before an optional binding lifts it" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("lift.kova", "fn f(x: own String) { let label: ?String = own x }")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let d: ast::Decl = c.file.decls[0]
+    let stmt: ast::Stmt
+    match d {
+        ast::Decl.Func => stmt = c.file.arena.stmts(d.value.body)[0]
+        _ => panic("expected a function")
+    }
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "x", 0, checked::STRING, true, true, true, 0)
+    s->add_local(checked::Local{ name: checked::EMPTY_TEXT, type: checked::STRING, .. })
+    s->binding_statement(mut c.input, c.src, c.file.arena, stmt)
+    testing::expect(s.reason == 0 && s.pending == 0)
+    testing::expect(!s.locals[0].state.live && s.locals[1].state.present != 0)
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        panic("missing optional binding")
+    }
+    let row: checked::Expr = s.out.expr(id)
+    match row.kind {
+        checked::ExprKind.Wrap => {
+            testing::expect(row.origin == null && !row.intent.take)
+            testing::expect(s.out.expr(row.kind.operand).intent.take)
+        }
+        _ => panic("missing contextual wrap")
+    }
+}
+
+test "a taken temporary member has its own unwind duty until transfer" {
+    var c: Engine = trial_engine()
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Label",
+            src: SourceRef.Std{ index: 0 },
+            fields: List<Field>.from([Field{ name: "text", start: 0, type: checked::STRING, .. }]),
+            ..
+        },
+    )
+    let wrapper: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Wrapper",
+            src: SourceRef.Std{ index: 0 },
+            fields: List<Field>.from([Field{ name: "label", start: 0, type: t, .. }]),
+            ..
+        },
+    )
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let call = checked::Call{ func: 0, args: checked::ExprRun{ .. }, .. }
+    let root: checked::ExprId = s->put_expr(
+        checked::Expr{ type: wrapper, kind: checked::ExprKind.Call{ call: call }, .. },
+    )
+    s.drops.stack->push(ForwardTemp{ expr: 8, type: wrapper, .. })
+    s.drops.result = 1
+    s->emit(t, checked::ExprKind.Field{ object: root, index: 0, arm: null })
+    s->temporary_field(c.input, 9)
+    s.drops.result = 0
+    s.view = true
+    let middle: ?checked::ExprId = s.value
+    if middle == null {
+        panic("missing projection")
+    }
+    s->emit(checked::STRING, checked::ExprKind.Field{ object: middle, index: 0, arm: null })
+    let member: ?checked::ExprId = s.value
+    s->temporary_field(c.input, 9)
+    s.view = true
+    s.drops.result = 0
+    s->store(c.input, checked::STRING, false)
+    if s.pending != 0 || s.reason != 0 || member == null || s.view {
+        panic("expected member move")
+    }
+    let run: DemandRun = s.demands.exprs[usize(member.index)]
+    testing::expect(s.demands.links[usize(run.first - 1)].next == run.last)
+    s.drops->claim()
+    s.drops->temps(0, s.drops.stack.len(), 6)
+    testing::expect(s.drops.actions.len() == 2 && s.drops.actions[0].id == 9)
+    testing::expect(s.drops.actions[1].id == 8 && s.drops.actions[1].taken == member)
+    s.drops->commit(0)
+    s.drops->finish(0, true)
+    testing::expect(s.drops.actions.len() == 3 && s.drops.actions[2].taken == member)
+}
+
+test "range copy checks inclusive length and preserves destination and backing" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("copy.kova", "fn f() { dst[1..=3] = xs }")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let d: ast::Decl = c.file.decls[0]
+    let stmt: ast::Stmt
+    match d {
+        ast::Decl.Func => stmt = c.file.arena.stmts(d.value.body)[0].clone()
+        _ => panic("expected a function")
+    }
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    let slice: checked::Type = c->call_bytes()
+    let dest: checked::Type = c.input.types->array(4, checked::TYPE_U8)
+    let source: checked::Type = c.input.types->array(3, checked::TYPE_U8)
+    for t in [source, dest] {
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s.file = s.out->intern(c.src.name)
+        s->index(c.input.types)
+        s->bind(c.input, "dst", 0, dest, false, true, true, 0)
+        s->add_local(checked::Local{ name: checked::EMPTY_TEXT, type: dest, .. })
+        s->bind(c.input, "xs", 0, t, false, false, true, 0)
+        s->binding_statement(mut c.input, c.src, c.file.arena, stmt)
+        if t == dest {
+            testing::expect(s.reason == 0 && s.rows.len() == 0 && s.reports.items.len() == 1)
+            testing::expect(s.reports.items[0].name == "run-length")
+            testing::expect(s.reports.items[0].edit.len() == 0)
+            continue
+        }
+        if s.reason != 0 || s.pending != 0 || s.rows.len() != 1 {
+            panic("missing copy: ${s.reason} pending ${s.pending}")
+        }
+        let row: checked::Stmt = s.rows[0]
+        match row {
+            checked::Stmt.CopyRun => {
+                testing::expect(s.locals[0].changed && s.locals[1].state.live)
+                testing::expect(row.copy.local == 0 && row.copy.inclusive && row.copy.type == dest)
+                testing::expect(s.out.expr(row.copy.src).type == slice)
+                testing::expect(String.over(s.out.text(row.copy.fix)) == "dst[1..<(1 + 3)]")
+            }
+            _ => panic("expected range copy")
+        }
+    }
+}
+
+test "a narrowed error consumes the result, not a separately droppable field" {
+    var c: Engine = trial_engine()
+    let failure: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Failure",
+            src: SourceRef.Std{ index: 0 },
+            fields: List<Field>.from([
+                Field{ name: "message", start: 0, type: checked::STRING, .. },
+            ]),
+            is_error: true,
+            ..
+        },
+    )
+    let result: checked::Type = checked::TYPE_U8.error_union(failure)
+    for lending in [false, true] {
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s->index(c.input.types)
+        s->bind(c.input, "source", 0, checked::STRING, false, false, true, 0)
+        let loan: u32 = u32(lending) * 2
+        s->bind(c.input, "x", 0, result, true, false, true, loan)
+        s->emit(result, checked::ExprKind.Local{ local: 1 })
+        let local: checked::ExprId = checked::ExprId.of(0)
+        s->emit(failure.optional(), checked::ExprKind.ErrorOf{ operand: local })
+        let arm: checked::ExprId = checked::ExprId.of(1)
+        s->emit(failure, checked::ExprKind.Payload{ operand: arm })
+        let field: u32 = s.names->identify("error").index
+        s.path = s->project(4, field)
+        if lending {
+            s.locals[1].owned_error = s.path
+            testing::expect(s.origin(4) == 2 && s.origin(s.path) == s.path)
+        }
+        s->take(c.input, failure, false)
+        testing::expect(
+            s.reason == 0 && s.pending == 0 && !s.locals[1].state.live && s.locals[0].state.live,
+        )
+        testing::expect(
+            s.out.expr(arm).intent.take && s.out.expr(checked::ExprId.of(2)).intent.take,
+        )
+        match s.out.expr(local).kind {
+            checked::ExprKind.Moved => {}
+            _ => panic("expected a whole result move")
+        }
+    }
+}
+
+test "a later moved read reports the declaration or assignment and cause" (io: std::Io) {
+    for i, text in [
+        "fn main(x: own String) String {\n    let y: String = own x\n    return x\n}",
+        "fn main(x: own String) String {\n    var y: String = \"\"\n    y = own x\n    return x\n}",
+        "fn main(x: own String) String {\n    let y = own x\n    let n = own y\n    let m = own n\n    return x\n}",
+    ] {
+        var c: Engine = trial_engine()
+        c.src = diag::Source.init("body.kova", text.clone())
+        c.input.span.end = u32(text.len())
+        c.input.params->push(checked::STRING)
+        c.input.result = checked::STRING
+        c.input.export_facts = false
+        c.input.request_types = false
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        let d: ast::Decl = c.file.decls[0]
+        let block: ast::Block
+        match d {
+            ast::Decl.Func => {
+                block = ast::Block{ stmts: d.value.body, start: d.value.open, end: d.value.end, .. }
+            }
+            _ => panic("expected function")
+        }
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s->attempt(mut c.input, c.src, c.file.arena, d, block, false, [])
+        testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+        let issue: diag::Diagnostic = s.reports.items[0]
+        testing::expect(issue.name == "moved" && issue.line == u32(i) + 3)
+        if i != 1 {
+            if i == 0 {
+                testing::expect(issue.cause == 56)
+            }
+            testing::expect(issue.fix == "to keep `x`, move a copy: `let y: String = x.clone()`")
+        } else {
+            testing::expect(issue.fix == "to keep `x`, move a copy: `y = x.clone()`")
+        }
+    }
+}
+
+test "an effectful call nested in a branch initializer survives either arm" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = try c->parse_name_call("flip(false)", io)
+    var flip: Callee = call_reader(checked::BOOL)
+    flip.types.ret = checked::BOOL
+    c.input.callees->put("flip", own flip)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+    testing::expect(s.reason == 0 && s.called.len() == 1)
+    testing::expect(!s.branch_calls(c.input, 0))
+    testing::expect(s.branch_calls(c.input, 1))
+}
+
+test "a subscript may grow the payload but not replace its wrapper or move the list" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let list: checked::Type = checked::STRING
+    s->bind(c.input, "xs", 0, list.optional(), true, true, true, 0)
+    s->reserve(2, false, 1)
+    s.loans[0].indexing = list
+    s.actual = list
+    s->invalidate(2, 2)
+    testing::expect(s.reason == 0)
+    s->invalidate(2, 0)
+    testing::expect(s.reason == 52)
+    s.reason = 0
+    s.actual = list.optional()
+    s->invalidate(2, 2)
+    testing::expect(s.reason == 52)
+}
+
+// The pointer in `second(xs, change(ptr::of(xs[1])))` lets C write what `xs` lends.
+test "an address of what a pending call reads is a write of it" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "xs", 0, checked::STRING, true, true, true, 0)
+    s->bind(c.input, "view", 0, checked::STRING, true, false, true, 2)
+    s->bind(c.input, "ys", 0, checked::STRING, true, true, true, 0)
+    s->bind(c.input, "lent", 0, checked::STRING, false, false, true, 0)
+    s->reserve(2, false, 1)
+    s.depth = 2
+    testing::expect(
+        s.address_lent(c.input, 2, checked::TYPE_U8)
+        && s.address_lent(c.input, 4, checked::TYPE_U8),
+    )
+    testing::expect(
+        s.address_lent(c.input, 0, checked::TYPE_U8)
+        && s.address_lent(c.input, 8, checked::TYPE_U8),
+    )
+    // Only two names that own their values are certainly apart.
+    testing::expect(!s.address_lent(c.input, 6, checked::TYPE_U8))
+    // What the call got is an address itself, or a loan of no call.
+    s.loans[0].address = true
+    testing::expect(!s.address_lent(c.input, 2, checked::TYPE_U8))
+    s.loans[0].address = false
+    s.loans[0].depth = 0
+    testing::expect(!s.address_lent(c.input, 2, checked::TYPE_U8))
+    // A name for a place in another isn't apart from anything.
+    s.loans->push(ForwardLoan{ depth: 0, path: 2, write: true, binding: 3, .. })
+    s.loans->push(ForwardLoan{ depth: 1, path: 6, write: false, .. })
+    testing::expect(s.address_lent(c.input, 2, checked::TYPE_U8))
+}
+
+test "a second field test unwraps just its own optional layer" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "r", 0, checked::BOOL, true, false, true, 0)
+    let field: u32 = s->project(2, 1)
+    let t: checked::Type = checked::BOOL.optional().optional()
+    let branch: ForwardFork = s->fork()
+    s->prove_test(field, 1)
+    s->branch_proofs(0)
+    testing::expect(s.narrow(field, t) == t.item())
+    s->prove_test(field, 1)
+    s->branch_proofs(0)
+    testing::expect(s.narrow(field, t) == checked::BOOL)
+    s->restore(0)
+    testing::expect(s.narrow(field, t) == t.item())
+    s->rollback(branch.start)
+    testing::expect(s.narrow(field, t) == t)
+}
+
+test "a writable item aliases every enclosing collection in either argument order" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    for name in ["rows", "row", "cell"] {
+        s->bind(c.input, name, 0, checked::STRING, false, true, true, 0)
+    }
+    s.loans->push(ForwardLoan{ depth: 0, path: 2, write: true, item_slot: 2, .. })
+    s.loans->push(ForwardLoan{ depth: 0, path: 4, write: true, item_slot: 3, .. })
+    s->reserve(6, true, 1)
+    testing::expect(s.reason == 0)
+    s->reserve(2, false, 1)
+    testing::expect(s.reason == 52)
+    s.reason = 0
+    s.loans->keep_first(2)
+    s->reserve(4, false, 1)
+    testing::expect(s.reason == 0)
+    s->reserve(6, true, 1)
+    testing::expect(s.reason == 52)
+}
+
+test "immutable writes report the parameter or local edit" (io: std::Io) {
+    for text in [
+        "fn main(n: u8) u8 {\n    n = 3\n    return n\n}",
+        "fn main(n: u8) u8 {\n    let x: u8 = n\n    x = 3\n    return x\n}",
+    ] {
+        var w = BodyWorkspace.new()
+        var c: Engine = trial_engine()
+        c.src = diag::Source.init("body.kova", text.clone())
+        c.input.span.end = u32(text.len())
+        c.input.params->push(checked::TYPE_U8)
+        c.input.result = checked::TYPE_U8
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+        testing::expect(c.diags.items.len() == 1 && w.forward.refusal != 0)
+    }
+}
+
+test "only the sole borrower can take an inlined array of parameters" (io: std::Io) {
+    for i, text in [
+        "fn main(x: String) usize {\n    let xs = [x]\n    return xs.len()\n}",
+        "fn main(x: String) usize {\n    let xs = [x]\n    return xs.len() + xs.len()\n}",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        c.src = diag::Source.init("body.kova", text.clone())
+        c.input.span.end = u32(text.len())
+        c.input.params->push(checked::STRING)
+        c.input.result = checked::USIZE
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        c.input.export_facts = false
+        c.input.request_types = false
+        let d: ast::Decl = c.file.decls[0]
+        let block: ast::Block
+        match d {
+            ast::Decl.Func => {
+                block = ast::Block{ stmts: d.value.body, start: d.value.open, end: d.value.end, .. }
+            }
+            _ => panic("expected function")
+        }
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s->attempt(mut c.input, c.src, c.file.arena, d, block, false, [])
+        if s.refusal == 0 || s.reports.items.len() != 1 {
+            panic("${i}: ${s.reason} pending ${s.pending}")
+        }
+        let issue: diag::Diagnostic = s.reports.items[0]
+        testing::expect(issue.name == "move-parameter")
+        testing::expect((issue.fix.clone() ?? "").starts_with("write the literal") == (i == 0))
+    }
+}
+
+test "string joins and invalidated views report at the operation, not a later read" (io: std::Io) {
+    let codes: [_]String = [
+        "operand-type",
+        "string-join",
+        "borrowed",
+        "view-return",
+        "move-parameter",
+        "borrowed",
+    ]
+    let lines: [6]u32 = [2, 1, 3, 2, 1, 5]
+    for i, text in [
+        "fn main(x: String) String { var y = \"prefix\"\ny += x\nreturn y }",
+        "fn main(x: String) String { return x + \"!\" }",
+        "fn main(x: String) usize { var y = x.clone()\nlet z: String = y\ny = \"new\"\nreturn z.len() }",
+        "fn main(x: String) String { let y: String = x\nreturn y }",
+        "fn main(x: String) usize { let y: String = own x\nreturn y.len() }",
+        "fn main(x: String) usize { var y = x.clone()\nlet z: String\nif x == \"\" { z = y }\nelse { z = x }\ny = \"new\"\nreturn z.len() }",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        c.src = diag::Source.init("body.kova", text.clone())
+        c.input.span.end = u32(text.len())
+        c.input.params->push(checked::STRING)
+        if text.contains("usize") {
+            c.input.result = checked::USIZE
+        } else {
+            c.input.result = checked::STRING
+        }
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        c.input.export_facts = false
+        c.input.request_types = false
+        let d: ast::Decl = c.file.decls[0]
+        let block: ast::Block
+        match d {
+            ast::Decl.Func => {
+                block = ast::Block{ stmts: d.value.body, start: d.value.open, end: d.value.end, .. }
+            }
+            _ => panic("expected function")
+        }
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s->attempt(mut c.input, c.src, c.file.arena, d, block, false, [])
+        if s.refusal == 0 || s.reports.items.len() != 1 {
+            panic("${i}: ${s.reason} pending ${s.pending}")
+        }
+        let issue: diag::Diagnostic = s.reports.items[0]
+        testing::expect(issue.name == codes[i])
+        testing::expect(issue.line == lines[i])
+    }
+}
+
+test "a task scope exports the replacement but not its optional proof" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let t: checked::Type = checked::BOOL.optional()
+    s->bind(c.input, "x", 0, t, true, true, true, 0)
+    s->bind(c.input, "y", 0, t, true, true, true, 0)
+    s.actual = checked::BOOL
+    s->wrapped(1, t)
+    s->wrapped(2, t)
+    let scope: usize = s->begin_proof_scope()
+    s->assigned(c, 2, t, 1)
+    s->wrapped(1, t)
+    testing::expect(s.narrow(2, t) == checked::BOOL)
+    s->end_proof_scope(scope)
+    testing::expect(s.reason == 0 && s.locals[0].changed)
+    testing::expect(s.narrow(2, t) == t && s.narrow(4, t) == checked::BOOL)
+}
+
+test "a view escaping its branch only suggests rebinding there for branch-local uses" (
+    io: std::Io,
+) {
+    for i, text in [
+        "fn main(x: String) usize {\nlet w: String\nif true {\nlet s = x.clone()\nw = s[1..]\nreturn w.len()\n}\nreturn 0\n}",
+        "fn main(x: String) usize {\nlet w: String\nif true {\nlet s = x.clone()\nw = s[1..]\n} else {\nw = \"\"\n}\nreturn w.len()\n}",
+    ] {
+        var c: Engine = trial_engine()
+        c.src = diag::Source.init("body.kova", text.clone())
+        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        c.input.span.end = u32(text.len())
+        c.input.params->push(checked::STRING)
+        c.input.result = checked::USIZE
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        c.input.export_facts = false
+        c.input.request_types = false
+        let d: ast::Decl = c.file.decls[0]
+        let block: ast::Block
+        match d {
+            ast::Decl.Func => {
+                block = ast::Block{ stmts: d.value.body, start: d.value.open, end: d.value.end, .. }
+            }
+            _ => panic("expected function")
+        }
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s->attempt(mut c.input, c.src, c.file.arena, d, block, false, [])
+        if s.refusal == 0 || s.reports.items.len() != 1 {
+            panic("${i}: ${s.reason} pending ${s.pending}, ${s.reports.items.len()} reports")
+        }
+        let issue: diag::Diagnostic = s.reports.items[0]
+        testing::expect(issue.name == "view-outlives")
+        testing::expect((issue.fix.clone() ?? "").contains("bind it here") == (i == 0))
+    }
+}
+
+test "nested C item writes cannot replace a pending run or alias in one call" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "xs", 0, checked::STRING, true, true, true, 0)
+    s->reserve_path(2, 2, true, 1, true)
+    s->reserve_path(2, 2, true, 2, true)
+    testing::expect(s.reason == 0)
+    s->reserve_path(2, 2, true, 2, true)
+    testing::expect(s.reason == 52)
+    s.reason = 0
+    s->reserve(2, true, 3)
+    testing::expect(s.reason == 52)
+}
+
+test "a writable name can end before a disjoint child but not before an active argument" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "p", 0, checked::STRING, true, true, true, 0)
+    s->bind(c.input, "w", 0, checked::STRING, false, true, true, 0)
+    s->bind(c.input, "a", 0, checked::STRING, false, true, true, 0)
+    s->bind(c.input, "v", 0, checked::STRING, false, false, true, 6)
+    let left: u32 = s->project(4, 1)
+    let sibling: u32 = s->project(2, 2)
+    s.loans->push(ForwardLoan{ depth: 0, path: 2, write: true, binding: 2, direct: true, .. })
+    s.loans->push(ForwardLoan{ depth: 0, path: left, write: true, binding: 3, handed: true, .. })
+    let fork: ForwardFork = s->fork()
+    s->read_path(sibling, false, true)
+    testing::expect(s.reason == 0 && s.locals[1].state.invalid && !s.locals[2].state.invalid)
+    s->read_path(2, false, true)
+    testing::expect(s.reason == 0 && s.locals[2].state.invalid)
+    // The view taken through the ended name is one of what the name stood for.
+    let behind: ForwardState = s.locals[3].state
+    testing::expect(!behind.invalid && s.within(behind.loan, 2))
+    s->rollback(fork.start)
+    testing::expect(!s.locals[1].state.invalid && !s.locals[2].state.invalid)
+    testing::expect(s.locals[3].state.loan == 6)
+    s.loans[1].handed = false
+    s->read_path(sibling, false, true)
+    testing::expect(s.reason == 0 && s.locals[2].state.invalid && !s.locals[3].state.invalid)
+    s->rollback(fork.start)
+    s->reserve(6, true, 1)
+    s->read_path(2, false, true)
+    testing::expect(s.reason == 100)
+}
+
+test "explicit marks need a consumer and non-plain data" (io: std::Io) {
+    for text in [
+        "fn main(n: u8) u8 {\n    let y = own n\n    return y\n}",
+        "fn main(n: u8) u8 {\n    return own n + 1\n}",
+    ] {
+        var w = BodyWorkspace.new()
+        var c: Engine = trial_engine()
+        c.src = diag::Source.init("body.kova", text.clone())
+        c.input.span.end = u32(text.len())
+        c.input.params->push(checked::TYPE_U8)
+        c.input.result = checked::TYPE_U8
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+        testing::expect(c.diags.items.len() == 1 && w.forward.refusal != 0)
+    }
+}
+
+test "what an assignment writes meets a writable name only after its right side" (io: std::Io) {
+    for i, text in [
+        "a[1] = w",
+        "a[1] += w",
+        // The read of `a[1]` ends the name, and is what the report points at.
+        "a[1] = a[1] + w",
+        "a[1] += w\nw.* = 1",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        c.input.params->push(c.input.types->array(4, checked::USIZE))
+        c.input.result = null
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(
+            mut c,
+            "fn f(a: mut [4]usize) {\nlet w: mut usize = mut a[0]\n${text}\n}",
+            io,
+        )
+        if i < 2 {
+            testing::expect(s.reason == 0 && s.refusal == 0)
+        } else {
+            testing::expect(s.reports.items.len() == 1 && s.reports.items[0].name == "borrowed")
+            testing::expect((s.reports.items[0].col == 1) == (i == 3))
+        }
+    }
+}
+
+test "a view read beside a change of its place is refused through a writable name, too" (
+    io: std::Io,
+) {
+    for i, text in [
+        "let w: mut String = mut p\nlet v: String = w\ntwo(v, mut w)",
+        "let w: mut String = mut p\nlet v: String = w[1..]\ntwo(v, mut w)",
+        "let w: mut String = mut p\nlet v: String = w\ntwo(v[1..], mut w)",
+        "let w: mut String = mut p\nlet x: mut String = mut w\nlet v: String = x\ntwo(v, mut x)",
+        // Another place, and a copy.
+        "let w: mut String = mut p\nlet v: String = q\ntwo(v, mut w)",
+        "let w: mut String = mut p\nlet v: usize = size(w) + size(q)\ntake(v, mut w)",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        c.input.params->push(checked::STRING)
+        c.input.params->push(checked::STRING)
+        c.input.result = null
+        for name in ["two", "take", "size"] {
+            var f: Callee = call_reader(checked::STRING)
+            if name == "take" {
+                f = call_reader(checked::USIZE)
+            }
+            f.slot = u32(c.input.callees.len() + 1)
+            f.types.ret = null
+            if name == "size" {
+                f.types.ret = checked::USIZE
+            } else {
+                f.types.params->push(call_param(checked::STRING, false))
+                f.types.params[1].writable = true
+            }
+            c.input.callees->put(name.clone(), own f)
+        }
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(mut c, "fn f(p: mut String, q: String) {\n${text}\n}", io)
+        if i < 4 {
+            testing::expect(s.reports.items.len() == 1 && s.reports.items[0].name == "same-value")
+        } else {
+            testing::expect(s.reports.items.len() == 0 && s.reason == 0 && s.refusal == 0)
+        }
+    }
+}
+
+test "an item of a named view lies in what the view borrows" (io: std::Io) {
+    for i, text in [
+        "let v: [4]String = a\nset(mut a, v[0])",
+        "let v: [4]String = a\nset(mut a[1], v[0])",
+        "let v: [4]String = b\nset(mut a, v[0])",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        let row: checked::Type = c.input.types->array(4, checked::STRING)
+        c.input.params->push(row)
+        c.input.params->push(row)
+        c.input.result = null
+        var set: Callee = call_reader(row)
+        if i == 1 {
+            set = call_reader(checked::STRING)
+        }
+        set.slot = 1
+        set.types.ret = null
+        set.types.params[0].writable = true
+        set.types.params->push(call_param(checked::STRING, false))
+        c.input.callees->put("set", own set)
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        // The trial store has no resolved fields, so say what strings hold.
+        let id: u32 = row.named_index() ?? 0
+        testing::expect(s->indexed(c.input.types, id))
+        s.records[usize(id)] = false
+        try s->finish_body(mut c, "fn f(a: mut [4]String, b: [4]String) {\n${text}\n}", io)
+        if i < 2 {
+            testing::expect(s.reports.items.len() == 1 && s.reports.items[0].name == "same-value")
+        } else {
+            testing::expect(s.reports.items.len() == 0 && s.reason == 0 && s.refusal == 0)
+        }
+    }
+}
+
+test "a call's conflict isn't reported between the members of one C union" (io: std::Io) {
+    for text in ["bump(mut n.i, mut n.i)", "bump(mut n.i, mut n.d)"] {
+        var c: Engine = trial_engine()
+        let call: ast::ExprRef = try c->parse_name_call(text, io)
+        let t: checked::Type = c.input.types->append(
+            TypeRow{ name: "c::N", src: c.input.source_ref, c_record: ObjectRef{ id: 0 }, .. },
+        )
+        var members = List<Field>.new()
+        for name in ["i", "d"] {
+            members->push(
+                Field{ name: name.clone(), start: 0, type: checked::TYPE_U32, public: true, .. },
+            )
+        }
+        let layout = ForeignLayout{ header: 0, spelling: "N", record: 0, union_: true, .. }
+        c.input.types->finish_record(0, own layout, own members)
+        var bump: Callee = call_reader(checked::TYPE_U32)
+        bump.types.params[0].writable = true
+        bump.types.params->push(call_param(checked::TYPE_U32, true))
+        c.input.callees->put("bump", bump.clone())
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s->bind(c.input, "n", 0, t, true, true, true, 0)
+        s.reason = 52
+        let k: ast::ExprKind = c.file.arena.expr(call).kind
+        match k {
+            ast::ExprKind.Call => {
+                let args: []ast::ExprRef = c.file.arena.operands.get(k.args)
+                let same: bool = text.ends_with("n.i)")
+                let pair: ?FlowPair = s.held_pair(c.input, c.src, c.file.arena, call, bump, args, 1)
+                testing::expect(
+                    (
+                        pair != null
+                        && s->held_together(c.input, c.src, c.file.arena, call, bump, pair)
+                    )
+                    == same,
+                )
+            }
+            _ => panic("expected a call")
+        }
+    }
+}
+
+test "a place is spelled through fields and unions, and not at all through an item or a tag" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "a", 0, checked::STRING, true, true, true, 0)
+    s->add_local(checked::Local{ name: s.out->intern("a"), type: checked::STRING, .. })
+    let cells: u32 = s.names->identify("cells").index
+    let text: u32 = s.names->identify("text").index
+    let field: u32 = s->project(2, cells)
+    let member: u32 = s->project(s->project(2, UNION_FIELD), text)
+    let item: u32 = s->project(field, u32.MAX)
+    let tag: u32 = s->child_path(field)
+    testing::expect(s.place_text(0) == null)
+    testing::expect(s.place_text(2) == "a")
+    testing::expect(s.place_text(field) == "a.cells")
+    testing::expect(s.place_text(member) == "a.text")
+    for unknown in [item, tag] {
+        testing::expect(s.place_text(unknown) == null)
+        let below: u32 = s->project(unknown, text)
+        testing::expect(s.place_text(below) == null)
+    }
+    testing::expect(s.step(item) == ForwardStep.Item && s.step(tag) == ForwardStep.Tag)
+}
+
+test "a write inside an item leaves it where it is, a change of its list doesn't" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "tree", 0, checked::STRING, true, true, true, 0)
+    let list: u32 = s->project(2, s.names->identify("leaves").index)
+    let item: u32 = s->project(list, u32.MAX)
+    let name: u32 = s->project(item, s.names->identify("name").index)
+    let count: u32 = s->project(item, s.names->identify("count").index)
+    for path in [name, item, count] {
+        testing::expect(!s.moves_item(path, name))
+    }
+    for path in [list, 2] {
+        testing::expect(s.moves_item(path, name))
+        testing::expect(s.moves_item(path, item))
+    }
+}
+
+test "a new value above an `indirect` field moves what it holds, one for the field itself doesn't" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "tree", 0, checked::STRING, true, true, true, 0)
+    let outer: u32 = s->project_field(2, s.names->identify("outer").index, false)
+    let cell: u32 = s->project_field(outer, s.names->identify("leaves").index, true)
+    let name: u32 = s->project_field(cell, s.names->identify("name").index, false)
+    let count: u32 = s->project_field(cell, s.names->identify("count").index, false)
+    for path in [name, cell, count] {
+        testing::expect(s.lies_apart(path))
+        testing::expect(!s.moves_item(path, name))
+    }
+    for path in [outer, 2] {
+        testing::expect(!s.lies_apart(path))
+        testing::expect(s.moves_item(path, name))
+        testing::expect(s.moves_item(path, cell))
+    }
+    let deep: u32 = s->project_field(name, s.names->identify("rest").index, true)
+    testing::expect(s.moves_item(name, deep))
+    testing::expect(s.moves_item(cell, deep))
+    testing::expect(!s.moves_item(deep, deep))
+}
+
+test "a place a call hands out isn't named, at any depth" (io: std::Io) {
+    for i, text in [
+        "x->f()",
+        "x.a->f()",
+        "x[0].a->f()",
+        "x->g()->f()",
+        "x->g()[0].a->f()",
+        "g(mut x)->f()",
+    ] {
+        var c: Engine = trial_engine()
+        c.src = diag::Source.init("body.kova", "fn main() {\n${text}\n}")
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        var seen = false
+        for j in 0..<c.file.arena.all_exprs().len() {
+            let e = ast::ExprRef{ index: u32(j) }
+            if source_of(c.src, c.file.arena, e) == text {
+                seen = true
+                testing::expect(names_receiver(c.file.arena, e) == (i < 3))
+            }
+        }
+        testing::expect(seen)
+    }
+}
+
+test "a write through an item meets an inner loop over its list, but not over another field" {
+    for field in ["leaves", "rest", "name", "tags"] {
+        let c: Engine = trial_engine()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s->bind(c.input, "tree", 0, checked::STRING, true, true, true, 0)
+        s->bind(c.input, "leaf", 0, checked::STRING, false, true, true, 0)
+        let list: u32 = s->project(2, s.names->identify("leaves").index)
+        let name: u32 = s.names->identify("name").index
+        s->reserve(list, true, 0)
+        s.loans[0].item_slot = 2
+        var held: u32 = s->project(list, u32.MAX)
+        if field == "leaves" {
+            held = list
+        } else if field == "rest" {
+            held = s->project(2, s.names->identify("rest").index)
+        } else {
+            held = s->project(held, s.names->identify(field).index)
+        }
+        s.loans->push(ForwardLoan{ depth: 0, path: held, write: false, place: held, .. })
+        let written: u32 = s->project(4, name)
+        testing::expect(!s->item_overlap(written, 0))
+        testing::expect(s->item_overlap(written, 1) == (field == "leaves" || field == "name"))
+        testing::expect(s.reason == 0)
+        s.loans[1].place = 0
+        s->item_overlap(written, 1)
+        testing::expect((s.reason == 52) == (field == "leaves" || field == "name"))
+    }
+}
+
+test "a loop's list holds what lies in it, and a list that is only a bound proves nothing below it" {
+    for vague in [false, true] {
+        for written in 0..<4 {
+            let c: Engine = trial_engine()
+            var s = Forward{ out: checked::Bodies.new(), .. }
+            s->bind(c.input, "leaves", 0, checked::STRING, true, true, true, 0)
+            let item: u32 = s->project(2, u32.MAX)
+            let name: u32 = s->project(item, s.names->identify("name").index)
+            let count: u32 = s->project(item, s.names->identify("count").index)
+            let place: u32
+            if vague {
+                place = 0
+            } else {
+                place = name
+            }
+            s.loans->push(
+                ForwardLoan{ depth: 0, path: 2, write: false, place: place, vague: vague, .. },
+            )
+            s.edges->push(ForwardLoop{ exits: s->fork(), limit: 0, scopes: 0, guards: 0, .. })
+            let paths: [4]u32 = [2, item, name, count]
+            s->invalidate_place(paths[written], 1, false)
+            testing::expect((s.reason == 0) == (!vague && written == 3))
+            // What the loop marks is a proven change; the rest only stops.
+            let proven: bool = written == 0 || (!vague && written != 3)
+            testing::expect((s.edges[0].changed_loan != 0) == proven)
+        }
+    }
+}
+
+test "a writable iterator ends the views of what it walks, and keeps its borrow" {
+    for write in [true, false] {
+        let c: Engine = trial_engine()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s->bind(c.input, "names", 0, checked::STRING, true, true, true, 0)
+        s->bind(c.input, "other", 0, checked::STRING, true, true, true, 0)
+        s->bind(c.input, "saved", 0, checked::STRING, false, false, true, 2)
+        s->bind(c.input, "apart", 0, checked::STRING, false, false, true, 4)
+        s->reserve(2, write, 1)
+        s->end_changed(0, null)
+        testing::expect(s.reason == 0 && s.loans.len() == 1)
+        testing::expect(s.locals[2].state.invalid == write)
+        testing::expect(!s.locals[3].state.invalid)
+    }
+}
+
+test "only a proof that stood before a task scope and never ended there outlives it" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let t: checked::Type = checked::BOOL.optional()
+    for name in ["kept", "again", "inside", "left"] {
+        s->bind(c.input, name, 0, t, true, true, true, 0)
+    }
+    s.actual = checked::BOOL
+    for slot in [usize(1), 2, 4] {
+        s->wrapped(slot, t)
+    }
+    let outer: usize = s->begin_proof_scope()
+    let inner: usize = s->begin_proof_scope()
+    s->assigned(c, 4, t, 1)
+    s->wrapped(2, t)
+    s->wrapped(3, t)
+    // This write is on a path that leaves the body.
+    var fork: ForwardFork = s->fork()
+    s->assigned(c, 8, t, 1)
+    s.terminal = true
+    s->arm(mut fork)
+    s->arm(mut fork)
+    s->join(fork)
+    testing::expect(s.narrow(4, t) == checked::BOOL && s.narrow(6, t) == checked::BOOL)
+    s->end_proof_scope(inner)
+    s->end_proof_scope(outer)
+    testing::expect(s.reason == 0 && s.standing.len() == 0)
+    testing::expect(s.narrow(2, t) == checked::BOOL && s.narrow(8, t) == checked::BOOL)
+    testing::expect(s.narrow(4, t) == t && s.narrow(6, t) == t)
+    testing::expect(s.locals[0].state.present_field == 0)
+}
+
+test "a call's own conflict takes the place of an argument's error, but not of an earlier move" (
+    io: std::Io,
+) {
+    let bodies: [7]String = [
+        "var p: String = own q\nreturn last(p, p)",
+        "var p: String = own q\nlet gone: String = own p\nreturn two(mut p, p)",
+        "var p: String = own q\nvar n: usize = take(own p, p[0..<1])\nn += r.len()\nreturn n",
+        "var p: String = own q\nreturn take(p, p)",
+        // Nothing here meets.
+        "var p: String = own q\nreturn two(mut p, r)",
+        "var p: String = own q\nvar n: usize = take(own p, r)\np = \"a\".clone()\nn += two(mut p, r)\nreturn n",
+        "let p: String = own q\nvar n: usize = take(own p, r[0..<1])\nn += r.len()\nreturn n",
+    ]
+    for i, text in bodies {
+        var c: Engine = trial_engine()
+        c.input.params->push(checked::STRING)
+        c.input.params->push(checked::STRING)
+        c.input.result = checked::USIZE
+        for j, name in ["two", "take", "last"] {
+            var f: Callee = call_reader(checked::STRING)
+            f.slot = u32(j + 1)
+            f.types.params[0].writable = j == 0
+            f.types.params[0].owned = j == 1
+            f.types.params->push(call_param(checked::STRING, false))
+            f.types.params[1].owned = j == 2
+            f.types.ret = checked::USIZE
+            c.input.callees->put(name.clone(), own f)
+        }
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(mut c, "fn f(q: own String, r: String) usize {\n${text}\n}", io)
+        testing::expect((s.accepted != null) == (i > 3))
+        if i < 4 {
+            let code: String = ["same-value", "moved", "same-value", "same-value"][i].clone()
+            testing::expect(s.reports.items.len() != 0 && s.reports.items[0].name == code)
+        } else {
+            testing::expect(s.reports.items.len() == 0)
+        }
+    }
+}
+
+// The views of a list which a later loop in the same body grows.
+test "a change in a loop ends a view for the next pass only if one follows" (io: std::Io) {
+    for i, last in ["break", "return n", "n += 1", "if n == 1 { break }"] {
+        for view in ["let w: String = p", "let w: mut String = mut p"] {
+            var c: Engine = trial_engine()
+            c.input.params->push(checked::STRING)
+            c.input.result = checked::USIZE
+            var f: Callee = call_reader(checked::STRING)
+            f.slot = 1
+            f.types.params[0].writable = true
+            f.types.ret = checked::USIZE
+            c.input.callees->put("grow".clone(), own f)
+            c->call_table()
+            var s = Forward{ out: checked::Bodies.new(), .. }
+            try s->finish_body(
+                mut c,
+                "fn f(q: own String) usize {\nvar p: String = own q\nvar n: usize = 0\n${view}\nfor _ in 0..<2 {\nn += w.len()\nfor _ in 0..<3 {\nn += grow(mut p)\n}\n${last}\n}\nreturn n\n}",
+                io,
+            )
+            testing::expect((s.reason == 60) == (i > 1))
+        }
+    }
+}
+
+test "a name for a list lends its items to no record, and a name for one item does" (io: std::Io) {
+    let held = "Duo{ a: ys[0].name, b: ys[0].name }"
+    for i, body in [
+        "let ys = xs\nlet d = ${held}",
+        "let ys = xs\nlet zs = ys\nlet d = Duo{ a: zs[0].name, b: \"x\" }",
+        "let y: Named = xs[0]\nlet d = Duo{ a: y.name, b: y.name }",
+        "let y: Named = xs[0]\nlet z: String = y.name\nlet d = Duo{ a: z, b: z }",
+    ] {
+        var c: Engine = trial_engine()
+        let text = Field{ name: "name", start: 0, type: checked::STRING, public: true, .. }
+        let named: checked::Type = c.input.types->append(
+            TypeRow{
+                name: "Named",
+                src: c.input.source_ref,
+                public: true,
+                fields: List<Field>.from([own text]),
+                ..
+            },
+        )
+        let duo: checked::Type = c.input.types->append(
+            TypeRow{
+                name: "Duo",
+                src: c.input.source_ref,
+                public: true,
+                fields: List<Field>.from([
+                    Field{ name: "a", start: 0, type: checked::STRING, public: true, .. },
+                    Field{ name: "b", start: 0, type: checked::STRING, public: true, .. },
+                ]),
+                ..
+            },
+        )
+        for row in [named, duo] {
+            let id: u32 = row.named_index() ?? 0
+            try c.input.type_names->claim(null, c.input.types.row(id).name.clone(), id)
+        }
+        let origin = SourceRef.Std{ index: 0 }
+        let decl: u32 = c.input.types.len()
+        c.input.types->append(TypeRow{ name: SLICE_DECL, src: origin, .. })
+        let slice: checked::Type = c.input.types->append(
+            TypeRow{
+                name: "[]Named",
+                src: origin,
+                fields: List<Field>.from([
+                    Field{ name: "items", start: 0, type: c.input.types->pointer(named), .. },
+                    Field{ name: "count", start: 0, type: checked::USIZE, .. },
+                ]),
+                generic: decl,
+                args: List<checked::Type>.from([named]),
+                ..
+            },
+        )
+        c.input.params->push(slice)
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(mut c, "fn f(xs: []Named) {\n${body}\n}", io)
+        var moved: usize = 0
+        for d in s.reports.items {
+            if d.name == "move-item" {
+                moved += 1
+            }
+        }
+        testing::expect(moved == [usize(2), 1, 0, 0][i])
+        testing::expect((s.refusal != 0) == (i < 2))
+    }
+}
+
+test "a value changed by a later part is refused only where it is still to be read" (io: std::Io) {
+    for i, text in [
+        "size(two(p.title, grow(mut p)))",
+        "size(two(q.title, grow(mut p)))",
+        "size(one(p.n, grow(mut p)))",
+        "p.title == name(mut p)",
+        "q.title == name(mut p)",
+        "p.n == grow(mut p)",
+        "a[pick(mut a)] == 1",
+        "a[grow(mut p)] == 1",
+        "size(two(\"\${p.title}\${grow(mut p)}\", 1))",
+        "size(two(\"\${p.n}\${grow(mut p)}\", 1))",
+        "size(set(mut a[0], pick(mut a)))",
+        "size(two(p.title.clone(), grow(mut p)))",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        var row = TypeRow{ name: "Page", src: SourceRef.File{ index: 0 }, .. }
+        for k, name in ["title", "n"] {
+            let t: checked::Type = [checked::STRING, checked::USIZE][k]
+            row.fields->push(Field{ name: name.clone(), start: 0, type: t, public: true, .. })
+        }
+        let page: checked::Type = c.input.types->append(own row)
+        let array: checked::Type = c.input.types->array(4, checked::USIZE)
+        for t in [page, page, array] {
+            c.input.params->push(t)
+        }
+        c.input.result = checked::BOOL
+        for j, name in ["size", "grow", "name", "pick", "one", "two", "set"] {
+            var f: Callee = call_reader(
+                [
+                    checked::USIZE,
+                    page,
+                    page,
+                    array,
+                    checked::USIZE,
+                    checked::STRING,
+                    checked::USIZE,
+                ][j],
+            )
+            f.slot = u32(j + 1)
+            f.types.params[0].writable = j == 1 || j == 2 || j == 3 || j == 6
+            if j > 3 {
+                f.types.params->push(call_param(checked::USIZE, false))
+            }
+            f.types.ret = (
+                [
+                    checked::BOOL,
+                    checked::USIZE,
+                    checked::STRING,
+                    checked::USIZE,
+                    checked::USIZE,
+                    checked::USIZE,
+                    checked::USIZE,
+                ][j]
+            )
+            c.input.callees->put(name.clone(), own f)
+        }
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(
+            mut c,
+            "fn f(p: mut Page, q: Page, a: mut [4]usize) bool {\nreturn ${text}\n}",
+            io,
+        )
+        let bad: bool = i == 0 || i == 3 || i == 6 || i == 8 || i == 10
+        let shown: bool = s.reports.items.len() != 0 && s.reports.items[0].name == "same-value"
+        testing::expect(shown == bad)
+        testing::expect((s.accepted != null) != bad)
+    }
+}
+
+test "a stopped walk binds no name, and the recovery binds one with its row" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "a", 0, checked::BOOL, false, false, true, 0)
+    s->add_local(checked::Local{ name: s.out->intern("a"), type: checked::BOOL, .. })
+    s->stop(53)
+    s->bind(c.input, "b", 0, checked::BOOL, false, true, true, 0)
+    testing::expect(s.locals.len() == 1 && s.slot("b") == 0 && s.reason == 53)
+    testing::expect(s->bind_checked(c.input, "b", 0, checked::ERR, false, true, true, 0, true) == 0)
+    s->add_local(checked::Local{ name: s.out->intern("b"), type: checked::ERR, .. })
+    testing::expect(s.slot("b") == 2 && s.locals.len() == usize(s.next_local))
+}
+
+test "a fork that an error left open ends with its statement, and accepts nothing" {
+    for told in [true, false] {
+        let c: Engine = trial_engine()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        let t: checked::Type = checked::BOOL.optional()
+        for name in ["x", "y"] {
+            s->bind(c.input, name, 0, t, true, true, true, 0)
+        }
+        s.actual = checked::BOOL
+        s->wrapped(1, t)
+        var outer: ForwardFork = s->fork()
+        s->bind(c.input, "inside", 0, t, true, true, true, 0)
+        let marks = ForwardMarks{
+            forks: s.forks,
+            limit: s.limit,
+            undo: s.undo.len(),
+            merged: s.merged.len(),
+            tasks: s.tasks,
+            apart: s.apart.len(),
+        }
+        // One arm arrives and the next one holds the error.
+        var inner: ForwardFork = s->fork()
+        s->assigned(c, 2, t, 1)
+        s->assigned(c, 6, t, 1)
+        s->arm(mut inner)
+        s->assigned(c, 2, t, 1)
+        s->assigned(c, 6, t, 1)
+        s.reason = 1128
+        s->arm(mut inner)
+        s->join(inner)
+        testing::expect(s.forks == 2 && s.limit == 3 && s.merged.len() == 2)
+        if told {
+            s->worked_out_again(c.src, 0, "x")
+        }
+        s.reason = 0
+        s->close_forks(marks)
+        testing::expect((s.reason == 0) == told)
+        testing::expect(s.forks == 1 && s.limit == 2 && s.merged.len() == 0)
+        for d in s.undo {
+            testing::expect(d.slot <= 2)
+        }
+        // The block of `inside` ends before the outer arm does.
+        s.reason = 0
+        s.locals->pop()
+        s->arm(mut outer)
+        testing::expect(s.narrow(2, t) == checked::BOOL)
+        s->arm(mut outer)
+        s->join(outer)
+        testing::expect(s.forks == 0 && s.limit == 0 && s.undo.len() == 0)
+        testing::expect(s.narrow(2, t) == t)
+    }
+}
+
+test "a name keeps its declared type when its value is refused" (io: std::Io) {
+    for i, call in ["two(mut p, p)", "two(mut p, r)"] {
+        var c: Engine = trial_engine()
+        c.input.params->push(checked::STRING)
+        c.input.params->push(checked::STRING)
+        c.input.result = checked::USIZE
+        var f: Callee = call_reader(checked::STRING)
+        f.slot = 1
+        f.types.params[0].writable = true
+        f.types.params->push(call_param(checked::STRING, false))
+        f.types.ret = checked::STRING
+        c.input.callees->put("two".clone(), own f)
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(
+            mut c,
+            "fn f(q: own String, r: String) usize {\nvar p: String = own q\nlet s: String = ${call}\nreturn ${["s", "s.len()"][i]}\n}",
+            io,
+        )
+        testing::expect((s.accepted != null) == (i == 1))
+        testing::expect((s.refusal != 0) == (i == 0))
+        testing::expect(s.reports.items.len() == 2 * usize(i == 0))
+        if i == 0 {
+            testing::expect(s.reports.items[0].name == "same-value")
+            testing::expect(s.reports.items[1].name == "type-mismatch")
+        }
+    }
+}
+
+test "a call's conflict comes before an argument of a wrong type" (io: std::Io) {
+    for i, call in ["three(mut p, n, p)", "three(mut p, n, r)", "three(mut p, r, r)"] {
+        var c: Engine = trial_engine()
+        c.input.params->push(checked::STRING)
+        c.input.params->push(checked::STRING)
+        c.input.result = checked::USIZE
+        var f: Callee = call_reader(checked::STRING)
+        f.slot = 1
+        f.types.params[0].writable = true
+        f.types.params->push(call_param(checked::STRING, false))
+        f.types.params->push(call_param(checked::STRING, false))
+        f.types.ret = checked::USIZE
+        c.input.callees->put("three".clone(), own f)
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(
+            mut c,
+            "fn f(q: own String, r: String) usize {\nvar p: String = own q\nlet n: usize = r.len()\nreturn n + ${call}\n}",
+            io,
+        )
+        testing::expect((s.accepted != null) == (i == 2))
+        testing::expect(s.reports.items.len() == usize(i != 2))
+        if i != 2 {
+            testing::expect(s.reports.items[0].name == ["same-value", "type-mismatch"][i])
+        }
+    }
+}
+
+test "a writable name ends when a call changes its place, not while the arguments run" (
+    io: std::Io,
+) {
+    for i, body in [
+        "n += put(mut p.a, g.b.len())",
+        "n += put(mut p.a, g.a.len())",
+        "n += pair(mut p.a, g.b)",
+        "n += pair(mut p.a, g.a)",
+        "n += put(mut p.a, g.b.len())\nn += g.b.len()",
+        "n += put(mut p.a, 1) + g.b.len()",
+    ] {
+        var c: Engine = trial_engine()
+        let duo: checked::Type = c.input.types->append(
+            TypeRow{
+                name: "Duo",
+                src: c.input.source_ref,
+                public: true,
+                fields: List<Field>.from([
+                    Field{ name: "a", start: 0, type: checked::STRING, public: true, .. },
+                    Field{ name: "b", start: 0, type: checked::STRING, public: true, .. },
+                ]),
+                ..
+            },
+        )
+        try c.input.type_names->claim(null, "Duo", duo.named_index() ?? 0)
+        c.input.params->push(duo)
+        c.input.result = checked::USIZE
+        for j, name in ["put", "pair"] {
+            var f: Callee = call_reader(checked::STRING)
+            f.slot = u32(j + 1)
+            f.types.params[0].writable = true
+            f.types.params->push(call_param([checked::USIZE, checked::STRING][j], false))
+            f.types.ret = checked::USIZE
+            c.input.callees->put(name.clone(), own f)
+        }
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(
+            mut c,
+            "fn f(q: own Duo) usize {\nvar p: Duo = own q\nvar n: usize = 0\nlet g: mut Duo = mut p\n${body}\nreturn n\n}",
+            io,
+        )
+        var code = ""
+        for d in s.reports.items {
+            if d.name == "same-value" || d.name == "borrowed" {
+                code = d.name.clone()
+            }
+        }
+        testing::expect(code == ["", "", "", "same-value", "borrowed", "borrowed"][i])
+        testing::expect(s.reason == 0 || i > 2)
+    }
+}
+
+// An assignment with no text behind it.
+fn (s: mut Forward)->assigned(c: Engine, target: u32, t: checked::Type, statement: u32) {
+    let nothing = ast::ExprRef{ index: 0 }
+    let write = ast::Assign{ target: nothing, op: null, op_start: 0, value: nothing, .. }
+    s->assign(c.input, c.src, c.file.arena, write, target, t, statement, 0)
+}

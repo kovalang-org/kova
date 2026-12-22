@@ -1,0 +1,1418 @@
+import std
+import kova_selfhost::parser
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+test "a chained initializer must still begin with its resulting type" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "String.over(bytes).clone()")
+    let a: mut ast::Arena = mut c.file.arena
+    let root: ast::ExprRef = a->add_expr(
+        ast::Expr{ start: 0, end: 6, kind: ast::ExprKind.Name{ text: diag::Spelling.span(0, 6) } },
+    )
+    var value: ast::ExprRef = root
+    for name in [ast::Name.span(7, 11), ast::Name.span(19, 24)] {
+        value = a->add_expr(
+            ast::Expr{
+                start: 0,
+                end: u32(c.src.text.len()),
+                kind: ast::ExprKind.MethodCall{
+                    object: value,
+                    name: name,
+                    args: ast::Run<ast::ExprRef>{ .. },
+                    arrow: false,
+                    type_args: null,
+                },
+            },
+        )
+    }
+    testing::expect(c.input->shows_local_type(c.src, a, value, checked::STRING, 0))
+    testing::expect(!c.input->shows_local_type(c.src, a, value, checked::USIZE, 0))
+}
+
+test "only the first all-compute parameter is offered to the package" {
+    let src = diag::Source.init("body.kova", "io_a io_b io_c io_a io_b io_c")
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    var params = List<ast::Param>.new()
+    for at in [u32(0), u32(5), u32(10)] {
+        let name = ast::Name.span(at, at + 4)
+        params->push(ast::Param{ name: name, mode: null, type_name: name })
+        s.io_reads->push(LocalDecl{ name: name.spelling, start: at, .. })
+        let use = diag::Spelling.span(at + 15, at + 19)
+        s->note_authority(src, use, false)
+        s->note_authority(src, use, true)
+    }
+    s->note_authority(src, diag::Spelling.span(0, 4), false)
+    let f = ast::Fn{
+        start: 0,
+        name: ast::Name.span(0, 4),
+        params: own params,
+        ret: null,
+        body: ast::Stmts{ .. },
+        end: 29,
+        ..
+    }
+    var decls = List<LocalDecl>.new()
+    s.publish_authority(mut decls, ast::Decl.Func{ value: f })
+    testing::expect(decls.len() == 3 && decls[0].reads == 2 && decls[0].compute_reads == 0)
+    testing::expect(decls[1].compute_reads == 1 && decls[2].compute_reads == 0)
+}
+
+test "a parameter read but not changed warns only for mut" {
+    var c: Engine = trial_engine()
+    c.input.name = "read"
+    c.input.params->push(checked::TYPE_U32)
+    let name = ast::Name.span(0, 1)
+    let p = ast::Param{
+        name: name,
+        mode: ast::Mode{ kind: ast::ModeKind.Mut, start: 0 },
+        type_name: name,
+    }
+    let f = ast::Fn{
+        start: 0,
+        name: name,
+        params: List<ast::Param>.from([p]),
+        ret: null,
+        body: ast::Stmts{ .. },
+        end: 1,
+        ..
+    }
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "x", 0, checked::TYPE_U32, false, true, true, 0)
+    s.locals[0].read = true
+    c.input.fixed_by = "Writer"
+    s->parameter_warnings(c.input, c.src, f)
+    testing::expect(s.reason == 0 && s.warnings.items.len() == 0)
+    c.input.fixed_by = null
+    s->parameter_warnings(c.input, c.src, f)
+    testing::expect(s.reason == 0 && s.warnings.items.len() == 1)
+    s->finish_reports(c.input, c.src, c.diags.items)
+    testing::expect(s.warning_only && s.reports.items.len() == 1)
+    let row: diag::Diagnostic = s.reports.items[0]
+    testing::expect(row.warning && row.name == "unchanged-mut")
+    testing::expect(row.fix == "take it read-only: `x: u32`, and pass it without `mut`")
+}
+
+test "a suppressed parameter warning still checks the whole body" (io: std::Io) {
+    for body in ["", "missing()"] {
+        var c: Engine = trial_engine()
+        let text = "export fn f(x: u32) {\n${body}\n}"
+        c.src = diag::Source.init("job.kova", text.clone())
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        c.input.span.end = u32(text.len())
+        c.input.name = "f"
+        c.input.params->push(checked::TYPE_U32)
+        c->call_table()
+        let d: ast::Decl = c.file.decls[0]
+        match d {
+            ast::Decl.Func => {
+                let block = ast::Block{
+                    stmts: d.value.body,
+                    start: d.value.open,
+                    end: d.value.end,
+                    ..
+                }
+                var s = Forward{ out: checked::Bodies.new(), .. }
+                var prior = diag::DiagnosticList{ .. }
+                prior->add(c.src, 0, "header", "bad header", null)
+                s->attempt(mut c.input, c.src, c.file.arena, d, block, false, prior.items)
+                testing::expect((s.accepted != null) == (body == ""))
+                if body == "" {
+                    testing::expect(s.warnings.items.len() == 1 && s.warnings.items[0].warning)
+                }
+                s->attempt(mut c.input, c.src, c.file.arena, d, block, false, [])
+                testing::expect((s.accepted != null) == (body == ""))
+                testing::expect(s.warning_only == (body == ""))
+            }
+            _ => panic("expected a function")
+        }
+    }
+}
+
+test "new first retains a hidden parameter warning without publishing it" (io: std::Io) {
+    var w = BodyWorkspace.new()
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.params->push(checked::TYPE_U32)
+    let text = "fn f(x: u32) {}"
+    c.src = diag::Source.init("job.kova", text.clone())
+    c.input.span.end = u32(text.len())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    c.diags->add(c.src, 0, "header", "bad header", null)
+    try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+    testing::expect(w.forward.accepted != null && !w.warned && c.diags.items.len() == 1)
+    testing::expect(w.engine.warnings.items.len() == 1)
+    let row: diag::Diagnostic = w.engine.warnings.items[0]
+    testing::expect(row.warning && row.name == "unused-parameter" && row.col == 6)
+}
+
+test "accepted edits publish exactly once and reset between bodies" (io: std::Io) {
+    var w = BodyWorkspace.new()
+    var c: Engine = trial_engine()
+    c.input.request_types = true
+    c.input.result = checked::BOOL
+    for i, text in [
+        "fn f() bool {\nlet ok = !false\nreturn ok\n}",
+        "fn f() bool {\nreturn true\n}",
+    ] {
+        c.src = diag::Source.init("job.kova", text.clone())
+        c.input.span.end = u32(text.len())
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+        testing::expect(w.forward.accepted != null && c.diags.items.len() == 0)
+        testing::expect(w.typed.len() == 1 - i)
+        if i == 0 {
+            let edit: diag::Piece = w.typed[0].insertion
+            testing::expect(edit.start == 20 && edit.end == 20 && edit.text == ": bool")
+        }
+    }
+}
+
+test "constant operands reach their consumer without replacing checked operators" (io: std::Io) {
+    var w = BodyWorkspace.new()
+    var c: Engine = trial_engine()
+    c.input.result = checked::TYPE_I32
+    for i, expr in [
+        "(6 + 3) / (4 - 1)",
+        "-(6 + 3)",
+        "3 / (4 - 4)",
+        "1 << (30 + 2)",
+        "2147483647 + 1",
+    ] {
+        let text = "fn f() i32 {\nreturn ${expr}\n}"
+        c.src = diag::Source.init("job.kova", text.clone())
+        c.input.span.end = u32(text.len())
+        c.diags.items->clear()
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+        testing::expect((w.forward.accepted != null) == (i < 2))
+        testing::expect((c.diags.items.len() == 0) == (i < 2))
+    }
+}
+
+test "parentheses do not attach an origin to an implicit optional lift" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::TYPE_U32)
+    c.input.result = checked::TYPE_U32.optional()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_body(mut c, "fn f(n: u32) ?u32 {\nreturn (n)\n}", io)
+    let id: ?checked::ExprId = s.value
+    if id == null || s.accepted == null {
+        panic("expected a lifted parameter")
+    }
+    let row: checked::Expr = s.out.expr(id)
+    match row.kind {
+        checked::ExprKind.Wrap => testing::expect(row.origin == null)
+        _ => panic("expected an optional lift")
+    }
+}
+
+test "a pull loop offers an edit only when it preserves comments" (io: std::Io) {
+    var w = BodyWorkspace.new()
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::TYPE_U32.optional())
+    for i, comment in ["", "// poll again\n"] {
+        let text = "fn f(value: ?u32) {\nfor {\n${comment}let x = value\nif x == null {\nbreak\n}\n}\n}"
+        c.src = diag::Source.init("job.kova", text.clone())
+        c.input.span.end = u32(text.len())
+        c.diags.items->clear()
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+        if w.forward.refusal == 0 {
+            panic("reason ${w.forward.reason} pending ${w.forward.pending}")
+        }
+        testing::expect(w.forward.published != null && w.forward.accepted == null)
+        let row: diag::Diagnostic = c.diags.items[0]
+        testing::expect(row.name == "pull-loop" && row.edit.len() == 1 - i)
+        testing::expect(row.fix != null && row.fix.starts_with("write `for value != null {`"))
+        testing::expect(c.diags.items.len() == 1 && w.forward.reports.items.len() == 0)
+    }
+}
+
+test "a previous callback does not hide the next receiver warning" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.needs_callback_check = true
+    c.input.name = "peek"
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "Bucket", src: SourceRef.Std{ index: 0 }, .. },
+    )
+    c.input.params->push(t)
+    c.src = diag::Source.init("job.kova", "fn (b: Bucket).peek() {}")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    testing::expect(c.diags.items.len() == 0)
+    let d: ast::Decl = c.file.decls[0]
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    match d {
+        ast::Decl.Func => {
+            s->signature_rules(c.input, c.src, d.value)
+            s->parameters_for(mut c.input, c.src, d.value)
+            s->parameter_warnings(c.input, c.src, d.value)
+        }
+        _ => panic("expected method")
+    }
+    s->finish_reports(c.input, c.src, [])
+    testing::expect(s.warning_only && s.reports.items.len() == 1)
+    let row: diag::Diagnostic = s.reports.items[0]
+    testing::expect(row.name == "unused-parameter")
+    testing::expect(
+        row.fix
+        == "declare the function on the type, `fn Bucket.peek(…)`, or name it `_` if the signature is fixed from outside: `fn (_: Bucket).peek(…)`",
+    )
+}
+
+test "operator spelling depends on equal alias declarations, not just equal types" {
+    let c: Engine = trial_engine()
+    var r = ForwardAliases{ .. }
+    let left = checked::ExprId{ index: 1 }
+    let right = checked::ExprId{ index: 2 }
+    let sum = checked::ExprKind.Binary{
+        op: ast::BinOp.Add,
+        lhs: left,
+        rhs: right,
+        loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
+    }
+    for i, other in [u32(3), u32(4)] {
+        r->reset()
+        r.values->put(left.index, ForwardAlias.Named{ id: 3 })
+        r.values->put(right.index, ForwardAlias.Named{ id: other })
+        r->record(c.input, c.src, c.out, checked::ExprId{ index: 3 }, sum, ast::ExprKind.Bad)
+        testing::expect((r.operand(3) == 3) == (i == 0))
+    }
+}
+
+// Whether nothing in the body was found wrong. These tests declare little of
+// `std`, so the walk may stop at a slice, say, which isn't an error.
+fn (s: Forward).nothing_wrong() bool {
+    for d in s.reports.items {
+        if d.name != "cannot-check" {
+            return false
+        }
+    }
+    return true
+}
+
+fn (s: mut Forward)->finish_body(c: mut Engine, text: String, io: std::Io) !parser::Error {
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    try s->finish_job(mut c, text, io)
+}
+
+fn (s: mut Forward)->finish_job(c: mut Engine, text: String, io: std::Io) !parser::Error {
+    c.src = diag::Source.init("job.kova", text.clone())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let d: ast::Decl = c.file.decls[0]
+    match d {
+        ast::Decl.Func => {
+            let block = ast::Block{ stmts: d.value.body, start: d.value.open, end: d.value.end, .. }
+            s->attempt(mut c.input, c.src, c.file.arena, d, block, false, [])
+        }
+        _ => panic("expected a function")
+    }
+}
+
+test "borrowed callback calls use an indirect callee and a return cannot keep it" (io: std::Io) {
+    for i, text in [
+        "fn f(check: fn() bool) bool {\nreturn check()\n}",
+        "fn f(check: fn() bool) fn() bool {\nreturn check\n}",
+        "fn f(check: own fn() bool) bool {\nreturn check()\n}",
+        "fn f(check: own fn() bool) fn() bool {\nreturn check\n}",
+        "fn f(check: fn() bool) bool {\nlet use = check\nreturn use()\n}",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.request_types = true
+        let callback: checked::Type = c.input.types->append(
+            TypeRow{
+                name: "fn() bool",
+                src: SourceRef.File{ index: 0 },
+                args: List<checked::Type>.from([checked::BOOL]),
+                func: FuncShape{ modes: List<ParamMode>.new(), ret: true },
+                ..
+            },
+        )
+        c.input.params->push(callback)
+        c.input.result = checked::BOOL
+        if i == 1 || i == 3 {
+            c.input.result = callback
+        }
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(mut c, text, io)
+        if i == 0 {
+            let id: ?checked::ExprId = s.value
+            if id == null || s.accepted == null {
+                panic("missing call")
+            }
+            let k: checked::ExprKind = s.out.expr(id).kind
+            match k {
+                checked::ExprKind.Call => testing::expect(k.call.through != null)
+                _ => panic("expected indirect call")
+            }
+        } else if i == 4 {
+            testing::expect(
+                s.refusal != 0
+                && s.reports.items.len() == 1
+                && s.reports.items[0].name == "callback-escape",
+            )
+        } else if i == 3 {
+            testing::expect(s.accepted != null)
+        } else if i == 2 {
+            testing::expect(s.warning_only && s.reports.items[0].name == "unused-own")
+        } else {
+            testing::expect(s.refusal != 0 && s.reports.items[0].name == "callback-escape")
+        }
+    }
+}
+
+test "taking a cleanup owner is useful even when it is never read" (io: std::Io) {
+    for cleanup in [false, true] {
+        var c: Engine = trial_engine()
+        let t: checked::Type = c.input.types->append(
+            TypeRow{ name: "Token", src: SourceRef.File{ index: 0 }, drops: cleanup, .. },
+        )
+        c.input.params->push(t)
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(mut c, "fn (x: own Token).consume() {}", io)
+        testing::expect(s.accepted != null && s.warning_only != cleanup)
+        if !cleanup {
+            testing::expect(s.warning_only && s.reports.items[0].name == "unused-own")
+        }
+    }
+}
+
+test "a writable return changes its own parameter, never a copy" (io: std::Io) {
+    for i, body in ["x", "(x)", "x + 1"] {
+        var c: Engine = trial_engine()
+        c.input.params->push(checked::TYPE_U32)
+        c.input.result = checked::TYPE_U32
+        c.input.place = checked::ResultPlace.Whole
+        c.input.view = 0
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(mut c, "fn f(x: mut u32) mut u32 in x {\nreturn ${body}\n}", io)
+        testing::expect((s.accepted != null) == (i != 2))
+        if i == 2 {
+            testing::expect(s.refusal == 1906 && s.reports.items[0].name == "place-return")
+        }
+        if i != 2 {
+            let id: ?checked::ExprId = s.value
+            testing::expect(
+                id != null && s.out.expr(id).intent.output == checked::OutputIntent.Borrow,
+            )
+        }
+    }
+}
+
+test "main warnings render the signature without just the unused parameter" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.is_main = true
+    c.input.name = "main"
+    c.input.params->push(checked::TYPE_U32)
+    c.input.params->push(checked::BOOL)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_body(mut c, "pub fn main(first: u32, second: bool) {}", io)
+    testing::expect(s.warning_only && s.reports.items.len() == 2)
+    testing::expect(
+        s.reports.items[0].fix
+        == "leave it out, `pub fn main(second: bool)`: start-up passes `main` only what it declares",
+    )
+    testing::expect(
+        s.reports.items[1].fix
+        == "leave it out, `pub fn main(first: u32)`: start-up passes `main` only what it declares",
+    )
+}
+
+test "array constructors show the full length; literals need a hole" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    let t: checked::Type = c.input.types->array(2, checked::BOOL)
+    c.input.request_types = true
+    c.input.result = t
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_body(
+        mut c,
+        "fn f() [2]bool {\nlet pair = [2]bool.filled(true)\nreturn pair\n}",
+        io,
+    )
+    testing::expect(s.accepted != null && s.typed.len() == 0)
+    try s->finish_body(mut c, "fn f() [2]bool {\nlet pair = [true, false]\nreturn pair\n}", io)
+    // The types lane supplies the inferred literal row; inspect the draft edit.
+    testing::expect(s.typed.len() == 1)
+    testing::expect(s.typed[0].insertion.text == ": [_]bool")
+}
+
+test "new first reports the outermost nonfinite operation and its exact edit" (io: std::Io) {
+    for expr in [
+        "1.0 / 0.0",
+        "-1.0 / 0.0",
+        "1.0 + 5.0 % 0.0",
+        "-(-1.0 / 0.0)",
+        "-f64.NAN",
+        "f64(f32(f64.INF))",
+        "f32(f64.MAX)",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.name = "f"
+        let narrow: bool = expr.starts_with("f32")
+        let result: String
+        c.input.result = checked::TYPE_F64
+        if narrow {
+            result = "f32"
+            c.input.result = checked::TYPE_F32
+        } else {
+            result = "f64"
+        }
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        let text = "fn f() ${result} {\nreturn ${expr}\n}"
+        c.input.span.end = u32(text.len())
+        try s->finish_body(mut c, text, io)
+        if s.refusal != 1910 || s.reports.items.len() == 0 {
+            panic("${expr}: ${s.reason} pending ${s.pending} lone ${s.lone_return}")
+        }
+    }
+}
+
+test "single-step integer failures agree with the complete report" (io: std::Io) {
+    for expr in [
+        "2147483647 + 1",
+        "12 / 0",
+        "9 % 0",
+        "-2147483648 / -1",
+        "i32(i64(2147483648))",
+        "1 << (31 + 1)",
+        "1 >> (0 - 1)",
+        "1 << 32",
+        "i32.MAX + 1",
+        "i32.MAX + 1 - 1",
+        "i32.MAX +% 0 + 1",
+        "i32.MIN / -1",
+        "-i32.MIN",
+        "i32(i16.MIN) * 65537",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.name = "f"
+        c.input.result = checked::TYPE_I32
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        let text = "fn f() i32 {\nreturn ${expr}\n}"
+        c.input.span.end = u32(text.len())
+        try s->finish_body(mut c, text, io)
+        if s.refusal == 0 || s.reports.items.len() == 0 {
+            panic("${expr}: ${s.reason} pending ${s.pending} lone ${s.lone_return} ")
+        }
+    }
+}
+
+test "new first reports a folded shift in a return or a compound update" (io: std::Io) {
+    for body in [
+        "return n + (u8.MIN - 1)",
+        "return n >> (7 + 2)",
+        "let a = n << 8\nvar x: u8 = a\nx >>= 9\nreturn x << 10",
+        "let a = u8(200 + 100)\nlet b: u8 = 10 / 0\nreturn n + a + b",
+        "var x: u8 = n\nx <<= 7 + 2\nreturn x",
+        "var x: u8 = n\nx %= 2 - 2\nreturn x",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.name = "f"
+        c.input.params->push(checked::TYPE_U8)
+        c.input.result = checked::TYPE_U8
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        let text = "fn f(n: u8) u8 {\n${body}\n}"
+        c.input.span.end = u32(text.len())
+        try s->finish_body(mut c, text, io)
+        if s.refusal == 0 || s.reports.items.len() == 0 {
+            panic("${body}: ${s.reason} pending ${s.pending} ")
+        }
+    }
+}
+
+test "a writable binding installs a scoped borrow, not an owner" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.export_facts = true
+    c.input.demand = BodyDemand.Packet
+    c.input.params->push(checked::TYPE_U32)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_job(mut c, "fn f(x: mut u32) {\nlet n: mut u32 = mut x\nn.* = 8\n}", io)
+    testing::expect(s.accepted != null && s.events.cleanup.len() != 0)
+    let install: ForwardDebt = s.events.cleanup[0]
+    testing::expect(install.local == 1 && install.end_borrow && !install.owner)
+}
+
+test "an optional writable result keeps the borrowed payload's mode" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.export_facts = true
+    c.input.demand = BodyDemand.Packet
+    c.input.params->push(checked::STRING)
+    c.input.result = checked::STRING.optional()
+    c.input.place = checked::ResultPlace.Maybe
+    c.input.view = 0
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_job(mut c, "fn f(x: mut String) ?mut String in x {\nreturn x\n}", io)
+    testing::expect(s.accepted != null && s.events.injections.len() == 1)
+    testing::expect(s.events.injections[0].value.mode == checked::Mode.ReadView)
+}
+
+test "nullable writable bindings lend payloads, never the whole optional" {
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.locals->push(ForwardLocal{ index: 3, start: 0, id: 0, type: checked::BOOL.optional(), .. })
+    s.events.leaves->push(3)
+    s->write_place(2, ForwardWrite.Payload)
+    testing::expect(s.reason == 0)
+    s->write_place(2, ForwardWrite.Replace)
+    testing::expect(s.reason == 304)
+    s.events->reset(false)
+    s.reason = 0
+    s->write_place(2, ForwardWrite.Borrow)
+    testing::expect(s.reason == 0)
+}
+
+test "resuming the source ends a writable binding, including for whole stores" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::TYPE_U32)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_job(mut c, "fn f(x: mut u32) {\nlet n: mut u32 = mut x\nn.* = 8\nx.* = 9\n}", io)
+    testing::expect(s.accepted != null)
+    try s->finish_job(mut c, "fn f(x: mut u32) {\nlet n: mut u32 = mut x\nx.* = 9\nn.* = 8\n}", io)
+    testing::expect(s.accepted == null && s.refusal != 0 && s.reports.items.len() == 1)
+    testing::expect(s.reports.items[0].name == "borrowed" && s.reports.items[0].line == 3)
+}
+
+test "a read is only offered above a writable name when its own names are bound there" (
+    io: std::Io,
+) {
+    let whole = "or read `x[k]` into a `let` before the `let` on line 3, and use that here"
+    let copied = "or read a copy made before the `let` on line 2, `let x_copy: [4]u32 = x`, in its place"
+    for i, text in [
+        "let k: usize = 1\nlet a = mut x[0]\nlet n = x[k]\na.* = 2\nreturn n",
+        "let a = mut x[0]\nlet k: usize = 1\nlet n = x[k]\na.* = 2\nreturn n",
+        "let a = mut x[0]\nvar n: u32 = 0\nif true {\nlet k: usize = 1\nn = x[k]\n}\na.* = 2\nreturn n",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        c.input.params->push(c.input.types->array(4, checked::TYPE_U32))
+        c.input.result = checked::TYPE_U32
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(mut c, "fn f(x: mut [4]u32) u32 {\n${text}\n}", io)
+        testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+        let fix: String = s.reports.items[0].fix.clone() ?? ""
+        if (
+            s.reports.items[0].name != "borrowed"
+            || fix.contains(whole) != (i == 0)
+            || fix.contains(copied) != (i != 0)
+        ) {
+            panic("${s.reports.items[0].name}: ${fix}")
+        }
+    }
+}
+
+test "an owner is copied above a writable name, and moving it is no read" (io: std::Io) {
+    let bodies: [_]String = [
+        "let w = mut h.v\nsize(1, h.v)\nw.* = \"x\".clone()",
+        "let w = mut h.v\nput(1, h.n)\nsize(1, h.v)\nw.* = \"x\".clone()",
+        "let w = mut h.n\nput(1, h.n)\nw.* = 2",
+        "let w = mut h.v\nlet n = h.v.len()\nw.* = \"x\".clone()\nput(1, u32(n))",
+        "var v = \"x\".clone()\nlet w = mut v\nsize(1, v)\nw.* = \"y\".clone()",
+        "var v = \"x\".clone()\nlet w = mut v\ntake(1, own v)\nw.* = \"y\".clone()",
+        "var v = \"x\".clone()\nlet w = mut v\nlet moved = own v\nw.* = \"y\".clone()\nsize(1, moved)",
+    ]
+    let wanted: [_]String = [
+        "; or read it before the `let` on line 2",
+        "; or read it before the `let` on line 2",
+        "; or read `h.n` into a `let` before the `let` on line 2, and use that here",
+        "; or read `h.v.len()` into a `let` before the `let` on line 2, and use that here",
+        "; or read a copy made before the `let` on line 3, `let v_copy: String = v.clone()`, in its place",
+        "move the change below the last use of `w`, on line 5 or later",
+        "move the change below the last use of `w`, on line 5 or later",
+    ]
+    let how: [_]String = [
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "moved into `take`",
+        "moved into `moved`",
+    ]
+    for i, text in bodies {
+        var c: Engine = trial_engine()
+        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        var holder = TypeRow{ name: "Holder", src: c.input.source_ref, .. }
+        holder.fields->push(Field{ name: "v", start: 0, type: checked::STRING, public: true, .. })
+        holder.fields->push(Field{ name: "n", start: 0, type: checked::TYPE_U32, public: true, .. })
+        c.input.params->push(c.input.types->append(own holder))
+        for j, name in ["size", "put", "take"] {
+            let t: checked::Type
+            if j == 1 {
+                t = checked::TYPE_U32
+            } else {
+                t = checked::STRING
+            }
+            var f: Callee = call_reader(checked::TYPE_U32)
+            f.slot = u32(j + 1)
+            f.types.params->push(call_param(t, false))
+            f.types.params[1].owned = j == 2
+            c.input.callees->put(name.clone(), own f)
+        }
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(mut c, "fn f(h: mut Holder) {\n${text}\n}", io)
+        if s.reports.items.len() == 0 {
+            panic("${i}: ${s.reason} ${s.refusal}")
+        }
+        let first: diag::Diagnostic = s.reports.items[0].clone()
+        let fix: String = first.fix.clone() ?? ""
+        if (
+            first.name != "borrowed"
+            || !fix.ends_with(wanted[i])
+            || !first.message.contains("can't be ${how[i]}:")
+        ) {
+            panic("${i}: ${first.name}: ${first.message}; ${fix}")
+        }
+    }
+}
+
+test "a returned writable success borrows only the payload" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.export_facts = true
+    c.input.demand = BodyDemand.Packet
+    c.input.params->push(checked::TYPE_U32)
+    c.input.result = checked::TYPE_U32.error_union(checked::Type.of_named(0))
+    c.input.place = checked::ResultPlace.Whole
+    c.input.view = 0
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_job(mut c, "fn f(x: mut u32) mut u32!E in x {\nreturn x\n}", io)
+    testing::expect(s.accepted != null && s.events.injections.len() == 1)
+    testing::expect(s.events.injections[0].value.mode == checked::Mode.WritePlaceSuccess)
+}
+
+test "a narrowed optional in a writable success lends the slot, not the error" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.export_facts = true
+    c.input.demand = BodyDemand.Packet
+    let failure: checked::Type = c.input.types->append(
+        TypeRow{ name: "Bad", src: SourceRef.File{ index: 0 }, .. },
+    )
+    c.input.params->push(failure.optional())
+    c.input.result = failure.optional().error_union(failure)
+    c.input.place = checked::ResultPlace.Whole
+    c.input.view = 0
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_job(
+        mut c,
+        "fn f(x: mut ?Bad) mut ?Bad!Bad in x {\nif x == null { panic(\"missing\") }\nreturn x\n}",
+        io,
+    )
+    testing::expect(s.accepted != null)
+    for edge in s.events.injections {
+        if edge.value.mode == checked::Mode.WritePlaceSuccess {
+            return
+        }
+    }
+    panic("missing writable success")
+}
+
+test "a writable payload retains the optional as a writable base" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.export_facts = true
+    c.input.demand = BodyDemand.Packet
+    c.input.params->push(checked::TYPE_U32.optional())
+    c.input.result = checked::TYPE_U32
+    c.input.place = checked::ResultPlace.Whole
+    c.input.view = 0
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let text = "fn f(x: mut ?u32) mut u32 in x {\nif x == null {\nx.* = 0\n}\nreturn x\n}"
+    try s->finish_job(mut c, text, io)
+    testing::expect(s.accepted != null)
+    for use in s.events.uses {
+        if use.injection != 0 && use.value.mode == checked::Mode.WritePlace {
+            return
+        }
+    }
+    panic("missing optional place")
+}
+
+test "a predicate cast depends on the first test, not a skipped operand" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::TYPE_U32)
+    c.input.result = checked::TYPE_U32
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let dynamic = "fn f(x: u32) u32 {\nreturn u32(x == 1 || x == 2 || x == 3)\n}"
+    try s->finish_body(mut c, dynamic, io)
+    testing::expect(s.accepted != null)
+    let skipped = "fn f(x: u32) u32 {\nreturn 1 / u32(false && x == 2 && x == 3)\n}"
+    try s->finish_body(mut c, skipped, io)
+    testing::expect(s.accepted == null)
+}
+
+test "reading a temporary error borrows its owned result for the statement" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let failure: checked::Type = c.input.types->append(
+        TypeRow{ name: "Bad", src: SourceRef.File{ index: 0 }, .. },
+    )
+    var get: Callee = call_reader(checked::BOOL)
+    get.types.ret = checked::STRING.error_union(failure)
+    c.input.callees->put("get", own get)
+    c.input.demand = BodyDemand.Packet
+    c.input.export_facts = true
+    c.input.result = checked::BOOL
+    c->call_table()
+    c.input.request_types = false
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_job(mut c, "fn main() bool {\nreturn get(true).error == null\n}", io)
+    testing::expect(s.accepted != null && s.events.unclaimed == 0)
+}
+
+test "a finite float chain keeps its operators and rejects a nonfinite parent" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.result = checked::TYPE_F64
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_body(mut c, "fn f() f64 {\nreturn 1.0 + 2.0 * 3.0\n}", io)
+    let value: ?checked::ExprId = s.value
+    if s.accepted == null || value == null {
+        panic("expected a folded float")
+    }
+    testing::expect(s.floats.get(value.index) == 7.0)
+    try s->finish_body(mut c, "fn f() f64 {\nreturn 1.0 / (2.0 - 2.0)\n}", io)
+    testing::expect(s.accepted == null && s.reason == 330)
+}
+
+test "a free call borrows a later argument and carries its writable mode on the expression" (
+    io: std::Io,
+) {
+    var c: Engine = trial_engine()
+    c.input.export_facts = true
+    c.input.demand = BodyDemand.Packet
+    c.input.params->push(checked::TYPE_U32)
+    c.input.result = checked::TYPE_U32
+    var f: Callee = call_reader(checked::BOOL)
+    f.types.params->push(call_param(checked::TYPE_U32, true))
+    f.types.ret = checked::TYPE_U32
+    f.place = checked::ResultPlace.Whole
+    f.view = 1
+    c.input.callees->put("select", own f)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_job(mut c, "fn f(x: mut u32) u32 {\nreturn select(true, mut x) + 1\n}", io)
+    testing::expect(s.accepted != null)
+    for i, use in s.events.uses {
+        if (
+            use.value.mode == checked::Mode.WritePlace
+            && use.value.backing != checked::Backing.Place
+        ) {
+            testing::expect(use.expr != null && s.events.call_site(u32(i + 2), use.expr))
+            return
+        }
+    }
+    panic("missing writable call")
+}
+
+test "only failure cleanup may leave a live writer" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "out", 0, checked::STRING, true, false, true, 0)
+    s.locals[0].writer = true
+    s->unwind(c.input, 0, 6)
+    testing::expect(s.reason == 0 && s.drops.actions.len() == 1)
+    s->unwind(c.input, 0, 4)
+    testing::expect(s.reason == 329)
+}
+
+test "an installed tag calculation is guarded only under comparison" {
+    let c: Engine = trial_engine()
+    var f: Callee = call_reader(checked::STRING)
+    f.short = "hmac"
+    f.access.src = SourceRef.Std{ index: 0 }
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let e = ast::ExprRef{ index: 1 }
+    s->callee_rules(f, c.file.arena, e)
+    testing::expect(s.reason == 0)
+    s.comparing = true
+    s->callee_rules(f, c.file.arena, e)
+    testing::expect(s.reason == 329)
+    s.reason = 0
+    f.on_value = true
+    f.owner = 1
+    s->callee_rules(f, c.file.arena, e)
+    testing::expect(s.reason == 0 && s.tagged != null && s.tagged.call == e)
+    s->callee_rules(f, c.file.arena, e)
+    testing::expect(s.reason == 329)
+}
+
+test "the place below projections is the call, not a separately tried value" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let field: ast::ExprRef = try c->parse_name_call("pick(mut xs).rows[0].name", io)
+    let base: ?ast::ExprRef = place_base(c.file.arena, field)
+    testing::expect(base != null && source_of(c.src, c.file.arena, base) == "pick(mut xs)")
+    let apart: ast::ExprRef = try c->parse_name_call("(try pick(mut xs)).name", io)
+    testing::expect(place_base(c.file.arena, apart) == null)
+}
+
+test "an optional place returned by a branch wraps the called place" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.export_facts = true
+    c.input.demand = BodyDemand.Packet
+    c.input.params->push(checked::STRING)
+    c.input.result = checked::STRING.optional()
+    c.input.place = checked::ResultPlace.Maybe
+    c.input.view = 0
+    var f: Callee = call_reader(checked::STRING)
+    f.types.params[0].writable = true
+    f.types.ret = checked::STRING
+    f.place = checked::ResultPlace.Whole
+    f.view = 0
+    c.input.callees->put("select", own f)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let text = "fn f(x: mut String) ?mut String in x {\nif true {\nreturn select(mut x)\n}\nreturn null\n}"
+    try s->finish_job(mut c, text, io)
+    testing::expect(s.accepted != null && s.events.injections.len() != 0)
+    testing::expect(s.events.injections[0].value.mode == checked::Mode.WritePlaceLeaf)
+}
+
+test "a writable return propagates the lending call's failure before lending success" (
+    io: std::Io,
+) {
+    var c: Engine = trial_engine()
+    c.input.export_facts = true
+    c.input.demand = BodyDemand.Packet
+    let failure: checked::Type = c.input.types->append(
+        TypeRow{ name: "Bad", src: SourceRef.File{ index: 0 }, .. },
+    )
+    c.input.params->push(checked::STRING)
+    c.input.result = checked::STRING.error_union(failure)
+    c.input.place = checked::ResultPlace.Whole
+    c.input.view = 0
+    var f: Callee = call_reader(checked::STRING)
+    f.types.params[0].writable = true
+    f.types.ret = c.input.result
+    f.place = checked::ResultPlace.Whole
+    f.view = 0
+    c.input.callees->put("select", own f)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_job(
+        mut c,
+        "fn f(x: mut String) mut String!Bad in x {\nreturn try select(mut x)\n}",
+        io,
+    )
+    testing::expect(s.accepted != null && s.events.injections.len() != 0)
+    testing::expect(s.events.injections[0].value.mode == checked::Mode.WritePlaceSuccess)
+}
+
+test "a projected store tries only the lending call" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.export_facts = true
+    c.input.demand = BodyDemand.Packet
+    var row = TypeRow{ name: "Cell", src: SourceRef.File{ index: 0 }, .. }
+    row.fields->push(Field{ name: "n", start: 0, type: checked::TYPE_U32, public: true, .. })
+    let cell: checked::Type = c.input.types->append(own row)
+    let failure: checked::Type = c.input.types->append(
+        TypeRow{ name: "Bad", src: SourceRef.File{ index: 0 }, .. },
+    )
+    c.input.params->push(cell)
+    c.input.result = checked::VOID.error_union(failure)
+    var f: Callee = call_reader(cell)
+    f.types.params[0].writable = true
+    f.types.ret = cell.error_union(failure)
+    f.place = checked::ResultPlace.Whole
+    f.view = 0
+    c.input.callees->put("select", own f)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_job(mut c, "fn f(x: mut Cell) !Bad {\ntry select(mut x).n += 1\n}", io)
+    testing::expect(s.accepted != null)
+    for use in s.events.uses {
+        if use.expr != null {
+            match s.out.expr(use.expr).kind {
+                checked::ExprKind.Try => return
+                _ => {}
+            }
+        }
+    }
+    panic("no failed edge for the lending call")
+}
+
+test "a stored writer is owed only until consumption or a proven failure" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let t: checked::Type = checked::STRING.error_union(checked::Type.of_named(0))
+    s->bind(c.input, "out", 0, t, true, true, true, 0)
+    testing::expect(s.writer_open(1))
+    let field: u32 = s.names->identify("error").index
+    let failure: u32 = s->project(2, field)
+    s.locals[0].writer = true
+    s.limit = 1
+    testing::expect(s->record_guard(ForwardGuard{ path: failure, .. }, false))
+    testing::expect(!s.writer_open(1))
+    let taken = ForwardState{ live: false, writer_done: true, .. }
+    let fork = ForwardFork{ start: 0, saved: 0, outer: 0, .. }
+    let failed: ForwardState = s.locals[0].state
+    let joined: ForwardState = s->combine(1, taken, failed, fork)
+    testing::expect(joined.writer_done && joined.present_field == 0)
+    s.locals[0].state = ForwardState{ live: false, .. }
+    testing::expect(!s.writer_open(1))
+    s.locals[0].state.maybe = true
+    testing::expect(s.writer_open(1))
+}
+
+test "folded conversions preserve width and do not hide zero divisors" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.result = checked::TYPE_F32
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_job(mut c, "fn f() f32 {\nreturn f32(f64(16777217.0) + 0.0)\n}", io)
+    testing::expect(s.accepted != null)
+    let id: ?checked::ExprId = s.value
+    testing::expect(id != null && s.float_number(id) == 16777216.0)
+    try s->finish_job(mut c, "fn f() f32 {\nreturn f32(f64.MAX)\n}", io)
+    testing::expect(s.accepted == null && s.reason == 330)
+    c.input.result = checked::TYPE_I32
+    try s->finish_job(mut c, "fn f() i32 {\nreturn 1 / i32(f64(0.25) + 0.5)\n}", io)
+    testing::expect(s.accepted == null)
+}
+
+test "new first records written dependencies even on a warmed row" (io: std::Io) {
+    var w = BodyWorkspace.new()
+    var c: Engine = trial_engine()
+    let n = Field{ name: "n", start: 3, type: checked::TYPE_U32, public: true, .. }
+    c.input.types->append(
+        TypeRow{
+            name: "Crate",
+            src: SourceRef.File{ index: 0 },
+            public: true,
+            fields: List<Field>.from([own n]),
+            settled: true,
+            ..
+        },
+    )
+    try c.input.type_names->claim(null, "Crate", 0)
+    c.input.result = checked::TYPE_U32
+    let text = "fn value() u32 {\nlet b = Crate{ n: 4 }\nreturn b.n\n}"
+    c.input.span.end = u32(text.len())
+    c.src = diag::Source.init("job.kova", text.clone())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    for i in 0..<2 {
+        c.input.summary_marks = Set<SummaryMark>.new()
+        try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+        testing::expect(w.forward.accepted != null && w.unchanged_types == (i != 0))
+        let seen: ?Seen = c.input.types.row(0).seen
+        testing::expect(seen != null && seen.written && seen.at == 25)
+        let marks: ?Set<SummaryMark> = c.input.summary_marks
+        testing::expect(
+            marks != null && marks.contains(SummaryMark{ index: 0, kind: FirstUse.Written }),
+        )
+    }
+}
+
+test "new first checks a callee against the active declaration closure" (io: std::Io) {
+    for covered in [false, true] {
+        var w = BodyWorkspace.new()
+        var c: Engine = trial_engine()
+        let text = "fn main() {\nread(true)\n}"
+        c.input.span.end = u32(text.len())
+        c.src = diag::Source.init("job.kova", text.clone())
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        c.input.callees->put("read", call_reader(checked::BOOL))
+        c->call_table()
+        var keys = FingerprintKeys.init(cycle_graph(false), [32]u8.filled(1), 0)
+        keys.bodies->push(BodyProbe{ key: [32]u8.filled(2), roots: List<u32>.from([2]), .. })
+        c.input->install_audit(own keys, ReadSampling{ .. }, !covered, false)
+        if c.input.audit == null {
+            panic("missing audit")
+        }
+        c.input.audit->watch_body(false, 1)
+        try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+        testing::expect(w.forward.accepted != null && c.diags.items.len() == 0)
+        if c.input.audit == null {
+            panic("lost audit")
+        }
+        c.input.audit->end_scope(false)
+        let outcome: ?ReadOutcome = c.input->take_read_outcome()
+        testing::expect(outcome != null && outcome.count != 0 && (outcome.missed == 0) == covered)
+    }
+}
+
+test "inferred writable edits distinguish an optional slot from an optional place" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.request_types = true
+    c.input.params->push(checked::TYPE_U32.optional())
+    c.input.params->push(checked::TYPE_U32)
+    var f: Callee = call_reader(checked::TYPE_U32)
+    f.types.params[0].writable = true
+    f.types.ret = checked::TYPE_U32.optional()
+    f.place = checked::ResultPlace.Maybe
+    f.view = 0
+    c.input.callees->put("select", own f)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_body(
+        mut c,
+        "fn f(x: mut ?u32, y: mut u32) {\nlet n = mut x\nn.* = 8\nlet p = mut select(mut y)\nif p != null {\np.* = 9\n}\n}",
+        io,
+    )
+    testing::expect(s.accepted != null && s.typed.len() == 2)
+    testing::expect(s.typed[0].insertion.text == ": mut ?u32")
+    testing::expect(s.typed[1].insertion.text == ": ?mut u32")
+}
+
+test "an inferred borrow of a narrowed field names it as declared" (io: std::Io) {
+    // Its write ends what the test showed, so the field is no `u32` after it.
+    let texts: [2]String = [
+        "fn f(x: mut Cell) {\nif x.n != null {\nlet p = mut x.n\np.* = null\n}\n}",
+        "fn f(x: mut Cell) u32 {\nif x.n != null {\nlet p = mut x.n\np.* = null\nreturn x.n\n}\nreturn 0\n}",
+    ]
+    for i, text in texts {
+        var c: Engine = trial_engine()
+        var row = TypeRow{ name: "Cell", src: SourceRef.File{ index: 0 }, .. }
+        row.fields->push(
+            Field{ name: "n", start: 0, type: checked::TYPE_U32.optional(), public: true, .. },
+        )
+        let cell: checked::Type = c.input.types->append(own row)
+        c.input.params->push(cell)
+        if i == 1 {
+            c.input.result = checked::TYPE_U32
+        }
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(mut c, text, io)
+        testing::expect((s.accepted != null) == (i == 0))
+    }
+}
+
+test "only a unanimous writer discharge survives a join or a writable call" {
+    let c: Engine = trial_engine()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "out", 0, checked::STRING.optional(), true, true, true, 0)
+    s.locals[0].writer = true
+    let fork = ForwardFork{ start: 0, saved: 0, outer: 0, .. }
+    let taken = ForwardState{ live: false, writer_done: true, .. }
+    let none = ForwardState{ writer_done: true, .. }
+    let empty: ForwardState = s->combine(1, taken, none, fork)
+    s->update(1, empty)
+    testing::expect(!s.writer_open(1))
+    s->write_place(2, ForwardWrite.Borrow)
+    testing::expect(s.writer_open(1))
+    let mixed: ForwardState = s->combine(1, taken, ForwardState{ .. }, fork)
+    s->update(1, mixed)
+    testing::expect(s.writer_open(1))
+}
+
+test "returning a nullable loan requires its present payload" (io: std::Io) {
+    for present in [true, false] {
+        var c: Engine = trial_engine()
+        c.input.export_facts = true
+        c.input.demand = BodyDemand.Packet
+        c.input.params->push(checked::TYPE_U32)
+        c.input.result = checked::TYPE_U32.optional()
+        c.input.place = checked::ResultPlace.Maybe
+        c.input.view = 0
+        var f: Callee = call_reader(checked::TYPE_U32)
+        f.types.params[0].writable = true
+        f.types.ret = c.input.result
+        f.place = checked::ResultPlace.Maybe
+        f.view = 0
+        c.input.callees->put("select", own f)
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        let body: String
+        if present {
+            body = "if p != null {\nreturn p\n}\nreturn null"
+        } else {
+            body = "return p"
+        }
+        let text = "fn f(x: mut u32) ?mut u32 in x {\nlet p = mut select(mut x)\n${body}\n}"
+        try s->finish_job(mut c, text, io)
+        testing::expect((s.accepted != null) == present)
+    }
+}
+
+test "an inferred annotation repeats only the original alias and array bound" {
+    var c: Engine = trial_engine()
+    try c.input.type_names->claim(null, "Amount", 3)
+    try c.input.consts.by_name->claim(null, "N", 5)
+    var w = EngineAliasSpelling{ text: "[N]Amount", declaration: null, .. }
+    w.references->push(EngineAliasReference{ text: "Amount", index: 3, constant: false })
+    w.references->push(EngineAliasReference{ text: "N", index: 5, constant: true })
+    testing::expect(c.input.can_repeat(c.src, w))
+    w.references[0].index = 7
+    testing::expect(!c.input.can_repeat(c.src, w))
+    w.references[0].index = 3
+    w.references[1].index = 7
+    testing::expect(!c.input.can_repeat(c.src, w))
+}
+
+test "a named infinity can be narrowed but its conversion is not another name" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.result = checked::TYPE_F32
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_body(mut c, "fn f() f32 {\nreturn f32(-f64.INF)\n}", io)
+    testing::expect(s.accepted != null)
+    c.input.result = checked::TYPE_F64
+    try s->finish_body(mut c, "fn f() f64 {\nreturn f64(f32(f64.INF))\n}", io)
+    testing::expect(s.accepted == null && s.reason == 330)
+    try s->finish_body(mut c, "fn f() f64 {\nreturn -f64.NAN\n}", io)
+    testing::expect(s.accepted == null && s.reason == 330)
+}
+
+test "new first classifies the optional before writing the fallback type" (io: std::Io) {
+    var w = BodyWorkspace.new()
+    var c: Engine = trial_engine()
+    let field = Field{ name: "n", start: 3, type: checked::TYPE_U32, public: true, .. }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Crate",
+            src: SourceRef.File{ index: 0 },
+            public: true,
+            fields: List<Field>.from([own field]),
+            settled: true,
+            ..
+        },
+    )
+    try c.input.type_names->claim(null, "Crate", 0)
+    c.input.params->push(t.optional())
+    c.input.result = t
+    let text = "fn value(b: ?Crate) Crate {\nreturn b ?? Crate{ n: 4 }\n}"
+    c.input.span.end = u32(text.len())
+    c.src = diag::Source.init("job.kova", text.clone())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    for i in 0..<2 {
+        c.input.summary_marks = Set<SummaryMark>.new()
+        try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+        testing::expect(w.forward.accepted != null && w.unchanged_types == (i != 0))
+        let marks: ?Set<SummaryMark> = c.input.summary_marks
+        var count: usize = 0
+        if marks != null {
+            for mark in marks.items() {
+                testing::expect((count == 0) == (mark.kind == FirstUse.Held))
+                count += 1
+            }
+        }
+        testing::expect(count == 2)
+    }
+}
+
+test "a short declaration chooses its replacement at the last write" (io: std::Io) {
+    for i, body in ["", "x += 1", "missing()"] {
+        var c: Engine = trial_engine()
+        c.input.params->push(checked::TYPE_U32)
+        c.input.result = checked::TYPE_U32
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        let text = "fn f(n: u32) u32 {\nx := n\n${body}\nreturn x\n}"
+        c.input.span.end = u32(text.len())
+        c.src = diag::Source.init("job.kova", text.clone())
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        c->call_table()
+        try s->finish_body(mut c, text, io)
+        testing::expect(s.accepted == null)
+        if i < 2 {
+            testing::expect(s.reports.items.len() == 1 && s.reports.items[0].name == "short-decl")
+            let fix: ?String = s.reports.items[0].fix
+            testing::expect(fix != null && fix.contains(["let x: u32 =", "var x: u32 ="][i]))
+        }
+    }
+}
+
+test "writer exits report in declaration order without changing failed exits" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "Sink", src: SourceRef.File{ index: 0 }, used_up: ObjectRef{ id: 0 }, .. },
+    )
+    c.input.types.used_up_marks->push(
+        UsedUp{
+            ends: List<String>.from(["end"]),
+            what: "a sink",
+            lost: "writes would be lost",
+            fix: "`(own {x}).end()`",
+            ..
+        },
+    )
+    c.input.params->push(t)
+    c.input.params->push(t)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_body(mut c, "fn f(a: own Sink, b: own Sink) { return }", io)
+    testing::expect(s.accepted == null && s.reports.items.len() == 2)
+    testing::expect(s.reports.items[0].message.starts_with("`a`, a sink"))
+    testing::expect(s.reports.items[1].fix == "end it before this `return`: `(own b).end()`")
+}
+
+test "a lane comparison inserts the mask type, not its operand alias" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.request_types = true
+    c.input.params->push(checked::F64_X4)
+    c.input.params->push(checked::F64_X4)
+    c.input.result = checked::MASK64X4
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_body(
+        mut c,
+        "fn f(x: f64x4, y: f64x4) mask64x4 {\nlet v = x + y\nlet mask = v < y\nreturn mask\n}",
+        io,
+    )
+    testing::expect(s.accepted != null && s.typed.len() == 2)
+    testing::expect(s.typed[0].insertion.text == ": f64x4")
+    testing::expect(s.typed[1].insertion.text == ": mask64x4")
+}
+
+test "a marked worker publishes its value but a dropped call still needs a report" {
+    var f: Callee = call_reader(checked::TYPE_U32)
+    f.types.ret = checked::TYPE_U32
+    f.must_use = true
+    var s = Forward{ out: checked::Bodies.new(), discard_depth: 1, spawn_depth: 1, depth: 1, .. }
+    let a = ast::Arena.new()
+    let e = ast::ExprRef{ index: 1 }
+    s->marked_call(f, a, e)
+    testing::expect(s.reason == 0 && s.marked_drop == null)
+    s.spawn_depth = null
+    s.void_try = e
+    s->marked_call(f, a, e)
+    testing::expect(s.marked_drop == f.slot)
+}
+
+test "verified casts publish the probe only for a committed conversion" (io: std::Io) {
+    var w = BodyWorkspace.new()
+    w.engine = trial_engine()
+    let text = "fn f(x: u8) u32 {\nreturn u32(x)\n}"
+    w.engine.src = diag::Source.init("cast.kova", text.clone())
+    w.engine.file = try parser::parse(mut w.engine.src, mut w.engine.diags, io)
+    w.engine.input.params->push(checked::TYPE_U8)
+    w.engine.input.result = checked::TYPE_U32
+    let d: ast::Decl = w.engine.file.decls[0]
+    match d {
+        ast::Decl.Func => {
+            let block = ast::Block{ stmts: d.value.body, start: d.value.open, end: d.value.end, .. }
+            w.engine.src.cast_at = 25
+            w->try_forward(0, block, ast::Run<ast::Expr>{ .. }, false)
+            testing::expect(w.forward.published != null && w.engine.src.cast_checked)
+            w.engine.src.cast_at = null
+            w.engine.src.cast_checked = false
+            w->try_forward(0, block, ast::Run<ast::Expr>{ .. }, false)
+            testing::expect(w.forward.published != null && !w.engine.src.cast_checked)
+        }
+        _ => panic("expected function")
+    }
+}
+
+test "integer conversion reports the rounded float it cannot hold" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.result = checked::TYPE_I64
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_body(mut c, "fn f() i64 {\nreturn i64(f64(i64.MAX))\n}", io)
+    testing::expect(s.accepted == null && s.reports.items[0].name == "constant-range")
+}
+
+test "a finite quotient preserves its nonfinite denominator's edit" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.result = checked::TYPE_F64
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_body(mut c, "fn f() f64 {\nreturn 1.0 / (1e300 * 1e300)\n}", io)
+    testing::expect(s.refusal == 1910 && s.reports.items.len() == 1)
+    let edit: diag::Piece = s.reports.items[0].edit[0]
+    testing::expect(c.src.text[usize(edit.start)..<usize(edit.end)] == "(1e300 * 1e300)")
+}
+
+test "a writable pointer slot can be cleared without reading its payload" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.types = boxed()
+    let t: checked::Type = c.input.types->pointer(checked::TYPE_U8)
+    c.input.params->push(t.optional())
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_body(mut c, "fn clear(p: mut ?Ptr<u8>) {\np.* = null\n}", io)
+    testing::expect(s.accepted != null)
+}
+
+test "a colon slice uses range spelling on a checked bound" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.result = checked::STRING
+    c.input.view = 0
+    c.input.params->push(checked::STRING)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_body(mut c, "fn text(s: String) String in s {\nreturn s[1:]\n}", io)
+    testing::expect(s.refusal == 2000 && s.reports.items[0].edit[0].text == "s[1..]")
+}
+
+test "a two-part optional return replaces both operands and keeps the next return" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.params->push(checked::TYPE_U32)
+    c.input.result = checked::TYPE_U32.optional()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_body(
+        mut c,
+        "fn f(x: u32) ?u32 {\nif x > 3 {\nreturn x, true\n}\nreturn 0, false\n}",
+        io,
+    )
+    testing::expect(s.refusal != 0 && s.reports.items.len() == 2)
+    testing::expect(s.reports.items[0].edit[0].text == "return x")
+    testing::expect(s.reports.items[1].edit[0].text == "return null")
+}
+
+test "a writable optional is not an optional place" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.params->push(checked::TYPE_U32.optional())
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_body(mut c, "fn f(p: mut ?u32) {\nlet n: ?mut u32 = mut p\nn.* = null\n}", io)
+    testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+    testing::expect(s.reports.items[0].name == "type-mismatch")
+    testing::expect(s.reports.items[0].edit[0].text == "mut ?u32")
+}
+
+test "unused parameter warnings spell nullable C data pointers by their handle" {
+    var c: Engine = trial_engine()
+    let target: checked::Type = c.input.types->append(
+        TypeRow{ name: "c::File", src: c.input.source_ref, c_record: ObjectRef{ id: 0 }, .. },
+    )
+    c.input.types->finish_record(
+        0,
+        ForeignLayout{ header: 0, spelling: "File", record: 0, pointer_shown: "c::Handle", .. },
+        List<Field>.new(),
+    )
+    let p: checked::Type = c.input.types->pointer(target)
+    testing::expect(c.input.warning_spelling(c.src, p.optional()) == "c::Handle")
+    testing::expect(c.input.warning_spelling(c.src, p.optional().optional()) == "??Ptr<c::File>")
+}
+
+test "a literal failure names its first step but repairs the whole arithmetic" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.name = "f"
+    c.input.result = checked::TYPE_U8
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    for i, text in [
+        "200 + 100 - 100",
+        "100 * 100 * 100",
+        "~0 + 1",
+        "10 / (5 - 5)",
+        "(200 + 100) + (250 + 6)",
+    ] {
+        try s->finish_body(mut c, "fn f() u8 {\nreturn ${text}\n}", io)
+        testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+        testing::expect(s.reports.items[0].name == "literal-range")
+        let fix: String = s.reports.items[0].fix.clone() ?? ""
+        if i == 0 {
+            testing::expect(s.reports.items[0].message.starts_with("`200 + 100` is 300"))
+            testing::expect(fix.ends_with("`200`"))
+        } else if i == 1 {
+            testing::expect(fix.ends_with("`u32`"))
+        } else if i == 4 {
+            testing::expect(fix.ends_with("`u16`"))
+        } else {
+            testing::expect(fix == "correct the value")
+        }
+    }
+}
+
+test "a missing writable initializer changes the type only for a read-only source" (io: std::Io) {
+    for i, mode in ["", "mut "] {
+        var c: Engine = trial_engine()
+        c.input.name = "f"
+        c.input.params->push(checked::TYPE_U32)
+        c.input.result = checked::TYPE_U32
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        let change: String = ["", "n.* = 1\n"][i].clone()
+        try s->finish_body(
+            mut c,
+            "fn f(p: ${mode}u32) u32 {\nlet n: mut u32 = p\n${change}return n\n}",
+            io,
+        )
+        testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+        testing::expect(s.reports.items[0].name == "mut-type")
+        testing::expect(s.reports.items[0].edit[0].text == ["", "mut "][i])
+    }
+}

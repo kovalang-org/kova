@@ -1,0 +1,472 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// The function `f` of a program, through the reference and the
+// new walk. An empty string is a program both accept, any other text is the
+// code and place both refuse it with.
+fn refusal_verdict(text: String, io: std::Io) String {
+    var units = List<Unit>.new()
+    var diags = diag::DiagnosticList{ .. }
+    units->push(refusal_unit("main.kova", "app", text, mut diags, io))
+    units->push(refusal_unit("std/std.kova", "std", "pub interface Error {}\n", mut diags, io))
+    var table = Collected{
+        input: BodyInput.new(TypeStore.new(null)),
+        workspace: BodyWorkspace.new(),
+        ..
+    }
+    var inventory = CheckInventory{ .. }
+    let pass: Pass!RowError = pass_one(
+        mut units,
+        Request{ .. },
+        List<?ForeignHeader>.new(),
+        mut table,
+        mut diags,
+        mut inventory,
+        false,
+        io,
+    )
+    if pass.error != null || has_error(diags.items) {
+        for d in diags.items {
+            panic("the program's declarations are refused: ${d.name}: ${d.message}")
+        }
+        panic("the program's declarations are refused")
+    }
+    let functions: PackageFunctions = own table.functions
+    let files: List<FileScope> = own table.files
+    var input: BodyInput = own table.input
+    var w: BodyWorkspace = own table.workspace
+    w.forward.builtins->index_package_builtins(input)
+    for job in functions.jobs {
+        let callee: ?Callee = job.callee
+        if callee == null || callee.short != "f" {
+            continue
+        }
+        files[job.unit].file_context(units[job.unit], u32(job.unit), mut input)
+        var bindings = FunctionScopes{ .. }
+        bindings->activate(job.unit, units, functions, mut input)
+        input.span = job.span
+        input.name = "f"
+        input.view = callee.view
+        input.place = callee.place
+        for param in job.scope {
+            input.type_parameters->put(param.name.clone(), param.type)
+        }
+        for p in callee.types.params {
+            input.params->push(p.type)
+        }
+        input.result = callee.types.ret
+        var out = checked::Bodies.new()
+        let done: BodyOutcome!BodyError = w->check_deferred(
+            mut out,
+            mut units[job.unit].src,
+            mut units[job.unit].file,
+            job.decl,
+            mut input,
+            mut diags,
+            io,
+        )
+        if done.error != null {
+            panic("the body stopped")
+        }
+        if w.forward.accepted == null && w.forward.refusal == 0 {
+            return "stopped at ${w.forward.reason}"
+        }
+        return first_refusal(diags.items)
+    }
+    panic("no function f")
+}
+
+fn refusal_unit(
+    name: String,
+    module: String,
+    text: String,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) Unit {
+    var src = diag::Source.init(name.clone(), text.clone())
+    src.module = module.clone()
+    src.root = module == "app"
+    src.in_std = module == "std"
+    let file: ast::File!parser::Error = parser::parse(mut src, mut diags, io)
+    if file.error != null {
+        panic("the program doesn't parse")
+    }
+    return Unit{ src: own src, file: own file, .. }
+}
+
+fn first_refusal(items: []diag::Diagnostic) String {
+    var first: ?usize = null
+    for i, d in items {
+        // What the short bodies below leave out isn't what they show.
+        if d.name.starts_with("unused-") {
+            continue
+        }
+        if first == null || d.line < items[first].line {
+            first = i
+        }
+    }
+    if first == null {
+        return ""
+    }
+    return "${items[first].name} ${items[first].line}:${items[first].col}"
+}
+
+// What every body below can name.
+const REFUSAL_TYPES: String = "import std\n\nenum Slot {\n    Held,\n    Empty,\n}\n\nenum Side implements std::Error {\n    Held,\n    Empty,\n    Other,\n}\n\nstruct Maybe {\n    at: ?u32,\n}\n\nfn find(n: u32) ?u32 {\n    return n\n}\n\nfn get(n: u32) u32!Side {\n    return n\n}\n\nfn maybe() ?f64 {\n    return null\n}\n"
+
+// Each body of `f` with the code that refuses it, or an empty string where
+// it is accepted: the valid ones are near misses.
+fn expect_codes(rows: [][2]String, io: std::Io) {
+    for row in rows {
+        let text = "${REFUSAL_TYPES}\nfn f(n: u32, x: Slot, y: Side) {\n${row[0]}\n}\n"
+        expect_code(text, row[1], io)
+    }
+}
+
+fn expect_code(text: String, want: String, io: std::Io) {
+    let got: String = refusal_verdict(text, io)
+    let code: String
+    let gap: ?usize = got.index_of(" ")
+    if gap == null || got.starts_with("stopped") {
+        code = got
+    } else {
+        code = got[0..<gap]
+    }
+    if code != want {
+        panic("`${got}`, not `${want}`: ${text}")
+    }
+}
+
+test "a pattern is refused only where its own type or name rules it out" (io: std::Io) {
+    expect_codes(
+        [
+            [
+                "let r: u32!Side = get(n)\nmatch r.error {\nnull => {}\nSide.Held => {}\n_ => {}\n}",
+                "",
+            ],
+            ["let r: u32!Side = get(n)\nmatch r {\nOk(v) => {}\nErr(e) => {}\n}", "ok-err"],
+            ["let r: u32!Side = get(n)\nmatch r.error {\nnull => {}\n_ => {}\n}", "match-null"],
+            ["match x {\nSlot.Held => {}\nSlot.Empty => {}\n}", ""],
+            ["match x {\nSlot.Held => {}\nEmpty => {}\n}", "bare-variant"],
+            ["match x {\nSlot.Held => {}\n.Empty => {}\n}", "bare-variant"],
+            ["match x {\nSlot.Other => {}\n_ => {}\n}", "unknown-variant"],
+            ["match y {\nSide.Other => {}\n_ => {}\n}", ""],
+            ["match x {\nSide.Other => {}\n_ => {}\n}", "type-mismatch"],
+            ["match n {\nu32.MAX => {}\n_ => {}\n}", ""],
+            ["match n {\nu32->MAX => {}\n_ => {}\n}", "arrow-field"],
+            ["let v: [2]u32 = [n, n]\nmatch v[0] {\n0 => {}\n_ => {}\n}", ""],
+            ["let v: [2]u32 = [n, n]\nmatch v {\n_ => {}\n}", "match-type"],
+        ],
+        io,
+    )
+}
+
+test "a loop is refused only where it can't be one" (io: std::Io) {
+    expect_codes(
+        [
+            ["for _ in 0..<n {\nif n == 2 { break }\n}", ""],
+            ["for _ in 0..<n {}\nif n == 2 { break }", "outside-loop"],
+            ["for _ in x {}", "not-iterable"],
+        ],
+        io,
+    )
+}
+
+test "only a loop that writes to items of its own literal is refused" (io: std::Io) {
+    for i, items in ["[n, n]", "mut [n, n]"] {
+        var c: Engine = trial_engine()
+        c.input.params->push(checked::TYPE_U32)
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(mut c, "fn f(n: u32) {\nfor _ in ${items} {}\n}", io)
+        if i == 0 {
+            testing::expect(s.refusal == 0 && s.nothing_wrong())
+        } else {
+            testing::expect(s.refusal != 0 && s.reports.items[0].name == "borrow-value")
+        }
+    }
+}
+
+test "a proof leaves a match only where every way out of it holds it" (io: std::Io) {
+    let field = "var m = Maybe{ at: find(n) }\nmatch m.at {\n"
+    let local = "var m: ?u32 = find(n)\nmatch m {\n"
+    // The arms, and what becomes of a later test for null.
+    for row in [
+        ["null => return\n0..=5 => {\nif n > 2 { @ = 7 }\n}\n_ => {}\n}", "never-null"],
+        ["null => { @ = 1 }\n0..=5 => {\nif n > 2 { @ = 7 }\n}\n_ => {}\n}", "never-null"],
+        ["null => { @ = 1 }\n_ => {}\n0..=5 => { @ = 2 }\n}", "wildcard-last"],
+        ["null => return\n0..=5 => {\nif n > 2 { @ = null }\n}\n_ => {}\n}", ""],
+        ["null => return\n0..=5 => {\nif n > 2 { @ = find(n) }\n}\n_ => {}\n}", ""],
+        ["null => return\n0..=5 => { @ = find(n) }\n_ => {}\n}", ""],
+        ["null => {\nif n > 2 { @ = 7 }\n}\n0..=5 => { @ = 7 }\n_ => {}\n}", ""],
+        ["null => {}\n0..=5 => {\nif n > 2 { @ = 7 }\n}\n_ => {}\n}", ""],
+        ["null => return\n0..=5 => {\nfor i in 0..<n { @ = find(i) }\n}\n_ => {}\n}", ""],
+    ] {
+        for i, head in [field, local] {
+            let place: String
+            if i == 0 {
+                place = "m.at"
+            } else {
+                place = "m"
+            }
+            let arms: String = row[0].replace_all("@", place)
+            expect_codes([["${head}${arms}\nif ${place} != null {}", row[1]]], io)
+        }
+    }
+}
+
+test "after a loop that may set it to null a local holds no proof" (io: std::Io) {
+    let head = "var m: ?u32 = find(n)\nif m == null { return }\nvar t: u32 = 0\n"
+    for row in [
+        ["for i in 0..<n { m = find(i) }\nif m != null { t += m }", ""],
+        ["for i in 0..<n { m = find(i) }\nif m != null { t += m }\nt += m", "maybe-null"],
+        ["for i in 0..<n { m = i }\nt += m", ""],
+        ["for i in 0..<n {\nif i == 2 { continue }\nm = find(i)\n}\nif m == null { t += 1 }", ""],
+        ["for i in 0..<n {\nt += m\nm = find(i)\n}", "maybe-null"],
+        ["for j in 0..<n {\nfor i in 0..<n { m = find(i) }\nif m != null { t += m }\n}", ""],
+        ["for j in 0..<n {\nt += m\nfor i in 0..<n { m = find(i) }\n}", "maybe-null"],
+        ["for j in 0..<n {\nm = 1\nt += m\nfor i in 0..<n { m = find(i) }\n}", ""],
+        ["for {\nm = find(t)\nif m != null { break }\n}\nt += m", ""],
+        ["for i in 0..<n {\nm = find(i)\nif m != null { break }\n}\nif m != null { t += m }", ""],
+        ["for t < n {\nt += 1\nm = find(t)\n}\nif m != null { t += m }", ""],
+    ] {
+        expect_codes([["${head}${row[0]}\nif t == n {}", row[1]]], io)
+    }
+}
+
+test "a whole result is no value until its error is tested" (io: std::Io) {
+    let bound = "let r: u32!Side = get(n)\n"
+    let tested = "${bound}if r.error != null { return }\n"
+    for row in [
+        ["${bound}if r + 1 == n {}", "result-value"],
+        ["${tested}if r + 1 == n {}", ""],
+        ["if n < get(n) {}", "result-value"],
+        ["if get(n) {}", "result-value"],
+        ["${bound}if n == 1 && r {}", "result-value"],
+        ["${tested}if n == 1 && r == 2 {}", ""],
+        ["if !get(n) {}", "result-value"],
+        ["if find(get(n)) == null {}", "result-value"],
+        ["match get(n) {\n1 => {}\n_ => {}\n}", "result-value"],
+        ["${bound}match r {\nSide.Held => {}\n_ => {}\n}", "result-value"],
+        ["${tested}match r {\n1 => {}\n_ => {}\n}", ""],
+        ["${bound}match r.error {\nnull => {}\nSide.Held => {}\n_ => {}\n}", ""],
+        ["${tested}if find(r) == null {}", ""],
+        ["if n == (find(n) ?? find(n)) {}", "optional-default"],
+        ["if n == (find(n) ?? (find(n) ?? 1)) {}", ""],
+        ["if f64.to_bits(maybe()) == 1 {}", "optional-value"],
+        ["if f64.to_bits(maybe() ?? 1.0) == 1 {}", ""],
+    ] {
+        expect_codes([row], io)
+    }
+}
+
+test "a whole result returned where a plain value belongs" (io: std::Io) {
+    let head = "import std\n\nenum Side implements std::Error {\n    Held,\n}\n\nenum Other implements std::Error {\n    Lost,\n}\n\nstruct Bag {\n    n: u32,\n}\n\nfn get(n: u32) u32!Side {\n    return n\n}\n\nfn check(n: u32) !Side {\n    if n == 0 { return Side.Held }\n}\n\n"
+    for row in [
+        ["fn f(n: u32) u32 {\n    return get(n)\n}\n", "return-result"],
+        ["fn f(n: u32) u32 {\n    if n == 1 { return get(n) }\n    return n\n}\n", "return-result"],
+        [
+            "fn f(n: u32) u32 {\n    let r: u32!Side = get(n)\n    if n == 1 { return r }\n    return n\n}\n",
+            "return-result",
+        ],
+        [
+            "fn f(n: u32) u32 {\n    let r: u32!Side = get(n)\n    if r.error != null { return n }\n    return r\n}\n",
+            "",
+        ],
+        ["fn f(n: u32) u32 {\n    return check(n)\n}\n", "return-result"],
+        ["fn f(n: u32) u32!Other {\n    return get(n)\n}\n", "return-result"],
+        [
+            "fn f(n: u32) u32!Other {\n    let r: u32!Side = get(n)\n    if n == 1 { return r }\n    return n\n}\n",
+            "return-result",
+        ],
+        [
+            "fn f(n: u32) u32!Side {\n    if n == 1 { return get(n) }\n    return n\n}\n",
+            "return-try",
+        ],
+        [
+            "fn f(n: u32) u32!Side {\n    let r: u32!Side = get(n)\n    if n == 1 { return r }\n    return n\n}\n",
+            "return-result",
+        ],
+        ["fn f(n: u32) u32!Side {\n    if n == 1 { return try get(n) }\n    return n\n}\n", ""],
+        ["iterator (b: Bag).f() u32 {\n    yield get(b.n)\n}\n", "return-result"],
+        ["iterator (b: Bag).f() u32 {\n    yield check(b.n)\n}\n", "return-result"],
+        [
+            "iterator (b: Bag).f() u32 {\n    let r: u32!Side = get(b.n)\n    if r.error == null { yield r }\n}\n",
+            "",
+        ],
+    ] {
+        expect_code("${head}${row[0]}", row[1], io)
+    }
+}
+
+test "the whole of what is only read can't be written" (io: std::Io) {
+    let head = "import std\n\nstruct Bin {\n    items: [2]u32,\n}\n\nfn (b: Bin).first() u32 in b {\n    return b.items[0]\n}\n\nfn (b: mut Bin)->place() mut u32 in b {\n    return b.items[0]\n}\n\nfn (b: Bin).count() u32 {\n    return b.items[0]\n}\n\n"
+    for row in [
+        ["b.first().* = n", "also-mut"],
+        ["b->first().* = n", "also-mut"],
+        ["b->place().* = n", ""],
+        ["b.count().* = n", "stopped at 16"],
+    ] {
+        expect_code("${head}fn (b: mut Bin)->f(n: u32) {\n    ${row[0]}\n}\n", row[1], io)
+    }
+}
+
+test "a shift by an amount its type never takes" (io: std::Io) {
+    expect_codes(
+        [
+            ["if (n << -1) == n {}", "shift-amount"],
+            ["if (n >> 5000000000) == n {}", "shift-amount"],
+            ["if (n << 31) == n {}", ""],
+            ["if (n << ~0) == n {}", "shift-amount"],
+            ["let v: [2]u32 = [n, n]\nif (v[0] << 32) == n {}", "shift-amount"],
+            ["let v: [2]u32 = [n, n]\nif (v[0] << 31) == n {}", ""],
+            ["var v: u32 = n\nv <<= 32\nif v == n {}", "shift-amount"],
+            ["var v: u32 = n\nv <<= 31\nif v == n {}", ""],
+        ],
+        io,
+    )
+}
+
+test "a whole result given to a name, or where its error fits" (io: std::Io) {
+    let head = "import std\n\nenum Side implements std::Error {\n    Held,\n}\n\nfn get(n: u32) u32!Side {\n    return n\n}\n\nfn side(n: u32, s: Side) {}\n\nfn number(n: u32) {}\n\n"
+    for row in [
+        ["var v: u32 = n\nv = get(n)\nnumber(v)", "type-mismatch"],
+        ["let v: u32\nif n == 1 { v = get(n) } else { v = n }\nnumber(v)", "type-mismatch"],
+        ["var v: u32 = n\nv += get(n)\nnumber(v)", "result-value"],
+        [
+            "let r: u32!Side = get(n)\nif r.error != null { return }\nvar v: u32 = n\nv = r\nv += r\nnumber(v)",
+            "",
+        ],
+        ["let r: u32!Side = get(n)\nside(n, r)", "result-value"],
+        ["side(n, get(n))", "result-value"],
+        ["let r: u32!Side = get(n)\nif r.error != null { side(n, r.error) }", ""],
+    ] {
+        expect_code("${head}fn f(n: u32) {\n${row[0]}\n}\n", row[1], io)
+    }
+}
+
+test "a name that its loop or the body around it keeps can't be written" (io: std::Io) {
+    let helpers = "fn apply(f: fn(u32) u32) u32 {\n    return f(1)\n}\n\nfn bump(x: mut u32) {\n    x += 1\n}\n"
+    for row in [
+        ["for i in 0..<n { i = 3 }", "assign-counter"],
+        ["for i in 0..<n { i += 1 }", "assign-counter"],
+        ["for i in 0..<n { bump(mut i) }", "borrow-counter"],
+        ["for i in 0..<n {\nvar j = i\nj += 1\nbump(mut j)\nt += j\n}", ""],
+        ["t += apply(fn(k: u32) u32 {\nt += 1\nreturn k\n})", "capture-change"],
+        ["t += apply(fn(k: u32) u32 {\nbump(mut t)\nreturn k\n})", "capture-change"],
+        ["t += apply(fn(k: u32) u32 {\nvar u = t + k\nu += 1\nbump(mut u)\nreturn u\n})", ""],
+    ] {
+        let text = "${helpers}\nfn f(n: u32) {\nvar t: u32 = 0\n${row[0]}\nif t == n {}\n}\n"
+        expect_code(text, row[1], io)
+    }
+}
+
+test "a call argument's wrong mark, at any depth" (io: std::Io) {
+    let head = "fn show(n: u32) u32 {\n    return n\n}\n\nfn both(n: u32, m: mut u32) u32 {\n    m = n\n    return n\n}\n"
+    for row in [
+        ["t = show(mut k) + 2", "extra-mut"],
+        ["t = show(k) + 2", ""],
+        ["t = show(show(mut k))", "extra-mut"],
+        ["if show(mut k) > 2 { t += k }", "extra-mut"],
+        ["if show(k) > 2 { t += k }", ""],
+        ["t = both(n, k) + 1", "missing-mut"],
+        ["t = both(n, mut k) + 1", ""],
+        ["t = u32(u8.wrap(mut k))", "extra-mut"],
+        ["t = u32(u8.wrap(k))", ""],
+    ] {
+        let text = "${head}\nfn f(n: u32) {\nvar k: u32 = n\nk += 1\nvar t: u32 = 0\n${row[0]}\nif t == k {}\n}\n"
+        expect_code(text, row[1], io)
+    }
+}
+
+test "what isn't a place can't be written" (io: std::Io) {
+    let head = "struct Pt {\n    x: u32,\n}\n\nstruct Bin {\n    items: [2]Pt,\n}\n\nfn (b: Bin).first() Pt in b {\n    return b.items[0]\n}\n\nfn (b: mut Bin)->place() mut Pt in b {\n    return b.items[0]\n}\n\nfn bump(n: mut u32) {\n    n = 2\n}\n"
+    for row in [
+        ["n + 1 = 2", "assign-target"],
+        ["(n + 1) += 2", "assign-target"],
+        ["1 = 2", "assign-target"],
+        ["Pt{ x: 1 }.x = 2", "assign-target"],
+        ["\"abc\"[0] = 'x'", "string-bytes"],
+        ["(*b).items[0].x = n", "dereference"],
+        ["b.items[0].x = n", ""],
+        ["(b.items[0]).x = n", ""],
+        ["bump(mut b->place().x)", ""],
+        ["let c = mut b->place()\nc.x = 2", ""],
+    ] {
+        expect_code("${head}\nfn (b: mut Bin)->f(n: u32) {\n${row[0]}\n}\n", row[1], io)
+    }
+    for row in [
+        ["bump(mut b.first().x)", "also-mut"],
+        ["bump(mut (b.first()).x)", "also-mut"],
+        ["var c = b.first().x\nc += n\nbump(mut c)\nif c == n {}", ""],
+    ] {
+        expect_code("${head}\nfn (b: Bin).f(n: u32) {\n${row[0]}\n}\n", row[1], io)
+    }
+}
+
+test "a second `null` in an arm after one that was refused" (io: std::Io) {
+    for row in [["null, _ => return 1", "type-mismatch"], ["_ => return 1", ""]] {
+        expect_code(
+            "fn f(b: ?u8) u8 {\nif b == null { return 0 }\nmatch b {\n${row[0]}\n}\n}\n",
+            row[1],
+            io,
+        )
+    }
+}
+
+test "an error in an anonymous function that a `mut` call is given" (io: std::Io) {
+    let head = "fn sort(k: u32, xs: mut [4]u32, less: fn(u32) bool) {\n    if less(k) { xs[0] = 1 }\n}\n"
+    for row in [
+        ["if a == 2 { break }\nreturn a < 3", "outside-loop"],
+        ["for _ in 0..<a { break }\nreturn a < 3", ""],
+        ["return n < a", ""],
+    ] {
+        let text = "${head}\nfn f(n: u32, xs: mut [4]u32) {\nfor _ in 0..<3 {\nsort(1, mut xs, fn(a: u32) bool {\n${row[0]}\n})\nif n == 7 { return }\n}\n}\n"
+        expect_code(text, row[1], io)
+    }
+}
+
+test "a `mut` argument's type and its missing mark" (io: std::Io) {
+    let head = "struct Pt {\n    x: u32,\n}\n\nfn bump(n: mut u32) {\n    n = 2\n}\n\nfn maybe(n: mut ?u32) {\n    n = null\n}\n"
+    for row in [
+        ["var a: u8 = 0\na += 1\nbump(mut a)", "type-mismatch"],
+        ["var a: u32 = 0\na += 1\nbump(mut a)", ""],
+        ["var a: u32 = 0\na += 1\nmaybe(mut a)", "type-mismatch"],
+        ["var a: ?u32 = 0\nmaybe(mut a)", ""],
+        ["bump(k)", "missing-mut"],
+        ["bump(ps[0].x)", "missing-mut"],
+        ["bump(p.x)", "missing-mut"],
+        ["let q = Pt{ x: k }\nbump(q.x)", "missing-mut"],
+        ["var q = Pt{ x: k }\nbump(mut q.x)", ""],
+        ["for i in 0..<k { bump(i) }", "missing-mut"],
+        ["for i in 0..<k {\nvar j = i\nbump(mut j)\n}", ""],
+        ["bump(missing)", "unknown-name"],
+    ] {
+        let text = "${head}\nfn f(k: u32, p: Pt, ps: [2]Pt) {\n${row[0]}\nif k + p.x + ps[1].x == 7 {}\n}\n"
+        expect_code(text, row[1], io)
+    }
+}
+
+test "a value lent with `mut` that is no place" (io: std::Io) {
+    let head = "struct Pt {\n    x: u32,\n}\n\nfn (p: Pt).twin() Pt {\n    return Pt{ x: p.x }\n}\n\nfn make() u32 {\n    return 3\n}\n\nfn bump(n: mut u32) {\n    n = 2\n}\n\nfn flag(n: mut bool) {\n    n = true\n}\n"
+    for row in [
+        ["bump(mut 3)", "borrow-value"],
+        ["bump(mut make())", "borrow-value"],
+        ["bump(mut p.twin().x)", "borrow-value"],
+        ["bump(mut (k + 1))", "borrow-value"],
+        ["flag(mut !b)", "borrow-value"],
+        ["flag(mut true)", "borrow-value"],
+        ["bump(mut p.x)", "borrow-parameter"],
+        ["bump(mut b)", "borrow-parameter"],
+        ["let c: u8 = 1\nbump(mut c)", "borrow-let"],
+        ["var c = p\nbump(mut c.x)", ""],
+        ["var c = make()\nbump(mut c)", ""],
+        ["var c = [k, 2]\nbump(mut c[0])", ""],
+    ] {
+        let text = "${head}\nfn f(k: u32, b: bool, p: Pt) {\n${row[0]}\nif b && k + p.x == 7 {}\n}\n"
+        expect_code(text, row[1], io)
+    }
+}

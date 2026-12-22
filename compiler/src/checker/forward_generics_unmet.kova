@@ -1,0 +1,673 @@
+//! A type argument that its parameter can't take, wherever the call
+//! stands. The tailored repairs of the other files come first.
+import std::ascii
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct ForwardUnmet {
+    code: String = "unmet-constraint",
+    message: String,
+    fix: String,
+}
+
+// Reports the first type argument that is proven wrong, and says whether it
+// did. Without a proof the caller's stop leaves the body undecided.
+fn (s: mut Forward)->unmet_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ?ast::ExprRef,
+    f: Callee,
+    bindings: ForwardBindings,
+) bool {
+    if e == null {
+        return false
+    }
+    let name: ?String = b.unmet_name(f)
+    if name == null {
+        return false
+    }
+    let use: EngineCallUse
+    if bindings.value {
+        use = EngineCallUse.Value
+    } else {
+        use = EngineCallUse.Call
+    }
+    var static_call = false
+    match a.expr(e).kind {
+        ast::ExprKind.MethodCall, ast::ExprKind.PathCall => {
+            static_call = !bindings.value && !f.on_value
+        }
+        _ => {}
+    }
+    var valueless = false
+    for i, p in f.type_params {
+        let row: TypeRow = b.types.row(p.named_index() ?? 0)
+        let given: checked::Type = bindings.args[i]
+        if b.types.forward_bound(src, row, given) {
+            continue
+        }
+        // `Map<K, V>.new()` writes the wrong type itself.
+        let written: bool = static_call && i < bindings.inherited
+        let taker: String
+        if written {
+            taker = name[..<(name.index_of("<") ?? name.len())]
+        } else {
+            taker = name
+        }
+        let issue: ?ForwardUnmet = b.unmet_bound(src, taker, row, given, use)
+        if issue != null {
+            s->unmet_report(src, unmet_site(a, e, i, bindings), own issue)
+            if written {
+                s->reported()
+            }
+            return true
+        }
+        // A C struct without a value fails only once every constraint holds.
+        if !b.types.without_value(given) {
+            return false
+        }
+        valueless = true
+    }
+    if !valueless {
+        return false
+    }
+    for i, p in f.type_params {
+        if b.types.without_value(bindings.args[i]) {
+            let issue: ?ForwardUnmet = b.valueless_argument(src, name, f, p, bindings.args[i], use)
+            if issue != null {
+                s->unmet_report(src, unmet_site(a, e, i, bindings), own issue)
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn (s: mut Forward)->unmet_report(src: diag::Source, at: u32, issue: own ForwardUnmet) {
+    // A value that only lacks an interface leaves the rest of the statement
+    // checkable. One that can't be a type argument gives no result at all.
+    let goes_on: bool = issue.code == "unmet-constraint"
+    s.reports->add(src, at, own issue.code, own issue.message, own issue.fix)
+    s->missing(1128)
+    if !goes_on {
+        s->reported()
+    }
+}
+
+// A written type argument is wrong itself; an inferred one shows only in
+// the call, and an operator's at its sign.
+fn unmet_site(a: ast::Arena, e: ast::ExprRef, i: usize, bindings: ForwardBindings) u32 {
+    let node: ast::Expr = a.expr(e)
+    let k: ast::ExprKind = node.kind
+    var written: ?ast::Ref<ast::TypeArgs> = null
+    match k {
+        ast::ExprKind.Unary => return k.op_start
+        ast::ExprKind.Binary => return k.op_start
+        ast::ExprKind.Call => written = k.type_args
+        ast::ExprKind.PathCall => written = k.type_args
+        ast::ExprKind.MethodCall => written = k.type_args
+        ast::ExprKind.TypedValue => written = k.type_args
+        _ => {}
+    }
+    if written != null && i >= bindings.inherited {
+        let list: ast::TypeArgs = a.type_args.get(written)
+        if i - bindings.inherited < list.list.len() {
+            return list.list[i - bindings.inherited].start
+        }
+    }
+    return node.start
+}
+
+fn (b: BodyInput).unmet_name(f: Callee) ?String {
+    let sig: SignatureRow!RowError = b.sig_at(f.slot)
+    if sig.error != null {
+        return null
+    }
+    if sig.operator == null && f.kind == SignatureKind.Declared && f.slot >= b.written.start {
+        let owner: ?String = sig.owner_text
+        if owner != null {
+            return "${ast::without_type_constraints(owner)}.${f.short}"
+        }
+        return f.short.clone()
+    }
+    return sig.name.clone()
+}
+
+fn (types: TypeStore).without_value(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    if id == null || types.row(id).c_record == null {
+        return false
+    }
+    let record: ?ForeignLayout = types.record_layout(t)
+    return record != null && record.unbuilt != null
+}
+
+// What `given` lacks for `p`, in the order the constraints are shown. Null
+// when nothing is proven, though `given` may still be wrong.
+fn (b: BodyInput).unmet_bound(
+    src: diag::Source,
+    name: String,
+    p: TypeRow,
+    given: checked::Type,
+    use: EngineCallUse,
+) ?ForwardUnmet {
+    if (
+        !p.param
+        || p.constraint_error
+        || given == checked::ERR
+        || given == checked::VOID
+        || given.base().is_union()
+        || !b.spelling_ready(given, 0, true)
+    ) {
+        return null
+    }
+    let shown: String = b.table_type_name(given, src, b.units)
+    let where: String = use.engine_generic_use_text()
+    let cap: ?String = b.types.written_capability(given, src)
+    if cap != null {
+        return ForwardUnmet{
+            code: "capability-place",
+            message: "`${name}` takes a type parameter `${p.name}`, which this ${where} makes ${diag::an(shown)}: `${cap}` is a capability, which only a parameter or a local holds, and a type argument may be kept or returned",
+            fix: "have `${name}` take `${ascii::lower(cap[5..])}: ${cap}` as a parameter of its own, its last",
+        }
+    }
+    let iface: ?u32 = b.types.iface_in(given)
+    if iface != null {
+        let held: String = b.table_type_name(checked::Type.of_named(iface), src, b.units)
+        return ForwardUnmet{
+            code: "interface-place",
+            message: "`${name}` takes a type parameter `${p.name}`, which this ${where} makes ${diag::an(shown)}: an interface value is a borrow of a value of any type that implements `${held}`, and a type argument is one type",
+            fix: "pass a value of the type that implements `${held}`; or have `${name}` take the interface itself as the parameter's type",
+        }
+    }
+    let item: ?checked::Type = b.types.slice_in(given)
+    if item != null {
+        let of: String = b.table_type_name(item, src, b.units)
+        return ForwardUnmet{
+            code: "view-place",
+            message: "`${name}` takes a type parameter `${p.name}`, which this ${where} makes ${diag::an(shown)}: a slice is a view of items another value holds, and `${name}` may keep ${diag::an(p.name)}, or return it, as an owner",
+            fix: "pass an owner, `.clone()` of the slice, a `List<${of}>`; or have `${name}` take a slice, `[]${p.name}`, where it takes ${diag::an(p.name)}",
+        }
+    }
+    let id: ?u32 = given.named_index()
+    let lanes: ?u8
+    let is_error: bool
+    var numeric: ?u8 = null
+    var actual = "`${p.name}` is ${diag::an(shown)} in this ${where}"
+    var caller = false
+    var own_type = false
+    if id != null {
+        let row: TypeRow = b.types.row(id)
+        if row.constraint_error {
+            return null
+        }
+        lanes = row.lanes
+        is_error = row.is_error
+        own_type = (
+            row.src == b.source_ref
+            && row.generic == null
+            && row.func == null
+            && row.c_record == null
+            && !row.pointer
+        )
+        if row.param {
+            caller = true
+            numeric = row.numeric
+            actual = "this ${where} gives `${p.name}` the caller's type parameter `${shown}`"
+        }
+    } else {
+        lanes = null
+        is_error = false
+    }
+    if p.lanes != null && !forward_lanes(p.lanes, given, lanes) {
+        let issue: EngineNumericUnmet = forward_lanes_issue(name, p.name, p.lanes, actual)
+        return ForwardUnmet{ message: own issue.message, fix: own issue.fix, .. }
+    }
+    if p.numeric != 0 && !numeric_meets(p.numeric, given, numeric ?? 0) {
+        let issue: EngineNumericUnmet = forward_numeric_issue(
+            name,
+            p.name,
+            p.numeric,
+            shown,
+            given,
+            numeric,
+            use,
+        )
+        if use == EngineCallUse.Value && !caller {
+            return ForwardUnmet{
+                message: own issue.message,
+                fix: "write another type for `${shown}` in the wanted function type; or, if it must stay, declare a function that calls `${name}` with conversions as needed",
+                ..
+            }
+        }
+        return ForwardUnmet{ message: own issue.message, fix: own issue.fix, .. }
+    }
+    var lacked: ?String = null
+    var bound_name = ""
+    var why = ""
+    var given_fix: ?String = null
+    for target in p.constraints {
+        if !b.types.holds(target) {
+            return null
+        }
+        let has: Has = b.types.satisfies(given, target)
+        if has == Has.Yes || b.types.wire_proof(given, target) {
+            continue
+        }
+        if has != Has.No {
+            return null
+        }
+        bound_name = b.table_type_name(checked::Type.of_named(target), src, b.units)
+        lacked = "implements `${bound_name}`"
+        break
+    }
+    if lacked == null {
+        for tag in STD_ORDER {
+            if (p.std_ifaces & std_bit(tag)) == 0 {
+                continue
+            }
+            // A hash needs an `==` too, so a key that lacks both lacks a hash.
+            if (
+                tag == EQ_TAG
+                && (p.std_ifaces & HASH_BOUND) != 0
+                && b.types.meets(given, Target.Std{ tag: HASH_TAG }) == Has.No
+            ) {
+                continue
+            }
+            if tag == THREAD_TAG {
+                let bound: ?ThreadBound = b.types.task_thread_bound(given)
+                if bound == null {
+                    continue
+                }
+                if !b.thread_ready(given, bound) {
+                    return null
+                }
+                why = ": ${b.thread_why(src, given, bound)}"
+                given_fix = b.types.transport_fix(bound, src, b.units, b.packages)
+            } else {
+                let has: Has = b.types.meets(given, Target.Std{ tag: tag })
+                if has == Has.Yes {
+                    continue
+                }
+                if has != Has.No {
+                    return null
+                }
+            }
+            lacked = std_meeting(tag)
+            bound_name = engine_std_iface_name(tag)
+            if tag == CLONE_TAG && id != null && !caller {
+                given_fix = "pass a value that has `clone`, or borrow or move the original where it is needed instead of copying it"
+                let reason: ?String = b.clone_failure(src, given, id)
+                if reason != null {
+                    why = ": ${reason}"
+                }
+            }
+            break
+        }
+    }
+    if lacked == null && p.is_error && !is_error {
+        return ForwardUnmet{
+            message: "`${name}` takes ${diag::an(p.name)} that implements `std::Error`, and ${actual}, which doesn't",
+            fix: "pass an error type, an enum or a struct that declares `implements std::Error`",
+            ..
+        }
+    }
+    if lacked == null {
+        return null
+    }
+    let fix: String
+    let header: ?String
+    if caller {
+        header = b.owner_bound_fix(src, given, bound_name)
+    } else {
+        header = null
+    }
+    if header != null {
+        fix = own header
+    } else if given_fix != null {
+        fix = own given_fix
+    } else if caller {
+        fix = "constrain `${shown}` by it, as in `${shown}: ${bound_name}` where `${shown}` is declared"
+    } else if own_type && lacked.starts_with("implements ") {
+        fix = "write ${lacked[11..]} after `implements` on `${shown}`'s line, with what it asks for; or pass a value of a type that has it"
+    } else {
+        fix = "pass a value of a type that ${lacked}"
+    }
+    return ForwardUnmet{
+        message: "`${name}` takes ${diag::an(p.name)} that ${lacked}, and ${actual}, which doesn't${why}",
+        fix: own fix,
+        ..
+    }
+}
+
+// The fix of a type parameter that comes with the type a function is on: each
+// function names again what its own body needs of it.
+fn (b: BodyInput).owner_bound_fix(src: diag::Source, t: checked::Type, iface: String) ?String {
+    let sig: ?SignatureRow = b.written_signature(b.fact_key.ordinal)
+    if sig == null || b.fact_key.test_ || b.deferred_header != null {
+        return null
+    }
+    let owner: ?String = sig.owner_text
+    let params: []checked::Type = sig.callee.type_params[..<usize(sig.owner_type_params)]
+    if owner == null || !params.contains(t) {
+        return null
+    }
+    var names = List<String>.new()
+    for p in params {
+        var name: String = b.table_type_name(p, src, b.units)
+        if p == t {
+            name->append(": ${iface}")
+        }
+        names->push(own name)
+    }
+    let of: String = owner[..<(owner.index_of("<") ?? owner.len())]
+    return "constrain `${b.table_type_name(t, src, b.units)}` by it on this function's header, `${of}<${names.join(", ")}>`, as each function of a type states what its own body needs"
+}
+
+// A function that takes `T` behind a pointer may also hold a `T`, and a C
+// struct of unknown size has no value to hold.
+fn (b: BodyInput).valueless_argument(
+    src: diag::Source,
+    name: String,
+    f: Callee,
+    p: checked::Type,
+    given: checked::Type,
+    use: EngineCallUse,
+) ?ForwardUnmet {
+    var behind: ?checked::Type = null
+    if f.types.ret != null && b.types.mentions_under(f.types.ret, p, false) {
+        behind = f.types.ret
+    } else {
+        for x in f.types.params {
+            if b.types.mentions_under(x.type, p, false) {
+                behind = x.type
+                break
+            }
+        }
+    }
+    if behind == null {
+        return null
+    }
+    let shown: String = b.table_type_name(given, src, b.units)
+    let param: String = b.types.row(p.named_index() ?? 0).name
+    let held: String = b.table_type_name(behind, src, b.units)
+    let fix: String
+    if use == EngineCallUse.Value {
+        fix = "declare a function that takes the pointer to `${shown}` itself instead of a type parameter, and pass its name here"
+    } else {
+        let record: ?ForeignLayout = b.types.record_layout(given)
+        let pointer: String
+        if record != null && record.pointer_shown != null {
+            pointer = record.pointer_shown.clone()
+        } else {
+            pointer = "?Ptr<${shown}>"
+        }
+        fix = "write a function that takes the pointer itself, `${pointer}`, and passes it back to C, not `${name}`"
+    }
+    return ForwardUnmet{
+        code: "valueless-argument",
+        message: "`${name}` takes a type parameter `${param}`, and this ${use.engine_generic_use_text()} makes it `${shown}`, a C struct reached only through a pointer here, with no value of its own: `${name}` takes `${param}` behind a pointer, in `${held}`, and its body, checked once for any `${param}`, may hold, return or copy a value of it",
+        fix: own fix,
+    }
+}
+
+// Whether `t` mentions `p` as something a pointer points at.
+fn (types: TypeStore).mentions_under(t: checked::Type, p: checked::Type, under: bool) bool {
+    if t == checked::ERR {
+        return false
+    }
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        return (
+            types.mentions_under(base.union_value(), p, under)
+            || types.mentions_under(base.union_error(), p, under)
+        )
+    }
+    if base == p {
+        return under
+    }
+    let id: ?u32 = base.named_index()
+    if id == null || !types.holds(id) {
+        return false
+    }
+    let row: TypeRow = types.row(id)
+    let inside: bool = under || (row.pointer && row.generic != id)
+    for arg in row.args {
+        if types.mentions_under(arg, p, inside) {
+            return true
+        }
+    }
+    return false
+}
+
+// An argument whose shape can't be the one `formal` writes, whatever its type
+// parameters are, as a `String` for a `List<T>`.
+fn (s: mut Forward)->shape_misfit(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    f: Callee,
+    arg: ast::ExprRef,
+    at: usize,
+    actual: checked::Type,
+) bool {
+    let p: ParamType = f.types.params[at]
+    let inner: ast::ExprRef = written_value(a, arg)
+    let missing: bool = (
+        actual.is_optional()
+        && !p.type.is_optional()
+        && !p.type.is_union()
+        && !f.type_params.contains(p.type)
+    )
+    if (
+        s.reason != 0
+        || s.child
+        || s.poisoned
+        || s.refusal != 0
+        || actual == checked::ERR
+        || !typed_value(a.expr(inner).kind)
+        || !(missing || b.never_shaped(p.type, actual, f.type_params, 0))
+    ) {
+        return false
+    }
+    if missing && s->lost_proof(b, src, a, inner, actual) {
+        return true
+    }
+    let name: ?String = b.unmet_name(f)
+    if name == null {
+        return false
+    }
+    let param: String
+    if p.name == "_" {
+        param = "its parameter ${at + 1}"
+    } else {
+        param = "`${p.name}`"
+    }
+    let wanted: String = b.table_type_name(p.type, src, b.units)
+    let given: String = b.table_type_name(actual, src, b.units)
+    let x: String = source_of(src, a, inner)
+    let to: ?checked::Type = b.types.pointee(p.type.base())
+    let fix: String
+    if actual == checked::STRING && b.types.is_slice(p.type) {
+        fix = "pass its bytes: `${x}.bytes()`"
+    } else if missing && !b.never_shaped(p.type, actual, f.type_params, 0) {
+        fix = "test it for null first, or give a default: `${x} ?? …`"
+    } else if to != null && b.types.untyped(actual.base()) {
+        let optional: String
+        if actual.is_optional() {
+            optional = "?"
+        } else {
+            optional = ""
+        }
+        fix = "cast it to the pointer it is on a typed binding first, as `let typed: ${optional}Ptr<u8> = ptr::cast(${x})`, and pass that"
+    } else {
+        var names = List<String>.new()
+        for q in f.type_params {
+            if b.types.mentions_parameter(p.type, q) {
+                names->push("`${b.table_type_name(q, src, b.units)}`")
+            }
+        }
+        let verb: String
+        if names.len() == 1 {
+            verb = "is"
+        } else {
+            verb = "are"
+        }
+        fix = "pass ${diag::an(wanted)}, whatever ${names.join(" and ")} ${verb}; there is no conversion from `${given}`"
+    }
+    s.reports->add(
+        src,
+        a.expr(inner).start,
+        "type-mismatch",
+        "`${name}` takes ${diag::an(wanted)} for ${param}, but this is ${diag::an(given)}",
+        own fix,
+    )
+    s->reported()
+    return true
+}
+
+// No for a pair this can't tell: a function type, a result, an address
+// another address may stand for, and a list lent as a slice.
+fn (b: BodyInput).never_shaped(
+    formal: checked::Type,
+    actual: checked::Type,
+    params: []checked::Type,
+    depth: usize,
+) bool {
+    if depth == 16 || !b.types.forward_known(formal) || !b.types.forward_known(actual) {
+        return false
+    }
+    let to: checked::Type = formal.base()
+    let from: checked::Type = actual.base()
+    if to.is_union() || from.is_union() || params.contains(to) {
+        return false
+    }
+    // Inside a type nothing converts.
+    if depth != 0 && !b.types.is_open(to) {
+        return formal != actual
+    }
+    if b.types.is_func(to) {
+        return !b.types.is_func(from)
+    }
+    let want: ?u32 = to.named_index()
+    if want == null {
+        return false
+    }
+    let w: TypeRow = b.types.row(want)
+    if w.generic == null || w.iface != null {
+        return false
+    }
+    let have: ?u32 = from.named_index()
+    if have == null {
+        return true
+    }
+    if b.types.pointee(to) != null && b.types.pointee(from) != null {
+        return b.types.untyped(from)
+    }
+    let h: TypeRow = b.types.row(have)
+    if h.generic != w.generic {
+        if b.types.is_slice(to) {
+            return b.run_item(from) == checked::ERR || from == checked::STRING
+        }
+        return true
+    }
+    for i, item in w.args {
+        if i < h.args.len() && b.never_shaped(item, h.args[i], params, depth + 1) {
+            return true
+        }
+    }
+    return false
+}
+
+// A call whose result adds its own `?` to a type argument that has too many.
+fn (s: mut Forward)->too_optional(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ?ast::ExprRef,
+    f: Callee,
+    bindings: ForwardBindings,
+) bool {
+    let ret: ?checked::Type = f.types.ret
+    if ret == null || e == null || s.child || s.poisoned || s.refusal != 0 {
+        return false
+    }
+    let i: ?usize = f.type_params.index_of(ret.base())
+    if i == null || bindings.args[i] == checked::ERR {
+        return false
+    }
+    let outer = usize(ret.depth())
+    let inner = usize(bindings.args[i].depth())
+    if inner + outer <= usize(checked::MAX_DEPTH) {
+        return false
+    }
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "optional-depth",
+        "this makes a type with ${inner + outer} `?`, ${outer} around a type argument with ${inner}, and a type has at most ${checked::MAX_DEPTH}",
+        "give a value whose type has fewer `?`; to tell apart more kinds of nothing than a few `?` do, use an enum with a variant for each",
+    )
+    s->reported()
+    return true
+}
+
+// A call whose result gives a raw pointer to a generic type of this package,
+// which a type written in the source may not do either. Such an instance is
+// never made, so its name is put together from the call's type arguments.
+fn (s: mut Forward)->pointer_given(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ?ast::ExprRef,
+    f: Callee,
+    bindings: ForwardBindings,
+) bool {
+    let ret: ?checked::Type = f.types.ret
+    if ret == null || e == null || s.child || s.poisoned || s.refusal != 0 {
+        return false
+    }
+    let id: ?u32 = ret.base().named_index()
+    if id == null || !b.types.holds(id) {
+        return false
+    }
+    let row: TypeRow = b.types.row(id)
+    let generic: ?u32 = row.generic
+    if generic == null || !b.types.holds(generic) {
+        return false
+    }
+    var args = List<checked::Type>.new()
+    var given = ""
+    for arg in row.args {
+        let i: ?usize = f.type_params.index_of(arg)
+        let t: checked::Type
+        if i == null {
+            t = arg
+        } else {
+            t = bindings.args[i]
+        }
+        if t == checked::ERR || !b.types.forward_known(t) {
+            return false
+        }
+        if args.len() != 0 {
+            given->append(", ")
+        }
+        given->append(b.table_type_name(t, src, b.units))
+        args->push(t)
+    }
+    let decl: TypeRow = b.types.row(generic)
+    if b.types.forward_arguments_safe(decl, args) {
+        return false
+    }
+    let name: String = decl.name
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "pointer-argument",
+        "`${f.short}` gives a `${name}<${given}>`: a generic type of this package takes no raw pointer for a type parameter, as its functions are checked once, for any type, and may copy the pointer out",
+        "write the pointer in the type of `${name}`'s field, as `Ptr<T>`, and give `${name}` what it points to; or declare a struct of your own with a field for the pointer",
+    )
+    s->reported()
+    return true
+}

@@ -1,0 +1,222 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// zig: vectors.zig:Lanes.name
+fn engine_lanes_name(l: u8) String {
+    match l {
+        0 => return "std::Vector"
+        1 => return "std::FloatVector"
+        2 => return "std::SignedVector"
+        3 => return "std::IntegerVector"
+        _ => panic("invalid vector constraint")
+    }
+}
+
+// zig: vectors.zig:Lanes.of
+fn engine_lanes_of(text: String) ?u8 {
+    for i in 0..<4 {
+        if text == engine_lanes_name(u8(i)) {
+            return u8(i)
+        }
+    }
+    return null
+}
+
+fn lane_args(src: diag::Source, a: ast::Arena, args: []ast::ExprRef) String {
+    var text: String = ""
+    for i, arg in args {
+        if i > 0 {
+            text->append(", ")
+        }
+        text->append(source_of(src, a, arg))
+    }
+    return text
+}
+
+fn lane_type_advice(
+    t: checked::Type,
+    ty: String,
+    name: String,
+    count: usize,
+    args: own String,
+) LaneAdvice {
+    let one: bool = count == 1
+    if t.is_vector() {
+        let mask: String = checked::BUILTIN_NAMES[usize(t.mask_of().word())]
+        match name {
+            "first", "lanes_below", "first_n", "prefix" => {
+                let x: String = vector_args_or(one, own args, "n")
+                let message = "`${ty}` has no `${name}`: the mask of the first `n` lanes is made on the mask type, `${mask}.lanes_below(n)`, as a comparison of `${ty}`s gives a `${mask}`"
+                return LaneAdvice{
+                    message: own message,
+                    text: "${mask}.lanes_below(${x})",
+                    arity: 1,
+                }
+            }
+            "splat", "broadcast", "fill", "full", "repeat", "set1" => {
+                let x: String = vector_args_or(one, own args, "x")
+                let message = "`${ty}` has no `${name}`: a vector with every lane `x` is `${ty}.filled(x)`"
+                return LaneAdvice{ message: own message, text: "${ty}.filled(${x})", arity: 1 }
+            }
+            "from_slice", "from_array", "load_slice", "loadu", "load_unaligned", "from" => {
+                let x: String = vector_args_or(one, own args, "xs")
+                let message = "`${ty}` has no `${name}`: a vector is read from a slice of exactly ${t.lane_count()} items with `${ty}.load(xs)`, and from a shorter one with `${ty}.load_padded(xs, fill)`"
+                return LaneAdvice{ message: own message, text: "${ty}.load(${x})", arity: 1 }
+            }
+            "load_or", "load_partial", "load_or_default", "load_tail", "from_slice_or" => {
+                let two: bool = count == 2
+                let x: String = vector_args_or(two, own args, "xs, fill")
+                let message = "`${ty}` has no `${name}`: the last items, fewer than ${t.lane_count()}, are read with `${ty}.load_padded(xs, fill)`, `fill` in each lane past their end"
+                return LaneAdvice{ message: own message, text: "${ty}.load_padded(${x})", arity: 2 }
+            }
+            _ => {}
+        }
+        return LaneAdvice{
+            message: "`${ty}` has no function `${name}`: a vector type has `${ty}.filled(x)`, every lane `x`, `${ty}.load(xs)`, of exactly ${t.lane_count()} items, and `${ty}.load_padded(xs, fill)`, of fewer",
+            text: "declare it in the module, as in `fn ${name}(…) ${ty}`, and call it `${name}(${args})`",
+            ..
+        }
+    }
+    match name {
+        "first", "first_n", "prefix", "first_lanes" => {
+            let x: String = vector_args_or(one, own args, "n")
+            let message = "`${ty}` has no `${name}`: the mask of the first `n` lanes is `${ty}.lanes_below(n)`, and `m.first()` of a mask the index of its first true lane"
+            return LaneAdvice{ message: own message, text: "${ty}.lanes_below(${x})", arity: 1 }
+        }
+        _ => {}
+    }
+    return LaneAdvice{
+        message: "`${ty}` has no function `${name}`: a mask is what a comparison of two vectors gives, as `a < b`, and its type has `${ty}.lanes_below(n)`, the first `n` lanes true",
+        text: "compare two vectors, as in `a == b`, or write `${ty}.lanes_below(${t.lane_count()})` for every lane true",
+        ..
+    }
+}
+
+fn vector_args_or(exact: bool, written: own String, example: own String) String {
+    if exact {
+        return written
+    }
+    return example
+}
+
+// With an arity the text is a replacement, applicable only when that
+// many arguments were given. Otherwise the text is explanatory advice.
+struct LaneAdvice {
+    message: String,
+    text: String,
+    arity: ?usize = null,
+}
+
+fn lane_advice(t: checked::Type, ty: String, name: String, x: String, object: String) LaneAdvice {
+    if t.is_vector() {
+        let instead: ?String
+        if parser::is_one_of(
+            name,
+            ["reduce_sum", "reduce_add", "horizontal_sum", "hsum", "sum_lanes", "add_lanes"],
+        ) {
+            instead = "sum"
+        } else if parser::is_one_of(
+            name,
+            ["reduce_max", "horizontal_max", "hmax", "max_lane", "max_element"],
+        ) {
+            instead = "max"
+        } else if parser::is_one_of(
+            name,
+            ["reduce_min", "horizontal_min", "hmin", "min_lane", "min_element"],
+        ) {
+            instead = "min"
+        } else {
+            instead = null
+        }
+        if instead != null {
+            let what: String
+            match instead {
+                "sum" => what = "sum"
+                "max" => what = "largest"
+                _ => what = "smallest"
+            }
+            let message = "${diag::an(ty)} has no `${name}`: its lanes' ${what} is `${x}.${instead}()`"
+            return LaneAdvice{ message: own message, text: "${x}.${instead}()", arity: 0 }
+        }
+        if parser::is_one_of(
+            name,
+            [
+                "copy_to_slice",
+                "write_to_slice",
+                "store_slice",
+                "to_array",
+                "as_array",
+                "to_slice",
+                "storeu",
+            ],
+        ) {
+            let lane: String = checked::BUILTIN_NAMES[usize(t.lane().word())]
+            return LaneAdvice{
+                message: "${diag::an(ty)} has no `${name}`: its lanes are written to a slice of exactly ${t.lane_count()} items with `${x}.store(mut ys)`, and to a shorter one with `${x}.store_partial(mut ys)`",
+                text: "write `${x}.store(mut ys[i..<(i + ${t.lane_count()})])`, with `ys` a `var` array or list of `${lane}`s",
+                ..
+            }
+        }
+        if parser::is_one_of(name, ["len", "lanes", "count", "size", "lane_count"]) {
+            return LaneAdvice{
+                message: "${diag::an(ty)} has no `${name}`: it has ${t.lane_count()} lanes, the number its type's name ends in",
+                text: "write `${t.lane_count()}`",
+                ..
+            }
+        }
+        if parser::is_one_of(name, ["any", "all", "select"]) {
+            let fix: String
+            if name == "select" {
+                fix = "compare first, as in `(${x} < b).select(${x}, b)`"
+            } else {
+                fix = "compare first, as in `(${x} != ${ty}.filled(0)).${name}()`"
+            }
+            return LaneAdvice{
+                message: "${diag::an(ty)} has no `${name}`: it is a mask's, which a comparison of two vectors gives",
+                text: own fix,
+                ..
+            }
+        }
+        return LaneAdvice{
+            message: "${diag::an(ty)} has no function `${name}`: a vector has `v.store(mut ys)`, `v.store_partial(mut ys)`, `v.sum()`, `v.min()` and `v.max()`, and operators that work lane by lane",
+            text: "declare a function that takes it, as in `fn ${name}(v: ${ty}) …`, and call it `${name}(${object})`",
+            ..
+        }
+    }
+    let instead: ?String
+    if parser::is_one_of(name, ["count_ones", "popcount", "count_true", "count_set", "trues"]) {
+        instead = "count"
+    } else if parser::is_one_of(
+        name,
+        ["first_set", "first_true", "find_first", "first_index", "index", "position"],
+    ) {
+        instead = "first"
+    } else if parser::is_one_of(name, ["any_true", "is_any", "some"]) {
+        instead = "any"
+    } else if parser::is_one_of(name, ["all_true", "is_all", "every"]) {
+        instead = "all"
+    } else {
+        instead = null
+    }
+    if instead != null {
+        return LaneAdvice{
+            message: "${diag::an(ty)} has no `${name}`: it is `${x}.${instead}()`",
+            text: "${x}.${instead}()",
+            arity: 0,
+        }
+    }
+    if parser::is_one_of(name, ["none", "is_empty", "not_any"]) {
+        return LaneAdvice{
+            message: "${diag::an(ty)} has no `${name}`: no lane is true where `${x}.any()` is false",
+            text: "!${x}.any()",
+            arity: 0,
+        }
+    }
+    return LaneAdvice{
+        message: "${diag::an(ty)} has no function `${name}`: a mask has `m.any()`, `m.all()`, `m.count()`, `m.first()` and `m.select(a, b)`, and the operators `&`, `|` and `~`",
+        text: "declare a function that takes it, as in `fn ${name}(m: ${ty}) …`, and call it `${name}(${object})`",
+        ..
+    }
+}

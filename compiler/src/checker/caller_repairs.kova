@@ -1,0 +1,1572 @@
+//! Repairs that reach past the call they fix: a capability parameter or an
+//! error result added to a function changes each call of it, and may ask the
+//! same of the callers in turn. Either the whole edit is offered or none.
+import std
+import std::math
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// The function, test or anonymous function a repair is written in.
+struct RepairScope {
+    // Null in a test. An anonymous function has a signature and no header.
+    callee: ?Callee = null,
+    name: String = "",
+    header: ?EngineHeader = null,
+    is_main: bool = false,
+    public: bool = false,
+    // The interface that gives the function its signature, or `C`.
+    fixed_by: ?String = null,
+    // The types of the locals visible under these names.
+    io: ?checked::Type = null,
+    cpu: ?checked::Type = null,
+    sim: ?checked::Type = null,
+}
+
+// Everything a call's repair needs from the function or test around it: a
+// capability parameter, a derivation at the start of the body, an error
+// result, and the same for each caller in turn.
+fn (b: mut BodyInput)->header_edit(
+    src: diag::Source,
+    scope: RepairScope,
+    need: ?EngineCapability,
+    fails: bool,
+) EngineHeaderEditResult!RowError {
+    var add_io: bool = need == EngineCapability.Io && !try b->holds(scope.io, EngineCapability.Io)
+    var add_cpu = false
+    var derive: ?String = null
+    let sig: ?Callee = scope.callee
+    let h: ?EngineHeader = scope.header
+    if need == EngineCapability.Cpu && !try b->holds(scope.cpu, EngineCapability.Cpu) {
+        if h == null {
+            return EngineHeaderEditResult{
+                text: "",
+                pieces: List<diag::Piece>.new(),
+                edit: false,
+                ..
+            }
+        }
+        let p: ?String = try b->capability_param(src, scope, EngineCapability.Cpu)
+        if p != null {
+            return EngineHeaderEditResult{
+                text: "; the `std::Cpu` here is `${p}`: pass it",
+                pieces: List<diag::Piece>.new(),
+                edit: false,
+                ..
+            }
+        }
+        let x: ?String = try b->capability_param(src, scope, EngineCapability.Io)
+        if x != null {
+            derive = "let cpu = ${x}.cpu()"
+        } else if sig == null || scope.is_main {
+            if h.test_decl != null && h.test_decl.params.len() > 0 {
+                let sim: String = h.test_decl.params[0].name.text(src)
+                return EngineHeaderEditResult{
+                    text: "; bind `let io: std::Io = ${sim}.io()` and `let cpu = io.cpu()` first in the test",
+                    pieces: List<diag::Piece>.new(),
+                    edit: false,
+                    ..
+                }
+            }
+            add_io = true
+            derive = "let cpu = io.cpu()"
+        } else {
+            add_cpu = true
+        }
+    }
+    let added: ?EngineCapability
+    if add_io {
+        added = EngineCapability.Io
+    } else if add_cpu {
+        added = EngineCapability.Cpu
+    } else {
+        added = null
+    }
+    let by: ?String = scope.fixed_by
+    if by != null {
+        if added == null {
+            if derive == null {
+                return EngineHeaderEditResult{ text: "", pieces: List<diag::Piece>.new(), .. }
+            }
+        } else {
+            if sig == null {
+                panic("expected fixed signature")
+            }
+            let name: String = scope.name
+            let word: String = added.engine_word()
+            if by != "C" && !try b->theirs(src, by) {
+                let short: String = sig.short
+                return EngineHeaderEditResult{
+                    text: "; `${name}` has no `${word}`, and `${by}` gives it its signature: take `${added.engine_param()}` as the last parameter of `${short}` in `${by}` and in each function that implements it, and pass it at each call",
+                    pieces: List<diag::Piece>.new(),
+                    edit: false,
+                    ..
+                }
+            }
+            let work: String
+            if added == EngineCapability.Io {
+                work = "I/O"
+            } else {
+                work = "tasks"
+            }
+            let instead: String
+            if by == "C" {
+                instead = "`${name}` has no `${word}`, and can't take one: C calls an `export fn` and passes none, so leave the ${work} to its caller: return what to write, or keep it where the caller reads it"
+            } else {
+                instead = "`${name}` has no `${word}`, and can't take one: `${by}` gives it its signature, so do the ${work} in a function that takes `${word}`"
+            }
+            return EngineHeaderEditResult{
+                text: "; ${instead}",
+                pieces: List<diag::Piece>.new(),
+                edit: false,
+                instead: own instead,
+            }
+        }
+    }
+    if add_io && derive == null && sig != null {
+        for j in 0..<sig.types.params.len() {
+            let ty: checked::Type = sig.types.params[j].type
+            if try b->held_capability(ty) != EngineCapability.Cpu {
+                continue
+            }
+            let param: ParamType = sig.types.params[j]
+            return EngineHeaderEditResult{
+                text: "; replace `${param.name}: std::Cpu` with `io: std::Io` and derive `let ${param.name} = io.cpu()` in the body; pass `io` at each call",
+                pieces: List<diag::Piece>.new(),
+                edit: false,
+                ..
+            }
+        }
+    }
+    let ret: ?String
+    if fails && !try b->header_passes_io_error(scope) {
+        ret = b.failing_result(src, scope)
+    } else {
+        ret = null
+    }
+    var pieces = List<diag::Piece>.new()
+    var held = false
+    var in_turn: String = ""
+    if h != null {
+        if derive != null {
+            if h.first == null {
+                return EngineHeaderEditResult{
+                    text: "",
+                    pieces: List<diag::Piece>.new(),
+                    edit: false,
+                    ..
+                }
+            }
+            pieces->push(diag::Piece{ start: h.first, end: h.first, text: "${derive}\n    ", .. })
+        }
+        if added != null {
+            pieces->push(
+                diag::Piece{
+                    start: h.io.start,
+                    end: h.io.end,
+                    text: h.io.text.replace_all("io: std::Io", added.engine_param()),
+                    ..
+                },
+            )
+        }
+        if (added != null || ret != null) && sig != null && !scope.is_main {
+            if h.decl == null {
+                panic("expected function header")
+            }
+            let word: ?String
+            if added != null {
+                word = added.engine_word()
+            } else {
+                word = null
+            }
+            let calls: PassedCapability = try b->pass_at_calls(sig.slot, h.decl, word, ret != null)
+            for piece in calls.pieces {
+                pieces->push(piece.clone())
+            }
+            held = calls.held()
+            in_turn = calls.in_turn()
+        }
+        if ret != null {
+            let text: String
+            if h.ret[0] == h.ret[1] {
+                text = " ${ret}"
+            } else {
+                text = ret.clone()
+            }
+            pieces->push(diag::Piece{ start: h.ret[0], end: h.ret[1], text: own text, .. })
+        }
+    }
+    let first: String
+    if derive != null {
+        first = ", deriving `${derive}` first"
+    } else {
+        first = ""
+    }
+    if sig == null {
+        let text: String
+        if add_io {
+            text = ", and take `(io: std::Io)` after the test's name${first}"
+        } else if derive != null {
+            text = ", and derive `${derive}` first in the test"
+        } else {
+            text = ""
+        }
+        return EngineHeaderEditResult{ text: own text, pieces: own pieces, .. }
+    }
+    let where = "as the last parameter of `${scope.name}`"
+    let text: String
+    if scope.is_main && add_io {
+        text = ", and declare `io` on `main`: `${b.main_with(src, scope, ret)}`${first}"
+    } else if added != null && ret != null {
+        text = ", take `${added.engine_param()}` ${where}, which each call passes, and declare `${scope.name}` to return `${ret}`"
+    } else if added != null {
+        text = ", and take `${added.engine_param()}` ${where}, which each call passes"
+    } else if derive != null && ret != null {
+        text = ", derive `${derive}` first in `${scope.name}`, and declare `${scope.name}` to return `${ret}`"
+    } else if derive != null {
+        text = ", and derive `${derive}` first in `${scope.name}`"
+    } else if ret != null {
+        text = ", and declare `${scope.name}` to return `${ret}`"
+    } else {
+        text = ""
+    }
+    return EngineHeaderEditResult{ text: "${text}${in_turn}", pieces: own pieces, edit: !held, .. }
+}
+
+fn (b: mut BodyInput)->capability_param(
+    src: diag::Source,
+    scope: RepairScope,
+    cap: EngineCapability,
+) ?String!RowError {
+    let sig: ?Callee = scope.callee
+    if sig != null {
+        for j in 0..<sig.types.params.len() {
+            let ty: checked::Type = sig.types.params[j].type
+            if try b->held_capability(ty) == cap {
+                return sig.types.params[j].name.clone()
+            }
+        }
+    } else {
+        let h: ?EngineHeader = scope.header
+        if h != null && h.test_decl != null {
+            for p in h.test_decl.params {
+                if engine_capability_named(p.type_name.text(src)) == cap {
+                    return p.name.text(src).clone()
+                }
+            }
+        }
+    }
+    return null
+}
+
+// The fixing interface is outside this package, so its method stays as it is.
+fn (b: mut BodyInput)->theirs(src: diag::Source, by: String) bool!RowError {
+    let end: u32 = b.types.len()
+    for i in 0..<end {
+        if b.types->demand(i) == null {
+            return RowError.Malformed
+        }
+        let info: TypeRow = b.types.row(i)
+        if info.iface != null && info.spelled_in(src, b.units) == by {
+            if info.src.in_std() {
+                return true
+            }
+            match info.src {
+                SourceRef.File => return b.units[usize(info.src.index)].src.in_dependency()
+                _ => panic("expected a package interface")
+            }
+        }
+    }
+    return true
+}
+
+fn (b: BodyInput).failing_result(src: diag::Source, scope: RepairScope) ?String {
+    let sig: ?Callee = scope.callee
+    if sig == null {
+        panic("expected function result")
+    }
+    let r: ?checked::Type = sig.types.ret
+    if r == null {
+        return "!std::IoError"
+    }
+    if r.base().is_union() {
+        return null
+    }
+    return "${b.table_type_name(r, src, b.units)}!std::IoError"
+}
+
+// The caller has already checked that the body reports each missing
+// capability once.
+fn (b: mut BodyInput)->missing_capability(
+    src: diag::Source,
+    arena: ast::Arena,
+    scope: RepairScope,
+    at: u32,
+    cap: EngineCapability,
+    diags: mut diag::DiagnosticList,
+) !RowError {
+    let name: String = cap.engine_word()
+    let message = "there is no `${name}` here"
+    let h: ?EngineHeader = scope.header
+    if h == null {
+        diags->add(
+            src,
+            at,
+            "unknown-name",
+            "${message}: an anonymous function reads no capability",
+            "have the function it is passed to take `${name}: ${cap.engine_capability_type_name()}` and hand it to it as a parameter, as in `fn(…, ${cap.engine_capability_type_name()})`; or write the loop in place, in a function that takes `${name}`",
+        )
+        return
+    }
+    let sig: ?Callee = scope.callee
+    if sig == null {
+        if h.test_decl == null {
+            panic("missing test header")
+        }
+        return try b->test_lacks(src, arena, scope, mut diags, at, cap, h.test_decl, message)
+    }
+    let fn_name: String = scope.name
+    for j in 0..<sig.types.params.len() {
+        let p: ParamType = sig.types.params[j].clone()
+        if try b->held_capability(p.type) != cap {
+            continue
+        }
+        let why = "${message}: `${fn_name}` takes its `${cap.engine_capability_type_name()}` as `${p.name}`"
+        if ast::capability_word(p.name) == name {
+            let piece = diag::Piece{
+                start: at,
+                end: at + u32(name.len()),
+                text: p.name.clone(),
+                ..
+            }
+            diags->add_edit(
+                src,
+                at,
+                "unknown-name",
+                own why,
+                "write `${p.name}`",
+                List<diag::Piece>.from([own piece]),
+            )
+            return
+        }
+        diags->add(
+            src,
+            at,
+            "unknown-name",
+            own why,
+            "rename the parameter `${p.name}` `${name}`, and each use of it",
+        )
+        return
+    }
+    if cap == EngineCapability.Cpu {
+        for j in 0..<sig.types.params.len() {
+            let p: ParamType = sig.types.params[j].clone()
+            if try b->held_capability(p.type) == EngineCapability.Io {
+                diags->add(
+                    src,
+                    at,
+                    "unknown-name",
+                    "${message}: this function takes `io`, not a second capability",
+                    "derive `let cpu = ${p.name}.cpu()` before this use",
+                )
+                return
+            }
+        }
+        if scope.is_main {
+            diags->add(
+                src,
+                at,
+                "unknown-name",
+                "${message}: start-up gives `main` an `io`, not a `cpu`",
+                "add `io: std::Io` as the last parameter of `main`, and derive `let cpu = io.cpu()` in the body",
+            )
+            return
+        }
+    } else {
+        for j in 0..<sig.types.params.len() {
+            let p: ParamType = sig.types.params[j].clone()
+            if try b->held_capability(p.type) != EngineCapability.Cpu {
+                continue
+            }
+            diags->add(
+                src,
+                at,
+                "unknown-name",
+                "${message}: a function that takes `cpu` has no I/O authority",
+                "replace `${p.name}: std::Cpu` with `io: std::Io`, derive `let ${p.name} = io.cpu()` where needed, and pass `io` at each call",
+            )
+            return
+        }
+    }
+    let why: String
+    if scope.is_main {
+        why = "${message}: start-up gives `main` ${diag::an(name)} only when it declares one"
+    } else {
+        why = "${message}: `${fn_name}` takes no `${name}`, which a function gets only as a parameter, from its caller"
+    }
+    let by: ?String = scope.fixed_by
+    if by != null {
+        let fix: String
+        if by != "C" && !try b->theirs(src, by) {
+            fix = "`${by}` gives `${fn_name}` its signature: take `${name}: ${cap.engine_capability_type_name()}` as the last parameter of `${sig.short}` in `${by}` and in each function that implements it, and pass it at each call"
+        } else if by == "C" {
+            fix = "`${fn_name}` can't take ${diag::an(name)}: C calls an `export fn` and passes none, so leave the work that needs it to its caller"
+        } else {
+            fix = "`${fn_name}` can't take ${diag::an(name)}: `${by}` gives it its signature, so do the work that needs it in a function that takes `${name}`"
+        }
+        diags->add(src, at, "unknown-name", own why, own fix)
+        return
+    }
+    var text: diag::Source = src.clone()
+    let param = ast::Param{
+        name: ast::Name{ start: 0, spelling: text->synthesize_spelling(name) },
+        mode: null,
+        type_name: ast::Name{
+            start: 0,
+            spelling: text->synthesize_spelling(cap.engine_capability_type_name()),
+        },
+    }
+    if h.decl == null {
+        panic("missing function header")
+    }
+    var decl: ast::FnHeader = h.decl.clone()
+    decl.params->push(param)
+    var pieces = List<diag::Piece>.new()
+    if cap == EngineCapability.Io {
+        pieces->push(h.io.clone())
+    } else {
+        pieces->push(
+            diag::Piece{
+                start: h.io.start,
+                end: h.io.end,
+                text: h.io.text.replace_all("io: std::Io", "cpu: std::Cpu"),
+                ..
+            },
+        )
+    }
+    let imports: String
+    if !b.scope.engine_imported(0) {
+        pieces->push(src.import_piece(b.scope.last_import, "import std"))
+        imports = ", with `import std` at the top of the file"
+    } else {
+        imports = ""
+    }
+    let calls: PassedCapability = try b->pass_at_calls(sig.slot, decl, name, false)
+    for piece in calls.pieces {
+        pieces->push(piece.clone())
+    }
+    let header: String
+    if scope.public {
+        header = "pub ${decl.render(text)}"
+    } else {
+        header = decl.render(text)
+    }
+    let fix: String
+    if calls.lines.len() == 0 && !calls.unsure {
+        fix = "declare it on `${fn_name}`: `${header}`${imports}${calls.in_turn()}"
+    } else {
+        let end: String
+        if calls.unsure {
+            end = ""
+        } else {
+            end = ":"
+        }
+        fix = "declare it on `${fn_name}`, `${header}`${imports}, and pass it at each call${calls.in_turn()}${end}"
+    }
+    let detail: ?String
+    if calls.unsure || calls.lines.len() == 0 {
+        detail = null
+    } else {
+        detail = calls.lines.clone()
+    }
+    diags->add_detail(src, at, "unknown-name", own why, own fix, own detail)
+    if !calls.held() {
+        diags.items[diags.items.len() - 1].edit = own pieces
+    }
+}
+
+fn (b: mut BodyInput)->test_lacks(
+    src: diag::Source,
+    arena: ast::Arena,
+    scope: RepairScope,
+    diags: mut diag::DiagnosticList,
+    at: u32,
+    cap: EngineCapability,
+    t: ast::Test,
+    message: String,
+) !RowError {
+    let has_io: bool = scope.io != null
+    let has_sim: bool = scope.sim != null && try b->is_testing_world(scope.sim)
+    let why = "${message}: the test runner gives the test its world or real `io` when declared in its header"
+    var pieces = List<diag::Piece>.new()
+    let head: diag::Piece = test_header_places(arena, t).io
+    if cap == EngineCapability.Io {
+        let std_module: FixModule = b.scope.fix_module(b.modules, "std")
+        let derive = "let io: ${std_module.name}::Io = sim.io()"
+        let fix: String
+        if has_sim {
+            fix = "bind `${derive}` at the start of the test"
+        } else {
+            fix = "${test_header(t, false)}; for a simulated test, bind `${derive}` at the start of the body"
+        }
+        if (
+            t.body.count == 0
+            || (has_sim && t.params.len() == 0)
+            || (!has_sim && (t.params.len() != 0 || scope.sim != null))
+        ) {
+            diags->add(src, at, "unknown-name", own why, own fix)
+            return
+        }
+        var imports = List<String>.new()
+        let line: ?String = std_module.engine_import_line()
+        if line != null {
+            imports->push(line.clone())
+        }
+        if !has_sim {
+            let m: ?u32 = b.modules.engine_modules_find("std::testing")
+            if m == null {
+                diags->add(src, at, "unknown-name", own why, own fix)
+                return
+            }
+            let testing: FixModule = b.scope.fix_module(b.modules, "std::testing")
+            pieces->push(
+                diag::Piece{
+                    start: head.start,
+                    end: head.end,
+                    text: " (sim: ${testing.name}::World)",
+                    ..
+                },
+            )
+            let extra: ?String = testing.engine_import_line()
+            if extra != null {
+                imports->push(extra.clone())
+            }
+        }
+        if imports.len() > 0 {
+            pieces->push(src.import_piece(b.scope.last_import, imports.join("\n")))
+        }
+        let first: u32 = engine_stmt_start(arena, t.body.start)
+        pieces->push(diag::Piece{ start: first, end: first, text: "${derive}\n    ", .. })
+        diags->add_edit(src, at, "unknown-name", own why, own fix, own pieces)
+        return
+    }
+    let fix: String
+    if has_io {
+        fix = "derive `let cpu = io.cpu()` in the test and pass `cpu`"
+    } else if has_sim {
+        fix = "bind `let io: std::Io = sim.io()` and `let cpu = io.cpu()` in the test, then pass `cpu`"
+    } else {
+        fix = test_header(t, true)
+    }
+    if t.params.len() > 0 && !has_io {
+        diags->add(src, at, "unknown-name", own why, own fix)
+        return
+    }
+    if !has_io {
+        pieces->push(own head)
+    }
+    var uses = NameEdits{ src: src.clone(), from: "cpu", to: "io", .. }
+    ast::walk(t.body, arena, mut uses)
+    pieces->append(own uses.pieces)
+    diags->add_edit(src, at, "unknown-name", own why, own fix, own pieces)
+}
+
+fn (b: BodyInput).main_with(src: diag::Source, scope: RepairScope, ret: ?String) String {
+    let sig: ?Callee = scope.callee
+    if sig == null {
+        panic("expected main")
+    }
+    var out = "fn main("
+    for p in sig.types.params {
+        out->append("${p.name}: ${b.table_type_name(p.type, src, b.units)}, ")
+    }
+    out->append("io: std::Io)")
+    if ret != null {
+        out->append(" ${ret}")
+    } else if sig.types.ret != null {
+        out->append(" ${b.table_type_name(sig.types.ret, src, b.units)}")
+    }
+    return out
+}
+
+fn (b: mut BodyInput)->held_capability(t: checked::Type) ?EngineCapability!RowError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    if b.types->demand(i) == null {
+        return RowError.Malformed
+    }
+    return b.types.capability_of(t)
+}
+
+fn (b: mut BodyInput)->holds(t: ?checked::Type, cap: EngineCapability) bool!RowError {
+    return t != null && try b->held_capability(t) == cap
+}
+
+fn (b: mut BodyInput)->is_std_type(t: checked::Type, name: String) bool!RowError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    if b.types->demand(i) == null {
+        return RowError.Malformed
+    }
+    let row: TypeRow = b.types.row(i)
+    return row.src.in_std() && row.name == name
+}
+
+fn (b: mut BodyInput)->is_io_error(t: checked::Type) bool!RowError {
+    return try b->is_std_type(t, "std::IoError")
+}
+
+fn (b: mut BodyInput)->is_testing_world(t: checked::Type) bool!RowError {
+    return try b->is_std_type(t, "testing::World")
+}
+
+fn (b: mut BodyInput)->header_passes_io_error(scope: RepairScope) bool!RowError {
+    let sig: ?Callee = scope.callee
+    if sig == null {
+        return true
+    }
+    let r: ?checked::Type = sig.types.ret
+    return r != null && r.is_union() && try b->is_io_error(r.union_error())
+}
+
+fn (b: BodyInput).current_source() diag::Source in b {
+    match b.source_ref {
+        SourceRef.File => return b.units[usize(b.source_ref.index)].src
+        _ => panic("a checked body is in a package file")
+    }
+}
+
+// The declaration's name as this file reads it.
+fn (b: BodyInput).caller_name(local: usize) String {
+    let src: diag::Source = b.current_source()
+    let row: SignatureRow = b.sigs[local]
+    let short: String = row.callee.short
+    let owner: ?u32 = row.callee.owner
+    if row.callee.kind != SignatureKind.Declared && owner != null {
+        return "${b.types.row(owner).spelled_in(src, b.units)}.${short}"
+    }
+    let file: SourceRef = row.callee.access.src
+    match file {
+        SourceRef.File => {
+            let decl: diag::Source = b.units[usize(file.index)].src
+            let op: ?ast::Operator = row.operator
+            if op != null {
+                let params: []ParamType = row.callee.types.params
+                let left: String = b.table_type_name(params[0].type, decl, b.units)
+                if params.len() == 1 {
+                    return "-${left}"
+                }
+                let right: String = b.table_type_name(params[1].type, decl, b.units)
+                return "${left} ${op.symbol()} ${right}"
+            }
+            let receiver: ?String = row.owner_text
+            let name: String
+            if receiver != null {
+                name = "${ast::without_type_constraints(receiver)}.${short}"
+            } else {
+                name = short.clone()
+            }
+            if decl.root || (!src.in_std && src.module == decl.module) {
+                return name
+            }
+            return declared_name(decl, name)
+        }
+        _ => panic("a body signature has no package file")
+    }
+}
+
+fn (b: BodyInput).shares_method_name(sig: Callee) bool!RowError {
+    for slot in 0..<(b.written.start + u32(b.sigs.len())) {
+        let row: SignatureRow = try b.sig_at(slot)
+        let other: Callee = row.callee
+        if other.slot != sig.slot && other.on_value && other.short == sig.short {
+            return true
+        }
+    }
+    return false
+}
+
+fn function_header(src: diag::Source, arena: ast::Arena, f: ast::Fn) EngineHeader {
+    let text: String = src.text
+    var k: usize = usize(f.name.start) + f.name.text(src).len()
+    for text[k] != '(' {
+        k += 1
+    }
+    var piece = diag::Piece{ start: u32(k + 1), end: u32(k + 1), text: "io: std::Io", .. }
+    if f.params.len() > 1 || (!f.on_value && f.params.len() != 0) {
+        let t: ast::Name = f.params[f.params.len() - 1].type_name
+        k = usize(t.start)
+        var depth: u32 = 0
+        for text[k] != ')' || depth > 0 {
+            if text[k] == '(' {
+                depth += 1
+            } else if text[k] == ')' {
+                depth -= 1
+            }
+            k += 1
+        }
+        let after: u32 = math::min(u32(k), t.start + u32(t.text(src).len()))
+        piece = diag::Piece{ start: after, end: after, text: ", io: std::Io", .. }
+    }
+    for text[k] != ')' {
+        k += 1
+    }
+    let ret: [2]u32
+    let result: ?ast::Name = f.ret
+    if result != null {
+        ret = [result.start, result.start + u32(result.text(src).len())]
+    } else {
+        ret = [u32(k + 1), u32(k + 1)]
+    }
+    let first: ?u32
+    if f.body.count > 0 {
+        first = engine_stmt_start(arena, f.body.start)
+    } else {
+        first = null
+    }
+    return EngineHeader{ io: own piece, ret: ret, decl: ast::FnHeader.of(f, src), first: first, .. }
+}
+
+fn test_header_places(arena: ast::Arena, t: ast::Test) EngineHeader {
+    let at: u32 = t.name_start + u32(t.name.len()) + 2
+    let first: ?u32
+    if t.body.count > 0 {
+        first = engine_stmt_start(arena, t.body.start)
+    } else {
+        first = null
+    }
+    return EngineHeader{
+        io: diag::Piece{ start: at, end: at, text: " (io: std::Io)", .. },
+        ret: [at, at],
+        test_decl: t.clone(),
+        first: first,
+        ..
+    }
+}
+
+struct NameEdits implements ast::Visitor {
+    src: diag::Source,
+    from: String,
+    to: String,
+    pieces: List<diag::Piece> = List<diag::Piece>.new(),
+}
+
+fn (r: mut NameEdits)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let node: ast::Expr = arena.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Name => {
+            if r.src.spelling(k.text) == r.from {
+                r.pieces->push(
+                    diag::Piece{ start: node.start, end: node.end, text: r.to.clone(), .. },
+                )
+            }
+        }
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut NameEdits)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut NameEdits)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut NameEdits)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+struct PassedCapability {
+    pieces: List<diag::Piece>,
+    lines: String,
+    callers: List<String>,
+    value: ?String,
+    unsure: bool,
+    partial: bool,
+    stuck: List<String>,
+}
+
+fn (p: PassedCapability).held() bool {
+    return p.unsure || p.value != null || p.partial || p.stuck.len() > 0
+}
+
+fn (p: PassedCapability).in_turn() String {
+    var out: String = ""
+    if p.callers.len() > 0 {
+        out->append("; so does each caller that lacks it, in turn: ")
+    }
+    for k, x in p.callers {
+        if k > 0 {
+            if k + 1 == p.callers.len() {
+                out->append(" and ")
+            } else {
+                out->append(", ")
+            }
+        }
+        out->append(x)
+    }
+    if p.value != null {
+        out->append(
+            "; `${p.value}` is passed as a value, whose function type changes as its header does",
+        )
+    }
+    for x in p.stuck {
+        out->append("; ${x}")
+    }
+    return out
+}
+
+fn (b: mut BodyInput)->pass_at_calls(
+    slot: u32,
+    decl: ast::FnHeader,
+    name: ?String,
+    fails: bool,
+) PassedCapability!RowError {
+    let cap: EngineCapability
+    match name.clone() ?? "io" {
+        "io" => cap = EngineCapability.Io
+        "cpu" => cap = EngineCapability.Cpu
+        "capability" => cap = EngineCapability.Capability
+        _ => panic("invalid capability word")
+    }
+    var up = RepairChain{ cap: cap, .. }
+    let local = usize(slot - b.written.start)
+    up.callees->push(
+        RepairCallee{ sig: local, decl: decl.clone(), cap: name != null, fails: fails, .. },
+    )
+    up.index->put(u64(slot), 0)
+    up.turns->push(RepairTurn{ sig: local, callee: 0, arg: name.clone(), passes: true, .. })
+    up.queue->push(0)
+    var k: usize = 0
+    for k < up.queue.len() {
+        let i: usize = up.queue[k]
+        try b->chain_visit(mut up, i)
+        k += 1
+    }
+    return b.chain_passed(mut up)
+}
+
+// Signature indices are local to input.sigs. The ordered turns are indexed by
+// global signature slot or, for a test, its file and declaration indices.
+struct RepairChain {
+    cap: EngineCapability,
+    callees: List<RepairCallee> = List<RepairCallee>.new(),
+    queue: List<usize> = List<usize>.new(),
+    turns: List<RepairTurn> = List<RepairTurn>.new(),
+    index: Map<u64, usize> = Map<u64, usize>.new(),
+    first: List<diag::Piece> = List<diag::Piece>.new(),
+    headers: List<diag::Piece> = List<diag::Piece>.new(),
+    std_given: Set<usize> = Set<usize>.new(),
+    value: ?String = null,
+    unsure: bool = false,
+    partial: bool = false,
+    stuck: List<String> = List<String>.new(),
+}
+
+struct RepairCallee {
+    sig: usize,
+    decl: ast::FnHeader,
+    cap: bool = false,
+    fails: bool = false,
+    calls: ?FoundCallers = null,
+}
+
+struct RepairTurn {
+    file: usize = 0,
+    test_decl: ?usize = null,
+    sig: ?usize = null,
+    decl: ?ast::FnHeader = null,
+    callee: ?usize = null,
+    arg: ?String = null,
+    from: u32 = 0,
+    passes: bool = false,
+    param: bool = false,
+    ret: ?String = null,
+    derive: ?String = null,
+}
+
+enum RepairNeed implements std::Equality {
+    Cap,
+    Fails,
+}
+
+fn (b: mut BodyInput)->chain_visit(up: mut RepairChain, i: usize) !RowError {
+    let local: usize = up.callees[i].sig
+    if up.callees[i].calls == null {
+        let on_value: bool = b.sigs[local].callee.on_value
+        if on_value && up.callees[i].decl.value == null {
+            up.unsure = true
+        }
+        if on_value {
+            // Without the receiver's type, a name that two types share proves nothing.
+            if try b.shares_method_name(b.sigs[local].callee) {
+                up.unsure = true
+            }
+        }
+        let sig: Callee = b.sigs[local].callee.clone()
+        let src: SourceRef = sig.access.src
+        let file: usize
+        match src {
+            SourceRef.File => file = usize(src.index)
+            _ => panic("a body signature has no package file")
+        }
+        var arity: usize = sig.types.params.len()
+        if on_value {
+            arity -= 1
+        }
+        let f = CallTarget{
+            name: sig.short.clone(),
+            owner: up.callees[i].decl.owner.clone(),
+            on_value: on_value,
+            public: sig.access.public,
+            arity: arity,
+            file: file,
+        }
+        let found: FoundCallers = b->callers_of(f)
+        if found.named && up.value == null {
+            up.value = sig.short.clone()
+        }
+        if found.partial {
+            up.partial = true
+        }
+        up.callees[i].calls = own found
+    }
+    // Growing this same callee can enqueue a second visit. Finish the first
+    // with the requirements it had when the walk started.
+    let needs_cap: bool = up.callees[i].cap
+    let fails: bool = up.callees[i].fails
+    let calls: ?FoundCallers = up.callees[i].calls
+    if calls == null {
+        panic("missing call list")
+    }
+    let n: usize = calls.calls.len()
+    for j in 0..<n {
+        let current: ?FoundCallers = up.callees[i].calls
+        if current == null {
+            panic("missing call list")
+        }
+        let call: CallerCall = current.calls[j]
+        if call.anon {
+            let short: String = b.sigs[local].callee.short
+            if needs_cap {
+                let param: String = up.cap.engine_param()
+                up->chain_block(
+                    "an anonymous function calls `${short}`, and reads no capability: hand it `${param}` as a parameter, or write the loop in place",
+                )
+            } else {
+                up->chain_block(
+                    "an anonymous function calls `${short}`, whose error it passes up or tests",
+                )
+            }
+            continue
+        }
+        if needs_cap && try b->chain_holds(mut up, call) == null {
+            try b->chain_cant(mut up, call, RepairNeed.Cap)
+            continue
+        }
+        if fails && !try b->chain_passes_up(mut up, call) {
+            try b->chain_cant(mut up, call, RepairNeed.Fails)
+        }
+    }
+}
+
+fn (b: mut BodyInput)->chain_cant(
+    up: mut RepairChain,
+    call: CallerCall,
+    what: RepairNeed,
+) !RowError {
+    let needs: String
+    if what == RepairNeed.Cap {
+        needs = "take `${up.cap.engine_param()}`"
+    } else {
+        needs = "pass a `std::IoError` up"
+    }
+    let d: ast::Decl = b.units[call.file].file.decls[call.decl]
+    match d {
+        ast::Decl.Test => {
+            let x: ast::Test = d.value
+            if x.params.len() == 0 {
+                up->chain_block("the test \"${x.name}\" can't ${needs}")
+                return
+            }
+            let param: String = x.params[0].name.text(b.units[call.file].src)
+            let derived: String
+            if up.cap == EngineCapability.Cpu {
+                derived = " and `let cpu = io.cpu()`"
+            } else {
+                derived = ""
+            }
+            up->chain_block(
+                "the test \"${x.name}\" takes a simulated world: bind `let io: std::Io = ${param}.io()`${derived} first in it",
+            )
+        }
+        ast::Decl.Func => {
+            let local: ?usize = b.chain_sig_of(call)
+            if local == null {
+                return
+            }
+            let s: SignatureRow = b.sigs[local]
+            let caller: ast::Decl = b.units[call.file].file.decls[call.decl]
+            let f: ast::Fn
+            match caller {
+                ast::Decl.Func => f = caller.value
+                _ => panic("missing caller function")
+            }
+            let why: String
+            if s.exported {
+                why = ": C calls an `export fn` and passes none"
+            } else if s.fixed_by != null {
+                why = ": `${s.fixed_by}` gives it its signature"
+            } else if what == RepairNeed.Fails && f.ret != null {
+                why = ": it returns `${f.ret.text(b.units[call.file].src)}`"
+            } else if (
+                what == RepairNeed.Cap
+                && up.cap == EngineCapability.Io
+                && try b->chain_capability_of(local, EngineCapability.Cpu)
+            ) {
+                why = ": a function that takes `cpu` has no I/O authority"
+            } else {
+                why = ""
+            }
+            let name: String = b.caller_name(local)
+            up->chain_block("`${name}` can't ${needs}${why}")
+        }
+        _ => panic("call outside a body")
+    }
+}
+
+fn (up: mut RepairChain)->chain_block(why: own String) {
+    if !up.stuck.contains(why) {
+        up.stuck->push(own why)
+    }
+}
+
+fn (unit: Unit).chain_let_of(body: ast::Stmts, name: String) ?u32 {
+    let arena: ast::Arena = unit.file.arena
+    for i, s in arena.stmts(body) {
+        match s {
+            ast::Stmt.Local => {
+                if s.value.name.text(unit.src) == name {
+                    return engine_stmt_start(arena, body.start + u32(i))
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+fn (b: mut BodyInput)->chain_capability_of(idx: usize, cap: EngineCapability) bool!RowError {
+    for i in 0..<b.sigs[idx].callee.types.params.len() {
+        let ty: checked::Type = b.sigs[idx].callee.types.params[i].type
+        if try b->held_capability(ty) == cap {
+            return true
+        }
+    }
+    return false
+}
+
+fn (b: BodyInput).chain_sig_of(call: CallerCall) ?usize {
+    let d: ast::Decl = b.units[call.file].file.decls[call.decl]
+    let start: u32
+    match d {
+        ast::Decl.Func => start = d.value.name.start
+        _ => panic("test has no signature")
+    }
+    let src = SourceRef.File{ index: u32(call.file) }
+    for i, s in b.sigs {
+        if s.callee.access.src == src && s.name_start == start {
+            return i
+        }
+    }
+    return null
+}
+
+fn (b: BodyInput).chain_turn_of(up: mut RepairChain, call: CallerCall) ?usize {
+    let local: ?usize
+    let key: u64
+    let d: ast::Decl = b.units[call.file].file.decls[call.decl]
+    match d {
+        ast::Decl.Func => {
+            local = b.chain_sig_of(call)
+            if local == null {
+                return null
+            }
+            key = u64(b.sigs[local].callee.slot)
+        }
+        ast::Decl.Test => {
+            local = null
+            key = ((u64(call.file) + 1) << 32) | u64(call.decl)
+        }
+        _ => panic("call outside a body")
+    }
+    let known: ?usize = up.index.get(key)
+    if known != null {
+        return known
+    }
+    let at: usize = up.turns.len()
+    var t = RepairTurn{ file: call.file, sig: local, .. }
+    let unit: Unit = b.units[call.file]
+    let caller: ast::Decl = unit.file.decls[call.decl]
+    match caller {
+        ast::Decl.Func => t.decl = ast::FnHeader.of(caller.value, unit.src)
+        ast::Decl.Test => t.test_decl = call.decl
+        _ => panic("call outside a body")
+    }
+    up.index->put(key, at)
+    up.turns->push(own t)
+    return at
+}
+
+fn (b: mut BodyInput)->chain_holds(up: mut RepairChain, call: CallerCall) ?String!RowError {
+    let j: ?usize = b.chain_turn_of(mut up, call)
+    if j == null {
+        return null
+    }
+
+    if up.turns[j].arg != null {
+        if b.units[call.file].file.arena.expr(call.e).start >= up.turns[j].from {
+            return up.turns[j].arg.clone()
+        }
+        return null
+    }
+    let cap: EngineCapability = up.cap
+    let d: ast::Decl = b.units[call.file].file.decls[call.decl]
+    match d {
+        ast::Decl.Func => {
+            let idx: ?usize = up.turns[j].sig
+            if idx == null {
+                panic("missing caller signature")
+            }
+            var held_io: ?String = null
+            for i in 0..<b.sigs[idx].callee.types.params.len() {
+                let ty: checked::Type = b.sigs[idx].callee.types.params[i].type
+                let k: ?EngineCapability = try b->held_capability(ty)
+                let p: ParamType = b.sigs[idx].callee.types.params[i]
+                if k == null {
+                    continue
+                }
+                match k {
+                    EngineCapability.Io => {
+                        if cap == EngineCapability.Io {
+                            up.turns[j].arg = p.name.clone()
+                            return p.name.clone()
+                        }
+                        held_io = p.name.clone()
+                    }
+                    EngineCapability.Cpu => {
+                        if cap == EngineCapability.Cpu {
+                            up.turns[j].arg = p.name.clone()
+                            return p.name.clone()
+                        }
+                        return null
+                    }
+                    EngineCapability.Capability => return null
+                }
+            }
+            let unit: Unit = b.units[call.file]
+            let s: SignatureRow = b.sigs[idx]
+            let caller: ast::Decl = unit.file.decls[call.decl]
+            let f: ast::Fn
+            match caller {
+                ast::Decl.Func => f = caller.value
+                _ => panic("missing caller function")
+            }
+            if held_io != null {
+                return b.chain_derive(mut up, j, call, f.body, "let cpu = ${held_io}.cpu()")
+            }
+            if s.exported || s.fixed_by != null || !b.chain_imports_std(mut up, call.file) {
+                return null
+            }
+            let h: EngineHeader = function_header(unit.src, unit.file.arena, f)
+            up.turns[j].param = true
+            if s.is_main {
+                up.headers->push(b.chain_piece(own h.io, call.file))
+                if cap == EngineCapability.Cpu {
+                    return b.chain_derive(mut up, j, call, f.body, "let cpu = io.cpu()")
+                }
+                up.turns[j].arg = "io"
+                return "io"
+            }
+            let piece = diag::Piece{
+                start: h.io.start,
+                end: h.io.end,
+                text: h.io.text.replace_all("io: std::Io", cap.engine_param()),
+                ..
+            }
+            up.headers->push(b.chain_piece(own piece, call.file))
+            up.turns[j].arg = cap.engine_word()
+            up->chain_grow(j, unit.src, f, RepairNeed.Cap)
+            return up.turns[j].arg.clone()
+        }
+        ast::Decl.Test => {
+            let unit: Unit = b.units[call.file]
+            let x: ast::Test = d.value
+            if x.params.len() == 0 {
+                if !b.chain_imports_std(mut up, call.file) {
+                    return null
+                }
+                up.turns[j].param = true
+                let h: EngineHeader = test_header_places(unit.file.arena, x)
+                up.headers->push(b.chain_piece(own h.io, call.file))
+                if cap == EngineCapability.Cpu {
+                    return b.chain_derive(mut up, j, call, x.body, "let cpu = io.cpu()")
+                }
+                up.turns[j].arg = "io"
+                return "io"
+            }
+            let p: ast::Param = x.params[0]
+            if engine_capability_named(p.type_name.text(unit.src)) == EngineCapability.Io {
+                if cap == EngineCapability.Io {
+                    up.turns[j].arg = p.name.text(unit.src).clone()
+                    return p.name.text(unit.src).clone()
+                }
+                return b.chain_derive(
+                    mut up,
+                    j,
+                    call,
+                    x.body,
+                    "let cpu = ${p.name.text(unit.src)}.cpu()",
+                )
+            }
+            if cap == EngineCapability.Cpu {
+                if unit.chain_let_of(x.body, "cpu") != null {
+                    return b.chain_derive(mut up, j, call, x.body, "")
+                }
+                return null
+            }
+            if !b.chain_imports_std(mut up, call.file) {
+                return null
+            }
+            return b.chain_derive(
+                mut up,
+                j,
+                call,
+                x.body,
+                "let io: std::Io = ${p.name.text(unit.src)}.io()",
+            )
+        }
+        _ => panic("call outside a body")
+    }
+}
+
+fn (b: BodyInput).chain_derive(
+    up: mut RepairChain,
+    j: usize,
+    call: CallerCall,
+    body: ast::Stmts,
+    line: String,
+) ?String {
+    let unit: Unit = b.units[call.file]
+    let bound: ?u32 = unit.chain_let_of(body, up.cap.engine_word())
+    if bound != null {
+        up.turns[j].arg = up.cap.engine_word()
+        up.turns[j].from = bound
+        if unit.file.arena.expr(call.e).start >= bound {
+            return up.turns[j].arg.clone()
+        }
+        return null
+    }
+    let at: u32 = engine_stmt_start(unit.file.arena, body.start)
+    let p = diag::Piece{ start: at, end: at, text: "${line}\n    ", .. }
+    up.first->push(b.chain_piece(own p, call.file))
+    up.turns[j].derive = line.clone()
+    up.turns[j].arg = up.cap.engine_word()
+    return up.turns[j].arg.clone()
+}
+
+fn (b: mut BodyInput)->chain_passes_up(up: mut RepairChain, call: CallerCall) bool!RowError {
+    let j: ?usize = b.chain_turn_of(mut up, call)
+    if j == null {
+        return false
+    }
+    if up.turns[j].passes {
+        return true
+    }
+    let idx: ?usize = up.turns[j].sig
+    if idx == null {
+        up.turns[j].passes = true
+        return true
+    }
+    let r: ?checked::Type = b.sigs[idx].callee.types.ret
+    if r != null && r.base().is_union() {
+        up.turns[j].passes = r.is_union() && try b->is_io_error(r.union_error())
+        return up.turns[j].passes
+    }
+    let unit: Unit = b.units[call.file]
+    let d: ast::Decl = unit.file.decls[call.decl]
+    let f: ast::Fn
+    match d {
+        ast::Decl.Func => f = d.value
+        _ => panic("missing caller function")
+    }
+    let s: SignatureRow = b.sigs[idx]
+    let written_error: bool = f.ret != null && f.ret.text(unit.src).contains("!")
+    if (
+        s.exported
+        || s.fixed_by != null
+        || f.view != null
+        || f.place != null
+        || written_error
+        || !b.chain_imports_std(mut up, call.file)
+    ) {
+        return false
+    }
+    let ret: String
+    if f.ret != null {
+        ret = "${f.ret.text(unit.src)}!std::IoError"
+    } else {
+        ret = "!std::IoError"
+    }
+    let h: EngineHeader = function_header(unit.src, unit.file.arena, f)
+    let text: String
+    if h.ret[0] == h.ret[1] {
+        text = " ${ret}"
+    } else {
+        text = ret.clone()
+    }
+    let p = diag::Piece{ start: h.ret[0], end: h.ret[1], text: own text, .. }
+    up.headers->push(b.chain_piece(own p, call.file))
+    up.turns[j].ret = own ret
+    up.turns[j].passes = true
+    if !s.is_main {
+        up->chain_grow(j, unit.src, f, RepairNeed.Fails)
+    }
+    return true
+}
+
+fn (up: mut RepairChain)->chain_grow(j: usize, src: diag::Source, f: ast::Fn, what: RepairNeed) {
+    let i: usize
+    let known: ?usize = up.turns[j].callee
+    if known != null {
+        i = known
+    } else {
+        let sig: ?usize = up.turns[j].sig
+        if sig == null {
+            panic("missing caller signature")
+        }
+        up.callees->push(RepairCallee{ sig: sig, decl: ast::FnHeader.of(f, src), .. })
+        i = up.callees.len() - 1
+        up.turns[j].callee = i
+    }
+    match what {
+        RepairNeed.Cap => up.callees[i].cap = true
+        RepairNeed.Fails => up.callees[i].fails = true
+    }
+    up.queue->push(i)
+}
+
+fn (b: BodyInput).chain_piece(p: own diag::Piece, file: usize) diag::Piece {
+    var q: diag::Piece = own p
+    if b.source_ref == SourceRef.File{ index: u32(file) } {
+        q.file = null
+    } else {
+        q.file = b.units[file].src.name.clone()
+    }
+    return q
+}
+
+fn (b: BodyInput).chain_imports_std(up: mut RepairChain, file: usize) bool {
+    if b.source_ref == SourceRef.File{ index: u32(file) } {
+        return true
+    }
+    if file >= b.units.len() {
+        return false
+    }
+    let u: ?Unit = b.package_file(b.units[file].src.name)
+    if u == null {
+        return false
+    }
+    var last: ?u32 = null
+    for item in u.file.imports {
+        let imp: ast::Import = item
+        if imp.path == "std" {
+            return imp.binds(u.src) == "std"
+        }
+        last = imp.start
+    }
+    if up.std_given.contains(file) {
+        return true
+    }
+    up.std_given->add(file)
+    let src: diag::Source = u.src
+    up.headers->push(b.chain_piece(src.import_piece(last, "import std"), file))
+    return true
+}
+
+fn (b: BodyInput).chain_passed(up: mut RepairChain) PassedCapability {
+    var pieces: List<diag::Piece> = mem::replace(mut up.first, List<diag::Piece>.new())
+    pieces->append(mem::replace(mut up.headers, List<diag::Piece>.new()))
+    var lines: String = ""
+    for i in 0..<up.callees.len() {
+        let callee: RepairCallee = up.callees[i]
+        let cap: bool = callee.cap
+        let fails: bool = callee.fails
+        if callee.calls == null {
+            panic("unvisited callee")
+        }
+        let n: usize = callee.calls.calls.len()
+        for k in 0..<n {
+            let found: ?FoundCallers = up.callees[i].calls
+            if found == null {
+                panic("unvisited callee")
+            }
+            let call: CallerCall = found.calls[k]
+            if call.anon {
+                continue
+            }
+            let name: ?String
+            if cap {
+                let j: ?usize = b.chain_turn_of(mut up, call)
+                if j == null || up.turns[j].arg == null {
+                    continue
+                }
+                name = up.turns[j].arg.clone()
+            } else {
+                name = null
+            }
+            let unit: Unit = b.units[call.file]
+            let text: String = unit.src.text
+            let arena: ast::Arena = unit.file.arena
+            let e: ast::Expr = arena.expr(call.e)
+            let file: ?String
+            if b.source_ref == SourceRef.File{ index: u32(call.file) } {
+                file = null
+            } else {
+                file = unit.src.name.clone()
+            }
+            let at: u32
+            let insert: String
+            if name == null {
+                at = e.start
+                insert = ""
+            } else if call.args.len() == 0 {
+                at = e.end - 1
+                insert = name.clone()
+            } else {
+                at = arena.expr(arena.operands.get(call.args)[call.args.len() - 1]).end
+                insert = ", ${name}"
+            }
+            let try_word: String
+            if fails {
+                try_word = "try "
+            } else {
+                try_word = ""
+            }
+            if name != null {
+                pieces->push(
+                    diag::Piece{ start: at, end: at, text: insert.clone(), file: file.clone() },
+                )
+            }
+            if fails {
+                pieces->push(
+                    diag::Piece{
+                        start: call.try_at,
+                        end: call.try_at,
+                        text: try_word.clone(),
+                        file: own file,
+                    },
+                )
+            }
+            lines->append(
+                "    ${unit.src.name}:${unit.src.line_col(e.start).line}: ${try_word}${text[usize(call.try_at)..<usize(at)]}${insert}${text[usize(at)..<usize(e.end)]}\n",
+            )
+        }
+    }
+    var callers = List<String>.new()
+    for j in 1..<up.turns.len() {
+        let t: RepairTurn = up.turns[j]
+        if !t.param && t.ret == null && t.derive == null {
+            continue
+        }
+        let derivation: String
+        if t.derive != null {
+            derivation = ", which starts with `${t.derive}`"
+        } else {
+            derivation = ""
+        }
+        let said: String
+        if t.sig != null {
+            let s: SignatureRow = b.sigs[t.sig]
+            if !t.param && t.ret == null {
+                said = "`${b.caller_name(t.sig)}`"
+            } else {
+                if t.decl == null {
+                    panic("missing caller header")
+                }
+                var h: ast::FnHeader = t.decl.clone()
+                var src: diag::Source = b.units[t.file].src.clone()
+                if t.param {
+                    let cap: EngineCapability
+                    if s.is_main {
+                        cap = EngineCapability.Io
+                    } else {
+                        cap = up.cap
+                    }
+                    let param = ast::Param{
+                        name: ast::Name{
+                            start: 0,
+                            spelling: src->synthesize_spelling(cap.engine_word()),
+                        },
+                        mode: null,
+                        type_name: ast::Name{
+                            start: 0,
+                            spelling: src->synthesize_spelling(cap.engine_capability_type_name()),
+                        },
+                    }
+                    h.params->push(param)
+                }
+                if t.ret != null {
+                    h.ret = t.ret.clone()
+                }
+                if s.callee.access.public {
+                    said = "`pub ${h.render(src)}`"
+                } else {
+                    said = "`${h.render(src)}`"
+                }
+            }
+        } else {
+            if t.test_decl == null {
+                panic("missing calling test")
+            }
+            let d: ast::Decl = b.units[t.file].file.decls[t.test_decl]
+            match d {
+                ast::Decl.Test => {
+                    if t.param {
+                        said = "`test \"${d.value.name}\" (io: std::Io)`"
+                    } else {
+                        said = "the test \"${d.value.name}\""
+                    }
+                }
+                _ => panic("missing calling test")
+            }
+        }
+        callers->push("${said}${derivation}")
+    }
+    return PassedCapability{
+        pieces: own pieces,
+        lines: own lines,
+        callers: own callers,
+        value: mem::replace(mut up.value, null),
+        unsure: up.unsure,
+        partial: up.partial,
+        stuck: mem::replace(mut up.stuck, List<String>.new()),
+    }
+}
+
+// One report of each missing capability in a body.
+fn (k: EngineCapability).lacked_bit() u64 {
+    match k {
+        EngineCapability.Io => return 1
+        EngineCapability.Cpu => return 2
+        EngineCapability.Capability => return 4
+    }
+}

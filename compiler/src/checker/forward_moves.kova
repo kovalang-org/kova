@@ -1,0 +1,612 @@
+//! An owner is wanted, and the value given is another's: a borrowed place, an
+//! item its list holds, a view. Which error that is depends on where the value
+//! comes from, never on what takes it. A source this can't place is no error
+//! here: the walk stops at it instead.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import std
+
+enum KeptBy implements std::Equality {
+    // The function's own value, or one this can't place.
+    Unknown,
+    Item,
+    // The value a call finds in the place it is made on.
+    LookedUp,
+    View,
+    // The writable name of a place.
+    Named,
+    Captured,
+    // The item of a loop that changes its list.
+    Looped,
+    Locked,
+    MutParameter,
+    Parameter,
+}
+
+// What takes the value.
+enum KeptSink implements std::Equality {
+    Owner,
+    // `(own x).f()`: the mark needs parentheses.
+    Receiver,
+    // A `var` can't hold a view, where a `let` can.
+    Var,
+    // A record literal's field, which may hold a view if the others do.
+    Field,
+    // An `own []T` parameter, which takes the items one by one.
+    Items,
+    // The right side of `??` beside an owner on the left.
+    Default,
+}
+
+// The place `e.a.b` is part of: `e`.
+fn (s: Forward).field_base(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ast::ExprRef {
+    var at: ast::ExprRef = e.strip_parens(a)
+    for {
+        let k: ast::ExprKind = s.access_kind(src, a, at)
+        match k {
+            ast::ExprKind.Field => at = k.object.strip_parens(a)
+            _ => return at
+        }
+    }
+}
+
+fn (s: Forward).kept_by(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    base: ast::ExprRef,
+    sink: KeptSink,
+) KeptBy {
+    let slot: usize = s.root(s.path)
+    let l: ForwardLocal = s.locals[slot - 1]
+    match s.access_kind(src, a, base) {
+        ast::ExprKind.Index => return KeptBy.Item
+        ast::ExprKind.Name => {}
+        ast::ExprKind.MethodCall => {
+            if !s.view {
+                return KeptBy.Unknown
+            }
+            if s.looked_up(b) && sink != KeptSink.Default {
+                return KeptBy.LookedUp
+            }
+            return KeptBy.View
+        }
+        ast::ExprKind.Call,
+        ast::ExprKind.PathCall,
+        ast::ExprKind.Try,
+        ast::ExprKind.Slice,
+        ast::ExprKind.StructLit => {
+            if s.view {
+                return KeptBy.View
+            }
+            return KeptBy.Unknown
+        }
+        _ => return KeptBy.Unknown
+    }
+    let loop_: ?bool = s.loop_item(slot)
+    if loop_ != null {
+        if loop_ {
+            return KeptBy.Looped
+        }
+        return KeptBy.View
+    }
+    if s.writable_binding(slot) {
+        return KeptBy.Named
+    }
+    if l.state.loan != 0 {
+        if l.owned_error != 0 {
+            return KeptBy.Unknown
+        }
+        return KeptBy.View
+    }
+    if l.unnamed != 0 || l.outer_view {
+        return KeptBy.View
+    }
+    if s.view {
+        return KeptBy.Unknown
+    }
+    if s.child && l.index < s.outer {
+        return KeptBy.Captured
+    }
+    if l.lock_data {
+        return KeptBy.Locked
+    }
+    if l.owned || slot > s.parameters {
+        return KeptBy.Unknown
+    }
+    if l.writable {
+        return KeptBy.MutParameter
+    }
+    return KeptBy.Parameter
+}
+
+// Whether `slot` is a loop's item, and if so whether the loop changes it.
+fn (s: Forward).loop_item(slot: usize) ?bool {
+    for loan in s.loans {
+        if loan.item_slot == slot {
+            return loan.write
+        }
+    }
+    return null
+}
+
+// Whether the value comes from a call with a writable twin, as `m.at(k)` has.
+fn (s: Forward).looked_up(b: BodyInput) bool {
+    var at: ?checked::ExprId = s.value
+    for at != null {
+        let k: checked::ExprKind = s.out.expr(at).kind
+        match k {
+            checked::ExprKind.Field => at = k.object
+            checked::ExprKind.Payload => at = k.operand
+            checked::ExprKind.Wrap => at = k.operand
+            checked::ExprKind.Call => {
+                let sig: SignatureRow!RowError = b.sig_at(k.call.func)
+                return k.call.through == null && sig.error == null && sig.pair != null
+            }
+            _ => return false
+        }
+    }
+    return false
+}
+
+// The value around `path` that is only moved or changed as a whole: an
+// optional, a result, or one with a `cleanup`. Null for any other place.
+fn (s: Forward).moved_whole(b: BodyInput, path: u32) ?checked::Type {
+    let root: checked::Type = s.locals[s.root(path) - 1].type
+    var steps = List<checked::Part>.new()
+    var at: u32 = path
+    for (at & 1) != 0 && s.move_path(b, root, at, mut steps) == checked::ERR {
+        at = s.parent(at)
+        steps->clear()
+    }
+    if at == path {
+        return null
+    }
+    let t: checked::Type = s.move_path(b, root, at, mut steps)
+    if t.is_union() && s.parents[usize(path >> 1)].field == s.names.find("error").index {
+        // Its error can be given away, and the result goes with it.
+        return null
+    }
+    if t.is_optional() || t.is_union() {
+        return t
+    }
+    let id: ?u32 = t.named_index()
+    if id != null && b.types.holds(id) && b.types.row(id).drops {
+        return t
+    }
+    return null
+}
+
+// `own x`, where the walk refused to move out of `x`: the same errors as for
+// `x` alone. Only a sink that may hold a view needs no `own` there.
+fn (s: mut Forward)->kept_given(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    mark: ast::ExprRef,
+    into: String,
+    sink: KeptSink,
+) {
+    let e: ast::ExprRef = taken_place(a, mark)
+    let stopped: usize = s.reason
+    if (stopped != 55 && stopped != 56) || e == mark {
+        return
+    }
+    let t: checked::Type = s.unmoved.type
+    s.path = s.unmoved.path
+    s.view = s.unmoved.view
+    let from: KeptBy
+    if s.path == 0 {
+        if !s.view {
+            return
+        }
+        from = KeptBy.View
+    } else {
+        from = s.kept_by(b, src, a, s.field_base(src, a, e.strip_parens(a)), KeptSink.Default)
+    }
+    if s.path == 0 && b.display_ready(t, 0) {
+        let node: ast::Expr = a.expr(e)
+        let whole = OwnerSink{ into: into.clone(), start: node.start, end: node.end, .. }
+        s->made_field(b, src, a, e.strip_parens(a), t, whole)
+        if s.reason == 0 {
+            return
+        }
+    }
+    if sink == KeptSink.Field && from == KeptBy.View {
+        s->view_mark(src, a.expr(mark), source_of(src, a, e))
+        s.reason = 0
+        s.path = 0
+        s.view = false
+        return
+    }
+    s.reason = 57
+    s->kept_value(b, src, a, e, t, into, sink)
+    if s.reason == 57 {
+        s.reason = stopped
+    }
+}
+
+// `into` says what wants the owner, as in "into `f`".
+fn (s: mut Forward)->kept_value(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    into: String,
+    sink: KeptSink,
+) {
+    if s.path == 0 && s.view && sink != KeptSink.Items && !b.forward_is_slice(t.base()) {
+        s->kept_text(b, src, a, e, t, into, sink)
+    }
+    if (
+        s.reason != 57
+        || s.path == 0
+        || s.dead
+        || s.constant
+        || t == checked::ERR
+        || b.types.body_plainness(t) != Plainness.Not
+        || !b.display_ready(t, 0)
+    ) {
+        return
+    }
+    // One call that uses a place twice explains both of its uses.
+    for held in s.loans {
+        if held.depth == s.depth && s.argument_overlap(held.path, s.path) {
+            if held.write && sink == KeptSink.Owner {
+                let twice: String = source_of(src, a, e.strip_parens(a))
+                s.reports->add(
+                    src,
+                    a.expr(e).start,
+                    "same-value",
+                    "`${twice}` is given away ${into}, and the same call borrows it to change it: it would change a value it had given away",
+                    b.kept_fix(twice, t, into, false),
+                )
+                s.reason = 0
+                s.path = 0
+                s.view = false
+            }
+            return
+        }
+    }
+    if b.forward_is_slice(t.base()) && sink != KeptSink.Items {
+        return
+    }
+    let inner: ast::ExprRef = e.strip_parens(a)
+    let base: ast::ExprRef = s.field_base(src, a, inner)
+    let field: bool = inner != base
+    let slot: usize = s.root(s.path)
+    let l: ForwardLocal = s.locals[slot - 1]
+    let x: String = source_of(src, a, inner)
+    let name: String = s.parameter_name(slot).clone()
+    if sink == KeptSink.Items && b.forward_is_slice(t) && l.owned && !s.view && !field {
+        // An `own []T` parameter owns its items.
+        s->missing_owner(b, src, a, e, t, into, false)
+        return
+    }
+    if sink == KeptSink.Items && b.forward_is_slice(t) {
+        let id: ?u32 = t.named_index()
+        var seen = Set<u32>.new()
+        let fix: String
+        if id != null && b.types.cloned_of(b.types.row(id).args[0], mut seen) == Has.Yes {
+            fix = "give clones: `${test_receiver(a, inner, x)}.clone()`"
+        } else {
+            fix = "give the items away where they are owned"
+        }
+        s.reports->add(
+            src,
+            a.expr(e).start,
+            "own-view",
+            "`${x}` is a view of items another value owns, so it can't give them away ${into}, which takes its items with `own`",
+            own fix,
+        )
+        s.reason = 0
+        s.path = 0
+        s.view = false
+        return
+    }
+    let held: String = b.table_type_name(t, src, b.units)
+    let by: KeptBy = s.kept_by(b, src, a, base, sink)
+    if by == KeptBy.Unknown {
+        if !l.owned || l.state.loan != 0 || s.view || l.lock_data {
+            return
+        }
+        let around: ?checked::Type = s.moved_whole(b, s.path)
+        if around == null || !l.state.live {
+            s->missing_owner(b, src, a, e, t, into, sink == KeptSink.Receiver)
+            return
+        }
+        if s.child || !b.display_ready(around, 0) {
+            return
+        }
+    }
+    var at: u32 = a.expr(inner).start
+    var writable: bool = l.writable
+    var code = "move-field"
+    var message = "this moves `${x}`, ${diag::an(held)}, out of "
+    match by {
+        KeptBy.Unknown => {
+            let around: ?checked::Type = s.moved_whole(b, s.path)
+            if around == null {
+                return
+            }
+            message->append(
+                "${diag::an(b.table_type_name(around, src, b.units))}, which is moved and changed only as a whole",
+            )
+        }
+        KeptBy.LookedUp => {
+            if sink == KeptSink.Field {
+                return
+            }
+            let k: ast::ExprKind = a.expr(base).kind
+            let holder: String
+            match k {
+                ast::ExprKind.MethodCall => holder = source_of(src, a, k.object)
+                _ => return
+            }
+            writable = false
+            code = "move-item"
+            message = "`${x}` is a value in `${holder}`, which still holds it, so it can't be moved ${into}"
+        }
+        KeptBy.Item => {
+            let list: String
+            let k: ast::ExprKind = a.expr(base).kind
+            match k {
+                ast::ExprKind.Index => list = source_of(src, a, k.object)
+                _ => return
+            }
+            let where: String
+            if field {
+                where = "in an item"
+            } else {
+                where = "an item"
+            }
+            code = "move-item"
+            message = "`${x}` is ${where} of `${list}`, which still holds it, so it can't be moved ${into}"
+        }
+        KeptBy.View => {
+            if sink == KeptSink.Field {
+                return
+            }
+            writable = false
+            at = a.expr(e).start
+            let of: String
+            let place: ?String = s.place_text(s.origin(s.path))
+            if place == null || place == x {
+                of = ""
+            } else {
+                of = " of `${place}`"
+            }
+            if sink == KeptSink.Var {
+                code = "view-var"
+                message = "`${x}` is a view${of}, and a `var` can't hold a view: a view is bound with `let`"
+            } else {
+                code = "view-store"
+                message = "`${x}` is a view${of}, so it can't be moved ${into}: only an owner can"
+            }
+        }
+        KeptBy.Named => {
+            if field {
+                message->append("`${name}`, a writable view of a place: something must stay behind")
+            } else {
+                message = "`${name}` is a writable view, the place itself, so it can't be moved ${into}: something must stay behind"
+            }
+        }
+        KeptBy.Captured => {
+            let what = "a local of the body this anonymous function is written in, which it borrows read-only for the call"
+            writable = false
+            code = "capture-move"
+            if field {
+                message->append("`${name}`, ${what}")
+            } else {
+                message = "`${name}` is ${what}, so it can't be moved ${into}"
+            }
+        }
+        KeptBy.Looped => {
+            if field {
+                message->append(
+                    "`${name}`, an item that the loop changes where it lies: something must stay behind",
+                )
+            } else {
+                code = "move-item"
+                message = "`${name}` is an item that the loop changes where it lies, so it can't be moved ${into}: something must stay behind"
+            }
+        }
+        KeptBy.Locked => {
+            let what = "the data the mutex keeps, borrowed by this `lock`'s block alone"
+            if field {
+                message->append("`${name}`, ${what}: something must stay behind")
+            } else {
+                code = "move-locked"
+                message = "`${name}` is ${what}, so it can't be moved ${into}: something must stay behind"
+            }
+        }
+        KeptBy.MutParameter => {
+            if field {
+                message->append(
+                    "the `mut` parameter `${name}`, whose value the caller still owns: something must stay behind",
+                )
+            } else {
+                code = "move-parameter"
+                message = "`${name}` is a `mut` parameter, whose value the caller still owns and sees after the call, so it can't be moved ${into}: something must stay behind"
+            }
+        }
+        KeptBy.Parameter => {
+            if field {
+                message->append("the parameter `${name}`, which only borrows its value")
+            } else {
+                code = "move-parameter"
+                message = "`${name}` is a parameter, which borrows ${diag::an(held)} the caller still owns, so it can't be moved ${into}"
+            }
+        }
+    }
+    var fix: String = b.kept_fix(test_receiver(a, inner, x), t, into, writable)
+    if code == "view-var" {
+        fix = "bind it with `let`; or ${fix}"
+    }
+    if b.types.capability_of(t) != null {
+        fix = CAPABILITY_STAYS
+    } else if code == "move-parameter" && !b.fact_key.test_ {
+        fix->append("; or take the parameter with `own`")
+    }
+    s.reports->add(src, at, own code, own message, own fix)
+    s.reason = 0
+    s.path = 0
+    s.view = false
+}
+
+// A view returned lies in one parameter, and `e` may lie in any of `places`.
+// False if none of them is in that parameter, or the other has no name.
+fn (s: mut Forward)->lies_in_two(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    places: u32,
+    parameter: u32,
+) bool {
+    var one = ""
+    var two = ""
+    var rest: u32 = places
+    for rest != 0 {
+        let link: ForwardOmission = s.field_link(rest)
+        let slot: usize = s.root(s.origin(link.field))
+        let local: ForwardLocal = s.locals[slot - 1]
+        let name: String = s.source_name(checked::LocalId.of(s.local_base + local.index))
+        if s.lies_in_parameter(slot, parameter) {
+            one = s.parameter_name(usize(parameter) + 1).clone()
+        } else if local.unnamed == 0 && local.state.sources == 0 && !local.static_loan {
+            two = own name
+        }
+        rest = link.prior
+    }
+    if one == "" || two == "" {
+        return false
+    }
+    let x: String = source_of(src, a, e.strip_parens(a))
+    let fix: String
+    match a.expr(e.strip_parens(a)).kind {
+        ast::ExprKind.Binary => {
+            fix = "return an owner, `(${x}).clone()`, and take the `in` out of the result; or give a default that lies in the same parameter, or a literal"
+        }
+        _ => {
+            fix = "return an owner, `${test_receiver(a, e, x)}.clone()`, and take the `in` out of the result"
+        }
+    }
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "view-lies",
+        "`${x}` may lie in the parameter `${one}` or in `${two}`: a view returned lies in one parameter",
+        own fix,
+    )
+    return true
+}
+
+// `var x: []T`: whatever value it gets, a slice is a view.
+fn (s: mut Forward)->slice_var(
+    b: BodyInput,
+    src: diag::Source,
+    decl: ast::Local,
+    t: checked::Type,
+) bool {
+    let tn: ?ast::Name = decl.type_name
+    if (
+        !decl.mutable
+        || tn == null
+        || s.reason != 0
+        || t == checked::ERR
+        || decl.place != null
+        || decl.pull
+        || !b.forward_is_slice(t.base())
+        || !b.display_ready(t, 0)
+    ) {
+        return false
+    }
+    let name: String = decl.name.text(src)
+    let item: String = b.table_type_name(b.run_item(t.base()), src, b.units)
+    s.reports->add(
+        src,
+        tn.start,
+        "view-var",
+        "`${name}` is declared `var` of a slice's type, `${tn.text(src)}`, but a `var` can't hold a view: a slice is bound with `let`",
+        "bind it with `let` where the slice is known; or, for a `var` that owns its items, declare it a `List<${item}>`, and give it `.clone()` of the slice",
+    )
+    if !s->recover_name(b, src, decl.name, true, checked::ERR) {
+        s->stop(306)
+    }
+    return true
+}
+
+// A view with no place: of text, or of a value which nothing names.
+fn (s: mut Forward)->kept_text(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    into: String,
+    sink: KeptSink,
+) {
+    let value: ?checked::ExprId = s.value
+    if s.reason != 57 || s.dead || value == null || !b.display_ready(t, 0) {
+        return
+    }
+    let node: ast::Expr = a.expr(e)
+    let whole = OwnerSink{ into: into.clone(), start: node.start, end: node.end, .. }
+    s->made_field(b, src, a, e.strip_parens(a), t, whole)
+    if s.reason == 0 {
+        return
+    }
+    let of: String
+    let from: ViewFrom = s.view_from(b, src, a, e, value, false)
+    match from {
+        ViewFrom.Unknown => return
+        ViewFrom.Static => of = "a constant"
+        ViewFrom.Unnamed => of = "`${source_of(src, a, from.part)}`, a value that nothing names"
+    }
+    let x: String = source_of(src, a, e.strip_parens(a))
+    let code: String
+    let message: String
+    let item: ?ast::ExprRef = s.item_of(src, a, e)
+    if item != null {
+        let list: String
+        let k: ast::ExprKind = a.expr(item).kind
+        match k {
+            ast::ExprKind.Index => list = source_of(src, a, k.object)
+            _ => return
+        }
+        let where: String
+        if item == e.strip_parens(a) {
+            where = "is an item of"
+        } else {
+            where = "lies in"
+        }
+        code = "move-item"
+        message = "`${x}` ${where} `${list}`, which still holds it, so it can't be moved ${into}"
+    } else if sink == KeptSink.Var {
+        code = "view-var"
+        message = "`${x}` is a view of ${of}, and a `var` can't hold a view: a view is bound with `let`"
+    } else {
+        code = "view-store"
+        message = "`${x}` is a view of ${of}, so it can't be moved ${into}: only an owner can"
+    }
+    let fix: String = b.kept_fix(test_receiver(a, e, x), t, into, false)
+    s.reports->add(src, a.expr(e).start, own code, own message, own fix)
+    s.reason = 0
+    s.view = false
+}
+
+fn (b: BodyInput).kept_fix(x: String, t: checked::Type, into: String, writable: bool) String {
+    var seen = Set<u32>.new()
+    var fix = "use it where it is, or give it away where it is owned"
+    if !t.is_union() && b.types.cloned_of(t, mut seen) == Has.Yes && !engine_closed_into(into) {
+        fix = "move a copy: `${x}.clone()`"
+    }
+    if writable {
+        fix->append(
+            "; or take it out with `mem::replace(mut ${x}, …)`, which leaves another in its place",
+        )
+    }
+    return fix
+}

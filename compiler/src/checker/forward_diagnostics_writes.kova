@@ -1,0 +1,135 @@
+//! Recover write witnesses only for an unread, changed local. No assignment
+//! has to save source text or walk its right hand side on the clean path.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// A store in either arm counts, even if its flow state is rolled back.
+// Keep only syntax handles until the final read status is known.
+struct ForwardStore {
+    local: u32,
+    target: ast::ExprRef,
+    value: ast::ExprRef,
+}
+
+struct ForwardWrites {
+    first: ForwardStore,
+    copied: ?ast::ExprRef,
+    values: List<ast::ExprRef>,
+}
+
+fn binding_root(src: diag::Source, a: ast::Arena, value: ast::ExprRef) ?String in src {
+    var e: ast::ExprRef = value
+    for {
+        let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+        match k {
+            ast::ExprKind.Field => e = k.object
+            ast::ExprKind.Index => e = k.object
+            ast::ExprKind.Name => return src.spelling(k.text)
+            _ => return null
+        }
+    }
+}
+
+fn (s: Forward).unread_writes(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    local: ForwardLocal,
+    d: ast::Local,
+) ?ForwardWrites {
+    var first: ?ForwardStore = null
+    var values = List<ast::ExprRef>.new()
+    for store in s.unread {
+        if store.local == local.index {
+            if first == null {
+                first = store
+            }
+            values->push(store.value)
+        }
+    }
+    if first == null {
+        return null
+    }
+    if d.value == null {
+        return ForwardWrites{ first: first, copied: null, values: own values }
+    }
+    let t: checked::Type = local.type
+    let inner: ast::ExprRef = d.value.strip_parens(a)
+    var copied: ?ast::ExprRef = null
+    match a.expr(inner).kind {
+        ast::ExprKind.Field, ast::ExprKind.Index => {
+            let root: ?String = binding_root(src, a, inner)
+            if root == null {
+                return null
+            }
+            // A projected record is a copy only when its checked type is
+            // plain data, not an interface borrow or a moved value.
+            let named: ?u32 = t.named_index()
+            if !t.is_number() && t != checked::BOOL {
+                if named == null || !b.types.holds(named) || b.types.moves(t) {
+                    return null
+                }
+            }
+            let id: u32 = s.names.find(root).index
+            for l in s.locals {
+                if l.id == id && l.writable && !source_of(src, a, inner).contains("\n") {
+                    if !l.owned && usize(l.index) >= s.parameters {
+                        return null
+                    }
+                    copied = inner
+                }
+            }
+        }
+        _ => {}
+    }
+    return ForwardWrites{ first: first, copied: copied, values: own values }
+}
+
+fn (w: ForwardWrites).assignment_fix(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    initial: String,
+) ?String {
+    var calls = ""
+    for value in w.values {
+        let call: ?String = b.value_call(src, a, value, true)
+        if call == null {
+            return null
+        }
+        if call != "" {
+            calls = ", keeping any call one runs on a line of its own, as `${call}`"
+            break
+        }
+    }
+    if initial == "remove it" {
+        return "remove it, and the assignments to it${calls}"
+    }
+    return "${initial}; then remove the assignments to it${calls}"
+}
+
+fn lost_copy(
+    warnings: mut diag::DiagnosticList,
+    src: diag::Source,
+    a: ast::Arena,
+    local: ast::Name,
+    copied: ast::ExprRef,
+    first: ForwardStore,
+) {
+    let name: String = local.text(src)
+    let from: String = source_of(src, a, copied)
+    let lhs: ast::Expr = a.expr(first.target)
+    let start: usize = usize(lhs.start) + name.len()
+    var change = "${from}${src.text[start..<usize(a.expr(first.value).end)]}"
+    if change.contains("\n") {
+        change = "${from}${src.text[start..<usize(lhs.end)]} = …"
+    }
+    warnings->add(
+        src,
+        local.start,
+        "unused-local",
+        "`${name}` holds a copy of `${from}`, plain data copied where it is bound, and is changed but never read, so the change is lost: `${from}` stays as it was",
+        "change `${from}` where it lies, `${change}`, and remove `${name}`; or, if the change isn't needed, remove `${name}` and the assignments to it",
+    )
+}

@@ -1,6 +1,6 @@
 """The focused check pass must account for every staged case and every expected action."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import batch
 import case_cache
@@ -270,9 +270,26 @@ class CheckCases(unittest.TestCase):
                 job.remove()
             job.remove(recovery=True)
             ctl.assert_called_with('print', job.service)
+            # launchd may still list the service for a moment after bootout.
+            ctl.side_effect = [Mock(returncode=code) for code in (0, 0, 0, 113)]
+            job.remove(recovery=True)
+            ctl.side_effect = None
             ctl.return_value.returncode = 0
-            with self.assertRaisesRegex(RuntimeError, 'cannot verify removal'):
+            with (patch('case_darwin.time.monotonic', side_effect=[0, 31]),
+                  self.assertRaisesRegex(RuntimeError, 'cannot verify removal')):
                 job.remove(recovery=True)
+
+    def test_a_case_that_cannot_be_removed_fails_alone(self):
+        def supervise(case, *_):
+            if case.name == 'stuck':
+                raise RuntimeError('cannot verify removal of it')
+            return case.name
+
+        cases = [self.root / name for name in ('first', 'stuck', 'last')]
+        with patch('case_darwin.supervise', supervise), redirect_stderr(io.StringIO()) as log:
+            self.assertEqual(list(case_darwin.guarded(2, cases, None, 1, 1)),
+                             list(zip(cases, ('first', None, 'last'))))
+        self.assertIn('FAIL stuck: RuntimeError: cannot verify removal of it', log.getvalue())
 
     def test_report_and_total_are_independent(self):
         self.assertTrue(self.verdict())  # no report
@@ -324,6 +341,26 @@ class CheckCases(unittest.TestCase):
         (self.case / 'needs.txt').unlink()
         (self.case / 'internals.txt').touch()
         self.assertFalse(self.verdict(row))
+
+    def test_a_refused_case_may_report_more_errors_than_its_snapshot_never_fewer(self):
+        want = (b'3 errors', False)
+        for shown in (b'3 errors', b'7 errors'):
+            self.assertTrue(check_cases.matches(*want, 1, b'detail\n' + shown + b'\n', b''))
+        for code, shown in ((1, b'2 errors\n'), (1, b'0 errors\n'), (1, b''), (1, b'5 warnings\n'), (1, b'4 errors, 1 warning\n'),
+                            (0, b'3 errors\n'), (0, b''), (2, b'3 errors\n')):
+            with self.subTest(code=code, shown=shown):
+                self.assertFalse(check_cases.matches(*want, code, shown, b''))
+        for valid in (b'2 tests: 2 passed, 0 failed', b'2 warnings'):
+            self.assertTrue(check_cases.matches(valid, False, 0, b'', b''))
+            self.assertFalse(check_cases.matches(valid, False, 1, b'1 error\n', b''))
+
+    def test_fewer_errors_only_for_a_listed_case_with_its_two_counts(self):
+        (name, (snapshot, shown)), *_ = check_cases.FEWER_IN_CHECK.items()
+        want = (b'%d errors' % snapshot, False)
+        self.assertTrue(check_cases.matches(*want, 1, b'%d errors\n' % shown, b'', name))
+        self.assertFalse(check_cases.matches(*want, 1, b'%d errors\n' % (shown - 1), b'', name))
+        self.assertFalse(check_cases.matches(*want, 1, b'%d errors\n' % shown, b'', 'another'))
+        self.assertFalse(check_cases.matches(b'%d errors' % (snapshot + 1), False, 1, b'%d errors\n' % shown, b'', name))
 
     def test_count_before_fix_reports_and_build_only_exception(self):
         self.expected.write_bytes(b'error[c-link]\n1 error, 1 warning\n\nfix of x\n2 errors\nexit: 1\n\nrun: x\n')

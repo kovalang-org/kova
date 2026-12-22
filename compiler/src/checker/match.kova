@@ -19,6 +19,11 @@
 
 import kova_selfhost::ast
 import kova_selfhost::checked
+import c
+import std::math
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::parser
 
 fn (a: Exact).max_with(b: Exact) Exact {
     if a < b {
@@ -180,4 +185,1515 @@ fn (_: mut MatchLiterals)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
 
 fn (_: mut MatchLiterals)->loop(_: ast::For, _: ast::Arena) ast::Walked {
     return ast::Walked.Next
+}
+
+// zig: match.zig:Coverage.Added.lines
+fn (a: EngineCoverageAdded).engine_coverage_added_lines() List<u32> {
+    var lines = List<u32>.new()
+    for p in a.shared {
+        if !lines.contains(p.line) {
+            lines->push(p.line)
+        }
+    }
+    lines->sort()
+    return lines
+}
+
+// zig: match.zig:Coverage.add
+pub fn (cov: mut EngineCoverage)->engine_coverage_add(
+    v: checked::Values,
+    line: u32,
+) EngineCoverageAdded {
+    var gaps = List<checked::Values>.new()
+    var shared = List<EngineCoveragePiece>.new()
+    let max: Exact = Exact.of_bits(v.max)
+    let one: Exact = Exact.of_u64(1)
+    var next: Exact = Exact.of_bits(v.min)
+    for p in cov.pieces {
+        let lo: Exact = Exact.of_bits(p.values.min)
+        let hi: Exact = Exact.of_bits(p.values.max)
+        if next > max || lo > max {
+            break
+        }
+        if hi < next {
+            continue
+        }
+        if lo > next {
+            gaps->push(checked::Values{ min: next.bits(), max: (lo - one).bits() })
+        }
+        let first: Exact = next.max_with(lo)
+        let last: Exact = max.min_with(hi)
+        shared->push(
+            EngineCoveragePiece{
+                values: checked::Values{ min: first.bits(), max: last.bits() },
+                line: p.line,
+            },
+        )
+        next = hi + one
+    }
+    if next <= max {
+        gaps->push(checked::Values{ min: next.bits(), max: v.max })
+    }
+    for g in gaps {
+        cov.pieces->push(EngineCoveragePiece{ values: g, line: line })
+    }
+    cov.pieces->sort_by(EngineCoveragePiece.engine_coverage_add_less_than)
+    return EngineCoverageAdded{ new: own gaps, shared: own shared }
+}
+
+// zig: match.zig:Coverage.add.lessThan
+fn (a: EngineCoveragePiece).engine_coverage_add_less_than(b: EngineCoveragePiece) bool {
+    return Exact.of_bits(a.values.min) < Exact.of_bits(b.values.min)
+}
+
+// zig: match.zig:Coverage.missing
+pub fn (cov: EngineCoverage).engine_coverage_missing(all: checked::Values) List<checked::Values> {
+    var out = List<checked::Values>.new()
+    let one: Exact = Exact.of_u64(1)
+    var next: Exact = Exact.of_bits(all.min)
+    for p in cov.pieces {
+        let lo: Exact = Exact.of_bits(p.values.min)
+        if lo > next {
+            out->push(checked::Values{ min: next.bits(), max: (lo - one).bits() })
+        }
+        next = Exact.of_bits(p.values.max) + one
+    }
+    if next <= Exact.of_bits(all.max) {
+        out->push(checked::Values{ min: next.bits(), max: all.max })
+    }
+    return out
+}
+
+// zig: match.zig:stmtStart
+pub fn engine_stmt_start(arena: ast::Arena, slot: u32) u32 {
+    let s: ast::Stmt = arena.all_statements()[usize(slot)]
+    match s {
+        ast::Stmt.Local => return s.value.start
+        ast::Stmt.Assign => return arena.expr(s.value.target).start
+        ast::Stmt.Ret => return s.value.start
+        ast::Stmt.Yield => return s.value.start
+        ast::Stmt.Expr => return arena.expr(s.value).start
+        ast::Stmt.For => return s.value.start
+        ast::Stmt.Break => return s.start
+        ast::Stmt.Continue => return s.start
+        ast::Stmt.Panic => return s.value.start
+        ast::Stmt.DebugPrint => return s.value.start
+        ast::Stmt.Unsafe => return s.value.start
+        ast::Stmt.Taskgroup => return s.value.start
+        ast::Stmt.Lock => return s.value.start
+        ast::Stmt.Hold => return s.value.start
+    }
+}
+
+fn pattern_own_cuts(src: diag::Source, a: ast::Arena, pat: ast::Pattern) List<diag::Piece> {
+    // The iterative AST visitor records every give in walk order, including
+    // recovered move and consume arguments. Only written own words are cuts.
+    var scan = PatternOwns{ words: List<checked::Span>.new() }
+    ast::walk(pat.kind, a, mut scan)
+    var cuts = List<diag::Piece>.new()
+    for word in scan.words {
+        engine_reject_pattern_own_owns_expr(src.text, word, mut cuts)
+    }
+    return cuts
+}
+
+fn pattern_own_fix(count: usize) String {
+    if count == 1 {
+        return "remove `own` from the pattern"
+    }
+    return "remove every `own` from the pattern"
+}
+
+const PATTERN_OWN_MESSAGE: String = "`own` is not a pattern word: a pattern matches a value, but doesn't take it"
+
+// zig: match.zig:rejectPatternOwn.Owns.expr
+fn engine_reject_pattern_own_owns_expr(
+    file: String,
+    word: checked::Span,
+    cuts: mut List<diag::Piece>,
+) {
+    if !file[usize(word.start)..].starts_with("own") {
+        return
+    }
+    var end: usize = usize(word.start) + 3
+    for end < usize(word.end) && (file[end] == ' ' || file[end] == '\t') {
+        end += 1
+    }
+    cuts->push(diag::Piece{ start: word.start, end: u32(end), text: "", .. })
+}
+
+// zig: match.zig:lineStart
+fn engine_line_start(file: String, at: u32) u32 {
+    let i: ?usize = file[..<usize(at)].last_index_of("\n")
+    if i != null {
+        return u32(i + 1)
+    }
+    return 0
+}
+
+// zig: match.zig:bracedArm
+fn engine_braced_arm(file: String, body: ast::Block) bool {
+    return usize(body.start) < file.len() && file[usize(body.start)] == '{'
+}
+
+// zig: match.zig:armBodyEnd
+fn arm_body_end(src: diag::Source, body: ast::Block) u32 {
+    if engine_braced_arm(src.text, body) && usize(body.end) < src.text.len() {
+        return body.end + 1
+    }
+    return body.end
+}
+
+const NULL_ARM_WORDS: String = "write the `null` arm's body in place of the `match`"
+
+// Empty blocks and single-line arms depend only on source layout. A
+// nonempty block needs the caller's scope and lifetime checks as well.
+fn null_arm_replacement(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    arm: ast::Arm,
+    leaves: bool,
+) ?EngineFix {
+    var words = EngineFix{ text: NULL_ARM_WORDS, .. }
+    let file: String = src.text
+    let node: ast::Expr = a.expr(e)
+    let at: ?EngineSpanLinesResultKey = match_lines(src, node.start, node.end)
+    if at == null || arm.guard != null {
+        return words
+    }
+    let body: ast::Block = arm.body
+    if engine_braced_arm(file, body) {
+        if engine_blank(file[usize(body.start + 1)..<usize(body.end)]) {
+            let gone: ?List<diag::Piece> = lines_gone(src, at.from, at.to)
+            return EngineFix{
+                text: "remove the `match`",
+                edit: own gone ?? List<diag::Piece>.new(),
+                ..
+            }
+        }
+        return null
+    }
+    let start: u32 = a.patterns.get(arm.patterns)[0].start
+    let arm_line: ?EngineSpanLinesResultKey = match_lines(src, start, body.end)
+    if arm_line == null {
+        return words
+    }
+    let end: u32
+    if leaves {
+        end = engine_block_rest(file, at.to, engine_indent_of(file[usize(at.from)..]))
+    } else {
+        end = at.to
+    }
+    let indent: String = file[usize(at.from)..<usize(node.start)]
+    var replacement = "${indent}${file[usize(body.start)..<usize(arm_line.to)]}"
+    let note: ?u32 = at.note
+    if note != null {
+        replacement->append("${indent}${file[usize(note)..<usize(at.to)]}")
+    }
+    words.edit->push(diag::Piece{ start: at.from, end: end, text: own replacement, .. })
+    return words
+}
+
+fn match_lines(src: diag::Source, start: u32, end: u32) ?EngineSpanLinesResultKey {
+    let file: String = src.text
+    let from: u32 = engine_line_start(file, start)
+    if !engine_blank(file[usize(from)..<usize(start)]) {
+        return null
+    }
+    let to: u32 = engine_line_end(file, end)
+    var at = usize(end)
+    for at < usize(to) && (file[at] == ' ' || file[at] == '\n') {
+        at += 1
+    }
+    if at == usize(to) {
+        return EngineSpanLinesResultKey{ from: from, to: to, .. }
+    }
+    if !file[at..<usize(to)].starts_with("//") {
+        return null
+    }
+    return EngineSpanLinesResultKey{ from: from, to: to, note: u32(at) }
+}
+
+fn lines_gone(src: diag::Source, from: u32, to: u32) ?List<diag::Piece> {
+    let file: String = src.text
+    let depth: usize = engine_indent_of(file[usize(from)..])
+    let prev: checked::Span = engine_code_line(file, from, true)
+    let next: checked::Span = engine_code_line(file, to, false)
+    let before: String = file[usize(prev.start)..<usize(prev.end)]
+    let after: String = file[usize(next.start)..<usize(next.end)]
+    if engine_indent_of(before) < depth && engine_indent_of(after) < depth {
+        var open: u32 = prev.end
+        for open > prev.start && file[usize(open - 1)] == ' ' {
+            open -= 1
+        }
+        let close: u32 = next.start + u32(engine_indent_of(after))
+        if (
+            open == prev.start
+            || file[usize(open - 1)] != '{'
+            || close == next.end
+            || file[usize(close)] != '}'
+        ) {
+            return null
+        }
+        if (
+            engine_blank(file[usize(open)..<usize(from)])
+            && engine_blank(file[usize(to)..<usize(close)])
+        ) {
+            return List<diag::Piece>.from([diag::Piece{ start: open, end: close, text: "", .. }])
+        }
+    }
+    var a: u32 = from
+    var b: u32 = to
+    for a > 0 && engine_blank(file[usize(engine_line_start(file, a - 1))..<usize(a)]) {
+        a = engine_line_start(file, a - 1)
+    }
+    for usize(b) < file.len() && engine_blank(file[usize(b)..<usize(engine_line_end(file, b))]) {
+        b = engine_line_end(file, b)
+    }
+    let above: String
+    if a == 0 {
+        above = ""
+    } else {
+        let start: u32 = engine_line_start(file, a - 1)
+        var end: u32 = a
+        for end > start && (file[usize(end - 1)] == ' ' || file[usize(end - 1)] == '\n') {
+            end -= 1
+        }
+        above = file[usize(start)..<usize(end)]
+    }
+    let below: String = file[usize(b)..<usize(engine_line_end(file, b))]
+    let one: bool = (
+        (a != from || b != to)
+        && !above.ends_with("{")
+        && !above.ends_with("=>")
+        && !below[engine_indent_of(below)..].starts_with("}")
+    )
+    let text: String
+    if one {
+        text = "\n"
+    } else {
+        text = ""
+    }
+    return List<diag::Piece>.from([diag::Piece{ start: a, end: b, text: own text, .. }])
+}
+
+// zig: match.zig:blockRest
+fn engine_block_rest(file: String, to: u32, depth: usize) u32 {
+    var end: u32 = to
+    for usize(end) < file.len() {
+        let next: u32 = engine_line_end(file, end)
+        let line: String = file[usize(end)..<usize(next)]
+        if !engine_blank(line) && engine_indent_of(line) < depth {
+            break
+        }
+        end = next
+    }
+    return end
+}
+
+// zig: match.zig:lineEnd
+fn engine_line_end(file: String, at: u32) u32 {
+    let i: ?usize = file[usize(at)..].index_of("\n")
+    if i != null {
+        return at + u32(i + 1)
+    }
+    return u32(file.len())
+}
+
+// zig: match.zig:blank
+fn engine_blank(text: String) bool {
+    for ch in text.bytes() {
+        if ch != ' ' && ch != '\n' {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: match.zig:codeLine
+fn engine_code_line(file: String, at: u32, back: bool) checked::Span {
+    var k: u32 = at
+    for {
+        if (back && k == 0) || (!back && usize(k) >= file.len()) {
+            return checked::Span{ start: 0, end: 0 }
+        }
+        let start: u32
+        if back {
+            start = engine_line_start(file, k - 1)
+        } else {
+            start = k
+        }
+        let offset: ?usize = file[usize(start)..].index_of("\n")
+        let end: u32
+        if offset == null {
+            end = u32(file.len())
+        } else {
+            end = start + u32(offset)
+        }
+        var first: u32 = start
+        for first < end && file[usize(first)] == ' ' {
+            first += 1
+        }
+        if first != end && !file[usize(first)..<usize(end)].starts_with("//") {
+            return checked::Span{ start: start, end: end }
+        }
+        if back {
+            k = start
+        } else if offset != null {
+            k = end + 1
+        } else {
+            k = end
+        }
+    }
+}
+
+// zig: match.zig:indentOf
+fn engine_indent_of(line: String) usize {
+    var n: usize = 0
+    for n < line.len() && line[n] == ' ' {
+        n += 1
+    }
+    return n
+}
+
+// zig: match.zig:nullArm
+fn match_null_arm(a: ast::Arena, m: ast::Match) ?ast::Arm {
+    for arm in a.arms.get(m.arms) {
+        for p in a.patterns.get(arm.patterns) {
+            if null_pattern(a, p) {
+                return arm
+            }
+        }
+    }
+    return null
+}
+
+// zig: match.zig:isNullPattern
+fn null_pattern(a: ast::Arena, p: ast::Pattern) bool {
+    match p.kind {
+        ast::PatternKind.Value => {
+            let value: ast::ExprRef = parser::strip_parens(p.kind.value, a)
+            match a.expr(value).kind {
+                ast::ExprKind.Null => return true
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+fn never_null_pattern(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    a: ast::Arena,
+    m: ast::Match,
+    arm: ast::Arm,
+    n: usize,
+    message: own String,
+) {
+    let pat: ast::Pattern = a.patterns.get(arm.patterns)[n]
+    let span: [2]u32
+    if arm.patterns.len() > 1 {
+        let patterns: []ast::Pattern = a.patterns.get(arm.patterns)
+        if n + 1 < patterns.len() {
+            span = [pat.start, patterns[n + 1].start]
+        } else {
+            span = [patterns[n - 1].end, pat.end]
+        }
+    } else if m.arms.len() > 1 {
+        let end: u32 = arm_body_end(src, arm.body)
+        let lines: ?EngineSpanLinesResultKey = match_lines(src, pat.start, end)
+        if lines != null {
+            span = [lines.from, lines.to]
+        } else {
+            span = [pat.start, end]
+        }
+    } else {
+        reports->add(src, pat.start, "type-mismatch", own message, "remove the `null` arm")
+        return
+    }
+    let what: String
+    if arm.patterns.len() > 1 {
+        what = "the alternative"
+    } else {
+        what = "the arm"
+    }
+    let p = diag::Piece{ start: span[0], end: span[1], text: "", .. }
+    reports->add_edit(
+        src,
+        pat.start,
+        "type-mismatch",
+        own message,
+        "remove ${what}",
+        List<diag::Piece>.from([own p]),
+    )
+}
+
+fn missing_null(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    wildcard: ?ast::Pattern,
+    arm: ast::Arm,
+    x: String,
+    ty: String,
+) {
+    let at: u32 = a.expr(e).start
+    if wildcard == null {
+        reports->add(
+            src,
+            at,
+            "incomplete-match",
+            "this `match` doesn't cover `null`: `${x}` is ${diag::an(ty)}, and a `match` on an optional has a `null` arm",
+            "add a `null =>` arm; write `null => {}` if null needs nothing",
+        )
+        return
+    }
+    let message = "this `match` doesn't cover `null`: `${x}` is ${diag::an(ty)}, and `_` takes every value but null"
+    let words = "add `null =>` before `_`, or write `null, _ =>` if both can run the same body"
+    // A falling-through wildcard can depend on the subject still being non-null.
+    if (
+        arm.patterns.count != 1
+        || arm.body.stmts.count != 1
+        || !leaves_with_literal(a, a.all_statements()[usize(arm.body.stmts.start)])
+        || src.line_col(arm_body_end(src, arm.body)).col + 6 > parser::WIDTH
+    ) {
+        reports->add(src, at, "incomplete-match", own message, own words)
+        return
+    }
+    var edit = List<diag::Piece>.new()
+    edit->push(diag::Piece{ start: wildcard.start, end: wildcard.start, text: "null, ", .. })
+    reports->add_edit(src, at, "incomplete-match", own message, own words, own edit)
+}
+
+// zig: match.zig:leavesWithLiteral
+fn leaves_with_literal(a: ast::Arena, st: ast::Stmt) bool {
+    match st {
+        ast::Stmt.Break, ast::Stmt.Continue => return true
+        ast::Stmt.Ret => {
+            let value: ?ast::ExprRef = st.value.value
+            if value == null {
+                return true
+            }
+            match a.expr(value.strip_parens(a)).kind {
+                ast::ExprKind.Int,
+                ast::ExprKind.Float,
+                ast::ExprKind.Bool,
+                ast::ExprKind.Char,
+                ast::ExprKind.Span,
+                ast::ExprKind.String => return true
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+fn wildcard_last(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    a: ast::Arena,
+    run: ast::Run<ast::Arm>,
+) {
+    let file: String = src.text
+    let arms: []ast::Arm = a.arms.get(run)
+    let first: u32 = a.patterns.get(arms[0].patterns)[0].start
+    let next: u32 = a.patterns.get(arms[1].patterns)[0].start
+    let end: u32 = arm_body_end(src, arms[arms.len() - 1].body)
+    let message = "`_` must be in the last arm, but the arm on line ${src.line_col(next).line} follows it"
+    let wildcard_end: u32 = arm_body_end(src, arms[0].body)
+    let from: ?EngineSpanLinesResultKey = match_lines(src, first, wildcard_end)
+    let tail: ?EngineSpanLinesResultKey = match_lines(src, next, end)
+    var fix = EngineFix{ text: "move the following arms before the arm with `_`", .. }
+    if from != null && tail != null && from.to <= tail.from {
+        let text = "${file[usize(from.to)..<usize(tail.to)]}${file[usize(from.from)..<usize(from.to)]}"
+        fix.edit->push(diag::Piece{ start: from.from, end: tail.to, text: own text, .. })
+    } else {
+        let text = "${file[usize(next)..<usize(end)]}\n${file[usize(first)..<usize(wildcard_end)]}"
+        fix.edit->push(diag::Piece{ start: first, end: end, text: own text, .. })
+    }
+    reports->add_edit(src, next, "wildcard-last", own message, own fix.text, own fix.edit)
+}
+
+// zig: match.zig:matchNull
+fn match_null(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+) {
+    let node: ast::Expr = a.expr(e)
+    let m: ast::Match
+    match node.kind {
+        ast::ExprKind.Match => m = node.kind.value
+        _ => panic("expected a match expression")
+    }
+    let at: u32 = node.start
+    let end: u32 = node.end
+    let yes: ast::Block = a.arms.get(m.arms)[0].body
+    let raw: String = source_of(src, a, m.subject)
+    var subject: String = raw.clone()
+    let k: ast::ExprKind = a.expr(m.subject).kind
+    match k {
+        ast::ExprKind.Binary => {
+            if k.op == ast::BinOp.Default {
+                subject = "(${raw})"
+            }
+        }
+        _ => {}
+    }
+    let words: String
+    if src.text[usize(yes.start)..<usize(arm_body_end(src, yes))] == "{}" {
+        words = "write `if ${subject} != null { … }`"
+    } else {
+        words = "write `if ${subject} == null { … } else { … }`"
+    }
+    let message = "a `match` with only `null` and `_` tests for null, not for any value"
+    let text: ?String = arms_as_if(src, a, e, "${subject} == null", "${subject} != null", [])
+    if text == null {
+        reports->add(src, at, "match-null", own message, own words)
+        return
+    }
+    var edit = List<diag::Piece>.new()
+    edit->push(diag::Piece{ start: at, end: end, text: own text, .. })
+    reports->add_edit(src, at, "match-null", own message, own words, own edit)
+}
+
+// zig: match.zig:armsAsIf
+fn arms_as_if(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    test_: String,
+    negated: String,
+    pieces: []diag::Piece,
+) ?String {
+    let node: ast::Expr = a.expr(e)
+    let m: ast::Match
+    match node.kind {
+        ast::ExprKind.Match => m = node.kind.value
+        _ => panic("expected a match expression")
+    }
+    let yes: ast::Block = a.arms.get(m.arms)[0].body
+    let no: ast::Block = a.arms.get(m.arms)[1].body
+    let file: String = src.text
+    let yes_end: u32 = arm_body_end(src, yes)
+    let no_end: u32 = arm_body_end(src, no)
+    let yes_empty: bool = file[usize(yes.start)..<usize(yes_end)] == "{}"
+    let subject: ast::Expr = a.expr(m.subject)
+    let yes_notes: String = engine_arm_notes([
+        file[usize(node.start)..<usize(subject.start)].clone(),
+        file[usize(subject.end)..<usize(yes.start)].clone(),
+    ])
+    let no_notes: String = engine_arm_notes([file[usize(yes_end)..<usize(no.start)].clone()])
+    let end_notes: String = engine_arm_notes([file[usize(no_end)..<usize(node.end)].clone()])
+    let yes_body: String
+    if engine_braced_arm(file, yes) {
+        yes_body = edited_span(src, yes.start + 1, yes.end, pieces)
+    } else {
+        yes_body = edited_span(src, yes.start, yes_end, pieces)
+    }
+    let no_body: String
+    if engine_braced_arm(file, no) {
+        no_body = edited_span(src, no.start + 1, no.end, pieces)
+    } else {
+        no_body = edited_span(src, no.start, no_end, pieces)
+    }
+    let replacement: String
+    if yes_empty {
+        replacement = "if ${negated} {\n${yes_notes}${no_notes}${no_body}\n${end_notes}}"
+    } else {
+        replacement = "if ${test_} {\n${yes_notes}${yes_body}\n} else {\n${no_notes}${no_body}\n${end_notes}}"
+    }
+    let indent: usize = engine_indent_of(file[usize(engine_line_start(file, node.start))..])
+    let in_std: bool = src.in_std
+    return parser::layout_replacement(replacement, u32(indent), in_std)
+}
+
+// zig: match.zig:editedSpan
+fn edited_span(src: diag::Source, start: u32, end: u32, pieces: []diag::Piece) String {
+    var inside = List<diag::Piece>.new()
+    for p in pieces {
+        if p.start >= start && p.end <= end {
+            inside->push(
+                diag::Piece{ start: p.start - start, end: p.end - start, text: p.text.clone(), .. },
+            )
+        }
+    }
+    return diag::apply_edit(src.text[usize(start)..<usize(end)], inside)
+}
+
+// zig: match.zig:armNotes
+fn engine_arm_notes(gaps: []String) String {
+    var out: String = ""
+    for gap in gaps {
+        for line in gap.split("\n") {
+            let at: ?usize = line.index_of("//")
+            if at != null {
+                out->append(line[at..])
+                out->append("\n")
+            }
+        }
+    }
+    return out
+}
+
+// zig: match.zig:bindingField
+fn (c: Engine).engine_binding_field(fields: ast::Run<ast::FieldInit>, name: String) ?String {
+    if name == "_" {
+        return null
+    }
+    for f in c.file.arena.field_inits.get(fields) {
+        let value: ast::ExprRef = parser::strip_parens(f.value, c.file.arena)
+        let k: ast::ExprKind = c.file.arena.expr(value).kind
+        match k {
+            ast::ExprKind.Name => {
+                if name == c.src.spelling(k.text) {
+                    return f.name.text(c.src).clone()
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+struct EngineArmBound {
+    name: String,
+    as_: String,
+}
+
+struct EngineArmReferencesKey {
+    subject: String,
+    fields: ast::Run<ast::FieldInit>,
+    sure: bool = true,
+    changed: bool = false,
+    bound: ?EngineArmBound = null,
+}
+
+// zig: match.zig:ArmReferences.field
+fn (c: Engine).engine_arm_references_field(w: EngineArmReferencesKey, name: String) ?String {
+    return c.engine_binding_field(w.fields, name)
+}
+
+// zig: match.zig:ArmReferences.read
+fn (c: Engine).engine_arm_references_read(w: EngineArmReferencesKey, name: String) ?String {
+    let b: ?EngineArmBound = w.bound
+    if b != null {
+        if name == b.name {
+            return b.as_.clone()
+        }
+        return null
+    }
+    let part: ?String = c.engine_arm_references_field(w, name)
+    if part == null {
+        return null
+    }
+    return "${w.subject}.${part}"
+}
+
+// zig: match.zig:ArmReferences.changes
+fn (c: Engine).engine_arm_references_changes(w: mut EngineArmReferencesKey, place: ast::ExprRef) {
+    let whole: ast::ExprRef = (
+        place.whole_write(c.file.arena) ?? parser::strip_parens(place, c.file.arena)
+    )
+    let text: String = c.engine_source(whole)
+    if (
+        w.subject.starts_with(text)
+        && (w.subject.len() == text.len() || w.subject[text.len()] == '.')
+    ) {
+        w.changed = true
+    }
+}
+
+// zig: match.zig:ArmReferences.expr
+fn (c: Engine).engine_arm_references_expr(
+    w: mut EngineArmReferencesKey,
+    e: ast::ExprRef,
+    pieces: mut List<diag::Piece>,
+) ast::Walked {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.BorrowMut => c.engine_arm_references_changes(mut w, k.value)
+        ast::ExprKind.MethodCall => {
+            if k.arrow {
+                c.engine_arm_references_changes(mut w, k.object)
+            }
+        }
+        _ => {}
+    }
+    let whole: ?ast::ExprRef = e.whole_write(c.file.arena)
+    if whole != null {
+        let inner: ast::ExprKind = c.file.arena.expr(whole).kind
+        match inner {
+            ast::ExprKind.Name => {
+                let text: ?String = c.engine_arm_references_read(w, c.src.spelling(inner.text))
+                if text != null {
+                    pieces->push(
+                        diag::Piece{ start: node.start, end: node.end, text: own text, .. },
+                    )
+                    return ast::Walked.Next
+                }
+            }
+            _ => {}
+        }
+    }
+    match k {
+        ast::ExprKind.Name => {
+            let text: ?String = c.engine_arm_references_read(w, c.src.spelling(k.text))
+            if text != null {
+                pieces->push(diag::Piece{ start: node.start, end: node.end, text: own text, .. })
+                return ast::Walked.Next
+            }
+        }
+        ast::ExprKind.Call => {
+            if c.engine_arm_references_read(w, k.callee.text(c.src)) != null {
+                w.sure = false
+            }
+        }
+        ast::ExprKind.Anon => {
+            w.sure = false
+            return ast::Walked.Next
+        }
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+// zig: match.zig:applyIfLetEdits
+pub fn engine_apply_if_let_edits(units: []Unit, diags: mut []diag::Diagnostic) {
+    for unit in units {
+        for ref in unit.file.if_lets {
+            let r: ast::IfLet = unit.file.arena.if_lets.get(ref)
+            if r.edit.len() == 0 {
+                continue
+            }
+            let lc: diag::LineCol = unit.src.line_col(r.at)
+            for i in 0..<diags.len() {
+                let d: diag::Diagnostic = diags[i]
+                if (
+                    d.line == lc.line
+                    && d.col == lc.col
+                    && d.name == "if-let"
+                    && d.file == unit.src.name
+                ) {
+                    diags[i].edit = r.edit.clone()
+                }
+            }
+        }
+    }
+}
+
+struct EngineScalarReads {
+    refs: EngineArmReferencesKey,
+    pieces: List<diag::Piece> = List<diag::Piece>.new(),
+    record: EngineRecordKey,
+    want: checked::Type,
+}
+
+struct EngineScalarVisit {
+    e: ast::ExprRef,
+    result: bool = false,
+}
+
+export fn engine_scalar_continue(
+    w: mut EngineScalarReads,
+    c: Engine,
+    visit: mut EngineScalarVisit,
+) {
+    visit.result = c.engine_scalar_reads(mut w, visit.e)
+}
+
+#c(blocks)
+// zig: match.zig:scalarReads
+fn (c: Engine).engine_scalar_reads(w: mut EngineScalarReads, e: ast::ExprRef) bool {
+    if host::stack_low() {
+        var visit = EngineScalarVisit{ e: e, .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_scalar_continue, mut w, c, mut visit)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        return visit.result
+    }
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    match k {
+        ast::ExprKind.Name => {
+            let part: ?String = c.engine_arm_references_field(w.refs, c.src.spelling(k.text))
+            if part == null {
+                return false
+            }
+            let fields: []Field = c.engine_record_fields(w.record)
+            let slot: ?u32 = engine_record_field(fields, part)
+            if slot == null {
+                panic("missing checked pattern field")
+            }
+            if fields[usize(slot)].type != w.want {
+                return false
+            }
+            c.engine_arm_references_expr(mut w.refs, x, mut w.pieces)
+            return true
+        }
+        ast::ExprKind.Binary => {
+            return (
+                w.want.is_number()
+                && (k.op == ast::BinOp.Add || k.op == ast::BinOp.Sub || k.op == ast::BinOp.Mul)
+                && c.engine_scalar_reads(mut w, k.lhs)
+                && c.engine_scalar_reads(mut w, k.rhs)
+            )
+        }
+        _ => return false
+    }
+}
+
+fn if_let_replacement(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    m: ast::Match,
+    indent: u32,
+    pattern_at: u32,
+    variant: ast::Name,
+    substitutions: own List<diag::Piece>,
+) List<diag::Piece> {
+    let arms: []ast::Arm = a.arms.get(m.arms)
+    let body: ast::Block = arms[0].body
+    let no: ast::Block = arms[1].body
+    var out = List<diag::Piece>.new()
+    var pieces: List<diag::Piece> = own substitutions
+    for i in 0..<pieces.len() {
+        pieces[i].start -= body.start
+        pieces[i].end -= body.start
+    }
+    let file: String = src.text
+    let node: ast::Expr = a.expr(e)
+    let yes: String = diag::apply_edit(file[usize(body.start)..<(usize(body.end) + 1)], pieces)
+    let otherwise: String
+    if no.start == body.end {
+        otherwise = "{}"
+    } else {
+        otherwise = file[usize(no.start)..<usize(node.end)].clone()
+    }
+    let pattern: String = file[usize(pattern_at)..<(usize(variant.start) + variant.text(src).len())]
+    let replacement = "match ${source_of(src, a, m.subject)} {\n${pattern} => ${yes}\n_ => ${otherwise}\n}"
+    let text: ?String = parser::layout_replacement(replacement, indent, src.in_std)
+    if text != null {
+        out->push(diag::Piece{ start: node.start, end: node.end, text: own text, .. })
+    }
+    return out
+}
+
+fn (added: EngineCoverageAdded).shared_spans() List<checked::Values> {
+    var shared = List<checked::Values>.new()
+    for p in added.shared {
+        let n: usize = shared.len()
+        if (
+            n > 0
+            && Exact.of_bits(shared[n - 1].max) + Exact.of_u64(1) == Exact.of_bits(p.values.min)
+        ) {
+            shared[n - 1].max = p.values.max
+        } else {
+            shared->push(p.values)
+        }
+    }
+    return shared
+}
+
+fn overlap_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    added: EngineCoverageAdded,
+    spans: String,
+    rest: String,
+) {
+    let lines: String = engine_arm_lines(added.engine_coverage_added_lines())
+    let fix: String
+    match added.new.len() {
+        0 => fix = "remove it"
+        1 => fix = "write ${rest}"
+        _ => {
+            let count: String = engine_count_word(added.new.len())
+            fix = "write it as ${count} arms, ${rest}"
+        }
+    }
+    reports->add(
+        src,
+        at,
+        "overlapping-arms",
+        "this arm shares ${spans} with ${lines}: two explicit patterns of a `match` never share a value",
+        own fix,
+    )
+}
+
+// zig: match.zig:countWord
+fn engine_count_word(n: usize) String {
+    let words: [9]String = ["two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
+    if n - 2 < words.len() {
+        return words[n - 2].clone()
+    }
+    return "${n}"
+}
+
+fn number_spans(list: []checked::Values) String {
+    var out: String = ""
+    for k, v in list {
+        if k != 0 {
+            if k + 1 == list.len() {
+                out->append(" and ")
+            } else {
+                out->append(", ")
+            }
+        }
+        number_span(mut out, v)
+    }
+    return out
+}
+
+fn number_span(out: mut String, v: checked::Values) {
+    let lo: Exact = Exact.of_bits(v.min)
+    let hi: Exact = Exact.of_bits(v.max)
+    if lo == hi {
+        out->append("`${lo.text()}`")
+    } else {
+        out->append("`${lo.text()}..=${hi.text()}`")
+    }
+}
+
+// zig: match.zig:armLines
+fn engine_arm_lines(lines: []u32) String {
+    if lines.len() == 1 {
+        return "the arm on line ${lines[0]}"
+    }
+    var list: String = ""
+    for k, line in lines {
+        if k != 0 {
+            if k + 1 == lines.len() {
+                list->append(" and ")
+            } else {
+                list->append(", ")
+            }
+        }
+        list->append("${line}")
+    }
+    return "the arms on lines ${list}"
+}
+
+fn incomplete_string(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    null_missing: bool,
+) {
+    if null_missing {
+        reports->add_detail(
+            src,
+            at,
+            "incomplete-match",
+            "this `match` doesn't cover `null` or every other `String`: a `match` on an optional has a `null` arm, and no list of strings holds them all, so one on a `String` has a `_`",
+            "add `null =>` and `_ =>`, or use `null, _ =>` if they share a body:",
+            "    null => { … }\n    _ => { … }\n",
+        )
+    } else {
+        reports->add_detail(
+            src,
+            at,
+            "incomplete-match",
+            "this `match` doesn't cover every `String`: no list of strings holds them all, so a `match` on a `String` has a `_`",
+            "add a `_` arm for the other strings; write `_ => {}` if they need nothing:",
+            "    _ => { … }\n",
+        )
+    }
+}
+
+fn nested_optional_match(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    x: String,
+    ty: String,
+    fix: own String,
+) {
+    reports->add(
+        src,
+        at,
+        "not-built",
+        "`${x}` is ${diag::an(ty)}, and a `match` on an optional of an optional is not built: its `null` arm couldn't say which null it takes",
+        own fix,
+    )
+}
+
+fn interface_match(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    text: String,
+    named: String,
+    methods: usize,
+) {
+    let fix: String
+    if methods == 0 {
+        fix = "match on the value where its type is known, in the caller, and pass the result in"
+    } else {
+        fix = "match on what a function of `${named}` gives, or on the value where its type is known, in the caller"
+    }
+    reports->add(
+        src,
+        at,
+        "match-type",
+        "`${text}` is ${diag::an(named)}, an interface, which has only its functions, and a `match` works on an enum, an integer or a `String`",
+        own fix,
+    )
+}
+
+fn literal_string_range(arena: ast::Arena, r: ast::PatternRange) bool {
+    for bound in [r.start, r.end] {
+        if bound == null {
+            return false
+        }
+        match arena.expr(parser::strip_parens(bound, arena)).kind {
+            ast::ExprKind.String => {}
+            _ => return false
+        }
+    }
+    return true
+}
+
+fn string_range(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    arena: ast::Arena,
+    p: ast::Pattern,
+    r: ast::PatternRange,
+    subject: ?String,
+) {
+    let x: String = src.text[usize(p.start)..<usize(p.end)]
+    let a: ?ast::ExprRef = r.start
+    let b: ?ast::ExprRef = r.end
+    let fix: String
+    if subject != null && a != null && b != null {
+        let start: String = source_of(src, arena, a)
+        let op: String
+        if r.inclusive {
+            op = "<="
+        } else {
+            op = "<"
+        }
+        fix = "compare it with `if`, as in `if ${subject} >= ${start} && ${subject} ${op} ${source_of(src, arena, b)} {`, before the `match` or inside its `_` arm"
+    } else {
+        fix = "write a string, as in `\"GET\" =>`, a constant, or `_ =>` for every other value"
+    }
+    reports->add(
+        src,
+        p.start,
+        "pattern-range",
+        "`${x}` is not a pattern of a `match` on a `String`: a range in a pattern is of numbers or characters",
+        own fix,
+    )
+}
+
+fn optional_match(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    x: String,
+    named: String,
+) {
+    reports->add(
+        src,
+        at,
+        "match-type",
+        "`${x}` is ${diag::an(named)}, and a `match` works on an enum, an integer or a `String`, or an optional of one",
+        "compare it with `if`, as in `if ${x} == null {` … `} else if …`",
+    )
+}
+
+fn float_match(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    text: String,
+    named: String,
+) {
+    reports->add(
+        src,
+        at,
+        "match-type",
+        "`${text}` is ${diag::an(named)}, and a `match` works on an enum, an integer or a `String`, not a float",
+        "compare it with `if`, as in `if ${text} < 0 {` … `} else if ${text} == 0 {` … `} else {` … `}`",
+    )
+}
+
+fn param_match(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    text: String,
+    named: String,
+) {
+    reports->add(
+        src,
+        at,
+        "type-parameter",
+        "`${text}` is ${diag::an(named)}, a type parameter, which may be any type, and a `match` works on an enum, an integer or a `String`",
+        "match on the value where its type is known, in the caller, and pass the result in",
+    )
+}
+
+fn fields_match_fix(text: String, fields: []Field) String {
+    if fields.len() > 0 {
+        return "compare its fields with `if`, as in `if ${text}.${fields[0].name} == … {`"
+    }
+    return "compare it with `if`, as in `if ${text} == … {`"
+}
+
+fn time_match_fix(text: String, duration: bool) String {
+    if duration {
+        return "compare it in an `if`, as in `if ${text} < 5s {`, or match on its count in a unit, `match ${text} / 1ms {`"
+    }
+    return "compare it with another point in an `if`, as in `if ${text} < deadline {`, or the span since one, `if ${text} - start < 5s {`"
+}
+
+fn struct_match(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    text: String,
+    named: String,
+    fix: own String,
+) {
+    reports->add(
+        src,
+        at,
+        "match-type",
+        "`${text}` is ${diag::an(named)}, a struct, and a `match` works on an enum, an integer or a `String`",
+        own fix,
+    )
+}
+
+fn bool_match(reports: mut diag::DiagnosticList, src: diag::Source, at: u32, text: String) {
+    reports->add(
+        src,
+        at,
+        "match-type",
+        "`${text}` is a `bool`, and a choice on a `bool` is an `if`, not a `match`",
+        "write `if ${text} {` … `} else {` … `}`",
+    )
+}
+
+fn match_gap(names: mut List<String>, lo: Exact, hi: Exact) {
+    if lo == hi {
+        names->push(lo.text())
+    } else {
+        names->push("${lo.text()}..=${hi.text()}")
+    }
+}
+
+fn incomplete_match(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    names: own List<String>,
+    number: bool,
+    null_missing: bool,
+) {
+    var missing_names: List<String> = own names
+    if null_missing {
+        missing_names->insert_at(0, "null")
+    }
+    let count: usize = missing_names.len()
+    let shown: usize
+    let rule: String
+    if number {
+        shown = math::min(count, 3)
+        rule = "a `match` on a number covers every value of its type or has a `_`"
+    } else {
+        shown = count
+        rule = "a `match` on an enum lists every variant or has a `_`"
+    }
+    var missing: String = ""
+    var detail: String = ""
+    for k, name in missing_names[0..<shown] {
+        if k != 0 {
+            if k + 1 == count {
+                missing->append(" and ")
+            } else {
+                missing->append(", ")
+            }
+        }
+        missing->append("`${name}`")
+        detail->append("    ${name} => { … }\n")
+    }
+    if shown < count {
+        let more: usize = count - shown
+        missing->append(" and ${more} more")
+        detail->append("    // and ${more} more\n")
+    }
+    let optional: String
+    let rest: String
+    if null_missing {
+        optional = ", and one on an optional has a `null` arm"
+        rest = "a `null` arm and a `_` arm"
+    } else {
+        optional = ""
+        rest = "a `_` arm"
+    }
+    let arms: String
+    if count == 1 {
+        arms = "its arm"
+    } else {
+        arms = "an arm for each"
+    }
+    reports->add_detail(
+        src,
+        at,
+        "incomplete-match",
+        "this `match` doesn't cover ${missing}: ${rule}${optional}",
+        "add ${arms}, or ${rest} for the rest, using `{}` for a body that does nothing:",
+        own detail,
+    )
+}
+
+fn interpolated_pattern(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    start: u32,
+    x: String,
+    what: String,
+) {
+    reports->add(
+        src,
+        start,
+        "pattern-interpolation",
+        "`${x}` is not a pattern: a string in a pattern is a literal, and `\${}` computes it when the line runs",
+        "compare it with `if`, as in `if ${what} == ${x} {`, before the `match` or inside its `_` arm; for fixed text, write it without `\${}`, or a constant of type `String`",
+    )
+}
+
+fn string_char_pattern(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    start: u32,
+    x: String,
+) {
+    // The character between double quotes, with the two quote escapes adjusted.
+    let inner: String = x[1..<(x.len() - 1)]
+    let in_string: String
+    match inner {
+        "\\'" => in_string = "'"
+        "\"" => in_string = "\\\""
+        _ => in_string = inner
+    }
+    reports->add(
+        src,
+        start,
+        "type-mismatch",
+        "`${x}` is a `u8`, and the value matched is a `String`",
+        "a string is written in double quotes: `\"${in_string}\" =>`",
+    )
+}
+
+fn string_number_pattern(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    start: u32,
+    x: String,
+) {
+    reports->add(
+        src,
+        start,
+        "type-mismatch",
+        "`${x}` is an integer, and the value matched is a `String`",
+        "a string is written in double quotes: `\"${x}\" =>`",
+    )
+}
+
+fn string_constant_pattern(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    start: u32,
+    x: String,
+    named: String,
+) {
+    reports->add(
+        src,
+        start,
+        "type-mismatch",
+        "`${x}` is ${diag::an(named)}, and the value matched is a `String`",
+        "a pattern of a `match` on a `String` is a string literal, a constant of type `String`, or `_`",
+    )
+}
+
+fn not_string_pattern(reports: mut diag::DiagnosticList, src: diag::Source, at: u32, text: String) {
+    reports->add(
+        src,
+        at,
+        "type-mismatch",
+        "`${text}` is not a pattern of a `match` on a `String`, whose patterns are string literals, constants, and `_`",
+        "write a string, as in `\"GET\" =>`, a constant, or `_ =>` for every other value",
+    )
+}
+
+fn not_integer_pattern(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    text: String,
+    name: String,
+) {
+    reports->add(
+        src,
+        at,
+        "type-mismatch",
+        "`${text}` is not a pattern of a `match` on ${diag::an(name)}, whose patterns are integer literals, constants, ranges of two, and `_`",
+        "write an integer, as in `7 =>`, a constant, a range, as in `0..=9 =>`, or `_ =>` for every other value",
+    )
+}
+
+fn byte_pattern(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    start: u32,
+    x: String,
+    b: u8,
+) {
+    let literal: String = byte_literal(b)
+    reports->add(
+        src,
+        start,
+        "type-mismatch",
+        "`${x}` is a `String`, and the value matched is a `u8`",
+        "a byte is written in single quotes: `${literal} =>`",
+    )
+}
+
+fn char_pattern(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    start: u32,
+    text: String,
+    value: u8,
+    name: String,
+) {
+    let message = "`${text}` is a `u8`, and the value matched is ${diag::an(name)}"
+    reports->add(
+        src,
+        start,
+        "type-mismatch",
+        own message,
+        "match on a `u8`, or write the number, `${value}`",
+    )
+}
+
+fn not_enum_pattern(text: String, named: String) String {
+    return "`${text}` is not a pattern of a `match` on ${diag::an(named)}, whose patterns are its variants and `_`"
+}
+
+fn pattern_expression_fix(text: String, binding: String) String {
+    return "write `_` to match every other value; to use the value in the arm, name it first, as in `let ${binding} = ${text}`, and write `match x {`"
+}
+
+fn pattern_name_fix(x: String) String {
+    return "write `_` to match every other value, and use `${x}` by its own name in the arm"
+}
+
+fn pattern_name(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    start: u32,
+    n: String,
+    fix: own String,
+) {
+    reports->add(
+        src,
+        start,
+        "pattern-name",
+        "a name in a pattern is a constant, and doesn't bind the value: the module has no constant `${n}`",
+        own fix,
+    )
+}
+
+fn variant_field_reads(fields: []Field, name: String) String {
+    var reads: String = ""
+    for i, f in fields {
+        if i > 0 {
+            if i + 1 == fields.len() {
+                reads->append(" and ")
+            } else {
+                reads->append(", ")
+            }
+        }
+        reads->append("`${name}.${f.name}`")
+    }
+    return reads
+}
+
+fn variant_list(name: String, labels: []String) String {
+    let n: usize = labels.len()
+    if n == 0 {
+        return "`${name}` has no variants yet"
+    }
+    var list: String = ""
+    for k in 0..<n {
+        if k != 0 {
+            if k + 1 == n {
+                list->append(" and ")
+            } else {
+                list->append(", ")
+            }
+        }
+        list->append("`${labels[k]}`")
+    }
+    if n == 1 {
+        return "the variant of `${name}` is ${list}"
+    }
+    return "the variants of `${name}` are ${list}"
+}
+
+fn choice_value_report(reports: mut diag::DiagnosticList, src: diag::Source, node: ast::Expr) {
+    match node.kind {
+        ast::ExprKind.If => {
+            reports->add(
+                src,
+                node.start,
+                "if-value",
+                "an `if` is a statement and gives no value; its blocks hold statements, not implicit results",
+                "declare a typed `let` before it and assign it once in each branch, as in `let result: u32`, then `if ready { result = 1 } else { result = 2 }`; for a return, put `return` inside each branch instead",
+            )
+        }
+        _ => {
+            reports->add(
+                src,
+                node.start,
+                "match-value",
+                "a `match` is a statement and gives no value; its arms hold statements, not implicit results",
+                "declare a typed `let` before the `match` and assign it once in each arm, or put `return` on its own line inside each arm",
+            )
+        }
+    }
+}
+
+struct EngineCoverageAdded {
+    new: List<checked::Values>,
+    shared: List<EngineCoveragePiece>,
+}
+
+struct EngineCoverage {
+    pieces: List<EngineCoveragePiece> = List<EngineCoveragePiece>.new(),
+}
+
+struct EngineCoveragePiece {
+    values: checked::Values,
+    line: u32,
+}
+
+// struct { from: u32, to: u32, note: ?u32 }
+struct EngineSpanLinesResultKey {
+    from: u32,
+    to: u32,
+    note: ?u32 = null,
 }

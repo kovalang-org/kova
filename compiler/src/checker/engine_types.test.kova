@@ -25,7 +25,6 @@ test "a body remembers the full spelling of a compound alias" (io: std::Io) {
     )
     testing::expect(c.input.types.array_item(array) == checked::TYPE_U32)
     let src: SourceRef = c.input.source_ref
-    let before: EngineSnapshot = c->snapshot()
     let t: checked::Type = try c->resolve_local_type(
         ast::Name.span(9, 15),
         EngineResolveOptions{ .. },
@@ -40,8 +39,6 @@ test "a body remembers the full spelling of a compound alias" (io: std::Io) {
         && spelling.references[0].index == 0
         && spelling.repeatable,
     )
-    try c->rollback(before)
-    testing::expect(try c->engine_alias_spelling(src, 9) == null)
     let plain: checked::Type = try c->resolve_local_type(
         ast::Name.span(10, 15),
         EngineResolveOptions{ .. },
@@ -226,37 +223,6 @@ test "a function name overrides only the parts with written aliases" {
     )
 }
 
-test "pointer declarations and instances publish and rewind with the type job" {
-    var c: Engine = trial_engine()
-    let src = SourceRef.Std{ index: 0 }
-    let item: checked::Type = c.input.types->append(TypeRow{ name: "module::Word", src: src, .. })
-    let outer: EngineSnapshot = c->snapshot()
-    let g: u32 = c.input.types.len()
-    c.ctx.spot = 13
-    let p: checked::Type = try c->engine_c_pointer(item)
-    let seen: ?Seen = c.input.types.row(g + 2).seen
-    testing::expect(seen != null && seen.src == c.input.source_ref && seen.at == 13)
-    testing::expect(c.input.types.spot == null)
-    testing::expect(p == checked::Type.of_named(g + 2))
-    testing::expect(c.input.types.row(g + 2).name == "Ptr<module::Word>")
-    testing::expect(try c->engine_types_pointee(p) == item)
-    testing::expect(try c->engine_c_pointer(item) == p)
-    let param: checked::Type = checked::Type.of_named(g + 1)
-    testing::expect(try c->engine_c_pointer(param) == checked::Type.of_named(g))
-    testing::expect(try c->engine_c_pointer(checked::ERR) == checked::ERR)
-    let inner: EngineSnapshot = c->snapshot()
-    let any: checked::Type = try c->engine_c_pointer(checked::VOID)
-    c->commit_trial(inner)
-    testing::expect(any == checked::Type.of_named(g + 3))
-    testing::expect(c.input.types.row(g + 3).name == "AnyPtr")
-    testing::expect(c.input.types.interned().len() == 3)
-    try c->rollback(outer)
-    testing::expect(c.input.types.len() == g && c.input.types.interned().len() == 0)
-    let replacement: checked::Type = try c->engine_c_pointer(checked::VOID)
-    testing::expect(replacement == checked::Type.of_named(g + 2))
-    testing::expect(try c->engine_types_pointee(replacement) == checked::VOID)
-}
-
 test "growth counts nested instance arguments but not declaration parameters" {
     var c: Engine = trial_engine()
     let src = SourceRef.Std{ index: 0 }
@@ -307,7 +273,7 @@ test "function types intern normalized modes and rewind declarations with their 
     var c: Engine = trial_engine()
     let src = SourceRef.Std{ index: 0 }
     c.input.types->append(TypeRow{ name: "Start", src: src, .. })
-    let before: EngineSnapshot = c->snapshot()
+    let before: JobMark = c.input.types->begin()
     let g: u32 = c.input.types.len()
     let bare = FuncShape{ modes: List<ParamMode>.new(), ret: false }
     let empty: checked::Type = try c->engine_types_function(bare.clone(), [])
@@ -321,7 +287,7 @@ test "function types intern normalized modes and rewind declarations with their 
     testing::expect(try c->engine_types_function(own b, args) == f)
     testing::expect(c.input.types.row(g + 4).name == "fn(u32) bool")
     testing::expect(c.input.types.interned().len() == 3)
-    try c->rollback(before)
+    c.input.types->abort(before)
     testing::expect(c.input.types.len() == g && c.input.types.interned().len() == 0)
 }
 
@@ -365,14 +331,14 @@ test "instance fields substitute in order and optional overflow rolls back with 
         },
     )
     c.input.types.ready = true
-    let first: EngineSnapshot = c->snapshot()
+    let first: JobMark = c.input.types->begin()
     let made: checked::Type = try c->engine_types_instance(g, [checked::BOOL])
     testing::expect(made == checked::Type.of_named(g + 1))
     let row: TypeRow = c.input.types.row(g + 1)
     testing::expect(row.settled && !row.pending && row.list(1)[0].type == checked::BOOL.optional())
     testing::expect(row.list(1)[0].start == 17 && c.input.types.blame == null)
-    try c->rollback(first)
-    let second: EngineSnapshot = c->snapshot()
+    c.input.types->abort(first)
+    let second: JobMark = c.input.types->begin()
     var nested: checked::Type = checked::BOOL
     for _ in 0..<checked::MAX_DEPTH {
         nested = nested.optional()
@@ -385,8 +351,8 @@ test "instance fields substitute in order and optional overflow rolls back with 
     testing::expect(c.input.types.engine_endless().len() == 1)
     testing::expect(c.input.types.filling.len() == 0 && c.input.types.refill.len() == 0)
     testing::expect(!c.input.types.unsure && c.input.types.blame == null)
-    try c->rollback(second)
-    testing::expect(c.input.types.engine_endless().len() == 0 && c.diags.items.len() == 0)
+    c.input.types->abort(second)
+    testing::expect(c.input.types.engine_endless().len() == 0)
     testing::expect(c.input.types.len() == g + 1 && c.input.types.interned().len() == 0)
 }
 
@@ -427,24 +393,6 @@ test "optional overflow without blame follows the current location and deduplica
     try c->engine_too_deep(u32(checked::MAX_DEPTH), 1)
     testing::expect(c.diags.items.len() == 2 && c.diags.items[1].col == 2)
     testing::expect(c.input.types.endless.len() == 0)
-}
-
-test "an unbound parameter must occur in the type and still be free" {
-    var c: Engine = trial_engine()
-    let a: checked::Type = c.input.types->append(
-        TypeRow{ name: "A", src: c.input.source_ref, param: true, .. },
-    )
-    let b: checked::Type = c.input.types->append(
-        TypeRow{ name: "B", src: c.input.source_ref, param: true, .. },
-    )
-    let params: checked::Run<checked::Type> = c.out->add_types([a, b])
-    let bound: checked::Run<?checked::Type> = c->engine_empty_bounds(2)
-    testing::expect(try c->engine_first_unbound(params, bound, b.optional()) == b)
-    let before: EngineSnapshot = c->snapshot()
-    c.rows.bounds->put(bound.start + 1, checked::BOOL)
-    testing::expect(try c->engine_first_unbound(params, bound, b.optional()) == null)
-    try c->rollback(before)
-    testing::expect(try c->engine_first_unbound(params, bound, b.optional()) == b)
 }
 
 test "pointer argument fixes keep optionality on the field and name the pointed-to type" {
@@ -559,9 +507,9 @@ test "a builtin implementation reaches inherited interfaces only when its condit
         },
     )
     c.builtin_indexes = own indexes
-    let before: EngineSnapshot = c->snapshot()
+    let before: JobMark = c.input.types->begin()
     testing::expect(try c->engine_satisfies(checked::TYPE_U8.optional(), parent))
-    try c->rollback(before)
+    c.input.types->abort(before)
     testing::expect(!try c->engine_satisfies(checked::BOOL.optional(), parent))
     testing::expect(try c->engine_satisfies(checked::TYPE_U8, parent))
 }
@@ -569,14 +517,14 @@ test "a builtin implementation reaches inherited interfaces only when its condit
 test "array lengths share one declaration across item types and rewind with the trial" {
     var c: Engine = trial_engine()
     c.input.types->append(TypeRow{ name: "Start", src: SourceRef.Std{ index: 0 }, .. })
-    let before: EngineSnapshot = c->snapshot()
+    let before: JobMark = c.input.types->begin()
     let a: checked::Type = try c->engine_types_array(5, checked::TYPE_U8)
     let b: checked::Type = try c->engine_types_array(5, checked::BOOL)
     testing::expect(a != b && try c->engine_types_array(5, checked::TYPE_U8) == a)
     testing::expect(c.input.types.len() == 5)
     let array: ?EngineTypesArrayOf = try c->engine_array_of(b)
     testing::expect(array != null && array.len == 5 && array.item == checked::BOOL)
-    try c->rollback(before)
+    c.input.types->abort(before)
     testing::expect(
         c.input.types.len() == 1 && (try c.input.types.find(Made.Array{ len: 5 })) == null,
     )

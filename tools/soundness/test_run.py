@@ -198,6 +198,7 @@ class Matrix(unittest.TestCase):
             # A code outside the ownership verdicts beside the expected one.
             ('i_removed_form', 'reject:move-item+arm-pass', 'reject[move-item]'),
             ('j_named', 'reject:unmet-constraint', 'reject[unmet-constraint]'),
+            ('k_undecided', 'reject:cannot-check', 'reject[view-store]'), ('l_undecided', 'reject:cannot-check', 'accept'),
             ('f_panic', 'panic', 'panic'), ('g_expect', 'expect', 'panic'), ('h_blocked', 'blocked', 'accept'),
         ):
             self.row(name, mode, expect)
@@ -206,6 +207,7 @@ class Matrix(unittest.TestCase):
             'a_hole': ('fail', 'HOLE'), 'b_strict': ('fail', 'STRICT'), 'c_slip': ('fail', 'SLIP'),
             'd_wrong_code': ('fail', 'SLIP'), 'e_alternative': ('expected-reject', 'ok'),
             'i_removed_form': ('fail', 'SLIP'), 'j_named': ('expected-reject', 'ok'),
+            'k_undecided': ('expected-reject', 'ok'), 'l_undecided': ('fail', 'STRICT'),
             'f_panic': ('pass', 'ok'), 'g_expect': ('fail', 'RUNFAIL'), 'h_blocked': ('fail', 'RUNFAIL'),
         }, self.results(self.rows))
 

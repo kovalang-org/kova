@@ -16,6 +16,20 @@
 #define st_mtim st_mtimespec
 #endif
 
+// A macro that gives a struct's member another name.
+struct both { int a; int b; };
+struct holder { char tag; struct both kept; };
+#define h_both kept
+
+// Fields of members with no name, each with a macro for another name.
+struct apart {
+    struct { int32_t low[2]; int32_t high[2]; };
+    union { int64_t whole; int32_t half[2]; };
+};
+#define m_high high
+#define mm_high m_high
+#define m_half half
+
 // A union, each field at its first byte.
 union number {
     int64_t i;
@@ -141,3 +155,7 @@ static inline uint32_t stamp_b(struct stamp s) { return s.b; }
 struct pair { uint8_t a; uint8_t b; };
 struct quad { uint8_t w; uint8_t x; uint8_t y; uint8_t z; };
 union over { struct pair ps[2]; struct quad q; };
+
+// A union of numbers off its alignment.
+typedef union { uint32_t word; uint8_t bytes[4]; } payload;
+struct __attribute__((packed)) wrapped { uint8_t tag; payload data; };

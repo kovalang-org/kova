@@ -1,0 +1,660 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// A rejected subject is still a zero-or-more pass loop. Reserve the
+// written item without claiming either the suggested run or its type.
+fn (s: mut Forward)->non_run(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    start: u32,
+    x: ast::Each,
+    t: checked::Type,
+) {
+    let node: ast::Expr = a.expr(x.items)
+    let text: String = source_of(src, a, x.items.strip_parens(a))
+    let name: String = x.item.text(src)
+    if t == checked::STRING {
+        if x.go_range != null || b.modules.engine_modules_find("std::utf8") == null {
+            s->stop(314)
+            return
+        }
+        let module: FixModule = b.scope.fix_module(b.modules, "std::utf8")
+        s.reports->add(
+            src,
+            node.start,
+            "not-iterable",
+            "a loop over `${text}`, a `String`, doesn't say whether it is over its bytes or its code points",
+            module.string_loop_fix(text),
+        )
+    } else {
+        let bound: String = parser::range_bound_text(src.text, x.items, a)
+        let message: String = not_iterable_message(text, b.types.type_name(t))
+        if x.go_range == null {
+            s.reports->add(
+                src,
+                node.start,
+                "not-iterable",
+                own message,
+                "count with a range, as in `for ${name} in 0..<${bound} {`",
+            )
+        } else {
+            let replacement = "for ${name} in 0..<${bound}"
+            let fix = "count with a range: write `${replacement}`"
+            let edit = diag::Piece{ start: start, end: node.end, text: own replacement, .. }
+            s.reports->add_edit(
+                src,
+                node.start,
+                "range-loop",
+                engine_go_range_message(x, message),
+                own fix,
+                List<diag::Piece>.from([own edit]),
+            )
+        }
+    }
+    if name != "_" && !s->poison_name(b, src, x.item, false) {
+        s->stop(1321)
+        return
+    }
+    s->missing(1321)
+}
+
+// A swapped header does not swap the types. Both names denote ERR in
+// the pass, even when the edit suggests interchanging them.
+fn (s: mut Forward)->wrong_order(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    start: u32,
+    x: ast::Each,
+    first: ast::Name,
+    counted: bool,
+) {
+    let name: String = x.item.text(src)
+    let pos: String = first.text(src)
+    let text: String = source_of(src, a, x.items.strip_parens(a))
+    let prefix: String
+    if x.mut_ == null {
+        prefix = ""
+    } else {
+        prefix = "mut "
+    }
+    let message: String = loop_order_message(name)
+    let end: u32 = a.expr(x.items).end
+    if pos == "_" {
+        let edit: EngineEdit = count_alone_edit(start, end, name, text, counted)
+        let advice = "write `${edit.text}`${edit.note}"
+        let piece = diag::Piece{ start: start, end: end, text: own edit.text, .. }
+        s.reports->add_edit(
+            src,
+            x.item.start,
+            "loop-order",
+            own message,
+            own advice,
+            List<diag::Piece>.from([own piece]),
+        )
+    } else if parser::is_position_name(pos) {
+        let fresh: String = s.fresh_name(b, src, "x") ?? "item"
+        s.reports->add(
+            src,
+            x.item.start,
+            "loop-order",
+            own message,
+            two_indices_fix(pos, fresh, text),
+        )
+    } else if x.mut_ == null || x.mut_ > first.start {
+        // The parser's `loop-mut` at a `mut` before the names puts them in order too.
+        s->control_edit(
+            src,
+            start,
+            end,
+            x.item.start,
+            "loop-order",
+            own message,
+            "for ${name}, ${pos} in ${prefix}${text}",
+        )
+    }
+    if (
+        (pos != "_" && !s->poison_name(b, src, first, false))
+        || !s->poison_name(b, src, x.item, false)
+    ) {
+        s->stop(1314)
+        return
+    }
+    s->missing(1314)
+}
+
+// The suggested walk is not the written one. Reserve the failed names as
+// ERR, and run the ordinary loop join including its zero-pass edge.
+fn (s: mut Forward)->named_non_run(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    loop: ast::For,
+    x: ast::Each,
+    t: checked::Type,
+    rejected_map: mut ?checked::Type,
+) bool {
+    if t.is_optional() && x.go_range == null && b.display_ready(t, 0) {
+        if s.child || t.depth() != 1 {
+            return false
+        }
+        if s->lost_proof(b, src, a, x.items, t) {
+            s.reason = 0
+            return s->failed_loop_names(b, src, x)
+        }
+        let text: String = source_of(src, a, x.items)
+        let ty: String = b.table_type_name(t, src, b.units)
+        let item: String = x.item.text(src)
+        let test_: String
+        if s.path_of(src, a, x.items) != 0 {
+            test_ = "test it first, as in `if ${text} == null { ${s.null_leave(b, text)} }`, then write `for ${item} in ${text}`"
+        } else {
+            test_ = "bind it and test it first, as in `let y: ${ty} = ${text}`, then `if y == null { ${s.null_leave(b, "y")} }`, then write `for ${item} in y`"
+        }
+        s.reports->add(
+            src,
+            a.expr(x.items).start,
+            "optional-value",
+            "`${text}` is ${diag::an(ty)}, which may be null, so its items can't be looped over",
+            "${test_}; or give a default: `${text} ?? …`",
+        )
+        return s->failed_loop_names(b, src, x)
+    }
+    if t.is_lanes() && x.go_range == null {
+        let text: String = source_of(src, a, x.items.strip_parens(a))
+        s.reports->add(
+            src,
+            a.expr(x.items).start,
+            "not-iterable",
+            not_iterable_message(text, b.table_type_name(t, src, b.units)),
+            lanes_loop_fix(t, text),
+        )
+        return s->failed_loop_names(b, src, x)
+    }
+    let id: ?u32 = t.named_index()
+    if id == null || !b.display_ready(t, 0) {
+        return false
+    }
+    let row: TypeRow = b.types.row(id)
+    if row.param {
+        return false
+    }
+    let decl: String = b.types.row(row.decl(id)).name
+    let node: ast::Expr = a.expr(x.items)
+    let text: String = source_of(src, a, x.items.strip_parens(a))
+    let item: String = x.item.text(src)
+    if !row.src.in_std() {
+        // A local declaration has no installed signatures. Only its own
+        // methods are candidates, in declaration order.
+        if id < b.types.frozen_len() || !row.is_decl(id) || x.go_range != null {
+            return false
+        }
+        let ty: String = b.table_type_name(t, src, b.units)
+        s.reports->add(
+            src,
+            node.start,
+            "not-iterable",
+            not_iterable_message(text, ty),
+            s.loop_advice(b, src, id, ty, item, text),
+        )
+    } else if decl == "Map" {
+        // A write to the map or its backing needs different advice.
+        // Exclude aliases; the edit visitor below also guards direct uses.
+        let slot: usize = s.slot(text)
+        if slot == 0 {
+            let form: ast::ExprKind = a.expr(x.items.strip_parens(a)).kind
+            match form {
+                ast::ExprKind.MethodCall => {
+                    if (
+                        form.name.text(src) != "new"
+                        || form.args.count != 0
+                        || !text.starts_with("Map<")
+                    ) {
+                        return false
+                    }
+                }
+                _ => return false
+            }
+        } else if s.locals[slot - 1].type != t || s.locals[slot - 1].state.loan != 0 {
+            return false
+        }
+        rejected_map.* = t
+    } else {
+        let edit: EngineEdit
+        if decl == "Set" {
+            edit = set_loop_edit(src, loop.start, node.start, node.end, x, item, text)
+        } else if decl == "std::Receiver" {
+            let capability: String
+            if s.slot("cpu") != 0 && s.slot("io") == 0 {
+                capability = "cpu"
+            } else {
+                capability = "io"
+            }
+            edit = receiver_loop_edit(loop.start, node.end, item, text, capability)
+        } else {
+            return false
+        }
+        s->collection_edit(b, src, node.start, x, t, text, own edit)
+    }
+    return s->failed_loop_names(b, src, x)
+}
+
+fn (s: mut Forward)->failed_loop_names(b: BodyInput, src: diag::Source, x: ast::Each) bool {
+    for name in [x.position, x.item] {
+        if name != null && name.text(src) != "_" && !s->poison_name(b, src, name, false) {
+            return false
+        }
+    }
+    s->missing(1321)
+    return true
+}
+
+fn (s: mut Forward)->collection_edit(
+    b: BodyInput,
+    src: diag::Source,
+    at: u32,
+    x: ast::Each,
+    t: checked::Type,
+    text: String,
+    edit: own EngineEdit,
+) {
+    let reason: String = not_iterable_message(text, b.table_type_name(t, src, b.units))
+    let message: String
+    let code: String
+    if x.go_range != null {
+        message = engine_go_range_message(x, reason)
+        code = "range-loop"
+    } else {
+        message = own reason
+        code = "not-iterable"
+    }
+    s->control_fix(b, src, at, own code, own message, own edit)
+}
+
+// A replacement of the entire call can remove the file's last module use.
+fn (s: mut Forward)->control_fix(
+    b: BodyInput,
+    src: diag::Source,
+    at: u32,
+    code: own String,
+    message: own String,
+    edit: own EngineEdit,
+) {
+    var e: EngineEdit = own edit
+    // Beside an operator, a text that writes one needs its own parentheses.
+    let left: String = trim_spaces_end(src.text[..<usize(e.start)])
+    let right: String = trim_spaces_start(src.text[usize(e.end)..])
+    if (after_operator(left) || before_operator(right)) && writes_operator(e.text, "", false, "") {
+        e.text = "(${e.text})"
+    }
+    var pieces = List<diag::Piece>.from([
+        diag::Piece{ start: e.start, end: e.end, text: e.text.clone(), .. },
+    ])
+    pieces->append(own e.also)
+    // The text already names the module as this file does.
+    let hint: String
+    if e.import_ != null {
+        let module: FixModule = b.scope.fix_module(b.modules, e.import_)
+        hint = module.engine_hint()
+        if module.import_line != null {
+            pieces->push(b.scope.import_piece(src, module.import_line))
+        }
+    } else {
+        hint = ""
+    }
+    let unused: String = b.scope.left_unused(src, mut pieces)
+    let fix = "${e.lead}`${e.text}`${e.note}${hint}${unused}"
+    s.reports->add_edit(src, at, own code, own message, own fix, own pieces)
+}
+
+// A loop over a value that holds no run, where no edit is known to fit.
+fn (s: mut Forward)->not_iterable(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    x: ast::Each,
+    t: checked::Type,
+) {
+    if !s.plainly_typed(b, t) || loop_form(a.expr(x.items).kind, src) {
+        s->stop(1301)
+        return
+    }
+    let text: String = source_of(src, a, x.items.strip_parens(a))
+    let item: String = x.item.text(src)
+    let fix: String
+    match b.std_name(t) ?? "" {
+        "Map" => {
+            if x.mut_ == null {
+                fix = map_loop_words(text)
+            } else {
+                fix = "${map_loop_words(text)}; a value is changed through its key, `${text}->at(e.key)`, after the loop, since a map can't change while a loop reads it"
+            }
+        }
+        "HandleMap" => {
+            fix = "loop over its entries, `for e in ${text}.entries() {`, each its handle and its value, `e.handle` and `e.value`, read in place"
+        }
+        "Set" => {
+            if x.mut_ == null {
+                fix = "loop over its items, read in place, as in `for x in ${text}.items() {`"
+            } else {
+                fix = "an item of a set can't change in place, as the set finds it by its hash: loop with `for ${item} in ${text}.items() {`, add each item, changed, to a new set, and after the loop replace the old one"
+            }
+        }
+        _ => {
+            fix = "loop over a list, a slice or an array that it holds, or over an iterator it has; to count, use a range, as in `0..<n`"
+        }
+    }
+    s->plain_loop(b, src, a.expr(x.items).start, x, text, t, own fix)
+    if !s->failed_loop_names(b, src, x) {
+        s->settled(b, src, a, x.items, 1301)
+    }
+}
+
+// `xs.reversed()` and `xs.chunks(n)` walk `xs`, whose type is the one at hand.
+fn loop_form(k: ast::ExprKind, src: diag::Source) bool {
+    match k {
+        ast::ExprKind.MethodCall => {
+            let name: String = k.name.text(src)
+            return parser::is_one_of(name, ["reversed", "chunks", "rev", "reverse", "toReversed"])
+        }
+        ast::ExprKind.Call => return k.callee.text(src) == "reversed"
+        _ => return false
+    }
+}
+
+fn (s: mut Forward)->plain_loop(
+    b: BodyInput,
+    src: diag::Source,
+    at: u32,
+    x: ast::Each,
+    text: String,
+    t: checked::Type,
+    fix: own String,
+) {
+    let reason: String = not_iterable_message(text, b.table_type_name(t, src, b.units))
+    if x.go_range == null {
+        s.reports->add(src, at, "not-iterable", own reason, own fix)
+    } else {
+        s.reports->add(src, at, "range-loop", engine_go_range_message(x, reason), own fix)
+    }
+}
+
+// `mut` before an array written in the header.
+fn (s: mut Forward)->fixed_items(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    x: ast::Each,
+    items: ast::ExprRef,
+) {
+    if s.reason != 0 || s.constant || x.go_range != null {
+        s->stop(1301)
+        return
+    }
+    let y: String = s.fresh_name(b, src, "y") ?? "items"
+    let text: String = source_of(src, a, items)
+    s.reports->add(
+        src,
+        a.expr(x.items).start,
+        "borrow-value",
+        "`mut` after a loop's `in` is followed by a place the function can change: a `var`, a `mut` parameter or a field of one; `${text}` is a value worked out here, so a change to it would be lost",
+        "hold it in a `var` first, `var ${y} = ${text}` with its type, then write `for ${x.item.text(src)} in mut ${y} {`",
+    )
+    s->settled(b, src, a, x.items, 1301)
+}
+
+// Whether the body changes only the map, never the entry it was given.
+fn entries_read(src: diag::Source, a: ast::Arena, loop: ast::For, uses: EngineEntryUses) bool {
+    var alone = EngineEntryUses{
+        src: src.clone(),
+        key: uses.key.clone(),
+        value: uses.value.clone(),
+        single: uses.single,
+        found: List<ast::ExprRef>.new(),
+        ..
+    }
+    ast::walk(loop.body, a, mut alone)
+    return !alone.changed
+}
+
+// Cold source edit only: the map diagnostic follows body diagnostics, and
+// every occurrence of a bound name needs a replacement in the same edit.
+fn (s: mut Forward)->map_loop_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    loop: ast::For,
+    x: ast::Each,
+    t: checked::Type,
+) {
+    let text: String = source_of(src, a, x.items.strip_parens(a))
+    let node: ast::Expr = a.expr(x.items)
+    let item: String = x.item.text(src)
+    let index_only: bool = x.go_range != null && x.position == null
+    var uses = EngineEntryUses{
+        src: src.clone(),
+        key: null,
+        value: null,
+        single: x.position == null && !index_only,
+        found: List<ast::ExprRef>.new(),
+        ..
+    }
+    if x.position != null && x.position.text(src) != "_" {
+        uses.key = x.position.text(src).clone()
+    }
+    if item != "_" {
+        if index_only {
+            uses.key = item.clone()
+        } else {
+            uses.value = item.clone()
+        }
+    }
+    let slot: usize = s.slot(text)
+    if slot != 0 && s.locals[slot - 1].writable {
+        uses.receiver = text.clone()
+    }
+    ast::walk(loop.body, a, mut uses)
+    if uses.changed {
+        let fix: String
+        if uses.receiver != null && entries_read(src, a, loop, uses) {
+            fix = "${map_loop_words(text)}; the map is borrowed until the loop ends, so keep what the changes need in a separate list and make the changes after the loop"
+        } else {
+            fix = changed_entry_fix(text)
+        }
+        s->plain_loop(b, src, node.start, x, text, t, own fix)
+        return
+    }
+    if !uses.single && (uses.value == "k" || uses.value == "key") {
+        if x.go_range != null {
+            s->plain_loop(b, src, node.start, x, text, t, map_loop_words(text))
+            return
+        }
+        s.reports->add(
+            src,
+            node.start,
+            "not-iterable",
+            not_iterable_message(text, b.table_type_name(t, src, b.units)),
+            ambiguous_key_fix(map_loop_words(text), item),
+        )
+        return
+    }
+    if uses.anon && !uses.single {
+        s.reports->add(
+            src,
+            node.start,
+            "not-iterable",
+            not_iterable_message(text, b.table_type_name(t, src, b.units)),
+            shadowed_entry_fix(text, uses.key, uses.value),
+        )
+        return
+    }
+    let edit: EngineEdit
+    if uses.single {
+        if item != "_" && !uses.reads_entry {
+            s.reports->add(
+                src,
+                node.start,
+                "not-iterable",
+                not_iterable_message(text, b.table_type_name(t, src, b.units)),
+                single_entry_fix(text, item),
+            )
+            return
+        }
+        edit = single_entry_edit(loop.start, node.end, item, text)
+    } else {
+        let e: String
+        if uses.found.len() == 0 {
+            e = "_"
+        } else if s.fresh_result(b, src, "e") {
+            e = "e"
+        } else {
+            s->plain_loop(b, src, node.start, x, text, t, map_loop_words(text))
+            return
+        }
+        edit = entries_loop_edit(a, loop.start, node.end, text, e, uses)
+    }
+    s->collection_edit(b, src, node.start, x, t, text, own edit)
+}
+
+// Go binds a lone name to the byte offset, not to the code point. A
+// code-point-only loop has a header edit; offsets need a second statement.
+fn (s: mut Forward)->go_string(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    start: u32,
+    x: ast::Each,
+) bool {
+    let node: ast::Expr = a.expr(x.items)
+    match node.kind {
+        ast::ExprKind.Name => {}
+        _ => return false
+    }
+    if b.modules.find("std::utf8") == null {
+        return false
+    }
+    let module: FixModule = b.scope.fix_module(b.modules, "std::utf8")
+    let text: String = source_of(src, a, x.items)
+    let message: String = engine_go_range_message(x, go_string_message(text))
+    let first: ast::Name = x.position ?? x.item
+    let pos: String = first.text(src)
+    let item: ?String
+    if x.position == null || x.item.text(src) == "_" {
+        item = null
+    } else {
+        item = x.item.text(src).clone()
+    }
+    if pos == "_" {
+        let name: String = own item ?? "_"
+        let fixed = "for ${name} in ${module.name}::code_points(${text})"
+        let fix = "write `${fixed}`${module.engine_hint()}"
+        var pieces = List<diag::Piece>.from([
+            diag::Piece{ start: start, end: node.end, text: own fixed, .. },
+        ])
+        if module.import_line != null {
+            pieces->push(b.scope.import_piece(src, module.import_line))
+        }
+        s.reports->add_edit(src, node.start, "range-loop", own message, own fix, own pieces)
+    } else {
+        for n in ["next", "u"] {
+            if pos == n || item == n || !s.fresh_result(b, src, n) {
+                return false
+            }
+        }
+        s.reports->add(
+            src,
+            node.start,
+            "range-loop",
+            own message,
+            module.offset_loop_fix(text, pos, item, "next", "u"),
+        )
+    }
+    return s->failed_loop_names(b, src, x)
+}
+
+fn (s: Forward).loop_advice(
+    b: BodyInput,
+    src: diag::Source,
+    id: u32,
+    ty: String,
+    item: String,
+    text: String,
+) String {
+    var walks = ""
+    var count: usize = 0
+    for sig in b.sigs {
+        let f: Callee = sig.callee
+        if f.owner == id && f.iterator_ && f.on_value && !sig.misdeclared {
+            if !offer_walk(mut walks, count, f, item, text) {
+                break
+            }
+            count += 1
+        }
+    }
+    if count > 0 {
+        return "loop over one of its iterators, named after `in`: ${walks}"
+    }
+    for field in b.types.row(id).fields {
+        let owner: ?u32 = field.type.named_index()
+        if owner == null {
+            continue
+        }
+        let decl: TypeRow = b.types.row(b.types.row(owner).decl(owner))
+        if !decl.src.in_std() {
+            continue
+        }
+        if decl.name == "List" {
+            return "loop over what it holds, as in `for ${item} in ${text}.${field.name} {`"
+        }
+        if decl.name == "Set" {
+            return "loop over what it holds, as in `for ${item} in ${text}.${field.name}.items() {`"
+        }
+        if decl.name == "Map" {
+            return "loop over what it holds, as in `for e in ${text}.${field.name}.entries() {`"
+        }
+    }
+    for sig in b.sigs {
+        let f: Callee = sig.callee
+        let ret: ?checked::Type = f.types.ret
+        if (
+            sig.attached_to() != id
+            || !f.on_value
+            || ret == null
+            || !ret.is_optional()
+            || ret.is_union()
+        ) {
+            continue
+        }
+        let params: []ParamType = f.types.params
+        if params.len() == 1 && params[0].writable {
+            let slot: usize = s.slot(text)
+            if slot != 0 && s.locals[slot - 1].writable {
+                return step_in_place(f.short, item, text)
+            }
+            // The reference annotates inferred locals in suggested fixes.
+            return step_copy(f.short, item, text, "at: ${ty}")
+        }
+        if params.len() == 2 && params[1].writable {
+            var start = "…"
+            var binding = "at"
+            for other in b.sigs {
+                let g: Callee = other.callee
+                if (
+                    other.attached_to() == id
+                    && g.on_value
+                    && g.types.params.len() == 1
+                    && g.types.ret == params[1].type
+                ) {
+                    start = "${text}.${g.short}()"
+                    binding = "at: ${b.table_type_name(params[1].type, src, b.units)}"
+                    break
+                }
+            }
+            return step_position(f.short, item, text, start, binding)
+        }
+    }
+    return step_plain(ty, item, text)
+}

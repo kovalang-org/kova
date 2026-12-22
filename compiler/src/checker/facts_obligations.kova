@@ -2,7 +2,6 @@
 //! checkpoint saves both paths: the instructions the compiler emitted and
 //! the resources the language says are still live. Only compare them after
 //! publication, so the check includes packing, sorting and point lookup.
-import std
 import kova_selfhost::checked
 
 pub struct OwnershipCensus {
@@ -15,11 +14,6 @@ pub struct OwnershipCensus {
 pub struct ObligationCounts {
     pub edges: usize,
     pub transitions: usize,
-}
-
-struct CleanupPath implements std::Equality {
-    plan: ?checked::TailId = null,
-    debt: ?usize = null,
 }
 
 struct Acquisition {
@@ -39,6 +33,8 @@ struct Transition {
 }
 
 struct OwnershipInventory {
+    handed: Set<u32> = Set<u32>.new(),
+    fresh: List<checked::OccId> = List<checked::OccId>.new(),
     nodes: List<Acquisition> = List<Acquisition>.new(),
     edges: List<Unwind> = List<Unwind>.new(),
     direct: List<Transition> = List<Transition>.new(),
@@ -445,7 +441,7 @@ fn (i: mut OwnershipInventory)->adapt(
 
 // Checking opened duties alone misses a fresh owner the producer forgot to
 // register. Follow transfers from parent to child in sealed boundary order.
-fn (b: mut EngineFactBuilder)->check_claims(
+fn (b: mut OwnershipInventory)->check_claims(
     storage: []checked::Storage,
     boundaries: []checked::Boundary,
 ) ?ObligationFailure {
@@ -513,21 +509,81 @@ fn (b: mut EngineFactBuilder)->check_claims(
     return null
 }
 
-fn (b: mut EngineFactBuilder)->verify_ownership(
+fn (b: mut OwnershipInventory)->verify_ownership(
     rows: checked::FactRows,
     packet: checked::Facts,
 ) ?ObligationFailure {
     let t: checked::Template = rows.template(packet.template)
     let boundaries: []checked::Boundary = rows.boundary_rows(t)
     for boundary in boundaries {
-        let failure: ?ObligationFailure = b.inventory->adapt(rows, packet, boundary)
+        let failure: ?ObligationFailure = b->adapt(rows, packet, boundary)
         if failure != null {
             return failure
         }
     }
-    let failure: ?ObligationFailure = b.inventory.verify(rows, packet)
+    let failure: ?ObligationFailure = b.verify(rows, packet)
     if failure != null {
         return failure
     }
     return b->check_claims(rows.storage_rows(t), boundaries)
+}
+
+fn (b: mut OwnershipInventory)->certify(
+    out: checked::Bodies,
+    body: checked::BodyId,
+    input: mut BodyInput,
+) {
+    let id: ?checked::FactsId = out.body(body).facts
+    if id == null {
+        panic("missing sealed facts")
+    }
+    let rows: checked::FactRows = out.fact_rows()
+    let failure: ?ObligationFailure = b->verify_ownership(rows, rows.facts(id))
+    if failure != null {
+        panic("invalid ownership obligations in ${input.name} at ${failure.point.site.index}:${failure.point.role.rank()}:${failure.point.ordinal}: ${failure.reason}")
+    }
+    if input.facts_census != null {
+        input.facts_census.verified->put(
+            body.index,
+            ObligationCounts{ edges: b.edges.len(), transitions: b.direct.len() },
+        )
+    }
+}
+
+// zig: checked.zig:value_types.laneView
+fn engine_lane_view(t: checked::Type) bool {
+    return t.is_number() || t == checked::BOOL || t.is_lanes()
+}
+
+// zig: checked.zig:facts.TaskRecord.argumentPoint
+fn engine_argument_point(
+    site: checked::OccId,
+    role: checked::PointRole,
+    ordinal: u32,
+) checked::Point {
+    return checked::Point{ site: site, role: role, ordinal: ordinal + 1 }
+}
+
+// zig: facts_obligations.zig:hasTarget
+fn engine_has_target(targets: []checked::Target, target: checked::Target) bool {
+    for candidate in targets {
+        if candidate == target {
+            return true
+        }
+    }
+    return false
+}
+
+enum EngineDutyResource {
+    Value,
+    Run,
+    Allocation,
+    Group,
+}
+
+struct Duty {
+    target: checked::Target,
+    resource: EngineDutyResource,
+    conditional: bool = false,
+    survives_operand_commit: bool = false,
 }

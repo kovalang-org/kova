@@ -1,0 +1,316 @@
+import kova_selfhost::diag
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+fn (s: Forward).null_leave(b: BodyInput, x: String) String {
+    if b.scope.is_test_file {
+        return "panic(\"${x} is null\")"
+    }
+    if b.result != null && !s.iterator_ {
+        return "return …"
+    }
+    return "return"
+}
+
+fn (s: mut Forward)->bad_spec(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    spec: ast::Spec,
+    at: u32,
+) bool {
+    if at == 0 || s.reason != 0 || t == checked::ERR {
+        return false
+    }
+    let id: ?u32 = t.named_index()
+    var issue: ?FormatProblem = format_problem(
+        src,
+        a,
+        e,
+        t,
+        spec,
+        at,
+        b.table_type_name(t, src, b.units),
+        id != null && b.types.row(id).pointer,
+    )
+    if issue == null {
+        return false
+    }
+    if issue.guard {
+        let x: String = source_of(src, a, e.strip_parens(a))
+        let slot: usize = s.slot(x)
+        let guard: String
+        if slot != 0 && s.locals[slot - 1].type == t && !s.matched_local(s.path) {
+            guard = "test it first, as in `if ${x} == null { ${s.null_leave(b, x)} }`, then use `${x}`"
+        } else {
+            let ty: String = b.table_type_name(t, src, b.units)
+            guard = "bind it and test it first, as in `let y: ${ty} = ${x}`, then `if y == null { ${s.null_leave(b, "y")} }`, then use `y`"
+        }
+        issue.fix = format_guard(t, guard)
+    }
+    (own issue).report_format(mut s.reports, src)
+    s->missing(1310)
+    return true
+}
+
+// Equality of two failed bindings cannot select an operator or refine a
+// place. Both names count as reads; neither becomes a String operand.
+fn (s: mut Forward)->failed_text_pair(
+    src: diag::Source,
+    a: ast::Arena,
+    l: ast::ExprRef,
+    r: ast::ExprRef,
+) bool {
+    if s.literals.len() != 0 || s.refusal != 0 {
+        return false
+    }
+    for side in [l, r] {
+        let k: ast::ExprKind = a.expr(side).kind
+        match k {
+            ast::ExprKind.Name => {
+                let slot: usize = s.slot(src.spelling(k.text))
+                if (
+                    slot <= s.parameters
+                    || s.locals[slot - 1].type != checked::ERR
+                    || s.locals[slot - 1].writable
+                ) {
+                    return false
+                }
+                s.locals[slot - 1].read = true
+            }
+            _ => return false
+        }
+    }
+    s.reason = 0
+    return true
+}
+
+// Recursive-format is diagnosed before the formatter is invoked. Only
+// the receiver itself qualifies; formatting one of its fields is allowed.
+fn (s: Forward).formats_receiver(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    var x: ast::ExprRef = e.strip_parens(a)
+    for {
+        let k: ast::ExprKind = a.expr(x).kind
+        match k {
+            ast::ExprKind.MethodCall => {
+                if k.arrow || k.args.count != 0 || k.name.text(src) != "clone" {
+                    return false
+                }
+                x = k.object.strip_parens(a)
+            }
+            ast::ExprKind.Name => return s.slot(src.spelling(k.text)) == 1
+            _ => return false
+        }
+    }
+}
+
+fn (s: Forward).local_name(i: usize) String {
+    let row: checked::Local = s.out.local_row(checked::LocalId.of(s.local_base + u32(i)))
+    return String.over(s.out.text(row.name)).clone()
+}
+
+fn (s: mut Forward)->self_format(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    at: u32,
+    interp: bool,
+) bool {
+    if s.parameters != 2 || s.reason != 0 {
+        return false
+    }
+    let t: checked::Type = s.locals[0].type
+    let id: ?u32 = t.named_index()
+    if !s.formats_receiver(src, a, e) || id == null || !b.display_ready(t, 0) {
+        return false
+    }
+    let receiver: String = s.local_name(0)
+    let text: String = source_of(src, a, e.strip_parens(a))
+    let what: String
+    if text == receiver {
+        what = "`${receiver}`"
+    } else {
+        what = "`${text}`, a copy of `${receiver}`"
+    }
+    let out: String = s.local_name(1)
+    let ty: String = b.table_type_name(t, src, b.units)
+    recursive_format_report(
+        mut s.reports,
+        src,
+        at,
+        b.types.row(id),
+        ty,
+        receiver,
+        out,
+        interp,
+        what,
+        b.name,
+    )
+    s->missing(1323)
+    return true
+}
+
+fn (s: mut Forward)->self_format_call(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    k: ast::ExprKind,
+) bool {
+    match k {
+        ast::ExprKind.MethodCall => {
+            if (
+                k.args.count != 1
+                || k.arrow
+                || k.type_args != null
+                || s.depth != 1
+                || s.discard_depth != 1
+            ) {
+                return false
+            }
+            let arg: ast::ExprKind = a.expr(a.operands.get(k.args)[0]).kind
+            match arg {
+                ast::ExprKind.BorrowMut => {
+                    if (
+                        s.slot(source_of(src, a, arg.value)) != 2
+                        || !s->self_format(b, src, a, k.object, k.name.start, false)
+                    ) {
+                        return false
+                    }
+                    s->expr(mut b, src, a, k.object, checked::ERR)
+                    s->expr(mut b, src, a, arg.value, checked::ERR)
+                    return s.reason == 0
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+// An operand with no usable value fails before format options are read.
+// Keep the failed string binding as ERR; later holes still run.
+fn (s: mut Forward)->failed_hole(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    if s.reason == 0 && t.is_union() {
+        s->result_hole(b, src, a, e, t)
+        return true
+    }
+    let node: ast::Expr = a.expr(e)
+    if s.depth != 1 {
+        // Inside a larger value nothing goes on after the literal.
+        if s.reason == 39 || (s.reason == 12 && forward_null_literal(node.kind)) {
+            s->untyped_literal(b, src, a, e, null, null)
+        }
+        return false
+    }
+    if s.refusal != 0 || (s.pending != 0 && s.pending != 1310) {
+        return false
+    }
+    let x: String = source_of(src, a, e)
+    if s.reason == 39 && forward_scalar_fits(node.kind, checked::TYPE_U32) {
+        s.reason = 0
+        s.reports->add(
+            src,
+            node.start,
+            "untyped-literal",
+            "a number literal needs a type here",
+            "write the type, as in `let x: u32 = ${x}`, or inline, as in `u32(${x})`",
+        )
+        s->missing(1310)
+        return true
+    }
+    if s.reason == 39 || (s.reason == 12 && forward_null_literal(node.kind)) {
+        if !s->untyped_literal(b, src, a, e, null, null) {
+            return false
+        }
+        s.reason = 0
+        s->missing(1310)
+        return true
+    }
+    return false
+}
+
+// A whole result in a text. A test that binds it on the line before gets the
+// `try` to write there.
+fn (s: mut Forward)->result_hole(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) {
+    if !s->bound_hole(b, src, a, e, t) {
+        s->result_value(b, src, a, e, t)
+        // The rest of the text is still read.
+        if s.reason == 1128 {
+            s.reason = 0
+        }
+    }
+    s->missing(1310)
+}
+
+fn (s: mut Forward)->bound_hole(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    let node: ast::Expr = a.expr(e)
+    let x: String = source_of(src, a, e)
+    let slot: usize = s.slot(x)
+    if (
+        s.depth != 1
+        || s.refusal != 0
+        || (s.pending != 0 && s.pending != 1310)
+        || !b.fact_key.test_
+        || slot <= s.parameters
+        || s.locals[slot - 1].type != t
+        || s.locals[slot - 1].changed
+        || s.drops.scopes.len() != 1
+        || !b.display_ready(t, 0)
+        || s.matched_local(s.path)
+    ) {
+        return false
+    }
+    let payload: checked::Type = t.union_value()
+    let name: String = b.table_type_name(t, src, b.units)
+    if payload == checked::VOID {
+        s.reports->add(
+            src,
+            node.start,
+            "result-value",
+            "`${x}` is ${diag::an(name)}, which holds no value: only an error, or nothing",
+            "use it only to test its error, as in `if ${x}.error != null { … }`",
+        )
+    } else {
+        // Only offer `try` at a direct, adjacent call binding whose
+        // spelling doesn't need an import or a new type declaration.
+        let at: u32 = s.drops.scopes[0].statement
+        if at <= s.root_stmts.start || !payload.base().is_number() {
+            return false
+        }
+        let prev: ast::Stmt = a.stmts(s.root_stmts)[usize(at - s.root_stmts.start - 1)]
+        let binding: ?String = b.result_binding(src, a, prev, x, payload)
+        if binding == null {
+            return false
+        }
+        let ty: String = b.types.type_name(payload)
+        s.reports->add(
+            src,
+            node.start,
+            "result-value",
+            "`${x}` is ${diag::an(name)}, which may hold an error, so it can't be used as ${diag::an(ty)} here",
+            "pass its error up where it is bound: ${binding}, after which `${x}` is the `${ty}`",
+        )
+    }
+    return true
+}

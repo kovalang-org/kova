@@ -289,7 +289,7 @@ def _rules(k: Kind, h: Holder, v: View, t: Touch, s: Shape):
         # the `let` ended the narrowing: the place is a `?K` again, which every touch but an
         # assignment uses as a `K`; an assignment is a change, met by the name while it is in use
         if t.name != "assign":
-            return ("reject[narrowing-ended|optional-value|borrowed|type-mismatch]",
+            return ("reject[narrowing-ended|maybe-null|optional-value|borrowed|type-mismatch]",
                     "the writable `let` ended the narrowing: the place may be null")
         if s.live:
             return "reject[borrowed]", "a change to the place while a writable name of it is in use (memory.md, Names for places)"

@@ -1,0 +1,384 @@
+//! A copied value no longer borrows its source. Only a diagnostic needs
+//! the original place, and only if a later return borrows the copy.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// The function's header with the owner it could return in place of `result`.
+fn (s: Forward).escape_header(b: BodyInput, src: diag::Source, result: checked::Type) ?String {
+    return s.return_header(b, src, result, true)
+}
+
+fn (s: Forward).return_header(
+    b: BodyInput,
+    src: diag::Source,
+    result: checked::Type,
+    owner: bool,
+) ?String {
+    if !b.display_ready(result, 0) || b.name.contains(":") {
+        return null
+    }
+    let row: ?SignatureRow = b.written_signature(b.fact_key.ordinal)
+    if row == null || row.misdeclared || row.callee.type_params.len() != 0 {
+        return null
+    }
+    var ty: String = b.table_type_name(result, src, b.units)
+    let payload: checked::Type
+    if result.is_union() {
+        payload = result.union_value()
+    } else {
+        payload = result
+    }
+    let item: ?checked::Type = b.types.slice_item(payload.base())
+    if item != null {
+        if !item.is_number() && item != checked::BOOL && item != checked::STRING {
+            return null
+        }
+        let name: String = b.types.type_name(item)
+        if owner {
+            ty = ty.replace_all("[]${name}", "List<${name}>")
+        }
+    }
+    let word: String = engine_fn_word(s.iterator_)
+    if !row.callee.on_value {
+        if row.owner_text != null || b.name.contains(".") {
+            return null
+        }
+        return "${word} ${b.name}(…) ${ty}"
+    }
+    if row.owner_text == null || s.parameters == 0 || s.locals[0].index != 0 {
+        return null
+    }
+    let args: String
+    if b.params.len() > 1 {
+        args = "…"
+    } else {
+        args = ""
+    }
+    let mode: String
+    let dot: String
+    if s.locals[0].writable {
+        mode = "mut "
+        dot = "->"
+    } else if s.locals[0].owned {
+        mode = "own "
+        dot = "."
+    } else {
+        mode = ""
+        dot = "."
+    }
+    return "${word} (${s.parameter_name(1)}: ${mode}${row.owner_text})${dot}${row.callee.short}(${args}) ${ty}"
+}
+
+fn (s: mut Forward)->escaping_local(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    slot: usize,
+    parameter: u32,
+) bool {
+    let result: ?checked::Type = b.result
+    if result == null || usize(parameter) >= s.parameters || !s.result_evidence() || s.reason != 0 {
+        return false
+    }
+    let local: ForwardLocal = s.locals[slot - 1]
+    if !local.state.live || !b.display_ready(local.type, 0) || local.type.is_union() {
+        return false
+    }
+    let payload: checked::Type
+    if result.is_union() {
+        payload = result.union_value()
+    } else {
+        payload = result
+    }
+    let inner: ast::ExprRef = e.strip_parens(a)
+    let x: String = source_of(src, a, inner)
+    let copied: bool = (
+        local.initial_view && !b.types.primitive(local.type) && s->plain(b, local.type)
+    )
+    let name: String = s.parameter_name(slot)
+    let direct: bool = x == name
+    if direct {
+        if !copied || payload != local.type.base() || s.iterator_ {
+            return false
+        }
+    } else {
+        match a.expr(inner).kind {
+            ast::ExprKind.Slice, ast::ExprKind.MethodCall => {
+                if !s.view || (b.forward_is_slice(payload) && s.actual != payload) {
+                    return false
+                }
+            }
+            ast::ExprKind.Field => {
+                if (
+                    local.type != checked::STRING
+                    || payload.base() != checked::STRING
+                    || s.actual != checked::STRING
+                ) {
+                    return false
+                }
+            }
+            _ => return false
+        }
+        if (
+            !b.forward_is_slice(payload)
+            && payload.base() != checked::STRING
+            && payload.base() != local.type.base()
+        ) {
+            return false
+        }
+    }
+    let header: ?String = s.escape_header(b, src, result)
+    if header == null {
+        return false
+    }
+    let p: String = s.parameter_name(usize(parameter) + 1)
+    let word: String
+    let ends: String
+    let body: String
+    if s.iterator_ {
+        word = "yield"
+        body = "the iterator"
+        ends = "ends"
+    } else {
+        word = "return"
+        body = "the function"
+        ends = "returns"
+    }
+    let owner: String
+    if direct {
+        owner = x.clone()
+    } else {
+        owner = "${x}.clone()"
+    }
+    var fix = "${word} an owner, `${owner}`, from `${header}`, without `in ${p}`"
+    let why: String
+    if local.lock_data {
+        why = "lies in `${name}`, which is the data the mutex keeps, borrowed by this `lock`'s block alone"
+    } else if local.state.sources != 0 && local.state.maybe && local.state.once > 1 {
+        // Only quote a reaching assignment that demonstrably made an owner.
+        let first: ast::Stmt = a.all_statements()[usize(local.state.once - 2)]
+        match first {
+            ast::Stmt.Assign => {
+                match a.expr(first.value.value).kind {
+                    ast::ExprKind.StructLit => {}
+                    _ => return false
+                }
+                let line: u32 = src.line_col(a.expr(first.value.target).start).line
+                why = "lies in `${name}`, which is given an owner on line ${line}: on that path ${body} drops it as it ${ends}"
+            }
+            _ => return false
+        }
+    } else if (
+        !local.owned
+        || local.writable
+        || local.changed
+        || local.state.loan != 0
+        || local.state.maybe
+    ) {
+        return false
+    } else if copied {
+        if !direct && !x.starts_with("${name}.") && !x.starts_with("${name}[") {
+            return false
+        }
+        let decl: ?ast::Local = s.flow_declaration(a, slot)
+        if decl == null || decl.value == null || decl.pull || decl.type_name != null {
+            return false
+        }
+        let value: ast::ExprRef = decl.value.strip_parens(a)
+        let k: ast::ExprKind = a.expr(value).kind
+        var place = ""
+        match k {
+            ast::ExprKind.Try => {}
+            ast::ExprKind.MethodCall => {
+                if !local.type.is_optional() {
+                    place = source_of(src, a, value).clone()
+                } else if k.name.text(src) == "get" && k.args.len() == 1 && !k.arrow {
+                    let collection: checked::Type = s.declared_type(b, src, a, k.object)
+                    if !b.types.default_list(collection) && !b.forward_is_slice(collection) {
+                        return false
+                    }
+                    let at: ast::ExprRef = a.operands.get(k.args)[0]
+                    if local.type.depth() == 1 {
+                        place = "${source_of(src, a, k.object)}[${source_of(src, a, at)}]"
+                    }
+                } else {
+                    return false
+                }
+            }
+            _ => return false
+        }
+        if place.len() != 0 {
+            let suffix: String
+            if place.ends_with("]") {
+                suffix = ", once a test shows `${place}` is there"
+            } else {
+                suffix = ""
+            }
+            fix = "read it where it lies, in place of `${name}`: `${word} ${place}${x[name.len()..]}`${suffix}; or ${fix}"
+        }
+        let lies: String
+        if direct {
+            lies = "holds a copy"
+        } else {
+            lies = "lies in `${name}`, which holds a copy"
+        }
+        why = "${lies}: a `let` given a view of plain data copies it, and ${body} drops the copy as it ${ends}"
+    } else {
+        // A projection can name the field itself, not just its root.
+        let backing: String
+        let k: ast::ExprKind = a.expr(inner).kind
+        match k {
+            ast::ExprKind.Slice => {
+                if local.type == checked::STRING || s.root(s.path_of(src, a, k.object)) != slot {
+                    return false
+                }
+                backing = source_of(src, a, k.object)
+            }
+            ast::ExprKind.MethodCall => {
+                if source_of(src, a, k.object) != name {
+                    return false
+                }
+                backing = name
+            }
+            ast::ExprKind.Field => {
+                if s.slot(source_of(src, a, k.object)) <= s.parameters {
+                    return false
+                }
+                backing = name
+            }
+            _ => return false
+        }
+        why = "lies in `${backing}`, which ${body} owns and drops as it ${ends}"
+    }
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "view-lies",
+        "`${b.name}` ${word}s a view into `${p}`, and `${x}` ${why}",
+        own fix,
+    )
+    return true
+}
+
+// A borrowed run literal lives until the end of its statement, even
+// when the elements themselves live longer. An iterator may also lend
+// from a named argument, in which case the repair copies its item.
+fn (s: mut Forward)->temporary_escape(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    slot: usize,
+    parameter: u32,
+) bool {
+    if !s.simple_view_header(b) || b.result == null || usize(parameter) >= s.parameters {
+        return false
+    }
+    let inner: ast::ExprRef = e.strip_parens(a)
+    let k: ast::ExprKind = a.expr(inner).kind
+    let x: String = source_of(src, a, inner)
+    let p: String = s.parameter_name(usize(parameter) + 1)
+    let source: ast::ExprRef
+    let item: bool
+    match k {
+        ast::ExprKind.Name => {
+            let local: usize = s.slot(x)
+            if local <= s.parameters || s.actual != checked::STRING || s.locals[local - 1].owned {
+                return false
+            }
+            let items: ?ast::ExprRef = s.item_collection(src, a, local)
+            if items == null {
+                return false
+            }
+            source = items
+            item = true
+        }
+        ast::ExprKind.Call => {
+            if slot != 0 || !s.view || k.args.len() != 1 {
+                return false
+            }
+            source = a.operands.get(k.args)[0].strip_parens(a)
+            item = false
+        }
+        _ => return false
+    }
+    let header: ?String = s.escape_header(b, src, b.result)
+    if header == null {
+        return false
+    }
+    let value: ast::ExprKind = a.expr(source).kind
+    let temp: ast::ExprRef
+    match value {
+        ast::ExprKind.ArrayLit => {
+            if value.items.len() == 0 || b.result != checked::STRING {
+                return false
+            }
+            // A competing input can take precedence over the literal itself.
+            for part in a.operands.get(value.items) {
+                let atom: ast::ExprKind = a.expr(part).kind
+                match atom {
+                    ast::ExprKind.String => {}
+                    ast::ExprKind.Name => {
+                        if src.spelling(atom.text) != p {
+                            return false
+                        }
+                    }
+                    ast::ExprKind.Call => {
+                        let f: ?Callee = b.callees.get(atom.callee.text(src))
+                        if f == null || f.view != null || f.types.ret != checked::STRING {
+                            return false
+                        }
+                    }
+                    _ => return false
+                }
+            }
+            temp = source
+        }
+        ast::ExprKind.Call => {
+            if !item || value.args.len() != 1 {
+                return false
+            }
+            let arg: ast::ExprRef = a.operands.get(value.args)[0]
+            let name: String = source_of(src, a, arg)
+            let at: usize = s.slot(name)
+            if (
+                at <= s.parameters
+                || !s.locals[at - 1].owned
+                || s.locals[at - 1].state.loan != 0
+                || s.locals[at - 1].type != checked::STRING
+            ) {
+                return false
+            }
+            s.reports->add(
+                src,
+                a.expr(e).start,
+                "view-lies",
+                "`${b.name}` returns a view into `${p}`, and `${x}` lies in `${name}`, which the function owns and drops as it returns",
+                "return an owner, `${x}.clone()`, from `${header}`, without `in ${p}`",
+            )
+            return true
+        }
+        ast::ExprKind.MethodCall => {
+            if item || value.name.text(src) != "bytes" || value.args.len() != 0 {
+                return false
+            }
+            temp = value.object.strip_parens(a)
+            match a.expr(temp).kind {
+                ast::ExprKind.Try => {}
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    let text: String = source_of(src, a, temp)
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "view-lies",
+        "`${b.name}` returns a view into `${p}`, and `${x}` lies in `${text}`, a value that nothing names, which is dropped as this line ends",
+        "return an owner from `${header}`, without `in ${p}`",
+    )
+    return true
+}

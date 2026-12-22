@@ -1,0 +1,1443 @@
+import c
+import kova_selfhost::host
+import kova_selfhost::diag
+import std
+import std::ascii
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::parser
+import kova_selfhost::checked
+
+// zig: types.zig:Types.spotSeen
+fn (s: TypeStore).engine_spot_seen() ?Seen {
+    if s.spot != null {
+        return Seen{ src: s.spot.src, at: s.spot.at, written: false }
+    }
+    if s.blame != null {
+        return Seen{ src: s.blame.src, at: s.blame.at, written: false }
+    }
+    return null
+}
+
+// zig: helpers.zig:isNameByte
+fn engine_helpers_is_name_byte(b: u8) bool {
+    return ascii::is_letter(b) || ascii::is_digit(b) || b == '_'
+}
+
+// The installed portion of Types.lines and Types.type_spellings. The line's
+// ordinal identifies it even when the optional argument varies between uses.
+struct EngineTypeIndexes {
+    std_decls: Map<String, u32> = Map<String, u32>.new(),
+    builtins: List<u32> = List<u32>.new(),
+    // Only the installed index retains the validated prefix of the builtin scan.
+    builtin_keys: List<BuiltinKey> = List<BuiltinKey>.new(),
+    default_uses: Map<u32, List<EngineDefaultUse>> = Map<u32, List<EngineDefaultUse>>.new(),
+    lines: List<EngineBuiltinLine> = List<EngineBuiltinLine>.new(),
+    type_spellings: Map<u64, EngineAliasSpelling> = Map<u64, EngineAliasSpelling>.new(),
+}
+
+struct BuiltinKey {
+    type: ?checked::Type,
+    short: String,
+}
+
+struct EngineBuiltinLine {
+    of: checked::Type,
+    param: ?checked::Type = null,
+    src: SourceRef,
+    at: u32,
+    name: String,
+    implemented: List<u32>,
+    implements_at: List<Path>,
+    std_ifaces: u8,
+    std_at: [6]u32 = [0, 0, 0, 0, 0, 0],
+    conditions: List<Condition> = List<Condition>.new(),
+}
+
+struct EngineLineOf {
+    line: u32,
+    arg: ?checked::Type,
+}
+
+// zig: types.zig:Types.lineOf
+fn (indexes: EngineTypeIndexes).line_of(t: checked::Type) ?EngineLineOf {
+    if t == checked::ERR {
+        return null
+    }
+    for i, line in indexes.lines {
+        if line.param != null {
+            if t.is_optional() {
+                return EngineLineOf{ line: u32(i), arg: t.item() }
+            }
+        } else if line.of == t {
+            return EngineLineOf{ line: u32(i), arg: null }
+        }
+    }
+    return null
+}
+
+// Installed indexes follow the type store from one body to the next. Only
+// publish a complete, checked row; a failed read still triggers source replay.
+fn (c: mut Engine)->engine_indexes() EngineTypeIndexes!BodyError in c {
+    if c.builtin_indexes != null {
+        return c.builtin_indexes
+    }
+    let prefix: ?Prefix = c.input.types.installed()
+    if prefix == null {
+        c.builtin_indexes = c.input.types.source_indexes.clone()
+        return c.builtin_indexes
+    }
+    if c.input.types.prefix_indexes.len() == 0 {
+        let indexes: EngineTypeIndexes!RowError = prefix.engine_type_indexes()
+        if indexes.error != null {
+            return BodyError.PrefixDamage
+        }
+        c.input.types.prefix_indexes->push(own indexes)
+    }
+    return c.input.types.prefix_indexes[0]
+}
+
+// The builtin slot run precedes the remaining type indexes. A lookup can
+// read it without materializing aliases, defaults or conformance lines.
+fn (r: mut In)->builtin_slots(row: []u8) List<u32>!RowError {
+    for _ in 0..<6 {
+        try r->word(row)  // written and nominal
+    }
+    return try r->words(row)
+}
+
+// Read the two runs from std_prefix_rows.Indexes in wire order. A source
+// in the installed image is a std file ordinal, not a package file index.
+fn (p: Prefix).engine_type_indexes() EngineTypeIndexes!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].indexes.clone()
+    }
+    let row: []u8 = try p.index_bytes()
+    var r = In{ form: RefForm.Image, .. }
+    var out = EngineTypeIndexes{ builtins: try r->builtin_slots(row), .. }
+    if try r->flag(row) {
+        for _ in 0..<5 {
+            try r->word(row)  // hashing
+        }
+    }
+    try r->maybe_word(row)  // format_iface
+    if try r->flag(row) {
+        try r->type(row)  // static_self
+    }
+    for _ in 0..<try r->count(row) {
+        out.lines->push(try r->engine_builtin_line(row))
+    }
+    try r->maybe_word(row)  // std_origin
+    for _ in 0..<try r->count(row) {
+        let name: String = try r->text(row)
+        out.std_decls->put(own name, try r->word(row))
+    }
+    for _ in 0..<try r->count(row) {
+        // Image sources are all Std ordinals. Keep both words of the site.
+        let file: u32 = try r->word(row)
+        let site: u64 = (u64(file) << 32) | u64(try r->word(row))
+        let spelling: EngineAliasSpelling = try r->engine_index_spelling(row)
+        out.type_spellings->put(site, own spelling)
+    }
+    out.default_uses = try r->engine_index_default_uses(row)
+    return out
+}
+
+fn (r: mut In)->engine_index_spelling(row: []u8) EngineAliasSpelling!RowError {
+    var spelling = EngineAliasSpelling{
+        text: try r->text(row),
+        declaration: try r->maybe_word(row),
+        ..
+    }
+    for _ in 0..<try r->count(row) {
+        spelling.references->push(
+            EngineAliasReference{
+                text: try r->text(row),
+                index: try r->word(row),
+                constant: try r->flag(row),
+            },
+        )
+    }
+    spelling.repeatable = try r->flag(row)
+    return spelling
+}
+
+// The maps after type_spellings are constant_spellings, defaults.values,
+// and defaults.uses. A use retains the original open expression's offset.
+fn (r: mut In)->engine_index_default_uses(row: []u8) Map<u32, List<EngineDefaultUse>>!RowError {
+    for _ in 0..<try r->count(row) {
+        try r->word(row)
+        try r->engine_index_spelling(row)
+    }
+    for _ in 0..<try r->count(row) {
+        try r->type(row)
+        try r->word(row)
+        try r->word(row)
+    }
+    var uses = Map<u32, List<EngineDefaultUse>>.new()
+    for _ in 0..<try r->count(row) {
+        let id: u32 = try r->word(row)
+        var run = List<EngineDefaultUse>.new()
+        for _ in 0..<try r->count(row) {
+            run->push(
+                EngineDefaultUse{
+                    signature: id,
+                    owner: try r->type(row),
+                    site: EngineDefaultSite.Installed{
+                        key: ObjectRef{ id: try r->word(row) },
+                        value: ObjectRef{ id: try r->word(row) },
+                    },
+                },
+            )
+        }
+        uses->put(id, own run)
+    }
+    return uses
+}
+
+fn (r: mut In)->engine_builtin_line(row: []u8) EngineBuiltinLine!RowError {
+    let of: checked::Type = try r->type(row)
+    let param: ?checked::Type
+    if try r->flag(row) {
+        param = try r->type(row)
+    } else {
+        param = null
+    }
+    var line = EngineBuiltinLine{
+        of: of,
+        param: param,
+        src: try r->source(row),
+        at: try r->word(row),
+        name: try r->text(row),
+        implemented: try r->words(row),
+        implements_at: try r->paths(row),
+        std_ifaces: try r->byte(row),
+        ..
+    }
+    for i in 0..<STD_IFACES {
+        line.std_at[i] = try r->word(row)
+    }
+    for _ in 0..<try r->count(row) {
+        line.conditions->push(
+            Condition{
+                on: try r->target(row),
+                parameter: try r->word(row),
+                bound: try r->target(row),
+                at: try r->word(row),
+                part: ObjectRef{ id: try r->word(row) },
+            },
+        )
+    }
+    return line
+}
+
+// zig: written_types.zig:moduleName
+fn engine_module_name(src: diag::Source) String {
+    if src.module.len() == 0 {
+        return "this module"
+    }
+    return src.module.clone()
+}
+
+// zig: types.zig:Capability.publicMethod
+fn (cap: EngineCapability).public_method(name: String) bool {
+    match name {
+        "format", "cancelled", "timed_out" => return true
+        _ => {}
+    }
+    match cap {
+        EngineCapability.Io => return name == "within" || name == "until" || name == "cpu"
+        EngineCapability.Cpu => return name == "until" || name == "parallelism"
+        EngineCapability.Capability => return false
+    }
+}
+
+// zig: helpers.zig:valueName
+fn engine_helpers_value_name(param: String, type_name: String) String {
+    if param != "_" {
+        return param.clone()
+    }
+    if !ascii::is_letter(type_name[0]) {
+        return "x"
+    }
+    return ascii::lower(type_name[..<1])
+}
+
+// zig: helpers.zig:isCopyWord
+fn engine_is_copy_word(name: String) bool {
+    return name == "copy" || name == "clone"
+}
+
+// zig: helpers.zig:ownMark
+fn (c: Engine).engine_own_mark(e: ast::ExprRef) ?ast::ExprRef {
+    let x: ast::ExprRef = e.strip_parens(c.file.arena)
+    match c.file.arena.expr(x).kind {
+        ast::ExprKind.Give => return x
+        _ => return null
+    }
+}
+
+// zig: helpers.zig:pastOwn
+pub fn (c: Engine).engine_past_own(e: ast::ExprRef) ast::ExprRef {
+    let mark: ?ast::ExprRef = c.engine_own_mark(e)
+    if mark == null {
+        return e
+    }
+    let kind: ast::ExprKind = c.file.arena.expr(mark).kind
+    match kind {
+        ast::ExprKind.Give => return kind.value
+        _ => panic("an own mark is a give expression")
+    }
+}
+
+// zig: helpers.zig:isArrayType
+fn engine_is_array_type(written: String) bool {
+    return written.starts_with("[")
+}
+
+// zig: helpers.zig:isCall
+fn (c: Engine).engine_is_call(e: ast::ExprRef) bool {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Call => {
+            let name: String = k.callee.text(c.src)
+            return checked::Type.from_name(name) == null && !engine_is_array_type(name)
+        }
+        ast::ExprKind.MethodCall => return true
+        ast::ExprKind.PathCall => return !k.value
+        _ => return false
+    }
+}
+
+// zig: helpers.zig:takesType
+fn (c: Engine).engine_takes_type(e: ast::ExprRef) bool!BodyError {
+    if host::stack_low() {
+        let reply: ReadAnswer = c.read_fresh(ReadTurn.TakesType{ e: e })
+        if reply.failure != null {
+            return reply.failure
+        }
+        return reply.yes
+    }
+    return try c.engine_takes_type_inner(e)
+}
+
+fn (c: Engine).engine_takes_type_inner(e: ast::ExprRef) bool!BodyError {
+    let arena: ast::Arena = c.file.arena
+    let x: ast::ExprRef = parser::strip_parens(e, arena)
+    if parser::needs_context(x, arena) {
+        return true
+    }
+    let k: ast::ExprKind = arena.expr(x).kind
+    match k {
+        ast::ExprKind.Null => return true
+        ast::ExprKind.ArrayLit => {
+            for item in arena.operands.get(k.items) {
+                if !(try c.engine_takes_type(item)) {
+                    return false
+                }
+            }
+            return true
+        }
+        _ => return false
+    }
+}
+
+// zig: helpers.zig:hasNull
+fn (c: Engine).engine_has_null(e: ast::ExprRef) bool {
+    if host::stack_low() {
+        let reply: ReadAnswer = c.read_fresh(ReadTurn.HasNull{ e: e })
+        return reply.yes
+    }
+    return c.engine_has_null_inner(e)
+}
+
+fn (c: Engine).engine_has_null_inner(e: ast::ExprRef) bool {
+    let arena: ast::Arena = c.file.arena
+    let k: ast::ExprKind = arena.expr(parser::strip_parens(e, arena)).kind
+    match k {
+        ast::ExprKind.Null => return true
+        ast::ExprKind.ArrayLit => {
+            for item in arena.operands.get(k.items) {
+                if c.engine_has_null(item) {
+                    return true
+                }
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+// zig: helpers.zig:hasFloat
+fn (c: Engine).engine_has_float(e: ast::ExprRef) bool {
+    if host::stack_low() {
+        let reply: ReadAnswer = c.read_fresh(ReadTurn.HasFloat{ e: e })
+        return reply.yes
+    }
+    return c.engine_has_float_inner(e)
+}
+
+fn (c: Engine).engine_has_float_inner(e: ast::ExprRef) bool {
+    let arena: ast::Arena = c.file.arena
+    let k: ast::ExprKind = arena.expr(e).kind
+    let items: ast::Run<ast::ExprRef>
+    match k {
+        ast::ExprKind.Float => return true
+        ast::ExprKind.Paren => return c.engine_has_float(k.value)
+        ast::ExprKind.Unary => return c.engine_has_float(k.operand)
+        ast::ExprKind.Binary => return c.engine_has_float(k.lhs) || c.engine_has_float(k.rhs)
+        ast::ExprKind.ArrayLit => items = k.items
+        ast::ExprKind.Call => items = k.args
+        ast::ExprKind.MethodCall => items = k.args
+        ast::ExprKind.PathCall => items = k.args
+        _ => return false
+    }
+    for item in arena.operands.get(items) {
+        if c.engine_has_float(item) {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: helpers.zig:hasMinus
+fn (c: Engine).engine_has_minus(e: ast::ExprRef) bool {
+    if host::stack_low() {
+        let reply: ReadAnswer = c.read_fresh(ReadTurn.HasMinus{ e: e })
+        return reply.yes
+    }
+    return c.engine_has_minus_inner(e)
+}
+
+fn (c: Engine).engine_has_minus_inner(e: ast::ExprRef) bool {
+    let arena: ast::Arena = c.file.arena
+    let k: ast::ExprKind = arena.expr(e).kind
+    let items: ast::Run<ast::ExprRef>
+    match k {
+        ast::ExprKind.Int => return k.negative
+        ast::ExprKind.Float => return k.negative
+        ast::ExprKind.Paren => return c.engine_has_minus(k.value)
+        ast::ExprKind.Unary => return k.op == ast::UnaryOp.Neg || c.engine_has_minus(k.operand)
+        ast::ExprKind.Binary => return c.engine_has_minus(k.lhs) || c.engine_has_minus(k.rhs)
+        ast::ExprKind.ArrayLit => items = k.items
+        ast::ExprKind.Call => items = k.args
+        ast::ExprKind.MethodCall => items = k.args
+        ast::ExprKind.PathCall => items = k.args
+        _ => return false
+    }
+    for item in arena.operands.get(items) {
+        if c.engine_has_minus(item) {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: helpers.zig:isPlainIn
+fn (c: mut Engine)->engine_is_plain_in(t: checked::Type) bool!BodyError {
+    return try c->engine_classify_plain(t) == Plain.Plain
+}
+
+// zig: helpers.zig:classifyPlain
+fn (c: mut Engine)->engine_classify_plain(t: checked::Type) Plain!BodyError {
+    let p: Plain = try c->engine_plain_at(t)
+    if p == Plain.Cycle {
+        return Plain.Unknown
+    }
+    return p
+}
+
+// zig: helpers.zig:plainAt
+fn (c: mut Engine)->engine_plain_at(t: checked::Type) Plain!BodyError {
+    if host::stack_low() {
+        let reply: EngineHelperReply = try c->engine_helper_fresh(EngineHelperTurn.Plain{ type: t })
+        return reply.plain
+    }
+    return try c->engine_plain_at_inner(t)
+}
+
+fn (c: mut Engine)->engine_plain_at_inner(t: checked::Type) Plain!BodyError {
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        let value: checked::Type = b.union_value()
+        let v: Plain = try c->engine_plain_at(value)
+        match v {
+            Plain.Plain, Plain.Unknown => {}
+            Plain.Cycle => return Plain.Cycle
+            _ => return Plain.Result{ type: value }
+        }
+        let err: checked::Type = b.union_error()
+        let p: Plain = try c->engine_plain_at(err)
+        match p {
+            Plain.Plain => return v
+            Plain.Unknown => return Plain.Unknown
+            Plain.Cycle => return Plain.Cycle
+            _ => return Plain.Result{ type: err }
+        }
+    }
+    // A bare error sentinel is plain for recovery, unlike an erred field.
+    if b == checked::STRING {
+        return Plain.Str
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return Plain.Plain
+    }
+    let h: ?Held = try c->engine_held_of(i)
+    if h != null {
+        return h.plain
+    }
+    if i < c.input.types.frozen_len() {
+        return try c->engine_plain_named(i)
+    }
+    if (try c->engine_info_at(i)).held == HeldState.Walking {
+        return Plain.Cycle
+    }
+    try c->engine_info_at(i)
+    c.input.types->engine_mark_held(i, HeldState.Walking)
+    let p: Plain!BodyError = c->engine_plain_named(i)
+    try c->engine_info_at(i)
+    c.input.types->engine_mark_held(i, HeldState.Unknown)
+    if p.error != null {
+        return p.error
+    }
+    return p
+}
+
+// zig: helpers.zig:plainNamed
+fn (c: mut Engine)->engine_plain_named(s: u32) Plain!BodyError {
+    let r: TypeRow = try c->engine_info_at(s)
+    if r.param {
+        if r.numeric != 0 || r.lanes != null {
+            return Plain.Plain
+        }
+        return Plain.Parameter
+    }
+    if r.drops {
+        return Plain.Cleanup
+    }
+    let decl: u32 = r.decl(s)
+    if (try c->engine_info_at(decl)).name == SLICE_DECL {
+        return Plain.Slice
+    }
+    let lists: usize = c.input.types.row(s).lists()
+    for k in 0..<lists {
+        for i, f in c.input.types.row(s).list(k) {
+            if f.is_indirect {
+                return Plain.Indirect{ site: FieldSite{ list: u32(k), index: u32(i) } }
+            }
+        }
+    }
+    let handle: ?FieldSite = try c->engine_handle_pointer(s)
+    if handle != null {
+        return Plain.LocalHandle{ site: handle }
+    }
+    let owner: ?ForeignOwner = try c->engine_c_owner(s)
+    if owner != null {
+        return Plain.ForeignOwned{ owner: owner }
+    }
+    var unknown = false
+    for k in 0..<lists {
+        let count: usize = c.input.types.row(s).list(k).len()
+        for i in 0..<count {
+            let t: checked::Type = c.input.types.row(s).list(k)[i].type
+            let p: Plain
+            if t == checked::ERR {
+                p = Plain.Unknown
+            } else {
+                p = try c->engine_plain_at(t)
+            }
+            match p {
+                Plain.Plain => {}
+                Plain.Unknown => unknown = true
+                Plain.Cycle => return Plain.Cycle
+                _ => {
+                    if c.input.types.row(s).array != null {
+                        return Plain.Items{ type: t }
+                    }
+                    return Plain.Field{ site: FieldSite{ list: u32(k), index: u32(i) } }
+                }
+            }
+        }
+    }
+    if unknown {
+        return Plain.Unknown
+    }
+    return Plain.Plain
+}
+
+// zig: helpers.zig:handlePointer
+fn (c: mut Engine)->engine_handle_pointer(s: u32) ?FieldSite!BodyError {
+    let r: TypeRow = c.input.types.row(s)
+    if c.engine_source_in_std(r.src) || r.exported || r.param || r.c_record != null {
+        return null
+    }
+    let lists: usize = r.lists()
+    for k in 0..<lists {
+        let count: usize = c.input.types.row(s).list(k).len()
+        for i in 0..<count {
+            let t: checked::Type = c.input.types.row(s).list(k)[i].type
+            if try c->engine_holds_pointer(t) {
+                return FieldSite{ list: u32(k), index: u32(i) }
+            }
+        }
+    }
+    return null
+}
+
+// zig: helpers.zig:cOwner
+fn (c: mut Engine)->engine_c_owner(s: u32) ?ForeignOwner!BodyError {
+    let r: TypeRow = c.input.types.row(s)
+    if (
+        c.engine_source_in_std(r.src)
+        || r.exported
+        || r.param
+        || r.c_record != null
+        || r.pointer
+        || r.array != null
+        || r.func != null
+        || r.iface != null
+    ) {
+        return null
+    }
+    for k in 0..<r.lists() {
+        for i, f in r.list(k) {
+            if f.c_written != null {
+                return ForeignOwner.LocalField{ site: FieldSite{ list: u32(k), index: u32(i) } }
+            }
+        }
+    }
+    if r.generic == null {
+        return null
+    }
+    let count: usize = r.args.len()
+    for k in 0..<count {
+        let a: checked::Type = c.input.types.row(s).args[k]
+        if try c->engine_names_c_record(a) {
+            return ForeignOwner.Arg{ index: u32(k) }
+        }
+    }
+    return null
+}
+
+#c(blocks)
+// zig: helpers.zig:namesCRecord
+fn (c: mut Engine)->engine_names_c_record(t: checked::Type) bool!BodyError {
+    if host::stack_low() {
+        let options = EngineHelperOptions{ turn: EngineHelperTurn.NamesForeignRecord{ type: t } }
+        var reply = EngineHelperReply{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_helper_continue, mut c, options, mut reply)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if reply.failure != null {
+            return reply.failure
+        }
+        return reply.yes
+    }
+    if t == checked::ERR {
+        return false
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return (
+            (try c->engine_names_c_record(b.union_value()))
+            || (try c->engine_names_c_record(b.union_error()))
+        )
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return false
+    }
+    let r: TypeRow = try c->engine_info_at(i)
+    if r.c_record != null {
+        return true
+    }
+    if (
+        (try c->engine_info_at(i)).param
+        || (try c->engine_info_at(i)).generic == null
+        || (try c->engine_info_at(i)).generic == i
+    ) {
+        return false
+    }
+    let count: usize = (try c->engine_info_at(i)).args.len()
+    for k in 0..<count {
+        let a: checked::Type = c.input.types.row(i).args[k]
+        if try c->engine_names_c_record(a) {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: helpers.zig:heldOf
+fn (c: mut Engine)->engine_held_of(s: u32) ?Held!BodyError {
+    if host::stack_low() {
+        let reply: EngineHelperReply = try c->engine_helper_fresh(EngineHelperTurn.Held{ index: s })
+        return reply.held
+    }
+    return try c->engine_held_of_inner(s)
+}
+
+fn (c: mut Engine)->engine_held_of_inner(s: u32) ?Held!BodyError {
+    c.input->require_mark(s, FirstUse.Held)
+    let r: TypeRow = try c->engine_info_at(s)
+    match r.held {
+        HeldState.Known => return r.held.held
+        HeldState.Walking => return null
+        HeldState.Unknown => {
+            if s < c.input.types.frozen_len() || !(try c->engine_info_at(s)).settled {
+                return null
+            }
+        }
+    }
+    try c->engine_info_at(s)
+    c.input.types->engine_mark_held(s, HeldState.Walking)
+    // A default reused in a body consults the completed outer Held row,
+    // not the fields visited only to populate it during declaration checking.
+    let h: ?Held!BodyError
+    if c.input.field_defaults.collecting && c.input.summary_marks != null {
+        let enclosing: ?Set<SummaryMark> = mem::replace(mut c.input.summary_marks, null)
+        h = c->engine_held_of_scoped(s)
+        c.input.summary_marks = own enclosing
+    } else {
+        h = c->engine_held_of_scoped(s)
+    }
+    if h.error != null {
+        c.input.types->engine_mark_held(s, HeldState.Unknown)
+        return h.error
+    }
+    if h == null {
+        try c->engine_info_at(s)
+        c.input.types->engine_mark_held(s, HeldState.Unknown)
+        return null
+    }
+    try c->engine_info_at(s)
+    c.input.types->engine_mark_held(s, HeldState.Known{ held: h })
+    try c->engine_info_at(s)
+    return h
+}
+
+fn (c: mut Engine)->engine_held_of_scoped(s: u32) ?Held!BodyError {
+    let lists: usize = (try c->engine_info_at(s)).lists()
+    for k in 0..<lists {
+        if !(try c->engine_held_within(s, k)) {
+            return null
+        }
+    }
+    var copies: bool = try c->engine_copies_here(s)
+    var depth: u32 = 0
+    for k in 0..<lists {
+        let count: usize = c.input.types.row(s).list(k).len()
+        for i in 0..<count {
+            let f: Field = c.input.types.row(s).list(k)[i]
+            let cut: bool = f.is_indirect
+            let t: checked::Type = f.type
+            let b: ?checked::Type = try c->engine_copies_into(t, cut)
+            if b != null {
+                let n: ?u32 = b.named_index()
+                if n == null {
+                    panic("a copied field is named")
+                }
+                let child: ?Held = try c->engine_held_of(n)
+                if child == null {
+                    panic("an inline child of a settled type has no held classification")
+                }
+                copies = copies && child.copies
+                let next: u32 = 1 + child.copies_depth
+                if next > depth {
+                    depth = next
+                }
+            } else if cut || t.base().is_union() {
+                copies = false
+            }
+        }
+    }
+    let plain: Plain = try c->engine_plain_named(s)
+    return Held{ plain: plain, copies: copies, copies_depth: depth }
+}
+
+fn (s: mut TypeStore)->engine_mark_held(i: u32, h: HeldState) {
+    // A cycle guard adds no type references. Once this job owns the row
+    // or has saved its original, toggle just the guard, not a clone of
+    // every field. A new answer still goes through edit's demand check.
+    if s.jobs.len() != 0 && (h == HeldState.Walking || h == HeldState.Unknown) {
+        let job: Job = s.jobs[s.jobs.len() - 1]
+        if i >= job.start || job.edits.contains(i) {
+            s.changed_row = true
+            s.rows[usize(i - s.frozen_len())].held = h
+            return
+        }
+    }
+    var row: TypeRow = s.row(i).clone()
+    row.held = h
+    s->edit(i, own row)
+}
+
+// zig: helpers.zig:heldWithin
+fn (c: mut Engine)->engine_held_within(s: u32, k: usize) bool!BodyError {
+    let count: usize = c.input.types.row(s).list(k).len()
+    for i in 0..<count {
+        let f: Field = c.input.types.row(s).list(k)[i]
+        let t: checked::Type = f.type
+        if !f.is_indirect && !(try c->engine_held_in(t)) {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: helpers.zig:heldIn
+fn (c: mut Engine)->engine_held_in(t: checked::Type) bool!BodyError {
+    if host::stack_low() {
+        let r: EngineHelperReply = try c->engine_helper_fresh(EngineHelperTurn.HeldIn{ type: t })
+        return r.yes
+    }
+    return try c->engine_held_in_inner(t)
+}
+
+fn (c: mut Engine)->engine_held_in_inner(t: checked::Type) bool!BodyError {
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return (try c->engine_held_in(b.union_value())) && (try c->engine_held_in(b.union_error()))
+    }
+    let s: ?u32 = b.named_index()
+    if s == null {
+        return true
+    }
+    return (try c->engine_held_of(s)) != null
+}
+
+// zig: helpers.zig:viewCopiesIn
+fn (c: mut Engine)->engine_view_copies_in(t: checked::Type) bool!BodyError {
+    return try c->engine_view_copies_at(t, 0)
+}
+
+const ENGINE_COPIES_DEPTH: u32 = 16
+
+// zig: helpers.zig:viewCopiesAt
+fn (c: mut Engine)->engine_view_copies_at(t: checked::Type, depth: u32) bool!BodyError {
+    if depth > ENGINE_COPIES_DEPTH {
+        return false
+    }
+    let s: ?u32 = t.named_index()
+    if s == null {
+        return false
+    }
+    let h: ?Held = try c->engine_held_of(s)
+    if h != null {
+        return h.copies && depth + h.copies_depth <= ENGINE_COPIES_DEPTH
+    }
+    return try c->engine_copies_named(s, depth)
+}
+
+// zig: helpers.zig:copiesNamed
+fn (c: mut Engine)->engine_copies_named(s: u32, depth: u32) bool!BodyError {
+    if !try c->engine_copies_here(s) {
+        return false
+    }
+    let lists: usize = (try c->engine_info_at(s)).lists()
+    for k in 0..<lists {
+        let count: usize = c.input.types.row(s).list(k).len()
+        for i in 0..<count {
+            let f: Field = c.input.types.row(s).list(k)[i]
+            let t: checked::Type = f.type
+            let cut: bool = f.is_indirect
+            if !try c->engine_field_copies_at(t, cut, depth) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// zig: helpers.zig:fieldCopiesAt
+fn (c: mut Engine)->engine_field_copies_at(t: checked::Type, cut: bool, depth: u32) bool!BodyError {
+    let b: ?checked::Type = try c->engine_copies_into(t, cut)
+    if b == null {
+        return !cut && !t.base().is_union()
+    }
+    return try c->engine_view_copies_at(b, depth + 1)
+}
+
+// zig: helpers.zig:copiesHere
+fn (c: mut Engine)->engine_copies_here(s: u32) bool!BodyError {
+    let r: TypeRow = try c->engine_info_at(s)
+    if (
+        r.open
+        || r.param
+        || r.pointer
+        || r.iface != null
+        || r.func != null
+        || r.array != null
+        || r.c_record != null
+        || r.drops
+        || r.used_up != null
+    ) {
+        return false
+    }
+    let decl: u32 = r.decl(s)
+    if (try c->engine_info_at(decl)).name == SLICE_DECL {
+        return false
+    }
+    return (try c->engine_handle_pointer(s)) == null && (try c->engine_c_owner(s)) == null
+}
+
+// zig: helpers.zig:copiesInto
+fn (c: mut Engine)->engine_copies_into(t: checked::Type, cut: bool) ?checked::Type!BodyError {
+    if cut {
+        return null
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() || b == checked::STRING {
+        return null
+    }
+    let s: ?u32 = b.named_index()
+    if s == null {
+        return null
+    }
+    let r: TypeRow = try c->engine_info_at(s)
+    let decl: u32 = r.decl(s)
+    if (try c->engine_info_at(decl)).name == SLICE_DECL && !(try c->engine_info_at(s)).param {
+        return null
+    }
+    return b
+}
+
+// zig: helpers.zig:narrowed
+fn engine_narrowed(t: checked::Type) ?checked::Type {
+    if t.is_optional() {
+        return t.item()
+    }
+    if t.is_union() {
+        return t.union_value()
+    }
+    return null
+}
+
+// zig: helpers.zig:startsWith
+pub fn (c: Engine).engine_starts_with(
+    a: checked::Run<checked::Text>,
+    b: checked::Run<checked::Text>,
+) bool {
+    if b.count > a.count {
+        return false
+    }
+    for i, x in c.out.text_run(b) {
+        if String.over(c.out.text(x)) != String.over(c.out.text(c.out.text_run(a)[i])) {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: helpers.zig:meets
+pub fn (c: Engine).engine_meets(
+    moved: checked::Run<checked::Text>,
+    used: checked::Run<checked::Text>,
+    assign: bool,
+) bool {
+    if assign {
+        return moved.count < used.count && c.engine_starts_with(used, moved)
+    }
+    return c.engine_starts_with(used, moved) || c.engine_starts_with(moved, used)
+}
+
+enum EngineLiterals implements std::Equality {
+    Ints,
+    Float,
+    Other,
+}
+
+// zig: helpers.zig:joined
+fn (a: EngineLiterals).engine_joined(b: EngineLiterals) EngineLiterals {
+    if a == EngineLiterals.Other || b == EngineLiterals.Other {
+        return EngineLiterals.Other
+    }
+    if a == EngineLiterals.Float || b == EngineLiterals.Float {
+        return EngineLiterals.Float
+    }
+    return EngineLiterals.Ints
+}
+
+// zig: helpers.zig:literalsIn
+fn (c: Engine).engine_literal_kinds(e: ast::ExprRef) EngineLiterals {
+    if host::stack_low() {
+        let reply: ReadAnswer = c.read_fresh(ReadTurn.LiteralKinds{ e: e })
+        return reply.kinds
+    }
+    return c.engine_literal_kinds_inner(e)
+}
+
+fn (c: Engine).engine_literal_kinds_inner(e: ast::ExprRef) EngineLiterals {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    let items: ast::Run<ast::ExprRef>
+    match k {
+        ast::ExprKind.Int => {
+            if k.c != null {
+                return EngineLiterals.Other
+            }
+            return EngineLiterals.Ints
+        }
+        ast::ExprKind.Float => {
+            if k.c != null {
+                return EngineLiterals.Other
+            }
+            return EngineLiterals.Float
+        }
+        ast::ExprKind.Paren => return c.engine_literal_kinds(k.value)
+        ast::ExprKind.Unary => return c.engine_literal_kinds(k.operand)
+        ast::ExprKind.Binary => {
+            return c.engine_literal_kinds(k.lhs).engine_joined(c.engine_literal_kinds(k.rhs))
+        }
+        ast::ExprKind.ArrayLit => items = k.items
+        ast::ExprKind.Call => items = k.args
+        ast::ExprKind.MethodCall => items = k.args
+        ast::ExprKind.PathCall => items = k.args
+        _ => return EngineLiterals.Other
+    }
+    return c.engine_all_of(c.file.arena.operands.get(items))
+}
+
+// zig: helpers.zig:allOf
+fn (c: Engine).engine_all_of(es: []ast::ExprRef) EngineLiterals {
+    var result = EngineLiterals.Ints
+    for e in es {
+        result = result.engine_joined(c.engine_literal_kinds(e))
+    }
+    return result
+}
+
+// zig: helpers.zig:floatDefault
+pub fn (c: Engine).engine_float_default(e: ast::ExprRef) bool {
+    return c.engine_literal_kinds(e) == EngineLiterals.Float
+}
+
+struct EnginePointerInstance {
+    decl: u32,
+    param: checked::Type,
+    arg: checked::Type,
+    instance: checked::Type,
+}
+
+// zig: helpers.zig:pointerInstance
+fn (c: mut Engine)->engine_pointer_instance(t: checked::Type) ?EnginePointerInstance!BodyError {
+    if host::stack_low() {
+        let reply: EngineHelperReply = try c->engine_helper_fresh(
+            EngineHelperTurn.Pointer{ type: t },
+        )
+        return reply.pointer
+    }
+    return try c->engine_pointer_instance_inner(t)
+}
+
+fn (c: mut Engine)->engine_pointer_instance_inner(
+    t: checked::Type,
+) ?EnginePointerInstance!BodyError {
+    if t == checked::ERR {
+        return null
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        let value: ?EnginePointerInstance = try c->engine_pointer_instance(b.union_value())
+        if value != null {
+            return value
+        }
+        return try c->engine_pointer_instance(b.union_error())
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return null
+    }
+    let g: ?u32 = (try c->engine_info_at(i)).generic
+    if g == null || g == i {
+        return null
+    }
+    let count: usize = c.input.types.row(i).args.len()
+    if try c->engine_pointer_param(g) {
+        try c->engine_info_at(g)
+        for k in 0..<count {
+            let a: checked::Type = c.input.types.row(i).args[k]
+            let p: checked::Type = c.input.types.row(g).args[k]
+            if try c->engine_holds_pointer(a) {
+                return EnginePointerInstance{ decl: g, param: p, arg: a, instance: b }
+            }
+        }
+    }
+    for k in 0..<count {
+        let a: checked::Type = c.input.types.row(i).args[k]
+        let x: ?EnginePointerInstance = try c->engine_pointer_instance(a)
+        if x != null {
+            return x
+        }
+    }
+    return null
+}
+
+// zig: helpers.zig:pointerParam
+fn (c: mut Engine)->engine_pointer_param(decl: u32) bool!BodyError {
+    let d: TypeRow = try c->engine_info_at(decl)
+    return (
+        d.generic == decl
+        && !d.src.in_std()
+        && !d.exported
+        && !d.pointer
+        && d.array == null
+        && d.func == null
+        && d.iface == null
+    )
+}
+
+// Zig's Visited carries a separate path only when growing its set fails.
+// One set for the whole search covers both cycles and repeated subtrees.
+struct EnginePointerScan {
+    seen: Set<u32> = Set<u32>.new(),
+    yes: bool = false,
+    failure: ?BodyError = null,
+}
+
+// zig: helpers.zig:holdsPointer
+fn (c: mut Engine)->engine_holds_pointer(t: checked::Type) bool!BodyError {
+    var scan = EnginePointerScan{ .. }
+    return try c->engine_pointer_within(t, mut scan)
+}
+
+// zig: helpers.zig:pointerWithin
+fn (c: mut Engine)->engine_pointer_within(
+    t: checked::Type,
+    scan: mut EnginePointerScan,
+) bool!BodyError {
+    if host::stack_low() {
+        return try c->engine_pointer_within_fresh(t, mut scan)
+    }
+    return try c->engine_pointer_within_inner(t, mut scan)
+}
+
+fn (c: mut Engine)->engine_pointer_within_inner(
+    t: checked::Type,
+    scan: mut EnginePointerScan,
+) bool!BodyError {
+    let i: ?u32 = t.base().named_index()
+    if i == null || scan.seen.contains(i) {
+        return false
+    }
+    scan.seen->add(i)
+    let info: TypeRow = try c->engine_info_at(i)
+    if info.pointer && info.generic != i {
+        let item: checked::Type = info.args[0]
+        return try c->engine_function(item) == null
+    }
+    if info.array != null && info.generic != i {
+        let item: checked::Type = info.args[0]
+        return try c->engine_pointer_within(item, mut scan)
+    }
+    if !info.exported && info.c_record == null {
+        return false
+    }
+    let count: usize = info.fields.len()
+    for k in 0..<count {
+        let field: checked::Type = c.input.types.row(i).fields[k].type
+        if try c->engine_pointer_within(field, mut scan) {
+            return true
+        }
+    }
+    return false
+}
+
+#c(blocks)
+fn (c: mut Engine)->engine_pointer_within_fresh(
+    t: checked::Type,
+    scan: mut EnginePointerScan,
+) bool!BodyError {
+    let options = EnginePointerScanOptions{ type: t }
+    let err: i32 = c::kova_host_fresh_stack(
+        engine_pointer_within_continue,
+        mut c,
+        options,
+        mut scan,
+    )
+    if err != 0 {
+        panic("could not start a thread for a deeply nested check: ${err}")
+    }
+    if scan.failure != null {
+        return scan.failure
+    }
+    return scan.yes
+}
+
+struct EnginePointerScanOptions {
+    type: checked::Type,
+}
+
+export fn engine_pointer_within_continue(
+    c: mut Engine,
+    options: EnginePointerScanOptions,
+    scan: mut EnginePointerScan,
+) {
+    let answer: bool!BodyError = c->engine_pointer_within_inner(options.type, mut scan)
+    scan.failure = answer.error
+    if answer.error == null {
+        scan.yes = answer
+    }
+}
+
+// Use the checker stack floor and host handoff for the mutually recursive
+// type helpers. Their turns carry only type handles, not borrows of rows.
+enum EngineHelperTurn {
+    NamesForeignRecord {
+        type: checked::Type,
+    },
+    Pointer {
+        type: checked::Type,
+    },
+    Plain {
+        type: checked::Type,
+    },
+    Held {
+        index: u32,
+    },
+    HeldIn {
+        type: checked::Type,
+    },
+}
+
+struct EngineHelperOptions {
+    turn: EngineHelperTurn,
+}
+
+struct EngineHelperReply {
+    pointer: ?EnginePointerInstance = null,
+    plain: Plain = Plain.Unknown,
+    held: ?Held = null,
+    yes: bool = false,
+    failure: ?BodyError = null,
+}
+
+#c(blocks)
+fn (c: mut Engine)->engine_helper_fresh(turn: EngineHelperTurn) EngineHelperReply!BodyError {
+    let options = EngineHelperOptions{ turn: turn }
+    var reply = EngineHelperReply{ .. }
+    let err: i32 = c::kova_host_fresh_stack(engine_helper_continue, mut c, options, mut reply)
+    if err != 0 {
+        panic("could not start a thread for a deeply nested check: ${err}")
+    }
+    if reply.failure != null {
+        return reply.failure
+    }
+    return reply
+}
+
+export fn engine_helper_continue(
+    c: mut Engine,
+    options: EngineHelperOptions,
+    reply: mut EngineHelperReply,
+) {
+    let r: EngineHelperReply!BodyError = c->engine_helper_resume(options.turn)
+    if r.error != null {
+        reply.failure = r.error
+        return
+    }
+    reply.* = r
+}
+
+fn (c: mut Engine)->engine_helper_resume(turn: EngineHelperTurn) EngineHelperReply!BodyError {
+    match turn {
+        EngineHelperTurn.NamesForeignRecord => {
+            return EngineHelperReply{ yes: try c->engine_names_c_record(turn.type), .. }
+        }
+        EngineHelperTurn.Pointer => {
+            return EngineHelperReply{ pointer: try c->engine_pointer_instance_inner(turn.type), .. }
+        }
+        EngineHelperTurn.Plain => {
+            return EngineHelperReply{ plain: try c->engine_plain_at_inner(turn.type), .. }
+        }
+        EngineHelperTurn.Held => {
+            return EngineHelperReply{ held: try c->engine_held_of_inner(turn.index), .. }
+        }
+        EngineHelperTurn.HeldIn => {
+            return EngineHelperReply{ yes: try c->engine_held_in_inner(turn.type), .. }
+        }
+    }
+}
+
+// Collect links in AST visit order so the visitor can update the engine
+// without holding a borrow of its arena across a recursive call.
+struct EngineExpressions implements ast::Visitor {
+    direct: bool = false,
+    refs: List<ast::ExprRef> = List<ast::ExprRef>.new(),
+}
+
+fn (v: mut EngineExpressions)->expr(e: ast::ExprRef, _: ast::Arena) ast::Walked {
+    v.refs->push(e)
+    if v.direct {
+        return ast::Walked.Next
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineExpressions)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineExpressions)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineExpressions)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+// storage: Active declaration header, reconstructed from its saved file slot.
+fn (c: Engine).engine_current_header() ?EngineHeader {
+    let pos: ?usize = c.ctx.header
+    if pos == null {
+        return null
+    }
+    if pos == c.decl && c.input.deferred_header != null {
+        return c.input.deferred_header.clone()
+    }
+    let d: ast::Decl = c.file.decls[pos]
+    match d {
+        ast::Decl.Func => return function_header(c.src, c.file.arena, d.value)
+        ast::Decl.Test => return test_header_places(c.file.arena, d.value)
+        _ => return null
+    }
+}
+
+// zig: tables.zig:modeSaid
+fn (mode: ParamMode).engine_mode_said() String {
+    match mode {
+        ParamMode.Borrow => return "read-only, with no word"
+        ParamMode.Mut => return "with `mut`"
+        ParamMode.Own => return "with `own`"
+    }
+}
+
+// zig: tables.zig:modeWord
+fn (mode: ParamMode).engine_mode_word() String {
+    match mode {
+        ParamMode.Borrow => return ""
+        ParamMode.Mut => return "mut "
+        ParamMode.Own => return "own "
+    }
+}
+
+// storage: Local spelling in the current source, or underscore for a nameless local.
+pub fn (c: Engine).engine_local_name(l: EngineLocal) String {
+    let name: ?diag::Spelling = l.name
+    if name == null {
+        return "_"
+    }
+    return c.src.spelling(name).clone()
+}
+
+// zig: helpers.zig:callFree
+fn (c: Engine).engine_call_free(e: ast::ExprRef) bool!BodyError {
+    if host::stack_low() {
+        let turn = ReadTurn.CallFree{ e: e }
+        let reply: ReadAnswer = c.read_fresh(turn)
+        if reply.failure != null {
+            return reply.failure
+        }
+        return reply.yes
+    }
+    return try c.engine_call_free_inner(e)
+}
+
+fn (c: Engine).engine_call_free_inner(e: ast::ExprRef) bool!BodyError {
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    match k {
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Span,
+        ast::ExprKind.Bool,
+        ast::ExprKind.String,
+        ast::ExprKind.Char => return true
+        ast::ExprKind.Unary => return try c.engine_call_free(k.operand)
+        ast::ExprKind.Binary => {
+            return try c.engine_call_free(k.lhs) && try c.engine_call_free(k.rhs)
+        }
+        _ => return try c.engine_is_place(x)
+    }
+}
+
+// zig: helpers.zig:isPlace
+fn (c: Engine).engine_is_place(e: ast::ExprRef) bool!BodyError {
+    var p: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(p).kind
+        match k {
+            ast::ExprKind.Name => return true
+            ast::ExprKind.Field => p = parser::strip_parens(k.object, c.file.arena)
+            ast::ExprKind.Index => {
+                if !try c.engine_call_free(k.index) {
+                    return false
+                }
+                p = parser::strip_parens(k.object, c.file.arena)
+            }
+            _ => return false
+        }
+    }
+}
+
+// storage: The current type job's copy of reported sites, or the published sites.
+fn (s: TypeStore).engine_endless() List<EngineEndless> in s {
+    if s.jobs.len() > 0 {
+        return s.jobs[s.jobs.len() - 1].endless
+    }
+    return s.endless
+}
+
+// storage: The current or declaring source for a type diagnostic. Installed files need bound source text for rendering.
+fn (c: mut Engine)->engine_type_location(src: SourceRef) diag::Source!BodyError {
+    if src == c.input.source_ref {
+        return c.src.clone()
+    }
+    match src {
+        SourceRef.File => return c.declaration_source(usize(src.index)).clone()
+        SourceRef.Std, SourceRef.Object => {
+            return c->unported("zig:std_prefix_rows.zig:Reader.bindImage")
+        }
+    }
+}
+
+// storage: a used-up reference indexes the producing check's marks or the frozen object table.
+fn (types: TypeStore).used_up_mark(ref: ObjectRef) UsedUp!RowError {
+    if types.prefix != null {
+        return try types.prefix.used_up_mark(ref)
+    }
+    if usize(ref.id) >= types.used_up_marks.len() {
+        return RowError.Malformed
+    }
+    return types.used_up_marks[usize(ref.id)].clone()
+}
+
+// storage: read the used-up mark of a declaration.
+fn (c: Engine).engine_used_up_mark(mark: ObjectRef) UsedUp!BodyError {
+    let read: UsedUp!RowError = c.input.types.used_up_mark(mark)
+    if read.error != null {
+        return BodyError.PrefixDamage
+    }
+    return read
+}
+
+// zig: helpers.zig:hasName
+fn engine_has_name(text: String, name: String) bool {
+    var from: usize = 0
+    for from <= text.len() {
+        let hit: ?usize = text[from..].index_of(name)
+        if hit == null {
+            break
+        }
+        let k: usize = from + hit
+        let at_start: bool = k == 0 || !engine_helpers_is_name_byte(text[k - 1])
+        let end: usize = k + name.len()
+        let ends: bool = end == text.len() || !engine_helpers_is_name_byte(text[end])
+        if at_start && ends {
+            return true
+        }
+        from = k + 1
+    }
+    return false
+}

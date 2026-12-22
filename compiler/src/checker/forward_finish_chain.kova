@@ -1,0 +1,892 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn place_candidate(k: ast::ExprKind) bool {
+    match k {
+        ast::ExprKind.Call => return true
+        ast::ExprKind.PathCall => return !k.value
+        ast::ExprKind.MethodCall => return k.arrow
+        _ => return false
+    }
+}
+
+// Only the immediate call under `try` can lend its success payload.
+fn tried_place(a: ast::Arena, e: ast::ExprRef) ?u32 {
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Try => {
+            let call: ast::ExprRef = k.value.strip_parens(a)
+            if place_candidate(a.expr(call).kind) {
+                return call.index
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// Only this call may choose the writable twin. Arguments and any nested
+// receivers resolve in their own contexts.
+fn (s: mut Forward)->place_value(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    kind: checked::ResultPlace,
+) checked::Type {
+    return s->resolve_place(mut b, src, a, e, kind).type
+}
+
+struct ForwardPlaceValue {
+    type: checked::Type,
+    kind: checked::ResultPlace,
+}
+
+fn (s: mut Forward)->resolve_place(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    kind: ?checked::ResultPlace,
+) ForwardPlaceValue {
+    let outer_kind: ?checked::ResultPlace = s.place_kind
+    s.place_kind = kind
+    let outer: ?u32 = s.place_expr
+    s.place_expr = tried_place(a, e) ?? e.index
+    let t: checked::Type = s->expr(mut b, src, a, e, checked::ERR)
+    let resolved: bool = s.place_expr == null && s.place_kind != null
+    let actual: checked::ResultPlace = s.place_kind ?? checked::ResultPlace.None
+    s.place_expr = outer
+    s.place_kind = outer_kind
+    if kind == null && resolved && actual == checked::ResultPlace.None {
+        return ForwardPlaceValue{ type: t, kind: actual }
+    }
+    // A dot receiver reads a tried result. It never requires a place or
+    // selects a writable twin, but an immediate call may supply a view.
+    if (
+        kind != checked::ResultPlace.None
+        && (!resolved || s.value == null || s.path == 0 || !s.view || t.is_union())
+    ) {
+        if (
+            (kind ?? actual) == checked::ResultPlace.Whole
+            && resolved
+            && t.is_union()
+            && s.reason == 0
+        ) {
+            s->untried_place(b, src, a, e, t)
+        } else if (
+            !resolved
+            && place_candidate(a.expr(e).kind)
+            && s.reason == 0
+            && s.value != null
+            && s.path == 0
+            && !s.view
+        ) {
+            // A built-in such as `ptr::read` has no declaration to ask.
+            s.unplaced = ForwardUnplaced{ call: e, view: false, iterator_: false, .. }
+        }
+        s->stop(302)
+    }
+    return ForwardPlaceValue{ type: t, kind: actual }
+}
+
+// The hidden binding replaces only the call. Keep the caller's path
+// opaque to loans, and resolve projections against the returned type.
+// Whether `e` is `place` itself or what its fields and items start from.
+fn projects_from(a: ast::Arena, place: ast::ExprRef, e: ast::ExprRef) bool {
+    var at: ast::ExprRef = place
+    for at != e {
+        let k: ast::ExprKind = a.expr(at).kind
+        match k {
+            ast::ExprKind.Field => at = k.object
+            ast::ExprKind.Index => at = k.object
+            ast::ExprKind.Paren => at = k.value
+            _ => return false
+        }
+    }
+    return true
+}
+
+fn place_base(a: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
+    return place_head(a, e, false).call
+}
+
+struct ForwardPlaceHead {
+    call: ?ast::ExprRef = null,
+    projections: usize = 0,
+}
+
+fn place_head(a: ast::Arena, e: ast::ExprRef, twin: bool) ForwardPlaceHead {
+    var base: ast::ExprRef = e
+    var projections: usize = 0
+    for {
+        let k: ast::ExprKind = a.expr(base).kind
+        match k {
+            ast::ExprKind.Field => base = k.object
+            ast::ExprKind.Index => base = k.object
+            ast::ExprKind.MethodCall => {
+                if twin || k.arrow {
+                    return ForwardPlaceHead{ call: base, projections: projections }
+                }
+                return ForwardPlaceHead{ .. }
+            }
+            _ => {
+                if place_candidate(k) {
+                    return ForwardPlaceHead{ call: base, projections: projections }
+                }
+                return ForwardPlaceHead{ .. }
+            }
+        }
+        projections += 1
+    }
+}
+
+// A bound target is already in evaluation order. Record each projection
+// as its subscript finishes, without deferring or renumbering any reads.
+struct ForwardBound {
+    base: ast::ExprRef,
+    target: ast::ExprRef,
+    site: u32,
+    local: u32,
+    borrow: bool,
+    collection: bool = false,
+}
+
+fn (s: mut Forward)->bound_path(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    bound: ForwardBound,
+    t: checked::Type,
+) checked::Type {
+    // A collection evaluates each projection, unlike a Ref which
+    // collapses the path into one occurrence.
+    if !bound.collection {
+        return s->bound_step(mut b, src, a, e, bound, t)
+    }
+    let site: u32 = s.events->reserve()
+    let result: checked::Type = s->bound_step(mut b, src, a, e, bound, t)
+    let expr: ?checked::ExprId = s.value
+    if expr != null && !has_loc(s.out.expr(expr).kind) {
+        s->lift_origin(src, a.expr(e).start)
+    }
+    s->expression_fact(b, site, expr)
+    return result
+}
+
+fn (s: mut Forward)->bound_step(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    bound: ForwardBound,
+    t: checked::Type,
+) checked::Type {
+    if e == bound.base {
+        if bound.site != 0 {
+            s.events.uses[usize(bound.site - 1)].value = checked::ValueRow{
+                source: t,
+                mode: checked::Mode.WritePlace,
+                place: checked::PlaceId{ index: bound.local },
+                backing: checked::Backing.Place,
+            }
+        }
+        return t
+    }
+    let k: ast::ExprKind = a.expr(e).kind
+    let parent: ast::ExprRef
+    match k {
+        ast::ExprKind.Field => parent = k.object
+        ast::ExprKind.Index => parent = k.object
+        ast::ExprKind.Slice => {
+            if !bound.collection || e != bound.target || s.depth >= 96 || k.colon != null {
+                return s->stop(1909)
+            }
+            s.depth += 1
+            let source: checked::Type = s->bound_path(mut b, src, a, k.object, bound, t)
+            if s.reason != 0 || b.returned_list(source) == null {
+                s.depth -= 1
+                return s->stop(1909)
+            }
+            // Just like a subscript, the bounds run while the hidden
+            // binding already holds the place exclusively.
+            let loans: usize = s.loans.len()
+            s->pending_argument(false)
+            s->pass_borrow(s.path)
+            s->reserve(s.path, true, 0)
+            let slice: checked::Type = s->slice_tail(
+                mut b,
+                src,
+                a,
+                e,
+                source,
+                k.start,
+                k.end,
+                k.inclusive,
+                k.open,
+            )
+            s->release_loans(loans)
+            s.depth -= 1
+            return slice
+        }
+        _ => return s->stop(1909)
+    }
+    if s.depth >= 96 {
+        return s->stop(1909)
+    }
+    s.depth += 1
+    let owner: checked::Type = s->bound_path(mut b, src, a, parent, bound, t)
+    s.depth -= 1
+    let id: ?u32 = owner.named_index()
+    if id == null || !s->indexed(b.types, id) {
+        return s->stop(1909)
+    }
+    let object: ?checked::ExprId = s.value
+    let result: checked::Type
+    let step: checked::Step
+    match k {
+        ast::ExprKind.Field => {
+            let row: TypeRow = b.types.row(id)
+            let field: ?u32 = engine_record_field(row.fields, k.name.text(src))
+            if (
+                row.c_record != null
+                || k.colons
+                || k.arrow != null
+                || field == null
+                || (!row.fields[usize(field)].public && !b.forward_sees(src, row.src))
+            ) {
+                return s->stop(1909)
+            }
+            result = row.fields[usize(field)].type
+            s.steps->push(checked::PathStep.Field{ field: field })
+            step = checked::Step.Field{ field: field }
+            if bound.borrow && object != null {
+                s->emit(result, checked::ExprKind.Field{ object: object, index: field, arm: null })
+            }
+        }
+        ast::ExprKind.Index => {
+            if b.forward_is_slice(owner) {
+                return s->stop(1909)
+            }
+            result = s->item(b, owner)
+            let path: u32 = s.path
+            let loans: usize = s.loans.len()
+            // The call has handed out a place already. Even reads of its
+            // backing are excluded until the subscript is evaluated.
+            s->reserve(path, true, 0)
+            s->expr(mut b, src, a, k.index, checked::USIZE)
+            if s.reason == 100 && parent == bound.base {
+                s->handed_index(b, src, a, bound.base, k.index, path)
+            } else if s.reason == 100 {
+                s->index_conflict(b, src, a, e, k.object, k.index, path, true)
+            }
+            s->release_loans(loans)
+            s.path = path
+            s.view = true
+            let subscript: ?checked::ExprId = s.value
+            if s.reason != 0 || subscript == null {
+                return s->stop(1909)
+            }
+            let at: ?checked::Index = s->item_index(
+                b,
+                src,
+                a,
+                k.object,
+                k.index,
+                id,
+                subscript,
+                k.open,
+            )
+            if at == null {
+                return checked::ERR
+            }
+            step = checked::Step.Item{ index: checked::OccId{ index: s.events.completed } }
+            s.steps->push(checked::PathStep.Item{ at: at })
+            if bound.borrow && object != null {
+                s->emit(result, checked::ExprKind.ListIndex{ object: object, at: at })
+            }
+        }
+        _ => return s->stop(1909)
+    }
+    if bound.site != 0 {
+        let use: mut ForwardUse = mut s.events.uses[usize(bound.site - 1)]
+        let previous: checked::PlaceId = use.value.place
+        use.value.source = result
+        use.value.place.index = u32(s.events.projections.len())
+        s.events.projections->push(
+            ForwardProjection{
+                site: bound.site,
+                step: step,
+                target: previous,
+                previous: parent != bound.base,
+                intermediate: e != bound.target,
+                ..
+            },
+        )
+    }
+    return result
+}
+
+// A writable result stands for its call only until the argument is passed.
+// The synthetic slot is not a lexical name; retain the caller's path for loans.
+fn (s: mut Forward)->place_call(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    base: ast::ExprRef,
+) checked::Type {
+    let site: u32 = s.events->reserve()
+    let root: checked::Type = s->place_value(mut b, src, a, base, checked::ResultPlace.Whole)
+    return s->project_place(mut b, src, a, e, base, site, root)
+}
+
+fn (s: mut Forward)->project_place(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    base: ast::ExprRef,
+    site: u32,
+    root: checked::Type,
+) checked::Type {
+    let call: ?checked::ExprId = s.value
+    if s.reason != 0 || call == null {
+        return checked::ERR
+    }
+    let h: u32 = s->hidden_place(root, base)
+    s->emit(root, checked::ExprKind.Local{ local: h })
+    let start: usize = s.steps.len()
+    let ref: u32 = s.events->reserve()
+    let bound = ForwardBound{ base: base, target: e, site: ref, local: h, borrow: true, .. }
+    let t: checked::Type = s->bound_path(mut b, src, a, e, bound, root)
+    if s.reason != 0 {
+        return checked::ERR
+    }
+    if b.c != null {
+        // What C put off its alignment has no address to give.
+        let placed: ?ForwardPlaced = b.written_place(src, a, e, base, root)
+        if placed == null || placed.off() {
+            return s->stop(1115)
+        }
+    }
+    let path: checked::Run<checked::PathStep> = s.out->add_steps(s.steps[start..])
+    s.steps->keep_first(start)
+    s->emit(t, checked::ExprKind.Ref{ local: h, path: path, copied: false })
+    let value: ?checked::ExprId = s.value
+    if value != null {
+        s->emit(t, checked::ExprKind.PlaceBound{ local: h, call: call, then: value })
+        if site != 0 {
+            // PlaceBound borrows the synthetic binding exactly as its final
+            // Ref does. Its two children are the resolved call and this Ref.
+            let place: checked::ValueRow = s.events.uses[usize(ref - 1)].value
+            if path.count != 0 {
+                s.events.uses[usize(ref - 1)].edge = ForwardEdge.Projected
+                s.events.uses[usize(site - 1)].edge = ForwardEdge.Projected
+            }
+            s.events.uses[usize(ref - 1)].expr = value
+            s.events->finish(ref)
+            s.events.uses[usize(site - 1)].expr = s.value
+            s.events.uses[usize(site - 1)].value = place
+            s.events->finish(site)
+        }
+    }
+    return t
+}
+
+struct ForwardHiddenPlace {
+    path: u32,
+    prior: u32,
+    local: u32,
+    source: ast::ExprRef,
+}
+
+fn (s: mut Forward)->hidden_place(t: checked::Type, source: ast::ExprRef) u32 {
+    let h: u32 = s.next_local
+    s.hidden_places->push(
+        ForwardHiddenPlace{ path: s.path, prior: s.active_place, local: h, source: source },
+    )
+    s.active_place = u32(s.hidden_places.len())
+    let name: checked::Text = s.out->intern("${h}place")
+    s->add_local(checked::Local{ name: name, type: t, mutable: true, by_ref: true, .. })
+    return h
+}
+
+// A nonliteral left edge proves that the RHS must run before the target.
+// Leave potentially order-free arithmetic to the contextual checker.
+fn early_input(a: ast::Arena, e: ast::ExprRef) bool {
+    var input: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = a.expr(input.strip_parens(a)).kind
+        match k {
+            ast::ExprKind.Binary => input = k.lhs
+            ast::ExprKind.Unary => input = k.operand
+            ast::ExprKind.Name,
+            ast::ExprKind.Field,
+            ast::ExprKind.Give,
+            ast::ExprKind.ArrayLit,
+            ast::ExprKind.Interp,
+            ast::ExprKind.StructLit,
+            ast::ExprKind.Try,
+            ast::ExprKind.Call,
+            ast::ExprKind.MethodCall => return true
+            _ => return false
+        }
+    }
+}
+
+fn (s: mut Forward)->call_store(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    lhs: ast::ExprRef,
+    tried: bool,
+) bool {
+    let through: ?ast::ExprRef = lhs.whole_write(a)
+    let target: ast::ExprRef = through ?? lhs
+    let base: ?ast::ExprRef = place_base(a, target)
+    if tried && base == null && through == null {
+        // Before a non-call assignment `try` has no error to propagate.
+        // Resolve the target as a read; the literal has no contextual type.
+        let tried_target: ast::ExprKind = a.expr(write.target).kind
+        match tried_target {
+            ast::ExprKind.Try => {
+                if tried_target.value != target {
+                    return false
+                }
+            }
+            _ => return false
+        }
+        let rhs: ast::ExprKind = a.expr(write.value).kind
+        match rhs {
+            ast::ExprKind.Int => {
+                if rhs.c != null {
+                    return false
+                }
+            }
+            _ => return false
+        }
+        if (
+            binding_root(src, a, target) == null
+            || s->expr(mut b, src, a, target, checked::ERR) == checked::ERR
+        ) {
+            return false
+        }
+        let start: u32 = a.expr(write.target).start
+        let end: u32 = a.expr(write.value).end
+        let text: String = src.text[usize(a.expr(target).start)..<usize(end)]
+        let piece = diag::Piece{ start: start, end: end, text: text.clone(), .. }
+        s.reports->add_edit(
+            src,
+            start,
+            "try-operand",
+            "`try` before an assignment passes up the error of the call that hands out the place it changes, as in `try t->at(k).n += 1`, and `${source_of(src, a, target)}` is in no call's result",
+            "remove `try`: write `${text}`",
+            List<diag::Piece>.from([own piece]),
+        )
+        return true
+    }
+    if base == null || (base == target) != (through != null) {
+        return false
+    }
+    s->place_store(mut b, src, a, write, base, target, tried)
+    return true
+}
+
+// A bound store evaluates the input before the call, even for +=. Only
+// order-free literals can wait for a field type; reserve their site now.
+fn (s: mut Forward)->place_store(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    object: ast::ExprRef,
+    target_expr: ast::ExprRef,
+    tried: bool,
+) {
+    let early: ?checked::ExprId
+    let input: u32
+    let rhs: ast::ExprKind = a.expr(write.value.strip_parens(a)).kind
+    match rhs {
+        ast::ExprKind.Bool,
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Char,
+        ast::ExprKind.Null,
+        ast::ExprKind.String => {
+            early = null
+            input = s.events->reserve_literal()
+        }
+        _ => {
+            if !early_input(a, write.value) {
+                s->stop(1909)
+                return
+            }
+            let got: checked::Type = s->sink_expr(
+                mut b,
+                src,
+                a,
+                write.value,
+                checked::ERR,
+                write.op == null,
+            )
+            early = s.value
+            if early == null || got == checked::ERR || got.is_union() {
+                s->stop(1909)
+                return
+            }
+            if !s->plain(b, got) {
+                match rhs {
+                    ast::ExprKind.Give => {}
+                    ast::ExprKind.Field, ast::ExprKind.StructLit => {
+                        match s.out.expr(early).kind {
+                            checked::ExprKind.Variant, checked::ExprKind.StructLit => {}
+                            _ => {
+                                s->stop(1909)
+                                return
+                            }
+                        }
+                    }
+                    ast::ExprKind.Interp,
+                    ast::ExprKind.Call,
+                    ast::ExprKind.MethodCall,
+                    ast::ExprKind.Try => {
+                        if s.view || s.path != 0 {
+                            s->stop(1909)
+                            return
+                        }
+                    }
+                    _ => {
+                        s->stop(1909)
+                        return
+                    }
+                }
+                if write.op != null || !b.fact_owner(got) || s->slice_storage(b, got) {
+                    s->stop(1909)
+                    return
+                }
+                // Protect the transferred input before any fallible part of
+                // the target call, in the same order as an indexed store.
+                s->pending_argument(true)
+                s.drops->transfer()
+            }
+            input = s.events.completed
+        }
+    }
+    let dest: u32 = s.events->reserve()
+    let t: checked::Type
+    if tried {
+        // `try` guards the call, so the failed edge precedes any subscript.
+        s.place_expr = object.index
+        s.place_kind = checked::ResultPlace.Whole
+        let site: u32 = s.events->reserve()
+        t = s->errors_expr(mut b, src, a, write.target, object)
+        s.place_kind = checked::ResultPlace.None
+        if s.place_expr != null || !s.view || s.path == 0 {
+            s->stop(1909)
+            return
+        }
+        let value: ?checked::ExprId = s.value
+        s->expression_fact(b, site, value)
+    } else {
+        t = s->place_value(mut b, src, a, object, checked::ResultPlace.Whole)
+        s->unplaced_target(src, a, target_expr)
+    }
+    let call: ?checked::ExprId = s.value
+    if s.reason != 0 || call == null {
+        return
+    }
+    // A whole writable result binds directly to the hidden local. A slice
+    // assignment is a run copy, not replacement of that descriptor.
+    if object == target_expr && (b.types.is_slice(t) || (!s->plain(b, t) && !b.fact_owner(t))) {
+        s->stop(1909)
+        return
+    }
+    let start: usize = s.steps.len()
+    let local: u32 = s->hidden_place(t, object)
+    let bound = ForwardBound{
+        base: object,
+        target: target_expr,
+        site: dest,
+        local: local,
+        borrow: false,
+        ..
+    }
+    let target: checked::Type = s->bound_path(mut b, src, a, bound.target, bound, t)
+    if s.reason != 0 {
+        return
+    }
+    let op: ?ast::BinOp = write.op
+    var types = checked::Run<checked::Type>{ .. }
+    let absent: bool
+    match rhs {
+        ast::ExprKind.Null => absent = op == null && target.is_optional() && s->plain(b, target)
+        _ => absent = false
+    }
+    let custom: bool = (
+        op != null
+        && early == null
+        && !b.time_value(target)
+        && !b.types.builtin_compound_assignment(target, op)
+    )
+    var func: ?u32 = null
+    if op != null && early != null && b.time_value(target) {
+        let right: checked::Type = s.out.expr(early).type
+        func = s->time_assignment(mut b, op, target, right)
+        if func == null {
+            return
+        }
+    } else if (
+        !custom
+        && (
+            (
+                early == null
+                && !absent
+                && !target.is_number()
+                && target != checked::BOOL
+                && target.base() != checked::STRING
+            )
+            || (
+                write.op != null
+                && (!target.is_number() || (!target.is_int() && write.op.is_integer_only()))
+            )
+        )
+    ) {
+        s->stop(1909)
+        return
+    }
+    let path: checked::Run<checked::PathStep> = s.out->add_steps(s.steps[start..])
+    s.steps->keep_first(start)
+    if dest != 0 {
+        s.events->finish(dest)
+        s.events.uses[usize(dest - 1)].edge = ForwardEdge.Destination{
+            projected: object != target_expr,
+            path: checked::Run<checked::PathStep>{ .. },
+        }
+    }
+    let value: ?checked::ExprId
+    if early == null {
+        if custom && op != null {
+            let selected: ?ForwardOperation = s->assignment_operation(
+                mut b,
+                src,
+                a,
+                write,
+                op,
+                target,
+            )
+            if selected == null {
+                return
+            }
+            types = selected.args
+            func = selected.callee.slot
+        } else {
+            s->sink_expr(mut b, src, a, write.value, target, write.op == null)
+        }
+        s->literal_fact(input)
+        value = s.value
+    } else if func != null || s.out.expr(early).type == target {
+        value = early
+    } else if (
+        write.op == null
+        && target.is_optional()
+        && target.item() == s.out.expr(early).type
+        && s->plain(b, target)
+    ) {
+        s->emit(target, checked::ExprKind.Wrap{ operand: early })
+        value = s.value
+        s->injection_fact(b, input, value)
+    } else {
+        s->stop(1909)
+        return
+    }
+    if value == null || s.reason != 0 {
+        s->stop(1909)
+        return
+    }
+    if write.op != null && target.is_int() {
+        s->integer_binary(
+            src,
+            a,
+            null,
+            write.target,
+            write.op_start,
+            target,
+            write.value,
+            write.op,
+            null,
+            value,
+        )
+    }
+    let assign = checked::Assign{
+        local: local,
+        path: path,
+        type: target,
+        op: write.op,
+        value: value,
+        loc: s->location(src, write.op_start),
+        func: func,
+        type_args: types,
+        bind: call,
+    }
+    s.rows->push(checked::Stmt.Assign{ assign: assign })
+}
+
+// A writable twin reuses the syntax of its ordinary counterpart.
+fn arrow_method(k: ast::ExprKind, arrow: bool) ast::ExprKind {
+    match k {
+        ast::ExprKind.MethodCall => {
+            return ast::ExprKind.MethodCall{
+                object: k.object,
+                name: k.name,
+                args: k.args,
+                arrow: arrow,
+                type_args: k.type_args,
+            }
+        }
+        _ => return k
+    }
+}
+
+// A writable result can lend the items of a List, not the backing of a
+// read-only slice field. Array projections require a different conversion.
+fn (b: BodyInput).returned_list(t: checked::Type) ?checked::Type {
+    let id: ?u32 = t.named_index()
+    if id == null || t.is_optional() || !b.types.holds(id) {
+        return null
+    }
+    let decl: ?u32 = b.types.row(id).generic
+    if decl == null || !b.types.holds(decl) || b.types.is_slice(t) {
+        return null
+    }
+    let items: ?RunItems = b.types.run_items_in(t, b.units)
+    if items == null {
+        return null
+    }
+    return items.item
+}
+
+fn collection_base(a: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Slice => return place_base(a, k.object)
+        _ => return place_base(a, e)
+    }
+}
+
+fn (s: mut Forward)->returned_receiver(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    base: ast::ExprRef,
+    name: String,
+) checked::Type {
+    match a.expr(e).kind {
+        ast::ExprKind.Slice => return s->place_range(mut b, src, a, e, base, null)
+        _ => {}
+    }
+    let slice: ?u32!RowError = b.type_names.get(b.types.installed(), SLICE_DECL)
+    if slice.error == null && slice != null && b.forward_method(slice, name) != null {
+        return s->place_range(mut b, src, a, e, base, name)
+    }
+    return s->place_call(mut b, src, a, e, base)
+}
+
+fn returned_range(a: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Slice => return place_base(a, k.object)
+        _ => return null
+    }
+}
+
+fn (s: mut Forward)->place_range(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    base: ast::ExprRef,
+    promoted: ?String,
+) checked::Type {
+    return s->bound_collection(mut b, src, a, e, base, promoted, false)
+}
+
+fn (s: mut Forward)->bound_collection(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    base: ast::ExprRef,
+    promoted: ?String,
+    foreign: bool,
+) checked::Type {
+    let site: u32 = s.events->reserve()
+    let root: checked::Type = s->place_value(mut b, src, a, base, checked::ResultPlace.Whole)
+    let call: ?checked::ExprId = s.value
+    if s.reason != 0 || call == null {
+        return checked::ERR
+    }
+    let h: u32 = s->hidden_place(root, base)
+    s->emit(root, checked::ExprKind.Local{ local: h })
+    let start: usize = s.steps.len()
+    let bound = ForwardBound{
+        base: base,
+        target: e,
+        site: 0,
+        local: h,
+        borrow: true,
+        collection: true,
+    }
+    let t: checked::Type = s->bound_path(mut b, src, a, e, bound, root)
+    let result: checked::Type
+    if foreign {
+        // C borrows the backing items, not a writable Kova descriptor.
+        // Only the outer PlaceBound carries the foreign write intent.
+        s.steps->keep_first(start)
+        if (
+            s.reason != 0
+            || !s.fixed_address(s.path)
+            || (b.returned_list(t) == null && s.range_backing(b, t) == null)
+        ) {
+            return s->stop(1818)
+        }
+        s->write_place(s.path, ForwardWrite.Borrow)
+        s->reserve_path(s.path, s.origin(s.path), true, s.depth, true)
+        let items: ?checked::ExprId = s->foreign_items(mut b, t, false)
+        if items == null {
+            return s->stop(1818)
+        }
+        result = s.out.expr(items).type
+    } else if promoted != null {
+        // Do not promote a collection that declares the method itself.
+        let item: ?checked::Type = b.returned_list(t)
+        if s.reason != 0 || item == null || s->direct_method(b, t, promoted) != null {
+            return s->stop(302)
+        }
+        let slice: checked::Type = b->forward_slice(item)
+        result = s->lend_items(b, t, slice, start)
+    } else {
+        s.steps->keep_first(start)
+        result = s->borrow_range(b, t)
+    }
+    let value: ?checked::ExprId = s.value
+    if s.reason != 0 || value == null {
+        return checked::ERR
+    }
+    s->emit(result, checked::ExprKind.PlaceBound{ local: h, call: call, then: value })
+    if site != 0 {
+        let place: checked::ValueRow = s.events.outer_value(s.events.completed)
+        s.events.uses[usize(site - 1)].expr = s.value
+        s.events.uses[usize(site - 1)].value = place
+        if foreign {
+            s.events.uses[usize(site - 1)].writable_items = true
+            s.events.uses[usize(site - 1)].value.mode = checked::Mode.WriteView
+        }
+        s.events->finish(site)
+    }
+    return result
+}

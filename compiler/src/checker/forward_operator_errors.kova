@@ -1,0 +1,1604 @@
+//! Operands an operator doesn't take, reported by the walk. Every caller has
+//! proven the fault from types it knows; an unknown one stays a stop there.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// Reports the fault, and leaves a value of type `t` that no row holds.
+fn (s: mut Forward)->operator_fault(
+    b: BodyInput,
+    src: diag::Source,
+    at: u32,
+    advice: own OperatorAdvice,
+    t: checked::Type,
+) checked::Type {
+    // An operand nothing decided explains the operation itself.
+    if s.reason != 0 {
+        return checked::ERR
+    }
+    if advice.edit != null {
+        s->control_fix(b, src, at, own advice.code, own advice.message, own advice.edit)
+    } else {
+        s.reports->add(src, at, own advice.code, own advice.message, own advice.fix)
+    }
+    return s->missing_value(t)
+}
+
+// A comparison of floats that is the same for every value but a NaN, or for
+// every value. Null where neither is proven.
+fn (s: Forward).float_comparison(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    lhs: checked::ExprId,
+    rhs: checked::ExprId,
+) ?OperatorAdvice {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Binary => {
+            let math: FixModule = b.scope.fix_module(b.modules, "std::math")
+            let advice: ?OperatorAdvice = nan_advice(
+                s.out,
+                src,
+                a,
+                e,
+                k.op,
+                k.lhs,
+                k.rhs,
+                lhs,
+                rhs,
+                math.name,
+            )
+            if advice != null {
+                return advice
+            }
+            return s.same_answer(b, src, a, e, lhs, rhs)
+        }
+        _ => return null
+    }
+}
+
+// An ordering that gives one answer whatever its operands hold.
+fn (s: Forward).same_answer(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    lhs: checked::ExprId,
+    rhs: checked::ExprId,
+) ?OperatorAdvice {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Binary => {
+            let t: checked::Type = s.out.expr(lhs).type
+            let ty: String = b.table_type_name(t, src, b.units)
+            let numeric: u8 = b.types.forward_numeric(t)
+            return fixed_comparison(s.out, src, a, e, k.op, k.lhs, k.rhs, lhs, rhs, ty, numeric)
+        }
+        _ => return null
+    }
+}
+
+// Two vectors or masks of one type, joined by an operator they don't have.
+fn (s: mut Forward)->lane_fault(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) checked::Type {
+    let node: ast::Expr = a.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Binary => {
+            let x: String = source_of(src, a, k.lhs)
+            let y: String = source_of(src, a, k.rhs)
+            let advice: ?OperatorAdvice = lane_operator_advice(
+                k.op,
+                t,
+                node.start,
+                node.end,
+                x,
+                y,
+                false,
+            )
+            if advice != null {
+                let result: checked::Type
+                if k.op.is_comparison() {
+                    result = t.mask_of()
+                } else {
+                    result = t
+                }
+                return s->operator_fault(b, src, k.op_start, own advice, result)
+            }
+        }
+        _ => {}
+    }
+    return s->stop(18)
+}
+
+// The type parameter a type is, or holds as an argument.
+fn (types: TypeStore).held_parameter(t: checked::Type, depth: u32) ?checked::Type {
+    let id: ?u32 = t.base().named_index()
+    if id == null || !types.holds(id) || depth == 64 {
+        return null
+    }
+    let row: TypeRow = types.row(id)
+    if row.param {
+        return t.base()
+    }
+    for arg in row.args {
+        let found: ?checked::Type = types.held_parameter(arg, depth + 1)
+        if found != null {
+            return found
+        }
+    }
+    return null
+}
+
+// `op` compares `x`, whose type is or holds the parameter `param`, which has
+// no constraint that grants it.
+fn ungranted_comparison(op: ast::BinOp, x: String, ty: String, param: String) OperatorAdvice {
+    let constraint: String
+    let grants: String
+    if op == ast::BinOp.Eq || op == ast::BinOp.Ne {
+        constraint = "std::Equality"
+        grants = "`==` and `!=`"
+    } else {
+        constraint = "std::Order"
+        grants = "`<`, `<=`, `>` and `>=`"
+    }
+    let holds: String
+    if ty.trim_prefix("?") == param {
+        holds = ""
+    } else {
+        holds = ", which holds the type parameter `${param}`"
+    }
+    return OperatorAdvice{
+        code: "type-parameter",
+        message: "`${op.symbol()}` can't compare `${x}`, ${diag::an(ty)}${holds}: a body can move or drop a value of a type parameter, and use what its constraints grant",
+        fix: "constrain `${param}` by `${constraint}`, as in `${param}: ${constraint}` where `${param}` is declared: it grants ${grants}",
+        ..
+    }
+}
+
+// Whether `==` compares an operand of type `t` as a `whole`: as it is, as the
+// value of an optional, or as a run of the same items.
+fn (b: BodyInput).compared_as(t: checked::Type, whole: checked::Type) bool {
+    if t == whole || (whole.is_optional() && t == whole.item()) {
+        return true
+    }
+    let item: checked::Type = b.run_item(t)
+    return item != checked::ERR && item == b.run_item(whole)
+}
+
+// `==` on two values of `t`, where `bad`, the type or a part of it, has none.
+fn (b: BodyInput).unequal_advice(
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    left: ast::ExprRef,
+    t: checked::Type,
+    bad: checked::Type,
+) OperatorAdvice {
+    let ty: String = b.table_type_name(t, src, b.units)
+    let name: String = b.table_type_name(bad, src, b.units)
+    let id: ?u32 = bad.named_index()
+    if id != null && b.types.row(id).param {
+        return ungranted_comparison(op, expression_text(src, a, left), ty, name)
+    }
+    let whole: bool = t.base() == bad
+    let symbol: String = op.symbol()
+    if whole && b.types.c_function(bad) != null {
+        return OperatorAdvice{
+            code: "operand-type",
+            message: "`${symbol}` doesn't compare two C function pointers, `${name}`: one is tested against `null` only, as one function may have an address for each C type it is passed as",
+            fix: "test each against `null`; to know which function C was given, keep that in the context beside it",
+            ..
+        }
+    }
+    if whole && id != null && b.types.row(id).iface != null {
+        let x: String = expression_text(src, a, left)
+        return misfit_advice(op, x, ty, b.types.row(id), "numbers")
+    }
+    let message: String
+    if bad.is_lanes() {
+        message = "`${symbol}` can't compare ${diag::an(ty)} for equality: `${name}`'s lane comparison gives a mask, not a `bool`"
+    } else if whole {
+        message = "`${symbol}` compares numbers, `bool`s, `String`s and types that implement `std::Equality`, and `${name}` doesn't"
+    } else if b.types.run_items_in(t.base(), b.units) != null {
+        message = "`${symbol}` compares the items of a list, an array or a slice only when they have `${symbol}`, and `${name}` doesn't"
+    } else {
+        let inner: String = b.table_type_name(t.base(), src, b.units)
+        message = "`${symbol}` compares ${diag::an(inner)} only when what it holds compares, and `${name}` doesn't"
+    }
+    let fix: String
+    if id != null && b.sees_module(src, b.types.row(id).src) {
+        fix = b.types.field_equality_fix(b.units, bad, b.types.row(id))
+    } else {
+        // Read from no module, so every name keeps its own.
+        let outside = TypeRow{ name: "-", src: b.source_ref, .. }
+        fix = b.types.field_equality_fix(b.units, bad, outside)
+    }
+    return OperatorAdvice{ code: "operand-type", message: own message, fix: own fix, .. }
+}
+
+// What is wrong with one operand of an ordering or of arithmetic. Null where
+// its type takes the operator, or isn't known well enough to say.
+fn (b: BodyInput).operand_advice(
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    e: ast::ExprRef,
+    t: checked::Type,
+    other: ?checked::Type,
+) ?OperatorAdvice {
+    // An optional's own error depends on the tests before it.
+    if t == checked::ERR || t.is_optional() || t.is_union() || t.is_lanes() || b.time_value(t) {
+        return null
+    }
+    let compares: bool = op.is_comparison()
+    let symbol: String = op.symbol()
+    let x: String = expression_text(src, a, e)
+    if t.is_float() && op.is_integer_only() {
+        return EngineFloatBits.Bin{ op: op }.float_bits_advice(x, t)
+    }
+    if t.is_number() || (compares && t == checked::STRING) {
+        return null
+    }
+    let numbers: String
+    if op.is_integer_only() {
+        numbers = "integers"
+    } else {
+        numbers = "numbers"
+    }
+    if t == checked::STRING {
+        return OperatorAdvice{
+            code: "operand-type",
+            message: "`${symbol}` works on ${numbers} only, not on a `String`",
+            fix: "to compute with a byte, write `${x}[i]`, a `u8`",
+            ..
+        }
+    }
+    let ty: String = b.table_type_name(t, src, b.units)
+    if t == checked::BOOL {
+        let fix: String
+        if compares {
+            fix = "`bool`s compare only with `==` and `!=`"
+        } else if other != null && other.is_float() {
+            fix = "`bool`s take `&&`, `||` and `!`; to count one as 0 or 1, convert it, as in `${b.table_type_name(other, src, b.units)}(u8(${x}))`"
+        } else if other != null && other.is_number() {
+            fix = "`bool`s take `&&`, `||` and `!`; to count one as 0 or 1, convert it, as in `${b.table_type_name(other, src, b.units)}(${x})`"
+        } else {
+            fix = "`bool`s take `&&`, `||` and `!`"
+        }
+        return OperatorAdvice{
+            code: "operand-type",
+            message: "`${symbol}` needs ${numbers}, not ${diag::an(ty)}",
+            fix: own fix,
+            ..
+        }
+    }
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return null
+    }
+    let row: TypeRow = b.types.row(id)
+    if row.param {
+        if compares {
+            if b.types.ordered_of(t) != Has.No {
+                return null
+            }
+            return ungranted_comparison(op, x, ty, ty)
+        }
+        let grant: ?EngineGrantKey = binary_grant(op)
+        let bounds: u8 = b.types.forward_numeric(t)
+        if grant == null || engine_granted(bounds, grant) {
+            return null
+        }
+        return grant.grant_advice("`${symbol}`", x, ty, bounds)
+    }
+    if !b.types.holds(row.decl(id)) || (compares && b.types.ordered_of(t) != Has.No) {
+        return null
+    }
+    if !compares {
+        let param: ?checked::Type = b.types.held_parameter(t, 0)
+        if param != null {
+            let p: String = b.table_type_name(param, src, b.units)
+            return OperatorAdvice{
+                code: "type-parameter",
+                message: "`${symbol}` can't work on `${x}`, ${diag::an(ty)}, which holds the type parameter `${p}`: a body can move or drop a value of a type parameter, and use what its constraints grant",
+                fix: "compute where the type is known, in the caller, and pass the result in; or write the function for one type, as `u32` in place of `${p}`",
+                ..
+            }
+        }
+    }
+    if b.types.pointee(t) != null {
+        if compares {
+            return OperatorAdvice{
+                code: "operand-type",
+                message: "`${symbol}` doesn't compare raw pointers: two addresses are equal or not, with `==` and `!=`",
+                fix: "compare with `==` or `!=`, or compare the offsets the pointers were given by",
+                ..
+            }
+        }
+        return OperatorAdvice{
+            code: "operand-type",
+            message: "`${symbol}` doesn't work on `${x}`, ${diag::an(ty)}, a raw pointer: the address `i` items on is `ptr::add(${x}, i)`, which marks its line",
+            fix: "write `ptr::add(${x}, i)`, with `import std::ptr`",
+            ..
+        }
+    }
+    if !compares && row.variants == null && ast::Operator.from_binary(op) != null {
+        let to: ?u32
+        if other == null {
+            to = null
+        } else {
+            to = other.named_index()
+        }
+        if to != null && b.types.holds(to) {
+            return OperatorAdvice{
+                code: "operand-type",
+                message: "`${symbol}` is not declared for `${ty}` and `${b.table_type_name(other ?? t, src, b.units)}`",
+                fix: "work on a number it holds; or, if the type is yours, declare the operator for the two",
+                ..
+            }
+        }
+    }
+    return misfit_advice(op, x, ty, row, numbers)
+}
+
+// The plain form for a declared type under an operator it doesn't have.
+fn misfit_advice(
+    op: ast::BinOp,
+    x: String,
+    ty: String,
+    row: TypeRow,
+    numbers: String,
+) OperatorAdvice {
+    let symbol: String = op.symbol()
+    let compares: bool = op.is_comparison()
+    let message: String
+    let fix: String
+    if row.iface != null {
+        let use: String
+        if compares {
+            use = "compare"
+        } else {
+            use = "work on"
+        }
+        message = "`${symbol}` can't ${use} `${x}`, ${diag::an(ty)}: an interface value is a borrow of a value of any type that implements it, and has only the interface's functions"
+        fix = "call a function of `${ty}` that gives what to ${use}"
+    } else if row.variants != null {
+        if compares {
+            message = "`${symbol}` can't compare two `${ty}`s: the variants of an enum have no order, unless it implements `std::Order`"
+            fix = "compare with `==` or `!=`, or write a `match` on `${x}`"
+        } else {
+            message = "`${symbol}` works on ${numbers} only, not on ${diag::an(ty)}"
+            fix = "write a `match` on `${x}` that gives a number for each variant"
+        }
+    } else if compares {
+        message = "`${symbol}` compares numbers, `String`s and types that implement `std::Order`, and `${ty}` doesn't"
+        fix = "compare what it holds or what a function of it gives; or, if the type is yours, add `std::Order` to its declaration"
+    } else {
+        message = "`${symbol}` works on ${numbers} only, not on ${diag::an(ty)}"
+        if ast::Operator.from_binary(op) == null {
+            fix = "work on a number it holds, or give the operation a function name"
+        } else {
+            fix = "work on a number it holds; or, if the type is yours, declare the operator for it"
+        }
+    }
+    return OperatorAdvice{ code: "operand-type", message: own message, fix: own fix, .. }
+}
+
+// `"%d items" % n` fills in a format string in Python. The value beside it is
+// checked alone, for its own errors and for its type.
+fn (s: mut Forward)->format_fault(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    at: u32,
+    sides: [2]ast::ExprRef,
+) checked::Type {
+    let given: usize = s.reports.items.len()
+    let t: checked::Type = s->expr(mut b, src, a, sides[1], checked::ERR)
+    if s.reason != 0 && s.reports.items.len() == given {
+        return t
+    }
+    let node: ast::Expr = a.expr(e)
+    let message = "`%` doesn't fill in a format string: ${FORMAT_MESSAGE}"
+    let types: [2]checked::Type = [checked::STRING, t]
+    let text: ?String = printed_text(src, a, "%f", sides, types, "")
+    if text != null {
+        let edit = EngineEdit{ start: node.start, end: node.end, text: own text, .. }
+        s->control_fix(b, src, at, "string-format", own message, own edit)
+    } else {
+        s.reports->add(src, at, "string-format", own message, FORMAT_ADVICE)
+    }
+    return s->missing_value(checked::STRING)
+}
+
+// The first operand, left to right, that `op` doesn't take. Null where
+// neither is proven wrong.
+fn (s: mut Forward)->operand_fault(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    lt: checked::Type,
+    rt: ?checked::Type,
+) bool {
+    if s.reason != 0 {
+        return false
+    }
+    let node: ast::Expr = a.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Binary => {
+            if rt != null && s->pair_fault(b, src, a, e, lt, rt) {
+                return true
+            }
+            let word: ?String = bool_operator(k.op)
+            if word != null && lt == checked::BOOL && rt == checked::BOOL {
+                let what: String
+                if k.op == ast::BinOp.BitXor {
+                    what = "tells whether two `bool`s differ"
+                } else {
+                    what = "joins two `bool`s"
+                }
+                let edit = EngineEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: "${source_of(src, a, k.lhs)} ${word} ${source_of(src, a, k.rhs)}",
+                    ..
+                }
+                s->control_fix(
+                    b,
+                    src,
+                    k.op_start,
+                    "operand-type",
+                    "`${k.op.symbol()}` works on integers, and `${word}` ${what}",
+                    own edit,
+                )
+                return true
+            }
+            if k.op == ast::BinOp.Add && rt != null && rt.is_int() && b.types.pointee(lt) != null {
+                let ptr: FixModule = b.scope.fix_module(b.modules, "std::ptr")
+                let x: String = source_of(src, a, k.lhs)
+                let y: String = source_of(src, a, k.rhs)
+                let ty: String = b.table_type_name(lt, src, b.units)
+                let edit = EngineEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: "${ptr.name}::add(${x}, ${y})",
+                    import_: "std::ptr",
+                    ..
+                }
+                s->control_fix(
+                    b,
+                    src,
+                    a.expr(k.lhs).start,
+                    "operand-type",
+                    "`+` doesn't work on `${x}`, ${diag::an(ty)}, a raw pointer: the address `${y}` items on is `ptr::add(${x}, ${y})`, which marks its line",
+                    own edit,
+                )
+                return true
+            }
+            let left: ?OperatorAdvice = b.operand_advice(src, a, k.op, k.lhs, lt, rt)
+            if left != null {
+                s.reports->add(
+                    src,
+                    a.expr(k.lhs).start,
+                    own left.code,
+                    own left.message,
+                    own left.fix,
+                )
+                return true
+            }
+            if rt == null || !b.operand_taken(k.op, lt) {
+                return false
+            }
+            let right: ?OperatorAdvice = b.operand_advice(src, a, k.op, k.rhs, rt, lt)
+            if right != null {
+                s.reports->add(
+                    src,
+                    a.expr(k.rhs).start,
+                    own right.code,
+                    own right.message,
+                    own right.fix,
+                )
+                return true
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+// Text, lanes and times decide an operation from either side, before its
+// operands are judged one by one.
+fn (s: mut Forward)->pair_fault(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    lt: checked::Type,
+    rt: checked::Type,
+) bool {
+    let node: ast::Expr = a.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Binary => {
+            if (
+                k.op == ast::BinOp.Add
+                && (lt.base() == checked::STRING || rt.base() == checked::STRING)
+            ) {
+                s->fresh_join(src, a, node)
+                return true
+            }
+            if lt.is_lanes() != rt.is_lanes() {
+                return s->lane_partner(b, src, a, k.op, k.lhs, k.rhs, lt, rt)
+            }
+            // An optional beside a time is one to test.
+            if (b.time_value(lt) || b.time_value(rt)) && !lt.is_optional() && !rt.is_optional() {
+                s->time_pair(b, src, k.op_start, k.op.symbol(), lt, rt)
+                return true
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+// A number written beside a value of `t`, the operand `side`, which `op` takes
+// with no number. The literal has no type of its own to judge the two by.
+fn (s: mut Forward)->beside_number(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    side: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    if (
+        s.reason != 0
+        || s.value == null
+        || t == checked::ERR
+        || op == ast::BinOp.Eq
+        || op == ast::BinOp.Ne
+        || op == ast::BinOp.Default
+        || t.is_lanes()
+        || t.is_optional()
+        || t.is_union()
+        || b.time_value(t)
+    ) {
+        return false
+    }
+    let kind: ?ast::Operator = ast::Operator.from_binary(op)
+    if kind != null && t.named_index() != null {
+        let number: checked::Type = b.types.operator_right_key(checked::TYPE_I64)
+        if !b.operator_undeclared(b.types.operator_key(kind, t, number)) {
+            return false
+        }
+    }
+    let advice: ?OperatorAdvice = b.operand_advice(src, a, op, side, t, null)
+    if advice == null {
+        return false
+    }
+    s.reports->add(src, a.expr(side).start, own advice.code, own advice.message, own advice.fix)
+    return true
+}
+
+// One value beside lanes isn't spread over them.
+fn (s: mut Forward)->lane_partner(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    lhs: ast::ExprRef,
+    rhs: ast::ExprRef,
+    lt: checked::Type,
+    rt: checked::Type,
+) bool {
+    let lanes: checked::Type
+    let given: checked::Type
+    let side: ast::ExprRef
+    if lt.is_lanes() {
+        lanes = lt
+        given = rt
+        side = rhs
+    } else {
+        lanes = rt
+        given = lt
+        side = lhs
+    }
+    if given.base() == lanes || given.is_union() || !b.types.forward_known(given) {
+        return false
+    }
+    let ty: String = b.table_type_name(lanes, src, b.units)
+    let x: String = source_of(src, a, side)
+    let fix: String
+    if lanes.is_vector() && given == lanes.lane() {
+        fix = "give every lane the value: `${ty}.filled(${x})`"
+    } else {
+        fix = "give ${diag::an(ty)} here"
+    }
+    s.reports->add(
+        src,
+        a.expr(side).start,
+        "operand-type",
+        "`${op.symbol()}` works lane by lane on two `${ty}`s, and `${x}` is ${diag::an(b.table_type_name(given, src, b.units))}",
+        own fix,
+    )
+    return true
+}
+
+// Whether `op` surely takes an operand of this type, so that a fault of the
+// other one is the first.
+fn (b: BodyInput).operand_taken(op: ast::BinOp, t: checked::Type) bool {
+    if t.is_number() {
+        return !(t.is_float() && op.is_integer_only())
+    }
+    let grant: ?EngineGrantKey = binary_grant(op)
+    return grant != null && engine_granted(b.types.forward_numeric(t), grant)
+}
+
+fn bool_operator(op: ast::BinOp) ?String {
+    match op {
+        ast::BinOp.BitAnd => return "&&"
+        ast::BinOp.BitOr => return "||"
+        ast::BinOp.BitXor => return "!="
+        _ => return null
+    }
+}
+
+// No declaration pairs these operand types, whatever their arguments.
+fn (b: BodyInput).operator_undeclared(key: EngineOperatorKey) bool {
+    if b.types.find_operator_key(b.operators, key) != null {
+        return false
+    }
+    let prefix: ?Prefix = b.types.installed()
+    if prefix == null {
+        return false
+    }
+    let slot: ?u32!RowError = prefix.operator_slot(operator_key_tag(key.op), key.left, key.right)
+    return slot.error == null && slot == null
+}
+
+// The operator is the one whose own body this is.
+fn (b: BodyInput).own_operator(key: EngineOperatorKey) bool {
+    let i: ?usize = b.types.find_operator_key(b.operators, key)
+    return i != null && !b.fact_key.test_ && b.operators[i].callee.slot == b.fact_key.ordinal
+}
+
+// Arithmetic on a declared type found no operator to call.
+fn (s: mut Forward)->arithmetic_fault(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    key: EngineOperatorKey,
+    commute: bool,
+    lhs: checked::ExprId,
+    rhs: ?checked::ExprId,
+) checked::Type {
+    if s.reason != 0 {
+        return checked::ERR
+    }
+    let lt: checked::Type = s.out.expr(lhs).type
+    let k: ast::ExprKind = a.expr(e).kind
+    let at: u32
+    let left: ast::ExprRef
+    let right: ?ast::ExprRef
+    match k {
+        ast::ExprKind.Binary => {
+            at = k.op_start
+            left = k.lhs
+            right = k.rhs
+        }
+        ast::ExprKind.Unary => {
+            at = k.op_start
+            left = k.operand
+            right = null
+        }
+        _ => return s->stop(1001)
+    }
+    if b.operator_undeclared(key) {
+        if rhs == null {
+            if s->unary_fault(b, src, a, e, lt) {
+                return s->missing_value(lt)
+            }
+            return s->stop(1001)
+        }
+        let rt: checked::Type = s.out.expr(rhs).type
+        if s->operand_fault(b, src, a, e, lt, rt) {
+            return s->fail_site(a, 1001)
+        }
+        return s->stop(1001)
+    }
+    let sig: SignatureRow!RowError = b->operator_signature(key)
+    if sig.error != null {
+        return s->stop(1001)
+    }
+    let f: Callee = sig.callee
+    if !s.child && !b.fact_key.test_ && b.fact_key.ordinal == f.slot {
+        let first: ?usize = s.own_parameter(b, src, a, left, false)
+        let second: ?usize
+        if right == null {
+            second = null
+        } else {
+            second = s.own_parameter(b, src, a, right, false)
+        }
+        let applies: bool
+        if right == null {
+            applies = first == 0
+        } else {
+            applies = (first == 0 && second == 1) || (first == 1 && second == 0)
+        }
+        if applies {
+            s.reports->add(
+                src,
+                at,
+                "operator-recursion",
+                "this operator applies itself to its own parameters, with no progress",
+                "compute with the operands' fields, or give the operation a named function",
+            )
+            return s->missing_value(f.types.ret ?? lt)
+        }
+        return s->stop(1001)
+    }
+    if !b.forward_reaches(src, f) {
+        let fix: String
+        if f.access.in_test_file && !b.scope.is_test_file {
+            fix = "move the declaration out of the test file"
+        } else {
+            fix = "mark its declaration `pub` in the operand's module"
+        }
+        s.reports->add(src, at, "operator-private", "`${sig.name}` is not visible here", own fix)
+        return s->fail_site(a, 1001)
+    }
+    if rhs != null {
+        let rt: checked::Type = s.out.expr(rhs).type
+        let on: checked::Type
+        let given: checked::Type
+        if commute {
+            on = rt
+            given = lt
+        } else {
+            on = lt
+            given = rt
+        }
+        let wanted: checked::Type = b->operator_operand(f, on)
+        if wanted != checked::ERR && wanted != given {
+            let to: String = b.table_type_name(wanted, src, b.units)
+            let from: String = b.table_type_name(given, src, b.units)
+            let fix: String
+            if given.is_number() && wanted.is_number() {
+                fix = "convert the scalar to `${to}` explicitly, as in `${to}(value)`"
+            } else {
+                fix = "supply ${diag::an(to)} instead"
+            }
+            s.reports->add(
+                src,
+                at,
+                "operator-types",
+                "`${sig.name}` takes ${diag::an(to)}, not ${diag::an(from)}, for `${f.types.params[1].name}`",
+                own fix,
+            )
+            return s->fail_site(a, 1001)
+        }
+    }
+    return s->stop(1001)
+}
+
+// The type a binary operator takes on its right, with `on` on its left.
+fn (b: mut BodyInput)->operator_operand(f: Callee, on: checked::Type) checked::Type {
+    if f.type_params.len() == 0 {
+        return f.types.params[1].type
+    }
+    var g = ForwardBindings.operator(f)
+    if !g->bind(mut b, f, f.types.params[0].type, on) {
+        return checked::ERR
+    }
+    return g.applied(mut b, f, f.types.params[1].type)
+}
+
+// Which parameter of the function itself a name is, or a copy of it.
+fn (s: Forward).own_parameter(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    copies: bool,
+) ?usize {
+    let slot: usize = s.own_operand(src, a, e, copies)
+    if slot == 0 || slot > b.params.len() {
+        return null
+    }
+    return slot - 1
+}
+
+// `-` or `~` on a value whose type surely has none.
+fn (s: mut Forward)->unary_fault(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    if s.reason != 0 {
+        return false
+    }
+    let node: ast::Expr = a.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Unary => {
+            let x: String = expression_text(src, a, k.operand)
+            if t.is_lanes() {
+                let receiver: String = test_receiver(a, k.operand, x)
+                let advice: OperatorAdvice = lane_unary_advice(k.op, t, node, x, receiver)
+                s->operator_fault(b, src, k.op_start, own advice, t)
+                return true
+            }
+            let at: ?UnaryFault = b.unary_advice(src, k.op, x, t)
+            if at == null {
+                return false
+            }
+            let start: u32
+            if at.operand {
+                start = a.expr(k.operand).start
+            } else {
+                start = k.op_start
+            }
+            s->operator_fault(b, src, start, own at.advice, t)
+            return true
+        }
+        _ => return false
+    }
+}
+
+struct UnaryFault {
+    advice: OperatorAdvice,
+    // Placed at the operand, not at the operator.
+    operand: bool = false,
+}
+
+fn (b: BodyInput).unary_advice(
+    src: diag::Source,
+    op: ast::UnaryOp,
+    x: String,
+    t: checked::Type,
+) ?UnaryFault {
+    if t == checked::ERR || t.is_optional() || t.is_union() || b.time_value(t) {
+        return null
+    }
+    let ty: String = b.table_type_name(t, src, b.units)
+    let id: ?u32 = t.named_index()
+    if id != null {
+        if !b.types.holds(id) || !b.types.holds(b.types.row(id).decl(id)) {
+            return null
+        }
+        if b.types.row(id).param {
+            let bounds: u8 = b.types.forward_numeric(t)
+            let grant: EngineGrantKey
+            let symbol: String
+            if op == ast::UnaryOp.Neg {
+                grant = EngineGrantKey.Negate
+                symbol = "`-`"
+            } else {
+                grant = EngineGrantKey.Bits
+                symbol = "`~`"
+            }
+            if engine_granted(bounds, grant) {
+                return null
+            }
+            return UnaryFault{ advice: grant.grant_advice(symbol, x, ty, bounds), .. }
+        }
+    }
+    if op == ast::UnaryOp.BitNot {
+        if t.is_int() {
+            return null
+        }
+        if t.is_float() {
+            return UnaryFault{ advice: EngineFloatBits.BitNot.float_bits_advice(x, t), .. }
+        }
+        let fix: String
+        if t == checked::BOOL {
+            fix = "to negate a `bool`, write `!${x}`"
+        } else if t == checked::STRING {
+            fix = "to flip the bits of a byte, write `~${x}[i]`, a `u8`"
+        } else {
+            fix = "flip the bits of an integer computed from it"
+        }
+        return UnaryFault{
+            advice: OperatorAdvice{
+                code: "operand-type",
+                message: "`~` flips the bits of an integer, and `${x}` is ${diag::an(ty)}",
+                fix: own fix,
+                ..
+            },
+            ..
+        }
+    }
+    if t.is_int() {
+        if t.is_signed() {
+            return null
+        }
+        let signed: String = checked::BUILTIN_NAMES[usize(engine_signed_for(t).word())]
+        return UnaryFault{
+            advice: OperatorAdvice{
+                code: "unsigned-negation",
+                message: "`-` on ${diag::an(ty)} would be wrong for every value but zero, because ${diag::an(ty)} can't be negative",
+                fix: "convert it to a signed type first, as in `-${signed}(${x})`",
+                ..
+            },
+            ..
+        }
+    }
+    if t.is_float() {
+        return null
+    }
+    let fix: String
+    if t == checked::BOOL {
+        fix = "to negate a `bool`, write `!${x}`"
+    } else if id != null && b.types.row(id).variants != null {
+        fix = "write a `match` on `${x}` that gives a number for each variant"
+    } else {
+        fix = "negate a number instead"
+    }
+    return UnaryFault{
+        advice: OperatorAdvice{
+            code: "operand-type",
+            message: "`-` needs a number, not ${diag::an(ty)}",
+            fix: own fix,
+            ..
+        },
+        operand: true,
+    }
+}
+
+// The operator a type declares for itself, applied to that operator's own
+// two parameters or copies of them: the call has no smaller values to end on.
+fn (s: mut Forward)->self_comparison(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    if s.reason != 0 {
+        return false
+    }
+    let by: ?String = b.fixed_by
+    if by == null || s.child || b.params.len() != 2 || t != b.params[0] {
+        return false
+    }
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Binary => {
+            let ordering: bool = by == "std::Order"
+            if (
+                (!ordering && by != "std::Equality")
+                || ordering != (k.op != ast::BinOp.Eq && k.op != ast::BinOp.Ne)
+            ) {
+                return false
+            }
+            let left: ?usize = s.own_parameter(b, src, a, k.lhs, true)
+            let right: ?usize = s.own_parameter(b, src, a, k.rhs, true)
+            if left == null || right == null {
+                return false
+            }
+            let symbol: String = k.op.symbol()
+            let fix: String = b.field_comparison(
+                src,
+                s.parameter_name(1),
+                s.parameter_name(2),
+                symbol,
+                t,
+                ordering,
+            )
+            let x: String = copied_name(src, a, k.lhs)
+            let y: String = copied_name(src, a, k.rhs)
+            s.reports->add(
+                src,
+                k.op_start,
+                "recursive-operator",
+                "`${symbol}` on ${x} and ${y} applies `${b.name}` to its own parameters, so it can recurse without progress",
+                own fix,
+            )
+            return true
+        }
+        _ => return false
+    }
+}
+
+fn uncloned(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ast::ExprRef {
+    var inner: ast::ExprRef = e.strip_parens(a)
+    for {
+        let k: ast::ExprKind = a.expr(inner).kind
+        match k {
+            ast::ExprKind.MethodCall => {
+                if k.arrow || k.args.len() != 0 || k.name.text(src) != "clone" {
+                    return inner
+                }
+                inner = k.object.strip_parens(a)
+            }
+            _ => return inner
+        }
+    }
+}
+
+fn copied_name(src: diag::Source, a: ast::Arena, e: ast::ExprRef) String {
+    let bare: ast::ExprRef = e.strip_parens(a)
+    let named: String = source_of(src, a, uncloned(src, a, e))
+    match a.expr(bare).kind {
+        ast::ExprKind.Name => return "`${named}`"
+        _ => return "`${source_of(src, a, bare)}`, a copy of `${named}`"
+    }
+}
+
+// How the body of `==` or `<` decides instead: by a field that compares.
+fn (b: BodyInput).field_comparison(
+    src: diag::Source,
+    x: String,
+    y: String,
+    symbol: String,
+    t: checked::Type,
+    ordering: bool,
+) String {
+    let id: ?u32 = t.named_index()
+    if id == null || b.types.row(id).variants != null || b.types.row(id).fields.len() == 0 {
+        return "compare what decides, as a `match` on `${x}` that gives a number for each variant"
+    }
+    for field in b.types.row(id).fields {
+        let works: bool
+        if ordering {
+            works = b.types.ordered_of(field.type) == Has.Yes
+        } else {
+            let lack: ComparisonLack = b.types.unequal_but(field.type, [])
+            works = lack.blocker == null && lack.refusal == null
+        }
+        if works {
+            return "compare their fields, as in `${x}.${field.name} ${symbol} ${y}.${field.name}`"
+        }
+    }
+    let first: Field = b.types.row(id).fields[0]
+    let how = "compare their fields, as in `${x}.${first.name} ${symbol} ${y}.${first.name}`"
+    let bound: String
+    if ordering {
+        bound = "std::Order"
+    } else {
+        bound = "std::Equality"
+    }
+    let of: String = b.table_type_name(first.type, src, b.units)
+    let owner: ?u32 = first.type.named_index()
+    if owner != null && b.types.holds(owner) && b.types.row(owner).param {
+        return "${how}, with `${of}` constrained by `${bound}` where the type declares it, as in `${of}: ${bound}`"
+    }
+    return "${how}, once `${of}` implements `${bound}`"
+}
+
+// `*x` or `x.*` where a value is read.
+fn (s: mut Forward)->deref_fault(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    operand: ast::ExprRef,
+    op: ast::UnaryOp,
+    at: u32,
+) checked::Type {
+    if s.reason != 0 {
+        return checked::ERR
+    }
+    let x: String = source_of(src, a, operand)
+    let inner: ast::ExprRef = operand.strip_parens(a)
+    var t: checked::Type = checked::ERR
+    var named = false
+    match a.expr(inner).kind {
+        // A name is looked up, not read: reading an owner would move it.
+        ast::ExprKind.Name => {
+            let slot: usize = s.slot(source_of(src, a, inner))
+            if slot != 0 {
+                t = s.locals[slot - 1].type
+                named = true
+            }
+        }
+        _ => {}
+    }
+    if !named {
+        t = s->expr(mut b, src, a, operand, checked::ERR)
+        if t == checked::ERR || s.reason != 0 {
+            return s->stop(16)
+        }
+    }
+    let node: ast::Expr = a.expr(e)
+    let to: ?checked::Type = b.types.pointee(t)
+    if to != null {
+        let ptr: FixModule = b.scope.fix_module(b.modules, "std::ptr")
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: "${ptr.name}::read(${x})",
+            import_: "std::ptr",
+            ..
+        }
+        s->control_fix(
+            b,
+            src,
+            at,
+            "dereference",
+            "there is no dereference: what a raw pointer points to is read with `ptr::read(p)`, which copies it, and marks its line",
+            own edit,
+        )
+        return s->missing_value(to)
+    }
+    let message: String
+    if op == ast::UnaryOp.DerefAfter {
+        message = "`.*` stands only left of `=`, where the whole value is written through a writable view; read, borrowed, or with a field or an item after it, `${x}` is written alone"
+    } else {
+        message = "there is no dereference: a name is the value itself, a field marked `indirect` is read as any other field, and a raw pointer is read with `ptr::read(p)`"
+    }
+    if s->plain(b, t) {
+        s->control_fix(b, src, at, "dereference", own message, EngineEdit.of(node, x.clone()))
+    } else {
+        s.reports->add(
+            src,
+            at,
+            "dereference",
+            own message,
+            "write `${x}` alone, or `own ${x}` where it is given away",
+        )
+    }
+    return s->missing_value(t)
+}
+
+// `*x = …`, or `x.* = …` where `x` is no writable view. True where it was
+// reported; the assignment is then checked as written to `x` itself.
+fn (s: mut Forward)->whole_fault(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    x: ast::ExprRef,
+    star: bool,
+) bool {
+    if s.reason != 0 {
+        return false
+    }
+    let lead: String
+    if star {
+        lead = "there is no dereference"
+    } else {
+        lead = "`.*` writes the whole value through a writable view"
+    }
+    let at: u32 = a.expr(write.target).start
+    let text: String = source_of(src, a, x)
+    let k: ast::ExprKind = s.access_kind(src, a, x)
+    match k {
+        ast::ExprKind.Name => {
+            let slot: usize = s.slot(src.spelling(k.text))
+            if slot == 0 {
+                return false
+            }
+            let local: ForwardLocal = s.locals[slot - 1]
+            if b.types.pointee(local.type) != null {
+                s->pointer_fault(b, src, a, write, text, lead)
+                s->refuse(1128)
+                return true
+            }
+            if (
+                local.type == checked::ERR
+                || b.types.is_slice(local.type)
+                || (write.op == ast::BinOp.Add && !local.type.is_number())
+            ) {
+                return false
+            }
+            if local.lock_data && !local.writable {
+                let line: u32 = src.line_col(local.start).line
+                s.reports->add(
+                    src,
+                    a.expr(x).start,
+                    "lock-read",
+                    "`${text}` is the data of the `lock` on line ${line}, which only reads it, so it can't change",
+                    "write `lock mut ${text} {` on line ${line}, which may change it",
+                )
+                s->refuse(1128)
+                return true
+            }
+            if local.writable && !local.owned {
+                if !star {
+                    return false
+                }
+                s->control_fix(
+                    b,
+                    src,
+                    at,
+                    "dereference",
+                    "`${text}` is a writable view, and there is no dereference: the whole value through a view is written with `.*`",
+                    whole_edit(src, a, write, "${text}.*"),
+                )
+                return true
+            }
+            if !local.writable && local.state.once == 0 {
+                // Checked on as a plain assignment, which can't write it.
+                s->missing(16)
+                return true
+            }
+            s->control_fix(
+                b,
+                src,
+                at,
+                "dereference",
+                "${lead}, and `${text}` is the function's own: `=` assigns it by its name",
+                whole_edit(src, a, write, text),
+            )
+            return true
+        }
+        ast::ExprKind.Field,
+        ast::ExprKind.Index,
+        ast::ExprKind.Call,
+        ast::ExprKind.PathCall,
+        ast::ExprKind.MethodCall => {
+            let t: checked::Type = s->expr(mut b, src, a, x, checked::ERR)
+            if t == checked::ERR || s.reason != 0 {
+                return false
+            }
+            // A place handed out read-only has an error of its own.
+            if b.types.pointee(t) == null && !reaches_place(a, x) {
+                match k {
+                    ast::ExprKind.MethodCall => {
+                        if !s.reads_only(b) {
+                            return false
+                        }
+                        s->only_read(src, a, k.name, k.object)
+                        s->refuse(1128)
+                        return true
+                    }
+                    _ => return false
+                }
+            }
+            let handed: ?String = s.hands_out(b, a, x)
+            if b.types.pointee(t) != null {
+                s->pointer_fault(b, src, a, write, text, lead)
+            } else if star && handed != null {
+                s->control_fix(
+                    b,
+                    src,
+                    at,
+                    "dereference",
+                    "`${text}` is the place `${handed}` hands out, and there is no dereference: the whole value through a view is written with `.*`",
+                    whole_edit(src, a, write, "${text}.*"),
+                )
+            } else {
+                let why: String
+                if star {
+                    why = own lead
+                } else {
+                    why = "`.*` stands after the name of a writable view alone"
+                }
+                s->control_fix(
+                    b,
+                    src,
+                    at,
+                    "dereference",
+                    "${why}, and `${text}` is a field or an item, which `=` assigns as it is",
+                    whole_edit(src, a, write, text),
+                )
+            }
+            s->refuse(1128)
+            return true
+        }
+        _ => return false
+    }
+}
+
+// A field or an item of a name, or the place a `->` call hands out.
+fn reaches_place(a: ast::Arena, x: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(x).kind
+    match k {
+        ast::ExprKind.Field, ast::ExprKind.Index => return true
+        ast::ExprKind.MethodCall => return k.arrow
+        _ => return false
+    }
+}
+
+fn whole_edit(src: diag::Source, a: ast::Arena, write: ast::Assign, target: String) EngineEdit {
+    let lhs: ast::Expr = a.expr(write.target)
+    let end: u32 = a.expr(write.value).end
+    let rest: String = src.text[usize(lhs.end)..<usize(end)]
+    if rest.contains("\n") {
+        return EngineEdit{ start: lhs.start, end: lhs.end, text: target.clone(), .. }
+    }
+    return EngineEdit{ start: lhs.start, end: end, text: "${target}${rest}", .. }
+}
+
+fn (s: mut Forward)->pointer_fault(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    p: String,
+    lead: String,
+) {
+    let start: u32 = a.expr(write.target).start
+    let message = "${lead}, and `${p}` is a raw pointer, which is written through with `ptr::write`, marking its line"
+    let v: String = source_of(src, a, write.value)
+    let op: ?ast::BinOp = write.op
+    if op != null {
+        s.reports->add(
+            src,
+            start,
+            "dereference",
+            own message,
+            "write `ptr::write(${p}, ptr::read(${p}) ${op.symbol()} …)`; where finding the pointer does anything, bind it to a `let` first",
+        )
+        return
+    }
+    let ptr: FixModule = b.scope.fix_module(b.modules, "std::ptr")
+    let edit = EngineEdit{
+        start: start,
+        end: a.expr(write.value).end,
+        text: "${ptr.name}::write(${p}, ${v})",
+        import_: "std::ptr",
+        ..
+    }
+    s->control_fix(b, src, start, "dereference", own message, own edit)
+}
+
+// A literal whose fields don't match the declaration. The values before
+// `next` are walked already; the others are here, so that what they move or
+// change is known after it.
+fn (s: mut Forward)->shape_fault(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    lit: ast::StructLit,
+    t: checked::Type,
+    id: u32,
+    variant: ?u32,
+    next: usize,
+) checked::Type {
+    if s.reason != 0 {
+        return checked::ERR
+    }
+    let ty: String = b.table_type_name(t, src, b.units)
+    let named: String
+    let what: String
+    let written_name: String
+    if lit.variant == null {
+        named = ty.clone()
+        written_name = lit.type_name.text(src).clone()
+        what = "a struct literal"
+    } else {
+        named = "${ty}.${lit.variant.text(src)}"
+        written_name = "${lit.type_name.text(src)}.${lit.variant.text(src)}"
+        what = "a variant's literal"
+    }
+    let written: []ast::FieldInit = a.field_inits.get(lit.fields)
+    let count: usize = b.types.row(id).literal_members(variant).len()
+    var given = List<?String>.new()
+    for _ in 0..<count {
+        given->push(null)
+    }
+    var wrong = false
+    var order: ?u32 = null
+    var after: usize = 0
+    for j, f in written {
+        let name: String = f.name.text(src)
+        let i: ?usize = literal_field_index(b.types.row(id).literal_members(variant), name, 0)
+        var hint: checked::Type = checked::ERR
+        if i == null {
+            wrong = true
+            s.reports->add(
+                src,
+                f.name.start,
+                "unknown-field",
+                "`${named}` has no field `${name}`",
+                visible_field_list(named, b.types.row(id).literal_members(variant), null),
+            )
+        } else if given[i] != null {
+            wrong = true
+            s.reports->add(
+                src,
+                f.name.start,
+                "repeated-field",
+                "`${name}` is given twice in this literal",
+                "give each field once: remove one",
+            )
+        } else {
+            hint = b.types.row(id).literal_members(variant)[i].type
+            given[i] = source_of(src, a, f.value).clone()
+            if order == null && (i < after || (lit.rest == null && i != j)) {
+                order = f.name.start
+            }
+            after = i + 1
+        }
+        // A number has no type without its field, and is no error of its own.
+        let bare: ast::ExprKind = a.expr(f.value.strip_parens(a)).kind
+        if (
+            j >= next
+            && (hint != checked::ERR || !(forward_literal(bare) || forward_null_literal(bare)))
+        ) {
+            s->literal_part(mut b, src, a, f.value, hint, false)
+            if s.reason != 0 {
+                return checked::ERR
+            }
+        }
+    }
+    if wrong {
+        return s->missing_value(t)
+    }
+    var missing = List<String>.new()
+    var defaults = false
+    for i, field in b.types.row(id).literal_members(variant) {
+        if given[i] == null {
+            if field.default != null {
+                defaults = true
+            } else {
+                missing->push("`${field.name}`")
+                given[i] = "…"
+            }
+        }
+    }
+    if missing.len() != 0 {
+        let why: String
+        if lit.rest != null || defaults {
+            why = "`..` only fills fields with declared defaults"
+        } else {
+            why = "a literal gives every field"
+        }
+        var names: String = missing[0].clone()
+        for i in 1..<missing.len() {
+            if i + 1 == missing.len() {
+                names->append(" and ")
+            } else {
+                names->append(", ")
+            }
+            names->append(missing[i])
+        }
+        let text: String = engine_write_fields_rest(
+            written_name,
+            b.types.row(id).literal_members(variant),
+            given,
+        )
+        s.reports->add(
+            src,
+            lit.type_name.start,
+            "missing-field",
+            "this `${named}` has no value for ${names}: ${why}",
+            "write `${text}`",
+        )
+        return s->missing_value(t)
+    }
+    if order == null || defaults != (lit.rest != null) {
+        return s->stop(22)
+    }
+    var names = ""
+    for i, field in b.types.row(id).literal_members(variant) {
+        if given[i] != null {
+            if names != "" {
+                names->append(", ")
+            }
+            names->append("`${field.name}`")
+        }
+    }
+    s.reports->add(
+        src,
+        order,
+        "field-order",
+        "the fields of ${what} are written in the order of the declaration, because they are evaluated in the order written",
+        "write them in this order: ${names}; if one value reads what another moves or changes, work it out in a `let` on a line before",
+    )
+    return s->missing_value(t)
+}
+
+// `std::Cleanup`'s function, called by hand on a value of type `t`.
+fn (s: mut Forward)->cleanup_fault(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    at: u32,
+    object: ast::ExprRef,
+    slot: u32,
+) checked::Type {
+    if s.reason != 0 {
+        return checked::ERR
+    }
+    let sig: SignatureRow!RowError = b.sig_at(slot)
+    if sig.error != null || sig.fixed_by != "std::Cleanup" {
+        return s->stop(324)
+    }
+    let x: String = source_of(src, a, object)
+    s.reports->add(
+        src,
+        at,
+        "cleanup-call",
+        "`cleanup` frees what `${x}` holds, and is called once, by the compiler, when `${x}` goes out of scope or is given a new value",
+        "remove the call; to free it sooner, end the block that holds it, or give it a new value",
+    )
+    return s->missing_value(checked::VOID)
+}
+
+// `&&` or `||` on a mask, which has a `bool` per lane.
+fn (s: mut Forward)->mask_operand(
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    e: ast::ExprRef,
+    t: checked::Type,
+) {
+    if s.reason != 0 {
+        return
+    }
+    let lanes: String
+    if op == ast::BinOp.And {
+        lanes = "&"
+    } else {
+        lanes = "|"
+    }
+    let text: String = expression_text(src, a, e)
+    let x: String = test_receiver(a, e, text)
+    let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "mask-condition",
+        "`${op.symbol()}` needs `bool` operands, and `${text}` is ${diag::an(ty)}, one `bool` for each of its ${t.lane_count()} lanes",
+        "join masks lane by lane with `${lanes}`, as `(a < b) ${lanes} (b < c)`; or test this one's lanes: `${x}.any()` where any lane is true, `${x}.all()` where every one is",
+    )
+}
+
+// `u16->to_big_endian(n)`: a type's own function takes `.`. `was` counts the
+// reports before the call was checked as if written with one.
+fn (s: mut Forward)->type_arrow(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    object: ast::ExprRef,
+    name: ast::Name,
+    was: usize,
+) {
+    if s.reason != 0 || s.reports.items.len() != was {
+        return
+    }
+    let node: ast::Expr = a.expr(e)
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: "${source_of(src, a, object)}.${src.text[usize(name.start)..<usize(node.end)]}",
+        ..
+    }
+    s->control_fix(
+        b,
+        src,
+        name.start,
+        "extra-arrow",
+        "`${name.text(src)}` is called on the type, with `.`: with `->`, the call borrows a value it may change, and a type is not one",
+        own edit,
+    )
+}
+
+// The function that hands out the place `x`, a call with `->` just walked.
+fn (s: Forward).hands_out(b: BodyInput, a: ast::Arena, x: ast::ExprRef) ?String {
+    match a.expr(x).kind {
+        ast::ExprKind.MethodCall => {
+            if !s.read_arrows.contains(x) || s.called.len() == 0 {
+                return null
+            }
+            let row: SignatureRow!RowError = b.sig_at(s.called[s.called.len() - 1])
+            if row.error != null || row.pair == null {
+                return null
+            }
+            let twin: SignatureRow!RowError = b.sig_at(row.pair)
+            if twin.error != null {
+                return null
+            }
+            return twin.name.clone()
+        }
+        _ => return null
+    }
+}

@@ -1,0 +1,114 @@
+//! Ownership expectations come from the decisions that create an occurrence,
+//! acquire a resource or leave a scope. Tail IDs name persistent snapshots;
+//! no cleanup actions are read to discover which duties are live.
+import std
+import kova_selfhost::checked
+
+enum ForwardOwnerProbe implements std::Equality {
+    Value,
+    Skip,
+    Call,
+}
+
+struct ForwardCensus {
+    proofs: List<checked::Type> = List<checked::Type>.new(),
+    inventory: OwnershipInventory = OwnershipInventory{ .. },
+    paths: List<?usize> = List<?usize>.new(),
+}
+
+// The census tests ownership when an expression opens, before its inputs.
+// Even a borrowed result can touch Held. A call also tests the error arm
+// when plainness short-circuits at a non-plain success.
+fn (c: mut ForwardCensus)->probe(t: checked::Type, call: bool) {
+    if t.base().named_index() != null || t.is_union() {
+        c.proofs->push(t)
+        if call && t.is_union() {
+            c.proofs->push(t.union_error())
+        }
+    }
+}
+
+fn (c: ForwardCensus).path(tail: ?checked::TailId) ?usize {
+    if tail == null {
+        return null
+    }
+    return c.paths[usize(tail.index)]
+}
+
+fn (c: mut ForwardCensus)->keep(tail: ?checked::TailId, duty: ?Duty) {
+    let head: ?usize = c.path(tail)
+    if duty == null {
+        c.paths->push(head)
+    } else {
+        c.paths->push(c.inventory->acquire(head, duty))
+    }
+}
+
+// Commit pending operands, but carry each borrowed owner into the
+// enclosing expression. Save snapshots in the order tails are allocated.
+fn (c: mut ForwardCensus)->commit(head: ?checked::TailId, stop: ?checked::TailId, count: u32) {
+    let base: ?usize = c.path(stop)
+    var cursor: ?usize = c.inventory->retain(c.path(head), base, [])
+    let first: usize = c.paths.len()
+    for _ in 0..<count {
+        c.paths->push(null)
+    }
+    for i in (first..<c.paths.len()).reversed() {
+        if cursor == null || cursor == base {
+            panic("missing retained owner")
+        }
+        c.paths[i] = cursor
+        cursor = c.inventory.nodes[cursor].parent
+    }
+    if cursor != base {
+        panic("unexpected retained owner")
+    }
+}
+
+fn (c: mut ForwardCensus)->edge(
+    site: checked::OccId,
+    role: checked::PointRole,
+    head: ?checked::TailId,
+    stop: ?checked::TailId,
+) {
+    let point = checked::Point{ site: site, role: role, .. }
+    c.inventory.edges->push(Unwind{ point: point, head: c.path(head), stop: c.path(stop) })
+}
+
+fn (c: mut ForwardCensus)->empty(site: checked::OccId, role: checked::PointRole) {
+    c->edge(site, role, null, null)
+}
+
+fn (c: mut ForwardCensus)->effect(
+    site: checked::OccId,
+    role: checked::PointRole,
+    action: checked::Action,
+) {
+    c.inventory->require(checked::Point{ site: site, role: role, .. }, action)
+}
+
+fn (c: mut ForwardCensus)->claim(layout: ForwardLayout, site: u32, use: ForwardUse) {
+    if use.exit == ForwardEnd.Implicit {
+        c->empty(checked::OccId{ index: layout.inner(site) }, checked::PointRole.ExpressionEnd)
+    }
+    if use.handed {
+        c.inventory.handed->add(layout.start(site))
+    }
+    if use.fresh && !use.static_array {
+        var at: u32 = layout.inner(site)
+        match use.edge {
+            // A late method call shares its event with the enclosing
+            // expression. The call itself is not an expression owner.
+            ForwardEdge.Call => {
+                if use.injection == 0 {
+                    return
+                }
+                at -= 1
+            }
+            // Taking .error moves the whole operand, not the projection.
+            ForwardEdge.ErrorArm => at += 1
+            _ => {}
+        }
+        c.inventory.fresh->push(checked::OccId{ index: at })
+    }
+}

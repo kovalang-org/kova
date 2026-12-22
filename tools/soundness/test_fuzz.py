@@ -15,6 +15,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fuzz  # noqa: E402
 
 
+def stand_in(directory, given_up):
+    """A `kova` that gives up on the check of the programs whose text has `given_up`, and passes everything else."""
+    kova = Path(directory) / 'kova'
+    kova.write_text(f'''#!{sys.executable}
+import pathlib, sys
+if sys.argv[1] == 'check' and any({given_up!r} in f.read_text() for f in pathlib.Path('.').rglob('*.kova')):
+    print("a.kova:1:1: error[cannot-check]: the compiler can't check this construct yet: it may be right")
+    sys.exit(1)
+''')
+    kova.chmod(0o755)
+    return kova
+
+
 class FuzzTest(unittest.TestCase):
     def test_a_seed_replays_whatever_the_hash_seed(self):
         def generate(hash_seed):
@@ -227,6 +240,39 @@ class FuzzTest(unittest.TestCase):
                 self.assertEqual(1, heap.returncode, heap.stdout + heap.stderr)
                 self.assertIn("FINDING", heap.stdout)
             self.assertEqual(0, run("replay", "674", TESTOUT="      panic: index 1 is out of range\\n").returncode)
+
+    def test_a_checker_that_gives_up_on_everything_fails_the_run_and_one_program_among_many_does_not(self):
+        def run(given_up, seeds='0..59'):
+            with tempfile.TemporaryDirectory() as tmp:
+                done = subprocess.run([sys.executable, '-B', fuzz.__file__, 'run', '--seeds', seeds, '--kova', stand_in(tmp, given_up),
+                                       '--out', Path(tmp) / 'out'], capture_output=True, text=True)
+            return done.returncode, done.stdout
+        status, said = run('')
+        self.assertEqual(status, 1, said)
+        self.assertRegex(said, 'FAILED: none of [1-9][0-9]* valid programs was accepted')
+        one = next(i for i in range(200) if not fuzz.program(i).violations)
+        status, said = run(fuzz.source(one), '0..199')
+        self.assertEqual(status, 0, said)
+        self.assertRegex(said, 'given up as cannot-check: 1 of [1-9][0-9]+ valid programs')
+        self.assertNotIn('FAILED', said)
+
+    def test_what_an_ownership_error_brings_is_no_slip_in_a_program_that_breaks_a_rule(self):
+        def slips(codes, violating=True):
+            return fuzz.slips(fuzz.Outcome('reject', codes, '-', False), violating)
+        self.assertEqual(slips('borrowed-by-task,unassigned'), [])
+        self.assertEqual(slips('enum-field'), [])
+        self.assertEqual(slips('unassigned'), ['unassigned'])
+        self.assertEqual(slips('unknown-name,borrowed'), ['unknown-name'])
+        self.assertEqual(slips('borrowed,unassigned', False), ['unassigned'])
+        self.assertEqual(slips('enum-field', False), ['enum-field'])
+        self.assertEqual(slips('cannot-check', False), [])
+
+    def test_the_limit(self):
+        limit = fuzz.UNDECIDED_LIMIT
+        self.assertLessEqual(limit, 0.05)
+        self.assertFalse(fuzz.too_many_undecided(int(limit * 1000), 1000, 900, limit))
+        self.assertIn('the limit is', fuzz.too_many_undecided(int(limit * 1000) + 1, 1000, 900, limit))
+        self.assertTrue(fuzz.too_many_undecided(0, 1000, 0, limit))
 
 
 if __name__ == '__main__':

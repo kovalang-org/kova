@@ -1,0 +1,134 @@
+import c
+import std::math
+import std::utf8
+import kova_selfhost::host
+import kova_selfhost::parser
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+fn expect_order_code(op: ast::BinOp) u64 {
+    match op {
+        ast::BinOp.Lt => return 0
+        ast::BinOp.Le => return 1
+        ast::BinOp.Gt => return 2
+        _ => return 3
+    }
+}
+
+fn assertion_operands(out: checked::Bodies, cond: checked::ExprId) ?[2]checked::ExprId {
+    let k: checked::ExprKind = out.expr(cond).kind
+    let x: checked::ExprId
+    match k {
+        checked::ExprKind.Not => x = k.operand
+        _ => x = cond
+    }
+    let kind: checked::ExprKind = out.expr(x).kind
+    match kind {
+        checked::ExprKind.Binary => {
+            if cond == x && kind.op.is_comparison() {
+                return [kind.lhs, kind.rhs]
+            }
+        }
+        checked::ExprKind.Call => {
+            if kind.call.through == null && kind.call.args.count == 2 {
+                let args: []checked::ExprId = out.item_run(kind.call.args)
+                return [args[0], args[1]]
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn padded_labels(labels: own [2]String) [2]String {
+    var texts: [2]String = own labels
+    let lengths: [2]usize = [engine_count(texts[0]), engine_count(texts[1])]
+    let width: usize = math::max(lengths[0], lengths[1])
+    for i in 0..<texts.len() {
+        if texts[i].len() == 0 {
+            continue
+        }
+        let pad: String = " ".repeat(width - lengths[i])
+        texts[i] = "${texts[i]}: ${pad}"
+    }
+    return texts
+}
+
+// zig: expect.zig:count
+fn engine_count(text: String) usize {
+    if !utf8::is_valid(text) {
+        return text.len()
+    }
+    return utf8::count(text)
+}
+
+fn bare_variant(out: checked::Bodies, v: checked::ExprId) bool {
+    let k: checked::ExprKind = out.expr(v).kind
+    let x: checked::ExprId
+    match k {
+        checked::ExprKind.Wrap => x = k.operand
+        _ => x = v
+    }
+    let kind: checked::ExprKind = out.expr(x).kind
+    match kind {
+        checked::ExprKind.Variant => return kind.fields.count == 0
+        _ => return false
+    }
+}
+
+// zig: expect.zig:literal
+fn (c: Engine).engine_expect_literal(e: ast::ExprRef) bool {
+    if host::stack_low() {
+        var request = EngineLiteralRequest{ exprs: List<ast::ExprRef>.from([e]) }
+        var answer = ReadAnswer{ .. }
+        request->resume_literal(c, mut answer)
+        return answer.yes
+    }
+    let k: ast::ExprKind = c.file.arena.expr(parser::strip_parens(e, c.file.arena)).kind
+    match k {
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Span,
+        ast::ExprKind.Bool,
+        ast::ExprKind.String,
+        ast::ExprKind.Char => return true
+        ast::ExprKind.ArrayLit => {
+            for item in c.file.arena.operands.get(k.items) {
+                if !c.engine_expect_literal(item) {
+                    return false
+                }
+            }
+            return true
+        }
+        _ => return false
+    }
+}
+
+struct EngineLiteralRequest {
+    exprs: List<ast::ExprRef>,
+}
+
+#c(blocks)
+fn (request: mut EngineLiteralRequest)->resume_literal(engine: Engine, result: mut ReadAnswer) {
+    let err: i32 = c::kova_host_fresh_stack(
+        engine_literal_continue,
+        mut request,
+        engine,
+        mut result,
+    )
+    if err != 0 {
+        panic("could not start a thread for a deeply nested check: ${err}")
+    }
+}
+
+export fn engine_literal_continue(
+    request: mut EngineLiteralRequest,
+    engine: Engine,
+    result: mut ReadAnswer,
+) {
+    let expr: ?ast::ExprRef = request.exprs->pop()
+    if expr == null {
+        panic("missing literal expression")
+    }
+    result.yes = engine.engine_expect_literal(expr)
+}

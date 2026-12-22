@@ -74,7 +74,7 @@ pub fn parse_all(items: []String) List<u16>!ParseError {
 - `match r.error` takes a `null =>` arm, where `r` is the `T`, and an arm per error. There is no `Ok(v)` or `Err(e)` pattern (`ok-err`).
 - Moving an owned error out of a temporary `f().error` is `error-temp`: bind the result first.
 - On `?T!E`, test the error before testing for null (`error-first`).
-- Using `r` as a `T` without a test is `result-value`; tested on some paths only, `maybe-error`; inside the error branch, `error-here`. A test that can't fail is `never-error`.
+- Using `r` as a `T` without a test is `result-value`; where a test doesn't hold, as inside the error branch, on some paths only or after a change, `maybe-error`. A test that can't fail is `never-error`.
 
 ```kova
 import std
@@ -138,8 +138,8 @@ When an error leaves `main` or fails a test in development mode, look below the 
 - `?T` holds a `T` or `null`. `??T` doesn't collapse. `null` takes its type from context (`untyped-null`: write `var x: ?u32 = null`).
 - **Narrowing:** `x` is the `T` wherever every path there proved it non-null: inside `if x != null`, after `if x == null { return }`, right of `x != null &&` and `x == null ||`, in `for x != null { }`, and after assigning it a non-null value (a non-null starting value counts).
 - Only locals, parameters and field paths (`s.right`, `a.b.c`) narrow. A call or index is `not-a-path`: bind it with `let` first.
-- Narrowing ends where the value is assigned something that may be null, or where it or a value holding it is borrowed with `mut` or `->` as the optional (`narrowing-ended`). Borrowing the narrowed `T` (`x->push(1)`) keeps it.
-- Using `x` as a `T` without a test is `optional-value`; tested on some paths only, `maybe-null`; in the null branch, `null-here`. A test that can't fail is `never-null`.
+- Narrowing ends where the value is assigned something that may be null, or where it or a value holding it is borrowed with `mut` or `->` as the optional. Borrowing the narrowed `T` (`x->push(1)`) keeps it.
+- Using `x` as a `T` without a test is `optional-value`; where a test doesn't hold, as in the null branch, on some paths only, after a change or on a later pass of a loop, `maybe-null`. A test that can't fail is `never-null`.
 - **`a ?? b`** gives `b` when `a` is null; `b` runs only then. `b` has the item type (`optional-default`: nest `a ?? (b ?? 0)`). On owners both sides move: `own x ?? own d`. On a `T!E` it is `result-default` (there is no `catch`).
 
 ```kova

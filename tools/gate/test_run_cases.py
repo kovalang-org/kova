@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import batch
 import case_cache
 import case_files
 import case_program as program
@@ -576,6 +577,11 @@ esac
             script = 'import sys; print("last"); sys.exit(7)'
             result = program.command([sys.executable, '-c', script], self.root, None)
         self.assertEqual(result, (7, b'last\n', b''))
+
+    def test_an_undecided_body_fails_outside_the_snapshots(self):
+        # A snapshot may hold one, where the program is wrong. Every other check runs right programs.
+        step = batch.Step('check-std', 'std', 0, 1, 1, ['std/a.kova:2:1: warning[cannot-check]: x'])
+        self.assertEqual(len(step.errors()), 1)
 
     def test_both_streams_are_pipes_and_drain_together(self):
         script = """import os, stat, sys

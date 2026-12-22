@@ -1,0 +1,185 @@
+import std
+import std::testing
+
+struct Item {
+    count: u64,
+    name: String,
+}
+
+// The arguments of a `spawn` may read the place its result goes to, as long as
+// no loop of the block comes back to it: nothing is written before the `}`.
+
+fn next(x: u64) u64 {
+    return x + 1
+}
+
+fn length(more: u64, item: Item) u64 {
+    return u64(item.name.len()) + item.count + more
+}
+
+fn emptied(xs: mut List<u64>) u64 {
+    let n = u64(xs.len())
+    xs->clear()
+    return n
+}
+
+test "a result goes to a place its arguments read" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var sum: u64 = 1
+    var xs: List<u64> = List<u64>.from([5, 6])
+    taskgroup (cpu) {
+        sum += spawn next(sum + 0)
+    }
+    taskgroup (cpu) {
+        xs->push(spawn next(emptied(mut xs)))
+    }
+    testing::expect(sum == 3 && xs.len() == 1 && xs[0] == 3)
+}
+
+test "a block in each pass of a loop ends before the next one reads" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var sum: u64 = 1
+    var xs: List<u64> = List<u64>.from([5])
+    for _ in 0..<3 {
+        taskgroup (cpu) {
+            sum += spawn next(sum + 0)
+        }
+        taskgroup (cpu) {
+            xs->push(spawn next(u64(xs.len())))
+        }
+    }
+    testing::expect(sum == 15)
+    testing::expect(xs.len() == 4 && xs[1] == 2 && xs[3] == 4)
+}
+
+test "a loop of the block reads other places" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var sum: u64 = 1
+    let from: List<u64> = List<u64>.from([5, 6, 7])
+    var to: List<u64> = List<u64>.from([0, 0, 0])
+    taskgroup (cpu) {
+        for i in 0..<3 {
+            sum += spawn next(from[i] + 0)
+            to[i] = spawn next(u64(i))
+        }
+    }
+    testing::expect(sum == 22 && to[0] == 1 && to[2] == 3)
+}
+
+test "a loop writes results beside a task that reads the place" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var sum: u64 = 0
+    var items: List<Item> = List<Item>.from([
+        Item{ count: 1, name: "one" },
+        Item{ count: 2, name: "two" },
+    ])
+    taskgroup (cpu) {
+        sum += spawn length(0, items[0])
+        for i in 0..<2 {
+            items[i].count += spawn next(10)
+        }
+    }
+    testing::expect(sum == 4 && items[0].count == 12 && items[1].count == 13)
+    taskgroup (cpu) {
+        sum += spawn length(0, items[0])
+        for i in 0..<2 {
+            items[i].count = spawn next(u64(i))
+        }
+    }
+    testing::expect(sum == 19 && items[0].count == 1 && items[1].count == 2)
+}
+
+fn renamed(x: mut String) {
+    x->append("!")
+}
+
+test "beside a result for a field of an item its other fields change" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var items: List<Item> = List<Item>.from([
+        Item{ count: 1, name: "one" },
+        Item{ count: 2, name: "two" },
+    ])
+    taskgroup (cpu) {
+        items[0].count = spawn next(10)
+        spawn renamed(mut items[0].name)
+    }
+    taskgroup (cpu) {
+        items[1].count += spawn next(20)
+        renamed(mut items[1].name)
+    }
+    testing::expect(items[0].count == 11 && items[0].name == "one!")
+    testing::expect(items[1].count == 23 && items[1].name == "two!")
+    taskgroup (cpu) {
+        spawn renamed(mut items[0].name)
+        items[0].count = spawn next(1)
+        items[1].name = spawn doubled("a")
+    }
+    testing::expect(items[0].count == 2 && items[0].name == "one!!")
+    testing::expect(items[1].count == 23 && items[1].name == "aa")
+}
+
+fn doubled(x: String) String {
+    return "${x}${x}"
+}
+
+struct Place {
+    at: usize,
+    items: List<Item>,
+}
+
+fn halved(x: usize) usize {
+    return x / 2
+}
+
+enum Missing implements std::Error {
+    None,
+}
+
+fn second() usize!Missing {
+    return 1
+}
+
+fn no_index() usize!Missing {
+    return Missing.None
+}
+
+fn fill(places: mut List<Place>, n: usize, cpu: std::Cpu) {
+    let order: List<usize> = List<usize>.from([1, 0])
+    taskgroup (cpu) {
+        places[n % 2].items[order[places[0].at]].count = spawn next(1)
+        places[halved(n)].items[order.len() - 1].name = spawn doubled("b")
+    }
+}
+
+// The index may fail before the task runs. There is no result to drop then.
+fn fill_or(places: mut List<Place>, missing: bool, cpu: std::Cpu) !Missing {
+    taskgroup (cpu) {
+        if missing {
+            places[0].items[try no_index()].name = spawn doubled("c")
+        } else {
+            places[0].items[try second()].name = spawn doubled("d")
+        }
+    }
+}
+
+test "the index of a result's place is worked out before its task" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var places: List<Place> = List<Place>.new()
+    for i in 0..<2 {
+        places->push(
+            Place{
+                at: i,
+                items: List<Item>.from([
+                    Item{ count: 1, name: "one" },
+                    Item{ count: 2, name: "two" },
+                ]),
+            },
+        )
+    }
+    fill(mut places, 3, cpu)
+    testing::expect(places[1].items[1].count == 2 && places[1].items[1].name == "bb")
+    testing::expect(fill_or(mut places, true, cpu).error != null)
+    testing::expect(places[0].items[1].name == "two")
+    testing::expect(fill_or(mut places, false, cpu).error == null)
+    testing::expect(places[0].items[1].name == "dd")
+}

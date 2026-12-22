@@ -285,6 +285,7 @@ LINTS = {
     'markdown': Lint('tools/unwrap_md.py', ('--check',), each=True),  # prose one line a paragraph
     'doc-links': Lint('tools/doc_links.py', ('--check',)),  # Markdown links and paths, to what exists
     'host-lint': Lint('tools/host_lint.py'),  # host code only under src/host/
+    'body-state': Lint('tools/body_state.py'),  # no body starts with what the one before it left
     'runtime-layout': Lint('tools/runtime_layout.py'),  # the runtime's OS and processor code where they belong
     'std-c-names': Lint('tools/std_c_names.py', ('--check',)),  # each std module's names header is current
     'heap-names': Lint('tools/heap_names.py', ('--check',)),  # the macOS runtime heap's names header is current

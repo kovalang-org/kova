@@ -2,7 +2,7 @@
 
 These are independent expectations, not a cache. Only the frozen Zig ReleaseFast compiler and case runner from `2dabda44b17ed670bff1783f3aec3f1e72bf2d24` produced them. The fixtures and command ratchet are from `8d1a0694ee3884a9fa05050fb304464f0d4fdd36`, except `security/err_der_std_only`, recaptured after `59b97a39562685b8f1452fa5661601914bc1bff5` added two declaration diagnostics. The producer hashes are in `check_baseline.py`. The runtime hash covers `tree_inputs` of the adjacent runtime as staged: directory permissions 0755, no commit receipt, std image or packs. The compiler used its embedded std. No bootstrap overrides or results from the compiler under test enter these expectations.
 
-Frozen parity reads `lib/std` from the producer commit above (`git archive`, so the commit must be available locally). Checked-body records include byte spans: even a comment in the checkout's std can move them without a compiler change. Only parity uses those sources. The compiler under test first writes a std declarations image from them, bound to its build and to the digest of exactly those files. It needs the image to replay warm checks: when it checks std from source, it shares the package's arena and reuses no summaries. No expectation comes from the image. Parity therefore does not cover checks that read std from source without an image; no lane does ([what no lane checks](../../gate/README.md#what-no-lane-checks)). The independent inventory sweep still checks the checkout's std.
+Frozen parity reads `lib/std` from the producer commit above (`git archive`, so the commit must be available locally). Checked-body records include byte spans: even a comment in the checkout's std can move them without a compiler change. Only parity uses those sources. The compiler under test first writes a std declarations image from them, bound to its build and to the digest of exactly those files. It needs the image to replay warm checks: when it checks std from source, it shares the package's arena and reuses no summaries. No expectation comes from the image. Parity therefore does not cover checks that read std from source without an image; for Kova's compiler only the `std-prefix-diff` lane of a `full --candidate` run does. The independent inventory sweep still checks the checkout's std.
 
 Two fresh installations in different directories ran all four commands through `record_case.sh`, with pinned fixture times, isolated homes, empty caches and umask 022. The absent-sidecar probe checked the std origin and both link forms. Both recordings agreed on every field below, including the default test exits (314 successes, 403 failures), which also matched the ordinary snapshots. Only successful default tests authorize runs and C hosts. No case was skipped.
 
@@ -16,22 +16,30 @@ Retired `c-abi/err_c_call_mark_unreached`, `c-abi/err_c_structs`, `doc/err_doc_b
 
 Retired `tooling/err_habit_forms` after removing its example of the retired concurrent loop spelling.
 
-Retired 54 fixtures whose diagnostics changed or whose only purpose was to test the removed spelling advice. The retained checks cover 617 cases.
+Retired 54 fixtures whose diagnostics changed or whose only purpose was to test the removed spelling advice.
 
-The fixture digests of `c-abi/c_cc_unstartable`, `expressions/math_library` and `security/crypto_own_hacl` were renewed after an edit to a comment in each one's `kova.toml`. The recorded results are the originals.
+Retired `c-abi/err_c_call_mark_missing`, `c-abi/err_c_names`, `c-abi/ptr_of_named_bytes`, `concurrency/spawn_view_item_and_owned_slice`, `control-flow/err_loops`, `control-flow/iterator_capture_place`, `control-flow/match_variant_members`, `errors/err_narrowing`, `errors/narrowing`, `expressions/declared_generic_arithmetic`, `expressions/err_consts`, `expressions/err_struct_defaults`, `generics/interfaces`, `memory/err_maybe_place_second_name`, `memory/err_views`: their files changed since the recording.
+
+Retired `c-abi/err_c_callbacks`, `control-flow/err_match`, `control-flow/err_match_number`, `control-flow/err_var`, `control-flow/err_variants`, `encoding/err_embedded_decode_fix`, `errors/err_optionals`, `errors/err_take_error_part_moved`, `errors/err_try`, `expressions/err_bitwise`, `expressions/err_empty_container_constants`, `expressions/err_enums`, `expressions/err_operators`, `generics/err_callback_interface`, `memory/err_let_once`, `memory/err_own`, `memory/err_view_field_moved_twice`, `memory/err_view_temp_optional_array`, `modules/err_cmd_import`, `security/err_der_std_only_unreached`, `strings/err_string_append`: a refused program whose report has other text now.
+
+Retired `c-abi/err_c_check_header_borrow`, `collections/err_slice_method_parens`, `collections/err_user_len_method_parens`, `control-flow/err_if`, `control-flow/err_increment`, `control-flow/err_iterator_held_read_escape`, `control-flow/err_iterator_result_escape`, `control-flow/err_match_statements`, `control-flow/err_reversed_runs`, `encoding/err_serde_written_cascade`, `errors/err_narrowed_value_method`, `errors/err_result_dot_value`, `errors/err_result_optional_success_view`, `expressions/err_body_integer_overflow`, `expressions/err_known_shift_amount`, `memory/err_nested_nullable_escape`, `memory/err_writable_let_types`, `modules/err_import_paths`, `modules/err_naming`, `modules/err_sibling_file_import`, `modules/err_sibling_import_local`, `modules/err_sibling_import_wrong_member`, `regex/regex_limit_class`, `regex/regex_limit_depth`, `regex/regex_limit_length`, `regex/regex_limit_size`, `strings/err_string_open`, `tooling/err_syntax`, `tooling/err_syntax_declared`: prints the same, only the recorded inner data of a refused program differs.
+
+Retired `c-abi/err_c_fn_pointers`, `c-abi/err_c_numbers`: their macOS snapshots are refreshed for the new checker, and the fixture digest covers them.
+
+The retained checks cover 550 cases.
 
 ## Reading the index
 
-`checks.tsv` lists every member of each group, in fixture order within a case. The fixture digest covers names, modes, links, directory entries and file contents. The literal label and one-based occurrence identify a `check` in the absent lane. The planner independently checks argv, order and obligation against the fixture and `cases-ratchet.tsv`.
+`checks.tsv` lists every member of each group, in fixture order within a case. The fixture digest covers names, modes, links, directory entries and file contents of everything but `expected.txt`: that is what a case should print, not something `check` reads. Its last line, the exit code, is still compared with `test_exit`. The digests covered `expected.txt` once; each was replaced only after the old one had matched the same files, and no recorded stream, exit code or change was touched. The literal label and one-based occurrence identify a `check` in the absent lane. The planner independently checks argv, order and obligation against the fixture and `cases-ratchet.tsv`.
 
 | Command shape | Equal | Prerequisite state |
 | --- | ---: | ---: |
 | Explicit `tests.txt` check | 3 | 17 |
-| Default release check | 46 | 530 |
+| Default release check | 41 | 472 |
 | Formatter writes | 18 | 0 |
-| Format probe | 607 | 0 |
+| Format probe | 540 | 0 |
 
-All 674 equality results and 547 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
+All 602 equality results and 489 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
 
 `-` means empty bytes. Other stdout, stderr and bodies cells are SHA-256 keys into `streams.tsv.xz`: each line is the key, a tab and a JSON string encoding the exact UTF-8 bytes. Only `world` and `cache` observations were removed from checked-bodies v3. To inspect a stream from this directory:
 
@@ -45,8 +53,8 @@ xzcat streams.tsv.xz | grep "^$key" | cut -f2- | python3 -c 'import json,sys; sy
 ## Cross-checks
 
 - All 20 explicit checks agree with their snapshot sections. `tooling/other_target` reports the invalid `linux-amd64` spelling on stderr with exit 2. The other checks have empty stderr.
-- Of 576 default checks, 304 succeed silently. The other 272 report the default snapshot diagnostics: 126 complete sections and 146 before the additional `fix of` reports made by `test --fixes`.
-- Only `tooling/err_format_first_line` reports a format diagnostic. The other 606 probes are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
+- Of 513 default checks, 297 succeed silently. The other 216 report the default snapshot diagnostics, without the `fix of` reports that `test --fixes` adds.
+- Only `tooling/err_format_first_line` reports a format diagnostic. The other 539 probes are silent. Only `modules/dev_unused_imports` prints warnings on both formatter writes.
 - `modules/err_import_apply` adds three imports, `modules/err_import_apply_unused` removes unused imports in three files and `tooling/err_apply_in_copy` adds `own`. The next check sees each repair, the fresh formatter copy does not. `modules/err_import_apply_words` declines the repair without writing.
 - Both observations in `c-abi/c_cc_unstartable` preserve the bytes of `cc` and `not-a-program` without their executable bits. `c-abi/err_c_left_out_link` records a regular copy of the linked header. The cwd link above is the only scratch change.
 

@@ -1,0 +1,172 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// The body of `f` in a file with constants, checked once by the walk, which
+// can call `log(bool)`, `put(mut u32)` and `quiet()`.
+fn beside_constants(body: String, result: ?checked::Type, io: std::Io) Forward!parser::Error {
+    let head: String
+    if result == null {
+        head = "fn f(n: u32) {\nlog(n == 0)\n"
+    } else {
+        head = "fn f(n: u32) u32 {\nlog(n == 0)\n"
+    }
+    let text = "${head}${body}\n}\nconst LIMIT: u32 = 3\nconst ROW: [2]u32 = [1, 2]\n"
+    var c: Engine = trial_engine()
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    c.input.name = "f"
+    c.input.result = result
+    c.input.params->push(checked::TYPE_U32)
+    c.input.span.end = u32(text.len())
+    c.src = diag::Source.init("job.kova", text.clone())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    // A loop reads an array as a slice.
+    let std_file = SourceRef.Std{ index: 0 }
+    let item: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: std_file, param: true, open: true, .. },
+    )
+    let slices: u32 = c.input.types.len()
+    c.input.types->append(
+        TypeRow{
+            name: SLICE_DECL,
+            src: std_file,
+            fields: List<Field>.from([
+                Field{ name: "items", start: 0, type: checked::USIZE, .. },
+                Field{ name: "count", start: 0, type: checked::USIZE, .. },
+            ]),
+            generic: slices,
+            args: List<checked::Type>.from([item]),
+            open: true,
+            settled: true,
+            ..
+        },
+    )
+    c.input.type_names.package->put(SLICE_DECL, slices)
+    c.input.types.ready = true
+    c.input.consts.values = Constants.of(c.file, c.src, mut c.input)
+    let prepared: !BodyError = c->prepare_constant_rows()
+    testing::expect(prepared.error == null)
+    // Folded: the values 1, 2 and 3, and the array of the first two.
+    let row: checked::Type = c.input.types->array(2, checked::TYPE_U32)
+    let first = u32(c.input.consts.values.parts.len())
+    for i in 1..=3 {
+        c.input.consts.values.parts->push(
+            ConstPart.Scalar{ type: checked::TYPE_U32, bits: checked::Int128.of_u64(u64(i)) },
+        )
+    }
+    let kids = u32(c.input.consts.values.kids.len())
+    c.input.consts.values.kids->push(first)
+    c.input.consts.values.kids->push(first + 1)
+    c.input.consts.values.parts->push(ConstPart.Array{ type: row, first: kids, count: 2 })
+    for i, t in [checked::TYPE_U32, row] {
+        c.input.consts.rows[i].access.src = SourceRef.File{ index: 0 }
+        c.input.consts.rows[i].access.public = true
+        c.input.consts.rows[i].type = t
+        c.input.consts.rows[i].state = ConstState.Checked
+        c.input.consts.rows[i].value = first + 2 + u32(i)
+    }
+    c.input.callees->put("log", call_reader(checked::BOOL))
+    var put: Callee = call_reader(checked::TYPE_U32)
+    put.slot = 2
+    put.types.params[0].writable = true
+    c.input.callees->put("put", own put)
+    c->call_table()
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    try s->finish_body(mut c, text, io)
+    return s
+}
+
+fn (s: Forward).first_name() String {
+    for d in s.reports.items {
+        return "${d.name}: ${d.message}"
+    }
+    return ""
+}
+
+test "a write to a constant is refused, and a write to a copy is not" (io: std::Io) {
+    var wrong = ""
+    for row in [
+        ["LIMIT = 4", "constant-assign", "var a = LIMIT\nlog(a == 3)\na = 4\nlog(a == 4)"],
+        ["LIMIT += n", "constant-assign", "var a = LIMIT\na += n\nlog(a == 4)"],
+        ["ROW[0] = 4", "constant-assign", "var a = ROW\nlog(a[0] == 1)\na[0] = 4\nlog(a[0] == 4)"],
+        ["put(mut LIMIT)", "borrow-value", "var a = LIMIT\nput(mut a)\nlog(a == 4)"],
+        ["put(mut ROW[1])", "borrow-value", "var a = ROW\nput(mut a[1])\nlog(a[1] == 4)"],
+        [
+            "let a = mut LIMIT\na.* = 1",
+            "borrow-value",
+            "var b = LIMIT\nlog(b == 3)\nlet a = mut b\na.* = 1\nlog(b == 1)",
+        ],
+        ["for x in mut ROW {\nx.* = 1\n}", "borrow-value", "for i in 0..<2 {\nlog(ROW[i] == 1)\n}"],
+        // A local may have a constant's name, which is another error.
+        ["let a = n\nLIMIT = a", "constant-assign", "log(LIMIT == n && ROW[0] == n)"],
+    ] {
+        let bad: Forward = try beside_constants(row[0], null, io)
+        if bad.refusal == 0 || bad.reports.items[0].name != row[1] {
+            wrong->append("not refused at ${bad.reason}, ${bad.reports.items.len()}: ${row[0]}\n")
+        }
+        let good: Forward = try beside_constants(row[2], null, io)
+        if good.accepted == null || good.reports.items.len() != 0 {
+            wrong->append("not accepted at ${good.reason}: ${row[2]} ${good.first_name()}\n")
+        }
+    }
+    testing::expect(wrong == "")
+}
+
+test "how a loop's item becomes a place that a call can change" (io: std::Io) {
+    for row in [
+        ["var a = ROW\nfor x in a { put(x) }\nlog(a[0] == 4)", "write `for x in mut a {`"],
+        ["let a = ROW\nfor x in a { put(x) }\nlog(a[0] == 4)", "`a` with `var` on line"],
+        ["for x in ROW { put(x) }", "the list stays as it is"],
+        ["for i in 0..<n { put(i) }", "`i` is read-only: copy it into a `var`"],
+        ["var a = ROW\nfor x in mut a { put(mut x) }\nlog(a[0] == 4)", ""],
+        ["for x in ROW {\nvar y = x\nput(mut y)\n}", ""],
+    ] {
+        let s: Forward = try beside_constants(row[0], null, io)
+        if row[1] == "" {
+            if s.accepted == null || s.reports.items.len() != 0 {
+                panic("not accepted at ${s.reason}: ${row[0]} ${s.first_name()}")
+            }
+            continue
+        }
+        if s.refusal == 0 && s.refused == null {
+            panic("not refused at ${s.reason}: ${row[0]}")
+        }
+        let first: diag::Diagnostic = s.reports.items[0]
+        if first.name != "missing-mut" || !(first.fix ?? "").contains(row[1]) {
+            panic("${first.name}, ${first.fix ?? ""}: ${row[0]}")
+        }
+    }
+}
+
+test "a loop over writable items is warned of what its body leaves unused" (io: std::Io) {
+    var wrong = ""
+    for row in [
+        ["for x in mut a { put(mut m) }", "write `for x in a {`, whose items are read-only"],
+        ["for i, x in mut a { log(i == 1) }", "write `for i, x in a {`, whose items are read-only"],
+        // The fix keeps the `mut` that the change needs.
+        ["for i, x in mut a { put(mut x) }", "remove it: `for x in mut a {`"],
+        ["for i, x in mut a { x.* = n }", "remove it: `for x in mut a {`"],
+        ["for i, x in a { log(x == 1) }", "remove it: `for x in a {`"],
+        ["for x in mut a { put(mut x) }", ""],
+        ["for i, x in mut a { if i == 1 { x.* = 3 } }", ""],
+    ] {
+        let s: Forward = try beside_constants(
+            "var a = ROW\nvar m: u32 = 1\na[0] = 2\nm += 1\n${row[0]}\nlog(a[0] == m)",
+            null,
+            io,
+        )
+        let first: String
+        if s.reports.items.len() == 0 {
+            first = ""
+        } else {
+            first = s.reports.items[0].fix.clone() ?? "no fix"
+        }
+        if s.accepted == null || first != row[1] {
+            wrong->append("${s.reason}, `${first}`: ${row[0]}\n")
+        }
+    }
+    testing::expect(wrong == "")
+}

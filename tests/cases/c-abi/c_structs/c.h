@@ -92,3 +92,26 @@ static inline bool *flag_two(void) {
     static uint8_t b = 2;
     return (bool *)&b;
 }
+
+// Arrays in a struct, and a struct C put off its alignment that holds a pointer.
+struct parts { uint8_t left[4]; uint8_t right[4]; uint8_t last; };
+struct cell { uint16_t count; struct cell *next; };
+struct __attribute__((packed)) packet { uint8_t tag; struct cell cell; };
+static inline uint8_t bump_byte(uint8_t *p) { return *p += 1; }
+static inline uint8_t copy_byte(uint8_t *to, const uint8_t *from) { return *to = *from; }
+static inline uint8_t add_both(uint8_t *a, uint8_t *b, uint8_t n) { *a += n; *b += n; return n; }
+
+// A struct of numbers off its alignment, a function pointer in a struct, and a pointer to
+// pointers.
+struct pair { int32_t a; int64_t b; };
+struct __attribute__((packed)) tagged { uint8_t tag; uint32_t len; struct pair in; };
+typedef int32_t (*step_fn)(int32_t);
+struct action { step_fn op; step_fn more[2]; };
+static inline int32_t run_step(step_fn op, int32_t n) { return op ? op(n) : -1; }
+static inline int32_t twice(int32_t n) { return 2 * n; }
+static inline void add_ten(uint32_t *n) { *n += 10; }
+static inline const uint8_t *const *names(void) {
+    static const uint8_t seven = 7;
+    static const uint8_t *const list[2] = { &seven, 0 };
+    return list;
+}

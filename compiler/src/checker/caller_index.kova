@@ -1,0 +1,277 @@
+//! Where the package's bodies call or name each of its functions. A refusal
+//! that must edit the callers builds it with one walk of the parsed bodies;
+//! a check that needs no such edit never does.
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+struct CallerIndex {
+    // Each package function's name without its module or type, to its sites.
+    names: Map<String, usize> = Map<String, usize>.new(),
+    sites: List<List<CallerSite>> = List<List<CallerSite>>.new(),
+}
+
+struct CallerSite {
+    file: u32,
+    decl: u32,
+    e: ast::ExprRef,
+    anon: bool,
+    // The start of the `spawn` this call is the operand of.
+    spawn_at: ?u32,
+}
+
+struct CallTarget {
+    name: String,
+    owner: ?String = null,
+    on_value: bool = false,
+    public: bool,
+    arity: usize,
+    file: usize,
+}
+
+struct CallerCall {
+    file: usize,
+    e: ast::ExprRef,
+    args: ast::Run<ast::ExprRef>,
+    decl: usize,
+    anon: bool,
+    // Where a `try` of the call is written.
+    try_at: u32,
+}
+
+struct FoundCallers {
+    calls: List<CallerCall> = List<CallerCall>.new(),
+    // The function is also read as a value, whose uses aren't calls.
+    named: bool = false,
+    partial: bool = false,
+}
+
+struct CallerStep {
+    e: ast::ExprRef,
+    anon: bool,
+    spawn_at: ?u32 = null,
+}
+
+fn CallerIndex.build(units: []Unit, sigs: []SignatureRow) CallerIndex {
+    var made = CallerIndex{ .. }
+    for row in sigs {
+        if made.names.get(row.callee.short) == null {
+            made.names->put(row.callee.short.clone(), made.sites.len())
+            made.sites->push(List<CallerSite>.new())
+        }
+    }
+    for i, unit in units {
+        for j, d in unit.file.decls {
+            let body: ast::Stmts
+            match d {
+                ast::Decl.Func => {
+                    if d.value.synthetic_twin {
+                        continue
+                    }
+                    body = d.value.body
+                }
+                ast::Decl.Test => body = d.value.body
+                _ => continue
+            }
+            made->add_body(unit, u32(i), u32(j), body)
+        }
+    }
+    return made
+}
+
+// Source order, an outer call before the calls among its arguments.
+fn (x: mut CallerIndex)->add_body(unit: Unit, file: u32, decl: u32, body: ast::Stmts) {
+    let arena: ast::Arena = unit.file.arena
+    var children = EngineExpressions{ direct: true, .. }
+    ast::walk(body, arena, mut children)
+    var pending = List<CallerStep>.new()
+    for e in children.refs.reversed() {
+        pending->push(CallerStep{ e: e, anon: false, .. })
+    }
+    for let step = pending->pop() {
+        let node: ast::Expr = arena.expr(step.e)
+        let name: ?String = called_name(unit.src, node.kind)
+        if name != null {
+            let slot: ?usize = x.names.get(last_name(name))
+            if slot != null {
+                x.sites[slot]->push(
+                    CallerSite{
+                        file: file,
+                        decl: decl,
+                        e: step.e,
+                        anon: step.anon,
+                        spawn_at: step.spawn_at,
+                    },
+                )
+            }
+        }
+        var anon: bool = step.anon
+        var spawn_at: ?u32 = null
+        match node.kind {
+            ast::ExprKind.Anon => anon = true
+            ast::ExprKind.Spawn => spawn_at = node.start
+            _ => {}
+        }
+        children.refs->clear()
+        ast::walk(node, arena, mut children)
+        for child in children.refs.reversed() {
+            pending->push(CallerStep{ e: child, anon: anon, spawn_at: spawn_at })
+        }
+    }
+}
+
+fn called_name(src: diag::Source, k: ast::ExprKind) ?String in src {
+    match k {
+        ast::ExprKind.Name => return src.spelling(k.text)
+        ast::ExprKind.Call => return k.callee.text(src)
+        ast::ExprKind.PathCall => return k.name.text(src)
+        ast::ExprKind.MethodCall => return k.name.text(src)
+        _ => return null
+    }
+}
+
+// Null where the file can't name the function. An empty prefix is its module.
+fn (f: CallTarget).prefix_in(units: []Unit, file: usize) ?String {
+    let src: diag::Source = units[f.file].src
+    let unit: Unit = units[file]
+    if unit.src.in_std != src.in_std {
+        return null
+    }
+    if unit.src.module == src.module {
+        return ""
+    }
+    if f.public {
+        for item in unit.file.imports {
+            let imp: ast::Import = item
+            if imp.path == src.module {
+                return imp.binds(unit.src).clone()
+            }
+        }
+    }
+    return null
+}
+
+fn (b: mut BodyInput)->callers_of(f: CallTarget) FoundCallers {
+    if b.callers == null {
+        b.callers = CallerIndex.build(b.units, b.sigs)
+    }
+    var found = FoundCallers{ .. }
+    let src: diag::Source = b.units[f.file].src
+    if f.public {
+        found.partial = src.partial_package
+    } else {
+        found.partial = src.partial_module
+    }
+    let known: CallerIndex = b.callers
+    let slot: ?usize = known.names.get(f.name)
+    if slot == null {
+        return found
+    }
+    var file: ?usize = null
+    var prefix: ?String = null
+    for site in known.sites[slot] {
+        if file != usize(site.file) {
+            file = usize(site.file)
+            prefix = f.prefix_in(b.units, usize(site.file))
+        }
+        if prefix != null {
+            found->add_site(f, b.units[usize(site.file)], site, prefix)
+        }
+    }
+    return found
+}
+
+fn (found: mut FoundCallers)->add_site(
+    f: CallTarget,
+    unit: Unit,
+    site: CallerSite,
+    prefix: String,
+) {
+    let plain: bool = !f.on_value && f.owner == null
+    let arena: ast::Arena = unit.file.arena
+    let node: ast::Expr = arena.expr(site.e)
+    let k: ast::ExprKind = node.kind
+    let args: ast::Run<ast::ExprRef>
+    match k {
+        ast::ExprKind.Name => {
+            if plain && names_target(unit.src.spelling(k.text), prefix, f.name) {
+                found.named = true
+            }
+            return
+        }
+        ast::ExprKind.Call => {
+            if !plain || !names_target(k.callee.text(unit.src), prefix, f.name) {
+                return
+            }
+            args = k.args
+        }
+        ast::ExprKind.PathCall => {
+            if (
+                !plain
+                || prefix == ""
+                || k.module.text(unit.src) != prefix
+                || k.name.text(unit.src) != f.name
+            ) {
+                return
+            }
+            if k.value {
+                found.named = true
+                return
+            }
+            args = k.args
+        }
+        ast::ExprKind.MethodCall => {
+            var ours: bool = f.on_value
+            if f.owner != null {
+                let object: ast::ExprKind = arena.expr(parser::strip_parens(k.object, arena)).kind
+                match object {
+                    ast::ExprKind.Name => {
+                        ours = (
+                            ours
+                            || names_target(
+                                without_type_args(unit.src.spelling(object.text)),
+                                prefix,
+                                without_type_args(f.owner),
+                            )
+                        )
+                    }
+                    _ => {}
+                }
+            }
+            if !ours || k.name.text(unit.src) != f.name {
+                return
+            }
+            args = k.args
+        }
+        _ => return
+    }
+    if args.len() == f.arity {
+        found.calls->push(
+            CallerCall{
+                file: usize(site.file),
+                e: site.e,
+                args: args,
+                decl: usize(site.decl),
+                anon: site.anon,
+                try_at: site.spawn_at ?? node.start,
+            },
+        )
+    }
+}
+
+fn names_target(written: String, prefix: String, bare: String) bool {
+    if prefix == "" {
+        return written == bare
+    }
+    let n: usize = prefix.len()
+    return (
+        written.len() == n + 2 + bare.len()
+        && written.starts_with(prefix)
+        && written[n..<(n + 2)] == "::"
+        && written.ends_with(bare)
+    )
+}
+
+fn without_type_args(t: String) String in t {
+    return t[..<(t.index_of("<") ?? t.len())]
+}

@@ -2,6 +2,7 @@
 //! and text stores of this pass are scratch: bodies read folded trees,
 //! never IDs into an earlier body's store.
 
+import std
 import std::mem
 import kova_selfhost::ast
 import kova_selfhost::std_assets
@@ -22,10 +23,41 @@ struct DefaultLiteral {
     text: ?String = null,
 }
 
+// One constructor expression in the declaration arena. A nested default can
+// be reached by several fields, but its calls run once in a body transaction.
+struct DefaultCall implements std::Equality, std::Hash {
+    ordinal: u32,
+    slot: u32,
+}
+
 struct PackageDefaults {
+    // Cache the declaration's own dependency order alongside the folded value.
+    collecting: bool = false,
+    marks: Map<u64, Set<SummaryMark>> = Map<u64, Set<SummaryMark>>.new(),
+    calls: Map<u64, Set<DefaultCall>> = Map<u64, Set<DefaultCall>>.new(),
+    ends: Map<u64, checked::Run<checked::Type>> = Map<u64, checked::Run<checked::Type>>.new(),
+    end_types: List<checked::Type> = List<checked::Type>.new(),
     values: Constants = Constants{ .. },
     roots: Map<u64, u32> = Map<u64, u32>.new(),
     erred: Set<u64> = Set<u64>.new(),
+}
+
+// A default can itself use defaults, including already cached declarations.
+// Merge their dependencies when selected, not when the record is named.
+fn (b: mut BodyInput)->default_marks(source: SourceRef, start: u32) {
+    if b.summary_marks == null {
+        return
+    }
+    let file: ?u32 = source.declaration_unit()
+    if file == null {
+        return
+    }
+    let deps: ?Set<SummaryMark> = b.field_defaults.marks.get(record_field_key(file, start))
+    if deps != null {
+        for m in deps.items() {
+            b.summary_marks->add(m)
+        }
+    }
 }
 
 fn (input: BodyInput).has_source_defaults() bool {
@@ -54,11 +86,12 @@ fn (input: mut BodyInput)->check_package_defaults(
         out: checked::Bodies.new(),
         diags: mem::replace(mut diags, diag::DiagnosticList{ .. }),
         warnings: diag::DiagnosticList{ .. },
-        seal: SealWork.new(),
         ..
     }
     var gaps = List<CheckGap>.new()
+    engine.input.field_defaults.collecting = true
     engine->source_default_declarations(mut gaps, !inventory.enabled)
+    engine.input.field_defaults.collecting = false
     mem::swap(mut input, mut engine.input)
     mem::swap(mut diags, mut engine.diags)
     try input.types.prefix_status()
@@ -94,8 +127,24 @@ fn (input: mut BodyInput)->check_package_defaults(
         let t: checked::Type = engine.out.expr(entry.value).type
         if t == checked::ERR {
             input.field_defaults.erred->add(storage)
-        } else if !specialize && !input.types.is_open(t) {
-            let part: u32 = input.field_defaults.values->store_literal(engine.out, entry.value)
+        } else if (
+            (!specialize && !input.types.is_open(t))
+            // Empty containers are already literal descriptors. Keep their
+            // declared field types for the template, not an instance's type.
+            || (!input.types.producing && input.types.default_container(t))
+        ) {
+            let begin: u32 = u32(input.field_defaults.end_types.len())
+            let part: u32 = input.field_defaults.values->fold_literal(
+                engine.out,
+                entry.value,
+                input.types,
+                mut input.field_defaults.end_types,
+            )
+            let end: u32 = u32(input.field_defaults.end_types.len())
+            if end > begin + 1 {
+                let run = checked::Run<checked::Type>{ start: begin + 1, count: end - begin - 1 }
+                input.field_defaults.ends->put(storage, run)
+            }
             input.field_defaults.roots->put(storage, part)
         }
     }

@@ -261,7 +261,7 @@ def refresh():
                                   f'// zig: {tag}\npub fn (c: Engine).')
         if new != text:
             dest.write_text(new)
-    path = DEST / 'engine_keys.kova'
+    path = DEST / 'callback_abi.kova'
     text = path.read_text()
     path.write_text(re.sub(r'^// [^\n]+\nstruct (Engine\w+[Kk]ey) \{\n    index: u32,\n\}\n*',
                            lambda m: m[0] if m[1] in used else '', text, flags=re.M).rstrip() + '\n')
@@ -343,7 +343,7 @@ def generate():
         dest.write_text((imports + text).strip() + '\n\n' + body + '\n')
     print('total', total, added)
     if keys:
-        with (DEST / 'engine_keys.kova').open('a') as out:
+        with (DEST / 'callback_abi.kova').open('a') as out:
             for name, ty in sorted(keys.items()):
                 if f'struct {name} ' not in current:
                     out.write(f'// {" ".join(ty.split())}\nstruct {name} {{\n    index: u32,\n}}\n\n')

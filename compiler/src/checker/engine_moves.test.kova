@@ -1,206 +1,5 @@
 import std::testing
 import kova_selfhost::checked
-import kova_selfhost::diag
-
-test "joining branches only journals locals whose flow changes" {
-    var c: Engine = trial_engine()
-    c.rows.flows->push(EngineFlow{ set: 7, .. })
-    for i in 0..<2 {
-        c->push_local(
-            EngineLocal{
-                local: checked::LocalId.of(u32(i)),
-                name: null,
-                type: checked::TYPE_U8,
-                start: 0,
-                line: 1,
-                ..
-            },
-        )
-    }
-    let before: EngineState = try c->engine_save()
-    c->put_flow_at(1, null, EngineFlow{ .. })
-    let other: EngineState = try c->engine_save()
-    let mark: EngineSnapshot = c->snapshot()
-    let joined: EngineState = try c->engine_join_states(before, other)
-    try c->engine_restore(joined)
-    testing::expect(c.rows.locals.rows[0].flow.index == 0)
-    c.rows.locals->edit(1).reads += 1
-    try c->engine_restore(other)
-    try c->engine_restore(joined)
-    testing::expect(c.rows.locals.rows[1].reads == 1)
-    testing::expect(c.rows.locals.undo.len() == mark.locals.undo + 1)
-    testing::expect(c.flow_at(1, null).set == 7)
-    try c->rollback(mark)
-    testing::expect(c.flow_at(1, null).set == null)
-    testing::expect(c.rows.locals.rows[1].reads == 0)
-}
-
-test "an assignment on a skipped right side explains the first read only" {
-    for op in ["&&", "||", "??"] {
-        var c: Engine = trial_engine()
-        c.src = diag::Source.init("body.kova", "x\na ${op} b\nx")
-        let declared = Unset{ kind: UnsetKind.Declared, at: 0, .. }
-        c.rows.flows->push(EngineFlow{ unset: declared, .. })
-        var local = EngineLocal{
-            local: checked::LocalId.of(0),
-            name: diag::Spelling.span(0, 1),
-            type: checked::TYPE_U8,
-            start: 0,
-            line: 1,
-            once: true,
-            ..
-        }
-        c->push_local(local)
-        let before: EngineState = try c->engine_save()
-        let why = Unset{ kind: UnsetKind.RightSide, at: 4, .. }
-        try c->engine_skippable(before, why)
-        let unchanged: EngineFlow = c.rows.flows[usize(c.rows.locals.rows[0].flow.index)]
-        let unset: ?Unset = unchanged.unset
-        testing::expect(unset != null && unset.kind == UnsetKind.Declared)
-        local.flow = checked::Id<EngineFlow>.of(u32(c.rows.flows.len()))
-        c.rows.flows->push(EngineFlow{ set: 7, .. })
-        c.rows.locals->put(0, local)
-        try c->engine_skippable(before, why)
-        let mark: EngineSnapshot = c->snapshot()
-        for _ in 0..<2 {
-            try c->engine_use_part(0, 9, checked::Run<checked::Text>{ .. }, false)
-        }
-        let left: String
-        match op {
-            "&&" => left = "true"
-            "||" => left = "false"
-            _ => left = "null"
-        }
-        testing::expect(c.diags.items.len() == 1)
-        testing::expect(
-            c.diags.items[0].message
-            == "`x` has no value here: it is assigned only on the right of `${op}` on line 2, which runs only when the left side is ${left}",
-        )
-        testing::expect(
-            c.rows.locals.rows[0].unset_error == 0 && c.rows.locals.rows[0].read_error == null,
-        )
-        let fix: ?String = c.diags.items[0].fix
-        testing::expect(
-            fix != null
-            && fix
-                == "assign it on a line of its own, on every path that reaches this line, as in `x = …` in each block of an `if`",
-        )
-        try c->rollback(mark)
-        testing::expect(c.diags.items.len() == 0 && !c.rows.locals.rows[0].once_failed)
-    }
-}
-
-test "a close blames the move once and a trial restores the reporting key" {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init("body.kova", "x\nx")
-    c->push_local(
-        EngineLocal{
-            local: checked::LocalId.of(0),
-            name: diag::Spelling.span(0, 1),
-            type: checked::STRING,
-            start: 0,
-            line: 1,
-            ..
-        },
-    )
-    let m = EngineMove{
-        at: 0,
-        end: 1,
-        into: c.out->intern("into `std::Sender<T>.close`"),
-        span: checked::Span{ start: 0, end: 1 },
-        ..
-    }
-    let before: EngineSnapshot = c->snapshot()
-    try c->engine_report_moved(0, 2, m, true)
-    try c->engine_report_moved(0, 2, m, false)
-    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].cause == 0)
-    testing::expect(c.diags.items[0].message.contains("closed on line 1 in an earlier pass"))
-    try c->rollback(before)
-    testing::expect(c.rows.reported_moves.len() == 0 && c.diags.items.len() == 0)
-    try c->engine_report_moved(0, 2, m, false)
-    testing::expect(c.diags.items.len() == 1 && !c.diags.items[0].message.contains("earlier pass"))
-}
-
-test "move explanations look through nested array instances" {
-    var c: Engine = trial_engine()
-    let src = SourceRef.Std{ index: 0 }
-    var t: checked::Type = c.input.types->append(TypeRow{ name: "Item", src: src, .. })
-    for _ in 0..<1500 {
-        t = c.input.types->append(
-            TypeRow{ name: "Array", src: src, args: List<checked::Type>.from([t]), array: 1, .. },
-        )
-    }
-    testing::expect(!try c->engine_explain_move(t))
-}
-
-test "a partial move reports once with its cause and rolls back with indirect writes" {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init("body.kova", "x.f\nx")
-    c->push_local(
-        EngineLocal{
-            local: checked::LocalId.of(0),
-            name: diag::Spelling.span(0, 1),
-            type: checked::STRING,
-            start: 0,
-            line: 1,
-            mutable: true,
-            ..
-        },
-    )
-    c->push_local(
-        EngineLocal{
-            local: checked::LocalId.of(1),
-            name: null,
-            type: checked::STRING,
-            start: 0,
-            line: 1,
-            origin: EnginePlaceOrigin{ path: EnginePath{ local: 0, .. }, exact: true },
-            ..
-        },
-    )
-    let field: checked::Text = c.out->intern("f")
-    let part = EnginePartMove{
-        names: c.out->add_text_run([field]),
-        moved: EngineMove{
-            at: 0,
-            end: 3,
-            into: c.out->intern("into the call"),
-            span: checked::Span{ start: 0, end: 3 },
-            ..
-        },
-        text: c.out->intern("`x.f`"),
-        type: checked::STRING,
-        assignable: true,
-        ..
-    }
-    let mark: EngineSnapshot = c->snapshot()
-    c->engine_write_origins(1)
-    testing::expect(c.rows.locals.rows[0].indirect_writes == 1)
-    testing::expect(c.rows.locals.rows[1].indirect_writes == 1)
-    for _ in 0..<2 {
-        testing::expect(
-            !try c->engine_report_part(
-                0,
-                4,
-                part,
-                checked::Run<checked::Text>{ .. },
-                false,
-                false,
-                null,
-                checked::Run<EnginePartMove>{ .. },
-            ),
-        )
-    }
-    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].cause == 0)
-    testing::expect(
-        c.diags.items[0].message
-        == "`x` had `x.f` moved out into the call on line 1, so it can't be used here",
-    )
-    try c->rollback(mark)
-    testing::expect(c.diags.items.len() == 0 && c.rows.reported_moves.len() == 0)
-    testing::expect(c.rows.locals.rows[0].indirect_writes == 0)
-    testing::expect(c.rows.locals.rows[1].indirect_writes == 0)
-}
 
 test "function names may borrow a parameter the destination will drop, not the reverse" {
     var c: Engine = trial_engine()
@@ -244,4 +43,16 @@ test "interface borrowing checks ancestry before the universal format interface"
     let dynamic: ?EngineBorrowAs = try c->engine_borrow_kind(child, format_type)
     testing::expect(up == EngineBorrowAs.Upcast && dynamic == EngineBorrowAs.Dyn)
     testing::expect((try c->engine_borrow_kind(parent, child)) == null)
+}
+
+test "move explanations look through nested array instances" {
+    var c: Engine = trial_engine()
+    let src = SourceRef.Std{ index: 0 }
+    var t: checked::Type = c.input.types->append(TypeRow{ name: "Item", src: src, .. })
+    for _ in 0..<1500 {
+        t = c.input.types->append(
+            TypeRow{ name: "Array", src: src, args: List<checked::Type>.from([t]), array: 1, .. },
+        )
+    }
+    testing::expect(!try c->engine_explain_move(t))
 }

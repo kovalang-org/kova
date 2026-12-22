@@ -1,0 +1,348 @@
+import c
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+enum EngineTurn {
+    SameType {
+        a: EngineAbiPart,
+        b: EngineAbiPart,
+        top: bool,
+        adapt: bool,
+    },
+    ValueExample {
+        type: checked::Type,
+    },
+    StartValue {
+        type: checked::Type,
+    },
+    ConstForm {
+        e: ast::ExprRef,
+        want: checked::Type,
+        field: bool,
+    },
+    CheckMembers {
+        key: EngineDefaultKey,
+        v: checked::ExprId,
+        p: checked::Type,
+        base: usize,
+    },
+    Fold {
+        v: checked::ExprId,
+        types: EngineFoldTypes,
+        needed: ?checked::Type,
+    },
+    DefaultForOwner {
+        v: checked::ExprId,
+        from: checked::Run<checked::Type>,
+        to: checked::Run<checked::Type>,
+    },
+    EmptyValue {
+        t: checked::Type,
+        at: checked::Loc,
+    },
+    FoldValue {
+        reporting: bool,
+        v: checked::ExprId,
+        types: EngineFoldTypes,
+    },
+    PlainWhy {
+        type: checked::Type,
+        plain: Plain,
+    },
+    ScanIn {
+        e: ast::ExprRef,
+        v: checked::ExprId,
+        bare: bool,
+    },
+    FloatNamed {
+        e: ast::ExprRef,
+        x: f64,
+    },
+    FloatValue {
+        e: ast::ExprRef,
+        v: checked::ExprId,
+        widths: EngineWidths,
+    },
+    AllOverflow {
+        v: checked::ExprId,
+        types: EngineFoldTypes,
+        param: checked::Type,
+        budget: usize,
+    },
+    ExplainMove {
+        type: checked::Type,
+    },
+    LiteralLike {
+        e: ast::ExprRef,
+    },
+}
+
+struct EngineFloatAnswer {
+    value: ?EngineFloatValue,
+    widths: EngineWidths,
+}
+
+struct EngineLiteralPart {
+    out: checked::Text,
+    at: u32,
+}
+
+struct EngineAnswer {
+    hmac: ?ast::ExprRef = null,
+    literal_part: ?EngineLiteralPart = null,
+    bytes: ?u64 = null,
+    offset: ?EngineOffsetKey = null,
+    mode: checked::Mode = checked::Mode.Value,
+    example: ?checked::Text = null,
+    cond: ?EngineCond = null,
+    float_value: ?EngineFloatAnswer = null,
+    stmt: ?checked::Stmt = null,
+    expr: ?checked::ExprId = null,
+    literal_out: ?EngineLiteralOut = null,
+    folded: ?EngineFolded = null,
+    needed: ?checked::Type = null,
+    yes: bool = false,
+    state: ?Settled = null,
+    budget: usize = 0,
+}
+
+// A callback receives borrowed records, not a plain union passed by value.
+struct EngineOptions {
+    turns: List<EngineTurn>,
+}
+
+struct EngineResult {
+    answers: List<EngineAnswer> = List<EngineAnswer>.new(),
+    failure: ?BodyError = null,
+}
+
+#c(blocks)
+fn (state: mut Engine)->engine_start(options: EngineOptions, result: mut EngineResult) {
+    let err: i32 = c::kova_host_fresh_stack(engine_continue, mut state, options, mut result)
+    if err != 0 {
+        panic("could not start a thread for a deeply nested check: ${err}")
+    }
+}
+
+fn (state: mut Engine)->engine_fresh_stack(turn: EngineTurn) EngineAnswer!BodyError {
+    let options = EngineOptions{ turns: List<EngineTurn>.from([turn]) }
+    var result = EngineResult{ .. }
+    state->engine_start(options, mut result)
+    if result.failure != null {
+        return result.failure
+    }
+    if result.answers.len() != 1 {
+        panic("missing result from checker stack")
+    }
+    return result.answers[0]
+}
+
+export fn engine_continue(state: mut Engine, options: EngineOptions, result: mut EngineResult) {
+    let answer: EngineAnswer!BodyError = state->engine_resume(options.turns[0])
+    if answer.error != null {
+        result.failure = answer.error
+        return
+    }
+    result.answers->push(answer)
+}
+
+fn (c: mut Engine)->engine_resume(turn: EngineTurn) EngineAnswer!BodyError {
+    match turn {
+        EngineTurn.SameType => {
+            let value: bool = try c->engine_same_type(turn.a, turn.b, turn.top, turn.adapt)
+            return EngineAnswer{ yes: value, .. }
+        }
+        EngineTurn.ValueExample => {
+            let text: String = try c->engine_value_example(turn.type)
+            return EngineAnswer{ example: c.out->intern(text), .. }
+        }
+        EngineTurn.StartValue => {
+            let text: ?String = try c->engine_start_value(turn.type)
+            if text == null {
+                return EngineAnswer{ .. }
+            }
+            return EngineAnswer{ example: c.out->intern(text), .. }
+        }
+        EngineTurn.ConstForm => {
+            return EngineAnswer{ yes: try c->engine_const_form(turn.e, turn.want, turn.field), .. }
+        }
+        EngineTurn.CheckMembers => {
+            let ok: bool = try c->engine_check_members(turn.key, turn.v, turn.p, turn.base)
+            return EngineAnswer{ yes: ok, .. }
+        }
+        EngineTurn.Fold => {
+            var needed: ?checked::Type = turn.needed
+            let expr: ?checked::ExprId = try c->engine_fold(turn.v, turn.types, mut needed)
+            return EngineAnswer{ expr: expr, needed: needed, .. }
+        }
+        EngineTurn.DefaultForOwner => {
+            let expr: checked::ExprId = try c->default_for_owner(turn.v, turn.from, turn.to)
+            return EngineAnswer{ expr: expr, .. }
+        }
+        EngineTurn.EmptyValue => {
+            return EngineAnswer{ expr: try c->engine_empty_value(turn.t, turn.at), .. }
+        }
+        EngineTurn.FoldValue => {
+            let result: ?EngineFolded = try c->engine_fold_value_inner(
+                turn.reporting,
+                turn.v,
+                turn.types,
+            )
+            return EngineAnswer{ folded: result, .. }
+        }
+        EngineTurn.ScanIn => {
+            let value: bool = try c->engine_scan_in_inner(turn.e, turn.v, turn.bare)
+            return EngineAnswer{ yes: value, .. }
+        }
+        EngineTurn.PlainWhy => {
+            let text: String = try c->engine_copy_plain_why_inner(turn.type, turn.plain)
+            return EngineAnswer{ example: c.out->intern(text), .. }
+        }
+        EngineTurn.FloatNamed => {
+            return EngineAnswer{ yes: try c->engine_floats_named(turn.e, turn.x), .. }
+        }
+        EngineTurn.FloatValue => {
+            var widths: EngineWidths = turn.widths
+            let value: ?EngineFloatValue = try c->engine_floats_value(turn.e, turn.v, mut widths)
+            return EngineAnswer{
+                float_value: EngineFloatAnswer{ value: value, widths: widths },
+                ..
+            }
+        }
+        EngineTurn.AllOverflow => {
+            var budget: usize = turn.budget
+            let result: bool = try c->engine_all_overflow_inner(
+                turn.v,
+                turn.types,
+                turn.param,
+                mut budget,
+            )
+            return EngineAnswer{ yes: result, budget: budget, .. }
+        }
+        EngineTurn.LiteralLike => {
+            let value: bool = try c->engine_literal_like_inner(turn.e)
+            return EngineAnswer{ yes: value, .. }
+        }
+        EngineTurn.ExplainMove => {
+            return EngineAnswer{ yes: try c->engine_explain_move(turn.type), .. }
+        }
+    }
+}
+
+// For read-only traversals the engine itself is the borrowed options record.
+// Carry the first overflow back even when the folded value is absent.
+enum ReadTurn {
+    UseExpr {
+        key: checked::Text,
+        e: ast::ExprRef,
+    },
+    CallFree {
+        e: ast::ExprRef,
+    },
+    Folded {
+        e: ast::ExprRef,
+        r: Range,
+        over: ?Over,
+    },
+    LiteralsHold {
+        e: ast::ExprRef,
+        t: checked::Type,
+    },
+    HasFloat {
+        e: ast::ExprRef,
+    },
+    HasMinus {
+        e: ast::ExprRef,
+    },
+    LiteralKinds {
+        e: ast::ExprRef,
+    },
+    TakesType {
+        e: ast::ExprRef,
+    },
+    HasNull {
+        e: ast::ExprRef,
+    },
+}
+
+struct ReadRequest {
+    turns: List<ReadTurn>,
+}
+
+struct ReadAnswer {
+    exact: ?Exact = null,
+    over: ?Over = null,
+    yes: bool = false,
+    kinds: EngineLiterals = EngineLiterals.Other,
+    failure: ?BodyError = null,
+}
+
+#c(blocks)
+fn (state: mut ReadRequest)->start_read(engine: Engine, result: mut ReadAnswer) {
+    let err: i32 = c::kova_host_fresh_stack(engine_read_continue, mut state, engine, mut result)
+    if err != 0 {
+        panic("could not start a thread for a deeply nested check: ${err}")
+    }
+}
+
+fn (c: Engine).read_fresh(turn: ReadTurn) ReadAnswer {
+    var request = ReadRequest{ turns: List<ReadTurn>.from([turn]) }
+    var result = ReadAnswer{ .. }
+    request->start_read(c, mut result)
+    return result
+}
+
+export fn engine_read_continue(request: mut ReadRequest, engine: Engine, result: mut ReadAnswer) {
+    let turn: ?ReadTurn = request.turns->pop()
+    if turn == null {
+        panic("missing checker continuation")
+    }
+    let answer: ReadAnswer!BodyError = engine.resume_read(turn)
+    if answer.error != null {
+        result.failure = answer.error
+        return
+    }
+    result.* = answer
+}
+
+fn (c: Engine).resume_read(turn: ReadTurn) ReadAnswer!BodyError {
+    match turn {
+        ReadTurn.UseExpr => {
+            let value: bool = try c.engine_use_expr_inner(turn.key, turn.e)
+            return ReadAnswer{ yes: value, .. }
+        }
+        ReadTurn.CallFree => {
+            let value: bool = try c.engine_call_free_inner(turn.e)
+            return ReadAnswer{ yes: value, .. }
+        }
+        ReadTurn.Folded => {
+            var over: ?Over = turn.over
+            let value: ?Exact = try c.engine_folded_inner(turn.e, turn.r, mut over)
+            return ReadAnswer{ exact: value, over: over, .. }
+        }
+        ReadTurn.LiteralsHold => {
+            let value: bool = try c.engine_literals_hold_inner(turn.e, turn.t)
+            return ReadAnswer{ yes: value, .. }
+        }
+        ReadTurn.HasFloat => {
+            let value: bool = c.engine_has_float_inner(turn.e)
+            return ReadAnswer{ yes: value, .. }
+        }
+        ReadTurn.HasMinus => {
+            let value: bool = c.engine_has_minus_inner(turn.e)
+            return ReadAnswer{ yes: value, .. }
+        }
+        ReadTurn.LiteralKinds => {
+            let value: EngineLiterals = c.engine_literal_kinds_inner(turn.e)
+            return ReadAnswer{ kinds: value, .. }
+        }
+        ReadTurn.TakesType => {
+            let value: bool = try c.engine_takes_type_inner(turn.e)
+            return ReadAnswer{ yes: value, .. }
+        }
+        ReadTurn.HasNull => {
+            let value: bool = c.engine_has_null_inner(turn.e)
+            return ReadAnswer{ yes: value, .. }
+        }
+    }
+}

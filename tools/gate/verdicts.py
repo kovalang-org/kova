@@ -119,6 +119,9 @@ SUMMARY = re.compile(
     r'fuzz:|value-fuzz:|declines:|.*: (?:incomplete; rerun the same command|requested rows complete;)|'
     r'verdict:|\d+ verdicts:|\d+ programs in |execution:|coverage:|\d+ programs:|epoll:|bench:|skip |runtime (?:conformance|passed):|c-table-parity:|'
     r'near limit:|shared build: |FAIL |Ran \d+ tests? in |OK(?: \(|$)|FAILED \(|API\.txt: |check_docs: )')
+# The compiler met something it can't check yet. The program may be right, so no
+# snapshot may record it and no log may hold it.
+UNCHECKED = '[cannot-check]'
 # The lines of a failed command's log that say why, for the excerpt test.py and batch.py print.
 FAILURE = re.compile(r'^\s*(?:FAIL\b|FAILED\b|ERROR\b|error(?:\[[^\]]*\])?:|\w+Error\b|(?:[^\n]+?:[0-9]+:[0-9]+: )?native (?:test|run|build) blocked\b|'
                      r'(?:thread \d+ )?panic|Traceback|fatal:|.*\bfailed\b)')

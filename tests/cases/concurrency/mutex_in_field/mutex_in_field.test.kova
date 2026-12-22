@@ -1,0 +1,238 @@
+import std
+import std::testing
+
+struct State {
+    name: ?String,
+    n: u64,
+    log: List<String>,
+}
+
+struct Shared {
+    state: std::Mutex<State>,
+    spare: std::Mutex<?String>,
+    count: u64,
+    items: List<std::Mutex<State>>,
+}
+
+fn state(name: ?String) State {
+    return State{ name: name.clone(), n: 3, log: List<String>.new() }
+}
+
+fn shared(name: ?String) Shared {
+    return Shared{
+        state: std::Mutex<State>.new(state(name)),
+        spare: std::Mutex<?String>.new(name.clone()),
+        count: 0,
+        items: List<std::Mutex<State>>.new(),
+    }
+}
+
+fn (s: Shared).name_len() usize {
+    lock s.state {
+        if s.state.name != null {
+            return s.state.name.len()
+        }
+    }
+    return 0
+}
+
+fn (s: Shared).spare_len() usize {
+    lock s.spare {
+        if s.spare == null {
+            return 0
+        }
+        return s.spare.len()
+    }
+}
+
+fn (s: Shared).named() String {
+    lock mut s.state {
+        if s.state.name == null {
+            s.state.name = "new"
+        }
+        return s.state.name.clone()
+    }
+}
+
+fn first_len(items: []std::Mutex<State>, at: usize) usize {
+    lock items[at] {
+        if items[at].name == null || items[at].n == 0 {
+            return 0
+        }
+        return items[at].name.len()
+    }
+}
+
+// What lies beside the mutex in its record isn't held by the `lock`.
+fn (s: mut Shared)->counted() {
+    lock mut s.state {
+        s.state.n += 1
+        s.count += s.state.n
+        s.items->push(std::Mutex<State>.new(state(s.state.name)))
+        lock s.spare {
+            if s.spare != null {
+                s.count += u64(s.spare.len())
+            }
+        }
+    }
+}
+
+fn tripled(f: fn(u64) u64) u64 {
+    return f(3)
+}
+
+fn double(n: u64) u64 {
+    return n * 2
+}
+
+struct Part {
+    data: std::Mutex<List<u64>>,
+    label: String,
+}
+
+enum Slot {
+    Used {
+        data: std::Mutex<List<u64>>,
+        label: String,
+    },
+    Free,
+}
+
+struct Machine {
+    at: usize,
+    count: u64,
+    part: Part,
+    boxed: indirect Part,
+    lists: List<std::Mutex<List<u64>>>,
+    parts: List<Part>,
+    spare: ?Part,
+    slot: Slot,
+}
+
+fn data() std::Mutex<List<u64>> {
+    return std::Mutex<List<u64>>.new(List<u64>.from([1]))
+}
+
+fn part() Part {
+    return Part{ data: data(), label: "a".clone() }
+}
+
+fn machine() Machine {
+    return Machine{
+        at: 1,
+        count: 0,
+        part: part(),
+        boxed: part(),
+        lists: List<std::Mutex<List<u64>>>.from([data(), data()]),
+        parts: List<Part>.from([part(), part()]),
+        spare: part(),
+        slot: Slot.Used{ data: data(), label: "b".clone() },
+    }
+}
+
+// Only what leads to the mutex is held: its neighbours can change.
+fn (m: mut Machine)->fill() {
+    lock mut m.part.data {
+        m.part.data->push(2)
+        m.part.label->append("x")
+        m.count += m.part.data[1]
+    }
+    lock mut m.boxed.data {
+        m.boxed.data->push(3)
+    }
+    lock mut m.lists[m.at] {
+        m.lists[m.at]->push(4)
+    }
+    lock mut m.parts[m.at - 1].data {
+        m.parts[m.at - 1].data->push(5)
+    }
+    if m.spare != null {
+        lock mut m.spare.data {
+            m.spare.data->push(6)
+            m.spare.label->append("z")
+        }
+    }
+    match m.slot {
+        Slot.Used => {
+            lock mut m.slot.data {
+                m.slot.data->push(7)
+            }
+        }
+        Slot.Free => {}
+    }
+}
+
+fn (m: Machine).seen() u64 {
+    lock m.lists[m.at] {
+        return tripled(fn(k: u64) u64 {
+            return k * m.lists[m.at][1]
+        })
+    }
+}
+
+fn (m: Machine).slot_sum() u64 {
+    match m.slot {
+        Slot.Used => {
+            lock m.slot.data {
+                return m.slot.data[0] + m.slot.data[1]
+            }
+        }
+        Slot.Free => return 0
+    }
+}
+
+test "a null test of a mutex's data holds wherever the mutex lies" {
+    let some: Shared = shared("abc")
+    let none: Shared = shared(null)
+    testing::expect(some.name_len() == 3 && none.name_len() == 0)
+    testing::expect(some.spare_len() == 3 && none.spare_len() == 0)
+    testing::expect(none.named() == "new" && none.name_len() == 3)
+    let items = List<std::Mutex<State>>.from([
+        std::Mutex<State>.new(state(null)),
+        std::Mutex<State>.new(state("ab")),
+    ])
+    testing::expect(first_len(items, 0) == 0 && first_len(items, 1) == 2)
+}
+
+test "the block can change what lies beside the mutex" {
+    var s: Shared = shared("abc")
+    s->counted()
+    s->counted()
+    testing::expect(s.count == 4 + 3 + 5 + 3 && s.items.len() == 2)
+    testing::expect(first_len(s.items, 1) == 3)
+}
+
+test "an anonymous function reads the data of a mutex in a field" {
+    let s: Shared = shared("abc")
+    let got: u64
+    lock s.state {
+        got = tripled(fn(k: u64) u64 {
+            return k * s.state.n
+        })
+    }
+    testing::expect(got == 9)
+}
+
+test "a task in the block writes one item's data beside a change of its other field" (io: std::Io) {
+    let items = List<std::Mutex<State>>.from([std::Mutex<State>.new(state(null))])
+    lock mut items[0] {
+        taskgroup (io) {
+            items[0].n = spawn double(4)
+            items[0].log->push("started".clone())
+        }
+        testing::expect(items[0].n == 8 && items[0].log.len() == 1)
+    }
+}
+
+test "a mutex several steps deep, or in an item chosen by a field" {
+    var m: Machine = machine()
+    m->fill()
+    testing::expect(m.count == 2 && m.part.label == "ax")
+    testing::expect(m.seen() == 12 && m.slot_sum() == 8)
+    lock m.parts[0].data {
+        testing::expect(m.parts[0].data == [1, 5])
+    }
+    lock m.boxed.data {
+        testing::expect(m.boxed.data == [1, 3])
+    }
+}

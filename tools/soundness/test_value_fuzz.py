@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -15,6 +16,19 @@ import value_fuzz as vf  # noqa: E402
 
 # The seeds the gate's short run covers (tools/gate/batch.py, VALUE_FUZZ_SEEDS).
 GATE = range(1000)
+
+
+def stand_in(directory, given_up):
+    """A `kova` that gives up on the check of the programs whose text has `given_up`, and passes everything else."""
+    kova = Path(directory) / 'kova'
+    kova.write_text(f'''#!{sys.executable}
+import pathlib, sys
+if sys.argv[1] == 'check' and any({given_up!r} in f.read_text() for f in pathlib.Path('.').rglob('*.kova')):
+    print("a.kova:1:1: error[cannot-check]: the compiler can't check this construct yet: it may be right")
+    sys.exit(1)
+''')
+    kova.chmod(0o755)
+    return kova
 
 
 class ValueFuzzTest(unittest.TestCase):
@@ -126,6 +140,27 @@ class ValueFuzzTest(unittest.TestCase):
             with self.subTest(d.name):
                 self.assertEqual(len((d / "decline.txt").read_text().splitlines()), 1)
                 self.assertTrue(list(d.rglob("*.test.kova")))
+
+    def test_a_checker_that_gives_up_on_everything_fails_the_run_and_one_program_among_many_does_not(self):
+        def run(given_up, seeds='0..149'):
+            with tempfile.TemporaryDirectory() as tmp:
+                done = subprocess.run([sys.executable, '-B', vf.__file__, 'run', '--seeds', seeds, '--kova', stand_in(tmp, given_up),
+                                       '--out', Path(tmp) / 'out'], capture_output=True, text=True)
+            return done.returncode, done.stdout
+        status, said = run('')
+        self.assertEqual(status, 1, said)
+        self.assertRegex(said, 'FAILED: none of [1-9][0-9]* valid programs was accepted')
+        status, said = run(max(vf.render(vf.program(7)).values(), key=len))
+        self.assertEqual(status, 0, said)
+        self.assertRegex(said, 'given up as cannot-check: 1 of [1-9][0-9]+ valid programs')
+        self.assertNotIn('FAILED', said)
+
+    def test_the_limit(self):
+        limit = vf.UNDECIDED_LIMIT
+        self.assertLessEqual(limit, 0.05)
+        self.assertFalse(vf.too_many_undecided(int(limit * 1000), 1000, 900, limit))
+        self.assertIn('the limit is', vf.too_many_undecided(int(limit * 1000) + 1, 1000, 900, limit))
+        self.assertTrue(vf.too_many_undecided(0, 1000, 0, limit))
 
 
 if __name__ == '__main__':

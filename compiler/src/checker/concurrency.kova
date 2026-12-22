@@ -1,4 +1,10 @@
 import kova_selfhost::ast
+import std
+import c
+import kova_selfhost::host
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
 
 fn spawn_of(arena: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
     let kind: ast::ExprKind = arena.expr(e).kind
@@ -12,4 +18,1064 @@ fn spawn_of(arena: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
         }
         _ => return null
     }
+}
+
+fn group_type_message(cap_text: String, t: String) String {
+    return "`${cap_text}` is ${diag::an(t)}, and a block's tasks run on a capability: `io`, a `std::Io`, where each task gets a thread, or `cpu`, a `std::Cpu`, where they share a pool"
+}
+
+fn group_type_fix() String {
+    return "write `taskgroup (io) {` with `io: std::Io` among the function's parameters, or `taskgroup (cpu) {` with `cpu: std::Cpu`"
+}
+
+fn group_expression_message(shown: String) String {
+    return "a `taskgroup`'s header names the capability its tasks run on, and `${shown}` is an expression"
+}
+
+fn group_expression_fix(name: String, annotation: String, shown: String) String {
+    return "bind it on a line of its own before the block, as `let ${name}${annotation} = ${shown}`, and name it: `taskgroup (${name}) {`"
+}
+
+fn short_temporary_message(arg: String, block: String, view: bool) String {
+    let what: String
+    if view {
+        what = "a view of a temporary"
+    } else {
+        what = "a value that nothing names,"
+    }
+    return "`${arg}` is ${what} dropped at the end of this line, and the task would borrow it until the `}` of ${block}"
+}
+
+fn short_view_edit(v: ast::Expr, copy: String) EngineEdit {
+    return EngineEdit{
+        start: v.start,
+        end: v.end,
+        text: "own ${copy}",
+        lead: "give the task a copy of its own, which it drops when it ends: ",
+        ..
+    }
+}
+
+fn short_view_fix(bind: String, block: String) String {
+    return "${bind} before ${block} and borrow from that local, if moving the binding preserves evaluation order and which values are made; otherwise bind it on the `spawn` path and open the group after the binding in that scope, if the tasks can join there"
+}
+
+// zig: concurrency.zig:channelKind
+pub fn (c: mut Engine)->engine_channel_kind(s: u32) ?EngineChannelKind!BodyError {
+    let info: TypeRow = try c->engine_table_type_at(s)
+    if !info.src.in_std() || info.param {
+        return null
+    }
+    let decl: u32 = info.engine_types_decl(s)
+    let name: String = (try c->engine_table_type_at(decl)).name
+    if name == "std::Channel" {
+        return EngineChannelKind.Channel
+    }
+    if name == "std::Sender" {
+        return EngineChannelKind.Sender
+    }
+    if name == "std::Receiver" {
+        return EngineChannelKind.Receiver
+    }
+    return null
+}
+
+struct EngineSenderRequest {
+    type: checked::Type,
+    held: checked::Type,
+    sent: bool,
+}
+
+struct EngineSenderWalk {
+    seen: List<bool> = List<bool>.new(),
+    failure: ?BodyError = null,
+    answer: bool = false,
+}
+
+export fn engine_sender_continue(
+    c: mut Engine,
+    req: EngineSenderRequest,
+    walk: mut EngineSenderWalk,
+) {
+    let result: bool!BodyError = c->engine_may_hold(req.type, req.held, req.sent, mut walk)
+    if result.error != null {
+        walk.failure = result.error
+    } else {
+        walk.answer = result
+    }
+}
+
+#c(blocks)
+// zig: concurrency.zig:mayHold
+fn (c: mut Engine)->engine_may_hold(
+    t: checked::Type,
+    h: checked::Type,
+    sent: bool,
+    walk: mut EngineSenderWalk,
+) bool!BodyError {
+    if host::stack_low() {
+        let req = EngineSenderRequest{ type: t, held: h, sent: sent }
+        let err: i32 = c::kova_host_fresh_stack(engine_sender_continue, mut c, req, mut walk)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if walk.failure != null {
+            return walk.failure
+        }
+        return walk.answer
+    }
+    if t == checked::ERR {
+        return false
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return (
+            try c->engine_may_hold(b.union_value(), h, sent, mut walk)
+            || try c->engine_may_hold(b.union_error(), h, sent, mut walk)
+        )
+    }
+    if !sent && b == h.base() {
+        return true
+    }
+    let i: ?u32 = b.named_index()
+    if i == null || walk.seen[usize(i)] {
+        return false
+    }
+    walk.seen[usize(i)] = true
+    let info: TypeRow = try c->engine_info_at(i)
+    if info.iface != null {
+        let slots: List<EngineDispatchSlot> = try c->engine_dispatch_slots(i)
+        for slot in slots {
+            let sig: EngineSignature = try c->engine_signature_at(slot.sig)
+            let callee: ?Callee = c.signature_callee(sig)
+            if callee == null {
+                return c->missing_callee(sig)
+            }
+            for j in 0..<callee.types.params.len() {
+                let row: ?Callee = c.signature_callee(sig)
+                if row == null {
+                    return c->missing_callee(sig)
+                }
+                let param: checked::Type = row.types.params[j].type
+                var taken = EngineSenderWalk{ .. }
+                for k in 0..<c.input.types.len() {
+                    taken.seen->push(k == i)
+                }
+                if try c->engine_may_hold(param, h, false, mut taken) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    let decl: u32 = info.engine_types_decl(i)
+    if (try c->engine_info_at(decl)).name == SLICE_DECL {
+        return false
+    }
+    let count: usize = c.input.types.row(i).args.len()
+    if sent && try c->engine_channel_kind(i) != null {
+        for j in 0..<count {
+            let a: checked::Type = c.input.types.row(i).args[j]
+            var carried = EngineSenderWalk{ .. }
+            for _ in 0..<c.input.types.len() {
+                carried.seen->push(false)
+            }
+            if try c->engine_may_hold(a, h, false, mut carried) {
+                return true
+            }
+        }
+    }
+    for j in 0..<count {
+        let a: checked::Type = c.input.types.row(i).args[j]
+        if try c->engine_may_hold(a, h, sent, mut walk) {
+            return true
+        }
+    }
+    for k in 0..<c.input.types.row(i).lists() {
+        for j in 0..<c.input.types.row(i).list(k).len() {
+            let field: checked::Type = c.input.types.row(i).list(k)[j].type
+            if try c->engine_may_hold(field, h, sent, mut walk) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn (ends: mut EngineHeldEnds)->add_holder(text: String, how: EngineSenderHow, caller_owns: bool) {
+    if ends.names.len() != 0 {
+        ends.names->append(", ")
+    }
+    ends.names->append("`${text}`")
+    if caller_owns {
+        return
+    }
+    if ends.closes.len() != 0 {
+        ends.closes->append("; ")
+    }
+    match how {
+        EngineSenderHow.End => ends.closes->append("`(own ${text}).close()`")
+        EngineSenderHow.Collection => {
+            ends.closes->append("let the collection in `${text}` go out of scope")
+        }
+        EngineSenderHow.Value => {
+            ends.closes->append("keep no sender in `${text}` past a pass of the loop")
+        }
+    }
+}
+
+fn (ends: EngineHeldEnds).report_holders(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    ch: String,
+    caller_owns: bool,
+) {
+    let message = "this receive could never see `${ch}` close: this function can still hold a sender of it in ${ends.names}"
+    let caller: String
+    if caller_owns {
+        caller = "take the receiver alone once the caller has closed its sender; "
+    } else {
+        caller = ""
+    }
+    let tasks: String
+    let end: ?String = ends.task_sender
+    if end != null {
+        if end.len() > 0 {
+            tasks = "give each task that borrows a sender its own end, for example `own ${end}.clone()`; "
+        } else {
+            tasks = "give tasks that borrow these ends a sender of their own first; "
+        }
+    } else {
+        tasks = ""
+    }
+    reports->add(
+        src,
+        at,
+        "receive-holds-sender",
+        own message,
+        "${caller}${tasks}close every locally held sender before receiving, after its last use on each path: ${ends.closes}",
+    )
+}
+
+fn receive_drain_of(a: ast::Arena, src: diag::Source, f: ast::For) ?EngineReceiveDrainKey {
+    if f.has_break {
+        return null
+    }
+    let pull: ?ast::Local = f.pull(a)
+    let value: ast::ExprRef
+    if pull != null {
+        if pull.value == null {
+            return null
+        }
+        value = parser::strip_parens(pull.value, a)
+    } else {
+        let cond: ast::ExprKind
+        match f.header {
+            ast::ForHeader.Cond => cond = a.expr(parser::strip_parens(f.header.value, a)).kind
+            _ => return null
+        }
+        match cond {
+            ast::ExprKind.Binary => {
+                if cond.op != ast::BinOp.Ne {
+                    return null
+                }
+                let left: ast::ExprRef = parser::strip_parens(cond.lhs, a)
+                let right: ast::ExprRef = parser::strip_parens(cond.rhs, a)
+                if null_operand(a, right) {
+                    value = left
+                } else if null_operand(a, left) {
+                    value = right
+                } else {
+                    return null
+                }
+            }
+            _ => return null
+        }
+    }
+    let k: ast::ExprKind = a.expr(value).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            if k.name.text(src) != "receive" {
+                return null
+            }
+        }
+        _ => return null
+    }
+    return EngineReceiveDrainKey{ head: value, body: f.body.stmts, .. }
+}
+
+fn null_operand(a: ast::Arena, value: ast::ExprRef) bool {
+    match a.expr(value).kind {
+        ast::ExprKind.Null => return true
+        _ => return false
+    }
+}
+
+fn borrowed_sender_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    ch: String,
+    text: String,
+    task: String,
+    line: u32,
+    group: String,
+    arg: String,
+    direct: bool,
+    site: ?u32,
+    repeated: bool,
+    several: bool,
+    insertion: own ?diag::Piece,
+) {
+    let message = "this receive could never see `${ch}` close: the task `${task}`, spawned on line ${line}, borrows `${text}` until the `}` of ${group}, so this function still holds a sender of it"
+    if site != null && repeated && direct {
+        let clone = "own ${text}.clone()"
+        let close = "(own ${text}).close()"
+        let words = "give each task a sender of its own, `${clone}`, then close the original after the spawn loop and before receiving: `${close}`"
+        if insertion != null {
+            var fix = EngineFix{ text: own words, .. }
+            fix.edit->push(
+                diag::Piece{ start: site, end: site + u32(arg.len()), text: own clone, .. },
+            )
+            fix.edit->push(own insertion)
+            reports->add_edit(
+                src,
+                at,
+                "receive-holds-sender",
+                own message,
+                own fix.text,
+                own fix.edit,
+            )
+            return
+        }
+        reports->add(
+            src,
+            at,
+            "receive-holds-sender",
+            own message,
+            "give each task its own sender, `${clone}`. Close the original, `${close}`, after its last use and before receiving; if it must stay open, use a separate channel for these tasks",
+        )
+        return
+    }
+    let fix: String
+    if several || !direct || site == null {
+        fix = "have the tasks take only a sender of their own, then close the original before receiving: `(own ${text}).close()`"
+    } else {
+        fix = "give the task the sender, `own ${arg}`, which it drops as it ends"
+    }
+    reports->add(src, at, "receive-holds-sender", own message, own fix)
+}
+
+fn caller_sender_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    ch: String,
+    text: String,
+    name: String,
+    rx: String,
+) {
+    reports->add(
+        src,
+        at,
+        "receive-holds-sender",
+        "this receive could never see `${ch}` close: `${name}` is borrowed, so the caller holds its sender, `${text}`, until this call ends",
+        "take the receiver alone, a `${rx}` parameter, and pass the channel's `receiver` once the caller has closed its sender",
+    )
+}
+
+fn held_sender_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    ch: String,
+    text: String,
+    moved_some: bool,
+) {
+    let suffix: String
+    if moved_some {
+        suffix = ", on a path that reaches this line"
+    } else {
+        suffix = ""
+    }
+    let message = "this receive could never see `${ch}` close: this function still holds its sender, `${text}`${suffix}"
+    reports->add(
+        src,
+        at,
+        "receive-holds-sender",
+        own message,
+        "close the sender before the receive, `(own ${text}).close()`, once its clones are given to the tasks that send; or give the sender itself to one of them, in place of a clone",
+    )
+}
+
+// zig: concurrency.zig:closeAfterLoop
+fn close_after_loop(
+    arena: ast::Arena,
+    src: diag::Source,
+    root: ast::Stmts,
+    group: ast::Stmts,
+    receive_at: u32,
+    spawn_at: u32,
+    arg_at: u32,
+    channel: String,
+    close: String,
+) ?diag::Piece {
+    let body: []ast::Stmt = arena.stmts(group)
+    for i, stmt in body {
+        let loop_: ast::For
+        match stmt {
+            ast::Stmt.For => loop_ = stmt.value
+            _ => continue
+        }
+        if spawn_at < loop_.start || spawn_at >= loop_.body.end {
+            continue
+        }
+        if loop_.has_break {
+            return null
+        }
+        match loop_.header {
+            ast::ForHeader.Range, ast::ForHeader.Each => {}
+            _ => return null
+        }
+        if loop_.body.stmts.count != 1 {
+            return null
+        }
+        let only: ast::Stmt = arena.stmts(loop_.body.stmts)[0]
+        let expr: ast::ExprRef
+        match only {
+            ast::Stmt.Expr => expr = parser::strip_parens(only.value, arena)
+            _ => return null
+        }
+        let kind: ast::ExprKind = arena.expr(expr).kind
+        let spawned: ast::ExprRef
+        match kind {
+            ast::ExprKind.Try => spawned = parser::strip_parens(kind.value, arena)
+            _ => spawned = expr
+        }
+        match arena.expr(spawned).kind {
+            ast::ExprKind.Spawn => {
+                if arena.expr(spawned).start != spawn_at {
+                    return null
+                }
+            }
+            _ => return null
+        }
+        if i + 1 == body.len() {
+            return null
+        }
+        let after: ast::Stmt = body[i + 1]
+        let next: ast::For
+        match after {
+            ast::Stmt.For => next = after.value
+            _ => return null
+        }
+        let pull: ?ast::Local = next.pull(arena)
+        let binding: ast::Local
+        if pull != null {
+            binding = pull
+        } else {
+            if next.has_break {
+                return null
+            }
+            let sent: ast::Range
+            let read: ast::Range
+            match loop_.header {
+                ast::ForHeader.Range => sent = loop_.header.value
+                _ => return null
+            }
+            match next.header {
+                ast::ForHeader.Range => read = next.header.value
+                _ => return null
+            }
+            if (
+                sent.inclusive != read.inclusive
+                || !same_literal_bound(arena, sent.start, read.start)
+                || !same_literal_bound(arena, sent.end, read.end)
+            ) {
+                return null
+            }
+            if next.body.stmts.count == 0 {
+                return null
+            }
+            let first: ast::Stmt = arena.stmts(next.body.stmts)[0]
+            match first {
+                ast::Stmt.Local => binding = first.value
+                _ => return null
+            }
+        }
+        if binding.value == null {
+            return null
+        }
+        let receive: ast::ExprRef = parser::strip_parens(binding.value, arena)
+        match arena.expr(receive).kind {
+            ast::ExprKind.MethodCall => {
+                if arena.expr(receive).start != receive_at {
+                    return null
+                }
+            }
+            _ => return null
+        }
+        var uses = EngineSenderUse{ receive: receive, arg_at: arg_at, .. }
+        var walk: ast::Walker = ast::Walker.new()
+        walk->stmts(root)
+        for walk->visit(arena, mut uses) == ast::Walked.Stop {
+            let e: ?ast::ExprRef = uses.current
+            if e == null {
+                panic("sender visitor stopped without an expression")
+            }
+            sender_use_expr(arena, src, mut uses, e, channel, mut walk)
+        }
+        if uses.found {
+            return null
+        }
+        let line: u32 = src.line_starts[usize(src.line_col(next.start).line - 1)]
+        let indent: String = src.text[usize(line)..<usize(next.start)]
+        for b in indent.bytes() {
+            if b != ' ' && b != '\t' {
+                return null
+            }
+        }
+        return diag::Piece{ start: next.start, end: next.start, text: "${close}\n${indent}", .. }
+    }
+    return null
+}
+
+// zig: concurrency.zig:sameLiteralBound
+fn same_literal_bound(arena: ast::Arena, a: ast::ExprRef, b: ast::ExprRef) bool {
+    let x: ast::ExprKind = arena.expr(parser::strip_parens(a, arena)).kind
+    let y: ast::ExprKind = arena.expr(parser::strip_parens(b, arena)).kind
+    match x {
+        ast::ExprKind.Int => {
+            match y {
+                ast::ExprKind.Int => {
+                    return (
+                        x.c == null
+                        && y.c == null
+                        && x.magnitude == y.magnitude
+                        && x.negative == y.negative
+                    )
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+// zig: concurrency.zig:SenderUse.expr
+fn sender_use_expr(
+    arena: ast::Arena,
+    src: diag::Source,
+    u: mut EngineSenderUse,
+    e: ast::ExprRef,
+    channel: String,
+    walk: mut ast::Walker,
+) {
+    if u.found {
+        return
+    }
+    let node: ast::Expr = arena.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Field => {
+            if node.start == u.arg_at && k.name.text(src) == "sender" {
+                return
+            }
+        }
+        _ => {}
+    }
+    if e.index == u.receive.index {
+        match k {
+            ast::ExprKind.MethodCall => {
+                for arg in arena.operands.get(k.args).reversed() {
+                    walk->expr(arg)
+                }
+            }
+            _ => panic("receive without a method call")
+        }
+        return
+    }
+    u.found = names_use(arena, src, e, channel)
+    if !u.found {
+        node.parts(mut walk, arena, mut u)
+    }
+}
+
+// enum { end, collection, value }
+enum EngineSenderHow implements std::Equality {
+    End,
+    Collection,
+    Value,
+}
+
+// HeldEnds
+struct EngineHeldEnds {
+    names: String = "",
+    closes: String = "",
+    task_sender: ?String = null,
+}
+
+// SenderUse
+struct EngineSenderUse implements ast::Visitor {
+    receive: ast::ExprRef,
+    arg_at: u32,
+    current: ?ast::ExprRef = null,
+    found: bool = false,
+}
+
+fn (u: mut EngineSenderUse)->expr(e: ast::ExprRef, _: ast::Arena) ast::Walked {
+    u.current = e
+    return ast::Walked.Stop
+}
+
+fn (_: mut EngineSenderUse)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineSenderUse)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineSenderUse)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn spawn_callback_error(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    callee: String,
+    arg: String,
+    ty: ?String,
+) {
+    let runs = "runs during the call it is passed to, on the task that makes that call, and `${callee}` would run it on another task"
+    if ty == null {
+        reports->add(
+            src,
+            at,
+            "spawn-anonymous",
+            "an anonymous function ${runs}",
+            "declare a function at the top level with its body, which takes what it reads as parameters, and pass it by its name: the task is given a copy of a declared function",
+        )
+    } else {
+        reports->add(
+            src,
+            at,
+            "spawn-anonymous",
+            "`${arg}` may hold an anonymous function, which ${runs}",
+            "take it with `own`, `${arg}: own ${ty}`, which holds a declared function only, and the task is given a copy of it",
+        )
+    }
+}
+
+fn spawn_local_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    callee: String,
+    what: String,
+) {
+    reports->add(
+        src,
+        at,
+        "spawn-callee",
+        "`${callee}` is ${what} that holds a function value, and a task calls a declared function by its name, so the `spawn` line shows everything the task reaches",
+        "spawn a call of a declared function, by its name, as `spawn handle(x)`",
+    )
+}
+
+fn spawn_c_report(reports: mut diag::DiagnosticList, src: diag::Source, at: u32, name: String) {
+    reports->add(
+        src,
+        at,
+        "spawn-callee",
+        "`c::${name}` is a C function, and a task runs a function declared in Kova, whose signature says what the task holds until the `}`",
+        "declare a `fn` marked `#c(…)` whose body makes the C call, `c::${name}(…)`, and spawn a call of it, as `spawn f(…)`; use `#c(thread_bound)` if unsure",
+    )
+}
+
+fn spawn_anon_report(reports: mut diag::DiagnosticList, src: diag::Source, at: u32) {
+    reports->add(
+        src,
+        at,
+        "spawn-callee",
+        "an anonymous function can't run as a task: a task reaches only the arguments on its `spawn` line, and an anonymous function reads the names around it",
+        "declare a function at the top level with its body, which takes what it reads as parameters, and spawn a call of it, as `spawn handle(x)`",
+    )
+}
+
+fn spawn_noncall_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    text: String,
+) {
+    reports->add(
+        src,
+        at,
+        "spawn-callee",
+        "a `spawn` runs a call of a declared function, and `${text}` is no call",
+        "write the call after `spawn`, as `spawn f(x)`",
+    )
+}
+
+fn spawn_view_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    callee: String,
+) {
+    reports->add(
+        src,
+        at,
+        "spawn-view",
+        "`${callee}` returns a view into its argument, which the task's result would outlive",
+        "spawn a function that returns an owner, as one that returns `.clone()` of the view",
+    )
+}
+
+fn spawn_lost_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    callee: String,
+    x: String,
+    ty: String,
+    fails: bool,
+    gives: checked::Type,
+) {
+    if fails && gives.is_union() && gives.union_value() != checked::VOID {
+        reports->add(
+            src,
+            at,
+            "spawn-result",
+            "`${callee}` gives ${diag::an(ty)} when it doesn't fail, and a `spawn` alone on its line writes it nowhere",
+            "write it to a place declared above the block, `let r: ${ty}`, as `r = ${x}`, or into a list, `results->push(${x})`",
+        )
+        return
+    }
+    if !fails && gives.is_union() {
+        let fix: String
+        let lost: String
+        if gives.union_value() == checked::VOID {
+            fix = "write `try ${x}`, which returns the error at the `}` and cancels the other tasks; or keep it in a place declared above the block, `let r: ${ty}`, as `r = ${x}`, and test its error after the `}`"
+            lost = "its error"
+        } else {
+            fix = "write it to a place declared above the block, `p = try ${x}`, or `p = ${x}` for a `p` of type `${ty}`, and test its error after the `}`"
+            lost = "its result and its error"
+        }
+        reports->add(
+            src,
+            at,
+            "spawn-result",
+            "`${callee}` returns ${diag::an(ty)}, and a `spawn` alone on its line would lose ${lost}",
+            own fix,
+        )
+        return
+    }
+    if !fails && gives != checked::VOID {
+        reports->add(
+            src,
+            at,
+            "spawn-result",
+            "`${callee}` returns ${diag::an(ty)}, and a `spawn` alone on its line would lose it",
+            "write it to a place declared above the block, `let r: ${ty}`, as `r = ${x}`, or into a list, `results->push(${x})`",
+        )
+        return
+    }
+}
+
+fn spawn_empty_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    callee: String,
+    task: String,
+    tried: bool,
+) {
+    let prefix: String
+    let what: String
+    if tried {
+        prefix = "try "
+        what = "nothing but its error, which `try` passes up"
+    } else {
+        prefix = ""
+        what = "nothing"
+    }
+    reports->add(
+        src,
+        at,
+        "spawn-result",
+        "`${callee}` gives ${what}, so there is no result to write at the `}`",
+        "write `${prefix}spawn ${task}` on a line of its own",
+    )
+}
+
+fn spawn_no_error_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    callee: String,
+    task: String,
+    what: String,
+) {
+    reports->add(
+        src,
+        at,
+        "try-operand",
+        "`${callee}` returns ${what}, which holds no error, so there is nothing for `try` to pass up",
+        "remove `try`: `spawn ${task}`",
+    )
+}
+
+fn spawn_outside_error_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    name: String,
+    has: String,
+    suggested: String,
+    result: String,
+) {
+    reports->add(
+        src,
+        at,
+        "try-outside",
+        "`${name}` returns ${has}, so `try spawn` can't pass an error up from it",
+        "make it return a value or an error, `${suggested}`; or keep the whole result, ${diag::an(result)}, in a place declared above the block, without `try`, and test its error after the `}`",
+    )
+}
+
+fn spawn_wrap_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    callee: String,
+    name: String,
+    err: String,
+    ours: String,
+    result: String,
+) {
+    let never_wraps = "and `try` passes up only an error of the function's own type, never wrapping one"
+    reports->add(
+        src,
+        at,
+        "try-wrap",
+        "`${callee}` may fail with ${diag::an(err)}, but `${name}` returns errors of `${ours}`, ${never_wraps}",
+        "keep the whole result, ${diag::an(result)}, in a place declared above the block, without `try`, and wrap its error after the `}`; or spawn a function of your own that calls `${callee}` and wraps it",
+    )
+}
+
+fn spawn_bound_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    name: String,
+    word: String,
+    ty: String,
+    text: String,
+) {
+    reports->add(
+        src,
+        at,
+        "spawn-place",
+        "`${name}` would be declared in the block and end at its `}`, where the task's result is written",
+        "declare it above the block with its type, `${word} ${name}: ${ty}`, and write `${name} = ${text}` here",
+    )
+}
+
+fn spawn_outer_report(reports: mut diag::DiagnosticList, src: diag::Source, at: u32, name: String) {
+    reports->add(
+        src,
+        at,
+        "spawn-outside",
+        "this anonymous function can't start a task of ${name}, around the body it is written in: a `spawn` stands in the block itself",
+        "write the loop in place, in the block, so its `spawn` stands there: `for x in xs { spawn f(x) }`",
+    )
+}
+
+fn short_mut_worker(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    name: String,
+    bname: String,
+    callee: String,
+) {
+    reports->add(
+        src,
+        at,
+        "spawn-borrow",
+        "`${name}` is declared inside ${bname}, and the task changes it until the `}`: what a task borrows with `mut` lies in something declared outside the block, which the block reads once the task has ended",
+        "declare `${name}` above the block, and read it after its `}`; or have `${callee}` take it with `own` and return it changed, written to a place declared above the block: `${name} = spawn …`",
+    )
+}
+
+fn repeated_mut_worker(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    ptext: String,
+    bname: String,
+    callee: String,
+    line: u32,
+) {
+    let bracket: ?usize = ptext.index_of("[")
+    let fix: String
+    if bracket != null {
+        let list: String = ptext[..<bracket]
+        fix = "loop over the items with `for x in mut ${list} {`, and spawn with `mut x`: the task of each pass borrows its own item; or over runs of them with `for part in mut ${list}.chunks(n) {`"
+    } else {
+        fix = "have `${callee}` take it with `own` and return it changed, and collect the results in a list declared above the block, `results->push(spawn …)`; or spawn the task once, before the loop"
+    }
+    reports->add(
+        src,
+        at,
+        "spawn-borrow",
+        "this `spawn` is in the loop on line ${line}, inside ${bname}, so in each pass one more task would borrow `${ptext}` with `mut`, and a place is changed by one task at a time",
+        own fix,
+    )
+}
+
+fn spawn_hold_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    name: String,
+    line: u32,
+    what: String,
+    cap: String,
+) {
+    let fix = "open the `taskgroup` inside the `hold`, so its tasks end first: `hold ${what} { taskgroup (${cap}) { … } }`"
+    reports->add(
+        src,
+        at,
+        "spawn-in-hold",
+        "this task runs until the `}` of ${name}, and the `hold` on line ${line}, inside it, lets go before that `}`",
+        own fix,
+    )
+}
+
+fn task_capability_result(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at_call: u32,
+    cap: EngineCapability,
+    text: String,
+) {
+    let name: String = cap.engine_capability_type_name()
+    reports->add(
+        src,
+        at_call,
+        "spawn-capability",
+        "`${text}` returns `${name}`, a capability that borrows its world and may keep the task's stop chain: it can't be a task result",
+        "narrow the capability outside `spawn`, then pass it to the task by name; or narrow it in the task and return only the result of its work",
+    )
+}
+
+fn made_capability_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    arg: String,
+    fix: own String,
+) {
+    reports->add(
+        src,
+        at,
+        "spawn-capability",
+        "`${arg}` is made on the `spawn` line, and a capability a task is given outlives the task: it is declared outside the block",
+        own fix,
+    )
+}
+
+fn local_capability_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    arg: String,
+    bname: String,
+    callee: String,
+    narrowed: bool,
+) {
+    let fix: String
+    if narrowed {
+        fix = "narrow `io` inside the function the task runs, from the `io` it is given, where a time limit counts from the task's start: a function of your own around `${callee}` if it is another's; or declare `${arg}` above the block, one for every task"
+    } else {
+        fix = "declare `${arg}` above the block"
+    }
+    reports->add(
+        src,
+        at,
+        "spawn-capability",
+        "`${arg}` is declared inside ${bname}, and a capability a task is given outlives the task: it is declared outside the block",
+        own fix,
+    )
+}
+
+fn short_place_message(arg: String, owner: String, block: String) String {
+    let lies: String
+    if owner == arg {
+        lies = "`${arg}` is"
+    } else {
+        lies = "`${arg}` lies in `${owner}`, which is"
+    }
+    return "${lies} declared inside ${block}, and the task borrows it until the `}`: what a task borrows lies in something declared outside the block, which outlives the task"
+}
+
+fn outer_worker_loop(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    ptext: String,
+    header: String,
+    for_line: u32,
+    outer: u32,
+    what: String,
+    name: String,
+) {
+    reports->add(
+        src,
+        at,
+        "spawn-borrow",
+        "`${ptext}` is borrowed with `mut` from `${header}` on line ${for_line}, inside the loop on line ${outer} in ${name}: in the next pass of that loop one more task borrows each ${what} again, while the task of the pass before still changes it",
+        "open the `taskgroup` inside the loop on line ${outer}, around `${header}`, so its `}` waits for the tasks of each pass",
+    )
+}
+
+fn inner_worker_loop(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    ptext: String,
+    header: String,
+    for_line: u32,
+    inner: u32,
+    what: String,
+) {
+    reports->add(
+        src,
+        at,
+        "spawn-borrow",
+        "this `spawn` is in the loop on line ${inner}, inside `${header}` on line ${for_line}, so in each of its passes one more task would borrow `${ptext}` with `mut`, and a place is changed by one task at a time",
+        "move the `spawn` out of the loop on line ${inner}, into the body of `${header}`, so each ${what} is borrowed by one task",
+    )
+}
+
+fn inner_worker_list(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    ptext: String,
+    list: String,
+    name: String,
+) {
+    reports->add(
+        src,
+        at,
+        "spawn-borrow",
+        "`${ptext}` lies in `${list}`, which is declared inside ${name}, and the task changes it until the `}`: what a task borrows with `mut` lies in something declared outside the block, which the block reads once the task has ended",
+        "declare `${list}` above the block, and read it after its `}`",
+    )
 }

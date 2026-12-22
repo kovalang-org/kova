@@ -119,7 +119,7 @@ Parentheses are required:
 
 - Every arithmetic and bitwise operator has an assignment form (`+=`, `+%=`, `<<=`, ...).
 - No `++`/`--` (`increment`), `**` (`power`), ternary (`ternary`), `===`/`!==` (`strict-equal`), or `and`/`or`/`not` (`word-operator`).
-- Operands and arguments evaluate left to right; an assignment's right side runs before the left side's indices.
+- Operands and arguments evaluate left to right. In a plain assignment the right side runs before the left side's indices (`xs[i()] = v()` calls `v` first); in a compound one, such as `+=`, the indices run first.
 
 ```kova error[mixed-default]
 pub fn next_id(last: ?u32) u32 {

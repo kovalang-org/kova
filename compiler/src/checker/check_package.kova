@@ -424,6 +424,7 @@ pub fn check_package<Observer: MarkVisitor>(
     let interfaces: CheckedInterfaces = own declared.interfaces
     var input: BodyInput = own declared.input
     var workspace: BodyWorkspace = own declared.workspace
+    workspace.forward.builtins->index_package_builtins(input)
     input.demand = request.body_demand(image, inventory, producing, shared_arena)
     // zig: checker.zig:checkImpl
     let exports_gap: ?CheckGap = image->export_constants(units, input, request.library, mut diags)
@@ -516,6 +517,7 @@ pub fn check_package<Observer: MarkVisitor>(
     // Declaration errors can hide calls in any function or test.
     let declarations_erred: bool = has_error(diags.items)
     let c_marked: bool = package_has_c_mark(functions.jobs, units)
+    workspace.forward.demands.c_marked = c_marked
     var summaries: ?CheckSummaries = null
     if (
         !inventory.enabled
@@ -682,7 +684,7 @@ pub fn check_package<Observer: MarkVisitor>(
                 if kept != null {
                     // Recollect demands: their locations, operands and expression
                     // references must name rows of the new body arena.
-                    mono.walk->collect_job(job, workspace.engine.out, kept, false, true)
+                    mono.walk->collect_job(job, workspace.engine.out, kept, false, true, null)
                     image->publish(
                         mut workspace.engine.out,
                         workspace.engine.src,
@@ -850,6 +852,7 @@ pub fn check_package<Observer: MarkVisitor>(
         if fast && has_error(workspace.engine.diags.items[before..]) {
             fast = false
         }
+        let recorded: ?ForwardDemands
         match outcome {
             BodyOutcome.Published => {
                 errors_end = workspace.engine.diags.items.len()
@@ -857,6 +860,11 @@ pub fn check_package<Observer: MarkVisitor>(
                 let body: checked::Body = workspace.engine.out.body(outcome.body)
                 let scoped: bool = job.scope.len() != 0 && callee != null && !body.erred
                 mono.walk->note_c_addresses(completed.types)
+                if workspace.forward.published != null {
+                    recorded = workspace.forward.demands
+                } else {
+                    recorded = null
+                }
                 let ordinary: ?ForeignEdges = mono.walk->collect_job(
                     job,
                     workspace.engine.out,
@@ -865,6 +873,7 @@ pub fn check_package<Observer: MarkVisitor>(
                     && !scoped
                     && workspace.can_collect_edges(body, completed.export_facts),
                     image.keep,
+                    recorded,
                 )
                 if (
                     callee != null
@@ -954,6 +963,7 @@ pub fn check_package<Observer: MarkVisitor>(
                 }
             }
             BodyOutcome.Unparsed => {
+                recorded = null
                 // As in checkImpl, an incomplete test still occupies its ordinal.
                 // Specialization watches each test's key by its declaration index.
                 if job.test_ {
@@ -982,6 +992,7 @@ pub fn check_package<Observer: MarkVisitor>(
             completed.name,
             root,
             workspace.called,
+            recorded,
             workspace.engine.out,
             first_expr,
             first_stmt,
@@ -1140,6 +1151,7 @@ pub fn check_package<Observer: MarkVisitor>(
     }
     if producing {
         let slots: ?CheckGap = try image->publish_interface_slots(
+            mut workspace.forward,
             mut input,
             units,
             interfaces,
@@ -1190,7 +1202,7 @@ pub fn check_package<Observer: MarkVisitor>(
     let reached: Set<u32> = reach.mark(mut diags.items, mut image, interfaces)
     endless.endless_calls(mut input.types, units, reached, mut diags)
     var mark_gaps = List<CheckGap>.new()
-    marks.validate(
+    try marks.validate(
         mut observer,
         mut templates,
         mut input,
@@ -1244,6 +1256,7 @@ pub fn check_package<Observer: MarkVisitor>(
     }
     once_each_import(mut diags.items)
     let slot_gap: ?CheckGap = try image->publish_interface_slots(
+        mut workspace.forward,
         mut input,
         units,
         interfaces,
@@ -1516,14 +1529,6 @@ fn refine_parse_errors(units: []Unit, first: usize, items: mut List<diag::Diagno
         }
     }
     for u in units {
-        for r in u.file.drain_ranges {
-            let w: ?ast::Written = r.written
-            if w != null {
-                refine_written(u.src, r.at, "range-value", w, mut items)
-            }
-        }
-    }
-    for u in units {
         for r in u.file.counters {
             let w: ?String = r.written
             if w == null {
@@ -1617,16 +1622,13 @@ fn (input: mut BodyInput)->test_parameters(t: ast::Test, first: ?checked::Type) 
     }
 }
 
-// Signature poison counts as a body error. A live seal must have succeeded;
-// an unsealed anonymous child prevents a packet but not a complete reach walk.
+// Without a packet, allow check-only trees and anonymous children, never
+// a body whose facts were asked for and are missing.
 fn (w: BodyWorkspace).can_collect_edges(body: checked::Body, export_facts: bool) bool {
     if body.erred || w.fact_gap != null {
         return false
     }
-    if w.sealed != null {
-        return body.facts != null
-    }
-    return !export_facts || body.anons.count != 0
+    return body.facts != null || !export_facts || body.anons.count != 0
 }
 
 fn (walk: mut WitnessReplay)->collect_job(
@@ -1635,6 +1637,7 @@ fn (walk: mut WitnessReplay)->collect_job(
     id: checked::BodyId,
     collect_c: bool,
     retained: bool,
+    recorded: ?ForwardDemands,
 ) ?ForeignEdges {
     // A template sink suppresses ordinary demands. Only the separate scoped
     // walk uses one. Formats are already published here, in their original order.
@@ -1642,7 +1645,19 @@ fn (walk: mut WitnessReplay)->collect_job(
         walk.c_edges = ForeignEdges{ .. }
     }
     walk.source_unit = job.unit
-    if job.test_ {
+    if recorded != null {
+        let local: bool = retained || job.test_
+        let run: checked::Range = walk->publish_demands(bodies, id, recorded, local)
+        var row = VisitRow{ demands: run, reached: job.test_, .. }
+        if local && !walk.has_prototype {
+            row.body = id
+        }
+        if job.test_ {
+            walk.tests->push(row)
+        } else {
+            walk.rows[usize(job.slot - walk.prefix)] = row
+        }
+    } else if job.test_ {
         walk->add_test(bodies, id)
     } else {
         walk->add_body(usize(job.slot - walk.prefix), bodies, id, retained)

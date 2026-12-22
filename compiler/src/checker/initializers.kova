@@ -1,0 +1,381 @@
+//! Check the value of a constant or a field default with the body checker.
+//! The caller admits its form first, then folds the checked tree. An
+//! initializer has no locals, runs no call and publishes no facts.
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// The body checker needs the value of an omitted field. The declaration
+// that supplies it can itself be waiting for a constant or another default.
+struct NeededDefault {
+    owner: checked::Type,
+    field: usize,
+    at: u32,
+}
+
+// The body-only inputs an initializer must not see.
+struct InitializerScope {
+    params: Map<String, checked::Type> = Map<String, checked::Type>.new(),
+    result: ?checked::Type = null,
+    view: ?u32 = null,
+    place: checked::ResultPlace = checked::ResultPlace.None,
+    twin: bool = false,
+    is_main: bool = false,
+    export_facts: bool = false,
+    test_: bool = false,
+    signature: List<checked::Type> = List<checked::Type>.new(),
+}
+
+fn (b: mut BodyInput)->exchange_initializer(scope: mut InitializerScope) {
+    mem::swap(mut b.type_parameters, mut scope.params)
+    mem::swap(mut b.result, mut scope.result)
+    mem::swap(mut b.view, mut scope.view)
+    mem::swap(mut b.place, mut scope.place)
+    mem::swap(mut b.twin, mut scope.twin)
+    mem::swap(mut b.is_main, mut scope.is_main)
+    mem::swap(mut b.export_facts, mut scope.export_facts)
+    mem::swap(mut b.fact_key.test_, mut scope.test_)
+    mem::swap(mut b.params, mut scope.signature)
+}
+
+// The checked tree of `e`, or the error value once its errors are reported.
+fn (c: mut Engine)->initializer(e: ast::ExprRef, want: checked::Type) checked::ExprId!BodyError {
+    if c.initializers.len() == 0 {
+        c.initializers->push(Forward{ constant: true, out: checked::Bodies.new(), .. })
+    }
+    // Diagnostics identify a value by the return that would hand it over.
+    let written = ast::Return{ start: c.file.arena.expr(e).start, value: e, .. }
+    let stmts: ast::Stmts = c.file.arena->add_stmts(
+        List<ast::Stmt>.from([ast::Stmt.Ret{ value: own written }]),
+    )
+    let start: u32 = c.file.arena.expr(e).start
+    let value: ?checked::ExprId!BodyError = c->accepted_initializer(e, want, stmts)
+    c.file.arena->drop_stmts(stmts)
+    if value.error != null {
+        return value.error
+    }
+    if value != null {
+        return value
+    }
+    let s: mut Forward = mut c.initializers[0]
+    if !s.inherits && s.reports.items.len() == 0 {
+        // The statement around the value is gone, so the value is the place.
+        s.stopped = ForwardStopped{ .. }
+        s->cannot_check(c.src, c.file.arena, start)
+    }
+    c.diags.items->append(mem::replace(mut s.reports.items, List<diag::Diagnostic>.new()))
+    return c->engine_err_expr()
+}
+
+// Null when the body checker refuses or declines `e`; `reports` then holds what
+// it has proven wrong, if anything. A dependency reports its own errors, once:
+// `inherits` says that nothing else is wrong.
+fn (c: mut Engine)->accepted_initializer(
+    e: ast::ExprRef,
+    want: checked::Type,
+    stmts: ast::Stmts,
+) ?checked::ExprId!BodyError {
+    // A dependency's own initializer runs between two passes over this one.
+    var defaults = List<SuppliedDefault>.new()
+    for {
+        var scope = InitializerScope{ result: want, .. }
+        for t in c.out.type_run(c.ctx.field_scope) {
+            let i: ?u32 = t.named_index()
+            if i != null {
+                scope.params->put(c.input.types.row(i).name.clone(), t)
+            }
+        }
+        let first: u32 = c.out.expr_count()
+        c.input->exchange_initializer(mut scope)
+        let s: mut Forward = mut c.initializers[0]
+        mem::swap(mut s.out, mut c.out)
+        mem::swap(mut s.supplied, mut defaults)
+        s.file = c.file_name
+        let t: checked::Type = s->initial_value(mut c.input, c.src, c.file.arena, e, want, stmts)
+        mem::swap(mut s.out, mut c.out)
+        mem::swap(mut s.supplied, mut defaults)
+        c.input->exchange_initializer(mut scope)
+        let field: ?NeededDefault = s.needed
+        let constant: ?u32 = s.needed_constant
+        if constant != null {
+            if !(try c->supply_constant(constant)) {
+                return null
+            }
+            continue
+        }
+        if s.reports.items.len() != 0 {
+            return null
+        }
+        if field != null {
+            let value: ?checked::ExprId = try c->supply_default(field)
+            if value == null {
+                return null
+            }
+            defaults->push(SuppliedDefault{ need: field, value: value })
+            continue
+        }
+        let value: ?checked::ExprId = s.value
+        if s.reason != 0 || s.pending != 0 || t == checked::ERR || value == null {
+            return null
+        }
+        for entry in s.constants.entries() {
+            c.rows.consts->push(entry.key)
+            if c.input.consts.stack.len() != 0 || c.input.consts.values.stack.len() != 0 {
+                c.input.consts->engine_mark_used(entry.key)
+            }
+        }
+        if c.input.field_defaults.collecting {
+            for i in first..<c.out.expr_count() {
+                let kind: checked::ExprKind = c.out.expr(checked::ExprId{ index: i }).kind
+                match kind {
+                    checked::ExprKind.Call => {
+                        c.rows.default_calls->push(DefaultCall{ ordinal: i, slot: kind.call.func })
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return value
+    }
+}
+
+// Check a constant this value reads. False when it has no value to read.
+fn (c: mut Engine)->supply_constant(slot: u32) bool!BodyError {
+    if slot < c.input.consts.frozen || !(try c.engine_const_visible(slot)) {
+        return false
+    }
+    let k: usize = usize(slot - c.input.consts.frozen)
+    if (
+        k >= c.input.consts.values.rows.len()
+        || c.input.consts.values.rows[k].state != ConstState.Unchecked
+    ) {
+        return false
+    }
+    let outer: ?usize = c.ctx.const_diags
+    if outer != null {
+        mem::swap(mut c.diags, mut c.const_diagnostics[outer])
+    }
+    let result: !BodyError = c->check_constant(k)
+    if outer != null {
+        mem::swap(mut c.diags, mut c.const_diagnostics[outer])
+    }
+    if result.error != null {
+        return result.error
+    }
+    let row: ConstantRow = try c.input.constant_at(slot)
+    if row.state != ConstState.Checked {
+        return false
+    }
+    c.initializers[0].inherits = row.type == checked::ERR
+    return row.type != checked::ERR
+}
+
+// The folded default of a field. Null when that default is being worked out
+// or has failed.
+fn (c: mut Engine)->supply_default(need: NeededDefault) ?checked::ExprId!BodyError {
+    let i: ?u32 = need.owner.named_index()
+    if i == null {
+        panic("a default field has no declaring type")
+    }
+    let field: Field = c.input.types.row(i).fields[need.field].clone()
+    let decl: u32 = c.input.types.row(i).decl(i)
+    let ref: ?ObjectRef = field.default
+    if ref == null {
+        return null
+    }
+    let key = EngineDefaultKey{ decl: decl, field: need.field, expr: ref }
+    if c.rows.defaults.checking.contains(key) {
+        return null
+    }
+    var value: checked::ExprId = c->engine_err_expr()
+    try c->engine_use(need.owner, field, need.field, need.at, mut value)
+    if c.out.expr(value).type == checked::ERR {
+        c.initializers[0].inherits = true
+        return null
+    }
+    return value
+}
+
+struct SuppliedDefault {
+    need: NeededDefault,
+    value: checked::ExprId,
+}
+
+fn (s: mut Forward)->initial_value(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    want: checked::Type,
+    stmts: ast::Stmts,
+) checked::Type {
+    s->index(b.types)
+    s->start_job(b, stmts)
+    s.folds_later = b.consts.values.stack.len() != 0
+    s.events->reset(false)
+    s.poisoned = false
+    s.iterator_ = false
+    s.exported = false
+    s.lone_return = true
+    s.parameters = 0
+    let node: ast::Expr = a.expr(e)
+    s.start = node.start
+    s.end = node.end
+    s.drops.scopes->push(
+        ForwardScope{
+            base: 0,
+            temps: 0,
+            statement: stmts.start,
+            statement_start: stmts.start,
+            statement_end: stmts.start + stmts.count,
+            end: node.end,
+        },
+    )
+    let t: checked::Type = s->expr(mut b, src, a, e, want)
+    if s.reason == 11 || s.untyped_stop() {
+        s.fitting = ForwardFitting.Declared
+        s->misfit(b, src, a, e, want, null)
+        s.fitting = ForwardFitting.Used
+    }
+    // Nothing stands above the value that could still be reported first.
+    s.failure.at = diag::LineCol{ line: u32.MAX, col: 1 }
+    let block = ast::Block{ stmts: stmts, start: s.start, end: s.end, .. }
+    if !s.held_stands(src, a, block) {
+        s.reports.items->clear()
+    }
+    s.drops->reset()
+    // Only settled rows keep what the walk learned of them.
+    let settled: usize = usize(b.types.settled())
+    if s.records.len() > settled {
+        s.records->keep_first(settled)
+    }
+    return t
+}
+
+// Whether this read must wait: an initializer runs before every constant has
+// a value.
+fn (s: mut Forward)->unread_constant(b: BodyInput, src: diag::Source, slot: u32) bool {
+    let row: ConstantRow!BodyError = b.constant_at(slot)
+    if row.error != null || row.state == ConstState.Checked {
+        return false
+    }
+    if s.needed_constant == null && row.access.visible_from(src) {
+        s.needed_constant = slot
+    }
+    return true
+}
+
+// An omitted field's folded value. The first one missing is asked for once
+// the explicit fields are checked; until then the error value stands in.
+fn (s: mut Forward)->supplied_default(owner: checked::Type, field: usize, at: u32) checked::ExprId {
+    for given in s.supplied {
+        if given.need.owner == owner && given.need.field == field {
+            return given.value
+        }
+    }
+    if s.needed == null {
+        s.needed = NeededDefault{ owner: owner, field: field, at: at }
+    }
+    return s->put_expr(
+        checked::Expr{ type: checked::ERR, kind: checked::ExprKind.Bool{ value: false }, .. },
+    )
+}
+
+// Constant time arithmetic works on nanoseconds. The runtime operators are
+// calls, which no initializer can make.
+fn (s: mut Forward)->constant_time(
+    b: BodyInput,
+    op: ast::Operator,
+    lhs: checked::ExprId,
+    rhs: checked::ExprId,
+    loc: checked::Loc,
+) checked::Type {
+    let span: ?u32!RowError = b.types.std_decl("std::Duration")
+    if span.error != null || span == null {
+        return s->stop(1318)
+    }
+    let duration: checked::Type = checked::Type.of_named(span)
+    let left: checked::Type = s.out.expr(lhs).type
+    let right: checked::Type = s.out.expr(rhs).type
+    let result: checked::Type
+    let kind: ast::BinOp
+    match op {
+        ast::Operator.Add, ast::Operator.Sub => {
+            if left != duration || right != duration {
+                return s->stop(1318)
+            }
+            result = duration
+            if op == ast::Operator.Add {
+                kind = ast::BinOp.Add
+            } else {
+                kind = ast::BinOp.Sub
+            }
+        }
+        ast::Operator.Mul => {
+            if left != checked::TYPE_I64 && right != checked::TYPE_I64 {
+                return s->stop(1318)
+            }
+            result = duration
+            kind = ast::BinOp.Mul
+        }
+        ast::Operator.Div => {
+            kind = ast::BinOp.Div
+            if left != duration {
+                return s->stop(1318)
+            }
+            if right == duration {
+                result = checked::TYPE_I64
+            } else if right == checked::TYPE_I64 {
+                result = duration
+            } else {
+                return s->stop(1318)
+            }
+        }
+        _ => return s->stop(1318)
+    }
+    let x: checked::ExprId = s->nanos_of(lhs, duration)
+    let y: checked::ExprId = s->nanos_of(rhs, duration)
+    s->emit(checked::TYPE_I64, checked::ExprKind.Binary{ op: kind, lhs: x, rhs: y, loc: loc })
+    if result == checked::TYPE_I64 {
+        return result
+    }
+    return s->span_of_nanos(duration, loc)
+}
+
+fn (s: mut Forward)->nanos_of(v: checked::ExprId, duration: checked::Type) checked::ExprId {
+    if s.out.expr(v).type != duration {
+        return v
+    }
+    return s->put_expr(
+        checked::Expr{
+            type: checked::TYPE_I64,
+            kind: checked::ExprKind.Field{ object: v, index: 0, arm: null },
+            ..
+        },
+    )
+}
+
+fn (s: mut Forward)->span_of_nanos(duration: checked::Type, loc: checked::Loc) checked::Type {
+    let nanos: ?checked::ExprId = s.value
+    if nanos == null {
+        return s->stop(1318)
+    }
+    let fields: checked::ExprRun = s.out->add_items([nanos])
+    return s->emit(
+        duration,
+        checked::ExprKind.StructLit{ fields: fields, loc: loc, view: false, borrowed: false },
+    )
+}
+
+// Rows that can no longer change. An array length can read a constant before
+// the package's rows are complete, and an open job can withdraw its own.
+fn (s: TypeStore).settled() u32 {
+    if s.collecting_declarations {
+        return 0
+    }
+    if s.jobs.len() != 0 {
+        return s.jobs[0].start
+    }
+    return s.len()
+}

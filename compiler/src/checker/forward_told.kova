@@ -1,0 +1,343 @@
+//! Whether the report of a failed lookup is the first one its statement can
+//! give. The value has no type, so what it is part of has nothing to say,
+//! except where a sibling checked with it can be wrong alone.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// False also for a form this doesn't know.
+fn (s: Forward).told_first(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    wrapped: bool,
+) bool {
+    let at: u32 = s.drops.scopes[s.drops.scopes.len() - 1].statement
+    let root: ?ast::ExprRef = s.told_root(b, src, a, a.all_statements()[usize(at)], e)
+    if root == null {
+        return false
+    }
+    var node: ast::ExprRef = root
+    var argument = false
+    for node != e {
+        let k: ast::ExprKind = a.expr(node).kind
+        let inner: ast::ExprRef
+        argument = false
+        match k {
+            ast::ExprKind.Paren => inner = k.value
+            ast::ExprKind.Try => inner = k.value
+            // Rust's `f(x)?` says nothing of a value without a type.
+            ast::ExprKind.Question => inner = k.operand
+            ast::ExprKind.Give => inner = k.value
+            ast::ExprKind.BorrowMut => inner = k.value
+            ast::ExprKind.Spawn => inner = k.value
+            ast::ExprKind.Unary => {
+                // `*p` is an error of its own, which stands first.
+                if k.op == ast::UnaryOp.Deref {
+                    return false
+                }
+                inner = k.operand
+            }
+            ast::ExprKind.Field => inner = k.object
+            ast::ExprKind.Binary => {
+                if expr_holds(a, k.lhs, e) {
+                    inner = k.lhs
+                } else if (
+                    // The walk reads what `??` gives only past an optional.
+                    k.op == ast::BinOp.Default || s.settled_left(b, src, a, k.op, k.lhs)
+                ) {
+                    inner = k.rhs
+                } else {
+                    return false
+                }
+            }
+            ast::ExprKind.Index => {
+                if expr_holds(a, k.object, e) {
+                    inner = k.object
+                } else if s.indexes(b, src, a, k.object) {
+                    inner = k.index
+                } else {
+                    return false
+                }
+            }
+            ast::ExprKind.If, ast::ExprKind.Match => {
+                // Its arms hold statements of their own.
+                let choice: ?ast::Choice = ast::Choice.of(node, a)
+                if choice == null {
+                    return false
+                }
+                let next: ?ast::ExprRef = child_with(a, node, e)
+                if next == null {
+                    return false
+                }
+                inner = next
+            }
+            ast::ExprKind.Call,
+            ast::ExprKind.PathCall,
+            ast::ExprKind.MethodCall,
+            ast::ExprKind.StructLit,
+            ast::ExprKind.ArrayLit,
+            ast::ExprKind.Interp => {
+                let next: ?ast::ExprRef = child_with(a, node, e)
+                if next == null {
+                    return false
+                }
+                inner = next
+                argument = true
+            }
+            _ => return false
+        }
+        node = inner
+    }
+    if !wrapped || argument {
+        return true
+    }
+    match a.all_statements()[usize(at)] {
+        ast::Stmt.Expr, ast::Stmt.Ret, ast::Stmt.Local, ast::Stmt.Assign => return root == e
+        _ => return false
+    }
+}
+
+fn (s: Forward).told_root(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    stmt: ast::Stmt,
+    e: ast::ExprRef,
+) ?ast::ExprRef {
+    match stmt {
+        ast::Stmt.Expr => return stmt.value
+        ast::Stmt.Ret => return stmt.value.value
+        ast::Stmt.Yield => return stmt.value.value
+        ast::Stmt.Local => {
+            if stmt.value.place != null || stmt.value.go != null {
+                return null
+            }
+            // `let _` is an error of its own, written before the value.
+            if stmt.value.name.text(src) == "_" {
+                return null
+            }
+            return stmt.value.value
+        }
+        ast::Stmt.Lock => return stmt.value.mutex
+        ast::Stmt.Hold => return stmt.value.value
+        ast::Stmt.Taskgroup => return stmt.value.cap
+        ast::Stmt.Assign => {
+            if expr_holds(a, stmt.value.target, e) {
+                return stmt.value.target
+            }
+            if stmt.value.op == null && s.plain_field(b, src, a, stmt.value.target) {
+                return stmt.value.value
+            }
+            let target: ?ForwardLocal = s.named_local(src, a, stmt.value.target)
+            if (
+                target == null
+                || !target.writable
+                || stmt.value.go_more != null
+                || (stmt.value.op != null && !target.type.is_number())
+            ) {
+                return null
+            }
+            return stmt.value.value
+        }
+        ast::Stmt.For => {
+            let header: ast::ForHeader = stmt.value.header
+            match header {
+                ast::ForHeader.Cond => return header.value
+                ast::ForHeader.Each => return header.value.items
+                ast::ForHeader.Range => {
+                    if expr_holds(a, header.value.start, e) {
+                        return header.value.start
+                    }
+                    return header.value.end
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (s: Forward).named_local(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ?ForwardLocal {
+    let k: ast::ExprKind = s.access_kind(src, a, parser::strip_parens(e, a))
+    match k {
+        ast::ExprKind.Name => {
+            let slot: usize = s.slot(src.spelling(k.text))
+            if slot != 0 {
+                return s.locals[slot - 1]
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// The first report says what is wrong with the call that the statement's place
+// starts with, and nothing else had left the walk unsure.
+fn (s: mut Forward)->explained_place() {
+    if (
+        s.failure.placed == s.drops.scopes[s.drops.scopes.len() - 1].statement
+        && s.reports.items.len() == 1
+    ) {
+        s.unsure = false
+    }
+}
+
+// Whether `e` is a field that an assignment changes without an error: of a
+// writable name, whose type this file declares, while no view is alive.
+fn (s: Forward).plain_field(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Field => {
+            let owner: ?ForwardLocal = s.named_local(src, a, k.object)
+            if owner == null || !owner.writable || !owner.state.live || owner.state.maybe {
+                return false
+            }
+            for local in s.locals {
+                if local.index != owner.index && local.state.live && local.state.loan != 0 {
+                    return false
+                }
+            }
+            let id: ?u32 = owner.type.named_index()
+            if (
+                id == null
+                || !b.types.holds(id)
+                || b.types.row(id).src != b.source_ref
+                || engine_record_field(b.types.row(id).fields, k.name.text(src)) == null
+            ) {
+                return false
+            }
+            return s.read_type_of(b, src, a, e) != null
+        }
+        _ => return false
+    }
+}
+
+// The declared type of a name or of a field reached from one, which was read
+// without an error.
+fn (s: Forward).read_type_of(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+) ?checked::Type {
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Name => {
+            let local: ?ForwardLocal = s.named_local(src, a, e)
+            if local == null {
+                return null
+            }
+            return local.type
+        }
+        ast::ExprKind.Field => {
+            let owner: ?checked::Type = s.read_type_of(b, src, a, k.object)
+            if owner == null || k.arrow != null || k.colons {
+                return null
+            }
+            let id: ?u32 = owner.named_index()
+            if id == null || !b.types.holds(id) {
+                return null
+            }
+            let name: String = k.name.text(src)
+            let row: TypeRow = b.types.row(id)
+            let field: ?u32 = engine_record_field(row.fields, name)
+            if field != null {
+                return row.fields[usize(field)].type
+            }
+            // The arm has said which variant it is.
+            var found: ?checked::Type = null
+            let variants: ?List<Variant> = row.variants
+            if variants == null {
+                return null
+            }
+            for v in variants {
+                for f in v.fields {
+                    if f.name == name {
+                        if found != null && found != f.type {
+                            return null
+                        }
+                        found = f.type
+                    }
+                }
+            }
+            return found
+        }
+        _ => return null
+    }
+}
+
+// An operand to the left that its operator takes.
+fn (s: Forward).settled_left(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    lhs: ast::ExprRef,
+) bool {
+    let k: ast::ExprKind = a.expr(parser::strip_parens(lhs, a)).kind
+    let logic: bool = op == ast::BinOp.And || op == ast::BinOp.Or
+    match k {
+        ast::ExprKind.Int => return !logic
+        ast::ExprKind.Binary => {
+            if logic {
+                return k.op.is_comparison() || k.op == ast::BinOp.And || k.op == ast::BinOp.Or
+            }
+            return k.op.is_arithmetic() && op.is_arithmetic()
+        }
+        ast::ExprKind.Unary => return logic && k.op == ast::UnaryOp.Not
+        _ => {}
+    }
+    var t: ?checked::Type = s.read_type_of(b, src, a, lhs)
+    if t == null && s.left_operand == lhs {
+        t = s.left_type
+    }
+    if t == null {
+        return false
+    }
+    if logic {
+        return t == checked::BOOL
+    }
+    return (
+        // Whether two values can be equal is asked once both have a type.
+        op == ast::BinOp.Eq
+        || op == ast::BinOp.Ne
+        || (op.is_arithmetic() && t.is_number())
+        || (op.is_comparison() && (t.is_number() || t == checked::STRING))
+    )
+}
+
+fn (s: Forward).indexes(b: BodyInput, src: diag::Source, a: ast::Arena, object: ast::ExprRef) bool {
+    let t: ?checked::Type = s.read_type_of(b, src, a, object)
+    if t == null {
+        return false
+    }
+    let id: ?u32 = t.named_index()
+    return (
+        t == checked::STRING
+        || b.types.slice_item(t) != null
+        || b.run_item(t) != checked::ERR
+        || (id != null && b.types.holds(id) && b.types.row(id).array != null)
+    )
+}
+
+fn expr_holds(a: ast::Arena, outer: ast::ExprRef, e: ast::ExprRef) bool {
+    let o: ast::Expr = a.expr(outer)
+    let x: ast::Expr = a.expr(e)
+    return o.start <= x.start && x.end <= o.end
+}
+
+// The operand written around `e`.
+fn child_with(a: ast::Arena, node: ast::ExprRef, e: ast::ExprRef) ?ast::ExprRef {
+    var children = EngineExpressions{ direct: true, .. }
+    ast::walk(a.expr(node), a, mut children)
+    for child in children.refs {
+        if expr_holds(a, child, e) {
+            return child
+        }
+    }
+    return null
+}

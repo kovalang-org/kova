@@ -1,0 +1,238 @@
+import std
+import std::testing
+import kova_selfhost::checked
+import kova_selfhost::parser
+
+test "a value another place keeps is refused where an owner is taken, and named or cloned otherwise" (
+    io: std::Io,
+) {
+    // The code, the program, and the valid one next to it.
+    for row in [
+        [
+            "move-parameter",
+            "fn f(s: String) {\nvar t = \"\"\nt = s\nlog(t == s)\n}",
+            "fn f(s: String) {\nvar t = \"\"\nt = s.clone()\nlog(t == s)\n}",
+        ],
+        [
+            "move-parameter",
+            "fn f(s: String) {\nvar t = s\nt = \"\"\nlog(t == s)\n}",
+            "fn f(s: String) {\nlet t = s\nlog(t == s)\n}",
+        ],
+        [
+            "view-var",
+            "fn f(s: String) {\nlet u = s\nvar t = u\nt = \"\"\nlog(t == s)\n}",
+            "fn f(s: String) {\nlet u = s\nlet t = u\nlog(t == s)\n}",
+        ],
+        [
+            "view-store",
+            "fn f(s: String) {\nlet u = s\nvar t = \"\"\nt = u\nlog(t == s)\n}",
+            "fn f(s: String) {\nlet u = s.clone()\nvar t = \"\"\nt = own u\nlog(t == s)\n}",
+        ],
+        [
+            "view-var",
+            "fn f(s: String) {\nvar t = \" a \"[1..]\nt = \"\"\nlog(t == s)\n}",
+            "fn f(s: String) {\nvar t = \" a \"[1..].clone()\nt = \"\"\nlog(t == s)\n}",
+        ],
+        [
+            "view-store",
+            "fn f(s: String) {\nvar t = \"\"\nt = s.clone()[1..]\nlog(t == s)\n}",
+            "fn f(s: String) {\nvar t = \"\"\nt = s.clone()[1..].clone()\nlog(t == s)\n}",
+        ],
+    ] {
+        let bad: Forward = try looked_up(row[1], null, io)
+        if bad.refusal == 0 || bad.reports.items.len() != 1 || bad.reports.items[0].name != row[0] {
+            panic("not ${row[0]} at ${bad.reason}: ${row[1]}")
+        }
+        let good: Forward = try looked_up(row[2], null, io)
+        if good.accepted == null || good.reports.items.len() != 0 {
+            panic("not accepted at ${good.reason}: ${row[2]}")
+        }
+    }
+}
+
+test "a name can't hold a view of a value that ends before it, and may of one that stays" (
+    io: std::Io,
+) {
+    // The code, the program, and the valid ones next to it.
+    for row in [
+        [
+            "view-temp",
+            "fn f(s: String) {\nlet t = s.clone()[1..]\nlog(t == s)\n}",
+            "fn f(s: String) {\nlet u = s.clone()\nlet t = u[1..]\nlog(t == s)\n}",
+            "fn f(s: String) {\nlet t = \" a \"[1..]\nlog(t == s)\n}",
+        ],
+        [
+            "view-outlives",
+            "fn f(s: String) {\nlet t: String\nif s == \"\" {\nlet u = s.clone()\nt = u[1..]\n} else {\nt = \"\"\n}\nlog(t == s)\n}",
+            "fn f(s: String) {\nlet t: String\nif s == \"\" {\nlet u = s\nt = u[1..]\n} else {\nt = \"\"\n}\nlog(t == s)\n}",
+            "fn f(s: String) {\nif s == \"\" {\nlet t: String\nlet u = s.clone()\nif u == s {\nt = u[1..]\n} else {\nt = \"\"\n}\nlog(t == s)\n}\n}",
+        ],
+    ] {
+        let bad: Forward = try looked_up(row[1], null, io)
+        if bad.refusal == 0 || bad.reports.items.len() != 1 || bad.reports.items[0].name != row[0] {
+            panic("not ${row[0]} at ${bad.reason}: ${row[1]}")
+        }
+        for valid in row[2..] {
+            let good: Forward = try looked_up(valid, null, io)
+            if good.accepted == null || good.reports.items.len() != 0 {
+                panic("not accepted at ${good.reason}: ${valid}")
+            }
+        }
+    }
+}
+
+test "a view taken through a writable name lies in what the name stands for" (io: std::Io) {
+    let head = "fn f(s: String) {\nvar a: String = s.clone()\nlet t: String\nif s == \"\" {\nt = \"\"\n} else {\n"
+    for row in [
+        [
+            "let w: mut String = mut a\nw.* = \"b\"\nt = w[1..]\n}\nlog(t == s)\na = \"\"\nlog(a == s)\n}",
+            "yes",
+        ],
+        ["let w: mut String = mut a\nw.* = \"b\"\nt = w[1..]\n}\na = \"\"\nlog(t == s)\n}", "no"],
+        // A change through the name after the view was taken.
+        ["let w: mut String = mut a\nw.* = \"b\"\nt = w[1..]\nw.* = \"\"\n}\nlog(t == a)\n}", "no"],
+        [
+            "var b: String = s.clone()\nlet w: mut String = mut b\nw.* = \"b\"\nt = w[1..]\n}\nlog(t == a)\n}",
+            "no",
+        ],
+        ["let w: String = \" a \"[1..]\nt = w\n}\na = \"\"\nlog(t == a)\n}", "yes"],
+    ] {
+        let f: Forward = try looked_up("${head}${row[0]}", null, io)
+        let refused: bool = f.reports.items.len() != 0
+        if (row[1] == "yes") != (f.accepted != null) || (refused && row[1] != "no") {
+            panic("wrong at ${f.reason}, ${f.first_name()}: ${row[0]}")
+        }
+    }
+}
+
+test "a let views several places, and each stays borrowed while it is read" (io: std::Io) {
+    let head = "fn f(s: String) {\nvar a: String = s.clone()\nvar b: String = s.clone()\nlet o: ?String\nif s == \"\" {\no = null\n} else {\no = a\n}\nlet v = o ?? b\n"
+    for row in ["log(v == s)\nb = \"\"\n", "b = \"\"\nlog(v == s)\n"] {
+        let s: Forward = try looked_up("${head}${row}a = \"\"\nlog(a == b)\n}", null, io)
+        if (s.accepted != null) != row.starts_with("log") {
+            panic("wrong at ${s.reason}: ${row}")
+        }
+    }
+}
+
+test "a slice is a view, which a var can't hold and a let can" (io: std::Io) {
+    let bad: Forward = try looked_up(
+        "fn f(xs: own []String) {\nvar r: []String = xs\nlog(r[0] == \"\")\n}",
+        null,
+        io,
+    )
+    testing::expect(bad.refusal != 0 && bad.reports.items[0].name == "view-var")
+    // `memory/kept_views` has it accepted, with a slice of a list too.
+    let good: Forward = try looked_up(
+        "fn f(xs: own []String) {\nlet r: []String = xs\nlog(r[0] == \"\")\n}",
+        null,
+        io,
+    )
+    testing::expect(good.refusal == 0 && good.nothing_wrong())
+}
+
+test "a call isn't given what it also changes, and a view returned lies in one parameter" (
+    io: std::Io,
+) {
+    // The code, or none for a valid one, and the body.
+    for row in [
+        ["same-value", "put(mut p, p)"],
+        ["", "put(mut p, p.clone())"],
+        ["", "put(mut p, q.clone())"],
+        ["view-lies", "return part(p) ?? q"],
+        ["", "return part(p) ?? p"],
+        ["", "return part(p) ?? \"none\""],
+    ] {
+        var c: Engine = trial_engine()
+        c.input.params->push(checked::STRING)
+        c.input.params->push(checked::STRING)
+        let head: String
+        if row[1].starts_with("return") {
+            c.input.result = checked::STRING
+            c.input.view = 0
+            head = "fn f(p: String, q: String) String in p {\nlog(p == q)"
+        } else {
+            c.input.result = null
+            head = "fn f(p: mut String, q: String) {\nlog(p == q)"
+        }
+        c.input.callees->put("log", call_reader(checked::BOOL))
+        var put: Callee = call_reader(checked::STRING)
+        put.slot = 2
+        put.types.params[0].writable = true
+        put.types.params->push(call_param(checked::STRING, false))
+        put.types.params[1].owned = true
+        c.input.callees->put("put", own put)
+        var part: Callee = call_reader(checked::STRING)
+        part.slot = 3
+        part.types.ret = checked::STRING.optional()
+        part.view = 0
+        c.input.callees->put("part", own part)
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(mut c, "${head}\n${row[1]}\n}", io)
+        s.expect_told(row[0], row[1])
+    }
+}
+
+test "a call lent a record keeps every place the record views borrowed" (io: std::Io) {
+    let made = "var t = s.clone()\n"
+    for body in [
+        "${made}let v = side(Pair{ key: s, value: t })\nlog(v == s)\nt = \"\"\nlog(t == s)",
+        "${made}let v = side(Pair{ key: s, value: t })\nt = \"\"\nlog(v == t)",
+        "${made}let v = side(Pair{ key: t, value: s })\nt = \"\"\nlog(v == t)",
+        "${made}let v = side(Pair{ key: s, value: t }, mut t)\nlog(v == t)",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.result = null
+        c.input.params->push(checked::STRING)
+        var row = TypeRow{ name: "Pair", src: SourceRef.File{ index: 0 }, settled: true, .. }
+        for name in ["key", "value"] {
+            row.fields->push(
+                Field{ name: name.clone(), start: 0, type: checked::STRING, public: true, .. },
+            )
+        }
+        let pair: checked::Type = c.input.types->append(own row)
+        testing::expect(
+            c.input.type_names->claim(null, "Pair", pair.named_index() ?? 0).error == null,
+        )
+        c.input.callees->put("log", call_reader(checked::BOOL))
+        var side: Callee = call_reader(pair)
+        side.slot = 2
+        side.types.ret = checked::STRING
+        side.view = 0
+        if body.contains("mut t") {
+            side.types.params->push(call_param(checked::STRING, true))
+        }
+        c.input.callees->put("side", own side)
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(mut c, "fn f(s: String) {\n${body}\n}", io)
+        if (s.accepted != null) != (body.contains("log(v == s)")) {
+            panic("wrong at ${s.reason}: ${body}")
+        }
+    }
+}
+
+test "a name a failed value leaves open may be a capability's" {
+    let c: Engine = trial_engine()
+    for i, t in [checked::ERR, checked::BOOL] {
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        let issue: usize = s->bind_checked(c.input, "io_none", 0, t, true, false, true, 0, true)
+        testing::expect((issue == 0) == (i == 0))
+    }
+}
+
+// The one error a body is refused for, or `""` for one that shows none.
+fn (s: Forward).expect_told(code: String, body: String) {
+    if code == "" {
+        if s.reports.items.len() != 0 || s.reason != 0 || s.refusal != 0 {
+            var told = ""
+            for d in s.reports.items {
+                told->append(d.message)
+            }
+            panic("not accepted at ${s.reason}, ${s.refusal}: ${body}: ${told}")
+        }
+    } else if s.reports.items.len() != 1 || s.reports.items[0].name != code {
+        panic("not ${code} at ${s.reason}: ${body}")
+    }
+}

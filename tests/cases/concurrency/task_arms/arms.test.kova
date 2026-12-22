@@ -1,0 +1,168 @@
+//! A task started in one arm of an `if` or a `match` holds what it borrows
+//! after the arms join, not in the other arms, and not after an arm that
+//! returned.
+import std
+import std::testing
+
+struct Row {
+    id: u64,
+    name: String,
+}
+
+enum Kind {
+    Long,
+    Short,
+}
+
+fn grow(s: mut String) {
+    s->append(", grown by a task")
+}
+
+fn size(s: String) u64 {
+    return u64(s.len())
+}
+
+fn twice(n: u64) u64 {
+    return n * 2
+}
+
+fn made(n: u64) String {
+    return "a string long enough for the heap, ${n}"
+}
+
+fn arms(first: bool, cpu: std::Cpu) String {
+    var s: String = made(1)
+    taskgroup (cpu) {
+        if first {
+            spawn grow(mut s)
+        } else {
+            s->append(", grown here")
+        }
+    }
+    return s
+}
+
+fn leaves(first: bool, cpu: std::Cpu) u64 {
+    var s: String = made(2)
+    taskgroup (cpu) {
+        if first {
+            spawn grow(mut s)
+            return 1
+        }
+        s->append("!")
+    }
+    return size(s)
+}
+
+fn (kind: Kind).total(cpu: std::Cpu) u64 {
+    var s: String = made(3)
+    var total: u64 = 0
+    taskgroup (cpu) {
+        match kind {
+            Kind.Long => total += spawn size(s)
+            Kind.Short => {
+                s->clear()
+                total = 5
+            }
+        }
+    }
+    return total + size(s)
+}
+
+fn late(first: bool, cpu: std::Cpu) u64 {
+    let n: u64
+    taskgroup (cpu) {
+        if first {
+            n = spawn twice(4)
+        } else {
+            n = 3
+        }
+    }
+    return n
+}
+
+test "each arm uses what another arm's task borrows" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu: std::Cpu = io.cpu()
+    testing::expect(arms(true, cpu) == "a string long enough for the heap, 1, grown by a task")
+    testing::expect(arms(false, cpu) == "a string long enough for the heap, 1, grown here")
+    testing::expect(leaves(true, cpu) == 1 && leaves(false, cpu) == 37)
+    testing::expect(Kind.Long.total(cpu) == 72 && Kind.Short.total(cpu) == 5)
+    testing::expect(late(true, cpu) == 8 && late(false, cpu) == 3)
+}
+
+test "tasks in nested branches and loops write their results at the end" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu: std::Cpu = io.cpu()
+    let s: String = made(4)
+    var total: u64 = 0
+    var names = List<String>.from([made(1), made(2), made(3)])
+    var rows = List<Row>.from([Row{ id: 1, name: made(5) }, Row{ id: 2, name: made(6) }])
+    taskgroup (cpu) {
+        for i in u64(0)..<3 {
+            for j in u64(0)..<2 {
+                if i > 0 {
+                    if j == 0 {
+                        total += spawn size(s)
+                    }
+                }
+            }
+        }
+        if s.len() > 3 {
+            rows[1].id += spawn twice(10)
+            rows[0].name = spawn made(7)
+        }
+    }
+    taskgroup (cpu) {
+        for i, n in names {
+            if i != 1 {
+                total += spawn size(n)
+            }
+        }
+    }
+    taskgroup (cpu) {
+        for n in mut names {
+            if n.ends_with("2") {
+                spawn grow(mut n)
+            } else {
+                n->append("?")
+            }
+        }
+    }
+    testing::expect(total == 144)
+    testing::expect(rows[0].id == 1 && rows[1].id == 22 && rows[0].name.ends_with("7"))
+    testing::expect(
+        names[0].ends_with("1?") && names[1].ends_with("task") && names[2].ends_with("3?"),
+    )
+}
+
+test "a task changes a place through a writable name" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let cpu: std::Cpu = io.cpu()
+    var row = Row{ id: 1, name: made(8) }
+    let name: mut String = mut row.name
+    taskgroup (cpu) {
+        if row.id == 1 {
+            spawn grow(mut name)
+        }
+    }
+    name->append("!")
+    testing::expect(row.name.ends_with("task!"))
+}
+
+fn first_of(names: []String, cpu: std::Cpu) u64 {
+    var total: u64 = 0
+    taskgroup (cpu) {
+        for name in names {
+            total += spawn size(name)
+            panic("no name is expected, not `${name}`")
+        }
+        total += 1
+    }
+    return total
+}
+
+test "no task of a loop runs after it if every pass panics" (io: std::Io) {
+    let cpu = io.cpu()
+    testing::expect(first_of([], cpu) == 1)
+}
