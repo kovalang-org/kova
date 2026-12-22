@@ -2850,15 +2850,27 @@ class KovaCheck(unittest.TestCase):
                     steps.append(('containment', 'cases: cgroup v2 containment ready'))
                 steps.append(('run', 'check cases: 1 cases, 0 failed'))
                 (g.artifacts / lane).mkdir()
-                (g.artifacts / lane / 'cases.jsonl').write_text('{"case":"hello","class":"eligible","status":"pass"}\n')
+                (directory / 'main.kova').touch()
+                cost = {'cpu_us': 1, 'wall_us': 2}
+                actions = [{'kind': 'build', 'variant': command, 'cost': cost}
+                           for command in ('build', 'run', 'test') for _ in range(4)]
+                receipt = g.artifacts / lane / 'cases.jsonl'
+                row = {'case': 'hello', 'class': 'eligible', 'status': 'pass', 'timing': cost | {'actions': actions}}
+                receipt.write_text(json.dumps(row) + '\n')
                 results = [Step(lane, label, 0, 1, 1, [line]) for label, line in steps]
                 if platform == 'darwin':
                     results[0].summary.insert(0, 'fragment cache: skipped generated entries (Linux C ABI and blocking wrappers)')
                 with (patch('batch.sys.platform', platform), patch.object(target_cases(), 'host_target', return_value=host),
                       patch.object(g, 'run', side_effect=results) as run):
                     self.assertTrue(kova_check(g, g.prefix, {'hello': directory}, lane))
-                self.assertEqual(run.call_args.args[2][0], g.prefix / 'bin/cases')
-                self.assertEqual([call.args[1] for call in run.call_args_list], [label for label, _ in steps])
+                    # Every warm and cold build must be there, not only a passing row.
+                    del actions[-1]
+                    receipt.write_text(json.dumps(row) + '\n')
+                    run.side_effect = results
+                    with redirect_stdout(io.StringIO()):
+                        self.assertFalse(kova_check(g, g.prefix, {'hello': directory}, lane))
+                self.assertEqual(run.call_args.args[2][:4], [sys.executable, '-B', t.batch.PYTHON_RUNNER, g.prefix / 'bin/kova'])
+                self.assertEqual([call.args[1] for call in run.call_args_list], [label for label, _ in steps] * 2)
                 self.assertEqual(run.call_args.kwargs['env'].get('KOVA_INTERNAL_NO_STD_PACK'), '1')
 
 

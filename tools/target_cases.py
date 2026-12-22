@@ -50,8 +50,8 @@ of those targets are) it runs `native` in place, in this checkout, on all the ma
 remote_run.py, and judges it the same way. Either way it prints `native`'s lines as they come and judges each pass
 as soon as `native` says the pass ended, so that a run cut short (a cap, a killed job) still shows how far it got,
 what each finished part cost and the verdicts of the finished passes. `native` is its other side: in the checkout there, after
-remote_run.py built kova, it builds kova, the threaded fixture and the case runner, runs each pass of
-the cases (on Linux in a delegated cgroup scope) and prints the rows, each after its ratchet's name; then the native probes
+remote_run.py built kova, it builds kova and the threaded fixture, runs each pass of
+the cases with the Python runner, tools/gate/check_cases.py (on Linux in a delegated cgroup scope) and prints the rows, each after its ratchet's name; then the native probes
 (tests/probes/run.py, paired-c-abi among them) but those whose header says `# x86-64-only`, and on macOS
 `# linux-only`, each with why, tools/difftest.py's seeds DIFFTEST_SEEDS, where NATIVE says
 so the unit tests (`zig build test-units`), and with `--tls` the TLS suites the target runs
@@ -564,7 +564,7 @@ NATIVE = {
     # linker; the written pass builds every program and test with kova's own Mach-O linker and runs it; the
     # checking-heap pass runs the ordinary one's programs and tests under the checking heap, every case where
     # x86-64 Linux's lane takes a few. Half the Mac's CPUs: it runs the VM, and other runs, beside.
-    'macos-arm64': Native((Pass('macos-arm64', ()),
+    'macos-arm64': Native((Pass('macos-arm64', ('--mode=ordinary',)),
                            Pass('macos-arm64', ('--mode=written-static', '--target=macos-arm64'), '-written',
                                 "written executables, linked by kova's own Mach-O linker"),
                            Pass('macos-arm64', ('--mode=checked-heap',), '-checked-heap',
@@ -613,9 +613,9 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False):
             if hosted_seed(target):
                 import verify_switch
                 candidate = verify_switch.arm64_compiler(ROOT, Path(scratch).resolve(), target)
-            # The reference still supplies the platform runtime, probe fixtures and runner.
+            # The reference still supplies the platform runtime and probe fixtures.
             with zig_reference.checkout(ROOT) as checkout:
-                built = subprocess.run(['zig', 'build', 'install', 'kova-threads', 'cases-runner', '--summary', 'line'],
+                built = subprocess.run(['zig', 'build', 'install', 'kova-threads', '--summary', 'line'],
                                        cwd=checkout)
             if built.returncode:
                 return built.returncode
@@ -649,13 +649,12 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False):
                     if not candidate:
                         sample = sample - zig_reference.MMAP_CASES
                     case_filter = ['--filter=' + ','.join(f'={name}' for name in sorted(sample))]
-                ran = subprocess.run([*scope, str(ROOT / 'zig-out/bin/cases'), kova, str(CASES), *case_pass.flags,
+                ran = subprocess.run([*scope, sys.executable, '-B', str(ROOT / 'tools/gate/check_cases.py'), kova, str(CASES), *case_pass.flags,
                                       *case_filter, f'--jobs={jobs}', f'--report={report}'], cwd=ROOT)
                 if not report.is_file():
                     return ran.returncode or 1
                 text = report.read_text()
-                # The runner writes its report a buffer at a time: one that ends mid-row is from a runner that
-                # stopped before it finished, even with the exit status of a run whose cases failed. None of it is
+                # A report that ends mid-row is from a runner that stopped before it finished, even with the exit status of a run whose cases failed. None of it is
                 # judged.
                 if text and not text.endswith('\n'):
                     print(f'target cases: {case_pass.ratchet}: FAIL: the case runner stopped mid-report (exit '

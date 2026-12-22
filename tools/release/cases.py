@@ -91,7 +91,7 @@ def check(archive, kova, scratch, paths, jobs, report, platform):
     env = {k: v for k, v in os.environ.items() if k != 'KOVA' and not k.startswith('KOVA_')}
     native = target_cases.NATIVE.get(platform)
     case_pass = native.passes[0] if native else None
-    flags = case_pass.flags if case_pass and case_pass.flags else ('--mode=ordinary',)
+    flags = case_pass.flags if case_pass else ('--mode=ordinary',)
     status, lines = run([*target_cases.DELEGATED, sys.executable, chunks.PYTHON_RUNNER, kova, cases,
                          *flags, f'--jobs={jobs}', f'--report={report}'], env=env)
     mode = 'written-static' if '--mode=written-static' in flags else 'ordinary'
