@@ -336,7 +336,9 @@ def _rules(k: Kind, h: Holder, v: View, t: Touch, s: Shape):
         if not h.movable:
             return "reject[move-item|move-field|move-parameter|view-store]", "a move out of a borrowed place or an item, or a view"
         if (s.loops and not s.loop_exit) or (v.pulls and not s.returns):
-            return "reject[moved]", "a move in a loop body, a `for let`'s head too"
+            # The move also breaks the loan of a loop's view that is still in use, at the same place. One of the two is reported.
+            held = "|loop-change" if v.loop else "|borrowed" if v.pulls and s.live else ""
+            return f"reject[moved{held}]", "a move in a loop body, a `for let`'s head too"
     if v.loop and changes:
         return "reject[loop-change]", "a change to the list in the loop's body"
     if v.borrow == "mut" and not v.loop and s.live and (t.name == "read" or t.moves):
