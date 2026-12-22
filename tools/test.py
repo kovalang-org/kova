@@ -162,7 +162,7 @@ ROUTES = (
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
     Route('C reader archive', r'(?:build\.zig(?:\.zon)?$|src/c_header(?:_\w+)?\.zig$|vendor/(?:aro|cread)/(?!.*\.md$)'
           r'|tools/(?:static_archive\.zig|cread\.py|check_cread_archive\.py)$)', fast=frozenset({'cread-archive'})),
-    Route('C table parity', r'(?:compiler/(?:src/c_table/|pilots/c_table/|c\.h$)|src/c_(?:header.*|symbols|target|table_fixture)\.zig$'
+    Route('C table parity', r'(?:compiler/(?:src/c_table/|pilots/c_table/|c\.h$)|src/c_(?:header.*|symbols|target)\.zig$'
           r'|vendor/(?:aro|cread)/(?!.*\.md$)|tools/selfhost/c_table_parity\.py$)', fast=frozenset({'c-table-parity'})),
     # What a program for arm64 Linux is made of: by hand, a sample of the cases that pass there.
     Route('code generation or std', KOVA_NATIVE + rf'|(?:src/(?:core|lower|opt|mir|native|image)(?:/|\.zig$)'
@@ -373,7 +373,7 @@ MATRIX_CODE = r'tools/soundness/(?:gen|run|driver|packs|packed|slices|kinds|view
 BUILD_CODE = r'build(?:_runtime)?\.zig(?:\.zon)?$'
 LANE_PATHS = {
     'debug-units': BUILD_CODE,
-    'c-table-parity': rf'(?:{BUILD_CODE}|tools/selfhost/c_table_parity\.py$|src/c_table_fixture\.zig$)',
+    'c-table-parity': rf'(?:{BUILD_CODE}|tools/selfhost/c_table_parity\.py$)',
     'python-tests': r'(?:tools/.*\.py$|bench/test_.*\.py$|tests/probes/test_.*\.py$)',
     'kova-check': RUNNER_CODE,
     'compiler-package': r'tools/(?:gate/batch|test|selfhost/(?:oracle|formatter_smoke|frontend|compare))\.py$',

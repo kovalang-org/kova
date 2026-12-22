@@ -873,6 +873,12 @@ class Fast(unittest.TestCase):
                 self.assertNotIn('build', planned)
                 self.assertEqual(planned[mode].threaded, mode == 'probes')
 
+    def test_the_table_fixture_alone_runs_no_table_parity(self):
+        # The lane compares recorded bytes; the fixture only records them.
+        self.assertNotIn('c-table-parity', steps(Diff(('src/c_table_fixture.zig',)))[0])
+        self.assertIn('c-table-parity', steps(Diff(('tools/selfhost/c_table_parity.py',)))[0])
+        self.assertNotRegex('src/c_table_fixture.zig', t.LANE_PATHS['c-table-parity'])
+
     def test_table_parity_needs_a_built_compiler_only_on_arm(self):
         for host in ('linux-x86_64', 'linux-arm64', 'macos-arm64'):
             x86 = host == 'linux-x86_64'
