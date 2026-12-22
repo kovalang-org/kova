@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: tools/tls_suites/live.sh /absolute/path/to/kova
-# std::http's client against sites on the internet (opt-in: `zig build tls-suites
-# -Dsuite=live`, never in the suites' default run; the network, so its outcome is the
+# std::http's client against sites on the internet (opt-in, never in the
+# suites' default run; the network, so its outcome is the
 # internet's). live_kova GETs each site's URL through one http::Client with the system's
 # roots and reads the body whole; a line a site: what it answered (status and body bytes, or
 # the client's error) and, for the record, what `openssl s_client` sees there: the

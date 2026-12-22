@@ -2,7 +2,7 @@
 
 `src/`, `include/` and `LICENSE` from [v2.2.7](https://github.com/microsoft/mimalloc/tree/v2.2.7), plus the Kova patches below. Source archive `https://codeload.github.com/microsoft/mimalloc/tar.gz/refs/tags/v2.2.7` SHA-256: `8e0ed89907a681276bff2e49e9a048b47ba51254ab60daf6b3c220acac456a95`.
 
-`build.zig` builds `src/static.c` with the complete malloc override and upstream purge and transparent huge page defaults (as narrowed by the second patch) for the private static musl bundle. For macOS and host glibc system links it builds `src/static.c` as the runtime's private heap beside the C allocator (`lib/runtime/os/posix/heap.h`). It compiles hidden with `kova_names.h` first. `tools/heap_names.py` generates that header from the Linux and macOS objects, renaming each name into `kova__*` so a program's own C may link mimalloc too.
+The install builds `src/static.c` with the complete malloc override and upstream purge and transparent huge page defaults (as narrowed by the second patch) for the private static musl bundle. For macOS and host glibc system links it builds `src/static.c` as the runtime's private heap beside the C allocator (`lib/runtime/os/posix/heap.h`). It compiles hidden with `kova_names.h` first. `tools/heap_names.py` generates that header from the Linux and macOS objects, renaming each name into `kova__*` so a program's own C may link mimalloc too.
 
 Each patch is applied to the tree; lines it adds are marked `Kova`.
 

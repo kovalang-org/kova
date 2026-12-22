@@ -4,7 +4,7 @@
 # Kova program over std::x509 and std::tls built with AddressSanitizer and LeakSanitizer
 # (`kova build --release --sanitize`: -O2, every check on), mutates real inputs with a seeded
 # std::random::PredictableGenerator and runs each target on its own CPU for N seconds (default 12;
-# `zig build tls-suites -Dfuzz-minutes=M` gives 60 * M, as does $KOVA_FUZZ_MINUTES): `parse`
+# $KOVA_FUZZ_MINUTES=M gives 60 * M): `parse`
 # (x509::Certificate.parse of x509-limbo's and the system bundle's certificates), `pem`
 # (x509::parse_pem of the bundle's blocks), `verify` (x509::verify of limbo's chains, their
 # certificates mutated and repeated, put under the fuzzer's own keys and signed again after a

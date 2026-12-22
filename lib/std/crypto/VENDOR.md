@@ -32,7 +32,7 @@ git clone https://github.com/hacl-star/hacl-star && cd hacl-star && git checkout
 # copy each file of the table from its place there, then each `#include "…"` it names that isn't here
 ```
 
-A target's Vale `.S` goes into its `vale_*.S` wrapper under its `#if`, with `hacl/config.h`'s `HACL_CAN_COMPILE_VALE` for it. Then compile each source with GCC at `-O2` to check for missing headers, then run the cryptography tests and the Wycheproof suite (`zig build tls-suites -Dsuite=wycheproof`).
+A target's Vale `.S` goes into its `vale_*.S` wrapper under its `#if`, with `hacl/config.h`'s `HACL_CAN_COMPILE_VALE` for it. Then compile each source with GCC at `-O2` to check for missing headers, then run the cryptography tests and the Wycheproof suite.
 
 ## fiat-crypto
 
@@ -100,7 +100,7 @@ diff -r -x native -x README.md -x mlkem_native_asm.S /tmp/mlkem-native/mlkem mlk
 diff /tmp/mlkem-native/LICENSE mlkem/LICENSE
 ```
 
-To refresh: the same files of another release (`git clone --branch <tag>`), then the ML-KEM known-answer tests, TLS key schedule and TLS 1.3 tests, sanitized TLS and cryptography tests, and the interoperability suites (`zig build tls-suites`). A target's backend (`native/`, assembly HOL Light proves) comes with the target, under `MLK_CONFIG_USE_NATIVE_BACKEND_*`.
+To refresh: the same files of another release (`git clone --branch <tag>`), then the ML-KEM known-answer tests, TLS key schedule and TLS 1.3 tests, sanitized TLS and cryptography tests, and the interoperability suites. A target's backend (`native/`, assembly HOL Light proves) comes with the target, under `MLK_CONFIG_USE_NATIVE_BACKEND_*`.
 
 ### Why mlkem-native, not libcrux
 
