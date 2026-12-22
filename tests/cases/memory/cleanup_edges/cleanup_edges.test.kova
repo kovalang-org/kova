@@ -1,0 +1,263 @@
+//! Each value an expression, a loop or a failed call leaves behind is freed
+//! once, on every way out: the checking heap finds a leak or a double free.
+
+import std
+import std::ptr
+import std::testing
+
+enum Bad implements std::Error {
+    No,
+    Why {
+        text: String,
+    },
+}
+
+struct Crate {
+    text: String,
+    items: [1]u32,
+}
+
+fn (b: Crate).itself() Crate in b {
+    return b
+}
+
+fn make_crate(n: u32) Crate {
+    return Crate{ text: "a whole crate ${n}", items: [n] }
+}
+
+struct Pair {
+    picked: String,
+    rest: String,
+}
+
+fn make_pair(n: u32) Pair {
+    return Pair{ picked: "picked ${n}", rest: "rest ${n}" }
+}
+
+fn consume(s: own String) String {
+    return s
+}
+
+fn checked_count(ok: bool) usize!Bad {
+    if ok {
+        return usize(2)
+    }
+    return Bad.No
+}
+
+fn refuse(s: String) !Bad {
+    if s.len() != 0 {
+        return Bad.No
+    }
+}
+
+fn attempt(n: u32) !Bad {
+    try refuse("temporary ${n}")
+}
+
+test "a temporary a call or a comparison borrows ends with it, whatever the outcome" {
+    testing::expect(make_crate(3).items[0] == 3)
+    testing::expect("text ${u32(3)}" == "text 3" && "text ${u32(3)}" != "text 4")
+    testing::expect(attempt(1).error != null)
+}
+
+test "taking a field of a temporary leaves its other fields to drop" {
+    testing::expect(consume(make_pair(1).picked) == "picked 1")
+}
+
+fn view_or_fail(s: String, ok: bool) String!Bad in s {
+    if ok {
+        return s
+    }
+    return Bad.Why{ text: "owned failure ${s.len()}" }
+}
+
+test "a result whose value is a view still owns its error" {
+    let text = "borrowed ${u32(1)}"
+    for ok in [true, false] {
+        let r: String!Bad = view_or_fail(text, ok)
+        testing::expect((r.error == null) == ok)
+    }
+}
+
+fn first_length(items: own []String) usize {
+    let kept: List<String> = List<String>.from(own items)
+    return kept[0].len()
+}
+
+fn total(left: own []String, right: own []String, count: usize) usize {
+    return first_length(own left) + first_length(own right) + count
+}
+
+fn total_or_fail(a: own List<String>, b: own List<String>, ok: bool) usize!Bad {
+    return total(own a, own b, try checked_count(ok))
+}
+
+test "a list's items given to a call free their memory, taken or not" {
+    for ok in [true, false] {
+        let a: List<String> = List<String>.from(["a ${u32(1)}", "b ${u32(2)}"])
+        let b: List<String> = List<String>.from(["ccc ${u32(3)}"])
+        let n: usize!Bad = total_or_fail(own a, own b, ok)
+        testing::expect((n.error == null) == ok)
+    }
+}
+
+fn refill(take: bool) usize {
+    var pair: Pair = make_pair(1)
+    let length: usize
+    if take {
+        let moved: String = own pair.picked
+        length = moved.len()
+    } else {
+        length = 0
+    }
+    pair = make_pair(22)
+    return length + pair.picked.len() + pair.rest.len()
+}
+
+test "storing a whole record makes the parts moved out of it live again" {
+    testing::expect(refill(true) == 24 && refill(false) == 16)
+}
+
+fn choose(borrow: bool) u32 {
+    let source: Crate = make_crate(7)
+    let name: Crate
+    if borrow {
+        name = source.itself()
+    } else {
+        name = make_crate(8)
+    }
+    return name.items[0]
+}
+
+test "a name that views one value or owns another drops only what it owns" {
+    testing::expect(choose(true) == 7 && choose(false) == 8)
+}
+
+fn examine(count: u32) u32 {
+    let outer: Crate = make_crate(2)
+    var keep: Crate = make_crate(7)
+    for i in 0..<count {
+        let source: Crate = make_crate(3)
+        let selected: Crate
+        match "case ${i}" {
+            "case 0" => {
+                if count == 1 {
+                    selected = source.itself()
+                    return selected.items[0]
+                }
+                selected = source.itself()
+            }
+            "case 1" => {
+                if count == 3 {
+                    return keep.items[0]
+                }
+                selected = make_crate(4)
+                keep = make_crate(8)
+                if selected.items[0] == 4 {
+                    continue
+                }
+            }
+            _ => selected = outer.itself()
+        }
+        if selected.items[0] == 2 {
+            break
+        }
+    }
+    return keep.items[0]
+}
+
+test "leaving a match in a loop drops its subject and only the loop's own values" {
+    let ends: [_]u32 = [examine(0), examine(1), examine(2), examine(3), examine(5)]
+    testing::expect(ends == [7, 3, 8, 7, 8])
+}
+
+iterator names(n: usize) String {
+    for i in 0..<n {
+        yield "name ${i}"
+    }
+}
+
+iterator repeated(s: String, n: usize) String in s {
+    for _ in 0..<n {
+        yield s
+    }
+}
+
+fn first_repeat(ok: bool) usize!Bad {
+    for s in repeated("item ${u32(3)}", try checked_count(ok)) {
+        return s.len()
+    }
+    return usize(0)
+}
+
+test "an iterator's unread items and its header's temporaries are freed on every exit" {
+    var seen: u32 = 0
+    for _ in names(3) {
+        seen += 1
+        if seen == 2 {
+            break
+        }
+    }
+    testing::expect(seen == 2)
+    testing::expect((try first_repeat(true)) == 6)
+    testing::expect(first_repeat(false).error != null)
+}
+
+fn owned_result(fail: bool) String!Bad {
+    if fail {
+        return Bad.Why{ text: "error ${u32(1)}" }
+    }
+    return "success ${u32(1)}"
+}
+
+test "testing a fresh result's error frees the whole result once" {
+    testing::expect(owned_result(false).error == null)
+    testing::expect(owned_result(true).error != null)
+}
+
+struct Job {
+    owner: ?String,
+}
+
+fn (j: mut Job)->slot() mut ?String!Bad in j {
+    return j.owner
+}
+
+fn (j: mut Job)->clear() !Bad {
+    let slot: mut ?String = mut try j->slot()
+    if slot != null {
+        slot.* = null
+    }
+}
+
+test "clearing an optional through a place a call returned frees what it held" {
+    var j = Job{ owner: "owner ${u32(1)}" }
+    try j->clear()
+    testing::expect(j.owner == null)
+    try j->clear()
+}
+
+fn set(p: mut String) {
+    p.* = "heap ${u32(1)}"
+}
+
+test "a literal's variable frees the text a callee stored in it" {
+    var s = "static"
+    set(mut s)
+    testing::expect(s == "heap 1")
+}
+
+export struct Header {
+    size: u64,
+    tag: u8,
+}
+
+fn tag_of(p: Ptr<Header>) u8 {
+    return ptr::read(p).tag
+}
+
+test "a field of a record read through a pointer is that field" {
+    var h = Header{ size: 1, tag: 9 }
+    testing::expect(tag_of(ptr::of(mut h)) == 9)
+}

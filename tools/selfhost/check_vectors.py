@@ -8,11 +8,9 @@ are checked-bodies v3 without cache/world rows. No update mode.
 
 from pathlib import Path
 
-import baseline
 from cases_runner import warm_array_pin
 from check_contract import Expectation
 import oracle
-import reference_cache
 
 
 HERE = Path(__file__).parent
@@ -20,7 +18,7 @@ SOURCE = {
     'compiler': 'e4e18aa4ceab7c8965857f347d4d39dd93968df1d316c9dc782e8038a97e0cc8',
     'runner': '2c5be1248b62e57bceb6edc9a06988005efb4966f671f50fb8583b9c606ac85d',
     'runtime': '7b362a2090c179448c109961145369b0a443b044476704bf3b74e4a926c53db9',
-    'recorder': baseline.file_digest(reference_cache.RECORDER),
+    'recorder': '5510cf7eb135a644013f917af9d29d139a8243db3e0908026bf2587241ba7bd0',
     'commands': ['check', 'build', 'run', 'test'],
     'umask': '022',
 }

@@ -1,1 +1,0 @@
-The three signed integer parameters require 5 + 25 + 125 substitutions. The sum on the right always gives three, so the final addition is rejected with the template overflow diagnostic and the wrapping fix.

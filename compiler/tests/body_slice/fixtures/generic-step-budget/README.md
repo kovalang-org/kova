@@ -1,1 +1,0 @@
-The initializer always overflows, but proving it takes 5 + 25 + 250 substitutions. The 250 complete tuples fit in the budget; counting partial substitutions too leaves the checked add in place, which the receipt asserts. The next generic addition proves overflow with a fresh budget and gives the only diagnostic.

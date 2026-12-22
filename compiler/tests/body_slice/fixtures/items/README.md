@@ -1,5 +1,0 @@
-# items
-
-Loops over the items of a slice of numbers or `bool`s taken as a parameter: `for x in xs`, `for i, x in xs` with its index, `for _ in xs`, nested in each other and in range loops and with range loops inside, with `break`, `continue`, a `match` on the item and a `return` of the index inside. The slice is worked out once, before the first pass, and read where it lies; the item and the index live for the pass. Their checked rows and sealed facts are compared. It also has the warnings about an item never read (with and without an index) and an index never read. A formal of a slice is not one scalar lane, so lowering leaves these bodies: their graph frames are skipped as not lowered here.
-
-Left out of the slice: a loop over a `List`, an array, an array literal, a slice of a place (`xs[1..]`), `.reversed()`, `.chunks(n)`, a `String`, a map, a set or an iterator, with their captures; items that are views (records, strings) or that move; `for x in mut xs`; Go's `for i, x := range xs`; a slice held in a local, given to a call or returned.

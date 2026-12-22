@@ -1,4 +1,4 @@
-"""Cold, independently selectable replacements for the absent-sidecar check comparison."""
+"""Check every case cold and hold the reviewed ones to their recorded results, without a std image or packs."""
 
 import io
 import json
@@ -56,9 +56,9 @@ def collect(compiler, receipt, observer):
     root = receipt.parent
     exe = root / 'active/bin/kova'
 
-    def observe(side, i):
-        oracle.install(compiler, exe.parent, sidecars=False)
-        observer(side, i)
+    def observe(side):
+        oracle.install(compiler, exe.parent)
+        observer(side)
 
     oracle.collect(exe, root, observe, receipt)
 
@@ -101,13 +101,13 @@ def std_image(candidate, std, assets, build):
     return image
 
 
-def qualify(args, paths, health_paths, ratchet):
+def qualify(args, paths, health_paths):
     started = time.monotonic()
     os.umask(0o022)
     inputs = runner.bootstrap_inputs()
     for path in health_paths:
         oracle.require_local_links(path)
-    print(f'check qualification: {args.qualify}, {len(paths)} parity, {len(health_paths)} inventory', flush=True)
+    print(f'check qualification: {len(paths)} parity, {len(health_paths)} inventory', flush=True)
     with tempfile.TemporaryDirectory(prefix='kova-command-', dir=args.scratch) as work:
         root = Path(work).resolve()
         left, right = root / 'reference', root / 'candidate'
@@ -125,4 +125,4 @@ def qualify(args, paths, health_paths, ratchet):
         collect(args.candidate, root / 'inventory', inventory)
         count, _ = validate(health_paths, root / 'inventory', inventory=True)
         print(f'check no-crash: {count} actions, 0 failures')
-    return rows, [], time.monotonic() - started
+    return rows, time.monotonic() - started

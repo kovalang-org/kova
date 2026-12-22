@@ -1,1 +1,0 @@
-Fallible tasks transport the full call result. The result write takes only the success payload; each group records one error to pass up even when several tasks can fail. The facts distinguish an empty success from a scalar success injection, and publication from the failed join that takes the error and unwinds the enclosing groups. The receipt rejects a changed take-error action.

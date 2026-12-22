@@ -27,7 +27,7 @@ class PrivateReferences(unittest.TestCase):
 
     def test_private_citation_fails_in_each_area(self):
         for path in ('README.md', 'lib/std/net/net.kova', 'lib/runtime/net.c', 'docs/net.md',
-                     'src/checker/check.zig', 'src/lower/calls.zig', 'src/native/main.zig',
+                     'compiler/src/checker/check.kova', 'compiler/cmd/kova/main.kova',
                      'tools/a.py', 'tests/probes/demo/readme.md', 'tests/cases/demo/expected.txt',
                      'design/net.md', 'bench/README.md'):
             with self.subTest(path=path):
@@ -38,22 +38,16 @@ class PrivateReferences(unittest.TestCase):
                     self.assertEqual(refs.main(['--strict']), 1)
                 self.assertIn(f'{path}:2: task ID:', out.getvalue())
 
-    def test_strict_audience_includes_embeds_and_compiler_prose(self):
+    def test_strict_audience_includes_compiler_prose(self):
         reference = 'desig' + 'n/locks.md'
-        self.write('src/driver/help.zig', 'const words = @embedFile (\n    "help.txt"\n);\n'
-                   '// The text from @embedFile("not-embedded.txt") stays internal.\n'
-                   f'// See {reference} in the source tree.\n'
-                   f'const help = "For details, see {reference}";\n')
         self.write('compiler/src/help.kova', f'// See {reference}.\nlet help: String = "For details, see {reference}"\n'
                    'let from: String = "zig:core/build.zig:fragments: no such lane"\n')
         self.write('compiler/src/help.test.kova', f'let help: String = "For details, see {reference}"\n')
-        for path in ('docs/net.md', 'lib/std/net/net.kova', 'lib/runtime/net.c', 'src/driver/help.txt',
-                     'src/driver/not-embedded.txt', 'tools/readme.md', 'tests/probes/readme.md'):
+        for path in ('docs/net.md', 'lib/std/net/net.kova', 'lib/runtime/net.c', 'tools/readme.md', 'tests/probes/readme.md'):
             self.write(path, reference)
         self.assertEqual({(path, line, rule) for path, line, rule, _ in refs.scan(self.root)}, {
-            (path, 1, 'design path') for path in ('docs/net.md', 'lib/std/net/net.kova',
-                                                 'lib/runtime/net.c', 'src/driver/help.txt')
-        } | {('src/driver/help.zig', 6, 'design path'), ('compiler/src/help.kova', 2, 'design path')})
+            (path, 1, 'design path') for path in ('docs/net.md', 'lib/std/net/net.kova', 'lib/runtime/net.c')
+        } | {('compiler/src/help.kova', 2, 'design path')})
 
     def test_patterns_and_normal_uses(self):
         planted = ('D' '5', 'S' '155', 'B' '54', 'ap' 'e/task.md', 're' 'f/note.md',
@@ -72,23 +66,16 @@ class PrivateReferences(unittest.TestCase):
             with self.subTest(sample=sample):
                 self.assertEqual(list(refs.matches(sample, refs.PRIVATE_SCAN)), [])
         for sample in ('BRIE' 'F', 'questio' 'n 12', 'questio' 'ns 64a', 'tests/case' 's/err',
-                       'src/cases/pool.zig', 'compiler/src/checker', 'See vendor/aro/builtin_headers.zig', 'see lib/' 'std'):
+                       'src/MAP.md', 'compiler/src/checker', 'See vendor/aro/builtin_headers.zig', 'see lib/' 'std'):
             with self.subTest(sample=sample):
                 self.assertTrue(list(refs.matches(sample, refs.STD_SCAN)))
         self.assertEqual(list(refs.matches('sources = ["vendor/fold.c"]', refs.STD_SCAN)), [])
 
-    def test_named_paths_and_what_a_named_zig_file_embeds(self):
+    def test_named_paths(self):
         note = 'See ' + 'T' + '123'
-        reference = 'desig' + 'n/locks.md'
         for path in ('a.md', 'b.md'):
             self.write(path, note)
-        self.write('src/help.txt', reference)
-        self.write('src/help.zig', 'const words = @embedFile("help.txt");\n')
         self.assertEqual(list(refs.scan(self.root, ['a.md'])), [('a.md', 1, 'task ID', note[4:])])
-        embedded = [('src/help.txt', 1, 'design path', 'desig' 'n/')]
-        self.assertEqual(list(refs.scan(self.root, ['src/help.zig'])), embedded)
-        # A named file keeps the rules the whole tree gives it: embedded, it is public whole.
-        self.assertEqual(list(refs.scan(self.root, ['src/help.txt'])), embedded)
         self.assertEqual(list(refs.scan(self.root, ['gone.md'])), [])
         out = io.StringIO()
         with patch.object(refs, 'ROOT', self.root), contextlib.redirect_stdout(out):
@@ -166,10 +153,10 @@ class PrivateReferences(unittest.TestCase):
 
     def test_batch_numbers_in_prose_are_not_type_names(self):
         identifier = 'B' + '33'
-        path = 'src/example.zig'
-        self.write(path, f'const x: {identifier} = undefined;\n'
+        path = 'src/example.kova'
+        self.write(path, f'var x: {identifier} = make()\n'
                    f'// Batch: {identifier}\n'
-                   f'const message = "Batch: {identifier}{{";\n')
+                   f'let message = "Batch: {identifier}{{"\n')
         self.assertEqual(list(refs.scan(self.root)), [(path, 2, 'batch ID', identifier),
                                                      (path, 3, 'batch ID', identifier)])
 
@@ -187,14 +174,6 @@ class PrivateReferences(unittest.TestCase):
                          [('AGENTS.md', 4), ('AGENTS.md', 6), ('src/AGENTS.md', 2)])
         self.write('AGENTS.md', '<!-- ape -->\n' + note)
         self.assertIn(('AGENTS.md', 2, 'task ID', note[4:]), list(refs.scan(self.root)))
-
-    def test_macro_names_are_data_but_the_header_is_prose(self):
-        macro = 'B' + '54'
-        path = 'src/checker/c_macros.txt'
-        self.write(path, f'# See {macro}\nABDAY_1\n{macro}\n')
-        self.write('other.txt', macro)
-        self.assertEqual(list(refs.scan(self.root)), [('other.txt', 1, 'batch ID', macro),
-                                                     (path, 1, 'batch ID', macro)])
 
 
 GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME='A', GIT_AUTHOR_EMAIL='a@example.com', GIT_COMMITTER_NAME='A',

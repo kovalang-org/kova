@@ -1,0 +1,333 @@
+import std::testing
+
+const FOUR_WORDS: u64 = 1
+const TAGGED_BYTES: u64 = 2
+const TWO_BYTES: u64 = 3
+const EITHER_ARM: u64 = 4
+const TWO_WORDS: u64 = 5
+
+// Four words; a word before two bytes; a variant whose arms are two or
+// four words, which only a recorded arm tells apart.
+struct ItemLayouts implements Layouts {}
+
+fn (_: ItemLayouts).projected(parent: TypeKey, offset: u32, part: ?Projection) ?TypeKey {
+    let source: u64
+    if parent.source == TAGGED_BYTES && offset == 8 {
+        source = TWO_BYTES
+    } else if parent.source == EITHER_ARM && offset == 0 && same_part(part, arm_part(0)) {
+        source = TWO_WORDS
+    } else if parent.source == EITHER_ARM && offset == 0 && same_part(part, arm_part(1)) {
+        source = FOUR_WORDS
+    } else {
+        return null
+    }
+    return TypeKey{ source: source, mode: parent.mode }
+}
+
+fn (_: ItemLayouts).array(ty: TypeKey) ?ArrayLayout {
+    match ty.source {
+        FOUR_WORDS => return ArrayLayout{ count: 4, stride: 8 }
+        TWO_WORDS => return ArrayLayout{ count: 2, stride: 8 }
+        TWO_BYTES => return ArrayLayout{ count: 2, stride: 1 }
+        _ => return null
+    }
+}
+
+fn arm_part(arm: ?u32) ?Projection {
+    return Projection.Field{ index: 0, arm: arm }
+}
+
+struct ArrayItem {
+    stored: u64 = FOUR_WORDS,
+    size: u32 = 32,
+    count: u32 = 4,
+    stride: u32 = 8,
+    declared: u32 = 8,
+    // A constant step from the slot to the array, or the index itself.
+    offset: ?u32 = null,
+    dynamic: bool = false,
+    part: ?Projection = null,
+    guarded: bool = true,
+    after_pass: bool = false,
+}
+
+// The fault of storing to `items[i]` through an array receipt.
+fn (item: ArrayItem).fault() ?Fault {
+    var b = ProofGraph.of([WORD])
+    let count: ValueId = b->word(u64(item.count))
+    let slot: SlotId = b.g->add_slot(
+        SlotRow{ size: item.size, alignment: 8, stored: item.stored, .. },
+    )
+    let home: ValueId = b.g->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
+    let base: ValueId
+    if item.dynamic {
+        base = b.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [home, INPUT_A] })
+    } else if item.offset != null {
+        let step: ValueId = b->word(u64(item.offset))
+        base = b.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [home, step] })
+    } else {
+        base = home
+    }
+    if item.part != null {
+        b.g->add_projection(ProjectionRow{ value: base, part: item.part })
+    }
+    let offset: ValueId = b->math(Arithmetic.Mul, [INPUT_A, b->word(u64(item.stride))], null)
+    if item.guarded {
+        b->index_check(INPUT_A, count)
+    }
+    let pointer: ValueId = b.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, offset] })
+    b.g->add_item(
+        ItemBounds{
+            pointer: pointer,
+            guard: ENTRY,
+            stride: item.declared,
+            backing: Backing.Array{ count: item.count },
+        },
+    )
+    b.g->write_at(pointer, 0, b.g->emit(STATUS, Op.Iconst{ bits: 0 }))
+    if !item.guarded {
+        b->index_check(INPUT_A, count)
+    }
+    b->ret()
+    var inputs = VerifyInputs{ .. }
+    inputs.rules.after_pass = item.after_pass
+    var ix = Index.new()
+    return b.g.verify(b.p, Signature{ inputs: 1, .. }, [], inputs, ItemLayouts{}, mut ix).error
+}
+
+fn first_receipt() Fault {
+    return Fault{ kind: FaultKind.InvalidBounds, order: 1, .. }
+}
+
+test "an array receipt names the stored array's count and stride, behind its own check" {
+    let bad: Fault = first_receipt()
+    testing::expect(ArrayItem{ .. }.fault() == null)
+    testing::expect(ArrayItem{ count: 3, .. }.fault() == bad)
+    testing::expect(ArrayItem{ count: 5, .. }.fault() == bad)
+    testing::expect(ArrayItem{ count: 8, stride: 4, declared: 4, .. }.fault() == bad)
+    testing::expect(ArrayItem{ stride: 16, .. }.fault() == bad)
+    testing::expect(ArrayItem{ declared: 16, .. }.fault() == bad)
+    testing::expect(ArrayItem{ size: 24, .. }.fault() == bad)
+    testing::expect(ArrayItem{ guarded: false, .. }.fault() == bad)
+}
+
+// Bytes after a word, `offset` bytes into their record.
+fn tagged_item(count: u32, offset: ?u32, dynamic: bool, part: ?Projection) ArrayItem {
+    return ArrayItem{
+        stored: TAGGED_BYTES,
+        size: 16,
+        count: count,
+        stride: 1,
+        declared: 1,
+        offset: offset,
+        dynamic: dynamic,
+        part: part,
+        ..
+    }
+}
+
+test "an array receipt inside a record needs the array's own offset" {
+    let bad: Fault = first_receipt()
+    testing::expect(tagged_item(2, 8, false, null).fault() == null)
+    testing::expect(tagged_item(3, 8, false, null).fault() == bad)
+    for offset in [_]u32([0, 9, 24]) {
+        testing::expect(tagged_item(2, offset, false, null).fault() == bad)
+    }
+    // An unknown step is opaque, unless it claims to be a member's.
+    testing::expect(tagged_item(2, null, true, null).fault() == null)
+    testing::expect(tagged_item(2, null, true, arm_part(null)).fault() == bad)
+}
+
+fn arm_item(count: u32, part: ?Projection) ArrayItem {
+    return ArrayItem{ stored: EITHER_ARM, count: count, offset: 0, part: part, .. }
+}
+
+test "an array receipt in storage two arms share needs the recorded arm" {
+    let bad: Fault = first_receipt()
+    testing::expect(arm_item(4, null).fault() == bad)
+    testing::expect(arm_item(4, arm_part(1)).fault() == null)
+    testing::expect(arm_item(4, arm_part(0)).fault() == bad)
+    testing::expect(arm_item(2, arm_part(0)).fault() == null)
+}
+
+test "a pass's output keeps array receipts tied to a slot, not to a member step" {
+    testing::expect(ArrayItem{ after_pass: true, .. }.fault() == null)
+    testing::expect(ArrayItem{ count: 3, after_pass: true, .. }.fault() == first_receipt())
+    let words = ArrayItem{ stored: EITHER_ARM, offset: 0, after_pass: true, .. }
+    testing::expect(words.fault() == null)
+}
+
+// Both answers to whether the body only reads its first input home: the
+// verifier's, from a scan, and the passes', from use counts.
+fn (b: ProofGraph).expect_read_only(expected: bool) !Fault {
+    var ix = Index.new()
+    let bad: ?Fault = ix->build(b.g, b.p, b.inputs)
+    if bad != null {
+        return bad
+    }
+    testing::expect(ix.read_only_inputs(b.g, b.p)[0] == expected)
+    ix->analyse(b.g, b.p)
+    testing::expect(ix.read_only_counted(b.g, b.p, b.inputs)[0] == expected)
+}
+
+fn (b: ProofGraph).refused() bool {
+    var ix = Index.new()
+    let fault: ?Fault = b.g.verify_local(b.p, Signature{ inputs: b.inputs, .. }, [], mut ix).error
+    if fault == null {
+        return false
+    }
+    testing::expect(fault == first_receipt())
+    return true
+}
+
+// The instruction a store through or of a pointer is rewritten in.
+fn (b: mut ProofGraph)->restore(at: usize, pointer: ValueId, value: ValueId) {
+    b.g.insts[at].op = Op.Store{ disp: 0, pointer: pointer, value: value }
+}
+
+fn input_home(bytes: u32, slice: bool, view: bool) InputHome {
+    return InputHome{ address: INPUT_A, bytes: bytes, slice: slice, view: view, copied: false }
+}
+
+fn descriptor(pointer: ValueId, guard: BlockId, base: ValueId) ItemBounds {
+    return ItemBounds{
+        pointer: pointer,
+        guard: guard,
+        stride: 8,
+        backing: Backing.Descriptor{ base: base, count: 8, items: 0 },
+    }
+}
+
+fn (b: mut ProofGraph)->address(base: ValueId, bytes: u64) ValueId {
+    let offset: ValueId = b->word(bytes)
+    return b.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, offset] })
+}
+
+test "a descriptor receipt reads one descriptor, its items after the check unless nothing writes it" {
+    var b = ProofGraph.of([Lane.Ptr, Lane.Ptr, WORD])
+    let count_at: ValueId = b->address(INPUT_A, 8)
+    let count: ValueId = b.g->read_at(WORD, count_at, 0)
+    let early: ValueId = b.g->read_at(Lane.Ptr, INPUT_A, 0)
+    let guard: BlockId = b->index_check(INPUT_C, count)
+    let items: ValueId = b.g->read_at(Lane.Ptr, INPUT_A, 0)
+    let offset: ValueId = b->math(Arithmetic.Mul, [INPUT_C, b->word(8)], null)
+    let step: usize = b.g.insts.len()
+    let pointer: ValueId = b.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [items, offset] })
+    b.g->write_at(pointer, 0, INPUT_C)
+    b->ret()
+    b.g->add_item(descriptor(pointer, guard, INPUT_A))
+    testing::expect(!b.refused())
+    b.g.items[0] = descriptor(pointer, guard, INPUT_B)
+    testing::expect(b.refused())
+    b.g.items[0] = descriptor(pointer, guard, INPUT_A)
+    b.g.insts[step].op = Op.PtrAdd{ pair: [early, offset] }
+    testing::expect(b.refused())
+    // A read-only slice input holds one descriptor for the whole call.
+    let slice: InputHome = input_home(16, true, false)
+    b.g->add_home(slice)
+    testing::expect(!b.refused())
+    try b.expect_read_only(true)
+    for home in [input_home(16, false, false), input_home(8, true, false)] {
+        b.g.homes[0] = home
+        testing::expect(b.refused())
+    }
+    b.g.homes[0] = slice
+    // Its address, or its count word's, stored where another body can reach it.
+    for leak in [INPUT_A, count_at] {
+        b->restore(step + 1, pointer, leak)
+        try b.expect_read_only(false)
+        testing::expect(b.refused())
+    }
+    // A store through the item does not write the home. One through the home does.
+    b->restore(step + 1, pointer, INPUT_C)
+    testing::expect(!b.refused())
+    b->restore(step + 1, INPUT_A, INPUT_C)
+    try b.expect_read_only(false)
+    testing::expect(b.refused())
+}
+
+test "a lane receipt names the exact items pointer and checked count" {
+    var b = ProofGraph.of([Lane.Ptr, Lane.Ptr, WORD, WORD])
+    let count = ValueId{ index: 3 }
+    let guard: BlockId = b->index_check(INPUT_C, count)
+    let offset: ValueId = b->math(Arithmetic.Mul, [INPUT_C, b->word(8)], null)
+    let pointer: ValueId = b.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [INPUT_A, offset] })
+    b.g->write_at(pointer, 0, INPUT_C)
+    b->ret()
+    b.g->add_item(
+        ItemBounds{
+            pointer: pointer,
+            guard: guard,
+            stride: 8,
+            backing: Backing.Lanes{ items: INPUT_A, count: count },
+        },
+    )
+    testing::expect(!b.refused())
+    b.g.items[0].backing = Backing.Lanes{ items: INPUT_B, count: count }
+    testing::expect(b.refused())
+    b.g.items[0].backing = Backing.Lanes{ items: INPUT_A, count: INPUT_C }
+    testing::expect(b.refused())
+}
+
+test "a view's descriptor may be read early only inside the view and while nothing writes through it" {
+    var b = ProofGraph.of([Lane.Ptr, Lane.Ptr, WORD])
+    // A list 24 bytes into the viewed record.
+    let field: ValueId = b->address(INPUT_A, 24)
+    let count_at: ValueId = b->address(field, 8)
+    let count: ValueId = b.g->read_at(WORD, count_at, 0)
+    let items: ValueId = b.g->read_at(Lane.Ptr, field, 0)
+    let guard: BlockId = b->index_check(INPUT_C, count)
+    let offset: ValueId = b->math(Arithmetic.Mul, [INPUT_C, b->word(8)], null)
+    let step: usize = b.g.insts.len()
+    let pointer: ValueId = b.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [items, offset] })
+    b.g->write_at(INPUT_B, 0, INPUT_C)
+    b.g->read_at(WORD, pointer, 0)
+    b->ret()
+    b.g->add_item(descriptor(pointer, guard, field))
+    testing::expect(b.refused())
+    let view: InputHome = input_home(40, false, true)
+    b.g->add_home(view)
+    testing::expect(!b.refused())
+    try b.expect_read_only(true)
+    // Both words lie inside the view, and a slice copy has words only at its address.
+    let homes: [_]InputHome = [
+        input_home(39, false, true),
+        input_home(40, false, false),
+        input_home(40, true, false),
+    ]
+    for home in homes {
+        b.g.homes[0] = home
+        testing::expect(b.refused())
+    }
+    b.g.homes[0] = view
+    for through in [INPUT_A, field, count_at] {
+        // Handed on as a value it is still read-only, but not written through.
+        b->restore(step + 1, INPUT_B, through)
+        try b.expect_read_only(true)
+        testing::expect(!b.refused())
+        b->restore(step + 1, through, INPUT_C)
+        try b.expect_read_only(false)
+        testing::expect(b.refused())
+    }
+    // As an offset, a derived pointer is a use the rule does not admit.
+    b->restore(step + 1, INPUT_B, INPUT_C)
+    b.g.insts[step].op = Op.PtrAdd{ pair: [items, field] }
+    try b.expect_read_only(false)
+}
+
+test "a select needs a bool and the exact lane of both choices" {
+    for lane in [Lane.Ptr, Lane.F32, WORD] {
+        for cond in [Lane.Bool, STATUS] {
+            for other in [lane, Lane.F64, sized_lane(true, 64)] {
+                var b = ProofGraph.of([cond, lane, other])
+                b.g->emit(lane, Op.Select{ cond: INPUT_A, yes: INPUT_B, no: INPUT_C })
+                b->ret()
+                var ix = Index.new()
+                let fault: ?Fault = (
+                    b.g.verify_local(b.p, Signature{ inputs: 3, .. }, [], mut ix).error
+                )
+                testing::expect((fault == null) == (cond == Lane.Bool && other == lane))
+            }
+        }
+    }
+}

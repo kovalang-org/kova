@@ -1,7 +1,7 @@
 # Aro, vendored
 
-Aro is a C front end written in Zig (upstream: github.com/Vexu/arocc, MIT). `kova` links it to read a package's
-`c.h` (design/build.md, Implementation, row `c.h`).
+Aro is a C front end written in Zig (upstream: github.com/Vexu/arocc, MIT). `kova` links it, prebuilt in the
+[C reader](../cread/VENDOR.md), to read a package's `c.h` (design/build.md, Implementation, row `c.h`).
 
 Source: the copy Zig 0.17.1 ships, `$(zig env).lib_dir/compiler/aro`, taken whole: `aro.zig`, `aro/`,
 `backend.zig`, `backend/`, `include/` (Aro's builtin headers). Left out: `main.zig` (Aro's command line) and
@@ -12,11 +12,11 @@ Upstream Aro tracks Zig's master branch and has no tags, so the copy that matche
 
 ## C header reader
 
-`zig build c-reader` installs `libkova_cread.a` and `kova_cread.h` in the Zig install prefix's library and header directories. The ordinary compiler install links the same reader objects and installs the archive. The reader omits debug sections, and on Linux the installed archive keeps only the basenames of its members, so changing the checkout or cache directory does not change its bytes. Link it with the platform C driver; the archive includes Zig's compiler support.
+[`vendor/cread/source/build.sh`](../cread/source/build.sh) builds `libkova_cread.a` from this copy and the reader's sources beside it, with Zig 0.17.1. The compiler links the resulting [pinned archives](../cread/VENDOR.md), so nothing else needs Zig. The reader omits debug sections, and on Linux the archive keeps only the basenames of its members, so changing the checkout or cache directory does not change its bytes. Link it with the platform C driver; the archive includes Zig's compiler support.
 
 The request supplies the target, header path, optional in-memory source, requested macro names and preprocessing inputs. The caller resolves the system include directories so the cache key and reader see the same search path. The reader owns its temporary storage and gives back one buffer to free with `kova_cread_free`. Header diagnostics are rows in that buffer, not a failure status.
 
-The table starts with `KCR` and a one-byte schema version, then the target, ordered declaration maps, symbol names, source files and diagnostics. The encoding is shared with the cache and installed standard-library tables ([c_header_wire.zig](../cread/source/src/c_header_wire.zig), read by `compiler/src/c_table/wire.kova`): integers are little endian, slices have a `u32` count, and boolean, optional and union tags are one byte. Locations under the header directory are relative to it. The schema follows the serialized types in `src/c_header_table.zig`; change the version when changing their wire layout. A trace request appends a receipt at `table_len`, starting with `KCP` and its own one-byte schema version. It records the triple, native CPU inputs and system directory availability, plus any usable portability and ordered include observations (`src/c_include_closure.zig`). A profile-only request gathers the cache lookup inputs without preprocessing; the cache only publishes under a matching profile.
+The table starts with `KCR` and a one-byte schema version, then the target, ordered declaration maps, symbol names, source files and diagnostics. The encoding is shared with the cache and installed standard-library tables ([c_header_wire.zig](../cread/source/src/c_header_wire.zig), read by `compiler/src/c_table/wire.kova`): integers are little endian, slices have a `u32` count, and boolean, optional and union tags are one byte. Locations under the header directory are relative to it. The schema follows the serialized types in [c_header_table.zig](../cread/source/src/c_header_table.zig); change the version when changing their wire layout. A trace request appends a receipt at `table_len`, starting with `KCP` and its own one-byte schema version. It records the triple, native CPU inputs and system directory availability, plus any usable portability and ordered include observations. A profile-only request gathers the cache lookup inputs without preprocessing; the cache only publishes under a matching profile.
 
 ## Patches
 

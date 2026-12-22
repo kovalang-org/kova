@@ -1,1 +1,0 @@
-A standalone stream call uses the signature's last capability and can only pass up the caller's own error type. Compare the missing argument's edit and the mismatched error's wrapping advice against the reference diagnostics.

@@ -1,0 +1,394 @@
+import std
+import std::testing
+import kova_selfhost::core
+
+const STORED_SLICE: u64 = 1
+
+struct SliceKey implements SliceLayouts {}
+
+fn (_: SliceKey).slice_layout(slot: core::SlotRow) bool {
+    return slot.stored == STORED_SLICE
+}
+
+struct Promoted {
+    b: PassGraph,
+    changed: bool,
+    counts: PromoteCounts,
+}
+
+fn (b: mut PassGraph)->promoted() Promoted!core::Fault {
+    var ix = Index.new()
+    try b.g.verify_local(b.p, b.sig, [], mut ix)
+    var pass = Promotion.new()
+    var out = Graph.new()
+    var counts = PromoteCounts{ .. }
+    let changed: bool = pass->run(
+        b.g,
+        mut b.p,
+        mut ix,
+        b.sig.inputs,
+        true,
+        SliceKey{},
+        mut out,
+        mut counts,
+    )
+    var after: PassGraph = b.clone()
+    if changed {
+        after.g = own out
+        try after.g.verify_local(after.p, after.sig, [], mut ix)
+    }
+    return Promoted{ b: own after, changed: changed, counts: counts }
+}
+
+// Where the block goes and what it passes, if it ends in a jump.
+struct JumpEdge {
+    to: BlockId,
+    args: List<ValueId>,
+}
+
+fn (b: PassGraph).edge(at: BlockId) JumpEdge {
+    let term: Term = b.g.term_at(at)
+    match term {
+        Term.Jump => return JumpEdge{ to: term.to, args: b.p.values(term.args).clone() }
+        _ => panic("the block does not jump")
+    }
+}
+
+fn (b: PassGraph).arms(at: BlockId) [2]BlockId {
+    let term: Term = b.g.term_at(at)
+    match term {
+        Term.Branch => return [term.yes, term.no]
+        _ => panic("the block does not branch")
+    }
+}
+
+fn (b: PassGraph).bitcasts() u32 {
+    var count: u32 = 0
+    for inst in b.g.inst_rows() {
+        match inst.op {
+            Op.Bitcast => count += 1
+            _ => {}
+        }
+    }
+    return count
+}
+
+test "a branch to a live join is split and supplies the entry's zero" {
+    var b = PassGraph.of([Lane.Bool, core::WORD], core::WORD)
+    let cell: ValueId = memory_slot(mut b.g, 8)
+    let killed: ValueId = memory_slot(mut b.g, 8)
+    let arm: BlockId = b.g->block([])
+    let join: BlockId = b.g->block([])
+    b->branch(FIRST, arm, join)
+    b->begin(arm)
+    b.g->write_at(cell, 0, SECOND)
+    b.g->write_at(killed, 0, SECOND)
+    b->jump(join, [])
+    b->begin(join)
+    b.g->write_at(killed, 0, SECOND)
+    b.g->read_at(core::WORD, killed, 0)
+    b->ret(b.g->read_at(core::WORD, cell, 0))
+    let out: Promoted = try b->promoted()
+    testing::expect(out.counts.cells == 2 && out.counts.params == 1)
+    testing::expect(out.b.g.slot_rows().len() == 0)
+    let edge: JumpEdge = out.b.edge(out.b.arms(core::ENTRY)[1])
+    testing::expect(out.b.constant(edge.args[0]) == 0)
+    testing::expect(out.b.returned(edge.to) == out.b.param(edge.to, 0))
+}
+
+test "a checked slice uses the reaching stores only while its descriptor is private" {
+    for aliased in [false, true] {
+        let inputs: [_]Lane = [
+            Lane.Bool,
+            Lane.Ptr,
+            core::WORD,
+            Lane.Ptr,
+            core::WORD,
+            core::WORD,
+            Lane.Ptr,
+        ]
+        var b = PassGraph.of(inputs, core::WORD)
+        let new_items = ValueId{ index: 3 }
+        let new_count = ValueId{ index: 4 }
+        let index = ValueId{ index: 5 }
+        let sink = ValueId{ index: 6 }
+        let slot: core::SlotId = b.g->add_slot(
+            core::SlotRow{ size: 16, alignment: 8, stored: STORED_SLICE, .. },
+        )
+        let home: ValueId = b.g->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
+        b.g->write_at(home, 0, SECOND)
+        b.g->write_at(home, 8, THIRD)
+        let update: BlockId = b.g->block([])
+        let checked: BlockId = b.g->block([])
+        b->branch(FIRST, update, checked)
+        b->begin(update)
+        let dest: ValueId
+        if aliased {
+            b.g->write_at(sink, 0, home)
+            dest = b.g->read_at(Lane.Ptr, sink, 0)
+        } else {
+            dest = home
+        }
+        b.g->write_at(dest, 0, new_items)
+        b.g->write_at(dest, 8, new_count)
+        b->jump(checked, [])
+        b->begin(checked)
+        let count: ValueId = b.g->read_at(core::WORD, home, 8)
+        let guard: BlockId = b->guard(Predicate.Index{ pair: [index, count] })
+        let items: ValueId = b.g->read_at(Lane.Ptr, home, 0)
+        let offset: ValueId = b->math(Arithmetic.Mul, index, b->word(8))
+        let pointer: ValueId = b->address(items, offset)
+        b->ret(b.g->read_at(core::WORD, pointer, 0))
+        b.g->add_item(
+            core::ItemBounds{
+                pointer: pointer,
+                guard: guard,
+                stride: 8,
+                backing: core::Backing.Descriptor{ base: home, count: 8, items: 0 },
+            },
+        )
+        let out: Promoted = try b->promoted()
+        testing::expect(out.changed != aliased)
+        if aliased {
+            continue
+        }
+        testing::expect(out.b.g.slot_rows().len() == 0)
+        let receipt: core::ItemBounds = out.b.g.item_rows()[0]
+        let backing: core::Backing = receipt.backing
+        match backing {
+            core::Backing.Lanes => {
+                testing::expect(backing.items == out.b.param(receipt.guard, 0))
+                testing::expect(backing.count == out.b.param(receipt.guard, 1))
+            }
+            _ => testing::expect(false)
+        }
+        let arms: [2]BlockId = out.b.arms(core::ENTRY)
+        let updated: JumpEdge = out.b.edge(arms[0])
+        let entered: JumpEdge = out.b.edge(arms[1])
+        testing::expect(updated.args == [new_items, new_count])
+        testing::expect(entered.args == [SECOND, THIRD])
+    }
+}
+
+test "a loop header keeps the lightest of nine live cells in memory" {
+    var b = PassGraph.of([Lane.Bool], core::WORD)
+    let one: ValueId = b->word(1)
+    var cells = List<ValueId>.new()
+    for _ in 0..=core::MAX_PARAMS {
+        let cell: ValueId = memory_slot(mut b.g, 8)
+        b.g->write_at(cell, 0, one)
+        cells->push(cell)
+    }
+    let last: usize = cells.len() - 1
+    let head: BlockId = b.g->block([])
+    let body: BlockId = b.g->block([])
+    let exit: BlockId = b.g->block([])
+    b->jump(head, [])
+    b->begin(head)
+    var counters = List<ValueId>.new()
+    for cell in cells {
+        counters->push(b.g->read_at(core::WORD, cell, 0))
+    }
+    b->branch(FIRST, body, exit)
+    b->begin(body)
+    for i, cell in cells {
+        b.g->write_at(cell, 0, b->math(Arithmetic.Add, counters[i], one))
+    }
+    // One more use makes the last cell the hottest. The others tie, and
+    // the tie is stable.
+    b.g->read_at(core::WORD, cells[last], 0)
+    b->jump(head, [])
+    b->begin(exit)
+    b->ret(counters[last])
+    let out: Promoted = try b->promoted()
+    testing::expect(out.counts.params == core::MAX_PARAMS && out.counts.pressure_cells == 1)
+    testing::expect(out.b.g.slot_rows().len() == 1)
+    let header: BlockId = out.b.edge(core::ENTRY).to
+    let done: BlockId = out.b.arms(header)[1]
+    testing::expect(out.b.returned(done) == out.b.param(header, 0))
+}
+
+test "a branch back into a loop header gets a jump block, two edges of one block no parameter" {
+    var b = PassGraph.of([Lane.Bool], core::WORD)
+    let cell: ValueId = memory_slot(mut b.g, 8)
+    b.g->write_at(cell, 0, b->word(0))
+    let head: BlockId = b.g->block([])
+    let exit: BlockId = b.g->block([])
+    let join: BlockId = b.g->block([])
+    b->jump(head, [])
+    b->begin(head)
+    let next: ValueId = b->math(Arithmetic.Add, b.g->read_at(core::WORD, cell, 0), b->word(1))
+    b.g->write_at(cell, 0, next)
+    b->branch(b->compare(Comparison.Lt, next, b->word(10)), head, exit)
+    b->begin(exit)
+    b->branch(FIRST, join, join)
+    b->begin(join)
+    b->ret(b.g->read_at(core::WORD, cell, 0))
+    let out: Promoted = try b->promoted()
+    testing::expect(out.counts.params == 1 && out.b.g.slot_rows().len() == 0)
+    let header: BlockId = out.b.edge(core::ENTRY).to
+    let back: JumpEdge = out.b.edge(out.b.arms(header)[0])
+    testing::expect(back.to == header && back.args.len() == 1)
+}
+
+test "a float copied as its bits joins as the float" {
+    for lane in [Lane.F32, Lane.F64] {
+        var b = PassGraph.of([Lane.Bool, lane, lane], lane)
+        let source: ValueId = memory_slot(mut b.g, lane.bytes())
+        let snapshot: ValueId = memory_slot(mut b.g, lane.bytes())
+        b.g->write_at(source, 0, SECOND)
+        let bits: Lane = sized(false, u8(lane.bytes() * 8))
+        b.g->write_at(snapshot, 0, b.g->read_at(bits, source, 0))
+        let arm: BlockId = b.g->block([])
+        let join: BlockId = b.g->block([])
+        b->branch(FIRST, arm, join)
+        b->begin(arm)
+        b.g->write_at(snapshot, 0, THIRD)
+        b->jump(join, [])
+        b->begin(join)
+        b->ret(b.g->read_at(lane, snapshot, 0))
+        var out: Promoted = try b->promoted()
+        testing::expect(out.counts.cells == 2 && out.counts.params == 1)
+        testing::expect(out.b.g.slot_rows().len() == 0)
+        let edge: JumpEdge = out.b.edge(out.b.arms(core::ENTRY)[1])
+        testing::expect(out.b.g.lane(out.b.param(edge.to, 0)) == lane)
+        let folded: Simplified = try out.b->simplified()
+        testing::expect(folded.b.bitcasts() == 0)
+    }
+}
+
+test "a pointer stored as a pointer and copied as a word joins as a pointer" {
+    var b = PassGraph.of([Lane.Bool, Lane.Ptr, Lane.Ptr], Lane.Ptr)
+    let source: ValueId = memory_slot(mut b.g, 8)
+    let snapshot: ValueId = memory_slot(mut b.g, 8)
+    b.g->write_at(source, 0, SECOND)
+    b.g->write_at(snapshot, 0, b.g->read_at(core::WORD, source, 0))
+    let arm: BlockId = b.g->block([])
+    let join: BlockId = b.g->block([])
+    b->branch(FIRST, arm, join)
+    b->begin(arm)
+    b.g->write_at(snapshot, 0, THIRD)
+    b->jump(join, [])
+    b->begin(join)
+    b->ret(b.g->read_at(Lane.Ptr, snapshot, 0))
+    var out: Promoted = try b->promoted()
+    testing::expect(out.b.g.slot_rows().len() == 0)
+    let edge: JumpEdge = out.b.edge(out.b.arms(core::ENTRY)[1])
+    testing::expect(out.b.g.lane(out.b.param(edge.to, 0)) == Lane.Ptr)
+    let folded: Simplified = try out.b->simplified()
+    testing::expect(folded.b.bitcasts() == 0)
+}
+
+enum FloatWrite implements std::Equality {
+    Shifted,
+    Wider,
+    Bulk,
+}
+
+test "float lanes join a word they lie in, but not a shifted lane or a copy out" {
+    for case in [FloatWrite.Shifted, FloatWrite.Wider, FloatWrite.Bulk] {
+        let bits: Lane
+        if case == FloatWrite.Shifted {
+            bits = sized(false, 32)
+        } else {
+            bits = core::WORD
+        }
+        var b = PassGraph.of([Lane.F32, Lane.F64, bits, Lane.Ptr], bits)
+        let slot: ValueId = memory_slot(mut b.g, 16)
+        match case {
+            FloatWrite.Shifted => {
+                b.g->write_at(slot, 0, FIRST)
+                b.g->write_at(slot, 2, THIRD)
+            }
+            // The word spans two f32 fields.
+            FloatWrite.Wider => {
+                b.g->write_at(slot, 0, FIRST)
+                b.g->write_at(slot, 4, FIRST)
+            }
+            FloatWrite.Bulk => {
+                b.g->write_at(slot, 0, SECOND)
+                b.g->write_at(slot, 8, SECOND)
+                b.g->copy_at(ValueId{ index: 3 }, 0, slot, 0, 16)
+            }
+        }
+        b->ret(b.g->read_at(bits, slot, 0))
+        let out: Promoted = try b->promoted()
+        if case == FloatWrite.Wider {
+            // One word cell, its halves written as parts.
+            testing::expect(out.counts.cells == 1 && out.b.g.slot_rows().len() == 0)
+        } else {
+            testing::expect(!out.changed)
+            testing::expect((out.counts.mixed_slots == 1) == (case == FloatWrite.Shifted))
+        }
+    }
+}
+
+test "a wide store supplies the narrower reads of its bytes" {
+    for literal in [false, true] {
+        let small: Lane = sized(true, 8)
+        var b = PassGraph.of([core::WORD], small)
+        let cell: ValueId = memory_slot(mut b.g, 8)
+        if literal {
+            b.g->write_at(cell, 0, b->word(0xfe01))
+        } else {
+            b.g->write_at(cell, 0, FIRST)
+        }
+        b.g->read_at(Lane.Bool, cell, 0)
+        b->ret(b.g->read_at(small, cell, 1))
+        let out: Promoted = try b->promoted()
+        if literal {
+            testing::expect(out.counts.cells == 2)
+            let minus_two: u64 = u64.wrap(i64(-2))
+            testing::expect(out.b.constant(out.b.returned(core::ENTRY)) == minus_two)
+        } else {
+            // One word cell; the reads are its parts.
+            testing::expect(out.counts.cells == 1 && out.b.g.slot_rows().len() == 0)
+        }
+    }
+}
+
+test "a store through a long offset chain keeps the whole slot in memory" {
+    var b = PassGraph.of([core::WORD], core::WORD)
+    let cell: ValueId = memory_slot(mut b.g, 8)
+    b.g->write_at(cell, 0, FIRST)
+    b.g->write_at(b->far_address(cell), 0, b->word(0))
+    b->ret(b.g->read_at(core::WORD, cell, 0))
+    let out: Promoted = try b->promoted()
+    testing::expect(!out.changed)
+}
+
+test "promotion folds a cleanup flag at a join that simplify alone cannot" {
+    var b = PassGraph.of([Lane.Bool, Lane.Ptr], null)
+    let flag: ValueId = memory_slot(mut b.g, 1)
+    let set: ValueId = b->literal(Lane.Bool, 1)
+    b.g->write_at(flag, 0, set)
+    let arm: BlockId = b.g->block([])
+    let dispatch: BlockId = b.g->block([])
+    let drop: BlockId = b.g->block([])
+    let done: BlockId = b.g->block([])
+    b->branch(FIRST, arm, dispatch)
+    b->begin(arm)
+    b.g->write_at(SECOND, 0, set)
+    b->jump(dispatch, [])
+    b->begin(dispatch)
+    b->branch(b.g->read_at(Lane.Bool, flag, 0), drop, done)
+    b->begin(drop)
+    b->call(0, [SECOND], 1)
+    b->jump(done, [])
+    b->begin(done)
+    b->ret(null)
+    var before: Simplified = try b->simplified()
+    testing::expect(before.counts.resolved == 0)
+    var out: Promoted = try before.b->promoted()
+    testing::expect(out.changed)
+    let folded: Simplified = try out.b->simplified()
+    testing::expect(folded.counts.resolved == 1 && folded.b.branches() == 1)
+    var calls: u32 = 0
+    for inst in folded.b.g.inst_rows() {
+        match inst.op {
+            Op.Call => calls += 1
+            _ => {}
+        }
+    }
+    testing::expect(calls == 1)
+}

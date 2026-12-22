@@ -15,7 +15,6 @@ import baseline
 import cases_runner as runner
 from compare import difference, first_difference
 import oracle
-import reference_cache
 
 sys.path.append(str(oracle.ROOT / 'tools/gate'))
 import case_files
@@ -82,9 +81,23 @@ class Expectation:
     changes: dict = field(default_factory=dict)
 
 
+def tree_inputs(root):
+    for path in sorted(root.rglob('*')):
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            value = os.readlink(path)
+        elif stat.S_ISREG(mode):
+            value = baseline.file_digest(path)
+        elif stat.S_ISDIR(mode):
+            value = None
+        else:
+            raise ValueError(f'unsupported fixture input: {path}')
+        yield path.relative_to(root).as_posix(), mode, value
+
+
 def fixture(case):
     """Digest of what a check reads: every file but expected.txt, which says what the case should print."""
-    files = [entry for entry in reference_cache.tree_inputs(case) if entry[0] != 'expected.txt']
+    files = [entry for entry in tree_inputs(case) if entry[0] != 'expected.txt']
     return baseline.digest([case.parent.name, case.name, files])
 
 
@@ -196,10 +209,10 @@ def check_rows(step, expected, trace, reference, errors=None):
 
 
 def validate(case, required, trace, bindings, expectations, *, setup, sidecars, reference=False,
-             lane_root=None, windows=None, inventory_reader=None):
+             lane_root=None, inventory_reader=None):
     """Check a completed trace. Reference vectors include prerequisite results;
     candidates owe only the resulting state at those steps, not stream parity.
-    Health-only cases need no result vectors. windows are reference, observed.
+    Health-only cases need no result vectors.
     """
     if sidecars:
         raise ValueError('check contract requires absent sidecars')
@@ -214,11 +227,8 @@ def validate(case, required, trace, bindings, expectations, *, setup, sidecars, 
     expected_keys = [step.key[3:] for step in steps if step.obligation != 'health']
     if [(e.label, e.occurrence) for e in expectations] != expected_keys:
         raise ValueError(f'expected ordered vectors for {expected_keys}')
-    metadata = {'complete', 'run-eligible'}
-    if trace.is_symlink():  # A cached reference links to the published trace.
-        metadata.add('cache.json')
-    check_entries(trace, metadata, str.isdecimal)
-    actions = runner.actions(trace, lane_root, checks_only=True)
+    check_entries(trace, {'complete', 'run-eligible'}, str.isdecimal)
+    actions = runner.actions(trace, lane_root)
     keys = [step.key[2:] for step in steps]
     if list(actions) != keys:
         raise ValueError(f'{case}: ordered checks: expected {keys}, got {list(actions)}')
@@ -247,7 +257,7 @@ def validate(case, required, trace, bindings, expectations, *, setup, sidecars, 
             if reference or step.obligation == 'equal':
                 files.update(exit=expected.exit, stdout=expected.stdout, stderr=expected.stderr)
                 observed.update(action.fields)
-            key, delta = first_difference(files, observed, windows)
+            key, delta = first_difference(files, observed)
             if key:
                 raise ValueError(f'{key}: {delta}')
             if reference or step.obligation == 'equal':

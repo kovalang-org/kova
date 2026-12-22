@@ -5,7 +5,7 @@ Part of the [design brief](README.md). Related: [Tooling and tests](tooling.md#t
 ## Compilation
 
 - **Kova makes code for x86-64 and arm64 Linux and for macOS on Apple silicon with its own native backend, in two tiers: fast for development, optimising for release.** Both generate machine code from the same [core form](compiler/core.md), so they share evaluation order, drops and checks. Kova is never translated to C and there is no fallback backend.
-- **The compiler is written in Zig.** No garbage collector, so a compile job's memory is an arena freed in one step; tagged unions, so a new syntax-tree node lists every `match` that must change.
+- **The compiler is written in Kova.** A pinned earlier build compiles it, and the result compiles itself to a byte-identical fixpoint. Its C header reader alone is a prebuilt archive, written in Zig on Aro.
 - **Types are inferred inside function bodies, never across them.** Each body type-checks on its own from the signatures, so checking is parallel and cacheable.
 - **The fast tier generates machine code one function at a time, keeps values in registers and lowers checks inline.** Edit-test cycles stay short, with no external compiler and no call on a check's passing path. It can also inline small, call-free declared operators without losing their panic frames.
 - **No macros and no unrestricted compile-time execution.** Both defeat local reasoning and fast builds.

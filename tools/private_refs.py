@@ -33,7 +33,6 @@ VENDOR_NOTES = re.compile(r'vendor/[^/]+/(?:README[^/]*\.md|patches/.*)')
 VENDOR_EDIT = re.compile(r'(?i:kova)')
 # Only the first complete, non-nested pointer block in the root instructions.
 LOCAL_POINTER = re.compile(r'^<!-- ap[e] -->\n(?:(?!<!-- /?ap[e] -->$)[^\n]*\n)*<!-- /ap[e] -->$', re.M)
-MACRO_NAME = re.compile(r'[A-Z][A-Z0-9_]*')
 
 # A directory reference starts at a path component, not inside an identifier.
 COMPONENT = r'(?<![\w-])'
@@ -64,9 +63,9 @@ STD = {
     'cases path': COMPONENT + r'tests/case[s]/',
     'numbered question': r'(?i:\bquestions?\s+[0-9]+[a-z]?\b)',
     # A package can use its own vendor directory for C sources.
-    'repository path': (COMPONENT + r'(?:compiler/(?:src|cmd|tests|pilots)/|src/(?:[\w.-]+/)*[\w.-]+\.(?:zig|md)|'
+    'repository path': (COMPONENT + r'(?:compiler/(?:src|cmd)/|src/(?:[\w.-]+/)*[\w.-]+\.md|'
                         r'lib/(?:std|runtime)(?:/|\b)|tests/probes/|tools/|bench/|vendor/(?:aro|mimalloc)(?:/|\b)|'
-                        r'docs/[\w.-]+\.md|(?:\.\./)+[\w.-]+\.kova)|\bbuild(?:_runtime)?\.zig\b'),
+                        r'docs/[\w.-]+\.md|(?:\.\./)+[\w.-]+\.kova)'),
 }
 
 
@@ -77,13 +76,12 @@ def patterns(rules):
 PRIVATE_SCAN = patterns(PRIVATE)
 STD_SCAN = patterns(STD)
 STD_TREES = ('lib/std/', 'docs/', 'lib/runtime/')
-# The compiler's sources, in Kova and, while it is kept, in Zig: the text in their literals reaches users.
-COMPILER = re.compile(r'compiler/(?:src|cmd)/.*(?<!\.test)\.kova|src/.*\.zig')
-# How a Kova compiler message names the Zig function a refusal stands for, as `zig:core/build.zig:fragments`.
+# The compiler's sources: the text in their literals reaches users.
+COMPILER = re.compile(r'compiler/(?:src|cmd)/.*(?<!\.test)\.kova')
+# How a refusal names the function it stands for in the Zig compiler this one was ported from, as `zig:FILE:NAME`.
 PORTED_FROM = re.compile(r'\bzig:[\w./-]+')
-# Match Zig and Kova literals (including multiline literal lines) but not comments.
-ZIG_TEXT = re.compile(r'//[^\n]*|"(?:\\.|[^"\\\n])*"|\\\\[^\n]*')
-EMBED = re.compile(r'@embedFile\s*\(\s*"([^"\n]+)"\s*\)')
+# A comment, to skip, or a string literal.
+TEXT = re.compile(r'//[^\n]*|"(?:\\.|[^"\\\n])*"')
 # Long encoded tokens are data, not prose references even when punctuation
 # separates out a short token that looks like an ID.
 ENCODED = re.compile(r'[A-Za-z0-9+/=]{32,}')
@@ -126,62 +124,39 @@ def matches(text, scanner, *, code=False):
                 continue
             if code and name == 'batch ID' and (TYPE_USE.search(text[:m.start()]) or text[m.end():].startswith('{')):
                 if literals is None:
-                    literals = list(ZIG_TEXT.finditer(text))
+                    literals = list(TEXT.finditer(text))
                 if not any(part.start() <= m.start() < part.end() for part in literals):
                     continue
         seen.add(name)
         yield name, m[0]
 
 
-def embed_targets(text):
-    """Ignore calls quoted in a literal or mentioned in a comment."""
-    tokens = iter(ZIG_TEXT.finditer(text))
-    token = next(tokens, None)
-    for embed in EMBED.finditer(text):
-        while token and token.end() <= embed.start():
-            token = next(tokens, None)
-        if not token or embed.start() < token.start():
-            yield embed[1]
-
-
 def scan(root, paths=None):
-    """Every tracked file's findings; with `paths`, only those files' and what a Zig file among them embeds
-    (a new embed makes its target public whole)."""
+    """Every tracked file's findings; with `paths`, only those files'."""
     names = [name for name in tracked(root)
              if name not in EXEMPT_FILES and (not name.startswith(VENDORED_TREES) or name.startswith('vendor/'))
              and not PORTED_TEXT.match(name)]
-    # Literal embeds outside the standard library, runtime and guides are relative
-    # to their Zig source file. Generated modules and third-party inputs are not tracked here.
-    zig = {name: contents(root, name) for name in names
-           if name.startswith('src/') and name.endswith('.zig')}
-    embeds = {name: {posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
-                     for target in embed_targets(text)} for name, text in zig.items()}
-    embedded = set().union(*embeds.values())
     if paths is not None:
-        wanted = set(paths).union(*(embeds.get(path, ()) for path in paths))
-        names = [name for name in names if name in wanted]
+        names = [name for name in names if name in set(paths)]
     for name in names:
-        text = zig[name] if name in zig else contents(root, name)
+        text = contents(root, name)
         if name == 'AGENTS.md':
             text = LOCAL_POINTER.sub(lambda block: '\n' * block[0].count('\n'), text, count=1)
         elif RECEIPT.fullmatch(name):
             text = PORTED_NAME.sub('""', text)
-        whole = name.startswith(STD_TREES) or name in embedded
+        whole = name.startswith(STD_TREES)
         edits_only = name.startswith('vendor/') and not VENDOR_NOTES.fullmatch(name)
         ported = PORTED_TREE.match(name) and not posixpath.basename(name).startswith('README')
         for number, line in enumerate(text.split('\n'), 1):
             if edits_only and not VENDOR_EDIT.search(line):
                 continue
-            # The generated C macro inventory is one identifier per row. Its header is prose.
-            if name == 'src/checker/c_macros.txt' and MACRO_NAME.fullmatch(line):
-                continue
-            for rule, token in matches(line, PRIVATE_SCAN, code=name.endswith(('.zig', '.kova'))):
+            for rule, token in matches(line, PRIVATE_SCAN, code=name.endswith('.kova')):
                 if not (ported and rule in PORTED_VOCABULARY):
                     yield name, number, rule, token
             if whole:
                 literals = (line,)
             elif COMPILER.fullmatch(name):
-                literals = (PORTED_FROM.sub('', m[0]) for m in ZIG_TEXT.finditer(line) if not m[0].startswith('//'))
+                literals = (PORTED_FROM.sub('', m[0]) for m in TEXT.finditer(line) if not m[0].startswith('//'))
             else:
                 continue
             findings = set()
@@ -231,7 +206,7 @@ def main(argv=None):
     parser.add_argument('--strict', action='store_true', help='exit 1 on findings')
     parser.add_argument('--messages', action='store_true',
                         help='check the messages of the commits `git log ARGS` lists instead of files; always strict')
-    parser.add_argument('paths', nargs='*', help='check only these files (and what a Zig file among them embeds)')
+    parser.add_argument('paths', nargs='*', help='check only these files')
     args = parser.parse_args(argv)
     if args.messages:
         ok, summary = check_messages(ROOT, args.paths or ['HEAD'])

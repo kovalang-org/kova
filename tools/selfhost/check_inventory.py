@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inventory thin self-host check refusals using the case runner (no installed std sidecars).
+"""Inventory thin self-host check refusals over the cases (no installed std image or packs).
 
 Supply the candidate's bootstrap std source and prefix via KOVA_SELFHOST_STD_SOURCE
 and KOVA_SELFHOST_STD_PREFIX. Run through tools/heavy.sh cases on a shared host.
@@ -14,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -110,20 +109,15 @@ def suggested_lane(reason):
 
 
 def sweep(args, paths, base):
-    runner = base / 'cases'
-    shutil.copy2(args.runner, runner)
     std = {name: str(Path(os.environ[name]).resolve(strict=True)) for name in BOOTSTRAP_STD}
     for path in paths:
         oracle.require_local_links(path)
-    exe = oracle.install(args.candidate, base / 'compiler', sidecars=False)
-    # The runner already captures stderr separately for each invocation. The
-    # append destination is that stream, not a shared file across case workers.
-    extra = {**std, 'KOVA_CASE_TRACE_COMMANDS': 'check', 'KOVA_SELFHOST_INVENTORY': '/dev/stderr'}
+    exe = oracle.install(args.candidate, base / 'compiler')
     receipt = base / 'receipt'
-    oracle.collect(exe, base, oracle.case_observer(runner, paths, args.jobs, 'command', extra), receipt)
+    oracle.collect(exe, base, oracle.check_observer(paths, args.jobs, inventory=True, candidate_inputs=std), receipt)
     statuses, skips, _ = json.loads((receipt / 'summary.json').read_text())
     if statuses.keys() != {p.name for p in paths}:
-        raise ValueError('case runner did not cover the selected cases')
+        raise ValueError('the capture did not cover the selected cases')
     cases = {}
     unreached = Counter()
     with_unreached = set()
@@ -137,9 +131,7 @@ def sweep(args, paths, base):
             continue
         if statuses[name] != 'pass':
             raise ValueError(f'{label}: case worker did not finish: {statuses[name]}')
-        for (command, fixture, occurrence), action in actions(receipt / name).items():
-            if command != 'check':
-                continue
+        for (_, fixture, occurrence), action in actions(receipt / name).items():
             if action.skip:
                 raise ValueError(f'{label} {fixture}: skipped check: {action.skip}')
             reasons = cases.setdefault(label, set())
@@ -271,7 +263,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('candidate', type=Path)
     parser.add_argument('--target', help='inventory one source target in place instead of cases')
-    parser.add_argument('--runner', type=Path, default=oracle.ROOT / 'zig-out/bin/cases')
     parser.add_argument('--output', type=Path, required=True, help='Markdown path (TSV next to it)')
     parser.add_argument('--cases-dir', type=Path, help='new or empty directory for per-reason case lists')
     parser.add_argument('--filter', default='', help='substring of a case path')

@@ -1,3 +1,0 @@
-# loops-reject
-
-A move a later pass would repeat, reported at the move and at an earlier use, through a `continue`, out of an inner loop and in a `for cond`; a use after the loop of a value moved before a `break` on this pass and, after a new value, on an earlier one; an assignment to a counter and its use after the loop; `break` and `continue` outside a loop; empty ranges and a range of literals below zero; bounds of two types and a `bool` bound; `for true`; and bodies that end after a loop that ends or that a `break` leaves. Its first body leaves the slice inside a loop; the next body's loops and moves must start from nothing.

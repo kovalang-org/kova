@@ -1,1 +1,0 @@
-The second check compares the order and edits of a missing null arm, the two-arm null-test habit, and a `null` pattern on a value whose optional tag is already proved inside an arm or after a null arm exits.

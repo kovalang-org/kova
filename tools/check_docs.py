@@ -27,7 +27,7 @@ FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 ERROR_ANNOTATION = re.compile(r"^kova\s+error\[([a-z0-9-]+)\]$")
 TEST_DECL = re.compile(r'^[ \t]*test\s+"', re.M)
 MAIN_DECL = re.compile(r'^[ \t]*(?:pub\s+)?fn\s+main\s*\(', re.M)
-HEADING = re.compile(r"^ {0,3}##[ \t](.*)$")  # a `kova doc <topic>#<section>` section; mirrors doc_topics.zig
+HEADING = re.compile(r"^ {0,3}##[ \t](.*)$")  # a `kova doc <topic>#<section>` section
 MAX_SLUG_LEN = 24
 TOPIC_ID = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 KEBAB = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)+")
@@ -88,7 +88,7 @@ class DocIndex:
 
 
 def slugify(heading: str) -> str:
-    """Section slug exactly as `kova doc` computes it (doc_topics.zig `slugify`)."""
+    """Section slug exactly as `kova doc` computes it."""
     out: list[str] = []
     need_dash = False
     for ch in heading:
@@ -103,7 +103,7 @@ def slugify(heading: str) -> str:
 
 
 def heading_text(line: str) -> str | None:
-    """The text of a `## ` heading line, without closing hashes (doc_topics.zig `headingText`)."""
+    """The text of a `## ` heading line, without closing hashes."""
     m = HEADING.match(line)
     if not m:
         return None

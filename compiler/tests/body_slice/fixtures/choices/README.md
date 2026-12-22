@@ -1,5 +1,0 @@
-# choices
-
-`match` statements on integers of several widths: arms of single values, alternatives, inclusive and exclusive ranges, constants and characters as patterns and bounds, negative ranges, a `match` nested in an arm and an `if` in one, arms with and without braces, and one that covers every value without `_`. Their checked rows and sealed facts are compared, and each body with sealed facts lowered and its graph compared. The warnings: a `_` after arms that cover every value, an alternative after `_` in its arm, and code after a `match` whose every arm returns. A body keeps `var`s whose starting value is read (in a condition, by a later read, through a compound update or a second assignment) or whose value runs a call, none of which is chosen once.
-
-Other fixtures cover enum, String and optional subjects, guards, integer limit fields, and recovery for removed and Go forms. Still outside the slice: matching a result's error, rereading a subject that may have been narrowed, and edits that need to introduce a typed name for an unnamed value.

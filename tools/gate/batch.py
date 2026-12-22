@@ -26,7 +26,6 @@ import sys
 import tempfile
 import threading
 import time
-import tomllib
 
 sys.dont_write_bytecode = True
 from chunks import (CASE_JOBS, CASE_RUNNER, CASE_SHARDS, CLASSES, PYTHON_RUNNER, CaseLanes, Lane, case_paths, case_rows,
@@ -703,7 +702,6 @@ STD_CASES = ('std-pack', 'std-pack-diff')
 STAGES = (
     ('Stage 0 (a red stops the run)', ('python-tests', 'kova-check', 'compiler-package')),
     ('Before the case lanes', ('case-containment', 'case-classes')),
-    ('By name alone: needs Zig', ('compiler-receipts',)),
     ('Lanes, longest first', ('matrix', 'ownership-fuzz', 'value-fuzz', 'facts-matrix', 'release-compile',
                               'core', 'native-probes', 'facts-probes', 'facts', 'cases',
                               'cases-diagnostics', 'sanitized-runtime', 'written-static', 'checking-heap',
@@ -920,10 +918,8 @@ def plan(cfg):
             ('facts-value', 'fixed value generator seeds')):
         rows[lane] = triggered(lane, why)
     if cfg.get('compiler') == 'development':
-        rows['compiler-package'] = (True, 'development bootstrap: build and test compiler/, build every receipt driver, '
-                                    'verify candidate facts census, formatter, command ratchet and check inventories')
-        if cfg.get('only') == 'compiler-receipts':
-            rows['compiler-receipts'] = (True, 'every receipt driver against recordings of the frozen Zig compiler')
+        rows['compiler-package'] = (True, 'development bootstrap: build and test compiler/, verify'
+                                    ' candidate facts census, formatter, command ratchet and check inventories')
     required = partial(prerequisites, cfg=cfg)
     if only := cfg.get('only'):
         needed = required(only)
@@ -976,7 +972,7 @@ CANDIDATE_LANES = {
     'value-fuzz', 'matrix', 'facts', 'facts-matrix', 'facts-value', *CASE_LANES, *STD_CASES,
 }
 
-COMPILER_LANES = CANDIDATE_LANES | {'compiler-package', 'compiler-receipts'}
+COMPILER_LANES = CANDIDATE_LANES | {'compiler-package'}
 
 
 ORDINARY = ('cases', 'cases-diagnostics')
@@ -1104,7 +1100,7 @@ def needs(lane, *, cfg):
 
 
 def available_lanes(tier):
-    excluded = {'compiler-receipts'} if tier == 'full' else routing().FULL_ONLY
+    excluded = () if tier == 'full' else routing().FULL_ONLY
     return tuple(lane for lane in ORDER if lane not in excluded)
 
 
@@ -1424,8 +1420,6 @@ def batch(g):
             validate=partial(verdicts.c_table, target_cases().host_target()))
     if 'build-pairs' in runs:
         checks['build-pairs'] = partial(build_pairs, g, kova)
-    if 'compiler-receipts' in runs:
-        checks['compiler-receipts'] = partial(compiler_receipts, g, kova)
     soundness_checks(g, kova, checks, runs)
     route_checks(g, kova, checks, runs, check_paths)
     for lane in (*REMOTE_TARGET_LANES, 'macos-arm64'):
@@ -1619,12 +1613,6 @@ def package_facts(g, lane, candidate):
     return []
 
 
-def receipt_inventory(source):
-    host = target_cases().host_target()
-    return [p.parent.name for p in source.glob('tests/*/receipt.toml')
-            if tomllib.loads(p.read_text()).get('host', host) == host]
-
-
 # Files whose declarations must be covered by both package and release tests.
 UNIT_TEST_FILES = (
     'src/abi/arm_encode.test.kova',
@@ -1713,7 +1701,7 @@ def compiler_package(g, candidate):
     g.start(lane)
     out = g.artifacts / lane
     source, package = g.root / 'compiler', g.tmp / 'compiler'
-    _, env = routing().package_environment(g.root)
+    env = routing().package_environment(g.root)
     routing().mirror(source, package)
     products = {}
 
@@ -1795,56 +1783,17 @@ def compiler_package(g, candidate):
             g.alarm(lane, label, errors)
             failures += errors
 
-    errors = receipt_drivers(g, lane, candidate, package, candidate, '--build-only')
-    g.finish(lane, failures + errors)
-    return not (failures or errors)
-
-
-def receipt_drivers(g, lane, recorder, package, builder, *flags):
-    """compiler/tests' receipt drivers built by `builder`, and unless `--build-only`, run on `recorder`'s recordings."""
-    source = g.root / 'compiler'
-    compiler_env, _ = routing().package_environment(g.root)
-    completed = g.artifacts / lane / 'completed.txt'
-    step = g.run(lane, 'receipts', [sys.executable, '-B', g.root / 'tools/selfhost/receipts.py', recorder, package,
-                                    g.tmp / 'drivers', g.tmp / 'fixtures', '--builder', builder,
-                                    '--completed', completed, '--fit-memory', *flags],
-                 env=dict(compiler_env, KOVA_SLICE_TRACE_LINES='0'), suite_cap=True, evidence=(completed,), cpus=4)
-    errors = step.errors() or verdicts.completed('receipt drivers', receipt_inventory(source),
-                                                completed.read_text().splitlines() if completed.is_file() else [])
-    errors += routing().rewritten(source, package)
-    if errors:
-        g.alarm(lane, 'receipts', errors)
-    return errors
-
-
-def compiler_receipts(g, candidate):
-    """The one lane that needs Zig, run by name alone: the receipt drivers, built by the candidate, against what the
-    frozen Zig compiler of this checkout records of the same programs."""
-    lane = 'compiler-receipts'
-    g.start(lane)
-    if missing := [name for name in ('build.zig', 'src/main.zig') if not (g.root / name).is_file()]:
-        errors = [f'needs the frozen compiler, which records what the drivers compare with; no {", ".join(missing)} here']
-        g.alarm(lane, 'reference', errors)
-        g.finish(lane, errors)
-        return False
-    reference = g.tmp / 'zig-reference'
-    verify_switch.install_reference(g.root, reference)
-    recorder = reference / 'bin/kova'
-    g.compiler_roles[recorder] = 'zig-reference'
-    package = g.tmp / 'compiler'
-    routing().mirror(g.root / 'compiler', package)
-    errors = receipt_drivers(g, lane, recorder, package, candidate)
-    g.finish(lane, errors)
-    return not errors
+    g.finish(lane, failures)
+    return not failures
 
 
 def package_commands(g, lane, rebuilt):
-    argv = routing().check_arguments(rebuilt, g.tmp)
     report = g.artifacts / lane / 'commands.md'
     step = g.run(lane, 'commands', [
         'env', '-u', 'KOVA_SELFHOST_RUNTIME_BIN',
         f'KOVA_SELFHOST_STD_SOURCE={g.env.get("KOVA_SELFHOST_STD_SOURCE", g.root / "lib/std")}',
-        sys.executable, '-B', g.root / 'tools/selfhost/cases_runner.py', *argv, '--output', report,
+        sys.executable, '-B', g.root / 'tools/selfhost/cases_runner.py', rebuilt, '--scratch', g.tmp,
+        '--output', report,
     ], kind='cases', suite_cap=True, cpus=3, evidence=(report, report.with_suffix('.tsv')))
     keys = routing().command_ratchet(g.root)
     cases = case_paths(g.root)

@@ -1,0 +1,966 @@
+import std
+import std::testing
+import kova_selfhost::core
+
+// A small body for one pass. Its input and output are both verified.
+struct PassGraph {
+    g: Graph,
+    p: Payloads,
+    sig: core::Signature,
+    at: BlockId,
+}
+
+const FIRST: ValueId = ValueId{ index: 0 }
+const SECOND: ValueId = ValueId{ index: 1 }
+const THIRD: ValueId = ValueId{ index: 2 }
+
+fn PassGraph.of(inputs: []Lane, result: ?Lane) PassGraph {
+    let sig = core::Signature{ inputs: u32(inputs.len()), result: result }
+    var b = PassGraph{ g: Graph.new(), p: Payloads.new(), sig: sig, at: core::ENTRY }
+    b.g->start(inputs)
+    return b
+}
+
+fn (b: mut PassGraph)->begin(at: BlockId) {
+    b.at = at
+    b.g->begin(at)
+}
+
+fn (b: PassGraph).param(at: BlockId, k: u32) ValueId {
+    return ValueId{ index: b.g.basic(at).params.start + k }
+}
+
+fn (b: mut PassGraph)->literal(ty: Lane, bits: u64) ValueId {
+    return b.g->emit(ty, Op.Iconst{ bits: bits })
+}
+
+fn (b: mut PassGraph)->word(bits: u64) ValueId {
+    return b->literal(core::WORD, bits)
+}
+
+fn (b: mut PassGraph)->math(kind: Arithmetic, x: ValueId, y: ValueId) ValueId {
+    return lane_binary(mut b.g, b.g.lane(x), kind, x, y)
+}
+
+fn (b: mut PassGraph)->compare(kind: Comparison, x: ValueId, y: ValueId) ValueId {
+    return b.g->emit(Lane.Bool, Op.Compare{ kind: kind, pair: [x, y] })
+}
+
+fn (b: mut PassGraph)->address(base: ValueId, offset: ValueId) ValueId {
+    return b.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, offset] })
+}
+
+fn (b: mut PassGraph)->far_address(base: ValueId) ValueId {
+    var at: ValueId = base
+    for _ in 0..<20 {
+        at = b->address(at, b->word(0))
+    }
+    return at
+}
+
+fn (b: mut PassGraph)->site(line: u32, inherited: bool) core::SiteId {
+    let file: core::Run<u8> = b.p->add_data("caller.kova")
+    return b.p->add_site(
+        core::Site{
+            file: file,
+            line: line,
+            col: 3,
+            inherited: inherited,
+            untraced: false,
+            relayed: false,
+        },
+    )
+}
+
+// End the block with a fatal check at `line` and go on where it passes.
+fn (b: mut PassGraph)->guard_at(pred: Predicate, line: u32) BlockId {
+    let reason: core::PanicReason
+    match pred {
+        Predicate.Index => reason = core::PanicReason.Index{ pair: pred.pair }
+        Predicate.Slice => reason = core::PanicReason.Slice{ bounds: pred.bounds }
+        Predicate.Nonzero => {
+            reason = core::PanicReason.Message{ text: b.p->add_data("division by zero") }
+        }
+        _ => reason = core::PanicReason.Message{ text: b.p->add_data("integer overflow") }
+    }
+    let at: BlockId = b.at
+    let success: BlockId = b.g->block([])
+    let failure: BlockId = b.g->block([])
+    let check: core::CheckId = b.p->add_check(pred)
+    b.g->end(Term.Check{ pred: check, success: success, failure: failure, fatal: true })
+    b->begin(failure)
+    let row = core::PanicRow{ site: b->site(line, false), reason: reason }
+    b.g->end(Term.Panic{ payload: b.p->add_panic(row) })
+    b->begin(success)
+    return at
+}
+
+fn (b: mut PassGraph)->guard(pred: Predicate) BlockId {
+    return b->guard_at(pred, 1)
+}
+
+fn (b: mut PassGraph)->checked(kind: Arithmetic, x: ValueId, y: ValueId) ValueId {
+    return b->checked_at(kind, x, y, 1)
+}
+
+fn (b: mut PassGraph)->checked_at(kind: Arithmetic, x: ValueId, y: ValueId, line: u32) ValueId {
+    let pair: [2]ValueId = [x, y]
+    let at: BlockId = b->guard_at(Predicate.Fits{ kind: kind, pair: pair }, line)
+    return b.g->emit(
+        b.g.lane(x),
+        Op.Arithmetic{ kind: kind, pair: pair, checked_at: at, overflow_at: null },
+    )
+}
+
+fn (b: mut PassGraph)->call(callee: u32, args: []ValueId, line: u32) {
+    let row = core::CallRow{
+        callee: callee,
+        args: b.p->add_values(args),
+        site: b->site(line, false),
+        ..
+    }
+    b.g->effect(Op.Call{ call: b.p->add_call(row) })
+}
+
+fn (b: mut PassGraph)->jump(to: BlockId, args: []ValueId) {
+    b.g->end(Term.Jump{ to: to, args: b.p->add_values(args) })
+}
+
+fn (b: mut PassGraph)->branch(cond: ValueId, yes: BlockId, no: BlockId) {
+    b.g->end(Term.Branch{ cond: cond, yes: yes, no: no })
+}
+
+fn (b: mut PassGraph)->ret(value: ?ValueId) {
+    b.g->end(Term.Ret{ value: value })
+}
+
+// The simplified body, or the body itself when no rule applied.
+struct Simplified {
+    b: PassGraph,
+    changed: bool,
+    counts: Counts,
+}
+
+fn (b: mut PassGraph)->simplify(parts: SimplifyParts, cleanup: bool) Simplified!core::Fault {
+    var ix = Index.new()
+    try b.g.verify_local(b.p, b.sig, [], mut ix)
+    var pass = Simplify.new()
+    var out = Graph.new()
+    var counts = Counts{ .. }
+    let changed: bool = pass->run(
+        b.g,
+        mut b.p,
+        mut ix,
+        b.sig.inputs,
+        parts,
+        cleanup,
+        mut out,
+        mut counts,
+    )
+    var after: PassGraph = b.clone()
+    if changed {
+        after.g = own out
+        try after.g.verify_local(after.p, after.sig, [], mut ix)
+    }
+    return Simplified{ b: own after, changed: changed, counts: counts }
+}
+
+fn (b: mut PassGraph)->simplified() Simplified!core::Fault {
+    return try b->simplify(SimplifyParts{ .. }, false)
+}
+
+fn (b: PassGraph).checks() u32 {
+    var count: u32 = 0
+    for block in b.g.block_rows() {
+        match block.term {
+            Term.Check => count += 1
+            null, _ => {}
+        }
+    }
+    return count
+}
+
+fn (b: PassGraph).branches() u32 {
+    var count: u32 = 0
+    for block in b.g.block_rows() {
+        match block.term {
+            Term.Branch => count += 1
+            null, _ => {}
+        }
+    }
+    return count
+}
+
+fn (b: PassGraph).loads() u32 {
+    var count: u32 = 0
+    for inst in b.g.inst_rows() {
+        match inst.op {
+            Op.Load => count += 1
+            _ => {}
+        }
+    }
+    return count
+}
+
+fn (b: PassGraph).maths(kind: Arithmetic) u32 {
+    var count: u32 = 0
+    for inst in b.g.inst_rows() {
+        match inst.op {
+            Op.Arithmetic => {
+                if inst.op.kind == kind {
+                    count += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    return count
+}
+
+// The literal `value` names, if one defines it.
+fn (b: PassGraph).constant(value: ?ValueId) ?u64 {
+    for inst in b.g.inst_rows() {
+        match inst.op {
+            Op.Iconst => {
+                if inst.result == value {
+                    return inst.op.bits
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+fn (b: PassGraph).returned(at: BlockId) ?ValueId {
+    let term: Term = b.g.term_at(at)
+    match term {
+        Term.Ret => return term.value
+        _ => panic("the block does not return")
+    }
+}
+
+fn sized(signed: bool, bits: u8) Lane {
+    return Lane.Int{ bits: bits, signed: signed }
+}
+
+fn literal_bits(fold: ?Fold) ?u64 {
+    match fold {
+        Fold.Rewrite => {
+            match fold.op {
+                Op.Iconst => return fold.op.bits
+                Op.Fconst => return fold.op.bits
+                _ => return null
+            }
+        }
+        null, _ => return null
+    }
+}
+
+test "integer folds wrap at the type's width and leave what a check refuses" {
+    let small: Lane = sized(true, 8)
+    let byte: Lane = sized(false, 8)
+    let low: u64 = u64.wrap(i64(-128))
+    let minus: u64 = u64.wrap(i64(-1))
+    testing::expect(literal_bits(int_arithmetic(small, Arithmetic.Add, 127, 1)) == low)
+    testing::expect(literal_bits(int_arithmetic(byte, Arithmetic.Add, 255, 1)) == 0)
+    testing::expect(literal_bits(int_arithmetic(small, Arithmetic.Div, low, minus)) == null)
+    testing::expect(literal_bits(int_arithmetic(small, Arithmetic.Rem, 5, 0)) == null)
+    testing::expect(literal_bits(int_arithmetic(byte, Arithmetic.Shl, 1, 8)) == null)
+    let minus_three: u64 = u64.wrap(i64(-3))
+    let minus_seven: u64 = u64.wrap(i64(-7))
+    testing::expect(
+        literal_bits(int_arithmetic(small, Arithmetic.Shr, minus_three, 1)) == u64.wrap(i64(-2)),
+    )
+    testing::expect(literal_bits(int_arithmetic(small, Arithmetic.Rem, minus_seven, 3)) == minus)
+    // A rotate's amount is taken modulo the width, so none fails.
+    testing::expect(literal_bits(int_arithmetic(byte, Arithmetic.Rotl, 0x81, 1)) == 3)
+    testing::expect(literal_bits(int_arithmetic(byte, Arithmetic.Rotl, 0x81, 9)) == 3)
+    testing::expect(literal_bits(int_arithmetic(byte, Arithmetic.Rotr, 0x81, 8)) == 0x81)
+    testing::expect(
+        literal_bits(int_arithmetic(core::WORD, Arithmetic.Rotr, 1, 1)) == (u64(1) << 63),
+    )
+    testing::expect(literal_bits(int_arithmetic(small, Arithmetic.Rotl, low, 1)) == 1)
+    testing::expect(literal_bits(int_arithmetic(small, Arithmetic.Rotr, 1, minus_seven)) == low)
+    let one: u64 = f64.to_bits(1.0)
+    testing::expect(literal_bits(float_arithmetic(Lane.F64, Arithmetic.Div, one, 0)) == null)
+    // f32 arithmetic is not done wider: 2^24 + 1 rounds back.
+    let large = u64(f32.to_bits(16777216.0))
+    let unit = u64(f32.to_bits(1.0))
+    testing::expect(literal_bits(float_arithmetic(Lane.F32, Arithmetic.Add, large, unit)) == large)
+}
+
+test "literals and identities fold, and what nothing uses goes" {
+    var b = PassGraph.of([core::WORD], core::WORD)
+    let two: ValueId = b->word(2)
+    let three: ValueId = b->word(3)
+    let five: ValueId = b->math(Arithmetic.Add, two, three)
+    b->math(Arithmetic.Mul, FIRST, three)
+    b->ret(b->math(Arithmetic.BitOr, five, b->word(0)))
+    let out: Simplified = try b->simplified()
+    testing::expect(out.b.constant(out.b.returned(core::ENTRY)) == 5)
+    testing::expect(out.b.g.inst_rows().len() == 1)
+    var lone_return = PassGraph.of([core::WORD], core::WORD)
+    lone_return->ret(FIRST)
+    testing::expect(!(try lone_return->simplified()).changed)
+}
+
+test "two bitcasts cancel only back to the first type" {
+    var b = PassGraph.of([Lane.Ptr], Lane.F64)
+    let bits: ValueId = b.g->emit(core::WORD, Op.Bitcast{ value: FIRST })
+    b->ret(b.g->emit(Lane.F64, Op.Bitcast{ value: bits }))
+    let out: Simplified = try b->simplified()
+    let value: ?ValueId = out.b.returned(core::ENTRY)
+    testing::expect(value != null && out.b.g.lane(value) == Lane.F64)
+}
+
+test "a division by a literal zero stays for its check to panic" {
+    var b = PassGraph.of([], core::WORD)
+    let seven: ValueId = b->word(7)
+    let zero: ValueId = b->word(0)
+    let at: BlockId = b->guard(Predicate.Nonzero{ value: zero })
+    b->ret(
+        b.g->emit(
+            core::WORD,
+            Op.Arithmetic{
+                kind: Arithmetic.Div,
+                pair: [seven, zero],
+                checked_at: at,
+                overflow_at: null,
+            },
+        ),
+    )
+    let out: Simplified = try b->simplified()
+    testing::expect(out.b.maths(Arithmetic.Div) == 1 && out.b.checks() == 1)
+}
+
+test "the hash seed is read once, before a loop that runs" {
+    var b = PassGraph.of([], core::WORD)
+    let limit: ValueId = b->word(10)
+    let zero: ValueId = b->word(0)
+    let head: BlockId = b.g->block([core::WORD, core::WORD])
+    let body: BlockId = b.g->block([])
+    let exit: BlockId = b.g->block([])
+    let row = core::CallRow{ callee: core::RUNTIME_HASH_SEED, .. }
+    let seed = Op.RuntimeCall{ call: b.p->add_call(row) }
+    b->jump(head, [zero, zero])
+    b->begin(head)
+    let i: ValueId = b.param(head, 0)
+    let sum: ValueId = b.param(head, 1)
+    b->branch(b->compare(Comparison.Lt, i, limit), body, exit)
+    b->begin(body)
+    let mixed: ValueId = b->math(Arithmetic.BitXor, sum, b.g->emit(core::WORD, seed))
+    let next: ValueId = b->math(Arithmetic.Add, i, b->word(1))
+    b->jump(head, [next, mixed])
+    b->begin(exit)
+    b->ret(b->math(Arithmetic.Add, sum, b.g->emit(core::WORD, seed)))
+    let out: Simplified = try b->simplified()
+    let entry: Basic = out.b.g.basic(core::ENTRY)
+    var reads: u32 = 0
+    for k, inst in out.b.g.inst_rows() {
+        match inst.op {
+            Op.RuntimeCall => {
+                reads += 1
+                testing::expect(k >= usize(entry.insts.start) && k < entry.insts.end())
+            }
+            _ => {}
+        }
+    }
+    testing::expect(reads == 1)
+}
+
+test "a bool is never threaded into a loop header" {
+    var b = PassGraph.of([core::WORD], null)
+    let head: BlockId = b.g->block([Lane.Bool])
+    let body: BlockId = b.g->block([])
+    let exit: BlockId = b.g->block([])
+    b->jump(head, [b->literal(Lane.Bool, 1)])
+    b->begin(head)
+    b->branch(b.param(head, 0), body, exit)
+    b->begin(body)
+    let more: ValueId = b->compare(Comparison.Lt, FIRST, b->word(9))
+    b->jump(head, [more])
+    b->begin(exit)
+    b->ret(null)
+    let parts = SimplifyParts{ branch_bools: true, known_joins: true, .. }
+    testing::expect(!(try b->simplify(parts, false)).changed)
+}
+
+test "threading the last bool join frees the short-circuit joins before it" {
+    var b = PassGraph.of([Lane.Bool, Lane.Bool, Lane.Bool], core::WORD)
+    let more: BlockId = b.g->block([])
+    let short: BlockId = b.g->block([])
+    let both: BlockId = b.g->block([Lane.Bool])
+    let right: BlockId = b.g->block([])
+    let skip: BlockId = b.g->block([])
+    let either: BlockId = b.g->block([Lane.Bool])
+    let yes: BlockId = b.g->block([])
+    let no: BlockId = b.g->block([])
+    b->branch(FIRST, more, short)
+    b->begin(more)
+    b->jump(both, [SECOND])
+    b->begin(short)
+    b->jump(both, [FIRST])
+    b->begin(both)
+    b->branch(b.param(both, 0), skip, right)
+    b->begin(skip)
+    b->jump(either, [b.param(both, 0)])
+    b->begin(right)
+    b->jump(either, [THIRD])
+    b->begin(either)
+    b->branch(b.param(either, 0), yes, no)
+    b->begin(yes)
+    b->ret(b->word(1))
+    b->begin(no)
+    b->ret(b->word(0))
+    let out: Simplified = try b->simplify(SimplifyParts{ branch_bools: true, .. }, false)
+    for block in out.b.g.block_rows() {
+        testing::expect(block.params.count == 0)
+    }
+}
+
+enum TagWrite implements std::Equality {
+    None,
+    SameType,
+    Narrower,
+    CopyIn,
+    NonzeroFill,
+    Disjoint,
+    Deep,
+    ReadOut,
+    UsedAfter,
+}
+
+// A zeroed closed home's tag is tested at a join, with `write` after the
+// fill on that edge. Returns what the arm the edge threads to returns
+// (1 present, 0 absent), or null when it still goes through the test.
+fn (write: TagWrite).known_tag() ?u64!core::Fault {
+    let byte: Lane = core::STATUS
+    var b = PassGraph.of([Lane.Bool], core::WORD)
+    let base: ValueId = memory_slot(mut b.g, 16)
+    let tag: ValueId = b->address(base, b->word(8))
+    let other: ValueId = memory_slot(mut b.g, 16)
+    let miss: BlockId = b.g->block([])
+    let hit: BlockId = b.g->block([])
+    let join: BlockId = b.g->block([])
+    let present: BlockId = b.g->block([])
+    let absent: BlockId = b.g->block([])
+    b->branch(FIRST, miss, hit)
+    b->begin(miss)
+    b.g->fill_at(base, 0, b->literal(byte, 0), 16)
+    match write {
+        TagWrite.None, TagWrite.UsedAfter => {}
+        TagWrite.SameType => b.g->write_at(tag, 0, b->literal(Lane.Bool, 1))
+        TagWrite.Narrower => b.g->write_at(tag, 0, b->literal(byte, 1))
+        TagWrite.CopyIn => b.g->copy_at(base, 0, other, 0, 16)
+        TagWrite.NonzeroFill => b.g->fill_at(base, 0, b->literal(byte, 1), 16)
+        TagWrite.Disjoint => b.g->write_at(base, 0, b->word(5))
+        TagWrite.Deep => b.g->write_at(b->far_address(tag), 0, b->literal(Lane.Bool, 1))
+        TagWrite.ReadOut => b.g->copy_at(other, 0, base, 0, 16)
+    }
+    b->jump(join, [])
+    b->begin(hit)
+    b.g->write_at(tag, 0, b->literal(Lane.Bool, 1))
+    b->jump(join, [])
+    b->begin(join)
+    let loaded: ValueId = b.g->read_at(Lane.Bool, tag, 0)
+    b->branch(loaded, present, absent)
+    b->begin(present)
+    if write == TagWrite.UsedAfter {
+        b->ret(b.g->emit(core::WORD, Op.Convert{ value: loaded }))
+    } else {
+        b->ret(b->word(1))
+    }
+    b->begin(absent)
+    b->ret(b->word(0))
+    let out: Simplified = try b->simplify(SimplifyParts{ known_joins: true, .. }, false)
+    // The edge's block holds the fill. It jumps to the join or an arm, or
+    // merged with its arm once the other edge threaded too.
+    for i, block in out.b.g.block_rows() {
+        for inst in out.b.g.inst_rows()[usize(block.insts.start)..<block.insts.end()] {
+            match inst.op {
+                Op.MemFill => {
+                    var to = BlockId{ index: u32(i) }
+                    let next: Term = out.b.g.term_at(to)
+                    match next {
+                        Term.Jump => to = next.to
+                        _ => {}
+                    }
+                    let last: Term = out.b.g.term_at(to)
+                    match last {
+                        Term.Ret => return out.b.constant(last.value)
+                        _ => return null
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    panic("the zeroing fill is gone")
+}
+
+test "a known tag threads its join only when nothing between may change it" {
+    testing::expect(try TagWrite.None.known_tag() == 0)
+    testing::expect(try TagWrite.SameType.known_tag() == 1)
+    testing::expect(try TagWrite.Disjoint.known_tag() == 0)
+    testing::expect(try TagWrite.ReadOut.known_tag() == 0)
+    testing::expect(try TagWrite.Narrower.known_tag() == null)
+    testing::expect(try TagWrite.CopyIn.known_tag() == null)
+    testing::expect(try TagWrite.NonzeroFill.known_tag() == null)
+    testing::expect(try TagWrite.Deep.known_tag() == null)
+    // The tag is read again only under the present arm, which this edge skips.
+    testing::expect(try TagWrite.UsedAfter.known_tag() == 0)
+}
+
+enum OptionalUse implements std::Equality {
+    Direct,
+    Split,
+    UsedAfter,
+    Mixed,
+    Shared,
+}
+
+// An inlined lookup's result: a join of a value and a present flag, then a
+// branch on the flag. `Split` tests the flag in a block after the join,
+// `UsedAfter` uses the value after the arms meet again, `Mixed` passes an
+// unknown flag on a third edge and `Shared` enters the present arm from the
+// absent one too. Returns the branches left.
+fn (shape: OptionalUse).branches_left() u32!core::Fault {
+    var b = PassGraph.of([Lane.Bool, core::WORD, Lane.Bool], core::WORD)
+    let hit: BlockId = b.g->block([])
+    let miss: BlockId = b.g->block([])
+    let other: BlockId = b.g->block([])
+    let pick: BlockId = b.g->block([])
+    let join: BlockId = b.g->block([core::WORD, Lane.Bool])
+    let tested: BlockId
+    if shape == OptionalUse.Split {
+        tested = b.g->block([])
+    } else {
+        tested = join
+    }
+    let some: BlockId = b.g->block([])
+    let none: BlockId = b.g->block([])
+    let after: BlockId = b.g->block([core::WORD])
+    b->branch(FIRST, hit, pick)
+    b->begin(pick)
+    b->branch(THIRD, miss, other)
+    b->begin(hit)
+    b->jump(join, [SECOND, b->literal(Lane.Bool, 1)])
+    b->begin(miss)
+    b->jump(join, [b->word(0), b->literal(Lane.Bool, 0)])
+    b->begin(other)
+    let nothing: ValueId = b->word(0)
+    let flag: ValueId
+    if shape == OptionalUse.Mixed {
+        flag = b->compare(Comparison.Eq, SECOND, b->word(5))
+    } else {
+        flag = b->literal(Lane.Bool, 0)
+    }
+    b->jump(join, [nothing, flag])
+    b->begin(join)
+    let value: ValueId = b.param(join, 0)
+    let present: ValueId = b.param(join, 1)
+    if shape == OptionalUse.Split {
+        b->jump(tested, [])
+        b->begin(tested)
+    }
+    b->branch(b->compare(Comparison.Ne, present, b->literal(Lane.Bool, 0)), some, none)
+    b->begin(some)
+    let one: ValueId = b->word(1)
+    if shape == OptionalUse.UsedAfter {
+        b->jump(after, [one])
+    } else {
+        b->jump(after, [b->math(Arithmetic.Add, value, one)])
+    }
+    b->begin(none)
+    let two: ValueId = b->word(2)
+    if shape == OptionalUse.Shared {
+        // Not empty, so not forwarded: the flag's branch keeps two targets.
+        b->jump(some, [])
+    } else {
+        b->jump(after, [two])
+    }
+    b->begin(after)
+    let last: ValueId = b.param(after, 0)
+    if shape == OptionalUse.UsedAfter {
+        b->ret(b->math(Arithmetic.Add, value, last))
+    } else {
+        b->ret(last)
+    }
+    let out: Simplified = try b->simplify(SimplifyParts{ known_joins: true, .. }, false)
+    return out.b.branches()
+}
+
+test "absent edges skip an optional's join and the present one its test" {
+    testing::expect(try OptionalUse.Direct.branches_left() == 2)
+    testing::expect(try OptionalUse.Split.branches_left() == 2)
+    // Skipping the join would leave the value undefined after the arms meet.
+    testing::expect(try OptionalUse.UsedAfter.branches_left() == 3)
+    // The absent edges still skip it. The unknown one keeps the test.
+    testing::expect(try OptionalUse.Mixed.branches_left() == 3)
+    // The value is used where the absent arm also leads, so no edge skips.
+    testing::expect(try OptionalUse.Shared.branches_left() == 3)
+}
+
+test "a closed slot's store reaches a load across a call, an open slot's does not" {
+    var b = PassGraph.of([], core::WORD)
+    let closed: ValueId = memory_slot(mut b.g, 8)
+    let open: ValueId = memory_slot(mut b.g, 8)
+    let five: ValueId = b->word(5)
+    b.g->write_at(closed, 0, five)
+    b.g->write_at(open, 0, five)
+    b->call(0, [open], 1)
+    let kept: ValueId = b.g->read_at(core::WORD, closed, 0)
+    let lost: ValueId = b.g->read_at(core::WORD, open, 0)
+    b->ret(b->math(Arithmetic.Add, kept, lost))
+    let out: Simplified = try b->simplified()
+    testing::expect(out.counts.reused == 1 && out.b.loads() == 1)
+}
+
+test "a store through a long offset chain from a closed slot ends what its loads know" {
+    var b = PassGraph.of([], core::WORD)
+    let base: ValueId = memory_slot(mut b.g, 8)
+    b.g->write_at(base, 0, b->word(0))
+    let first: ValueId = b.g->read_at(core::WORD, base, 0)
+    b.g->write_at(b->far_address(base), 0, b->word(5))
+    let again: ValueId = b.g->read_at(core::WORD, base, 0)
+    b->ret(b->math(Arithmetic.Add, first, again))
+    let out: Simplified = try b->simplified()
+    testing::expect(out.counts.reused == 1 && out.b.loads() == 1)
+}
+
+enum LaneWrite implements std::Equality {
+    Disjoint,
+    Partial,
+    OtherBase,
+    Indexed,
+    Fill,
+    Copy,
+    CopyIn,
+    Call,
+}
+
+test "an escaped slot's lane keeps its load until anything may write the lane" {
+    let cases: [_]LaneWrite = [
+        LaneWrite.Disjoint,
+        LaneWrite.Partial,
+        LaneWrite.OtherBase,
+        LaneWrite.Indexed,
+        LaneWrite.Fill,
+        LaneWrite.Copy,
+        LaneWrite.CopyIn,
+        LaneWrite.Call,
+    ]
+    for case in cases {
+        var b = PassGraph.of([Lane.Ptr, core::WORD], core::WORD)
+        let base: ValueId = memory_slot(mut b.g, 24)
+        // The first input may hold the slot's address from here on.
+        b.g->write_at(FIRST, 0, base)
+        let low: ValueId = b->address(base, b->word(4))
+        let first: ValueId = b.g->read_at(core::WORD, base, 8)
+        // The same lane by another chain.
+        let reread: ValueId = b.g->read_at(core::WORD, low, 4)
+        let byte: ValueId = b->literal(core::STATUS, 1)
+        match case {
+            LaneWrite.Disjoint => b.g->write_at(low, 12, first)
+            LaneWrite.Partial => b.g->write_at(low, 11, byte)
+            LaneWrite.OtherBase => b.g->write_at(FIRST, 0, first)
+            LaneWrite.Indexed => b.g->write_at(b->address(base, SECOND), 0, first)
+            LaneWrite.Fill => b.g->fill_at(FIRST, 0, byte, 8)
+            LaneWrite.Copy => b.g->copy_at(FIRST, 0, base, 8, 8)
+            LaneWrite.CopyIn => b.g->copy_at(base, 0, FIRST, 0, 24)
+            LaneWrite.Call => b->call(0, [FIRST], 1)
+        }
+        let after: ValueId = b.g->read_at(core::WORD, low, 4)
+        b->ret(b->math(Arithmetic.Add, reread, after))
+        let out: Simplified = try b->simplified()
+        let wanted: u32
+        if case == LaneWrite.Disjoint {
+            wanted = 2
+        } else {
+            wanted = 1
+        }
+        testing::expect(out.counts.reused == wanted)
+    }
+}
+
+test "a check that only chooses a path resolves on literals, a fatal one stays" {
+    var b = PassGraph.of([], core::WORD)
+    let one: ValueId = b->word(1)
+    let two: ValueId = b->word(2)
+    let success: BlockId = b.g->block([])
+    let failure: BlockId = b.g->block([])
+    let fits: core::CheckId = b.p->add_check(
+        Predicate.Fits{ kind: Arithmetic.Add, pair: [one, two] },
+    )
+    b.g->end(Term.Check{ pred: fits, success: success, failure: failure, fatal: false })
+    b->begin(failure)
+    b->ret(b->word(0))
+    b->begin(success)
+    let sum: ValueId = b.g->emit(
+        core::WORD,
+        Op.Arithmetic{
+            kind: Arithmetic.Add,
+            pair: [one, two],
+            checked_at: core::ENTRY,
+            overflow_at: null,
+        },
+    )
+    b->ret(b->checked(Arithmetic.Mul, sum, two))
+    let out: Simplified = try b->simplified()
+    testing::expect(out.counts.resolved == 1 && out.b.checks() == 1)
+}
+
+test "splice cleanup reuses a dominating scale, not a sibling's, and keeps a checked one" {
+    var b = PassGraph.of([core::WORD, Lane.Bool], core::WORD)
+    b->math(Arithmetic.Mul, FIRST, b->word(3))
+    let yes: BlockId = b.g->block([])
+    let no: BlockId = b.g->block([])
+    b->branch(SECOND, yes, no)
+    b->begin(yes)
+    let again: ValueId = b->math(Arithmetic.Mul, FIRST, b->word(3))
+    let arm: ValueId = b->math(Arithmetic.Mul, FIRST, b->word(7))
+    b->ret(b->math(Arithmetic.Add, again, arm))
+    b->begin(no)
+    b->ret(b->math(Arithmetic.Mul, FIRST, b->word(7)))
+    testing::expect((try b->simplified()).counts.merged == 0)
+    testing::expect((try b->simplify(SimplifyParts{ .. }, true)).counts.merged == 1)
+
+    var mixed = PassGraph.of([core::WORD], core::WORD)
+    let three: ValueId = mixed->word(3)
+    let unchecked: ValueId = mixed->math(Arithmetic.Mul, FIRST, three)
+    let checked: ValueId = mixed->checked(Arithmetic.Mul, FIRST, three)
+    mixed->ret(mixed->math(Arithmetic.Add, unchecked, checked))
+    let out: Simplified = try mixed->simplify(SimplifyParts{ .. }, true)
+    testing::expect(out.b.checks() == 1 && out.b.maths(Arithmetic.Mul) >= 1)
+}
+
+test "a taken counter test discharges only arithmetic within its bound" {
+    var b = PassGraph.of([], Lane.F64)
+    let head: BlockId = b.g->block([core::WORD, Lane.F64])
+    let body: BlockId = b.g->block([])
+    let done: BlockId = b.g->block([])
+    let one: ValueId = b->word(1)
+    let bound: ValueId = b->word(3200)
+    let zero: ValueId = b->word(0)
+    b->jump(head, [zero, b.g->emit(Lane.F64, Op.Fconst{ bits: 0 })])
+    b->begin(head)
+    let counter: ValueId = b.param(head, 0)
+    b->branch(b->compare(Comparison.Lt, counter, bound), body, done)
+    b->begin(body)
+    let next: ValueId = b->checked(Arithmetic.Add, counter, one)
+    let square: ValueId = b->checked(Arithmetic.Mul, counter, next)
+    let narrow = Op.NumericConvert{ value: square, checked_at: null }
+    b->jump(head, [next, b.g->emit(Lane.F64, narrow)])
+    b->begin(done)
+    // The other edge does not cap the counter, as a wrapping one shows.
+    let past: ValueId = b->checked_at(Arithmetic.Add, counter, one, 2)
+    let wide: ValueId = b.g->emit(Lane.F64, Op.NumericConvert{ value: past, checked_at: null })
+    b->ret(b->math(Arithmetic.Add, b.param(head, 1), wide))
+    let out: Simplified = try b->simplified()
+    testing::expect(out.b.checks() == 1)
+    for block in out.b.g.block_rows() {
+        match block.term {
+            Term.Panic => {
+                let row: core::PanicRow = out.b.p.panic_payload(block.term.payload)
+                testing::expect(out.b.p.site(row.site).line == 2)
+            }
+            null, _ => {}
+        }
+    }
+    // The square fits a signed word, which converts faster. The other may not.
+    var signed: u32 = 0
+    var unsigned: u32 = 0
+    for inst in out.b.g.inst_rows() {
+        match inst.op {
+            Op.NumericConvert => {
+                if out.b.g.lane(inst.op.value) == core::WORD {
+                    unsigned += 1
+                } else {
+                    signed += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    testing::expect(signed == 1 && unsigned == 1)
+}
+
+// The address of word `index` of the list at `header`, checked.
+fn (b: mut PassGraph)->list_item(header: ValueId, index: ValueId) ValueId {
+    let count: ValueId = b.g->read_at(core::WORD, header, 8)
+    let guard: BlockId = b->guard(Predicate.Index{ pair: [index, count] })
+    let base: ValueId = b.g->read_at(Lane.Ptr, header, 0)
+    let pointer: ValueId = b->address(base, b->math(Arithmetic.Mul, index, b->word(8)))
+    b.g->add_item(
+        ItemBounds{
+            pointer: pointer,
+            guard: guard,
+            stride: 8,
+            backing: Backing.Descriptor{ base: header, count: 8, items: 0 },
+        },
+    )
+    return pointer
+}
+
+enum HeaderUse implements std::Equality {
+    Stable,
+    Changed,
+    Escaped,
+}
+
+test "bounded items drop their checks with a private header, not a changed or escaped one" {
+    for case in [HeaderUse.Stable, HeaderUse.Changed, HeaderUse.Escaped] {
+        var b = PassGraph.of([Lane.Ptr, Lane.Ptr], core::WORD)
+        let home: ValueId = memory_slot(mut b.g, 16)
+        let zero: ValueId = b->word(0)
+        let limit: ValueId = b->word(3)
+        b.g->write_at(home, 0, FIRST)
+        b.g->write_at(home, 8, limit)
+        if case == HeaderUse.Escaped {
+            b.g->write_at(SECOND, 0, home)
+        }
+        let head: BlockId = b.g->block([core::WORD, core::WORD])
+        let body: BlockId = b.g->block([])
+        let done: BlockId = b.g->block([])
+        b->jump(head, [zero, zero])
+        b->begin(head)
+        let index: ValueId = b.param(head, 0)
+        b->branch(b->compare(Comparison.Lt, index, limit), body, done)
+        b->begin(body)
+        b.g->write_at(b->list_item(home, index), 0, index)
+        if case == HeaderUse.Changed {
+            b.g->write_at(home, 8, zero)
+        }
+        let value: ValueId = b.g->read_at(core::WORD, b->list_item(home, index), 0)
+        b->jump(head, [b->math(Arithmetic.Add, index, b->word(1)), value])
+        b->begin(done)
+        b->ret(b.param(head, 1))
+        let out: Simplified = try b->simplified()
+        if case == HeaderUse.Stable {
+            testing::expect(out.b.checks() == 0 && out.b.g.item_rows().len() == 0)
+            testing::expect(out.b.maths(Arithmetic.Mul) == 1)
+        } else {
+            testing::expect(out.b.checks() == 2 && out.b.g.item_rows().len() == 2)
+        }
+    }
+}
+
+enum LoopBound implements std::Equality {
+    SameCount,
+    TighterCount,
+    FoldedCount,
+}
+
+test "a missed place proof leaves the fatal check and its item receipt together" {
+    // Each bound implies `index < count`, the sum only once it is folded.
+    for case in [LoopBound.SameCount, LoopBound.TighterCount, LoopBound.FoldedCount] {
+        var b = PassGraph.of([Lane.Ptr], core::WORD)
+        let count: ValueId = b->word(3)
+        let bound: ValueId
+        match case {
+            LoopBound.SameCount => bound = count
+            LoopBound.TighterCount => bound = b->word(2)
+            LoopBound.FoldedCount => bound = b->math(Arithmetic.Add, b->word(2), b->word(1))
+        }
+        let head: BlockId = b.g->block([core::WORD, core::WORD])
+        let body: BlockId = b.g->block([])
+        let done: BlockId = b.g->block([])
+        let zero: ValueId = b->word(0)
+        b->jump(head, [zero, zero])
+        b->begin(head)
+        let index: ValueId = b.param(head, 0)
+        b->branch(b->compare(Comparison.Lt, index, bound), body, done)
+        b->begin(body)
+        let guard: BlockId = b->guard(Predicate.Index{ pair: [index, count] })
+        let offset: ValueId = b->math(Arithmetic.Mul, index, b->word(8))
+        let pointer: ValueId = b->address(FIRST, offset)
+        b.g->add_item(
+            ItemBounds{
+                pointer: pointer,
+                guard: guard,
+                stride: 8,
+                backing: Backing.Array{ count: 3 },
+            },
+        )
+        let value: ValueId = b.g->read_at(core::WORD, pointer, 0)
+        b->jump(head, [b->math(Arithmetic.Add, index, b->word(1)), value])
+        b->begin(done)
+        b->ret(b.param(head, 1))
+        var out: Simplified = try b->simplified()
+        if case == LoopBound.FoldedCount {
+            testing::expect(out.b.checks() == 1 && out.b.g.item_rows().len() == 1)
+            out = try out.b->simplified()
+        }
+        testing::expect(out.b.checks() == 0 && out.b.g.item_rows().len() == 0)
+    }
+}
+
+enum SliceBound implements std::Equality {
+    Same,
+    OtherInput,
+    Short,
+}
+
+test "a slice's check goes with a loop test of its own count, not another's or a shorter one" {
+    for case in [SliceBound.Same, SliceBound.OtherInput, SliceBound.Short] {
+        var b = PassGraph.of([Lane.Ptr, Lane.Ptr], core::WORD)
+        for input in [FIRST, SECOND] {
+            b.g->add_home(
+                core::InputHome{
+                    address: input,
+                    bytes: 16,
+                    slice: true,
+                    view: false,
+                    copied: false,
+                },
+            )
+        }
+        let limit: ValueId
+        if case == SliceBound.OtherInput {
+            limit = b.g->read_at(core::WORD, SECOND, 8)
+        } else {
+            limit = b.g->read_at(core::WORD, FIRST, 8)
+        }
+        let head: BlockId = b.g->block([core::WORD])
+        let yes: BlockId = b.g->block([])
+        let no: BlockId = b.g->block([])
+        b->jump(head, [b->word(0)])
+        b->begin(head)
+        let i: ValueId = b.param(head, 0)
+        let step: ValueId
+        if case == SliceBound.Short {
+            step = b->word(31)
+        } else {
+            step = b->word(32)
+        }
+        let sum: ValueId = b->checked(Arithmetic.Add, i, step)
+        b->branch(b->compare(Comparison.Le, sum, limit), yes, no)
+        b->begin(no)
+        b->ret(i)
+        b->begin(yes)
+        let end: ValueId = b->checked(Arithmetic.Add, i, b->word(32))
+        let count: ValueId = b.g->read_at(core::WORD, FIRST, 8)
+        b->guard(
+            Predicate.Slice{
+                bounds: SliceCheck{ count: count, start: i, end: end, stop: end, inclusive: false },
+            },
+        )
+        b->jump(head, [end])
+        let out: Simplified = try b->simplified()
+        var slices: u32 = 0
+        for block in out.b.g.block_rows() {
+            match block.term {
+                Term.Check => {
+                    let pred: Predicate = out.b.p.check(block.term.pred)
+                    match pred {
+                        Predicate.Slice => slices += 1
+                        _ => {}
+                    }
+                }
+                null, _ => {}
+            }
+        }
+        testing::expect((slices == 0) == (case == SliceBound.Same))
+    }
+}

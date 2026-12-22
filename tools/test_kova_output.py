@@ -1,42 +1,12 @@
 """The output shapes repo tools rely on, independent of test detail wording."""
 
-import ast
 from pathlib import Path
-import re
 from tempfile import TemporaryDirectory
 import unittest
 
 from kova_output import (blockers, comparable_test_output, diagnostic_codes, executable_path,
                          published_paths, replay_commands, selected_test_fragments, summary, target_refusal, test_counts,
-                         test_report, without_package_banner, TARGET_LIMITS)
-
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def zig_string_pairs(source, name):
-    """The rows of `const <name> = [_][2][]const u8{ .{ "a", "b" }, ... };` in Zig source, in any layout or with
-    comments. Anything else in the table (a `++`, a name) raises, so a row this can't read is never skipped."""
-    start = re.search(rf'\bconst {name}\s*=\s*\[_\]\[2\]\[\]const u8\s*\{{', source)
-    if start is None:
-        raise ValueError(f'no `const {name} = [_][2][]const u8{{` table')
-    tokens = (m[0] for m in re.finditer(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|\.\{|[{},;]|\S+', source[start.end():])
-              if not m[0].startswith('//'))
-    rows, row = [], None
-    for token in tokens:
-        if token == ',':
-            continue
-        if token == '.{' and row is None:
-            row = []
-        elif token.startswith('"') and row is not None and len(row) < 2:
-            row.append(ast.literal_eval(token))
-        elif token == '}' and row is not None and len(row) == 2:
-            rows.append(tuple(row))
-            row = None
-        elif token == '}' and row is None and next(tokens, None) == ';':
-            return tuple(rows)
-        else:
-            raise ValueError(f'`{name}`: unexpected `{token}`')
-    raise ValueError(f'`{name}` has no end')
+                         test_report, without_package_banner)
 
 
 class OutputContract(unittest.TestCase):
@@ -116,15 +86,7 @@ class OutputContract(unittest.TestCase):
             self.assertEqual(b'more diagnostics\n', without_package_banner(first + b'more diagnostics\n', 'pkg', root))
             self.assertEqual(first, without_package_banner(first, '.', pkg))
 
-    def test_target_refusal_is_the_case_runners_rule(self):
-        # The examples of `test targetRefusal` in src/cases/actions.zig, and its table while the file is here.
-        if (frozen := ROOT / 'src/cases/actions.zig').is_file():
-            self.assertEqual(TARGET_LIMITS, zig_string_pairs(frozen.read_text(), 'target_limits'))
-        self.assertEqual((('a', ''), ('b "}', 'c')),
-                         zig_string_pairs('const t = [_][2][]const u8{.{ "a", "" }, // x\n.{\n"b \\"}", "c" }};', 't'))
-        for bad in ('.{ "a" ++ "b", "" }', '.{ "a" }', '.{ "a", "b", "c" }', 'x'):
-            with self.assertRaises(ValueError):
-                zig_string_pairs(f'const t = [_][2][]const u8{{ {bad}, }};', 't')
+    def test_target_refusal(self):
         gap = "error[not-supported]: `main` uses floats, which the compiler doesn't build for linux-arm64 yet"
         self.assertEqual(gap, target_refusal(1, 'warning: x\n' + gap + '\n1 error\n'))
         header = "c.h:2:10: error[c-header]: 'stdlib.h' not found"

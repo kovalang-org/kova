@@ -1,1 +1,0 @@
-int compute(int value);

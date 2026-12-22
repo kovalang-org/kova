@@ -1,1 +1,0 @@
-Writable scalar items of named arrays keep their addresses through a forward or reversed pass, including `continue`, `break`, and early `return`. A second walk can borrow the array after the first ends.

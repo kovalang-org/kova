@@ -1,1 +1,0 @@
-Runtime scalar `List` construction: walk an empty temporary, walk a named owner made from an array literal, and return from a reversed walk of a temporary made by copying a slice. The callers must compare independently, including their checked template calls and lifetime facts. The concrete standard library bodies are outside this checker slice.

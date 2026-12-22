@@ -16,9 +16,9 @@ that the image lacks, on Linux from apt, on macOS from Homebrew (GNU time and ti
 TIMEOUT name there); on Linux an AppArmor profile that lets bwrap make the user namespace of the build-cost replays' sandbox (bench/frozen/replay.py), which
 Ubuntu 24.04 refuses a program without one (`kernel.apparmor_restrict_unprivileged_userns`), checked by running
 bwrap, and a lingering user manager, so that `systemd-run --user --scope` can delegate the cgroup the case runner
-needs (its variables written to GITHUB_ENV); for `compiler-receipts` alone, Zig from the community mirrors in random
-order, as ziglang.org asks of automated downloads, and from ziglang.org if none serves it; Go from go.dev, for the TLS suites. Each archive is
-checked against its pinned SHA-256 before it is unpacked. Writes the bin folders to GITHUB_PATH. On a ref other than
+needs (its variables written to GITHUB_ENV); Go from go.dev, for the TLS suites. `zig` takes Zig from the community
+mirrors in random order, as ziglang.org asks of automated downloads, and from ziglang.org if none serves it. Each
+archive is checked against its pinned SHA-256 before it is unpacked. Writes the bin folders to GITHUB_PATH. On a ref other than
 main (GITHUB_REF), first makes the checkout's `main` at the commit checked out: test.py checks commits of main with
 main's tools, so a run on another branch checks that branch as if it were main. It runs only in a GitHub Actions job
 (GITHUB_ACTIONS) and never moves a `main` the checkout already has, so it can't move a developer's.
@@ -57,7 +57,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import target_cases  # noqa: E402
 from target_cases import host_target  # noqa: E402
 
-# The Zig of the interoperability check, bench/Containerfile and the frozen compiler that compiler-receipts records with.
+# The Zig of the interoperability check and bench/Containerfile.
 ZIG = '0.17.1'
 ZIG_MIRRORS = 'https://ziglang.org/download/community-mirrors.txt'
 GO = '1.26.12'
@@ -199,12 +199,8 @@ def setup(directory, *, archive=False):
     from batch import development_roles
     from preflight import shard_needs_go
     shard = os.environ.get('SHARD')
-    if only != 'compiler-receipts':  # The Run step fails if a zig is on the PATH all the same.
-        output('GITHUB_OUTPUT', 'no_zig=true')
     if (not shard or shard == 'bootstrap') and development_roles(only):
         install_seed()
-    if only == 'compiler-receipts':
-        zig(directory)
     if only == 'runtime-conformance' or not shard_needs_go(shard):
         return 0
     return install_go(directory)

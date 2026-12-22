@@ -1,1 +1,0 @@
-Walk an unnamed folded list directly and through a slice. The sealed facts retain the owner across a pass and release it when the walk ends. A return from the nested walk also unwinds the outer owner.

@@ -34,15 +34,6 @@ class Candidate(unittest.TestCase):
         self.assertEqual(set(batch.available_lanes('full')), CANDIDATE | other)
         self.assertFalse(CANDIDATE & other)
 
-    def test_only_the_recorded_receipts_name_zig(self):
-        """No lane of a tier needs Zig; the one that does runs by name alone, and no whole plan claims it."""
-        self.assertEqual(set(batch.available_lanes('main')) - set(batch.available_lanes('full')), {'compiler-receipts'})
-        for tier in ('main', 'full'):
-            for shard in (None, *batch.SHARDS):
-                cfg = dict(batch.development_roles(None), tier=tier, full=tier == 'full', shard=shard, base='base',
-                           lanes=dict.fromkeys(batch.routing().GATE_TRIGGERED, []), heap_filter=[], sanitized_filter=[])
-                self.assertNotIn('compiler-receipts', batch.plan(cfg))
-
     def test_main_kova_check_runs_the_candidate_with_the_python_runner(self):
         self.enterContext(patch.object(batch.target_cases(), 'host_target', return_value='linux-x86_64'))
         with TemporaryDirectory() as tmp:
@@ -94,7 +85,7 @@ class Candidate(unittest.TestCase):
             with self.subTest(lane=lane), TemporaryDirectory() as tmp:
                 g = batch.Gate(Path(tmp), dict(tier='main', compiler='development', only=lane), 'commit')
                 other = g.tmp / 'other/bin/kova'
-                g.compiler_roles[other] = 'zig-reference'
+                g.compiler_roles[other] = 'other'
                 if lane in CANDIDATE:
                     with self.assertRaisesRegex(ValueError, 'expected the candidate'):
                         g.run(lane, 'run', [other, 'check'])
@@ -632,8 +623,6 @@ import os, sys
 from pathlib import Path
 args = sys.argv[1:]
 assert args.pop(0).endswith('/compiler-package/build/kova')
-assert args.pop(0) == '--qualify=baseline-python'
-assert args[:3] == ['--candidate-commands=check', '--ratchet', '--no-crash']
 assert args[-2] == '--output' and args[-1].endswith('/commands.md')
 with Path(args[-1]).with_suffix('.tsv').open('w') as report:
     print('sidecars', 'case', 'command', 'fixture', 'occurrence', 'verdict', 'stream', 'detail', 'streams_equal',
@@ -663,21 +652,6 @@ if fault == 'crash':
                          'elif os.environ["FAULT"] != "silent":\n'
                          '    print("front-end: 14 compared, 0 different, 0 unmatched, 4 skipped")\n'
                          'if os.environ["FAULT"] == "conflict": print("front-end: 1 different")\n')
-        for name, spec in [('one', ''), ('two', ''), ('elsewhere', 'host = "other"')]:
-            declaration = root / 'compiler/tests' / name / 'receipt.toml'
-            declaration.parent.mkdir(parents=True)
-            declaration.write_text(spec)
-        smoke.with_name('receipts.py').write_text(r'''
-import os, sys
-from pathlib import Path
-assert sys.argv[1].endswith('/candidate/bin/kova') and '--build-only' in sys.argv
-assert os.environ['KOVA_SELFHOST_RUNTIME_BIN'].endswith('/native/bin')
-assert sys.argv[sys.argv.index('--builder') + 1].endswith('/candidate/bin/kova')
-assert os.environ['KOVA_SLICE_TRACE_LINES'] == '0'
-fault = os.environ['FAULT']
-if fault != 'no-report':
-    Path(sys.argv[sys.argv.index('--completed') + 1]).write_text('one\none\n' if fault == 'repeat' else 'one\ntwo\n')
-''')
         with (patch.object(batch.target_cases(), 'DELEGATED', []), redirect_stdout(io.StringIO()),
               patch.object(batch, 'UNIT_TEST_FILES', ('src/a.test.kova', 'src/parser/format.test.kova'))):
             ok = batch.compiler_package(g, reference if fault == 'wrong-compiler' else candidate)
@@ -697,8 +671,7 @@ if fault != 'no-report':
     def test_missing_or_substituted_results_fail_even_with_zero_exit(self):
         for fault, message in [('duplicate', 'second'), ('cached', 'cached'), ('truncated', 'test summary'),
                                ('conflicting-summary', 'test summary'),
-                               ('dropped', 'first'), ('release-rewrite', 'rewrites'), ('release-missing', 'second'),
-                               ('repeat', 'two'), ('no-report', 'receipt drivers')]:
+                               ('dropped', 'first'), ('release-rewrite', 'rewrites'), ('release-missing', 'second')]:
             with self.subTest(fault=fault):
                 state, errors = self.exercise(fault).verdicts['compiler-package']
                 self.assertEqual(state, 'FAIL')
@@ -773,7 +746,6 @@ if fault != 'no-report':
         self.assertIn('2 tests: 2 passed, 0 failed', (products / 'tests.log').read_text())
         for label in ('src.a-release', 'src.parser.format-release'):
             self.assertIn('1 of 1 tests', (products / f'{label}.log').read_text())
-        self.assertEqual((products / 'completed.txt').read_text().splitlines(), ['one', 'two'])
         facts = [json.loads(line) for line in (products / 'facts.jsonl').read_text().splitlines()]
         self.assertEqual([row['source'] for row in facts], ['tests/cases/memory/dev_facts_cleanup_agreement/main.kova',
                                                            'tests/cases/concurrency/dev_facts_task_list/main.kova'])

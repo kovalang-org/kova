@@ -1,4 +1,4 @@
-"""Test routing, plans, receipts, and the initial committed checks."""
+"""Test routing, plans, saved passes, and the initial committed checks."""
 
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
@@ -59,8 +59,8 @@ def whole(names):
 
 
 class Routing(unittest.TestCase):
-    def test_reader_archive_fast_check_tracks_the_build_and_normalizer(self):
-        for path in ('vendor/aro/aro.zig', 'tools/static_archive.zig', 'tools/check_cread_archive.py',
+    def test_reader_archive_fast_check_tracks_its_sources_and_archives(self):
+        for path in ('vendor/aro/aro.zig', 'tools/check_cread_archive.py',
                      'tools/cread.py', 'vendor/cread/linux-x86_64/libkova_cread.a'):
             with self.subTest(path=path):
                 self.assertIn('cread-archive', steps(Diff((path,)))[0])
@@ -124,9 +124,6 @@ class Routing(unittest.TestCase):
             'bench/lox/kova/src/main.kova': {'bench'},
             'tools/gate/README.md': set(),
             'tools/gate/batch.py': {'tools'},
-            # The frozen compiler: nothing tests it.
-            'build.zig': set(),
-            'src/opt/inline.zig': set(),
             'tools/collect_musl.zig': set(),
             'lib/std/API.txt': {'std'},
             'vendor/aro/README.md': set(),
@@ -261,8 +258,6 @@ class Fast(unittest.TestCase):
         self.assertIn(str(t.COMPILER_SCRATCH / 'compiler-out/kova_format'), planned['selfhost'].argv)
         self.assertEqual(steps(diff, only='core')[0], {})
         self.assertEqual(set(steps(diff, only='cli-smoke')[0]), {'cli-smoke'})
-        receipts, notes = steps(diff, only='compiler-receipts', filters=['=hello'])
-        self.assertEqual(set(receipts), {'compiler-build', 'compiler-receipts'})
         ratchet, _ = steps(diff, only='command-ratchet', filters=['=hello'])
         self.assertEqual(set(ratchet), {'command-ratchet'})
 
@@ -272,8 +267,7 @@ class Fast(unittest.TestCase):
         self.assertEqual(set(planned), {'command-ratchet'})
         ratchet = planned['command-ratchet']
         kova = '<scratch>/bootstrap/dev/bin/kova'
-        self.assertEqual(ratchet.argv[3:5], [kova, '--qualify=baseline-python'])
-        self.assertIn('--no-crash', ratchet.argv)
+        self.assertEqual(ratchet.argv[3:], [kova, '--scratch', '<scratch>'])
         self.assertEqual(ratchet.env['KOVA_SELFHOST_STD_PREFIX'], f'{kova}-runtime/std-prefix.image')
         self.assertTrue(t.needs_bootstrap(planned.values()))
         with patch.object(t, 'command_ratchet', return_value=set()), self.assertRaisesRegex(ValueError, 'empty'):
@@ -291,7 +285,6 @@ class Fast(unittest.TestCase):
         for shared in ('compiler/c.h', 'compiler/kova.toml', 'compiler/new.inc'):
             tests = steps(Diff((path, shared)))[0]['compiler-tests']
             self.assertEqual(tests.argv[-2], 'test')
-        self.assertNotIn('compiler-tests', steps(Diff(('compiler/tests/body_slice/src/main.kova',)))[0])
 
     def test_a_mir_change_runs_the_package_and_core_checks(self):
         changed = Diff(('compiler/src/mir/allocate.kova',))
@@ -332,132 +325,27 @@ class Fast(unittest.TestCase):
                             filters=('=err_c_lib', '=err_c_link', '=export_fn_values'))
             for name in ('cases', 'probes'):
                 self.assertFalse({'CC', 'PATH'}.intersection(plan[name].env or {}))
-            receipts, _ = steps(Diff(()), only='compiler-receipts')
-            cc = receipts['compiler-receipts'].env['CC']
-            self.assertNotIn('-fuse-ld', cc)
             for name in ('compiler-build', 'compiler-tests'):
-                self.assertEqual(plan[name].env['CC'], cc + ' -fuse-ld=lld')
+                self.assertTrue(plan[name].env['CC'].endswith(' -fuse-ld=lld'))
 
     def test_tool_linker_override_and_visible_fallback(self):
         t.seed_build.seed.report_fallback.cache_clear()
         with (TemporaryDirectory() as tmp, patch.dict('os.environ', PATH=tmp, KOVA_TOOL_LINKER_DIR=''),
               patch.object(sys, 'platform', 'linux')):
             with redirect_stderr(io.StringIO()) as log:
-                original, tool = t.package_environment(t.ROOT)
-                t.package_environment(t.ROOT)
-            self.assertEqual(original, tool)
+                original = t.package_environment(t.ROOT)
+                self.assertEqual(t.package_environment(t.ROOT), original)
             self.assertEqual(log.getvalue().count('ld.lld'), 1)
             (Path(tmp) / 'ld').symlink_to(sys.executable)
             with patch.dict('os.environ', KOVA_TOOL_LINKER_DIR=tmp, PATH='/bin'):
-                original, tool = t.package_environment(t.ROOT)
+                tool = t.package_environment(t.ROOT)
             self.assertEqual(tool, dict(original, PATH=f'{tmp}:/bin'))
 
-    def test_a_compiler_change_leaves_the_receipts_to_main(self):
-        planned, notes = steps(Diff(('compiler/src/checker/engine_moves.kova',)))
-        self.assertNotIn('compiler-receipts', planned)
-        self.assertTrue(any("main's compiler-package lane" in n and '--only compiler-receipts' in n for n in notes))
+    def test_a_parser_change_runs_the_formatter_comparison(self):
         parser = Diff(('compiler/src/parser/expr.kova',))
         self.assertIn('selfhost', steps(parser)[0])
         mixed = Diff((*parser.paths, 'compiler/src/native_link.kova'))
         self.assertEqual(set(steps(mixed, only='compiler-tests')[0]), {'compiler-build', 'compiler-tests'})
-
-    def test_the_receipt_drivers_build_for_their_own_changes_and_say_they_did_not_run(self):
-        kova = '<scratch>/bootstrap/dev/bin/kova'
-        for path in ('tools/selfhost/receipts.py', 'tools/selfhost/test_receipts.py', 'tools/selfhost/seam_fixtures.py'):
-            with self.subTest(path=path):
-                planned, notes = steps(Diff((path,)))
-                receipts = planned['compiler-receipts']
-                self.assertEqual(receipts.after, ('compiler-build',))
-                # Only workers queue; the pool never holds a slot.
-                self.assertEqual(receipts.argv[:5], [sys.executable, '-B', str(t.ROOT / 'tools/selfhost/receipts.py'),
-                                                     kova, str(t.COMPILER_SCRATCH / 'compiler')])
-                self.assert_reader(receipts)
-                self.assertEqual(receipts.argv[7:], ['--build-only', '--installed-builder', kova, '--completed',
-                                                     '<scratch>/completed.txt', '--queue', '--fit-memory'])
-                self.assertTrue(any('built, not run' in n and 'main --only compiler-receipts' in n for n in notes))
-        for path in ('compiler/cmd/kova_format/main.kova', 'compiler/PORTING.md', 'compiler/kova.toml',
-                     'tools/selfhost/oracle.py', 'lib/std/std.kova'):
-            with self.subTest(path=path):
-                self.assertNotIn('compiler-receipts', steps(Diff((path,)))[0])
-        receipts = steps(Diff(('compiler/tests/symbols/src/main.kova',)))[0]['compiler-receipts']
-        self.assertEqual(receipts.argv[-1], '--driver=symbols')
-
-    def test_graph_rows_route_the_byte_comparisons(self):
-        for module in ('rows', 'graph'):
-            path = f'compiler/src/core/{module}.kova'
-            receipts = steps(Diff((path,)))[0]['compiler-receipts']
-            self.assertEqual([arg for arg in receipts.argv if arg.startswith('--driver=')], [
-                '--driver=lower_slice', '--driver=memory_slice', '--driver=native_pipeline',
-                '--driver=rewrite_slice', '--driver=transport_slice'])
-
-    def test_pipeline_fields_route_the_drivers_that_construct_settings(self):
-        native = 'compiler/src/native_pipeline.kova'
-        plan = 'compiler/src/core/plan.kova'
-        fields = {native: ['    pub verify_lowered: bool = false,'], plan: ['    pub trace: bool = false,']}
-        self.assertNotIn('compiler-receipts', steps(Diff((native,), {native: ['    return settings']}))[0])
-        users = ['--driver=body_slice', '--driver=native_pipeline']
-        for path, expected in ((native, users), (plan, users + ['--driver=transport_slice'])):
-            receipts = steps(Diff((path,), fields))[0]['compiler-receipts']
-            self.assertEqual([arg for arg in receipts.argv if arg.startswith('--driver=')], expected)
-
-    BUILD_ONLY = ['--build-only', '--installed-builder', '<scratch>/bootstrap/dev/bin/kova', '--completed',
-                  '<scratch>/completed.txt', '--queue', '--fit-memory']
-
-    def test_receipt_drivers_build_the_same_way_routed_and_by_name(self):
-        for explicit in (False, True):
-            with self.subTest(explicit=explicit):
-                planned, _ = steps(Diff(('compiler/tests/symbols/src/main.kova',)),
-                                   only='compiler-receipts' if explicit else None,
-                                   receipt_drivers=('symbols',) if explicit else ())
-                step = planned['compiler-receipts']
-                self.assertEqual(step.argv[7:], [*self.BUILD_ONLY, '--driver=symbols'])
-                self.assertIn('<scratch>/bootstrap/dev/bin/kova', planned['compiler-build'].argv)
-
-    def test_harness_change_builds_all_even_with_an_edited_driver(self):
-        changed = Diff(('tools/selfhost/receipts.py', 'compiler/tests/symbols/receipt.toml'))
-        planned, notes = steps(changed)
-        self.assertEqual(planned['compiler-receipts'].argv[7:], self.BUILD_ONLY)
-        self.assertFalse(any("not run: the receipt drivers' build" in n for n in notes))
-
-    def test_explicit_receipts(self):
-        planned, notes = steps(Diff(('compiler/kova.toml',)), only='compiler-receipts')
-        self.assertEqual(set(planned), {'compiler-build', 'compiler-receipts'})
-        self.assertEqual(planned['compiler-receipts'].argv[7:], self.BUILD_ONLY)
-        self.assertTrue(any('built, not run' in n for n in notes), notes)
-        named, _ = steps(Diff(()), only='compiler-receipts', receipt_drivers=('body_slice', 'c_checking'))
-        self.assertEqual(set(named), set(planned))
-        self.assertEqual(named['compiler-receipts'].argv[-2:], ['--driver=body_slice', '--driver=c_checking'])
-
-    def receipt_drivers(self, *paths):
-        receipts = steps(Diff(paths), only='compiler-receipts')[0]['compiler-receipts']
-        return {arg.removeprefix('--driver=') for arg in receipts.argv if arg.startswith('--driver=')}
-
-    def test_explicit_receipts_forward_the_selection_for_all_edits(self):
-        paths = ('compiler/src/parser/binary.kova', 'compiler/src/mir/allocate.kova')
-        selection = (['native_pipeline', 'package_selection'], ['checked_image'])
-        with patch.object(t, 'receipt_selection', return_value=selection) as select:
-            planned, notes = steps(Diff(paths), only='compiler-receipts')
-        select.assert_called_once_with(t.ROOT, paths)
-        self.assertEqual(planned['compiler-receipts'].argv[7:],
-                         [*self.BUILD_ONLY, '--driver=native_pipeline', '--driver=package_selection'])
-        self.assertIn('compiler-receipts/checked_image: not run: unaffected', notes)
-
-    def test_driver_and_shared_fixture_inputs(self):
-        for path in ('symbols/src/main.kova', 'checked_image/receipt.toml', 'body_slice/generate.py',
-                     'c_compile/recorder.c'):
-            with self.subTest(path=path):
-                planned, _ = steps(Diff(('compiler/tests/' + path, 'compiler/src/checker/engine_moves.kova')))
-                self.assertEqual(planned['compiler-receipts'].argv[7:],
-                                 [*self.BUILD_ONLY, '--driver=' + path.split('/')[0]])
-        self.assertEqual(self.receipt_drivers('compiler/tests/c_compile/recorder.c'), {'c_compile', 'link_write'})
-        self.assertEqual(self.receipt_drivers('compiler/tests/lower_slice/input/list_moves.kova'),
-                         {'lower_slice', 'native_pipeline', 'plan_slice'})
-
-    def test_std_deletion_and_both_ends_of_a_rename_widen(self):
-        for paths in (['lib/std/slice.kova'], ['compiler/tests/checked_image/src/deleted.kova'],
-                      ['compiler/src/checker/old_name.kova', 'compiler/src/checker/engine_moves.kova']):
-            with self.subTest(paths=paths):
-                self.assertFalse(self.receipt_drivers(*paths))  # no selectors runs all
 
     def test_mirror_copies_the_tree_and_keeps_its_outputs(self):
         with TemporaryDirectory() as tmp:
@@ -808,7 +696,7 @@ class Fast(unittest.TestCase):
         self.assertIn('--filter=static-io', planned['probes'].argv)
         self.assertEqual([note.split(':')[1] for note in notes if note.startswith('not run: ')],
                          [' the documentation examples', ' kova check beyond the changed and routed cases',
-                          ' linux-arm64 over every case', ' broad compiler checks', " the receipt drivers' build"])
+                          ' linux-arm64 over every case', ' broad compiler checks'])
 
     def test_runtime_conformance_tracks_the_target_inputs(self):
         for path in ('compiler/src/target/target.kova', 'tools/macos_target.py', 'tools/build_runtime.py',
@@ -1080,7 +968,7 @@ class Fast(unittest.TestCase):
                 self.assertFalse(set(t.SUPPLEMENTAL) & set(unscoped), unscoped)
 
     def dry_run(self, verbose):
-        args = Namespace(update=False, no_cache=False, receipts=None, compiler_mode=None,
+        args = Namespace(update=False, no_cache=False, compiler_mode=None,
                          base='main', dry_run=True, filter=['hello'], only=None, verbose=verbose)
         out = io.StringIO()
         with (patch('subprocess.call', side_effect=AssertionError('ran')),
@@ -1107,8 +995,7 @@ class Fast(unittest.TestCase):
             "  note: not run: the documentation examples: main's check-docs lane compiles them; --only docs runs them here",
             "  note: not run: linux-arm64 over every case: main's linux-arm64 lane runs every case on arm64 Linux; --only linux-arm64 runs a sample under qemu (every case after a change to how arm64 programs are built or judged) here",
             "  note: not run: broad compiler checks: main's compiler-package lane runs the command comparison and inventory sweep and all package tests; use --only command-ratchet or --only compiler-tests",
-            "  note: not run: the receipt drivers' build: main's compiler-package lane builds every one; --only compiler-receipts builds the routed drivers here",
-            '  note: development compiler: planned test files: 3, case passes: 2 (release at 16 files or 64 passes)',
+            '  note: development compiler: planned test files: 6, case passes: 2 (release at 16 files or 64 passes)',
         ])
 
     def test_verbose_dry_run_prints_paths_and_whole_commands(self):
@@ -1138,7 +1025,7 @@ finally:
     with open(out, 'w') as file:
         file.write('\\n'.join(names))
 """
-# Lints whose run compiles C with zig cc, too slow for a unit test from a cold cache: their READS go unaudited here;
+# Lints whose run compiles C, too slow for a unit test from a cold cache: their READS go unaudited here;
 # main's python-tests lane runs them over the whole tree.
 COMPILES = {'std-c-names', 'heap-names'}
 
@@ -1156,7 +1043,7 @@ class Lints(unittest.TestCase):
                 return [Path(line) for line in out.read_text().splitlines()]
 
         audited = [name for name, lint in t.LINTS.items() if not lint.each and name not in COMPILES]
-        self.assertLessEqual({'doc-links', 'host-lint', 'runtime-layout'}, set(audited))
+        self.assertLessEqual({'doc-links', 'runtime-layout'}, set(audited))
         with ThreadPoolExecutor() as pool:
             for name, paths in zip(audited, pool.map(opened, audited)):
                 read = [path.relative_to(t.ROOT).as_posix() for path in paths
@@ -1355,7 +1242,7 @@ class FastRun(unittest.TestCase):
             stopped.set()
 
         out = io.StringIO()
-        args = Namespace(update=False, no_cache=False, receipts=None, compiler_mode=None,
+        args = Namespace(update=False, no_cache=False, compiler_mode=None,
                          base='main', dry_run=False, filter=[], only=None, verbose=verbose)
         with (TemporaryDirectory(dir='/var/tmp') as tmp,
               patch.object(t, 'receipt_root', return_value=Path(tmp)),
@@ -1443,7 +1330,6 @@ class FastScope(unittest.TestCase):
                 ('compiler/src/checker/checker.kova', [], 'release'),
                 ('compiler/src/lexer/lexer.kova', [], 'development'),
                 ('compiler/src/lexer/lexer.kova', ['--only=compiler-tests'], 'release'),
-                ('compiler/kova.toml', ['--only=compiler-receipts'], 'development'),
                 ('compiler/kova.toml', ['--compiler-mode=development'], 'development'),
                 ('compiler/src/lexer/lexer.kova', ['--compiler-mode=release'], 'release'),
             ]:
@@ -1565,7 +1451,6 @@ class FastCheckout(unittest.TestCase):
         self.write('tools/selfhost/routing.py', (t.ROOT / 'tools/selfhost/routing.py').read_text())
         (self.root / 'vendor').symlink_to(t.ROOT / 'vendor')
         self.write('compiler/kova.toml', 'name = "compiler"')
-        self.write('compiler/tests/generated/receipt.toml', 'generate = "fixture.py"')
         self.write('compiler/src/parser/expr.kova')
         self.write('compiler/src/add.kova')
         self.write('lib/std/API.txt')
@@ -1631,10 +1516,6 @@ for mode in ('dev', 'release'):
                 self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '61' * 32)
             else:
                 self.assertLessEqual(self.runtime.items(), env.items())
-        if name == 'compiler-receipts':
-            self.assertEqual(argv[argv.index('--installed-builder') + 1], str(self.dev))
-            if not getattr(self, 'omit_completion', False):
-                Path(argv[argv.index('--completed') + 1]).write_text('generated\n')
         if name in ('checked-heap', 'check', 'cases'):
             report = next(a.split('=', 1)[1] for a in argv if a.startswith('--report='))
             row = {'case': 'example', 'class': 'eligible', 'status': 'pass'}
@@ -1703,29 +1584,15 @@ class FastSelection(FastCheckout):
                 if path == 'guide.md':
                     self.git('restore', path)
 
-    @patch.dict(os.environ, KOVA_SELFHOST_RUNTIME_BIN='/other/bin', KOVA_SELFHOST_RUNTIME_ID='ab' * 32,
-                KOVA_SELFHOST_STD_PREFIX='/other/prefix', KOVA_SELFHOST_STD_SNAPSHOT='other',
-                KOVA_SELFHOST_STD_SOURCE='/other/std')
-    def test_receipts_require_completion_even_on_successful_exit(self):
-        self.omit_completion = True
-        self.assertIn("missing ['generated']", self.fast('--receipts', 'generated', status=1))
-
     def test_explicit_broad_checks_even_without_a_compiler_edit(self):
         self.write('guide.md')
         self.fast('--only', 'command-ratchet')
         ratchet = self.commands['command-ratchet']
-        self.assertEqual(ratchet[3:5], [str(self.dev), '--qualify=baseline-python'])
-        self.assertIn('--no-crash', ratchet)
+        self.assertEqual(ratchet[3:5], [str(self.dev), '--scratch'])
         self.commands.clear()
         self.fast('--only', 'compiler-tests', '--no-cache')
         self.assertEqual(self.commands['compiler-tests'],
                          [str(self.dev), 'test', '--no-cache', str(self.package / 'compiler')])
-        self.commands.clear()
-        self.fast('--only', 'compiler-receipts')
-        self.assertIn('--build-only', self.commands['compiler-receipts'])
-        self.assertEqual(self.commands['compiler-receipts'][-1], '--fit-memory')
-        self.fast('--receipts', 'generated')
-        self.assertEqual(self.commands['compiler-receipts'][-1], '--driver=generated')
 
     def test_compiler_and_filtered_host_cases_run_the_bootstrapped_compiler(self):
         self.write('compiler/src/checker/engine_moves.kova')
@@ -1914,7 +1781,7 @@ class FastReceipts(unittest.TestCase):
               patch.object(t, 'changes', return_value=Diff(())),
               patch.object(t, 'run_steps', side_effect=[None, 'PASS 1.0s\nnote: not run: core: why'] + ['PASS 1.0s'] * 5)
               as run):
-            args = Namespace(update=False, no_cache=False, receipts=None, compiler_mode=None,
+            args = Namespace(update=False, no_cache=False, compiler_mode=None,
                              base='main', dry_run=False, filter=None, only=None, verbose=False)
             self.assertEqual(t.fast(args), 1)
             scratch = run.call_args.args[5]
@@ -2742,22 +2609,18 @@ class IntegratedRun(unittest.TestCase):
             self.assertEqual(engine.call_args.args[1]['shard'], 'cases-2')
             self.git.assert_not_called()
 
-    def test_the_package_and_receipts_lanes_need_the_development_bootstrap(self):
-        for lane in ('compiler-package', 'compiler-receipts'):
-            with self.subTest(lane=lane):
-                args = ['main', '--only', lane]
-                self.outcomes = ['pass']
-                with patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine:
-                    self.assertEqual(t.main(args), 0)
-                    cfg = engine.call_args.args[1]
-                    self.assertEqual(cfg['compiler'], 'development')
-                    self.assertEqual({name for name, (run, _) in plan(cfg).items() if run}, {lane})
-                    with self.assertRaisesRegex(ValueError, 'requires the development bootstrap'):
-                        t.main([*args, '--candidate', sys.executable])
-                    engine.assert_called_once()
-                rows = plan(dict(cfg, only=None))
-                self.assertTrue(rows['compiler-package'][0])
-                self.assertNotIn('compiler-receipts', rows)  # by name alone
+    def test_the_package_lane_needs_the_development_bootstrap(self):
+        args = ['main', '--only', 'compiler-package']
+        self.outcomes = ['pass']
+        with patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine:
+            self.assertEqual(t.main(args), 0)
+            cfg = engine.call_args.args[1]
+            self.assertEqual(cfg['compiler'], 'development')
+            self.assertEqual({name for name, (run, _) in plan(cfg).items() if run}, {'compiler-package'})
+            with self.assertRaisesRegex(ValueError, 'requires the development bootstrap'):
+                t.main([*args, '--candidate', sys.executable])
+            engine.assert_called_once()
+        self.assertTrue(plan(dict(cfg, only=None))['compiler-package'][0])
 
     def test_external_compiler_never_uses_or_publishes_saved_passes(self):
         self.outcomes = ['pass', 'pass', 'FAIL']

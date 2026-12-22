@@ -1,1 +1,0 @@
-Forward indexed and reversed walks over fixed array parameters. The file also declares their slice type: a walk reads the array as a slice, and an array whose slice type the declarations did not supply is outside the slice.

@@ -13,8 +13,8 @@ build's when the build fails; a commit without that tool is refused (exit 75) un
 COMMAND see the environment of a login shell of the user's, as in their terminal: the Mac side starts in one and
 keeps what it had before python3 started, not what Apple's python3 (an xcrun shim) adds, as SDKROOT; then
 Lima and, where macOS's own python3 is older than the 3.11 the repository's tools need, the newest
-Homebrew one go first on the PATH. Nothing here needs Zig. A host that has one, for the benchmarks' Zig lanes or the
-frozen reference compiler, keeps it: on the Mac, a ~/opt/zig-* goes last on the PATH. The default host is
+Homebrew one go first on the PATH. Nothing here needs Zig. A host that has one, for the benchmarks' Zig
+lanes, keeps it: on the Mac, a ~/opt/zig-* goes last on the PATH. The default host is
 linux-arm64. Pushes don't wait: each run pushes to a ref of its own, so runs from any checkout, of one commit or
 several, never fail each other's. Ending the caller ends the run. Exit 75 with "not run: ..." when
 KOVA_REMOTE_HOST is unset, the Mac is unreachable, the VM won't start or the connection drops: never a pass.
@@ -290,16 +290,14 @@ def checkout_build_run(repo, runs, sha, build, command):
     shutil.rmtree(src, ignore_errors=True)
     must(git + ['worktree', 'prune'], 'git worktree prune')
     must(git + ['worktree', 'add', '--detach', '--quiet', str(src), sha], 'git worktree add')
-    # Keeps a COMMAND's own build of the frozen reference compiler warm across runs.
-    env = dict(os.environ, ZIG_LOCAL_CACHE_DIR=str(runs / 'zig-cache'))
     if build:
         if not (src / BUILDER).exists():
             raise NotRun(f'{sha[:12]} has no {BUILDER} to build its compiler with; pass --no-build')
-        code = timed(BUILDER, ['python3', '-B', BUILDER], cwd=src, env=env)
+        code = timed(BUILDER, ['python3', '-B', BUILDER], cwd=src)
         if code != 0:
             say('the build failed; command not run')
             return code
-    return timed(shlex.join(command), command, cwd=src, env=env)
+    return timed(shlex.join(command), command, cwd=src)
 
 
 def mac(host, sha, run_ref, build, first, *command):

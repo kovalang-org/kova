@@ -1,5 +1,0 @@
-# Declared operator signatures
-
-The first check stops at declaration errors. The diagnostic check also reports uses of missing arithmetic and comparison operators, including a scaling literal that gets no type from the rejected declaration. Other calls diagnose the operand type of the declaration that won the scaling or bare-pair slot. A comparison in another module uses the first valid declaration even though it is private, because `std::Order` fixes its signature.
-
-The receipt compares the full ordered diagnostic and edit tapes. The headers exercise competing errors, written and alias-hidden specialisations, constraints on foreign operands and duplicate pointer families without conflating `AnyPtr` with `Ptr<T>`. A written eligibility error can coexist with a resolved signature that still takes a slot. Resolved types and signature names are inputs, not registration decisions. The receipt checks that an open generic signature can take a slot, without testing the binding of its type parameters at call sites. Controls change every diagnostic and edit separately and exchange diagnostics within one declaration, between files of a module and across modules.

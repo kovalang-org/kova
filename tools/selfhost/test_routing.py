@@ -1,4 +1,4 @@
-"""Only narrow a package or receipt run for a known source graph."""
+"""Only narrow a package run for a known layout."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -8,30 +8,19 @@ import routing
 
 
 class Selection(unittest.TestCase):
-    def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
-        self.write('kova.toml', 'name = "compiler"')
-        self.write('src/input/linux.kova')
-        self.write('src/shared/macos.kova', 'import compiler::input')
-        self.write('src/shared/linux.kova')
-        self.write('src/other/read.kova')
-        self.write('src/other/read.test.kova', 'import compiler::input')
-        self.write('cmd/tool/main.kova', 'import compiler::shared')
-        for driver in ('shared', 'other', 'generated'):
-            base = 'tests/' + driver
-            self.write(base + '/kova.toml', '[deps.compiler]\npath = "../.."')
-            self.write(base + '/src/main.kova', 'import compiler::' + driver)
-            self.write(base + '/receipt.toml', 'generate = "fixture.py"' if driver == 'generated' else 'argv = []')
+    def test_module_selection_includes_deleted_sources_and_commands_not_other_packages(self):
+        paths = ['compiler/src/nested/checker/check.linux.kova', 'compiler/src/nested/checker/a.test.kova',
+                 'compiler/src/deleted.kova', 'compiler/cmd/tool/main.kova', 'tests/cases/a/main.kova',
+                 'compiler/README.md', 'compiler/src/host/host.c', 'compiler/src/lower/testdata/example.kova']
+        self.assertEqual(routing.test_modules(paths), ['cmd/tool', 'src', 'src/host', 'src/lower', 'src/nested/checker'])
+        self.assertIsNone(routing.test_modules([*paths, 'compiler/kova.toml']))
 
-    def write(self, name, text=''):
-        path = self.root / 'compiler' / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
-
-    def test_only_edited_modules_but_transitive_drivers_across_hosts(self):
-        changed = ['compiler/src/input/linux.kova']
-        self.assertEqual(routing.test_modules(changed), ['src/input'])
-        self.assertEqual(routing.receipt_selection(self.root, changed), (['generated', 'shared'], ['other']))
+    def test_test_targets_do_not_include_unaffected_descendants(self):
+        files = set(map(Path, ['src/root.test.kova', 'src/a/own.test.kova', 'src/a/sub/child.test.kova',
+                               'src/a/unaffected/other.test.kova', 'src/b/other.test.kova']))
+        modules = set(map(Path, ['src', 'src/a', 'src/a/sub']))
+        self.assertEqual(routing.test_targets(files, modules),
+                         list(map(Path, ['src/a/own.test.kova', 'src/a/sub', 'src/root.test.kova'])))
 
     def test_formatter_edits_keep_the_parser_module_in_development(self):
         focus = Path('src/parser/format.test.kova')
@@ -41,7 +30,7 @@ class Selection(unittest.TestCase):
             self.assertEqual(routing.test_targets(files, modules), [focus.parent])
 
     def test_missing_modules_widen_even_in_mixed_edits(self):
-        package = self.root / 'compiler'
+        package = Path('compiler')
         with patch('routing.subprocess.run') as listing, patch('routing.subprocess.call', return_value=0) as run:
             listing.return_value.returncode = 0
             listing.return_value.stdout = 'src/shared/a.test.kova: example\n'
@@ -61,7 +50,7 @@ class Selection(unittest.TestCase):
             self.assertEqual(run.call_count, 1)
 
     def test_many_file_selectors_run_once_and_propagate_failure(self):
-        package = self.root / 'compiler'
+        package = Path('compiler')
         root = [f'src/{name}.test.kova: example\n' for name in 'abcd']
         leaves = ''.join(f'src/{name}/own.test.kova: example\n' for name in 'abcd')
         with patch('routing.subprocess.run') as listing, patch('routing.subprocess.call', return_value=1) as run:
@@ -81,37 +70,6 @@ class Selection(unittest.TestCase):
             modules = [f'src/{name}' for name in 'abcd']
             self.assertEqual(routing.run_tests('kova', package, modules, False), 0)
             run.assert_called_once_with(['kova', 'test', *(package / m for m in modules)])
-
-    def test_deletion_rename_mixed_or_unknown_inputs_widen_receipt_selection(self):
-        for extra in ('compiler/src/old/name.kova', 'compiler/src/generated.inc', 'tools/helper.py'):
-            with self.subTest(extra=extra):
-                changed = ['compiler/src/input/linux.kova', extra]
-                self.assertIsNone(routing.receipt_selection(self.root, changed))
-
-    def test_audited_api_does_not_hide_a_new_transitive_user(self):
-        self.write('src/parser/read.kova')
-        self.write('src/checker/read.kova', 'import compiler::parser')
-        self.write('tests/shared/src/main.kova', 'import compiler::checker')
-        self.write('tests/shared/receipt.toml', 'argv = []\nvia = []')
-        changed = ['compiler/src/parser/read.kova']
-        self.assertIsNone(routing.receipt_selection(self.root, changed))
-        self.write('src/input/macos.kova', 'import compiler::parser')
-        self.write('src/checker/read.kova', 'import compiler::parser\nimport compiler::input')
-        self.assertEqual(routing.receipt_selection(self.root, changed)[0], ['generated', 'shared'])
-
-    def test_unclassified_declarations_and_empty_selection_widen(self):
-        self.write('tests/shared/src/main.kova', 'import compiler::checker')
-        self.write('tests/shared/receipt.toml', 'argv = []\nvia = []')
-        self.write('src/checker/engine_new.kova', 'pub fn (e: Engine).read() {}\npub const VALUE = 0')
-        self.assertIn('shared', routing.receipt_selection(self.root, ['compiler/src/checker/engine_new.kova'])[0])
-        self.write('tests/generated/receipt.toml', 'argv = []\ngenerator_reads = []\ngenerate = ["fixture.py"]')
-        self.write('src/unread/new.kova')
-        self.assertIsNone(routing.receipt_selection(self.root, ['compiler/src/unread/new.kova']))
-
-    def test_unclaimed_module_widens_even_with_another_hit_and_an_opaque_generator(self):
-        self.write('src/new_module/read.kova')
-        changed = ['compiler/src/input/linux.kova', 'compiler/src/new_module/read.kova']
-        self.assertIsNone(routing.receipt_selection(self.root, changed))
 
 
 class CheckPlan(unittest.TestCase):

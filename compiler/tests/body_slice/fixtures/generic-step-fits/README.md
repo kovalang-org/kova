@@ -1,1 +1,0 @@
-The template's addition overflows for `u8` but fits for `u16`. The only checker diagnostic is the unrelated concrete overflow on the right. Keeping that witness in the same body exercises the template check without needing specialisation or excluding any diagnostic rows.

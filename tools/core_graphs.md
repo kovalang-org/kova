@@ -24,7 +24,7 @@ After the four bytes `CGI3` come frames, then a zero word. Each frame is little-
 
 | Kind | TSV row | Part |
 |---|---|---|
-| 0 | `graph` at stage `pre-opt` | the graph rows and the verifier's inputs, then the index rows: the actual Zig definition/predecessor/RPO/rank/immediate-dominator/interval rows |
+| 0 | `graph` at stage `pre-opt` | the graph rows and the verifier's inputs, then the index rows: the definition/predecessor/RPO/rank/immediate-dominator/interval rows |
 | 1 | `graph` at any later stage | the graph rows; empty for an `unchanged` or `skipped` stage, whose graph is the same body's previous frame's |
 | 2 | the lane header, and every tape row whose last field is a digest | that digest's value |
 
@@ -47,26 +47,4 @@ The kind-2 rows are, with their values:
 
 Every other tape row (roots, edges, closures, exports, outlines, recipes, resolver queries and results, kept variants and their costs, splice admissions and budgets, copies, held fragments) is already all fields in the TSV and has no frame.
 
-Before running the recipe, apply the repository-root `CPATH` and `CC` settings in [Porting Kova's compiler](../compiler/PORTING.md) so the pilot finds and links `libkova_cread`.
-
-```sh
-# From the repository root, with zig-out/bin/kova built and a fresh $out.
-export KOVA_CACHE=0 LC_ALL=C SOURCE_DATE_EPOCH=1
-KOVA_INTERNAL_CORE_GRAPHS="$out/zig.tsv" KOVA_INTERNAL_CORE_GRAPH_ROWS="$out/zig.cgi" \
-  zig-out/bin/kova build --no-cache --release --out-dir="$out/program" bench/lox/kova
-zig-out/bin/kova build --release --out-dir="$out/replay" compiler/pilots/core_graph_rows
-"$out/replay/core_graph_rows" "$out/zig.cgi" "$out/kova.cgi"
-python3 -B tools/core_graphs.py --rows-for "$out/zig.tsv" "$out/zig.cgi" "$out/kova.cgi"
-```
-
-The replay reads one body at a time, decodes into the reusable Kova owner, verifies it with the recorded inputs as the existing verifier does, and writes fresh graph and index rows. It stops at the first refused graph. The prototype encodings are written back as recorded. The replay passes frames of kinds 1 and 2 through unchanged. The comparator requires a frame for every graph row and lane header and names the body and stage, column family (graph, index or value), and byte of the first difference. This developer fixture is not a supported or untrusted-input format.
-
-### Verdicts and malformed controls
-
-`core_graph_rows verdicts FIXTURE` prints each kind-0 frame's verdict: `accepted`, or the first fault in the existing verifier's words (reason, pass, then the item receipt or the block and operation, with its source site). `core_graph_rows controls DIR FIXTURE...` writes one fixture per verifier rule into `DIR`: the first frame, in the order given, that has the operation the rule is about, with that rule broken. It skips frames with an array receipt, since only the recording answers their layouts. `kova --internal-verify-graph-rows FIXTURE` decodes each kind-0 frame into the existing compiler's graph and verifies it with the frame's inputs; a refusal stops it with the verifier's report, as a build would, and it skips frames with an array receipt. `tools/selfhost/graph_controls.py` runs both verifiers on each control and compares the verdicts:
-
-```sh
-mkdir "$out/controls"
-"$out/replay/core_graph_rows" controls "$out/controls" "$out/zig.cgi"
-python3 -B tools/selfhost/graph_controls.py zig-out/bin/kova "$out/replay/core_graph_rows" "$out"/controls/*.cgi
-```
+`python3 tools/core_graphs.py --rows-for LEFT.tsv LEFT.cgi RIGHT.cgi` compares two recordings of one TSV receipt. It requires a frame for every graph row and lane header and names the body and stage, column family (graph, index or value), and byte of the first difference. This developer fixture is not a supported or untrusted-input format.

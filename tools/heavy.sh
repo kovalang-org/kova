@@ -12,7 +12,6 @@
 #   cases         whole-tree case sweeps (including dev check), case chunks, census and soundness
 #                 (3 FIFO tokens shared with the legacy corpus class; up to 3 case workers per token)
 #   build         optimised kova builds (1 FIFO token, separate from cases)
-#                 A cold Zig ReleaseFast compiler alone peaks at 9 GiB of the 20 GiB soft limit.
 #   candidate     development builds of the compiler and its drivers (5 tokens, up to 10 with headroom)
 #                 FIFO unless KOVA_LANDING=1 gets priority; any earlier candidate yields at most once.
 #                 Budget for the linker too: a driver build alone can reach 1.8 GiB.

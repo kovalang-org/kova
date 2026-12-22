@@ -53,7 +53,7 @@ fn run_memory(
     return out
 }
 
-// As in memory_test.zig: a fill with a dynamic byte cannot be recorded,
+// A fill with a dynamic byte cannot be recorded,
 // but still invalidates the earlier zero in the part it overwrote.
 test "a write with no table entry shadows an older fill" {
     var g = Graph.new()
@@ -79,6 +79,136 @@ test "a write with no table entry shadows an older fill" {
     var counts = MemoryCounts{ .. }
     testing::expect(try run_memory(g, mut p, false, mut counts) == null)
     testing::expect(counts.bounded == 0)
+}
+
+fn memory_fill(g: mut Graph, dest: ValueId, bytes: u32, byte: ValueId) {
+    g->effect(Op.MemFill{ disp: 0, dest: dest, byte: byte, bytes: bytes })
+}
+
+fn memory_copy(g: mut Graph, dest: ValueId, source: ValueId, bytes: u32) {
+    g->effect(
+        Op.MemCopy{
+            disp: 0,
+            from_disp: 0,
+            dest: dest,
+            source: source,
+            bytes: bytes,
+            snapshot: false,
+        },
+    )
+}
+
+fn zero_fill(g: mut Graph, slot: ValueId, bytes: u32) {
+    let zero: core::ValueId = g->emit(core::STATUS, Op.Iconst{ bits: 0 })
+    memory_fill(mut g, slot, bytes, zero)
+}
+
+fn count_loads(g: Graph) usize {
+    var n: usize = 0
+    for row in g.inst_rows() {
+        match row.op {
+            Op.Load => n += 1
+            _ => {}
+        }
+    }
+    return n
+}
+
+// The loads left after the pass. A stale entry would replace one by a value.
+fn loads_left(g: Graph, p: mut Payloads) usize!core::Fault {
+    var counts = MemoryCounts{ .. }
+    let out: ?Graph = try run_memory(g, mut p, false, mut counts)
+    if out == null {
+        return count_loads(g)
+    }
+    return count_loads(out)
+}
+
+test "a copy its source's write ends also ends the fill it shadowed" {
+    var g = Graph.new()
+    var p = Payloads.new()
+    g->start([Lane.Ptr, Lane.Ptr, core::WORD])
+    let s: ValueId = memory_slot(mut g, 16)
+    zero_fill(mut g, s, 16)
+    memory_copy(mut g, s, ValueId{ index: 0 }, 8)
+    g->write_at(ValueId{ index: 0 }, 0, ValueId{ index: 2 })
+    let r: ValueId = g->read_at(core::WORD, s, 0)
+    memory_copy(mut g, ValueId{ index: 1 }, s, 16)
+    g->end(Term.Ret{ value: r })
+    testing::expect((try loads_left(g, mut p)) == 1)
+}
+
+test "a store a read can't take at its width shadows the fill under it" {
+    var g = Graph.new()
+    var p = Payloads.new()
+    g->start([Lane.Bool, Lane.Ptr, core::WORD])
+    let s: ValueId = memory_slot(mut g, 8)
+    zero_fill(mut g, s, 8)
+    g->write_at(s, 0, ValueId{ index: 0 })
+    let byte: ValueId = g->read_at(core::STATUS, s, 0)
+    memory_copy(mut g, ValueId{ index: 1 }, s, 8)
+    g->write_at(ValueId{ index: 1 }, 8, byte)
+    g->end(Term.Ret{ value: ValueId{ index: 2 } })
+    testing::expect((try loads_left(g, mut p)) == 1)
+}
+
+test "a fill forgotten for want of room is not taken back at a join" {
+    var g = Graph.new()
+    var p = Payloads.new()
+    g->start([Lane.Bool, Lane.Ptr, core::WORD])
+    let x = ValueId{ index: 2 }
+    let s: ValueId = memory_slot(mut g, 8)
+    let t: ValueId = memory_slot(mut g, 64 * 8)
+    zero_fill(mut g, s, 8)
+    // The pass keeps 64 entries: these and the fill are all of them.
+    for i in 0..<u32(63) {
+        g->write_at(t, i * 8, x)
+    }
+    let left: core::BlockId = g->block([])
+    let right: core::BlockId = g->block([])
+    let join: core::BlockId = g->block([])
+    g->end(Term.Branch{ cond: ValueId{ index: 0 }, yes: left, no: right })
+    g->begin(left)
+    g->write_at(t, 63 * 8, x)
+    // Nothing remembers the fill here, so this write has nothing to end.
+    g->write_at(s, 0, x)
+    g->end(Term.Jump{ to: join, args: core::Run<ValueId>{ .. } })
+    g->begin(right)
+    g->end(Term.Jump{ to: join, args: core::Run<ValueId>{ .. } })
+    g->begin(join)
+    let r: ValueId = g->read_at(core::WORD, s, 0)
+    memory_copy(mut g, ValueId{ index: 1 }, s, 8)
+    let after: ValueId = offset_address(mut g, ValueId{ index: 1 }, 8)
+    memory_copy(mut g, after, t, 64 * 8)
+    g->end(Term.Ret{ value: r })
+    testing::expect((try loads_left(g, mut p)) == 1)
+}
+
+test "two blocks that enter each other keep the reads the other may have written" {
+    var g = Graph.new()
+    var p = Payloads.new()
+    g->start([Lane.Bool, Lane.Ptr, core::WORD])
+    let cond = ValueId{ index: 0 }
+    let out = ValueId{ index: 1 }
+    let x = ValueId{ index: 2 }
+    let s: ValueId = memory_slot(mut g, 8)
+    zero_fill(mut g, s, 8)
+    let left: core::BlockId = g->block([])
+    let right: core::BlockId = g->block([])
+    let exit: core::BlockId = g->block([])
+    g->end(Term.Branch{ cond: cond, yes: left, no: right })
+    let blocks: [_]core::BlockId = [left, right]
+    for i in 0..<usize(2) {
+        g->begin(blocks[i])
+        let seen: ValueId = g->read_at(core::WORD, s, 0)
+        g->write_at(out, u32(8 + 8 * i), seen)
+        g->write_at(s, 0, x)
+        g->end(Term.Branch{ cond: cond, yes: blocks[1 - i], no: exit })
+    }
+    g->begin(exit)
+    memory_copy(mut g, out, s, 8)
+    g->end(Term.Ret{ value: x })
+    testing::expect((try loads_left(g, mut p)) == 2)
 }
 
 test "a load across a join can reread the copy source but not reuse the earlier load" {

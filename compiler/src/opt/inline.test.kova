@@ -1,0 +1,719 @@
+import std
+import std::testing
+import kova_selfhost::core
+
+const FOUR_BYTES: u64 = 1
+const FIVE_BYTES: u64 = 2
+const TEXT_U64: u32 = 59
+
+// Answers for entries 0 and up, and closures the same way.
+struct Kept implements Resolver {
+    variants: List<VariantId> = List<VariantId>.new(),
+    requests: u32 = 0,
+    producer: bool = false,
+    once: bool = false,
+}
+
+fn (r: mut Kept)->resolve(callee: Code, _: bool, _: mut Store) ?VariantId {
+    r.requests += 1
+    let id: u32
+    match callee {
+        Code.Entry => id = callee.id
+        Code.Closure => id = callee.id
+        Code.Outline => return null
+    }
+    if usize(id) >= r.variants.len() {
+        return null
+    }
+    return r.variants[usize(id)]
+}
+
+fn (_: mut Kept)->admission(_: Admission) {}
+
+fn (_: Kept).target() Code {
+    return Code.Entry{ id: 99 }
+}
+
+fn (r: Kept).called_once(entry: u32) bool {
+    return r.once && entry == 0
+}
+
+fn (r: Kept).own_producer() bool {
+    return r.producer
+}
+
+fn (_: Kept).code_params(_: u32, out: mut List<core::ValueId>) {
+    out->clear()
+}
+
+fn (_: Kept).specialising() bool {
+    return false
+}
+
+fn (_: mut Kept)->specialise(_: CopyKey, _: mut Store) ?u32 {
+    return null
+}
+
+fn (_: Kept).copy_key() ?CopyKey {
+    return null
+}
+
+fn (_: mut Kept)->eligible(_: []core::ValueId) {}
+
+fn (_: Kept).array(ty: core::TypeKey) ?core::ArrayLayout {
+    if ty.source == FOUR_BYTES {
+        return core::ArrayLayout{ count: 4, stride: 1 }
+    }
+    if ty.source == FIVE_BYTES {
+        return core::ArrayLayout{ count: 5, stride: 1 }
+    }
+    return null
+}
+
+struct Splices {
+    store: Store,
+    kept: Kept,
+    rules: Rules = Rules{ .. },
+}
+
+struct Spliced {
+    b: PassGraph,
+    changed: bool,
+    counts: InlineCounts,
+}
+
+// An entry's body: its parameters, then the inherited site.
+fn entry_body(params: []Lane, result: ?Lane) PassGraph {
+    var inputs: List<Lane> = params.clone()
+    inputs->push(Lane.Ptr)
+    return PassGraph.of(inputs, result)
+}
+
+fn Splices.new(bodies: usize) Splices {
+    return Splices{ store: Store.new(bodies), kept: Kept{ .. }, .. }
+}
+
+fn (b: PassGraph).kept_in(store: mut Store, once: bool) ?VariantId!core::Fault {
+    var ix = Index.new()
+    try b.g.verify_local(b.p, b.sig, [], mut ix)
+    var calls = core::VerifyInputs.new()
+    for i in 0..<usize(b.sig.inputs - 1) {
+        calls.shapes.lanes->push(b.g.lane_rows()[i])
+    }
+    let shape = core::Shape{
+        params: core::Run<Lane>{ start: 0, count: b.sig.inputs - 1 },
+        result: b.sig.result,
+        ..
+    }
+    return store->keep_for_call(b.g, b.p, ix, b.sig, [], shape, calls, once)
+}
+
+fn (s: mut Splices)->keep(b: PassGraph, once: bool) VariantId!core::Fault {
+    let id: ?VariantId = try b.kept_in(mut s.store, once)
+    if id == null {
+        panic("the callee is not kept")
+    }
+    s.kept.variants->push(id)
+    return id
+}
+
+fn (s: mut Splices)->splice(b: PassGraph) Spliced!core::Fault {
+    return try s->splice_calls(b, core::VerifyInputs.new())
+}
+
+fn (s: mut Splices)->splice_calls(b: PassGraph, calls: core::VerifyInputs) Spliced!core::Fault {
+    var after: PassGraph = b.clone()
+    var ix = Index.new()
+    try b.g.verify_local(b.p, b.sig, [], mut ix)
+    var pass = Inline.new()
+    var out = Graph.new()
+    var counts = InlineCounts{ .. }
+    let changed: bool = pass->run(
+        b.g,
+        mut after.p,
+        mut ix,
+        Caller{ inputs: b.sig.inputs, formals: b.sig.inputs - 1, .. },
+        calls,
+        mut s.store,
+        mut s.kept,
+        s.rules,
+        mut out,
+        mut counts,
+    )
+    if changed {
+        after.g = own out
+        try after.g.verify_local(after.p, after.sig, [], mut ix)
+    }
+    return Spliced{ b: own after, changed: changed, counts: counts }
+}
+
+fn (b: mut PassGraph)->next_block() BlockId {
+    let next: BlockId = b.g->block([])
+    b->jump(next, [])
+    b->begin(next)
+    return next
+}
+
+fn (b: mut PassGraph)->many_blocks(count: usize) {
+    for _ in 0..<count {
+        b->next_block()
+    }
+}
+
+fn (b: mut PassGraph)->many_words(count: usize) {
+    for _ in 0..<count {
+        b->word(0)
+    }
+}
+
+// The lines of the calls left, in block order.
+fn (b: PassGraph).calls_left() List<u32> {
+    var left = List<u32>.new()
+    for inst in b.g.inst_rows() {
+        match inst.op {
+            Op.Call => {
+                let site: ?core::SiteId = b.p.call(inst.op.call).site
+                if site != null {
+                    left->push(b.p.site(site).line)
+                }
+            }
+            _ => {}
+        }
+    }
+    return left
+}
+
+// A body of `blocks` empty blocks, `words` literals and no result.
+fn filler(words: usize, blocks: usize) PassGraph {
+    var b: PassGraph = entry_body([], null)
+    b->many_words(words)
+    b->many_blocks(blocks)
+    b->ret(null)
+    return b
+}
+
+test "splicing a known indirect call closes its result home, and checks move to the tail" {
+    var callee: PassGraph = entry_body([Lane.Ptr], core::WORD)
+    let seven: ValueId = callee->word(7)
+    callee.g->write_at(FIRST, 0, seven)
+    callee->ret(seven)
+    var s = Splices.new(0)
+    try s->keep(callee, false)
+    var b: PassGraph = entry_body([], core::WORD)
+    let home: ValueId = memory_slot(mut b.g, 8)
+    let code: ValueId = b.g->emit(Lane.Ptr, Op.ClosureAddr{ ordinal: 0 })
+    let row = core::CallRow{
+        callee: 0,
+        args: b.p->add_values([home]),
+        prototype: 0,
+        site: b->site(7, false),
+    }
+    let call: core::CallId = b.p->add_call(row)
+    let result: ValueId = b.g->emit(core::WORD, Op.CallIndirect{ code: code, call: call })
+    let read: ValueId = b.g->read_at(core::WORD, home, 0)
+    b->ret(b->checked(Arithmetic.Add, result, read))
+    var calls = core::VerifyInputs.new()
+    calls.shapes.lanes->push(Lane.Ptr)
+    let shape = core::Shape{ params: core::Run<Lane>{ start: 0, count: 1 }, result: core::WORD, .. }
+    calls.shapes.rows->push(shape)
+    calls.prototypes->push(0)
+    var out: Spliced = try s->splice_calls(b, calls)
+    testing::expect(out.counts.spliced == 1)
+    let promoted: Promoted = try out.b->promoted()
+    testing::expect(promoted.changed && promoted.b.g.slot_rows().len() == 0)
+}
+
+test "nested inherited sites name the outer call, made only where they are used" {
+    var leaf: PassGraph = entry_body([Lane.Bool], Lane.Bool)
+    let yes: BlockId = leaf.g->block([])
+    let no: BlockId = leaf.g->block([])
+    leaf->branch(FIRST, yes, no)
+    leaf->begin(yes)
+    let slot: ValueId = memory_slot(mut leaf.g, 8)
+    leaf.g->write_at(slot, 0, SECOND)
+    let external = core::CallRow{ callee: 1, args: leaf.p->add_values([SECOND]), .. }
+    leaf.g->effect(Op.Call{ call: leaf.p->add_call(external) })
+    leaf->ret(FIRST)
+    leaf->begin(no)
+    let reason = core::PanicReason.Message{ text: leaf.p->add_data("leaf") }
+    let panicked = core::PanicRow{ site: leaf->site(90, true), reason: reason }
+    leaf.g->end(Term.Panic{ payload: leaf.p->add_panic(panicked) })
+    var s = Splices.new(0)
+    try s->keep(leaf, false)
+
+    var wrapper: PassGraph = entry_body([Lane.Bool], Lane.Bool)
+    let inner = core::CallRow{
+        callee: 0,
+        args: wrapper.p->add_values([FIRST]),
+        site: wrapper->site(90, true),
+        ..
+    }
+    let inner_op = Op.Call{ call: wrapper.p->add_call(inner) }
+    wrapper->ret(wrapper.g->emit(Lane.Bool, inner_op))
+    let mid: Spliced = try s->splice(wrapper)
+    testing::expect(mid.changed)
+    let wrapped: ?VariantId = try mid.b.kept_in(mut s.store, false)
+    if wrapped == null {
+        panic("the wrapper is not kept")
+    }
+    s.kept.variants[0] = wrapped
+
+    var b: PassGraph = entry_body([Lane.Bool], Lane.Bool)
+    let outer = core::CallRow{
+        callee: 0,
+        args: b.p->add_values([FIRST]),
+        site: b->site(7, false),
+        ..
+    }
+    let outer_op = Op.Call{ call: b.p->add_call(outer) }
+    b->ret(b.g->emit(Lane.Bool, outer_op))
+    let out: Spliced = try s->splice(b)
+    var panics: u32 = 0
+    var checked_calls: u32 = 0
+    for block in out.b.g.block_rows() {
+        let term: ?Term = block.term
+        match term {
+            Term.Panic => {
+                let row: core::PanicRow = out.b.p.panic_payload(term.payload)
+                testing::expect(out.b.p.site(row.site).line == 7)
+                panics += 1
+            }
+            null, _ => {}
+        }
+        // The copied store stays before the call, and both name the text
+        // of the outer call, made in this block.
+        let rows: []core::Inst = out.b.g.inst_rows()[usize(block.insts.start)..<block.insts.end()]
+        for i, inst in rows {
+            let op: Op = inst.op
+            match op {
+                Op.Call => {
+                    let row: core::CallRow = out.b.p.call(op.call)
+                    testing::expect(row.callee == 1 && i != 0)
+                    let argument: ValueId = out.b.p.values(row.args)[0]
+                    let before: Op = rows[i - 1].op
+                    match before {
+                        Op.Store => testing::expect(before.value == argument)
+                        _ => testing::expect(false)
+                    }
+                    for made in rows {
+                        let text: Op = made.op
+                        match text {
+                            Op.DataAddr => {
+                                if made.result == argument {
+                                    let bytes: []u8 = out.b.p.data(text.bytes)
+                                    testing::expect(bytes == "caller.kova:7:3".bytes())
+                                    checked_calls += 1
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    testing::expect(panics == 1 && checked_calls == 1)
+}
+
+test "the variant budget passes 32 bits, and a body past the small size is charged its rows" {
+    testing::expect(Store.new(3_000_000).limit == 6_144_000_000)
+    let small: PassGraph = filler(80, 0)
+    testing::expect(within_small(small.g))
+    var eighty_one: PassGraph = entry_body([], null)
+    eighty_one->many_words(81)
+    eighty_one->ret(null)
+    testing::expect(!within_small(eighty_one.g))
+    // The same rows, with a literal's bytes in place of a word.
+    var leaf: PassGraph = entry_body([], null)
+    leaf->many_words(80)
+    let literal: String = "payload"
+    leaf.g->emit(Lane.Ptr, Op.DataAddr{ bytes: leaf.p->add_data(literal) })
+    leaf->ret(null)
+    var store = Store.new(6000)
+    testing::expect((try eighty_one.kept_in(mut store, false)) != null)
+    let rows: u64 = store.units
+    testing::expect((try leaf.kept_in(mut store, false)) != null)
+    let cost: u64 = store.units - rows
+    testing::expect(cost == rows + u64(literal.len()))
+    var capped = Store.new(6000)
+    capped.limit = 2 * cost - 1
+    testing::expect((try leaf.kept_in(mut capped, false)) != null)
+    testing::expect((try leaf.kept_in(mut capped, false)) == null)
+    testing::expect(capped.units == cost && capped.kept == 1 && capped.capped == 1)
+    // The small size bounds a small body, so it's kept past the budget.
+    testing::expect((try small.kept_in(mut capped, false)) != null)
+    capped.limit += 1
+    testing::expect((try leaf.kept_in(mut capped, false)) != null)
+    testing::expect(capped.units == 2 * cost)
+}
+
+enum LargeSite implements std::Equality {
+    Loop,
+    Entry,
+    Arm,
+}
+
+test "large callees splice in loops or a small wrapper's entry, but not its growth arm" {
+    let leaf: PassGraph = filler(0, 29)
+    testing::expect(!within_small(leaf.g))
+    var s = Splices.new(0)
+    try s->keep(leaf, false)
+    for place in [LargeSite.Loop, LargeSite.Entry, LargeSite.Arm] {
+        var b: PassGraph = entry_body([Lane.Bool], null)
+        match place {
+            LargeSite.Loop => {
+                b->call(0, [], 1)
+                b->many_blocks(30)
+                b->call(0, [], 2)
+                let again: BlockId = b.at
+                let exit: BlockId = b.g->block([])
+                b->branch(FIRST, again, exit)
+                b->begin(exit)
+                b->call(0, [], 3)
+            }
+            LargeSite.Entry => b->call(0, [], 1)
+            LargeSite.Arm => {
+                b->next_block()
+                b->call(0, [], 3)
+            }
+        }
+        b->ret(null)
+        let out: Spliced = try s->splice(b)
+        let left: List<u32> = out.b.calls_left()
+        match place {
+            LargeSite.Loop => testing::expect(left == [1, 3])
+            LargeSite.Entry => testing::expect(left.len() == 0)
+            LargeSite.Arm => testing::expect(!out.changed)
+        }
+    }
+}
+
+enum HotSite implements std::Equality {
+    Hot,
+    Full,
+    Nested,
+}
+
+test "a large callee's image budget spans callers and keeps room for hot sites" {
+    let ops: usize = 128
+    var s = Splices.new(0)
+    let kept: VariantId = try s->keep(filler(ops, 0), false)
+    var cold: PassGraph = entry_body([], null)
+    cold->call(0, [], 1)
+    cold->ret(null)
+    for _ in 0..<(SPLICE_INSTS / ops) {
+        testing::expect((try s->splice(cold)).changed)
+    }
+    let refused: Spliced = try s->splice(cold)
+    testing::expect(!refused.changed && refused.counts.growth == 1)
+    testing::expect(usize(s.store.repeated(kept)) == SPLICE_INSTS)
+    for case in [HotSite.Hot, HotSite.Full, HotSite.Nested] {
+        if case == HotSite.Full {
+            s.store->repeat(kept, u32(2 * SPLICE_INSTS) - s.store.repeated(kept))
+        }
+        let spent: u32 = s.store.repeated(kept)
+        var b: PassGraph = entry_body([Lane.Bool], null)
+        let outer: BlockId = b->next_block()
+        if case == HotSite.Nested {
+            b->next_block()
+        }
+        b->call(0, [], 2)
+        let again: BlockId = b.at
+        let exit: BlockId = b.g->block([])
+        b->branch(FIRST, again, exit)
+        b->begin(exit)
+        if case == HotSite.Nested {
+            let done: BlockId = b.g->block([])
+            b->branch(FIRST, outer, done)
+            b->begin(done)
+        }
+        b->ret(null)
+        let out: Spliced = try s->splice(b)
+        if case == HotSite.Full {
+            testing::expect(!out.changed && out.counts.growth == 1)
+            testing::expect(s.store.repeated(kept) == spent)
+        } else {
+            testing::expect(out.counts.spliced == 1)
+            testing::expect(s.store.repeated(kept) == spent + u32(ops))
+        }
+    }
+}
+
+enum RareSite implements std::Equality {
+    Rare,
+    Within,
+    Both,
+    Past,
+    Small,
+}
+
+// The loop's head calls 2 on one side (and with `Both` 1 on the other,
+// which makes neither rare); the sides join at the latch, which calls 3
+// (not `Within`). Spliced at 3, the caller is past the large size, so 2
+// stays a call, unless the caller was past it already or is small.
+test "a rare large callee splices only into a producer it keeps within the large size" {
+    var s = Splices.new(0)
+    try s->keep(filler(0, 29), false)
+    s.kept.producer = true
+    let cases: [_]RareSite = [
+        RareSite.Rare,
+        RareSite.Within,
+        RareSite.Both,
+        RareSite.Past,
+        RareSite.Small,
+    ]
+    for case in cases {
+        var b: PassGraph = entry_body([Lane.Bool], null)
+        if case != RareSite.Small {
+            b->many_words(81)
+        }
+        if case == RareSite.Past {
+            b->many_blocks(40)
+        }
+        let head: BlockId = b->next_block()
+        let usual: BlockId = b.g->block([])
+        let side: BlockId = b.g->block([])
+        let latch: BlockId = b.g->block([])
+        let exit: BlockId = b.g->block([])
+        b->branch(FIRST, usual, side)
+        b->begin(usual)
+        if case == RareSite.Both {
+            b->call(0, [], 1)
+        }
+        b->jump(latch, [])
+        b->begin(side)
+        b->call(0, [], 2)
+        b->jump(latch, [])
+        b->begin(latch)
+        if case != RareSite.Within {
+            b->call(0, [], 3)
+        }
+        b->branch(FIRST, head, exit)
+        b->begin(exit)
+        b->ret(null)
+        let out: Spliced = try s->splice(b)
+        testing::expect(out.changed)
+        let left: List<u32> = out.b.calls_left()
+        if case == RareSite.Rare {
+            testing::expect(left == [2])
+        } else {
+            testing::expect(left.len() == 0)
+        }
+    }
+}
+
+test "a callee past the small size splices where its reads go with an argument home" {
+    // Past the small size as rows: 85 reads through the parameter.
+    var leaf: PassGraph = entry_body([Lane.Ptr], core::WORD)
+    var last: ValueId = FIRST
+    for _ in 0..<85 {
+        last = leaf.g->read_at(core::WORD, FIRST, 0)
+    }
+    leaf->ret(last)
+    testing::expect(!within_small(leaf.g))
+    var s = Splices.new(0)
+    let kept: VariantId = try s->keep(leaf, false)
+    testing::expect(s.store.variant(kept).homes == [85])
+    for home in [true, false] {
+        // Not in the entry block, so the wrapper rule doesn't apply.
+        var b: PassGraph = entry_body([Lane.Ptr], core::WORD)
+        b->next_block()
+        let arg: ValueId
+        if home {
+            arg = memory_slot(mut b.g, 8)
+            b.g->write_at(arg, 0, b->word(7))
+        } else {
+            arg = FIRST
+        }
+        let row = core::CallRow{
+            callee: 0,
+            args: b.p->add_values([arg]),
+            site: b->site(7, false),
+            ..
+        }
+        b->ret(b.g->emit(core::WORD, Op.Call{ call: b.p->add_call(row) }))
+        let out: Spliced = try s->splice(b)
+        testing::expect(out.changed == home)
+        testing::expect((out.counts.placement == 0) == home)
+    }
+}
+
+test "a call that shrinks its caller draws on the caps before larger splices in loops" {
+    // 16 splices of the first callee's 31 blocks would spend the cap.
+    var s = Splices.new(0)
+    try s->keep(filler(10, 30), false)
+    try s->keep(filler(0, 0), false)
+    var b: PassGraph = entry_body([Lane.Bool], null)
+    let head: BlockId = b->next_block()
+    for i in 0..<16 {
+        b->call(0, [], u32(i))
+    }
+    let exit: BlockId = b.g->block([])
+    b->branch(FIRST, head, exit)
+    b->begin(exit)
+    b->call(1, [], 7)
+    b->ret(null)
+    let out: Spliced = try s->splice(b)
+    // The empty callee spliced; the last large call in block order didn't.
+    testing::expect(out.b.calls_left() == [15])
+    testing::expect(out.counts.growth == 1)
+}
+
+test "a body past the large size splices at its only call, in a loop of a large caller" {
+    let leaf: PassGraph = filler(300, 0)
+    testing::expect(!within_large(leaf.g))
+    var s = Splices.new(0)
+    let kept: VariantId = try s->keep(leaf, true)
+    testing::expect((try leaf.kept_in(mut s.store, false)) == null)
+    s.kept.once = true
+    s.rules.once = true
+    for large_caller in [true, false] {
+        var b: PassGraph = entry_body([Lane.Bool], null)
+        if large_caller {
+            b->many_words(300)
+        }
+        let head: BlockId = b->next_block()
+        b->call(0, [], 1)
+        let exit: BlockId = b.g->block([])
+        b->branch(FIRST, head, exit)
+        b->begin(exit)
+        b->ret(null)
+        // A small caller stays small for its own callers.
+        testing::expect((try s->splice(b)).changed == large_caller)
+    }
+    testing::expect(s.store.repeated(kept) == 0)
+}
+
+test "a kept body's padded slot bytes are capped at 4 KiB" {
+    // With worst-case padding, 4089 bytes take exactly 4096.
+    for bytes in [_]u32([4089, 4090]) {
+        var leaf: PassGraph = entry_body([], null)
+        leaf.g->add_slot(core::SlotRow{ size: bytes, alignment: 8, stored: 0, .. })
+        leaf->ret(null)
+        var store = Store.new(0)
+        testing::expect(((try leaf.kept_in(mut store, false)) != null) == (bytes == 4089))
+    }
+}
+
+test "growth charges copied slots, hot calls first, then the rest in block order" {
+    var leaf: PassGraph = entry_body([], null)
+    leaf.g->add_slot(core::SlotRow{ size: 1024, alignment: 1, stored: 0, .. })
+    leaf->ret(null)
+    var s = Splices.new(0)
+    try s->keep(leaf, false)
+    var b: PassGraph = entry_body([Lane.Bool], null)
+    b->call(0, [], 1)
+    b->call(0, [], 2)
+    b->next_block()
+    b->call(0, [], 3)
+    b->call(0, [], 4)
+    let head: BlockId = b->next_block()
+    b->call(0, [], 5)
+    b->call(0, [], 6)
+    let exit: BlockId = b.g->block([])
+    b->branch(FIRST, head, exit)
+    b->begin(exit)
+    b->ret(null)
+    let out: Spliced = try s->splice(b)
+    testing::expect(s.kept.requests == 6)
+    testing::expect(out.counts.spliced == 4 && out.counts.growth == 2)
+    testing::expect(out.b.calls_left() == [3, 4])
+}
+
+test "an incoming array's receipt splices only onto a slot that stores that array" {
+    let byte: Lane = core::STATUS
+    var leaf: PassGraph = entry_body([Lane.Ptr, core::WORD], byte)
+    let guard: BlockId = leaf->guard(Predicate.Index{ pair: [SECOND, leaf->word(4)] })
+    let offset: ValueId = leaf->math(Arithmetic.Mul, SECOND, leaf->word(1))
+    let pointer: ValueId = leaf->address(FIRST, offset)
+    leaf.g->add_item(
+        core::ItemBounds{
+            pointer: pointer,
+            guard: guard,
+            stride: 1,
+            backing: core::Backing.Array{ count: 4 },
+        },
+    )
+    leaf->ret(leaf.g->read_at(byte, pointer, 0))
+    var s = Splices.new(0)
+    try s->keep(leaf, false)
+    // `[4]u8`, `[5]u8`, and four bytes with no stored layout.
+    for stored in [FOUR_BYTES, FIVE_BYTES, 0] {
+        var b: PassGraph = entry_body([core::WORD], byte)
+        let slot: core::SlotId = b.g->add_slot(
+            core::SlotRow{ size: 8, alignment: 1, stored: stored, .. },
+        )
+        let home: ValueId = b.g->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
+        let row = core::CallRow{
+            callee: 0,
+            args: b.p->add_values([home, FIRST]),
+            site: b->site(7, false),
+            ..
+        }
+        b->ret(b.g->emit(byte, Op.Call{ call: b.p->add_call(row) }))
+        let out: Spliced = try s->splice(b)
+        testing::expect(out.changed == (stored == FOUR_BYTES))
+        testing::expect((out.b.g.item_rows().len() == 1) == out.changed)
+    }
+}
+
+test "a body that never returns, or loops through two entries, is not kept" {
+    var store = Store.new(0)
+    var b: PassGraph = entry_body([Lane.Bool], null)
+    let left: BlockId = b.g->block([])
+    let right: BlockId = b.g->block([])
+    let exit: BlockId = b.g->block([])
+    b->branch(FIRST, left, right)
+    b->begin(left)
+    b->jump(right, [])
+    b->begin(right)
+    b->branch(FIRST, left, exit)
+    b->begin(exit)
+    b->ret(null)
+    testing::expect((try b.kept_in(mut store, false)) == null)
+    var never: PassGraph = entry_body([], null)
+    let reason = core::PanicReason.Message{ text: never.p->add_data("no return") }
+    let row = core::PanicRow{ site: never->site(7, false), reason: reason }
+    never.g->end(Term.Panic{ payload: never.p->add_panic(row) })
+    testing::expect((try never.kept_in(mut store, false)) == null)
+}
+
+test "a splice bounds a runtime call's scratch, not an address the callee stores" {
+    var leaf: PassGraph = entry_body([Lane.Ptr], null)
+    let scratch: ValueId = memory_slot(mut leaf.g, 24)
+    let published: ValueId = memory_slot(mut leaf.g, 24)
+    let word: ValueId = leaf->word(0)
+    for address in [scratch, published] {
+        let row = core::CallRow{ callee: TEXT_U64, args: leaf.p->add_values([address, word]), .. }
+        leaf.g->effect(Op.RuntimeCall{ call: leaf.p->add_call(row) })
+    }
+    leaf.g->write_at(FIRST, 0, published)
+    leaf->ret(null)
+    var s = Splices.new(0)
+    try s->keep(leaf, false)
+    var b: PassGraph = entry_body([Lane.Ptr], null)
+    b->call(0, [FIRST], 1)
+    b->ret(null)
+    let out: Spliced = try s->splice(b)
+    testing::expect(out.changed)
+    let slots: []core::SlotRow = out.b.g.slot_rows()
+    testing::expect(slots[0].bounded && !slots[1].bounded)
+    // The scratch starts where the splice does, and ends once.
+    var starts: u32 = 0
+    var ends: u32 = 0
+    for inst in out.b.g.inst_rows() {
+        match inst.op {
+            Op.Lifetime => {
+                testing::expect(inst.op.slot.index == 0)
+                if inst.op.live {
+                    starts += 1
+                } else {
+                    ends += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    testing::expect(starts == 1 && ends == 1)
+}

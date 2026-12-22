@@ -6,6 +6,7 @@ first three on PATH. Each invocation takes a fresh output directory. Use the
 same checkout, native producer, runtime and C environment for both phases.
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import shlex
@@ -17,10 +18,64 @@ from qualify_compiler import ROOT, cold, inputs, seed, seed_build
 
 sys.path.insert(0, str(ROOT / 'bench'))
 from build_scale.gen import write_package  # noqa: E402
-from ship_route import clang_wrapper, digest, training_linker  # noqa: E402
 
 
 LLVM_VERSION = '22.1.8'
+
+
+def digest(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def wrapper(path, script):
+    path.write_text('#!/bin/sh\nset -eu\n' + script)
+    path.chmod(0o755)
+    return str(path)
+
+
+def clang_wrapper(out, clang, *flags, objcopy=None, expected_ir=None):
+    # Capture the exact object before the compiler's temporary directory goes away.
+    script = '''previous=
+for last; do
+    if [ "$previous" = -c ]; then ir=$last; fi
+    if [ "$previous" = -o ]; then object=$last; fi
+    previous=$last
+done
+'''
+    if expected_ir is not None:
+        # Reject stale input before Clang can consume a profile or publish a binary.
+        check = ('import hashlib, sys\n'
+                 'with open(sys.argv[1], "rb") as f:\n'
+                 '    if hashlib.file_digest(f, "sha256").hexdigest() != sys.argv[2]:\n'
+                 '        sys.exit("training IR differs")')
+        script += f'{shlex.join([sys.executable, "-c", check])} "$ir" {shlex.quote(expected_ir)}\n'
+    script += f'{shlex.join([str(clang), *flags])} "$@"\n'
+    if objcopy:
+        # Instrument the very same IR, but return only the uninstrumented object
+        # to Kova. Rename after codegen so the training and use profile keys match.
+        script += f'{shlex.quote(str(clang))} -fprofile-generate "$@" -o instrumented.o\n'
+        script += f'{shlex.quote(str(objcopy))} --redefine-syms=link-names instrumented.o\n'
+    return wrapper(out / 'clang', f'{script}cp "$object" {shlex.quote(str(out / "core.o"))}\n')
+
+
+def training_linker(path, driver, runtime):
+    force = '___llvm_profile_runtime' if sys.platform == 'darwin' else '__llvm_profile_runtime'
+    # Reuse the regular system-link command (startup, runtime, C and archives),
+    # substituting Clang's original instrumented object for Kova's code object.
+    return wrapper(path, f'''training=no
+for arg; do
+    shift
+    case "$arg" in
+        */kova-code.o) arg="$PWD/instrumented.o"; training=yes;;
+    esac
+    set -- "$@" "$arg"
+done
+if [ "$training" = yes ]; then
+    set -- "$@" -Wl,-u,{force} {shlex.quote(str(runtime))}
+fi
+exec {shlex.join(driver)} "$@"
+''')
 
 
 def llvm_tool(name):

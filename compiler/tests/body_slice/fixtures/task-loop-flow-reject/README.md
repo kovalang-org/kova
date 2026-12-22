@@ -1,1 +1,0 @@
-Compares the ordered diagnostics for a delayed result read and a read-only capture changed on another path, a borrow carried out of a loop through `break`, a nested group's write meeting an enclosing group's borrow, a plain `=` from a loop of its group, and a change that meets a prior pass's borrow both inside an endless loop and after its early `break`.

@@ -110,7 +110,7 @@ class Setup(unittest.TestCase):
             with (self.subTest(target=target), TemporaryDirectory() as tmp,
                   patch.dict('os.environ', TIER='main', SHARD='', GREEN='', ONLY=target, USER='runner', HOME=tmp),
                   patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value=target),
-                  patch.object(workflow, 'output') as output, patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
+                  patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
                   patch.object(workflow, 'install_go'), patch.object(workflow, 'fetch', side_effect=unpack) as fetch,
                   patch.object(seed_build.seed, 'verify', return_value={'source': pin.source}) as verify):
                 workflow.setup('/tools')
@@ -119,7 +119,6 @@ class Setup(unittest.TestCase):
                 self.assertEqual(archive, pin.archive)
                 verify.assert_called_once_with(dest, pin.manifest)
                 zig.assert_not_called()
-                output.assert_any_call('GITHUB_OUTPUT', 'no_zig=true')  # tests.yml then requires a PATH without it
 
     def test_bad_offline_seed_is_rejected_before_unpacking(self):
         import seed_build
@@ -142,10 +141,9 @@ class Setup(unittest.TestCase):
         for host in workflow.PLATFORMS:
             with (self.subTest(host=host), patch.dict('os.environ', ONLY='runtime-conformance', GREEN='', USER='runner'),
                   patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value=host),
-                  patch.object(workflow, 'output') as output, patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
+                  patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
                   patch.object(workflow, 'fetch') as fetch, patch.object(workflow, 'install_seed') as install):
                 workflow.setup('/tools')
-                output.assert_any_call('GITHUB_OUTPUT', 'no_zig=true')
                 zig.assert_not_called()
                 install.assert_not_called()
                 fetch.assert_not_called()
@@ -204,22 +202,19 @@ class Setup(unittest.TestCase):
             install.assert_not_called()
             self.assertEqual(fetch.call_count, 3)
 
-    def test_only_the_recorded_receipts_install_zig(self):
+    def test_no_run_installs_zig(self):
         lanes = sorted({*batch.available_lanes('main'), *batch.available_lanes('full')} - set(workflow.NO_JOB))
-        self.assertIn('compiler-receipts', lanes)
         for host in ('linux-x86_64', 'linux-arm64', 'macos-arm64'):
             for tier, only in [('main', ''), ('full', ''), *(('full', lane) for lane in lanes)]:
                 with (self.subTest(host=host, tier=tier, only=only),
                       patch.dict('os.environ', TIER=tier, ONLY=only, SHARD='', GREEN='', USER='runner'),
                       patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value=host),
-                      patch.object(workflow, 'output') as output, patch('subprocess.run'),
+                      patch.object(workflow, 'output'), patch('subprocess.run'),
                       patch.object(workflow, 'zig') as zig, patch.object(workflow, 'fetch'),
                       patch.object(workflow, 'install_seed') as install):
                     workflow.setup('/tools')
                     self.assertEqual(install.called, only not in batch.COMPILER_FREE)
-                    self.assertEqual(zig.called, only == 'compiler-receipts')
-                    self.assertEqual(unittest.mock.call('GITHUB_OUTPUT', 'no_zig=true') in output.mock_calls,
-                                     not zig.called)
+                    zig.assert_not_called()
 
     def test_each_machine_gets_the_other_system_s_kits(self):
         text = (WORKFLOWS / 'tests.yml').read_text()
@@ -268,13 +263,12 @@ class Setup(unittest.TestCase):
         with (patch.dict('os.environ', TIER='full', ONLY='tls-suites', SHARD='', GREEN='', USER='runner'),
               patch.object(workflow, 'as_main'), patch('subprocess.run'),
               patch.object(workflow, 'host_target', return_value='linux-x86_64'),
-              patch.object(workflow, 'output') as output, patch.object(workflow, 'zig') as zig,
+              patch.object(workflow, 'output'), patch.object(workflow, 'zig') as zig,
               patch.object(workflow, 'install_seed') as seed, patch.object(workflow, 'install_go') as go):
             workflow.setup('/tools')
             seed.assert_called_once_with()
             go.assert_called_once_with(Path('/tools'))
             zig.assert_not_called()
-            output.assert_any_call('GITHUB_OUTPUT', 'no_zig=true')
 
     def test_a_run_of_a_lane_no_job_runs_fails_every_job_before_it_installs_anything(self):
         with (patch.dict('os.environ', {'ONLY': 'linux-arm64-16k'}), patch('subprocess.run') as run,
@@ -311,20 +305,18 @@ class Matrix(unittest.TestCase):
     def test_worker_downloads_and_unpack_match_setup(self):
         text = (WORKFLOWS / 'tests.yml').read_text()
         self.assertIn('name: install-bootstrap', text)
-        self.assertIn('NO_ZIG: ${{ steps.setup.outputs.no_zig }}', text)
         run = text.split('if [[ "$GITHUB_JOB" == workers ]]; then', 1)[1].split('export -n SHARD', 1)[0]
         script = 'tar() { echo "$3"; }; zig() { :; }; if true; then' + run
         for shard in batch.WORKERS:
             with (self.subTest(shard=shard), patch.dict('os.environ', TIER='main', SHARD=shard, GREEN='', ONLY='', USER='runner'),
                   patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
-                  patch.object(workflow, 'output') as output, patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
+                  patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
                   patch.object(workflow, 'install_go') as go, patch.object(workflow, 'install_seed') as seed):
                 workflow.setup('/tools')
                 seed.assert_not_called()
                 zig.assert_not_called()
                 self.assertEqual(go.called, shard == 'suites')
-                outputs = dict(line.split('=') for (dest, line), _ in output.call_args_list if dest == 'GITHUB_OUTPUT')
-            env = dict(SHARD=shard, RUNNER_TEMP='/inputs', NO_ZIG=outputs.get('no_zig', ''))
+            env = dict(SHARD=shard, RUNNER_TEMP='/inputs')
             result = subprocess.run(['bash', '-ec', script], env=env, capture_output=True, text=True)
             self.assertIn('requires a PATH without Zig', result.stderr)
             self.assertEqual(result.returncode, 1, result.stderr)

@@ -1,5 +1,0 @@
-# borrows-reject
-
-A view read after a change to the place it lies in, each the error at the change, with the read the view was still needed for: a move out of the place and an assignment to it before the view's next read; a change in one block of an `if`, and in both, each reported; a change made twice, and one that ends two views, each reported once; a change to a place a view of a view lies in; a move into a `var` given away by the `return`; a change in a loop's pass after the view's read, which the next pass reads again, and one the same pass reads after it; and a change in a loop left by `break`, read after the loop. An assignment on a line of its own, in the block the view is bound in, before any read of it, gets the fix that moves the `let` down as `mem::replace`. A view read before the change is no error.
-
-`aborted` makes a change and then leaves the slice before any read; `after_abort` declares its locals at the same indices and reads its view before its change: it must start from a clean state and have no error.

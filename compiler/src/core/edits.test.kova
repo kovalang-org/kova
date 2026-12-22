@@ -1,0 +1,693 @@
+import std
+import std::testing
+
+// A graph under construction and what its check may lean on. Each test
+// pairs the shapes a witness proves with near misses that it must not.
+struct ProofGraph {
+    g: Graph,
+    p: Payloads,
+    inputs: u32,
+}
+
+fn ProofGraph.of(inputs: []Lane) ProofGraph {
+    var b = ProofGraph{ g: Graph.new(), p: Payloads.new(), inputs: u32(inputs.len()) }
+    b.g->start(inputs)
+    return b
+}
+
+fn sized_lane(signed: bool, bits: u8) Lane {
+    return Lane.Int{ bits: bits, signed: signed }
+}
+
+fn (b: mut ProofGraph)->word(bits: u64) ValueId {
+    return b.g->emit(WORD, Op.Iconst{ bits: bits })
+}
+
+fn (b: mut ProofGraph)->math(kind: Arithmetic, pair: [2]ValueId, checked_at: ?BlockId) ValueId {
+    return b.g->emit(
+        b.g.lane(pair[0]),
+        Op.Arithmetic{ kind: kind, pair: pair, checked_at: checked_at, overflow_at: null },
+    )
+}
+
+fn (b: mut ProofGraph)->checked(kind: Arithmetic, pair: [2]ValueId) ValueId {
+    let at: BlockId = b->guard(Predicate.Fits{ kind: kind, pair: pair })
+    return b->math(kind, pair, at)
+}
+
+fn (b: mut ProofGraph)->convert(value: ValueId, to: Lane) ValueId {
+    return b.g->emit(to, Op.Convert{ value: value })
+}
+
+fn (b: mut ProofGraph)->checked_convert(value: ValueId, to: Lane) ValueId {
+    let at: BlockId = b->guard(Predicate.Conversion{ value: value, to: to })
+    return b.g->emit(to, Op.NumericConvert{ value: value, checked_at: at })
+}
+
+fn (b: mut ProofGraph)->compare(kind: Comparison, x: ValueId, y: ValueId) ValueId {
+    return b.g->emit(Lane.Bool, Op.Compare{ kind: kind, pair: [x, y] })
+}
+
+// End the block with a fatal check and go on where it passes.
+fn (b: mut ProofGraph)->guard(pred: Predicate) BlockId {
+    let at: ?BlockId = b.g.current
+    if at == null {
+        panic("a check outside a block")
+    }
+    let reason: PanicReason
+    match pred {
+        Predicate.Index => reason = PanicReason.Index{ pair: pred.pair }
+        Predicate.Slice => reason = PanicReason.Slice{ bounds: pred.bounds }
+        Predicate.Conversion => {
+            reason = PanicReason.Message{ text: b.p->add_data("conversion out of range") }
+        }
+        _ => reason = PanicReason.Message{ text: b.p->add_data("integer overflow") }
+    }
+    let success: BlockId = b.g->block([])
+    let failure: BlockId = b.g->block([])
+    let check: CheckId = b.p->add_check(pred)
+    b.g->end(Term.Check{ pred: check, success: success, failure: failure, fatal: true })
+    b.g->begin(failure)
+    let site: SiteId = b.p->add_site(
+        Site{
+            file: Run<u8>{ .. },
+            line: 1,
+            col: 1,
+            inherited: false,
+            untraced: false,
+            relayed: false,
+        },
+    )
+    b.g->end(Term.Panic{ payload: b.p->add_panic(PanicRow{ site: site, reason: reason }) })
+    b.g->begin(success)
+    return at
+}
+
+fn (b: mut ProofGraph)->index_check(index: ValueId, count: ValueId) BlockId {
+    return b->guard(Predicate.Index{ pair: [index, count] })
+}
+
+struct Sides {
+    here: BlockId,
+    other: BlockId,
+}
+
+// Branch on `cond`, return on one side and go on in the other.
+fn (b: mut ProofGraph)->side(cond: ValueId, yes: bool) Sides {
+    let first: BlockId = b.g->block([])
+    let second: BlockId = b.g->block([])
+    b.g->end(Term.Branch{ cond: cond, yes: first, no: second })
+    let sides: Sides
+    if yes {
+        sides = Sides{ here: first, other: second }
+    } else {
+        sides = Sides{ here: second, other: first }
+    }
+    b.g->begin(sides.other)
+    b->ret()
+    b.g->begin(sides.here)
+    return sides
+}
+
+fn (b: mut ProofGraph)->ret() {
+    b.g->end(Term.Ret{ value: null })
+}
+
+fn (b: ProofGraph).success(at: BlockId) BlockId {
+    let c: ?CheckAt = b.g.check_at(b.p, at)
+    if c == null {
+        panic("no check to replace")
+    }
+    return c.success
+}
+
+fn (b: ProofGraph).edits(at: BlockId, to: BlockId, witness: ?CheckWitness) bool!Fault {
+    var ix = Index.new()
+    try b.g.verify_local(b.p, Signature{ inputs: b.inputs, .. }, [], mut ix)
+    ix->analyse(b.g, b.p)
+    let memory: Memory = Memory.inspect(b.g, b.p, ix, b.inputs)
+    let jump = Term.Jump{ to: to, args: Run<ValueId>{ .. } }
+    return b.g.valid_check_edit(b.p, ix, at, jump, witness, memory)
+}
+
+// Whether `witness` proves that the check at `at` always passes.
+fn (b: ProofGraph).proves(at: BlockId, witness: ?CheckWitness) bool!Fault {
+    return try b.edits(at, b.success(at), witness)
+}
+
+fn on_side(side: ?BlockId) CheckWitness {
+    return CheckWitness.TakenBounds{ side: side }
+}
+
+fn interval(side: BlockId) CheckWitness {
+    return CheckWitness.Interval{ edges: Edges.one(side) }
+}
+
+const INPUT_A: ValueId = ValueId{ index: 0 }
+const INPUT_B: ValueId = ValueId{ index: 1 }
+const INPUT_C: ValueId = ValueId{ index: 2 }
+
+test "an interval witness needs its edge, its success block, its step and an unsigned test" {
+    for signed in [false, true] {
+        let ty: Lane = sized_lane(signed, 64)
+        var b = ProofGraph.of([ty, ty])
+        let step: ValueId = b.g->emit(ty, Op.Iconst{ bits: 1 })
+        let sides: Sides = b->side(b->compare(Comparison.Lt, INPUT_A, INPUT_B), true)
+        let at: BlockId = b->guard(Predicate.Fits{ kind: Arithmetic.Add, pair: [INPUT_A, step] })
+        b->math(Arithmetic.Add, [INPUT_A, step], at)
+        b->ret()
+        testing::expect(try b.proves(at, interval(sides.here)) == !signed)
+        testing::expect(!try b.edits(at, sides.other, interval(sides.here)))
+        testing::expect(!try b.proves(at, null))
+        testing::expect(!try b.proves(at, interval(sides.other)))
+        // On the right edge, a step of two still overflows from MAX - 1.
+        b.g.insts[0].op = Op.Iconst{ bits: 2 }
+        testing::expect(!try b.proves(at, interval(sides.here)))
+    }
+}
+
+// `x - step` on one side of comparing `x` with `against`.
+fn (ty: Lane).less_step(
+    kind: Comparison,
+    zero_first: bool,
+    yes: bool,
+    against: u64,
+    step: u64,
+) bool!Fault {
+    var b = ProofGraph.of([ty])
+    let bound: ValueId = b.g->emit(ty, Op.Iconst{ bits: against })
+    let cond: ValueId
+    if zero_first {
+        cond = b->compare(kind, bound, INPUT_A)
+    } else {
+        cond = b->compare(kind, INPUT_A, bound)
+    }
+    let sides: Sides = b->side(cond, yes)
+    let by: ValueId = b.g->emit(ty, Op.Iconst{ bits: step })
+    let at: BlockId = b->guard(Predicate.Fits{ kind: Arithmetic.Sub, pair: [INPUT_A, by] })
+    b->math(Arithmetic.Sub, [INPUT_A, by], at)
+    b->ret()
+    return try b.proves(at, interval(sides.here))
+}
+
+test "x - 1 fits on the unequal side of x against zero, and nothing else does" {
+    let signed: Lane = sized_lane(true, 64)
+    testing::expect(try WORD.less_step(Comparison.Ne, false, true, 0, 1))
+    testing::expect(try WORD.less_step(Comparison.Ne, true, true, 0, 1))
+    testing::expect(try WORD.less_step(Comparison.Eq, false, false, 0, 1))
+    testing::expect(!try WORD.less_step(Comparison.Eq, false, true, 0, 1))
+    testing::expect(!try WORD.less_step(Comparison.Ne, false, true, 1, 1))
+    testing::expect(!try WORD.less_step(Comparison.Ne, false, true, 0, 2))
+    testing::expect(!try signed.less_step(Comparison.Ne, false, true, 0, 1))
+}
+
+test "a compared count proves a check of the count read again only if nothing wrote it" {
+    for clobber in [false, true] {
+        var b = ProofGraph.of([WORD])
+        let count: ValueId = b->word(3)
+        let zero: ValueId = b->word(0)
+        let home: ValueId = b.g->storage(16, 8)
+        b.g->write_at(home, 0, count)
+        let earlier: ValueId = b.g->read_at(WORD, home, 0)
+        let sides: Sides = b->side(b->compare(Comparison.Lt, INPUT_A, earlier), true)
+        if clobber {
+            b.g->write_at(home, 0, zero)
+        }
+        let at: BlockId = b->index_check(INPUT_A, b.g->read_at(WORD, home, 0))
+        b->ret()
+        testing::expect(try b.proves(at, on_side(sides.here)) == !clobber)
+    }
+}
+
+test "a store through an unknown pointer ends what is known of an escaped count" {
+    for clobber in [false, true] {
+        var b = ProofGraph.of([WORD, WORD, Lane.Ptr])
+        let zero: ValueId = b->word(0)
+        let home: ValueId = b.g->storage(16, 8)
+        // The home escapes, so only the gap between its reads relates them.
+        b.g->write_at(INPUT_C, 0, home)
+        let unknown: ValueId = b.g->read_at(Lane.Ptr, INPUT_C, 0)
+        b.g->write_at(home, 0, INPUT_B)
+        let earlier: ValueId = b.g->read_at(WORD, home, 0)
+        if clobber {
+            b.g->write_at(unknown, 0, zero)
+        }
+        let later: ValueId = b.g->read_at(WORD, home, 0)
+        let sides: Sides = b->side(b->compare(Comparison.Lt, INPUT_A, earlier), true)
+        let at: BlockId = b->index_check(INPUT_A, later)
+        b->ret()
+        testing::expect(try b.proves(at, on_side(sides.here)) == !clobber)
+    }
+}
+
+enum LastIndex implements std::Equality {
+    Checked,
+    Tested,
+    MinusZero,
+    Wrapping,
+    EqualSide,
+    OtherCount,
+}
+
+test "a count less a constant is below the count when the subtraction cannot wrap" {
+    // `xs[n - 1]`: a checked `n - 1`, or a wrapping one under `n != 0`.
+    let cases: [_]LastIndex = [
+        LastIndex.Checked,
+        LastIndex.Tested,
+        LastIndex.MinusZero,
+        LastIndex.Wrapping,
+        LastIndex.EqualSide,
+        LastIndex.OtherCount,
+    ]
+    for case in cases {
+        var b = ProofGraph.of([WORD, WORD])
+        let zero: ValueId = b->word(0)
+        let one: ValueId = b->word(1)
+        let sides: Sides = b->side(
+            b->compare(Comparison.Ne, INPUT_A, zero),
+            case != LastIndex.EqualSide,
+        )
+        let last: ValueId
+        match case {
+            LastIndex.Checked => last = b->checked(Arithmetic.Sub, [INPUT_A, one])
+            LastIndex.MinusZero => last = b->checked(Arithmetic.Sub, [INPUT_A, zero])
+            LastIndex.OtherCount => last = b->checked(Arithmetic.Sub, [INPUT_B, one])
+            _ => last = b->math(Arithmetic.Sub, [INPUT_A, one], null)
+        }
+        let at: BlockId = b->index_check(last, INPUT_A)
+        b->ret()
+        let premise: ?BlockId = null
+        testing::expect(try b.proves(at, on_side(premise)) == (case == LastIndex.Checked))
+        if case == LastIndex.Tested || case == LastIndex.EqualSide {
+            testing::expect(try b.proves(at, on_side(sides.here)) == (case == LastIndex.Tested))
+        }
+    }
+}
+
+enum Between implements std::Equality {
+    Nothing,
+    OtherWord,
+    ClosedSlot,
+    CountWord,
+    LowOverlap,
+    HighOverlap,
+    Unknown,
+    Copy,
+    Call,
+    Join,
+}
+
+test "a repeated index check reads the same count only with nothing between that can write it" {
+    // `xs[i]` twice through a list's address, the count read before each check.
+    let cases: [_]Between = [
+        Between.Nothing,
+        Between.OtherWord,
+        Between.ClosedSlot,
+        Between.CountWord,
+        Between.LowOverlap,
+        Between.HighOverlap,
+        Between.Unknown,
+        Between.Copy,
+        Between.Call,
+        Between.Join,
+    ]
+    for case in cases {
+        var b = ProofGraph.of([WORD, Lane.Ptr, Lane.Ptr])
+        let first: BlockId = b->index_check(INPUT_A, b.g->read_at(WORD, INPUT_B, 8))
+        match case {
+            Between.Nothing => {}
+            Between.OtherWord => b.g->write_at(INPUT_B, 16, INPUT_A)
+            Between.ClosedSlot => b.g->write_at(b.g->storage(8, 8), 0, INPUT_A)
+            Between.CountWord => b.g->write_at(INPUT_B, 8, INPUT_A)
+            Between.LowOverlap => b.g->write_at(INPUT_B, 4, INPUT_A)
+            Between.HighOverlap => {
+                let half: ValueId = b.g->emit(sized_lane(false, 32), Op.Iconst{ bits: 0 })
+                b.g->write_at(INPUT_B, 12, half)
+            }
+            Between.Unknown => b.g->write_at(INPUT_C, 0, INPUT_A)
+            Between.Copy => b.g->copy_at(INPUT_C, 0, INPUT_B, 16, 8)
+            Between.Call => b.g->effect(Op.Call{ call: b.p->add_call(CallRow{ .. }) })
+            Between.Join => {
+                let yes: BlockId = b.g->block([])
+                let no: BlockId = b.g->block([])
+                let join: BlockId = b.g->block([])
+                let cond: ValueId = b->compare(Comparison.Lt, INPUT_A, INPUT_A)
+                b.g->end(Term.Branch{ cond: cond, yes: yes, no: no })
+                for arm in [yes, no] {
+                    b.g->begin(arm)
+                    b.g->end(Term.Jump{ to: join, args: Run<ValueId>{ .. } })
+                }
+                b.g->begin(join)
+            }
+        }
+        let at: BlockId = b->index_check(INPUT_A, b.g->read_at(WORD, INPUT_B, 8))
+        b->ret()
+        let kept: bool = (
+            case == Between.Nothing || case == Between.OtherWord || case == Between.ClosedSlot
+        )
+        testing::expect(try b.proves(at, on_side(b.success(first))) == kept)
+        // The same word read twice proves nothing without the first check's passing side.
+        testing::expect(!try b.proves(at, on_side(null)))
+        let failure: BlockId = BlockId{ index: b.success(first).index + 1 }
+        testing::expect(!try b.proves(at, on_side(failure)))
+    }
+}
+
+// The address of item `i` of the list at `list`, whose check is at `at`.
+fn (b: mut ProofGraph)->item(
+    list: ValueId,
+    i: ValueId,
+    stride: u32,
+    at: BlockId,
+    receipt: bool,
+) ValueId {
+    let items: ValueId = b.g->read_at(Lane.Ptr, list, 0)
+    let offset: ValueId = b->math(Arithmetic.Mul, [i, b->word(u64(stride))], null)
+    let item: ValueId = b.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [items, offset] })
+    if receipt {
+        b.g->add_item(
+            ItemBounds{
+                pointer: item,
+                guard: at,
+                stride: stride,
+                backing: Backing.Descriptor{ base: list, count: 8, items: 0 },
+            },
+        )
+    }
+    return item
+}
+
+enum ItemStore implements std::Equality {
+    OwnItem,
+    OtherList,
+    PastItem,
+    Unchecked,
+}
+
+test "a store into a list's own checked item leaves the list's count" {
+    // A list's buffer never holds the list's own header.
+    for case in [ItemStore.OwnItem, ItemStore.OtherList, ItemStore.PastItem, ItemStore.Unchecked] {
+        var b = ProofGraph.of([WORD, Lane.Ptr, Lane.Ptr])
+        let first: BlockId = b->index_check(INPUT_A, b.g->read_at(WORD, INPUT_B, 8))
+        let item: ValueId
+        if case == ItemStore.OtherList {
+            let other: BlockId = b->index_check(INPUT_A, b.g->read_at(WORD, INPUT_C, 8))
+            item = b->item(INPUT_C, INPUT_A, 16, other, true)
+        } else {
+            item = b->item(INPUT_B, INPUT_A, 16, first, case != ItemStore.Unchecked)
+        }
+        let disp: u32
+        if case == ItemStore.PastItem {
+            disp = 12
+        } else {
+            disp = 8
+        }
+        b.g->write_at(item, disp, INPUT_A)
+        let at: BlockId = b->index_check(INPUT_A, b.g->read_at(WORD, INPUT_B, 8))
+        b->ret()
+        testing::expect(try b.proves(at, on_side(b.success(first))) == (case == ItemStore.OwnItem))
+    }
+}
+
+test "an inner list's count stays across its own items and its neighbours, not a store over it" {
+    // `outer[j][i]` twice; the inner list's header is the outer item.
+    for disp in [_]u32([0, 16, 8]) {
+        var b = ProofGraph.of([WORD, WORD, Lane.Ptr])
+        let at_outer: BlockId = b->index_check(INPUT_B, b.g->read_at(WORD, INPUT_C, 8))
+        let inner: ValueId = b->item(INPUT_C, INPUT_B, 32, at_outer, true)
+        let first: BlockId = b->index_check(INPUT_A, b.g->read_at(WORD, inner, 8))
+        let item: ValueId = b->item(inner, INPUT_A, 8, first, true)
+        if disp == 0 {
+            b.g->write_at(item, 0, INPUT_A)
+        } else {
+            b.g->write_at(inner, disp, INPUT_A)
+        }
+        let at: BlockId = b->index_check(INPUT_A, b.g->read_at(WORD, inner, 8))
+        b->ret()
+        testing::expect(try b.proves(at, on_side(b.success(first))) == (disp != 8))
+    }
+}
+
+// Whether `kind(x, n)` on the taken side proves `i < count`, `x` being `i`
+// or its square.
+fn (kind: Comparison).below_after(square: ?bool, count: ValueId) bool!Fault {
+    var b = ProofGraph.of([WORD, WORD, WORD])
+    let x: ValueId
+    if square == null {
+        x = INPUT_A
+    } else {
+        if square {
+            x = b->checked(Arithmetic.Mul, [INPUT_A, INPUT_A])
+        } else {
+            x = b->math(Arithmetic.Mul, [INPUT_A, INPUT_A], null)
+        }
+    }
+    let sides: Sides = b->side(b->compare(kind, x, INPUT_B), true)
+    let at: BlockId = b->index_check(INPUT_A, count)
+    b->ret()
+    return try b.proves(at, on_side(sides.here))
+}
+
+test "an index witness is refused from a weak or unrelated test, a wrapping square or a sibling path" {
+    testing::expect(try Comparison.Lt.below_after(null, INPUT_B))
+    testing::expect(try Comparison.Lt.below_after(true, INPUT_B))
+    testing::expect(!try Comparison.Lt.below_after(false, INPUT_B))
+    testing::expect(!try Comparison.Le.below_after(null, INPUT_B))
+    testing::expect(!try Comparison.Ne.below_after(null, INPUT_B))
+    testing::expect(!try Comparison.Lt.below_after(null, INPUT_C))
+    // Both arms reach the check, so the tested one does not dominate it.
+    var b = ProofGraph.of([WORD, WORD])
+    let yes: BlockId = b.g->block([])
+    let no: BlockId = b.g->block([])
+    let join: BlockId = b.g->block([])
+    b.g->end(Term.Branch{ cond: b->compare(Comparison.Lt, INPUT_A, INPUT_B), yes: yes, no: no })
+    for arm in [yes, no] {
+        b.g->begin(arm)
+        b.g->end(Term.Jump{ to: join, args: Run<ValueId>{ .. } })
+    }
+    b.g->begin(join)
+    let at: BlockId = b->index_check(INPUT_A, INPUT_B)
+    b->ret()
+    testing::expect(!try b.proves(at, on_side(yes)))
+}
+
+struct Capped {
+    b: ProofGraph,
+    sum: ValueId,
+    sides: Sides,
+}
+
+// `i + 8 <= n`, with `i + 8` checked or wrapping.
+fn Capped.new(checked: bool) Capped {
+    var b = ProofGraph.of([WORD, WORD])
+    let eight: ValueId = b->word(8)
+    let sum: ValueId
+    if checked {
+        sum = b->checked(Arithmetic.Add, [INPUT_A, eight])
+    } else {
+        sum = b->math(Arithmetic.Add, [INPUT_A, eight], null)
+    }
+    let sides: Sides = b->side(b->compare(Comparison.Le, sum, INPUT_B), true)
+    return Capped{ b: own b, sum: sum, sides: sides }
+}
+
+fn (c: mut Capped)->offset(k: u64) ValueId {
+    return c.b->math(Arithmetic.Add, [INPUT_A, c.b->word(k)], null)
+}
+
+// Whether the witness proves the index check of `index` below `count`.
+fn (c: mut Capped)->below(index: ValueId, count: ValueId, side: ?BlockId) bool!Fault {
+    let at: BlockId = c.b->index_check(index, count)
+    c.b->ret()
+    return try c.b.proves(at, on_side(side))
+}
+
+fn capped_offset(checked: bool, k: u64) bool!Fault {
+    var c = Capped.new(checked)
+    let side: BlockId = c.sides.here
+    return try c->below(c->offset(k), INPUT_B, side)
+}
+
+fn capped_slice(from: u64, to: u64) bool!Fault {
+    var c = Capped.new(true)
+    let start: ValueId = c.b->checked(Arithmetic.Add, [INPUT_A, c.b->word(from)])
+    let end: ValueId = c.b->checked(Arithmetic.Add, [INPUT_A, c.b->word(to)])
+    let at: BlockId = c.b->guard(
+        Predicate.Slice{
+            bounds: SliceCheck{
+                count: INPUT_B,
+                start: start,
+                end: end,
+                stop: end,
+                inclusive: false,
+            },
+        },
+    )
+    c.b->ret()
+    return try c.b.proves(at, on_side(c.sides.here))
+}
+
+fn capped_step(step: u64) bool!Fault {
+    var c = Capped.new(true)
+    let pair: [2]ValueId = [INPUT_A, c.b->word(step)]
+    let at: BlockId = c.b->guard(Predicate.Fits{ kind: Arithmetic.Add, pair: pair })
+    c.b->ret()
+    return try c.b.proves(at, interval(c.sides.here))
+}
+
+test "a constant offset is below a tested sum, not at or past it" {
+    testing::expect(try capped_offset(true, 7))
+    testing::expect(!try capped_offset(true, 8))
+    testing::expect(!try capped_offset(false, 7))
+    for other in [false, true] {
+        // The failing side and no side at all prove nothing.
+        var c = Capped.new(true)
+        let side: ?BlockId
+        if other {
+            side = c.sides.other
+        } else {
+            side = null
+        }
+        testing::expect(!try c->below(c->offset(7), INPUT_B, side))
+    }
+    for k in [_]u64([7, 8]) {
+        // A slice of 8 items counts `(i + 8) - i`.
+        var c = Capped.new(true)
+        let count: ValueId = c.b->math(Arithmetic.Sub, [c.sum, INPUT_A], null)
+        testing::expect(try c->below(c.b->word(k), count, null) == (k == 7))
+    }
+    for checked in [true, false] {
+        // `i + 7 < i + 8` only where `i + 8` does not wrap.
+        var c = Capped.new(checked)
+        let sum: ValueId = c.sum
+        testing::expect(try c->below(c->offset(7), sum, null) == checked)
+    }
+    testing::expect(try capped_slice(2, 5))
+    testing::expect(!try capped_slice(2, 9))
+    testing::expect(!try capped_slice(6, 5))
+    // `i + 8 <= n` caps `i` at 8 below the largest word.
+    testing::expect(try capped_step(8))
+    testing::expect(!try capped_step(9))
+}
+
+fn (b: mut ProofGraph)->index_alone(index: ValueId, count: u64) bool!Fault {
+    let at: BlockId = b->index_check(index, b->word(count))
+    b->ret()
+    return try b.proves(at, on_side(null))
+}
+
+fn (b: mut ProofGraph)->fits_alone(kind: Arithmetic, x: ValueId, y: ValueId) bool!Fault {
+    let at: BlockId = b->guard(Predicate.Fits{ kind: kind, pair: [x, y] })
+    b->ret()
+    return try b.proves(at, CheckWitness.Interval{ edges: Edges.new(0) })
+}
+
+test "an unsigned narrow index is below a count past its range" {
+    let byte: Lane = sized_lane(false, 8)
+    var b = ProofGraph.of([byte])
+    testing::expect(try b->index_alone(b->convert(INPUT_A, WORD), 256))
+    b = ProofGraph.of([byte])
+    testing::expect(!try b->index_alone(b->convert(INPUT_A, WORD), 255))
+    b = ProofGraph.of([sized_lane(false, 16)])
+    testing::expect(!try b->index_alone(b->convert(INPUT_A, WORD), 256))
+    b = ProofGraph.of([byte])
+    let past: ValueId = b->math(Arithmetic.Add, [b->convert(INPUT_A, WORD), b->word(1)], null)
+    testing::expect(!try b->index_alone(past, 256))
+}
+
+test "a signed narrow index is bounded where its conversion was checked, not where it wraps" {
+    let byte: Lane = sized_lane(true, 8)
+    for count in [_]u64([128, 127]) {
+        var b = ProofGraph.of([byte])
+        testing::expect(
+            try b->index_alone(b->checked_convert(INPUT_A, WORD), count) == (count == 128),
+        )
+    }
+    // -1 wraps to the largest word.
+    var b = ProofGraph.of([byte])
+    testing::expect(!try b->index_alone(b->convert(INPUT_A, WORD), 256))
+}
+
+test "a product of widened values fits when their range does" {
+    let wide: Lane = sized_lane(true, 64)
+    let half: Lane = sized_lane(true, 32)
+    let short: Lane = sized_lane(true, 16)
+    for from in [half, sized_lane(false, 32), WORD] {
+        // Two i32s fit an i64. Two u32s do not, nor does a u64 read as one.
+        var b = ProofGraph.of([from, from])
+        testing::expect(
+            try b->fits_alone(Arithmetic.Mul, b->convert(INPUT_A, wide), b->convert(INPUT_B, wide))
+            == (from == half),
+        )
+    }
+    // The check of `i32(x)` leaves an i32's range.
+    var b = ProofGraph.of([wide])
+    let narrow: ValueId = b->convert(b->checked_convert(INPUT_A, half), wide)
+    testing::expect(try b->fits_alone(Arithmetic.Mul, narrow, narrow))
+    // A third factor, or a second square, is past the range.
+    b = ProofGraph.of([half, half])
+    let x: ValueId = b->convert(INPUT_A, wide)
+    let y: ValueId = b->convert(INPUT_B, wide)
+    testing::expect(!try b->fits_alone(Arithmetic.Mul, b->checked(Arithmetic.Mul, [x, y]), y))
+    b = ProofGraph.of([half, half])
+    let first: ValueId = b->convert(INPUT_A, wide)
+    let second: ValueId = b->convert(INPUT_B, wide)
+    let squares: [2]ValueId = [
+        b->checked(Arithmetic.Mul, [first, first]),
+        b->checked(Arithmetic.Mul, [second, second]),
+    ]
+    testing::expect(!try b->fits_alone(Arithmetic.Add, squares[0], squares[1]))
+    // An i8's square is at most 2^14, and twice that is past an i16.
+    b = ProofGraph.of([sized_lane(true, 8)])
+    let small: ValueId = b->convert(INPUT_A, short)
+    testing::expect(try b->fits_alone(Arithmetic.Mul, small, small))
+    b = ProofGraph.of([sized_lane(true, 8)])
+    let again: ValueId = b->convert(INPUT_A, short)
+    let square: ValueId = b->checked(Arithmetic.Mul, [again, again])
+    let two: ValueId = b.g->emit(short, Op.Iconst{ bits: 2 })
+    testing::expect(!try b->fits_alone(Arithmetic.Mul, square, two))
+}
+
+test "two checked conversions to a signed word differ within its range but may not add" {
+    let wide: Lane = sized_lane(true, 64)
+    for kind in [Arithmetic.Sub, Arithmetic.Add] {
+        var b = ProofGraph.of([WORD, WORD])
+        let x: ValueId = b->checked_convert(INPUT_A, wide)
+        let y: ValueId = b->checked_convert(INPUT_B, wide)
+        testing::expect(try b->fits_alone(kind, x, y) == (kind == Arithmetic.Sub))
+    }
+}
+
+test "a loop-carried value has only its lane's range" {
+    let wide: Lane = sized_lane(true, 64)
+    let half: Lane = sized_lane(true, 32)
+    for ty in [half, wide] {
+        // Around again with a wrapped value the check never saw.
+        var b = ProofGraph.of([half, half])
+        let first: ValueId
+        if ty == wide {
+            first = b.g->emit(ty, Op.Iconst{ bits: 1 })
+        } else {
+            first = INPUT_A
+        }
+        let head: BlockId = b.g->block([ty])
+        b.g->end(Term.Jump{ to: head, args: b.p->add_values([first]) })
+        b.g->begin(head)
+        let carried = ValueId{ index: b.g.basic(head).params.start }
+        let x: ValueId
+        let y: ValueId
+        if ty == wide {
+            x = carried
+            y = b->convert(INPUT_A, wide)
+        } else {
+            x = b->convert(carried, wide)
+            y = x
+        }
+        let at: BlockId = b->guard(Predicate.Fits{ kind: Arithmetic.Mul, pair: [x, y] })
+        b->side(b->compare(Comparison.Lt, INPUT_A, INPUT_B), true)
+        let next: ValueId = b->math(Arithmetic.Mul, [carried, carried], null)
+        b.g->end(Term.Jump{ to: head, args: b.p->add_values([next]) })
+        let witness = CheckWitness.Interval{ edges: Edges.new(0) }
+        testing::expect(try b.proves(at, witness) == (ty == half))
+    }
+}

@@ -1,94 +1,11 @@
-"""Conservative module dependencies for fast's self-host checks.
+"""Which of the compiler package's tests an edit needs, and the reviewed command rows.
 
-A module is a directory, not a file. Take the union of its imports across
-platforms. Only narrow checks for input layouts we understand.
+A module is a directory, not a file. Only narrow the run for input layouts we understand.
 """
 
 import argparse
-import os
 from pathlib import Path
-import re
 import subprocess
-import tomllib
-
-
-class Uncertain(ValueError):
-    pass
-
-
-# Imports precede declarations. Like the compiler, accept spaces around `::`.
-NAME = r'[a-z_][a-z_0-9]*'
-IMPORT = re.compile(rf'import[ \t]+({NAME}(?:[ \t]*::[ \t]*{NAME})*)(?:[ \t]+as[ \t]+{NAME})?')
-
-
-def imports(file):
-    for line in file.read_text(encoding='utf-8').splitlines():
-        line = line.split('//', 1)[0].strip()
-        if not line:
-            continue
-        if not re.match(r'import\b', line):
-            break
-        match = IMPORT.fullmatch(line)
-        if not match:
-            raise Uncertain(f'unrecognized import in {file}')
-        yield re.sub(r'[ \t]', '', match[1])
-
-
-def sources(directory):
-    if not directory.is_dir() or directory.is_symlink():
-        raise Uncertain(f'not a source directory: {directory}')
-
-    def fail(error):
-        raise error
-
-    for parent, dirs, files in os.walk(directory, onerror=fail):
-        dirs[:] = [d for d in dirs if d != 'testdata']
-        if any((Path(parent) / d).is_symlink() for d in dirs):
-            raise Uncertain(f'linked source directory in {parent}')
-        for name in files:
-            if name.endswith('.kova'):
-                file = Path(parent) / name
-                if file.is_symlink() or not file.is_file():
-                    raise Uncertain(f'not a regular source: {file}')
-                yield file
-
-
-def module(name, parts):
-    return '::'.join((name, *parts))
-
-
-def users(graph, changed):
-    """The changed modules and every module that transitively imports one."""
-    affected = set(changed)
-    while more := {name for name, deps in graph.items() if deps & affected} - affected:
-        affected.update(more)
-    return affected
-
-
-def manifest(package):
-    return tomllib.loads((package / 'kova.toml').read_text(encoding='utf-8'))
-
-
-def package_modules(package):
-    # Package dependencies cannot import the compiler. Only its own modules
-    # can depend on an edited module; edits to dependencies widen the run below.
-    name = manifest(package)['name']
-    if not re.fullmatch(NAME, name):
-        raise Uncertain('expected a compiler package name')
-    graph = {}
-    for file in sources(package / 'src'):
-        if not file.name.endswith('.test.kova'):
-            key = module(name, file.parent.relative_to(package / 'src').parts)
-            graph.setdefault(key, set()).update(imports(file))
-    return name, graph
-
-
-def changed_module(package, name, path):
-    parts = path.parts
-    if (parts[0] != 'src' or not path.name.endswith('.kova') or 'testdata' in parts
-            or not (package / path).is_file()):
-        raise Uncertain(f'not a module source edit: {path}')
-    return module(name, parts[1:-1])
 
 
 def test_modules(paths):
@@ -100,8 +17,7 @@ def test_modules(paths):
             if 'testdata' in relative.parts:
                 relative = Path(*relative.parts[:relative.parts.index('testdata') + 1])
             modules.add(relative.parent.as_posix())
-        elif (path.startswith('compiler/') and not path.endswith('.md')
-              and not path.startswith(('compiler/tests/', 'compiler/pilots/'))):
+        elif path.startswith('compiler/') and not path.endswith('.md'):
             # The manifest, shared header or an unfamiliar package input.
             return None
     return sorted(modules)
@@ -133,120 +49,6 @@ def run_tests(kova, package, modules, cold):
         return subprocess.call([*command, package])
     targets = test_targets(files, edited)
     return subprocess.call([*command, *(package / target for target in targets)])
-
-
-def receipt_paths(package):
-    return sorted((package / 'tests').glob('*/receipt.toml'))
-
-
-def receipt_imports(driver, compiler):
-    spec = manifest(driver)
-    if spec.get('deps') != {compiler: {'path': '../..'}} or (driver / 'cmd').exists():
-        raise Uncertain('expected one local dependency and one driver program')
-    return {dep for file in sources(driver / 'src') if not file.name.endswith('.test.kova')
-            for dep in imports(file)}
-
-
-# The compiler entry module and the fixture readers expose several independent
-# pipelines. Importing a recorded result isn't running the pipeline that made it.
-# An audited driver names which of these stages it reaches through those APIs.
-STAGE_APIS = {'parser': ('', 'seam', 'checker'), 'mir': ('',), 'opt': ('',)}
-
-
-def receipt_stage(package, path):
-    if len(path.parts) == 3:
-        directory = path.parts[1]
-        if directory in STAGE_APIS:
-            return directory
-        if directory == 'checker' and path.name.startswith('engine_'):
-            # Other checker APIs (including the row hash used by fixture readers)
-            # can live beside engine methods. Don't narrow a mixed or unknown file.
-            lines = (package / path).read_text(encoding='utf-8').splitlines()
-            public = [line for line in lines if re.match(r'\s*pub\b', line)]
-            if public and all(re.match(r'pub fn \(\w+: (?:mut )?Engine\)', line) for line in public):
-                return 'checker.Engine'
-    return None
-
-
-def receipt_users(compiler, graph, key, stage):
-    """Return unconditional users and those reached through an audited API."""
-    reached = users(graph, {key})
-    if stage is None:
-        return reached, set()
-    if stage == 'checker.Engine':
-        return set(), reached
-    # A direct import, or a new path through another module, still counts.
-    apis = {module(compiler, [api]) if api else compiler for api in STAGE_APIS[stage]}
-    other = {name: deps - {key} if name in apis else deps for name, deps in graph.items()}
-    return users(other, {key}), reached
-
-
-def receipt_uses_other_inputs(spec, edited_drivers, drivers):
-    # Generators are opaque unless they declare all their other inputs under
-    # compiler/. A generated recording table is part of that same contract.
-    record = spec.get('record', {})
-    if 'generate' in spec or isinstance(record, str):
-        reads = spec.get('generator_reads')
-        if not isinstance(reads, list) or not drivers.issuperset(reads) or edited_drivers.intersection(reads):
-            return True
-        if isinstance(record, str):
-            record = {}
-    if not isinstance(record, dict):
-        return True
-    for text in [*spec['argv'], *(entry['source'] for entry in record.values())]:
-        if '{root}/compiler/' in text or '{dir}/..' in text:
-            sibling = re.match(r'(?:\{root\}/compiler/tests/|\{dir\}/\.\./)(\w+)/(.+)$', text)
-            if not sibling or '..' in sibling[2] or sibling[1] not in drivers or sibling[1] in edited_drivers:
-                return True
-    return False
-
-
-def receipt_selection(root, paths):
-    """Return (selected, unaffected) driver names, or None to run all."""
-    try:
-        package = root / 'compiler'
-        compiler, graph = package_modules(package)
-        edited_drivers, edits = set(), {}
-        for name in paths:
-            path = Path(name).relative_to('compiler')
-            if len(path.parts) > 2 and path.parts[0] == 'tests':
-                # A change to the driver or generator can invalidate its input declarations.
-                if (not (package / path).is_file() or path.parts[2] == 'src'
-                        or path.suffix in ('.py', '.toml')):
-                    return None
-                edited_drivers.add(path.parts[1])
-            else:
-                key = changed_module(package, compiler, path)
-                stage = receipt_stage(package, path)
-                if (key, stage) not in edits:
-                    edits[key, stage] = receipt_users(compiler, graph, key, stage)
-        uncovered = set(edits)
-        declarations = receipt_paths(package)
-        drivers = {d.parent.name for d in declarations}
-        if not drivers.issuperset(edited_drivers):
-            return None
-        stages = {*STAGE_APIS, 'checker.Engine'}
-        selected, unaffected = [], []
-        for declaration in declarations:
-            driver = declaration.parent
-            try:
-                spec = tomllib.loads(declaration.read_text(encoding='utf-8'))
-                deps = receipt_imports(driver, compiler)
-                via = spec.get('via', list(stages))
-                if not isinstance(via, list) or not stages.issuperset(via):
-                    raise Uncertain('unknown receipt stage')
-                hits = {edit for edit, (required, optional) in edits.items()
-                        if deps & required or (edit[1] in via and deps & optional)}
-                uncovered.difference_update(hits)
-                run = (driver.name in edited_drivers or hits
-                       or receipt_uses_other_inputs(spec, edited_drivers, drivers))
-            except (KeyError, OSError, TypeError, ValueError):
-                run = True
-            (selected if run else unaffected).append(driver.name)
-        # Neither another edit nor an opaque generator can vouch for an unclaimed module.
-        return (selected, unaffected) if selected and not uncovered else None
-    except (KeyError, OSError, TypeError, ValueError):
-        return None
 
 
 def command_ratchet(root):

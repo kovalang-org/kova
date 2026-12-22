@@ -7,7 +7,6 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess as sp
-import sys
 from tempfile import TemporaryDirectory, TemporaryFile
 import time
 
@@ -219,27 +218,15 @@ def check(root, children):
     for proc in candidates:
         assert proc.wait(timeout=10) == 0
     see('holding', 'candidate', sixth)
-    # Drive the real pool with four blocking builds. One free slot lets one
-    # driver start; each additional slot lets another start independently.
+    # Four blocking builds queue independently: one free slot lets one start,
+    # and each additional slot lets another.
     fillers = [start('candidate', WAIT, f'fill-{i}') for i in range(3)]
     for proc in fillers:
         see('holding', 'candidate', proc)
+    builds = []
     for i in range(4):
-        driver = root / 'tests' / str(i)
-        driver.mkdir(parents=True)
-        (driver / 'receipt.toml').write_text('argv = []\ngenerate = ["true"]\nstack_kib = 128\n')
-    builder = root / 'builder'
-    builder.write_text('#!/bin/bash -eu\n' + check_slice + '''
-        mkdir -p "${2#*=}"
-        name=${3##*/}
-        ln -s /usr/bin/true "${2#*=}/$name"
-        touch "started-$name"
-        set -- "finish-$name"
-    ''' + WAIT)
-    builder.chmod(0o700)
-    pool = sp.Popen([sys.executable, '-B', HEAVY.parent / 'selfhost/receipts.py', builder,
-                     root, 'out', 'scratch', '--queue'], cwd=root, env=env)
-    children.callback(stop, pool)
+        builds.append(start('candidate', f'touch started-{i}\n' + WAIT, f'finish-{i}'))
+        see('waiting' if i else 'holding', 'candidate', builds[i])
 
     def full(waiters):
         lines = status()
@@ -247,7 +234,7 @@ def check(root, children):
         assert held <= 5, lines
         return held == 5 and sum(line.startswith('waiting candidate ') for line in lines) == waiters
 
-    # Two final checks arrive behind three waiting drivers. The first takes
+    # Two final checks arrive behind three waiting builds. The first takes
     # the next free slot; the second must let every bypassed worker through.
     eventually(lambda: full(3) and len(list(root.glob('started-*'))) == 1)
     # Set KOVA_HEAVY_PREVIOUS to an older heavy.sh to exercise both versions
@@ -282,7 +269,6 @@ def check(root, children):
     # The first finished build frees its own slot even with three still busy.
     (root / 'finish-0').touch()
     see('holding', 'candidate', ordinary)
-    assert pool.poll() is None
     (root / 'finish-1').touch()
     see('holding', 'candidate', later)
     # An older caller must still see the fifth slot beside the bypassed holder.
@@ -293,7 +279,8 @@ def check(root, children):
     (root / 'finish-ordinary').touch()
     assert ordinary.wait(timeout=10) == 0
     (root / 'finish-3').touch()
-    assert pool.wait(timeout=10) == 0
+    for proc in builds:
+        assert proc.wait(timeout=10) == 0
     (root / 'finish-later').touch()
     assert later.wait(timeout=10) == 0
     eventually(lambda: sum(line.startswith('holding candidate ') for line in status()) == 1)

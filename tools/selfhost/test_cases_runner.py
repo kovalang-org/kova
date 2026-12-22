@@ -11,14 +11,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from cases_runner import (Action, actions, case_rows, check_health, check_receipts, classify, compare_cases,
-                          inventory_reader, main, ratchet_failures, sweep, write_reports)
+from cases_runner import actions, check_health, ratchet_failures
+import check_inventory
 import check_baseline as frozen
 import check_contract as contract
 import check_qualification as qualification
 import check_vectors as vectors
 import oracle
-import reference_cache
 from routing import command_ratchet
 
 
@@ -29,114 +28,6 @@ def image_writer(path, body='echo "$KOVA_SELFHOST_STD_SOURCE $KOVA_SELFHOST_RUNT
 
 
 class CasesRunner(unittest.TestCase):
-    def test_classifies_first_difference_but_preserves_named_refusals(self):
-        argv = ['<kova>', 'check', '.']
-        ok = Action(argv, {'exit': b'0', 'stdout': b'formatted a\n', 'stderr': b''})
-        bad = Action(argv, ok.fields | {'exit': b'1', 'stdout': b'no'})
-        self.assertEqual(classify(ok, ok, None), ('equal', '', ''))
-        self.assertEqual(classify(ok, bad, None)[0:2], ('differs', 'exit'))
-        self.assertEqual(classify(ok, Action(argv, {}, 'candidate lacks command'), None),
-                         ('unported', '', 'candidate lacks command'))
-        named = Action(argv, bad.fields | {'stdout': b'a:1:5: error[unported]: map literal\n1 error\n'})
-        self.assertEqual(classify(ok, named, None), ('unported', '', 'map literal'))
-        thin = Action(argv, {'exit': b'3', 'stdout': b'', 'stderr': b'unported: map literal at a:1:5\n'})
-        self.assertEqual(classify(ok, thin, None), ('unported', '', 'map literal'))
-        terminal = {'exit': b'3', 'stderr': b'', 'tty': b'0 steps typed; terminal restored: true'}
-        shown = Action(argv, terminal | {'stdout': b'unported: map literal at a:1:5\r\n'})
-        self.assertEqual(classify(ok, shown, None), ('unported', '', 'map literal'))
-        for stdout in (b'', b'unported: map literal at a:1:5\n', b'hi\r\nunported: map literal at a:1:5\r\n'):
-            self.assertEqual(classify(ok, Action(argv, terminal | {'stdout': stdout}), None)[0], 'differs')
-        for stderr in (b'', b'unported: \n', b'unported: map literal\n',
-                       b'error: earlier diagnostic\nunported: map at a:1:5\n'):
-            self.assertEqual(classify(ok, Action(argv, thin.fields | {'stderr': stderr}), None),
-                             ('differs', 'stderr', f'expected a single refusal with exit 3, got {stderr!r}'))
-        partial = Action(argv, thin.fields | {'stdout': b'error: earlier diagnostic\n'})
-        self.assertEqual(classify(ok, partial, None)[0:2], ('differs', 'stdout'))
-        self.assertEqual(classify(ok, Action(argv, thin.fields | {'exit': b'1'}), None)[0], 'differs')
-        self.assertEqual(classify(named, named, None)[0], 'equal')
-        for other in (b'error[unported]:\n', b'printed error[unported]: map\n',
-                      b'error[wrong]: bad\nerror[unported]: map\n'):
-            self.assertEqual(classify(ok, Action(argv, bad.fields | {'stdout': other}), None)[0], 'differs')
-        self.assertEqual(classify(ok, Action(argv, {}, 'missing input from a prior action'), None)[0], 'differs')
-        self.assertEqual(classify(ok, None, None)[0], 'differs')
-        skipped = Action(['<kova>', 'run'], {}, 'host lacks /dev/full')
-        self.assertEqual(classify(skipped, skipped, None)[0], 'reference-only skip')
-        self.assertEqual(classify(skipped, None, None)[0], 'differs')
-
-    def test_compares_rewrites_and_products_and_rejects_missing_evidence(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            roots = [Path(tmp) / side / 'case' for side in ('left', 'right')]
-            for root in roots:
-                for i, command in enumerate(('check', 'build')):
-                    action = root / str(i)
-                    (action / 'workspace').mkdir(parents=True)
-                    (action / 'scratch').mkdir()
-                    records = {'argv': json.dumps(['<kova>', command, '.']), 'exit': '0', 'stdout': '',
-                               'stderr': '', 'bodies.tsv': 'checked-bodies\t3\n',
-                               'workspace/main.kova': 'fn main() {}\n', 'label': 'fixture'}
-                    if command == 'build':
-                        (action / 'files').mkdir()
-                        records['files/main'] = 'executable'
-                    for name, text in records.items():
-                        (action / name).write_text(text)
-                (root / 'complete').write_text('2')
-            def compare(command):
-                return classify(*(actions(p)[command, 'fixture', 1] for p in roots), None)
-            self.assertEqual(compare('build')[0], 'equal')
-            (roots[1] / '1/files/main').write_text('excitable')
-            self.assertEqual(compare('build')[:2], ('differs', 'bytes'))
-            self.assertIn('byte 2', compare('build')[2])
-            for file in ('stdout', 'stderr', 'scratch/result.txt', 'workspace/result.txt'):
-                changed = roots[1] / '0' / file
-                previous = changed.read_bytes() if changed.exists() else None
-                changed.write_bytes(b'new')
-                self.assertEqual(compare('check')[:2], ('differs', file))
-                if previous is None:
-                    changed.unlink()
-                else:
-                    changed.write_bytes(previous)
-            (roots[1] / '0/workspace/main.kova').unlink()
-            self.assertEqual(compare('check')[:2], ('differs', 'workspace/main.kova'))
-            (roots[1] / '0/workspace').rmdir()
-            with self.assertRaisesRegex(ValueError, 'missing workspace inventory'):
-                actions(roots[1])
-            (roots[0] / 'complete').write_text('3')
-            with self.assertRaisesRegex(ValueError, 'incomplete'):
-                actions(roots[0])
-
-    def test_recorder_targets_the_open_action_even_for_separate_build_directories(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            active = Path(tmp).resolve() / 'active'
-            (active / 'bin').mkdir(parents=True)
-            recorder = shutil.copy2(reference_cache.RECORDER, active / 'record')
-            compiler = active / 'bin/kova'
-            compiler.write_text('#!/bin/sh\nset -eu\n: > "$KOVA_INTERNAL_CHECKED_BODIES"\n'
-                                'if [ -n "${KOVA_INTERNAL_RESULT_HASHES:-}" ]; then '
-                                ': > "$KOVA_INTERNAL_RESULT_HASHES"; fi\n')
-            compiler.chmod(0o755)
-            case = active.parent / 'input/native/example'
-            case.mkdir(parents=True)
-            alias = active.parent / 'here'
-            alias.symlink_to(case, target_is_directory=True)
-            receipt = active / 'receipts/example'
-            (receipt / '0').mkdir(parents=True)  # skipped action
-            dev = active / 'tmpdir/cases/cases-4/tmp/dev-copy/example/a.kova'
-            for i, (cwd, argv, image) in enumerate([
-                (active, ['build', '--out-dir=.', dev], True),
-                (active, ['build', '--out-dir=.', '--release', case], False),
-                (case, ['run', '.', '--', '--release'], True),
-                (case, ['test', '--sanitize=thread', '.'], False),
-                (case, ['test', '--target=linux-arm64', '.'], False),
-                (case, ['check', '.'], False),
-            ], 1):
-                action = receipt / str(i)
-                action.mkdir()
-                (action / 'label').write_text('fixture')
-                env = {'PWD': str(alias)} if argv[0] == 'run' else {}
-                subprocess.run([recorder, *argv], cwd=cwd, env=env, check=True)
-                self.assertTrue((action / 'bodies.tsv').is_file())
-                self.assertEqual((action / 'hashes').exists(), image)
-
     def test_check_capture_rejects_uncontained_or_truncated_results(self):
         import oracle
 
@@ -167,168 +58,18 @@ class CasesRunner(unittest.TestCase):
             with patch('case_watch.guarded', truncated):
                 oracle.collect(root / 'kova', root, observer, receipt)
             with self.assertRaisesRegex(ValueError, 'incomplete action trace'):
-                actions(receipt / case.name, checks_only=True)
+                actions(receipt / case.name)
 
-    def test_silent_candidate_changes_fail_the_case(self):
-        # Two encodings of mov %rdi,%rcx in the same emitted body. Neither
-        # changes the program's result, nor does changing just the node digest.
+    def test_only_the_checks_of_a_trace_count(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            original = bytes.fromhex('4889f9884dd74883c102')
-            altered = bytes.fromhex('488bcf884dd74883c102')
-            header = b'checked-bodies\t3\n'
-            body = b'body\t0\t726f6f74\t61\t0\t12\tfunction\tordinary\tchecked\t' + b'1' * 32 + b'\t'
-            receipt = header + body + b'2' * 32 + b'\t-\t' + b'3' * 32 + b'\t-\t-\n'
-            fragment = b'frag\thosted\t1:main\tkey' + (b'\t' + b'0' * 16) * 5 + b'\n'
-            for side in ('reference', 'candidate'):
-                case = root / side
-                for i, command in enumerate(('build', 'check', 'run', 'test')):
-                    action = case / str(i)
-                    (action / 'workspace').mkdir(parents=True)
-                    (action / 'scratch').mkdir()
-                    (action / 'argv').write_text(json.dumps(['<kova>', command, '.']))
-                    (action / 'label').write_text('fixture')
-                    (action / 'exit').write_text('0')
-                    (action / 'stdout').write_text('same output')
-                    (action / 'stderr').touch()
-                    (action / 'bodies.tsv').write_bytes(receipt)
-                    if command != 'check':
-                        (action / 'hashes').write_bytes(fragment)
-                    if command == 'build':
-                        (action / 'files').mkdir()
-                        (action / 'files/status').write_bytes(original)
-                (case / 'complete').write_text('4')
-
-            def score():
-                return list(case_rows(('absent', 'native/status'), actions(root / 'reference'),
-                                      actions(root / 'candidate'), None))
-
-            self.assertTrue(all(row[5] == 'equal' for row in score()))
-            candidate = root / 'candidate'
-            (candidate / '1/bodies.tsv').write_bytes(receipt[:-1])
-            self.assertEqual(score()[1][5:7], ('differs', 'rows'))
-            (candidate / '1/bodies.tsv').unlink()
-            (candidate / '2/hashes').unlink()
-            (root / 'reference/2/hashes').write_bytes(b'')
-            rows = score()
-            self.assertEqual(rows[2][5:7], ('unported', 'bytes'))
-            write_reports(root / 'score.md', rows, 1)
-            self.assertIn('| Cases | 1/1 cases | 0/1 cases |', (root / 'score.md').read_text())
-            self.assertIn('| check | 1 | 0 | 1 |', (root / 'score.md').read_text())
-            (root / 'reference/2/hashes').write_bytes(fragment)
-            (candidate / '0/files/status').write_bytes(altered)
-            (candidate / '1/bodies.tsv').write_bytes(receipt.replace(b'2' * 32, b'4' * 32))
-            (candidate / '2/hashes').write_bytes(fragment.replace(b'0' * 16, b'9' * 16, 1))
-            (candidate / '3/bodies.tsv').unlink()
-            rows = score()
-            self.assertEqual([row[5:7] for row in rows], [('differs', 'bytes'), ('differs', 'rows'),
-                                                        ('differs', 'bytes'), ('unported', 'rows')])
-            self.assertIn('byte 1', rows[0][7])
-            write_reports(root / 'score.md', rows, 1)
-            self.assertIn('0/1 cases', (root / 'score.md').read_text())
-            (candidate / '3/hashes').unlink()
-            self.assertEqual(score()[3][5:7], ('unported', 'bytes'))
-            (root / 'reference/3/bodies.tsv').unlink()
-            self.assertEqual(score()[3][5:7], ('differs', 'rows'))
-
-    def test_reports_skip_only_for_named_reference_prerequisite(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            left, right = root / 'ref', root / 'cand'
-            path = root / 'fixtures/dir/case'
-            for receipt in (left, right):
-                receipt.mkdir()
-                (receipt / 'summary.json').write_text(json.dumps([{'case': 'not-run'}, {'case': 'needs a tool'}, [0, 1]]))
-            with patch('cases_runner.oracle.CASES', root / 'fixtures'):
-                rows = list(compare_cases([path], [left, right], 'absent'))
-                (left / 'case').mkdir()
-                bad = list(compare_cases([path], [left, right], 'absent'))
-            self.assertEqual(rows[0][5:8], ('reference-only skip', '', 'needs a tool'))
-            self.assertEqual(bad[0][5:7], ('differs', 'trace'))
-            output = root / 'score.md'
-            write_reports(output, rows, 1)
-            self.assertIn('0/1 cases', output.read_text())
-            with output.with_suffix('.tsv').open(newline='') as f:
-                self.assertEqual(next(iter(csv.DictReader(f, delimiter='\t')))['detail'], 'needs a tool')
-
-    def test_refused_edit_makes_later_actions_in_that_copy_incomparable(self):
-        old, new = {'workspace/main.kova': b'keep(s)'}, {'workspace/main.kova': b'keep(own s)'}
-        refused = {'exit': b'3', 'stdout': b'', 'stderr': b'unported: check option at .\n'}
-
-        def act(command, fields, files, skip=''):
-            return Action(['<kova>', *command.split()], {} if skip else fields | files, skip)
-
-        def rows(candidate):
-            reference = {('test', 'default', 1): act('test', {'exit': b'0'}, old),
-                         ('check', '--apply', 1): act('check --apply', {'exit': b'0'}, new),
-                         ('check', 'check', 1): act('check', {'exit': b'0'}, new),
-                         ('check', 'fresh', 1): act('check', {'exit': b'1'}, old),
-                         ('check', 'fresh', 2): act('check', {'exit': b'1'}, old)}
-            for fields in [*reference.values(), *candidate.values()]:
-                fields.fields.update({'stdout': b'', 'stderr': b''} | fields.fields if fields.fields else {})
-            return [row[5:8] for row in case_rows(('absent', 'c'), reference, candidate, None)]
-
-        candidate = {('test', 'default', 1): act('test', {}, {}, 'candidate lacks command'),
-                     ('check', '--apply', 1): act('check --apply', refused, old),
-                     ('check', 'check', 1): act('check', {'exit': b'1'}, old),
-                     ('check', 'fresh', 1): act('check', {'exit': b'1'}, old),
-                     ('check', 'fresh', 2): act('check', {'exit': b'0'}, old)}
-        # Once both copies agree again, a difference is the candidate's.
-        self.assertEqual([row[0] for row in rows(candidate)], ['unported', 'unported', 'unported', 'equal', 'differs'])
-        self.assertIn('refused `--apply`', rows(candidate)[2][2])
-        # A skipped action keeps the files the candidate had: the copies disagree after it.
-        candidate[('test', 'default', 1)] = act('test', {'exit': b'0'}, old)
-        candidate[('check', '--apply', 1)] = act('check --apply', {}, {}, 'candidate lacks command')
-        self.assertEqual([row[0] for row in rows(candidate)], ['equal', 'unported', 'unported', 'equal', 'differs'])
-        # A candidate that ran and wrote other files differs itself; so may what follows.
-        candidate[('check', '--apply', 1)] = act('check --apply', {'exit': b'0'}, old)
-        self.assertEqual([row[0] for row in rows(candidate)], ['equal', 'differs', 'differs', 'equal', 'differs'])
-
-    def test_input_a_refused_action_never_wrote_is_not_a_difference(self):
-        ok = {'exit': b'0', 'stdout': b'1: a\n', 'stderr': b''}
-        refused = {'exit': b'1', 'stdout': b'', 'stderr': b'a:1:5: error[unported]: map literal\n'}
-        run = ['<kova>', 'run']
-        reference = {('run', 'write', 1): Action(run, ok), ('run', 'read', 1): Action(run, ok)}
-        missing = Action(run, {}, 'missing input from a prior action')
-
-        def rows(writer):
-            return [row[5:8] for row in case_rows(('absent', 'c'), reference, {('run', 'write', 1): writer,
-                                                                              ('run', 'read', 1): missing}, None)]
-
-        self.assertEqual(rows(Action(run, refused)), [('unported', '', 'map literal'),
-                                                      ('unported', '', 'input not written by the refused `write`')])
-        # A writer that ran and wrote nothing: the missing input is the candidate's difference.
-        self.assertEqual([row[0] for row in rows(Action(run, ok))], ['equal', 'differs'])
-
-    def test_files_a_refused_action_never_wrote_are_not_a_difference(self):
-        ok = {'exit': b'0', 'stdout': b'', 'stderr': b'', 'workspace/main.kova': b'main'}
-        refused = ok | {'exit': b'1', 'stderr': b'a:1:5: error[unported]: map literal\n'}
-        copy = {'scratch/copy.txt': b'a\n'}
-
-        def rows(candidate, reference=None):
-            reference = reference or {('test', 'default', 1): ok, ('run', 'write', 1): ok | copy,
-                                      ('check', 'check', 1): ok | copy}
-            a, b = ({k: Action(['<kova>', k[0]], v) for k, v in side.items()} for side in (reference, candidate))
-            return [row[5:8] for row in case_rows(('absent', 'c'), a, b, None)]
-
-        candidate = {('test', 'default', 1): ok, ('run', 'write', 1): refused, ('check', 'check', 1): ok}
-        self.assertEqual(rows(candidate), [('equal', '', ''), ('unported', '', 'map literal'),
-                                           ('unported', '', 'files not written by the refused `write`')])
-        # So does a candidate that ran no action before (`--candidate-commands check`).
-        lacks = {k: Action(['<kova>', k[0]], {}, 'candidate lacks command') for k in candidate if k[0] != 'check'}
-        reference = {k: Action(['<kova>', k[0]], ok | (copy if k[0] != 'test' else {})) for k in candidate}
-        self.assertEqual([row[5:8] for row in case_rows(('absent', 'c'), reference, lacks | {
-            ('check', 'check', 1): Action(['<kova>', 'check'], ok)}, None)][2],
-            ('unported', '', 'files not written by the refused `write`'))
-        # Anything else that differs is the candidate's: streams, other files, files that differed before.
-        self.assertEqual(rows(candidate | {('check', 'check', 1): ok | {'exit': b'1'}})[2][:2], ('differs', 'exit'))
-        self.assertEqual(rows(candidate | {('check', 'check', 1): ok | {'workspace/main.kova': b'x'}})[2][0],
-                         'differs')
-        before = {('test', 'default', 1): ok | copy, ('run', 'write', 1): ok | copy, ('check', 'check', 1): ok | copy}
-        self.assertEqual([row[0] for row in rows(candidate, before)], ['differs', 'unported', 'differs'])
-        # A writer that ran and wrote nothing: the missing file is the candidate's difference.
-        self.assertEqual([row[0] for row in rows(candidate | {('run', 'write', 1): ok})],
-                         ['equal', 'differs', 'differs'])
+            trace = Path(tmp)
+            for number, command in enumerate(('check', 'test', 'check')):
+                (trace / str(number)).mkdir()
+                for name, text in (('argv', f'["<kova>", "{command}"]'), ('label', 'x'), ('exit', '0'),
+                                   ('stdout', ''), ('stderr', '')):
+                    (trace / str(number) / name).write_text(text)
+            (trace / 'complete').write_text('3')
+            self.assertEqual(list(actions(trace)), [('check', 'x', 1), ('check', 'x', 2)])
 
     def test_no_crash_requires_completed_checks_and_well_formed_refusals(self):
         fields = {'exit': b'1', 'stdout': b'a:1:1: error[unknown-name]: no such name\n', 'stderr': b''}
@@ -339,169 +80,11 @@ class CasesRunner(unittest.TestCase):
         self.assertIn('malformed', check_health(fields | {'exit': b'3'}))
         self.assertIn('malformed', check_health(fields | {'stderr': b'unported: bad at site\n'}))
         self.assertFalse(check_health({'exit': b'3', 'stdout': b'', 'stderr': b'unported: valid at site\n'}))
-        inventory = inventory_reader()
+        inventory = check_inventory.refusal_records
         bodies = b'kova-inventory\tbodies\t\tMA==\n'
         self.assertIn('did not finish', check_health(fields | {'stderr': bodies}, inventory))
         end = b'kova-inventory\tend\t\tMQ==\n'
         self.assertEqual(check_health(fields | {'stderr': bodies + end}, inventory), '')
-
-    def test_case_list_selects_exact_paths(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            wanted = root / 'subject/example'
-            wanted.mkdir(parents=True)
-            (root / 'another/example_extra').mkdir(parents=True)
-            listing = root / 'cases.txt'
-            listing.write_text('subject/example\n\n')
-            output = root / 'score.md'
-            argv = ['cases_runner.py', str(listing), str(listing), '--cases', str(listing),
-                    '--output', str(output), '--delegated']
-            with patch('cases_runner.oracle.CASES', root), patch('sys.argv', argv), patch(
-                    'cases_runner.sweep', return_value=([], [], 0)) as observe:
-                main()
-                self.assertEqual(observe.call_args.args[1], [wanted])
-                listing.write_text('subject/missing\n')
-                with patch('sys.stderr'), self.assertRaises(SystemExit):
-                    main()
-
-    def test_case_cap_spares_the_fast_ratchet_and_its_full_crash_coverage(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for i in range(301):
-                (root / f'subject/case_{i:03}').mkdir(parents=True)
-            listing = root / 'cases.txt'
-            listing.write_text(''.join(f'subject/case_{i:03}\n' for i in range(301)))
-            common = ['cases_runner.py', str(listing), str(listing), '--delegated']
-            env = {k: v for k, v in os.environ.items() if k != 'KOVA_SELFHOST_SWEEP'}
-            with patch('cases_runner.oracle.CASES', root), patch.dict('os.environ', env, clear=True), patch(
-                    'cases_runner.command_ratchet', return_value={('subject/case_000', 'check', 'default')}), patch(
-                    'cases_runner.sweep', return_value=([], [], 0)) as observe:
-                # An ad hoc selection over the cap still needs the train.
-                with patch('sys.argv', [*common, '--cases', str(listing), '--output', str(root / 's.md')]), \
-                        patch('sys.stderr'), self.assertRaises(SystemExit):
-                    main()
-                observe.assert_not_called()
-                # The fast lane's ratchet keeps crash coverage over every case, outside the train too.
-                with patch('sys.argv', [*common, '--candidate-commands=check', '--ratchet', '--no-crash']):
-                    main()
-                self.assertEqual(len(observe.call_args.args[2]), 301)
-
-    def test_reference_cache_reuses_the_trace_but_always_runs_the_candidate(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            case = root / 'fixtures/subject/example'
-            case.mkdir(parents=True)
-            (case / 'main.kova').write_text('input')
-            binary = root / 'kova'
-            binary.write_bytes(b'compiler')
-            args = SimpleNamespace(reference=binary, candidate=binary, runner=binary, scratch=root, ratchet=False,
-                                   reference_cache=root / 'cache', sidecars='absent', jobs=1, candidate_commands='check')
-            visits = []
-
-            def install(src, target, _):
-                target.mkdir()
-                return Path(shutil.copyfile(src, target / 'kova'))
-
-            def case_observer(_runner, paths, _jobs, _boundary, env):
-                def observe(side, _):
-                    visits.append('candidate' if 'KOVA_CASE_TRACE_REFERENCE' in env else 'reference')
-                    receipt = side.runtime / 'receipts'
-                    trace = receipt / paths[0].name
-                    action = trace / '0'
-                    (action / 'workspace').mkdir(parents=True)
-                    (action / 'scratch').mkdir()
-                    (trace / 'complete').write_text('1')
-                    (trace / 'run-eligible').write_text('1')
-                    work = side.runtime / f'tmpdir/cases/cases-{len(visits)}'
-                    (action / 'argv').write_text(json.dumps(['<kova>', 'check', str(work / 'main.kova')]))
-                    (action / 'label').write_text('default check')
-                    (action / 'exit').write_text('0')
-                    (action / 'stdout').write_text(f'{side.exe}\n{work}/result\n')
-                    (action / 'stderr').touch()
-                    (action / 'bodies.tsv').write_bytes(b'checked-bodies\t3\n')
-                    (action / 'workspace/main.kova').write_bytes(b'check wrote these bytes\0')
-                    (receipt / 'summary.json').write_text(json.dumps([{paths[0].name: 'pass'}, {}, [1, 2]]))
-                return observe
-
-            with patch('cases_runner.oracle.CASES', root / 'fixtures'), patch(
-                    'cases_runner.oracle.install', install), patch('cases_runner.oracle.check_installed'), patch(
-                    'cases_runner.oracle.case_observer', case_observer), patch(
-                    'reference_cache.environment_inputs', return_value=['env']) as environment:
-                def run():
-                    rows, failures, _ = sweep(args, [case])
-                    self.assertEqual(rows[0][5], 'equal', rows)
-                    self.assertEqual(failures, [])
-
-                run()
-                run()
-                self.assertEqual(visits, ['reference', 'candidate', 'candidate'])
-                (case / 'main.kova').write_text('changed')
-                run()
-                environment.return_value = ['changed env']
-                run()
-                binary.write_bytes(b'new compiler')
-                run()
-                self.assertEqual(visits[3:], ['reference', 'candidate'] * 3)
-            self.assertFalse(reference_cache.relocatable([str(root / 'scratch').encode()], root))
-            entries = [entry for entry in args.reference_cache.glob('*/*') if entry.is_dir()]
-            self.assertEqual(len(entries), 4)
-            winner = entries[0]
-            reference_cache.publish(winner, entries[1], root, [3, 4])
-            self.assertEqual(json.loads((winner / 'cache.json').read_text())[1], [1, 2])
-
-    def test_last_cache_reader_evicts_old_installs_and_case_versions(self):
-        with tempfile.TemporaryDirectory() as tmp, patch('reference_cache.MAX_INSTALLS', 1), patch(
-                'reference_cache.MAX_CASES', 1):
-            store = Path(tmp)
-            old, current = (store / ('traces-' + digit * 64) for digit in '01')
-            with reference_cache.lease(store):
-                old.mkdir()
-                os.utime(old, (1, 1))
-                with reference_cache.lease(store):
-                    current.mkdir()
-                    (current / 'a').mkdir()
-                    (current / 'b').mkdir()
-                    (current / '.trace-interrupted').mkdir()
-                self.assertTrue(old.exists())
-                self.assertTrue((current / 'a').exists())
-            self.assertFalse(old.exists())
-            self.assertEqual(len(list(current.iterdir())), 1)
-
-    def test_warm_array_ratchet_pins_both_receipts_even_on_convergence(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        key = ('memory/dev_array_init_stack', 'check', 'format check', 2)
-        argv = ['<kova>', 'check', 'main.kova']
-        fields = {'exit': b'0', 'stdout': b'', 'stderr': b''}
-        sides = [Action(argv, fields.copy(), trace=root / name) for name in ('zig', 'kova')]
-        left, right = [side.trace / 'bodies.tsv' for side in sides]
-        for side in sides:
-            side.trace.mkdir()
-            shutil.copyfile(Path(__file__).with_name(f'dev_array_init_stack.{side.trace.name}.tsv'),
-                            side.trace / 'bodies.tsv')
-
-        def verdict(occurrence=2, ratchet=True):
-            actions = [{(*key[1:3], occurrence): side} for side in sides]
-            row, = case_rows(('absent', key[0]), *actions, None, ratchet=ratchet)
-            return row[5:7]
-
-        self.assertIn(key, command_ratchet(Path(__file__).resolve().parents[2]))
-        self.assertEqual(verdict(), ('equal', ''))
-        self.assertEqual(verdict(1), ('differs', 'rows'))
-        self.assertEqual(verdict(ratchet=False), ('differs', 'rows'))
-        sides[1].fields['exit'] = b'1'
-        self.assertEqual(verdict(), ('differs', 'exit'))
-        sides[1].fields['exit'] = b'0'
-        for path in (left, right):
-            original = path.read_bytes()
-            path.write_bytes(original + b'event\textra\n')
-            self.assertEqual(verdict(), ('differs', 'rows'))
-            path.write_bytes(original)
-        right.write_bytes(left.read_bytes())
-        self.assertEqual(verdict(), ('differs', 'rows'))
-        right.write_bytes(b'receipt unported: zig:checker/check_cache.zig:Cache.lookup\n')
-        self.assertEqual(verdict(), ('differs', 'rows'))
-        right.unlink()
-        self.assertEqual(verdict(), ('differs', 'rows'))
 
     def test_ratchet_rejects_unported_and_vanished_actions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -682,24 +265,6 @@ class CheckContract(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'ordered checks'):
             self.validate()
 
-    def test_cached_reference_still_owes_unratcheted_checks(self):
-        self.prepare('expressions/vector_in_interpolation')
-        receipt = self.trace.parent
-        (receipt / 'summary.json').write_text(json.dumps([{self.case.name: 'pass'}, {}, [0, 0]]))
-        cached = self.trace.rename(receipt / 'cached')
-        (cached / 'cache.json').write_text('["/cold", [0, 0]]')
-        self.trace.symlink_to(cached)
-        with patch('cases_runner.X86_LINUX', True):
-            self.assertEqual(check_receipts([self.case], receipt), (2, []))
-            (cached / '0/exit').write_bytes(b'SIGSEGV')
-            with self.assertRaisesRegex(ValueError, 'crashed'):
-                check_receipts([self.case], receipt)
-            shutil.rmtree(cached / '0')
-            (cached / '1').rename(cached / '0')
-            (cached / 'complete').write_text('1')
-            with self.assertRaisesRegex(ValueError, 'ordered checks'):
-                check_receipts([self.case], receipt)
-
     def test_inventory_checks_every_occurrence_and_justifies_skips(self):
         self.prepare('expressions/vector_in_interpolation')
         receipt = self.trace.parent
@@ -750,7 +315,7 @@ class CheckContract(unittest.TestCase):
         name = 'expressions/vector_in_interpolation'
         root = self.trace.parent
         candidate = image_writer(root / 'kova')
-        args = SimpleNamespace(candidate=candidate, scratch=root, qualify='baseline-python', jobs=1)
+        args = SimpleNamespace(candidate=candidate, scratch=root, jobs=1)
         frozen_case = frozen.load(root)[name]
         all_paths = [self.case, shutil.copytree(self.case, self.case.with_name('unratcheted'))]
         visits = []
@@ -773,7 +338,7 @@ class CheckContract(unittest.TestCase):
                 self.assertTrue((std / 'slice.kova').is_file())
                 self.assertEqual((reference / self.case.name / 'run-eligible').read_bytes(), b'1')
 
-            def capture(side, _):
+            def capture(side):
                 visits.append(inventory)
                 self.assertEqual(side.exe.name, 'kova')
                 receipt = side.runtime / 'receipts'
@@ -788,14 +353,13 @@ class CheckContract(unittest.TestCase):
 
         with (patch.object(oracle, 'CASES', self.case.parents[1]), patch.object(frozen, 'load', return_value={name: frozen_case}),
               patch.object(qualification.runner, 'bootstrap_inputs', return_value=live.copy()),
-              patch.object(oracle, 'check_observer', observer), patch.object(reference_cache, 'lease', side_effect=AssertionError)):
-            rows, failures, _ = qualification.qualify(args, [self.case], all_paths, self.keys)
+              patch.object(oracle, 'check_observer', observer)):
+            rows, _ = qualification.qualify(args, [self.case], all_paths)
             self.assertEqual(visits, [False, True])
-            self.assertEqual(failures, [])
             self.assertEqual([row[1:6] for row in rows], [(name, 'check', 'format probe', 1, 'equal')])
             with patch.object(frozen, 'load', side_effect=ValueError('corrupt baseline')), self.assertRaisesRegex(
                     ValueError, 'corrupt baseline'):
-                qualification.qualify(args, [self.case], all_paths, self.keys)
+                qualification.qualify(args, [self.case], all_paths)
             self.assertEqual(visits, [False, True])
 
     def test_std_image_is_bound_to_its_sources_and_writer(self):
@@ -926,19 +490,12 @@ class CheckBaseline(unittest.TestCase):
         source.rename(source.with_name('other.kova'))
         self.assertNotEqual(contract.fixture(case), before)
 
-    def test_corrupt_index_blocks_both_comparisons_before_capture(self):
+    def test_corrupt_index_blocks_the_comparison_before_capture(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(frozen, 'DATA', Path(tmp)):
-            runner = Path(tmp) / 'cases'
-            runner.touch()
             (Path(tmp) / 'checks.tsv').write_text('corrupt')
             case = oracle.CASES / 'expressions/vector_in_interpolation'
-            args = SimpleNamespace(scratch=tmp, runner=runner, reference_cache=Path(tmp) / 'cache')
-            with patch('builtins.print'), patch('cases_runner.X86_LINUX', True):
-                with self.assertRaisesRegex(ValueError, 'baseline index'):
-                    sweep(args, [case], [case])
-                args.qualify = 'baseline-python'
-                with self.assertRaisesRegex(ValueError, 'baseline index'):
-                    qualification.qualify(args, [case], [case], set())
+            with patch('builtins.print'), self.assertRaisesRegex(ValueError, 'baseline index'):
+                qualification.qualify(SimpleNamespace(scratch=tmp), [case], [case])
 
     def test_rejects_corrupt_evidence_and_edited_file(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(frozen, 'DATA', Path(tmp)):

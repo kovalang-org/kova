@@ -42,15 +42,13 @@ def blockers(output, command=None):
 
 
 # The errors that are the compiler's limits on a target, not the program's (tests/cases/README.md "Other targets"),
-# each a part of the line and its end: `target_limits` in src/cases/actions.zig, which test_kova_output checks this
-# copies.
+# each a part of the line and its end.
 TARGET_LIMITS = (('error[not-supported]: ', ''), ('error[target-limit]: ', ''), ("error[c-header]: '", "' not found"))
 
 
 def target_refusal(returncode, output):
     """The first error line of a build the compiler ended (exit 1) at one of TARGET_LIMITS: "not yet" on a target
-    whose code is still partial. None for another first error, no error or another status. As `targetRefusal` in
-    src/cases/actions.zig."""
+    whose code is still partial. None for another first error, no error or another status."""
     if returncode != 1:
         return None
     first = next((line for line in text(output).split('\n') if 'error[' in line), None)
@@ -87,7 +85,7 @@ _BUILT_TARGET = re.compile(r'^    ([a-z0-9]+-[a-z0-9_]+)  ', re.M)
 
 
 def built_targets(kova):
-    """The targets `kova build` here makes code for, as its usage lists them (`host.builds` in src/host/target.zig):
+    """The targets `kova build` here makes code for, as its usage lists them:
     this machine's own among them when `kova` makes code for it at all."""
     usage = subprocess.run([kova, 'build', '--help'], capture_output=True, timeout=10).stdout
     return tuple(_BUILT_TARGET.findall(text(usage)))

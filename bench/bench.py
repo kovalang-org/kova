@@ -609,7 +609,7 @@ def wait_for(argv, beside=None):
 
 
 def kova_commit(kova):
-    """The commit an installed kova was built from (`kova-runtime/commit` beside it, which `zig build` writes); None
+    """The commit an installed kova was built from (`kova-runtime/commit` beside it); None
     when it has none or was built with uncommitted changes."""
     try:
         words = (Path(kova).resolve().parent / 'kova-runtime/commit').read_text().split()

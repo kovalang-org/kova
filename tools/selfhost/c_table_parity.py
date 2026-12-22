@@ -13,7 +13,7 @@ import cread  # noqa: E402
 from dev_compiler import KOVA  # noqa: E402
 from target_cases import host_target  # noqa: E402
 
-FIXTURE = ROOT / 'compiler/pilots/c_table'
+FIXTURE = ROOT / 'tools/selfhost/c_table'
 VECTORS = FIXTURE / 'linux-x86_64'  # the receipts and target check, the same on every target
 WIRE_SHA256 = {
     'c': 'd8586966da710ef96c95ef38eba17bc373ccdbd2d74c1a0ffb011057079713a2',

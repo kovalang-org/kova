@@ -1,1 +1,0 @@
-Checks the named body refusals separately from task-flow parity: arithmetic on a `bool`, unequal integer types, and writes to an array element are outside the supported delayed compound assignment forms.

@@ -1,4 +1,4 @@
-"""Check the compiler package's version against the executable's, the Zig package's and the installed source stamp."""
+"""Check the compiler package's version against the executable's and the installed source stamp."""
 import os
 import re
 import subprocess
@@ -7,7 +7,6 @@ import tomllib
 from pathlib import Path
 
 PACKAGE = 'compiler/kova.toml'  # the release version: the others must match it
-ZON = 'build.zig.zon'
 DRIVER = 'compiler/src/start.kova'
 
 
@@ -26,11 +25,9 @@ def checkout(root):
         raise ValueError(f'expected the full release commit, checked out {sha}')
     if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=root):
         raise ValueError(f'expected clean sources at {sha}')
-    subprocess.run(['git', 'ls-files', '--error-unmatch', '--', ZON, PACKAGE, DRIVER],
+    subprocess.run(['git', 'ls-files', '--error-unmatch', '--', PACKAGE, DRIVER],
                    cwd=root, stdout=subprocess.DEVNULL, check=True)
     version = trigger((root / PACKAGE).read_text())
-    if re.findall(r'\.version\s*=\s*(.*)$', (root / ZON).read_text(), re.M) != [f'"{version}",']:
-        raise ValueError(f'{ZON}: expected .version {version}')
     if re.findall(r'^const COMPILER_VERSION: String = "(.*)"$', (root / DRIVER).read_text(), re.M) != [version]:
         raise ValueError(f'{DRIVER}: expected COMPILER_VERSION {version}')
     return version, sha

@@ -1,1 +1,0 @@
-Named `List` and slice parameters walked forwards and backwards. The bodies use an index in the forward walk and nest walks with different item types. The reverse walk includes both a `continue` and a `break`.

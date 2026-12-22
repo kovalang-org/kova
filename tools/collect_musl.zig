@@ -1,8 +1,8 @@
 //! Materialize the pinned Zig toolchain's non-PIE musl link inputs. The seed
 //! executable itself is neither run nor shipped (this also works cross-host).
 //!
-//! The cache directory must be the seed's own (build.zig passes one under Zig's
-//! global cache), and the seed runs with `-j1`: Zig 0.17.1's compiler-rt and
+//! The cache directory must be the seed's own (a private one, never Zig's
+//! global one), and the seed runs with `-j1`: Zig 0.17.1's compiler-rt and
 //! zigc bytes (`__anon_N` numbering, section offsets) depend on its thread count
 //! and, above one worker, on scheduling, while `-j` is not in their cache key.
 //! A cache shared with other Zig invocations would hand us whichever build

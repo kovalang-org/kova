@@ -1,1 +1,0 @@
-`select_value<bool>` used to be refused at its branch. Both it and `forward<bool>` must now publish in the recorded order. Compare the concrete call slots and plan edges from `main` through `forward` to `select_value`, all four graphs including startup, and the ordered fragments. Deleting a graph from both reference files or changing its bytes must fail.

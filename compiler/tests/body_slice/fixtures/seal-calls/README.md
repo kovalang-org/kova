@@ -1,3 +1,0 @@
-Nested direct and indirect calls use two reads of the same local, a nested call as the first argument, and a call on its own line. A local `std::Cleanup` owner keeps a drop and an end-storage action on the exit path across the calls. The named bodies require byte-equal fact packets, not just checked syntax.
-
-The `in` calls identify their result's source argument. That argument may already have a place (`alias(n)`), need a materialized scalar (`alias(n +% 1)`), or need a temporary cell for a placeless pointer value (`inspect(ptr::of(mut n))`). The indirect `through` call also adapts a named callback.

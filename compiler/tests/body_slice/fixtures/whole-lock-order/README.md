@@ -1,1 +1,0 @@
-Check competing errors in order: missing methods on an ordinary record never check their arguments, even when an untyped binding names the would-be guard. Nested `lock mut` fixes refer to the written outer lock. Write-through edits precede errors in the value, while read-only assignment errors follow them.

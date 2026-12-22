@@ -1,1 +1,0 @@
-Writable scalar runs over an array range and a local `List`. The loop passes an item to a `mut` formal and reborrows it through a writable `let`. Item binding addresses are checked independently. The reborrow body checks its tree; its fact packet waits on sealing for writable reborrows.

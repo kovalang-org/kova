@@ -309,8 +309,6 @@ class NativeBuild(unittest.TestCase):
         current = self.root / 'current'
         current.symlink_to(self.root / 'local/reference')
         self.assertEqual(verify_switch.runtime(self.root, current), env)
-        with self.assertRaisesRegex(ValueError, 'already published'):
-            verify_switch.install_reference(self.root, current)
         for name in verify_switch.STD_ASSETS:
             asset = assets / name
             saved = asset.read_bytes()
@@ -926,16 +924,15 @@ class NativeBuild(unittest.TestCase):
                     moved = (self.root / mode).rename(self.root / f'{mode}-moved')
                     self.check_driver(moved / binary.relative_to(self.root / mode))
 
-    def test_cross_without_a_reference_still_requires_verified_darwin_assets(self):
+    def test_cross_requires_verified_darwin_assets(self):
         bundle = self.darwin_bundle()
-        with patch.object(verify_switch, 'install_reference', side_effect=AssertionError):
-            binary, env = self.request('single', 'main', cross=True)
-            self.assertEqual(binary.read_text(), 'A')
-            self.assertEqual(self.drivers, ['builder', 'A', 'B'])
-            self.assertEqual(Path(env['KOVA_SELFHOST_RUNTIME_BIN']), self.root / 'single/target/bin')
-            (bundle / build_darwin.ARCHIVES[-1]).write_text('wrong')
-            with self.assertRaisesRegex(ValueError, 'archive SHA'):
-                self.request('corrupt', 'main', cross=True)
+        binary, env = self.request('single', 'main', cross=True)
+        self.assertEqual(binary.read_text(), 'A')
+        self.assertEqual(self.drivers, ['builder', 'A', 'B'])
+        self.assertEqual(Path(env['KOVA_SELFHOST_RUNTIME_BIN']), self.root / 'single/target/bin')
+        (bundle / build_darwin.ARCHIVES[-1]).write_text('wrong')
+        with self.assertRaisesRegex(ValueError, 'archive SHA'):
+            self.request('corrupt', 'main', cross=True)
 
     def test_hosted_arm_uses_the_native_seed_and_reader(self):
         pin = seed_build.PublicSeed('source', seed_build.PIN, 'arm-archive')

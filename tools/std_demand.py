@@ -53,14 +53,6 @@ def collect(kova, work, job):
             return set(symbols(f))
 
 
-def write(text, root=ROOT):
-    (root / 'compiler/std_demand.txt').write_text(text)
-    # The frozen Zig compiler embeds its own copy.
-    frozen = root / 'src/std_demand.txt'
-    if frozen.exists():
-        frozen.write_text(text)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kova', type=Path)
@@ -77,7 +69,7 @@ def main():
     roots = sorted({name for (_, name), count in counts.items() if count >= 2})
     if not roots:
         raise SystemExit('no demand found')
-    write(''.join(name + '\n' for name in roots))
+    (ROOT / 'compiler/std_demand.txt').write_text(''.join(name + '\n' for name in roots))
 
 
 if __name__ == '__main__':

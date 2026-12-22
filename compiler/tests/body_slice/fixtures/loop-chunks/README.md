@@ -1,1 +1,0 @@
-Slice, array and `List` runs split by a literal or named `usize` width. A nested walk reads each chunk in place, either forwards or backwards; breaks exercise the two loop scopes. The `[]u64` signature supplies the slice type.

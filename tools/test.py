@@ -4,7 +4,7 @@
   fast   The working-tree change itself, on any branch: does it build, is it formatted and lint-clean, do
          its own units and its own cases pass (those it touches and those it routes to), as fast as it can,
          since everyone who changes the code runs it. On x86-64 Linux main's compiler-package lane runs
-         the whole package, receipts, command comparison and crash checks. Allow minutes including
+         the whole package, command comparison and crash checks. Allow minutes including
          bootstrap; see tools/gate/README.md for measurements. The scheduled runs cover the broader checks
          (`main` every 30 minutes, `full` nightly, on GitHub-hosted runners):
          kova check of every case (main's kova-check lane), linux-arm64 beyond the changed cases (main's
@@ -101,7 +101,6 @@ class Route:
     probes: tuple = ()
     fast: frozenset = frozenset()
     hand: frozenset = frozenset()
-    drivers: tuple = ()
     python: tuple = ()
     gate: frozenset = frozenset()
 
@@ -125,10 +124,10 @@ KOVA_CLI = (r'compiler/(?:cmd/kova/|src/(?:start\.|command_|\w+_command\.|\w+_re
 ROUTES = (
     Route('library, runtime or vendored source', r'(?:lib|vendor)/(?!.*\.md$)',
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
-    Route('C reader archive', r'(?:vendor/(?:aro|cread)/(?!.*\.md$)|tools/(?:static_archive\.zig|cread\.py|check_cread_archive\.py)$)',
+    Route('C reader archive', r'(?:vendor/(?:aro|cread)/(?!.*\.md$)|tools/(?:cread|check_cread_archive)\.py$)',
           fast=frozenset({'cread-archive'})),
-    Route('C table parity', r'(?:compiler/(?:src/c_table/|pilots/c_table/|c\.h$)|vendor/(?:aro|cread)/(?!.*\.md$)'
-          r'|tools/selfhost/c_table_parity\.py$)', fast=frozenset({'c-table-parity'})),
+    Route('C table parity', r'(?:compiler/(?:src/c_table/|c\.h$)|vendor/(?:aro|cread)/(?!.*\.md$)'
+          r'|tools/selfhost/c_table(?:/(?!.*\.md$)|_parity\.py$))', fast=frozenset({'c-table-parity'})),
     # What a program for arm64 Linux is made of: by hand, a sample of the cases that pass there.
     Route('code generation or std', KOVA_NATIVE + r'|lib/std/(?!.*\.md$)',
           fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64'})),
@@ -146,18 +145,6 @@ ROUTES = (
     Route('compiler package', r'compiler/', fast=frozenset({'compiler-tests'})),
     Route('compiler implementation', r'compiler/(?:src/|cmd/|vendor/|c\.h$|kova\.toml$|.*\.kova$)',
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
-    # Run edited drivers locally; main checks every driver against compiler changes.
-    Route('receipt driver', r'compiler/tests/([^/]+)/'),
-    # Core operations are the shared wire contract for lowering, transport and rewrites.
-    Route('Core graph rows', r'compiler/src/core/(?:rows|graph)\.kova$',
-          drivers=('lower_slice', 'memory_slice', 'native_pipeline', 'rewrite_slice', 'transport_slice')),
-    # Public field changes can invalidate settings literals outside the compiler package.
-    Route('native settings', r'compiler/src/native_pipeline\.kova$', lines=r'\s*pub \w+:',
-          drivers=('body_slice', 'native_pipeline')),
-    Route('plan settings', r'compiler/src/core/plan\.kova$', lines=r'\s*pub \w+:',
-          drivers=('body_slice', 'native_pipeline', 'transport_slice')),
-    Route('compiler receipts', r'tools/selfhost/(?:(?:test_receipts|receipts|routing|seam_fixtures)\.py|seam_smoke\.kova)$',
-          fast=frozenset({'compiler-receipts'})),
     # Standalone formatter examples: what it reads (lexer, parser, syntax tree, doc comments) and the command.
     Route('compiler comparison', r'(?:tools/selfhost/|compiler/(?:src/(?:lexer|parser|ast|doc)|cmd/kova_format)/)',
           fast=frozenset({'selfhost'})),
@@ -217,6 +204,10 @@ ROUTES = (
           cases=('deps', 'err_manifest', 'doc_deps', 'doc_written_deps', 'doc_written_partial_deps'),
           gate=frozenset({'native-probes'})),
     Route('native probe', r'tests/probes/([^/]+)/', probes=(r'\1',)),
+    # C that the probes runtime-searches and password-kdf test directly.
+    Route('runtime searches', r'lib/runtime/(?:core/(?:find|teddy|compare|move)|arch/[^/]+/(?:find_byte|teddy|compare))',
+          gate=frozenset({'native-probes'})),
+    Route('password hash', r'lib/std/password_kdf/', gate=frozenset({'native-probes'})),
     # These probes build and execute the same source that the cases run hosted.
     *(Route(f'{probe} written fixture', rf'tests/cases/{case}/(?:src/)?main\.kova$', probes=(probe,))
       for case, probe in (
@@ -284,7 +275,6 @@ class Lint:
 LINTS = {
     'markdown': Lint('tools/unwrap_md.py', ('--check',), each=True),  # prose one line a paragraph
     'doc-links': Lint('tools/doc_links.py', ('--check',)),  # Markdown links and paths, to what exists
-    'host-lint': Lint('tools/host_lint.py'),  # host code only under src/host/
     'body-state': Lint('tools/body_state.py'),  # no body starts with what the one before it left
     'runtime-layout': Lint('tools/runtime_layout.py'),  # the runtime's OS and processor code where they belong
     'std-c-names': Lint('tools/std_c_names.py', ('--check',)),  # each std module's names header is current
@@ -305,7 +295,7 @@ SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
 FAST_ONLY = (*PYTHON_ONLY, 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
              'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'std-check', 'core', 'cli-smoke', 'selfhost',
-             'compiler-tests', 'compiler-receipts', 'command-ratchet', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
+             'compiler-tests', 'command-ratchet', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
 RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'child-pid-detach', 'launch-state',
                   'allocator-family', 'nonblocking-panic', 'tty-fatal', 'system-cc', 'c-ring-host',
@@ -315,11 +305,10 @@ RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'chil
 RUNNER_CODE = r'tools/gate/(?:chunks|check_cases|run_cases|written_cases|case_\w+)\.py$'
 MATRIX_CODE = r'tools/soundness/(?:gen|run|driver|packs|packed|slices|kinds|views|moves|drops|same_call)\.py$'
 LANE_PATHS = {
-    'c-table-parity': r'tools/selfhost/c_table_parity\.py$',
+    'c-table-parity': r'tools/selfhost/c_table(?:/|_parity\.py$)',
     'python-tests': r'(?:tools/.*\.py$|bench/test_.*\.py$|tests/probes/test_.*\.py$)',
     'kova-check': RUNNER_CODE,
     'compiler-package': r'tools/(?:gate/batch|test|selfhost/(?:oracle|formatter_smoke|frontend|compare))\.py$',
-    'compiler-receipts': r'tools/(?:selfhost/(?:receipts|seam_fixtures)|zig_reference|shared_build)\.py$',
     'std-pack': RUNNER_CODE,
     'std-pack-diff': RUNNER_CODE,
     'case-containment': (r'(?:tools/heavy\.sh|'
@@ -360,8 +349,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [str(GATE), str(ROOT / 'tools')]
 from core_check import routed_sections  # noqa: E402
 from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, diagnostic_only, select, stage_cases  # noqa: E402
-from verdicts import (DIFFTEST, SUMMARY, c_table as table_verdict,  # noqa: E402
-                      completed, excerpt, probe_receipts, require)
+from verdicts import DIFFTEST, SUMMARY, c_table as table_verdict, excerpt, probe_receipts, require  # noqa: E402
 import cread  # noqa: E402
 import verify_switch  # noqa: E402
 import native_assets  # noqa: E402
@@ -374,7 +362,7 @@ from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGET
                           TARGET_SAMPLE_PER_SUBJECT)
 from process_group import signal_group  # noqa: E402
 from shared_host import SHARED_HOST  # noqa: E402
-from selfhost.routing import command_ratchet, receipt_selection, test_modules  # noqa: E402
+from selfhost.routing import command_ratchet, test_modules  # noqa: E402
 
 # Whether this is x86-64 Linux, which decides the steps that apply. Where commands run is SHARED_HOST's: on a
 # shared development host, which opts in (tools/shared_host.py), they queue in heavy.sh, which shares the host and
@@ -637,17 +625,12 @@ def fast_compiler(modules, cases):
 
 
 def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snapshot_checks=False, update=False,
-              cold=False, receipt_drivers=(), compiler_mode=None, no_darwin=None):
+              cold=False, compiler_mode=None, no_darwin=None):
     """The steps `fast` runs for `changed`, and the routes behind them; `cold` runs compiler/'s tests without the
     pass cache."""
     routes = matches(changed)
     cases, touched, probes, extra, hand = list(filters), set(), [], {}, {}
-    local_drivers = set()
     for route, hits in routes:
-        local_drivers.update(route.drivers)
-        if route.why == 'receipt driver':
-            local_drivers.update(m[1] for m in hits if (ROOT / m[0] / 'receipt.toml').is_file())
-            continue
         if route.why == 'case':
             # A case removed whole has nothing left to run; one whose directory is left, its snapshot gone, is still
             # selected, and the runner fails on a name that selects nothing.
@@ -678,9 +661,6 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if only is None and ('compiler-tests' in extra or 'tools/selfhost/cases-ratchet.tsv' in changed.paths):
         notes.append("not run: broad compiler checks: main's compiler-package lane runs the command comparison and "
                      'inventory sweep and all package tests; use --only command-ratchet or --only compiler-tests')
-        if 'compiler-receipts' not in extra:
-            notes.append("not run: the receipt drivers' build: main's compiler-package lane builds every one; "
-                         '--only compiler-receipts builds the routed drivers here')
     wants_ratchet = only == 'command-ratchet'
     if wants_ratchet and not X86_LINUX:
         raise ValueError("command-ratchet: its recorded results are x86-64 Linux's")
@@ -784,13 +764,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             targets[target] = sorted((touched | select(paths, filters)) & paths.keys())
     targets = {target: names for target, names in targets.items() if names != []}
     ordinary_cases = cases and only in (None, 'cases')
-    if only is None and local_drivers and 'compiler-receipts' not in extra:
-        receipt_drivers = sorted(local_drivers)
-        extra['compiler-receipts'] = 'routed drivers: ' + ', '.join(receipt_drivers)
-    receipts = selected('compiler-receipts')
     compare = selected('selfhost')
     package_tests = only == 'compiler-tests' or (only in (None, 'selfhost') and 'compiler-tests' in extra)
-    kova_steps = package_tests or compare or receipts
+    kova_steps = package_tests or compare
     c_table = selected('c-table-parity')
     cross_probes = set(probes) & {'cli-build-outputs', 'static-macho-zero-fill'}
     if no_darwin and cross_probes:
@@ -820,14 +796,13 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     target_compiler = str(scratch / 'bootstrap/target/bin/kova') if X86_LINUX and not no_darwin else dev
     case_compiler = target_compiler if cross_cases else dev
     probe_compiler = target_compiler if cross_probes else dev
-    ratchet_argv = [sys.executable, '-B', 'tools/selfhost/cases_runner.py']
     if wants_ratchet:
         command_count = len(command_ratchet(ROOT))
         if not command_count:
             raise ValueError('empty command ratchet')
         assets = Path(dev).with_name('kova-runtime')
         add('command-ratchet', f'{command_count} ratcheted checks and check crash coverage',
-            [*ratchet_argv, *check_arguments(dev, scratch)], env={
+            [sys.executable, '-B', 'tools/selfhost/cases_runner.py', dev, '--scratch', str(scratch)], env={
                 'KOVA_SELFHOST_STD_SOURCE': str(ROOT / 'lib/std'),
                 'KOVA_SELFHOST_STD_PREFIX': str(assets / 'std-prefix.image'),
             })
@@ -841,7 +816,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     modules = []
     if kova_steps:
         package, output = COMPILER_SCRATCH / 'compiler', COMPILER_SCRATCH / 'compiler-out'
-        compiler_env, tool_env = package_environment(ROOT)
+        tool_env = package_environment(ROOT)
         # A development build may rewrite its inputs, so it and the tests check a copy, in the same place each run:
         # the compiler's caches reuse what they compiled of unchanged modules and the passes of unchanged tests. A
         # rewrite of the copy fails the step: compiler/ stays a fixed point of its own development build.
@@ -863,24 +838,6 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             add('selfhost', extra.get('selfhost', '--only=selfhost'),
                 [sys.executable, '-B', str(ROOT / 'tools/selfhost/formatter_smoke.py'),
                  '--formatter', str(output / 'kova_format'), '--scratch', str(scratch)], after=('compiler-build',))
-        if receipts:
-            if only == 'compiler-receipts' and not receipt_drivers:
-                selection = receipt_selection(ROOT, changed.paths)
-                if selection is not None:
-                    receipt_drivers, unaffected = selection
-                    notes.extend(f'compiler-receipts/{name}: not run: unaffected' for name in unaffected)
-            drivers = [f'--driver={name}' for name in receipt_drivers]
-            report = scratch / 'completed.txt'
-            expected = sorted(name for name in batch.receipt_inventory(ROOT / 'compiler')
-                              if not receipt_drivers or name in receipt_drivers)
-            notes.append(f'compiler-receipts: {", ".join(expected)}: built, not run: what they compare with is recorded '
-                         'by the frozen Zig compiler (main --only compiler-receipts)')
-            add('compiler-receipts', extra.get('compiler-receipts', '--only=compiler-receipts'),
-                [*([] if SHARED_HOST else DELEGATED), sys.executable, '-B', str(ROOT / 'tools/selfhost/receipts.py'),
-                 dev, str(package), str(COMPILER_SCRATCH / 'receipts'), str(scratch / 'receipts'), '--build-only',
-                 '--installed-builder', dev, '--completed', str(report),
-                 *(['--queue'] if SHARED_HOST else []), '--fit-memory', *drivers],
-                after=('compiler-build',), validate=partial(receipt_verdict, package, report, expected), env=compiler_env)
     if wants_std:
         # The compiler checks all of std together, including users of changed modules.
         add('std-check', extra['std-check'],
@@ -1046,16 +1003,11 @@ def fast_kova(scratch):
     return scratch / ('bootstrap/dev/bin/kova' if X86_LINUX else 'bootstrap/bin/kova')
 
 
-def check_arguments(candidate, scratch):
-    return [candidate, '--qualify=baseline-python', '--candidate-commands=check', '--ratchet', '--no-crash',
-            '--scratch', str(scratch)]
-
-
 def package_environment(root):
     compiler_env = cread.compiler_env(root, host_target(), env=os.environ)
     if X86_LINUX:  # The bootstrap already verified the entry. Don't repair it mid-run.
         compiler_env['GIT_ALLOW_PROTOCOL'] = 'none'
-    return compiler_env, cread.tool_env(compiler_env)
+    return cread.tool_env(compiler_env)
 
 
 def mirror(source, target):
@@ -1080,11 +1032,6 @@ def rewritten(source, target):
         return [f'a development build rewrites {len(names)} committed file{"s" * (len(names) != 1)} '
                 f'(commit what `kova check {source.name}` writes): {", ".join(names)}']
     return []
-
-
-def receipt_verdict(package, report, expected, _):
-    actual = report.read_text().splitlines() if report.is_file() else []
-    return completed('receipt drivers', expected, actual) + rewritten(ROOT / 'compiler', package)
 
 
 def queued(token):
@@ -1528,15 +1475,14 @@ def fast_base(ref, tree):
     return git('merge-base', '--', ref, 'HEAD').strip()
 
 
-NATIVE_STEPS = {'compiler-build', 'compiler-tests', 'compiler-receipts', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'difftest',
+NATIVE_STEPS = {'compiler-build', 'compiler-tests', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'difftest',
                 'core', 'probes', 'std-check', 'value-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS}
 
 
 def fast(args):
     start = time.monotonic(), usage()[0]
-    drivers = args.receipts or ()
-    plan = dict(filters=args.filter or (), only='compiler-receipts' if drivers else args.only,
-                snapshot_checks=True, update=args.update, cold=args.no_cache, receipt_drivers=drivers,
+    plan = dict(filters=args.filter or (), only=args.only,
+                snapshot_checks=True, update=args.update, cold=args.no_cache,
                 compiler_mode=args.compiler_mode)
     scratch = Path(tempfile.mkdtemp(prefix='kova-fast.', dir='/var/tmp'))
     keep_logs = False
@@ -1559,7 +1505,7 @@ def fast(args):
                     print(*notes, sep='\n')
                     return 0
         if not args.dry_run and cacheable:
-            key = hashlib.sha256(json.dumps([tree, base, plan['filters'], plan['only'], *drivers]).encode()).hexdigest()
+            key = hashlib.sha256(json.dumps([tree, base, plan['filters'], plan['only']]).encode()).hexdigest()
             receipt = receipt_root() / 'fast' / key
             if receipt.is_file() and not args.no_cache:
                 # The pass line, then its notes (what didn't run and why).
@@ -1673,7 +1619,7 @@ def run_lock(root, holder, *, wait):
 
 def integrated(args):
     tier, only = args.command, args.only
-    if only in ('compiler-package', 'compiler-receipts') and args.candidate:
+    if only == 'compiler-package' and args.candidate:
         raise ValueError(f'{only} requires the development bootstrap')
     candidate_lane = tier == 'main' and args.candidate and only in batch.CANDIDATE_LANES
     if not (args.dry_run or candidate_lane or main_checkout()):
@@ -1814,10 +1760,7 @@ def main(argv=None):
                              help='compare with the merge base of this ref (default: main; HEAD~1 if clean at main)')
     fast_parser.add_argument('--filter', type=options, metavar='CASE[,CASE...]',
                              help='add cases to those routed by the diff: ' + FILTER_FORMS)
-    selection = fast_parser.add_mutually_exclusive_group()
-    selection.add_argument('--only', choices=FAST_ONLY, help='run this check alone')
-    selection.add_argument('--receipts', metavar='DRIVER[,DRIVER...]',
-                           help='build the compiler and only these receipt drivers')
+    fast_parser.add_argument('--only', choices=FAST_ONLY, help='run this check alone')
     fast_parser.add_argument('--compiler-mode', choices=('development', 'release'),
                              help='override how fast builds the local compiler on x86-64 Linux, not what it builds')
     fast_parser.add_argument('--no-cache', action='store_true',
@@ -1843,11 +1786,6 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.command == 'fast':
         args.update = args.update is not None
-        if args.receipts is not None:
-            names = args.receipts.split(',')
-            if not all(re.fullmatch(r'[a-z0-9_]+', name) for name in names):
-                fast_parser.error('--receipts requires comma-separated driver names')
-            args.receipts = sorted(set(names))
         if args.update and not ((args.only == 'cases' and args.filter) or args.only in TARGETS):
             fast_parser.error('-Dupdate=true requires --only cases and --filter CASE[,CASE...], '
                               'or --only TARGET (its passing cases, those --filter selects or every case)')

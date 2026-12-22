@@ -1,1 +1,0 @@
-A result type cannot supply a missing type argument. In a statement, report the type list with an unfilled slot; in a typed return, use the context only to write the fix. The operand supplies the other argument independently.

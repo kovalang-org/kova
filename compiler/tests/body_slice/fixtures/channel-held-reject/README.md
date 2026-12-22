@@ -1,1 +1,0 @@
-A borrowed pair, a sender closed on only one incoming path, and a different pair's still-open sender all refuse an unbounded receive. The wrong arrow and the wrong capability each take precedence over the sender check. The receipt compares the ordered diagnostics and their fixes on both checks; the entry reaches the witnesses but does not supply a checked row.

@@ -25,7 +25,6 @@ from macos_target import MACOS_MIN  # noqa: E402
 from remote_run import NotRun  # noqa: E402
 from bootstrap import seed  # noqa: E402
 import seed_build  # noqa: E402
-import zig_reference  # noqa: E402
 import shared_build  # noqa: E402
 from shared_host import SHARED_HOST  # noqa: E402
 
@@ -176,17 +175,6 @@ def file_pin(path):
     return f'{st.st_dev}:{st.st_ino}:{st.st_size}:{seconds}:{nanos}'
 
 
-def reference_build(*, portable=False):
-    # Bootstrap and fast's separate release prefix must request the same shared install.
-    return ['zig', 'build', 'install', 'cases-runner', '-Doptimize=ReleaseFast',
-            *(['-Dcpu=baseline'] if portable else []), '--summary', 'line']
-
-
-def zig_environment(env):
-    # The native linker selects no different Zig install.
-    return {k: v for k, v in env.items() if k != 'KOVA_TOOL_LINKER_DIR'}
-
-
 def assets(binary):
     return seed_build.sources(binary.with_name('kova-runtime').resolve(strict=True))
 
@@ -237,17 +225,6 @@ def runtime(root, prefix):
 
 class BootstrapFailure(ValueError):
     """A compiler build or product check failed, not the setup of its tools."""
-
-
-def install_reference(root, prefix, *, portable=False, queue=(), environment=None):
-    require(not (prefix / 'bin/kova-runtime').exists(), 'runtime already published')
-    snapshot = std_inputs(root)
-    run(root, *PY, 'tools/shared_build.py', '--into', prefix, *queue,
-        *reference_build(portable=portable), env=zig_environment(environment or os.environ))
-    print('reference', digest(prefix / 'bin/kova'), flush=True)
-    require(snapshot == std_inputs(root), 'std changed during install')
-    zig_reference.filter_std(snapshot['lib/std'])
-    bind_std(prefix / 'bin/kova-runtime', snapshot, portable=portable)
 
 
 def cross_install(root, native, target, cross, *, distribution=False, macos=False):

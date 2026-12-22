@@ -35,7 +35,6 @@ class ReleaseVersion(unittest.TestCase):
         return self.git('rev-parse', 'HEAD')
 
     def revision(self, number):
-        (self.root / version.ZON).write_text(f'    .version = "{number}",\n')
         (self.root / version.PACKAGE).write_text(f'version = "{number}"\n')
         (self.root / version.DRIVER).write_text(f'const COMPILER_VERSION: String = "{number}"\n')
         return self.commit()
@@ -94,7 +93,7 @@ class ReleaseVersion(unittest.TestCase):
         self.git('add', package)
         self.git('restore', '--source', 'HEAD', package)
         self.decide(self.before)  # Only the index differs from HEAD.
-        for path in (package, self.root / version.DRIVER, self.root / version.ZON):
+        for path in (package, self.root / version.DRIVER):
             for content in ('', path.read_text() * 2, path.read_text().replace('1.2.3', '1.2.4')):
                 path.write_text(content)
                 self.commit()
