@@ -81,7 +81,7 @@ void kova_hosted_execute_mode(void);
 
 // Linux helper launch. Descriptors are close-on-exec and above stderr.
 // The image is immutable; the report keeps its size but remains writable.
-int32_t kova_hosted_memfd(bool report);
+int32_t kova_hosted_private_file(bool report);
 bool kova_hosted_seal(int32_t fd, bool report);
 bool kova_hosted_socket_pair(int32_t *pair);
 // One sendmsg: both streams with the first bytes, none thereafter. Bytes sent or -errno.
