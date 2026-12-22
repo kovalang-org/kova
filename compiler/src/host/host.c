@@ -881,6 +881,27 @@ static int launch_stopped(struct launcher *l, int32_t *pid) {
 }
 #endif
 
+#ifdef __APPLE__
+// macOS opens no pipe, socket or temporary file close-on-exec in one step, so a child another
+// thread starts meanwhile would keep it: a test's reader would then wait for another test. A
+// command that starts programs knows what each child gets instead, whatever the flags: the
+// standard streams and the descriptors `kova` was started with, as far as they are open past
+// exec now, and those the caller keeps.
+static int kova_host_inherit(posix_spawn_file_actions_t *actions, const int32_t *stdio, size_t stdio_len) {
+    int err = 0;
+    for (int i = 0; i < 3 && err == 0; i++) {
+        const int flags = fcntl(i, F_GETFD);
+        if (((size_t)i >= stdio_len || stdio[i] == -1) && flags >= 0 && !(flags & FD_CLOEXEC))
+            err = posix_spawn_file_actions_addinherit_np(actions, i);
+    }
+    for (size_t i = 0; i < kova_host_launch.count && err == 0; i++) {
+        const int flags = fcntl(kova_host_launch.fds[i], F_GETFD);
+        if (flags >= 0 && !(flags & FD_CLOEXEC)) err = posix_spawn_file_actions_addinherit_np(actions, kova_host_launch.fds[i]);
+    }
+    return err;
+}
+#endif
+
 int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, const uint8_t *env, size_t env_len,
                         int64_t env_count, const uint8_t *cwd, size_t cwd_len, const int32_t *stdio, size_t stdio_len,
                         const int32_t *keep, size_t keep_len, bool group, const uint8_t *exe_path, size_t exe_len,
@@ -930,6 +951,12 @@ int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, co
     if ((err = posix_spawnattr_init(&attr)) != 0) goto actions;
     short flags = POSIX_SPAWN_SETSIGMASK;
     if (group) flags |= POSIX_SPAWN_SETPGROUP;
+#ifdef __APPLE__
+    if (kova_host_launch.status == 0) {
+        flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+        if ((err = kova_host_inherit(&actions, stdio, stdio_len)) != 0) goto attr;
+    }
+#endif
     if ((err = posix_spawnattr_setflags(&attr, flags)) != 0 ||
         (err = posix_spawnattr_setsigmask(&attr, &kova_host_start_mask)) != 0 ||
         (group && (err = posix_spawnattr_setpgroup(&attr, 0)) != 0))
@@ -1271,12 +1298,8 @@ void kova_host_raise_default(int32_t sig) {
 #include <sys/mman.h>
 
 #ifdef __linux__
-#define KOVA_HOST_REPORT_SIZE 1
 #define KOVA_HOST_IMAGE_SEALS (F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)
 #define KOVA_HOST_REPORT_SEALS (F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)
-#else
-// The setup byte, and at 8 the address the image was loaded at.
-#define KOVA_HOST_REPORT_SIZE 16
 #endif
 
 static volatile uint8_t *kova_host_report;

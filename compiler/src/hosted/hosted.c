@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -32,6 +33,10 @@ bool kova_hosted_no_alt_stack(void) {
 #ifdef __APPLE__
     // Darwin checks the size even when disabling the stack.
     none.ss_size = 32768;
+    // The helper is dispatched from `main` there, so the compiler's runtime started first. A
+    // fault the loaded runtime passes on ends the process, as in a written program.
+    signal(SIGSEGV, SIG_DFL);
+    signal(SIGBUS, SIG_DFL);
 #endif
     return sigaltstack(&none, NULL) == 0;
 }
@@ -478,7 +483,6 @@ union StreamRights {
     uint8_t bytes[CMSG_SPACE(2 * sizeof(int))];
 };
 
-#ifdef __linux__
 // Redirection in the child must not replace a descriptor it needs after exec.
 static int above_stdio(int fd) {
     if (fd > STDERR_FILENO) return fd;
@@ -486,6 +490,20 @@ static int above_stdio(int fd) {
     const int err = errno;
     close(fd);
     return copy < 0 ? -err : copy;
+}
+
+#ifdef __APPLE__
+// macOS has no sealed memory file: a file only its holders can reach, as its name is gone.
+static int unlinked_file(void) {
+    const char *dir = getenv("TMPDIR");
+    if (dir == NULL || *dir == 0) dir = "/tmp";
+    char path[PATH_MAX];
+    const int n = snprintf(path, sizeof path, "%s/kova-image-XXXXXXXX", dir);
+    if (n < 0 || (size_t)n >= sizeof path) return -ENAMETOOLONG;
+    const int fd = mkostemp(path, O_CLOEXEC);
+    if (fd < 0) return -errno;
+    unlink(path);
+    return fd;
 }
 #endif
 
@@ -495,7 +513,8 @@ int32_t kova_hosted_private_file(bool report) {
     return fd < 0 ? -errno : above_stdio(fd);
 #else
     (void)report;
-    return -ENOSYS;
+    const int fd = unlinked_file();
+    return fd < 0 ? fd : above_stdio(fd);
 #endif
 }
 
@@ -504,16 +523,23 @@ bool kova_hosted_seal(int32_t fd, bool report) {
     const int seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL | (report ? 0 : F_SEAL_WRITE);
     return fcntl(fd, F_ADD_SEALS, seals) == 0;
 #else
-    (void)fd;
-    (void)report;
-    return false;
+    return !report || ftruncate(fd, KOVA_HOST_REPORT_SIZE) == 0;
 #endif
 }
 
 bool kova_hosted_socket_pair(int32_t *pair) {
-#ifdef __linux__
     int sockets[2];
+#ifdef __linux__
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) != 0) return false;
+#else
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) return false;
+    if (fcntl(sockets[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(sockets[1], F_SETFD, FD_CLOEXEC) != 0 ||
+        !kova_hosted_server_socket(sockets[0])) {
+        close(sockets[0]);
+        close(sockets[1]);
+        return false;
+    }
+#endif
     for (int i = 0; i < 2; ++i) {
         sockets[i] = above_stdio(sockets[i]);
         if (sockets[i] < 0) {
@@ -523,14 +549,9 @@ bool kova_hosted_socket_pair(int32_t *pair) {
     }
     memcpy(pair, sockets, sizeof sockets);
     return true;
-#else
-    (void)pair;
-    return false;
-#endif
 }
 
 int64_t kova_hosted_send_rights(int32_t socket, const uint8_t *bytes, size_t len, const int32_t *streams, size_t count) {
-#ifdef __linux__
     struct iovec iov = {.iov_base = (void *)bytes, .iov_len = len};
     struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
     union StreamRights control = {0};
@@ -544,16 +565,14 @@ int64_t kova_hosted_send_rights(int32_t socket, const uint8_t *bytes, size_t len
         head->cmsg_len = CMSG_LEN(2 * sizeof(int));
         memcpy(CMSG_DATA(head), streams, 2 * sizeof(int));
     }
-    const ssize_t n = sendmsg(socket, &msg, MSG_NOSIGNAL);
-    return n < 0 ? -errno : n;
+#ifdef __linux__
+    const int flags = MSG_NOSIGNAL;
 #else
-    (void)socket;
-    (void)bytes;
-    (void)len;
-    (void)streams;
-    (void)count;
-    return -ENOSYS;
+    // The socket has `SO_NOSIGPIPE` (`kova_hosted_socket_pair`).
+    const int flags = 0;
 #endif
+    const ssize_t n = sendmsg(socket, &msg, flags);
+    return n < 0 ? -errno : n;
 }
 
 int32_t kova_hosted_receive_test(int32_t sock, uint8_t *buf, size_t capacity, int32_t *streams) {

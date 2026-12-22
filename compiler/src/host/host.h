@@ -141,6 +141,12 @@ void kova_host_tell_crashes(const uint8_t *line, size_t line_len);
 
 // The hosted helper's files. Linux: sealed memory files, the image's seals all four, the
 // report's all but the write seal and one byte long; macOS: unlinked files, the report 16 bytes.
+#ifdef __linux__
+#define KOVA_HOST_REPORT_SIZE 1
+#else
+// The setup byte, and at 8 the address the image was loaded at.
+#define KOVA_HOST_REPORT_SIZE 16
+#endif
 // Whether `fd` is a valid report.
 bool kova_host_report_valid(int32_t fd);
 // Maps the report shared and writable, then closes `fd`; false where it can't be mapped.
