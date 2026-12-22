@@ -228,6 +228,58 @@ test "inputs only the assembler sees keep a source out of the text cache" (io: s
     try fs::remove_tree(f.root, io)
 }
 
+test "std's C is found by text unless its included names are precompiled" (io: std::Io) {
+    let made: ?TextFixture = try TextFixture.new(io)
+    if made == null {
+        return
+    }
+    var f: TextFixture = own made
+    try f.put("one/inc/names.h", "#define inner outer\n", io)
+    try f.put("one/a.c", "int inner(void) { return 1; }\n", io)
+    let source = SourceJob{
+        dir: "${f.root}/one",
+        path: "a.c",
+        in_std: true,
+        flags: List<String>.from(["-Iinc", "--include=names.h"]),
+        ..
+    }
+    let prefix: List<String> = f.driver.clone()
+    for precompiled in [false, true] {
+        if precompiled {
+            try f.put("one/names.h.pch", "", io)
+            try f.put("one/names.h.gch", "", io)
+        }
+        for warm in [false, true] {
+            var batch: Objects = try f->batch(io)
+            let words: List<String> = source.words(prefix)
+            let out = "${batch.dir}/a.o"
+            let env: List<String> = batch.settings.clone() ?? List<String>.new()
+            let result: ?CompileResult = try batch->text_object(
+                source,
+                words,
+                env,
+                source.dir,
+                out,
+                io,
+            )
+            testing::expect((result == null) == precompiled)
+            if result != null {
+                match result {
+                    CompileResult.Rejected => panic("a.c: ${result.text}")
+                    CompileResult.Made => testing::expect(result.object.cached == warm)
+                }
+            }
+        }
+    }
+    var kept = false
+    let cache: fs::Dir = try fs::Dir.open("${f.root}/cache", io)
+    for entry in try cache.readdir(io) {
+        kept = kept || (entry.name.starts_with("std-") && entry.name.ends_with(".o"))
+    }
+    testing::expect(kept)
+    try fs::remove_tree(f.root, io)
+}
+
 test "a damaged entry is compiled again, and two builds may keep the same object" (io: std::Io) {
     let made: ?TextFixture = try TextFixture.new(io)
     if made == null {
@@ -278,7 +330,7 @@ test "a damaged entry is compiled again, and two builds may keep the same object
             io,
         )
         let out = "${f.root}/${text}.o"
-        testing::expect(pin_text_object(cache, f.root, out, "both.deps", io))
+        testing::expect(pin_text_object(cache, f.root, out, "both.deps", false, io))
         testing::expect(try package::read_file(out, io) == text)
     }
     try fs::remove_tree(f.root, io)
