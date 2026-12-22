@@ -151,7 +151,7 @@ static const int no_lookup[] = {
     SYS_clone, SYS_wait4, SYS_waitid, SYS_exit, SYS_exit_group,
     SYS_pipe2, SYS_dup, SYS_dup3, SYS_ppoll,
     SYS_kill, SYS_tgkill, SYS_getrusage, SYS_uname, SYS_sysinfo,
-    SYS_getcwd, SYS_chdir, SYS_fchdir,
+    SYS_getcwd, SYS_chdir, SYS_fchdir, SYS_umask,
     // The driver resolves its own install path.
     SYS_readlinkat,
 #ifdef SYS_rseq
@@ -254,6 +254,11 @@ static bool enter(struct trace *t, struct pending *p, const struct syscall_info 
         snprintf(field, sizeof field, "/proc/%d/fd", p->pid);
         if (strcmp(path, field) == 0) return true;
         return !prefix(path, "/proc/") && append_event(t, path, PRESENT | LISTING, path);
+    // GNU ld ends by making its output executable.
+    case SYS_fchmodat:
+#ifdef SYS_fchmodat2
+    case SYS_fchmodat2:
+#endif
     case SYS_unlinkat:
         return write_attempt(t, p->pid, a[1], (int)a[0]);
 #ifdef SYS_renameat
@@ -272,7 +277,7 @@ static bool enter(struct trace *t, struct pending *p, const struct syscall_info 
     case SYS_execve: how = PROBE; break;
 #ifdef __x86_64__
     case SYS_open: how = OPEN; open_flags = a[1]; break;
-    case SYS_creat: case SYS_unlink:
+    case SYS_creat: case SYS_unlink: case SYS_chmod:
         return write_attempt(t, p->pid, a[0], AT_FDCWD);
     case SYS_rename:
         return write_attempt(t, p->pid, a[0], AT_FDCWD) && write_attempt(t, p->pid, a[1], AT_FDCWD);
