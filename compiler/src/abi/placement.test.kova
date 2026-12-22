@@ -1,0 +1,392 @@
+// The placement functions against Clang. Each table in `testdata/` (written
+// by tools/c_abi_tables.py, which documents the format) lists cases: a
+// signature and where Clang passes each leaf. A case passes when its plan,
+// spelled the same way, gives the same lines. `testdata/sysv_corpus.txt`, in
+// the same format, holds a recorded placement of every C signature the test
+// cases bound, which the SysV plan must match too.
+
+import std
+import std::fs
+import std::stderr
+import std::testing
+
+const X86_GPRS: [16]String = [
+    "rax",
+    "rcx",
+    "rdx",
+    "rbx",
+    "rsp",
+    "rbp",
+    "rsi",
+    "rdi",
+    "r8",
+    "r9",
+    "r10",
+    "r11",
+    "r12",
+    "r13",
+    "r14",
+    "r15",
+]
+
+fn (c: Convention).is_x86() bool {
+    return c != Convention.Aapcs64 && c != Convention.AppleArm64
+}
+
+fn (r: Reg).spell(x86: bool) String {
+    match r {
+        Reg.X87 => return "st0"
+        Reg.Gpr => {
+            if x86 {
+                return X86_GPRS[usize(r.n)].clone()
+            }
+            return "x${r.n}"
+        }
+        Reg.Fpr => {
+            if x86 {
+                return "xmm${r.n}"
+            }
+            return "v${r.n}"
+        }
+    }
+}
+
+// A location `at` bytes in.
+fn (loc: Loc).spell_at(x86: bool, at: u32) String {
+    match loc {
+        Loc.InReg => return "${loc.reg.spell(x86)}+${at}"
+        Loc.Stack => return "stack+${loc.offset + at}"
+    }
+}
+
+// Where an address travels.
+fn (loc: Loc).spell_address(x86: bool) String {
+    match loc {
+        Loc.InReg => return loc.reg.spell(x86)
+        Loc.Stack => return "stack+${loc.offset}"
+    }
+}
+
+// The bytes of a leaf the table follows: an x87 `long double` holds ten,
+// arm64's quad sixteen.
+fn (l: Leaf).significant(x86: bool) u32 {
+    if x86 && l.kind == LeafKind.Float && l.size == 16 {
+        return 10
+    }
+    return u32(l.size)
+}
+
+fn part_at(parts: []Part, at: u32) ?Part {
+    for p in parts {
+        if p.offset <= at && at < p.offset + p.size {
+            return p
+        }
+    }
+    return null
+}
+
+// `off=place` for each leaf but an unnamed bit-field's, as the table spells it.
+fn write_leaves(out: mut String, x86: bool, leaves: []Leaf, parts: []Part) {
+    var first = true
+    for l in leaves {
+        if l.kind == LeafKind.Unnamed {
+            continue
+        }
+        if !first {
+            out->append(" ")
+        }
+        first = false
+        out->append("${l.offset}=")
+        let end: u32 = l.offset + l.significant(x86)
+        var whole = List<String>.new()
+        for p in parts {
+            if p.offset <= l.offset && end <= p.offset + p.size {
+                let mark: String
+                match p.extend {
+                    Extend.None => mark = ""
+                    Extend.Sign => mark = "!s"
+                    Extend.Zero => mark = "!z"
+                }
+                whole->push("${p.loc.spell_at(x86, l.offset - p.offset)}${mark}")
+            }
+        }
+        if whole.len() != 0 {
+            whole->sort()
+            out->append(whole.join("|"))
+            continue
+        }
+        // Split across parts: each piece with its length.
+        var at: u32 = l.offset
+        for at < end {
+            let p: ?Part = part_at(parts, at)
+            if p == null {
+                out->append("nowhere")
+                break
+            }
+            var stop: u32 = p.offset + p.size
+            if end < stop {
+                stop = end
+            }
+            if at != l.offset {
+                out->append(",")
+            }
+            out->append("${p.loc.spell_at(x86, at - p.offset)}:${stop - at}")
+            at = stop
+        }
+    }
+}
+
+// The table's lines for `plan`.
+fn (plan: Plan).render(x86: bool, sig: Signature) String {
+    if plan.args.len() != sig.params.len() {
+        return "${plan.args.len()} placements for ${sig.params.len()} arguments"
+    }
+    var out = ""
+    for i, arg in plan.args {
+        out->append("arg ")
+        match arg {
+            Arg.Indirect => out->append("ref ${arg.loc.spell_address(x86)}")
+            Arg.Direct => {
+                write_leaves(mut out, x86, sig.leaves_of(sig.params[i]), plan.parts_of(arg.parts))
+            }
+        }
+        out->append("\n")
+    }
+    out->append("ret ")
+    let ret: Ret = plan.ret
+    match ret {
+        Ret.None => out->append("none")
+        Ret.Direct => {
+            let result: ?Value = sig.result
+            if result == null {
+                out->append("a result of void")
+            } else {
+                write_leaves(mut out, x86, sig.leaves_of(result), plan.parts_of(ret.parts))
+            }
+        }
+        Ret.Indirect => {
+            out->append("ref ${ret.address.spell(x86)}")
+            let echo: ?Reg = ret.echo
+            if echo != null {
+                out->append(" echo ${echo.spell(x86)}")
+            }
+        }
+    }
+    out->append("\nstack ${plan.stack_bytes}")
+    let count: ?VectorCount = plan.vector_count
+    if count != null {
+        out->append("\nal ${count.count}")
+    }
+    return out
+}
+
+fn number(text: String) u32 {
+    let n: ?u32 = u32.parse(text)
+    if n == null {
+        panic("table syntax: `${text}` is no number")
+    }
+    return n
+}
+
+fn parts_around(text: String, sep: String) std::Cut in text {
+    let cut: ?std::Cut = text.cut(sep)
+    if cut == null {
+        panic("table syntax: no `${sep}` in `${text}`")
+    }
+    return cut
+}
+
+fn parse_leaf(text: String, offset: u32) Leaf {
+    let kind: LeafKind
+    match text[0] {
+        'i' => kind = LeafKind.Signed
+        'u' => kind = LeafKind.Unsigned
+        'f' => kind = LeafKind.Float
+        'v' => kind = LeafKind.Vector
+        'b' => kind = LeafKind.Bits
+        'n' => kind = LeafKind.Unnamed
+        _ => panic("table syntax: leaf `${text}`")
+    }
+    return Leaf{ offset: offset, size: u8(number(text[1..])), kind: kind }
+}
+
+fn (sig: mut Signature)->parse_value(text: String) Value {
+    if text[0] != '{' {
+        let l: Leaf = parse_leaf(text, 0)
+        return sig->scalar(l.kind, l.size)
+    }
+    let record: std::Cut = parts_around(text[1..], "}:")
+    let start = u32(sig.leaves.len())
+    for word in record.before.words() {
+        let leaf: std::Cut = parts_around(word, "@")
+        sig.leaves->push(parse_leaf(leaf.before, number(leaf.after)))
+    }
+    // `size:align`, then `/natural` where it differs.
+    let sizes: std::Cut = parts_around(record.after, ":")
+    let alignment: u32
+    let natural: ?u32
+    let attributed: ?std::Cut = sizes.after.cut("/")
+    if attributed == null {
+        alignment = number(sizes.after)
+        natural = null
+    } else {
+        alignment = number(attributed.before)
+        natural = number(attributed.after)
+    }
+    return Value{
+        leaves: Span{ start: start, count: u32(sig.leaves.len()) - start },
+        size: number(sizes.before),
+        alignment: alignment,
+        record: true,
+        natural_alignment: natural,
+    }
+}
+
+// `A0, A1 -> R`, `A0, ... A1 -> R`.
+fn parse_signature(text: String) Signature {
+    var sig = Signature.new()
+    let sides: std::Cut = parts_around(text, "->")
+    for item in sides.before.trim().split(", ") {
+        if item.starts_with("...") {
+            sig.named = u32(sig.params.len())
+        }
+        let t: String = item.trim_prefix("...").trim()
+        if t.len() != 0 {
+            let v: Value = sig->parse_value(t)
+            sig.params->push(v)
+        }
+    }
+    let result: String = sides.after.trim()
+    if result != "void" {
+        let v: Value = sig->parse_value(result)
+        sig.result = v
+    }
+    return sig
+}
+
+fn (convention: Convention).placed(sig: Signature) Plan!PlaceError {
+    var plan = Plan.new()
+    try convention.place_call(sig, mut plan)
+    return plan
+}
+
+// Every case of the table `name` against its plan under `convention`; prints
+// each that differs. `extension` is false for a table that doesn't record
+// how a sub-word integer widens.
+fn (convention: Convention).check_table(name: String, extension: bool, io: std::Io) !std::IoError {
+    var file = try fs::FileReader.open("testdata/${name}.txt", io)
+    let table: String = try file->read_all(1 << 20, io)
+    var cases: usize = 0
+    var report = ""
+    var header = true
+    for block in table.split("\ncase ") {
+        if header {
+            header = false
+            continue
+        }
+        cases += 1
+        let titled: std::Cut = parts_around(block, "\n")
+        let body: std::Cut = parts_around(titled.after, "\n")
+        if !body.before.starts_with("sig ") {
+            panic("table syntax: case ${titled.before} has no signature")
+        }
+        let sig: Signature = parse_signature(body.before[4..])
+        let want: String = body.after.trim_end()
+        let plan: Plan!PlaceError = convention.placed(sig)
+        var got = ""
+        if plan.error != null {
+            got = "${plan.error}"
+        } else {
+            got = plan.render(convention.is_x86(), sig)
+        }
+        if !extension {
+            got = got.replace_all("!s", "").replace_all("!z", "")
+        }
+        if got != want {
+            report->append(
+                "${name} ${titled.before}: ${body.before[4..]}\n--- table\n${want}\n--- plan\n${got}\n",
+            )
+        }
+    }
+    testing::expect(cases != 0)
+    if report != "" {
+        stderr::print(report, io)
+        panic("${name}: the plans above differ from the table")
+    }
+}
+
+test "x86-64 SysV agrees with Clang" (io: std::Io) {
+    try Convention.Sysv.check_table("sysv", true, io)
+}
+
+test "x86-64 SysV agrees with the recorded placement of the cases' C signatures" (io: std::Io) {
+    try Convention.Sysv.check_table("sysv_corpus", false, io)
+}
+
+test "AAPCS64 agrees with Clang" (io: std::Io) {
+    try Convention.Aapcs64.check_table("aapcs64", true, io)
+}
+
+test "Apple arm64 agrees with Clang" (io: std::Io) {
+    try Convention.AppleArm64.check_table("apple_arm64", true, io)
+}
+
+test "Win64 agrees with Clang" (io: std::Io) {
+    try Convention.Win64.check_table("win64", true, io)
+}
+
+const CONVENTIONS: [5]Convention = [
+    Convention.Sysv,
+    Convention.Aapcs64,
+    Convention.AppleArm64,
+    Convention.Win64,
+    Convention.Private,
+]
+
+fn (convention: Convention).unsupported(sig: Signature) bool {
+    let plan: Plan!PlaceError = convention.placed(sig)
+    return plan.error != null && plan.error == PlaceError.Unsupported
+}
+
+test "shapes no convention admits yet" {
+    for c in CONVENTIONS {
+        for shape in ["i16", "v32", "{}:0:1"] {
+            testing::expect(c.unsupported(parse_signature("${shape} -> void")))
+            testing::expect(c.unsupported(parse_signature("-> ${shape}")))
+        }
+        // A sixteen-byte float is x87's `long double` on x86-64 SysV and a quad on AAPCS64 (which
+        // Apple's C has no type for).
+        let refused: bool = c == Convention.Win64 || c == Convention.Private
+        let wide: Plan!PlaceError = c.placed(parse_signature("f16 -> void"))
+        if wide.error != null {
+            testing::expect(refused && wide.error == PlaceError.Unsupported)
+        } else {
+            testing::expect(!refused)
+        }
+    }
+    testing::expect(Convention.Private.unsupported(parse_signature("v16 -> void")))
+}
+
+test "stack alignment, home bytes and registers a call keeps" {
+    let aligned: Signature = parse_signature(
+        "i8, i8, i8, i8, i8, i8, {i8@0 i8@8 i8@16 i8@24}:32:32 -> void",
+    )
+    testing::expect((try Convention.Sysv.placed(aligned)).stack_align == 32)
+    let one: Signature = parse_signature("i8 -> void")
+    for c in CONVENTIONS {
+        testing::expect((try c.placed(one)).stack_align == 16)
+    }
+    let none: Signature = parse_signature("-> void")
+    let win: Plan = try Convention.Win64.placed(none)
+    testing::expect(win.shadow == 32)
+    testing::expect(win.stack_bytes == 32)
+    testing::expect((win.clobbers.fpr & reg_bit(6)) == 0)
+    testing::expect((try Convention.Sysv.placed(none)).shadow == 0)
+    let apple: Clobbers = (try Convention.AppleArm64.placed(none)).clobbers
+    testing::expect(apple.reserved == reg_bit(18))
+    testing::expect((apple.gpr & reg_bit(18)) == 0)
+    let linux: Clobbers = (try Convention.Aapcs64.placed(none)).clobbers
+    testing::expect((linux.gpr & reg_bit(18)) != 0)
+    testing::expect((linux.gpr & reg_bit(19)) == 0)
+    testing::expect(linux.fpr_upper == 0xff00)
+}
