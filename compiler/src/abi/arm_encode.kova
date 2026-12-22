@@ -29,14 +29,26 @@ pub fn (r: ArmVector).index() u32 {
     return r.number
 }
 
+pub fn (r: ArmReg).mask() u64 {
+    return u64(1) << u64(r.number)
+}
+
+pub fn (r: ArmVector).mask() u64 {
+    return u64(1) << (32 + u64(r.number))
+}
+
 // The instruction chooses whether register 31 names SP or ZR.
 pub const ARM_SP: ArmReg = ArmReg{ number: 31 }
 pub const ARM_ZR: ArmReg = ArmReg{ number: 31 }
 pub const ARM_FP: ArmReg = ArmReg{ number: 29 }
 pub const ARM_LR: ArmReg = ArmReg{ number: 30 }
 const ARM_IP1: ArmReg = ArmReg{ number: 17 }
-const ARM_SCRATCH: u32 = (1 << 16) | (1 << 17) | (1 << 31)
-pub const ARM_UNRESTRICTED: u32 = u32.MAX
+// The emitter's own registers, x16, x17, v30 and v31, and SP or ZR: no value is
+// live in one across an instruction, so an instruction may always write them.
+const ARM_SCRATCH: u64 = (1 << 16) | (1 << 17) | (1 << 31) | (3 << 62)
+pub const ARM_UNRESTRICTED: u64 = u64.MAX
+// x0 to x18, x30 and every vector register, whose upper halves no call keeps.
+pub const ARM_CALL_WRITES: u64 = 0x4007_ffff | 0xffff_ffff_0000_0000
 
 pub enum ArmCondition implements std::Equality {
     Eq,
@@ -210,7 +222,8 @@ fn (width: ArmFloat).ftype() u32 {
 
 pub struct ArmEncoder {
     pub code: List<u8>,
-    pub write_mask: u32,
+    // The registers the instruction being written may change, by their masks.
+    pub write_mask: u64,
 }
 
 pub fn ArmEncoder.new() ArmEncoder {
@@ -227,11 +240,18 @@ fn require_arm(ok: bool, reason: String) {
     }
 }
 
+fn (e: ArmEncoder).require_writes(writes: u64) {
+    if (writes & ~(e.write_mask | ARM_SCRATCH)) != 0 {
+        panic("arm64 encoder: write outside the declared clobber mask")
+    }
+}
+
 fn (e: ArmEncoder).dest(reg: ArmReg) {
-    require_arm(
-        ((e.write_mask | ARM_SCRATCH) & (u32(1) << reg.number)) != 0,
-        "write outside the declared clobber mask",
-    )
+    e.require_writes(reg.mask())
+}
+
+fn (e: ArmEncoder).vector_dest(reg: ArmVector) {
+    e.require_writes(reg.mask())
 }
 
 pub fn (e: mut ArmEncoder)->word(word: u32) {
@@ -613,6 +633,9 @@ pub fn (e: mut ArmEncoder)->set(rd: ArmReg, cond: ArmCondition) {
 }
 
 pub fn (e: mut ArmEncoder)->branch(link: bool) usize {
+    if link {
+        e.require_writes(ARM_CALL_WRITES)
+    }
     return e->placeholder(0x1400_0000 | (u32(link) << 31))
 }
 
@@ -662,6 +685,9 @@ fn arm_patch_branch_field(field: mut []u8, at: u64, target: u64) !ArmPatchError 
 }
 
 pub fn (e: mut ArmEncoder)->branch_register(link: bool, rn: ArmReg) {
+    if link {
+        e.require_writes(ARM_CALL_WRITES)
+    }
     e->word(0xd61f_0000 | (u32(link) << 21) | (rn.number << 5))
 }
 
@@ -813,6 +839,9 @@ pub fn (e: mut ArmEncoder)->vector_memory(
     rn: ArmReg,
     offset: i64,
 ) {
+    if load {
+        e.vector_dest(vt)
+    }
     e->memory_at(
         0x3d00_0000,
         size.access_bits(load) | dn(vt.number, rn.number),
@@ -830,6 +859,9 @@ pub fn (e: mut ArmEncoder)->vector_indexed(
     rm: ArmReg,
     scaled: bool,
 ) {
+    if load {
+        e.vector_dest(vt)
+    }
     e->word(
         0x3c20_6800
         | size.access_bits(load)
@@ -845,6 +877,7 @@ pub fn (e: mut ArmEncoder)->float_arith(
     vn: ArmVector,
     vm: ArmVector,
 ) {
+    e.vector_dest(vd)
     let bits: u32
     match op {
         ArmFloatOp.Mul => bits = 0x0800
@@ -856,22 +889,27 @@ pub fn (e: mut ArmEncoder)->float_arith(
 }
 
 pub fn (e: mut ArmEncoder)->float_sqrt(width: ArmFloat, vd: ArmVector, vn: ArmVector) {
+    e.vector_dest(vd)
     e->word(0x1e21_c000 | width.ftype() | dn(vd.number, vn.number))
 }
 
 pub fn (e: mut ArmEncoder)->float_move(width: ArmFloat, vd: ArmVector, vn: ArmVector) {
+    e.vector_dest(vd)
     e->word(0x1e20_4000 | width.ftype() | dn(vd.number, vn.number))
 }
 
 pub fn (e: mut ArmEncoder)->float_move_imm(width: ArmFloat, vd: ArmVector, imm8: u8) {
+    e.vector_dest(vd)
     e->word(0x1e20_1000 | width.ftype() | (u32(imm8) << 13) | vd.number)
 }
 
 pub fn (e: mut ArmEncoder)->vector_move(vd: ArmVector, vn: ArmVector) {
+    e.vector_dest(vd)
     e->word(0x4ea0_1c00 | dnm(vd.number, vn.number, vn.number))
 }
 
 pub fn (e: mut ArmEncoder)->float_from_bits(width: ArmFloat, vd: ArmVector, rn: ArmReg) {
+    e.vector_dest(vd)
     let wide = u32(width == ArmFloat.Double)
     e->word(0x1e27_0000 | (wide << 31) | width.ftype() | dn(vd.number, rn.number))
 }
@@ -887,6 +925,7 @@ pub fn (e: mut ArmEncoder)->float_compare(width: ArmFloat, vn: ArmVector, vm: Ar
 }
 
 pub fn (e: mut ArmEncoder)->float_convert(from: ArmFloat, vd: ArmVector, vn: ArmVector) {
+    e.vector_dest(vd)
     let opcode: u32
     if from == ArmFloat.Double {
         opcode = 0x1e62_4000
@@ -897,6 +936,7 @@ pub fn (e: mut ArmEncoder)->float_convert(from: ArmFloat, vd: ArmVector, vn: Arm
 }
 
 pub fn (e: mut ArmEncoder)->int_to_float(width: ArmFloat, signed: bool, vd: ArmVector, rn: ArmReg) {
+    e.vector_dest(vd)
     e->word(0x9e22_0000 | (u32(!signed) << 16) | width.ftype() | dn(vd.number, rn.number))
 }
 
@@ -989,6 +1029,7 @@ pub fn (e: mut ArmEncoder)->adrp(rd: ArmReg) usize {
 }
 
 pub fn (e: mut ArmEncoder)->load_literal(rt: ArmReg, offset: i64) {
+    e.dest(rt)
     let bits: u32!RelocationError = Wide.signed(offset).arm_branch_field(19)
     if bits.error != null {
         panic("arm64 encoder: literal offset off a word boundary or out of reach")
