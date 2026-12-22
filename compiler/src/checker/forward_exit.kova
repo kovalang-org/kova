@@ -1,0 +1,488 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (s: mut Forward)->exit_statement(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    stmt: ast::Stmt,
+) {
+    match stmt {
+        ast::Stmt.Ret => {
+            if stmt.value.go_more.len() != 0 {
+                s->multi_return(mut b, src, a, stmt.value)
+                return
+            }
+            let want: checked::Type = b.result ?? checked::VOID
+            let start: u32 = stmt.value.start
+            // A failed result still checks the expression, but gives it
+            // neither a type hint nor a move destination or return row.
+            if want == checked::ERR {
+                if stmt.value.value != null {
+                    s->expr(mut b, src, a, stmt.value.value, checked::ERR)
+                }
+                s.terminal = true
+                return
+            }
+            var exit: u64 = 4
+            if stmt.value.value != null {
+                // A `return` takes its value with no word: `own` changes nothing
+                // of what is wrong with the value, and is one too many without.
+                var given: ast::ExprRef = stmt.value.value
+                let marked: bool = !s.iterator_ && taken_place(a, given) != given
+                if marked {
+                    given = taken_place(a, given)
+                }
+                let told: usize = s.reports.items.len()
+                if b.result == null || (b.fact_key.test_ && !s.child) {
+                    s->return_value_error(b, src, a, stmt.value)
+                    return
+                }
+                if !s.iterator_ && s.isolated_return() {
+                    s->literal_return_error(mut b, src, a, given, want)
+                    if s.reason != 0 {
+                        return
+                    }
+                }
+                if error_only(want) {
+                    s.void_try = given.strip_parens(a)
+                }
+                // A rejected view still checks its operand and any slice
+                // conversion. It neither transfers ownership nor establishes
+                // a loan from a parameter that the header failed to name.
+                var several: u32 = 0
+                let signature: ?SignatureRow = b.written_signature(b.fact_key.ordinal)
+                let rejected: bool = (
+                    !s.child && b.view == null && signature != null && signature.view_error
+                )
+                let outer: bool = s.returning
+                s.returning = true
+                s.returns_address = false
+                if s->packed_return(b, src, a, given, want) {
+                    s->reported_here(1115)
+                } else if b.place != checked::ResultPlace.None {
+                    s->place_result(mut b, src, a, given, want)
+                } else if b.view != null {
+                    if s.events.enabled {
+                        s.events.returning_view = s.events.current + 1
+                    }
+                    // A default is fitted at the return edge, without a
+                    // separate read of the selected value.
+                    let k: ast::ExprKind = a.expr(given).kind
+                    let moving: bool
+                    match k {
+                        ast::ExprKind.Binary => moving = k.op == ast::BinOp.Default
+                        _ => moving = false
+                    }
+                    let held: ForwardPassed = s->passing(a, given)
+                    s->view_sink(mut b, src, a, given, want, moving)
+                    several = s->passed_places(held)
+                    // Error injection transfers an owner even for a lending return.
+                    let actual: checked::Type = s.actual
+                    if s.reason == 0 && want.is_union() && actual == want.union_error() {
+                        s->move_plain(mut b, actual)
+                    }
+                    s.events.returning_view = 0
+                } else if rejected {
+                    s->view_sink(mut b, src, a, given, want, false)
+                } else {
+                    s->sink_expr(mut b, src, a, given, want, true)
+                    if s.reason == 1302 && !s.iterator_ {
+                        s->choice_sink(src, a, given)
+                    }
+                }
+                s.returning = outer
+                s.void_try = null
+                if s.reason == 11 && s.misfit_depth == s.depth + 1 && s.actual.is_union() {
+                    s->whole_result(b, src, a, given)
+                }
+                s->misfit(b, src, a, given, want, null)
+                if (
+                    (s.reason == 2007 && s.refused_pattern_return(src, a, given))
+                    || (
+                        s.reason == 1128 && s.reports.items.len() != 0 && s.failed_flow_expression()
+                    )
+                ) {
+                    s.reason = 0
+                    s.drops->transfer()
+                    s->unwind(b, 0, exit)
+                    s.terminal = true
+                    return
+                }
+                if s.reason != 0 {
+                    return
+                }
+                if s.iterator_ && s.actual.is_union() {
+                    s->stop(1709)
+                    return
+                }
+                if s.actual.is_union() {
+                    s->whole_result(b, src, a, given)
+                    return
+                }
+                if b.view == null && !rejected {
+                    let actual: checked::Type = s.actual
+                    s->move_at(b, src, a, given, actual, false)
+                    if s.reason == 55 {
+                        s->returned_view(b, src, a, given, actual)
+                    }
+                }
+                if marked && s.reason == 0 && s.reports.items.len() == told {
+                    let x: String = source_of(src, a, given)
+                    let node: ast::Expr = a.expr(stmt.value.value.strip_parens(a))
+                    let gave: checked::Type = s.actual
+                    if b.view != null {
+                        s->untaken_mark(src, node, x)
+                    } else if s->plain(b, gave) {
+                        s->plain_mark(b, src, node, x, gave)
+                    } else {
+                        let message = "a `return` hands `${x}` back with no word: every name of the function ends there, so `own` would mark nothing"
+                        s->own_edit(src, node, x, "own-return", own message)
+                    }
+                }
+                if want.is_union() {
+                    s->wrap_result(want)
+                }
+                let value: ?checked::ExprId = s.value
+                if b.export_facts && b.view == null {
+                    s->fact_input(b, value)
+                }
+                if value == null || s.out.expr(value).type != want {
+                    s->missing(1402)
+                } else {
+                    if s.returns_address && !s->address_returned(b, src, a, given) {
+                        s->stop(1824)
+                        return
+                    }
+                    if b.view != null && b.place == checked::ResultPlace.None {
+                        s->view_return(b, src, a, given, value, b.view)
+                        if s.reason == 0 && !s.all_in(several, b.view) {
+                            if !s->lies_in_two(src, a, given, several, b.view) {
+                                s->stop(62)
+                                return
+                            }
+                        }
+                    }
+                    let loc: checked::Loc = s->location(src, start)
+                    if s.iterator_ {
+                        s.drops->transfer()
+                        s.rows->push(checked::Stmt.Yield{ value: value, loc: loc })
+                        return
+                    }
+                    // A returned error has the same writer obligations as
+                    // the implicit error edge of try, not a successful exit.
+                    match s.out.expr(value).kind {
+                        checked::ExprKind.Fail => exit = 6
+                        _ => {}
+                    }
+                    s.rows->push(checked::Stmt.Ret{ value: value, loc: loc })
+                }
+            } else if error_only(want) {
+                if b.export_facts {
+                    s->fact_proof(want)
+                }
+                s->return_success(src, start, want)
+            } else if want == checked::VOID {
+                let loc: checked::Loc = s->location(src, start)
+                s.rows->push(checked::Stmt.Ret{ value: null, loc: loc })
+            } else {
+                s->return_value_error(b, src, a, stmt.value)
+                return
+            }
+            s.drops->transfer()
+            s->unwind(b, 0, exit)
+            if s.reason == 329 {
+                let returned: ?String
+                if stmt.value.value != null {
+                    returned = source_of(src, a, stmt.value.value).clone()
+                } else {
+                    returned = null
+                }
+                s->writer_exit(mut b, src, a, start, EngineWriterExit.Return, returned)
+            }
+        }
+        ast::Stmt.Panic => {
+            let loc: checked::Loc = s->location(src, stmt.value.start)
+            if stmt.value.interp != null {
+                s->expr(mut b, src, a, stmt.value.interp, checked::STRING)
+                let message: ?checked::ExprId = s.value
+                if message == null || s.out.expr(message).type != checked::STRING {
+                    s->missing(1408)
+                } else {
+                    s.rows->push(
+                        checked::Stmt.Panic{
+                            reason: checked::EMPTY_TEXT,
+                            message: message,
+                            loc: loc,
+                        },
+                    )
+                }
+            } else if stmt.value.reason != null {
+                let reason: checked::Text = s.out->intern(stmt.value.reason)
+                s.rows->push(checked::Stmt.Panic{ reason: reason, message: null, loc: loc })
+            } else {
+                s->stop(1408)
+            }
+        }
+        _ => panic("unexpected statement")
+    }
+    s.terminal = true
+}
+
+// Error-only functions always have a final success row, even after an explicit exit.
+fn (s: mut Forward)->implicit_success(b: BodyInput, src: diag::Source, end: u32, t: checked::Type) {
+    if b.export_facts {
+        s->fact_proof(t)
+    }
+    let base: usize = s.rows.len()
+    let site: u32 = s.events->reserve()
+    s->return_success(src, end, t)
+    s->statement_fact(b, site, base)
+}
+
+fn (s: mut Forward)->return_success(src: diag::Source, at: u32, t: checked::Type) {
+    s->emit(t, checked::ExprKind.Ok{ operand: null })
+    let site: u32 = s.events->reserve()
+    if site != 0 {
+        s.events->finish(site)
+        s.events.uses[usize(site - 1)].expr = s.value
+        s.events.uses[usize(site - 1)].value.source = t
+    }
+    let loc: checked::Loc = s->location(src, at)
+    s.rows->push(checked::Stmt.Ret{ value: s.value, loc: loc })
+}
+
+// Only a lone top-level return can certify the complete report sequence.
+fn (s: Forward).isolated_return() bool {
+    return s.lone_return && s.drops.scopes.len() == 1 && s.pending == 0 && s.reason == 0
+}
+
+// A `return` with a value where none goes, or without one where one must be.
+fn (s: mut Forward)->return_value_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    r: ast::Return,
+) {
+    if s.child || s.iterator_ || s.reason != 0 || s.poisoned || !s.result_evidence() {
+        s->stop(4)
+        return
+    }
+    if r.value == null {
+        let result: checked::Type = b.result ?? checked::VOID
+        if !b.spelling_ready(result, 0, true) {
+            s->stop(4)
+            return
+        }
+        let ty: String = b.table_type_name(result, src, b.units)
+        s.reports->add(
+            src,
+            r.start,
+            "return-value",
+            "`${b.name}` returns ${diag::an(ty)}, so its `return` needs a value",
+            "write `return` and ${diag::an(ty)} value",
+        )
+    } else if b.fact_key.test_ {
+        let node: ast::Expr = a.expr(r.value)
+        let edit = diag::Piece{ start: r.start, end: node.end, text: "return", .. }
+        s.reports->add_edit(
+            src,
+            node.start,
+            "return-value",
+            "a test returns nothing, so its `return` takes no value",
+            "write `return` alone, which ends the test as a pass",
+            List<diag::Piece>.from([own edit]),
+        )
+    } else {
+        let row: ?SignatureRow = b.written_signature(b.fact_key.ordinal)
+        let example: String
+        if row != null && row.owner_text == null {
+            example = ", as in `fn ${b.name}(…) u32 {`"
+        } else {
+            example = ""
+        }
+        s.reports->add(
+            src,
+            a.expr(r.value).start,
+            "return-value",
+            "`${b.name}` returns nothing, so its `return` takes no value",
+            "write `return` alone, or give `${b.name}` a return type${example}",
+        )
+    }
+    s->reported()
+}
+
+// Whether each place in the list lies in what the parameter lends.
+fn (s: Forward).all_in(places: u32, parameter: u32) bool {
+    var rest: u32 = places
+    for rest != 0 {
+        let link: ForwardOmission = s.field_link(rest)
+        if !s.lies_in_parameter(s.root(link.field), parameter) {
+            return false
+        }
+        rest = link.prior
+    }
+    return true
+}
+
+// The output intent belongs to the fitted edge, not its payload. A
+// failure transfers its error by value; only a success must be borrowed
+// from the designated input. Don't infer provenance from the last child
+// of a composite expression.
+fn (s: mut Forward)->view_return(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    id: checked::ExprId,
+    parameter: u32,
+) {
+    var row: checked::Expr = s.out.expr(id)
+    match row.kind {
+        checked::ExprKind.Fail => {
+            let actual: checked::Type = s.actual
+            s->take(b, actual, false)
+            s->fact_input(b, id)
+            row.intent.output = checked::OutputIntent.ByValue
+            s.out->set_expr(id, row)
+            return
+        }
+        checked::ExprKind.Ok => row.intent.output = checked::OutputIntent.BorrowSuccess
+        _ => row.intent.output = checked::OutputIntent.Borrow
+    }
+    if s.events.enabled && s.pending == 0 {
+        s->read_result_fact(id, row.intent.output)
+    }
+    // Scalar results travel by value even when an `in` clause gives
+    // the edge a borrow intent. They need no backing after the edge.
+    let base: checked::Type = row.type.base()
+    if base.is_number() || base == checked::BOOL {
+        s.out->set_expr(id, row)
+        return
+    }
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Null, ast::ExprKind.String => {}
+        ast::ExprKind.Binary => {
+            // default_sources already joined the two origins. Only a
+            // single backing parameter can cross this return edge.
+            let slot: usize = s.root(s.origin(s.path))
+            if (
+                k.op != ast::BinOp.Default
+                || row.type != checked::STRING
+                || !s.view
+                || slot == 0
+                || slot > s.parameters
+                || s.locals[slot - 1].index != parameter
+                || s.locals[slot - 1].owned
+                || s.locals[slot - 1].state.sources != 0
+                || e != e.strip_parens(a)
+            ) {
+                s->stop(1407)
+                return
+            }
+        }
+        ast::ExprKind.StructLit => {
+            // Only a direct literal checked all its fields as return edges.
+            if e != e.strip_parens(a) || !s.returned_record(b, a, e, s.actual) {
+                s->stop(1407)
+                return
+            }
+        }
+        ast::ExprKind.ArrayLit => {
+            // Only the empty slice needs no storage in the returning frame.
+            if k.items.len() != 0 || !b.types.is_slice(row.type) {
+                s->stop(1407)
+                return
+            }
+        }
+        ast::ExprKind.Name,
+        ast::ExprKind.Field,
+        ast::ExprKind.Index,
+        ast::ExprKind.Slice,
+        ast::ExprKind.Try,
+        ast::ExprKind.Call,
+        ast::ExprKind.PathCall,
+        ast::ExprKind.MethodCall => {
+            // A returned place is borrowed by the pass itself. A lending
+            // call or slice has already accounted for its own operands.
+            match k {
+                ast::ExprKind.Name, ast::ExprKind.Field, ast::ExprKind.Index => {
+                    s->pass_borrow(s.path)
+                }
+                _ => {}
+            }
+            // Only lending calls keep a path. A bound loan is flattened
+            // at storage; a copy has no loan and stays rooted in its local.
+            let slot: usize = s.root(s.origin(s.path))
+            if (
+                (slot == 0 && (s.static_return(b, src, a, k) || s.static_view(b, src, a, e)))
+                || (slot != 0 && (s.locals[slot - 1].static_loan || s.locals[slot - 1].return_item))
+            ) {
+                s.out->set_expr(id, row)
+                return
+            }
+            if slot > s.parameters && s.lies_in_parameter(slot, parameter) {
+                s.out->set_expr(id, row)
+                return
+            }
+            if slot > s.parameters && s.locals[slot - 1].state.sources != 0 {
+                let places: u32 = s.locals[slot - 1].state.sources
+                if s->lies_in_two(src, a, e, places, parameter) {
+                    return
+                }
+            }
+            if slot == 0 || slot > s.parameters || s.locals[slot - 1].index != parameter {
+                if (
+                    !s->wrong_view(b, src, a, e, slot, parameter)
+                    && !s->lies_elsewhere(b, src, a, e, slot, parameter)
+                ) {
+                    s->stop(62)
+                }
+                return
+            }
+            if s.locals[slot - 1].owned {
+                s->stop(1407)
+                return
+            }
+        }
+        _ => {
+            s->stop(1407)
+            return
+        }
+    }
+    s.out->set_expr(id, row)
+}
+
+// Whether all that the name in `slot` stands for lies in that parameter: a
+// writable `let` in the place it was bound to, a `let` given its value in
+// branches, or a default, in the place of each. Such a `let` counts as an owner until it has
+// one; `maybe` and a loan of zero: some branch gave it an owner.
+fn (s: Forward).lies_in_parameter(slot: usize, parameter: u32) bool {
+    if slot == 0 {
+        return false
+    }
+    let local: ForwardLocal = s.locals[slot - 1]
+    let given: bool = (local.state.once > 1 && !local.writable) || s.places_of(slot) != 0
+    if (local.owned && !given) || local.lock_data {
+        return false
+    }
+    if slot <= s.parameters {
+        return local.index == parameter
+    }
+    if local.return_item && !local.writable {
+        return true
+    }
+    if s.writable_binding(slot) {
+        return s.lies_in_parameter(s.root(s.origin(s.named_by(slot))), parameter)
+    }
+    let loan: u32 = local.state.loan
+    if local.state.maybe || loan == 0 || (loan == u32(slot) * 2 && local.state.sources == 0) {
+        return false
+    }
+    if loan != u32(slot) * 2 && !s.lies_in_parameter(s.root(loan), parameter) {
+        return false
+    }
+    return s.all_in(local.state.sources, parameter)
+}

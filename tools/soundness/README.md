@@ -67,3 +67,36 @@ About 0.08 CPU-s a program on a ReleaseSafe compiler: seeds `0..999` take about 
 **Routes.** `--route NAME` (repeatable) picks how each program is built, from `ROUTES` in `value_fuzz.py`: the flags given to every `kova test` and `kova run`. Each route checks the same assertions, so a second path needs only a new entry; `run` counts and saves outcomes per route.
 
 **Recall.** A generator change should still ask the shapes that declined before; `test_value_fuzz.py` checks that seeds `0..999` include each.
+
+## Random functions, two checkers
+
+`receivers.py` checks one class completely: a call's receiver, written as a name, a field, an item, a call, a call of a call or through a writable `let`, beside a later argument that reads or changes the same, an outer, an inner or a sibling place. The table states which rows can free the receiver. It fails if the new checker accepts one of those, or refuses a harmless row that the old one accepts:
+
+```sh
+"$H" cases -- python3 receivers.py "$OUT" --kova "$KOVA"
+```
+
+`state_fuzz.py` compares the verdicts of two checkers on random functions in which states meet: null and match proofs, moves, views and loans across branches, loops, nested loops, code that can't run, and temporaries within one statement. `state_gen.py` writes the functions over the types in `state_kit/kit.kova`; more than half of them are valid. What the reference refuses loses the refused statement and is tried again, and each valid function is then changed by one or two steps, so the programs stay close to the line between valid and refused.
+
+```sh
+"$H" cases -- python3 state_fuzz.py run --kova "$KOVA" --against "$OLDER_KOVA" --out "$OUT" --count 20000
+python3 state_fuzz.py sanitize --kova "$KOVA" --out "$OUT"    # after run --keep N: build and run what was accepted
+```
+
+- **What a run says nothing about**: each run counts the constructs of `constructs.py`, and every pair of them, in the bodies that were decided to the end, valid ones and those to be refused apart, prints the pairs it never or hardly saw and writes all to `coverage.tsv`. Read that before calling a run clean. A new construct in `state_gen.py` gets a line in `constructs.py`.
+- **The reference** is any older compiler: a release, or the parent of a checker change. A difference is a question, not a verdict: `unsafe` (the reference refuses or warns, this one accepts), `verdict` (the reverse), `crash` and `hang` are reduced to a small function and printed. Without `--against`, a compiler that holds both checking engines compares them itself, and `output` (another lowering) is a find too.
+- **`sanitize`** needs no reference: it runs accepted functions with `--sanitize`. A report is a hole in the checker or in lowering.
+- **`values`** runs accepted functions under both engines and compares what they return and leave in their arguments, with `--release` unless `--flags` says otherwise: another lowering with the same values isn't a find. Each program also runs as a copy that has `.clone()` wherever a `let` takes a view. Nothing may change what a view shows while it is in use, so the copy gives the same, and it says which engine is wrong when they differ. A program the new engine declines, with the reference's value and another one in the copy, is a class of its own (`DECLINED`): a view in it changes while in use, so it has to be refused. It isn't a valid program that waits to be built.
+- **`values --single`** needs no reference: it compares each program only with its copy.
+- **`names`** needs no reference with `--single`: a `let` name for a place changes nothing about what is allowed. It checks each accepted function against its copy that has the place itself wherever it uses such a name. A copy that is refused is a find. The reverse isn't, because a name also holds a borrow.
+- **`--only for-let,match`** writes more of some constructs; `--known FILE` leaves out known causes. A batch replays from its number with the same generator and compilers, and `finds.jsonl` keeps every function found whole.
+
+`known_answers.py` needs no reference at all where it can say what is right by construction (`--single` for a compiler with one engine). `tasks` starts a task in every block a `taskgroup` allows and in nestings of two, and uses the borrowed value inside the group (to be refused) and after it (to be accepted). `loops` does the same for tasks that borrow the items of a list in a loop in a loop, with a change of the list anywhere in the outer one. `senders` gives the sender of a channel away on some paths before a receive loop, which would then wait for ever. `proofs` writes random conditions, branches and loops around one optional and computes what it can hold: a use where it can be null has to be refused. Exit status 1 means wrong code accepted, valid code refused or a crash.
+
+```sh
+"$H" cases -- python3 known_answers.py all --kova "$KOVA" --out "$OUT" --count 20000
+```
+
+Every name a generated function declares is read, and every `var` and `mut` changed, after the shape under test (`state_gen.used`): a checker may stop at an unused name, and behind the place where it stops a wrong accept can't show. Both scripts print how many bodies were fully decided. Only those prove anything.
+
+A cause worth keeping becomes a hand probe (`probes/fz_*.kova`).

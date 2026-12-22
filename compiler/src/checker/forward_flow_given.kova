@@ -1,0 +1,1238 @@
+//! Two values one call holds in the same place. This runs only once the
+//! call has been refused: describe every argument by the place it holds
+//! and how, then name the first pair that can't be held together.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// `path` is what the call holds; `text` spells it. A view names itself
+// in `via`, and keeps the part of a literal that lies in the place.
+struct FlowPlace {
+    path: u32,
+    text: String,
+    via: ?String = null,
+    // A place a call with `->` hands out in it.
+    handed: bool = false,
+    part: ?ast::ExprRef = null,
+}
+
+struct FlowHeld {
+    at: u32,
+    expr: ast::ExprRef,
+    // What a copy replaces: the whole argument if it gives its value.
+    slot: ast::ExprRef,
+    mode: EngineHold,
+    index: usize,
+    receiver: bool,
+    label: String,
+    type: checked::Type,
+    view: bool,
+    place: FlowPlace,
+}
+
+// The place `e` is, or the one the view it gives lies in. A literal can
+// borrow several places: `near` picks the part which meets the writer.
+fn (s: Forward).held_place(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    near: u32,
+) ?FlowPlace {
+    let x: ast::ExprRef = e.strip_parens(a)
+    let whole: String = source_of(src, a, x)
+    let exact: u32 = s.place_of(src, a, x)
+    if exact != 0 && s.origin(exact) == exact {
+        return FlowPlace{ path: exact, text: whole.clone(), .. }
+    }
+    // An item of a named view lies in what the view's own name borrows.
+    let path: u32 = s.path_of(src, a, x)
+    if path != 0 {
+        let origin: u32 = s.origin(path)
+        let named: ?String = s.alias_source(src, a, x, origin)
+        let owner: ?String
+        if named != null {
+            owner = named
+        } else {
+            owner = s.bound_source(src, a, x, origin)
+        }
+        if owner == null {
+            return null
+        }
+        return FlowPlace{ path: origin, text: owner.clone(), via: whole.clone(), .. }
+    }
+    let k: ast::ExprKind = s.access_kind(src, a, x)
+    let from: ast::ExprRef
+    let view: bool
+    var handed = false
+    match k {
+        ast::ExprKind.Field => {
+            if k.arrow != null || k.colons {
+                return null
+            }
+            from = k.object
+            view = false
+        }
+        ast::ExprKind.Index => {
+            from = k.object
+            view = false
+        }
+        ast::ExprKind.Slice => {
+            from = k.object
+            view = true
+        }
+        ast::ExprKind.Call, ast::ExprKind.MethodCall => {
+            let lent: ?ast::ExprRef = s.lent_argument(b, src, a, x)
+            if lent == null {
+                return null
+            }
+            from = lent
+            view = true
+            match k {
+                ast::ExprKind.MethodCall => handed = k.arrow
+                _ => {}
+            }
+        }
+        ast::ExprKind.StructLit => {
+            for field in a.field_inits.get(k.value.fields) {
+                let part: ?FlowPlace = s.held_place(b, src, a, field.value, near)
+                if part != null && s.argument_overlap(near, part.path) {
+                    return FlowPlace{
+                        path: part.path,
+                        text: own part.text,
+                        via: whole.clone(),
+                        part: field.value,
+                        ..
+                    }
+                }
+            }
+            return null
+        }
+        _ => return null
+    }
+    var inner: ?FlowPlace = s.held_place(b, src, a, from, near)
+    if inner == null {
+        return null
+    }
+    if handed || (inner.handed && !view) {
+        // The owner's name stands: the place handed out has none.
+        inner.handed = true
+        inner.via = null
+    } else if view || inner.via != null {
+        inner.handed = false
+        inner.via = whole.clone()
+    } else {
+        inner.text = whole.clone()
+    }
+    inner.part = null
+    return inner
+}
+
+// A name for a place in another: a loop's `mut` item, or a writable `let`.
+fn (s: Forward).lies_in(path: u32) u32 {
+    let root: usize = s.root(path)
+    for i in (0..<s.loans.len()).reversed() {
+        let loan: ForwardLoan = s.loans[i]
+        if loan.item_slot == root || usize(loan.binding) == root {
+            return loan.path
+        }
+    }
+    return 0
+}
+
+fn (s: Forward).held_apart(x: u32, y: u32) bool {
+    var p: u32 = x
+    for p != 0 {
+        var q: u32 = y
+        for q != 0 {
+            if s.overlap(p, q) {
+                return false
+            }
+            q = s.lies_in(q)
+        }
+        p = s.lies_in(p)
+    }
+    return true
+}
+
+// A place by its path. Null below an item, whose index the path doesn't
+// hold, below a variant's tag, and for what a `hold` keeps, which has no name.
+fn (s: Forward).place_text(path: u32) ?String {
+    if path == 0 {
+        return null
+    }
+    if (path & 1) == 0 {
+        if s.locals[usize(path >> 1) - 1].id == 0 {
+            return null
+        }
+        return s.parameter_name(usize(path >> 1)).clone()
+    }
+    let within: ?String = s.place_text(s.parent(path))
+    if within == null {
+        return null
+    }
+    let step: ForwardStep = s.step(path)
+    match step {
+        ForwardStep.Field => {
+            let name: String = s.names.text(s.names.spans[usize(step.name - 1)])
+            // A C member with no name isn't written: its fields follow the owner.
+            if name.starts_with("kova_anon") {
+                return within
+            }
+            return "${within}.${name}"
+        }
+        ForwardStep.Union => return within
+        ForwardStep.Item => return null
+        ForwardStep.Tag => return null
+    }
+}
+
+// `within`, which the place `x` lies in. An item has no path to spell, but
+// a `let` which names it does.
+fn (s: Forward).within_text(src: diag::Source, a: ast::Arena, x: u32, within: u32) ?String {
+    let text: ?String = s.place_text(within)
+    if text != null || within == 0 || s.lies_in(x) != within {
+        return text
+    }
+    let value: ?ast::ExprRef = s.binding_value(a, s.root(x))
+    if value == null {
+        return null
+    }
+    let init: ast::ExprKind = a.expr(value).kind
+    match init {
+        ast::ExprKind.BorrowMut => {
+            let place: ast::ExprRef = init.value
+            match a.expr(place).kind {
+                ast::ExprKind.Index, ast::ExprKind.Field => {}
+                _ => return null
+            }
+            let from: String = source_of(src, a, place)
+            if from.contains("\n") || from.contains("(") {
+                return null
+            }
+            return from.clone()
+        }
+        _ => return null
+    }
+}
+
+// The path of what the place `x` lies in, when the other argument holds
+// that place under its own name. Zero if it doesn't.
+fn (s: Forward).held_within(x: u32, other: u32) u32 {
+    if s.root(x) == s.root(other) {
+        return 0
+    }
+    var within: u32 = s.lies_in(x)
+    for within != 0 && !s.overlap(within, other) {
+        within = s.lies_in(within)
+    }
+    return within
+}
+
+fn (s: Forward).held_type(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+) checked::Type {
+    let x: ast::ExprRef = e.strip_parens(a)
+    let k: ast::ExprKind = s.access_kind(src, a, x)
+    match k {
+        ast::ExprKind.Index => {
+            let list: checked::Type = s.held_type(b, src, a, k.object)
+            if list == checked::ERR {
+                return list
+            }
+            let item: ?checked::Type = b.types.array_item(list)
+            return item ?? (b.types.list_item(list) ?? (b.types.slice_item(list) ?? checked::ERR))
+        }
+        ast::ExprKind.Field => {
+            let owner: ?u32 = s.held_type(b, src, a, k.object).named_index()
+            if owner != null && b.types.holds(owner) {
+                let fields: []Field = b.types.row(owner).fields
+                let at: ?u32 = engine_record_field(fields, k.name.text(src))
+                if at != null {
+                    return fields[usize(at)].type
+                }
+            }
+        }
+        ast::ExprKind.Slice => {
+            if s.held_type(b, src, a, k.object) == checked::STRING {
+                return checked::STRING
+            }
+            return checked::ERR
+        }
+        _ => {}
+    }
+    let t: checked::Type = s.declared_type(b, src, a, x)
+    if t != checked::ERR {
+        return t
+    }
+    let sig: ?SignatureRow = s.called_row(b, src, a, x)
+    if sig == null || sig.callee.type_params.len() != 0 {
+        return t
+    }
+    let ret: checked::Type = sig.callee.types.ret ?? checked::ERR
+    if b.types.is_open(ret) {
+        return checked::ERR
+    }
+    return ret
+}
+
+// What a name's `let` takes a slice of, or gives a call, where that is the
+// place the name is a view of.
+fn (s: Forward).bound_source(
+    src: diag::Source,
+    a: ast::Arena,
+    name: ast::ExprRef,
+    origin: u32,
+) ?String in src {
+    let init: ?ast::ExprRef = s.binding_value(a, s.root(s.path_of(src, a, name)))
+    if init == null {
+        return null
+    }
+    var from = List<ast::ExprRef>.from([init])
+    for at in 0..<64 {
+        if at == from.len() {
+            return null
+        }
+        let e: ast::ExprRef = from[at].strip_parens(a)
+        if s.origin(s.place_of(src, a, e)) == origin {
+            return source_of(src, a, e)
+        }
+        let k: ast::ExprKind = a.expr(e).kind
+        match k {
+            ast::ExprKind.Slice => from->push(k.object)
+            ast::ExprKind.MethodCall => {
+                from->push(k.object)
+                for arg in a.operands.get(k.args) {
+                    from->push(arg)
+                }
+            }
+            ast::ExprKind.Call => {
+                for arg in a.operands.get(k.args) {
+                    from->push(arg)
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+// Every argument after the refused one still has to be right by itself,
+// or its own error comes first.
+fn (s: Forward).held_args(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    f: Callee,
+    args: []ast::ExprRef,
+    failed: usize,
+) ?List<FlowHeld> {
+    let offset = usize(f.on_value)
+    if args.len() + offset != f.types.params.len() {
+        return null
+    }
+    var held = List<FlowHeld>.new()
+    for i, p in f.types.params {
+        let receiver: bool = i < offset
+        let arg: ast::ExprRef
+        var marked = false
+        if receiver {
+            let k: ast::ExprKind = a.expr(call).kind
+            match k {
+                ast::ExprKind.MethodCall => {
+                    arg = k.object
+                    marked = k.arrow
+                }
+                _ => return null
+            }
+        } else {
+            arg = args[i - offset]
+        }
+        let node: ast::Expr = a.expr(arg)
+        var expr: ast::ExprRef = arg
+        var slot: ast::ExprRef = arg
+        match node.kind {
+            ast::ExprKind.BorrowMut => {
+                expr = node.kind.value
+                slot = expr
+                marked = true
+            }
+            ast::ExprKind.Give => expr = node.kind.value
+            ast::ExprKind.Paren => {
+                let within: ast::ExprKind = a.expr(arg.strip_parens(a)).kind
+                match within {
+                    ast::ExprKind.Give => expr = within.value
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if p.writable != marked {
+            return null
+        }
+        let found: checked::Type = s.held_type(b, src, a, expr)
+        if i > failed {
+            // A literal scalar can't hold a place, and can't fail here.
+            match node.kind {
+                ast::ExprKind.Int => {
+                    if p.type.is_number() {
+                        continue
+                    }
+                }
+                _ => {}
+            }
+            if found == checked::ERR {
+                return null
+            }
+            if b.types.is_open(p.type) {
+                if b.never_shaped(p.type, found, f.type_params, 0) {
+                    return null
+                }
+            } else if found != p.type {
+                return null
+            }
+        }
+        let mode: EngineHold
+        if p.owned {
+            mode = EngineHold.Own
+        } else if p.writable {
+            mode = EngineHold.Write
+        } else {
+            mode = EngineHold.Read
+        }
+        let place: ?FlowPlace = s.held_place(b, src, a, expr, 0)
+        if place == null {
+            continue
+        }
+        var t: checked::Type = p.type
+        if (place.via == null && found != checked::ERR) || b.types.is_open(t) {
+            t = found
+        }
+        let label: String
+        if receiver {
+            label = "as the value it is called on"
+        } else {
+            label = flow_label(p.name, i - offset)
+        }
+        held->push(
+            FlowHeld{
+                at: node.start,
+                expr: expr,
+                slot: slot,
+                mode: mode,
+                index: i,
+                receiver: receiver,
+                label: own label,
+                type: t,
+                view: f.view == u32(i),
+                place: own place,
+            },
+        )
+    }
+    return held
+}
+
+// Two values one call can't hold together. The first changes the place or
+// gives it away.
+struct FlowPair {
+    x: FlowHeld,
+    y: FlowHeld,
+    // The second is the earlier argument.
+    later: bool,
+}
+
+fn (s: mut Forward)->held_together(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    f: Callee,
+    pair: FlowPair,
+) bool {
+    let x: FlowHeld = pair.x
+    let y: FlowHeld = pair.y
+    if x.mode == EngineHold.Write && s.locked_within(src, a, y.place.path) {
+        return false
+    }
+    if x.mode == EngineHold.Write && (s.held_view(a, x) || s.held_view(a, y)) {
+        // What a view lies in is known only once every argument is right by
+        // itself, and what a loop or a lock holds can't change.
+        let loan: usize = s.header_loan(x.place.path)
+        if loan != 0 {
+            return s->loop_argument(src, a, x, loan, pair.later, null)
+        }
+    }
+    if x.mode == EngineHold.Own && s.held_view(a, y) {
+        let loan: usize = s.header_loan(x.place.path)
+        let named: ?String = b.held_callee(src, f)
+        if loan != 0 && named != null {
+            // Of an item before it, the call is wrong even without the loop.
+            if pair.later {
+                var item: FlowHeld = y.clone()
+                let list: ?String = s.place_text(s.lies_in(y.place.path))
+                if list == null {
+                    return false
+                }
+                item.place.via = (y.place.via ?? y.place.text).clone()
+                item.place.text = list.clone()
+                return s->held_moved(b, src, a, call, named, x, item, true)
+            }
+            return s->loop_argument(src, a, x, loan, false, named)
+        }
+    }
+    if !s->report_held(b, src, a, call, f, x, y, pair.later) {
+        return false
+    }
+    if !s.held_view(a, x) && !s.held_view(a, y) {
+        // The call's change is reported here, not again at a view's next
+        // read.
+        for i in 0..<s.loans.len() {
+            if s.loans[i].depth == s.depth {
+                s.loans[i].write = false
+            }
+        }
+        if x.mode == EngineHold.Own && s.drops.scopes.len() != 0 {
+            // Nor did it give the value away. What a writable name holds is
+            // still read by it.
+            for i in 0..<s.changes.len() {
+                let slot: usize = s.changed_slot(s.changes[i])
+                if (
+                    slot != 0
+                    && !s.writable_binding(slot)
+                    && s.changes[i].path == x.place.path
+                    && s.changes[i].statement == s.drops.scopes[s.drops.scopes.len() - 1].statement
+                ) {
+                    s.changes[i].reported = true
+                }
+            }
+        }
+    }
+    return true
+}
+
+fn (s: Forward).held_pair(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    f: Callee,
+    args: []ast::ExprRef,
+    failed: usize,
+) ?FlowPair {
+    if s.child {
+        return null
+    }
+    // Except at a conflict of loans, the value may have been given away
+    // before this call. Then only a move in the call itself explains it.
+    match s.reason {
+        52, 51, 57, 100, 308 => {}
+        _ => return null
+    }
+    let held: ?List<FlowHeld> = s.held_args(b, src, a, call, f, args, failed)
+    if held == null {
+        return null
+    }
+    for mode in [EngineHold.Own, EngineHold.Write] {
+        for i, x in held {
+            if x.mode != mode {
+                continue
+            }
+            if mode == EngineHold.Own && b.types.body_plain(x.type) {
+                continue
+            }
+            // A value found gone was given away by an argument before it.
+            if (
+                mode == EngineHold.Own && s.reason != 52 && x.index + usize(s.reason == 57) > failed
+            ) {
+                continue
+            }
+            for j, y in held {
+                if (
+                    i == j
+                    || x.place.handed
+                    || y.place.handed
+                    || (mode == EngineHold.Write && y.mode == EngineHold.Own)
+                    || s.held_apart(x.place.path, y.place.path)
+                ) {
+                    continue
+                }
+                if y.mode == EngineHold.Read && !y.view && b.types.primitive(y.type) {
+                    continue
+                }
+                if s.c_members_differ(b, src, a, x.expr, y.expr) {
+                    return null
+                }
+                let state: ForwardState = s.locals[s.root(x.place.path) - 1].state
+                if s.reason == 51 && (state.once == 1 || state.unset != 0) {
+                    // It never got a value on some path to the call.
+                    return null
+                }
+                return FlowPair{ x: x.clone(), y: y.clone(), later: j < i }
+            }
+        }
+    }
+    return null
+}
+
+// Whether the block of a lock reaches the place as the lock's own data.
+fn (s: Forward).locked_within(src: diag::Source, a: ast::Arena, path: u32) bool {
+    for e in s.locked_places {
+        let data: u32 = s.path_of(src, a, e)
+        if data != 0 && s.within(path, data) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether it is a view of its place, not the place: a loop's item, too,
+// unless the loop names it with `mut`.
+fn (s: Forward).held_view(a: ast::Arena, x: FlowHeld) bool {
+    if x.place.via != null {
+        match a.expr(x.expr.strip_parens(a)).kind {
+            ast::ExprKind.Slice => {}
+            _ => return true
+        }
+    }
+    let root: usize = s.root(x.place.path)
+    for loan in s.loans {
+        if loan.item_slot == root && !loan.write {
+            return true
+        }
+    }
+    return false
+}
+
+// One field of a C record on the way to a place.
+struct FlowMember {
+    owner: u32,
+    name: String,
+}
+
+// Two different fields of one C record meet only where a union makes them
+// share their bytes, which is not what these reports say.
+fn (s: Forward).c_members_differ(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    x: ast::ExprRef,
+    y: ast::ExprRef,
+) bool {
+    var xs = List<FlowMember>.new()
+    var ys = List<FlowMember>.new()
+    let whole_x: bool = s.c_members(b, src, a, x, mut xs)
+    let whole_y: bool = s.c_members(b, src, a, y, mut ys)
+    // What a loop's item or a call's result lies in isn't written out.
+    if (!whole_x && ys.len() != 0) || (!whole_y && xs.len() != 0) {
+        return true
+    }
+    for m in xs {
+        for n in ys {
+            if m.name != n.name && !s.held_apart(m.owner, n.owner) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Collects them through the names on the way. False if part of the way
+// isn't written.
+fn (s: Forward).c_members(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    into: mut List<FlowMember>,
+) bool {
+    var at: ast::ExprRef = e.strip_parens(a)
+    for {
+        let k: ast::ExprKind = s.access_kind(src, a, at)
+        match k {
+            ast::ExprKind.BorrowMut => at = k.value.strip_parens(a)
+            ast::ExprKind.Index => at = k.object.strip_parens(a)
+            ast::ExprKind.Slice => at = k.object.strip_parens(a)
+            ast::ExprKind.Field => {
+                let t: checked::Type = s.held_type(b, src, a, k.object)
+                if b.types.record_layout(t) != null {
+                    let owner: ?FlowPlace = s.held_place(b, src, a, k.object, 0)
+                    if owner == null {
+                        return false
+                    }
+                    into->push(FlowMember{ owner: owner.path, name: k.name.text(src).clone() })
+                }
+                at = k.object.strip_parens(a)
+            }
+            ast::ExprKind.Name => {
+                let path: u32 = s.path_of(src, a, at)
+                if path == 0 {
+                    return false
+                }
+                let slot: usize = s.root(path)
+                if !s.writable_binding(slot) && s.origin(path) == path {
+                    return s.lies_in(path) == 0
+                }
+                let init: ?ast::ExprRef = s.binding_value(a, slot)
+                if init == null {
+                    return false
+                }
+                at = init.strip_parens(a)
+            }
+            _ => return false
+        }
+    }
+}
+
+// An argument was reported while the walk went on. Its call may hold
+// that value twice, which explains it: only the conflict is reported then.
+fn (s: mut Forward)->held_before(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    f: Callee,
+    args: []ast::ExprRef,
+    failed: usize,
+    received: usize,
+) bool {
+    let last: usize = s.reports.items.len() - 1
+    if !s.explained(last) {
+        return false
+    }
+    if s.reports.items[last].name == "moved" {
+        s.reason = 57
+    } else {
+        s.reason = 52
+    }
+    // Of two places. What a view lies in is known only once every argument
+    // is right by itself.
+    let pair: ?FlowPair = s.held_pair(b, src, a, call, f, args, failed)
+    if (
+        pair == null
+        || s.held_view(a, pair.x)
+        || s.held_view(a, pair.y)
+        || !s->held_together(b, src, a, call, f, pair)
+    ) {
+        s.reason = 0
+        return false
+    }
+    s->told_by(last, a.expr(call).start)
+    if received < last {
+        s->explain_receiver(received, pair, a.expr(call).start)
+    }
+    return true
+}
+
+// Two arguments that can't be held together are the error of a call before
+// the type of a value: it is compared once all of them have run. A literal's
+// type is settled as it is read.
+fn (s: mut Forward)->held_misfit(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    f: Callee,
+    args: []ast::ExprRef,
+    i: usize,
+    failed: usize,
+) bool {
+    match a.expr(args[i].strip_parens(a)).kind {
+        ast::ExprKind.MethodCall,
+        ast::ExprKind.Call,
+        ast::ExprKind.Name,
+        ast::ExprKind.Field,
+        ast::ExprKind.Index => {}
+        _ => return false
+    }
+    s.reason = 52
+    let pair: ?FlowPair = s.held_pair(b, src, a, call, f, args, failed)
+    if (
+        pair == null
+        || s.held_view(a, pair.x)
+        || s.held_view(a, pair.y)
+        || !s->held_together(b, src, a, call, f, pair)
+    ) {
+        s.reason = 11
+        return false
+    }
+    return true
+}
+
+// The value the call is made on is reported before any argument is walked.
+// Given away in the conflict, it is explained by that too, unless the
+// conflict is told as a use after the move.
+fn (s: mut Forward)->explain_receiver(at: usize, pair: FlowPair, call: u32) {
+    let told: String = s.reports.items[s.reports.items.len() - 1].name
+    if (
+        pair.x.receiver
+        && pair.x.mode == EngineHold.Own
+        && (told == "same-value" || told == "same-place")
+        && s.explained(at)
+    ) {
+        s->told_by(at, call)
+    }
+}
+
+// Whether a call's own conflict can explain this report: the argument is
+// given away or changed. A read or a move of what a writable `let` holds is
+// an error whatever the call does with it.
+fn (s: Forward).explained(i: usize) bool {
+    let name: String = s.reports.items[i].name
+    if name == "borrowed" {
+        let message: String = s.reports.items[i].message
+        return (
+            !(
+                message.contains("so it can't be read:")
+                || (
+                    message.contains("so it can't be moved")
+                    && message.contains("by a writable `let`")
+                )
+            )
+        )
+    }
+    for known in [
+        "moved",
+        "own-missing",
+        "move-parameter",
+        "move-field",
+        "move-item",
+        "borrow-parameter",
+        "borrow-let",
+    ] {
+        if name == known {
+            return true
+        }
+    }
+    return false
+}
+
+// The conflict takes the place of the report it explains. A value given
+// away before the call is an error of its own, and the first.
+fn (s: mut Forward)->told_by(i: usize, call: u32) {
+    if s.reports.items[i].name == "moved" {
+        let cause: ?u32 = s.reports.items[i].cause
+        if cause != null && cause < call {
+            return
+        }
+    }
+    s.reports.items->remove_at(i)
+}
+
+// The view a call gives is taken before the outer call takes anything, so
+// a value given away beside it is an ordinary use after a move.
+fn (s: mut Forward)->held_moved(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    named: String,
+    x: FlowHeld,
+    y: FlowHeld,
+    later: bool,
+) bool {
+    let via: ?String = y.place.via
+    let copy: ?String = s.held_copy(b, src, a, call, x, "to keep `${x.place.text}`, move a copy")
+    if via == null || copy == null || x.place.via != null {
+        return false
+    }
+    var fix: String = copy.clone()
+    var message = ""
+    if later {
+        message = "`${x.place.text}` is moved into `${named}` by a later argument, so the call can't borrow `${via}`, a view of `${y.place.text}`: a call borrows its arguments only once all of them have been evaluated"
+    } else {
+        message = "`${x.place.text}` was moved into `${named}` on this line, so it can't be used here"
+        let field: bool = (x.place.path & 1) != 0
+        if !field && x.type != checked::STRING && b.types.list_item(x.type) == null {
+            let why: ?String = b.move_explanation(src, x.type)
+            if why == null {
+                return false
+            }
+            message->append(why)
+        }
+        if field && s.locals[s.root(x.place.path) - 1].writable {
+            fix->append(
+                "; or give `${x.place.text}` a new value after the move, as in `${x.place.text} = …`",
+            )
+        }
+    }
+    let n: usize = s.reports.items.len()
+    if n != 0 && s.reports.items[n - 1].name == "own-missing" && copy.starts_with("to keep") {
+        // `own` there would only move the value this still reads.
+        s.reports.items[n
+        - 1].fix = "write `${x.place.text}.clone()`, a copy, as `${x.place.text}` is used after this; `own ${x.place.text}` would give it up"
+        for i in 0..<s.reports.items[n - 1].edit.len() {
+            s.reports.items[n - 1].edit[i].text = "${x.place.text}.clone()"
+        }
+    }
+    s.reports->add(src, y.at, "moved", own message, own fix)
+    s.reports.items[n].cause = a.expr(x.expr).start
+    return true
+}
+
+// The name of the view that this reads, if it was bound with `let`.
+fn (s: Forward).named_view(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
+    var at: ast::ExprRef = e.strip_parens(a)
+    for {
+        let k: ast::ExprKind = s.access_kind(src, a, at)
+        match k {
+            ast::ExprKind.Field => at = k.object.strip_parens(a)
+            ast::ExprKind.Index => at = k.object.strip_parens(a)
+            ast::ExprKind.Slice => at = k.object.strip_parens(a)
+            ast::ExprKind.Name => {
+                let path: u32 = s.path_of(src, a, at)
+                if path == 0 || s.writable_binding(s.root(path)) {
+                    return null
+                }
+                if s.locals[s.root(path) - 1].state.loan == 0 {
+                    return null
+                }
+                return at
+            }
+            _ => return null
+        }
+    }
+}
+
+// Whether a method's call makes the view.
+fn called_view(a: ast::Arena, e: ast::ExprRef) bool {
+    var at: ast::ExprRef = e.strip_parens(a)
+    for {
+        let k: ast::ExprKind = a.expr(at).kind
+        match k {
+            ast::ExprKind.MethodCall => return true
+            ast::ExprKind.Field => at = k.object.strip_parens(a)
+            ast::ExprKind.Index => at = k.object.strip_parens(a)
+            ast::ExprKind.Slice => at = k.object.strip_parens(a)
+            _ => return false
+        }
+    }
+}
+
+fn (s: mut Forward)->report_held(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    f: Callee,
+    x: FlowHeld,
+    y: FlowHeld,
+    later: bool,
+) bool {
+    let named: ?String = b.held_callee(src, f)
+    if named == null {
+        return false
+    }
+    let x_within: u32 = s.held_within(x.place.path, y.place.path)
+    let y_within: u32 = s.held_within(y.place.path, x.place.path)
+    let x_in: ?String = s.within_text(src, a, x.place.path, x_within)
+    let y_in: ?String = s.within_text(src, a, y.place.path, y_within)
+    if (x_within != 0 && x_in == null) || (y_within != 0 && y_in == null) {
+        return false
+    }
+    let at: u32
+    if x.at > y.at {
+        at = x.at
+    } else {
+        at = y.at
+    }
+    let y_text: String
+    let via: ?String = y.place.via
+    let sources: u32 = s.locals[s.root(y.place.path) - 1].state.sources
+    if via == null && sources != 0 && s.field_present(sources, x.place.path) {
+        // A view of one of several values, given to it on different paths.
+        y_text = "`${y.place.text}`, a view of `${x.place.text}`,"
+    } else if via != null {
+        y_text = "`${via}`, a view of `${y.place.text}`,"
+    } else if y_in != null {
+        y_text = "`${y.place.text}`, a place in `${y_in}`,"
+    } else {
+        y_text = "`${y.place.text}`"
+    }
+    if x.mode == EngineHold.Own {
+        let n: usize = s.reports.items.len()
+        let unmarked: bool = later && n != 0 && s.reports.items[n - 1].name == "own-missing"
+        if (
+            (called_view(a, y.expr) && !later)
+            || (unmarked && y.place.via != null && s.held_view(a, y))
+        ) {
+            return s->held_moved(b, src, a, call, named, x, y, later)
+        }
+        if !later {
+            let view: ?ast::ExprRef = s.named_view(src, a, y.expr)
+            if view != null {
+                // It was in use before the call: the move is what is wrong.
+                let stopped: usize = s.reason
+                s.path = s.path_of(src, a, view)
+                let i: usize = s.root(s.path) - 1
+                if !s.locals[i].state.invalid {
+                    s->changed_views(x.place.path, call)
+                }
+                // That a match tested it changes nothing here.
+                let narrowed: bool = s.locals[i].narrowed
+                s.locals[i].narrowed = false
+                s.reason = 0
+                let known: bool = s->report_change(b, src, a, view, false)
+                s.locals[i].narrowed = narrowed
+                if !known {
+                    s.reason = stopped
+                }
+                return known
+            }
+        }
+        let passes: String
+        if y.mode == EngineHold.Own {
+            passes = "takes `${y.place.text}` ${y.label} too: a value is given away once"
+        } else if y.mode == EngineHold.Read {
+            passes = "borrows ${y_text} read-only ${y.label}, in the same call: the call would read a value it had given away"
+        } else if y.receiver {
+            passes = "borrows `${y.place.text}` with `->` in the same call: the call would change a value it had given away"
+        } else {
+            passes = "borrows `${y.place.text}` with `mut` ${y.label} in the same call: the call would change a value it had given away"
+        }
+        // Leave a writable place in the call. Of two moves, copy the later.
+        let fix: ?String
+        if y.mode == EngineHold.Write || (y.mode == EngineHold.Own && later) {
+            fix = s.held_copy(b, src, a, call, x, "pass a copy to one of them")
+        } else {
+            fix = s.held_copy(b, src, a, call, y, "pass a copy to one of them")
+        }
+        if fix == null {
+            return false
+        }
+        s.reports->add(
+            src,
+            at,
+            "same-value",
+            "`${named}` takes `${x.place.text}` with `own` ${x.label}, and ${passes}",
+            own fix,
+        )
+        return true
+    }
+    let x_text: String
+    if x_in != null {
+        x_text = "`${x.place.text}`, a place in `${x_in}`,"
+    } else {
+        x_text = "`${x.place.text}`"
+    }
+    let borrows: String
+    if x.receiver {
+        borrows = "borrows ${x_text} with `->`"
+    } else {
+        borrows = "borrows ${x_text} with `mut` ${x.label}"
+    }
+    if y.mode == EngineHold.Read {
+        let copying: String
+        if y.receiver {
+            copying = "call it on a copy, which it only reads"
+        } else {
+            copying = "pass a copy ${y.label}, which only reads it"
+        }
+        let fix: ?String = s.held_copy(b, src, a, call, y, copying)
+        if fix == null {
+            return false
+        }
+        s.reports->add(
+            src,
+            at,
+            "same-value",
+            "`${named}` ${borrows}, and borrows ${y_text} read-only ${y.label}, in the same call: the call would read a value while it changes it",
+            own fix,
+        )
+        return true
+    }
+    let first: ast::ExprKind = a.expr(x.expr.strip_parens(a)).kind
+    let second: ast::ExprKind = a.expr(y.expr.strip_parens(a)).kind
+    match first {
+        ast::ExprKind.Index => {
+            match second {
+                ast::ExprKind.Index => {
+                    let list: String = source_of(src, a, first.object.strip_parens(a))
+                    if (
+                        list == source_of(src, a, second.object.strip_parens(a))
+                        && x.place.text != y.place.text
+                    ) {
+                        s.reports->add(
+                            src,
+                            at,
+                            "same-place",
+                            "`${named}` ${borrows}, and borrows `${y.place.text}` with `mut` ${y.label} in the same call: two items of `${list}`, which may be one item",
+                            "change one item per call; to exchange two items, write `${list}->swap(${source_of(src,a,first.index)}, ${source_of(src,a,second.index)})`",
+                        )
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+        ast::ExprKind.MethodCall => return false
+        _ => {}
+    }
+    // Not a second name for the whole of it.
+    let inside: bool = y_in != null && (y_in != x.place.text || (y.place.path & 1) != 0)
+    let outer: String
+    if (
+        !x.place.text.starts_with("${y.place.text}[")
+        && (inside || s.within(y.place.path, x.place.path))
+    ) {
+        outer = x.place.text
+    } else {
+        outer = y.place.text
+    }
+    s.reports->add(
+        src,
+        at,
+        "same-place",
+        "`${named}` ${borrows}, and borrows `${y.place.text}` with `mut` ${y.label} in the same call: the call would change one place through two names",
+        "pass `${outer}` once, and another place ${y.label}",
+    )
+    return true
+}
+
+fn (b: BodyInput).held_callee(src: diag::Source, f: Callee) ?String {
+    if f.slot >= b.written.start && f.slot < b.written.end {
+        return b.loaded_declaration(f.slot).name.clone()
+    }
+    return b.callback_label(src, f.slot)
+}
+
+// The call with a copy in place of one argument. A copy of a view, or of
+// a plain value, is bound on a line of its own.
+fn (s: Forward).held_copy(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    x: FlowHeld,
+    passing: String,
+) ?String {
+    let node: ast::Expr = a.expr(call)
+    let arg: ast::Expr = a.expr(x.place.part ?? x.slot)
+    let text: String = source_of(src, a, x.place.part ?? x.expr)
+    let before: String = src.text[usize(node.start)..<usize(arg.start)]
+    let after: String = src.text[usize(arg.end)..<usize(node.end)]
+    let t: checked::Type
+    let part: ?ast::ExprRef = x.place.part
+    if part != null {
+        t = s.held_type(b, src, a, part)
+    } else {
+        t = x.type
+    }
+    if t == checked::ERR {
+        return null
+    }
+    let item: ?checked::Type = b.types.slice_item(t)
+    let missing: ?String = b.no_copy(src, item ?? t)
+    if missing != null {
+        return "${missing}: the call is given another value, or none, there"
+    }
+    let plain: bool = b.types.body_plain(t)
+    let copy: String
+    if plain {
+        copy = text.clone()
+    } else {
+        var seen = Set<u32>.new()
+        if b.types.cloned_of(item ?? t, mut seen) != Has.Yes {
+            return null
+        }
+        copy = "${text}.clone()"
+    }
+    if !plain && !x.view {
+        return "${passing}: `${before}${copy}${after}`"
+    }
+    var ty: ?String = b.insertion_type(src, item ?? t, 0)
+    if ty == null {
+        return null
+    }
+    // A slice's copy owns its items, so it has another type.
+    if item != null {
+        ty = "List<${ty}>"
+    }
+    let name: String = s.fresh_copy(b, src)
+    let action: String
+    if x.receiver {
+        action = "call it on that"
+    } else {
+        action = "pass that"
+    }
+    var shown = "${before}${name}${after}"
+    if shown.contains("\n") {
+        shown = name.clone()
+    }
+    return "bind a copy on a line before the call, `let ${name}: ${ty} = ${copy}`, and ${action}: `${shown}`"
+}
+
+// Why a value of this type can't be copied, or null if it can.
+fn (b: BodyInput).no_copy(src: diag::Source, t: checked::Type) ?String {
+    let id: ?u32 = t.base().named_index()
+    if id == null || !b.types.holds(id) {
+        return null
+    }
+    var blocker: ?checked::Type = b.move_blocker(t)
+    if b.types.row(id).iface != null {
+        blocker = t.base()
+    }
+    if blocker == null || !b.display_ready(t, 0) {
+        return null
+    }
+    let what: String = b.table_type_name(blocker, src, b.units)
+    if blocker == t.base() {
+        return "${diag::an(what)} has no copy"
+    }
+    return "${diag::an(b.table_type_name(t,src,b.units))} holds ${diag::an(what)}, which has no copy"
+}
+
+fn (s: Forward).fresh_copy(b: BodyInput, src: diag::Source) String {
+    var name = "y"
+    var k: usize = 1
+    for !s.fresh_result(b, src, name) {
+        k += 1
+        name = "y${k}"
+    }
+    return name
+}
+
+// What a call's result lies in: the argument its declaration names.
+fn (s: Forward).lent_argument(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+) ?ast::ExprRef {
+    let sig: ?SignatureRow = s.called_row(b, src, a, e)
+    let args: ast::Run<ast::ExprRef>
+    var object: ?ast::ExprRef = null
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Call => args = k.args
+        ast::ExprKind.MethodCall => {
+            args = k.args
+            object = k.object
+            // Of the functions the compiler has itself, one gives a view.
+            if sig == null && !k.arrow && k.name.text(src) == "bytes" {
+                return object
+            }
+        }
+        _ => return null
+    }
+    if sig == null || sig.callee.view == null {
+        return null
+    }
+    let i: usize = usize(sig.callee.view)
+    if sig.callee.on_value && i == 0 {
+        return object
+    }
+    let at: usize = i - usize(sig.callee.on_value)
+    if at >= args.len() {
+        return null
+    }
+    let arg: ast::ExprRef = a.operands.get(args)[at]
+    let mark: ast::ExprKind = a.expr(arg).kind
+    match mark {
+        ast::ExprKind.BorrowMut => return mark.value
+        _ => return arg
+    }
+}

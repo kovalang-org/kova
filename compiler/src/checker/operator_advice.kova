@@ -1,0 +1,693 @@
+import kova_selfhost::host
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// zig: operators.zig:stringOverAlternatives
+fn engine_string_over_alternatives(bytes: String) String {
+    return "borrow the bytes with `String.over(${bytes})`, or copy them with `String.over(${bytes}).clone()` if you need an owned string"
+}
+
+fn number_type_op(name: String) ?EngineNumberTypeOp {
+    let op: ?EngineOpKey = byte_order_op(name)
+    if op != null {
+        return EngineNumberTypeOp.ByteOrder{ op: op }
+    }
+    match name {
+        "parse" => return EngineNumberTypeOp.Parse
+        "parse_hex", "parse_octal" => return EngineNumberTypeOp.ParseUnsigned
+        "checked" => return EngineNumberTypeOp.Checked
+        "wrap" => return EngineNumberTypeOp.Wrap
+        "to_bits", "from_bits" => return EngineNumberTypeOp.Bits
+        _ => return null
+    }
+}
+
+fn scalar_functions(t: checked::Type) String {
+    let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+    let has: String
+    if t.is_int() {
+        let bits: String
+        let pair: ?checked::Type = t.bits_pair()
+        if pair != null {
+            let f: String = checked::BUILTIN_NAMES[usize(pair.word())]
+            bits = "; ${diag::an(f)}'s bits are read as ${diag::an(ty)} with `${f}.to_bits(x)`"
+        } else {
+            bits = ""
+        }
+        if !t.is_signed() {
+            has = "`${ty}` has the functions `${ty}.parse(text)`, `${ty}.parse_hex(text)`, `${ty}.parse_octal(text)`, `${ty}.checked(x)` and `${ty}.wrap(x)`, and the conversion `${ty}(x)`${bits}"
+        } else if pair != null {
+            has = "`${ty}` has the functions `${ty}.parse(text)`, `${ty}.checked(x)` and `${ty}.wrap(x)`, and the conversion `${ty}(x)`${bits}"
+        } else {
+            has = "an integer type has the functions `${ty}.parse(text)`, `${ty}.checked(x)` and `${ty}.wrap(x)`, and the conversion `${ty}(x)`"
+        }
+    } else if t == checked::TYPE_F64 {
+        has = "`f64` has the functions `f64.parse(text)`, `f64.to_bits(x)` and `f64.from_bits(n)`, and the conversion `f64(x)`"
+    } else if t == checked::TYPE_F32 {
+        has = "`f32` has the functions `f32.parse(text)`, `f32.checked(x)`, `f32.to_bits(x)` and `f32.from_bits(n)`, and the conversion `f32(x)`"
+    } else {
+        has = "a `bool` is `true` or `false`, and has no functions"
+    }
+    return has
+}
+
+// zig: operators.zig:parseWay
+fn engine_parse_way(t: checked::Type) String {
+    if t == checked::BOOL {
+        return "a `bool` is `true` or `false`, and text that spells one is compared"
+    }
+    let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+    return "text becomes ${diag::an(ty)} through `${ty}.parse(text)`"
+}
+
+fn conversion_source(a: ast::Arena, arg: ast::ExprRef) ?checked::Type {
+    if !parser::needs_context(arg, a) {
+        return null
+    }
+    let from: ?ast::Ref<ast::FromC> = parser::from_c(arg, a)
+    if from != null {
+        let name: ?String = a.from_c.get(from).type
+        if name != null {
+            return checked::Type.from_name(name)
+        }
+    }
+    let k: ast::ExprKind = a.expr(parser::strip_parens(arg, a)).kind
+    match k {
+        ast::ExprKind.Int => {
+            if k.negative {
+                return checked::TYPE_I64
+            }
+            return checked::TYPE_U64
+        }
+        ast::ExprKind.Float => return checked::TYPE_F64
+        _ => return null
+    }
+}
+
+// zig: operators.zig:bitsExample
+pub fn engine_bits_example(t: checked::Type) String {
+    let p: ?checked::Type = t.bits_pair()
+    if p == null {
+        return "`f64.to_bits(x)` with `x` an `f64`"
+    }
+    let pair: String = checked::BUILTIN_NAMES[usize(p.word())]
+    if t.is_float() {
+        let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+        return "`${ty}.from_bits(n)` with `n` ${diag::an(pair)}"
+    }
+    return "`${pair}.to_bits(x)` with `x` ${diag::an(pair)}"
+}
+
+fn bits_mismatch(
+    callee: String,
+    ty: String,
+    integer: String,
+    given: String,
+    actual: String,
+    from: bool,
+) String {
+    if from {
+        return "`${callee}` makes ${diag::an(ty)} of the bits of ${diag::an(integer)}, and `${given}` is ${diag::an(actual)}"
+    }
+    return "`${callee}` gives the bits of ${diag::an(ty)}, and `${given}` is ${diag::an(actual)}"
+}
+
+fn bits_reversed(node: ast::Expr, ty: String, integer: String, given: String) EngineEdit {
+    return EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: "${ty}.from_bits(${given})",
+        lead: "${diag::an(integer)} holds the bits of ${diag::an(ty)}, which `from_bits` makes: write ",
+        ..
+    }
+}
+
+fn bits_number_hint(t: checked::Type) String {
+    let verb: String
+    if t.is_float() {
+        verb = "takes"
+    } else {
+        verb = "reads"
+    }
+    return "pass the number whose bits it ${verb}, as in ${engine_bits_example(t)}"
+}
+
+fn bits_edit(
+    node: ast::Expr,
+    t: checked::Type,
+    got: checked::Type,
+    given: String,
+    actual: String,
+) ?EngineEdit {
+    let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+    if t.is_int() && got.is_int() {
+        let text: String
+        let lead: String
+        if t == got {
+            text = given.clone()
+            lead = "it is already ${diag::an(ty)}, with its bits: write "
+        } else if t.holds_all(got) {
+            text = "${ty}(${given})"
+            lead = "${diag::an(actual)} always fits in ${diag::an(ty)}: write "
+        } else {
+            text = "${ty}.wrap(${given})"
+            if t.bits() < got.bits() {
+                lead = "between integer types, `T.wrap(x)` keeps the low bits: write "
+            } else {
+                lead = "between integer types, `T.wrap(x)` keeps the bits: write "
+            }
+        }
+        var edit: EngineEdit = EngineEdit{ start: node.start, end: node.end, text: own text, .. }
+        edit.lead = own lead
+        return edit
+    }
+    if got.is_float() {
+        let bits: ?checked::Type = got.bits_pair()
+        if bits == null {
+            panic("a float has an integer of the same width")
+        }
+        let pair: String = checked::BUILTIN_NAMES[usize(bits.word())]
+        let read = "${actual}.to_bits(${given})"
+        var edit: EngineEdit = EngineEdit{ start: node.start, end: node.end, text: own read, .. }
+        if t.is_float() {
+            edit.lead = "for the bits of `${given}`, write "
+            if t != got {
+                edit.note = ", or `${ty}(${given})` for its value as ${diag::an(ty)}"
+            }
+        } else if t.is_signed() && t.bits() == bits.bits() {
+            edit.text = "${ty}.wrap(${edit.text})"
+            edit.lead = "the bits of ${diag::an(actual)} are ${diag::an(pair)}; as ${diag::an(ty)}, write "
+        } else {
+            edit.lead = "the bits of ${diag::an(actual)} are ${diag::an(pair)}: write "
+        }
+        return edit
+    }
+    if !got.is_int() {
+        return null
+    }
+    let unsigned: ?checked::Type
+    match got.bits() {
+        64 => unsigned = checked::TYPE_U64
+        32 => unsigned = checked::TYPE_U32
+        _ => unsigned = t.bits_pair()
+    }
+    if unsigned == null {
+        panic("expected the unsigned type of the target float")
+    }
+    let float: ?checked::Type = unsigned.bits_pair()
+    if float == null {
+        panic("expected the float of the same width")
+    }
+    let u: String = checked::BUILTIN_NAMES[usize(unsigned.word())]
+    let f: String = checked::BUILTIN_NAMES[usize(float.word())]
+    let inner: String
+    if got == unsigned {
+        inner = given.clone()
+    } else if unsigned.holds_all(got) {
+        inner = "${u}(${given})"
+    } else {
+        inner = "${u}.wrap(${given})"
+    }
+    var edit: EngineEdit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: "${f}.from_bits(${inner})",
+        ..
+    }
+    if float != t {
+        edit.lead = "${diag::an(actual)} holds the bits of ${diag::an(f)}: write "
+    } else if got == unsigned {
+        edit.lead = "${diag::an(ty)} is made of ${diag::an(actual)}'s bits on its type: write "
+    } else {
+        edit.lead = "make it ${diag::an(u)} first, keeping its bits: write "
+    }
+    return edit
+}
+
+// zig: operators.zig:converts
+pub fn (_: mut Engine)->engine_converts(from: checked::Type, to: checked::Type) bool!BodyError {
+    return (to.is_number() && from.is_number()) || (from == checked::BOOL && to.is_int())
+}
+
+// zig: operators.zig:converted
+pub fn (c: mut Engine)->engine_converted(to: checked::Type, x: ast::ExprRef) String!BodyError {
+    let kind: ast::ExprKind = c.file.arena.expr(x).kind
+    match kind {
+        ast::ExprKind.Bool => {
+            if kind.value {
+                return "1"
+            }
+            return "0"
+        }
+        _ => {}
+    }
+    let name: String = try c->engine_tn(to)
+    let text: String = try c->engine_text(x)
+    return "${name}(${text})"
+}
+
+// zig: operators.zig:convertVerb
+pub fn (c: Engine).engine_convert_verb(x: ast::ExprRef, object: String) String {
+    match c.file.arena.expr(x).kind {
+        ast::ExprKind.Bool => return "write the number"
+        _ => return "convert ${object}"
+    }
+}
+
+// zig: operators.zig:folded
+pub fn (c: Engine).engine_folded(e: ast::ExprRef, r: Range, over: mut ?Over) ?Exact!BodyError {
+    if host::stack_low() {
+        let reply: ReadAnswer = c.read_fresh(ReadTurn.Folded{ e: e, r: r, over: over })
+        if reply.failure != null {
+            return reply.failure
+        }
+        over.* = reply.over
+        return reply.exact
+    }
+    return try c.engine_folded_inner(e, r, mut over)
+}
+
+fn (c: Engine).engine_folded_inner(e: ast::ExprRef, r: Range, over: mut ?Over) ?Exact!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Int => {
+            let v = Exact.literal(k.magnitude, k.negative)
+            if r.holds(v) {
+                return v
+            }
+            return null
+        }
+        ast::ExprKind.Paren => return try c.engine_folded(k.value, r, mut over)
+        ast::ExprKind.Unary => {
+            match k.op {
+                ast::UnaryOp.Neg, ast::UnaryOp.BitNot => {}
+                _ => return null
+            }
+            let x: ?Exact = try c.engine_folded(k.operand, r, mut over)
+            if x == null {
+                return null
+            }
+            if k.op == ast::UnaryOp.BitNot {
+                return r.wrapped(-x - Exact.of_u64(1))
+            }
+            return checked_step(mut over, e, -x, r)
+        }
+        ast::ExprKind.Binary => {
+            let x: ?Exact = try c.engine_folded(k.lhs, r, mut over)
+            if x == null {
+                return null
+            }
+            let y: ?Exact = try c.engine_folded(k.rhs, r, mut over)
+            if y == null {
+                return null
+            }
+            return literal_binary(mut over, e, k.op, x, y, r)
+        }
+        _ => return null
+    }
+}
+
+// zig: operators.zig:integerFits
+pub fn (c: Engine).engine_integer_fits(e: ast::ExprRef, t: checked::Type) bool!BodyError {
+    var over: ?Over = null
+    return (try c.engine_folded(e, Range.of(t), mut over)) != null
+}
+
+// zig: operators.zig:literalsHold
+pub fn (c: Engine).engine_literals_hold(e: ast::ExprRef, t: checked::Type) bool!BodyError {
+    if host::stack_low() {
+        let reply: ReadAnswer = c.read_fresh(ReadTurn.LiteralsHold{ e: e, t: t })
+        if reply.failure != null {
+            return reply.failure
+        }
+        return reply.yes
+    }
+    return try c.engine_literals_hold_inner(e, t)
+}
+
+fn (c: Engine).engine_literals_hold_inner(e: ast::ExprRef, t: checked::Type) bool!BodyError {
+    let arena: ast::Arena = c.file.arena
+    let k: ast::ExprKind = arena.expr(e).kind
+    let items: ast::Run<ast::ExprRef>
+    match k {
+        ast::ExprKind.Int => return try c.engine_integer_fits(e, t)
+        ast::ExprKind.Paren => return try c.engine_literals_hold(k.value, t)
+        ast::ExprKind.Unary, ast::ExprKind.Binary => {
+            match k {
+                ast::ExprKind.Unary => {
+                    if !(try c.engine_literals_hold(k.operand, t)) {
+                        return false
+                    }
+                }
+                ast::ExprKind.Binary => {
+                    if (
+                        !(try c.engine_literals_hold(k.lhs, t))
+                        || !(try c.engine_literals_hold(k.rhs, t))
+                    ) {
+                        return false
+                    }
+                }
+                _ => {}
+            }
+            var over: ?Over = null
+            try c.engine_folded(e, Range.of(t), mut over)
+            return over == null
+        }
+        ast::ExprKind.ArrayLit => items = k.items
+        ast::ExprKind.Call => items = k.args
+        ast::ExprKind.MethodCall => items = k.args
+        ast::ExprKind.PathCall => items = k.args
+        _ => return true
+    }
+    for item in arena.operands.get(items) {
+        if !(try c.engine_literals_hold(item, t)) {
+            return false
+        }
+    }
+    return true
+}
+
+const CAST_RANGE_MESSAGE: String = "the conversion can fail for values outside the target type's range"
+
+fn cast_range_fix(target: checked::Type, from: checked::Type, ty: String, x: String) ?String {
+    let wraps: bool = target.is_int() && from.is_int() && !target.holds_all(from)
+    let may_fail: bool = (
+        wraps
+        || (target.is_int() && from.is_float())
+        || (target == checked::TYPE_F32 && from == checked::TYPE_F64)
+    )
+    if !may_fail {
+        return null
+    }
+    let range = "`${ty}.checked(${x})` to get `null` if the value does not fit, or `${ty}(${x})` to convert and panic if it does not fit"
+    if wraps {
+        return "write `${ty}.wrap(${x})` to keep the low bits, ${range}"
+    }
+    return "write ${range}"
+}
+
+fn recursive_format_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    row: TypeRow,
+    ty: String,
+    receiver: String,
+    out: String,
+    interp: bool,
+    text: String,
+    name: String,
+) {
+    let variants: ?List<Variant> = row.variants
+    let fix: String
+    if variants != null && variants.len() > 0 {
+        fix = "write what each variant is: a `match` on `${receiver}` whose arms write text, as `${out}->append(\"${variants[0].name.text}\")`"
+    } else if row.fields.len() == 0 || variants != null {
+        fix = "write its name, `${out}->append(\"${ty}{}\")`, and name the parameter `${receiver}` `_`, which it then doesn't read"
+    } else {
+        let field: String = row.fields[0].name
+        if interp {
+            fix = "write its fields, as in `\${${receiver}.${field}}`"
+        } else if row.fields[0].type == checked::STRING {
+            fix = "write its fields, as in `${out}->append(${receiver}.${field})`"
+        } else {
+            fix = "write its fields, as in `${receiver}.${field}.format(mut ${out})`"
+        }
+    }
+    let what: String
+    if interp {
+        what = "`\${…}`"
+    } else {
+        what = "`.format`"
+    }
+    let message = "${what} on ${text}, a parameter of `${name}`, calls `${name}` itself, so it would recurse until the stack overflows"
+    reports->add(src, at, "recursive-format", own message, own fix)
+}
+
+fn (amount: EngineShiftAmountKey).can_widen(literal: bool, width: u64) bool {
+    if literal {
+        return amount.magnitude < 64
+    }
+    return amount.magnitude <= 64 - width
+}
+
+fn (amount: EngineShiftAmountKey).report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    op_start: u32,
+    op: ast::BinOp,
+    suffix: String,
+    literal: bool,
+    name: String,
+    width: u64,
+    signed: bool,
+    x: String,
+    rhs: ast::Expr,
+) {
+    let symbol: String
+    if !literal && suffix != "" {
+        symbol = "${op.symbol()}="
+    } else {
+        symbol = op.symbol()
+    }
+    if amount.negative {
+        let other: String
+        if op == ast::BinOp.Shl {
+            other = ">>"
+        } else {
+            other = "<<"
+        }
+        let right: String = src.text[usize(rhs.start)..<usize(rhs.end)]
+        let by: String
+        if literal {
+            by = "`${right}`"
+        } else {
+            by = "`${right}`, which is -${amount.magnitude}"
+        }
+        let fix: String
+        if literal || amount.magnitude < width {
+            fix = "shift the other way, as in `${x} ${other}${suffix} ${amount.magnitude}`"
+        } else {
+            fix = "use an amount from 0 to ${width - 1}"
+        }
+        reports->add(
+            src,
+            rhs.start,
+            "shift-amount",
+            "`${symbol}` shifts by ${by}, and an amount can't be negative",
+            own fix,
+        )
+        return
+    }
+    let fix: String
+    if op == ast::BinOp.Shl && amount.can_widen(literal, width) {
+        let first: String
+        if literal {
+            first = "${diag::an(name)} shifts by 0 to ${width - 1}; to keep the bits shifted out, shift a wider copy"
+        } else {
+            first = "use an amount from 0 to ${width - 1}, or shift a wider copy to keep the shifted bits"
+        }
+        let wider: String
+        if signed {
+            wider = "i64"
+        } else {
+            wider = "u64"
+        }
+        fix = "${first}, as in `let wide = ${wider}(${x}) << ${amount.magnitude}`"
+    } else if literal {
+        fix = "${diag::an(name)} shifts by 0 to ${width - 1}: shift by less"
+    } else {
+        fix = "use an amount from 0 to ${width - 1}"
+    }
+    let message = "`${symbol}` shifts ${diag::an(name)} by ${amount.magnitude}, its width or more, which fails a check every time"
+    reports->add(src, op_start, "shift-amount", own message, own fix)
+}
+
+fn report_zero_divisor(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    r: ast::ExprRef,
+    symbol: String,
+) {
+    let what: String
+    if op == ast::BinOp.Div {
+        what = "divides"
+    } else {
+        what = "takes the remainder"
+    }
+    let at: u32 = a.expr(r).start
+    let message = "`${source_of(src, a, r)}` is zero, so `${symbol}` always ${what} by zero"
+    reports->add(src, at, "constant-range", own message, "use a nonzero divisor")
+}
+
+// zig: operators.zig:spanOf
+pub fn (c: mut Engine)->engine_span_of(
+    nanos: checked::ExprId,
+    loc: checked::Loc,
+) checked::ExprId!BodyError {
+    let fields: checked::ExprRun = c.out->add_items([nanos])
+    let t: checked::Type = try c->engine_span_type()
+    return c->engine_new(
+        t,
+        checked::ExprKind.StructLit{ fields: fields, loc: loc, view: false, borrowed: false },
+    )
+}
+
+// zig: operators.zig:spanType
+pub fn (c: mut Engine)->engine_span_type() checked::Type!BodyError {
+    let row: ?u32 = try c->engine_std_type("std::Duration")
+    if row == null {
+        panic("missing std::Duration")
+    }
+    return checked::Type.of_named(row)
+}
+
+fn scale_order(scaled: String) String {
+    return "use `scaled`, as in `${scaled}`; bind the factor first if it must be evaluated before the span"
+}
+
+fn scale_message(symbol: String) String {
+    return "`${symbol}` multiplies a span by an `i64`, not a float"
+}
+
+fn scaled_duration(receiver: String, num: String, ty: checked::Type) String {
+    if ty == checked::TYPE_F64 {
+        return "${receiver}.scaled(${num})"
+    }
+    return "${receiver}.scaled(f64(${num}))"
+}
+
+// ShiftAmount
+struct EngineShiftAmountKey {
+    magnitude: u64,
+    negative: bool,
+}
+
+fn byte_order_op(name: String) ?EngineOpKey {
+    for op in [
+        EngineOpKey.FromLittleEndian,
+        EngineOpKey.ToLittleEndian,
+        EngineOpKey.FromBigEndian,
+        EngineOpKey.ToBigEndian,
+    ] {
+        if name == op.tag_name() {
+            return op
+        }
+    }
+    return null
+}
+
+fn (op: EngineOpKey).engine_op_from() bool {
+    match op {
+        EngineOpKey.FromLittleEndian, EngineOpKey.FromBigEndian => return true
+        EngineOpKey.ToLittleEndian, EngineOpKey.ToBigEndian => return false
+    }
+}
+
+fn engine_byte_order_word(t: checked::Type) ?checked::Type {
+    if t == checked::TYPE_U16 || t == checked::TYPE_I16 {
+        return checked::TYPE_U16
+    }
+    if t == checked::TYPE_U32 || t == checked::TYPE_I32 || t == checked::TYPE_F32 {
+        return checked::TYPE_U32
+    }
+    if t == checked::TYPE_U64 || t == checked::TYPE_I64 || t == checked::TYPE_F64 {
+        return checked::TYPE_U64
+    }
+    return null
+}
+
+fn engine_ways(t: checked::Type) String {
+    if engine_byte_order_word(t) == null {
+        return ""
+    }
+    let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+    return "; byte order is `${ty}.from_little_endian(b)`, `${ty}.to_little_endian(n)`, `${ty}.from_big_endian(b)` or `${ty}.to_big_endian(n)`"
+}
+
+fn compound_extension(bytes: String) bool {
+    let name: String
+    if bytes.len() > 0 && bytes[0] == '.' {
+        name = bytes[1..]
+    } else {
+        name = bytes
+    }
+    return name.len() > 2 && name[1..<(name.len() - 1)].contains(".")
+}
+
+fn dotted_literal(bytes: String) bool {
+    return bytes.len() >= 2 && (bytes[0] == '.' || compound_extension(bytes))
+}
+
+fn dotted_message(text: String, op: ast::BinOp, compound: bool) String {
+    let holds: String
+    if op == ast::BinOp.Ne {
+        holds = "always holds"
+    } else {
+        holds = "never holds"
+    }
+    if compound {
+        return "`${text}` ${holds}: `path::extension` gives what follows the last dot, as `gz` of `a.tar.gz`; how a path ends is `ends_with`"
+    }
+    return "`${text}` ${holds}: `path::extension` gives the extension without its dot, as `md` of `notes.md`"
+}
+
+fn dotted_edit(
+    comparison: ast::Expr,
+    literal: ast::Expr,
+    written: String,
+    op: ast::BinOp,
+    receiver: ?String,
+    dotted: bool,
+) EngineEdit {
+    if receiver == null {
+        return EngineEdit.of(literal, "\"${written[2..]}")
+    }
+    let suffix: String
+    if dotted {
+        suffix = written
+    } else {
+        suffix = "\".${written[1..]}"
+    }
+    let neg: String
+    if op == ast::BinOp.Ne {
+        neg = "!"
+    } else {
+        neg = ""
+    }
+    return EngineEdit.of(comparison, "${neg}${receiver}.ends_with(${suffix})")
+}
+
+struct TagAdvice {
+    message: String,
+    text: String,
+    note: String = "",
+}
+
+fn tag_advice(
+    expr: String,
+    op: ast::BinOp,
+    key: String,
+    alg: String,
+    msg: String,
+    other: String,
+    encoded: bool,
+) TagAdvice {
+    let why = "`${op.symbol()}` stops at the first byte that differs, which tells whoever times it how many were right: a tag received is checked by its key, in a time that depends on its length alone"
+    if encoded {
+        return TagAdvice{
+            message: "`${expr}` compares an HMAC tag's encoding: ${why}",
+            text: "decode the tag received to its bytes, `tag`, then check it with `try ${key}.verify_hmac(${alg}, ${msg}, tag)`, a `crypto::CryptoError.BadTag` where it isn't the message's",
+            ..
+        }
+    }
+    return TagAdvice{
+        message: "`${expr}` compares an HMAC tag: ${why}",
+        text: "${key}.verify_hmac(${alg}, ${msg}, ${other}).error ${op.symbol()} null",
+        note: "; or `try ${key}.verify_hmac(${alg}, ${msg}, ${other})` on its own line, where the function may give a `crypto::CryptoError`",
+    }
+}

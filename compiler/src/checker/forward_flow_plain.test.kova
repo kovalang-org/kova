@@ -1,0 +1,292 @@
+import std
+import std::testing
+import kova_selfhost::checked
+
+// Each refused body stands beside the nearest one that is right.
+test "a change of what a loop or a call still reads gets the plain report" (io: std::Io) {
+    let codes: [_]String = [
+        "loop-change",
+        "",
+        "loop-change",
+        "",
+        "loop-change",
+        "",
+        "same-value",
+        "",
+        "same-value",
+        "",
+        "same-value",
+        "",
+    ]
+    for i, text in [
+        // The view lies in the array, and in nothing beside it.
+        "let v: []usize = a\nfor x in v {\na[x] = 1\n}\nreturn true",
+        "let v: []usize = a\nfor x in v {\np.n = x\n}\nreturn true",
+        "for x in [p.title, \"\${grow(mut p)}\"] {\nreturn x == \"a\"\n}\nreturn true",
+        "for x in [q.title, \"\${grow(mut p)}\"] {\nreturn x == \"a\"\n}\nreturn true",
+        "let v: []usize = a\nfor x in v {\nlet n = grow(mut p) + pick(mut a)\nreturn n == x\n}\nreturn true",
+        "let v: []usize = a\nfor x in v {\nlet n = grow(mut p) + x\nreturn n == x\n}\nreturn true",
+        "return many([p.title, \"\${grow(mut p)}\"])",
+        "return many([q.title, \"\${grow(mut p)}\"])",
+        // What the call reads after a change in a later argument.
+        "return run(fn() usize { return p.n }, grow(mut p))",
+        "return run(fn() usize { return q.n }, grow(mut p))",
+        "return late(mut p, fn() usize { return p.n })",
+        "return late(mut p, fn() usize { return q.n })",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        let origin = SourceRef.Std{ index: 0 }
+        let item: checked::Type = c.input.types->append(
+            TypeRow{ name: "T", src: origin, param: true, open: true, .. },
+        )
+        let items: checked::Type = c.input.types->pointer(item)
+        let decl: u32 = c.input.types.len()
+        c.input.types->append(
+            TypeRow{
+                name: SLICE_DECL,
+                src: origin,
+                fields: List<Field>.from([
+                    Field{ name: "items", start: 0, type: items, .. },
+                    Field{ name: "count", start: 0, type: checked::USIZE, .. },
+                ]),
+                generic: decl,
+                args: List<checked::Type>.from([item]),
+                open: true,
+                ..
+            },
+        )
+        try c.input.type_names->claim(null, SLICE_DECL, decl)
+        c.input.types.ready = true
+        var row = TypeRow{ name: "Page", src: SourceRef.File{ index: 0 }, .. }
+        for k, name in ["title", "n"] {
+            let t: checked::Type = [checked::STRING, checked::USIZE][k]
+            row.fields->push(Field{ name: name.clone(), start: 0, type: t, public: true, .. })
+        }
+        let page: checked::Type = c.input.types->append(own row)
+        let array: checked::Type = c.input.types->array(4, checked::USIZE)
+        let texts: checked::Type = c.input.types->slice(checked::STRING)
+        let reader: checked::Type = c.input.types->function(
+            FuncShape{ modes: List<ParamMode>.new(), ret: true },
+            [checked::USIZE],
+        )
+        for t in [page, page, array] {
+            c.input.params->push(t)
+        }
+        c.input.result = checked::BOOL
+        for j, name in ["grow", "pick", "many", "run", "late"] {
+            var f: Callee = call_reader([page, array, texts, reader, page][j])
+            f.slot = u32(j + 1)
+            f.types.params[0].writable = j == 0 || j == 1 || j == 4
+            if j == 3 {
+                f.types.params->push(call_param(checked::USIZE, false))
+            }
+            if j == 4 {
+                f.types.params->push(call_param(reader, false))
+            }
+            f.types.ret = (
+                [checked::USIZE, checked::USIZE, checked::BOOL, checked::BOOL, checked::BOOL][j]
+            )
+            c.input.callees->put(name.clone(), own f)
+        }
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(
+            mut c,
+            "fn f(p: mut Page, q: Page, a: mut [4]usize) bool {\n${text}\n}",
+            io,
+        )
+        var first: String = ""
+        for d in s.reports.items {
+            if !d.warning {
+                first = d.name.clone()
+                break
+            }
+        }
+        if first != codes[i] || (s.accepted != null) != (codes[i] == "") {
+            panic("row ${i}: `${first}`, stop ${s.reason}")
+        }
+    }
+}
+
+test "a place given through a writable let can be read by its own name, not lent or replaced" (
+    io: std::Io,
+) {
+    let codes: [_]String = ["", "same-value", "borrowed", "same-value", "", "same-value"]
+    for i, text in [
+        // The read ends the name, and the call still has the place.
+        "let t: mut Page = mut p\nreturn join(mut t.title, size(p), \"a\")",
+        "let t: mut Page = mut p\nreturn join(mut t.title, size(p), p.title)",
+        "let t: mut Page = mut p\nlet d: bool = join(mut t.title, size(p), \"a\")\nt.n = 1\nreturn d",
+        "let t: mut Page = mut x[0]\nreturn join(mut t.title, size(x[0]) + wipe(mut x), \"a\")",
+        "let t: mut Page = mut x[0]\nreturn join(mut t.title, size(x[0]) + size(q), \"a\")",
+        "let t: mut Page = mut x[0]\nreturn join(mut t.title, size(x[0]), x[0].title)",
+    ] {
+        var c: Engine = trial_engine()
+        c.input.types.std_origin = SourceRef.Std{ index: 0 }
+        c.input.types.ready = true
+        var row = TypeRow{ name: "Page", src: SourceRef.File{ index: 0 }, .. }
+        for k, name in ["title", "n"] {
+            let t: checked::Type = [checked::STRING, checked::USIZE][k]
+            row.fields->push(Field{ name: name.clone(), start: 0, type: t, public: true, .. })
+        }
+        let id: u32 = c.input.types.len()
+        let page: checked::Type = c.input.types->append(own row)
+        try c.input.type_names->claim(null, "Page", id)
+        let pages: checked::Type = c.input.types->array(2, page)
+        for t in [page, page, pages] {
+            c.input.params->push(t)
+        }
+        c.input.result = checked::BOOL
+        for j, name in ["size", "wipe", "join"] {
+            var f: Callee = call_reader([page, pages, checked::STRING][j])
+            f.slot = u32(j + 1)
+            f.types.params[0].writable = j != 0
+            f.types.ret = checked::USIZE
+            if j == 2 {
+                f.types.params->push(call_param(checked::USIZE, false))
+                f.types.params->push(call_param(checked::STRING, false))
+                f.types.ret = checked::BOOL
+            }
+            c.input.callees->put(name.clone(), own f)
+        }
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(
+            mut c,
+            "fn f(p: mut Page, q: Page, x: mut [2]Page) bool {\n${text}\n}",
+            io,
+        )
+        var first: String = ""
+        for d in s.reports.items {
+            if !d.warning {
+                first = d.name.clone()
+                break
+            }
+        }
+        if first != codes[i] || (s.accepted != null) != (codes[i] == "") {
+            panic("row ${i}: `${first}`, stop ${s.reason}")
+        }
+    }
+}
+
+test "an index of the place a task's result goes to is worked out while the other tasks run" (
+    io: std::Io,
+) {
+    let rows: [_][2]String = [
+        ["xs[next(n)] = spawn next(n)", ""],
+        ["xs[next(n)] += spawn next(n)\nxs[next(n + 1)] += spawn next(n)", ""],
+        // It can't read the list then, as nothing else in the block can.
+        ["xs[xs[1]] = spawn next(n)", ""],
+        ["xs[0] = spawn next(n)\nxs[xs[1]] = spawn next(n)", "borrowed-by-task"],
+        ["xs[bump(mut sum)] = spawn next(n)", ""],
+        ["xs[bump(mut xs[1])] = spawn next(n)", ""],
+        // It may not write there then, nor meet what a task has.
+        ["xs[0] = spawn next(n)\nxs[bump(mut xs[1])] = spawn next(n)", "borrowed-by-task"],
+        ["sum += spawn next(n)\nxs[sum] = spawn next(n)", "borrowed-by-task"],
+        ["sum += spawn next(n)\nxs[bump(mut sum)] = spawn next(n)", "borrowed-by-task"],
+        ["for _ in 0..<2 {\nxs[next(n)] = spawn next(n)\n}", "spawn-place"],
+        ["for i in 0..<2 {\nxs[i] = spawn next(n)\n}", ""],
+    ]
+    for row in rows {
+        var c: Engine = trial_engine()
+        try c->task_types()
+        var bump: Callee = call_reader(checked::USIZE)
+        bump.types.ret = checked::USIZE
+        bump.types.params[0].writable = true
+        bump.slot = 2
+        c.input.callees->put("bump", own bump)
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(
+            mut c,
+            "fn f(n: usize, cpu: std::Cpu) usize {\nvar sum: usize = 1\nsum += 1\nvar xs: [3]usize = [1, 2, 3]\ntaskgroup (cpu) {\n${row[0]}\n}\nreturn sum + xs[0]\n}",
+            io,
+        )
+        let code: String
+        if s.reports.items.len() != 0 {
+            code = s.reports.items[0].name.clone()
+        } else if s.accepted == null {
+            code = "stop ${s.reason}"
+        } else {
+            code = ""
+        }
+        if code != row[1] {
+            panic("`${code}`, not `${row[1]}`: ${row[0]}")
+        }
+    }
+}
+
+// The parameters `n: usize, cpu: std::Cpu`, and `next`, which takes and gives one.
+fn (c: mut Engine)->task_types() !RowError {
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    c.input.types.ready = true
+    c.input.params->push(checked::USIZE)
+    for name in ["std::Capability", "std::Cpu"] {
+        let id: u32 = c.input.types.len()
+        let t: checked::Type = c.input.types->append(
+            TypeRow{ name: name.clone(), src: SourceRef.Std{ index: 0 }, .. },
+        )
+        try c.input.type_names->claim(null, name, id)
+        if name == "std::Cpu" {
+            c.input.params->push(t)
+        }
+    }
+    c.input.result = checked::USIZE
+    var next: Callee = call_reader(checked::USIZE)
+    next.types.ret = checked::USIZE
+    c.input.callees->put("next", own next)
+}
+
+test "what a `spawn` gives its task may read the place of its result only where no loop of the block comes back, and code after a loop may use it if no pass goes on" (
+    io: std::Io,
+) {
+    // Whether the body is accepted.
+    let right: [_]bool = [
+        true,
+        false,
+        false,
+        true,
+        true,
+        true,
+        false,
+        true,
+        true,
+        false,
+        false,
+        true,
+        false,
+    ]
+    for i, text in [
+        "taskgroup (cpu) {\nsum += spawn next(sum + 0)\n}",
+        "taskgroup (cpu) {\nfor _ in 0..<2 {\nsum += spawn next(sum + 0)\n}\n}",
+        "taskgroup (cpu) {\nfor _ in 0..<2 {\nsum += spawn next(sum)\n}\n}",
+        "for _ in 0..<2 {\ntaskgroup (cpu) {\nsum += spawn next(sum + 0)\n}\n}",
+        "taskgroup (cpu) {\nfor _ in 0..<2 {\nsum += spawn next(n + 0)\n}\n}",
+        "taskgroup (cpu) {\nfor _ in 0..<2 {\ntaskgroup (cpu) {\nsum += spawn next(sum + 0)\n}\n}\n}",
+        "for _ in 0..<2 {\ntaskgroup (cpu) {\nfor _ in 0..<2 {\nsum += spawn next(sum + 0)\n}\n}\n}",
+        // After a loop whose every pass leaves the function, no task runs.
+        "taskgroup (cpu) {\nfor _ in 0..<2 {\nsum += spawn next(n)\npanic(\"x\")\n}\nsum += 1\n}",
+        "taskgroup (cpu) {\nfor _ in 0..<2 {\nsum += spawn next(n)\nif n > 1 {\npanic(\"x\")\n} else {\npanic(\"y\")\n}\n}\nsum += 1\n}",
+        "taskgroup (cpu) {\nfor _ in 0..<2 {\nsum += spawn next(n)\nif n > 1 {\npanic(\"x\")\n}\n}\nsum += 1\n}",
+        "taskgroup (cpu) {\nfor _ in 0..<2 {\nsum += spawn next(n)\nif n > 1 {\nbreak\n}\npanic(\"x\")\n}\nsum += 1\n}",
+        "taskgroup (cpu) {\nfor _ in 0..<2 {\nif n > 1 {\nsum += spawn next(n)\npanic(\"x\")\n}\n}\nsum += 1\n}",
+        "taskgroup (cpu) {\nsum += spawn next(n)\nfor _ in 0..<2 {\npanic(\"x\")\n}\nsum += 1\n}",
+    ] {
+        var c: Engine = trial_engine()
+        try c->task_types()
+        c->call_table()
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        try s->finish_body(
+            mut c,
+            "fn f(n: usize, cpu: std::Cpu) usize {\nvar sum: usize = 1\n${text}\nreturn sum\n}",
+            io,
+        )
+        if (s.accepted != null) != right[i] {
+            panic("row ${i}: stop ${s.reason}")
+        }
+        if i == 2 {
+            testing::expect(s.reports.items[0].name == "spawn-place")
+        }
+    }
+}

@@ -1,0 +1,211 @@
+import std
+import std::testing
+
+// What a task is given may lie beside the place its result goes to: the result
+// is written once the tasks have ended.
+struct Page {
+    title: ?String,
+    text: String,
+    count: usize,
+}
+
+enum Fail implements std::Error {
+    Bad,
+}
+
+fn page(count: usize) Page {
+    return Page{
+        title: "a title long enough that it lives on the heap",
+        text: "a text long enough that it lives on the heap",
+        count: count,
+    }
+}
+
+fn numbered(n: usize) String {
+    return "a number long enough that it lives on the heap, ${n}"
+}
+
+fn joined(x: String, n: usize) String {
+    return "${x} ${n}"
+}
+
+fn checked(n: usize) String!Fail {
+    if n == 0 {
+        return Fail.Bad
+    }
+    return numbered(n)
+}
+
+fn length(x: ?String) usize {
+    if x == null {
+        return 0
+    }
+    return x.len()
+}
+
+iterator lines(n: usize) String {
+    for i in 0..<n {
+        yield numbered(i)
+    }
+}
+
+fn beside(pages: mut List<Page>, cpu: std::Cpu) !Fail {
+    taskgroup (cpu) {
+        pages[0].text = try spawn checked(pages[1].count)
+    }
+}
+
+test "another field of an item" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var pages: List<Page> = List<Page>.from([page(1), page(2)])
+    try beside(mut pages, cpu)
+    testing::expect(pages[0].text == numbered(2))
+}
+
+test "a slice of the same text" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var p: Page = page(1)
+    let n: usize = p.text.len()
+    taskgroup (cpu) {
+        p.text = spawn joined(p.text[1..], p.count)
+    }
+    testing::expect(p.text.len() == n + 1)
+}
+
+test "an optional that a test proved present" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var n: usize = 0
+    var p: Page = page(1)
+    if p.title != null {
+        taskgroup (cpu) {
+            n += spawn length(p.title)
+            n += spawn length(p.title)
+        }
+    }
+    p.title = null
+    testing::expect(n == 90)
+}
+
+test "a group in a loop over an iterator" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var p: Page = page(1)
+    var pages: List<Page> = List<Page>.from([page(1), page(2)])
+    var last: String = ""
+    for i, line in lines(3) {
+        taskgroup (cpu) {
+            p.text = spawn numbered(line.len())
+            pages[i % 2].text = spawn numbered(i)
+            last = spawn numbered(p.count + i)
+        }
+    }
+    testing::expect(p.text == numbered(numbered(0).len()))
+    testing::expect(pages[0].text == numbered(2) && pages[1].text == numbered(1))
+    testing::expect(last == numbered(3))
+}
+
+struct Shelf {
+    pages: List<Page>,
+    counts: List<usize>,
+}
+
+test "an item of a list that is a field" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    let pages: List<Page> = List<Page>.from([page(1), page(2)])
+    var shelf: Shelf = Shelf{ pages: own pages, counts: List<usize>.from([0, 0, 7]) }
+    let at: usize = 1
+    taskgroup (cpu) {
+        shelf.counts[0] = spawn length("four")
+        shelf.counts[at] = spawn length("a title")
+        shelf.counts[at + 1] += spawn length("three")
+        shelf.pages[at].text = spawn numbered(shelf.pages[0].count)
+        shelf.pages[0].count = spawn length(null)
+    }
+    testing::expect(shelf.counts[0] == 4 && shelf.counts[1] == 7 && shelf.counts[2] == 12)
+    testing::expect(shelf.pages[1].text == numbered(1) && shelf.pages[0].count == 0)
+}
+
+fn (s: mut Shelf)->next() usize {
+    s.counts[0] += 1
+    return s.counts[0] - 1
+}
+
+fn next(n: mut usize) usize {
+    n.* += 1
+    return n - 1
+}
+
+fn sized(n: usize) usize!Fail {
+    if n > 99 {
+        return Fail.Bad
+    }
+    return n
+}
+
+fn pages_before(shelves: []Shelf, at: usize) usize {
+    var n: usize = 0
+    for shelf in shelves[0..<at] {
+        n += shelf.pages.len()
+    }
+    return n
+}
+
+fn filled(shelves: mut List<Shelf>, cpu: std::Cpu) !Fail {
+    var n: usize = 0
+    taskgroup (cpu) {
+        shelves[next(mut n)].counts[try sized(n + 1)] = spawn length("four")
+        shelves[next(mut n)].pages[try sized(0)].text = try spawn checked(3)
+        shelves[try sized(0)].pages->push(spawn page(8))
+        for i in 0..<2 {
+            shelves[i].counts[try sized(2 - i)] += spawn length("three")
+        }
+    }
+    taskgroup (cpu) {
+        shelves[shelves.len() - 1].pages[pages_before(shelves, 0)].count = spawn length("four")
+    }
+}
+
+test "an index that calls, fails, reads the list or changes something else" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var other: Shelf = Shelf{ pages: List<Page>.new(), counts: List<usize>.from([1]) }
+    var shelves: List<Shelf> = List<Shelf>.new()
+    for i in 0..<2 {
+        let pages: List<Page> = List<Page>.from([page(i)])
+        shelves->push(Shelf{ pages: own pages, counts: List<usize>.from([1, 1, 1]) })
+    }
+    try filled(mut shelves, cpu)
+    testing::expect(shelves[0].counts == [1, 1, 9] && shelves[1].counts == [1, 6, 1])
+    testing::expect(shelves[1].pages[0].text == numbered(3) && shelves[1].pages[0].count == 4)
+    testing::expect(shelves[0].pages[1].count == 8)
+    taskgroup (cpu) {
+        shelves[1].counts[other->next()] = spawn length("four")
+        shelves[1].counts[other->next()] = spawn length(null)
+    }
+    testing::expect(shelves[1].counts == [1, 4, 0] && other.counts[0] == 3)
+}
+
+fn marked(text: own String) String {
+    text->append("!")
+    return text
+}
+
+fn chosen(n: usize, pick: fn(usize) usize) usize {
+    return pick(n)
+}
+
+fn rename(pages: mut List<Page>, at: usize, cpu: std::Cpu) !Fail {
+    taskgroup (cpu) {
+        pages[try sized(at)].text = spawn marked(numbered(at))
+        pages[chosen(at, fn(n: usize) usize {
+            return (n + 1) % 2
+        })].count = spawn length("four")
+    }
+}
+
+test "an index that may fail beside an argument that is given away" (io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    var pages: List<Page> = List<Page>.from([page(1), page(2)])
+    try rename(mut pages, 0, cpu)
+    let failed: !Fail = rename(mut pages, 100, cpu)
+    testing::expect(failed.error != null && pages[1].count == 4)
+    testing::expect(pages[0].text == marked(numbered(0)))
+}

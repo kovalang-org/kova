@@ -1,0 +1,211 @@
+//! Writes to a constant: assigned, borrowed with `mut`, or walked by a loop
+//! that changes its items. The constant alone proves the error.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct ConstantRoot {
+    // Null in another module.
+    name: ?String = null,
+    slot: u32,
+}
+
+// The constant that `e` names, or whose field or item it is.
+fn (s: Forward).constant_root(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+) ?ConstantRoot {
+    var root: ast::ExprRef = e.strip_parens(a)
+    for {
+        let k: ast::ExprKind = a.expr(root).kind
+        match k {
+            ast::ExprKind.Field => root = k.object.strip_parens(a)
+            ast::ExprKind.Index => root = k.object.strip_parens(a)
+            ast::ExprKind.Name => {
+                let name: String = src.spelling(k.text)
+                if s.slot(name) != 0 {
+                    return null
+                }
+                let slot: ?u32!RowError = b.consts.by_name.get(
+                    b.types.installed(),
+                    key_of(src.prefix(), name),
+                )
+                if slot.error != null || slot == null {
+                    return null
+                }
+                return ConstantRoot{ name: name.clone(), slot: slot }
+            }
+            ast::ExprKind.PathCall => {
+                if !k.value || k.type_args != null || s.slot(k.module.text(src)) != 0 {
+                    return null
+                }
+                let module: ?u32 = b.scope.engine_file_scope_lookup(b.modules, k.module.text(src))
+                if module == null {
+                    return null
+                }
+                let slot: ?u32!RowError = b.consts.by_name.in_module(
+                    b.types.installed(),
+                    b.modules,
+                    module,
+                    k.name.text(src),
+                )
+                if slot.error != null || slot == null || b.hides_constant(src, slot) {
+                    return null
+                }
+                return ConstantRoot{ slot: slot, .. }
+            }
+            _ => return null
+        }
+    }
+}
+
+// The statement has no other error: neither side is read.
+fn (s: mut Forward)->constant_write(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+) bool {
+    if s.child || src.in_std || s.reason != 0 || write.target.whole_write(a) != null {
+        return false
+    }
+    var target: ast::ExprRef = write.target.strip_parens(a)
+    let k: ast::ExprKind = a.expr(target).kind
+    match k {
+        ast::ExprKind.Slice => {
+            if write.op != null || k.colon != null {
+                return false
+            }
+            target = k.object.strip_parens(a)
+        }
+        _ => {}
+    }
+    let constant: ?ConstantRoot = s.constant_root(b, src, a, target)
+    if constant == null {
+        return false
+    }
+    let at: u32 = a.expr(target).start
+    if constant.name == null {
+        if target != write.target.strip_parens(a) {
+            return false
+        }
+        let symbol: String
+        if write.op != null {
+            symbol = "${write.op.symbol()}="
+        } else {
+            symbol = "="
+        }
+        s.reports->add(
+            src,
+            at,
+            "assign-target",
+            "only a variable, or a field or an item of one, can be on the left of `${symbol}`",
+            "assign to a `var` by its name, as in `total = 2`, or to a field or an item of one, as in `p.x = 2` or `xs[0] = 2`",
+        )
+        return true
+    }
+    let row: ConstantRow!BodyError = b.constant_at(constant.slot)
+    // A `var` outside a function is an error of its own.
+    if row.error != null || row.written_var {
+        return false
+    }
+    let name: String = constant.name
+    let ty: String
+    if row.type != checked::ERR {
+        let written: ?String = b.insertion_type(src, row.type, 0)
+        if written == null {
+            return false
+        }
+        ty = ": ${written}"
+    } else {
+        ty = ""
+    }
+    s.reports->add(
+        src,
+        at,
+        "constant-assign",
+        "`${name}` is a constant, and a constant never changes",
+        "to change a copy of it, declare a `var` that starts from it, as in `var n${ty} = ${name}`, and change that",
+    )
+    return true
+}
+
+// `for x in mut ROW`: a constant is no place the loop can change.
+fn (s: mut Forward)->constant_items(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    x: ast::Each,
+) bool {
+    if s.child || src.in_std || s.reason != 0 || x.mut_ == null || x.go_range != null {
+        return false
+    }
+    match a.expr(x.items.strip_parens(a)).kind {
+        ast::ExprKind.Name => {}
+        _ => return false
+    }
+    let constant: ?ConstantRoot = s.constant_root(b, src, a, x.items)
+    if constant == null {
+        return false
+    }
+    let row: ConstantRow!BodyError = b.constant_at(constant.slot)
+    if (
+        row.error != null
+        || (b.types.slice_item(row.type) == null && b.types.array_item(row.type) == null)
+    ) {
+        return false
+    }
+    let ty: ?String = b.insertion_type(src, row.type, 0)
+    let y: ?String = s.fresh_name(b, src, "y")
+    if ty == null || y == null {
+        return false
+    }
+    let text: String = source_of(src, a, x.items)
+    s.reports->add(
+        src,
+        a.expr(x.items).start,
+        "borrow-value",
+        "`mut` after a loop's `in` is followed by a place the function can change: a `var`, a `mut` parameter or a field of one; `${text}` is a value worked out here, so a change to it would be lost",
+        "hold it in a `var` first, as in `var ${y}: ${ty} = ${text}`, then write `for ${x.item.text(src)} in mut ${y} {`",
+    )
+    s->settled(b, src, a, x.items, 1301)
+    return true
+}
+
+// `NAMES->push(1)`: the call would change a copy of the constant.
+fn (s: mut Forward)->constant_receiver(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    receiver: checked::Type,
+) bool {
+    if s.child || src.in_std || s.reason != 0 || s.path != 0 {
+        return false
+    }
+    let call: ast::ExprKind = a.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            if s.constant_root(b, src, a, call.object) == null {
+                return false
+            }
+            let ty: ?String = b.insertion_type(src, receiver, 0)
+            let y: ?String = s.fresh_name(b, src, "y")
+            if ty == null || y == null {
+                return false
+            }
+            let x: String = source_of(src, a, call.object)
+            s.reports->add(
+                src,
+                a.expr(call.object).start,
+                "borrow-value",
+                "with `->`, the call borrows the value it is called on to change it, which must be a place the caller can name: a `var`, a `mut` parameter or a field of one; `${x}` is a value worked out here, so a change to it would be lost",
+                "hold it in a `var` first, as in `var ${y}: ${ty} = ${x}`, then write `${y}->${call.name.text(src)}(…)`",
+            )
+            return true
+        }
+        _ => return false
+    }
+}

@@ -1,0 +1,445 @@
+//! Only keep declarations that need advice. Scope exit order need not be
+//! declaration order, even within an initializer that opens another block.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct ForwardUnused {
+    index: u32,
+    decl: ast::Local,
+    read: bool,
+    bound: ?checked::ExprId,
+    writes: ?ForwardWrites = null,
+    held: ?checked::Type = null,
+}
+
+enum ForwardWarning {
+    Local {
+        value: ForwardUnused,
+    },
+    Pull {
+        first: u32,
+        pull: ForwardPull,
+    },
+    Header {
+        first: u32,
+        header: ast::ForHeader,
+        item: bool,
+        position: bool,
+        yielded: bool,
+        changed: bool,
+        run: bool,
+    },
+}
+
+fn (x: ForwardWarning).ordinal() u32 {
+    match x {
+        ForwardWarning.Local => return x.value.index
+        ForwardWarning.Header => return x.first
+        ForwardWarning.Pull => return x.first
+    }
+}
+
+fn (x: ForwardWarning).before(y: ForwardWarning) bool {
+    return x.ordinal() < y.ordinal()
+}
+
+fn (s: mut Forward)->leave_block(
+    b: BodyInput,
+    base: usize,
+    src: diag::Source,
+    a: ast::Arena,
+    block: ast::Stmts,
+    before: usize,
+) {
+    let warning: usize = s->hide_locals(base, false)
+    if s.branch_slot != 0 && s.reason == 0 {
+        // A rejected statement cannot establish that every arm assigns
+        // the binding. Warnings alone leave the proof intact.
+        var clean = true
+        for d in s.reports.items[before..] {
+            if !d.warning {
+                clean = false
+                break
+            }
+        }
+        if clean {
+            s->branch_report(b, src, a, a.stmts(block))
+        }
+    }
+    // An unheld value is an error, not a warning suppressed by earlier errors.
+    if warning != 0 && s.reason == 0 && !s.dead && (warning == 2008 || s.reports.items.len() == 0) {
+        let stmts: []ast::Stmt = a.stmts(block)
+        var next: usize = base
+        for i, stmt in stmts {
+            match stmt {
+                ast::Stmt.Local => {
+                    let d: ast::Local = stmt.value
+                    let name: String = d.name.text(src)
+                    if name == "_" {
+                        continue
+                    }
+                    if next == s.locals.len() || s.locals[next].id != s.names.find(name).index {
+                        s->stop(warning)
+                        break
+                    }
+                    let local: ForwardLocal = s.locals[next]
+                    next += 1
+                    if local.warning(false) == 0 || (!local.held && s.reports.items.len() != 0) {
+                        continue
+                    }
+                    let changed: bool = local.changed && !local.only_locked
+                    if (d.value == null && (local.held || local.read)) || d.go != null || d.pull {
+                        s->stop(warning)
+                        break
+                    }
+                    var row = ForwardUnused{
+                        index: local.index,
+                        decl: d,
+                        read: local.read,
+                        bound: s.initializer(stmts.len() - i, local.index),
+                        ..
+                    }
+                    if local.held && !local.taken {
+                        row.held = local.type
+                    } else if changed {
+                        row.writes = s.unread_writes(b, src, a, local, d)
+                        if row.writes == null {
+                            s->stop(warning)
+                            break
+                        }
+                    }
+                    s.unused->push(ForwardWarning.Local{ value: own row })
+                }
+                _ => {}
+            }
+        }
+        if next != s.locals.len() {
+            s->stop(warning)
+        }
+    }
+    s->restore_bindings(base)
+}
+
+fn (s: mut Forward)->restore_bindings(base: usize) {
+    s.locals->keep_first(base)
+    if s.reports.items.len() != 0 && s.reason == 0 {
+        // A recovered declaration can shadow an outer slot. Rebuild only
+        // on failure; valid bindings never need a shadow stack.
+        for i, local in s.locals {
+            // Hidden owners (hold) have no lexical binding. Slot zero is
+            // the result of every failed name lookup, never an alias.
+            if local.id != NO_NAME.index {
+                s.slots[usize(local.id)] = i + 1
+            }
+        }
+    }
+}
+
+fn (s: mut Forward)->binding_warnings(b: mut BodyInput, src: diag::Source, a: ast::Arena) {
+    s.unused->sort_by(ForwardWarning.before)
+    for i in 0..<s.unused.len() {
+        let pending: ForwardWarning = s.unused[i]
+        let row: ForwardUnused
+        match pending {
+            ForwardWarning.Local => row = pending.value
+            ForwardWarning.Pull => {
+                let pull: ForwardPull = pending.pull
+                let name: String = pull.name.text(src)
+                let text = "for ${source_of(src, a, pull.value)} != null"
+                if (
+                    !b.stable_qualifiers(text)
+                    || text.contains("…")
+                    || !src.text[usize(pull.start)..<usize(pull.name.start)].starts_with("for let ")
+                ) {
+                    s->stop(63)
+                    return
+                }
+                let piece = diag::Piece{ start: pull.start, end: pull.end, text: text.clone(), .. }
+                var edit = List<diag::Piece>.from([own piece])
+                let unused: String = b.scope.left_unused(src, mut edit)
+                s.warnings->add_edit(
+                    src,
+                    pull.name.start,
+                    "unused-item",
+                    "`${name}`, the value of this `for let`, is never read: the loop only tests it for null",
+                    "loop on the test alone: write `${text}`${unused}",
+                    own edit,
+                )
+                continue
+            }
+            ForwardWarning.Header => {
+                let header: ast::ForHeader = pending.header
+                s->unused_header(
+                    src,
+                    a,
+                    header,
+                    pending.item,
+                    pending.position,
+                    pending.yielded,
+                    pending.changed,
+                    pending.run,
+                )
+                if s.reason != 0 {
+                    return
+                }
+                continue
+            }
+        }
+        let d: ast::Local = row.decl
+        let name: String = d.name.text(src)
+        let value: ?ast::ExprRef = d.value
+        if value != null && row.held != null {
+            let held: checked::Type = row.held
+            s->unheld_binding(b, src, a, d, value, held)
+            if s.reason != 0 {
+                return
+            }
+            continue
+        }
+        if s.reports.items.len() != 0 || s.printed != null {
+            continue
+        }
+        if value != null && row.read {
+            let bound: ?checked::ExprId = row.bound
+            match a.expr(value).kind {
+                ast::ExprKind.BorrowMut => {
+                    s->unchanged_binding(mut b, src, a, d, value, row.index, bound)
+                    continue
+                }
+                _ => {}
+            }
+            let end: u32 = a.expr(value).end
+            let shown: ?String = s->shown_type(mut b, src, a, d, value, row.index, bound)
+            if shown == null {
+                s->stop(305)
+                return
+            }
+            let named: usize = usize(d.name.start) + name.len()
+            let text = "${src.text[usize(d.start + 3)..<named]}${shown}${src.text[named..<usize(end)]}"
+            s.warnings->add(
+                src,
+                d.start,
+                "unchanged-var",
+                "`${name}` is declared with `var`, but never changes",
+                "declare it with `let`: `let${text}`",
+            )
+            continue
+        }
+        let writes: ?ForwardWrites = row.writes
+        if writes != null && writes.copied != null {
+            lost_copy(mut s.warnings, src, a, d.name, writes.copied, writes.first)
+            continue
+        }
+        let fix: ?EngineFix
+        if value == null {
+            fix = EngineFix{ text: "remove it", .. }
+        } else {
+            fix = row.unused_fix(b, src, a, s, value, a.expr(value).end)
+        }
+        if fix == null {
+            s->stop(63)
+            return
+        }
+        if writes != null {
+            let advice: ?String = writes.assignment_fix(b, src, a, fix.text)
+            if advice == null {
+                s->stop(63)
+                return
+            }
+            s.warnings->add(
+                src,
+                d.name.start,
+                "unused-local",
+                "`${name}` is assigned, but its value is never read",
+                own advice,
+            )
+        } else {
+            s.warnings->add_edit(
+                src,
+                d.name.start,
+                "unused-local",
+                "`${name}` is never read",
+                own fix.text,
+                own fix.edit,
+            )
+        }
+    }
+}
+
+// What a fix writes after the declared name: the type that the declaration is
+// given, or nothing where its value shows one or none can be written.
+fn (s: mut Forward)->shown_type(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    d: ast::Local,
+    value: ast::ExprRef,
+    local: u32,
+    bound: ?checked::ExprId,
+) ?String {
+    let recorded: usize = s.typed.len()
+    if d.type_name == null && !b.request_types {
+        let id: checked::LocalId = checked::LocalId.of(s.local_base + local)
+        let t: checked::Type = s.out.local_row(id).type
+        if !b->shows_local_type(src, a, value, t, d.name.start) {
+            let outer: ?checked::ExprId = s.value
+            s.value = bound
+            s->annotate_local(mut b, src, a, d, t, checked::ResultPlace.None)
+            s.value = outer
+            if s.reason != 0 {
+                return null
+            }
+        }
+    }
+    var text: ?String = ""
+    for entry in s.typed {
+        if entry.start == d.name.start && entry.imports.len() == 0 {
+            if entry.bytes == null {
+                text = entry.insertion.text.clone()
+            } else {
+                text = null
+            }
+        }
+    }
+    s.typed->keep_first(recorded)
+    return text
+}
+
+// The statement suffix belongs to the current block until it is sealed.
+// A missing output row is not evidence of a call; require the local ID too.
+fn (s: Forward).initializer(back: usize, ordinal: u32) ?checked::ExprId {
+    if back <= s.rows.len() {
+        let row: checked::Stmt = s.rows[s.rows.len() - back]
+        match row {
+            checked::Stmt.Local => {
+                if row.local == ordinal {
+                    return row.value
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+// A bad spelling still introduces a binding. Keep checking with its actual
+// type, so later uses resolve and independent errors stay in source order.
+// The enclosing bindings become visible again at block exit.
+fn (s: mut Forward)->recover_binding(
+    b: BodyInput,
+    src: diag::Source,
+    name: ast::Name,
+    t: checked::Type,
+    parameter: bool,
+    writable: bool,
+    issue: usize,
+    loan: u32,
+) {
+    let id_type: ?u32 = t.named_index()
+    let capability: ?EngineCapability
+    if issue == 44 && id_type != null && b.types.holds(id_type) && !writable {
+        capability = b.types.capability_of(t)
+    } else {
+        capability = null
+    }
+    if s.pending != 0 || src.in_std {
+        s->stop(issue)
+        return
+    }
+    let text: String = name.text(src)
+    let before: usize = s.reports.items.len()
+    if capability != null {
+        let required: String = capability.engine_word()
+        if (
+            capability == EngineCapability.Capability
+            || ast::capability_word(text) == required
+            || s.slot(text) != 0
+            || b.callees.get(text) != null
+        ) {
+            s->stop(issue)
+            return
+        }
+        let label: String = b.table_type_name(t, src, b.units)
+        capability_name_report(mut s.reports, src, name, required, label, parameter)
+    } else if parameter {
+        engine_check_name(mut s.reports, src, name, "parameter")
+    } else {
+        engine_check_name(mut s.reports, src, name, "local")
+    }
+    if checked::Type.from_name(text) == null {
+        let slot: usize = s.slot(text)
+        if slot != 0 {
+            let line: u32 = src.line_col(s.locals[slot - 1].start).line
+            let body: String
+            if b.fact_key.test_ && !s.child {
+                body = "test"
+            } else {
+                body = "function"
+            }
+            s.reports->add(
+                src,
+                name.start,
+                "shadowing",
+                "`${text}` is already declared on line ${line}",
+                "choose another name: a name means one thing throughout a ${body}",
+            )
+        } else {
+            let f: ?Callee = b.callees.get(text)
+            if f != null {
+                let origin: SourceRef = f.access.src
+                let row: ?SignatureRow = b.written_signature(f.slot)
+                match origin {
+                    SourceRef.File => {
+                        if (
+                            row == null
+                            || !b.sees_module(src, origin)
+                            || usize(origin.index) >= b.source_files.len()
+                        ) {
+                            s->stop(issue)
+                            return
+                        }
+                        let file: String = b.source_files[usize(origin.index)]
+                        s.reports->add(
+                            src,
+                            name.start,
+                            "shadowing",
+                            "`${text}` is the name of a function, at ${file}:${row.line}",
+                            "choose another name: a name means one thing throughout a module",
+                        )
+                    }
+                    _ => {
+                        s->stop(issue)
+                        return
+                    }
+                }
+            }
+        }
+    }
+    if s.reports.items.len() == before {
+        s->stop(issue)
+        return
+    }
+    if (
+        (parameter && writable)
+        || (capability == null && !t.is_number() && t != checked::BOOL && t != checked::STRING)
+    ) {
+        // The binding may hold or lend something, which later lines are told.
+        // The value was checked before the name, and has said nothing.
+        if before == 0 {
+            let at: diag::LineCol = src.line_col(name.start)
+            if parameter {
+                s.failure.at = diag::LineCol{ line: at.line, col: at.col + 1 }
+            } else {
+                s.failure.told = at
+            }
+        }
+        s->stop(issue)
+        return
+    }
+    let id: u32 = s.names->identify(text).index
+    for s.slots.len() <= usize(id) {
+        s.slots->push(0)
+    }
+    s->install_binding(id, name.start, t, !parameter, writable, true, loan)
+}

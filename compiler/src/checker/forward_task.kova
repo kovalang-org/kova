@@ -1,0 +1,348 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+fn (s: mut Forward)->task_statement(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    stmt: ast::Stmt,
+) {
+    let outer: ?EngineIteratorBlock = s.iteration.blocked
+    match stmt {
+        ast::Stmt.DebugPrint => {
+            let site: u32 = s.events->reserve()
+            let builder: ?ForwardDebt = s.events->begin_text(null)
+            s->debug_print_line(mut b, src, a, stmt.value)
+            s.events->finish_text(builder)
+            let line: ?checked::ExprId = s.value
+            s->expression_fact(b, site, line)
+        }
+        ast::Stmt.Yield => s->yield_item(mut b, src, a, stmt.value)
+        ast::Stmt.Taskgroup => {
+            s->block_yield("taskgroup", stmt.value.start)
+            s->task_group(mut b, src, a, stmt.value)
+        }
+        ast::Stmt.Lock => {
+            s->block_yield("lock", stmt.value.start)
+            s->lock_block(mut b, src, a, stmt.value)
+        }
+        ast::Stmt.Hold => {
+            s->block_yield("hold", stmt.value.start)
+            s->hold_block(mut b, src, a, stmt.value)
+        }
+        _ => s->stop(1700)
+    }
+    s.iteration.blocked = outer
+}
+
+// Opening a resource and releasing it before suspension is legal.
+// Only the innermost live scope blocks the yield itself.
+fn (s: mut Forward)->block_yield(word: String, at: u32) {
+    if s.iterator_ {
+        s.iteration.blocked = EngineIteratorBlock{ word: s.out->intern(word), at: at }
+    }
+}
+
+// An iterator's result describes the item, not the value on a return edge.
+fn (s: mut Forward)->iterator_return(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    r: ast::Return,
+) {
+    if r.value != null {
+        let alone: bool = s.final_return(a, r.value) && task_argument_alone(a, r.value)
+        if !alone {
+            // Only the value's own errors come before this one.
+            s->expr(mut b, src, a, r.value, checked::ERR)
+            if s.reason != 0 {
+                return
+            }
+        }
+        let value: ast::Expr = a.expr(r.value)
+        let text = "yield ${source_of(src, a, r.value)}"
+        let edit = diag::Piece{ start: r.start, end: value.end, text: text.clone(), .. }
+        s.reports->add_edit(
+            src,
+            value.start,
+            "iterator-return",
+            "`${b.name}` is an iterator: it gives each item with `yield`, and its `return` ends it, so it takes no value",
+            "write `${text}`, then `return` on the next line if the iterator ends there",
+            List<diag::Piece>.from([own edit]),
+        )
+        if alone {
+            s->refuse(1706)
+        } else {
+            s->told_head()
+            s->stop(1706)
+        }
+        return
+    }
+    s.rows->push(checked::Stmt.Ret{ value: null, loc: source_loc(src, s.file, r.start) })
+    s->unwind(b, 0, 4)
+    s.terminal = true
+}
+
+// A `yield` that no iterator's own body holds.
+fn (s: mut Forward)->misplaced_yield(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    y: ast::Yield,
+) {
+    if !task_argument_alone(a, y.value) {
+        s->expr(mut b, src, a, y.value, checked::ERR)
+    }
+    // The `yield` stands before a name its value doesn't find.
+    if s.reason != 0 && (s.child || s.failure.told == null) {
+        return
+    }
+    if s.in_iterator {
+        s.reports->add(
+            src,
+            y.start,
+            "yield-place",
+            "`yield` here would give an item from the anonymous function, a function of its own, and an iterator gives its items from its own body",
+            "keep what the anonymous function finds in a list, and `yield` each item after the call: `for x in found {`, `yield x`, `}`",
+        )
+        s->refuse(1707)
+        return
+    }
+    if s.child {
+        s->stop(1707)
+        return
+    }
+    let message: String
+    let fix: String
+    if b.fact_key.test_ {
+        message = "`yield` gives the next item of an iterator, and a test is none"
+        fix = "declare an iterator, `iterator (c: C).name() Item { … }`, and loop over it here: `for x in c.name() { … }`"
+    } else {
+        let head: ?String = s.named_header(b)
+        let ret: ?checked::Type = b.result
+        let item: String
+        if ret == null {
+            item = "Item"
+        } else if b.display_ready(ret, 0) {
+            item = b.table_type_name(ret, src, b.units)
+        } else {
+            s->stop(1707)
+            return
+        }
+        if head == null {
+            s->stop(1707)
+            return
+        }
+        message = "`yield` gives the next item of an iterator, and `${b.name}` is a function"
+        fix = "declare it with `iterator` in place of `fn`, its result type the type of each item, `iterator ${head} ${item} {`, and loop over it after `in` of a `for`; or return the value"
+    }
+    s.reports->add(src, y.start, "yield-outside", own message, own fix)
+    s->told_head()
+    s->stop(1707)
+}
+
+fn (s: mut Forward)->yield_item(b: mut BodyInput, src: diag::Source, a: ast::Arena, y: ast::Yield) {
+    let item: ?checked::Type = b.result
+    if !s.iterator_ || item == null {
+        s->misplaced_yield(mut b, src, a, y)
+        return
+    }
+    let blocked: ?EngineIteratorBlock = s.iteration.blocked
+    if blocked != null {
+        s->expr(mut b, src, a, y.value, checked::ERR)
+        let word: String = String.over(s.out.text(blocked.word))
+        let line: u32 = source_loc(src, s.file, blocked.at).line
+        blocked_yield(mut s.reports, src, y.start, word, line)
+        return
+    }
+    if item.is_union() {
+        s->stop(1708)
+        return
+    }
+    // Fit the item as an output, without a return's unwind or terminal edge.
+    s->exit_statement(
+        mut b,
+        src,
+        a,
+        ast::Stmt.Ret{ value: ast::Return{ start: y.start, value: y.value, .. } },
+    )
+    let node: ast::Expr = a.expr(y.value.strip_parens(a))
+    match node.kind {
+        ast::ExprKind.Give => {
+            // As for a return, the item itself takes a named owner. Do not
+            // publish the move if the source marked the transfer twice.
+            if (
+                s.reason != 0
+                || !s.result_evidence()
+                || b.view != null
+                || s.drops.scopes.len() != 1
+                || s.root_stmts.count == 0
+                || s.drops.scopes[0].statement + 1 != s.root_stmts.start + s.root_stmts.count
+            ) {
+                s->stop(1709)
+                return
+            }
+            let x: String = source_of(src, a, node.kind.value)
+            let edit = diag::Piece{ start: node.start, end: node.end, text: x.clone(), .. }
+            s.reports->add_edit(
+                src,
+                node.start,
+                "own-return",
+                "a `yield` hands `${x}` to the loop with no word: a name yielded is given up there, as one returned is, so `own` would mark nothing",
+                "remove `own`: `${x}`",
+                List<diag::Piece>.from([own edit]),
+            )
+            s->refuse(1709)
+        }
+        _ => {}
+    }
+}
+
+// A value `debug_print` can't write, whatever its fields.
+fn (s: mut Forward)->undisplayed(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    if !b.display_ready(t, 0) {
+        return false
+    }
+    if s->mutex_interpolation(b, src, a, e, t, EngineFormatUseKey.DebugPrint) {
+        s->missing(1310)
+        return true
+    }
+    if !t.is_union() || t.is_optional() || t.union_value() != checked::VOID {
+        return false
+    }
+    match a.expr(e.strip_parens(a)).kind {
+        ast::ExprKind.Unary, ast::ExprKind.Binary, ast::ExprKind.Try => return false
+        _ => {}
+    }
+    let x: String = source_of(src, a, e.strip_parens(a))
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "result-value",
+        "`${x}` is ${diag::an(b.table_type_name(t, src, b.units))}, which holds no value to write: only an error, or nothing",
+        "write its error, `debug_print(${x}.error)`, which writes `null` when there is none",
+    )
+    s->missing(1310)
+    return true
+}
+
+// A debug line is one interpolation. Ordinary pieces use the same formatting
+// decisions as a string; a single value additionally shows its spelling.
+fn (s: mut Forward)->debug_print_line(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    d: ast::DebugPrint,
+) {
+    let k: ast::ExprKind = a.expr(d.value.strip_parens(a)).kind
+    let prefix: String = "${src.name}:${src.line_col(d.start).line}:"
+    let pieces: checked::Run<checked::Piece>
+    match k {
+        ast::ExprKind.String => {
+            let bytes: String = src.spelling(k.bytes)
+            let text: checked::Text
+            if bytes.len() == 0 {
+                text = s.out->intern("${prefix}\n")
+            } else {
+                text = s.out->intern("${prefix} ${bytes}\n")
+            }
+            pieces = s.out->add_pieces([checked::Piece.Bytes{ text: text }])
+        }
+        ast::ExprKind.Interp => {
+            let loans: usize = s.loans.len()
+            s->interpolation(mut b, src, a, k.pieces, null, prefix)
+            // What the pieces read. They can't start a task.
+            s.loans->keep_first(loans)
+            let line: ?checked::ExprId = s.value
+            if line != null && s.reason == 0 && s.pending == 0 {
+                s.rows->push(checked::Stmt.DebugPrint{ line: line })
+            }
+            return
+        }
+        _ => {
+            match k {
+                ast::ExprKind.If, ast::ExprKind.Match, ast::ExprKind.Slice => {
+                    // These forms have abbreviated or repaired display text.
+                    s->stop(1710)
+                    return
+                }
+                _ => {}
+            }
+            let t: checked::Type = s->expr(mut b, src, a, d.value, checked::ERR)
+            s->pending_argument(false)
+            let value: ?checked::ExprId = s.value
+            if value == null || !b.debug_value(t) {
+                if s.reason == 0 && !s->undisplayed(b, src, a, d.value, t) {
+                    s->stop(1710)
+                }
+                return
+            }
+            let e: ast::Expr = a.expr(d.value)
+            let shown: ast::Expr
+            match e.kind {
+                ast::ExprKind.Paren => shown = a.expr(e.kind.value)
+                _ => shown = e
+            }
+            let text: String = parser::one_line(src.text[usize(shown.start)..<usize(shown.end)])
+            let head: checked::Text = s.out->intern("${prefix} ${text} = ")
+            let tail: checked::Text = s.out->intern("\n")
+            let spec: checked::Spec = resolved_spec(
+                mut s.out,
+                src,
+                a,
+                ast::Spec{ literal: true, .. },
+            )
+            s->formatted(t)
+            pieces = s.out->add_pieces([
+                checked::Piece.Bytes{ text: head },
+                checked::Piece.Value{
+                    expr: value,
+                    spec: spec,
+                    width: null,
+                    places: null,
+                    loc: source_loc(src, s.file, e.start),
+                },
+                checked::Piece.Bytes{ text: tail },
+            ])
+        }
+    }
+    s->emit(checked::STRING, checked::ExprKind.Interp{ out: null, pieces: pieces })
+    let line: ?checked::ExprId = s.value
+    if line != null {
+        s.rows->push(checked::Stmt.DebugPrint{ line: line })
+    }
+}
+
+fn (s: mut Forward)->task_result(fails: bool) checked::Type {
+    let result: ?checked::Type = s.worker_value
+    if result == null {
+        return s->stop(1701)
+    }
+    s.worker_value = null
+    return s->emit(result, checked::ExprKind.TaskResult{ value: fails })
+}
+
+fn (b: BodyInput).debug_value(t: checked::Type) bool {
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        return (
+            base.union_value() != checked::VOID
+            && b.debug_value(base.union_value())
+            && b.debug_value(base.union_error())
+        )
+    }
+    return (
+        base.is_number()
+        || base == checked::BOOL
+        || base == checked::STRING
+        || b.display_safe(base, false)
+    )
+}

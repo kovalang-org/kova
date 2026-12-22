@@ -63,7 +63,7 @@ pub struct TypeRun {
     pub len: usize,
 }
 
-pub enum Rank {
+pub enum Rank implements std::Equality {
     Byte,
     Short,
     Int,
@@ -109,6 +109,11 @@ pub enum Ctype {
 }
 
 pub struct Signature {
+    // The reader expands nested typedefs. Keep the original subtree so
+    // consumers can recognize exact repeats without walking them again.
+    pub wire: Span,
+    pub nodes: u32,
+    pub supported: bool,
     pub params: TypeRun,
     pub result: TypeId,
     pub c_params: List<Span>,
@@ -383,4 +388,133 @@ pub fn (t: Table).files() []FilePath in t {
 
 pub fn (t: Table).errors() []Diagnostic in t {
     return t.errors_
+}
+
+struct SignaturePair {
+    left: u32,
+    right: u32,
+}
+
+// ABI equality ignores declarators, parameter names and the size_t alias.
+// A matching wire subtree proves equality, but a different one does not
+// prove inequality. Compare such pairs structurally, without rendering C.
+// One with a type this reader has no form for equals only itself.
+pub fn (t: Table).same_signature(left: u32, right: u32) bool {
+    if left == right {
+        return true
+    }
+    var pair = SignaturePair{ left: left, right: right }
+    var pending = List<SignaturePair>.new()
+    for {
+        let a: Signature = t.signature(pair.left)
+        let b: Signature = t.signature(pair.right)
+        if (
+            !a.supported
+            || !b.supported
+            || a.nodes != b.nodes
+            || a.params.len != b.params.len
+            || a.variadic != b.variadic
+            || a.convention != b.convention
+        ) {
+            return false
+        }
+        if pair.left != pair.right && t.bytes(a.wire) != t.bytes(b.wire) {
+            let other: []TypeId = t.parameters(b.params)
+            for i, id in t.parameters(a.params) {
+                if !t.same_part(id, other[i], mut pending) {
+                    return false
+                }
+            }
+            if !t.same_part(a.result, b.result, mut pending) {
+                return false
+            }
+        }
+        let next: ?SignaturePair = pending->pop()
+        if next == null {
+            return true
+        }
+        pair = next
+    }
+}
+
+fn (t: Table).same_part(left: TypeId, right: TypeId, pending: mut List<SignaturePair>) bool {
+    var a: TypeId = left
+    var b: TypeId = right
+    for {
+        let x: Ctype = t.type_at(a)
+        let y: Ctype = t.type_at(b)
+        match x {
+            Ctype.Void => {
+                match y {
+                    Ctype.Void => return true
+                    _ => return false
+                }
+            }
+            Ctype.Bool => {
+                match y {
+                    Ctype.Bool => return true
+                    _ => return false
+                }
+            }
+            Ctype.Int => {
+                match y {
+                    Ctype.Int => {
+                        return (
+                            x.value.bits == y.value.bits
+                            && x.value.signed == y.value.signed
+                            && x.value.char == y.value.char
+                            && x.value.rank == y.value.rank
+                        )
+                    }
+                    _ => return false
+                }
+            }
+            Ctype.Float => {
+                match y {
+                    Ctype.Float => return x.bits == y.bits
+                    _ => return false
+                }
+            }
+            Ctype.Record => {
+                match y {
+                    Ctype.Record => return t.bytes(x.name) == t.bytes(y.name)
+                    _ => return false
+                }
+            }
+            Ctype.Function => {
+                match y {
+                    Ctype.Function => {
+                        pending->push(SignaturePair{ left: x.signature, right: y.signature })
+                        return true
+                    }
+                    _ => return false
+                }
+            }
+            Ctype.Pointer => {
+                match y {
+                    Ctype.Pointer => {
+                        if x.const_ != y.const_ {
+                            return false
+                        }
+                        a = x.to
+                        b = y.to
+                    }
+                    _ => return false
+                }
+            }
+            Ctype.Array => {
+                match y {
+                    Ctype.Array => {
+                        if x.len != y.len {
+                            return false
+                        }
+                        a = x.item
+                        b = y.item
+                    }
+                    _ => return false
+                }
+            }
+            Ctype.Unsupported => return false
+        }
+    }
 }

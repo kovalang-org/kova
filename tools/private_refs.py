@@ -43,6 +43,7 @@ PRIVATE = {
     'decision ID': r'(?<!\\u\{)\bD[0-9]{1,3}\b',
     'step ID': r'\b(?!(?<=Amazon )S[3]\b)S[0-9]{1,3}[a-z]?\b',
     'batch ID': r'\bB[0-9]{2}\b',
+    'checker note': r'\b(?:DECIDE[D]|[Ss]top[s]?)\s+[0-9]{1,4}\b',
     # bench/ap[e]/ holds the ported task board (PORTED_TREE), a public directory.
     'private directory': COMPONENT + r'(?:(?<!bench/)ap[e]|re[f]|dryru[n]|spike[s]|agent-lang-w[t])/',
     # A bare `ref` is also a Git ref or a reference in the compiler, not necessarily a path.

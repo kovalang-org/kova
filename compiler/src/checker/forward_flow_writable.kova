@@ -1,0 +1,183 @@
+//! A writable loop must select the writable iterator, or actually change
+//! a collection item. The latter is a warning in binding order.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn loop_names(src: diag::Source, x: ast::Each) String {
+    let item: String = x.item.text(src)
+    if x.position != null {
+        return "${x.position.text(src)}, ${item}"
+    }
+    return item.clone()
+}
+
+fn (s: mut Forward)->readonly_iterator(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    start: u32,
+    x: ast::Each,
+    at: u32,
+    t: checked::Type,
+) {
+    let text: String = source_of(src, a, x.items.strip_parens(a))
+    let note: String
+    if t == checked::STRING {
+        note = "; to change the text, build a new string in the loop's body"
+    } else {
+        note = ""
+    }
+    let edit = EngineEdit{
+        start: start,
+        end: a.expr(x.items).end,
+        text: "for ${loop_names(src,x)} in ${text}",
+        note: own note,
+        ..
+    }
+    s->lookup_edit(
+        b,
+        src,
+        at,
+        "loop-mut",
+        "the items of `${text}` are given by an iterator, which reads what it walks, so `mut` has nothing to change",
+        edit,
+    )
+}
+
+// The iterator only reads, and has a twin that yields places.
+fn (s: mut Forward)->readonly_twin(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    start: u32,
+    x: ast::Each,
+    at: u32,
+    twin: u32,
+) bool {
+    let items: ast::ExprRef = x.items.strip_parens(a)
+    let node: ast::Expr = a.expr(items)
+    // Nothing calls the twin, so an installed one may not be loaded.
+    let name: String
+    let prefix: ?Prefix = b.types.installed()
+    if twin < b.written.start && prefix != null {
+        let row: SignatureRow!BodyError = prefix.engine_frozen_signature(twin)
+        if row.error != null {
+            return false
+        }
+        name = row.name.clone()
+    } else {
+        let row: SignatureRow!RowError = b.sig_at(twin)
+        if row.error != null {
+            return false
+        }
+        name = row.name.clone()
+    }
+    let call: String
+    match node.kind {
+        ast::ExprKind.MethodCall => {
+            let from: usize = usize(node.kind.name.start)
+            call = "${source_of(src, a, node.kind.object)}->${src.text[from..<usize(node.end)]}"
+        }
+        _ => return false
+    }
+    let edit = EngineEdit{
+        start: start,
+        end: a.expr(x.items).end,
+        text: "for ${loop_names(src,x)} in mut ${call}",
+        ..
+    }
+    s->lookup_edit(
+        b,
+        src,
+        at,
+        "loop-mut",
+        "`${source_of(src, a, items)}` reads its items: its writable twin `${name}` yields the places the loop can change",
+        edit,
+    )
+    return true
+}
+
+fn (s: mut Forward)->unchanged_item(src: diag::Source, a: ast::Arena, x: ast::Each, run: bool) {
+    let kind: String
+    if run {
+        kind = "run"
+    } else {
+        kind = "item"
+    }
+    let text: String = source_of(src, a, x.items.strip_parens(a))
+    let item: String = x.item.text(src)
+    s.warnings->add(
+        src,
+        x.item.start,
+        "unchanged-mut",
+        "this loop's `mut` changes no ${kind}: the body never assigns `${item}`, nor passes it with `mut` or `->`",
+        "write `for ${loop_names(src,x)} in ${text} {`, whose ${kind}s are read-only",
+    )
+}
+
+fn (s: mut Forward)->unchanged_binding(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    d: ast::Local,
+    value: ast::ExprRef,
+    local: u32,
+    bound: ?checked::ExprId,
+) {
+    let node: ast::Expr = a.expr(value)
+    let k: ast::ExprKind = node.kind
+    let place: ast::ExprRef
+    match k {
+        ast::ExprKind.BorrowMut => place = k.value
+        _ => {
+            s->stop(64)
+            return
+        }
+    }
+    let name: String = d.name.text(src)
+    let subject: String = source_of(src, a, place)
+    match a.expr(place).kind {
+        ast::ExprKind.Name,
+        ast::ExprKind.Field,
+        ast::ExprKind.Index,
+        ast::ExprKind.Slice,
+        ast::ExprKind.Call,
+        ast::ExprKind.MethodCall => {}
+        _ => {
+            s->stop(64)
+            return
+        }
+    }
+    let ascribed: String
+    if d.type_name == null {
+        let shown: ?String = s->shown_type(mut b, src, a, d, place, local, bound)
+        if shown == null {
+            s->stop(64)
+            return
+        }
+        // The type noted for the binding is that of a writable place.
+        if shown.starts_with(": mut ") {
+            ascribed = ": ${shown[6..]}"
+        } else if shown.starts_with(": ?mut ") {
+            ascribed = ": ?${shown[7..]}"
+        } else {
+            ascribed = own shown
+        }
+    } else {
+        ascribed = ": ${d.type_name.text(src)}"
+    }
+    let text = "let ${name}${ascribed} = ${subject}"
+    var pieces = List<diag::Piece>.from([
+        diag::Piece{ start: d.start, end: node.end, text: text.clone(), .. },
+    ])
+    let unused: String = b.scope.left_unused(src, mut pieces)
+    s.warnings->add_edit(
+        src,
+        d.name.start,
+        "unchanged-mut",
+        "`${name}` is a writable view of `${subject}`, but nothing changes through it",
+        "drop the `mut`, which names it read-only: write `${text}`${unused}",
+        own pieces,
+    )
+}

@@ -97,6 +97,7 @@ pub struct BodyInput {
     pub scope: FileScope = FileScope{ is_test_file: false, .. },
     // Qualified function names in the package and the installed prefix.
     consts: PackageConsts = PackageConsts{ .. },
+    initializers: InitializerChecks = InitializerChecks{ .. },
     pub function_names: Names = Names{ closed: std_assets::PrefixSection.ByName, .. },
     pub type_names: Names = Names{ closed: std_assets::PrefixSection.TypeByName, .. },
     // The name the file imports `std::ptr` as, where it does.
@@ -113,6 +114,8 @@ pub struct BodyInput {
     headers: List<?ForeignHeader> = List<?ForeignHeader>.new(),
     pub source_ref: SourceRef = SourceRef.File{ index: 0 },
     entries: PackageExports = PackageExports{ .. },
+    // Built by the first repair that edits callers.
+    callers: ?CallerIndex = null,
     // The interface that gives the function its signature, which a
     // parameter it never reads keeps.
     pub fixed_by: ?String = null,
@@ -318,6 +321,7 @@ const DECL_BYTES: usize = 64
 const CHECK_KEEP_BYTES: usize = 16384
 
 pub struct BodyWorkspace {
+    forward: Forward,
     engine: Engine,
     generic_uses: List<EngineGenericUse> = List<EngineGenericUse>.new(),
     confirmed: List<EngineGenericUse> = List<EngineGenericUse>.new(),
@@ -387,6 +391,7 @@ fn (w: BodyWorkspace).borrow_engine(
 
 pub fn BodyWorkspace.new() BodyWorkspace {
     return BodyWorkspace{
+        forward: Forward{ out: checked::Bodies.new(), .. },
         engine: Engine{
             body_scratch: true,
             src: diag::Source.empty(),
@@ -578,123 +583,21 @@ fn (w: mut BodyWorkspace)->check_bound(decl: usize, io: std::Io) BodyOutcome!Bod
     if block.incomplete {
         return BodyOutcome.Unparsed
     }
-    w.engine.tokens->read(mut input.names, w.engine.src, w.engine.file.arena, exprs)
-    let mark: checked::BodyMark = w.engine.out->mark()
-    let types: JobMark = input.types->begin()
-    w.locals_base = w.engine.out.locals_since(mark).start
-    w.file = w.engine.out->intern(w.engine.src.name)
-    w->prepare_body(decl)
-    let walked: checked::Block!BodyError = w->recursive_block(decl, block)
-    let checked_input: mut BodyInput = mut w.engine.input
-    let prefix_damaged: bool = checked_input.types.prefix_status().error != null
-    if walked.error != null || prefix_damaged {
-        checked_input->abort_body_types(types)
-        w.engine.diags.items->keep_first(first_diag)
-        w.engine.out->rollback(mark)
-        if checked_input.receipt != null {
-            checked_input.receipt[0]->rewind_children(w.engine.out.body_count())
-        }
-        if prefix_damaged {
+    w.engine.trap = w.forward.trap || w.forward.cut
+    if w.forward.enabled {
+        w->try_forward(decl, block, exprs, w.engine.diags.items.len() != first_diag)
+        if w.engine.input.types.prefix_status().error != null && !w.forward.compare {
+            w.engine.diags.items->keep_first(first_diag)
             return BodyError.PrefixDamage
         }
-        return walked.error ?? BodyError.PrefixDamage
-    }
-    if checked_input.audit != null && checked_input.audit.summary_root != null {
-        w.unchanged_types = checked_input.types.unchanged_job()
-    }
-    checked_input.types->publish(types)
-    checked_input.qualified_added->clear()
-    let locals: checked::Run<checked::Local> = w.body_locals(w.engine.out)
-    let completed: BodyInput = w.engine.input
-    let formals = u32(completed.params.len())
-    let erred: bool = w.engine.diags.items.len() != first_diag || completed.poisoned_signature()
-    // An error in a body may be what hides a use, so a body with one gets
-    // no warning: one of its own, or one reported before it on its lines,
-    // as a function's signature an interface gives.
-    if (
-        !completed.twin
-        && !erred
-        && !error_on_lines(w.engine.src, w.engine.diags.items[0..<first_diag], completed.span)
-    ) {
-        w.engine.diags.items->append(
-            mem::replace(mut w.engine.warnings.items, List<diag::Diagnostic>.new()),
-        )
-        w.warned = true
-    }
-    let root: checked::Block = walked
-    let facts: ?checked::FactsId
-    let gap: ?String = w.fact_gap
-    let sealed: ?checked::BodyId = w.sealed
-    let anons: checked::Run<checked::Anon>
-    if sealed != null {
-        anons = w.engine.out.body(sealed).anons
-    } else {
-        anons = w.closures.publish(mut w.engine.out)
-    }
-    let missing: bool = sealed == null && anons.count != 0
-    if erred || gap != null || missing {
-        facts = null
-    } else if sealed != null {
-        facts = w.engine.out.body(sealed).facts
-    } else if completed.export_facts || !completed.needs_packet(w.defaults) {
-        facts = null
-    } else {
-        facts = w.engine.seal->body(
-            mut w.engine.out,
-            root.stmts,
-            locals,
-            formals,
-            completed.result,
-            completed.view,
-            completed.place,
-            w.iterator_body,
-            w.modes,
-            completed.types,
-            completed.fact_key,
-        )
-    }
-    let foreign_call: ?checked::ForeignCall
-    let first_c: ?ForeignAt = w.foreign
-    if first_c != null {
-        let n: ?String = first_c.name
-        let name: ?checked::Text
-        if n != null {
-            name = w.engine.out->intern(n)
-        } else {
-            name = null
+        let body: ?checked::BodyId = w.forward.published
+        if body != null {
+            try w->publish_forward(decl)
+            return BodyOutcome.Published{ body: body }
         }
-        foreign_call = checked::ForeignCall{ at: first_c.at, name: name }
-    } else {
-        foreign_call = null
+        w->trap_body(io)
     }
-    let startup: ?checked::Type = completed.startup_format()
-    if startup != null {
-        w.formats->push(startup)
-    }
-    let formats: checked::Run<checked::Type> = w.engine.out->add_types(w.formats)
-    let gap_text: ?checked::Text
-    if !erred && (gap != null || missing) {
-        gap_text = w.engine.out->intern(gap ?? CLOSURE_FACT_GAP)
-    } else {
-        gap_text = null
-    }
-    let row = checked::Body{
-        facts: facts,
-        fact_gap: gap_text,
-        locals: locals,
-        stmts: root.stmts,
-        end: root.end,
-        formats: formats,
-        anons: anons,
-        calls_c: w.calls_c,
-        foreign_call: foreign_call,
-        erred: erred,
-    }
-    if sealed != null {
-        w.engine.out->publish_sealed(sealed, row)
-        return BodyOutcome.Published{ body: sealed }
-    }
-    return BodyOutcome.Published{ body: w.engine.out->publish(row) }
+    return try w->check_recursive(decl, block, exprs, first_diag)
 }
 
 // Startup prints a returned error even if the body never formats it.
@@ -712,10 +615,24 @@ fn (input: BodyInput).needs_packet(defaults: EngineDefaultState) bool {
     return input.demand == BodyDemand.Packet || defaults.uses.len() != 0
 }
 
+fn (b: BodyInput).allows_warnings(src: diag::Source, prior: []diag::Diagnostic) bool {
+    return !b.twin && !error_on_lines(src, prior, b.span)
+}
+
 // Whether `diagnostics` holds an error in `source` on a line of `span`.
 fn error_on_lines(source: diag::Source, diagnostics: []diag::Diagnostic, span: checked::Span) bool {
+    return errors_on_lines(source, diagnostics, span).len() != 0
+}
+
+// The errors of `diagnostics` in `source` on a line of `span`.
+fn errors_on_lines(
+    source: diag::Source,
+    diagnostics: []diag::Diagnostic,
+    span: checked::Span,
+) List<diag::Diagnostic> {
+    var found = List<diag::Diagnostic>.new()
     if diagnostics.len() == 0 {
-        return false
+        return found
     }
     let first: u32 = source.line_col(span.start).line
     // The span ends after the closing brace.
@@ -728,10 +645,10 @@ fn error_on_lines(source: diag::Source, diagnostics: []diag::Diagnostic, span: c
             && d.line >= first
             && d.line <= last
         ) {
-            return true
+            found->push(d.clone())
         }
     }
-    return false
+    return found
 }
 
 fn (w: mut BodyWorkspace)->prepare_body(slot: usize) {

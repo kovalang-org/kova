@@ -1,0 +1,775 @@
+import kova_selfhost::ast
+import kova_selfhost::std_assets
+import kova_selfhost::host
+import std::mem
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (c: Engine).engine_default_file(key: EngineDefaultKey) ?u32 {
+    let file: ?u32 = c.input.types.row(key.decl).src.declaration_unit()
+    if (
+        file == null
+        || usize(file) >= c.input.units.len()
+        || usize(file) >= c.input.file_scopes.len()
+    ) {
+        return null
+    }
+    return file
+}
+
+// At most one declaration file is out of its package slot. Put it back
+// before switching, so a nested default can revisit any earlier file.
+fn (c: mut Engine)->select_default_file(file: ?usize) {
+    let prior: ?usize = c.rows.defaults.active
+    if file == prior {
+        return
+    }
+    if prior != null {
+        c->exchange_default_file(prior)
+    }
+    if file != null {
+        c->exchange_default_file(file)
+    }
+    c.rows.defaults.active = file
+}
+
+fn (c: mut Engine)->exchange_default_file(file: usize) {
+    mem::swap(mut c.src, mut c.input.units[file].src)
+    mem::swap(mut c.file, mut c.input.units[file].file)
+    mem::swap(mut c.input.scope, mut c.input.file_scopes[file])
+}
+
+// Indexed queries (including visibility and diagnostics) still see the
+// declaring source while the expression checker has it open.
+fn (c: Engine).declaration_source(file: usize) diag::Source in c {
+    if file == c.rows.defaults.active {
+        return c.src
+    }
+    return c.input.units[file].src
+}
+
+fn (c: Engine).declaration_file(file: usize) ast::File in c {
+    if file == c.rows.defaults.active {
+        return c.file
+    }
+    return c.input.units[file].file
+}
+
+struct EngineDefaultImage {
+    scope: FileScope,
+    src: diag::Source,
+    file: ast::File,
+}
+
+// The type job, checked arena, errors and default ledger stay in the
+// engine. Only walk-local state is suspended, including the audit cursor.
+struct EngineDefaultFrame {
+    tokens: NameTokens = NameTokens{ .. },
+    active: ?usize = null,
+    image: ?EngineDefaultImage = null,
+    params: Map<String, checked::Type> = Map<String, checked::Type>.new(),
+    origin: SourceRef,
+    exprs: ast::ExprMark = ast::ExprMark{ .. },
+    spellings: usize = 0,
+    body_scratch: bool = false,
+    deferred_args: ?EngineDeferredArgs = null,
+    confirmed: List<EngineGenericUse> = List<EngineGenericUse>.new(),
+    fact_builders: List<EngineFactBuilder> = List<EngineFactBuilder>.new(),
+    capture_uses: Map<u32, checked::Uses> = Map<u32, checked::Uses>.new(),
+    read_scope: ?u32 = null,
+    const_diagnostics: List<diag::DiagnosticList> = List<diag::DiagnosticList>.new(),
+    const_parts: EngineConstParts = EngineConstParts{ outer_at: 0, .. },
+    path_loops: List<EnginePathLoop> = List<EnginePathLoop>.new(),
+    decl: usize = 0,
+    file_name: checked::Text = checked::EMPTY_TEXT,
+    warnings: diag::DiagnosticList = diag::DiagnosticList{ .. },
+    seal: SealWork,
+    builtin_indexes: ?EngineTypeIndexes = null,
+    rows: EngineRows = EngineRows{ .. },
+    ctx: EngineContext = EngineContext{ .. },
+}
+
+fn (c: mut Engine)->exchange_default(frame: mut EngineDefaultFrame) {
+    mem::swap(mut c.tokens, mut frame.tokens)
+    mem::swap(mut c.input.type_parameters, mut frame.params)
+    mem::swap(mut c.input.source_ref, mut frame.origin)
+    mem::swap(mut c.body_scratch, mut frame.body_scratch)
+    mem::swap(mut c.deferred_args, mut frame.deferred_args)
+    mem::swap(mut c.confirmed, mut frame.confirmed)
+    mem::swap(mut c.fact_builders, mut frame.fact_builders)
+    mem::swap(mut c.capture_uses, mut frame.capture_uses)
+    mem::swap(mut c.read_scope, mut frame.read_scope)
+    mem::swap(mut c.const_diagnostics, mut frame.const_diagnostics)
+    mem::swap(mut c.const_parts, mut frame.const_parts)
+    mem::swap(mut c.path_loops, mut frame.path_loops)
+    mem::swap(mut c.decl, mut frame.decl)
+    mem::swap(mut c.file_name, mut frame.file_name)
+    mem::swap(mut c.warnings, mut frame.warnings)
+    mem::swap(mut c.seal, mut frame.seal)
+    mem::swap(mut c.builtin_indexes, mut frame.builtin_indexes)
+    mem::swap(mut c.rows, mut frame.rows)
+    mem::swap(mut c.ctx, mut frame.ctx)
+    mem::swap(mut c.rows.defaults, mut frame.rows.defaults)
+    if frame.image != null {
+        mem::swap(mut c.src, mut frame.image.src)
+        mem::swap(mut c.file, mut frame.image.file)
+        mem::swap(mut c.input.scope, mut frame.image.scope)
+    }
+}
+
+// zig: field_defaults.zig:inDeclaration
+fn (c: mut Engine)->engine_enter_default_scope(
+    key: EngineDefaultKey,
+    frame: mut EngineDefaultFrame,
+) !BodyError {
+    let src: SourceRef = frame.origin
+    frame.active = c.rows.defaults.active
+    match src {
+        SourceRef.File => c->select_default_file(usize(src.index))
+        SourceRef.Std => {
+            let prefix: ?Prefix = c.input.types.installed()
+            if prefix == null || usize(src.index) >= prefix.std_files().len() {
+                return BodyError.PrefixDamage
+            }
+            let bound: BoundFile!RowError = prefix.scope(usize(src.index))
+            if bound.error != null {
+                return BodyError.PrefixDamage
+            }
+            let scope: FileScope = own bound.scope
+            let home: StdFile = prefix.std_files().at(usize(src.index))
+            var source = diag::Source.init(home.name.clone(), "")
+            source.module = home.module.clone()
+            source.in_std = true
+            source.root = false
+            source.line_starts = own bound.line_starts
+            // The checked tree is in the prefix. Only the start of the
+            // original expression is needed if folding reports an error.
+            let objects: []u8 = prefix.section(std_assets::PrefixSection.Objects)
+            let at: u32!RowError = engine_default_start(objects, key.expr.id)
+            if at.error != null {
+                return BodyError.PrefixDamage
+            }
+            frame.ctx.default_start = at
+            frame.image = EngineDefaultImage{
+                scope: own scope,
+                src: own source,
+                file: ast::File{
+                    imports: List<ast::Import>.new(),
+                    decls: List<ast::Decl>.new(),
+                    ..
+                },
+            }
+            c->select_default_file(null)
+        }
+        SourceRef.Object => return c->unported("zig:field_defaults.zig:inDeclaration")
+    }
+    c->exchange_default(mut frame)
+    frame.exprs = c.file.arena.expr_mark()
+    frame.spellings = c.src.spelling_mark()
+    c.ctx.field_scope = c.out->add_types(c.input.types.row(key.decl).args)
+    c.file_name = c.out->intern(c.src.name)
+    c->engine_err_expr()
+}
+
+fn (c: mut Engine)->engine_leave_declaration(frame: mut EngineDefaultFrame) {
+    c.file.arena->restore_exprs(frame.exprs)
+    c.src->restore_spellings(frame.spellings)
+    c->exchange_default(mut frame)
+    c->select_default_file(frame.active)
+}
+
+fn engine_default_start(objects: []u8, offset: u32) u32!RowError {
+    let row: []u8 = try object_at(objects, [], offset, row_kind(DEFAULT_OBJECT))
+    var d = In{ form: RefForm.Image, .. }
+    let expr: u32 = try d->word(row)
+    if expr >= offset {
+        return RowError.Malformed
+    }
+    var e = In{ form: RefForm.Image, .. }
+    return try e->word(try object_at(objects, [], expr, row_kind("ast.Expr")))
+}
+
+// zig: field_defaults.zig:checkDeclarations
+pub fn (c: mut Engine)->engine_check_declarations() !BodyError {
+    for i in c.input.nominal.start..<c.input.nominal.end {
+        let n: usize = (try c->engine_table_type_at(i)).fields.len()
+        for pos in 0..<n {
+            let field: Field = c.input.types.row(i).fields[pos]
+            let ref: ?ObjectRef = field.default
+            if ref != null {
+                let key = EngineDefaultKey{ decl: i, field: pos, expr: ref }
+                try c->engine_check_declaration(field.clone(), key)
+            }
+        }
+    }
+}
+
+// zig: field_defaults.zig:checkDeclaration
+pub fn (c: mut Engine)->engine_check_declaration(
+    field: Field,
+    key: EngineDefaultKey,
+) checked::ExprId!BodyError {
+    let owner: checked::Type = checked::Type.of_named(key.decl)
+    let prior: ?checked::ExprId = c.rows.defaults.cached(owner, key)
+    if prior != null {
+        return prior
+    }
+    let file: ?u32 = c.engine_default_file(key)
+    if file == null {
+        return c->unported("zig:field_defaults.zig:inDeclaration")
+    }
+    // The package pass has already diagnosed this declaration. Its error
+    // value outlives that pass's temporary checked expression store.
+    let storage: u64 = (u64(file) << 32) | u64(field.start)
+    if c.input.field_defaults.erred.contains(storage) {
+        let value: checked::ExprId = c->engine_err_expr()
+        c.rows.defaults.values->push(EngineDefaultValue{ owner: owner, default: key, value: value })
+        return value
+    }
+    var frame = EngineDefaultFrame{
+        origin: c.input.types.row(key.decl).src,
+        seal: SealWork.new(),
+        ..
+    }
+    try c->engine_enter_default_scope(key, mut frame)
+    let spot: ?Spot = c.input.types.spot
+    c.input.types.spot = Spot{ src: c.input.types.row(key.decl).src, at: field.start }
+    c.rows.defaults.checking->push(key)
+    let result: ConstantDefault!BodyError
+    if c.input.field_defaults.collecting {
+        let enclosing: ?Set<SummaryMark> = mem::replace(
+            mut c.input.summary_marks,
+            Set<SummaryMark>.new(),
+        )
+        result = c->engine_declared_default(field, key)
+        let marks: ?Set<SummaryMark> = mem::replace(mut c.input.summary_marks, own enclosing)
+        if marks != null && marks.len() != 0 {
+            c.input.field_defaults.marks->put(storage, own marks)
+        }
+    } else {
+        result = c->engine_declared_default(field, key)
+    }
+    c.rows.defaults.checking->pop()
+    c.input.types.spot = spot
+    c->engine_leave_declaration(mut frame)
+    if result.error != null {
+        return result.error
+    }
+    if frame.rows.default_calls.len() != 0 {
+        c.input.field_defaults.calls->put(
+            storage,
+            Set<DefaultCall>.from(own frame.rows.default_calls),
+        )
+    }
+    c.rows.types->append(own frame.rows.types)
+    c.rows.consts->append(own frame.rows.consts)
+    c->set_default_specialize(key, result.specialize)
+    c.rows.defaults.values->push(
+        EngineDefaultValue{ owner: owner, default: key, value: result.value },
+    )
+    return result.value
+}
+
+fn (c: mut Engine)->engine_declared_default(
+    field: Field,
+    key: EngineDefaultKey,
+) ConstantDefault!BodyError {
+    var result: ConstantDefault = try c->engine_field_default(field, key)
+    let needed: ?checked::Type = result.needed
+    if needed != null && c.out.expr(result.value).type != checked::ERR {
+        if !try c->engine_check_members(key, result.value, needed, c.rows.fold_bindings.len()) {
+            result.value = c->engine_err_expr()
+        }
+    }
+    return result
+}
+
+// Each active binding is one pair in the declaration's from/to prefix.
+// Only a fold that actually needs a parameter extends the prefix.
+// zig: field_defaults.zig:checkMembers
+fn (c: mut Engine)->engine_check_members(
+    key: EngineDefaultKey,
+    v: checked::ExprId,
+    p: checked::Type,
+    base: usize,
+) bool!BodyError {
+    if host::stack_low() {
+        let turn = EngineTurn.CheckMembers{ key: key, v: v, p: p, base: base }
+        let answer: EngineAnswer = try c->engine_fresh_stack(turn)
+        return answer.yes
+    }
+    let i: ?u32 = p.named_index()
+    if i == null {
+        panic("a field default depends on an unnamed parameter")
+    }
+    let param: TypeRow = try c->engine_table_type_at(i)
+    if param.constraint_error {
+        return false
+    }
+    let e = ast::ExprRef{ index: key.expr.id }
+    let numeric: u8 = param.numeric
+    if numeric == 0 {
+        c->engine_report(
+            c.file.arena.expr(e).start,
+            "constant-value",
+            "a field's default cannot evaluate an operation that depends on `${param.name}`: its possible types cannot be enumerated",
+            "use a constant whose value does not depend on that parameter, or remove the default and give the field in the literal",
+        )
+        return false
+    }
+    let hash: bool = (param.std_ifaces & HASH_BOUND) != 0
+    for k in 0..<(checked::INTEGERS.len() + checked::FLOATS.len()) {
+        let member: checked::Type
+        if k < checked::INTEGERS.len() {
+            member = checked::INTEGERS[k]
+        } else {
+            member = checked::FLOATS[k - checked::INTEGERS.len()]
+        }
+        if !c.engine_admits(numeric, member) {
+            continue
+        }
+        if hash && try c->engine_unhashed(member) != null {
+            continue
+        }
+        var parent: usize = c.rows.fold_bindings.len()
+        if parent == base {
+            parent = 0
+        }
+        c.rows.fold_bindings->push(EngineFoldBinding{ parent: parent, param: p, member: member })
+        let binding: usize = c.rows.fold_bindings.len()
+        let types = EngineFoldTypes{ binding: binding, needed: 0, .. }
+        var needed: ?checked::Type = null
+        let before: usize = c.diags.items.len()
+        // Zig's probe has a scratch arena but shares the diagnostics. Keep
+        // only the result's error bit and the next parameter, not folded rows.
+        let mark: checked::BodyMark = c.out.extent()
+        let err: ?checked::ExprId = c.ctx.err_expr
+        let value: checked::ExprId!BodyError = c->engine_fold_default(key, v, types, mut needed)
+        let failed: bool = value.error == null && c.out.expr(value).type == checked::ERR
+        c.ctx.err_expr = err
+        c.out->rewind_to(mark)
+        if value.error != null {
+            c.rows.fold_bindings->pop()
+            return value.error
+        }
+        if failed {
+            let when: String!BodyError = c->engine_check_members_scoped(base, binding)
+            c.rows.fold_bindings->pop()
+            if when.error != null {
+                return when.error
+            }
+            for j in before..<c.diags.items.len() {
+                var d: diag::Diagnostic = c.replacement_diagnostic(false, j)
+                d.message = "default `${try c->engine_text(e)}` fails when ${when}: ${d.message}"
+                if d.name == "constant-range" || d.name == "not-finite" {
+                    d.fix = "use a default that is valid for every admitted type, or remove it and give the field in the literal"
+                }
+                c->patch_diagnostic(false, j, own d)
+            }
+            return false
+        }
+        if needed != null {
+            let ok: bool!BodyError = c->engine_check_members(key, v, needed, base)
+            c.rows.fold_bindings->pop()
+            if ok.error != null {
+                return ok.error
+            }
+            if !ok {
+                return false
+            }
+        } else {
+            c.rows.fold_bindings->pop()
+        }
+    }
+    return true
+}
+
+fn (c: mut Engine)->engine_check_members_scoped(base: usize, binding: usize) String!BodyError {
+    var when = ""
+    for j in base..<binding {
+        if j != base {
+            when->append(" and ")
+        }
+        let pair: EngineFoldBinding = c.rows.fold_bindings[j]
+        when->append("`${try c->engine_tn(pair.param)}` is `${try c->engine_tn(pair.member)}`")
+    }
+    return when
+}
+
+// zig: field_defaults.zig:specialized
+pub fn (c: mut Engine)->engine_specialized(
+    owner: checked::Type,
+    key: EngineDefaultKey,
+) checked::ExprId!BodyError {
+    let declaration: checked::Type = checked::Type.of_named(key.decl)
+    var declared: ?checked::ExprId = c.rows.defaults.cached(declaration, key)
+    if declared == null {
+        match c.input.types.row(key.decl).src {
+            SourceRef.Std => declared = try c->engine_installed_default(declaration, key)
+            _ => panic("specializing an unchecked field default")
+        }
+    }
+    if c.out.expr(declared).type == checked::ERR || !c.default_specialize(key) {
+        return declared
+    }
+    let prior: ?checked::ExprId = c.rows.defaults.cached(owner, key)
+    if prior != null {
+        return prior
+    }
+    let i: ?u32 = owner.named_index()
+    if i == null {
+        panic("field default owner is not a named type")
+    }
+    let generic: ?u32 = (try c->engine_table_type_at(i)).generic
+    if generic == null {
+        panic("specializing a default without a generic owner")
+    }
+    try c->engine_table_type_at(generic)
+    let to: checked::Run<checked::Type> = c.out->add_types(c.input.types.row(i).args)
+    var frame = EngineDefaultFrame{
+        origin: c.input.types.row(key.decl).src,
+        seal: SealWork.new(),
+        ..
+    }
+    try c->engine_enter_default_scope(key, mut frame)
+    // The declaration already checked these types. Only materialize the value.
+    let types = EngineFoldTypes{ from: c.ctx.field_scope, to: to, .. }
+    var needed: ?checked::Type = null
+    let value: checked::ExprId!BodyError = c->engine_fold_default(key, declared, types, mut needed)
+    c->engine_leave_declaration(mut frame)
+    if value.error != null {
+        return value.error
+    }
+    c.rows.defaults.values->push(EngineDefaultValue{ owner: owner, default: key, value: value })
+    return value
+}
+
+// zig: field_defaults.zig:Key
+struct EngineDefaultValue {
+    owner: checked::Type,
+    default: EngineDefaultKey,
+    value: checked::ExprId,
+}
+
+// Both references belong to the same template. Image offsets are not
+// expression IDs in the current body's arena.
+enum EngineDefaultSite {
+    Local {
+        key: EngineDefaultKey,
+        value: checked::ExprId,
+    },
+    Installed {
+        key: ObjectRef,
+        value: ObjectRef,
+    },
+}
+
+// zig: field_defaults.zig:Use
+struct EngineDefaultUse {
+    signature: u32,
+    owner: checked::Type,
+    site: EngineDefaultSite,
+}
+
+fn (state: EngineDefaultState).cached(
+    owner: checked::Type,
+    key: EngineDefaultKey,
+) ?checked::ExprId {
+    for prior in state.values {
+        if prior.owner == owner && prior.default == key {
+            return prior.value
+        }
+    }
+    return null
+}
+
+// zig: instances.zig:DefaultBindings
+struct EngineDefaultBindings {
+    values: Map<u32, checked::ExprId> = Map<u32, checked::ExprId>.new(),
+}
+
+// zig: field_defaults.zig:use
+fn (c: mut Engine)->engine_use(
+    owner: checked::Type,
+    field: Field,
+    pos: usize,
+    at: u32,
+    slot: mut checked::ExprId,
+) !BodyError {
+    let i: ?u32 = owner.named_index()
+    let ref: ?ObjectRef = field.default
+    if i == null || ref == null {
+        return BodyError.WrongDeclaration
+    }
+    let decl: u32 = (try c->engine_table_type_at(i)).decl(i)
+    let key = EngineDefaultKey{ decl: decl, field: pos, expr: ref }
+    let src: SourceRef = c.input.types.row(decl).src
+    let decl_owner: checked::Type = checked::Type.of_named(decl)
+    var value: ?checked::ExprId = c.rows.defaults.cached(decl_owner, key)
+    if value == null && src.in_std() {
+        value = try c->engine_installed_default(decl_owner, key)
+    }
+    if value == null {
+        for j in 0..<c.rows.defaults.checking.len() {
+            if c.rows.defaults.checking[j] == key {
+                c->engine_report(
+                    at,
+                    "constant-cycle",
+                    "this literal uses the default of `${field.name}` while that default is being worked out",
+                    "give the field explicitly, or write its default without the constant that uses it",
+                )
+                slot.* = c->engine_err_expr()
+                return
+            }
+        }
+        let site: ?RecordFieldSource = c.input.record_field_source(src, field).clone()
+        if (
+            site != null
+            && site.leaf != null
+            && !try c->engine_types_is_open(field.type)
+            && i == decl
+        ) {
+            // Admission already folded this closed leaf.
+            let leaf: checked::ExprId = site.leaf.make(mut c.out, field.type)
+            c.rows.defaults.values->push(
+                EngineDefaultValue{ owner: decl_owner, default: key, value: leaf },
+            )
+            value = leaf
+        } else {
+            let declared: Field = (try c->engine_table_type_at(decl)).fields[pos].clone()
+            value = try c->engine_check_declaration(declared, key)
+        }
+    }
+    if c.input.field_defaults.collecting {
+        c.input->default_marks(src, field.start)
+        let file: ?u32 = src.declaration_unit()
+        if file != null {
+            let nested: ?Set<DefaultCall> = c.input.field_defaults.calls.get(field.source_key(file))
+            if nested != null {
+                for call in nested.items() {
+                    c.rows.default_calls->push(call)
+                }
+            }
+        }
+    }
+    if c.out.expr(value).type == checked::ERR || !c.default_specialize(key) {
+        slot.* = value
+    } else if !try c->engine_types_is_open(owner) {
+        slot.* = try c->engine_specialized(owner, key)
+    } else {
+        let in_body: bool = c.ctx.header != null || c.ctx.anon
+        // A declaration has no body template to replay on instantiation, so
+        // it needs the whole value in its own parameters.
+        if !in_body && i != decl {
+            let from: checked::Run<checked::Type> = c.out->add_types(c.input.types.row(decl).args)
+            let to: checked::Run<checked::Type> = c.out->add_types(c.input.types.row(i).args)
+            slot.* = try c->default_for_owner(value, from, to)
+            return
+        }
+        let kind: checked::ExprKind = c.out.expr(value).kind
+        let open_value: checked::ExprId = c->engine_new(field.type, kind)
+        slot.* = open_value
+        // Anonymous frames share the enclosing function’s root ordinal.
+        if in_body && !c.input.fact_key.test_ {
+            c.rows.defaults.uses->push(
+                EngineDefaultUse{
+                    signature: c.input.fact_key.ordinal,
+                    owner: owner,
+                    site: EngineDefaultSite.Local{ key: key, value: open_value },
+                },
+            )
+        }
+    }
+}
+
+// A copy of default `v` with its parameters `from` replaced by `to` in every
+// part, not only in the root's type: an operand left in the parameters of
+// its own declaration would never get a concrete type. Operands are written
+// before the value that holds them, as the walk's demands need.
+fn (c: mut Engine)->default_for_owner(
+    v: checked::ExprId,
+    from: checked::Run<checked::Type>,
+    to: checked::Run<checked::Type>,
+) checked::ExprId!BodyError {
+    if host::stack_low() {
+        let turn = EngineTurn.DefaultForOwner{ v: v, from: from, to: to }
+        let answer: EngineAnswer = try c->engine_fresh_stack(turn)
+        return answer.expr ?? v
+    }
+    let row: checked::Expr = c.out.expr(v)
+    let t: checked::Type = try c->engine_types_subst(row.type, from, to)
+    var k: checked::ExprKind = row.kind
+    match k {
+        checked::ExprKind.Binary => {
+            k.lhs = try c->default_for_owner(k.lhs, from, to)
+            k.rhs = try c->default_for_owner(k.rhs, from, to)
+        }
+        checked::ExprKind.Neg => k.operand = try c->default_for_owner(k.operand, from, to)
+        checked::ExprKind.Not => k.operand = try c->default_for_owner(k.operand, from, to)
+        checked::ExprKind.BitNot => k.operand = try c->default_for_owner(k.operand, from, to)
+        checked::ExprKind.Convert => k.operand = try c->default_for_owner(k.operand, from, to)
+        checked::ExprKind.Wrap => k.operand = try c->default_for_owner(k.operand, from, to)
+        checked::ExprKind.Field => k.object = try c->default_for_owner(k.object, from, to)
+        checked::ExprKind.StructLit => k.fields = try c->defaults_for_owner(k.fields, from, to)
+        checked::ExprKind.Variant => k.fields = try c->defaults_for_owner(k.fields, from, to)
+        checked::ExprKind.ArrayLit => k.items = try c->defaults_for_owner(k.items, from, to)
+        // A folded default holds nothing else with operands.
+        _ => {}
+    }
+    return c->engine_new(t, k)
+}
+
+fn (c: mut Engine)->defaults_for_owner(
+    run: checked::ExprRun,
+    from: checked::Run<checked::Type>,
+    to: checked::Run<checked::Type>,
+) checked::ExprRun!BodyError {
+    if run.count == 0 {
+        return run
+    }
+    var items = List<checked::ExprId>.new()
+    for i in 0..<run.count {
+        let v: checked::ExprId = c.out.item_run(run)[usize(i)]
+        items->push(try c->default_for_owner(v, from, to))
+    }
+    return c.out->add_items(items)
+}
+
+struct EngineImageDefault {
+    value: u32,
+    specialize: bool,
+}
+
+fn engine_image_default(objects: []u8, offset: u32) EngineImageDefault!RowError {
+    let row: []u8 = try object_at(objects, [], offset, row_kind(DEFAULT_OBJECT))
+    var r = In{ form: RefForm.Image, .. }
+    try r->word(row)  // Original expression.
+    try r->word(row)  // Declaration file.
+    for _ in 0..<try r->count(row) {
+        try r->bytes(row)
+        try r->type(row)
+    }
+    let value: ?u32 = try r->maybe_word(row)
+    if value == null || value >= offset || try r->flag(row) {
+        return RowError.Malformed
+    }
+    let specialize: bool = try r->flag(row)
+    if r.at != row.len() {
+        return RowError.Malformed
+    }
+    return EngineImageDefault{ value: value, specialize: specialize }
+}
+
+fn (c: mut Engine)->engine_installed_default(
+    owner: checked::Type,
+    key: EngineDefaultKey,
+) checked::ExprId!BodyError {
+    let prefix: ?Prefix = c.input.types.installed()
+    if prefix == null {
+        return BodyError.PrefixDamage
+    }
+    if prefix.from_source() {
+        let row: TypeRow = prefix.live[0].types[usize(key.decl)]
+        let defaults: PackageDefaults = prefix.live[0].defaults
+        let src: SourceRef = row.src
+        match src {
+            SourceRef.Std => {
+                let root: ?u32 = defaults.roots.get(row.fields[key.field].source_key(src.index))
+                if root == null {
+                    return BodyError.PrefixDamage
+                }
+                let value: checked::ExprId = defaults.values.literal(mut c.out, root)
+                c.rows.defaults.values->push(
+                    EngineDefaultValue{ owner: owner, default: key, value: value },
+                )
+                return value
+            }
+            _ => return BodyError.PrefixDamage
+        }
+    }
+    let objects: []u8 = prefix.section(std_assets::PrefixSection.Objects)
+    let d: EngineImageDefault!RowError = engine_image_default(objects, key.expr.id)
+    if d.error != null {
+        return BodyError.PrefixDamage
+    }
+    let value: ?checked::ExprId!RowError = engine_folded_image(mut c.out, objects, d.value)
+    if value.error != null {
+        return BodyError.PrefixDamage
+    }
+    if value == null {
+        // Specialization still needs the installed default value here.
+        // An unsupported image node has not reached constant folding.
+        return c->unported("zig:field_defaults.zig:specialized")
+    }
+    c->set_default_specialize(key, d.specialize)
+    c.rows.defaults.values->push(EngineDefaultValue{ owner: owner, default: key, value: value })
+    return value
+}
+
+// zig: field_defaults.zig:usesOf
+pub fn (c: mut Engine)->engine_field_defaults_uses_of(id: u32) List<EngineDefaultUse>!BodyError {
+    if id < c.input.written.start {
+        let indexes: EngineTypeIndexes = try c->engine_indexes()
+        let uses: ?List<EngineDefaultUse> = indexes.default_uses.get(id)
+        if uses != null {
+            return uses.clone()
+        }
+        return List<EngineDefaultUse>.new()
+    }
+    var uses = List<EngineDefaultUse>.new()
+    for u in c.rows.defaults.uses {
+        if u.signature == id {
+            uses->push(u)
+        }
+    }
+    return uses
+}
+
+// zig: field_defaults.zig:resolveUses
+pub fn (c: mut Engine)->engine_resolve_uses(
+    uses: []EngineDefaultUse,
+    from: checked::Run<checked::Type>,
+    to: checked::Run<checked::Type>,
+    out: mut EngineDefaultBindings,
+) !BodyError {
+    out.values->clear()
+    for u in uses {
+        let owner: checked::Type = try c->engine_types_subst(u.owner, from, to)
+        if owner == checked::ERR || try c->engine_types_is_open(owner) {
+            continue
+        }
+        match u.site {
+            EngineDefaultSite.Local => {
+                let value: checked::ExprId = try c->engine_specialized(owner, u.site.key)
+                out.values->put(u.site.value.index, value)
+            }
+            EngineDefaultSite.Installed => {
+                let key: EngineDefaultKey = try c->engine_installed_default_key(owner, u.site.key)
+                let value: checked::ExprId = try c->engine_specialized(owner, key)
+                out.values->put(u.site.value.id, value)
+            }
+        }
+    }
+}
+
+// The image stores a pointer to the shared declaration default, not the
+// position of its field. Recover the same key as a direct literal use.
+fn (c: mut Engine)->engine_installed_default_key(
+    owner: checked::Type,
+    ref: ObjectRef,
+) EngineDefaultKey!BodyError {
+    let i: ?u32 = owner.named_index()
+    if i == null || c.input.types->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    let decl: u32 = c.input.types.row(i).decl(i)
+    if c.input.types->demand(decl) == null {
+        return BodyError.PrefixDamage
+    }
+    for pos, field in c.input.types.row(decl).fields {
+        if field.default == ref {
+            return EngineDefaultKey{ decl: decl, field: pos, expr: ref }
+        }
+    }
+    return BodyError.PrefixDamage
+}

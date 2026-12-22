@@ -223,3 +223,8 @@ int32_t kova_host_fresh_stack(kova_host_resume resume, void *state, const void *
 typedef void (*kova_written_resume)(void *, const void *, void *, void *, void *, void *);
 int32_t kova_host_fresh_written(kova_written_resume resume, void *reader, const void *source,
                                 void *names, void *store, void *diags, void *call);
+
+// A body check borrows both the source and its syntax arena read-only.
+typedef void (*kova_forward_resume)(void *, const void *, const void *, void *, void *);
+int32_t kova_host_fresh_forward(kova_forward_resume resume, void *state, const void *source,
+                                const void *arena, void *input, void *call);

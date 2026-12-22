@@ -40,7 +40,7 @@ import verify_switch
 import zig_reference
 from bootstrap import seed
 import facts_check
-from verdicts import SUMMARY
+from verdicts import SUMMARY, UNCHECKED
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 ROOT = SOURCE_ROOT
@@ -187,12 +187,12 @@ class Step:
             return [f'exit {self.rc}']
         if self.wall is None or self.cpu is None:
             return ['missing wall/CPU receipt']
-        return []
+        return [f'the checker could not decide a body: {line}' for line in self.summary if UNCHECKED in line]
 
 
 def summary_lines(log):
     with log.open(errors='replace') as f:
-        return [line.rstrip('\n') for line in f if SUMMARY.match(line)]
+        return [line.rstrip('\n') for line in f if SUMMARY.match(line) or UNCHECKED in line]
 
 
 def case_seconds(row, clock):

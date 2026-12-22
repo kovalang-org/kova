@@ -1,0 +1,792 @@
+//! The reference job owns publication in comparison mode. Measure the
+//! reference packet, not the prefix the forward walk managed to visit.
+import std
+import std::env
+import std::fs
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (s: mut Forward)->configure(io: std::Io) ?String {
+    let mode: ?String = env::get("KOVA_CHECKER", io)
+    s.compare = mode == "compare"
+    s.trap = mode == "trap"
+    s.cut = mode == "cut"
+    s.enabled = s.compare || s.trap || s.cut || mode == "new"
+    if s.trap {
+        s.trap_log = env::get("KOVA_CHECKER_DIFF", io)
+    }
+    if s.compare {
+        return env::get("KOVA_CHECKER_DIFF", io) ?? ""
+    }
+    return null
+}
+
+fn InitializerChecks.of(io: std::Io) InitializerChecks {
+    let mode: ?String = env::get("KOVA_CHECKER", io)
+    let compare: bool = mode == "compare" && env::get("KOVA_CHECKER_DIFF", io) != null
+    return InitializerChecks{
+        enabled: mode == "new" || mode == "cut" || compare,
+        compare: compare,
+        ..
+    }
+}
+
+// Records what the body checker says about an initializer that it doesn't
+// accept, as a body's row: the value stands where a body does.
+fn (c: mut Engine)->compare_initializer(
+    e: ast::ExprRef,
+    inherits: bool,
+    new: []diag::Diagnostic,
+    first: usize,
+    failed: bool,
+) {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let s: Forward = c.initializers[0]
+    let old: []diag::Diagnostic = c.diags.items[first..]
+    var verdict = "refuse"
+    var reason: usize = 0
+    var kind = ""
+    let detail: String
+    if new.len() == 0 && !inherits {
+        verdict = "decline"
+        reason = s.reason
+        if reason == 0 {
+            reason = s.pending
+        }
+        detail = "an initializer, reference: ${report_names(old)}"
+    } else if !failed && old.len() == 0 {
+        kind = "verdict"
+        detail = "reference accepted: ${report_names(new)}"
+    } else if new.len() != 0 && old.len() == 0 {
+        kind = "diagnostic"
+        detail = "reference silent: ${report_names(new)}"
+    } else if !same_reports(new, old) {
+        if new.len() != 0 {
+            kind = first_difference(old, new)
+        }
+        if kind == "" {
+            kind = "diagnostic"
+        }
+        detail = "${report_names(old)} -> ${report_names(new)}"
+    } else {
+        detail = ""
+    }
+    let key = "${c.src.name}:${node.start}:${node.end}"
+    let tail = "0\t0\t0\t${reason}\t${forward_family(reason)}\n"
+    c.input.initializers.records->append("${key}\tbody\t${verdict}\t${tail}")
+    if kind != "" {
+        c.input.initializers.records->append("${key}\t${kind}\t${detail}\t${tail}")
+    }
+    if kind != "" || verdict == "decline" {
+        var text = "=== ${key} ${verdict} ${kind}: ${detail}\n"
+        write_reports(mut text, "old", c.src, old, new)
+        write_reports(mut text, "new", c.src, new, old)
+        c.input.initializers.reports->append("${text}\n")
+    }
+}
+
+// Writes what the initializers checked since the last call gave.
+fn (b: mut BodyInput)->write_initializers(io: std::Io) {
+    if b.initializers.records == "" {
+        return
+    }
+    let path: ?String = env::get("KOVA_CHECKER_DIFF", io)
+    if path == null || path == "" {
+        return
+    }
+    let failed: bool = (
+        append_comparison(path, b.initializers.records, io).error != null
+        || append_comparison("${path}.reports", b.initializers.reports, io).error != null
+    )
+    if failed {
+        panic("cannot write KOVA_CHECKER_DIFF")
+    }
+    b.initializers.records = ""
+    b.initializers.reports = ""
+}
+
+fn forward_family(n: usize) String {
+    if n >= 1000 && n < 2300 {
+        let families: [_]String = [
+            "types",
+            "names",
+            "generics",
+            "control",
+            "errors",
+            "flow",
+            "facts",
+            "tasks",
+            "foreign",
+            "finish",
+            "diagnostics",
+            "tests",
+            "members",
+        ]
+        return families[n / 100 - 10].clone()
+    }
+    if n >= 100 && n < 200 {
+        return "flow"
+    }
+    if n >= 200 && n < 300 {
+        return "control"
+    }
+    match n {
+        3,
+        12,
+        13,
+        16,
+        17,
+        18,
+        21,
+        22,
+        34,
+        35,
+        36,
+        37,
+        39,
+        43,
+        316,
+        320,
+        324,
+        325,
+        333,
+        334,
+        336,
+        337 => return "types"
+        14, 19, 20, 25, 26, 27, 28, 30, 41, 42, 312, 322, 326, 328 => return "names"
+        31, 32, 33, 323 => return "generics"
+        6, 7, 9, 11, 23, 24, 38, 40, 59, 60, 314, 321 => return "control"
+        4, 15, 62, 310 => return "errors"
+        2, 5, 44, 51, 52, 53, 54, 55, 56, 57, 58, 63, 64, 307, 309, 327, 332 => return "flow"
+        50 => return "facts"
+        61, 300, 301, 302, 304, 305, 306, 308, 311, 313, 315, 329, 330, 331, 335 => return "finish"
+        _ => return "frame"
+    }
+}
+
+// One label per job. On success use the first statement, not a charge
+// against every family reached inside that statement.
+fn (s: Forward).accepted_family(b: BodyInput) String {
+    if b.type_parameters.len() != 0 {
+        return "generics"
+    }
+    if b.result != null && b.result.is_union() {
+        return "errors"
+    }
+    if s.rows.len() == 0 {
+        return "frame"
+    }
+    let first: checked::Stmt = s.rows[0]
+    match first {
+        checked::Stmt.Local,
+        checked::Stmt.Assign,
+        checked::Stmt.CopyRun,
+        checked::Stmt.AdoptRun => return "flow"
+        checked::Stmt.Call => return "names"
+        checked::Stmt.If,
+        checked::Stmt.Match,
+        checked::Stmt.Loop,
+        checked::Stmt.Range,
+        checked::Stmt.Each,
+        checked::Stmt.Block => return "control"
+        checked::Stmt.Iterate,
+        checked::Stmt.Yield,
+        checked::Stmt.Group,
+        checked::Stmt.Spawn,
+        checked::Stmt.Lock => return "tasks"
+        checked::Stmt.PtrWrite, checked::Stmt.PtrFree, checked::Stmt.PtrCopy => return "foreign"
+        checked::Stmt.Ret => {
+            if first.value != null {
+                match s.out.expr(first.value).kind {
+                    checked::ExprKind.Call, checked::ExprKind.Local => return "names"
+                    checked::ExprKind.Try => return "errors"
+                    _ => return "types"
+                }
+            }
+            return "errors"
+        }
+        _ => return "frame"
+    }
+}
+
+fn wire_difference(candidate: []u8, reference: []u8) String {
+    for i, v in candidate {
+        if i >= reference.len() {
+            break
+        }
+        if v != reference[i] {
+            return "wire byte ${i}: ${v} vs ${reference[i]}, lengths ${candidate.len()} vs ${reference.len()}"
+        }
+    }
+    return "wire length ${candidate.len()} vs ${reference.len()}"
+}
+
+fn same_reports(a: []diag::Diagnostic, b: []diag::Diagnostic) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i, x in a {
+        if !same_report(x, b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+fn same_report(x: diag::Diagnostic, y: diag::Diagnostic) bool {
+    if (
+        x.name != y.name
+        || x.warning != y.warning
+        || x.file != y.file
+        || x.line != y.line
+        || x.col != y.col
+        || x.source_index != y.source_index
+        || x.external_line != y.external_line
+        || x.message != y.message
+        || x.fix != y.fix
+        || x.std_query != y.std_query
+        || !same_edit(x, y)
+        || x.kept != y.kept
+        || x.cause != y.cause
+        || x.verify_edit != y.verify_edit
+        || x.detail != y.detail
+        || x.unreached != y.unreached
+        || x.hides_rest != y.hides_rest
+    ) {
+        return false
+    }
+    return true
+}
+
+fn same_edit(x: diag::Diagnostic, y: diag::Diagnostic) bool {
+    if x.edit.len() != y.edit.len() {
+        return false
+    }
+    for j, p in x.edit {
+        let q: diag::Piece = y.edit[j]
+        if p.start != q.start || p.end != q.end || p.file != q.file || p.text != q.text {
+            return false
+        }
+    }
+    return true
+}
+
+// The order a person sees. Reports at one position keep the order the walk
+// made them.
+fn shown_reports(prior: []diag::Diagnostic, reports: []diag::Diagnostic) List<diag::Diagnostic> {
+    var shown = List<diag::Diagnostic>.new()
+    for d in prior {
+        shown->push(d.clone())
+    }
+    for d in reports {
+        shown->push(d.clone())
+    }
+    diag::sort(mut shown)
+    return shown
+}
+
+// A walk that found an error drops its warnings, so a list never mixes them.
+// Where one does, only equality will do.
+fn only_errors(reports: []diag::Diagnostic) bool {
+    for d in reports {
+        if d.warning {
+            return false
+        }
+    }
+    return reports.len() != 0
+}
+
+// The code that replaced the reference's, by what was lost: a
+// proof about an optional or about a result. A variant's keeps its code.
+// Such a row still needs a review as "wording".
+fn merged_code(d: diag::Diagnostic) String {
+    match d.name {
+        "null-here" => return "maybe-null"
+        "error-here" => return "maybe-error"
+        "narrowing-ended", "narrowing-loop", "narrowing-scope" => {}
+        _ => return d.name.clone()
+    }
+    if (
+        d.message.contains("` may no longer be `")
+        || d.message.contains("ends the variant narrowing of `")
+    ) {
+        return d.name.clone()
+    }
+    if d.message.contains("` may hold an error ") {
+        return "maybe-error"
+    }
+    if d.name == "narrowing-scope" {
+        // Its message only names the type; its fix tests the error of a result.
+        let start: ?std::Cut = d.message.cut("` is ")
+        if start != null && d.fix != null && d.fix.contains("${start.before[1..]}.error ") {
+            return "maybe-error"
+        }
+    }
+    return "maybe-null"
+}
+
+// Allowed only for the bodies a reviewer listed one by one. Every other
+// reader of the records must see a plain difference.
+fn needs_listing(old: String, new: String) bool {
+    return (
+        (new == "maybe-null" && (old == "type-mismatch" || old == "optional-value"))
+        || (new == "maybe-error" && old == "result-value")
+    )
+}
+
+// "later" when the first error is identical, "wording" when it is the same
+// error at the same place in other words, and empty when it is another one.
+fn first_difference(old: []diag::Diagnostic, new: []diag::Diagnostic) String {
+    if !only_errors(old) || !only_errors(new) {
+        return ""
+    }
+    let x: diag::Diagnostic = old[0]
+    let y: diag::Diagnostic = new[0]
+    if same_report(x, y) {
+        return "later"
+    }
+    if (
+        (x.name != y.name && merged_code(x) != y.name && !needs_listing(x.name, y.name))
+        || x.file != y.file
+        || x.line != y.line
+        || x.col != y.col
+        || x.source_index != y.source_index
+        || x.external_line != y.external_line
+        || x.unreached != y.unreached
+        || x.hides_rest != y.hides_rest
+    ) {
+        return ""
+    }
+    return "wording"
+}
+
+// The candidate's edit in a form the runner can apply: one piece a line. The
+// runner looks for the reference's code, which the edit must make disappear.
+fn edit_rows(d: diag::Diagnostic, code: String, key: String) String {
+    var rows = ""
+    for p in d.edit {
+        let text: String = (
+            p.text
+            .replace_all("\\", "\\\\")
+            .replace_all("\n", "\\n")
+            .replace_all("\t", "\\t")
+            .replace_all("\r", "\\r")
+        )
+        rows->append(
+            "${key}\t${code}\t${d.file}\t${p.file ?? d.file}\t${p.start}\t${p.end}\t${text}\n",
+        )
+    }
+    return rows
+}
+
+fn report_names(reports: []diag::Diagnostic) String {
+    var names = ""
+    for i, d in reports {
+        if i != 0 {
+            names->append(",")
+        }
+        names->append(d.name)
+    }
+    return names
+}
+
+// For a person to read. Mark each report the other walk did not make.
+fn write_reports(
+    w: mut String,
+    title: String,
+    src: diag::Source,
+    reports: []diag::Diagnostic,
+    other: []diag::Diagnostic,
+) {
+    w->append("--- ${title}: ${reports.len()}\n")
+    for d in reports {
+        var matched = false
+        for x in other {
+            if same_report(d, x) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            w->append("[only ${title}]\n")
+        }
+        let line: ?String = d.external_line
+        if line != null {
+            diag::render_one(mut w, d, line)
+        } else if d.file == src.name {
+            diag::render_one(mut w, d, src.line_text(d.line))
+        } else {
+            diag::render_one(mut w, d, "")
+        }
+        for p in d.edit {
+            w->append("  edit: ${p.file ?? d.file} ${p.start}..${p.end} `${p.text}`\n")
+        }
+    }
+}
+
+struct FailedEffects {
+    first: u32,
+    called: List<u32>,
+    function_values: List<u32>,
+    lacks: u64,
+    generic: usize,
+    confirmed: usize,
+    calls_c: bool,
+    typed: List<TypedEntry>,
+}
+
+// The effects a failed body leaves for the package. After a whole walk they
+// must match. A stopped walk may name more functions than the reference
+// reached, never fewer, and so may one that skipped part of a statement.
+fn (s: Forward).failed_difference(w: FailedEffects, exact: bool) String {
+    let missing: String = left_out(w.called, s.called, w.first)
+    if missing != "" {
+        return "call ${missing} missing, walked ${s.walked}"
+    }
+    let value: String = left_out(w.function_values, s.function_values, w.first)
+    if value != "" {
+        return "function value ${value} missing, walked ${s.walked}"
+    }
+    if (w.lacks & ~s.lacks) != 0 {
+        return "capability ${w.lacks} vs ${s.lacks}, walked ${s.walked}"
+    }
+    for entry in s.typed {
+        var found = false
+        for other in w.typed {
+            found = found || same_annotations([entry], [other])
+        }
+        if !found {
+            return "inferred local edit at ${entry.start} added"
+        }
+    }
+    if !s.walked || s.skipped || !exact {
+        return ""
+    }
+    let more: String = left_out(s.called, w.called, w.first)
+    if more != "" {
+        return "call ${more} added"
+    }
+    let other: String = left_out(s.function_values, w.function_values, w.first)
+    if other != "" {
+        return "function value ${other} added"
+    }
+    if w.lacks != s.lacks {
+        return "capability ${w.lacks} vs ${s.lacks}"
+    }
+    if w.generic != filled_uses(s.generic_uses) || w.confirmed != filled_uses(s.confirmed) {
+        return "generic uses ${w.generic}/${w.confirmed} vs ${filled_uses(s.generic_uses)}/${filled_uses(s.confirmed)}"
+    }
+    if w.calls_c != (s.foreign_call != null) {
+        return "C call"
+    }
+    return ""
+}
+
+// This walk reserves a use before it knows the types; one left empty by a
+// failed call counts for nothing.
+fn filled_uses(uses: []EngineGenericUse) usize {
+    var count: usize = 0
+    for use in uses {
+        if use.args.count != 0 {
+            count += 1
+        }
+    }
+    return count
+}
+
+// The first of the package's own slots in `wanted` that `held` lacks. No
+// consumer asks whether an installed function was called.
+fn left_out(wanted: []u32, held: []u32, first: u32) String {
+    for slot in wanted {
+        if slot >= first && !held.contains(slot) {
+            return "${slot}"
+        }
+    }
+    return ""
+}
+
+fn (w: mut BodyWorkspace)->compare_body(
+    m: mut checked::Module,
+    observer: MarkVisitor,
+    before: usize,
+    result: BodyOutcome,
+    path: String,
+    io: std::Io,
+) {
+    let old: checked::BodyId
+    match result {
+        BodyOutcome.Published => old = result.body
+        BodyOutcome.Unparsed => return
+    }
+    let effects = FailedEffects{
+        first: w.engine.input.written.start,
+        called: w.called.clone(),
+        function_values: w.function_values.clone(),
+        lacks: w.lacks,
+        generic: filled_uses(w.generic_uses),
+        confirmed: filled_uses(w.confirmed),
+        calls_c: w.calls_c,
+        typed: w.typed.clone(),
+    }
+    let s: mut Forward = mut w.forward
+    let c: mut Engine = mut w.engine
+    var uses: usize = 0
+    var actions: usize = 0
+    let depth: usize = c.nesting.peak
+    let rows: checked::FactRows = c.out.fact_rows()
+    for i in s.first..<rows.template_count() {
+        let packet: checked::Template = rows.template(checked::TemplateId{ index: u32(i) })
+        uses += usize(packet.occurrences.count)
+        actions += usize(packet.actions.count)
+    }
+    var had_reports: bool = c.diags.items.len() != before || c.out.body(old).erred
+    let old_reports: List<diag::Diagnostic>
+    let new_reports: List<diag::Diagnostic>
+    if s.refusal != 0 {
+        // Both walks share the errors already shown on the body's lines.
+        let prior: List<diag::Diagnostic> = errors_on_lines(
+            c.src,
+            c.diags.items[..<before],
+            c.input.span,
+        )
+        had_reports = had_reports || prior.len() != 0
+        old_reports = shown_reports(prior, c.diags.items[before..])
+        new_reports = shown_reports(prior, s.reports.items)
+    } else {
+        old_reports = List<diag::Diagnostic>.new()
+        new_reports = List<diag::Diagnostic>.new()
+    }
+    var kind = ""
+    var detail = ""
+    let verdict: String
+    var candidate_id: ?checked::BodyId = s.accepted
+    if s.inherited != null {
+        candidate_id = s.inherited
+    }
+    var reason: usize = s.reason
+    if candidate_id != null {
+        if s.inherited != null {
+            verdict = "refuse"
+        } else {
+            verdict = "accept"
+        }
+        if s.inherited != null && !c.out.body(old).erred {
+            kind = "verdict"
+            detail = "reference did not inherit a signature error"
+        } else if s.inherited != null && c.diags.items.len() != before {
+            kind = "diagnostic"
+            detail = "missing reports after signature error"
+        } else if s.inherited == null && c.out.body(old).erred {
+            kind = "unsafe"
+            detail = "reference reported"
+        } else if s.inherited == null && !same_reports(s.reports.items, c.diags.items[before..]) {
+            kind = "unsafe"
+            detail = "ordered warnings"
+        } else if !s.types_match {
+            kind = "output"
+            detail = "type creation order"
+        } else if !same_annotations(s.typed, w.typed) {
+            kind = "output"
+            detail = "inferred local edits"
+        } else {
+            mem::swap(mut m.bodies, mut s.out)
+            let candidate: ?List<u8> = observer.comparison_bytes(
+                m,
+                candidate_id,
+                c.input.types.len(),
+            )
+            mem::swap(mut m.bodies, mut s.out)
+            mem::swap(mut m.bodies, mut c.out)
+            let reference: ?List<u8> = observer.comparison_bytes(m, old, c.input.types.len())
+            mem::swap(mut m.bodies, mut c.out)
+            if candidate == null || reference == null {
+                kind = "output"
+                detail = "body outside wire type range"
+            } else if candidate != reference {
+                kind = "output"
+                detail = wire_difference(candidate, reference)
+            }
+        }
+    } else if s.refusal != 0 {
+        verdict = "refuse"
+        reason = 0
+        let refuses: bool = has_error(new_reports)
+        let refused: bool = has_error(old_reports) || c.out.body(old).erred
+        if !had_reports {
+            kind = "verdict"
+            detail = "reference accepted: ${report_names(new_reports)}"
+        } else if new_reports.len() == 0 {
+            kind = "diagnostic"
+            detail = "refusal without reports"
+        } else if refused && !refuses {
+            kind = "unsafe"
+            detail = "only warns, reference refused"
+        } else if refuses && !refused {
+            kind = "verdict"
+            detail = "reference only warned"
+        } else if !same_reports(new_reports, old_reports) {
+            let first: String = first_difference(old_reports, new_reports)
+            if first != "" {
+                kind = own first
+                detail = "${report_names(old_reports)} -> ${report_names(new_reports)}"
+            } else {
+                kind = "diagnostic"
+                detail = "shown reports"
+            }
+        }
+    } else {
+        verdict = "decline"
+    }
+    if (
+        (kind == "" || kind == "later" || kind == "wording")
+        && s.if_let_fix != null
+        && (candidate_id != null || s.refusal != 0)
+    ) {
+        if !c.same_if_let_fix(s.if_let_fix) {
+            kind = "diagnostic"
+            detail = "if-let applied source"
+        }
+    }
+    if (
+        (kind == "" || kind == "later" || kind == "wording")
+        && (candidate_id != null || s.refusal != 0)
+    ) {
+        for fix in s.anon_fixes {
+            if c.file.arena.reported.get(fix.ref).fix != fix.text {
+                kind = "diagnostic"
+                detail = "anonymous header fix"
+                break
+            }
+        }
+    }
+    if (
+        (kind == "" || kind == "later" || kind == "wording")
+        && (candidate_id != null || s.refusal != 0)
+        && s.printed != null
+        && s.printed.counter != null
+    ) {
+        let mine: ForwardCounter = s.printed.counter
+        if (
+            c.file.counters[mine.slot].written != mine.written
+            || (mine.written != null && c.file.counters[mine.slot].fits != mine.fits)
+        ) {
+            kind = "diagnostic"
+            detail = "type of a loop's counter"
+        }
+    }
+    let reworded: bool = kind == "wording"
+    if reworded && needs_listing(old_reports[0].name, new_reports[0].name) {
+        kind = "diagnostic"
+    }
+    let name: String = (
+        c.src.name
+        .replace_all("\t", " ")
+        .replace_all("\n", " ")
+        .replace_all("\r", " ")
+    )
+    let key = "${name}:${s.start}:${s.end}"
+    let family: String
+    if candidate_id != null {
+        family = s.accepted_family(c.input)
+    } else {
+        family = forward_family(s.reason)
+    }
+    let tail = "${uses}\t${actions}\t${depth}\t${reason}\t${family}\n"
+    var record = "${key}\tbody\t${verdict}\t${tail}"
+    if kind != "" {
+        record->append("${key}\t${kind}\t${detail}\t${tail}")
+    }
+    // Also where later errors differ: the package reads these effects.
+    if s.refusal != 0 || s.inherited != null {
+        let state: String = s.failed_difference(effects, kind == "")
+        if state != "" {
+            record->append("${key}\tstate\t${state}\t${tail}")
+        }
+    }
+    if append_comparison(path, record, io).error != null {
+        panic("cannot write KOVA_CHECKER_DIFF")
+    }
+    if s.refusal != 0 && kind != "" {
+        var text = "=== ${key} ${kind}: ${detail}\n"
+        write_reports(mut text, "old", c.src, old_reports, new_reports)
+        write_reports(mut text, "new", c.src, new_reports, old_reports)
+        text->append("\n")
+        if append_comparison("${path}.reports", text, io).error != null {
+            panic("cannot write KOVA_CHECKER_DIFF")
+        }
+        // An edit the reference offers too needs no trial.
+        if reworded && !same_edit(new_reports[0], old_reports[0]) {
+            let edited: String = edit_rows(new_reports[0], old_reports[0].name, key)
+            if edited != "" && append_comparison("${path}.edits", edited, io).error != null {
+                panic("cannot write KOVA_CHECKER_DIFF")
+            }
+        }
+    }
+}
+
+fn append_comparison(path: String, record: String, io: std::Io) !std::IoError {
+    var out: fs::FileWriter = try fs::FileWriter.open(path, fs::IfExists.Append, io)
+    try out->write(record, io)
+}
+
+// Peak depth of the reference walk, not the checked tree. A choice used as
+// a statement has both a statement and an expression frame. Count a seal's
+// cleanup point even for an empty function. Zero disables collection.
+struct BodyNesting {
+    current: usize = 0,
+    peak: usize = 0,
+}
+
+fn (n: mut BodyNesting)->enter() {
+    if n.current != 0 {
+        n.current += 1
+        if n.current > n.peak {
+            n.peak = n.current
+        }
+    }
+}
+
+fn (n: mut BodyNesting)->leave() {
+    if n.current != 0 {
+        n.current -= 1
+    }
+}
+
+fn (n: mut BodyNesting)->point() {
+    if n.current != 0 && n.current + 2 > n.peak {
+        n.peak = n.current + 2
+    }
+}
+
+// Whether the job reached the end of its body, so that everything it leaves
+// can be compared, not only what the first error settles.
+fn (s: Forward).complete() bool {
+    return (
+        s.accepted != null || s.inherited != null || (s.refused != null && s.walked && !s.skipped)
+    )
+}
+
+// Body wire stores row numbers, not the keys that gave them meaning.
+// Compare both journals before either is folded into the enclosing job.
+fn (s: mut Forward)->record_types(types: TypeStore) {
+    s.type_count = types.len()
+    s.created->clear()
+    for entry in types.interned() {
+        s.created->push(entry.clone())
+    }
+}
+
+fn (s: Forward).same_types_created(types: TypeStore) bool {
+    let entries: []MadeEntry = types.interned()
+    if types.len() != s.type_count || entries.len() != s.created.len() {
+        return false
+    }
+    for i, entry in entries {
+        if entry.value != s.created[i].value || entry.key != s.created[i].key {
+            return false
+        }
+    }
+    return true
+}

@@ -1,0 +1,75 @@
+//! What a body gets when the walk stops at something nobody has proven to be
+//! an error: one report at the statement, which blames the checker and not the
+//! program. Only `KOVA_CHECKER=cut` asks for it while bodies can still fall
+//! back.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// Where the first thing the walk couldn't decide stands.
+struct ForwardStopped {
+    at: ?u32 = null,
+    // The walk went on after this one, and knew only the statement's slot.
+    pending: ?u32 = null,
+}
+
+// Runs in each enclosing block on the way out, innermost first. A block's
+// statements start after the statement around them, so only a stop that a
+// report has since explained gives way to a later one.
+fn (s: mut ForwardStopped)->note(at: u32) {
+    if s.at == null || s.at < at {
+        s.at = at
+    }
+}
+
+// Ends a job that proved neither the body nor an error in it. `sealed` is the
+// body's row if the walk had added it.
+fn (s: mut Forward)->undecided_body(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    block: ast::Block,
+    from: checked::BodyMark,
+    sealed: ?checked::BodyId,
+) {
+    if !s.cut || b.types.prefix_status().error != null {
+        s.out->rollback(from)
+        return
+    }
+    s->cannot_check(src, a, b.span.start)
+    let row: checked::Body = s.stopped_row(src, block)
+    if sealed != null {
+        s.out->fact_rows()->rollback(from.facts)
+        s.out->publish_sealed(sealed, row)
+        s.refused = sealed
+    } else {
+        s.refused = s.out->publish(row)
+    }
+}
+
+// What the walk held goes: none of it is known to stand. `start` is where a
+// body or an initializer begins, for a stop outside any statement.
+fn (s: mut Forward)->cannot_check(src: diag::Source, a: ast::Arena, start: u32) {
+    s.reports.items->clear()
+    s.warnings.items->clear()
+    s.walked = false
+    let at: u32
+    let what: String
+    if s.stopped.at != null {
+        at = s.stopped.at
+        what = "statement"
+    } else if s.stopped.pending != null {
+        at = engine_stmt_start(a, s.stopped.pending)
+        what = "statement"
+    } else {
+        at = start
+        what = "code"
+    }
+    s.reports->add(
+        src,
+        at,
+        "cannot-check",
+        "the compiler can't check this construct yet: it may be right",
+        "write this ${what} another way, or report it with the lines around it",
+    )
+}

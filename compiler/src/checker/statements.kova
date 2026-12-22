@@ -1,0 +1,211 @@
+import kova_selfhost::ast
+import kova_selfhost::parser
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// zig: statements.zig:fieldOfType
+fn engine_field_of_type(fields: []Field, t: checked::Type) ?Field in fields {
+    for f in fields {
+        if f.type == t {
+            return f
+        }
+    }
+    return null
+}
+
+fn unused_value_fix(in_arm: bool) String {
+    if in_arm {
+        return "an arm has no implicit result: assign a typed `let` declared before the match, or write `return` on this line"
+    }
+    return "bind it with `let`, or check it with `testing::expect`"
+}
+
+// zig: statements.zig:testIt
+fn engine_test_it(x: String) String {
+    return "test it: `if ${x}.error != null { … }`; to throw the error away on purpose, leave that block empty"
+}
+
+// zig: statements.zig:runRange
+fn copy_range(src: diag::Source, a: ast::Arena, r: ast::ExprRef) String {
+    let x: ast::ExprKind = a.expr(r).kind
+    match x {
+        ast::ExprKind.Slice => {
+            let end: String
+            if x.end != null {
+                end = parser::range_bound_text(src.text, x.end, a)
+            } else {
+                end = "${source_of(src, a, x.object)}.len()"
+            }
+            let start: String
+            if x.start != null {
+                start = parser::range_bound_text(src.text, x.start, a)
+            } else {
+                start = "0"
+            }
+            if x.inclusive {
+                return "${start}..=${end}"
+            }
+            return "${start}..<${end}"
+        }
+        _ => panic("expected a range assignment")
+    }
+}
+
+fn copy_operation(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    symbol: String,
+    many: bool,
+) {
+    let target: ast::ExprRef = write.target.strip_parens(a)
+    let x: ast::ExprKind = a.expr(target).kind
+    match x {
+        ast::ExprKind.Slice => {
+            let object: String = source_of(src, a, x.object)
+            let value: String = source_of(src, a, write.value)
+            let loop: String
+            if many {
+                let offset: String = copy_offset(src, a, x.start)
+                loop = "for i, y in ${value} { ${object}[${offset}i] ${symbol} y }"
+            } else {
+                loop = "for i in ${copy_range(src, a, target)} { ${object}[i] ${symbol} ${value} }"
+            }
+            let message = "`${symbol}` changes one value, and `${source_of(src, a, target)}` is a run of items, which `=` alone copies over"
+            reports->add(
+                src,
+                write.op_start,
+                "run-op",
+                own message,
+                "change each item in a loop: `${loop}`",
+            )
+        }
+        _ => panic("expected a range assignment")
+    }
+}
+
+fn copy_offset(src: diag::Source, a: ast::Arena, first: ?ast::ExprRef) String {
+    if first == null {
+        return ""
+    }
+    return "${source_of(src, a, first)} + "
+}
+
+fn copy_owners(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    item: String,
+    param: bool,
+) {
+    let target: ast::ExprRef = write.target.strip_parens(a)
+    let x: ast::ExprKind = a.expr(target).kind
+    match x {
+        ast::ExprKind.Slice => {
+            let why: String
+            if param {
+                why = "`${item}`, a type parameter, which may own what it holds"
+            } else {
+                why = "`${item}`s, which own what they hold"
+            }
+            let object: String = source_of(src, a, x.object)
+            let offset: String = copy_offset(src, a, x.start)
+            let message = "`${source_of(src, a, target)}` is a run of ${why}, and a copy over a run of values that own is not built yet"
+            let fix = "copy each in a loop, with `.clone()`: `for i, y in ${source_of(src, a, write.value)} { ${object}[${offset}i] = y.clone() }`"
+            reports->add(src, a.expr(target).start, "not-built", own message, own fix)
+        }
+        _ => panic("expected a range assignment")
+    }
+}
+
+fn copy_length(
+    out: checked::Bodies,
+    bounds: [2]?checked::ExprId,
+    inclusive: bool,
+    length: ?u64,
+) ?u64 {
+    // Bounds are usize. An inclusive end can be one past the largest usize.
+    var start = Exact{ .. }
+    let first: ?checked::ExprId = bounds[0]
+    if first != null {
+        let k: checked::ExprKind = out.expr(first).kind
+        match k {
+            checked::ExprKind.Int => start.lo = k.value.low
+            _ => return null
+        }
+    }
+    let last: ?checked::ExprId = bounds[1]
+    var end = Exact{ .. }
+    if last != null {
+        let k: checked::ExprKind = out.expr(last).kind
+        match k {
+            checked::ExprKind.Int => end.lo = k.value.low
+            _ => return null
+        }
+        if inclusive {
+            end = end + Exact{ lo: 1, .. }
+        }
+    } else if length != null {
+        end.lo = length
+    } else {
+        return null
+    }
+    if end < start {
+        return null
+    }
+    return (end - start).lo
+}
+
+fn copy_one_item(src: diag::Source, a: ast::Arena, r: ast::ExprRef) bool {
+    let x: ast::ExprKind = a.expr(r).kind
+    match x {
+        ast::ExprKind.Slice => {
+            if x.start == null || x.end == null {
+                return false
+            }
+            let end: ast::ExprRef = parser::strip_parens(x.end, a)
+            if x.inclusive {
+                return source_of(src, a, x.start) == source_of(src, a, end)
+            }
+            let b: ast::ExprKind = a.expr(end).kind
+            match b {
+                ast::ExprKind.Binary => {
+                    if b.op != ast::BinOp.Add {
+                        return false
+                    }
+                    let one: ast::ExprRef = parser::strip_parens(b.rhs, a)
+                    if source_of(src, a, x.start) != source_of(src, a, b.lhs) {
+                        return false
+                    }
+                    let k: ast::ExprKind = a.expr(one).kind
+                    match k {
+                        ast::ExprKind.Int => return k.magnitude == 1 && !k.negative
+                        _ => return false
+                    }
+                }
+                _ => return false
+            }
+        }
+        _ => panic("expected a range assignment")
+    }
+}
+
+const NEVER_WRAPS: String = "and `try` passes up only an error of the function's own type, never wrapping one"
+
+fn spawn_method_report(
+    reports: mut diag::DiagnosticList,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    sp: ast::ExprRef,
+    name: ast::Name,
+) {
+    let word: String = name.text(src)
+    let method_text: String = src.text[usize(a.expr(e).start)..<(usize(name.start) + word.len())]
+    let at: u32 = a.expr(sp).start
+    let message = "a spawned call is the only argument of the method its result goes to: `${method_text}` would run at the `}`, with its other arguments worked out now"
+    let fix = "spawn a function that gives all `${word}` takes, into a list declared above the block, `results->push(spawn f(x))`, and call `${method_text}` with each after the `}`"
+    reports->add(src, at, "spawn-place", own message, own fix)
+}

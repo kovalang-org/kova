@@ -1,0 +1,290 @@
+//! A rejected owner literal may turn out to have exactly one borrowing
+//! consumer. Save its report range, not a second walk over later uses.
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct ForwardInline {
+    slot: usize = 0,
+    first: usize = 0,
+    end: usize = 0,
+    literal: ?ast::ExprRef = null,
+    call: ?ast::ExprRef = null,
+    argument: ?ast::ExprRef = null,
+    kept: bool = false,
+    views: List<usize> = List<usize>.new(),
+}
+
+fn (s: mut Forward)->array_move(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    item: ast::ExprRef,
+    t: checked::Type,
+) {
+    if s.reason != 0 || s.child || b.fixed_by != null {
+        return
+    }
+    let slot: usize = s.root(s.path)
+    let l: ForwardLocal = s.locals[slot - 1]
+    let node: ast::Expr = a.expr(item)
+    let x: String = source_of(src, a, item)
+    let id: checked::LocalId = checked::LocalId.of(s.local_base + l.index)
+    let name: String = s.source_name(id)
+    if s.view || l.state.loan != 0 || slot > s.parameters {
+        if t != checked::STRING || (s.view && s.looked_up(b)) {
+            return
+        }
+        var backing: u32 = s.origin(s.path)
+        if !s.view && l.state.loan == 0 {
+            backing = 0
+            for loan in s.loans {
+                if loan.item_slot == slot && !loan.write {
+                    backing = loan.path
+                    break
+                }
+            }
+        }
+        if backing == 0 || (backing & 1) != 0 {
+            return
+        }
+        let owner: ForwardLocal = s.locals[s.root(backing) - 1]
+        let row: checked::LocalId = checked::LocalId.of(s.local_base + owner.index)
+        let root: String = s.source_name(row)
+        let message = "`${x}` is a view of `${root}`, so it can't be moved into the array: only an owner can"
+        s.reports->add(src, node.start, "view-store", own message, "move an owner: `${x}.clone()`")
+    } else {
+        if l.writable || l.owned || l.type.is_optional() || l.type.is_union() {
+            return
+        }
+        var seen = Set<u32>.new()
+        if b.types.cloned_of(t, mut seen) != Has.Yes {
+            return
+        }
+        let ty: String = b.table_type_name(l.type, src, b.units)
+        let take: ?String = s.parameter_take(b, src, l, name, ty)
+        let fix: String = engine_either(own take, "move a copy: `${x}.clone()`")
+        if (s.path & 1) != 0 {
+            let held: String = b.table_type_name(t, src, b.units)
+            let message = "this moves `${x}`, ${diag::an(held)}, out of the parameter `${name}`, which only borrows its value"
+            s.reports->add(src, node.start, "move-field", own message, own fix)
+        } else {
+            let message = "`${name}` is a parameter, which borrows ${diag::an(ty)} the caller still owns, so it can't be moved into the array"
+            s.reports->add(src, node.start, "move-parameter", own message, own fix)
+        }
+    }
+    s.path = 0
+    s.view = false
+}
+
+// A parameter in an owning record field needs the field spelling
+// around the proposed copy. A plain record can hold a view instead.
+fn (s: mut Forward)->field_parameter(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    lit: ast::StructLit,
+    init: ast::FieldInit,
+    slice: bool,
+) {
+    let slot: usize = s.root(s.path)
+    if (
+        slot > s.parameters
+        || (s.path & 1) != 0
+        || s.child
+        || s.view
+        || b.fixed_by != null
+        || b.view != null
+    ) {
+        return
+    }
+    let local: ForwardLocal = s.locals[slot - 1]
+    if (
+        local.writable
+        || local.owned
+        || local.type != checked::STRING
+        || s.path_of(src, a, init.value) != s.path
+    ) {
+        return
+    }
+    let node: ast::Expr = a.expr(init.value)
+    match node.kind {
+        ast::ExprKind.Name => {}
+        _ => return
+    }
+    if node.start <= init.name.start {
+        return
+    }
+    let name: String = source_of(src, a, init.value)
+    let prefix: String = src.text[usize(init.name.start)..<usize(node.start)]
+    let into: String = literal_member(lit, src, init)
+    let take: ?String = s.parameter_take(b, src, local, name, "String")
+    var fix: String = engine_either(own take, "move a copy: `${prefix}${name}.clone()`")
+    if slice {
+        fix->append("; or, for a view of it, a slice of all of it: `${prefix}${name}[0..]`")
+    }
+    let first: usize = s.reports.items.len()
+    let message = "`${name}` is a parameter, which borrows a `String` the caller still owns, so it can't be moved into `${into}`"
+    s.reports->add(src, node.start, "move-parameter", own message, own fix)
+    s.path = 0
+    if lit.fields.count == 1 && slice && s.pointer_cast == e.index {
+        s->array_edits(src, a, e, [init.value], first)
+    }
+}
+
+fn (s: mut Forward)->array_edits(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    items: []ast::ExprRef,
+    first: usize,
+) {
+    if s.drops.scopes.len() == 0 || s.reason != 0 {
+        return
+    }
+    let scope: ForwardScope = s.drops.scopes[s.drops.scopes.len() - 1]
+    let stmt: ast::Stmt = a.all_statements()[usize(scope.statement)]
+    match stmt {
+        ast::Stmt.Local => {
+            let d: ast::Local = stmt.value
+            if d.mutable || d.value == null || d.value.index != e.index || d.name.text(src) == "_" {
+                return
+            }
+        }
+        _ => return
+    }
+    var moved = false
+    for i in first..<s.reports.items.len() {
+        let code: String = s.reports.items[i].name
+        if code == "move-parameter" || code == "move-field" {
+            moved = true
+        } else if code != "view-store" {
+            return
+        }
+    }
+    if !moved {
+        return
+    }
+    var views = List<usize>.new()
+    for item in items {
+        match a.expr(item).kind {
+            ast::ExprKind.String => {}
+            ast::ExprKind.Name, ast::ExprKind.Field => {
+                let path: u32 = s.path_of(src, a, item)
+                if path == 0 || s.locals[s.root(path) - 1].writable {
+                    return
+                }
+                if s.locals[s.root(path) - 1].state.loan != 0 {
+                    views->push(s.root(path))
+                }
+            }
+            _ => return
+        }
+    }
+    if s.inline_move.slot != 0 {
+        s->stop(57)
+        return
+    }
+    s.inline_move = ForwardInline{
+        slot: s.locals.len() + 1,
+        first: first,
+        end: s.reports.items.len(),
+        literal: e,
+        views: own views,
+        ..
+    }
+}
+
+fn (s: mut Forward)->inline_use(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    k: ast::ExprKind,
+) {
+    let path = u32(s.inline_move.slot) * 2
+    let arg: ?ast::ExprRef
+    match k {
+        ast::ExprKind.Call => {
+            var found: ?ast::ExprRef = null
+            for x in a.operands.get(k.args) {
+                if s.path_of(src, a, x) == path {
+                    found = x
+                }
+            }
+            arg = found
+        }
+        ast::ExprKind.MethodCall => {
+            if s.path_of(src, a, k.object) != path || k.arrow {
+                return
+            }
+            let name: String = k.name.text(src)
+            if name == "chunks" || name == "format" || name == "reversed" {
+                return
+            }
+            arg = k.object
+        }
+        _ => return
+    }
+    if arg != null {
+        // release_loans has just invalidated views changed by this
+        // call, including writes passed after the candidate argument.
+        for slot in s.inline_move.views {
+            if s.locals[slot - 1].state.invalid {
+                return
+            }
+        }
+        s.inline_move.call = e
+        s.inline_move.argument = arg
+    }
+}
+
+fn (s: mut Forward)->finish_inline(src: diag::Source, a: ast::Arena) {
+    let row: ForwardInline = mem::replace(mut s.inline_move, ForwardInline{ .. })
+    if (
+        s.reason != 0
+        || row.literal == null
+        || row.call == null
+        || row.argument == null
+        || row.kept
+        || row.slot > s.locals.len()
+        || s.locals[row.slot - 1].reread
+    ) {
+        return
+    }
+    let call: ast::Expr = a.expr(row.call)
+    let arg: ast::Expr = a.expr(row.argument)
+    let lit: ast::Expr = a.expr(row.literal)
+    let first: u32 = src.line_col(lit.start).line
+    if src.line_col(s.locals[row.slot - 1].start).line != first {
+        return
+    }
+    let nl: ?usize = src.text[usize(lit.end)..].index_of("\n")
+    if nl == null {
+        s->stop(57)
+        return
+    }
+    let start: u32 = src.line_starts[usize(first - 1)]
+    let end: u32 = lit.end + u32(nl) + 1
+    let before: String = src.text[usize(call.start)..<usize(arg.start)]
+    let after: String = src.text[usize(arg.end)..<usize(call.end)]
+    let edit = "${before}${source_of(src, a, row.literal)}${after}"
+    let fix = "write the literal in the call that borrows it, `${edit}` on line ${src.line_col(call.start).line}, and remove this line"
+    for i in row.first..<row.end {
+        s.reports.items[i].fix = fix.clone()
+        s.reports.items[i].edit->push(
+            diag::Piece{ start: call.start, end: call.end, text: edit.clone(), .. },
+        )
+        s.reports.items[i].edit->push(diag::Piece{ start: start, end: end, text: "", .. })
+    }
+}
+
+// How a report names the member a literal fills.
+fn literal_member(lit: ast::StructLit, src: diag::Source, init: ast::FieldInit) String {
+    let owner: String = lit.type_name.text(src)
+    if lit.variant != null {
+        return "${owner}.${lit.variant.text(src)}.${init.name.text(src)}"
+    }
+    return "${owner}.${init.name.text(src)}"
+}

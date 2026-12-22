@@ -1,0 +1,669 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::c_table
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+fn foreign_trial(text: own String, io: std::Io) Engine!parser::Error {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", own text)
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    c.input.scope.imports = List<?u32>.from([null, 0])
+    c.input.scope.binds = List<?String>.from([null, "ptr"])
+    return c
+}
+
+fn (c: Engine).foreign_block() ast::Block {
+    let d: ast::Decl = c.file.decls[0]
+    match d {
+        ast::Decl.Func => {
+            return ast::Block{ stmts: d.value.body, start: d.value.open, end: d.value.end, .. }
+        }
+        _ => panic("expected a function")
+    }
+}
+
+test "a recovered unsafe block keeps its nested statement run" (io: std::Io) {
+    var c: Engine = try foreign_trial("fn main() { unsafe { unsafe {} } }\n", io)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    let block: ast::Block = c.foreign_block()
+    s->decide(mut c.input, c.src, c.file.arena, c.file.decls[0], block, false)
+    testing::expect(s.reason == 0 && s.rows.len() == 1)
+    let row: checked::Stmt = s.rows[0]
+    match row {
+        checked::Stmt.Block => testing::expect(row.stmts.count == 1)
+        _ => panic("expected a block")
+    }
+}
+
+test "a scalar pointer read needs a nonoptional local" (io: std::Io) {
+    var c: Engine = try foreign_trial("fn main() { ptr::read(p) }\n", io)
+    let stmt: ast::Stmt = c.file.arena.stmts(c.foreign_block().stmts)[0]
+    let k: ast::ExprKind
+    match stmt {
+        ast::Stmt.Expr => k = c.file.arena.expr(stmt.value).kind
+        _ => panic("expected a call")
+    }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Ptr<u32>",
+            src: SourceRef.File{ index: 0 },
+            args: List<checked::Type>.from([checked::TYPE_U32]),
+            pointer: true,
+            ..
+        },
+    )
+    for ty in [t, t.optional()] {
+        var s = Forward{ child: true, out: checked::Bodies.new(), depth: 1, .. }
+        s->bind(c.input, "p", 0, ty, false, false, true, 0)
+        let got: checked::Type = s->pointer_expr(mut c.input, c.src, c.file.arena, k, false)
+        if ty == t {
+            testing::expect(got == checked::TYPE_U32 && s.reason == 0)
+        } else {
+            testing::expect(got == checked::ERR && s.reason != 0)
+        }
+    }
+}
+
+test "a foreign argument run skips nulls and whole nested operands" {
+    var f = ForwardEvents{ enabled: true, .. }
+    let parent: u32 = f->reserve()
+    let child: u32 = f->reserve()
+    let arg: u32 = f->reserve()
+    let x = checked::ExprId.of(0)
+    let call = checked::ExprId.of(1)
+    let ptr = checked::ExprId.of(2)
+    f.uses[2].expr = x
+    f.uses[2].value.mode = checked::Mode.WritePlace
+    f->finish(arg)
+    testing::expect(f->foreign_arguments(child, arg, [checked::ForeignArg.Value{ value: x }]))
+    testing::expect(f.foreign[0].kind == checked::ForeignOperand.PlaceAddress)
+    f.uses[1].expr = call
+    f->finish(child)
+    let last: u32 = f->reserve()
+    f.uses[3].expr = ptr
+    f->finish(last)
+    testing::expect(
+        f->foreign_arguments(
+            parent,
+            child,
+            [
+                checked::ForeignArg.Null,
+                checked::ForeignArg.Value{ value: call },
+                checked::ForeignArg.Pointer{ value: ptr },
+            ],
+        ),
+    )
+    let edge: ForwardEdge = f.uses[0].edge
+    match edge {
+        ForwardEdge.Foreign => testing::expect(edge.first == 1 && edge.count == 3)
+        _ => panic("expected foreign operands")
+    }
+    testing::expect(
+        f.foreign[1].input == 0 && f.foreign[2].input == child && f.foreign[3].input == last,
+    )
+}
+
+test "a native callback belongs to its type job, not the speculative body" {
+    var c: Engine = try counted_callback(false, 4)
+    let trial: JobMark = c.input.types->begin()
+    let first: String = c.input->callback_symbol(c.src.module, "resume", 7, 0) ?? ""
+    let second: String = c.input->callback_symbol(c.src.module, "resume", 7, 0) ?? ""
+    testing::expect(first == second && c.input.types.c_count(0, HeaderList.Callbacks) == 1)
+    c.input.types->abort(trial)
+    testing::expect(c.input.types.c_count(0, HeaderList.Callbacks) == 0)
+    let job: JobMark = c.input.types->begin()
+    let accepted: String = c.input->callback_symbol(c.src.module, "resume", 7, 0) ?? ""
+    c.input.types->publish(job)
+    let item: HeaderItem = c.input.types.c_entry(0, HeaderList.Callbacks, 0)
+    testing::expect(
+        accepted == first
+        && item.callback != null
+        && item.callback.func == 7
+        && item.callback.symbol == accepted,
+    )
+}
+
+test "a raw item keeps its subscript when an arm moves" {
+    var f = ForwardEvents{ enabled: true, .. }
+    let lo: ForwardCut = f.cut()
+    let step = checked::Step.RawItem{ index: checked::OccId{ index: 5 } }
+    f.projections->push(ForwardProjection{ site: 3, step: step, .. })
+    let hi: ForwardCut = f.cut()
+    f->append_segment(lo, hi, ForwardShift{ from: 2, to: 8, before: 0, after: 1, .. }, [])
+    let moved: ForwardProjection = f.projections[1]
+    testing::expect(moved.site == 9)
+    match moved.step {
+        checked::Step.RawItem => testing::expect(moved.step.index.index == 11)
+        null, _ => panic("expected a raw subscript")
+    }
+}
+
+test "runtime callback scalar ABI cannot adapt char or integer rank" {
+    var byte = c_table::IntType{
+        bits: 8,
+        signed: false,
+        rank: c_table::Rank.Byte,
+        char: false,
+        size: false,
+    }
+    let arg = CallbackCtype.Int{ value: byte }
+    testing::expect(arg.same_scalar(c_table::Ctype.Int{ value: byte }))
+    byte.char = true
+    testing::expect(!arg.same_scalar(c_table::Ctype.Int{ value: byte }))
+    var wide = c_table::IntType{
+        bits: 64,
+        signed: true,
+        rank: c_table::Rank.Long,
+        char: false,
+        size: false,
+    }
+    let word = CallbackCtype.Int{ value: wide }
+    wide.rank = c_table::Rank.LongLong
+    testing::expect(!word.same_scalar(c_table::Ctype.Int{ value: wide }))
+}
+
+test "moving into raw storage consumes the owner once in either packet" {
+    var c: Engine = trial_engine()
+    for full in [false, true] {
+        c.input.export_facts = full
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s.events->reset(true)
+        let stmt: u32 = s.events->reserve()
+        let ptr: u32 = s.events->reserve()
+        let subscript: u32 = s.events->reserve()
+        s.events->finish(subscript)
+        let dst = checked::ExprId.of(1)
+        s.events.uses[usize(ptr - 1)].expr = dst
+        s.events->finish(ptr)
+        let input: u32 = s.events->reserve()
+        let src = checked::ExprId.of(2)
+        s.events.uses[usize(input - 1)].expr = src
+        s.events->finish(input)
+        s.events->acquire(input)
+        s.rows->push(checked::Stmt.PtrWrite{ ptr: dst, value: src })
+        s->statement_fact(c.input, stmt, 0)
+        testing::expect(s.pending == 0 && s.reason == 0 && s.events.unclaimed == 0)
+        testing::expect(s.events.projections.len() == usize(full))
+        testing::expect(s.events.cleanup.len() == usize(full))
+        if full {
+            testing::expect(s.events.projections[0].site == input)
+            testing::expect(s.events.cleanup[0].raw_install && s.events.cleanup[0].site == stmt)
+        }
+    }
+}
+
+test "run effects follow reordered traversals and transfer the run only on adoption" {
+    var out = checked::Bodies.new()
+    let rows: mut checked::FactRows = mut out->fact_rows()
+    var packet = ForwardPacket{ mark: rows.mark(), .. }
+    var events = ForwardEvents{ .. }
+    let take = checked::TakePrefix{
+        traversal: checked::OccId{ index: 2 },
+        index: checked::BindingId{ index: 3 },
+    }
+    events->run_effect(6, 1, checked::RunEffectKind.TakePrefix{ take: take })
+    events->run_effect(
+        7,
+        1,
+        checked::RunEffectKind.Adopt{ binding: checked::BindingId{ index: 0 } },
+    )
+    let layout = ForwardLayout{ prefix: 4, .. }
+    for debt in events.cleanup {
+        packet->run_effect(mut rows, layout, debt.site + 3, events.effects[usize(debt.local)])
+    }
+    let signature = checked::Signature{
+        formals: checked::Range{ .. },
+        result: checked::ValueType{ source: checked::VOID, .. },
+        ..
+    }
+    let template: checked::Template = rows.since(packet.mark, 4, signature)
+    let effects: []checked::RunEffect = rows.run_effect_rows(template)
+    testing::expect(effects.len() == 2 && effects[0].point.site.index == 13)
+    let first: checked::RunEffectKind = effects[0].effect
+    match first {
+        checked::RunEffectKind.TakePrefix => testing::expect(first.take.traversal.index == 9)
+        _ => panic("expected a prefix take")
+    }
+    testing::expect(effects[1].point.role == checked::PointRole.CallInvoke)
+    let actions: []checked::Action = rows.action_rows(template)
+    testing::expect(actions.len() == 3 && actions[0].kind == checked::ActionKind.AdvanceCursor)
+    testing::expect(actions[1].kind == checked::ActionKind.Transfer)
+    testing::expect(actions[2].kind == checked::ActionKind.ClearLive)
+}
+
+test "only a mutable slice parameter can supply a returned item address" (io: std::Io) {
+    var c: Engine = try foreign_trial("fn main() { ptr::of(xs[0]) }\n", io)
+    let stmt: ast::Stmt = c.file.arena.stmts(c.foreign_block().stmts)[0]
+    let value: ast::ExprRef
+    match stmt {
+        ast::Stmt.Expr => value = stmt.value
+        _ => panic("expected a call")
+    }
+    let k: ast::ExprKind = c.file.arena.expr(value).kind
+    let origin = SourceRef.Std{ index: 0 }
+    c.input.types.std_origin = origin
+    let decl: u32 = c.input.types.len()
+    c.input.types->append(TypeRow{ name: SLICE_DECL, src: origin, .. })
+    let result: checked::Type = c.input.types->pointer(checked::TYPE_I8)
+    let slice: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "[]i8",
+            src: origin,
+            fields: List<Field>.from([
+                Field{ name: "items", start: 0, type: result, .. },
+                Field{ name: "count", start: 0, type: checked::USIZE, .. },
+            ]),
+            generic: decl,
+            args: List<checked::Type>.from([checked::TYPE_I8]),
+            ..
+        },
+    )
+    c.input.result = result
+    c.input.params->push(slice)
+    for writable in [false, true] {
+        var s = Forward{ returning: true, out: checked::Bodies.new(), parameters: 1, depth: 1, .. }
+        s.file = s.out->intern(c.src.name)
+        s->bind(c.input, "xs", 0, slice, false, writable, true, 0)
+        let got: checked::Type = s->pointer_expr(mut c.input, c.src, c.file.arena, k, false)
+        testing::expect(got == result && s.reason == 0 && s.returns_address)
+        let kept: ?ast::ExprRef = s.address_within(c.src, c.file.arena, value)
+        testing::expect((kept == null) == writable)
+    }
+}
+
+test "a native pointer call journals one complete bridge even before publication" {
+    var c: Engine = try counted_callback(false, 4)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let trial: JobMark = c.input.types->begin()
+    let first: checked::Text = try s->bridge(mut c.input, 0)
+    c.input.types.observed_c = false
+    let second: checked::Text = try s->bridge(mut c.input, 0)
+    testing::expect(first == second && c.input.types.observed_c)
+    testing::expect(c.input.types.c_count(0, HeaderList.PointerCalls) == 1)
+    let item: HeaderItem = c.input.types.c_entry(0, HeaderList.PointerCalls, 0)
+    testing::expect(
+        item.bridge != null
+        && item.bridge.native == null
+        && item.bridge.symbol == String.over(s.out.text(first))
+        && item.bridge.params.len() == 2,
+    )
+    if item.bridge != null {
+        let param: checked::ExternType = item.bridge.params[0]
+        match param {
+            checked::ExternType.Pointer => testing::expect(param.read_only)
+            _ => panic("expected a pointer")
+        }
+        let ret: checked::ExternType = item.bridge.ret
+        match ret {
+            checked::ExternType.Value => testing::expect(ret.type == checked::VOID)
+            _ => panic("expected a void return")
+        }
+    }
+    // Converting a named function calls it directly, not through an address.
+    let named: String = try c.input->c_bridge(0, "send")
+    testing::expect(named != String.over(s.out.text(first)))
+    testing::expect(named == try c.input->c_bridge(0, "send"))
+    testing::expect(c.input.types.c_count(0, HeaderList.PointerCalls) == 2)
+    c.input.types->abort(trial)
+    testing::expect(c.input.types.c_count(0, HeaderList.PointerCalls) == 0)
+}
+
+test "only a callback layout read outside its header prevents summary reuse" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.types->append(TypeRow{ name: "Item", src: SourceRef.File{ index: 0 }, .. })
+    c.input.source_ref = SourceRef.File{ index: 0 }
+    c.input.result = checked::BOOL
+    try c->trial_packet(
+        "fn main() bool { let f: ?export fn(?AnyPtr) = null\nreturn f == null }",
+        io,
+    )
+    let record: checked::Type = c.input.types.callback_slots[0]
+    let callback: checked::Type = c.input.types->pointer(record)
+    c.input.types.observed_c = false
+    c.input->observe_callback(callback.optional())
+    testing::expect(c.input.types.observed_c)
+    let native: Engine = try counted_callback(false, 4)
+    c.input.c = own native.input.c
+    c.input.types.observed_c = false
+    c.input->observe_callback(callback)
+    testing::expect(!c.input.types.observed_c)
+}
+
+test "a C call precedes the record used by its result" {
+    var c: Engine = try counted_callback(false, 4)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let job: JobMark = c.input.types->begin()
+    s->header_name(mut c.input, "get_reading")
+    c.input.types->use_c_name(0, "struct_reading", true)
+    c.input.types->publish(job)
+    let names: []UsedName = c.input.types.c_names(0)
+    testing::expect(
+        names.len() == 2 && names[0].name == "get_reading" && names[1].name == "struct_reading",
+    )
+}
+
+test "counted callback operands distinguish a writable range from a borrowed buffer" {
+    var f = ForwardEvents{ enabled: true, .. }
+    let parent: u32 = f->reserve()
+    let first: u32 = f->reserve()
+    let bytes = checked::ExprId.of(0)
+    f.uses[1].expr = bytes
+    f->finish(first)
+    let second: u32 = f->reserve()
+    let range = checked::ExprId.of(1)
+    f.uses[2].expr = range
+    f.uses[2].writable_items = true
+    f->finish(second)
+    testing::expect(
+        f->foreign_arguments(
+            parent,
+            first,
+            [
+                checked::ForeignArg.Counted{ value: bytes, by_ref: false },
+                checked::ForeignArg.Counted{ value: range, by_ref: true },
+            ],
+        ),
+    )
+    testing::expect(f.foreign[0].kind == checked::ForeignOperand.Counted && !f.foreign[0].write)
+    testing::expect(
+        f.foreign[1].kind == checked::ForeignOperand.CountedAddress && f.foreign[1].write,
+    )
+}
+
+test "taking the address of an optional keeps the whole writable slot" (io: std::Io) {
+    var c: Engine = try foreign_trial("fn main() { ptr::of(mut flag) }\n", io)
+    let stmt: ast::Stmt = c.file.arena.stmts(c.foreign_block().stmts)[0]
+    let k: ast::ExprKind
+    match stmt {
+        ast::Stmt.Expr => k = c.file.arena.expr(stmt.value).kind
+        _ => panic("expected a call")
+    }
+    c.input.types->append(TypeRow{ name: "Item", src: SourceRef.File{ index: 0 }, .. })
+    let slot: checked::Type = checked::BOOL.optional()
+    let pointer: checked::Type = c.input.types->pointer(slot)
+    for writable in [false, true] {
+        var s = Forward{ out: checked::Bodies.new(), depth: 1, .. }
+        s.file = s.out->intern(c.src.name)
+        s->bind(c.input, "flag", 0, slot, false, writable, true, 0)
+        let got: checked::Type = s->pointer_expr(mut c.input, c.src, c.file.arena, k, false)
+        if writable {
+            testing::expect(got == pointer && s.reason == 0 && s.takes_address)
+        } else {
+            testing::expect(s.reason == 53)
+        }
+    }
+}
+
+fn big_table() c_table::Table!c_table::ReadError {
+    // KCR1: struct big { _Bool bytes[1ULL << 55]; }.
+    let bytes: u64 = 1 << 55
+    var wire = List<u8>.from(['K', 'C', 'R', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    wire->append([1, 0, 0, 0, 10, 0, 0, 0])
+    wire->append("struct big")
+    wire->push(0)
+    for n in [bytes, u64(1), u64(1)] {
+        wire->append(u64.to_little_endian(n))
+    }
+    wire->append([1, 0, 0, 0, 5, 0, 0, 0])
+    wire->append("bytes")
+    wire->push(7)
+    wire->append(u64.to_little_endian(bytes))
+    wire->push(1)
+    wire->append([9]u8.filled(0))
+    wire->append(u64.to_little_endian(bytes))
+    wire->append(u64.to_little_endian(1))
+    wire->append([52]u8.filled(0))
+    let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
+    let size: usize = wire.len()
+    return try c_table::decode(".", target, own wire, size)
+}
+
+fn (c: Engine).big_seen() Seen {
+    let row: TypeRow = c.input.types.row(c.input.types.len() - 1)
+    if row.c_record == null || row.seen == null {
+        panic("missing the record")
+    }
+    return row.seen
+}
+
+test "an inferred `let` leaves its record first seen in the value" (io: std::Io) {
+    let text = "fn f() usize {\nlet b = c::struct_big.zero()\nreturn b.bytes.len()\n}"
+    var c: Engine = try foreign_trial(text.clone(), io)
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    c.input.c = ForeignHeader.of(1, "sample", "sample/c.h", "c.h", null, try big_table())
+    c.input.request_types = true
+    c.input.result = checked::USIZE
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s->decide(mut c.input, c.src, c.file.arena, c.file.decls[0], c.foreign_block(), false)
+    testing::expect(c.big_seen().written && c.big_seen().at == 23)
+}
+
+test "the text of an inferred type is no use of it" (io: std::Io) {
+    var c: Engine = try foreign_trial("fn f() {}", io)
+    c.input.c = ForeignHeader.of(1, "sample", "sample/c.h", "c.h", null, try big_table())
+    let t: checked::Type = c.input->build_record("struct big", 8)
+    testing::expect(c.input->named_type(c.src, "c::struct_big", 4) == t)
+    testing::expect(!c.big_seen().written && c.big_seen().at == 8)
+    testing::expect(c.input->spelled_type(c.src, "c::struct_big", 6) == t)
+    testing::expect(c.big_seen().written && c.big_seen().at == 6)
+}
+
+test "an address reads nothing in the place a writable `let` lies in" (io: std::Io) {
+    for i, use in ["ptr::of(n)", "ptr::add(ptr::of(n), usize(n))"] {
+        let text = "fn f() {\nvar n: u32 = 1\nlet w: mut u32 = mut n\nlet p = ${use}\nptr::write(p, 2)\nw.* = 3\n}"
+        var c: Engine = try foreign_trial(own text, io)
+        c.input.modules = Modules.of(["std::ptr"], c.input.units)
+        c.input.types->append(TypeRow{ name: "Row", src: SourceRef.File{ index: 0 }, .. })
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s->decide(mut c.input, c.src, c.file.arena, c.file.decls[0], c.foreign_block(), false)
+        if i == 0 {
+            testing::expect(s.reason == 0 && s.reports.items.len() == 0)
+        } else {
+            testing::expect(s.reports.items.len() == 1 && s.reports.items[0].name == "borrowed")
+        }
+    }
+}
+
+test "a pointer reaches a record without its fields, a value does not" (io: std::Io) {
+    var c: Engine = try foreign_trial("fn f() {}", io)
+    c.input.c = ForeignHeader.of(1, "sample", "sample/c.h", "c.h", null, try big_table())
+    testing::expect(c.input->record_row("struct gone", 4) != checked::ERR)
+    testing::expect(c.input->build_record("struct gone", 4) == checked::ERR)
+}
+
+test "an adapter names a C record by its header and tag" (io: std::Io) {
+    var c: Engine = try foreign_trial("fn f() {}", io)
+    c.input.c = ForeignHeader.of(1, "sample", "sample/c.h", "c.h", null, try big_table())
+    let t: checked::Type = c.input->build_record("struct big", 4)
+    let name: ?String = c.input.export_suffix(t.optional(), 0)
+    testing::expect(name == try c->engine_adapter_suffix(t.optional()))
+    testing::expect(name != null && name.starts_with("o1_c") && name.ends_with("_struct_big"))
+}
+
+test "a copy fills what a writable handle's own pointer reaches" (io: std::Io) {
+    for target in ["r.buf", "(r.buf)"] {
+        var c: Engine = try foreign_trial("fn f() { ptr::copy(${target}, b) }", io)
+        c.input.modules = Modules.of(["std::ptr"], c.input.units)
+        let origin = SourceRef.Std{ index: 0 }
+        c.input.types.std_origin = origin
+        c.input.source_ref = SourceRef.File{ index: 0 }
+        let decl: u32 = c.input.types.len()
+        c.input.types->append(TypeRow{ name: SLICE_DECL, src: origin, .. })
+        let pointer: checked::Type = c.input.types->pointer(checked::TYPE_U8)
+        let slice: checked::Type = c.input.types->append(
+            TypeRow{
+                name: "[]u8",
+                src: origin,
+                fields: List<Field>.from([
+                    Field{ name: "items", start: 0, type: pointer, .. },
+                    Field{ name: "count", start: 0, type: checked::USIZE, .. },
+                ]),
+                generic: decl,
+                args: List<checked::Type>.from([checked::TYPE_U8]),
+                ..
+            },
+        )
+        let handle: checked::Type = c.input.types->append(
+            TypeRow{
+                name: "Row",
+                src: SourceRef.File{ index: 0 },
+                fields: List<Field>.from([
+                    Field{ name: "buf", start: 0, type: pointer.optional(), public: true, .. },
+                ]),
+                ..
+            },
+        )
+        var s = Forward{ out: checked::Bodies.new(), parameters: 2, depth: 1, .. }
+        s.file = s.out->intern(c.src.name)
+        s->bind(c.input, "r", 0, handle, false, true, true, 0)
+        s->bind(c.input, "b", 0, slice, false, false, true, 0)
+        let stmt: ast::Stmt = c.file.arena.stmts(c.foreign_block().stmts)[0]
+        match stmt {
+            ast::Stmt.Expr => {
+                s.discard_depth = s.depth
+                let k: ast::ExprKind = c.file.arena.expr(stmt.value).kind
+                s->pointer_expr(mut c.input, c.src, c.file.arena, k, false)
+            }
+            _ => panic("expected a call")
+        }
+        testing::expect(s.reason == 0)
+        testing::expect(s.locals[0].changed)
+    }
+}
+
+test "an `export fn` type is read inside another type, where it is written" {
+    var c: Engine = trial_engine()
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    c.input.source_ref = SourceRef.File{ index: 0 }
+    let t: checked::Type = c.input->spelled_type(c.src, "[2]?export fn(u32) bool", 0)
+    testing::expect(t != checked::ERR)
+    testing::expect(c.input->spelled_type(c.src, "[2]?export fn(u32) bool", 40) == t)
+    testing::expect(c.input->spelled_type(c.src, "[2]?export fn(Missing) bool", 0) == checked::ERR)
+    testing::expect(c.input->forward_written(c.src, "[2]?export fn(u32) bool") == checked::ERR)
+}
+
+test "a loop that nothing leaves ends no name of the pass around it" (io: std::Io) {
+    let bodies: [_]String = [
+        "for {\nn = 3\n}",
+        "if c {\nfor {\nn = 3\n}\n}\nw.* = 4",
+        "for {\nfor {\nn = 3\nbreak\n}\n}",
+        "n = 3",
+        "for {\nn = 3\nif c {\nbreak\n}\n}",
+        "for {\nn = 3\nif c {\ncontinue\n}\nbreak\n}",
+        "for {\nw.* = 4\nn = 3\n}",
+    ]
+    for i, body in bodies {
+        let text = "fn f(c: bool) {\nvar n: u32 = 1\nlet w: mut u32 = mut n\nfor c {\nw.* = 2\n${body}\n}\n}"
+        var c: Engine = try foreign_trial(own text, io)
+        c.input.params->push(checked::BOOL)
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s->decide(mut c.input, c.src, c.file.arena, c.file.decls[0], c.foreign_block(), false)
+        testing::expect((s.reason == 0) == (i < 3))
+    }
+}
+
+test "a C struct with a pointer is read where a handle holds it" (io: std::Io) {
+    for i, use in ["h.node", "h.kept", "h.node.value", "h.pt", "h.kept.value", "ptr::of(h.kept)"] {
+        var c: Engine = try foreign_trial("fn f(h: mut Row) {\nlet n = ${use}\n}", io)
+        c.input.modules = Modules.of(["std::ptr"], c.input.units)
+        c.input.source_ref = SourceRef.File{ index: 0 }
+        c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+        let pointer: checked::Type = c.input.types->append(
+            TypeRow{
+                name: "Ptr<u8>",
+                src: SourceRef.File{ index: 0 },
+                args: List<checked::Type>.from([checked::TYPE_U8]),
+                pointer: true,
+                ..
+            },
+        )
+        let node: checked::Type = c.input.types->append(
+            TypeRow{
+                name: "Node",
+                src: SourceRef.File{ index: 0 },
+                exported: true,
+                fields: List<Field>.from([
+                    Field{ name: "next", start: 0, type: pointer, public: true, .. },
+                    Field{ name: "value", start: 0, type: checked::TYPE_I32, public: true, .. },
+                ]),
+                ..
+            },
+        )
+        let point: checked::Type = c.input.types->append(
+            TypeRow{
+                name: "Point",
+                src: SourceRef.File{ index: 0 },
+                exported: true,
+                fields: List<Field>.from([
+                    Field{ name: "value", start: 0, type: checked::TYPE_I32, public: true, .. },
+                ]),
+                ..
+            },
+        )
+        let handle: checked::Type = c.input.types->append(
+            TypeRow{
+                name: "Row",
+                src: SourceRef.File{ index: 0 },
+                fields: List<Field>.from([
+                    Field{
+                        name: "node",
+                        start: 0,
+                        type: node,
+                        public: true,
+                        c_written: "c::N",
+                        ..
+                    },
+                    Field{
+                        name: "kept",
+                        start: 0,
+                        type: point,
+                        public: true,
+                        is_indirect: true,
+                        c_written: "c::P",
+                        ..
+                    },
+                    Field{ name: "pt", start: 0, type: point, public: true, c_written: "c::P", .. },
+                ]),
+                ..
+            },
+        )
+        c.input.params->push(handle)
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        s->decide(mut c.input, c.src, c.file.arena, c.file.decls[0], c.foreign_block(), false)
+        if i < 2 {
+            testing::expect(s.reports.items.len() == 1)
+            testing::expect(s.reports.items[0].name == ["handle-pointer", "indirect-copy"][i])
+        } else {
+            // The address isn't a copy. Only `Row` here has a C type written.
+            testing::expect(
+                (s.reason == 0 || (i == 5 && s.reason == 1824)) && s.reports.items.len() == 0,
+            )
+        }
+    }
+}
+
+test "a record with a pointer in it is not only numbers" {
+    let own_types = SourceRef.File{ index: 0 }
+    var types = TypeStore.new(null)
+    let pointer: checked::Type = types->append(
+        TypeRow{ name: "Ptr<u8>", src: own_types, pointer: true, .. },
+    )
+    let word = Field{ name: "word", start: 0, type: checked::TYPE_U32, .. }
+    let held = Field{ name: "p", start: 0, type: pointer.optional(), .. }
+    for i, parts in [[word.clone(), word.clone()], [word.clone(), held.clone()]] {
+        let t: checked::Type = types->append(
+            TypeRow{ name: "c::R", src: own_types, fields: List<Field>.from(parts.clone()), .. },
+        )
+        testing::expect(!types.numbers_only(t))
+        let id: ?u32 = t.named_index()
+        if id == null {
+            panic("missing the row")
+        }
+        types.records->put(id, ForeignLayout{ header: 1, spelling: "R", record: null, .. })
+        testing::expect(types.numbers_only(t) == (i == 0))
+    }
+}

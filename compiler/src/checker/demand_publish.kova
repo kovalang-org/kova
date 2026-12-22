@@ -1,0 +1,101 @@
+//! Drain only the owning demands. Body bindings and formats already have
+//! their publication order; neither needs a second representation.
+import kova_selfhost::checked
+
+fn (w: mut WitnessReplay)->publish_demands(
+    b: checked::Bodies,
+    id: checked::BodyId,
+    d: ForwardDemands,
+    local: bool,
+) checked::Range {
+    w.has_prototype = false
+    let start = u32(w.demands.len())
+    let body: checked::Body = b.body(id)
+    w->body_header(b, body)
+    var parents = List<?checked::LocId>.new()
+    let run: DemandRun = d.statement_run(body.stmts)
+    var at: u32 = run.first
+    for at != 0 {
+        let link: DemandLink = d.links[usize(at - 1)]
+        let e: DemandEvent = link.event
+        match e {
+            DemandEvent.Header => w->body_header(b, b.body(e.id))
+            DemandEvent.Held => {
+                if w.c_edges != null {
+                    w.c_edges.held->add(e.type.word())
+                }
+                w->held_edge(e.type)
+            }
+            DemandEvent.Foreign => {
+                if w.c_edges != null {
+                    w.c_edges.held->add(e.type.word())
+                }
+            }
+            DemandEvent.Call => {
+                let target: DemandTarget = d.calls[usize(e.index)]
+                let site: ?DirectSite
+                if local {
+                    site = target.site
+                } else {
+                    site = null
+                }
+                w->call_target(b, target.call, site)
+                if target.nested {
+                    parents->push(w.args_of)
+                    w.args_of = target.call.loc
+                }
+            }
+            DemandEvent.Leave => {
+                w.args_of = parents[parents.len() - 1]
+                parents->pop()
+            }
+            DemandEvent.Value => {
+                if w.c_edges != null {
+                    w.c_edges.held->add(e.type.word())
+                }
+                let site: ?DirectSite
+                if local {
+                    site = DirectSite.Expression{ id: e.id }
+                } else {
+                    site = null
+                }
+                w->target_edge(b, e.slot, e.args, null, 0, site, e.type)
+            }
+            DemandEvent.Table => {
+                if w.c_edges != null {
+                    w.c_edges.witness = true
+                }
+                let enclosing: ?checked::LocId = w.args_of
+                w->save_site(b, enclosing)
+                let site: ?checked::ExprId
+                if local {
+                    site = e.id
+                } else {
+                    site = null
+                }
+                w.demands->push(WitnessDemand.Borrow{ iface: e.iface, impl: e.impl, site: site })
+            }
+            DemandEvent.Prototype => {
+                w.has_prototype = true
+                let slot: ?u32 = w.c_targets.get(String.over(b.text(e.name)))
+                if slot != null {
+                    w->demand_target(
+                        b,
+                        slot,
+                        checked::Run<checked::Type>{ .. },
+                        null,
+                        0,
+                        null,
+                        null,
+                    )
+                }
+            }
+            DemandEvent.Hash => w.demands->push(WitnessDemand.Hash)
+        }
+        if at == run.last {
+            break
+        }
+        at = link.next
+    }
+    return checked::Range{ start: start, len: u32(w.demands.len()) - start }
+}

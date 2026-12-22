@@ -1,0 +1,48 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "forward array instances follow reference order and disappear on refusal" (io: std::Io) {
+    var w = BodyWorkspace.new()
+    w.engine = trial_engine()
+    let text = "fn main() {\nlet xs: [2]bool = [true, false]\n}"
+    w.engine.src = diag::Source.init("types.kova", text.clone())
+    w.engine.file = try parser::parse(mut w.engine.src, mut w.engine.diags, io)
+    testing::expect(w.engine.diags.items.len() == 0)
+    let d: ast::Decl = w.engine.file.decls[0]
+    let block: ast::Block
+    match d {
+        ast::Decl.Func => {
+            block = ast::Block{
+                stmts: d.value.body,
+                incomplete: false,
+                start: d.value.open,
+                end: d.value.end,
+            }
+        }
+        _ => panic("expected function")
+    }
+    w.engine.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+    w.engine.input.types.changed_row = false
+    let outer: JobMark = w.engine.input.types->begin()
+    let before: u32 = w.engine.input.types.len()
+    w.forward.compare = true
+    w->try_forward(0, block, ast::Run<ast::Expr>{ .. }, false)
+    testing::expect(w.forward.published == null)
+    testing::expect(w.forward.warning_only)
+    testing::expect(w.engine.input.types.len() == before && !w.engine.input.types.changed_row)
+    testing::expect(w.forward.records.len() == usize(before))
+    let trial: JobMark = w.engine.input.types->begin()
+    let expected: checked::Type = try w.engine->engine_types_array(2, checked::BOOL)
+    w.forward->record_types(w.engine.input.types)
+    w.engine.input.types->abort(trial)
+    let accepted: JobMark = w.engine.input.types->begin()
+    testing::expect(w.engine.input->forward_written(w.engine.src, "[2]bool") == expected)
+    testing::expect(w.forward.same_types_created(w.engine.input.types))
+    w.engine.input.types->publish(accepted)
+    testing::expect(w.forward.same_types_created(w.engine.input.types))
+    w.engine.input.types->abort(outer)
+}

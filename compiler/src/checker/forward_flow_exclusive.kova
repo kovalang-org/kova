@@ -1,0 +1,901 @@
+//! Ending a writable name is provisional. Only a subsequent use proves
+//! that the overlapping access actually interrupted its lifetime.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (s: Forward).binding_root(slot: usize) usize {
+    var root: usize = slot
+    for i in (0..<s.loans.len()).reversed() {
+        let loan: ForwardLoan = s.loans[i]
+        if usize(loan.binding) == root {
+            root = s.root(loan.path)
+        }
+    }
+    return root
+}
+
+fn (s: Forward).binding_access(
+    src: diag::Source,
+    a: ast::Arena,
+    change: ForwardChange,
+) ?FlowChangeSite {
+    let read: ?ast::ExprRef = change.read
+    if read != null {
+        return FlowChangeSite{ place: read, how: "read", read: read, .. }
+    }
+    let stmt: ast::Stmt = a.all_statements()[usize(change.statement)]
+    let value: ast::ExprRef
+    match stmt {
+        ast::Stmt.Assign => {
+            let dest: ast::ExprRef = stmt.value.target.whole_write(a) ?? stmt.value.target
+            if !s.walking(change.statement) && s.place_of(src, a, dest) == change.path {
+                return FlowChangeSite{ place: dest, how: "assigned", .. }
+            }
+            value = stmt.value.value
+        }
+        ast::Stmt.Local => {
+            if stmt.value.value == null {
+                return null
+            }
+            value = stmt.value.value
+        }
+        ast::Stmt.Expr => value = stmt.value
+        _ => return null
+    }
+    var call: ast::ExprRef = value
+    let init: ast::ExprKind = a.expr(value).kind
+    match init {
+        ast::ExprKind.BorrowMut => {
+            let site: ?FlowChangeSite = s.named_write(src, a, init.value, change.path)
+            if site != null {
+                return site
+            }
+            call = init.value
+        }
+        ast::ExprKind.Give => {
+            let site: ?FlowChangeSite = s.change_site(src, a, change)
+            if site != null {
+                return site
+            }
+        }
+        _ => {}
+    }
+    let nested: ast::ExprRef = call
+    let outer: ast::ExprKind = a.expr(call).kind
+    match outer {
+        ast::ExprKind.Call => {
+            if outer.args.count == 1 {
+                call = a.operands.get(outer.args)[0]
+            }
+        }
+        _ => {}
+    }
+    let k: ast::ExprKind = a.expr(call).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            if !k.arrow && s.place_of(src, a, k.object) == change.path {
+                return FlowChangeSite{ place: k.object, how: "read", read: call, .. }
+            }
+        }
+        ast::ExprKind.Name, ast::ExprKind.Field => {
+            if s.place_of(src, a, call) == change.path {
+                return FlowChangeSite{ place: call, how: "read", read: call, .. }
+            }
+            match k {
+                ast::ExprKind.Field => {
+                    let base: ast::ExprKind = a.expr(k.object).kind
+                    match base {
+                        ast::ExprKind.Index => {
+                            if s.place_of(src, a, base.object) == change.path {
+                                return FlowChangeSite{
+                                    place: base.object,
+                                    how: "read",
+                                    read: call,
+                                    ..
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    var site: ForwardChange = change
+    let given: ?FlowGiven = flow_given(src, a, nested)
+    if given != null && s.place_of(src, a, given.place) == change.path {
+        return FlowChangeSite{ place: given.place, how: "moved into `${given.name}`", .. }
+    }
+    site.call = nested
+    return s.change_site(src, a, site)
+}
+
+// A call refused for its own conflict changed nothing. A writable name it
+// passed over is only in the way of what the arguments read.
+fn (s: mut Forward)->refused_writes(
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    args: []ast::ExprRef,
+    first: usize,
+) {
+    for i in first..<s.changes.len() {
+        let slot: usize = s.changed_slot(s.changes[i])
+        if slot == 0 || !s.writable_binding(slot) {
+            continue
+        }
+        let held: u32 = s.lies_in(u32(slot) * 2)
+        var read: ?ast::ExprRef = null
+        match a.expr(call).kind {
+            ast::ExprKind.MethodCall => read = s.read_in(src, a, call, held)
+            _ => {}
+        }
+        for arg in args {
+            if read == null {
+                read = s.read_in(src, a, arg, held)
+            }
+        }
+        if read == null {
+            s.changes[i].reported = true
+        }
+        s.changes[i].read = read
+    }
+}
+
+// The name a change ends. Zero once its block has ended.
+fn (s: Forward).changed_slot(change: ForwardChange) usize {
+    for i, l in s.locals {
+        if l.index == change.local {
+            return i + 1
+        }
+    }
+    return 0
+}
+
+// The place a value is, or lies in, if that meets `held`.
+fn (s: Forward).read_in(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    held: u32,
+) ?ast::ExprRef {
+    var at: ast::ExprRef = e.strip_parens(a)
+    for {
+        let path: u32 = s.place_of(src, a, at)
+        if path != 0 {
+            if s.overlap(path, held) {
+                return at
+            }
+            return null
+        }
+        let k: ast::ExprKind = a.expr(at).kind
+        match k {
+            ast::ExprKind.Give => at = k.value
+            ast::ExprKind.Slice => at = k.object
+            ast::ExprKind.Index => at = k.object
+            ast::ExprKind.Field => at = k.object
+            ast::ExprKind.MethodCall => {
+                if k.arrow {
+                    return null
+                }
+                at = k.object
+            }
+            _ => return null
+        }
+        at = at.strip_parens(a)
+    }
+}
+
+fn (s: mut Forward)->binding_conflict(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    target: u32,
+    e: ast::ExprRef,
+    again: bool,
+) bool {
+    let slot: usize = s.root(target)
+    let l: ForwardLocal = s.locals[slot - 1]
+    if !l.state.invalid || !s.writable_binding(slot) || s.child || s.dead {
+        return false
+    }
+    let decl: ?ast::Local = s.flow_declaration(a, slot)
+    if decl == null || decl.value == null {
+        return false
+    }
+    let init: ast::ExprKind = a.expr(decl.value).kind
+    let bound: ast::ExprRef
+    match init {
+        ast::ExprKind.BorrowMut => bound = init.value
+        _ => return false
+    }
+    let name: String = decl.name.text(src)
+    let line: u32 = src.line_col(a.expr(e).start).line
+    let binder: u32 = src.line_col(l.start).line
+    for i in 0..<s.changes.len() {
+        let change: ForwardChange = s.changes[i]
+        if change.local != l.index {
+            continue
+        }
+        if change.reported {
+            return true
+        }
+        // This call reached the union first through its own argument, and
+        // reports both once it has checked them.
+        if s.union_pending(change.path, slot) {
+            return false
+        }
+        var site: ?FlowChangeSite = s.binding_access(src, a, change)
+        if site == null {
+            site = s.access_site(src, a, change)
+        }
+        if site == null {
+            return false
+        }
+        let place: String = source_of(src, a, site.place)
+        let at: u32 = a.expr(site.place).start
+        if !again && s.loops != 0 && a.expr(e).start < at && line != src.line_col(at).line {
+            return false
+        }
+        let root: usize = s.binding_root(slot)
+        let via: usize = s.root(change.path)
+        if root == slot || s.binding_root(via) != root {
+            return false
+        }
+        let id: checked::LocalId = checked::LocalId.of(s.local_base + s.locals[root - 1].index)
+        let owner: String = s.source_name(id)
+        let subject: String
+        if root != via {
+            subject = "`${place}`, a place in `${owner}`,"
+        } else {
+            subject = "`${place}`"
+        }
+        let origin: ast::ExprRef
+        let detail: ?String
+        let k: ast::ExprKind = a.expr(bound).kind
+        match k {
+            ast::ExprKind.MethodCall => {
+                if !k.arrow {
+                    return false
+                }
+                origin = k.object
+                let sig: ?SignatureRow = s.lent_method(b, src, a, k.object, k.name.text(src))
+                if sig == null {
+                    return false
+                }
+                detail = b.loan_note(src, sig)
+                if detail == null {
+                    return false
+                }
+            }
+            ast::ExprKind.Call => {
+                if k.args.count != 1 {
+                    return false
+                }
+                let arg: ast::ExprKind = a.expr(a.operands.get(k.args)[0]).kind
+                match arg {
+                    ast::ExprKind.BorrowMut => origin = arg.value
+                    _ => return false
+                }
+                detail = s.binding_note(b, src, k.callee.text(src))
+                if detail == null {
+                    return false
+                }
+            }
+            ast::ExprKind.Name, ast::ExprKind.Field, ast::ExprKind.Index => {
+                origin = bound
+                detail = null
+            }
+            _ => return false
+        }
+        let source: String
+        let path: u32 = s.path_of(src, a, origin)
+        if path != 0 && root != s.root(path) {
+            source = s.first_place(src, a, s.root(path), root) ?? owner.clone()
+        } else {
+            source = source_of(src, a, origin)
+        }
+        let shares: String
+        let met: u32 = s.lent_place(s.place_of(src, a, site.place))
+        let held: u32 = s.lent_place(u32(slot) * 2)
+        if s.unions_meet_inside(met, held) || (site.read != null && s.unions_meet(met, held)) {
+            shares = ", which shares its bytes with `${place}` as another member of the same C union,"
+        } else {
+            shares = ""
+        }
+        let what: String
+        var before = ""
+        let read: ?ast::ExprRef = site.read
+        if read != null {
+            what = "read"
+            let first: ?String = s.read_first(b, src, a, read, site.place, slot, root)
+            if first != null {
+                before = "; or ${first}"
+            }
+        } else {
+            what = "change"
+        }
+        let when: String
+        var fix = ""
+        if again {
+            when = "on line ${line} in the next pass of the loop"
+            fix = "make the ${what} after the loop"
+        } else if line == src.line_col(at).line {
+            when = "after it on this line"
+            if root == via || read != null {
+                fix = "make the ${what} on a line after the last use of `${name}`"
+            } else {
+                fix = "make the change before the `let` on line ${binder}, bind what it gives with `let`, and use that here"
+            }
+        } else {
+            when = "on line ${line}"
+            fix = "move the ${what} below the last use of `${name}`, on line ${line} or later"
+        }
+        fix->append(before)
+        var message = "${subject} is borrowed while `${name}` is in use, so it can't be ${site.how}: `${name}`, bound on line ${binder} by a writable `let`, is a place in `${source}`${shares} and is used ${when}"
+        if site.indexed && shares == "" && site.how == "named by a writable `let`" {
+            match k {
+                ast::ExprKind.Index => {}
+                _ => return false
+            }
+            message->append(
+                "; a list has one writable name into it at a time, as two indices may name one item",
+            )
+            fix->append(
+                "; or change both items where they lie, through their indices, `${source}` and `${place}`; or exchange them, `${owner}->swap(…)`",
+            )
+        }
+        s.reports->add(src, at, "borrowed", own message, own fix)
+        s.reports.items[s.reports.items.len() - 1].detail = own detail
+        s.changes[i].reported = true
+        return true
+    }
+    return false
+}
+
+// How to read a place before a writable name is bound. Only plain data can
+// be read into a `let`: that of an owner is a view, which the name would
+// end in turn, so an owner is copied. Null when a name in the expression is
+// bound later and there is no copy.
+fn (s: Forward).read_first(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    read: ast::ExprRef,
+    place: ast::ExprRef,
+    slot: usize,
+    root: usize,
+) ?String {
+    let line: u32 = src.line_col(s.locals[slot - 1].start).line
+    let later: bool = s.bound_since(src, a, read, s.locals[slot - 1].index)
+    let t: checked::Type = s.read_value_type(b, src, a, read)
+    if !later && t != checked::ERR && b.types.is_plain(t) {
+        return "read `${source_of(src, a, read)}` into a `let` before the `let` on line ${line}, and use that here"
+    }
+    let local: ForwardLocal = s.locals[root - 1]
+    let id: checked::LocalId = checked::LocalId.of(s.local_base + local.index)
+    let owner: String = s.source_name(id)
+    if source_of(src, a, place) == owner {
+        // A field that has moved leaves nothing whole to read or copy.
+        if local.state.missing != 0 {
+            return null
+        }
+        let plain: bool = b.types.is_plain(local.type)
+        var seen = Set<u32>.new()
+        if plain || b.types.cloned_of(local.type, mut seen) == Has.Yes {
+            var copy: String = owner.clone()
+            if !plain {
+                copy->append(".clone()")
+            }
+            let ty: String = b.table_type_name(local.type, src, b.units)
+            return "read a copy made before the `let` on line ${line}, `let ${owner}_copy: ${ty} = ${copy}`, in its place"
+        }
+    }
+    if later {
+        return null
+    }
+    return "read it before the `let` on line ${line}"
+}
+
+// The type a place or a method's result has. `ERR` when it isn't known.
+fn (s: Forward).read_value_type(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+) checked::Type {
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            let receiver: checked::Type = s.held_type(b, src, a, k.object)
+            return s.method_result(b, receiver, k.name.text(src))
+        }
+        _ => return s.held_type(b, src, a, e)
+    }
+}
+
+// What a method the walk called gives. `ERR` when it isn't known.
+fn (s: Forward).method_result(b: BodyInput, receiver: checked::Type, name: String) checked::Type {
+    let sig: ?SignatureRow = s.method_called(b, receiver, name)
+    if sig == null {
+        // The walk reads the length of a list or `String` without a call.
+        let run: bool = receiver == checked::STRING || b.run_item(receiver) != checked::ERR
+        if run && name == "len" {
+            return checked::USIZE
+        }
+        return checked::ERR
+    }
+    let ret: checked::Type = sig.callee.types.ret ?? checked::ERR
+    let id: ?u32 = ret.named_index()
+    if id == null || !b.types.holds(id) || !b.types.row(id).param {
+        return ret
+    }
+    let declared: ?u32 = sig.callee.types.params[0].type.named_index()
+    let actual: ?u32 = receiver.named_index()
+    if declared == null || actual == null || ret.depth() != 0 {
+        return checked::ERR
+    }
+    let args: []checked::Type = b.types.row(actual).args
+    for i, arg in b.types.row(declared).args {
+        if arg == ret && i < args.len() {
+            return args[i]
+        }
+    }
+    return checked::ERR
+}
+
+// Whether an expression reads a name bound after this local, so that it
+// can't move above it. Local numbers outlive their blocks; a name bound
+// again in a block of its own counts too, which only costs the advice.
+fn (s: Forward).bound_since(src: diag::Source, a: ast::Arena, e: ast::ExprRef, local: u32) bool {
+    var parts = EngineExpressions{ .. }
+    ast::walk(e, a, mut parts)
+    for part in parts.refs {
+        let k: ast::ExprKind = a.expr(part).kind
+        match k {
+            ast::ExprKind.Name => {
+                let name: String = src.spelling(k.text)
+                for i in (local + 1)..<s.next_local {
+                    let row: checked::Local = s.out.local_row(checked::LocalId.of(s.local_base + i))
+                    if String.over(s.out.text(row.name)) == name {
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+// Use the resolved owner type rather than matching the short name alone:
+// several place-returning methods may share it within one body.
+fn (s: Forward).lent_method(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    object: ast::ExprRef,
+    short: String,
+) ?SignatureRow {
+    let path: u32 = s.path_of(src, a, object)
+    if path == 0 || (path & 1) != 0 {
+        return null
+    }
+    let sig: ?SignatureRow = s.method_called(b, s.locals[s.root(path) - 1].type, short)
+    if sig == null || sig.callee.place == checked::ResultPlace.None {
+        return null
+    }
+    return sig
+}
+
+// The last resolved call of a method by this name on this type. Only a report
+// may ask: a proof rests on what the walk recorded of the call itself.
+fn (s: Forward).method_called(b: BodyInput, receiver: checked::Type, short: String) ?SignatureRow {
+    let actual: ?u32 = receiver.named_index()
+    for called in s.called.reversed() {
+        let sig: SignatureRow!RowError = b.sig_at(called)
+        if sig.error != null || !sig.callee.on_value || sig.callee.short != short {
+            continue
+        }
+        let decl: ?u32 = sig.callee.types.params[0].type.named_index()
+        if (
+            sig.callee.types.params[0].type == receiver
+            || (
+                actual != null
+                && b.types.holds(actual)
+                && decl != null
+                && b.types.holds(decl)
+                && b.types.row(decl).generic != null
+                && b.types.row(decl).generic == b.types.row(actual).generic
+            )
+        ) {
+            return sig
+        }
+    }
+    return null
+}
+
+// A call handing back a place contributes the declaration note. Look up
+// only the resolved declarations, and only on this cold refusal path.
+fn (s: Forward).binding_note(b: BodyInput, src: diag::Source, name: String) ?String {
+    for slot in s.called.reversed() {
+        let sig: ?SignatureRow = b.written_signature(slot)
+        if sig == null || sig.name != name || sig.callee.place == checked::ResultPlace.None {
+            continue
+        }
+        return b.loan_note(src, sig)
+    }
+    return null
+}
+
+fn (b: BodyInput).loan_note(src: diag::Source, sig: SignatureRow) ?String {
+    let t: ?checked::Type = sig.callee.types.ret
+    if (
+        t == null
+        || !b.display_ready(t, 0)
+        || sig.callee.view != 0
+        || sig.callee.types.params.len() == 0
+    ) {
+        return null
+    }
+    let origin: SourceRef = sig.callee.access.src
+    let file: String
+    match origin {
+        SourceRef.File => file = b.units[usize(origin.index)].src.name.clone()
+        SourceRef.Std => {
+            let prefix: ?Prefix = b.types.installed()
+            if prefix == null || usize(origin.index) >= prefix.std_files().len() {
+                return null
+            }
+            file = prefix.std_files().at(usize(origin.index)).name.clone()
+        }
+        _ => return null
+    }
+    let ret: String
+    if sig.callee.place == checked::ResultPlace.Maybe && t.is_optional() {
+        ret = "?mut ${b.table_type_name(t.item(), src, b.units)}"
+    } else {
+        ret = "mut ${b.table_type_name(t, src, b.units)}"
+    }
+    let loan: String = sig.callee.types.params[0].name
+    return "  note: `${sig.name}` returns `${ret} in ${loan}` (${file}:${sig.line})\n"
+}
+
+fn (s: Forward).named_write(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    path: u32,
+) ?FlowChangeSite {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Index => {
+            if s.item_access(src, a, k.object, path) {
+                return FlowChangeSite{
+                    place: e,
+                    how: "named by a writable `let`",
+                    indexed: true,
+                    ..
+                }
+            }
+        }
+        _ => {
+            if s.path_of(src, a, e) == path {
+                return FlowChangeSite{ place: e, how: "named by a writable `let`", .. }
+            }
+        }
+    }
+    return null
+}
+
+// Finding a writable place reserves its backing before the first index.
+// A failed index read still has the original call and declaration in scope.
+fn (s: mut Forward)->handed_index(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    base: ast::ExprRef,
+    subscript: ast::ExprRef,
+    path: u32,
+) {
+    if s.child || s.reports.items.len() != 0 || path == 0 {
+        return
+    }
+    let receiver: ast::ExprRef
+    let name: String
+    let k: ast::ExprKind = s.access_kind(src, a, base)
+    match k {
+        ast::ExprKind.Call => {
+            if k.args.count != 1 {
+                return
+            }
+            let arg: ast::ExprKind = s.access_kind(src, a, a.operands.get(k.args)[0])
+            match arg {
+                ast::ExprKind.BorrowMut => receiver = arg.value
+                _ => return
+            }
+            name = k.callee.text(src)
+        }
+        ast::ExprKind.MethodCall => {
+            if !k.arrow || k.args.count != 0 {
+                return
+            }
+            receiver = k.object
+            var resolved_name: ?String = null
+            for slot in s.called.reversed() {
+                let sig: ?SignatureRow = b.written_signature(slot)
+                if (
+                    sig != null
+                    && sig.callee.short == k.name.text(src)
+                    && sig.callee.place == checked::ResultPlace.Whole
+                ) {
+                    resolved_name = sig.name.clone()
+                    break
+                }
+            }
+            if resolved_name == null {
+                return
+            }
+            name = own resolved_name
+        }
+        _ => return
+    }
+    if s.path_of(src, a, receiver) != path {
+        return
+    }
+    let detail: ?String = s.binding_note(b, src, name)
+    if detail == null {
+        return
+    }
+    var call: ast::ExprRef = subscript
+    let op: ast::ExprKind = s.access_kind(src, a, subscript)
+    match op {
+        ast::ExprKind.Binary => call = op.lhs
+        _ => {}
+    }
+    let inner: ast::ExprKind = s.access_kind(src, a, call)
+    let root: ast::ExprRef
+    let how: String
+    let action: String
+    match inner {
+        ast::ExprKind.MethodCall => {
+            root = inner.object
+            if inner.arrow {
+                how = "borrowed with `->`"
+                action = "change"
+            } else {
+                how = "read"
+                action = "read"
+            }
+        }
+        _ => return
+    }
+    let changed: u32 = s.path_of(src, a, root)
+    if changed == 0 || !s.overlap(path, changed) {
+        return
+    }
+    let place: String = source_of(src, a, base)
+    let owner: String = source_of(src, a, receiver)
+    let x: String = source_of(src, a, root)
+    let line: u32 = src.line_col(a.expr(base).start).line
+    let at: u32 = a.expr(root).start
+    if src.line_col(at).line != line {
+        return
+    }
+    let message = "`${x}` is borrowed while `${place}` is in use, so it can't be ${how}: `${place}`, the place `${name}` hands out on line ${line}, is a place in `${owner}` and is used after it on this line"
+    let fix = "make the ${action} on a line before, bind what it gives with `let`, and use that here: the place is found before its indices and the arguments after it are worked out"
+    s.reports->add(src, at, "borrowed", own message, own fix)
+    s.reports.items[s.reports.items.len() - 1].detail = own detail
+    s.refusal = s.reason
+}
+
+// An ordinary subscript holds a pending read, not a handed-out place.
+// The write in its index happens first, before the item can be read.
+fn (s: mut Forward)->index_conflict(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    obj: ast::ExprRef,
+    subscript: ast::ExprRef,
+    path: u32,
+    writing: bool,
+) {
+    if s.child || s.reports.items.len() != 0 || path == 0 {
+        return
+    }
+    if writing && s->index_moved(b, src, a, obj, subscript, path) {
+        return
+    }
+    // A place written or borrowed is found after its index, unless it lies
+    // in an item or an `indirect` field, which was found before it.
+    if (
+        !s->index_borrowed(b, src, a, obj, subscript, path)
+        && (!writing || item_depth(a, obj) != 0 || s.index_loses(path))
+    ) {
+        s->later_index_use(b, src, a, e, obj, subscript)
+    }
+}
+
+// Whether the index moved what `path` lies in.
+fn (s: Forward).index_loses(path: u32) bool {
+    for loan in s.loans.reversed() {
+        if loan.path == path && loan.ended_by != 0 {
+            return s.moves_item(loan.ended_by, path)
+        }
+    }
+    return false
+}
+
+// `xs[f(own xs)]`: the read after the move is the error.
+fn (s: mut Forward)->index_moved(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    obj: ast::ExprRef,
+    subscript: ast::ExprRef,
+    path: u32,
+) bool {
+    let at: u32 = a.expr(obj).start
+    let x: String = source_of(src, a, obj)
+    let call: ast::ExprKind = a.expr(subscript).kind
+    match call {
+        ast::ExprKind.Call => {
+            if call.args.count != 1 {
+                return false
+            }
+            let k: ast::ExprKind = a.expr(a.operands.get(call.args)[0]).kind
+            match k {
+                ast::ExprKind.Give => {
+                    let taken: u32 = s.path_of(src, a, k.value)
+                    if (
+                        taken != path
+                        || s.path_of(src, a, obj) != path
+                        || source_of(src, a, k.value) != x
+                    ) {
+                        return false
+                    }
+                    let named: String = call.callee.text(src)
+                    let ty: checked::Type = s.declared_type(b, src, a, obj)
+                    var seen = Set<u32>.new()
+                    if ty == checked::ERR || b.types.cloned_of(ty, mut seen) != Has.Yes {
+                        return false
+                    }
+                    let what: String
+                    var fix = "to keep `${x}`, move a copy: `${named}(${x}.clone())`"
+                    if (path & 1) == 0 {
+                        what = "it"
+                    } else {
+                        what = "`${x}[…]`"
+                        if s.locals[s.root(path) - 1].writable {
+                            fix->append(
+                                "; or give `${x}` a new value after the move, as in `${x} = …`",
+                            )
+                        }
+                    }
+                    s.reports->add(
+                        src,
+                        at,
+                        "moved",
+                        "`${x}` was moved into `${named}` on this line, so ${what} can't be used here",
+                        own fix,
+                    )
+                    s.reports.items[0].cause = a.expr(k.value).start
+                    s.refusal = s.reason
+                    return true
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+// A writable `let` indexed after its owner is borrowed with `->`.
+fn (s: mut Forward)->index_borrowed(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    obj: ast::ExprRef,
+    subscript: ast::ExprRef,
+    path: u32,
+) bool {
+    let x: String = source_of(src, a, obj)
+    let ix: ast::ExprKind = a.expr(subscript).kind
+    match ix {
+        ast::ExprKind.MethodCall => {
+            if !ix.arrow || ix.args.count != 0 {
+                return false
+            }
+        }
+        _ => return false
+    }
+    match a.expr(obj).kind {
+        ast::ExprKind.Name => {}
+        _ => return false
+    }
+    let slot: usize = s.root(path)
+    if s.reason != 100 || !s.writable_binding(slot) {
+        return false
+    }
+    let value: ?ast::ExprRef = s.binding_value(a, slot)
+    if value == null {
+        return false
+    }
+    let init: ast::ExprKind = a.expr(value).kind
+    let origin: ast::ExprRef
+    match init {
+        ast::ExprKind.BorrowMut => origin = init.value
+        _ => return false
+    }
+    let k: ast::ExprKind = a.expr(origin).kind
+    let source: ast::ExprRef
+    let detail: ?String
+    match k {
+        ast::ExprKind.Call => {
+            if k.args.count != 1 {
+                return false
+            }
+            let arg: ast::ExprKind = a.expr(a.operands.get(k.args)[0]).kind
+            match arg {
+                ast::ExprKind.BorrowMut => source = arg.value
+                _ => return false
+            }
+            detail = s.binding_note(b, src, k.callee.text(src))
+            if detail == null {
+                return false
+            }
+        }
+        ast::ExprKind.Field => {
+            source = origin
+            detail = null
+        }
+        _ => return false
+    }
+    let receiver: ast::ExprRef
+    match ix {
+        ast::ExprKind.MethodCall => receiver = ix.object
+        _ => return false
+    }
+    let root: u32 = s.path_of(src, a, receiver)
+    if root == 0 || !s.within(s.path_of(src, a, source), root) {
+        return false
+    }
+    let changed: String = source_of(src, a, receiver)
+    let held: String = source_of(src, a, source)
+    let binder: u32 = src.line_col(s.locals[slot - 1].start).line
+    let message = "`${changed}` is borrowed while `${x}` is in use, so it can't be borrowed with `->`: `${x}`, bound on line ${binder} by a writable `let`, is a place in `${held}` and is used after it on this line"
+    s.reports->add(
+        src,
+        a.expr(receiver).start,
+        "borrowed",
+        own message,
+        "make the change on a line after the last use of `${x}`",
+    )
+    s.reports.items[0].detail = own detail
+    s.refusal = s.reason
+    return true
+}
+
+fn (s: Forward).item_access(
+    src: diag::Source,
+    a: ast::Arena,
+    object: ast::ExprRef,
+    path: u32,
+) bool {
+    let root: u32 = s.path_of(src, a, object)
+    return (
+        root != 0
+        && (
+            path == root
+            || (
+                (path & 1) != 0
+                && s.parent(path) == root
+                && s.parents[usize(path >> 1)].field == u32.MAX
+            )
+        )
+    )
+}

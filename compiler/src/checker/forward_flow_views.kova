@@ -1,0 +1,177 @@
+//! Resolve the loan's spelling only after an owning sink rejects it.
+//! A name bound straight to an owned field can give the field itself;
+//! a borrowed parameter or indexed element can only give a copy.
+import kova_selfhost::ast
+import kova_selfhost::diag
+
+struct FlowViewSource {
+    place: String,
+    give: bool = false,
+}
+
+fn (s: Forward).stored_view(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ?FlowViewSource {
+    if s.path == 0 || s.child || s.dead {
+        return null
+    }
+    let slot: usize = s.root(s.path)
+    let local: ForwardLocal = s.locals[slot - 1]
+    if local.state.sources != 0 || local.state.invalid {
+        return null
+    }
+    let loan: u32 = s.origin(s.path)
+    let root: usize = s.root(loan)
+    let owner: ForwardLocal = s.locals[root - 1]
+    if owner.id == 0 || owner.state.sources != 0 || owner.static_loan {
+        return null
+    }
+    if local.state.loan != 0 {
+        if (
+            slot == root
+            || local.writable
+            || s.path != u32(slot) * 2
+            || s.path_of(src, a, e) != s.path
+        ) {
+            return null
+        }
+        let init: ?ast::ExprRef = s.binding_value(a, slot)
+        if init == null {
+            return null
+        }
+        let k: ast::ExprKind = a.expr(init).kind
+        match k {
+            ast::ExprKind.Name, ast::ExprKind.Field => {
+                if s.path_of(src, a, init) != loan {
+                    return null
+                }
+                return FlowViewSource{
+                    place: source_of(src, a, init).clone(),
+                    give: owner.owned && ((loan & 1) == 0 || s.fixed_address(loan)),
+                }
+            }
+            ast::ExprKind.Index => {
+                if !s.item_access(src, a, k.object, loan) {
+                    return null
+                }
+                return FlowViewSource{ place: source_of(src, a, init).clone(), .. }
+            }
+            _ => {}
+        }
+    } else if !s.view {
+        return null
+    }
+    if (loan & 1) != 0 {
+        return null
+    }
+    return FlowViewSource{ place: s.parameter_name(root).clone(), .. }
+}
+
+fn (s: mut Forward)->view_variable(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    decl: ast::Local,
+    value: ast::ExprRef,
+) {
+    let backing: ?FlowViewSource = s.stored_view(src, a, value)
+    if backing == null {
+        return
+    }
+    let x: String = source_of(src, a, value)
+    let place: String = backing.place
+    let d = "${decl.name.text(src)}: String"
+    let message = "`${x}` is a view of `${place}`, and a `var` can't hold a view: a view is bound with `let`"
+    let give: String
+    if backing.give {
+        give = "`var ${d} = own ${place}`, which gives up `${place}`, or a copy, "
+    } else {
+        give = ""
+    }
+    var fix = "bind it with `let`: `let ${d} = ${x}`; or, for a `var` that owns its value: ${give}`var ${d} = ${test_receiver(a, value, x)}.clone()`"
+    let dir: ?String = b.dirname_source(src, a, value)
+    if dir != null {
+        let name: String = decl.name.text(src)
+        fix->append(
+            "; to walk up from `${dir}`, loop instead: `for ${name} in path::ancestors(${x}) {`, each `${name}` a view into `${dir}`",
+        )
+    }
+    s.reports->add(src, a.expr(value).start, "view-var", own message, own fix)
+    s.reason = 0
+}
+
+fn (s: mut Forward)->reject_view(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    value: ast::ExprRef,
+    sink: String,
+    start: u32,
+    end: u32,
+) bool {
+    if s.view && s.looked_up(b) {
+        // The value of a map or a list, not a view of it: `move-item`.
+        return false
+    }
+    let backing: ?FlowViewSource = s.stored_view(src, a, value)
+    if backing == null {
+        return false
+    }
+    let node: ast::Expr = a.expr(value)
+    let x: String = source_of(src, a, value)
+    if node.start < start || node.end > end {
+        return false
+    }
+    let before: String = src.text[usize(start)..<usize(node.start)]
+    let after: String = src.text[usize(node.end)..<usize(end)]
+    let place: String = backing.place
+    let give: String
+    if backing.give {
+        give = "give the place itself, which gives it up: `${before}own ${place}${after}`; or "
+    } else {
+        give = ""
+    }
+    let message = "`${x}` is a view of `${place}`, so it can't be moved into `${sink}`: only an owner can"
+    var walk = ""
+    if s.loops != 0 && b.dirname_source(src, a, value) == sink {
+        let slot: usize = s.slot(sink)
+        if slot > s.parameters && s.locals[slot - 1].writable {
+            var initial: String = sink.clone()
+            let init: ?ast::ExprRef = s.binding_value(a, slot)
+            if init != null {
+                var first: ast::ExprRef = init.strip_parens(a)
+                let k: ast::ExprKind = a.expr(first).kind
+                match k {
+                    ast::ExprKind.MethodCall => {
+                        if k.args.count == 0 && k.name.text(src) == "clone" {
+                            first = k.object
+                        }
+                    }
+                    _ => {}
+                }
+                initial = source_of(src, a, first).clone()
+            }
+            walk = "walk up with a loop, which gives `${initial}`, then each `path::dirname` of the last, up to `/` or `.`: `for ${sink} in path::ancestors(${initial}) {`, each `${sink}` a view into it; or "
+        }
+    }
+    let fix = "${walk}${give}move an owner: `${before}${test_receiver(a, value, x)}.clone()${after}`"
+    s.reports->add(src, node.start, "view-store", own message, own fix)
+    s.path = 0
+    s.view = false
+    return true
+}
+
+fn (b: BodyInput).dirname_source(src: diag::Source, a: ast::Arena, value: ast::ExprRef) ?String {
+    let k: ast::ExprKind = a.expr(value.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.PathCall => {
+            if k.value || k.args.count != 1 || k.name.text(src) != "dirname" {
+                return null
+            }
+            let m: ?u32 = b.scope.engine_file_scope_lookup(b.modules, k.module.text(src))
+            if m == null || b.modules.engine_module_path(m) != "std::path" {
+                return null
+            }
+            return source_of(src, a, a.operands.get(k.args)[0].strip_parens(a)).clone()
+        }
+        _ => return null
+    }
+}

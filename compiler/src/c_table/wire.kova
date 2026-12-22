@@ -19,6 +19,7 @@ struct Decoder {
     table: Table,
     at: usize,
     end: usize,
+    unsupported: usize = 0,
     jobs: List<TypeJob> = List<TypeJob>.new(),
 }
 
@@ -263,6 +264,16 @@ fn (table: Table).unique_names(names: []Span) !ReadError {
 
 // A type is allocated before its children. Continuations complete the node without
 // retaining a reference into a growable list, or recursing on the task stack.
+struct SignatureStart {
+    at: usize,
+    types: usize,
+    unsupported: usize,
+}
+
+fn (d: Decoder).signature_start() SignatureStart {
+    return SignatureStart{ at: d.at, types: d.table.types.len(), unsupported: d.unsupported }
+}
+
 enum TypeJob {
     Read {
         id: TypeId,
@@ -273,12 +284,14 @@ enum TypeJob {
         child: TypeId,
     },
     FunctionParams {
+        start: SignatureStart,
         id: TypeId,
         run: TypeRun,
         next: usize,
         depth: usize,
     },
     FunctionTail {
+        start: SignatureStart,
         id: TypeId,
         params: TypeRun,
         result: TypeId,
@@ -325,6 +338,7 @@ fn (d: mut Decoder)->type_tree(depth: usize) TypeId!ReadError {
                 }
             }
             TypeJob.FunctionParams => {
+                let start: SignatureStart = job.start
                 let id: TypeId = job.id
                 let run: TypeRun = job.run
                 let next: usize = job.next
@@ -333,11 +347,19 @@ fn (d: mut Decoder)->type_tree(depth: usize) TypeId!ReadError {
                 if next < run.len {
                     d.table.params[run.start + next] = child
                     d.jobs->push(
-                        TypeJob.FunctionParams{ id: id, run: run, next: next + 1, depth: level },
+                        TypeJob.FunctionParams{
+                            start: start,
+                            id: id,
+                            run: run,
+                            next: next + 1,
+                            depth: level,
+                        },
                     )
                     d.jobs->push(TypeJob.Read{ id: child, depth: level + 2 })
                 } else {
-                    d.jobs->push(TypeJob.FunctionTail{ id: id, params: run, result: child })
+                    d.jobs->push(
+                        TypeJob.FunctionTail{ start: start, id: id, params: run, result: child },
+                    )
                     d.jobs->push(TypeJob.Read{ id: child, depth: level + 1 })
                 }
             }
@@ -345,7 +367,7 @@ fn (d: mut Decoder)->type_tree(depth: usize) TypeId!ReadError {
                 let id: TypeId = job.id
                 let params: TypeRun = job.params
                 let result: TypeId = job.result
-                let signature: u32 = try d->signature_tail(params, result)
+                let signature: u32 = try d->signature_tail(job.start, params, result)
                 d.table.types[usize(id.index)] = Ctype.Function{ signature: signature }
             }
         }
@@ -374,8 +396,11 @@ fn (d: mut Decoder)->type_node(id: TypeId, depth: usize) !ReadError {
             if depth + 1 >= MAX_DEPTH {
                 return ReadError.BadWire
             }
+            let start: SignatureStart = d.signature_start()
             let run: TypeRun = try d->param_slots()
-            d.jobs->push(TypeJob.FunctionParams{ id: id, run: run, next: 0, depth: depth + 2 })
+            d.jobs->push(
+                TypeJob.FunctionParams{ start: start, id: id, run: run, next: 0, depth: depth + 2 },
+            )
             return
         }
         7 => {
@@ -387,7 +412,10 @@ fn (d: mut Decoder)->type_node(id: TypeId, depth: usize) !ReadError {
             d.jobs->push(TypeJob.Read{ id: item, depth: depth + 3 })
             value = Ctype.Array{ len: len, item: item }
         }
-        8 => value = Ctype.Unsupported{ spelling: try d->text() }
+        8 => {
+            d.unsupported += 1
+            value = Ctype.Unsupported{ spelling: try d->text() }
+        }
         _ => return ReadError.BadWire
     }
     d.table.types[usize(id.index)] = value
@@ -423,8 +451,15 @@ fn (d: mut Decoder)->type_params(depth: usize) TypeRun!ReadError {
     return run
 }
 
-fn (d: mut Decoder)->signature_tail(params: TypeRun, result: TypeId) u32!ReadError {
-    let row = Signature{
+fn (d: mut Decoder)->signature_tail(
+    start: SignatureStart,
+    params: TypeRun,
+    result: TypeId,
+) u32!ReadError {
+    var row = Signature{
+        wire: Span{ start: u32(start.at), len: 0 },
+        nodes: u32(d.table.types.len() - start.types),
+        supported: d.unsupported == start.unsupported,
         params: params,
         result: result,
         c_params: try d->parameter_texts(params),
@@ -436,6 +471,7 @@ fn (d: mut Decoder)->signature_tail(params: TypeRun, result: TypeId) u32!ReadErr
         convention: try d->flag(),
         primitive_abi: try d->flag(),
     }
+    row.wire.len = u32(d.at - start.at)
     let index = u32(d.table.signatures.len())
     d.table.signatures->push(own row)
     return index
@@ -451,9 +487,10 @@ fn (d: mut Decoder)->read_function() Function!ReadError {
     let defined: bool = try d->flag()
     let symbol: Span = try d->text()
     let c_type: Span = try d->text()
+    let start: SignatureStart = d.signature_start()
     let sig_params: TypeRun = try d->type_params(4)
     let sig_result: TypeId = try d->type_tree(3)
-    let signature: u32 = try d->signature_tail(sig_params, sig_result)
+    let signature: u32 = try d->signature_tail(start, sig_params, sig_result)
     return Function{
         params: params,
         result: result,

@@ -1,6 +1,6 @@
 """The focused check pass must account for every staged case and every expected action."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import batch
 import case_cache
@@ -270,9 +270,26 @@ class CheckCases(unittest.TestCase):
                 job.remove()
             job.remove(recovery=True)
             ctl.assert_called_with('print', job.service)
+            # launchd may still list the service for a moment after bootout.
+            ctl.side_effect = [Mock(returncode=code) for code in (0, 0, 0, 113)]
+            job.remove(recovery=True)
+            ctl.side_effect = None
             ctl.return_value.returncode = 0
-            with self.assertRaisesRegex(RuntimeError, 'cannot verify removal'):
+            with (patch('case_darwin.time.monotonic', side_effect=[0, 31]),
+                  self.assertRaisesRegex(RuntimeError, 'cannot verify removal')):
                 job.remove(recovery=True)
+
+    def test_a_case_that_cannot_be_removed_fails_alone(self):
+        def supervise(case, *_):
+            if case.name == 'stuck':
+                raise RuntimeError('cannot verify removal of it')
+            return case.name
+
+        cases = [self.root / name for name in ('first', 'stuck', 'last')]
+        with patch('case_darwin.supervise', supervise), redirect_stderr(io.StringIO()) as log:
+            self.assertEqual(list(case_darwin.guarded(2, cases, None, 1, 1)),
+                             list(zip(cases, ('first', None, 'last'))))
+        self.assertIn('FAIL stuck: RuntimeError: cannot verify removal of it', log.getvalue())
 
     def test_report_and_total_are_independent(self):
         self.assertTrue(self.verdict())  # no report

@@ -1,0 +1,537 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (s: mut Forward)->item(b: BodyInput, t: checked::Type) checked::Type {
+    if t == checked::STRING {
+        return checked::TYPE_U8
+    }
+    let id: ?u32 = t.named_index()
+    if id != null && id < b.types.len() && b.types.holds(id) {
+        let r: TypeRow = b.types.row(id)
+        if r.args.len() == 1 && r.generic != null && b.types.holds(r.generic) {
+            let name: String = b.types.row(r.generic).name
+            if name == SLICE_DECL || r.array != null || name == "List" || name == "std::List" {
+                return r.args[0]
+            }
+        }
+    }
+    return s->stop(9)
+}
+
+fn (s: mut Forward)->control_expr(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    k: ast::ExprKind,
+) checked::Type {
+    match k {
+        ast::ExprKind.Interp => {
+            let before: usize = s.reports.items.len()
+            let result: checked::Type = s->interpolation(mut b, src, a, k.pieces, null, null)
+            if s.reason != 0 && s->later_piece_use(b, src, a, e, k.pieces) {
+                s.reason = 1128
+                return checked::ERR
+            }
+            if s.reason == 0 && s.pending == 1310 && s.reports.items.len() != before {
+                // An inferred binding of a rejected string has no type.
+                if s.pointer_cast == e.index && s.cast_type == checked::ERR {
+                    return s->stop(1128)
+                }
+                if s.depth != 1 {
+                    return s->stop(1310)
+                }
+            }
+            return result
+        }
+        ast::ExprKind.If, ast::ExprKind.Match => {
+            // The choice is never evaluated. No earlier binding can need
+            // assignment recovery when this is the only statement.
+            if s.root_stmts.count == 1 && s.final_return(a, e) && b.result != null && !s.iterator_ {
+                choice_value_report(mut s.reports, src, a.expr(e))
+                return s->refuse(1302)
+            }
+            s.choice = e
+            return s->stop(1302)
+        }
+        _ => panic("unexpected expression")
+    }
+}
+
+// A rejected choice is not evaluated. The reference still notes writes
+// inside it for unassigned lets, so only recover without such obligations.
+fn (s: mut Forward)->choice_binding(
+    src: diag::Source,
+    a: ast::Arena,
+    d: ast::Local,
+    t: checked::Type,
+) bool {
+    if d.value == null || d.pull || d.go != null || d.place != null {
+        return false
+    }
+    // Never suppress a sibling error or effect when the first operand
+    // failed. A fitting integer literal has neither.
+    let k: ast::ExprKind = a.expr(d.value.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Unary => {
+            return k.op == ast::UnaryOp.Not && s->choice_operand(src, a, k.operand)
+        }
+        ast::ExprKind.Binary => {
+            if !t.is_int() || (k.op != ast::BinOp.Add && k.op != ast::BinOp.Mul) {
+                return false
+            }
+            if forward_scalar_fits(a.expr(k.lhs).kind, t) {
+                return s->choice_operand(src, a, k.rhs)
+            }
+            return forward_scalar_fits(a.expr(k.rhs).kind, t) && s->choice_operand(src, a, k.lhs)
+        }
+        _ => return s->choice_operand(src, a, d.value)
+    }
+}
+
+fn (s: mut Forward)->choice_operand(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    let node: ast::Expr = a.expr(e.strip_parens(a))
+    match node.kind {
+        ast::ExprKind.If, ast::ExprKind.Match => {}
+        _ => return false
+    }
+    for local in s.locals {
+        if local.state.once != 0 {
+            return false
+        }
+    }
+    choice_value_report(mut s.reports, src, node)
+    return true
+}
+
+// The consumer must still record the write or exit. No expression
+// or statement packet can be published for this rejected operand.
+fn (s: mut Forward)->choice_sink(src: diag::Source, a: ast::Arena, e: ast::ExprRef) {
+    if s.refusal == 0 && (s.pending == 0 || s.pending == 1302) && s->choice_operand(src, a, e) {
+        s.reason = 0
+        s->missing(1302)
+    }
+}
+
+// A resolved constructor or function with just one input cannot have
+// another argument to check. Only finish at a type-exact final return.
+fn (s: mut Forward)->choice_return(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    input: ast::ExprRef,
+    result: ?checked::Type,
+) checked::Type {
+    if (
+        result != null
+        && result == b.result
+        && !s.iterator_
+        && b.view == null
+        && s.root_stmts.count == 1
+        && s.final_return(a, e)
+        && s->choice_operand(src, a, input)
+    ) {
+        s.reason = 0
+        return s->refuse(1302)
+    }
+    return checked::ERR
+}
+
+fn (s: mut Forward)->control_statement(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    k: ast::ExprKind,
+) {
+    s->syntax_rules(src, a, e, k)
+    if s.reason != 0 {
+        return
+    }
+    s.depth += 1
+    match k {
+        ast::ExprKind.If => {
+            // A nested choice or an explicit else can lose a proof at
+            // its join. Mark direct tests in this descent, not by replay.
+            let outer: usize = s.condition
+            if s.limit != 0 || k.value.else_block != null {
+                s.condition = s.depth + 1
+            } else {
+                s.condition = 0
+            }
+            s->branch_choice(mut b, src, a, k.value)
+            s.condition = outer
+        }
+        ast::ExprKind.Match => s->match_choice(mut b, src, a, e, k.value)
+        _ => panic("unexpected expression")
+    }
+    s.depth -= 1
+}
+
+// Nested runs drain only their own suffix, leaving the enclosing statement
+// list contiguous even when a branch contains another choice.
+fn (s: mut Forward)->nested_block(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    block: ast::Block,
+) checked::Block {
+    let start: usize = s.rows.len()
+    let scope: u32 = s.events->begin_block()
+    s->block(mut b, src, a, block)
+    let stmts: checked::Run<checked::Stmt> = s->put_stmts(start)
+    s->end_block(scope, stmts)
+    s.rows->keep_first(start)
+    return checked::Block{ stmts: stmts, end: s->location(src, block.end), .. }
+}
+
+fn (s: mut Forward)->loop_or_branch_test(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    cond: ast::ExprRef,
+    loop: bool,
+) ?checked::ExprId {
+    let temps: usize = s.drops.stack.len()
+    let outer: bool = s.test_position
+    s.test_position = true
+    // There is no implicit conversion to bool. Infer the expression
+    // before requiring bool, so a numeric operand keeps its own type.
+    let t: checked::Type = s->expr(mut b, src, a, cond, checked::ERR)
+    s.test_position = outer
+    if s.reason == 1302 {
+        s->choice_sink(src, a, cond)
+    }
+    if s.untyped_stop() {
+        s->literal_misfit(b, src, a, cond, checked::BOOL)
+    }
+    if s.reason == 1128 && s.reports.items.len() != 0 && s.failed_flow_expression() {
+        // The blocks are still checked: nothing in them rests on the test.
+        s.reason = 0
+        s.value = null
+        s->missing(1128)
+    }
+    if s.events.borrowed_temps.len() != 0 && s.reason == 0 && s.pending == 0 {
+        s.events->end_borrowed_inputs(s.events.completed)
+    }
+    s.drops->finish(temps, true)
+    // The error is reported. The blocks are checked whatever the test gives.
+    if s.reason == 1128 && s.reports.items.len() != 0 && s.failed_flow_expression() {
+        s.reason = 0
+        return null
+    }
+    // A diagnostic-only value (for example string addition) has no
+    // condition type in the reference. Do not cascade a second report.
+    if t != checked::BOOL && s.reason == 0 && s.value != null {
+        s->condition_type(b, src, a, cond, t, loop)
+    }
+    return s->control_operand(checked::BOOL)
+}
+
+fn (s: mut Forward)->condition_type(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    cond: ast::ExprRef,
+    t: checked::Type,
+    loop: bool,
+) {
+    let lead: String
+    let keyword: String
+    if loop {
+        lead = "a `for` condition is a `bool`"
+        keyword = "for"
+    } else {
+        lead = "an `if` condition is a `bool`"
+        keyword = "if"
+    }
+    if t.is_union() {
+        s->result_value(b, src, a, cond, t)
+        return
+    }
+    let node: ast::Expr = a.expr(cond)
+    let ty: String = b.table_type_name(t, src, b.units)
+    if t.is_mask() {
+        let x: String = test_receiver(a, cond, source_of(src, a, cond.strip_parens(a)))
+        s.reports->add(
+            src,
+            node.start,
+            "mask-condition",
+            "${lead}, and `${source_of(src, a, cond)}` is ${diag::an(ty)}, one `bool` for each of its ${t.lane_count()} lanes",
+            "test its lanes: `${keyword} ${x}.any() {` where any lane is true, `${keyword} ${x}.all() {` where every one is",
+        )
+        return
+    }
+    let test_: ?String = b.test_comparison(src, a, cond, t)
+    if test_ == null {
+        s->stop(11)
+        return
+    }
+    let message = "${lead}, not ${diag::an(ty)}"
+    if t == checked::STRING || b.types.run_items_in(t, b.units) != null {
+        s->control_edit(
+            src,
+            node.start,
+            node.end,
+            node.start,
+            "condition-type",
+            "${message}: ${diag::an(ty)} is tested for empty by its length",
+            own test_,
+        )
+        return
+    }
+    s.reports->add(
+        src,
+        node.start,
+        "condition-type",
+        own message,
+        "compare it, as in `${keyword} ${test_} {`",
+    )
+}
+
+// A short circuit is a two-way join, not arithmetic. Both operands are
+// tests and neither can supply a contextual type to the other. As in the
+// reference, diagnose the first non-bool only after checking both sides.
+fn (s: mut Forward)->logical_test(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    op: ast::BinOp,
+    at: u32,
+    lhs: ast::ExprRef,
+    rhs: ast::ExprRef,
+) checked::Type {
+    let left: checked::Type = s->expr(mut b, src, a, lhs, checked::ERR)
+    if left == checked::ERR {
+        // A poisoned literal may need the second comparison to refine
+        // or revoke its edit. It has no value and starts no normal fork.
+        if s.reason == 1128 && s.literal_poison != null {
+            return s->literal_binary(mut b, src, a, op, rhs)
+        }
+        if s.untyped_stop() {
+            s->literal_misfit(b, src, a, lhs, checked::BOOL)
+        }
+        return checked::ERR
+    }
+    let l: ?checked::ExprId = s.value
+    if left.is_union() {
+        return s->result_operator(mut b, src, a, e, left, op, at, lhs, rhs)
+    }
+    if s.reason != 0 {
+        return s->stop(18)
+    }
+    if left != checked::BOOL && forward_literal(a.expr(rhs).kind) {
+        return s->logical_operand(b, src, a, op, lhs, left)
+    }
+    let mark: usize = s.refinements.len()
+    let outer: usize = s.test_from
+    if mark < outer {
+        s.test_from = mark
+    }
+    s.events->bypass()
+    var fork: ForwardFork = s->fork()
+    s->refine(src, a, lhs, op == ast::BinOp.And)
+    let temps: usize = s.drops.stack.len()
+    s.left_operand = lhs
+    s.left_type = left
+    let right: checked::Type = s->expr(mut b, src, a, rhs, checked::ERR)
+    let r: ?checked::ExprId = s.value
+    if s.untyped_stop() && left == checked::BOOL {
+        s->literal_misfit(b, src, a, rhs, checked::BOOL)
+    }
+    s->finish_test(mark)
+    s.test_from = outer
+    s.drops->finish(temps, true)
+    s->arm(mut fork)
+    s->arm(mut fork)
+    s->join(fork)
+    if s.reason != 0 {
+        return s->stop(18)
+    }
+    if right.is_union() {
+        s->result_value(b, src, a, rhs, right)
+        return checked::ERR
+    }
+    if l != null && left != checked::BOOL {
+        return s->logical_operand(b, src, a, op, lhs, left)
+    }
+    if r != null && right != checked::BOOL {
+        return s->logical_operand(b, src, a, op, rhs, right)
+    }
+    if l == null || r == null {
+        return s->missing_value(checked::BOOL)
+    }
+    let loc: checked::Loc = s->location(src, at)
+    return s->emit(checked::BOOL, checked::ExprKind.Binary{ op: op, lhs: l, rhs: r, loc: loc })
+}
+
+fn (s: mut Forward)->logical_operand(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    e: ast::ExprRef,
+    t: checked::Type,
+) checked::Type {
+    if t.is_mask() {
+        s->mask_operand(src, a, op, e, t)
+        return s->missing_value(checked::BOOL)
+    }
+    if !b.types.forward_known(t) {
+        return s->stop(18)
+    }
+    let test_: String = b.test_comparison(src, a, e, t) ?? "${test_spelling(src, a, e)} != …"
+    let ty: String = b.table_type_name(t, src, b.units)
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "operand-type",
+        "`${op.symbol()}` needs `bool` operands, not ${diag::an(ty)}",
+        "compare it, as in `${test_}`",
+    )
+    return s->missing_value(checked::BOOL)
+}
+
+fn (b: BodyInput).test_comparison(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) ?String {
+    let x: String = test_spelling(src, a, e)
+    if t.is_number() {
+        return "${x} != 0"
+    }
+    if t.is_optional() {
+        return "${x} != null"
+    }
+    if t == checked::STRING || b.types.run_items_in(t, b.units) != null {
+        return "${test_receiver(a, e, x)}.len() != 0"
+    }
+    if b.forward_unit_enum(t) {
+        return "${x} != …"
+    }
+    return null
+}
+
+// Diagnostic text removes one enclosing pair, but an edit still replaces
+// the whole condition. A method receiver needs its own parentheses.
+fn test_spelling(src: diag::Source, a: ast::Arena, e: ast::ExprRef) String in src {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Paren => return source_of(src, a, k.value)
+        _ => return source_of(src, a, e)
+    }
+}
+
+fn test_receiver(a: ast::Arena, e: ast::ExprRef, x: String) String {
+    match a.expr(e.strip_parens(a)).kind {
+        ast::ExprKind.Unary, ast::ExprKind.Binary, ast::ExprKind.Try => return "(${x})"
+        _ => return x.clone()
+    }
+}
+
+fn (s: mut Forward)->not_type(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    operand: ast::ExprRef,
+    t: checked::Type,
+) checked::Type {
+    if s.reason != 0 || t == checked::ERR {
+        return s->stop(11)
+    }
+    if t.is_union() {
+        s->result_value(b, src, a, operand, t)
+        return checked::ERR
+    }
+    if t == checked::BOOL.optional() {
+        if s->lost_proof(b, src, a, operand, t) {
+            return checked::ERR
+        }
+        if s->optional_operand(b, src, a, "!", operand, t) {
+            return s->missing_value(checked::BOOL)
+        }
+        return s->stop(11)
+    }
+    let node: ast::Expr = a.expr(operand)
+    let x: String = test_spelling(src, a, operand)
+    let name: String = b.table_type_name(t, src, b.units)
+    let message = "`!` needs a `bool`, not ${diag::an(name)}"
+    let fix: String
+    if t.is_optional() {
+        fix = "to test for null, write `${x} == null`"
+    } else if t.is_number() {
+        fix = "to test a number, compare it, as in `${x} == 0`"
+    } else if t == checked::STRING || b.types.run_items_in(t, b.units) != null {
+        var at: usize = usize(node.start)
+        for at > 0 && (src.text[at - 1] == ' ' || src.text[at - 1] == '\t') {
+            at -= 1
+        }
+        if at == 0 || src.text[at - 1] != '!' {
+            return s->stop(11)
+        }
+        s->control_edit(
+            src,
+            u32(at - 1),
+            node.end,
+            node.start,
+            "operand-type",
+            "${message}: ${diag::an(name)} is tested for empty by its length",
+            "${test_receiver(a, operand, x)}.len() == 0",
+        )
+        return s->missing_value(checked::BOOL)
+    } else if t.is_mask() {
+        fix = "to turn every lane around, write `~${test_receiver(a, operand, x)}`"
+    } else if b.types.forward_known(t) && !t.is_union() {
+        fix = "give a `bool` here, as a comparison does"
+    } else {
+        return s->stop(11)
+    }
+    s.reports->add(src, node.start, "operand-type", own message, own fix)
+    return s->missing_value(checked::BOOL)
+}
+
+// expr clears s.value before dispatch. Each producer now emits its
+// result or records a missing row, so no syntax whitelist is needed.
+fn (s: mut Forward)->control_operand(t: checked::Type) ?checked::ExprId {
+    if s.reason != 0 {
+        return null
+    }
+    let id: ?checked::ExprId = s.value
+    if id != null && s.out.expr(id).type == t {
+        return id
+    }
+    s->missing(1303)
+    return null
+}
+
+// Logical operators check their operands as tests, even when the operator
+// itself produces a value. A test negation has no independent source row.
+fn forward_test_inputs(k: ast::ExprKind, outer: bool) bool {
+    match k {
+        ast::ExprKind.Paren => return outer
+        ast::ExprKind.Unary => return k.op == ast::UnaryOp.Not
+        ast::ExprKind.Binary => return k.op == ast::BinOp.And || k.op == ast::BinOp.Or
+        _ => return false
+    }
+}
+
+fn forward_negation(k: checked::ExprKind) bool {
+    match k {
+        checked::ExprKind.Not => return true
+        _ => return false
+    }
+}
+
+fn (s: mut Forward)->lift_origin(src: diag::Source, start: u32) {
+    let id: ?checked::ExprId = s.value
+    if id != null && s.reason == 0 && s.pending == 0 {
+        var row: checked::Expr = s.out.expr(id)
+        row.origin = s.out->add_loc(s->location(src, start))
+        s.out->set_expr(id, row)
+    }
+}

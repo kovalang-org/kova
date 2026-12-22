@@ -1,0 +1,228 @@
+//! Compare only. Use the private arena on both sides so direct sites and
+//! call locations are comparable even when the reference retains a prefix.
+//! Packet equality against the reference arena is checked by compare_body.
+import std
+import kova_selfhost::checked
+
+fn (s: Forward).compare_demands(
+    result: BodyOutcome,
+    old: checked::Bodies,
+    first: u32,
+    unit: usize,
+    local: bool,
+    types: TypeStore,
+    name: String,
+    path: String,
+    io: std::Io,
+) {
+    // Both trees of an accepted body are equal, so its own row serves as the
+    // reference. A failed body has its own tree, compared by its targets.
+    let failed: bool = s.refused != null && s.walked && !s.skipped && s.types_match
+    let id: ?checked::BodyId
+    if failed {
+        id = s.refused
+    } else {
+        id = s.accepted
+    }
+    if id == null {
+        return
+    }
+    let published: checked::BodyId
+    match result {
+        BodyOutcome.Unparsed => return
+        BodyOutcome.Published => published = result.body
+    }
+    var reference = WitnessReplay.new(0, 0)
+    var candidate = WitnessReplay.new(0, 0)
+    reference->note_c_addresses(types)
+    candidate.c_targets = reference.c_targets.clone()
+    reference.source_unit = unit
+    candidate.source_unit = unit
+    reference.c_edges = ForeignEdges{ .. }
+    candidate.c_edges = ForeignEdges{ .. }
+    let kind: String
+    if failed {
+        kind = "state"
+        reference->collect_demands(old, published, local)
+    } else {
+        kind = "output"
+        reference->collect_demands(s.out, id, local)
+    }
+    candidate->publish_demands(s.out, id, s.demands, local)
+    let detail: String
+    if failed {
+        detail = candidate.lost_target(reference, first)
+    } else {
+        detail = candidate.demand_difference(reference)
+    }
+    if detail != "" {
+        let file: String = name.replace_all("\t", " ").replace_all("\n", " ").replace_all("\r", " ")
+        let line = "${file}:0:0\t${kind}\t${s.start}:${s.end} ${detail}\t0\t0\t0\t0\tdemand\n"
+        if append_comparison(path, line, io).error != null {
+            panic("cannot write KOVA_CHECKER_DIFF")
+        }
+    }
+}
+
+// Below an error the two trees differ, and so does what they hold, format and
+// call. Calls already count as reached through the body's own list, and an
+// instance of a library function carries no error of its own. Left are the
+// package's instances and tables: a missing one hides an error elsewhere. An
+// added one is what the source asks for: the reference drops a call whose
+// argument failed, this walk keeps it.
+fn (w: WitnessReplay).lost_target(r: WitnessReplay, first: u32) String {
+    for d in r.demands {
+        match d {
+            WitnessDemand.Call => {
+                if d.call.type_args.len == 0 || d.call.slot < first {
+                    continue
+                }
+                var found = false
+                for other in w.demands {
+                    match other {
+                        WitnessDemand.Call => {
+                            found = (
+                                found
+                                || (
+                                    other.call.slot == d.call.slot
+                                    && w.arguments(other.call.type_args)
+                                        == r.arguments(d.call.type_args)
+                                )
+                            )
+                        }
+                        _ => {}
+                    }
+                }
+                if !found {
+                    return "call ${d.call.slot} of ${d.call.type_args.len} types missing"
+                }
+            }
+            WitnessDemand.Borrow => {
+                var found = false
+                for other in w.demands {
+                    match other {
+                        WitnessDemand.Borrow => {
+                            found = found || (other.iface == d.iface && other.impl == d.impl)
+                        }
+                        _ => {}
+                    }
+                }
+                if !found {
+                    return "table ${d.iface} missing"
+                }
+            }
+            _ => {}
+        }
+    }
+    return ""
+}
+
+fn (w: WitnessReplay).demand_difference(r: WitnessReplay) String {
+    if w.demands.len() != r.demands.len() {
+        return "demand count ${w.demands.len()} vs ${r.demands.len()}"
+    }
+    if w.type_words != r.type_words {
+        return "type arguments"
+    }
+    for i, d in w.demands {
+        if !d.same_demand(r.demands[i]) {
+            return "demand ${i}"
+        }
+        let x: ?InstanceSite = w.sites.get(u32(i))
+        let y: ?InstanceSite = r.sites.get(u32(i))
+        if (
+            (x == null) != (y == null)
+            || (x != null && y != null && (x.unit != y.unit || x.line != y.line || x.col != y.col))
+        ) {
+            return "demand location ${i}"
+        }
+    }
+    let a: ?ForeignEdges = w.c_edges
+    let b: ?ForeignEdges = r.c_edges
+    if (
+        a != null
+        && b != null
+        && (
+            a.unknown != b.unknown
+            || a.specialize != b.specialize
+            || a.witness != b.witness
+            || a.formatted != b.formatted
+            || a.call_order() != b.call_order()
+            || a.held_order() != b.held_order()
+        )
+    ) {
+        return "C edges"
+    }
+    return ""
+}
+
+fn (d: WitnessDemand).same_demand(other: WitnessDemand) bool {
+    match d {
+        WitnessDemand.Hash => {
+            match other {
+                WitnessDemand.Hash => return true
+                _ => {}
+            }
+        }
+        WitnessDemand.Format => {
+            match other {
+                WitnessDemand.Format => return d.type == other.type
+                _ => {}
+            }
+        }
+        WitnessDemand.Held => {
+            match other {
+                WitnessDemand.Held => return d.type == other.type
+                _ => {}
+            }
+        }
+        WitnessDemand.Borrow => {
+            match other {
+                WitnessDemand.Borrow => {
+                    return d.iface == other.iface && d.impl == other.impl && d.site == other.site
+                }
+                _ => {}
+            }
+        }
+        WitnessDemand.Call => {
+            match other {
+                WitnessDemand.Call => {
+                    let x: WitnessCall = d.call
+                    let y: WitnessCall = other.call
+                    let a: ?DirectSite = d.site
+                    let b: ?DirectSite = other.site
+                    return (
+                        x.slot == y.slot
+                        && x.operands == y.operands
+                        && x.loc == y.loc
+                        && d.value_type == other.value_type
+                        && x.type_args.start == y.type_args.start
+                        && x.type_args.len == y.type_args.len
+                        && (
+                            (a == null && b == null)
+                            || (a != null && b != null && a.key() == b.key())
+                        )
+                    )
+                }
+                _ => {}
+            }
+        }
+    }
+    return false
+}
+
+fn (a: ForeignEdges).call_order() List<u32> {
+    var result = List<u32>.new()
+    for v in a.calls.items() {
+        result->push(v)
+    }
+    return result
+}
+
+fn (a: ForeignEdges).held_order() List<u64> {
+    var result = List<u64>.new()
+    for v in a.held.items() {
+        result->push(v)
+    }
+    return result
+}

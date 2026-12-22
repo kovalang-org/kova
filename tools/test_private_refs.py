@@ -170,6 +170,11 @@ class PrivateReferences(unittest.TestCase):
         self.assertEqual(list(refs.scan(self.root)), [(path, 2, 'batch ID', identifier),
                                                      (path, 3, 'batch ID', identifier)])
 
+    def test_private_notes_on_the_checker_are_references(self):
+        self.write('src/a.kova', '// As decided (DECIDE' 'D 30).\n// Undecided, at sto' 'p 1823.\n// It must stop. 12 rows, unstop 5.\n')
+        self.assertEqual(list(refs.scan(self.root)), [('src/a.kova', 1, 'checker note', 'DECIDE' 'D 30'),
+                                                     ('src/a.kova', 2, 'checker note', 'sto' 'p 1823')])
+
     def test_only_the_root_pointer_block_is_exempt(self):
         note = 'See ' + 'T' + '123'
         pointer = '<!-- ape -->\n' + note + '\n<!-- /ape -->\n'

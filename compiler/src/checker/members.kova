@@ -13,6 +13,10 @@
 //! A value of an interface of the file has the functions of its table and no field.
 
 import kova_selfhost::diag
+import std::ascii
+import kova_selfhost::parser
+import kova_selfhost::ast
+import kova_selfhost::checked
 
 // Access information used before selecting a missing-member habit.
 pub struct MemberAccess {
@@ -86,4 +90,502 @@ fn value_name(type_name: String) String {
         return String.over([first + 32]).clone()
     }
     return "x"
+}
+
+struct StringAdvice {
+    message: String,
+    fix: String = "",
+    edit: ?EngineEdit = null,
+}
+
+fn string_copy_name(name: String) bool {
+    return name == "to_string" || name == "to_owned" || name == "as_str"
+}
+
+fn string_advice(
+    src: diag::Source,
+    node: ast::Expr,
+    name: String,
+    x: String,
+    copy: ?String,
+) ?StringAdvice {
+    if parser::is_one_of(name, ["length", "size", "len_bytes", "byte_len"]) {
+        return StringAdvice{
+            message: "a `String` has no `${name}()`: its length in bytes is `len()`",
+            edit: EngineEdit.of(node, "${x}.len()"),
+            ..
+        }
+    }
+    if name == "is_empty" || name == "empty" {
+        // `!s.is_empty()` is `s.len() != 0`.
+        var before: usize = usize(node.start)
+        for before != 0 && (src.text[before - 1] == ' ' || src.text[before - 1] == '\t') {
+            before -= 1
+        }
+        let edit: EngineEdit
+        if before != 0 && src.text[before - 1] == '!' {
+            edit = EngineEdit{ start: u32(before - 1), end: node.end, text: "${x}.len() != 0", .. }
+        } else {
+            edit = EngineEdit.of(node, "${x}.len() == 0")
+        }
+        return StringAdvice{
+            message: "a `String` has no `${name}()`: it is empty where its length, `len()`, is 0",
+            edit: own edit,
+            ..
+        }
+    }
+    if name == "to_f64" || name == "parse_float" {
+        return StringAdvice{
+            message: "a `String` has no `${name}()`: text becomes an `f64` through `f64.parse(text)`, a function on the number type",
+            fix: "write `f64.parse(${x})`",
+            ..
+        }
+    }
+    let named: ?checked::Type
+    if name.starts_with("to_") {
+        named = checked::Type.from_name(name[3..])
+    } else {
+        named = null
+    }
+    if (
+        name == "parse"
+        || name == "parse_int"
+        || name == "to_int"
+        || (named != null && named.is_int())
+    ) {
+        let fix: String
+        if named != null {
+            fix = "write `${name[3..]}.parse(${x})`"
+        } else {
+            fix = "write `i64.parse(${x})`, or `f64.parse(${x})` for a number with a fraction"
+        }
+        return StringAdvice{
+            message: "a `String` has no `${name}()`: text becomes a number through `T.parse(text)`, a function on the number type, as `i64.parse(text)`",
+            fix: own fix,
+            ..
+        }
+    }
+    if copy != null {
+        return StringAdvice{
+            message: "a `String` has no `${name}()`: it is one already",
+            fix: "write `${x}` to borrow it, or `${copy}` for a copy of your own",
+            ..
+        }
+    }
+    return null
+}
+
+// zig: members.zig:stringHas
+fn engine_string_has(x: String) String {
+    return "a `String` has `len()`, `bytes()` and `clone()`; asks `count(part)`, `contains`, `starts_with`, `ends_with`, `index_of` and `last_index_of`; takes a part with `cut(sep)`, `cut_last`, `trim()`, `trim_start`, `trim_end`, `trim_prefix(part)` and `trim_suffix`; builds a new one with `replace_all(old, new)` and `repeat(n)`; `${x}[i]` reads a byte, `get(i)` and `get_last()` read an optional byte, and `${x}[a..<b]` is a slice; a `for` walks its pieces, as `for line in ${x}.lines() {`, `.split(sep)` or `.words()`"
+}
+
+fn chunks_value_fix(
+    src: diag::Source,
+    a: ast::Arena,
+    x: String,
+    args: []ast::ExprRef,
+) StringAdvice {
+    let n: String
+    let bound: String
+    if args.len() == 1 {
+        n = source_of(src, a, args[0])
+        bound = parser::range_bound_text(src.text, args[0], a)
+    } else {
+        n = "n"
+        bound = "n"
+    }
+    return StringAdvice{
+        message: "`${x}.chunks(${n})` is a form a `for` loops over, written after `in`, and no value: it can't be bound, passed or returned",
+        fix: "loop over the runs where they are used: `for part in ${x}.chunks(${n}) {`; one run is a slice, as `${x}[0..<${bound}]`",
+        ..
+    }
+}
+
+fn byte_literal(b: u8) String {
+    match b {
+        39 => return "'\\''"
+        92 => return "'\\\\'"
+        10 => return "'\\n'"
+        13 => return "'\\r'"
+        9 => return "'\\t'"
+        0 => return "'\\0'"
+        _ => {}
+    }
+    if b >= 32 && b < 127 {
+        return "'${String.over([b])}'"
+    }
+    let hex: String = "0123456789ABCDEF"
+    let pair: [2]u8 = [hex[usize(b >> 4)], hex[usize(b & 15)]]
+    let digits = String.over(pair)
+    if b > 127 {
+        return "0x${digits}"
+    }
+    return "'\\x${digits}'"
+}
+
+// zig: members.zig:colonSliceText
+pub fn (c: Engine).engine_colon_slice_spelling(e: ast::ExprRef, place: bool) String {
+    return colon_slice_spelling(c.src, c.file.arena, e, place)
+}
+
+const COLON_SLICE: String = "there is no `:` in a slice: a range in brackets is written `a..<b`, with `a..` to the end and `..<b` from the start"
+
+fn colon_slice_spelling(src: diag::Source, a: ast::Arena, e: ast::ExprRef, place: bool) String {
+    let x: ast::ExprKind = a.expr(e).kind
+    match x {
+        ast::ExprKind.Slice => {
+            let object: String = source_of(src, a, x.object).clone()
+            if x.start == null && x.end == null {
+                if place {
+                    return "${object}[..]"
+                }
+                return object
+            }
+            let start: String
+            if x.start != null {
+                start = parser::range_bound_text(src.text, x.start, a)
+            } else {
+                start = ""
+            }
+            let end: String
+            let op: String
+            if x.end != null {
+                end = parser::range_bound_text(src.text, x.end, a)
+                op = "..<"
+            } else {
+                end = ""
+                op = ".."
+            }
+            return "${object}[${start}${op}${end}]"
+        }
+        _ => panic("colonSliceText expects a slice expression")
+    }
+}
+
+// zig: members.zig:uncloned
+pub fn (c: mut Engine)->engine_uncloned(t: checked::Type) ?checked::Type!BodyError {
+    let blocker: ?EngineCloneBlocker = try c->engine_clone_blocker(t)
+    if blocker != null {
+        return blocker.type
+    }
+    return null
+}
+
+// zig: members.zig:cloneBlocker
+pub fn (c: mut Engine)->engine_clone_blocker(t: checked::Type) ?EngineCloneBlocker!BodyError {
+    let item: checked::Type = try c->engine_slice_item(t) ?? t
+    let met: [0]checked::Type = []
+    return try c->engine_types_clone_blocker(item, met)
+}
+
+fn (info: TypeRow).engine_member_index(name: String) ?usize {
+    for i, field in info.fields {
+        if field.name == name {
+            return i
+        }
+    }
+    return null
+}
+
+// zig: members.zig:Owners.has
+fn (o: EngineOwners).engine_owners_has(owner: ?u32) bool {
+    return owner != null && (owner == o.own_decl || owner == o.slice)
+}
+
+fn add_method_name(names: mut List<String>, name: String) {
+    for n in names {
+        if n == name {
+            return
+        }
+    }
+    names->push(name.clone())
+}
+
+fn attached_declaration_fix(
+    ty: String,
+    local: String,
+    name: String,
+    on_type: bool,
+    list: String,
+) String {
+    let decl: String
+    if on_type {
+        decl = "fn ${local}.${name}(…)"
+    } else {
+        decl = "fn (${engine_helpers_value_name("_", local)}: ${local}).${name}(…)"
+    }
+    if list.len() == 0 {
+        return "declare it, as in `${decl}`"
+    }
+    return "the functions attached to `${ty}` are ${list}; or declare it, as in `${decl}`"
+}
+
+fn array_field_advice(x: String, named: String, word: String) StringAdvice {
+    let fix: String
+    if word == "len" || word == "length" || word == "size" || word == "count" {
+        fix = "the number of items is `${x}.len()`"
+    } else {
+        fix = "an array has `len()`; `${x}[i]` reads an item, `${x}[a..<b]` is a slice, and `for x in ${x}` reads each"
+    }
+    return StringAdvice{
+        message: "`${x}` is ${diag::an(named)}, an array, which has no fields",
+        fix: own fix,
+        ..
+    }
+}
+
+fn parameter_field_advice(x: String, named: String, word: String) StringAdvice {
+    return StringAdvice{
+        message: "`${x}` is ${diag::an(named)}, a type parameter, which has no fields: a body can move or drop a value of it, and needs `std::Clone` to copy it",
+        fix: "read `${word}` where the type is known, in the caller, and pass it in as a parameter of its own",
+        ..
+    }
+}
+
+fn vector_field_advice(x: String, named: String, count: u8, lane: String) StringAdvice {
+    return StringAdvice{
+        message: "`${x}` is ${diag::an(named)}, whose lanes have no names: only a struct has fields",
+        fix: "store its lanes in an array and index that: `${x}.store(mut lanes)`, with `var lanes: [${count}]${lane} = …`",
+        ..
+    }
+}
+
+struct HiddenFieldAdvice {
+    code: String,
+    message: String,
+    fix: String,
+}
+
+fn hidden_field_advice(
+    fields: []Field,
+    x: String,
+    named: String,
+    word: String,
+    present: bool,
+    fix: own String,
+) HiddenFieldAdvice {
+    var shown = ""
+    for member in fields {
+        if member.public {
+            if shown.len() != 0 {
+                shown->append(", ")
+            }
+            shown->append("`${x}.${member.name}`")
+        }
+    }
+    if shown.len() == 0 {
+        return HiddenFieldAdvice{
+            code: "private-field",
+            message: "`${x}` is ${diag::an(named)}, a type of `std`, whose fields have no `pub`, so only `std` sees them",
+            fix: own fix,
+        }
+    }
+    let plural: String
+    if shown.contains(",") {
+        plural = "s"
+    } else {
+        plural = ""
+    }
+    let detail = "read ${shown}, its field${plural} with `pub`; ${fix}"
+    if present {
+        return HiddenFieldAdvice{
+            code: "private-field",
+            message: "`${word}` is a field of `${named}` with no `pub`, so only `std` sees it",
+            fix: own detail,
+        }
+    }
+    return HiddenFieldAdvice{
+        code: "unknown-field",
+        message: "`${named}` has no field `${word}`",
+        fix: own detail,
+    }
+}
+
+fn visible_field_list(named: String, fields: []Field, selected: ?List<usize>) String {
+    var names = List<String>.new()
+    if selected == null {
+        for field in fields {
+            names->push(field.name.clone())
+        }
+    } else {
+        for k in selected {
+            names->push(fields[k].name.clone())
+        }
+    }
+    if names.len() == 0 {
+        return "`${named}` has no fields"
+    }
+    let list: String = engine_write_names(names)
+    if names.len() == 1 {
+        return "the field of `${named}` is ${list}"
+    }
+    return "the fields of `${named}` are ${list}"
+}
+
+// zig: members.zig:writeFields
+pub fn engine_write_fields(name: String, fields: []Field, values: []String) String {
+    var out = "${name}{"
+    for k, f in fields {
+        if k == 0 {
+            out->append(" ")
+        } else {
+            out->append(", ")
+        }
+        out->append("${f.name}: ${values[k]}")
+    }
+    if fields.len() == 0 {
+        out->append("}")
+    } else {
+        out->append(" }")
+    }
+    return out
+}
+
+// zig: members.zig:writeFieldsRest
+pub fn engine_write_fields_rest(name: String, fields: []Field, values: []?String) String {
+    var out: String = name.clone()
+    out->append("{")
+    var any = false
+    var rest = false
+    for i, f in fields {
+        let value: ?String = values[i]
+        if value == null {
+            rest = true
+            continue
+        }
+        if any {
+            out->append(", ")
+        } else {
+            out->append(" ")
+        }
+        out->append("${f.name}: ${value}")
+        any = true
+    }
+    if rest {
+        if any {
+            out->append(", ..")
+        } else {
+            out->append(" ..")
+        }
+    }
+    if any || rest {
+        out->append(" }")
+    } else {
+        out->append("}")
+    }
+    return out
+}
+
+struct EngineTypeLimit {
+    type: checked::Type,
+    value: checked::Int128,
+}
+
+// zig: helpers.zig:typeLimit
+fn (c: Engine).engine_type_limit(e: ast::ExprRef) ?EngineTypeLimit {
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let f: ast::ExprKind = c.file.arena.expr(inner).kind
+    match f {
+        ast::ExprKind.Field => {
+            if f.colons {
+                return null
+            }
+            let object: ast::ExprKind = c.file.arena.expr(f.object).kind
+            match object {
+                ast::ExprKind.Name => {
+                    let t: ?checked::Type = checked::Type.from_name(c.src.spelling(object.text))
+                    if t == null || !t.is_int() {
+                        return null
+                    }
+                    match f.name.text(c.src) {
+                        "MIN" => {
+                            return EngineTypeLimit{ type: t, value: Exact.of_bound(t.min()).bits() }
+                        }
+                        "MAX" => {
+                            return EngineTypeLimit{ type: t, value: Exact.of_bound(t.max()).bits() }
+                        }
+                        _ => return null
+                    }
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+fn constant_spelling_message(
+    text: String,
+    written: String,
+    original: String,
+    name: String,
+    colons: bool,
+) String {
+    let renamed: bool = original.len() != name.len()
+    let why: String
+    if renamed {
+        if colons {
+            why = "follows `.`, and the infinity is `INF`, as `\${x}` writes `inf`"
+        } else {
+            why = "is in capitals, and the infinity is `INF`, as `\${x}` writes `inf`"
+        }
+    } else if !colons {
+        why = "is in capitals, as every constant is"
+    } else if name == original {
+        why = "follows `.`"
+    } else {
+        why = "follows `.`, and is in capitals, as every constant is"
+    }
+    return "`${text}` is written `${written}`: a constant of a type ${why}"
+}
+
+// zig: members.zig:floatConstantName
+fn engine_float_constant_name(name: String) String {
+    let upper: String = ascii::upper(name)
+    if upper == "INFINITY" {
+        return "INF"
+    }
+    return upper
+}
+
+fn report_float_minimum(
+    diags: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    t: checked::Type,
+    text: String,
+) {
+    if t == checked::TYPE_F64 {
+        diags->add(
+            src,
+            at,
+            "type-constant",
+            "`${text}` is not built: C, Python and Zig mean the smallest positive `f64`, `2.2250738585072014e-308`, and Rust the most negative, `-1.7976931348623157e308`",
+            "write the value meant; for a running maximum's start, `-f64.INF`",
+        )
+    } else {
+        diags->add(
+            src,
+            at,
+            "type-constant",
+            "`${text}` is not built: C, Python and Zig mean the smallest positive `f32`, `1.1754943508222875e-38`, and Rust the most negative, `-3.4028234663852886e38`",
+            "write the value meant; for a running maximum's start, `-f32.INF`",
+        )
+    }
+}
+
+fn reversed_edit(x: String, node: ast::Expr) EngineEdit {
+    return EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: "${x}->reverse()",
+        note: ", which reverses the items in place",
+        ..
+    }
+}
+
+struct EngineOffsetKey {
+    base: ?checked::ExprId = null,
+    delta: checked::Int128,
 }

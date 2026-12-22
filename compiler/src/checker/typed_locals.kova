@@ -1,6 +1,10 @@
 //! Resolve written aliases at binding sites.
 
 import kova_selfhost::diag
+import c
+import kova_selfhost::host
+import std
+import kova_selfhost::checked
 
 fn (input: BodyInput).written_alias(src: diag::Source, text: String) ?u32!BodyError {
     if input.alias_targets.len() == 0 {
@@ -17,4 +21,591 @@ fn (input: BodyInput).written_alias(src: diag::Source, text: String) ?u32!BodyEr
         return BodyError.PrefixDamage
     }
     return alias
+}
+
+// zig: typed_locals.zig:Typed.Entry
+pub struct TypedEntry {
+    pub file: usize,
+    pub start: u32,
+    pub mutable: bool,
+    pub insertion: diag::Piece,
+    pub bytes: ?diag::Piece = null,
+    pub imports: List<String> = List<String>.new(),
+    pub last_import: ?u32,
+    pub kept: bool = true,
+}
+
+struct TypedKey implements std::Equality, std::Hash {
+    file: usize,
+    start: u32,
+}
+
+pub struct Typed {
+    pub rechecked: bool = false,
+    pub entries: List<TypedEntry> = List<TypedEntry>.new(),
+    at: Map<TypedKey, usize> = Map<TypedKey, usize>.new(),
+}
+
+// The two bodies of #also_mut share one source. Publish the first entry
+// only, and write neither type if the second body gives a different one.
+fn (t: mut Typed)->publish_entries(body: mut List<TypedEntry>) {
+    body->reverse()
+    for let e = body->pop() {
+        let key = TypedKey{ file: e.file, start: e.start }
+        let i: ?usize = t.at.get(key)
+        if i != null {
+            if t.entries[i].insertion.text != e.insertion.text {
+                t.entries[i].kept = false
+            }
+            continue
+        }
+        t.at->put(key, t.entries.len())
+        t.entries->push(own e)
+    }
+}
+
+pub fn Typed.new() Typed {
+    return Typed{ .. }
+}
+
+pub fn (t: Typed).empty() bool {
+    return t.entries.len() == 0
+}
+
+// zig: typed_locals.zig:Typed.diagnostics
+pub fn (t: Typed).diagnostics(sources: []diag::Source, reports: mut diag::DiagnosticList) {
+    t.typed_report(sources, mut reports, null, [])
+}
+
+// zig: typed_locals.zig:Typed.editedDiagnostics
+pub fn (t: Typed).edited_diagnostics(
+    sources: []diag::Source,
+    reports: mut diag::DiagnosticList,
+    name: String,
+    edit: []diag::Piece,
+) {
+    t.typed_report(sources, mut reports, name, edit)
+}
+
+// zig: typed_locals.zig:declares
+fn edit_declares(at: u32, edit: []diag::Piece) bool {
+    var sorted: List<diag::Piece> = edit.clone()
+    sorted->sort_by(piece_before)
+    var shift: i64 = 0
+    for p in sorted {
+        let begin: i64 = i64(p.start) + shift
+        if i64(at) >= begin && i64(at) < begin + i64(p.text.len()) {
+            return true
+        }
+        shift += i64(p.text.len()) - i64(p.end - p.start)
+    }
+    return false
+}
+
+// zig: typed_locals.zig:declares.before
+fn piece_before(a: diag::Piece, b: diag::Piece) bool {
+    return a.start < b.start
+}
+
+// zig: typed_locals.zig:importLines
+fn import_lines(paths: []String) String {
+    var out = ""
+    for path in paths {
+        if out != "" {
+            out->append("\n")
+        }
+        out->append("import ${path}")
+    }
+    return out
+}
+
+// zig: typed_locals.zig:Typed.report
+fn (t: Typed).typed_report(
+    sources: []diag::Source,
+    reports: mut diag::DiagnosticList,
+    file: ?String,
+    edit: []diag::Piece,
+) {
+    for e in t.entries {
+        if !e.kept {
+            continue
+        }
+        let src: diag::Source = sources[e.file]
+        if file != null && (file != src.name || !edit_declares(e.start, edit)) {
+            continue
+        }
+        var pieces = List<diag::Piece>.new()
+        pieces->push(e.insertion.clone())
+        let value: String
+        let bytes: ?diag::Piece = e.bytes
+        if bytes != null {
+            pieces->push(bytes.clone())
+            value = " = ${bytes.text}"
+        } else {
+            value = ""
+        }
+        let advice: String
+        if e.imports.len() != 0 {
+            pieces->push(src.import_piece(e.last_import, import_lines(e.imports)))
+            advice = engine_import_advice(e.imports)
+        } else {
+            advice = ""
+        }
+        let keyword: String
+        if e.mutable {
+            keyword = "var"
+        } else {
+            keyword = "let"
+        }
+        let name: String = src.text[usize(e.start)..<usize(e.insertion.start)]
+        let ty: String = e.insertion.text[2..]
+        reports->add_edit(
+            src,
+            e.start,
+            "untyped-local",
+            "`${name}` is declared without its type, `${ty}`, which its value doesn't start with: a `${keyword}` shows its type after its name unless its value names it first, as `User.new(…)` does",
+            "write `${keyword} ${name}: ${ty}${value}`${advice}; a build without `--release` writes it itself",
+            own pieces,
+        )
+    }
+}
+
+pub struct TypedFile {
+    pub file: usize,
+    pub pieces: List<diag::Piece> = List<diag::Piece>.new(),
+    imports: List<String> = List<String>.new(),
+    last_import: ?u32,
+}
+
+// zig: typed_locals.zig:Typed.edits
+pub fn (t: Typed).edits(sources: []diag::Source) List<TypedFile> {
+    var files = List<TypedFile>.new()
+    for e in t.entries {
+        if !e.kept {
+            continue
+        }
+        var i: usize = 0
+        for i < files.len() && files[i].file != e.file {
+            i += 1
+        }
+        if i == files.len() {
+            files->push(TypedFile{ file: e.file, last_import: e.last_import, .. })
+        }
+        let f: mut TypedFile = mut files[i]
+        f.pieces->push(e.insertion.clone())
+        if e.bytes != null {
+            f.pieces->push(e.bytes.clone())
+        }
+        for path in e.imports {
+            if !f.imports.contains(path) {
+                f.imports->push(path.clone())
+            }
+        }
+    }
+    for f in mut files {
+        if f.imports.len() != 0 {
+            f.pieces->push(sources[f.file].import_piece(f.last_import, import_lines(f.imports)))
+        }
+    }
+    return files
+}
+
+// zig: typed_locals.zig:repeatAlias
+pub fn (c: mut Engine)->engine_repeat_alias(
+    w: EngineAliasSpelling,
+    ty: checked::Type,
+) ?String!BodyError {
+    if w.declaration != null {
+        return try c->engine_alias_name(w.declaration, ty)
+    }
+    if !w.repeatable {
+        return null
+    }
+    for r in w.references {
+        if r.constant {
+            if try c.engine_find_const(r.text) != r.index {
+                return null
+            }
+        } else {
+            let k: ?usize = r.text.last_index_of("::")
+            if k != null {
+                let m: ?u32 = c.input.scope.engine_file_scope_lookup(c.input.modules, r.text[..<k])
+                if m == null || !c.input.scope.engine_imported(m) {
+                    return null
+                }
+            }
+            if try c.engine_table_find_type(r.text) != r.index {
+                return null
+            }
+        }
+    }
+    return w.text.clone()
+}
+
+// zig: typed_locals.zig:aliasName
+pub fn (c: mut Engine)->engine_alias_name(i: u32, ty: checked::Type) ?String!BodyError {
+    let in_test_file: bool = (try c->engine_table_type_at(i)).in_test_file
+    if (
+        c.input.alias_targets.get(i) != ty
+        || !try c->engine_sees_type(checked::Type.of_named(i))
+        || (in_test_file && !c.input.scope.is_test_file)
+    ) {
+        return null
+    }
+    let name: String = last_name(c.input.types.row(i).name).clone()
+    let src: SourceRef = c.input.types.row(i).src
+    if try c->engine_same_module(src) {
+        return name
+    }
+    let module: ?u32 = try c->engine_type_module_of_file(src)
+    if module == null {
+        return null
+    }
+    let bind: ?String = c.input.scope.binds[usize(module)]
+    if bind == null {
+        return null
+    }
+    return "${bind}::${name}"
+}
+
+// zig: tables.zig:Modules.ofFile
+fn (c: mut Engine)->engine_type_module_of_file(src: SourceRef) ?u32!BodyError {
+    let path: ?String = c.engine_source_module(src)
+    if path == null {
+        return c->unported("zig:tables.zig:Modules.ofFile")
+    }
+    let std_file: bool = c.engine_source_in_std(src)
+    let modules: Modules = c.input.modules
+    for k, x in modules.paths {
+        if (u32(k) < modules.user) == std_file && x == path {
+            return u32(k)
+        }
+    }
+    return null
+}
+
+// zig: typed_locals.zig:importAdvice
+fn engine_import_advice(imports: []String) String {
+    match imports.len() {
+        0 => return ""
+        1 => return ", with `import ${imports[0]}` at the top of the file"
+        2 => {
+            return ", with `import ${imports[0]}` and `import ${imports[1]}` at the top of the file"
+        }
+        _ => panic("expected at most two imports")
+    }
+}
+
+// zig: type_job.zig:Overlay.any
+fn (c: mut Engine)->engine_type_spellings_any() bool!BodyError {
+    if c.has_body_type_spellings() || c.input.types.type_spellings.len() != 0 {
+        return true
+    }
+    let indexes: EngineTypeIndexes = try c->engine_indexes()
+    return indexes.type_spellings.len() != 0
+}
+
+struct EngineSpeller {
+    hole: bool = false,
+    signature: ?EngineSignature = null,
+    used_alias: bool = false,
+    imports: List<String> = List<String>.new(),
+    result: ?String = null,
+    failure: ?BodyError = null,
+}
+
+export fn engine_spell_continue(c: mut Engine, t: checked::Type, s: mut EngineSpeller) {
+    let result: ?String!BodyError = c->engine_speller_spell_inner(mut s, t)
+    if result.error != null {
+        s.failure = result.error
+    } else {
+        s.result = own result
+    }
+}
+
+#c(blocks)
+// zig: typed_locals.zig:Speller.spell
+fn (c: mut Engine)->engine_speller_spell(s: mut EngineSpeller, t: checked::Type) ?String!BodyError {
+    if host::stack_low() {
+        let err: i32 = c::kova_host_fresh_stack(engine_spell_continue, mut c, t, mut s)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if s.failure != null {
+            return s.failure
+        }
+        return s.result.clone()
+    }
+    return try c->engine_speller_spell_inner(mut s, t)
+}
+
+fn (c: mut Engine)->engine_speller_spell_inner(
+    s: mut EngineSpeller,
+    t: checked::Type,
+) ?String!BodyError {
+    if t == checked::ERR {
+        return null
+    }
+    let b: checked::Type = t.base()
+    let i: ?u32 = b.named_index()
+    let name: String
+    if b.is_union() {
+        let v: checked::Type = b.union_value()
+        let value: ?String = try c->engine_speller_spell(mut s, v)
+        if value == null {
+            return null
+        }
+        let e: ?u32 = b.union_error().named_index()
+        if e == null {
+            return null
+        }
+        let err: ?String = try c->engine_speller_declared(mut s, e)
+        if err == null {
+            return null
+        }
+        let result: String = result_spelling(v, value, err)
+        if t.is_optional() {
+            name = "(${result})"
+        } else {
+            name = own result
+        }
+    } else if i != null {
+        let text: ?String = try c->engine_speller_named(mut s, t, i)
+        if text == null {
+            return null
+        }
+        name = own text
+    } else if b == checked::VOID {
+        name = "void"
+    } else {
+        name = SPELLINGS[usize(b.word())].clone()
+    }
+    if !t.is_optional() || (i != null && try c->engine_speller_c_pointer(i)) {
+        return name
+    }
+    var out: String = ""
+    for _ in 0..<t.depth() {
+        out->append("?")
+    }
+    out->append(name)
+    return out
+}
+
+// zig: typed_locals.zig:Speller.cPointer
+fn (c: mut Engine)->engine_speller_c_pointer(i: u32) bool!BodyError {
+    let info: TypeRow = try c->engine_info_at(i)
+    if !info.pointer || info.generic == i {
+        return false
+    }
+    let k: ?u32 = info.args[0].named_index()
+    return k != null && (try c->engine_info_at(k)).c_record != null
+}
+
+// zig: typed_locals.zig:Speller.named
+fn (c: mut Engine)->engine_speller_named(
+    s: mut EngineSpeller,
+    t: checked::Type,
+    i: u32,
+) ?String!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
+    let info: TypeRow = try c->engine_info_at(i)
+    let hole: bool = s.hole
+    s.hole = false
+    if info.param {
+        return info.name.clone()
+    }
+    if info.c_record != null || try c->engine_speller_c_pointer(i) {
+        if try c->engine_speller_c_pointer(i) {
+            return try c->engine_type_name_in(t, type_reader)
+        }
+        return try c->engine_type_name_in(checked::Type.of_named(i), type_reader)
+    }
+    let g: ?u32 = c.input.types.row(i).generic
+    if g == null {
+        return try c->engine_speller_declared(mut s, i)
+    }
+    let f: ?FuncShape = c.input.types.row(i).func
+    if f != null {
+        var out = "fn("
+        let sig: ?EngineSignature = s.signature
+        s.signature = null
+        let n: usize = f.modes.len()
+        let ret: bool = f.ret
+        for k in 0..<n {
+            let at: ?u32
+            if sig != null {
+                let d: Callee = c.table_callee(sig)
+                at = d.types.params[k].start
+            } else {
+                at = null
+            }
+            let a: checked::Type = c.input.types.row(i).args[k]
+            let part: ?String = try c->engine_speller_function_part(mut s, a, sig, at)
+            if part == null {
+                return null
+            }
+            if k > 0 {
+                out->append(", ")
+            }
+            let shape: ?FuncShape = c.input.types.row(i).func
+            if shape == null {
+                panic("a function type lost its shape")
+            }
+            let mode: ParamMode = shape.modes[k]
+            out->append(mode.word())
+            out->append(part)
+        }
+        out->append(")")
+        if ret {
+            let at: ?u32
+            if sig != null {
+                let d: Callee = c.table_callee(sig)
+                at = d.types.ret_at
+            } else {
+                at = null
+            }
+            let a: checked::Type = c.input.types.row(i).args[n]
+            let part: ?String = try c->engine_speller_function_part(mut s, a, sig, at)
+            if part == null {
+                return null
+            }
+            out->append(" ${part}")
+        }
+        return out
+    }
+    if g == i && (c.input.types.row(i).pointer || c.input.types.row(i).array != null) {
+        return null
+    }
+    if c.input.types.row(i).pointer {
+        let to: checked::Type = c.input.types.row(i).args[0]
+        if to == checked::VOID {
+            return "AnyPtr"
+        }
+        let part: ?String = try c->engine_speller_spell(mut s, to)
+        if part == null {
+            return null
+        }
+        return "Ptr<${part}>"
+    }
+    if (try c->engine_info_at(g)).name == SLICE_DECL {
+        let a: checked::Type = c.input.types.row(i).args[0]
+        let part: ?String = try c->engine_speller_spell(mut s, a)
+        if part == null {
+            return null
+        }
+        return "[]${part}"
+    }
+    let n: ?u64 = c.input.types.row(i).array
+    if n != null {
+        let a: checked::Type = c.input.types.row(i).args[0]
+        let item: ?String = try c->engine_speller_spell(mut s, a)
+        if item == null {
+            return null
+        }
+        if hole {
+            return "[_]${item}"
+        }
+        return "[${n}]${item}"
+    }
+    let count: usize = c.input.types.row(i).args.len()
+    let decl: ?String = try c->engine_speller_declared(mut s, g)
+    if decl == null {
+        return null
+    }
+    var out = "${decl}<"
+    for k in 0..<count {
+        let a: checked::Type = c.input.types.row(i).args[k]
+        let part: ?String = try c->engine_speller_spell(mut s, a)
+        if part == null {
+            return null
+        }
+        if k > 0 {
+            out->append(", ")
+        }
+        out->append(part)
+    }
+    out->append(">")
+    return out
+}
+
+// zig: typed_locals.zig:Speller.functionPart
+fn (c: mut Engine)->engine_speller_function_part(
+    s: mut EngineSpeller,
+    ty: checked::Type,
+    sig: ?EngineSignature,
+    at: ?u32,
+) ?String!BodyError {
+    if sig != null {
+        let d: Callee = c.table_callee(sig)
+        let src: SourceRef = d.access.src
+        let w: ?EngineAliasSpelling = try c->engine_alias_spelling(src, at)
+        if w != null {
+            let text: ?String = try c->engine_repeat_alias(w, ty)
+            if text != null {
+                s.used_alias = true
+                return text
+            }
+        }
+    }
+    return try c->engine_speller_spell(mut s, ty)
+}
+
+// zig: typed_locals.zig:Speller.declared
+fn (c: mut Engine)->engine_speller_declared(s: mut EngineSpeller, i: u32) ?String!BodyError {
+    let name: String = (try c->engine_table_type_at(i)).name.clone()
+    if engine_is_builtin_name(name) || checked::Type.from_name(name) != null {
+        return name
+    }
+    if !try c->engine_sees_type(checked::Type.of_named(i)) {
+        return null
+    }
+    if c.input.types.row(i).in_test_file && !c.input.scope.is_test_file {
+        return null
+    }
+    let short: String = last_name(name)
+    let src: SourceRef = c.input.types.row(i).src
+    if try c->engine_same_module(src) {
+        return short.clone()
+    }
+    match src {
+        SourceRef.File => {
+            let file: diag::Source = c.declaration_source(usize(src.index))
+            if file.root && !file.in_std {
+                return null
+            }
+        }
+        _ => {}
+    }
+    let path: ?String = c.engine_source_module(src)
+    if path == null {
+        return c->unported("zig:typed_locals.zig:Speller.declared")
+    }
+    var m: ?u32 = null
+    for k, p in c.input.modules.paths {
+        if p == path {
+            m = u32(k)
+            break
+        }
+    }
+    if m == null {
+        return null
+    }
+    let bind: ?String = c.input.scope.binds[usize(m)]
+    if bind != null && c.input.scope.engine_imported(m) {
+        return "${bind}::${short}"
+    }
+    if !c.engine_lookup_can_import(m) || (c.input.modules.std_only(m) && !c.src.in_std) {
+        return null
+    }
+    let last: String = c.input.modules.engine_module_last(m)
+    for k, b in c.input.scope.binds {
+        if b == last && c.input.scope.engine_imported(u32(k)) {
+            return null
+        }
+    }
+    let import_path: String = c.input.modules.engine_module_path(m)
+    if !s.imports.contains(import_path) {
+        s.imports->push(import_path.clone())
+    }
+    return "${last}::${short}"
 }

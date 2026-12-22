@@ -1,0 +1,127 @@
+import kova_selfhost::checked
+
+fn (f: mut ForwardEvents)->begin_block() u32 {
+    let site: u32 = f->reserve()
+    if site != 0 {
+        f.uses[usize(site - 1)].edge = ForwardEdge.Block{ stmts: checked::Run<checked::Stmt>{ .. } }
+        f.cleanup->push(ForwardDebt{ site: site, role: checked::PointRole.Entry, .. })
+    }
+    return site
+}
+
+fn (s: mut Forward)->end_block(site: u32, stmts: checked::Run<checked::Stmt>) {
+    if site == 0 || s.reason != 0 {
+        return
+    }
+    let f: mut ForwardEvents = mut s.events
+    f->finish(site)
+    let use: mut ForwardUse = mut f.uses[usize(site - 1)]
+    match use.edge {
+        ForwardEdge.Block => {
+            if use.edge.stmts.count != stmts.count {
+                s->missing(1608)
+                return
+            }
+            use.edge.stmts = stmts
+        }
+        _ => panic("missing block reservation")
+    }
+    f.cleanup->push(ForwardDebt{ site: site, role: checked::PointRole.ScopeEnd, .. })
+}
+
+fn (f: ForwardEvents).after_block(site: u32, block: checked::Block) u32 {
+    if site == 0 || usize(site) > f.uses.len() || block.value != null {
+        return 0
+    }
+    let use: ForwardUse = f.uses[usize(site - 1)]
+    match use.edge {
+        ForwardEdge.Block => {
+            if use.edge.stmts == block.stmts {
+                return use.end
+            }
+        }
+        _ => {}
+    }
+    return 0
+}
+
+fn (f: ForwardEvents).branch_blocks(
+    out: checked::Bodies,
+    site: u32,
+    blocks: checked::Run<checked::Block>,
+    alt: ?checked::BlockId,
+) bool {
+    var next: u32 = site
+    for block in out.block_run(blocks) {
+        next = f.after_block(next, block)
+    }
+    if alt != null {
+        next = f.after_block(next, out.block(alt))
+    }
+    return usize(next) == f.uses.len() + 1
+}
+
+// The body block is the per-pass storage scope. Retag it once the loop
+// record has supplied the binding numbers and verified the operand order.
+fn (f: mut ForwardEvents)->loop_block(site: u32, stmt: checked::Stmt) bool {
+    let first: ?checked::ExprId
+    var second: ?checked::ExprId = null
+    var width: ?checked::ExprId = null
+    var bindings: [2]?u32 = [null, null]
+    let body: checked::Run<checked::Stmt>
+    match stmt {
+        checked::Stmt.Range => {
+            first = stmt.range.start
+            second = stmt.range.end
+            bindings[0] = stmt.range.counter
+            body = stmt.range.body
+        }
+        checked::Stmt.Iterate => {
+            if usize(site) >= f.uses.len() {
+                return false
+            }
+            first = f.uses[usize(site)].expr
+            if first == null || !f.call_site(site + 1, first) {
+                return false
+            }
+            bindings = [stmt.iterate.index, stmt.iterate.item]
+            body = stmt.iterate.body
+        }
+        checked::Stmt.Each => {
+            width = stmt.each.chunk
+            first = stmt.each.list
+            bindings = [stmt.each.item, stmt.each.index]
+            body = stmt.each.body
+        }
+        checked::Stmt.Loop => {
+            first = stmt.cond
+            body = stmt.body
+        }
+        _ => return false
+    }
+    var next: u32 = site + 1
+    for operand in [first, second] {
+        if operand != null {
+            next = f.after_input(next, operand)
+        }
+    }
+    if next == 0 || usize(next) > f.uses.len() {
+        return false
+    }
+    let block: ForwardUse = f.uses[usize(next - 1)]
+    match block.edge {
+        ForwardEdge.Block => {
+            if block.edge.stmts != body || !f.operand(block.end - 1, width) {
+                return false
+            }
+        }
+        _ => return false
+    }
+    f.uses[usize(next - 1)].edge = ForwardEdge.Pass{ bindings: bindings }
+    return true
+}
+
+struct ForwardScopeMark {
+    tail: ?checked::TailId,
+    loop: ?checked::TailId,
+}

@@ -1,28 +1,6 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
-import kova_selfhost::parser
-
-// zig: vectors.zig:Lanes.name
-fn engine_lanes_name(l: u8) String {
-    match l {
-        0 => return "std::Vector"
-        1 => return "std::FloatVector"
-        2 => return "std::SignedVector"
-        3 => return "std::IntegerVector"
-        _ => panic("invalid vector constraint")
-    }
-}
-
-// zig: vectors.zig:Lanes.of
-fn engine_lanes_of(text: String) ?u8 {
-    for i in 0..<4 {
-        if text == engine_lanes_name(u8(i)) {
-            return u8(i)
-        }
-    }
-    return null
-}
 
 // zig: vectors.zig:Lanes.meets
 pub fn (_: mut Engine)->engine_lanes_meets(l: u8, t: checked::Type) bool!BodyError {
@@ -85,14 +63,26 @@ pub fn (c: mut Engine)->engine_admitted_list(l: u8) String!BodyError {
 
 // zig: vectors.zig:argsText
 fn (c: Engine).engine_vectors_args_text(args: ast::Run<ast::ExprRef>) String {
-    var text: String = ""
-    for i, a in c.file.arena.operands.get(args) {
-        if i > 0 {
-            text->append(", ")
+    return lane_args(c.src, c.file.arena, c.file.arena.operands.get(args))
+}
+
+fn (c: mut Engine)->engine_vectors_type_miss(e: ast::ExprRef, t: checked::Type) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let name: String = call.name.text(c.src).clone()
+            let ty: String = try c->engine_tn(t)
+            for j in 0..<call.args.len() {
+                let a: ast::ExprRef = c.file.arena.operands.get(call.args)[j]
+                try c->engine_arg_alone(a)
+            }
+            let args: String = c.engine_vectors_args_text(call.args)
+            let advice: LaneAdvice = lane_type_advice(t, ty, name, call.args.len(), own args)
+            try c->report_lane_advice(node, call.name.start, call.args.len(), advice)
         }
-        text->append(c.engine_source(a))
+        _ => panic("expected a vector type call")
     }
-    return text
 }
 
 // zig: vectors.zig:typeCall
@@ -156,104 +146,19 @@ pub fn (c: mut Engine)->engine_vectors_type_call(
                 }
                 return null
             }
-            for j in 0..<call.args.len() {
-                let a: ast::ExprRef = c.file.arena.operands.get(call.args)[j]
-                try c->engine_arg_alone(a)
-            }
-            let args: String = c.engine_vectors_args_text(call.args)
-            let one: bool = call.args.len() == 1
-            let at: u32 = call.name.start
-            if t.is_vector() {
-                let mask: String = try c->engine_tn(t.mask_of())
-                match name {
-                    "first", "lanes_below", "first_n", "prefix" => {
-                        let x: String = vector_args_or(one, own args, "n")
-                        let message = "`${ty}` has no `${name}`: the mask of the first `n` lanes is made on the mask type, `${mask}.lanes_below(n)`, as a comparison of `${ty}`s gives a `${mask}`"
-                        let fix: EngineFix = try c->engine_fix_if(
-                            one,
-                            EngineEdit.of(node, "${mask}.lanes_below(${x})"),
-                        )
-                        c->engine_report_fix(at, "unknown-function", own message, own fix)
-                        return null
-                    }
-                    "splat", "broadcast", "fill", "full", "repeat", "set1" => {
-                        let x: String = vector_args_or(one, own args, "x")
-                        let message = "`${ty}` has no `${name}`: a vector with every lane `x` is `${ty}.filled(x)`"
-                        let fix: EngineFix = try c->engine_fix_if(
-                            one,
-                            EngineEdit.of(node, "${ty}.filled(${x})"),
-                        )
-                        c->engine_report_fix(at, "unknown-function", own message, own fix)
-                        return null
-                    }
-                    "from_slice", "from_array", "load_slice", "loadu", "load_unaligned", "from" => {
-                        let x: String = vector_args_or(one, own args, "xs")
-                        let message = "`${ty}` has no `${name}`: a vector is read from a slice of exactly ${t.lane_count()} items with `${ty}.load(xs)`, and from a shorter one with `${ty}.load_padded(xs, fill)`"
-                        let fix: EngineFix = try c->engine_fix_if(
-                            one,
-                            EngineEdit.of(node, "${ty}.load(${x})"),
-                        )
-                        c->engine_report_fix(at, "unknown-function", own message, own fix)
-                        return null
-                    }
-                    "load_or", "load_partial", "load_or_default", "load_tail", "from_slice_or" => {
-                        let two: bool = call.args.len() == 2
-                        let x: String = vector_args_or(two, own args, "xs, fill")
-                        let message = "`${ty}` has no `${name}`: the last items, fewer than ${t.lane_count()}, are read with `${ty}.load_padded(xs, fill)`, `fill` in each lane past their end"
-                        let fix: EngineFix = try c->engine_fix_if(
-                            two,
-                            EngineEdit.of(node, "${ty}.load_padded(${x})"),
-                        )
-                        c->engine_report_fix(at, "unknown-function", own message, own fix)
-                        return null
-                    }
-                    _ => {}
-                }
-                c->engine_report(
-                    at,
-                    "unknown-function",
-                    "`${ty}` has no function `${name}`: a vector type has `${ty}.filled(x)`, every lane `x`, `${ty}.load(xs)`, of exactly ${t.lane_count()} items, and `${ty}.load_padded(xs, fill)`, of fewer",
-                    "declare it in the module, as in `fn ${name}(…) ${ty}`, and call it `${name}(${args})`",
-                )
-                return null
-            }
-            match name {
-                "first", "first_n", "prefix", "first_lanes" => {
-                    let x: String = vector_args_or(one, own args, "n")
-                    let message = "`${ty}` has no `${name}`: the mask of the first `n` lanes is `${ty}.lanes_below(n)`, and `m.first()` of a mask the index of its first true lane"
-                    let fix: EngineFix = try c->engine_fix_if(
-                        one,
-                        EngineEdit.of(node, "${ty}.lanes_below(${x})"),
-                    )
-                    c->engine_report_fix(at, "unknown-function", own message, own fix)
-                    return null
-                }
-                _ => {}
-            }
-            c->engine_report(
-                at,
-                "unknown-function",
-                "`${ty}` has no function `${name}`: a mask is what a comparison of two vectors gives, as `a < b`, and its type has `${ty}.lanes_below(n)`, the first `n` lanes true",
-                "compare two vectors, as in `a == b`, or write `${ty}.lanes_below(${t.lane_count()})` for every lane true",
-            )
+            try c->engine_vectors_type_miss(e, t)
             return null
         }
         _ => panic("expected a vector type call")
     }
 }
 
-fn vector_args_or(exact: bool, written: own String, example: own String) String {
-    if exact {
-        return written
-    }
-    return example
-}
-
 // zig: vectors.zig:method
+// Reports a method that vectors and masks do not have.
 pub fn (c: mut Engine)->engine_vectors_method(
     e: ast::ExprRef,
     receiver: checked::ExprId,
-) ?EngineMethod!BodyError {
+) !BodyError {
     let node: ast::Expr = c.file.arena.expr(e)
     let call: ast::ExprKind = node.kind
     match call {
@@ -261,163 +166,35 @@ pub fn (c: mut Engine)->engine_vectors_method(
             let name: String = call.name.text(c.src).clone()
             let t: checked::Type = c.out.expr(receiver).type
             let ty: String = try c->engine_tn(t)
-            if t.is_mask() && name == "select" {
-                return try c->engine_select(e, receiver)
-            }
             for i in 0..<call.args.len() {
                 let a: ast::ExprRef = c.file.arena.operands.get(call.args)[i]
                 try c->engine_arg_alone(a)
             }
             let x: String = try c->engine_receiver_text(call.object)
             let at: u32 = call.name.start
-            let none: bool = call.args.len() == 0
-            if t.is_vector() {
-                let instead: ?String
-                if parser::is_one_of(
-                    name,
-                    [
-                        "reduce_sum",
-                        "reduce_add",
-                        "horizontal_sum",
-                        "hsum",
-                        "sum_lanes",
-                        "add_lanes",
-                    ],
-                ) {
-                    instead = "sum"
-                } else if parser::is_one_of(
-                    name,
-                    ["reduce_max", "horizontal_max", "hmax", "max_lane", "max_element"],
-                ) {
-                    instead = "max"
-                } else if parser::is_one_of(
-                    name,
-                    ["reduce_min", "horizontal_min", "hmin", "min_lane", "min_element"],
-                ) {
-                    instead = "min"
-                } else {
-                    instead = null
-                }
-                if instead != null {
-                    let what: String
-                    match instead {
-                        "sum" => what = "sum"
-                        "max" => what = "largest"
-                        _ => what = "smallest"
-                    }
-                    let message = "${diag::an(ty)} has no `${name}`: its lanes' ${what} is `${x}.${instead}()`"
-                    let fix: EngineFix = try c->engine_fix_if(
-                        none,
-                        EngineEdit.of(node, "${x}.${instead}()"),
-                    )
-                    c->engine_report_fix(at, "unknown-function", own message, own fix)
-                    return null
-                }
-                if parser::is_one_of(
-                    name,
-                    [
-                        "copy_to_slice",
-                        "write_to_slice",
-                        "store_slice",
-                        "to_array",
-                        "as_array",
-                        "to_slice",
-                        "storeu",
-                    ],
-                ) {
-                    let lane: String = checked::BUILTIN_NAMES[usize(t.lane().word())]
-                    c->engine_report(
-                        at,
-                        "unknown-function",
-                        "${diag::an(ty)} has no `${name}`: its lanes are written to a slice of exactly ${t.lane_count()} items with `${x}.store(mut ys)`, and to a shorter one with `${x}.store_partial(mut ys)`",
-                        "write `${x}.store(mut ys[i..<(i + ${t.lane_count()})])`, with `ys` a `var` array or list of `${lane}`s",
-                    )
-                    return null
-                }
-                if parser::is_one_of(name, ["len", "lanes", "count", "size", "lane_count"]) {
-                    c->engine_report(
-                        at,
-                        "unknown-function",
-                        "${diag::an(ty)} has no `${name}`: it has ${t.lane_count()} lanes, the number its type's name ends in",
-                        "write `${t.lane_count()}`",
-                    )
-                    return null
-                }
-                if parser::is_one_of(name, ["any", "all", "select"]) {
-                    let fix: String
-                    if name == "select" {
-                        fix = "compare first, as in `(${x} < b).select(${x}, b)`"
-                    } else {
-                        fix = "compare first, as in `(${x} != ${ty}.filled(0)).${name}()`"
-                    }
-                    c->engine_report(
-                        at,
-                        "unknown-function",
-                        "${diag::an(ty)} has no `${name}`: it is a mask's, which a comparison of two vectors gives",
-                        own fix,
-                    )
-                    return null
-                }
-                let object: String = try c->engine_text(call.object)
-                c->engine_report(
-                    at,
-                    "unknown-function",
-                    "${diag::an(ty)} has no function `${name}`: a vector has `v.store(mut ys)`, `v.store_partial(mut ys)`, `v.sum()`, `v.min()` and `v.max()`, and operators that work lane by lane",
-                    "declare a function that takes it, as in `fn ${name}(v: ${ty}) …`, and call it `${name}(${object})`",
-                )
-                return null
-            }
-            let instead: ?String
-            if parser::is_one_of(
-                name,
-                ["count_ones", "popcount", "count_true", "count_set", "trues"],
-            ) {
-                instead = "count"
-            } else if parser::is_one_of(
-                name,
-                ["first_set", "first_true", "find_first", "first_index", "index", "position"],
-            ) {
-                instead = "first"
-            } else if parser::is_one_of(name, ["any_true", "is_any", "some"]) {
-                instead = "any"
-            } else if parser::is_one_of(name, ["all_true", "is_all", "every"]) {
-                instead = "all"
-            } else {
-                instead = null
-            }
-            if instead != null {
-                let fix: EngineFix = try c->engine_fix_if(
-                    none,
-                    EngineEdit.of(node, "${x}.${instead}()"),
-                )
-                c->engine_report_fix(
-                    at,
-                    "unknown-function",
-                    "${diag::an(ty)} has no `${name}`: it is `${x}.${instead}()`",
-                    own fix,
-                )
-                return null
-            }
-            if parser::is_one_of(name, ["none", "is_empty", "not_any"]) {
-                let fix: EngineFix = try c->engine_fix_if(none, EngineEdit.of(node, "!${x}.any()"))
-                c->engine_report_fix(
-                    at,
-                    "unknown-function",
-                    "${diag::an(ty)} has no `${name}`: no lane is true where `${x}.any()` is false",
-                    own fix,
-                )
-                return null
-            }
             let object: String = try c->engine_text(call.object)
-            c->engine_report(
-                at,
-                "unknown-function",
-                "${diag::an(ty)} has no function `${name}`: a mask has `m.any()`, `m.all()`, `m.count()`, `m.first()` and `m.select(a, b)`, and the operators `&`, `|` and `~`",
-                "declare a function that takes it, as in `fn ${name}(m: ${ty}) …`, and call it `${name}(${object})`",
-            )
-            return null
+            let advice: LaneAdvice = lane_advice(t, ty, name, x, object)
+            try c->report_lane_advice(node, at, call.args.len(), advice)
         }
         _ => panic("expected a vector method call")
+    }
+}
+
+fn (c: mut Engine)->report_lane_advice(
+    node: ast::Expr,
+    at: u32,
+    count: usize,
+    advice: LaneAdvice,
+) !BodyError {
+    let arity: ?usize = advice.arity
+    if arity != null {
+        let fix: EngineFix = try c->engine_fix_if(
+            count == arity,
+            EngineEdit.of(node, advice.text.clone()),
+        )
+        c->engine_report_fix(at, "unknown-function", advice.message.clone(), own fix)
+    } else {
+        c->engine_report(at, "unknown-function", advice.message.clone(), advice.text.clone())
     }
 }
 
@@ -678,217 +455,20 @@ pub fn (c: mut Engine)->engine_op_ok(
     b: String,
     compound: bool,
 ) bool!BodyError {
-    let eq: String
-    if compound {
-        eq = "="
-    } else {
-        eq = ""
-    }
-    let symbol = "${op.symbol()}${eq}"
-    let ty: String = try c->engine_tn(t)
-    if t.is_mask() {
-        if op == ast::BinOp.BitAnd || op == ast::BinOp.BitOr {
-            return true
-        }
-        if op == ast::BinOp.BitXor {
-            c->engine_report(
-                op_start,
-                "operand-type",
-                "`^` doesn't join masks: a mask has `&`, `|` and `~`",
-                "for the lanes where exactly one is true, write `(${a} | ${b}) & ~(${a} & ${b})`",
-            )
-        } else if op.is_comparison() {
-            c->engine_report(
-                op_start,
-                "operand-type",
-                "`${symbol}` doesn't compare masks: a mask has `&`, `|` and `~`, and is read with `.any()`, `.all()`, `.count()` and `.first()`",
-                "compare what you mean to know, as `${a}.count() ${symbol} ${b}.count()`",
-            )
-        } else {
-            c->engine_report(
-                op_start,
-                "operand-type",
-                "`${symbol}` doesn't work on masks: a mask holds one `bool` per lane, and has `&`, `|` and `~`",
-                "for a number, count the true lanes, as `${a}.count()`",
-            )
-        }
-        return false
-    }
-    if op.is_comparison() {
+    let advice: ?OperatorAdvice = lane_operator_advice(op, t, start, end, a, b, compound)
+    if advice == null {
         return true
     }
-    let float: bool = t.lane().is_float()
-    match op {
-        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul, ast::BinOp.Div => {
-            if float {
-                return true
-            }
-        }
-        ast::BinOp.AddWrap,
-        ast::BinOp.SubWrap,
-        ast::BinOp.MulWrap,
-        ast::BinOp.BitAnd,
-        ast::BinOp.BitOr,
-        ast::BinOp.BitXor,
-        ast::BinOp.Shl,
-        ast::BinOp.Shr => {
-            if !float {
-                return true
-            }
-        }
-        _ => {}
-    }
-    let store = "${a}.store(mut ys[i..<(i + ${t.lane_count()})])"
-    if float {
-        match op {
-            ast::BinOp.AddWrap, ast::BinOp.SubWrap, ast::BinOp.MulWrap => {
-                let plain: String
-                if op == ast::BinOp.AddWrap {
-                    plain = "+"
-                } else if op == ast::BinOp.SubWrap {
-                    plain = "-"
-                } else {
-                    plain = "*"
-                }
-                let edit: EngineEdit = engine_op_ok_rewrite_of(
-                    start,
-                    end,
-                    a,
-                    b,
-                    plain,
-                    eq,
-                    "write ",
-                )
-                try c->engine_report_edit(
-                    op_start,
-                    "operand-type",
-                    "`${symbol}` wraps an integer vector, and `${a}` is ${diag::an(ty)}, whose `${plain}` is IEEE's and never overflows",
-                    own edit,
-                )
-            }
-            ast::BinOp.Rem => {
-                c->engine_report(
-                    op_start,
-                    "operand-type",
-                    "`%` is not built on a vector: a float's `%` is C's `fmod`, a loop",
-                    "store the lanes, `${store}`, and take `%` of each item",
-                )
-            }
-            ast::BinOp.BitAnd, ast::BinOp.BitOr => {
-                c->engine_report(
-                    op_start,
-                    "operand-type",
-                    "`${symbol}` works on integer vectors and masks, and `${a}` is ${diag::an(ty)}",
-                    "to pick lanes, use a mask: `(a < b).select(a, b)` gives `a`'s lanes where `a < b`, else `b`'s",
-                )
-            }
-            ast::BinOp.Shl, ast::BinOp.Shr => {
-                let verb: String
-                let scale: String
-                if op == ast::BinOp.Shl {
-                    verb = "multiply"
-                    scale = "*"
-                } else {
-                    verb = "divide"
-                    scale = "/"
-                }
-                c->engine_report(
-                    op_start,
-                    "operand-type",
-                    "`${symbol}` works on integer vectors, and `${a}` is ${diag::an(ty)}",
-                    "to scale each lane by a power of two, ${verb}: `${a} ${scale} ${ty}.filled(2.0)`",
-                )
-            }
-            ast::BinOp.BitXor => {
-                c->engine_report(
-                    op_start,
-                    "operand-type",
-                    "`^` works on integer vectors, and `${a}` is ${diag::an(ty)}",
-                    "a float vector has `+`, `-`, `*`, `/` and `-x`; to flip each lane's sign, write `-` before it",
-                )
-            }
-            _ => {
-                c->engine_report(
-                    op_start,
-                    "operand-type",
-                    "`${symbol}` doesn't work on vectors",
-                    null,
-                )
-            }
-        }
-        return false
-    }
-    match op {
-        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul => {
-            let wrap = "${op.symbol()}%"
-            let assign: String
-            if compound {
-                assign = "${a} = "
-            } else {
-                assign = ""
-            }
-            let saturating: String
-            if op == ast::BinOp.Add {
-                saturating = "; or `${assign}simd::saturating_add(${a}, ${b})`, which holds each lane at its bounds"
-            } else if op == ast::BinOp.Sub {
-                saturating = "; or `${assign}simd::saturating_sub(${a}, ${b})`, which holds each lane at its bounds"
-            } else {
-                saturating = ""
-            }
-            var edit: EngineEdit = engine_op_ok_rewrite_of(start, end, a, b, wrap, eq, "write ")
-            edit.note = ", which wraps each lane${saturating}"
-            try c->engine_report_edit(
-                op_start,
-                "vector-overflow",
-                "`${symbol}` doesn't work on integer vectors: a check for overflow on every lane would cost what SIMD is for",
-                own edit,
-            )
-        }
-        ast::BinOp.Div, ast::BinOp.Rem => {
-            let fix: String
-            if t.lane().is_signed() {
-                let action: String
-                if op == ast::BinOp.Div {
-                    action = "divide"
-                } else {
-                    action = "take `%` of"
-                }
-                fix = "store the lanes, `${store}`, and ${action} each item"
-            } else {
-                let verb: String
-                let how: String
-                if op == ast::BinOp.Div {
-                    verb = "divide"
-                    how = "shift right: `${a} >> ${ty}.filled(k)`"
-                } else {
-                    verb = "take the remainder"
-                    how = "keep the low bits: `${a} & ${ty}.filled(2^k - 1)`"
-                }
-                fix = "${verb} by a power of two, `2^k`, ${how}; else store the lanes, `${store}`, and work on each item"
-            }
-            c->engine_report(
-                op_start,
-                "operand-type",
-                "`${symbol}` doesn't work on integer vectors: no instruction divides their lanes",
-                own fix,
-            )
-        }
-        _ => c->engine_report(op_start, "operand-type", "`${symbol}` doesn't work on vectors", null)
-    }
+    try c->engine_operator_advice(op_start, own advice)
     return false
 }
 
-// zig: vectors.zig:opOk.rewrite.of
-fn engine_op_ok_rewrite_of(
-    s: u32,
-    e: u32,
-    x: String,
-    y: String,
-    sym: String,
-    eq: String,
-    lead: own String,
-) EngineEdit {
-    return EngineEdit{ start: s, end: e, text: "${x} ${sym}${eq} ${y}", lead: own lead, .. }
+fn (c: mut Engine)->engine_operator_advice(at: u32, advice: own OperatorAdvice) !BodyError {
+    if advice.edit != null {
+        try c->engine_report_edit(at, own advice.code, own advice.message, own advice.edit)
+    } else {
+        c->engine_report(at, own advice.code, own advice.message, own advice.fix)
+    }
 }
 
 // zig: vectors.zig:notBool
@@ -919,7 +499,6 @@ pub fn (c: mut Engine)->engine_unary(
     operand_e: ast::ExprRef,
 ) checked::ExprId!BodyError {
     let t: checked::Type = c.out.expr(operand).type
-    let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
     let x: String = try c->engine_text(operand_e)
     match op {
         ast::UnaryOp.Neg => {
@@ -927,43 +506,16 @@ pub fn (c: mut Engine)->engine_unary(
                 let kind = checked::ExprKind.Neg{ operand: operand, loc: c.engine_loc(op_start) }
                 return try c->engine_new_operator(t, kind)
             }
-            if t.is_vector() {
-                let receiver: String = try c->engine_receiver_text(operand_e)
-                let node: ast::Expr = c.file.arena.expr(e)
-                let edit = EngineEdit{
-                    start: node.start,
-                    end: node.end,
-                    text: "${ty}.filled(0) -% ${receiver}",
-                    note: ", which wraps each lane",
-                    ..
-                }
-                try c->engine_report_edit(
-                    op_start,
-                    "vector-overflow",
-                    "`-` doesn't negate an integer vector: a check for overflow on every lane would cost what SIMD is for",
-                    own edit,
-                )
-            } else {
-                c->engine_report(
-                    op_start,
-                    "operand-type",
-                    "`-` doesn't negate a mask, `${x}`, one `bool` per lane",
-                    "flip its lanes with `~${x}`",
-                )
-            }
         }
         ast::UnaryOp.BitNot => {
             if t.is_mask() || !t.lane().is_float() {
                 return try c->engine_new_operator(t, checked::ExprKind.BitNot{ operand: operand })
             }
-            c->engine_report(
-                op_start,
-                "operand-type",
-                "`~` flips the bits of an integer vector or a mask, and `${x}` is ${diag::an(ty)}",
-                "to negate each lane, write `-` before it",
-            )
         }
         _ => panic("expected vector negation or bitwise complement")
     }
+    let receiver: String = try c->engine_receiver_text(operand_e)
+    let node: ast::Expr = c.file.arena.expr(e)
+    try c->engine_operator_advice(op_start, lane_unary_advice(op, t, node, x, receiver))
     return c->engine_err_expr()
 }

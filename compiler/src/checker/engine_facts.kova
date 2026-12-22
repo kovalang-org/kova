@@ -132,7 +132,7 @@ fn (c: mut Engine)->engine_builder_expression_inner(slot: usize, ptr: checked::E
         && !try c->engine_types_is_slice(row.type)
         && !(try c->engine_builder_static_array(slot, ptr))
     ) {
-        c.fact_builders[slot].fresh->push(id)
+        c.fact_builders[slot].inventory.fresh->push(id)
     }
     let result: EngineFactValue = c.fact_builders[slot].engine_builder_value_row(id)
     match kind {
@@ -621,12 +621,12 @@ fn (c: mut Engine)->engine_builder_expression_inner(slot: usize, ptr: checked::E
         }
         checked::ExprKind.ListStr => {
             if c.input.facts_census != null {
-                c.fact_builders[slot].handed->add(first.index)
+                c.fact_builders[slot].inventory.handed->add(first.index)
             }
         }
         checked::ExprKind.Try => {
             if c.input.facts_census != null {
-                c.fact_builders[slot].handed->add(first.index)
+                c.fact_builders[slot].inventory.handed->add(first.index)
             }
             let t: checked::Type = c.out.expr(kind.operand).type
             if t.is_union() && !try c->engine_is_plain(t.union_error()) {
@@ -836,13 +836,6 @@ fn (c: mut Engine)->engine_builder_expression_inner(slot: usize, ptr: checked::E
     c.fact_builders[slot]->engine_builder_close(mut c.out->fact_rows(), id)
 }
 
-struct EngineRunPrefix {
-    site: checked::OccId,
-    run: u32,
-    index: u32,
-    seen: bool = false,
-}
-
 // zig: checked.zig:facts.ValueRow.setRawSource
 fn (row: EngineFactValue).engine_set_raw_source(out: mut checked::Bodies, place: checked::PlaceId) {
     out->fact_rows()->set_raw_source(row.mark, row.id, place)
@@ -924,48 +917,13 @@ pub fn (c: mut Engine)->engine_note_writable_items(expr: checked::ExprId) !BodyE
     c.rows.writable_items->push(expr.index)
 }
 
-struct EngineFactBinding {
-    place: checked::PlaceId,
-    mode: checked::Mode,
-    drops: bool,
-}
-
-// Occurrence and place IDs are relative to this body's mark. A failed walk
-// discards just these rows; already sealed children precede the mark.
-// Each builder owns its scratch lists and sets. Popping it releases them;
-// no allocator selection or shared row pool survives between walks.
-struct EngineFactBuilder {
-    mark: checked::FactMark,
-    signature: checked::Signature,
-    anons: checked::Run<checked::Anon>,
-    intents: Map<u32, checked::Mode> = Map<u32, checked::Mode>.new(),
-    captures: List<checked::Capture> = List<checked::Capture>.new(),
-    bindings: List<EngineFactBinding> = List<EngineFactBinding>.new(),
-    boundaries: List<checked::Boundary> = List<checked::Boundary>.new(),
-    temporary_homes: List<checked::TemporaryHome> = List<checked::TemporaryHome>.new(),
-    result_operand: ?checked::OccId = null,
-    fresh: List<checked::OccId> = List<checked::OccId>.new(),
-    prefix: ?EngineRunPrefix = null,
-    join: ?checked::OccId = null,
-    join_arm: u32 = 0,
-    task_call: ?EngineTaskCall = null,
-    item_source: ?EngineItemSourceKey = null,
-    taken_operand: ?checked::OccId = null,
-    origin_argument: ?checked::OccId = null,
-    handed: Set<u32> = Set<u32>.new(),
-    expression_tails: Set<u32> = Set<u32>.new(),
-    current: checked::OccId = checked::ROOT,
-    inventory: OwnershipInventory = OwnershipInventory{ .. },
-    tail: CleanupPath = CleanupPath{ .. },
-    loop_base: CleanupPath = CleanupPath{ .. },
-}
-
 // zig: facts.zig:seal
 pub fn (c: mut Engine)->engine_seal(
     body: checked::BodyId,
     params: u32,
     mark: checked::FactMark,
 ) !BodyError {
+    c.trap_recursive("fact seal")
     let first: u32
     if c.ctx.anon {
         first = c.ctx.statement.first_param
@@ -1072,6 +1030,8 @@ fn (c: mut Engine)->engine_seal_inner(
     for id in c.rows.writable_items {
         c.fact_builders[slot].intents->put(id, checked::Mode.WriteView)
     }
+    // Each seal includes a final cleanup point beneath the body.
+    c.nesting->point()
     try c->engine_builder_finish_body(slot, body)
 }
 
@@ -1259,23 +1219,7 @@ fn (c: mut Engine)->engine_builder_finish_body(slot: usize, body: checked::BodyI
     c.fact_builders[slot].temporary_homes->sort_by(engine_builder_finish_body_temporary_home_less)
     c->engine_store_facts(slot, body)
     if c.input.facts_census != null {
-        let id: ?checked::FactsId = c.out.body(body).facts
-        if id == null {
-            panic("missing sealed facts")
-        }
-        let rows: checked::FactRows = c.out.fact_rows()
-        let b: mut EngineFactBuilder = mut c.fact_builders[slot]
-        let failure: ?ObligationFailure = b->verify_ownership(rows, rows.facts(id))
-        if failure != null {
-            panic("invalid ownership obligations in ${c.input.name} at ${failure.point.site.index}:${failure.point.role.rank()}:${failure.point.ordinal}: ${failure.reason}")
-        }
-        c.input.facts_census.verified->put(
-            body.index,
-            ObligationCounts{
-                edges: b.inventory.edges.len(),
-                transitions: b.inventory.direct.len(),
-            },
-        )
+        c.fact_builders[slot].inventory->certify(c.out, body, mut c.input)
     }
 }
 
@@ -2012,7 +1956,7 @@ pub fn (c: mut Engine)->engine_builder_aggregate(
             )
         }
         if owned && c.input.facts_census != null {
-            c.fact_builders[slot].handed->add(operand.index)
+            c.fact_builders[slot].inventory.handed->add(operand.index)
         }
         if owned && i + 1 < fields.count && (try c->engine_builder_owns_value(slot, field)) {
             try c->engine_builder_pending_owner(
@@ -2261,11 +2205,6 @@ fn engine_descriptor_layout(
         return EngineDescriptor.Slice{ item: slice_item }
     }
     return null
-}
-
-// zig: checked.zig:value_types.laneView
-fn engine_lane_view(t: checked::Type) bool {
-    return t.is_number() || t == checked::BOOL || t.is_lanes()
 }
 
 // zig: facts.zig:Builder.call
@@ -3000,7 +2939,7 @@ fn (c: mut Engine)->engine_builder_stmt_inner(
     match s {
         checked::Stmt.Panic => {
             if s.message != null && c.input.facts_census != null {
-                c.fact_builders[slot].handed->add(input.index)
+                c.fact_builders[slot].inventory.handed->add(input.index)
             }
         }
         _ => {}
@@ -3983,25 +3922,6 @@ pub fn (b: EngineFactBuilder).engine_builder_task_argument_action(
     out->fact_rows()->add_point(checked::Cleanup{ point: point, actions: actions, .. })
 }
 
-// zig: checked.zig:facts.TaskRecord.argumentPoint
-fn engine_argument_point(
-    site: checked::OccId,
-    role: checked::PointRole,
-    ordinal: u32,
-) checked::Point {
-    return checked::Point{ site: site, role: role, ordinal: ordinal + 1 }
-}
-
-// zig: facts_obligations.zig:hasTarget
-fn engine_has_target(targets: []checked::Target, target: checked::Target) bool {
-    for candidate in targets {
-        if candidate == target {
-            return true
-        }
-    }
-    return false
-}
-
 // zig: facts.zig:Builder.withoutPending
 pub fn (c: mut Engine)->engine_builder_without_pending(
     slot: usize,
@@ -4620,31 +4540,6 @@ pub fn (c: mut Engine)->engine_check_fact_source(
 struct EngineComponentsKey {
     object: checked::OccId,
     variant: ?u32 = null,
-}
-
-// ItemSource
-struct EngineItemSourceKey {
-    site: checked::OccId,
-    owns: bool,
-}
-
-struct EngineTaskCall {
-    site: checked::OccId,
-    task: checked::Spawn,
-}
-
-enum EngineDutyResource {
-    Value,
-    Run,
-    Allocation,
-    Group,
-}
-
-struct Duty {
-    target: checked::Target,
-    resource: EngineDutyResource,
-    conditional: bool = false,
-    survives_operand_commit: bool = false,
 }
 
 // Pending

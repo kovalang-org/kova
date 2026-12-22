@@ -1,0 +1,79 @@
+//! A projection on a fresh owner has no local path. Extend the active
+//! projection when each field resolves, before fitting the outer value.
+import kova_selfhost::checked
+
+fn (s: mut Forward)->temporary_field(b: BodyInput, site: u32) {
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        return
+    }
+    let field: checked::ExprKind = s.out.expr(id).kind
+    match field {
+        checked::ExprKind.Field => {
+            let parent: checked::Expr = s.out.expr(field.object)
+            let named: ?u32 = parent.type.named_index()
+            if (
+                named == null
+                || !b.types.holds(named)
+                || b.types.row(named).drops
+                || field.arm != null
+            ) {
+                return
+            }
+            if s.drops.result != 0 && !s.view {
+                match parent.kind {
+                    checked::ExprKind.Call,
+                    checked::ExprKind.Try,
+                    checked::ExprKind.Clone,
+                    checked::ExprKind.Default,
+                    checked::ExprKind.StructLit => {}
+                    _ => return
+                }
+                s.drops.owner = field.object
+                s.drops.fields->clear()
+            } else if s.drops.projection != field.object {
+                return
+            }
+            s.drops.fields->push(checked::Part{ field: field.index, .. })
+            s.drops.projection = id
+            s.drops.member = site
+        }
+        _ => {}
+    }
+}
+
+fn (s: mut Forward)->take_temporary(b: BodyInput) bool {
+    let owner: ?checked::ExprId = s.drops.owner
+    if owner == null || s.drops.projection == null || s.drops.stack.len() == 0 {
+        return false
+    }
+    let read: ?checked::ExprId = s->move_read()
+    if read == null || read != s.drops.projection {
+        return false
+    }
+    let last: usize = s.drops.stack.len() - 1
+    let temp: ForwardTemp = s.drops.stack[last]
+    if !temp.live || temp.type != s.out.expr(owner).type || temp.taken != null {
+        return false
+    }
+    let path: checked::Run<checked::Part> = s.out->add_parts(s.drops.fields)
+    if s.events.enabled {
+        s->temporary_take_fact(b, read, owner, path)
+    }
+    var row: checked::Expr = s.out.expr(read)
+    // The take retains the owner, not the intervening field reads.
+    // Their held-type demands must leave with those reads.
+    if path.count > 1 {
+        s->take_demands(read, row.type, owner)
+    }
+    row.kind = checked::ExprKind.TakenFrom{ object: owner, path: path }
+    row.intent.take = true
+    s.out->set_expr(read, row)
+    s.drops.stack[last].taken = read
+    s.drops.projection = null
+    s.view = false
+    // A later argument can fail before this member reaches its sink.
+    s.drops.stack->push(ForwardTemp{ expr: s.drops.member, type: row.type, .. })
+    s.drops.result = s.drops.stack.len()
+    return true
+}

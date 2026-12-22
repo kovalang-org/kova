@@ -1,0 +1,125 @@
+//! Only successful AnyThread proofs survive a forward attempt. Cache a
+//! proof when it does not rely on an ancestor outside the current subtree.
+import kova_selfhost::checked
+import kova_selfhost::host
+
+fn (s: mut Forward)->thread_safe(b: mut BodyInput, t: checked::Type) bool {
+    var walk = ThreadWalk{ .. }
+    return s->thread_safe_in(mut b, t, mut walk)
+}
+
+fn (s: mut Forward)->thread_safe_in(b: mut BodyInput, t: checked::Type, walk: mut ThreadWalk) bool {
+    if host::stack_low() {
+        return false
+    }
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        return (
+            s->thread_safe_in(mut b, base.union_value(), mut walk)
+            && s->thread_safe_in(mut b, base.union_error(), mut walk)
+        )
+    }
+    let i: ?u32 = base.named_index()
+    if i == null {
+        return true
+    }
+    let info: TypeRow = b.types.row(i)
+    if info.param {
+        walk.settled = false
+        return (info.std_ifaces & ANY_THREAD) != 0
+    }
+    if info.pointer && info.generic != i {
+        return b.types.exported_pointer(base) != null
+    }
+    if info.func != null || b.worker_capability(base) != null {
+        return true
+    }
+    if info.iface != null {
+        return (info.std_ifaces & ANY_THREAD) != 0
+    }
+    b->require_mark(i, FirstUse.Thread)
+    let current: TypeRow = b.types.row(i)
+    match current.thread {
+        ThreadState.Known => return current.thread.bound == null
+        ThreadState.Unknown => {}
+    }
+    if walk.walked.contains(i) {
+        walk.met = 0
+        return true
+    }
+    for depth, ancestor in walk.path {
+        if ancestor == i {
+            if walk.met == null || depth < walk.met {
+                walk.met = depth
+            }
+            return true
+        }
+    }
+    let depth: usize = walk.path.len()
+    let settled: bool = walk.settled
+    let met: ?usize = walk.met
+    walk.path->push(i)
+    walk.settled = current.settled
+    walk.met = null
+    if !s->thread_safe_fields(mut b, i, mut walk) {
+        return false
+    }
+    walk.path->pop()
+    if (
+        i >= b.types.frozen_len()
+        && b.types.ready
+        && walk.settled
+        && (walk.met == null || walk.met >= depth)
+    ) {
+        var row: TypeRow = b.types.row(i).clone()
+        row.thread = ThreadState.Known{ bound: null }
+        b.types->edit(i, own row)
+    } else {
+        walk.walked->add(i)
+    }
+    walk.settled = settled && walk.settled
+    if met != null && (walk.met == null || met < walk.met) {
+        walk.met = met
+    }
+    return true
+}
+
+fn (s: mut Forward)->thread_safe_fields(b: mut BodyInput, i: u32, walk: mut ThreadWalk) bool {
+    let row: TypeRow = b.types.row(i)
+    let d: u32 = row.decl(i)
+    let standard: bool = b.forward_std(row.src)
+    let lists: usize = row.lists()
+    if !standard && (b.types.row(d).std_ifaces & ANY_THREAD) != 0 {
+        return true
+    }
+    if !standard && !row.exported && row.c_record == null {
+        for k in 0..<lists {
+            let n: usize = b.types.row(i).list(k).len()
+            for j in 0..<n {
+                let f: Field = b.types.row(i).list(k)[j]
+                let t: checked::Type = f.type
+                var met = List<u32>.new()
+                if f.c_written != null || b.types.pointer_within(t, mut met, true) {
+                    return false
+                }
+                let id: ?u32 = t.base().named_index()
+                if id != null && s->forward_record_held(mut b, id) == null {
+                    walk.settled = false
+                }
+            }
+        }
+    }
+    for k in 0..<lists {
+        let n: usize = b.types.row(i).list(k).len()
+        for j in 0..<n {
+            var t: checked::Type = b.types.row(i).list(k)[j].type
+            if standard && b.types.pointee(b.types.row(d).list(k)[j].type.base()) != null {
+                t = b.types.pointee(t.base()) ?? t
+            }
+            if !s->thread_safe_in(mut b, t, mut walk) {
+                return false
+            }
+        }
+    }
+    return true
+}

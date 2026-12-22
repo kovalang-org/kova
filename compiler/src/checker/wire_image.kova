@@ -1,6 +1,7 @@
 //! A generated method occupies its installed slot. Only its checked body
 //! comes from the virtual file; the symbol and location belong to the type.
 import std
+import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -64,7 +65,7 @@ fn (later: mut Unchecked)->check(
                 return
             }
             c.input.span = checked::Span{ start: decl.value.start, end: decl.value.end + 1 }
-            c.input.deferred_header = engine_header_of_fn(c.src, c.file.arena, decl.value)
+            c.input.deferred_header = function_header(c.src, c.file.arena, decl.value)
         }
         _ => return BodyError.WrongDeclaration
     }
@@ -87,6 +88,9 @@ fn (later: mut Unchecked)->check(
 }
 
 fn (image: mut PackageImage)->publish_wire(
+    forward: mut Forward,
+    observer: MarkVisitor,
+    comparison: ?String,
     input: mut BodyInput,
     src: diag::Source,
     wires: []Wire,
@@ -111,12 +115,28 @@ fn (image: mut PackageImage)->publish_wire(
     input.view = callee.view
     input.place = callee.place
     var w = BodyWorkspace.new()
+    mem::swap(mut w.forward, mut forward)
     w.engine.src = src.clone()
     let before: usize = diags.items.len()
     w.engine->exchange_job(mut input, mut image.module.bodies, mut diags)
     var later = Unchecked{ .. }
     w.engine->watch_phase(false, callee.slot, "check")
     let status: !BodyError = later->check(mut w, null, wires, io)
+    if comparison != null && status.error == null {
+        w->compare_body(mut image.module, observer, before, later.outcome, comparison, io)
+        w.forward.compare_demands(
+            later.outcome,
+            w.engine.out,
+            w.engine.input.written.start,
+            usize(slot.unit ?? 0),
+            true,
+            w.engine.input.types,
+            src.name,
+            comparison,
+            io,
+        )
+    }
+    mem::swap(mut w.forward, mut forward)
     if w.engine.input.audit != null && !later.skipped && status.error == null {
         // A new file-scope name can change the generated locals and hence
         // their trace sites, even when the type and signature are unchanged.
@@ -157,12 +177,21 @@ fn (image: mut PackageImage)->publish_wire(
         BodyOutcome.Published => {
             mono.walk.source_unit = usize(slot.unit ?? 0)
             mono.generated->add(callee.slot)
-            mono.walk->add_body(
-                usize(callee.slot - mono.walk.prefix),
-                image.module.bodies,
-                result.body,
-                false,
-            )
+            let i = usize(callee.slot - mono.walk.prefix)
+            if forward.published != null {
+                let run: checked::Range = mono.walk->publish_demands(
+                    image.module.bodies,
+                    result.body,
+                    forward.demands,
+                    true,
+                )
+                mono.walk.rows[i].demands = run
+                if !mono.walk.has_prototype {
+                    mono.walk.rows[i].body = result.body
+                }
+            } else {
+                mono.walk->add_body(i, image.module.bodies, result.body, false)
+            }
             if emit {
                 image->wire_function(input, src, sig, result.body)
             }

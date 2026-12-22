@@ -1,0 +1,148 @@
+//! Where control leaves a list of statements, read from the source alone.
+import kova_selfhost::ast
+
+// The place that runs past the end of the body, if one does. `dead` holds
+// the start of each `match` arm that can't run, by its first pattern.
+fn fall_off(arena: ast::Arena, dead: []u32, stmts: ast::Stmts, end: u32) ?FallOff {
+    if first_leave(arena, dead, stmts) != null {
+        return null
+    }
+    if stmts.count != 0 {
+        let s: ast::Stmt = arena.stmts(stmts)[usize(stmts.count - 1)]
+        match s {
+            ast::Stmt.Expr => {
+                let e: ast::Expr = arena.expr(s.value)
+                match e.kind {
+                    ast::ExprKind.Bad => return null
+                    _ => {}
+                }
+                let choice: ?ast::Choice = ast::Choice.of(s.value, arena)
+                if choice != null {
+                    if !choice.complete(arena) {
+                        return FallOff{ at: e.start, kind: FallKind.NoElse }
+                    }
+                    for k in 0..<choice.len(arena) {
+                        if !arm_live(arena, dead, choice, k) {
+                            continue
+                        }
+                        let b: ast::Block = choice.block(k, arena)
+                        let fall: ?FallOff = fall_off(arena, dead, b.stmts, b.end)
+                        if fall != null {
+                            match e.kind {
+                                ast::ExprKind.Match => {
+                                    return match_arm_fall(arena, e.kind.value.arms, k, fall)
+                                }
+                                _ => return fall
+                            }
+                        }
+                    }
+                }
+            }
+            ast::Stmt.For => {
+                match s.value.header {
+                    ast::ForHeader.Endless => {
+                        if s.value.pull(arena) == null {
+                            return FallOff{ at: s.value.start, kind: FallKind.LoopBreaks }
+                        }
+                    }
+                    _ => {}
+                }
+                return FallOff{ at: s.value.start, kind: FallKind.LoopEnds }
+            }
+            _ => {
+                let inner: ?ast::Block = statement_body(s)
+                if inner != null {
+                    return fall_off(arena, dead, inner.stmts, inner.end)
+                }
+            }
+        }
+    }
+    return FallOff{ at: end, kind: FallKind.BlockEnd }
+}
+
+fn statement_body(s: ast::Stmt) ?ast::Block {
+    match s {
+        ast::Stmt.Unsafe => return s.value.body
+        ast::Stmt.Taskgroup => return s.value.body
+        ast::Stmt.Lock => return s.value.body
+        ast::Stmt.Hold => return s.value.body
+        _ => return null
+    }
+}
+
+fn first_leave(arena: ast::Arena, dead: []u32, stmts: ast::Stmts) ?Leave {
+    for i in 0..<stmts.count {
+        let left: ?Leave = statement_leave(
+            arena,
+            dead,
+            ast::Ref<ast::Stmt>{ index: stmts.start + i },
+        )
+        if left != null {
+            return left
+        }
+    }
+    return null
+}
+
+fn statement_leave(arena: ast::Arena, dead: []u32, ref: ast::Ref<ast::Stmt>) ?Leave {
+    let s: ast::Stmt = arena.stmts(ast::Stmts{ start: ref.index, count: 1 })[0]
+    match s {
+        ast::Stmt.Ret => return Leave{ at: s.value.start, kind: LeaveKind.Return }
+        ast::Stmt.Break => return Leave{ at: s.start, kind: LeaveKind.Break }
+        ast::Stmt.Continue => return Leave{ at: s.start, kind: LeaveKind.Continue }
+        ast::Stmt.Panic => return Leave{ at: s.value.start, kind: LeaveKind.Panic }
+        ast::Stmt.For => {
+            match s.value.header {
+                ast::ForHeader.Endless => {
+                    if s.value.pull(arena) == null && !s.value.has_break {
+                        return Leave{ at: s.value.start, kind: LeaveKind.Loop }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ast::Stmt.Expr => {
+            let choice: ?ast::Choice = ast::Choice.of(s.value, arena)
+            if choice == null || !choice.complete(arena) || choice.len(arena) == 0 {
+                return null
+            }
+            for k in 0..<choice.len(arena) {
+                if (
+                    arm_live(arena, dead, choice, k)
+                    && first_leave(arena, dead, choice.block(k, arena).stmts) == null
+                ) {
+                    return null
+                }
+            }
+            let at: u32 = arena.expr(s.value).start
+            match choice {
+                ast::Choice.If => return Leave{ at: at, kind: LeaveKind.If }
+                ast::Choice.Match => return Leave{ at: at, kind: LeaveKind.Match }
+            }
+        }
+        _ => {
+            let inner: ?ast::Block = statement_body(s)
+            if inner != null {
+                return first_leave(arena, dead, inner.stmts)
+            }
+        }
+    }
+    return null
+}
+
+fn arm_live(arena: ast::Arena, dead: []u32, choice: ast::Choice, k: usize) bool {
+    let node: ast::ExprKind = arena.expr(choice_expr(choice)).kind
+    match node {
+        ast::ExprKind.Match => {
+            let arm: ast::Arm = arena.arms.get(node.value.arms)[k]
+            let at: u32 = arena.patterns.get(arm.patterns)[0].start
+            for x in dead {
+                if x == at {
+                    return false
+                }
+            }
+        }
+        _ => {}
+    }
+    return true
+}

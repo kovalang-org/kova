@@ -1,4 +1,3 @@
-import c
 import kova_selfhost::host
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -20,31 +19,6 @@ pub fn engine_views_last_name(text: String) String {
         return "copy"
     }
     return tail[..<n].clone()
-}
-
-// zig: views.zig:sameWithin
-pub fn (c: Engine).engine_same_within(a: EnginePath, b: EnginePath) bool {
-    match a.kind {
-        EngineWithinKind.Place => return b.kind == EngineWithinKind.Place && c.engine_path_eql(a, b)
-        EngineWithinKind.Static => return b.kind == EngineWithinKind.Static
-        EngineWithinKind.Temp, EngineWithinKind.Copy => {
-            return (
-                a.kind == b.kind
-                && String.over(c.out.text(a.text)) == String.over(c.out.text(b.text))
-            )
-        }
-    }
-}
-
-// zig: views.zig:viewTypeIn
-pub fn (c: mut Engine)->engine_view_type_in(t: checked::Type) bool!BodyError {
-    if t == checked::ERR {
-        return false
-    }
-    if t.base().is_union() {
-        return !try c->engine_types_primitive(t.base().union_value())
-    }
-    return !try c->engine_types_primitive(t)
 }
 
 // zig: views.zig:copyOrigin
@@ -401,58 +375,6 @@ pub fn (c: mut Engine)->engine_bound_view(
     return try c->engine_view_in(e, t)
 }
 
-// zig: views.zig:copiedView
-pub fn (c: mut Engine)->engine_copied_view(t: checked::Type) bool!BodyError {
-    if t.is_union() {
-        return try c->engine_is_plain(t.union_value())
-    }
-    return try c->engine_is_plain(t)
-}
-
-// zig: views.zig:viewIn
-pub fn (c: mut Engine)->engine_view_in(
-    e: ast::ExprRef,
-    t: checked::Type,
-) ?checked::Run<EnginePath>!BodyError {
-    if !try c->engine_view_type(t) {
-        return null
-    }
-    return try c->engine_view_of(e)
-}
-
-// zig: views.zig:viewOf
-pub fn (c: mut Engine)->engine_view_of(e: ast::ExprRef) ?checked::Run<EnginePath>!BodyError {
-    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
-    var n: usize = c.rows.within.len()
-    for n > 0 {
-        n -= 1
-        if c.rows.within[n].key == inner.index {
-            return c.rows.within[n].value
-        }
-    }
-    let k: ast::ExprKind = c.file.arena.expr(inner).kind
-    match k {
-        ast::ExprKind.Name => {
-            let i: ?u32 = c.local_token(inner)
-            if i == null {
-                return null
-            }
-            let ws: checked::Run<EnginePath> = try c->engine_views_here(i)
-            if ws.count > 0 {
-                return ws
-            }
-        }
-        ast::ExprKind.Field => {
-            if k.name.text(c.src) != "error" {
-                return try c->engine_view_of(k.object)
-            }
-        }
-        ast::ExprKind.Try => return try c->engine_view_of(k.value)
-        _ => {}
-    }
-    return null
-}
-
 // zig: views.zig:namedPlace
 pub fn (c: mut Engine)->engine_named_place(e: ast::ExprRef) ?ast::ExprRef!BodyError {
     let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
@@ -641,28 +563,7 @@ pub fn (c: mut Engine)->engine_remove_place_mode(
             return
         }
     }
-    var end: u32 = annotation.start + 3
-    for end < l.type_end {
-        let b: u8 = c.src.text[usize(end)]
-        if b != ' ' && b != '\t' {
-            break
-        }
-        end += 1
-    }
-    let text: String
-    if annotation.maybe {
-        text = "remove `mut` and keep the `?`"
-    } else {
-        text = "remove `mut` from the type"
-    }
-    var fix = EngineFix{ text: own text, .. }
-    fix.edit->push(diag::Piece{ start: annotation.start, end: end, text: "", .. })
-    c->engine_report_fix(
-        annotation.start,
-        "mut-type",
-        "`mut` in a `let`'s type needs a writable place after `= mut`",
-        own fix,
-    )
+    report_remove_place_mode(mut c.diags, c.src, annotation, l.type_end)
 }
 
 // zig: views.zig:writablePlace
@@ -1056,94 +957,6 @@ pub fn (c: mut Engine)->engine_check_writable_type(
     return false
 }
 
-// zig: views.zig:isDefault
-pub fn (c: Engine).engine_views_is_default(e: ast::ExprRef) bool {
-    let kind: ast::ExprKind = c.file.arena.expr(e).kind
-    match kind {
-        ast::ExprKind.Binary => return kind.op == ast::BinOp.Default && !kind.catch
-        _ => return false
-    }
-}
-
-// A rebuilt default can have the same spelling but no longer be the original span.
-struct EngineCopiedSides {
-    text: String,
-    original: bool,
-}
-
-struct EngineSidesTurn {
-    e: ast::ExprRef,
-    t: checked::Type,
-}
-
-struct EngineSidesAnswer {
-    value: EngineCopiedSides = EngineCopiedSides{ text: "", original: false },
-    failure: ?BodyError = null,
-}
-
-export fn engine_sides_continue(
-    c: mut Engine,
-    turn: EngineSidesTurn,
-    answer: mut EngineSidesAnswer,
-) {
-    let result: EngineCopiedSides!BodyError = c->engine_sides_copied(turn.e, turn.t)
-    answer.failure = result.error
-    if result.error == null {
-        answer.value = own result
-    }
-}
-
-#c(blocks)
-// zig: views.zig:sidesCopied
-pub fn (c: mut Engine)->engine_sides_copied(
-    e: ast::ExprRef,
-    t: checked::Type,
-) EngineCopiedSides!BodyError {
-    if host::stack_low() {
-        let turn = EngineSidesTurn{ e: e, t: t }
-        var answer = EngineSidesAnswer{ .. }
-        let err: i32 = c::kova_host_fresh_stack(engine_sides_continue, mut c, turn, mut answer)
-        if err != 0 {
-            panic("could not start a thread for a deeply nested check: ${err}")
-        }
-        if answer.failure != null {
-            return answer.failure
-        }
-        return answer.value
-    }
-    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
-    if c.engine_views_is_default(inner) {
-        let b: ast::ExprKind = c.file.arena.expr(inner).kind
-        let lhs_ref: ast::ExprRef
-        let rhs_ref: ast::ExprRef
-        match b {
-            ast::ExprKind.Binary => {
-                lhs_ref = b.lhs
-                rhs_ref = b.rhs
-            }
-            _ => panic("expected a default expression")
-        }
-        let node: ast::Expr = c.file.arena.expr(e)
-        let lhs: ast::Expr = c.file.arena.expr(lhs_ref)
-        let rhs: ast::Expr = c.file.arena.expr(rhs_ref)
-        let left: EngineCopiedSides = try c->engine_sides_copied(lhs_ref, t)
-        let right: EngineCopiedSides = try c->engine_sides_copied(rhs_ref, t)
-        let text: String = c.src.text
-        return EngineCopiedSides{
-            text: "${text[usize(node.start)..<usize(lhs.start)]}${left.text}${text[usize(lhs.end)..<usize(rhs.start)]}${right.text}${text[usize(rhs.end)..<usize(node.end)]}",
-            original: false,
-        }
-    }
-    if c.engine_own_mark(e) != null || (try c->engine_path_of(inner)).local == null {
-        return EngineCopiedSides{ text: c.engine_source(e), original: true }
-    }
-    let copy: ?String = try c->engine_copy_of(c.engine_source(inner), t)
-    if copy != null {
-        return EngineCopiedSides{ text: own copy, original: false }
-    }
-    return EngineCopiedSides{ text: c.engine_source(e), original: true }
-}
-
 // zig: views.zig:writableSlice
 pub fn (c: mut Engine)->engine_writable_slice(
     l: ast::Local,
@@ -1366,39 +1179,6 @@ pub fn (c: mut Engine)->engine_place_within(
         }
     }
     return try c->engine_within_of(inner)
-}
-
-// zig: views.zig:viewsHere
-pub fn (c: mut Engine)->engine_views_here(i: u32) checked::Run<EnginePath>!BodyError {
-    let l: EngineLocal = c.rows.locals.rows[usize(i)]
-    let bound: checked::Run<EngineBound> = c.rows.flows[usize(l.flow.index)].bound
-    if !l.once || l.within.count == 0 || bound.count == 0 {
-        return l.within
-    }
-    let start: usize = c.rows.paths.len()
-    for j in l.within.start..<l.within.end() {
-        let w: EnginePath = c.rows.paths[usize(j)]
-        if w.kind == EngineWithinKind.Place && w.local == i {
-            c.rows.paths->push(w)
-        }
-    }
-    for j in bound.start..<bound.end() {
-        let views: checked::Run<EnginePath> = c.rows.bound_views[usize(j)].views
-        for k in views.start..<views.end() {
-            let w: EnginePath = c.rows.paths[usize(k)]
-            var found: bool = false
-            for q in start..<c.rows.paths.len() {
-                if c.engine_same_within(c.rows.paths[q], w) {
-                    found = true
-                    break
-                }
-            }
-            if !found {
-                c.rows.paths->push(w)
-            }
-        }
-    }
-    return checked::Run<EnginePath>{ start: u32(start), count: u32(c.rows.paths.len() - start) }
 }
 
 // zig: views.zig:withinOfValue
@@ -2855,17 +2635,6 @@ pub fn (c: mut Engine)->engine_default_view(
     return result
 }
 
-// zig: views.zig:viewFirst
-fn engine_view_first(view: ?String, rest: own String, plain: bool) String {
-    if view == null {
-        return rest
-    }
-    if plain {
-        return "${rest}; or ${view}"
-    }
-    return "${view}; or ${rest}"
-}
-
 // zig: views.zig:inFix
 pub fn (c: mut Engine)->engine_in_fix(i: u32, sink: EngineSink) ?String!BodyError {
     if sink.to != EngineDestination.Ret {
@@ -2977,30 +2746,6 @@ fn (_: mut EngineFindSpan)->loop(_: ast::For, _: ast::Arena) ast::Walked {
     return ast::Walked.Descend
 }
 
-// zig: views.zig:arraySubject
-pub fn (c: Engine).engine_array_subject(e: ast::ExprRef) String {
-    let text: String = c.engine_source(e)
-    if text.len() <= 40 && !text.contains("\n") {
-        return text
-    }
-    var preview = "["
-    let k: ast::ExprKind = c.file.arena.expr(e).kind
-    match k {
-        ast::ExprKind.ArrayLit => {
-            for item in c.file.arena.operands.get(k.items) {
-                let written: String = c.engine_source(item)
-                if preview.len() + written.len() + ", …]".len() > 40 || written.contains("\n") {
-                    break
-                }
-                preview->append("${written}, ")
-            }
-        }
-        _ => panic("expected an array literal")
-    }
-    preview->append("…]")
-    return preview
-}
-
 // zig: views.zig:bindView
 pub fn (c: mut Engine)->engine_bind_view(
     i: u32,
@@ -3029,7 +2774,7 @@ pub fn (c: mut Engine)->engine_bind_view(
                     let subject: String
                     let message: String
                     if array {
-                        subject = c.engine_array_subject(inner)
+                        subject = array_subject(c.src, c.file.arena, inner)
                         message = "`${subject}` is borrowed as a slice, but the array is dropped at the end of this statement, so `${name}` can't hold a view of it"
                     } else {
                         subject = x.clone()
@@ -3610,122 +3355,6 @@ pub fn (c: mut Engine)->engine_lit_owner(e: ast::ExprRef, v: checked::ExprId) ?S
         }
         _ => return null
     }
-}
-
-struct EngineOwnedLiteralTurn {
-    e: ast::ExprRef,
-    ty: checked::Type,
-    values: checked::ExprRun,
-}
-
-struct EngineOwnedLiteralAnswer {
-    value: ?String = null,
-    failure: ?BodyError = null,
-}
-
-export fn engine_owned_literal_continue(
-    c: mut Engine,
-    turn: EngineOwnedLiteralTurn,
-    answer: mut EngineOwnedLiteralAnswer,
-) {
-    let result: ?String!BodyError = c->engine_owned_literal(turn.e, turn.ty, turn.values)
-    answer.failure = result.error
-    if result.error == null {
-        answer.value = own result
-    }
-}
-
-#c(blocks)
-// zig: views.zig:ownedLiteral
-pub fn (c: mut Engine)->engine_owned_literal(
-    e: ast::ExprRef,
-    ty: checked::Type,
-    values: checked::ExprRun,
-) ?String!BodyError {
-    if host::stack_low() {
-        let turn = EngineOwnedLiteralTurn{ e: e, ty: ty, values: values }
-        var answer = EngineOwnedLiteralAnswer{ .. }
-        let err: i32 = c::kova_host_fresh_stack(
-            engine_owned_literal_continue,
-            mut c,
-            turn,
-            mut answer,
-        )
-        if err != 0 {
-            panic("could not start a thread for a deeply nested check: ${err}")
-        }
-        if answer.failure != null {
-            return answer.failure
-        }
-        return answer.value
-    }
-    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
-    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
-    let lit: ast::StructLit
-    match kind {
-        ast::ExprKind.StructLit => lit = kind.value
-        _ => panic("expected a struct literal")
-    }
-    var out = ""
-    let node: ast::Expr = c.file.arena.expr(e)
-    var at: u32 = node.start
-    let record: ?u32 = ty.named_index()
-    if record == null {
-        return BodyError.WrongDeclaration
-    }
-    try c->engine_table_type_at(record)
-    for i in 0..<lit.fields.len() {
-        let f: ast::FieldInit = c.file.arena.field_inits.get(lit.fields)[i]
-        let k: ?u32
-        if lit.rest == null {
-            k = u32(i)
-        } else {
-            k = engine_record_field(c.input.types.row(record).fields, f.name.text(c.src))
-        }
-        if k == null {
-            return BodyError.WrongDeclaration
-        }
-        let v: checked::ExprId = c.out.item_run(values)[usize(k)]
-        let t: checked::Type = c.out.expr(v).type
-        if (
-            t == checked::ERR
-            || try c->engine_copied_view(t)
-            || (try c->engine_view_in(f.value, t)) == null
-        ) {
-            continue
-        }
-        let part: ast::ExprRef = parser::strip_parens(f.value, c.file.arena)
-        let value: checked::ExprKind = c.out.expr(v).kind
-        var nested: ?checked::ExprRun = null
-        match c.file.arena.expr(part).kind {
-            ast::ExprKind.StructLit => {
-                match value {
-                    checked::ExprKind.StructLit => nested = value.fields
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-        let copy: ?String
-        if nested != null {
-            copy = try c->engine_owned_literal(part, t, nested)
-        } else {
-            let text: String = c.engine_source(f.value)
-            copy = try c->engine_copy_of(text, t)
-        }
-        if copy == null {
-            return null
-        }
-        let written: ast::Expr = c.file.arena.expr(f.value)
-        out->append(c.src.text[usize(at)..<usize(written.start)])
-        out->append(copy)
-        at = written.end
-    }
-    out->append(c.src.text[usize(at)..<usize(node.end)])
-    if out.contains("\n") {
-        return null
-    }
-    return out
 }
 
 // zig: views.zig:viewsOwnedToo
@@ -5426,20 +5055,6 @@ pub fn (c: Engine).engine_handed_call(e: ast::ExprRef) ?u32 {
     return b.call
 }
 
-// zig: views.zig:partRoot
-fn engine_part_root(e: ast::ExprRef, arena: ast::Arena) ast::ExprRef {
-    var root: ast::ExprRef = parser::strip_parens(e, arena)
-    for {
-        let k: ast::ExprKind = arena.expr(root).kind
-        match k {
-            ast::ExprKind.Field => root = parser::strip_parens(k.object, arena)
-            ast::ExprKind.Index => root = parser::strip_parens(k.object, arena)
-            ast::ExprKind.Slice => root = parser::strip_parens(k.object, arena)
-            _ => return root
-        }
-    }
-}
-
 // zig: views.zig:holderAt
 pub fn (c: mut Engine)->engine_holder_at(p: EnginePath) ?checked::Type!BodyError {
     var i: u32 = p.fields.count
@@ -5552,13 +5167,7 @@ pub fn (c: mut Engine)->engine_copy_first(
 
 // zig: views.zig:inCall
 pub fn (c: Engine).engine_call_example(e: ast::ExprRef, arg: ast::ExprRef, with: String) String {
-    let node: ast::Expr = c.file.arena.expr(e)
-    let part: ast::Expr = c.file.arena.expr(arg)
-    let out = "${c.src.text[usize(node.start)..<usize(part.start)]}${with}${c.src.text[usize(part.end)..<usize(node.end)]}"
-    if !out.contains("\n") {
-        return out
-    }
-    return with.clone()
+    return call_example(c.src, c.file.arena.expr(e), c.file.arena.expr(arg), with)
 }
 
 // zig: views.zig:shapeMismatch

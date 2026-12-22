@@ -1,0 +1,937 @@
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::std_assets
+
+// Both source and declaration order must agree. Walk the declarations
+// once, filling only gaps allowed by an explicit `..` from admitted values.
+fn (s: mut Forward)->record_literal(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    lit: ast::StructLit,
+    borrowed: bool,
+) checked::Type {
+    let t: checked::Type = s.written_literal(mut b, src, lit.type_name)
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return s->no_literal(mut b, src, a, e, lit.type_name, t)
+    }
+    let pair: bool = s.channel != null && b.channel_type(t)
+    if pair {
+        // An original sender can now belong to a different channel pair.
+        s.paired_ends = true
+    }
+    // A struct needs its view-copy classification before checking fields.
+    if lit.variant == null {
+        s->forward_record_held(mut b, id)
+    }
+    let row: TypeRow = b.types.row(id)
+    if row.param || row.iface != null || row.c_record != null {
+        return s->no_literal(mut b, src, a, e, lit.type_name, t)
+    }
+    if row.open {
+        let decl: u32 = row.decl(id)
+        // Applying a declaration to its own parameters reuses the
+        // declaration row. A bare generic name is still missing arguments.
+        if row.generic == null || (decl == id && !lit.type_name.text(src).ends_with(">")) {
+            return s->no_literal(mut b, src, a, e, lit.type_name, t)
+        }
+        if !b.types.holds(decl) {
+            return s->stop(21)
+        }
+        if !b.written_bounds(src, b.types.row(decl), row.args) {
+            return s->stop(21)
+        }
+    }
+    let variant: ?u32
+    if lit.variant != null {
+        variant = row.record_variant(lit.variant.text(src))
+        if row.variants == null && !src.in_std && !s.constant && !s.child {
+            // The advice to write its literal holds only where it has one.
+            if b.hides_field(src, row) {
+                return s->private_literal(b, src, a, e, a.expr(e).start, id)
+            }
+            let name: String = lit.type_name.text(src)
+            s.reports->add(
+                src,
+                lit.variant.start,
+                "not-a-struct",
+                "`${name}` is a struct, which has no variants",
+                "write its literal, as in `${name}{ … }`",
+            )
+            return s->proven_part(b, src, a, e, 320)
+        }
+        let variants: ?List<Variant> = row.variants
+        if variant == null && variants != null && !src.in_std && !s.constant && !s.child {
+            s->unknown_variant(src, lit.variant, b.table_type_name(t, src, b.units), variants)
+            return s->proven_part(b, src, a, e, 320)
+        }
+        if (
+            variant == null
+            || (lit.rest != null && lit.fields.len() != row.literal_members(variant).len())
+        ) {
+            return s->stop(320)
+        }
+    } else {
+        if row.variants != null {
+            return s->no_literal(mut b, src, a, e, lit.type_name, t)
+        }
+        variant = null
+    }
+    let count: usize = row.literal_members(variant).len()
+    let written: []ast::FieldInit = a.field_inits.get(lit.fields)
+    if variant != null && count == 0 {
+        if src.in_std || s.constant || s.child || lit.variant == null {
+            return s->stop(21)
+        }
+        let text = "${lit.type_name.text(src)}.${lit.variant.text(src)}"
+        s.reports->add(
+            src,
+            lit.type_name.start,
+            "enum-literal",
+            "`${text}` has no fields, so it is written without braces",
+            "write `${text}`",
+        )
+        return s->proven_part(b, src, a, e, 21)
+    }
+    if lit.rest == null && written.len() < count {
+        if variant == null && b.hides_field(src, row) {
+            return s->private_literal(b, src, a, e, a.expr(e).start, id)
+        }
+        return s->missing_defaults(mut b, src, a, e, lit, t, id, variant)
+    }
+    var parts: bool = borrowed && !row.drops
+    if parts {
+        for field in row.literal_members(variant) {
+            if field.is_indirect {
+                parts = false
+                break
+            }
+        }
+    }
+    let returning: bool = (
+        b.view != null && (s.returned_field == e.index || s.returned_record(b, a, e, t))
+    )
+    var proof = ForwardRecordView{ .. }
+    var backing: u32 = 0
+    // Only such a record is a view when its fields are.
+    let viewable: bool = variant == null && b.types.view_copies(t, 0)
+    // A field views text or a constant; one views a value nothing names.
+    var fixed = false
+    var unnamed = false
+    // The first field with a view, and the first with an owner of its own.
+    var lent: ?usize = null
+    var given: ?usize = null
+    let lending: bool = parts && s.lending_literal == e.index
+    if (
+        returning
+        && (
+            variant != null
+            || lit.rest != null
+            || row.drops
+            || row.generic != null
+            || row.open
+            || row.pointer
+            || row.used_up != null
+        )
+    ) {
+        return s->stop(1407)
+    }
+    // The pointer-cast target also identifies the local initializer. A
+    // non-plain local collects channel ends through its aggregate fields.
+    let ends: bool = (
+        (s.pointer_cast == e.index || s.bound_part == e.index)
+        && !s.dead
+        && variant == null
+        && !parts
+        && !s->plain(b, t)
+    )
+    var next: usize = 0
+    // Explicit initializers run before any defaults, including nested uses
+    // of the same declaration. Defer only gaps before the last initializer.
+    var gaps = List<u32>.new()
+    var loans = List<checked::Type>.new()
+    var values = List<checked::ExprId>.new()
+    for i in 0..<count {
+        let source: SourceRef = b.types.row(id).src
+        let field: Field = b.types.row(id).literal_members(variant)[i]
+        // A rejected field type is not an inference hole. Without its
+        // storage contract a borrowed initializer could escape as owned.
+        if field.type == checked::ERR {
+            return s->stop(21)
+        }
+        if (
+            variant == null
+            && !field.public
+            && !b.forward_sees(src, source)
+            && !(src.in_std && b.forward_std(source))
+        ) {
+            return s->private_literal(b, src, a, e, a.expr(e).start, id)
+        }
+        if next < written.len() && written[next].name.text(src) == field.name {
+            let ft: checked::Type = field.type
+            b->observe_callback(ft)
+            if parts && (ft.is_union() || ft.base().named_index() != null) {
+                loans->push(ft)
+            }
+            let outer: ?u32 = s.returned_field
+            if returning && !variant_literal(a, written[next].value) {
+                s.returned_field = written[next].value.index
+            }
+            let parent: ?u32 = s.bound_part
+            if ends && !ft.is_optional() {
+                s.bound_part = written[next].value.strip_parens(a).index
+            }
+            s->literal_part(mut b, src, a, written[next].value, ft, parts)
+            s.bound_part = parent
+            s.returned_field = outer
+            if s.reason != 0 {
+                let into = "into `${literal_member(lit, src, written[next])}`"
+                let sink: KeptSink
+                if viewable {
+                    sink = KeptSink.Field
+                } else {
+                    sink = KeptSink.Owner
+                }
+                s->kept_given(b, src, a, written[next].value, into, sink)
+            }
+            if (
+                s.reason == 1302
+                && count == 1
+                && written.len() == 1
+                && variant == null
+                && ft.is_number()
+            ) {
+                return s->choice_return(b, src, a, e, written[next].value, t)
+            }
+            if (
+                (s.reason == 11 || s.untyped_stop())
+                && s->misfit(b, src, a, written[next].value, ft, null)
+            ) {
+                return checked::ERR
+            }
+            let v: ?checked::ExprId = s.value
+            if v != null {
+                values->push(v)
+            }
+            if returning && s.reason == 0 {
+                s->returned_part(b, a, written[next].value, i, ft, mut proof)
+            }
+            var view: bool = parts || (returning && (s.view || proof.moved == i))
+            // A record made of views can itself be held by a let. Keep
+            // the backing through nested literals, but never mix a view
+            // with a field that needs its own cleanup.
+            if (!parts || lending) && !returning && s.reason == 0 && !s->plain(b, ft) {
+                if !viewable && !lending && s.record_loan(src, a, written[next].value) {
+                    // This holds no view. The store below reports it.
+                    view = false
+                } else if s.record_loan(src, a, written[next].value) || (lending && s.path != 0) {
+                    let path: u32 = s.origin(s.path)
+                    if backing == 0 {
+                        backing = path
+                    } else if backing != path {
+                        if lending {
+                            if !s->view_beside(e, backing, path) {
+                                proof.owner = true
+                            }
+                        } else if (
+                            !s->common_backing(backing, path) && !s->view_beside(e, backing, path)
+                        ) {
+                            return s->stop(57)
+                        }
+                    }
+                    view = true
+                } else if (
+                    !viewable
+                    || parts
+                    || v == null
+                    // An item is its list's, no view that a record could hold.
+                    || s.item_of(src, a, written[next].value) != null
+                ) {
+                    if v == null || !s.static_part(v) {
+                        proof.owner = true
+                    }
+                } else if s.path != 0 && s.locals[s.root(s.path) - 1].static_loan {
+                    fixed = true
+                    view = true
+                } else if s.path == 0 && s.view {
+                    match s.view_from(b, src, a, written[next].value, v, false) {
+                        ViewFrom.Static => fixed = true
+                        ViewFrom.Unnamed => unnamed = true
+                        ViewFrom.Unknown => proof.owner = true
+                    }
+                    view = fixed || unnamed
+                } else if !s.static_part(v) {
+                    proof.owner = true
+                }
+            }
+            if (
+                !view
+                && s.view
+                && s.path != 0
+                && !s->plain(b, ft)
+                && variant == null
+                && s.reason == 0
+            ) {
+                let init: ast::FieldInit = written[next]
+                let into: String = literal_member(lit, src, init)
+                s->item_sink(
+                    b,
+                    src,
+                    a,
+                    init.value,
+                    ft,
+                    OwnerSink{
+                        into: "into `${into}`",
+                        start: init.name.start,
+                        end: a.expr(init.value).end,
+                        ..
+                    },
+                )
+            }
+            if !view && ft == checked::STRING && s.path != 0 && s.reason == 0 {
+                s->field_parameter(
+                    b,
+                    src,
+                    a,
+                    e,
+                    lit,
+                    written[next],
+                    variant == null && !b.types.row(id).drops,
+                )
+            }
+            if !view && ft == checked::STRING && s.unmarked_string(a, written[next].value) {
+                s->unmarked(
+                    b,
+                    src,
+                    a,
+                    written[next].value,
+                    "into `${literal_member(lit, src, written[next])}`",
+                )
+            }
+            if b.export_facts && (view || i + 1 < count) {
+                s->fact_input(b, v)
+            }
+            if viewable && !parts && !returning && s.reason == 0 && !s->plain(b, ft) {
+                if view {
+                    lent = lent ?? next
+                } else if v != null && !s.view && s.path == 0 && s.made_owner(v) {
+                    given = given ?? next
+                }
+            }
+            s->part(b, written[next].value, ft, view, i + 1 < count)
+            if s.reason == 57 && !view {
+                let into = "into `${literal_member(lit, src, written[next])}`"
+                let sink: KeptSink
+                if !viewable {
+                    sink = KeptSink.Owner
+                } else {
+                    sink = KeptSink.Field
+                }
+                s->kept_value(b, src, a, written[next].value, ft, into, sink)
+            }
+            next += 1
+            if next == written.len() {
+                for start in gaps {
+                    s->default_effects(mut b, source, start)
+                }
+            }
+        } else {
+            if lit.rest == null || field.default == null {
+                return s->shape_fault(mut b, src, a, lit, t, id, variant, next)
+            }
+            let ft: checked::Type = field.type
+            let start: u32 = field.start
+            var v: ?checked::ExprId = null
+            if s.constant {
+                v = s->supplied_default(t, i, lit.rest)
+            } else {
+                v = s->record_default(b, id, i, ft)
+                if v == null {
+                    v = s->dependent_default(mut b, src, id, i, lit.rest)
+                }
+            }
+            if v == null {
+                return s->stop(35)
+            }
+            if !s->plain(b, ft) && !s.static_part(v) {
+                proof.owner = true
+            }
+            if next < written.len() {
+                gaps->push(start)
+            } else {
+                s->default_effects(mut b, source, start)
+            }
+            if ends {
+                let dt: checked::Type = s.out.expr(v).type
+                match s.out.expr(v).kind {
+                    checked::ExprKind.StructLit, checked::ExprKind.ArrayLit => {
+                        s.end_proofs->push(dt)
+                        let file: ?u32 = source.declaration_unit()
+                        if file != null {
+                            let key: u64 = record_field_key(file, start)
+                            let run: ?checked::Run<checked::Type> = b.field_defaults.ends.get(key)
+                            if run != null {
+                                for pos in run.start..<run.end() {
+                                    let child: checked::Type = (
+                                        b.field_defaults.end_types[usize(pos)]
+                                    )
+                                    s.end_proofs->push(child)
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if s.events.enabled && s.pending == 0 {
+                s->constant_input(mut b, v, !parts && i + 1 < count)
+                if parts {
+                    s->fact_input(b, v)
+                    s->pending_owner(s.events.completed, v, false, false)
+                }
+            }
+            values->push(v)
+        }
+    }
+    if next != written.len() {
+        return s->shape_fault(mut b, src, a, lit, t, id, variant, next)
+    }
+    if s.needed != null {
+        return s->stop(35)
+    }
+    if lit.rest != null && written.len() == count {
+        s->redundant_defaults(src, a, e, lit)
+    }
+    if values.len() != count {
+        return s->missing_value(t)
+    }
+    if returning && (proof.moved != null || proof.other != 0) {
+        if s.final_return(a, e) && b.result == t {
+            s->record_origin_error(b, src, a, e, b.types.row(id).name, written, proof)
+        }
+        return s->stop(1407)
+    }
+    if returning && (proof.owner || proof.array != null) {
+        s->record_owner(b, src, a, e, id, proof)
+        return s->stop(1407)
+    }
+    if (backing != 0 || fixed || unnamed) && proof.owner && lent != null && given != null {
+        let v: ast::FieldInit = written[lent]
+        let o: ast::FieldInit = written[given]
+        let x: String = source_of(src, a, v.value)
+        s.reports->add(
+            src,
+            a.expr(o.value).start,
+            "view-owner",
+            "`${v.name.text(src)}` is given a view, `${x}`, so the literal is a view, which is never dropped, and `${o.name.text(src)}` is given an owner, `${source_of(src, a, o.value)}`, which nothing would drop",
+            "give each field an owner, `${v.name.text(src)}: ${x}.clone()`; or give each a view or a literal",
+        )
+        // What takes the literal still sees a view.
+        proof.owner = false
+        fixed = false
+    }
+    if backing != 0 {
+        if proof.owner || variant != null || !b.types.view_copies(t, 0) {
+            if !lending {
+                return s->stop(57)
+            }
+            // Part loans still cover the call, but the result cannot
+            // escape with a single origin if it might name a temporary.
+            backing = 0
+        }
+    }
+    if (fixed || unnamed) && proof.owner {
+        return s->stop(57)
+    }
+    if unnamed {
+        backing = 0
+    }
+    s.path = backing
+    s.view = !parts && (backing != 0 || fixed || unnamed)
+    let run: checked::ExprRun = s.out->add_items(values)
+    let loc: checked::Loc = source_loc(src, s.file, lit.type_name.start)
+    // Variant view-copy eligibility is decided after its initializers,
+    // before taking loans on the explicit parts. Defaults have no place.
+    if parts && variant != null {
+        s->forward_record_held(mut b, id)
+    }
+    for part in loans {
+        s->copied_part(mut b, part)
+    }
+    if variant != null {
+        s->emit(
+            t,
+            checked::ExprKind.Variant{ index: variant, fields: run, loc: loc, borrowed: parts },
+        )
+        // The enclosing field consumes this proof immediately. A
+        // payload of literals needs neither storage nor a cleanup.
+        if !parts && !returning && !proof.owner && backing == 0 && !b.types.row(id).drops {
+            s.static_variant = s.value
+        }
+        return t
+    }
+    let view: bool = s.view || proof.loans != 0
+    if view {
+        s->lend_parts(values)
+    }
+    s->emit(t, checked::ExprKind.StructLit{ fields: run, loc: loc, view: view, borrowed: parts })
+    if pair && s.pointer_cast == e.index && !parts && values.len() == 2 {
+        s->pair_ends(values[0], values[1])
+    } else if ends && s.pointer_cast == e.index && values.len() == 1 && s.sender_clones.len() != 0 {
+        let last: usize = s.sender_clones.len() - 1
+        let value: ?checked::ExprId = s.value
+        if value != null && s.sender_clones[last].value == values[0] {
+            s.sender_clones[last].value = value
+            s.sender_clones[last].wrapped = true
+        }
+    }
+    return t
+}
+
+fn (s: mut Forward)->default_effects(b: mut BodyInput, source: SourceRef, start: u32) {
+    b->default_marks(source, start)
+    let file: ?u32 = source.declaration_unit()
+    if file != null {
+        let calls: ?Set<DefaultCall> = b.field_defaults.calls.get(record_field_key(file, start))
+        if calls != null {
+            s.demands->default_reach(calls)
+        }
+    }
+}
+
+// The cache is per body. Prefix and source file numbers overlap, but
+// declaration IDs do not. Instances share only fields whose declared type
+// is already concrete. For generics require an admitted scalar leaf: a
+// folded expression might still need specialization inside the value.
+fn (s: mut Forward)->record_default(
+    b: BodyInput,
+    instance: u32,
+    pos: usize,
+    t: checked::Type,
+) ?checked::ExprId {
+    if !b.types.holds(instance) {
+        return null
+    }
+    let owner: u32 = b.types.row(instance).decl(instance)
+    if !b.types.holds(owner) {
+        return null
+    }
+    let row: TypeRow = b.types.row(owner)
+    if pos >= row.fields.len() {
+        return null
+    }
+    if row.fields[pos].type != t {
+        return s->container_default(b, instance, owner, pos, t)
+    }
+    let field: Field = row.fields[pos]
+    if field.default == null {
+        return null
+    }
+    // Replay keeps every declaration value, even a closed sibling of an
+    // open container default. Share the replay cache rather than a second map.
+    let base: checked::Type = checked::Type.of_named(owner)
+    let key = EngineDefaultKey{ decl: owner, field: pos, expr: field.default }
+    let prior: ?checked::ExprId = s.defaults.cached(base, key)
+    if prior != null {
+        let slot: ?u32 = s.defaults.specialize_index(key)
+        if slot != null && s.defaults.specialize.rows[usize(slot)].value {
+            // Even a closed type can hold another value for each instance.
+            return null
+        }
+        return prior
+    }
+    let src: SourceRef = row.src
+    let generic: bool = row.generic != null
+    if generic && (src.in_std() || t.base().named_index() != null || t.base().is_union()) {
+        return null
+    }
+    let id: ?checked::ExprId
+    match src {
+        SourceRef.File => {
+            id = s->source_default(b, field.source_key(src.index), field.type, generic)
+        }
+        _ => id = s->prefix_default(b, owner, pos, field.default)
+    }
+    if id == null || s.out.expr(id).type != field.type {
+        return null
+    }
+    s->demand_rows()
+    s.defaults.values->push(EngineDefaultValue{ owner: base, default: key, value: id })
+    return id
+}
+
+fn (types: TypeStore).default_list(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    if id == null || !types.holds(id) {
+        return false
+    }
+    let row: TypeRow = types.row(id)
+    return (
+        row.src.in_std()
+        && row.generic != null
+        && types.holds(row.generic)
+        && types.row(row.generic).name == "List"
+        && types.list_fields(row, false) != null
+    )
+}
+
+fn (types: TypeStore).default_container(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    if id == null || !types.holds(id) {
+        return false
+    }
+    let row: TypeRow = types.row(id)
+    if !row.src.in_std() || row.generic == null || !types.holds(row.generic) {
+        return false
+    }
+    let name: String = types.row(row.generic).name.trim_prefix("std::")
+    return name == "List" || name == "Map" || name == "Set"
+}
+
+// Empty constructors have already folded to a tree of records, integer
+// zeros and null pointers. Specialize its fields from the concrete layout
+// while emitting them, including the nested lists of a Map or Set.
+fn (s: mut Forward)->container_part(
+    types: TypeStore,
+    values: Constants,
+    at: u32,
+    t: checked::Type,
+) ?checked::ExprId {
+    let part: ConstPart = values.parts[usize(at)]
+    var fields = List<checked::ExprId>.new()
+    match part {
+        ConstPart.Record => {
+            let id: ?u32 = t.named_index()
+            if id == null || !types.holds(id) || types.row(id).fields.len() != usize(part.count) {
+                return null
+            }
+            for i, field in types.row(id).fields {
+                let child: u32 = values.kids[usize(part.first) + i]
+                let value: ?checked::ExprId = s->container_part(types, values, child, field.type)
+                if value == null {
+                    return null
+                }
+                fields->push(value)
+            }
+        }
+        ConstPart.Pointer => {
+            let id: ?u32 = t.named_index()
+            if id == null || !types.holds(id) || types.pointee(t) == null {
+                return null
+            }
+        }
+        ConstPart.Scalar => {
+            if part.type != t {
+                return null
+            }
+        }
+        _ => return null
+    }
+    let run: checked::ExprRun = s.out->add_items(fields)
+    var made: checked::Expr = values.made_part(mut s.out, at, run)
+    made.type = t
+    return s->put_expr(made)
+}
+
+// Whether a literal in `exprs` takes defaults. In a generic body one may depend
+// on a type argument: the template then keeps its packet, even if it is only
+// checked, and recording starts with the first operand.
+fn takes_defaults(exprs: []ast::Expr) bool {
+    for e in exprs {
+        match e.kind {
+            ast::ExprKind.StructLit => {
+                if e.kind.value.rest != null {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+fn (s: mut Forward)->container_default(
+    b: BodyInput,
+    instance: u32,
+    decl: u32,
+    pos: usize,
+    t: checked::Type,
+) ?checked::ExprId {
+    let row: TypeRow = b.types.row(decl)
+    let field: Field = row.fields[pos]
+    let file: ?u32 = row.src.declaration_unit()
+    if (
+        file == null
+        || field.default == null
+        || !b.types.default_container(field.type)
+        || !b.types.default_container(t)
+    ) {
+        return null
+    }
+    let root: ?u32 = b.field_defaults.roots.get(field.source_key(file))
+    if root == null {
+        return null
+    }
+    let key = EngineDefaultKey{ decl: decl, field: pos, expr: field.default }
+    let owner: checked::Type = checked::Type.of_named(instance)
+    let values: Constants = b.field_defaults.values
+    if !b.types.row(instance).open {
+        let prior: ?checked::ExprId = s.defaults.cached(owner, key)
+        if prior != null {
+            return prior
+        }
+        let value: ?checked::ExprId = s->container_part(b.types, values, root, t)
+        if value == null {
+            return null
+        }
+        s.defaults.values->push(EngineDefaultValue{ owner: owner, default: key, value: value })
+        return value
+    }
+    if !s.events.enabled || s.child || b.fact_key.test_ {
+        return null
+    }
+    // The declaration is shared. Each open occurrence has its own root;
+    // specialization replaces that precise expression in the template.
+    let base: checked::Type = checked::Type.of_named(decl)
+    var declared: ?checked::ExprId = s.defaults.cached(base, key)
+    if declared == null {
+        declared = values.literal(mut s.out, root)
+        s->demand_rows()
+        s.defaults.values->push(EngineDefaultValue{ owner: base, default: key, value: declared })
+        s.defaults.specialize.rows->push(EngineDefaultSpecialize{ key: key, value: true })
+    }
+    let value: checked::ExprId = s->put_expr(
+        checked::Expr{ type: t, kind: s.out.expr(declared).kind, .. },
+    )
+    s.defaults.uses->push(
+        EngineDefaultUse{
+            signature: b.fact_key.ordinal,
+            owner: owner,
+            site: EngineDefaultSite.Local{ key: key, value: value },
+        },
+    )
+    return value
+}
+
+// A default that depends on a type argument is worked out again for each
+// one, in its declaration's scope. Lend that reader this body's store.
+fn (s: mut Forward)->dependent_default(
+    b: mut BodyInput,
+    src: diag::Source,
+    instance: u32,
+    pos: usize,
+    at: u32,
+) ?checked::ExprId {
+    if s.reason != 0 || (b.types.row(instance).open && !s.events.enabled) {
+        return null
+    }
+    let field: Field = b.types.row(instance).fields[pos].clone()
+    var c: Engine = s->lend(mut b, src)
+    c.ctx.anon = true
+    mem::swap(mut c.rows.defaults, mut s.defaults)
+    var value: checked::ExprId = c->engine_err_expr()
+    let made: !BodyError = c->engine_use(
+        checked::Type.of_named(instance),
+        field,
+        pos,
+        at,
+        mut value,
+    )
+    mem::swap(mut c.rows.defaults, mut s.defaults)
+    s->reclaim(mut b, mut c)
+    if made.error != null || c.diags.items.len() != 0 || s.out.expr(value).type != field.type {
+        return null
+    }
+    s->demand_rows()
+    return value
+}
+
+fn (s: mut Forward)->prefix_default(
+    b: BodyInput,
+    owner: u32,
+    pos: usize,
+    ref: ?ObjectRef,
+) ?checked::ExprId {
+    let prefix: ?Prefix = b.types.installed()
+    if prefix == null || owner >= prefix.type_count() || ref == null {
+        return null
+    }
+    if prefix.from_source() {
+        let row: TypeRow = prefix.live[0].types[usize(owner)]
+        let defaults: PackageDefaults = prefix.live[0].defaults
+        let src: SourceRef = row.src
+        match src {
+            SourceRef.Std => {
+                let root: ?u32 = defaults.roots.get(row.fields[pos].source_key(src.index))
+                if root == null {
+                    return null
+                }
+                return defaults.values.literal(mut s.out, root)
+            }
+            _ => return null
+        }
+    }
+    let objects: []u8 = prefix.section(std_assets::PrefixSection.Objects)
+    let d: EngineImageDefault!RowError = engine_image_default(objects, ref.id)
+    if d.error != null || d.specialize {
+        return null
+    }
+    let value: ?checked::ExprId!RowError = engine_folded_image(mut s.out, objects, d.value)
+    if value.error != null {
+        return null
+    }
+    return value
+}
+
+fn (s: mut Forward)->source_default(
+    b: BodyInput,
+    key: u64,
+    t: checked::Type,
+    generic: bool,
+) ?checked::ExprId {
+    if b.field_defaults.erred.contains(key) {
+        return null
+    }
+    let site: ?RecordFieldSource = b.record_sources.get(key)
+    if site != null && site.leaf != null {
+        return site.leaf.make(mut s.out, t)
+    }
+    if generic {
+        return null
+    }
+    let root: ?u32 = b.field_defaults.roots.get(key)
+    if root == null {
+        return null
+    }
+    // Unlike constant references, a default array has no static-array flag.
+    let values: Constants = b.field_defaults.values
+    let run: checked::ExprRun = values.made_kids(mut s.out, root)
+    let made: checked::Expr = values.made_part(mut s.out, root, run)
+    return s->put_expr(made)
+}
+
+// An absent optional and a string literal need no backing or cleanup
+// when a neighbouring field makes the record a view.
+// Only literals can fill a returned view's enum field, which `static_part`
+// decides, so such a literal is checked as one that lends nothing.
+fn variant_literal(a: ast::Arena, e: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.StructLit => return k.value.variant != null
+        _ => return false
+    }
+}
+
+fn (s: Forward).static_part(id: checked::ExprId) bool {
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Null, checked::ExprKind.String => return true
+        checked::ExprKind.Wrap => return s.out.expr(k.operand).intent.static_string
+        checked::ExprKind.Variant => return k.fields.count == 0 || s.static_variant == id
+        _ => return false
+    }
+}
+
+// Whether the value is certainly new, and so has to be dropped.
+fn (s: Forward).made_owner(id: checked::ExprId) bool {
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Wrap => return s.made_owner(k.operand)
+        checked::ExprKind.Call,
+        checked::ExprKind.Clone,
+        checked::ExprKind.Interp,
+        checked::ExprKind.Moved => return true
+        _ => return false
+    }
+}
+
+// Whether a value only views constants, down to a literal's last field.
+fn (s: Forward).constant_view(id: checked::ExprId) bool {
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.StructLit => {
+            for part in s.out.item_run(k.fields) {
+                let t: checked::Type = s.out.expr(part).type
+                if !t.is_number() && t != checked::BOOL && !s.constant_view(part) {
+                    return false
+                }
+            }
+            return true
+        }
+        _ => return s.static_part(id)
+    }
+}
+
+// `{…}` after a name that is no struct: what the name is instead.
+fn (s: mut Forward)->no_literal(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    written: ast::Name,
+    t: checked::Type,
+) checked::Type {
+    if s.reason != 0 || src.in_std || s.constant || s.child {
+        return s->stop(21)
+    }
+    let name: String = written.text(src)
+    let id: ?u32 = t.named_index()
+    let variants: ?List<Variant>
+    if id != null && b.types.holds(id) {
+        variants = b.types.row(id).variants
+    } else {
+        variants = null
+    }
+    let code: String
+    let message: String
+    let fix: String
+    if t == checked::ERR {
+        // The type reader says what is wrong with the name.
+        s->read_written(mut b, src, name, written.start, null)
+        return s->stop(21)
+    } else if id == null {
+        code = "not-a-struct"
+        message = "`${name}` is not a struct, so it has no literal"
+        fix = "write a value of it, as in `let x: ${name} = …`"
+    } else if !b.types.holds(id) {
+        return s->stop(21)
+    } else if b.types.row(id).param {
+        code = "type-parameter"
+        message = "`${name}` is a type parameter, so it has no literal: it may be any type, and a body only gets a value of it from somewhere else"
+        fix = "take the value as a parameter, as in `x: own ${name}`"
+    } else if b.types.row(id).iface != null {
+        code = "interface-literal"
+        message = "`${name}` is an interface, which has no literal: a value of it is a value of a type that implements it, borrowed where `${name}` is taken"
+        fix = "write a literal of a struct that implements `${name}`, and pass it where `${name}` is taken"
+    } else if b.types.row(id).c_record != null {
+        code = "c-literal"
+        message = "`${name}` is a C struct, which has no literal: C structs gain fields between platforms and versions, and a literal that names every field would break on each"
+        fix = "make it zero, `var x = ${name}.zero()`, and assign the fields that aren't zero"
+    } else if variants != null {
+        code = "enum-literal"
+        message = "`${name}` is an enum, so a value of it is one of its variants, not a literal"
+        fix = "write a variant, as in `${name}.${variants[0].name.text}`"
+    } else {
+        s->read_written(mut b, src, name, written.start, null)
+        return s->stop(21)
+    }
+    s.reports->add(src, written.start, own code, own message, own fix)
+    return s->proven_part(b, src, a, e, 21)
+}
+
+// Whether a literal of `row` would name a field that `src` can't see.
+fn (b: BodyInput).hides_field(src: diag::Source, row: TypeRow) bool {
+    if b.forward_sees(src, row.src) || (src.in_std && b.forward_std(row.src)) {
+        return false
+    }
+    for field in row.literal_members(null) {
+        if !field.public {
+            return true
+        }
+    }
+    return false
+}

@@ -305,27 +305,6 @@ pub fn (c: Engine).engine_path_narrowable(p: EnginePath) EnginePath!BodyError {
     return p
 }
 
-// zig: flow.zig:Path.eql
-pub fn (c: Engine).engine_path_eql(a: EnginePath, b: EnginePath) bool {
-    if a.local == null || b.local == null {
-        return (
-            a.local == null
-            && b.local == null
-            && String.over(c.out.text(a.text)) == String.over(c.out.text(b.text))
-        )
-    }
-    if a.local != b.local || a.fields.count != b.fields.count {
-        return false
-    }
-    let ys: []checked::Text = c.out.text_run(b.fields)
-    for i, x in c.out.text_run(a.fields) {
-        if String.over(c.out.text(x)) != String.over(c.out.text(ys[i])) {
-            return false
-        }
-    }
-    return true
-}
-
 // zig: flow.zig:Path.holds
 pub fn (c: Engine).engine_path_holds(a: EnginePath, b: EnginePath) bool!BodyError {
     if a.local == null || a.local != b.local || a.fields.count > b.fields.count {
@@ -616,129 +595,6 @@ pub fn (c: mut Engine)->engine_join_states(a: ?EngineState, b: EngineState) Engi
         count: u32(c.rows.flow_refs.len()) - start,
     }
     return EngineState{ dead: false, flows: flows }
-}
-
-// zig: flow.zig:pathOf
-pub fn (c: mut Engine)->engine_path_of(e: ast::ExprRef) EnginePath!BodyError {
-    let arena: ast::Arena = c.file.arena
-    let inner: ast::ExprRef = e.whole_write(arena) ?? parser::strip_parens(e, arena)
-    let text: checked::Text = c.out->intern(source_of(c.src, arena, inner))
-    var fields = List<checked::Text>.new()
-    var root: ast::ExprRef = inner
-    for {
-        let k: ast::ExprKind = arena.expr(root).kind
-        match k {
-            ast::ExprKind.Index => {
-                fields->push(c.out->intern("[]"))
-                root = parser::strip_parens(k.object, arena)
-            }
-            ast::ExprKind.Field => {
-                fields->push(c.out->intern(k.name.text(c.src)))
-                root = parser::strip_parens(k.object, arena)
-            }
-            _ => break
-        }
-    }
-    var i: ?u32 = null
-    for entry in c.rows.stood.reversed() {
-        if entry.key == root.index {
-            i = entry.value
-            break
-        }
-    }
-    if i == null {
-        let k: ast::ExprKind = arena.expr(root).kind
-        match k {
-            ast::ExprKind.Name => i = c.local_token(root)
-            _ => {}
-        }
-    }
-    if i == null {
-        return EnginePath{ text: text, .. }
-    }
-    if fields.len() == 0 {
-        return EnginePath{ local: i, text: text, .. }
-    }
-    fields->reverse()
-    let names: checked::Run<checked::Text> = c.out->add_text_run(fields)
-    let t: checked::Type = c.rows.locals.rows[usize(i)].type
-    let path: checked::Run<checked::Text> = try c->engine_c_places(t, names)
-    return EnginePath{ local: i, fields: path, text: text, .. }
-}
-
-// zig: flow.zig:cPlaces
-pub fn (c: mut Engine)->engine_c_places(
-    t: checked::Type,
-    names: checked::Run<checked::Text>,
-) checked::Run<checked::Text>!BodyError {
-    // Most paths already have their final spelling. Only build another run
-    // when a C field expands to its backing place.
-    var fields = List<checked::Text>.new()
-    var copied: usize = 0
-    var at: checked::Type = t
-    for j in 0..<usize(names.count) {
-        let name: checked::Text = c.out.text_run(names)[j]
-        if String.over(c.out.text(name)) == "[]" {
-            at = try c->engine_alignment_indexed(at.base()) ?? checked::ERR
-            continue
-        }
-        let s: ?u32 = at.base().named_index()
-        if s == null {
-            at = checked::ERR
-            continue
-        }
-        try c->engine_table_type_at(s)
-        // A later macro can shadow a real field. Scan each suffix through
-        // a view, reborrowing only after a match.
-        var k: ?usize = null
-        var next: usize = 0
-        for {
-            let row: TypeRow = c.input.types.row(s)
-            let found: ?u32 = engine_record_field(row.fields[next..], String.over(c.out.text(name)))
-            if found == null {
-                break
-            }
-            let n: usize = next + usize(found)
-            next = n + 1
-            if k == null {
-                k = n
-            } else if row.fields[n].c != null {
-                let x: ?EngineCfieldKey = try c->record_field_place(s, n)
-                if x == null {
-                    return c->unported("zig:c_structs.zig:recordType")
-                }
-                if x.macro != null {
-                    k = n
-                }
-            }
-        }
-        if k == null {
-            at = checked::ERR
-            continue
-        }
-        let current: TypeRow = c.input.types.row(s)
-        if current.fields[k].c != null || current.c_record != null {
-            let x: ?EngineCfieldKey = try c->record_field_place(s, k)
-            if x == null {
-                return c->unported("zig:c_structs.zig:recordType")
-            }
-            for part in c.out.text_run(names)[copied..<j] {
-                fields->push(part)
-            }
-            for part in x.place {
-                fields->push(c.out->intern(part))
-            }
-            copied = j + 1
-        }
-        at = c.input.types.row(s).fields[k].type
-    }
-    if copied == 0 {
-        return names
-    }
-    for part in c.out.text_run(names)[copied..] {
-        fields->push(part)
-    }
-    return c.out->add_text_run(fields)
 }
 
 // zig: flow.zig:narrowings
@@ -2287,9 +2143,7 @@ pub fn (c: mut Engine)->engine_bind_narrowed(i: u32, e: ast::ExprRef, assigned: 
                 let world: String = c.engine_source(object)
                 let sim: String = try c.engine_fresh_named("sim")
                 let name = String.over(c.out.text(c.out.local_row(l.local).name))
-                let message = "`${made}` borrows the unnamed world `${world}`, which is dropped at the end of this statement, but `${name}` would still use it"
-                let fix = "name the world first, `let ${sim} = ${world}`, then bind `let ${fresh}: std::Io = ${sim}.io()` and make `${name}` from `${fresh}`"
-                c->engine_report(start, "capability-place", own message, own fix)
+                unnamed_world_report(mut c.diags, c.src, start, made, world, name, sim, fresh)
                 return
             }
             let name = String.over(c.out.text(c.out.local_row(l.local).name))
@@ -2317,10 +2171,21 @@ pub fn (c: mut Engine)->engine_bind_narrowed(i: u32, e: ast::ExprRef, assigned: 
             let given: String = try c->engine_given_text(inner, l.type)
             let name = String.over(c.out.text(c.out.local_row(l.local).name))
             let other = String.over(c.out.text(c.out.local_row(o.local).name))
-            let message = "`${c.engine_source(inner)}` is narrowed from `${String.over(c.out.text(w.text))}`, whose world it runs on, and `${name}`, declared on line ${l.line}, would outlive `${other}`, declared on line ${o.line} in a block inside it"
-            let fix = "declare `${other}` in the block that declares `${name}`, before line ${l.line}; or, if `${name}` is used only in the block that declares `${other}`, bind it there, `let ${name} = ${given}`, and remove its declaration on line ${l.line}"
-            let start: u32 = c.file.arena.expr(e).start
-            c->engine_report(start, "view-outlives", own message, own fix)
+            let path = String.over(c.out.text(w.text))
+            let text: String = c.engine_source(inner)
+            world_escape_report(
+                mut c.diags,
+                c.src,
+                c.file.arena.expr(e).start,
+                text,
+                path,
+                name,
+                l.line,
+                other,
+                o.line,
+                name,
+                given,
+            )
             return
         }
     }
@@ -2480,20 +2345,6 @@ pub fn (c: mut Engine)->engine_untimed_wait(
             _ => call = try c->engine_named(sig)
         }
         let x: String = c.engine_source(parser::strip_parens(arg, c.file.arena))
-        let from: String
-        match u.from {
-            EngineLimitSource.Main => from = "`main`'s `io`, which start-up gives with none"
-            EngineLimitSource.TestIo => {
-                from = "the test's `io`, which the test runner gives with none"
-            }
-            EngineLimitSource.Simulated => from = "a `testing::World.io()` root, which has none"
-        }
-        let until: String
-        if u.until {
-            until = ", narrowed by a stop alone, which adds no time"
-        } else {
-            until = ""
-        }
         let at: ?EngineSpawnAt = c.ctx.spawn_at
         let spawned: bool
         if at != null {
@@ -2518,11 +2369,6 @@ pub fn (c: mut Engine)->engine_untimed_wait(
             fix = "narrow it on the line, `${example}`; or, where several calls share one limit, `let io_request = ${x}.within(30s)` above them, and pass `io_request`"
         }
         let start: u32 = c.file.arena.expr(arg).start
-        c->engine_report(
-            start,
-            "no-time-limit",
-            "`${call}` waits for another machine, and `${x}` has no time limit: it is ${from}${until}; a peer that never answers would hold the call for ever, so it panics each time it runs, before anything goes out",
-            own fix,
-        )
+        c->engine_report(start, "no-time-limit", u.wait_message(call, x), own fix)
     }
 }

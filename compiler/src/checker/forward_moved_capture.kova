@@ -1,0 +1,352 @@
+//! An anonymous function reads a value, or part of one, that has moved. It
+//! takes all of what it reads where it is made, a moved field included.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct ForwardCaptureRead {
+    // The first read, with the plain fields that follow the name.
+    place: ast::ExprRef,
+    count: usize,
+    // An anonymous function lies within this one.
+    nested: bool,
+}
+
+// The reads of the local `name` in the anonymous function `e`. Only for a
+// report: the walk of its body has shown that there is one.
+fn capture_read(src: diag::Source, a: ast::Arena, e: ast::Expr, name: String) ?ForwardCaptureRead {
+    var place: ?ast::ExprRef = null
+    var start: u32 = u32.MAX
+    var count: usize = 0
+    var nested = false
+    for i, x in a.all_exprs() {
+        if x.start < e.start || x.end > e.end {
+            continue
+        }
+        match x.kind {
+            ast::ExprKind.Name => {
+                if src.spelling(x.kind.text) == name {
+                    count += 1
+                    if x.start < start {
+                        start = x.start
+                        place = ast::ExprRef{ index: u32(i) }
+                    }
+                }
+            }
+            ast::ExprKind.Anon => nested = nested || x.start != e.start
+            _ => {}
+        }
+    }
+    if place == null {
+        return null
+    }
+    var whole: ast::ExprRef = place
+    for i, x in a.all_exprs() {
+        match x.kind {
+            ast::ExprKind.Field => {
+                let field = ast::ExprRef{ index: u32(i) }
+                if (
+                    x.start == start && x.end > a.expr(whole).end && plain_fields(a, field) == place
+                ) {
+                    whole = field
+                }
+            }
+            _ => {}
+        }
+    }
+    return ForwardCaptureRead{ place: whole, count: count, nested: nested }
+}
+
+// The name below a chain of fields and nothing else.
+fn plain_fields(a: ast::Arena, e: ast::ExprRef) ast::ExprRef {
+    var at: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = a.expr(at).kind
+        match k {
+            ast::ExprKind.Field => at = k.object
+            _ => return at
+        }
+    }
+}
+
+// The path and the type at the end of a chain of declared fields, which the
+// walk of this body may not have met. No path if one of them is unknown.
+struct ForwardChain {
+    path: u32 = 0,
+    type: checked::Type = checked::ERR,
+}
+
+fn (s: mut Forward)->chain_place(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+) ForwardChain {
+    let k: ast::ExprKind = s.access_kind(src, a, e)
+    match k {
+        ast::ExprKind.Name => {
+            let slot: usize = s.slot(src.spelling(k.text))
+            if slot != 0 {
+                let path: u32 = u32(slot) * 2
+                return ForwardChain{ path: path, type: s.narrow(path, s.locals[slot - 1].type) }
+            }
+        }
+        ast::ExprKind.Field => {
+            let base: ForwardChain = s->chain_place(b, src, a, k.object)
+            let id: ?u32 = base.type.named_index()
+            if id == null || !b.types.holds(id) {
+                return ForwardChain{ .. }
+            }
+            let name: String = k.name.text(src)
+            let at: ?u32 = engine_record_field(b.types.row(id).fields, name)
+            if at != null {
+                let f: Field = b.types.row(id).fields[usize(at)]
+                let path: u32 = s->member_path(b, base.type, f, base.path)
+                if path == 0 {
+                    return ForwardChain{ .. }
+                }
+                return ForwardChain{ path: path, type: f.type }
+            }
+            let t: checked::Type = b.field_named(id, name)
+            if t != checked::ERR {
+                let path: u32 = s->project(base.path, s.names->identify(name).index)
+                return ForwardChain{ path: path, type: t }
+            }
+        }
+        _ => {}
+    }
+    return ForwardChain{ .. }
+}
+
+// The type of a field of a struct, or of an enum's variants if each that has
+// one of this name agrees.
+fn (b: BodyInput).field_named(id: u32, name: String) checked::Type {
+    let row: TypeRow = b.types.row(id)
+    for f in row.fields {
+        if f.name == name {
+            return f.type
+        }
+    }
+    var t: checked::Type = checked::ERR
+    let variants: ?List<Variant> = row.variants
+    if variants != null {
+        for v in variants {
+            for f in v.fields {
+                if f.name == name {
+                    if t != checked::ERR && t != f.type {
+                        return checked::ERR
+                    }
+                    t = f.type
+                }
+            }
+        }
+    }
+    return t
+}
+
+fn (s: mut Forward)->moved_capture(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::Expr,
+    call: ?ast::ExprRef,
+    slot: usize,
+) bool {
+    let local: ForwardLocal = s.locals[slot - 1]
+    if local.state.invalid || local.state.once != 0 || s.reason != 0 {
+        return false
+    }
+    let read: ?ForwardCaptureRead = capture_read(src, a, e, s.parameter_name(slot))
+    if read == null {
+        return false
+    }
+    let chain: ForwardChain = s->chain_place(b, src, a, read.place)
+    if chain.path == 0 {
+        return false
+    }
+    if local.state.live && !s.missing_read(local.state.missing, chain.path, false) {
+        return s->kept_field(b, src, a, call, slot, read, chain.type)
+    }
+    // The name itself is what can't be read.
+    let name: ast::ExprRef = plain_fields(a, read.place)
+    let row: usize = s.reports.items.len()
+    let path: u32 = s.path
+    s.path = u32(slot) * 2
+    let told: bool = s->report_move(b, src, a, name, s.narrow(s.path, local.type), true)
+    s.path = path
+    if told && s.reports.items.len() > row {
+        // A move further down is one of an earlier pass, which the text says.
+        if a.expr(name).start < (s.reports.items[row].cause ?? 0) {
+            return true
+        }
+        let line: u32 = src.line_col(e.start).line
+        s.reports.items[row].message->append(
+            "; the anonymous function reads it where the function is made, on line ${line}",
+        )
+    }
+    return told
+}
+
+// Another field moved. The one that is read is still there, and can be given
+// a name of its own before the function is made.
+fn (s: mut Forward)->kept_field(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ?ast::ExprRef,
+    slot: usize,
+    read: ForwardCaptureRead,
+    t: checked::Type,
+) bool {
+    let local: ForwardLocal = s.locals[slot - 1]
+    if local.take_statement == 0 || s.drops.scopes.len() == 0 || s.dead {
+        return false
+    }
+    let place: ast::Expr = a.expr(read.place)
+    let last: String
+    match place.kind {
+        ast::ExprKind.Field => last = place.kind.name.text(src)
+        // The whole value is read, so no field of it can stand in.
+        _ => return false
+    }
+    let path: u32 = s.path
+    s.path = u32(slot) * 2
+    let prior: ast::Stmt = a.all_statements()[usize(local.take_statement - 1)]
+    let site: ?FlowMoveSite = s.move_site(b, src, a, prior, local)
+    s.path = path
+    if site == null {
+        return false
+    }
+    let cause: u32 = a.expr(site.place).start
+    let text: String = source_of(src, a, read.place)
+    let name: ?String = s.fresh_name(b, src, last)
+    if name == null || text.contains("\n") {
+        return false
+    }
+    let owner: String = s.parameter_name(slot)
+    let bind = "let ${name}: ${b.table_type_name(t, src, b.units)} = ${text}"
+    let pass: String
+    if local.take_loop && (place.start <= cause || local.take_round) {
+        pass = " in an earlier pass of the loop"
+    } else {
+        pass = ""
+    }
+    let line: u32 = src.line_col(cause).line
+    let message = "this anonymous function captures all of `${owner}`, but `${source_of(src, a, site.place)}` was moved into ${site.into} on line ${line}${pass}"
+    let row: usize = s.reports.items.len()
+    let first: ?u32 = s.line_before(src, a, call, read, t, local)
+    if first == null {
+        s.reports->add(
+            src,
+            place.start,
+            "moved",
+            own message,
+            "bind each intact field the anonymous function reads before the call, as in `${bind}`; inside the function, use `${name}` for every read of `${text}`",
+        )
+    } else {
+        let start: u32 = src.line_span(first)[0]
+        let indent: String = src.text[usize(start)..<usize(first)]
+        let fix = "capture the field instead: replace this field path with `${name}` and put `${bind}` before the call"
+        let replace = diag::Piece{ start: place.start, end: place.end, text: name.clone(), .. }
+        let insert = diag::Piece{ start: start, end: start, text: "${indent}${bind}\n", .. }
+        s.reports->add_edit(
+            src,
+            place.start,
+            "moved",
+            own message,
+            own fix,
+            List<diag::Piece>.from([own replace, own insert]),
+        )
+    }
+    s.reports.items[row].cause = cause
+    return true
+}
+
+// Where the statement starts that a line with the new name can go before: it
+// is the call and nothing else, the field is a plain value read once, and
+// nothing between the two lines can change it.
+fn (s: Forward).line_before(
+    src: diag::Source,
+    a: ast::Arena,
+    call: ?ast::ExprRef,
+    read: ForwardCaptureRead,
+    t: checked::Type,
+    local: ForwardLocal,
+) ?u32 {
+    if (
+        call == null
+        || read.count != 1
+        || read.nested
+        || local.writable
+        || s.edges.len() != 0
+        || (t != checked::STRING && t != checked::BOOL && !t.is_number())
+    ) {
+        return null
+    }
+    let place: ast::ExprKind = a.expr(read.place).kind
+    match place {
+        ast::ExprKind.Field => {
+            match a.expr(place.object).kind {
+                ast::ExprKind.Name => {}
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+    let slot: u32 = s.drops.scopes[s.drops.scopes.len() - 1].statement
+    let stmt: ast::Stmt = a.all_statements()[usize(slot)]
+    let value: ?ast::ExprRef
+    match stmt {
+        ast::Stmt.Expr => value = stmt.value
+        ast::Stmt.Ret => value = stmt.value.value
+        ast::Stmt.Local => value = stmt.value.value
+        _ => return null
+    }
+    if value == null || value.strip_parens(a) != call {
+        return null
+    }
+    let k: ast::ExprKind = a.expr(call).kind
+    match k {
+        ast::ExprKind.Call => {
+            for x in a.operands.get(k.args) {
+                match a.expr(x.strip_parens(a)).kind {
+                    ast::ExprKind.Anon,
+                    ast::ExprKind.Int,
+                    ast::ExprKind.Float,
+                    ast::ExprKind.Span,
+                    ast::ExprKind.Bool,
+                    ast::ExprKind.String,
+                    ast::ExprKind.Char => {}
+                    _ => return null
+                }
+            }
+        }
+        _ => return null
+    }
+    let start: u32 = engine_stmt_start(a, slot)
+    let line: u32 = src.line_span(start)[0]
+    for ch in src.text[usize(line)..<usize(start)].bytes() {
+        if ch != ' ' && ch != '\t' {
+            return null
+        }
+    }
+    return start
+}
+
+// The value to be assigned took what the target lies in.
+fn (s: mut Forward)->moved_target(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) {
+    var place: ast::ExprRef = e
+    let slot: usize = s.root(s.path_of(src, a, e))
+    if slot != 0 && !s.locals[slot - 1].state.live {
+        place = plain_fields(a, e)
+    }
+    let chain: ForwardChain = s->chain_place(b, src, a, place)
+    let path: u32 = s.path
+    s.path = chain.path
+    s.assigning = true
+    if chain.path == 0 || !s->report_move(b, src, a, place, chain.type, false) {
+        s->stop(51)
+    }
+    s.assigning = false
+    s.path = path
+}

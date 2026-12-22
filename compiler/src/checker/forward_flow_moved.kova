@@ -1,0 +1,1436 @@
+//! Remember the statement at an explicit move. Only recover its spelling
+//! after a failed read, and require the same path to still be missing.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// Explain a non-plain move from the already settled field witness. Only
+// follow the first offending field, never rescan the type or its uses.
+fn (b: BodyInput).move_explanation(src: diag::Source, t: checked::Type) ?String {
+    if t.base().is_union() {
+        return ""
+    }
+    var ty: checked::Type = t
+    let name: String = b.table_type_name(t, src, b.units)
+    var why = ": ${diag::an(name)} isn't plain data, as "
+    var seen = Set<u32>.new()
+    // An array is explained by its items, unless those are a type of `std`.
+    var whole = true
+    for ty.base() != checked::STRING {
+        let id: ?u32 = ty.base().named_index()
+        if id == null || !b.types.holds(id) || seen.contains(id) {
+            return null
+        }
+        seen->add(id)
+        let r: TypeRow = b.types.row(id)
+        if whole && r.array == null && b.forward_std(r.src) {
+            return ""
+        }
+        if r.array == null && (r.param || r.iface != null) {
+            if whole && r.param {
+                return ""
+            }
+            return null
+        }
+        if r.drops {
+            return "${why}`${b.table_type_name(ty.base(), src, b.units)}` implements `std::Cleanup`, with a `cleanup` of its own"
+        }
+        let plain: Plain
+        match r.held {
+            HeldState.Known => plain = r.held.held.plain
+            _ => return null
+        }
+        match plain {
+            Plain.LocalHandle => {
+                let field: String = r.list(usize(plain.site.list))[usize(plain.site.index)].name
+                return "${why}`${b.table_type_name(ty.base(), src, b.units)}` holds a raw pointer, `${field}`, so it has one owner, as the C object it reaches has"
+            }
+            Plain.Items => {
+                ty = plain.type
+                let item: String = b.table_type_name(ty, src, b.units)
+                why->append("its items are `${item}`s")
+                if ty.base() == checked::STRING {
+                    if whole {
+                        return ""
+                    }
+                    return "${why}, which own their bytes"
+                }
+            }
+            Plain.Field, Plain.Indirect => {
+                let site: FieldSite
+                match plain {
+                    Plain.Field => site = plain.site
+                    Plain.Indirect => site = plain.site
+                    _ => return null
+                }
+                let owner: String
+                let of: String = b.table_type_name(ty.base(), src, b.units)
+                if site.list == 0 {
+                    owner = of.clone()
+                } else {
+                    let variants: ?List<Variant> = r.variants
+                    if variants == null || usize(site.list) > variants.len() {
+                        return null
+                    }
+                    owner = "${of}.${variants[usize(site.list-1)].name.text}"
+                }
+                let f: Field = r.list(usize(site.list))[usize(site.index)]
+                match plain {
+                    Plain.Indirect => return "${why}`${owner}.${f.name}` is `indirect`"
+                    _ => {}
+                }
+                ty = f.type
+                whole = false
+                let item: String = b.table_type_name(ty, src, b.units)
+                why->append("`${owner}.${f.name}` is ${diag::an(item)}")
+            }
+            _ => return null
+        }
+        if ty.base() != checked::STRING {
+            why->append(", and ")
+        }
+    }
+    return "${why}, which owns its bytes"
+}
+
+fn (s: mut Forward)->report_move(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    // An anonymous function reads it, which can stand in the call that takes it.
+    captured: bool,
+) bool {
+    if s.reason == 100 && s.group != null && s->worker_read(b, src, a, e) {
+        return true
+    }
+    if (
+        (s.reason == 100 || s.locals[s.root(s.path) - 1].state.invalid)
+        && s->append_conflict(src, a, e)
+    ) {
+        return true
+    }
+    if s.reason == 0 && s.locals[s.root(s.path) - 1].state.invalid {
+        if s.writable_binding(s.root(s.path)) {
+            let access: u32 = s.path
+            return s->binding_conflict(b, src, a, access, e, false)
+        }
+        return s->report_change(b, src, a, e, false)
+    }
+    let sink: ?ast::ExprRef = s.missing_sink
+    if (
+        sink != null
+        && s.reason == 0
+        && t.base() == checked::STRING
+        && s->later_argument(src, a, e, sink)
+    ) {
+        return true
+    }
+    // A field read also visits the base. The one failed use is reported
+    // at the root, not again for every projection of it.
+    let last: usize = s.reports.items.len()
+    let at: u32 = a.expr(e).start
+    let projection: bool
+    if last != 0 && s.reports.items[last - 1].name == "moved" {
+        let pos: diag::LineCol = src.line_col(at)
+        projection = (
+            s.reports.items[last - 1].line == pos.line && s.reports.items[last - 1].col == pos.col
+        )
+    } else {
+        projection = false
+    }
+    if s.reason == 0 && projection {
+        if !s.locals[s.root(s.path) - 1].state.live {
+            return true
+        }
+    }
+    let unmarked: bool = last != 0 && s.reports.items[last - 1].name == "own-missing"
+    if (
+        s.reason != 0
+        || (last != 0 && !unmarked && s.reports.items[last - 1].name != "moved")
+        || s.dead
+        || s.view
+        || s.drops.scopes.len() == 0
+    ) {
+        return false
+    }
+    let local: ForwardLocal = s.locals[s.root(s.path) - 1]
+    if local.state.invalid || local.state.once != 0 || !local.owned || local.take_statement == 0 {
+        return false
+    }
+    let prior: ast::Stmt = a.all_statements()[usize(local.take_statement - 1)]
+    let witness: ?FlowMoveSite = s.move_site(b, src, a, prior, local)
+    if witness == null {
+        return false
+    }
+    let from: ast::ExprRef = witness.place
+    let before: String = witness.prefix
+    let after: String = witness.suffix
+    let into: String = witness.into
+    let moved: u32 = s.path_of(src, a, from)
+    let field: bool = (moved & 1) != 0
+    let x: String = source_of(src, a, from)
+    let used: String = source_of(src, a, e)
+    if x.contains("\n") || used.contains("\n") {
+        return false
+    }
+    let inside: bool = field && moved != s.path && s.within(s.path, moved)
+    let whole: bool = moved != s.path && !inside
+    if field {
+        // The initializer must witness the move of what is read, not a
+        // different arm's omission or a field that was already refilled.
+        if (
+            !local.state.live
+            || !s.field_present(local.state.missing, moved)
+            || (!inside && !s.within(moved, s.path))
+            || (whole && !x.starts_with("${used}."))
+            || (!whole && !inside && x != used)
+            || (inside && !used.starts_with("${x}."))
+        ) {
+            return false
+        }
+    } else if (
+        whole
+        || x != used
+        || (t != local.type && t != s.narrow(s.path, local.type))
+        || local.state.live
+    ) {
+        return false
+    }
+    let cause: u32 = a.expr(from).start
+    for d in s.reports.items {
+        // One move is explained once.
+        if !projection && d.name == "moved" && d.cause != null && d.cause == cause {
+            return true
+        }
+    }
+    let beside: bool = at > cause && at < witness.end
+    if beside && !captured {
+        // The call's own conflict, if it is one, explains this.
+        return false
+    }
+    let line: u32 = src.line_col(cause).line
+    // A use above the move, or the move itself, can only follow it in the
+    // loop's next pass. After the loop, the pass that left it counts.
+    let carried: bool = local.take_loop && (at <= cause || local.take_round)
+    let again: bool = local.take_loop && at == cause
+    let where: String
+    if again {
+        where = "here in an earlier pass of the loop"
+    } else if carried {
+        where = "on line ${line} in an earlier pass of the loop"
+    } else if src.line_col(at).line == line {
+        where = "on this line"
+    } else {
+        where = "on line ${line}"
+    }
+    let copy: String
+    if beside || before.contains("\n") || after.contains("\n") {
+        copy = "${x}${witness.member}.clone()"
+    } else {
+        copy = "${before}${x}${witness.member}.clone()${after}"
+    }
+    let what: String
+    let keep: String
+    if whole {
+        what = "`${used}` had `${x}` moved out"
+        keep = "`${used}` whole"
+    } else {
+        what = "`${x}` was moved"
+        keep = "`${x}`"
+    }
+    let subject: String
+    if inside {
+        subject = "`${used}`"
+    } else {
+        subject = "it"
+    }
+    var steps = List<checked::Part>.new()
+    var ty: checked::Type = s.move_path(b, local.type, moved, mut steps)
+    if ty == checked::ERR && field {
+        // The arm that knew the variant is over.
+        ty = s->chain_place(b, src, a, from).type
+    }
+    if witness.member != "" && ty.is_union() {
+        ty = ty.union_error()
+    }
+    if ty == checked::ERR || !b.owned_body(ty) {
+        return false
+    }
+    var seen = Set<u32>.new()
+    let copies: bool = b.types.cloned_of(ty, mut seen) == Has.Yes
+    var given: bool = false
+    for i in 0..<last {
+        let d: diag::Diagnostic = s.reports.items[i]
+        if d.name == "own-missing" && d.edit.len() == 1 && d.edit[0].start == cause {
+            if !s->used_after(b, i, "${x}${witness.member}", into, after, ty, copies) {
+                return false
+            }
+            given = true
+        }
+    }
+    if unmarked && !given {
+        return false
+    }
+    if (
+        !projection
+        && !whole
+        && after == ".close()"
+        && (b.channel_kind(ty, "std::Sender") || b.channel_kind(ty, "std::Receiver"))
+    ) {
+        let msg = "`${x}` was closed ${where}, so it can't be used here: `close()` ends it, as a drop does"
+        let edit = "close it once, after its last use: `(own ${x}).close()` there; or keep another end of the channel, `${x}.clone()`, made before the close"
+        s.reports->add(src, at, "moved", own msg, own edit)
+        s.reports.items[last].cause = cause
+        return true
+    }
+    if !field && b.forward_writer(ty) {
+        let id: ?u32 = ty.base().named_index()
+        if id == null || !b.types.holds(id) || before != "" || !after.starts_with(".") {
+            return false
+        }
+        let decl: u32 = b.types.row(id).decl(id)
+        if !b.types.holds(decl) {
+            return false
+        }
+        let mark: ?ObjectRef = b.types.row(decl).used_up
+        if mark == null {
+            return false
+        }
+        let u: UsedUp!RowError = b.types.used_up_mark(mark)
+        if u.error != null {
+            return false
+        }
+        for by in u.ends {
+            if !after.starts_with(".${by}(") {
+                continue
+            }
+            var advice = "end it once, after its last use"
+            let renewed: ?String = u.again
+            if renewed != null && by == u.ends[0] {
+                advice->append("; ${engine_used_up_fill(renewed,x,line)}")
+            } else if after == ".${by}()" {
+                advice->append(": `${x}.${by}()` there")
+            }
+            if local.writable && s.root(s.path) > s.parameters && u.renew != null {
+                advice->append("; or give `${x}` a new value after line ${line}, as ${u.renew}")
+            }
+            let ended = "`${x}` was ended by `${by}` ${where}, so it can't be used here: ${u.engine_used_up_named("and")} use ${u.what} up"
+            s.reports->add(src, at, "moved", own ended, own advice)
+            s.reports.items[last].cause = cause
+            return true
+        }
+        return false
+    }
+    let done: String
+    if s.assigning && field {
+        done = "assigned"
+    } else {
+        done = "used"
+    }
+    var message = "${what} into ${into} ${where}, so ${subject} can't be ${done} here"
+    if again {
+        message = "${what} into ${into} ${where}, so it can't be moved again"
+    }
+    if given && !copies && into == "`List<T>.push`" {
+        let id: ?u32 = t.named_index()
+        if (
+            id == null
+            || !b.types.holds(id)
+            || !b.types.row(id).param
+            || src.line_col(at).line == line
+        ) {
+            return false
+        }
+        let ty_name: String = b.table_type_name(t, src, b.units)
+        let repair = "use it before line ${line}, where it moves: `${x}` is ${diag::an(ty_name)}, which has no copy"
+        s.reports->add(src, at, "moved", own message, own repair)
+        s.reports.items[last].cause = cause
+        return true
+    }
+    if !field && t.base() != checked::STRING && b.types.list_item(t.base()) == null {
+        // Tested or not, it is declared with this type.
+        let why: ?String = b.move_explanation(src, local.type)
+        if why == null {
+            return false
+        }
+        message->append(why)
+    }
+    if !copies {
+        if projection && !inside {
+            return false
+        }
+        let blocker: ?checked::Type = b.move_blocker(ty)
+        if blocker == null {
+            return false
+        }
+        let noun: String = b.table_type_name(blocker, src, b.units)
+        let repair: String
+        if carried && !field {
+            let verb: String
+            if blocker == ty.base() {
+                verb = "is"
+            } else {
+                verb = "holds"
+            }
+            var once = "`${x}` ${verb} ${diag::an(noun)}, which has no copy, so it moves in one pass only: leave the loop after the move, by `break` or `return`, or move it after the loop"
+            if local.writable {
+                once->append("; or give `${x}` a new value after the move, before the next pass")
+            }
+            repair = own once
+        } else if field {
+            if blocker != ty {
+                return false
+            }
+            if inside || carried {
+                var pass = "${diag::an(noun)} has no copy: pass `${x}` on line ${line} instead, or move it after its last use"
+                if local.writable {
+                    pass->append("; or give `${x}` a new value after the move")
+                    if carried {
+                        pass->append(", before the next pass")
+                    }
+                    pass->append(", as in `${x} = …`")
+                }
+                repair = own pass
+            } else if whole || local.writable {
+                let last_use: String
+                if whole {
+                    last_use = "the last use of `${used}`"
+                } else {
+                    last_use = "its last use"
+                }
+                let renew: String
+                if local.writable {
+                    renew = "; or give `${x}` a new value after the move, as in `${x} = …`"
+                } else {
+                    renew = ""
+                }
+                let how: String
+                if witness.borrowable {
+                    how = "pass `${x}` on line ${line} instead, or move it"
+                } else {
+                    how = "move `${x}`"
+                }
+                repair = "${diag::an(noun)} has no copy: ${how} after ${last_use}${renew}"
+            } else {
+                repair = "${diag::an(noun)} has no copy: pass `${x}` on line ${line} instead, or move it after its last use"
+            }
+        } else {
+            let verb: String
+            if blocker == ty.base() {
+                verb = "is"
+            } else {
+                verb = "holds"
+            }
+            let holds = "`${x}` ${verb} ${diag::an(noun)}, which has no copy"
+            let suggestion: ?String = s.before_move(b, src, at, ty, x, line, holds)
+            if suggestion == null {
+                return false
+            }
+            repair = own suggestion
+        }
+        if projection {
+            if s.reports.items[last - 1].cause != cause {
+                return false
+            }
+            s.reports.items[last - 1].message = own message
+            s.reports.items[last - 1].fix = own repair
+            return true
+        }
+        s.reports->add(src, at, "moved", own message, own repair)
+        s.reports.items[last].cause = cause
+        return true
+    }
+    var fix = "to keep ${keep}, move a copy: `${copy}`"
+    if into == "`String.from`" {
+        fix = "to keep `${x}`, ${engine_string_over_alternatives(x)}"
+    }
+    if local.writable && (field || carried) {
+        fix->append("; or give `${x}` a new value after the move")
+        if carried {
+            fix->append(", before the next pass")
+        }
+        if field {
+            fix->append(", as in `${x} = …`")
+        }
+    }
+    if projection {
+        // A projection inside a moved field names the entire failed path.
+        if !inside || s.reports.items[last - 1].cause != cause {
+            return false
+        }
+        s.reports.items[last - 1].message = own message
+        return true
+    }
+    s.reports->add(src, at, "moved", own message, own fix)
+    s.reports.items[last].cause = cause
+    return true
+}
+
+// What is given away without `own` at report `row` is used later on, so the
+// report asks for a copy, or for a later move of what has none.
+fn (s: mut Forward)->used_after(
+    b: BodyInput,
+    row: usize,
+    x: String,
+    into: String,
+    after: String,
+    t: checked::Type,
+    copies: bool,
+) bool {
+    let repair: String
+    if into == "`String.from`" {
+        repair = engine_string_over_alternatives(x)
+    } else if after.starts_with(".") {
+        let end: ?usize = after.index_of("(")
+        if end == null || end <= 1 {
+            return false
+        }
+        let by: String = after[1..<end]
+        repair = "`${x}` is used after this, and `${by}` ends it: end it after its last use, with `(own ${x})` there"
+    } else if b.channel_kind(t, "std::Sender") || b.channel_kind(t, "std::Receiver") {
+        return false
+    } else if copies {
+        s.reports.items[row].fix = "write `${x}.clone()`, a copy, as `${x}` is used after this; `own ${x}` would give it up"
+        s.reports.items[row].edit[0].text = "${x}.clone()"
+        return true
+    } else {
+        let src: diag::Source = diag::Source.empty()
+        let ty: String = b.table_type_name(t, src, b.units)
+        repair = "${diag::an(ty)} has no copy, and `${x}` is used after this: give it away at its last use or after it, with `own ${x}` there"
+    }
+    s.reports.items[row].fix = own repair
+    s.reports.items[row].edit->clear()
+    return true
+}
+
+// The value in `slot` is gone at the end of a pass whose reports begin at
+// `since`. Where its mark was missing, the next pass needs the value again, so
+// giving it up is no fix: the report asks for a copy, or for nothing.
+fn (s: mut Forward)->unmarked_each_pass(src: diag::Source, slot: usize, since: usize) {
+    let name: String = s.local_name(slot - 1)
+    for i in since..<s.reports.items.len() {
+        let d: diag::Diagnostic = s.reports.items[i]
+        if d.name != "own-missing" || d.edit.len() != 1 {
+            continue
+        }
+        let x: String = src.text[usize(d.edit[0].start)..<usize(d.edit[0].end)].clone()
+        if (x != name && !x.starts_with("${name}.")) || d.edit[0].text == "${x}.clone()" {
+            continue
+        }
+        let fix: String = d.fix ?? ""
+        if fix.contains("give a copy: `${x}.clone()`") {
+            s.reports.items[i].fix = "write `${x}.clone()`, a copy, as `${x}` is used after this; `own ${x}` would give it up"
+            s.reports.items[i].edit[0].text = "${x}.clone()"
+        } else {
+            s.reports.items[i].fix = null
+            s.reports.items[i].edit->clear()
+        }
+    }
+}
+
+// Where the last report says that a place moved: at a mark that is missing, or
+// in the text of a read after it.
+fn (s: Forward).told_move() ?u32 {
+    let n: usize = s.reports.items.len()
+    if n == 0 {
+        return null
+    }
+    let d: diag::Diagnostic = s.reports.items[n - 1]
+    if d.name == "own-missing" && d.edit.len() == 1 {
+        return d.edit[0].start
+    }
+    if d.name == "moved" {
+        return d.cause
+    }
+    return null
+}
+
+// An unmarked owner is still moved. Only the failed read, if any,
+// changes the proposed edit from giving it up to giving a copy.
+fn (s: Forward).unmarked_string(a: ast::Arena, e: ast::ExprRef) bool {
+    if s.reason != 0 || s.path == 0 || s.view || s.actual != checked::STRING {
+        return false
+    }
+    match a.expr(e.strip_parens(a)).kind {
+        ast::ExprKind.Name, ast::ExprKind.Field => {}
+        _ => return false
+    }
+    let l: ForwardLocal = s.locals[s.root(s.path) - 1]
+    return l.owned && l.state.loan == 0 && !l.lock_data
+}
+
+fn (s: mut Forward)->unmarked(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    into: String,
+) {
+    let actual: checked::Type = s.actual
+    s->missing_mark(b, src, a, e, actual, into, false, true)
+}
+
+// Only after the owning store has proved that a named value needs
+// a move. Never replace a failed conversion or an escaping view.
+fn (s: mut Forward)->missing_owner(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    into: String,
+    receiver: bool,
+) {
+    if (
+        s.reason != 57
+        || s.path == 0
+        || s.view
+        || s.child
+        || s.spawn_depth != null
+        || s.path_of(src, a, e) != s.path
+    ) {
+        return
+    }
+    let l: ForwardLocal = s.locals[s.root(s.path) - 1]
+    if !l.state.live {
+        if s.told_gone(src, a.expr(e).start) {
+            s.path = 0
+            s.reason = 0
+        }
+        return
+    }
+    if (
+        !l.owned
+        || l.state.loan != 0
+        || l.lock_data
+        || t == checked::ERR
+        || b.types.body_plainness(t) != Plainness.Not
+    ) {
+        return
+    }
+    var seen = Set<u32>.new()
+    let copy: bool = (
+        b.types.cloned_of(t, mut seen) == Has.Yes
+        && !b.channel_kind(t, "std::Sender")
+        && !b.channel_kind(t, "std::Receiver")
+    )
+    s.reason = 0
+    if s->optional_part(b, src, a, e.strip_parens(a), t) {
+        s.path = 0
+        return
+    }
+    s->missing_mark(b, src, a, e, t, into, receiver, copy)
+}
+
+// Whether the read at `at` has just been reported: its value moved, or it never
+// got one. What isn't there can't be given away.
+fn (s: Forward).told_gone(src: diag::Source, at: u32) bool {
+    let n: usize = s.reports.items.len()
+    if n == 0 {
+        return false
+    }
+    let d: diag::Diagnostic = s.reports.items[n - 1]
+    let pos: diag::LineCol = src.line_col(at)
+    return (d.name == "moved" || d.name == "unassigned") && d.line == pos.line && d.col == pos.col
+}
+
+fn (s: mut Forward)->missing_mark(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    into: String,
+    receiver: bool,
+    copy: bool,
+) {
+    let inner: ast::ExprRef = e.strip_parens(a)
+    let node: ast::Expr = a.expr(inner)
+    if s.told_gone(src, node.start) {
+        return
+    }
+    let x: String = source_of(src, a, inner)
+    let message = "`${x}` is given away ${into} here, and can't be used after: a value is taken only where `own` stands before it"
+    let mark: String
+    if receiver {
+        mark = "(own ${x})"
+    } else {
+        mark = "own ${x}"
+    }
+    var fix = "write `${mark}`, which gives up `${x}`; this does not copy it"
+    if into == "into `String.from`" {
+        fix->append("; to keep `${x}`, ${engine_string_over_alternatives(x)}")
+    } else if copy {
+        fix->append("; to keep `${x}`, give a copy: `${x}.clone()`")
+    }
+    var pieces = List<diag::Piece>.new()
+    pieces->push(diag::Piece{ start: node.start, end: node.end, text: own mark, .. })
+    s.reports->add_edit(src, node.start, "own-missing", own message, own fix, own pieces)
+    s->take(b, t, true)
+}
+
+fn (s: mut Forward)->later_argument(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    sink: ast::ExprRef,
+) bool {
+    if s.reports.items.len() == 0 || s.assigning || s.dead || s.view || s.path == 0 {
+        return false
+    }
+    let l: ForwardLocal = s.locals[s.root(s.path) - 1]
+    if (
+        l.state.invalid
+        || l.state.maybe
+        || l.writable
+        // An even `missing` is a chain of fields, never the path of one.
+        || (l.state.live && ((s.path & 1) == 0 || l.state.missing != s.path))
+    ) {
+        return false
+    }
+    let span: ast::Expr = a.expr(sink)
+    let into: String
+    match span.kind {
+        ast::ExprKind.Binary => into = "the value of `??`"
+        ast::ExprKind.Call => into = "`${span.kind.callee.text(src)}`"
+        _ => return false
+    }
+    if s.reports.items[0].edit.len() != 1 {
+        return false
+    }
+    let edit: diag::Piece = s.reports.items[0].edit[0]
+    let x: String = source_of(src, a, e)
+    if edit.start <= l.start || edit.start < span.start || edit.end > span.end {
+        return false
+    }
+    if s.reports.items.len() != 1 {
+        return (
+            s.reports.items.len() == 2
+            && s.reports.items[1].cause == edit.start
+            && edit.text == "${x}.clone()"
+        )
+    }
+    if edit.text != "own ${x}" {
+        return false
+    }
+    let before: String = src.text[usize(span.start)..<usize(edit.start)]
+    let after: String = src.text[usize(edit.end)..<usize(span.end)]
+    let at: u32 = a.expr(e).start
+    let cause: u32 = edit.start
+    let line: u32 = src.line_col(edit.start).line
+    let where: String
+    if line == src.line_col(at).line {
+        where = "on this line"
+    } else {
+        where = "on line ${line}"
+    }
+    s.reports.items[0].fix = "write `${x}.clone()`, a copy, as `${x}` is used after this; `own ${x}` would give it up"
+    s.reports.items[0].edit[0].text = "${x}.clone()"
+    let message = "`${x}` was moved into ${into} ${where}, so it can't be used here"
+    let fix = "to keep `${x}`, move a copy: `${before}${x}.clone()${after}`"
+    s.reports->add(src, at, "moved", own message, own fix)
+    s.reports.items[1].cause = cause
+    return true
+}
+
+struct FlowMoveSite {
+    place: ast::ExprRef,
+    into: String,
+    prefix: String,
+    suffix: String,
+    // Where the call ends which takes it.
+    end: u32,
+    // A function takes it, which could borrow it instead.
+    borrowable: bool = false,
+    // What of the place is taken, where the whole goes with it.
+    member: String = "",
+}
+
+// Recover just the immediate consumer. A statement can take multiple
+// owners, so a mark must match the outstanding omission or whole slot.
+fn (s: Forward).move_site(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    stmt: ast::Stmt,
+    local: ForwardLocal,
+) ?FlowMoveSite {
+    let init: ast::ExprRef
+    match stmt {
+        ast::Stmt.Local => {
+            if (
+                stmt.value.value == null
+                || stmt.value.pull
+                || stmt.value.place != null
+                || stmt.value.go != null
+            ) {
+                return null
+            }
+            init = stmt.value.value
+        }
+        ast::Stmt.Assign => init = stmt.value.value
+        ast::Stmt.Expr => init = stmt.value
+        ast::Stmt.Ret => {
+            if stmt.value.value == null {
+                return null
+            }
+            init = stmt.value.value
+        }
+        ast::Stmt.Yield => {
+            return FlowMoveSite{
+                place: stmt.value.value,
+                into: "the item yielded",
+                prefix: "yield ",
+                suffix: "",
+                end: 0,
+                ..
+            }
+        }
+        ast::Stmt.For => {
+            match stmt.value.header {
+                ast::ForHeader.Cond => init = stmt.value.header.value
+                ast::ForHeader.Range => init = stmt.value.header.value.end
+                ast::ForHeader.Each => init = stmt.value.header.value.items
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+    var sink: ast::ExprRef = init.strip_parens(a)
+    let original: ast::ExprKind = a.expr(sink).kind
+    match original {
+        ast::ExprKind.Try => sink = original.value
+        ast::ExprKind.Binary => {
+            if original.op != ast::BinOp.Default {
+                sink = original.lhs
+            }
+        }
+        _ => {}
+    }
+    let expected: u32
+    if local.state.live {
+        // The one missing field that is read, or that lies in what is read.
+        var field: u32 = 0
+        var rest: u32 = local.state.missing
+        for rest != 0 {
+            let link: ForwardOmission = s.field_link(rest)
+            if s.within(s.path, link.field) || s.within(link.field, s.path) {
+                if field != 0 {
+                    return null
+                }
+                field = link.field
+            }
+            rest = link.prior
+        }
+        if field == 0 {
+            return null
+        }
+        expected = field
+    } else {
+        expected = u32(s.root(s.path)) * 2
+    }
+    sink = s.consumer_within(src, a, sink, expected) ?? sink
+    let k: ast::ExprKind = a.expr(sink).kind
+    let mark: ast::ExprRef
+    let into: String
+    let lead: String
+    match k {
+        ast::ExprKind.Call, ast::ExprKind.MethodCall => {
+            let input: ast::ExprRef
+            let callee: String
+            match k {
+                ast::ExprKind.Call => {
+                    if k.args.count == 0 {
+                        return null
+                    }
+                    input = s.given_input(src, a, k.args, expected) ?? a.operands.get(k.args)[0]
+                    callee = k.callee.text(src)
+                }
+                ast::ExprKind.MethodCall => {
+                    if k.arrow {
+                        if k.args.count != 1 || k.name.text(src) != "push" {
+                            return null
+                        }
+                        input = a.operands.get(k.args)[0]
+                        callee = "List<T>.push"
+                    } else if (
+                        source_of(src, a, k.object) == "String"
+                        && k.name.text(src) == "from"
+                        && k.args.count == 1
+                    ) {
+                        input = a.operands.get(k.args)[0]
+                        callee = "String.from"
+                    } else {
+                        let given: ?ast::ExprRef = s.given_input(src, a, k.args, expected)
+                        let items: ?ast::ExprRef = array_argument(a, k.args)
+                        if items != null && given == null {
+                            input = items
+                            callee = ""
+                        } else if given != null && s.path_of(src, a, k.object) == 0 {
+                            input = given
+                            callee = "${source_of(src,a,k.object)}.${k.name.text(src)}"
+                        } else {
+                            input = k.object
+                            let ty: String = b.table_type_name(local.type, src, b.units)
+                            callee = "${ty}.${k.name.text(src)}"
+                        }
+                    }
+                }
+                _ => return null
+            }
+            let part: ast::ExprRef
+            let operand: ast::ExprKind = a.expr(input).kind
+            match operand {
+                ast::ExprKind.ArrayLit => {
+                    let site: ?FlowMoveSite = s.array_site(src, a, operand.items, expected)
+                    if site != null {
+                        return site
+                    }
+                    if operand.items.count != 1 {
+                        return null
+                    }
+                    part = a.operands.get(operand.items)[0]
+                }
+                _ => part = input
+            }
+            let arg: ast::ExprKind = a.expr(part).kind
+            match arg {
+                ast::ExprKind.Binary => {
+                    if arg.op != ast::BinOp.Default {
+                        return null
+                    }
+                    sink = part
+                    mark = s.default_mark(src, a, arg.lhs, arg.rhs, expected)
+                    into = "the value of `??`"
+                }
+                _ => {
+                    mark = input
+                    into = "`${callee}`"
+                }
+            }
+            lead = ""
+        }
+        ast::ExprKind.StructLit => {
+            let decl: ast::StructLit = k.value
+            let variant: ?ast::Name = decl.variant
+            let ty: String
+            if variant == null {
+                ty = decl.type_name.text(src)
+            } else {
+                ty = "${decl.type_name.text(src)}.${variant.text(src)}"
+            }
+            for field in a.field_inits.get(decl.fields) {
+                let place: ?ast::ExprRef = s.given_place(src, a, field.value, expected)
+                if place != null {
+                    let name: String = field.name.text(src)
+                    return FlowMoveSite{
+                        place: place,
+                        into: "`${ty}.${name}`",
+                        prefix: "${name}: ",
+                        suffix: "",
+                        end: 0,
+                        ..
+                    }
+                }
+            }
+            return null
+        }
+        ast::ExprKind.ArrayLit => return s.array_site(src, a, k.items, expected)
+        ast::ExprKind.Give, ast::ExprKind.Binary => {
+            match k {
+                ast::ExprKind.Give => mark = sink
+                ast::ExprKind.Binary => {
+                    if k.op != ast::BinOp.Default {
+                        return null
+                    }
+                    mark = s.default_mark(src, a, k.lhs, k.rhs, expected)
+                }
+                _ => return null
+            }
+            match stmt {
+                ast::Stmt.Local => {
+                    let d: ast::Local = stmt.value
+                    let name: String = d.name.text(src)
+                    let slot: usize = s.slot(name)
+                    into = "`${name}`"
+                    if d.type_name == null {
+                        var t: checked::Type = s.ended_type(name)
+                        if slot != 0 && d.name.start == s.locals[slot - 1].start {
+                            t = s.locals[slot - 1].type
+                        }
+                        if t == checked::ERR {
+                            // A loop's next pass begins before the name is declared again.
+                            var steps = List<checked::Part>.new()
+                            t = s.move_path(b, local.type, expected, mut steps)
+                            if t.is_optional() || t.is_union() {
+                                // A test may have given the name only its value.
+                                t = checked::ERR
+                            }
+                        }
+                        let ty: String
+                        if t == checked::ERR {
+                            ty = ""
+                        } else {
+                            ty = ": ${b.table_type_name(t, src, b.units)}"
+                        }
+                        let word: String
+                        if d.mutable {
+                            word = "var"
+                        } else {
+                            word = "let"
+                        }
+                        lead = "${word} ${name}${ty} = "
+                    } else {
+                        lead = src.text[usize(d.start)..<usize(a.expr(init).start)]
+                    }
+                }
+                ast::Stmt.Assign => {
+                    if stmt.value.op != null || stmt.value.go_more != null {
+                        return null
+                    }
+                    let name: String = source_of(src, a, stmt.value.target)
+                    into = "`${name}`"
+                    lead = "${name} = "
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+    let borrowable: bool
+    match k {
+        ast::ExprKind.Call => borrowable = true
+        _ => borrowable = false
+    }
+    let node: ast::ExprKind = a.expr(mark.strip_parens(a)).kind
+    var place: ast::ExprRef = mark
+    match node {
+        ast::ExprKind.Give => place = node.value
+        ast::ExprKind.Name, ast::ExprKind.Field => place = mark
+        _ => return null
+    }
+    let member: String
+    if s.path_of(src, a, place) != expected {
+        // The error of a result is no place of its own: the result goes with it.
+        let part: ast::ExprKind = a.expr(place).kind
+        match part {
+            ast::ExprKind.Field => {
+                if part.name.text(src) != "error" || s.path_of(src, a, part.object) != expected {
+                    return null
+                }
+                place = part.object
+                member = ".error"
+            }
+            _ => return null
+        }
+    } else {
+        member = ""
+    }
+    let prefix: String = src.text[usize(a.expr(sink).start)..<usize(a.expr(mark).start)]
+    return FlowMoveSite{
+        place: place,
+        into: own into,
+        prefix: "${lead}${prefix}",
+        suffix: src.text[usize(a.expr(mark).end)..<usize(a.expr(sink).end)].clone(),
+        end: a.expr(sink).end,
+        borrowable: borrowable,
+        member: member.clone(),
+    }
+}
+
+fn (s: Forward).array_site(
+    src: diag::Source,
+    a: ast::Arena,
+    items: ast::Run<ast::ExprRef>,
+    path: u32,
+) ?FlowMoveSite {
+    for item in a.operands.get(items) {
+        let place: ?ast::ExprRef = s.given_place(src, a, item, path)
+        if place != null {
+            return FlowMoveSite{
+                place: place,
+                into: "the array",
+                prefix: "",
+                suffix: "",
+                end: 0,
+                ..
+            }
+        }
+    }
+    return null
+}
+
+fn array_argument(a: ast::Arena, args: ast::Run<ast::ExprRef>) ?ast::ExprRef {
+    if args.count != 1 {
+        return null
+    }
+    let arg: ast::ExprRef = a.operands.get(args)[0]
+    match a.expr(arg).kind {
+        ast::ExprKind.ArrayLit => return arg
+        _ => return null
+    }
+}
+
+// The call or the struct literal within `e` that takes the place at `path`.
+// Null if nothing within does, or if two do: then no one of them is the move.
+fn (s: Forward).consumer_within(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    path: u32,
+) ?ast::ExprRef {
+    let outer: ast::Expr = a.expr(e)
+    var given: ?ast::Expr = null
+    for x in a.all_exprs() {
+        match x.kind {
+            ast::ExprKind.Give => {
+                if (
+                    x.start >= outer.start
+                    && x.end <= outer.end
+                    && s.path_of(src, a, x.kind.value) == path
+                ) {
+                    if given != null {
+                        return null
+                    }
+                    given = x
+                }
+            }
+            _ => {}
+        }
+    }
+    if given == null {
+        let told: ?u32 = s.told_move()
+        if told == null || told < outer.start || told >= outer.end {
+            return null
+        }
+        for i, x in a.all_exprs() {
+            if x.start == told && s.path_of(src, a, ast::ExprRef{ index: u32(i) }) == path {
+                given = x
+                break
+            }
+        }
+        if given == null {
+            return null
+        }
+    }
+    var best: ?ast::ExprRef = null
+    var size: u32 = u32.MAX
+    for i, x in a.all_exprs() {
+        if (
+            x.start > given.start || x.end < given.end || x.start < outer.start || x.end > outer.end
+        ) {
+            continue
+        }
+        match x.kind {
+            // Its captures are taken where it is made.
+            ast::ExprKind.Anon => return null
+            ast::ExprKind.Call, ast::ExprKind.MethodCall, ast::ExprKind.StructLit => {
+                if x.end - x.start < size {
+                    size = x.end - x.start
+                    best = ast::ExprRef{ index: u32(i) }
+                }
+            }
+            _ => {}
+        }
+    }
+    return best
+}
+
+// The argument which gives the place away.
+fn (s: Forward).given_input(
+    src: diag::Source,
+    a: ast::Arena,
+    args: ast::Run<ast::ExprRef>,
+    path: u32,
+) ?ast::ExprRef {
+    for arg in a.operands.get(args) {
+        if s.given_place(src, a, arg, path) != null {
+            return arg
+        }
+    }
+    return null
+}
+
+// The place that `e` gives away, if it is the one at `path`: under `own`, or
+// where the mark is reported as missing.
+fn (s: Forward).given_place(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    path: u32,
+) ?ast::ExprRef {
+    let k: ast::ExprKind = a.expr(e).kind
+    let place: ast::ExprRef
+    match k {
+        ast::ExprKind.Give => place = k.value
+        _ => {
+            if a.expr(e).start != s.told_move() {
+                return null
+            }
+            place = e
+        }
+    }
+    if s.path_of(src, a, place) != path {
+        return null
+    }
+    return place
+}
+
+// The type of a name whose block has ended. Not known if another block of
+// this body gives that name another type.
+fn (s: Forward).ended_type(name: String) checked::Type {
+    var t: checked::Type = checked::ERR
+    for i in s.local_base..<s.out.next_local().index {
+        let row: checked::Local = s.out.local_row(checked::LocalId.of(i))
+        if String.over(s.out.text(row.name)) == name {
+            if t != checked::ERR && t != row.type {
+                return checked::ERR
+            }
+            t = row.type
+        }
+    }
+    return t
+}
+
+fn (s: Forward).default_mark(
+    src: diag::Source,
+    a: ast::Arena,
+    left: ast::ExprRef,
+    right: ast::ExprRef,
+    expected: u32,
+) ast::ExprRef {
+    let k: ast::ExprKind = a.expr(left).kind
+    match k {
+        ast::ExprKind.Give => {
+            if s.path_of(src, a, k.value) == expected {
+                return left
+            }
+        }
+        _ => {}
+    }
+    return right
+}
+
+// The plain-data witness points to the same blocker only when every
+// step itself lacks a copy. Do not guess for separate non-plain fields.
+fn (b: BodyInput).move_blocker(t: checked::Type) ?checked::Type {
+    var ty: checked::Type = t.base()
+    var seen = Set<u32>.new()
+    for {
+        let id: ?u32 = ty.named_index()
+        if id == null || !b.types.holds(id) || seen.contains(id) {
+            return null
+        }
+        seen->add(id)
+        let row: TypeRow = b.types.row(id)
+        var visited = Set<u32>.new()
+        if b.types.cloned_of(ty, mut visited) != Has.No {
+            return null
+        }
+        if row.drops || row.param {
+            return ty
+        }
+        match row.held {
+            HeldState.Known => {
+                let plain: Plain = row.held.held.plain
+                match plain {
+                    Plain.LocalHandle, Plain.Cleanup => return ty
+                    Plain.Field => {
+                        let field: ?checked::Type = b.uncopied_field(row)
+                        if field == null {
+                            return null
+                        }
+                        ty = field.base()
+                    }
+                    _ => return null
+                }
+            }
+            _ => return null
+        }
+    }
+}
+
+// The type of the first field without a copy, which leaves `row` without one.
+fn (b: BodyInput).uncopied_field(row: TypeRow) ?checked::Type {
+    let variants: usize
+    if row.variants == null {
+        variants = 0
+    } else {
+        variants = row.variants.len()
+    }
+    for i in 0..=variants {
+        for f in row.list(i) {
+            var seen = Set<u32>.new()
+            if b.types.cloned_of(f.type, mut seen) == Has.No {
+                return f.type
+            }
+        }
+    }
+    return null
+}
+
+// A field may have its own copy even if its owner has none. Read only
+// the contiguous field spelling at the failed use, never its call tail.
+fn (s: Forward).before_move(
+    b: BodyInput,
+    src: diag::Source,
+    at: u32,
+    t: checked::Type,
+    x: String,
+    line: u32,
+    holds: String,
+) ?String {
+    var end = usize(at) + x.len()
+    var last: usize = end
+    var ty: checked::Type = t
+    for end < src.text.len() && src.text[end] == '.' {
+        var k: usize = end + 1
+        for k < src.text.len() && engine_helpers_is_name_byte(src.text[k]) {
+            k += 1
+        }
+        if k == end + 1 || (k < src.text.len() && src.text[k] == '(') {
+            break
+        }
+        let id: ?u32 = ty.named_index()
+        if id == null || !b.types.holds(id) {
+            return null
+        }
+        let row: TypeRow = b.types.row(id)
+        let f: ?u32 = engine_record_field(row.fields, src.text[(end + 1)..<k])
+        if f == null {
+            return null
+        }
+        ty = row.fields[usize(f)].type
+        last = end + 1
+        end = k
+    }
+    var seen = Set<u32>.new()
+    if last == end || b.types.cloned_of(ty, mut seen) == Has.No {
+        return "use it before line ${line}, where it moves: ${holds}"
+    }
+    let y: ?String = s.fresh_name(b, src, src.text[last..<end])
+    if y == null || !b.display_ready(ty, 0) {
+        return null
+    }
+    var copy: String = src.text[usize(at)..<end].clone()
+    if !b.types.is_plain(ty) {
+        copy->append(".clone()")
+    }
+    let name: String = b.table_type_name(ty, src, b.units)
+    return "copy what is read of it before line ${line}, where it moves, as ${holds}: `let ${y}: ${name} = ${copy}` above that line, then read `${y}` here"
+}
+
+// `String.from(mut x)`: a mut mark never denotes an owner transfer.
+fn (s: mut Forward)->marked_bytes(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+) checked::Type {
+    let node: ast::Expr = a.expr(arg)
+    let value: ast::ExprRef
+    match node.kind {
+        ast::ExprKind.BorrowMut => value = node.kind.value
+        _ => return s->stop(58)
+    }
+    let t: checked::Type = s->expr(mut b, src, a, value, checked::ERR)
+    if s.reason != 0 || t == checked::ERR {
+        return s->stop(58)
+    }
+    let x: String = source_of(src, a, value.strip_parens(a))
+    let over: String = engine_string_over_alternatives(x)
+    let fix: String
+    if b.run_item(t) == checked::TYPE_U8 {
+        fix = own over
+    } else if t.is_optional() && b.run_item(t.item()) == checked::TYPE_U8 {
+        fix = "test for null first; for the non-null value, ${over}"
+    } else if t == checked::STRING {
+        fix = "`${x}` is a string already; a copy of it is `${x}.clone()`"
+    } else {
+        fix = "write `String.from(own list)` to take over a `List<u8>`"
+    }
+    let slot: usize = s.root(s.path)
+    // A local's list is given away instead when nothing names it later.
+    let given: bool = (
+        b.types.list_item(t) == checked::TYPE_U8
+        && s.path != 0
+        && (s.path & 1) == 0
+        && s.locals[slot - 1].owned
+        && !named_between(src, a, x, node.end, s.end)
+    )
+    let message = "`String.from` takes an owned `List<u8>`, not a `mut` borrow"
+    if given {
+        var viewed = false
+        for l in s.locals {
+            viewed = viewed || (l.state.loan != 0 && s.root(l.state.loan) == slot)
+        }
+        if viewed {
+            return s->stop(58)
+        }
+        let call: ast::Expr = a.expr(e)
+        let edit = EngineEdit{
+            start: call.start,
+            end: call.end,
+            text: "String.from(own ${x})",
+            lead: "take the list over as a `String`, with no copy, as nothing uses it after: ",
+            ..
+        }
+        s->control_fix(b, src, node.start, "extra-mut", own message, own edit)
+    } else {
+        s.reports->add(src, node.start, "extra-mut", own message, own fix)
+    }
+    return s->settled(b, src, a, e, 58)
+}
+
+// Unlike an ordinary owning call, String.from can offer the non-owning
+// counterpart directly.
+fn (s: mut Forward)->bytes_owner(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+    t: checked::Type,
+) {
+    if s.path == 0 || s.child || (s.path & 1) != 0 {
+        return
+    }
+    let node: ast::Expr = a.expr(arg)
+    match node.kind {
+        ast::ExprKind.Name => {}
+        _ => return
+    }
+    let slot: usize = s.root(s.path)
+    let l: ForwardLocal = s.locals[slot - 1]
+    let x: String = source_of(src, a, arg)
+    let fix: String = engine_string_over_alternatives(x)
+    if l.state.loan != 0 {
+        let view: ?FlowViewSource = s.stored_view(src, a, arg)
+        if view == null {
+            return
+        }
+        let msg = "`${x}` is a view of `${view.place}`; `String.from` takes an owned `List<u8>`"
+        s.reports->add(src, node.start, "view-store", own msg, own fix)
+    } else if slot <= s.parameters && !l.owned && !l.writable {
+        let take: ?String = s.parameter_take(b, src, l, x, "List<u8>")
+        let msg = "`${x}` is a parameter, which borrows a `List<u8>` the caller still owns, so it can't be moved into `String.from`"
+        s.reports->add(src, node.start, "move-parameter", own msg, engine_either(own take, own fix))
+    } else {
+        s->missing_owner(b, src, a, arg, t, "into `String.from`", false)
+        return
+    }
+    s.reason = 0
+    s.path = 0
+}
+
+// Whether a move of it leaves nothing behind. A type parameter may be plain in
+// one instance, and is moved in all.
+fn (b: BodyInput).owned_body(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    if id != null && b.types.holds(id) && b.types.row(id).param {
+        return true
+    }
+    return b.types.body_plainness(t) == Plainness.Not
+}

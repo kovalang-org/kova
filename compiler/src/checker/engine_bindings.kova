@@ -1,87 +1,7 @@
 //! Spelling identity belongs to the package, visibility to a lexical frame.
 //! Neither assigns checked IDs or participates in the declaration read trace.
-import std::math
 import kova_selfhost::ast
 import kova_selfhost::diag
-
-struct NameId {
-    index: u32,
-}
-
-const NO_NAME: NameId = NameId{ index: 0 }
-
-// One byte pool for written and synthesized identifiers. Chains contain
-// one-based IDs, not pointers: growing either run cannot invalidate a name.
-struct PackageNames {
-    bytes: String = "",
-    spans: List<NameSpan> = List<NameSpan>.new(),
-    heads: List<NameId> = List<NameId>.new(),
-}
-
-// Each spelling fits a source span; only the package offset needs usize.
-struct NameSpan {
-    start: usize,
-    len: u32,
-    next: NameId,
-}
-
-fn (names: PackageNames).text(span: NameSpan) String in names {
-    return names.bytes[span.start..<(span.start + usize(span.len))]
-}
-
-fn (names: PackageNames).bucket(text: String) usize {
-    return usize.wrap(text.hash()) & (names.heads.len() - 1)
-}
-
-fn (names: PackageNames).find(text: String) NameId {
-    if names.heads.len() == 0 {
-        return NO_NAME
-    }
-    var id: NameId = names.heads[names.bucket(text)]
-    for id.index != 0 {
-        let span: NameSpan = names.spans[usize(id.index - 1)]
-        if names.text(span) == text {
-            return id
-        }
-        id = span.next
-    }
-    return NO_NAME
-}
-
-fn (names: mut PackageNames)->grow() {
-    let size: usize = names.heads.len() * 2
-    names.heads = List<NameId>.filled(math::max(size, usize(16)), NO_NAME)
-    for i in 0..<names.spans.len() {
-        let span: NameSpan = names.spans[i]
-        let bucket: usize = names.bucket(names.text(span))
-        names.spans[i].next = names.heads[bucket]
-        names.heads[bucket] = NameId{ index: u32(i + 1) }
-    }
-}
-
-fn (names: mut PackageNames)->identify(text: String) NameId {
-    let known: NameId = names.find(text)
-    if known.index != 0 {
-        return known
-    }
-    if names.spans.len() >= names.heads.len() {
-        names->grow()
-    }
-    let bucket: usize = names.bucket(text)
-    let start: usize = names.bytes.len()
-    names.bytes->append(text)
-    names.spans->push(NameSpan{ start: start, len: u32(text.len()), next: names.heads[bucket] })
-    let id = NameId{ index: u32(names.spans.len()) }
-    names.heads[bucket] = id
-    return id
-}
-
-// Keep the name tokens of the parsed body, indexed by expression rather than
-// source offset: synthesized names can share a location with a written token.
-struct NameTokens {
-    first: u32 = 0,
-    ids: List<NameId> = List<NameId>.new(),
-}
 
 fn (tokens: mut NameTokens)->read(
     names: mut PackageNames,
@@ -110,25 +30,6 @@ fn (tokens: mut NameTokens)->invalidate(e: ast::ExprRef) {
     if i < tokens.ids.len() {
         tokens.ids[i] = NO_NAME
     }
-}
-
-struct Binding {
-    name: NameId,
-    previous: ?u32,
-}
-
-struct Bindings {
-    // Indexed by name, grown only as far as the highest bound name.
-    top: EngineColumn<?u32> = EngineColumn<?u32>{ .. },
-    // Parallel to locals, including anonymous and initially hidden rows.
-    links: List<Binding> = List<Binding>.new(),
-}
-
-fn (b: Bindings).lookup(id: NameId) ?u32 {
-    if usize(id.index) < b.top.rows.len() {
-        return b.top.rows[usize(id.index)]
-    }
-    return null
 }
 
 fn (b: mut Bindings)->show(id: NameId, row: u32) {
@@ -178,32 +79,4 @@ fn (c: mut Engine)->push_local(local: EngineLocal) {
     c.rows.bindings->bind(id, local.hidden)
     c.rows.locals.rows->push(local)
     c.rows.locals.rows[c.rows.locals.rows.len() - 1].dirty = 0
-}
-
-fn local_spelling(kind: ast::ExprKind) ?diag::Spelling {
-    match kind {
-        ast::ExprKind.Name => return kind.text
-        ast::ExprKind.Call => return kind.callee.spelling
-        _ => return null
-    }
-}
-
-fn (c: Engine).local_token(e: ast::ExprRef) ?u32 {
-    let i = usize(e.index -% c.tokens.first)
-    if i < c.tokens.ids.len() {
-        let id: NameId = c.tokens.ids[i]
-        if id.index != 0 {
-            return c.rows.bindings.lookup(id)
-        }
-    }
-    let spelling: ?diag::Spelling = local_spelling(c.file.arena.expr(e).kind)
-    if spelling == null {
-        return null
-    }
-    return c.engine_find_local(c.src.spelling(spelling))
-}
-
-// Names without a parsed token, including proposed names for diagnostics.
-pub fn (c: Engine).engine_find_local(name: String) ?u32 {
-    return c.rows.bindings.lookup(c.input.names.find(name))
 }

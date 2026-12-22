@@ -1,7 +1,5 @@
-import c
 import std::mem
 import std
-import std::math
 import kova_selfhost::host
 import kova_selfhost::ast
 import kova_selfhost::diag
@@ -42,27 +40,6 @@ struct EngineSink {
     given_own: bool = false,
     generic: ?EngineGenericSink = null,
     sides: bool = false,
-}
-
-// zig: checker.zig:new
-fn (c: mut Engine)->engine_new(t: checked::Type, kind: checked::ExprKind) checked::ExprId {
-    var intent = checked::Intent{ .. }
-    match kind {
-        // zig: functions.zig:funcValue
-        checked::ExprKind.Func => {
-            let limit: u32 = c.input.written.start + u32(c.input.sigs.len())
-            if !c.ctx.diagnostic_trial && kind.func < limit {
-                c.rows.function_values->push(kind.func)
-            }
-        }
-        checked::ExprKind.String => intent.static_string = true
-        checked::ExprKind.Payload => intent.take = c.out.expr(kind.operand).intent.take
-        checked::ExprKind.ErrorOf => intent.take = c.out.expr(kind.operand).intent.take
-        checked::ExprKind.Ref => intent.write_back = kind.copied
-        checked::ExprKind.PlaceBound => intent.write_back = c.out.expr(kind.then).intent.write_back
-        _ => {}
-    }
-    return c.out->add_expr(checked::Expr{ type: t, kind: kind, intent: intent, .. })
 }
 
 // zig: moves.zig:misfit
@@ -116,200 +93,6 @@ pub fn (c: mut Engine)->misfit(
         && got != w
         && !((got.is_optional() && got.item() == w) || (got.is_union() && got.union_value() == w))
     )
-}
-
-// zig: moves.zig:standsFor
-fn (c: mut Engine)->engine_stands_for(from: checked::Type, to: checked::Type) bool!BodyError {
-    let f: ?EngineTypesFuncOf = try c->engine_types_func_of(from)
-    if f == null {
-        return false
-    }
-    let t: ?EngineTypesFuncOf = try c->engine_types_func_of(to)
-    if t == null || f.count != t.count || f.ret != t.ret {
-        return false
-    }
-    let a: TypeRow = c.input.types.row(f.index)
-    let b: TypeRow = c.input.types.row(t.index)
-    for k, m in a.shape().modes {
-        let n: ParamMode = b.shape().modes[k]
-        if a.args[k] != b.args[k] || !(m == n || (m != ParamMode.Own && n == ParamMode.Own)) {
-            return false
-        }
-    }
-    return true
-}
-
-enum EngineBorrowAs implements std::Equality {
-    Dyn,
-    Upcast,
-}
-
-// zig: moves.zig:borrowedAs
-fn (c: mut Engine)->engine_borrow_kind(
-    t: checked::Type,
-    want: checked::Type,
-) ?EngineBorrowAs!BodyError {
-    if t == want {
-        return null
-    }
-    let to: ?u32 = try c->engine_types_iface(want)
-    if to == null {
-        return null
-    }
-    let from: ?u32 = try c->engine_types_iface(t)
-    if from != null {
-        if try c->engine_iface_reaches(from, to) {
-            return EngineBorrowAs.Upcast
-        }
-        let w: ?u32 = try c->engine_types_iface(want)
-        if w == null {
-            panic("the target interface must still exist")
-        }
-        let info: TypeRow = c.input.types.row(w)
-        if (
-            c.engine_source_in_std(info.src)
-            && (
-                info.name == "std::Format"
-                || (
-                    info.name == "std::AnyThread"
-                    && ((try c->engine_table_type_at(from)).std_ifaces & ANY_THREAD) != 0
-                )
-            )
-        ) {
-            return EngineBorrowAs.Dyn
-        }
-        return null
-    }
-    if try c->engine_satisfies(t, to) {
-        return EngineBorrowAs.Dyn
-    }
-    return null
-}
-
-// zig: moves.zig:coerce
-fn (c: mut Engine)->coerce(v: checked::ExprId, want: ?checked::Type) checked::ExprId!BodyError {
-    let t: checked::Type = c.out.expr(v).type
-    if want == null || t == checked::ERR || t == want {
-        return v
-    }
-    let w: checked::Type = want
-    let kind: checked::ExprKind = c.out.expr(v).kind
-    match kind {
-        checked::ExprKind.Func => {
-            var target: checked::Type = w
-            if w.is_optional() {
-                target = w.item()
-            }
-            if target != t && try c->engine_stands_for(t, target) {
-                let name: checked::ExprId = c->engine_new(target, kind)
-                return try c->coerce(name, w)
-            }
-        }
-        _ => {}
-    }
-    let how: ?EngineBorrowAs = try c->engine_borrow_kind(t, w)
-    if how != null {
-        match how {
-            EngineBorrowAs.Dyn => {
-                return c->engine_new(
-                    w,
-                    checked::ExprKind.Dyn{ operand: v, table: 0, borrowed: false },
-                )
-            }
-            EngineBorrowAs.Upcast => {
-                return c->engine_new(w, checked::ExprKind.Upcast{ operand: v, borrowed: false })
-            }
-        }
-    }
-    if w.is_union() {
-        if t.is_union() {
-            return v
-        }
-        let value: checked::Type = w.union_value()
-        let exact_error: bool = t == w.union_error()
-        var success: ?checked::ExprId = v
-        if exact_error {
-            success = null
-            match kind {
-                checked::ExprKind.Payload => {
-                    let inner: checked::Expr = c.out.expr(kind.operand)
-                    if inner.type.is_optional() {
-                        match inner.kind {
-                            checked::ExprKind.ErrorOf => {}
-                            _ => success = kind.operand
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if value != checked::VOID && success != null {
-            let x: checked::ExprId = try c->coerce(success, value)
-            if c.out.expr(x).type == value {
-                return c->engine_new(w, checked::ExprKind.Ok{ operand: x })
-            }
-        }
-        if exact_error {
-            return c->engine_new(w, checked::ExprKind.Fail{ operand: v })
-        }
-        return v
-    }
-    if w.is_optional() && w.item().is_union() && !t.is_union() && !t.is_optional() {
-        let x: checked::ExprId = try c->coerce(v, w.item())
-        if c.out.expr(x).type == w.item() {
-            return c->engine_new(w, checked::ExprKind.Wrap{ operand: x })
-        }
-        return v
-    }
-    var target: checked::Type = w
-    if w.is_optional() && w.depth() == 1 {
-        target = w.item()
-    }
-    let wf: ?EngineFnTypeKey = try c->engine_c_function(target)
-    if wf != null {
-        let vf: ?EngineFnTypeKey = try c->engine_c_function(t)
-        if vf != null {
-            var from: checked::Type = t
-            if t.is_optional() {
-                from = t.item()
-            }
-            if (
-                from != target
-                && (w.is_optional() || !t.is_optional())
-                && !try c->engine_distinct_exports(t, w)
-                && try c->engine_one(c.engine_abi_key(wf.record), c.engine_abi_key(vf.record))
-            ) {
-                return c->engine_new(w, checked::ExprKind.AsVoid{ operand: v })
-            }
-        }
-    }
-    if try c->engine_types_pointee(target) == checked::VOID {
-        var from: checked::Type = t
-        if t.is_optional() && t.depth() == 1 && w.is_optional() {
-            from = t.item()
-        }
-        let to: ?checked::Type = try c->engine_types_pointee(from)
-        if to != null && to != checked::VOID {
-            return c->engine_new(w, checked::ExprKind.AsVoid{ operand: v })
-        }
-    }
-    if !w.is_optional() {
-        return v
-    }
-    var x: checked::ExprId = v
-    for {
-        let row: checked::Expr = c.out.expr(x)
-        if row.type == w {
-            return x
-        }
-        if row.type == w.item() {
-            return c->engine_new(w, checked::ExprKind.Wrap{ operand: x })
-        }
-        match row.kind {
-            checked::ExprKind.Payload => x = row.kind.operand
-            _ => return v
-        }
-    }
 }
 
 // zig: moves.zig:moveOut
@@ -580,11 +363,6 @@ pub fn (c: mut Engine)->engine_owns_judged_unjudged_expr(x: ast::ExprRef) !BodyE
         }
         _ => {}
     }
-}
-
-// zig: moves.zig:closedInto
-fn engine_closed_into(into: String) bool {
-    return into == "into `std::Sender<T>.close`" || into == "into `std::Receiver<T>.close`"
 }
 
 // zig: moves.zig:enderName
@@ -1571,75 +1349,6 @@ pub fn (c: mut Engine)->engine_item_move(
     try c->engine_refuse(e, sink, t, "move-item", message, engine_either(own copy, own fix))
 }
 
-// zig: moves.zig:sigType
-pub fn (c: mut Engine)->engine_sig_type(
-    sig: EngineSignature,
-    type_args: checked::Run<checked::Type>,
-) checked::Type!BodyError {
-    // A call projection can omit parameters supplied by the receiver.
-    // A function value substitutes the whole declaration, including those.
-    let row: SignatureRow = (try c->signature_declaration(sig)).clone()
-    let s: Callee = row.callee
-    let ret: ?checked::Type = s.types.ret
-    let params: checked::Run<checked::Type> = c.out->add_types(s.type_params)
-    var modes = List<ParamMode>.new()
-    var args = List<checked::Type>.new()
-    for param in s.types.params {
-        if param.writable {
-            modes->push(ParamMode.Mut)
-        } else if param.owned {
-            modes->push(ParamMode.Own)
-        } else {
-            modes->push(ParamMode.Borrow)
-        }
-        let t: checked::Type = param.type
-        let a: checked::Type = try c->engine_types_subst(t, params, type_args)
-        if a == checked::ERR {
-            return checked::ERR
-        }
-        args->push(a)
-    }
-    if ret != null {
-        let r: checked::Type = try c->engine_types_subst(ret, params, type_args)
-        if r == checked::ERR {
-            return checked::ERR
-        }
-        args->push(r)
-    }
-    return try c->engine_types_function(FuncShape{ modes: own modes, ret: ret != null }, args)
-}
-
-// zig: moves.zig:fnExample
-pub fn (c: mut Engine)->engine_fn_example(t: checked::Type) String!BodyError {
-    let f: ?EngineTypesFuncOf = try c->engine_types_func_of(t)
-    if f == null {
-        panic("expected a function type")
-    }
-    let row: TypeRow = c.input.types.row(f.index).clone()
-    let shape: ?FuncShape = row.func
-    if shape == null {
-        panic("expected function parameters")
-    }
-    var out: String = "fn f("
-    let letters = "abcdefghijklmnopqrstuvwxyz"
-    for k in 0..<f.count {
-        if k > 0 {
-            out->append(", ")
-        }
-        let i: usize = math::min(k, 25)
-        let mode: ParamMode = shape.modes[k]
-        out->append(
-            "${letters[i..<(i + 1)]}: ${mode.engine_mode_word()}${try c->engine_tn(row.args[k])}",
-        )
-    }
-    out->append(")")
-    let ret: ?checked::Type = f.ret
-    if ret != null {
-        out->append(" ${try c->engine_tn(ret)}")
-    }
-    return out
-}
-
 // zig: moves.zig:implementFix
 pub fn (c: mut Engine)->engine_implement_fix(
     t: checked::Type,
@@ -2017,24 +1726,6 @@ pub fn (c: mut Engine)->engine_drops_whole(t: checked::Type, d: checked::Type) S
         held = "a value that holds "
     }
     return "${held}${diag::an(try c->engine_tn(d))}, which implements `std::Cleanup`: its `cleanup` is given the whole value, so no part of it moves out"
-}
-
-// zig: checked.zig:Part.eql
-fn engine_part_eql(a: checked::Part, b: checked::Part) bool {
-    return a.variant == b.variant && a.field == b.field
-}
-
-// zig: checked.zig:Part.eqlPath
-fn engine_part_eql_path(a: []checked::Part, b: []checked::Part) bool {
-    if a.len() != b.len() {
-        return false
-    }
-    for i in 0..<a.len() {
-        if !engine_part_eql(a[i], b[i]) {
-            return false
-        }
-    }
-    return true
 }
 
 // zig: moves.zig:recordPart
@@ -2423,31 +2114,7 @@ pub fn (c: mut Engine)->engine_with_copy(
 
 // zig: moves.zig:around
 pub fn (c: Engine).engine_around(span: [2]u32, start: u32, end: u32, middle: String) String {
-    let lo = usize(span[0])
-    let hi = usize(span[1])
-    var a = usize(start)
-    var b = usize(end)
-    if (
-        a >= lo + 4
-        && c.src.text[(a - 4)..<a] == "own "
-        && (a == lo + 4 || !engine_helpers_is_name_byte(c.src.text[a - 5]))
-    ) {
-        a -= 4
-        // Remove the grouping in `(own x).f()`, not the arguments of `f(own x)`.
-        let opened: bool = (
-            a > lo
-            && c.src.text[a - 1] == '('
-            && (
-                a - 1 == lo
-                || !(engine_helpers_is_name_byte(c.src.text[a - 2]) || c.src.text[a - 2] == '>')
-            )
-        )
-        if opened && b + 1 < hi && c.src.text[b] == ')' && c.src.text[b + 1] == '.' {
-            a -= 1
-            b += 1
-        }
-    }
-    return "${c.src.text[lo..<a]}${middle}${c.src.text[b..<hi]}"
+    return moved_text(c.src.text, span, start, end, middle)
 }
 
 // zig: moves.zig:copyFix
@@ -2522,35 +2189,6 @@ pub fn (c: mut Engine)->engine_slice_copy(
         use = y
     }
     return "borrow it as a slice, whose plain items `own []T` copies: `let ${y}: []${try c->engine_tn(l.item)} = ${x}`, then `${use}`"
-}
-
-// zig: moves.zig:noCopy
-pub fn (c: mut Engine)->engine_no_copy(t: checked::Type) ?String!BodyError {
-    if t == checked::ERR {
-        return null
-    }
-    let u: ?checked::Type = try c->engine_uncloned(t)
-    if u == null {
-        return null
-    }
-    if u == t.base() {
-        return "${diag::an(try c->engine_tn(u))} has no copy"
-    }
-    return "${diag::an(try c->engine_tn(t))} holds ${diag::an(try c->engine_tn(u))}, which has no copy"
-}
-
-// zig: moves.zig:either
-fn engine_either(first: own ?String, second: own ?String) String {
-    if first == null {
-        if second == null {
-            panic("expected a move fix")
-        }
-        return second
-    }
-    if second == null {
-        return first
-    }
-    return "${first}; or ${second}"
 }
 
 // zig: moves.zig:refuse
@@ -2664,133 +2302,6 @@ fn (c: mut Engine)->engine_view_breaks(name: String, place: ast::ExprRef, after:
     ast::walk(after, c.file.arena, mut u)
     c.src = own u.src
     return u.given || u.read >= u.changed
-}
-
-// zig: moves.zig:viewBreaks.Uses.named
-fn (u: EngineViewUses).named(x: ast::ExprRef, arena: ast::Arena) bool {
-    let k: ast::ExprKind = arena.expr(parser::strip_parens(x, arena)).kind
-    match k {
-        ast::ExprKind.Name => return u.src.spelling(k.text) == u.name
-        _ => return false
-    }
-}
-
-// zig: moves.zig:viewBreaks.Uses.changes
-fn (u: mut EngineViewUses)->changes(x: ast::ExprRef, at: u32, arena: ast::Arena) {
-    if u.root == null {
-        return
-    }
-    let y: ast::ExprRef = engine_part_root(x.whole_write(arena) ?? x, arena)
-    let k: ast::ExprKind = arena.expr(y).kind
-    match k {
-        ast::ExprKind.Name => {
-            if u.src.spelling(k.text) == u.root {
-                u.changed = math::min(u.changed, u.loop_start ?? at)
-            }
-        }
-        _ => {}
-    }
-}
-
-// zig: moves.zig:viewBreaks.Uses.assign
-fn (u: mut EngineViewUses)->assign(a: ast::Assign, arena: ast::Arena) ast::Walked {
-    u->changes(a.target, arena.expr(a.value).end, arena)
-    u->expr(a.target, arena)
-    u->expr(a.value, arena)
-    return ast::Walked.Next
-}
-
-// zig: moves.zig:viewBreaks.Uses.loop
-fn (u: mut EngineViewUses)->loop(f: ast::For, arena: ast::Arena) ast::Walked {
-    let outer: bool = u.loop_start == null
-    if outer {
-        u.loop_start = f.start
-    }
-    match f.header {
-        ast::ForHeader.Each => {
-            if f.header.value.mut_ != null {
-                u->changes(f.header.value.items, f.start, arena)
-            }
-        }
-        _ => {}
-    }
-    if !outer {
-        return ast::Walked.Descend
-    }
-    ast::walk(f.header, arena, mut u)
-    ast::walk(f.body, arena, mut u)
-    u.loop_start = null
-    return ast::Walked.Next
-}
-
-struct EngineViewVisit {
-    result: ast::Walked = ast::Walked.Next,
-    x: ast::ExprRef,
-}
-
-export fn engine_view_continue(
-    u: mut EngineViewUses,
-    arena: ast::Arena,
-    visit: mut EngineViewVisit,
-) {
-    visit.result = u->expr(visit.x, arena)
-}
-
-#c(blocks)
-// zig: moves.zig:viewBreaks.Uses.expr
-fn (u: mut EngineViewUses)->expr(x: ast::ExprRef, arena: ast::Arena) ast::Walked {
-    if host::stack_low() {
-        var visit = EngineViewVisit{ x: x, .. }
-        let err: i32 = c::kova_host_fresh_stack(engine_view_continue, mut u, arena, mut visit)
-        if err != 0 {
-            panic("could not start a thread for a deeply nested check: ${err}")
-        }
-        return visit.result
-    }
-    let node: ast::Expr = arena.expr(x)
-    let k: ast::ExprKind = node.kind
-    match k {
-        ast::ExprKind.Name => {
-            if u.src.spelling(k.text) == u.name {
-                u.read = math::max(u.read, node.start)
-            }
-        }
-        ast::ExprKind.Give => {
-            if u.named(k.value, arena) {
-                u.given = true
-            }
-        }
-        ast::ExprKind.BorrowMut => u->changes(k.value, u.call ?? node.start, arena)
-        ast::ExprKind.MethodCall => {
-            if k.arrow {
-                u->changes(k.object, node.start, arena)
-            }
-        }
-        _ => {}
-    }
-    match k {
-        ast::ExprKind.Call, ast::ExprKind.MethodCall, ast::ExprKind.PathCall => {
-            let outer: ?u32 = u.call
-            u.call = node.start
-            node.children(arena, mut u)
-            u.call = outer
-        }
-        _ => node.children(arena, mut u)
-    }
-    return ast::Walked.Next
-}
-
-// zig: moves.zig:viewBreaks.Uses.ret
-fn (u: mut EngineViewUses)->ret(r: ast::Return, arena: ast::Arena) ast::Walked {
-    let v: ?ast::ExprRef = r.value
-    if v == null {
-        return ast::Walked.Next
-    }
-    if u.owner && u.named(v, arena) {
-        u.given = true
-    }
-    u->expr(v, arena)
-    return ast::Walked.Next
 }
 
 // zig: moves.zig:copyOrBorrow
@@ -2925,64 +2436,6 @@ pub fn (c: mut Engine)->engine_copy_type(t: checked::Type) String!BodyError {
         return "List<${try c->engine_tn(item)}>"
     }
     return try c->engine_tn(t)
-}
-
-// zig: moves.zig:copyOf
-pub fn (c: mut Engine)->engine_copy_of(written: String, t: ?checked::Type) ?String!BodyError {
-    let start: usize
-    if written.starts_with("own ") {
-        start = 4
-    } else {
-        start = 0
-    }
-    let x: String = written[start..]
-    if t != null {
-        if !try c->engine_moves(t) {
-            return x.clone()
-        }
-        if (try c->engine_no_copy(t)) != null {
-            return null
-        }
-    }
-    if engine_top_level_default(x) {
-        return "(${x}).clone()"
-    }
-    return "${x}.clone()"
-}
-
-// zig: moves.zig:topLevelDefault
-fn engine_top_level_default(x: String) bool {
-    var depth: usize = 0
-    var quoted = false
-    var k: usize = 0
-    for k < x.len() {
-        match x[k] {
-            '\\' => {
-                if quoted {
-                    k += 1
-                }
-            }
-            '"' => quoted = !quoted
-            '(', '[', '{', '<' => {
-                if !quoted {
-                    depth += 1
-                }
-            }
-            ')', ']', '}', '>' => {
-                if !quoted && depth > 0 {
-                    depth -= 1
-                }
-            }
-            '?' => {
-                if !quoted && depth == 0 && k + 1 < x.len() && x[k + 1] == '?' {
-                    return true
-                }
-            }
-            _ => {}
-        }
-        k += 1
-    }
-    return false
 }
 
 // zig: moves.zig:copyInto

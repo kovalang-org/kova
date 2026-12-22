@@ -41,7 +41,7 @@ OWNERSHIP = frozenset({
     "borrowed", "borrow-counter", "borrow-item", "borrow-let", "borrow-parameter", "loop-borrow",
     "loop-change", "same-place", "same-value", "place-return",
     "view-lies", "view-outlives", "view-owner", "view-return", "view-store", "view-temp", "view-var",
-    "narrowing-ended", "narrowing-loop", "narrowing-scope",
+    "narrowing-ended", "narrowing-loop", "narrowing-scope", "maybe-null", "maybe-error",
     "borrowed-by-task", "spawn-borrow", "spawn-view",
 })
 

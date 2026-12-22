@@ -162,7 +162,7 @@ fn (c: mut Engine)->engine_init_expression_inner(
                     checked::Piece.Bytes => {}
                     checked::Piece.Value => {
                         let t: checked::Type = c.out.expr(p.expr).type
-                        if !c.engine_init_scalar(t) || p.places != null {
+                        if !init_scalar(t) || p.places != null {
                             state.observable = true
                             c.rows.inits->put(u32(init), state)
                             return
@@ -180,7 +180,7 @@ fn (c: mut Engine)->engine_init_expression_inner(
             }
         }
         checked::ExprKind.Binary => {
-            if !c.engine_init_total(kind.op, kind.lhs, kind.rhs) {
+            if !init_total(kind.op, c.out.expr(kind.lhs), c.out.expr(kind.rhs)) {
                 state.observable = true
                 c.rows.inits->put(u32(init), state)
                 return
@@ -607,87 +607,9 @@ pub fn (c: Engine).engine_proof_read(
     return true
 }
 
-// zig: branch_let.zig:Use.expr
-pub fn (c: Engine).engine_use_expr(key: checked::Text, e: ast::ExprRef) bool!BodyError {
-    if host::stack_low() {
-        let turn = ReadTurn.UseExpr{ key: key, e: e }
-        let reply: ReadAnswer = c.read_fresh(turn)
-        if reply.failure != null {
-            return reply.failure
-        }
-        return reply.yes
-    }
-    return try c.engine_use_expr_inner(key, e)
-}
-
-fn (c: Engine).engine_use_expr_inner(key: checked::Text, e: ast::ExprRef) bool!BodyError {
-    let k: ast::ExprKind = c.file.arena.expr(e).kind
-    let name: String
-    match k {
-        ast::ExprKind.Name => name = c.src.spelling(k.text)
-        ast::ExprKind.Call => name = k.callee.text(c.src)
-        _ => name = ""
-    }
-    if c.engine_eql(name, String.over(c.out.text(key))) {
-        return false
-    }
-    var v = EngineExpressions{ direct: true, .. }
-    c.file.arena.expr(e).children(c.file.arena, mut v)
-    for child in v.refs {
-        if !(try c.engine_use_expr(key, child)) {
-            return false
-        }
-    }
-    return true
-}
-
-// zig: branch_let.zig:eql
-pub fn (_: Engine).engine_eql(a: String, b: String) bool {
-    return a == b
-}
-
-// The arena can walk assignments directly. Suspend on expressions to pass
-// the source alongside the arena to the expression hook.
-struct EngineStable implements ast::Visitor {
-    accept: fn(Engine, ast::ExprRef) bool,
-    current: ?ast::ExprRef = null,
-}
-
-fn (v: mut EngineStable)->expr(e: ast::ExprRef, _: ast::Arena) ast::Walked {
-    v.current = e
-    return ast::Walked.Stop
-}
-
-// zig: branch_let.zig:Stable.assign
-fn (v: mut EngineStable)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
-    v.current = null
-    return ast::Walked.Stop
-}
-
-fn (_: mut EngineStable)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
-    return ast::Walked.Descend
-}
-
-fn (_: mut EngineStable)->loop(_: ast::For, _: ast::Arena) ast::Walked {
-    return ast::Walked.Descend
-}
-
 // zig: branch_let.zig:stable
 fn (c: Engine).engine_stable(node: ast::Walkable) bool {
-    var v = EngineStable{ accept: Engine.engine_stable_expr, .. }
-    var w = ast::Walker.new()
-    if node.parts(mut w, c.file.arena, mut v) == ast::Walked.Stop {
-        return false
-    }
-    for w->visit(c.file.arena, mut v) == ast::Walked.Stop {
-        let e: ?ast::ExprRef = v.current
-        let accept: fn(Engine, ast::ExprRef) bool = v.accept
-        if e == null || !accept(c, e) {
-            return false
-        }
-        c.file.arena.expr(e).parts(mut w, c.file.arena, mut v)
-    }
-    return true
+    return branch_stable(c.src, c.file.arena, node)
 }
 
 // zig: branch_let.zig:stableGap
@@ -719,88 +641,10 @@ fn (c: Engine).engine_conds(
     return true
 }
 
-// zig: branch_let.zig:Stable.expr
-fn (c: Engine).engine_stable_expr(e: ast::ExprRef) bool {
-    let k: ast::ExprKind = c.file.arena.expr(e).kind
-    match k {
-        ast::ExprKind.BorrowMut, ast::ExprKind.Give, ast::ExprKind.Spawn => return false
-        ast::ExprKind.MethodCall => return !k.arrow
-        ast::ExprKind.PathCall => {
-            let m: String = k.module.text(c.src)
-            return !c.engine_eql(m, "c") && !c.engine_eql(m, "ptr")
-        }
-        _ => return true
-    }
-}
-
 // zig: branch_let.zig:plain
 fn (c: Engine).engine_plain(node: ast::Walkable) bool {
     var v = EnginePlain{}
     return ast::walk(node, c.file.arena, mut v) != ast::Walked.Stop
-}
-
-struct EnginePlain implements ast::Visitor {}
-
-// zig: branch_let.zig:Plain.expr
-fn (_: mut EnginePlain)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
-    let k: ast::ExprKind = arena.expr(e).kind
-    match k {
-        ast::ExprKind.Int,
-        ast::ExprKind.Float,
-        ast::ExprKind.Span,
-        ast::ExprKind.Bool,
-        ast::ExprKind.String,
-        ast::ExprKind.Char,
-        ast::ExprKind.Name,
-        ast::ExprKind.Null,
-        ast::ExprKind.DotVariant,
-        ast::ExprKind.Paren,
-        ast::ExprKind.Unary,
-        ast::ExprKind.Field => {}
-        ast::ExprKind.Binary => {
-            match k.op {
-                ast::BinOp.Eq,
-                ast::BinOp.Ne,
-                ast::BinOp.Lt,
-                ast::BinOp.Le,
-                ast::BinOp.Gt,
-                ast::BinOp.Ge => {
-                    if !engine_plain_literal(k.lhs, arena) && !engine_plain_literal(k.rhs, arena) {
-                        return ast::Walked.Stop
-                    }
-                }
-                _ => {}
-            }
-        }
-        _ => return ast::Walked.Stop
-    }
-    return ast::Walked.Descend
-}
-
-fn (_: mut EnginePlain)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
-    return ast::Walked.Descend
-}
-
-fn (_: mut EnginePlain)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
-    return ast::Walked.Descend
-}
-
-fn (_: mut EnginePlain)->loop(_: ast::For, _: ast::Arena) ast::Walked {
-    return ast::Walked.Descend
-}
-
-// zig: branch_let.zig:Plain.literal
-fn engine_plain_literal(e: ast::ExprRef, arena: ast::Arena) bool {
-    match arena.expr(e.strip_parens(arena)).kind {
-        ast::ExprKind.Int,
-        ast::ExprKind.Float,
-        ast::ExprKind.Span,
-        ast::ExprKind.Bool,
-        ast::ExprKind.String,
-        ast::ExprKind.Char,
-        ast::ExprKind.Null => return true
-        _ => return false
-    }
 }
 
 // zig: branch_let.zig:takesAddress
@@ -842,10 +686,7 @@ pub fn (c: mut Engine)->engine_init_call(init: usize, walk: usize, call: checked
     if call.through == null && call.func < c.engine_sig_count() {
         let key: EngineSignature = try c->engine_signature_at(call.func)
         let sig: SignatureRow = try c->signature_declaration(key)
-        if (
-            c.engine_source_in_std(sig.callee.access.src)
-            && (c.engine_eql(sig.name, "List<T>.len") || c.engine_eql(sig.name, "List<T>.new"))
-        ) {
+        if c.engine_source_in_std(sig.callee.access.src) && init_list_call(sig.name) {
             return try c->engine_checked_of_exprs(walk, call.args)
         }
     }
@@ -859,84 +700,11 @@ pub fn (_: Engine).engine_init_func_value(_: checked::ExprId, _: checked::Type) 
 
 // zig: branch_let.zig:Init.simpleClone
 pub fn (c: mut Engine)->engine_init_simple_clone(t: checked::Type) bool!BodyError {
-    if c.engine_init_scalar(t) {
+    if init_scalar(t) {
         return true
     }
     let item: ?checked::Type = try c->engine_run_items_of(t.base())
-    return item != null && c.engine_init_scalar(item)
-}
-
-// zig: branch_let.zig:Init.total
-fn (c: Engine).engine_init_total(op: ast::BinOp, lhs: checked::ExprId, rhs: checked::ExprId) bool {
-    let left: checked::Expr = c.out.expr(lhs)
-    let right: checked::Expr = c.out.expr(rhs)
-    match op {
-        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul => {
-            if left.type.is_float() {
-                return true
-            }
-            match left.kind {
-                checked::ExprKind.Int => {
-                    match right.kind {
-                        checked::ExprKind.Int => return true
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-            return false
-        }
-        ast::BinOp.Div, ast::BinOp.Rem => {
-            if left.type.is_float() {
-                return true
-            }
-            match right.kind {
-                checked::ExprKind.Int => {
-                    let v: Exact = Exact.of_bits(right.kind.value)
-                    return v != Exact.of_u64(0) && v != Exact.literal(1, true)
-                }
-                _ => return false
-            }
-        }
-        ast::BinOp.Shl, ast::BinOp.Shr => {
-            if !left.type.is_int() {
-                return false
-            }
-            match right.kind {
-                checked::ExprKind.Int => {
-                    let v: Exact = Exact.of_bits(right.kind.value)
-                    return v >= Exact.of_u64(0) && v < Exact.of_u64(u64(left.type.bits()))
-                }
-                _ => return false
-            }
-        }
-        ast::BinOp.Eq,
-        ast::BinOp.Ne,
-        ast::BinOp.Lt,
-        ast::BinOp.Le,
-        ast::BinOp.Gt,
-        ast::BinOp.Ge => {
-            // Non-scalar comparisons may call a written equality or ordering hook.
-            if c.engine_init_scalar(left.type) {
-                return true
-            }
-            match left.kind {
-                checked::ExprKind.Null => return true
-                _ => {}
-            }
-            match right.kind {
-                checked::ExprKind.Null => return true
-                _ => return false
-            }
-        }
-        _ => return true
-    }
-}
-
-// zig: branch_let.zig:Init.scalar
-pub fn (_: Engine).engine_init_scalar(ty: checked::Type) bool {
-    let t: checked::Type = ty.base()
-    return t.is_number() || t.is_lanes() || t == checked::BOOL || t == checked::STRING
+    return item != null && init_scalar(item)
 }
 
 // zig: branch_let.zig:mayOrphanName

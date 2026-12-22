@@ -1,7 +1,6 @@
 //! A trial owns a nested type job. Append-only columns save their ends;
 //! replaceable columns journal the displaced row, not a copy of its payload.
 import std::mem
-import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 
@@ -10,35 +9,8 @@ fn engine_rewind_facts(rows: mut checked::FactRows, mark: checked::FactMark) {
     rows->rollback(mark)
 }
 
-struct EngineFixFlag {
-    index: usize,
-    warning: bool,
-    typed: bool,
-}
-
-struct EngineEntry<T> {
-    key: u32,
-    value: T,
-}
-
-struct EngineColumn<T> {
-    rows: List<T> = List<T>.new(),
-    undo: List<EngineEntry<T>> = List<EngineEntry<T>>.new(),
-}
-
-struct EnginePosition {
-    rows: usize,
-    undo: usize,
-}
-
 fn (col: EngineColumn<T>).position() EnginePosition {
     return EnginePosition{ rows: col.rows.len(), undo: col.undo.len() }
-}
-
-// storage: Replace a column slot and journal the displaced row.
-pub fn (col: mut EngineColumn<T>)->put(at: u32, value: own T) {
-    let old: T = mem::replace(mut col.rows[usize(at)], own value)
-    col.undo->push(EngineEntry<T>{ key: at, value: own old })
 }
 
 fn (col: mut EngineColumn<T>)->rewind_to(pos: EnginePosition) {
@@ -50,15 +22,6 @@ fn (col: mut EngineColumn<T>)->rewind_to(pos: EnginePosition) {
         }
     }
     col.rows->keep_first(pos.rows)
-}
-
-// The slot is the declaration ordinal, including hidden declarations. Only
-// rollback recycles slots. A mark with no prefix needs no undo, which also
-// covers ordinary (non-trial) writes.
-struct LocalFrame {
-    rows: List<EngineLocal> = List<EngineLocal>.new(),
-    undo: List<EngineEntry<EngineLocal>> = List<EngineEntry<EngineLocal>>.new(),
-    mark: EnginePosition = EnginePosition{ rows: 0, undo: 0 },
 }
 
 fn (col: LocalFrame).position() EnginePosition {
@@ -124,245 +87,6 @@ fn (col: LocalFrame).written_slots() List<u32> {
         }
     }
     return slots
-}
-
-// zig: field_defaults.zig:State
-struct EngineDefaultState {
-    // The package slot whose source, tree and scope are in the active engine.
-    active: ?usize = null,
-    // Scoped to the declaration call, including nested literal checks.
-    checking: List<EngineDefaultKey> = List<EngineDefaultKey>.new(),
-    values: List<EngineDefaultValue> = List<EngineDefaultValue>.new(),
-    uses: List<EngineDefaultUse> = List<EngineDefaultUse>.new(),
-    specialize: EngineColumn<EngineDefaultSpecialize> = EngineColumn<EngineDefaultSpecialize>{ .. },
-}
-
-struct EngineDefaultSpecialize {
-    key: EngineDefaultKey,
-    value: bool,
-}
-
-fn (state: EngineDefaultState).specialize_index(key: EngineDefaultKey) ?u32 {
-    for i, row in state.specialize.rows {
-        if row.key == key {
-            return u32(i)
-        }
-    }
-    return null
-}
-
-// storage: Read the field default’s specialization bit by declaration key.
-fn (c: Engine).default_specialize(key: EngineDefaultKey) bool {
-    let slot: ?u32 = c.rows.defaults.specialize_index(key)
-    // The declaration's flag starts false, until its defining check sets it.
-    return slot != null && c.rows.defaults.specialize.rows[usize(slot)].value
-}
-
-fn (c: mut Engine)->set_default_specialize(key: EngineDefaultKey, value: bool) {
-    let slot: ?u32 = c.rows.defaults.specialize_index(key)
-    let row = EngineDefaultSpecialize{ key: key, value: value }
-    if slot != null {
-        c.rows.defaults.specialize->put(slot, row)
-    } else if value {
-        // Absence already means false. Only defaults that specialize need a slot.
-        c.rows.defaults.specialize.rows->push(row)
-    }
-}
-
-struct EngineTypeSpelling {
-    site: EngineTypeSite,
-    spelling: checked::Id<EngineAliasSpelling>,
-}
-
-pub fn (c: Engine).constant_template(slot: u32) ?checked::ExprId {
-    return c.rows.constant_templates.get(slot)
-}
-
-// The root is private and immutable. Each read gets its own root with shared children.
-pub fn (c: mut Engine)->cache_constant_template(slot: u32, root: checked::ExprId) {
-    if c.rows.constant_templates.contains(slot) {
-        panic("constant template already cached")
-    }
-    c.rows.constant_templates->put(slot, root)
-    c.rows.cached_constants->push(slot)
-}
-
-// storage: Append an immutable alias spelling and return its body-local ID.
-pub fn (c: mut Engine)->add_alias_spelling(
-    spelling: own EngineAliasSpelling,
-) checked::Id<EngineAliasSpelling> {
-    let key = checked::Id<EngineAliasSpelling>{ index: u32(c.rows.alias_spellings.len()) }
-    c.rows.alias_spellings->push(own spelling)
-    return key
-}
-
-// storage: Read the immutable alias spelling at its body-local ID.
-pub fn (c: Engine).alias_spelling_row(
-    key: checked::Id<EngineAliasSpelling>,
-) EngineAliasSpelling in c {
-    return c.rows.alias_spellings[usize(key.index)]
-}
-
-// storage: Test whether the current walk has body spellings.
-pub fn (c: Engine).has_body_type_spellings() bool {
-    return (
-        c.rows.type_spellings.len() != 0
-        || (c.input.types.inferring && c.rows.inferred_spellings.len() != 0)
-    )
-}
-
-// storage: Read the most recent spelling ID for a source and offset.
-pub fn (c: Engine).body_type_spelling(site: EngineTypeSite) ?checked::Id<EngineAliasSpelling> {
-    if c.input.types.inferring {
-        for row in c.rows.inferred_spellings.reversed() {
-            if row.site == site {
-                return row.spelling
-            }
-        }
-    }
-    for row in c.rows.type_spellings.reversed() {
-        if row.site == site {
-            return row.spelling
-        }
-    }
-    return null
-}
-
-// zig: type_job.zig:Overlay.put
-pub fn (c: mut Engine)->set_body_type_spelling(
-    site: EngineTypeSite,
-    spelling: checked::Id<EngineAliasSpelling>,
-) {
-    let row = EngineTypeSpelling{ site: site, spelling: spelling }
-    // Only a repair collects annotations on the errors walk. Otherwise a
-    // proposed annotation is visible to later inference, not diagnostics.
-    if c.input.types.inferring && !c.input.types.rechecked {
-        c.rows.inferred_spellings->push(row)
-    } else {
-        c.rows.type_spellings->push(row)
-    }
-}
-
-// storage: Read the latest spelling ID for a checked constant occurrence.
-pub fn (c: Engine).constant_spelling(read: checked::ExprId) ?checked::Id<EngineAliasSpelling> {
-    for row in c.rows.constant_spellings.reversed() {
-        if row.key == read.index {
-            return row.value
-        }
-    }
-    return null
-}
-
-pub fn (c: mut Engine)->set_constant_spelling(
-    read: checked::ExprId,
-    spelling: checked::Id<EngineAliasSpelling>,
-) {
-    c.rows.constant_spellings->push(
-        EngineEntry<checked::Id<EngineAliasSpelling>>{ key: read.index, value: spelling },
-    )
-}
-
-struct EngineRows {
-    bindings: Bindings = Bindings{ .. },
-    changes: List<EnginePatch> = List<EnginePatch>.new(),
-    place_changes: List<EnginePlacePatch> = List<EnginePlacePatch>.new(),
-    viewers: List<[2]u32> = List<[2]u32>.new(),
-    indices: List<usize> = List<usize>.new(),
-    pieces: List<diag::Piece> = List<diag::Piece>.new(),
-    taken_over: List<EngineTakenOver> = List<EngineTakenOver>.new(),
-    ends: List<?EngineEnd> = List<?EngineEnd>.new(),
-    append_uses: List<EngineAppendUse> = List<EngineAppendUse>.new(),
-    let_borrows: List<EngineLetBorrow> = List<EngineLetBorrow>.new(),
-    task_borrows: List<EngineTaskBorrow> = List<EngineTaskBorrow>.new(),
-    fold_bindings: List<EngineFoldBinding> = List<EngineFoldBinding>.new(),
-    use_counts: EngineColumn<EngineEntry<u32>> = EngineColumn<EngineEntry<u32>>{ .. },
-    inits: EngineColumn<EngineInit> = EngineColumn<EngineInit>{ .. },
-    proofs: EngineColumn<EngineProof> = EngineColumn<EngineProof>{ .. },
-    branches: EngineColumn<EngineBranches> = EngineColumn<EngineBranches>{ .. },
-    deferred: EngineColumn<bool> = EngineColumn<bool>{ .. },
-    given: EngineColumn<EngineGiven> = EngineColumn<EngineGiven>{ .. },
-    locals: LocalFrame = LocalFrame{ .. },
-    notes: EngineColumn<EngineNote> = EngineColumn<EngineNote>{ .. },
-    pending_uses: EngineColumn<EnginePendingUse> = EngineColumn<EnginePendingUse>{ .. },
-    loop_borrows: List<EngineLoopBorrow> = List<EngineLoopBorrow>.new(),
-    loops: EngineColumn<EngineLoop> = EngineColumn<EngineLoop>{ .. },
-    prefixes: EngineColumn<EnginePrefixPass> = EngineColumn<EnginePrefixPass>{ .. },
-    prepared: EngineColumn<EnginePrepared> = EngineColumn<EnginePrepared>{ .. },
-    arguments: List<EngineArguments> = List<EngineArguments>.new(),
-    outputs: EngineColumn<checked::ExprId> = EngineColumn<checked::ExprId>{ .. },
-    bounds: EngineColumn<?checked::Type> = EngineColumn<?checked::Type>{ .. },
-    flows: List<EngineFlow> = List<EngineFlow>.new(),
-    tested: List<EngineTested> = List<EngineTested>.new(),
-    fresh: List<EngineFresh> = List<EngineFresh>.new(),
-    bound_views: List<EngineBound> = List<EngineBound>.new(),
-    end_fields: List<EngineEndField> = List<EngineEndField>.new(),
-    end_holds: List<EngineEndHold> = List<EngineEndHold>.new(),
-    flow_refs: List<checked::Id<EngineFlow>> = List<checked::Id<EngineFlow>>.new(),
-    part_moves: List<EnginePartMove> = List<EnginePartMove>.new(),
-    paths: List<EnginePath> = List<EnginePath>.new(),
-    narrowed: List<EngineNote> = List<EngineNote>.new(),
-    arrivals: List<EngineArrival> = List<EngineArrival>.new(),
-    passes: List<EnginePass> = List<EnginePass>.new(),
-    drain_uses: List<EngineDrainUses> = List<EngineDrainUses>.new(),
-    drain_tracked: List<bool> = List<bool>.new(),
-    calls: List<u32> = List<u32>.new(),
-    enclosing: List<EngineOuter> = List<EngineOuter>.new(),
-    function_signatures: List<Callee> = List<Callee>.new(),
-    function_values: List<u32> = List<u32>.new(),
-    generic_uses: List<EngineGenericUse> = List<EngineGenericUse>.new(),
-    types: List<u32> = List<u32>.new(),
-    formats: List<checked::Type> = List<checked::Type>.new(),
-    names: List<u32> = List<u32>.new(),
-    consts: List<u32> = List<u32>.new(),
-    constant_templates: Map<u32, checked::ExprId> = Map<u32, checked::ExprId>.new(),
-    cached_constants: List<u32> = List<u32>.new(),
-    alias_spellings: List<EngineAliasSpelling> = List<EngineAliasSpelling>.new(),
-    type_spellings: List<EngineTypeSpelling> = List<EngineTypeSpelling>.new(),
-    inferred_spellings: List<EngineTypeSpelling> = List<EngineTypeSpelling>.new(),
-    constant_spellings: List<EngineEntry<checked::Id<EngineAliasSpelling>>> = List<EngineEntry<checked::Id<EngineAliasSpelling>>>.new(),
-    defaults: EngineDefaultState = EngineDefaultState{ .. },
-    locks: List<EngineLock> = List<EngineLock>.new(),
-    compute_uses: List<ast::ExprRef> = List<ast::ExprRef>.new(),
-    anons: List<checked::Anon> = List<checked::Anon>.new(),
-    spellings: List<EngineEntry<u32>> = List<EngineEntry<u32>>.new(),
-    expr_aliases: List<EngineEntry<u32>> = List<EngineEntry<u32>>.new(),
-    body_folds: List<EngineFold> = List<EngineFold>.new(),
-    change_lines: List<u32> = List<u32>.new(),
-    flow_changes: List<EngineChange> = List<EngineChange>.new(),
-    change_log: List<EngineSpawnChange> = List<EngineSpawnChange>.new(),
-    reported_views: List<u64> = List<u64>.new(),
-    borrowed_log: List<EngineBorrowedPlace> = List<EngineBorrowedPlace>.new(),
-    within: List<EngineEntry<checked::Run<EnginePath>>> = List<EngineEntry<checked::Run<EnginePath>>>.new(),
-    turn_within: List<EngineEntry<EngineTurnWithin>> = List<EngineEntry<EngineTurnWithin>>.new(),
-    borrowed: List<EngineEntry<EngineBorrowedLiteral>> = List<EngineEntry<EngineBorrowedLiteral>>.new(),
-    named: List<ast::ExprRef> = List<ast::ExprRef>.new(),
-    called: List<EngineEntry<EnginePath>> = List<EngineEntry<EnginePath>>.new(),
-    stood: List<EngineEntry<u32>> = List<EngineEntry<u32>>.new(),
-    checked_values: List<EngineEntry<checked::ExprId>> = List<EngineEntry<checked::ExprId>>.new(),
-    binds: EngineColumn<EngineEntry<?checked::ExprId>> = EngineColumn<EngineEntry<?checked::ExprId>>{
-        ..
-    },
-    sim_root: List<ast::ExprRef> = List<ast::ExprRef>.new(),
-    narrowed_capability: List<EngineEntry<EngineNarrowedCapability>> = List<EngineEntry<EngineNarrowedCapability>>.new(),
-    frozen: List<EngineFrozen> = List<EngineFrozen>.new(),
-    dead_arms: List<u32> = List<u32>.new(),
-    reported_moves: List<u64> = List<u64>.new(),
-    judged: List<ast::ExprRef> = List<ast::ExprRef>.new(),
-    // Active field ancestry only. Alternative interface proofs have separate visited sets.
-    clone_path: List<u32> = List<u32>.new(),
-    in_place: List<ast::ExprRef> = List<ast::ExprRef>.new(),
-    borrowed_pointers: List<ast::ExprRef> = List<ast::ExprRef>.new(),
-    claimed: List<u32> = List<u32>.new(),
-    text_writes: List<ast::ExprRef> = List<ast::ExprRef>.new(),
-    returned: List<ast::ExprRef> = List<ast::ExprRef>.new(),
-    mutable_loops: List<u32> = List<u32>.new(),
-    arrowed: List<ast::ExprRef> = List<ast::ExprRef>.new(),
-    written: List<ast::ExprRef> = List<ast::ExprRef>.new(),
-    typed_fixes: List<EngineFixFlag> = List<EngineFixFlag>.new(),
-    inferred: List<TypedEntry> = List<TypedEntry>.new(),
-    read_views: List<u32> = List<u32>.new(),
-    writable_items: List<u32> = List<u32>.new(),
-    contracts: List<EngineEntry<CallFlow>> = List<EngineEntry<CallFlow>>.new(),
 }
 
 fn (col: mut EngineColumn<T>)->clear() {
@@ -573,6 +297,7 @@ pub fn (c: mut Engine)->leave_anon(frame: mut EngineAnonFrame) {
 // lengths are enough to undo a walk once displaced place rows are back.
 struct EngineGrown {
     calls: usize,
+    default_calls: usize,
     generic_uses: usize,
     types: usize,
     formats: usize,
@@ -606,6 +331,7 @@ struct EngineGrown {
 fn (c: Engine).engine_grown_counts() EngineGrown {
     return EngineGrown{
         calls: c.rows.calls.len(),
+        default_calls: c.rows.default_calls.len(),
         generic_uses: c.rows.generic_uses.len(),
         types: c.rows.types.len(),
         formats: c.rows.formats.len(),
@@ -639,6 +365,7 @@ fn (c: Engine).engine_grown_counts() EngineGrown {
 // zig: checker.zig:rewindGrown
 fn (c: mut Engine)->engine_rewind_grown(before: EngineGrown) {
     c.rows.calls->keep_first(before.calls)
+    c.rows.default_calls->keep_first(before.default_calls)
     c.rows.generic_uses->keep_first(before.generic_uses)
     c.rows.types->keep_first(before.types)
     c.rows.formats->keep_first(before.formats)
@@ -992,49 +719,4 @@ pub fn (c: mut Engine)->trim_prepared(mark: usize) {
     }
     c.rows.prepared.undo->keep_first(kept)
     c.rows.prepared.rows->keep_first(mark)
-}
-
-// storage: Update the declaration bit in place or append a first use in header order.
-fn (u: mut UsedNames)->put_engine_name(name: String, declares: bool) {
-    let at: ?u32 = u.by_name.get(name)
-    if at != null {
-        u.names[usize(at)].declares = declares
-        return
-    }
-    u.by_name->put(name.clone(), u32(u.names.len()))
-    u.names->push(UsedName{ name: name.clone(), declares: declares })
-}
-
-// storage: C layout and type row belong to the same type job.
-fn (s: mut TypeStore)->engine_put_layout(i: u32, data: own ForeignLayout) {
-    let job: ?usize = s.engine_book_job()
-    if job != null {
-        s.jobs[job].records->put(i, own data)
-    } else {
-        s.records->put(i, own data)
-    }
-}
-
-// storage: finish a new reservation in the layer that just appended it.
-fn (s: mut TypeStore)->engine_record_fields_at(i: u32, fields: own List<Field>) {
-    let k: usize = usize(i - s.frozen_len())
-    s.rows[k].fields = own fields
-    s.rows[k].settled = true
-}
-
-// A row appended in this job disappears with the suffix on abort.
-fn (job: mut Job)->remember(e: own Edited) {
-    if e.at < job.start && !job.edits.contains(e.at) {
-        job.edits->add(e.at)
-        job.edited->push(own e)
-    }
-}
-
-fn (s: mut TypeStore)->replace_type_row(i: u32, row: own TypeRow) {
-    s.changed_row = true
-    let at: usize = usize(i - s.frozen_len())
-    let old: TypeRow = mem::replace(mut s.rows[at], own row)
-    if s.jobs.len() != 0 {
-        s.jobs[s.jobs.len() - 1]->remember(Edited{ at: i, row: own old })
-    }
 }

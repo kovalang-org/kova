@@ -1,0 +1,795 @@
+import std
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::parser
+import std::testing
+import kova_selfhost::checked
+
+test "a scalar binding starts storage only after its input and shares its cleanup with return" {
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::BOOL)
+    c.input.result = checked::BOOL
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let mark: checked::BodyMark = s.out->mark()
+    testing::expect(s.out.first_fact_mark() == s.out.fact_rows().mark())
+    let at = checked::Loc{ file: s.out->intern("x.kova"), line: 1, col: 1, .. }
+    for i in 0..<2 {
+        s.out->add_local(checked::Local{ name: s.out->intern("v${i}"), type: checked::BOOL, .. })
+    }
+    let param: checked::ExprId = s.out->add_expr(
+        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let local: checked::ExprId = s.out->add_expr(
+        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Local{ local: 1 }, .. },
+    )
+    s.events->reset(true)
+    let binding: u32 = s.events->reserve()
+    let input: u32 = s.events->reserve()
+    s->expression_fact(c.input, input, param)
+    s.rows->push(checked::Stmt.Local{ local: 1, value: param })
+    s->statement_fact(c.input, binding, 0)
+    let ret: u32 = s.events->reserve()
+    let result: u32 = s.events->reserve()
+    s->expression_fact(c.input, result, local)
+    s.rows->push(checked::Stmt.Ret{ value: local, loc: at })
+    s->statement_fact(c.input, ret, 1)
+    testing::expect(s.pending == 0)
+    let body: checked::BodyId = s.out->add_body(
+        checked::Body{ locals: s.out.locals_since(mark), stmts: s.out->add_stmts(s.rows), .. },
+    )
+    s->facts(mut c.input, body)
+    let id: ?checked::FactsId = s.out.body(body).facts
+    if id == null {
+        panic("missing packet")
+    }
+    let rows: checked::FactRows = s.out.fact_rows()
+    let packet: checked::Facts = rows.facts(id)
+    let t: checked::Template = rows.template(packet.template)
+    testing::expect(rows.check_template(t).error == null)
+    testing::expect(t.signature.formals.len == 1 && t.occurrences.count == 7)
+    testing::expect(
+        t.storage.count == 2 && rows.storage_rows(t)[0].extent == checked::Extent.Caller,
+    )
+    testing::expect(rows.storage_rows(t)[1].begin.site.index == 3)
+    testing::expect(t.boundaries.count == 2 && rows.boundary_rows(t)[1].input.index == 6)
+    testing::expect(t.actions.count == 1 && t.tails.count == 1 && t.points.count == 2)
+    for point in rows.point_rows(t) {
+        testing::expect(point.head != null && point.actions.start == 1 && point.actions.len == 0)
+    }
+}
+
+test "a return with a synthesized operand cannot reuse the previous decision" {
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let at = checked::Loc{ file: s.out->intern("x.kova"), line: 1, col: 1, .. }
+    s.events->reset(true)
+    let ret: u32 = s.events->reserve()
+    let input: u32 = s.events->reserve()
+    let first: checked::ExprId = s.out->add_expr(
+        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Bool{ value: true }, .. },
+    )
+    let c: Engine = trial_engine()
+    s->expression_fact(c.input, input, first)
+    let other: checked::ExprId = s.out->add_expr(
+        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Bool{ value: false }, .. },
+    )
+    s.rows->push(checked::Stmt.Ret{ value: other, loc: at })
+    s->statement_fact(c.input, ret, 0)
+    testing::expect(s.pending == 1606)
+}
+
+test "nested short circuits publish parent edges first without unwinding the binding" (
+    io: std::Io,
+) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("logic.kova", "fn f() bool { return true && (false || true) }")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    c.input.result = checked::BOOL
+    let stmt: ast::Stmt
+    let decl: ast::Decl = c.file.decls[0]
+    match decl {
+        ast::Decl.Func => stmt = c.file.arena.stmts(decl.value.body)[0]
+        _ => panic("expected function")
+    }
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    let mark: checked::BodyMark = s.out->mark()
+    s.out->add_local(checked::Local{ name: s.out->intern("v"), type: checked::BOOL, .. })
+    s.events->reset(true)
+    let binding: u32 = s.events->reserve()
+    s.rows->push(checked::Stmt.Local{ local: 0, value: null })
+    s->statement_fact(c.input, binding, 0)
+    let ret: u32 = s.events->reserve()
+    s->exit_statement(mut c.input, c.src, c.file.arena, stmt)
+    s->statement_fact(c.input, ret, 1)
+    testing::expect(s.reason == 0 && s.pending == 0)
+    let body: checked::BodyId = s.out->add_body(
+        checked::Body{ locals: s.out.locals_since(mark), stmts: s.out->add_stmts(s.rows), .. },
+    )
+    s->facts(mut c.input, body)
+    let rows: checked::FactRows = s.out.fact_rows()
+    let id: ?checked::FactsId = s.out.body(body).facts
+    if id == null {
+        panic("missing packet")
+    }
+    let t: checked::Template = rows.template(rows.facts(id).template)
+    testing::expect(rows.check_template(t).error == null)
+    let edges: []checked::Boundary = rows.boundary_rows(t)
+    testing::expect(edges.len() == 5 && edges[0].site.index == 3)
+    testing::expect(edges[1].site.index == 4 && edges[2].input.index == 6)
+    testing::expect(edges[3].site.index == 6 && edges[4].input.index == 8)
+    testing::expect(t.points.count == 4)
+    for p in rows.point_rows(t) {
+        if p.point.role == checked::PointRole.Bypass {
+            testing::expect(p.head != null && p.head == p.stop)
+        }
+    }
+}
+
+test "a discarded call has no expression slot but a nested value call does" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("calls.kova", "fn main() { sink(flip(true)) }")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var flip: Callee = call_reader(checked::BOOL)
+    flip.types.ret = checked::BOOL
+    var sink: Callee = call_reader(checked::BOOL)
+    sink.slot = 2
+    c.input.callees->put("flip", own flip)
+    c.input.callees->put("sink", own sink)
+    c->call_table()
+    let decl: ast::Decl = c.file.decls[0]
+    let stmt: ast::Stmt
+    match decl {
+        ast::Decl.Func => stmt = c.file.arena.stmts(decl.value.body)[0]
+        _ => panic("expected function")
+    }
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s.events->reset(true)
+    s.out->mark()
+    let site: u32 = s.events->reserve()
+    s->statement(mut c.input, c.src, c.file.arena, stmt)
+    s->statement_fact(c.input, site, 0)
+    testing::expect(s.reason == 0 && s.pending == 0)
+    let body: checked::BodyId = s.out->add_body(
+        checked::Body{
+            locals: checked::Run<checked::Local>{ .. },
+            stmts: s.out->add_stmts(s.rows),
+            ..
+        },
+    )
+    s->facts(mut c.input, body)
+    let rows: checked::FactRows = s.out.fact_rows()
+    let id: ?checked::FactsId = s.out.body(body).facts
+    if id == null {
+        panic("missing packet")
+    }
+    let t: checked::Template = rows.template(rows.facts(id).template)
+    testing::expect(rows.check_template(t).error == null)
+    testing::expect(t.occurrences.count == 6 && t.values.count == 2)
+    let edges: []checked::Boundary = rows.boundary_rows(t)
+    testing::expect(edges.len() == 2 && edges[0].site.index == 2 && edges[1].site.index == 4)
+    testing::expect(edges[0].input.index == 3 && edges[1].input.index == 5)
+}
+
+fn (c: mut Engine)->trial_packet(text: String, io: std::Io) checked::Template!BodyError {
+    c.src = diag::Source.init("facts.kova", text.clone())
+    c.input.span.end = u32(text.len())
+    let parsed: ast::File!parser::Error = parser::parse(mut c.src, mut c.diags, io)
+    if parsed.error != null {
+        panic("failed to parse packet fixture")
+    }
+    c.file = own parsed
+    if c.input.callees.len() != 0 {
+        c->call_table()
+    }
+    var w = BodyWorkspace.new()
+    w.forward.enabled = true
+    let result: BodyOutcome = try w->check_deferred(
+        mut c.out,
+        mut c.src,
+        mut c.file,
+        0,
+        mut c.input,
+        mut c.diags,
+        io,
+    )
+    let body: checked::BodyId
+    match result {
+        BodyOutcome.Published => body = result.body
+        _ => panic("missing body")
+    }
+    if w.forward.accepted != body {
+        panic("declined ${w.forward.reason}")
+    }
+    let rows: checked::FactRows = c.out.fact_rows()
+    let id: ?checked::FactsId = c.out.body(body).facts
+    if id == null {
+        panic("missing packet")
+    }
+    let t: checked::Template = rows.template(rows.facts(id).template)
+    testing::expect(rows.check_template(t).error == null)
+    return t
+}
+
+test "a branch closes only the storage introduced inside it" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let text = "fn main() bool { let a = true\nif a { let b = false\nreturn b }\nreturn a }"
+    c.input.result = checked::BOOL
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(t.tails.count == 2 && t.points.count == 4)
+    let points: []checked::Cleanup = rows.point_rows(t)
+    testing::expect(points[1].point.role == checked::PointRole.ScopeEnd)
+    testing::expect(points[1].head == points[2].head && points[1].stop == points[3].head)
+    testing::expect(points[1].head != points[1].stop)
+}
+
+test "returning an owned string takes the value and clears its guarded drop" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let text = "fn main(x: own String) String { return x }"
+    c.input.result = checked::STRING
+    c.input.params->push(checked::STRING)
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(t.owners.count == 1 && t.actions.count == 4 && t.tails.count == 2)
+    testing::expect(rows.boundary_rows(t)[0].adjustment == checked::Adjustment.Take)
+    testing::expect(rows.value_rows(t)[1].backing == checked::Backing.None)
+    testing::expect(rows.point_rows(t)[3].point.role == checked::PointRole.Take)
+}
+
+test "replacement and compound assignment put the destination on opposite sides of the input" (
+    io: std::Io,
+) {
+    var c: Engine = trial_engine()
+    let text = "fn main() i32 { var n: i32 = 1\nn = n + 1\nn += 3\nreturn n }"
+    c.input.result = checked::TYPE_I32
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    let edges: []checked::Boundary = rows.boundary_rows(t)
+    testing::expect(edges.len() == 4)
+    testing::expect(edges[1].role == checked::BoundaryRole.Store && edges[1].input.index == 5)
+    testing::expect(edges[2].role == checked::BoundaryRole.Store && edges[2].input.index == 11)
+    testing::expect(rows.occurrence_rows(t)[8].role == checked::Role.Destination)
+    testing::expect(rows.occurrence_rows(t)[10].role == checked::Role.Destination)
+}
+
+test "a fitted optional relocates both short circuit inputs and the bypass" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let text = "fn main(x: bool) ?bool { return !(x && !x) }"
+    c.input.result = checked::BOOL.optional()
+    c.input.params->push(checked::BOOL)
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    let edges: []checked::Boundary = rows.boundary_rows(t)
+    testing::expect(edges.len() == 4 && edges[0].input.index == 3)
+    testing::expect(edges[1].adjustment == checked::Adjustment.InjectOptional)
+    testing::expect(edges[1].site.index == 3 && edges[1].input.index == 4)
+    testing::expect(edges[2].site.index == 5 && edges[2].input.index == 6)
+    testing::expect(edges[3].site.index == 5 && edges[3].input.index == 7)
+    testing::expect(rows.point_rows(t)[1].point.site.index == 5)
+}
+
+test "a cloned local installs its guard after storage and clears it on return" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let text = "fn main(x: String) String { let y = x.clone()\nreturn y }"
+    c.input.result = checked::STRING
+    c.input.params->push(checked::STRING)
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(t.owners.count == 1 && t.actions.count == 4 && t.tails.count == 2)
+    testing::expect(rows.boundary_rows(t)[1].adjustment == checked::Adjustment.Take)
+    testing::expect(rows.point_rows(t)[1].point.role == checked::PointRole.Install)
+    testing::expect(rows.point_rows(t)[3].point.role == checked::PointRole.Take)
+}
+
+test "a leading literal precedes the default whose value determined its type" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.result = checked::BOOL
+    c.input.params->push(checked::TYPE_I32.optional())
+    let text = "fn main(x: ?i32) bool { return 3 < (x ?? 11) }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    let edges: []checked::Boundary = rows.boundary_rows(t)
+    testing::expect(edges.len() == 3 && edges[1].site.index == 5)
+    testing::expect(edges[1].adjustment == checked::Adjustment.Unwrap && edges[1].input.index == 6)
+    testing::expect(edges[2].adjustment == checked::Adjustment.Pass && edges[2].input.index == 7)
+    testing::expect(t.points.count == 3)
+}
+
+test "a range ends counter storage before the backedge and on a nested break" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.result = checked::TYPE_U32
+    c.input.params->push(checked::TYPE_U32)
+    let text = "fn main(n: u32) u32 { for i in 0..<n { if i == 1 { break } }\nreturn n }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(rows.storage_rows(t)[1].extent == checked::Extent.IteratorPass)
+    var jumps: usize = 0
+    for p in rows.point_rows(t) {
+        match p.point.role {
+            checked::PointRole.LoopBackedge, checked::PointRole.Break => {
+                testing::expect(p.head != null && p.stop == null)
+                jumps += 1
+            }
+            checked::PointRole.LoopExhausted => testing::expect(p.head == null)
+            _ => {}
+        }
+    }
+    testing::expect(jumps == 2)
+}
+
+test "an array return publishes the aggregate before its distinct literal inputs" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+    let array: checked::Type = c.input.types->array(2, checked::TYPE_I8)
+    c.input.result = array
+    let t: checked::Template = try c->trial_packet("fn main() [2]i8 { return [-128, 127] }", io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(t.occurrences.count == 5 && t.values.count == 3)
+    testing::expect(rows.value_rows(t)[0].source == array)
+    testing::expect(rows.occurrence_rows(t)[3].parent.index == 2)
+    testing::expect(rows.occurrence_rows(t)[4].parent.index == 2)
+}
+
+test "an owned argument is pending until the call takes it" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::STRING)
+    c.input.result = checked::BOOL
+    var consume: Callee = call_reader(checked::STRING)
+    consume.types.params[0].owned = true
+    consume.types.ret = checked::BOOL
+    c.input.callees->put("consume", own consume)
+    let text = "fn main(x: own String) bool { return consume(own x) }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(t.temporary_homes.count == 1 && t.storage.count == 2)
+    testing::expect(rows.storage_rows(t)[1].extent == checked::Extent.Expression)
+    testing::expect(rows.boundary_rows(t)[1].adjustment == checked::Adjustment.Take)
+    testing::expect(rows.point_rows(t)[3].point.role == checked::PointRole.CallInvoke)
+    testing::expect(rows.point_rows(t)[3].point.site == rows.boundary_rows(t)[1].site)
+    testing::expect(rows.point_rows(t)[3].head == rows.point_rows(t)[3].stop)
+    testing::expect(t.actions.count == 6 && t.tails.count == 3)
+}
+
+test "a narrowed read projects the declared place before returning the payload" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.result = checked::TYPE_I32
+    c.input.params->push(checked::TYPE_I32.optional())
+    let text = "fn main(x: ?i32) i32 { if x != null { return x }\nreturn 0 }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(t.places.count == 1)
+    let edges: []checked::Boundary = rows.boundary_rows(t)
+    testing::expect(edges[2].adjustment == checked::Adjustment.Unwrap)
+    testing::expect(edges[2].input.index == edges[2].site.index + 1)
+}
+
+test "an indirect callee is numbered after its arguments" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let callback: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "fn(bool) bool",
+            src: SourceRef.File{ index: 0 },
+            args: List<checked::Type>.from([checked::BOOL, checked::BOOL]),
+            func: FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true },
+            ..
+        },
+    )
+    c.input.params->push(callback)
+    c.input.result = checked::BOOL
+    let text = "fn main(check: fn(bool) bool) bool { return check(true) }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(rows.value_rows(t)[0].mode == checked::Mode.Callback)
+    testing::expect(rows.boundary_rows(t)[1].input.index == 5)
+    testing::expect(rows.occurrence_rows(t)[6].parent.index == 4)
+    testing::expect(rows.value_rows(t)[3].mode == checked::Mode.Callback)
+}
+
+test "replacing an owner drops before install without a second storage lifetime" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::STRING)
+    c.input.result = checked::STRING
+    let text = "fn main(x: String) String { var y = x.clone()\ny = x.clone()\nreturn y }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(t.owners.count == 1 && t.storage.count == 2 && t.tails.count == 2)
+    let edge: checked::Boundary = rows.boundary_rows(t)[1]
+    testing::expect(
+        edge.role == checked::BoundaryRole.Store && edge.adjustment == checked::Adjustment.Take,
+    )
+    var replace = false
+    for point in rows.point_rows(t) {
+        if point.point.role == checked::PointRole.BeforeReplace {
+            testing::expect(point.point.site == edge.site && point.head == point.stop)
+            replace = true
+        }
+    }
+    testing::expect(replace)
+}
+
+test "a parenthesized shift keeps its optional fit on the completed operand" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.export_facts = false
+    c.input.facts_census = OwnershipCensus{ .. }
+    c.input.params->push(checked::TYPE_U64.optional())
+    c.input.result = checked::BOOL
+    let text = "fn main(x: ?u64) bool { return x == (1 << 52) }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(rows.boundary_rows(t)[1].adjustment == checked::Adjustment.InjectOptional)
+}
+
+test "an optional comparison borrows the wrapped owner, not its payload" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.export_facts = false
+    c.input.facts_census = OwnershipCensus{ .. }
+    c.input.params->push(checked::STRING)
+    c.input.params->push(checked::STRING.optional())
+    c.input.result = checked::BOOL
+    let text = "fn main(x: String, y: ?String) bool { return x.clone() == y }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    let lift: checked::Boundary = rows.boundary_rows(t)[1]
+    testing::expect(lift.adjustment == checked::Adjustment.InjectOptional)
+    testing::expect(t.temporary_homes.count == 1)
+    testing::expect(rows.temporary_home_rows(t)[0].site == lift.site.index)
+}
+
+test "a borrowed temporary is still live on return and released at expression end" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::STRING)
+    c.input.result = checked::BOOL
+    var inspect: Callee = call_reader(checked::STRING)
+    inspect.types.ret = checked::BOOL
+    c.input.callees->put("inspect", own inspect)
+    let text = "fn main(x: String) bool { return inspect(x.clone()) }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(t.temporary_homes.count == 1 && t.tails.count == 1)
+    var released = false
+    for point in rows.point_rows(t) {
+        if point.point.role == checked::PointRole.ExpressionEnd {
+            testing::expect(point.head != null && point.stop == null)
+            released = true
+        }
+    }
+    testing::expect(released)
+}
+
+test "invocation consumes a pending input but preserves its borrowed sibling" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::STRING)
+    c.input.result = checked::BOOL
+    var consume: Callee = call_reader(checked::STRING)
+    consume.types.params[0].owned = true
+    consume.types.params->push(call_param(checked::STRING, false))
+    consume.types.ret = checked::BOOL
+    c.input.callees->put("consume", own consume)
+    let text = "fn main(x: String) bool { return consume(x.clone(), x.clone()) }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(t.temporary_homes.count == 2 && t.tails.count == 3)
+    var seen = false
+    for point in rows.point_rows(t) {
+        if point.point.role == checked::PointRole.CallInvoke {
+            testing::expect(point.head != null && point.head == point.stop)
+            seen = true
+        }
+    }
+    testing::expect(seen)
+}
+
+test "subscripts move with the destination on both sides of a store" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+    c.input.types->array(2, checked::TYPE_I32)
+    c.input.params->push(checked::USIZE)
+    c.input.result = checked::TYPE_I32
+    let text = "fn main(i: usize) i32 { var a: [2]i32 = [0, 1]\na[i] = 2\na[i + 1] += 3\nreturn a[1] }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    let edges: []checked::Boundary = rows.boundary_rows(t)
+    let uses: []checked::Occurrence = rows.occurrence_rows(t)
+    let replaced: u32 = edges[1].input.index + 1
+    let updated: u32 = edges[2].site.index + 1
+    testing::expect(uses[usize(replaced)].role == checked::Role.Destination)
+    testing::expect(uses[usize(replaced + 1)].parent.index == replaced)
+    testing::expect(uses[usize(updated + 1)].parent.index == updated)
+    testing::expect(uses[usize(updated + 2)].parent.index == updated + 1)
+    testing::expect(edges[2].input.index == updated + 4)
+}
+
+test "moving a proven payload takes its projection and clears only the base" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::STRING.optional())
+    c.input.result = checked::STRING
+    let text = "fn main(x: own ?String) String { if x == null { return \"\" }\nreturn x }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    var takes: u32 = 0
+    for edge in rows.boundary_rows(t) {
+        if edge.adjustment == checked::Adjustment.Take {
+            takes += 1
+        }
+    }
+    testing::expect(takes == 2 && t.owners.count == 1)
+}
+
+test "a borrowed hole outlives the finished text builder" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::STRING)
+    c.input.result = checked::STRING
+    let text = "fn main(x: String) String { return \"a\${x.clone()}\" }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(t.temporary_homes.count == 1 && t.tails.count == 3)
+    var seen = false
+    for point in rows.point_rows(t) {
+        if point.point.role == checked::PointRole.ExpressionFinish {
+            testing::expect(point.head != null && point.head == point.stop)
+            seen = true
+        }
+    }
+    testing::expect(seen)
+}
+
+test "a deferred owner starts clear and both branches install it" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::STRING)
+    c.input.params->push(checked::BOOL)
+    c.input.result = checked::STRING
+    let text = "fn main(x: String, ok: bool) String { let y: String\nif ok { y = x.clone() } else { y = \"\" }\nreturn y }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(t.owners.count == 1 && t.tails.count == 2)
+    var installs: u32 = 0
+    for point in rows.point_rows(t) {
+        if point.point.role == checked::PointRole.Install {
+            installs += 1
+        }
+    }
+    testing::expect(installs == 3)
+}
+
+test "a mixed selection reads the chosen place but guards the owned alternative" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.params->push(checked::STRING)
+    c.input.params->push(checked::BOOL)
+    c.input.result = checked::STRING
+    let text = "fn main(x: String, ok: bool) String { let y: String\nif ok { y = x.clone() } else { y = x }\nreturn y.clone() }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(t.owners.count == 1 && t.tails.count == 2)
+    testing::expect(rows.value_rows(t)[2].place.index == 3)
+    let edges: []checked::Boundary = rows.boundary_rows(t)
+    testing::expect(edges[0].select == checked::Select.Home)
+    testing::expect(edges[1].select == checked::Select.Operand)
+}
+
+test "subscripts keep their own projections across a projected RHS" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+    c.input.types->array(2, checked::TYPE_I32)
+    let indices: checked::Type = c.input.types->array(2, checked::USIZE)
+    c.input.params->push(indices)
+    c.input.result = checked::TYPE_I32
+    let text = "fn main(i: [2]usize) i32 { var a: [2]i32 = [0, 1]\na[i[0]] = a[i[1]]\nreturn a[1] }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    let edge: checked::Boundary = rows.boundary_rows(t)[1]
+    let uses: []checked::Occurrence = rows.occurrence_rows(t)
+    let dest: u32 = uses[usize(edge.input.index)].end
+    testing::expect(uses[usize(dest)].role == checked::Role.Destination)
+    testing::expect(uses[usize(dest + 1)].parent.index == dest)
+    testing::expect(t.places.count == 5)
+}
+
+test "a default in a subscript tests its operand behind the destination, in every kind of write" (
+    io: std::Io,
+) {
+    for write in ["= 2", "+= 3"] {
+        var c: Engine = trial_engine()
+        c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+        c.input.types->array(2, checked::TYPE_I32)
+        c.input.params->push(checked::USIZE.optional())
+        c.input.result = checked::TYPE_I32
+        let text = "fn main(i: ?usize) i32 { var a: [2]i32 = [0, 1]\na[i ?? 0] ${write}\nreturn a[1] }"
+        let t: checked::Template = try c->trial_packet(text, io)
+        let rows: checked::FactRows = c.out.fact_rows()
+        let uses: []checked::Occurrence = rows.occurrence_rows(t)
+        var dest: usize = 0
+        for i, use in uses {
+            if use.role == checked::Role.Destination {
+                dest = i
+            }
+        }
+        testing::expect(dest != 0 && usize(uses[dest + 1].parent.index) == dest)
+        var tests: usize = 0
+        for p in rows.point_rows(t) {
+            match p.point.role {
+                checked::PointRole.Present, checked::PointRole.Absent => {
+                    testing::expect(usize(p.point.site.index) == dest + 1)
+                    tests += 1
+                }
+                _ => {}
+            }
+        }
+        testing::expect(tests == 2)
+    }
+}
+
+test "a value lent in a subscript ends with the statement, whatever the stored value takes" (
+    io: std::Io,
+) {
+    var c: Engine = trial_engine()
+    c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+    c.input.types->array(2, checked::USIZE)
+    c.input.params->push(checked::STRING)
+    c.input.result = checked::USIZE
+    var consume: Callee = call_reader(checked::STRING)
+    consume.types.params[0].owned = true
+    consume.types.params->push(call_param(checked::STRING, false))
+    consume.types.ret = checked::USIZE
+    c.input.callees->put("consume", own consume)
+    let text = "fn main(x: String) usize { var a: [2]usize = [0, 1]\na[consume(x.clone(), x.clone())] = consume(x.clone(), x.clone())\nreturn a[1] }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    testing::expect(t.temporary_homes.count == 4)
+    // What is open where the statement ends and what is open at the `return`.
+    var left: ?checked::TailId = null
+    var after: ?checked::TailId = null
+    for point in rows.point_rows(t) {
+        match point.point.role {
+            checked::PointRole.ExpressionEnd => left = point.stop
+            checked::PointRole.Returned => after = point.head
+            _ => {}
+        }
+    }
+    testing::expect(left != null && left == after)
+}
+
+test "a table that still names a site after the place given up is found" {
+    var f = ForwardEvents{ enabled: true, .. }
+    testing::expect(!f.names_after(2))
+    f.borrowed_temps->push(3)
+    testing::expect(f.names_after(2) && !f.names_after(3))
+    f.borrowed_temps->clear()
+    f.cleanup->push(ForwardDebt{ site: 3, role: checked::PointRole.ExpressionEnd, .. })
+    testing::expect(f.names_after(2) && !f.names_after(3))
+    f.cleanup->clear()
+    f.projections->push(ForwardProjection{ site: 3, step: null, .. })
+    testing::expect(f.names_after(2) && !f.names_after(3))
+    f.projections->clear()
+    let step = checked::ComponentStep.Field{ field: 0 }
+    let site = checked::OccId{ index: 3 }
+    f.components->push(checked::Component{ object: site, input: site, step: step })
+    testing::expect(f.names_after(2) && !f.names_after(3))
+}
+
+test "what an index of a task's result borrows ends with that index" {
+    let made = checked::PointRole.Acquisition
+    var f = ForwardEvents{ enabled: true, .. }
+    // Two indexes, at 1 and 4, each with two operands.
+    for end in [u32(4), 3, 4, 7, 6, 7] {
+        f.uses->push(ForwardUse{ parent: 0, end: end, .. })
+    }
+    let points = List<ForwardDebt>.from([
+        ForwardDebt{ site: 2, role: made, .. },
+        ForwardDebt{ site: 3, role: made, .. },
+        ForwardDebt{ site: 1, role: checked::PointRole.CallInvoke, retire: 1, .. },
+        ForwardDebt{ site: 5, role: made, .. },
+    ])
+    let ended: ?List<ForwardDebt> = f->end_indices(points, 1, 2)
+    if ended == null {
+        panic("the points belong to the indexes")
+    }
+    testing::expect(ended.len() == 6)
+    for at in [usize(3), 5] {
+        testing::expect(ended[at].role == checked::PointRole.ExpressionEnd && ended[at].retire == 1)
+    }
+    testing::expect(ended[3].site == 1 && ended[5].site == 4)
+    // A count that doesn't agree, or a point of no index, gives the body up.
+    testing::expect(f->end_indices(points, 1, 3) == null)
+    testing::expect(f->end_indices(points, 4, 2) == null)
+}
+
+test "a lent value keeps its site when an operand gets a parent or a segment moves" {
+    var f = ForwardEvents{ enabled: true, .. }
+    let outer: u32 = f->reserve()
+    let first: ForwardCut = f.cut()
+    let call: u32 = f->reserve()
+    let lent: u32 = f->reserve()
+    f->finish(lent)
+    f.borrowed_temps->push(lent)
+    f->finish(call)
+    let parent: u32 = f->operand_parent(first)
+    testing::expect(parent == outer + 1 && f.borrowed_temps == [lent + 1])
+}
+
+test "a loop in the arm of `null` and `_` is walked once for each" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.result = checked::TYPE_U32
+    c.input.params->push(checked::TYPE_U32.optional())
+    let text = "fn main(x: ?u32) u32 { var n: u32 = 0\nmatch x { 0 => return 2\nnull, _ => { for i in 0..<n { if i == 1 { break } } } }\nn += 1\nreturn n }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    var ends = List<u32>.new()
+    for p in rows.point_rows(t) {
+        match p.point.role {
+            checked::PointRole.LoopExhausted => ends->push(p.point.site.index)
+            _ => {}
+        }
+    }
+    testing::expect(ends.len() == 2 && ends[0] != ends[1])
+}
+
+test "a leading null arm follows all ordinary blocks in the packet" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.result = checked::TYPE_I32
+    c.input.params->push(checked::TYPE_I32.optional())
+    let text = "fn main(x: ?i32) i32 { match x { null => return 1\n0 => return 2\n_ => return x } }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    let edges: []checked::Boundary = rows.boundary_rows(t)
+    testing::expect(edges[edges.len() - 2].adjustment == checked::Adjustment.Unwrap)
+}
+
+test "a contextual numeric cast keeps the arithmetic operands but no extra parent" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.result = checked::TYPE_U32
+    let text = "fn main() u32 { return u32(1 + 2) }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    let uses: []checked::Occurrence = rows.occurrence_rows(t)
+    testing::expect(uses.len() == 5 && t.values.count == 3)
+    testing::expect(uses[3].parent.index == 2 && uses[4].parent.index == 2)
+}
+
+test "a census alone requests a packet and verifies the unwritten exits" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.input.export_facts = false
+    c.input.facts_census = OwnershipCensus{ met_err: true, .. }
+    c.input.result = checked::STRING
+    c.input.params->push(checked::STRING)
+    let t: checked::Template = try c->trial_packet("fn main(x: own String) String { return x }", io)
+    testing::expect(!c.input.export_facts && t.points.count == 4)
+    if c.input.facts_census == null {
+        panic("missing census")
+    }
+    testing::expect(!c.input.facts_census.met_err)
+    let counts: ?ObligationCounts = c.input.facts_census.verified.get(0)
+    // Take, return, implicit expression end and root exit. The entry
+    // sets a live bit, but does not unwind anything.
+    testing::expect(counts != null && counts.edges == 4 && counts.transitions == 2)
+}
+
+test "a comparison packet leaves no ownership certificate for a reused body index" (io: std::Io) {
+    var w = BodyWorkspace.new()
+    w.engine = trial_engine()
+    w.forward.compare = true
+    w.engine.input.facts_census = OwnershipCensus{ .. }
+    w.engine.src = diag::Source.init("facts.kova", "fn main() {}")
+    w.engine.file = try parser::parse(mut w.engine.src, mut w.engine.diags, io)
+    let decl: ast::Decl = w.engine.file.decls[0]
+    let block: ast::Block
+    match decl {
+        ast::Decl.Func => {
+            block = ast::Block{
+                stmts: decl.value.body,
+                incomplete: false,
+                start: decl.value.open,
+                end: decl.value.end,
+            }
+        }
+        _ => panic("expected function")
+    }
+    w->try_forward(0, block, ast::Run<ast::Expr>{ .. }, false)
+    testing::expect(w.forward.published == null)
+    let id: ?checked::BodyId = w.forward.accepted
+    if id == null || w.engine.input.facts_census == null {
+        panic("missing comparison packet")
+    }
+    testing::expect(w.forward.out.body(id).facts != null)
+    testing::expect(w.engine.input.facts_census.verified.get(id.index) == null)
+}

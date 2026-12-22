@@ -1,0 +1,171 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "a test body has its own fact key and no function result" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("job.test.kova", "#c(never_blocks)\ntest \"early exit\" { return }")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    c.input.scope.is_test_file = true
+    c.input.name = "early exit"
+    c.input.export_facts = true
+    c.input.fact_key = checked::FactKey{ ordinal: 7, test_: true, .. }
+    let d: ast::Decl = c.file.decls[0]
+    let block: ast::Block
+    match d {
+        ast::Decl.Test => {
+            block = ast::Block{ stmts: d.value.body, start: d.value.open, end: d.value.end, .. }
+        }
+        _ => panic("expected a test")
+    }
+    var s = Forward{ out: checked::Bodies.new(), iterator_: true, .. }
+    s->attempt(mut c.input, c.src, c.file.arena, d, block, false, [])
+    testing::expect(s.c_marked)
+    let body: ?checked::BodyId = s.accepted
+    if body == null {
+        panic("test not accepted")
+    }
+    let id: ?checked::FactsId = s.out.body(body).facts
+    if id == null {
+        panic("missing test facts")
+    }
+    let rows: checked::FactRows = s.out.fact_rows()
+    let facts: checked::Facts = rows.facts(id)
+    testing::expect(facts.key.test_ && facts.key.ordinal == 7)
+    let t: checked::Template = rows.template(facts.template)
+    testing::expect(rows.check_template(t).error == null)
+    testing::expect(t.signature.formals.len == 0 && t.signature.result.source == checked::VOID)
+    testing::expect(t.signature.result_role != checked::ResultRole.Yielded)
+    c.input.twin = true
+    s->attempt(mut c.input, c.src, c.file.arena, d, block, false, [])
+    testing::expect(s.accepted == null && s.reason == 2100)
+}
+
+test "flat chains may exceed the parser's nesting limit" (io: std::Io) {
+    var c: Engine = trial_engine()
+    let tail: String = " && true".repeat(usize(parser::MAX_DEPTH) * 2)
+    c.src = diag::Source.init("flat.kova", "fn f() bool {\nreturn true${tail}\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    testing::expect(c.diags.items.len() == 0)
+    let e: ast::ExprRef = forward_test_return(c.file)
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    let t: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+    testing::expect(t == checked::BOOL && s.reason == 0 && s.pending == 0)
+    testing::expect(s.depth == 0 && s.value != null)
+}
+
+test "a failed header needs prior evidence and a complete body" (io: std::Io) {
+    for text in [
+        "test \"bad\" (n: u32) {\nlet x = n\n}",
+        "test \"bad\" (n: u32) {\nlet x = n\nmissing()\n}",
+        "fn bad(_: Missing) {}",
+        "fn bad(x: u32) Missing {}",
+        "fn bad(x: u32) Missing { return }",
+        "fn bad(x: u32) Missing { return x }",
+        "fn bad(x: u32) Missing { return missing() }",
+        "fn bad(x: Missing) u32 {\nreturn 0\n}",
+        "fn bad(x: Missing) u32 {\nreturn x\n}",
+    ] {
+        var c: Engine = trial_engine()
+        c.src = diag::Source.init("job.test.kova", text.clone())
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        testing::expect(c.diags.items.len() == 0)
+        c.input.span.end = u32(text.len())
+        c->call_table()
+        c.input.name = "bad"
+        c.input.fact_key = checked::FactKey{ ordinal: 0, test_: text.starts_with("test"), .. }
+        if text.contains(") Missing") {
+            c.input.params->push(checked::TYPE_U32)
+            c.input.result = checked::ERR
+        } else {
+            c.input.params->push(checked::ERR)
+        }
+        if text.contains(") u32") {
+            c.input.result = checked::TYPE_U32
+        }
+        let d: ast::Decl = c.file.decls[0]
+        let block: ast::Block
+        match d {
+            ast::Decl.Func => {
+                block = ast::Block{ stmts: d.value.body, start: d.value.open, end: d.value.end, .. }
+            }
+            ast::Decl.Test => {
+                block = ast::Block{ stmts: d.value.body, start: d.value.open, end: d.value.end, .. }
+            }
+            _ => panic("expected a function or test")
+        }
+        var s = Forward{ compare: true, out: checked::Bodies.new(), .. }
+        s->attempt(mut c.input, c.src, c.file.arena, d, block, false, [])
+        testing::expect(s.inherited == null && s.accepted == null && s.reason != 0)
+        c.diags.items->push(
+            diag::Diagnostic{
+                name: "header",
+                file: c.src.name.clone(),
+                line: 1,
+                col: 1,
+                message: "bad",
+                fix: null,
+                ..
+            },
+        )
+        s->attempt(mut c.input, c.src, c.file.arena, d, block, false, c.diags.items)
+        testing::expect(s.accepted == null)
+        let failed: ?checked::BodyId = s.inherited
+        if (
+            text.contains("return missing()")
+            || (text.contains("return x") && c.input.result != checked::ERR)
+        ) {
+            testing::expect(failed == null && s.reason != 0)
+        } else if c.input.result == checked::ERR {
+            testing::expect(
+                failed != null && s.out.body(failed).erred && s.out.body(failed).stmts.count == 0,
+            )
+            testing::expect(s.terminal == text.contains("return"))
+        } else if !c.input.fact_key.test_ {
+            testing::expect(
+                failed != null && s.out.body(failed).erred && s.out.body(failed).locals.count == 1,
+            )
+        } else if !text.contains("missing()") {
+            testing::expect(
+                failed != null && s.out.body(failed).erred && s.out.body(failed).locals.count == 2,
+            )
+        } else {
+            testing::expect(failed == null && s.reason != 0)
+        }
+    }
+}
+
+test "a missing return expression keeps the parser report but has no exported facts" (io: std::Io) {
+    var w = BodyWorkspace.new()
+    w.forward.enabled = true
+    var c: Engine = trial_engine()
+    let text = "fn main() String {\n    return \"\"\"\n        first\n        second\"\"\"\n}"
+    c.src = diag::Source.init("job.kova", text.clone())
+    c.input.span.end = u32(text.len())
+    c.input.result = checked::STRING
+    c.input.export_facts = true
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let before: usize = c.diags.items.len()
+    let outcome: BodyOutcome = try w->check_deferred(
+        mut c.out,
+        mut c.src,
+        mut c.file,
+        0,
+        mut c.input,
+        mut c.diags,
+        io,
+    )
+    match outcome {
+        BodyOutcome.Unparsed => panic("expected a parsed function")
+        BodyOutcome.Published => {
+            let row: checked::Body = c.out.body(outcome.body)
+            testing::expect(before != 0 && c.diags.items.len() == before)
+            testing::expect(w.forward.accepted == outcome.body && row.facts == null)
+            testing::expect(row.stmts.count == 0 && !row.erred)
+        }
+    }
+}

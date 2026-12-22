@@ -30,6 +30,8 @@ struct Section {
 struct Writer {
     // A single cached body may only name types in the declaration world.
     declared: ?u32 = null,
+    comparison: bool = false,
+    inherited: bool = false,
     last_file: checked::Text = checked::EMPTY_TEXT,
     outside: bool = false,
     // Checked fixtures refer to objects by ordinal. The installed library
@@ -139,7 +141,22 @@ fn (w: Writer).object_file() List<u8> {
 // ordinals; their objects follow the root in exactly that order. A kind byte
 // binds each object to its reference. No directory, lengths or backpatches.
 fn (_: CheckedDump).encode_checked(m: checked::Module, id: checked::BodyId, types: u32) ?List<u8> {
-    var w = Writer{ declared: types, .. }
+    return body_bytes(m, id, types, false)
+}
+
+// The cache reader cannot restore named format counts. Comparisons need
+// no restore, so include the spelling and source span in the comparison.
+fn (_: CheckedDump).comparison_bytes(
+    m: checked::Module,
+    id: checked::BodyId,
+    types: u32,
+) ?List<u8> {
+    return body_bytes(m, id, types, true)
+}
+
+fn body_bytes(m: checked::Module, id: checked::BodyId, types: u32, comparison: bool) ?List<u8> {
+    var w = Writer{ declared: types, comparison: comparison, .. }
+    w.inherited = comparison && m.bodies.body(id).erred
     w.out->append(checker::BODY_MAGIC)
     w->body(m, id)
     var i: usize = 0
@@ -364,7 +381,11 @@ fn (w: mut Writer)->ref(k: ObjectKind, id: u32) {
         w.references->push(w.out.len())
     }
     // Module-owned foreign and source rows are not body objects.
-    if w.declared != null && k.rank() > ObjectKind.Frame.rank() {
+    if (
+        w.declared != null
+        && k.rank() > ObjectKind.Frame.rank()
+        && !(w.comparison && k == ObjectKind.SpecName)
+    ) {
         w.outside = true
         return
     }
@@ -438,6 +459,10 @@ fn (w: mut Writer)->maybe_frame(id: ?checked::FrameId) {
 }
 
 fn (w: mut Writer)->export_fn_ref(id: checked::ExportFnId) {
+    if w.comparison {
+        w->word(id.index)
+        return
+    }
     w->ref(ObjectKind.ExportFn, id.index)
 }
 
@@ -541,7 +566,13 @@ fn (w: mut Writer)->maybe_word(v: ?u32) {
 }
 
 fn (w: mut Writer)->ty(t: checked::Type) {
-    if w.declared != null && !checker::summary_type_allowed(t, w.declared) {
+    // An inherited signature error has an exact wire word to compare,
+    // but remains ineligible for a reusable body summary.
+    if (
+        w.declared != null
+        && !(w.inherited && t == checked::ERR)
+        && !checker::summary_type_allowed(t, w.declared)
+    ) {
         w.outside = true
     }
     w->wide(t.word())

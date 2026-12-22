@@ -130,7 +130,10 @@ def check(kova, case, work, shared, cache=None):
     want, build_only = expected(case)
     case_cache.share_cache(case, tmp, shared)
     job = run_cases.Case(kova, case, work, case_files.environment(case, tmp, cc), actions)
-    problem = verify_cache(job, cache) if cache else check_snapshot(job, want, build_only)
+    try:
+        problem = verify_cache(job, cache) if cache else check_snapshot(job, want, build_only)
+    except ValueError as exc:
+        problem = str(exc)
     row['status'] = 'fail' if problem else 'pass'
     return row, actions, f'FAIL {case.name}: {problem}' if problem else ''
 

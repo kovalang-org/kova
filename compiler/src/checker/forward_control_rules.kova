@@ -1,0 +1,1092 @@
+import kova_selfhost::ast
+import kova_selfhost::c_table
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// A pattern names a value, so nothing in it is called. An arm for another kind
+// of value than a variant reports its arrow itself, in `arrow_field`.
+fn (s: mut Forward)->pattern_rules(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    variant: bool,
+) {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Field => {
+            if k.colons {
+                s->stop(304)
+            } else if variant && k.arrow != null {
+                s->arrow_member(src, a, e, k.arrow, source_of(src, a, k.object), k.name.text(src))
+            }
+        }
+        _ => {}
+    }
+}
+
+// Alternative keys and their target blocks are parallel runs. A wildcard
+// contributes only the last block; the null arm has its own block ID.
+struct ForwardPatterns {
+    extra_strings: Set<String> = Set<String>.new(),
+    integers: Set<u64> = Set<u64>.new(),
+    extra_values: Exact = Exact{ .. },
+    overlap: bool = false,
+    text: List<checked::Text> = List<checked::Text>.new(),
+    values: List<checked::Values> = List<checked::Values>.new(),
+    arms: List<u32> = List<u32>.new(),
+    blocks: List<checked::Block> = List<checked::Block>.new(),
+    null_arm: ?checked::Block = null,
+}
+
+fn (p: mut ForwardPatterns)->alternative(key: checked::Int128) {
+    p.values->push(checked::Values{ min: key, max: key })
+    p.arms->push(u32(p.blocks.len()))
+}
+
+fn (p: mut ForwardPatterns)->admit(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    t: checked::Type,
+    k: ast::ExprKind,
+) bool {
+    if t == checked::STRING {
+        match k {
+            ast::ExprKind.String => {
+                let key: checked::Text = out->intern(src.spelling(k.bytes))
+                p->string_key(out, key)
+                return true
+            }
+            _ => return false
+        }
+    }
+    let key: ?Exact = pattern_literal(t, k)
+    return key != null && p->integer_key(key.bits())
+}
+
+fn (p: mut ForwardPatterns)->repeat_literal(t: checked::Type, k: ast::ExprKind) bool {
+    if !t.is_int() {
+        return false
+    }
+    let key: ?Exact = pattern_literal(t, k)
+    if key == null {
+        return false
+    }
+    p.overlap = true
+    p->alternative(key.bits())
+    return true
+}
+
+fn pattern_literal(t: checked::Type, k: ast::ExprKind) ?Exact {
+    match k {
+        ast::ExprKind.Char => {
+            if t == checked::TYPE_U8 {
+                return Exact.of_u64(u64(k.value))
+            }
+        }
+        // A folded C constant is a literal in a pattern. Its header
+        // origin matters only when diagnosing overlapping alternatives.
+        ast::ExprKind.Int => {
+            let n: Exact = Exact.literal(k.magnitude, k.negative)
+            if n.fits(t) {
+                return n
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// Every admitted interval is disjoint. Count the extra values beyond
+// one per key, without expanding ranges or sorting the emitted run.
+fn (p: ForwardPatterns).disjoint(lo: Exact, hi: Exact) bool {
+    for span in p.values {
+        if lo <= Exact.of_bits(span.max) && hi >= Exact.of_bits(span.min) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (p: mut ForwardPatterns)->range_key(
+    s: mut Forward,
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    t: checked::Type,
+    r: ast::PatternRange,
+    pattern: ast::Pattern,
+) bool {
+    let start: ?ast::ExprRef = r.start
+    let end: ?ast::ExprRef = r.end
+    if !t.is_int() {
+        return false
+    }
+    for bound in [start, end] {
+        if (
+            bound != null && (s->arrow_field(src, a, bound) || s->limit_misfit(b, src, a, bound, t))
+        ) {
+            return false
+        }
+    }
+    if start == null || end == null {
+        return s->open_pattern(src, a, t, r, pattern)
+    }
+    if r.bare && !s.recover_syntax {
+        return false
+    }
+    let lo: ?Exact = s->pattern_bound(mut b, src, a, start, t, pattern)
+    if lo == null {
+        return s->invalid_bound(b, src, a, t, start, pattern)
+    }
+    let bound: ?Exact = s->pattern_bound(mut b, src, a, end, t, pattern)
+    if bound == null {
+        return s->invalid_bound(b, src, a, t, end, pattern)
+    }
+    var hi: Exact = bound
+    if !r.inclusive {
+        hi = hi - Exact.of_u64(1)
+    }
+    // Even an excluded endpoint must fit the subject's type.
+    if lo > hi || !lo.fits(t) || !bound.fits(t) {
+        return s->range_problem(b, src, a, t, pattern, start, end, lo, bound, hi)
+    }
+    if lo == hi {
+        let span: String = src.text[usize(pattern.start)..<usize(pattern.end)]
+        var first: ast::ExprRef = start
+        let kind: ast::ExprKind = a.expr(start).kind
+        match kind {
+            ast::ExprKind.Paren => first = kind.value
+            _ => {}
+        }
+        s->control_edit(
+            src,
+            pattern.start,
+            pattern.end,
+            pattern.start,
+            "one-value-range",
+            "`${span}` holds one value: a range in a pattern has more than one",
+            source_of(src, a, first).clone(),
+        )
+        s->missing(1316)
+    }
+    if !p.disjoint(lo, hi) {
+        p.overlap = true
+    }
+    p.extra_values = p.extra_values + (hi - lo)
+    p.values->push(checked::Values{ min: lo.bits(), max: hi.bits() })
+    p.arms->push(u32(p.blocks.len()))
+    return true
+}
+
+// Bounds are not evaluated expressions. Even constant arithmetic is not
+// a named constant; report just the first invalid bound of the pattern.
+fn (s: mut Forward)->invalid_bound(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    t: checked::Type,
+    bound: ast::ExprRef,
+    pattern: ast::Pattern,
+) bool {
+    let kind: ast::ExprKind = a.expr(bound.strip_parens(a)).kind
+    match kind {
+        ast::ExprKind.Char => return s->invalid_integer_key(b, src, a, bound.strip_parens(a), t)
+        ast::ExprKind.Binary, ast::ExprKind.Call => {}
+        ast::ExprKind.Name => {
+            let text: String = src.spelling(kind.text)
+            let constant: ?u32!RowError = b.consts.by_name.get(
+                b.types.installed(),
+                key_of(src.prefix(), text),
+            )
+            if s.slot(text) == 0 || constant.error != null || constant != null {
+                return false
+            }
+        }
+        _ => return false
+    }
+    let text: String = src.text[usize(pattern.start)..<usize(pattern.end)]
+    s.reports->add(
+        src,
+        a.expr(bound).start,
+        "pattern-range",
+        "`${text}` is not a pattern: each bound of a range in a pattern is a literal or a constant",
+        "write each bound as an integer literal, as in `0..=9`, or a constant; to compare with any other value, write `if` inside the arm",
+    )
+    s->missing(1316)
+    return true
+}
+
+fn (p: ForwardPatterns).covers(t: checked::Type) bool {
+    if !t.is_int() {
+        return false
+    }
+    if p.extra_values.is_zero() {
+        return t.bits() < 64 && u64(p.values.len()) == (u64(1) << u64(t.bits()))
+    }
+    let count: Exact = p.extra_values + Exact.of_u64(u64(p.values.len()))
+    return count == Exact.of_bound(t.max()) - Exact.of_bound(t.min()) + Exact.of_u64(1)
+}
+
+fn (p: mut ForwardPatterns)->string_key(out: checked::Bodies, key: checked::Text) {
+    let text: String = String.over(out.text(key))
+    // Small matches already have the spellings in the output
+    // pool. Compare bytes (pool spans can differ on a hash
+    // collision); only allocate a set for the long tail.
+    var scan: usize = 8
+    if p.text.len() >= 8 {
+        if p.extra_strings.contains(text) {
+            // Only a collision needs the index in the long tail.
+            scan = p.text.len()
+        } else {
+            p.extra_strings->add(text.clone())
+        }
+    }
+    for i in 0..<p.text.len() {
+        if i == scan {
+            break
+        }
+        if out.text(p.text[i]) == text.bytes() {
+            p.overlap = true
+            p->alternative(checked::Int128.of_u64(u64(i)))
+            return
+        }
+    }
+    p->alternative(checked::Int128.of_u64(u64(p.text.len())))
+    p.text->push(key)
+}
+
+fn (p: mut ForwardPatterns)->integer_key(key: checked::Int128) bool {
+    if !p.extra_values.is_zero() {
+        let n: Exact = Exact.of_bits(key)
+        if !p.disjoint(n, n) {
+            return false
+        }
+        p->alternative(key)
+        return true
+    }
+    // Within one integer type the low word uniquely identifies the value.
+    if p.integers.contains(key.low) {
+        return false
+    }
+    p.integers->add(key.low)
+    p->alternative(key)
+    return true
+}
+
+// Ownership errors precede every arm diagnostic. Only publish when
+// previously recovered errors are themselves ownership cuts.
+fn (s: mut Forward)->pattern_own(src: diag::Source, a: ast::Arena, p: ast::Pattern) {
+    let cuts: List<diag::Piece> = pattern_own_cuts(src, a, p)
+    if cuts.len() == 0 {
+        return
+    }
+    if (
+        s.reports.items.len() != 0
+        && s.reports.items[s.reports.items.len() - 1].name != "own-pattern"
+    ) {
+        s->stop(1324)
+        return
+    }
+    let at: u32 = cuts[0].start
+    let fix: String = pattern_own_fix(cuts.len())
+    s.reports->add_edit(src, at, "own-pattern", PATTERN_OWN_MESSAGE, own fix, own cuts)
+    s->missing(1324)
+}
+
+// Patterns read folded constants, not local bindings. Share the normal
+// name resolver's visibility, dependency and type checks.
+fn (s: mut Forward)->pattern_bound(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    bound: ast::ExprRef,
+    t: checked::Type,
+    pattern: ast::Pattern,
+) ?Exact {
+    let e: ast::ExprRef = bound.strip_parens(a)
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Name => {
+            if s.slot(src.spelling(k.text)) != 0 {
+                return null
+            }
+        }
+        ast::ExprKind.Field => {
+            let obj: ast::ExprKind = a.expr(k.object).kind
+            match obj {
+                ast::ExprKind.Name => {
+                    if (
+                        k.arrow != null
+                        || k.colons
+                        || checked::Type.from_name(src.spelling(obj.text)) != t
+                        || s.slot(src.spelling(obj.text)) != 0
+                    ) {
+                        return null
+                    }
+                }
+                _ => return null
+            }
+        }
+        ast::ExprKind.Give => {
+            // Both bounds belong to the same edit. Report at the first
+            // marked one, then read the stripped numeric literals.
+            match pattern.kind {
+                ast::PatternKind.Range => {
+                    let first: ?ast::ExprRef = pattern.kind.value.start
+                    if first == null {
+                        return null
+                    }
+                    if bound == first || first.strip_parens(a) == parser::strip_parens(first, a) {
+                        s->pattern_own(src, a, pattern)
+                    }
+                }
+                _ => return null
+            }
+            let inner: ast::ExprKind = a.expr(parser::strip_parens(k.value, a)).kind
+            match inner {
+                ast::ExprKind.Int => return Exact.literal(inner.magnitude, inner.negative)
+                _ => return null
+            }
+        }
+        ast::ExprKind.Int => return Exact.literal(k.magnitude, k.negative)
+        _ => return pattern_literal(t, k)
+    }
+    if s->names_expr(mut b, src, a, e, k, t) != t || s.value == null {
+        return null
+    }
+    let value: checked::ExprKind = s.out.expr(s.value).kind
+    match value {
+        checked::ExprKind.Int => return Exact.of_bits(value.value)
+        _ => return null
+    }
+}
+
+// True adds an alternative, false is a reported bad pattern. A name
+// that needs type/variant lookup still delegates the whole match.
+fn (s: mut Forward)->constant_key(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    subject: ast::ExprRef,
+    subject_type: checked::Type,
+    p: mut ForwardPatterns,
+) ?bool {
+    let t: checked::Type = subject_type.base()
+    let name: String = source_of(src, a, e)
+    let constant: ?u32!RowError = b.consts.by_name.get(
+        b.types.installed(),
+        key_of(src.prefix(), name),
+    )
+    if constant.error != null {
+        return null
+    }
+    if constant == null {
+        if !s.fresh_result(b, src, name) {
+            return null
+        }
+        if ast::is_type_shaped(name) {
+            if t.is_int() {
+                // A visible variant needs no enum spelling in the advice:
+                // it cannot match a number, even when qualified.
+                for k in 0..<b.nominal.count() {
+                    let id: u32 = b.nominal.engine_id_at(k)
+                    if b.types->demand(id) == null {
+                        return null
+                    }
+                    if (
+                        (!b.types.row(id).in_test_file || b.scope.is_test_file)
+                        && b->visible_variant(src, name, checked::Type.of_named(id)) != null
+                    ) {
+                        not_integer_pattern(
+                            mut s.reports,
+                            src,
+                            a.expr(e).start,
+                            name,
+                            b.table_type_name(t, src, b.units),
+                        )
+                        return false
+                    }
+                }
+            }
+            return null
+        }
+        let fix: String
+        match a.expr(subject).kind {
+            ast::ExprKind.Name => fix = pattern_name_fix(source_of(src, a, subject))
+            ast::ExprKind.Call => {
+                // The suggested binding holds the entire call result,
+                // not the non-null domain used to compare keys.
+                let ty: String = b.table_type_name(subject_type, src, b.units)
+                let binding: String = typed("x", subject_type, ty)
+                fix = pattern_expression_fix(source_of(src, a, subject), binding)
+            }
+            _ => return null
+        }
+        pattern_name(mut s.reports, src, a.expr(e).start, name, own fix)
+        return false
+    }
+    let actual: checked::Type = s->read_constant(mut b, src, constant)
+    let id: ?checked::ExprId = s.value
+    if s.reason != 0 || id == null {
+        return null
+    }
+    if actual != t {
+        if s->constant_misfit(b, src, a, e, actual, subject, subject_type) {
+            return false
+        }
+        if t != checked::STRING || !actual.is_number() {
+            return null
+        }
+        string_constant_pattern(
+            mut s.reports,
+            src,
+            a.expr(e).start,
+            name,
+            b.table_type_name(actual, src, b.units),
+        )
+        return false
+    }
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Int => {
+            if p->integer_key(k.value) {
+                return true
+            }
+            return null
+        }
+        checked::ExprKind.String => {
+            p->string_key(s.out, k.text)
+            return true
+        }
+        _ => return null
+    }
+}
+
+fn (s: mut Forward)->invalid_integer_key(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    let node: ast::Expr = a.expr(e)
+    let text: String = source_of(src, a, e)
+    let name: String = b.table_type_name(t, src, b.units)
+    match node.kind {
+        ast::ExprKind.Char => {
+            if t == checked::TYPE_U8 {
+                return false
+            }
+            char_pattern(mut s.reports, src, node.start, text, node.kind.value, name)
+            return true
+        }
+        ast::ExprKind.String => {
+            let bytes: String = src.spelling(node.kind.bytes)
+            if t == checked::TYPE_U8 && bytes.len() == 1 && bytes[0] < 0x80 {
+                byte_pattern(mut s.reports, src, node.start, text, bytes[0])
+                return true
+            }
+        }
+        ast::ExprKind.Field => {
+            let object: ast::ExprKind = a.expr(node.kind.object).kind
+            match object {
+                ast::ExprKind.Name => {
+                    let owner: String = src.spelling(object.text)
+                    if (
+                        !ast::is_type_shaped(owner)
+                        || checked::Type.from_name(owner) != null
+                        || numeric_constant_grant(node.kind.name.text(src)) != null
+                    ) {
+                        return false
+                    }
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Float, ast::ExprKind.Bool, ast::ExprKind.Binary => {}
+        _ => return false
+    }
+    not_integer_pattern(mut s.reports, src, node.start, text, name)
+    return true
+}
+
+fn (s: mut Forward)->invalid_string_key(
+    src: diag::Source,
+    a: ast::Arena,
+    pattern: ast::Pattern,
+    e: ast::ExprRef,
+    subject: ast::ExprRef,
+) bool {
+    let node: ast::Expr = a.expr(e)
+    let text: String = source_of(src, a, e)
+    match node.kind {
+        ast::ExprKind.Int => string_number_pattern(mut s.reports, src, node.start, text)
+        ast::ExprKind.Char => string_char_pattern(mut s.reports, src, node.start, text)
+        ast::ExprKind.Interp => {
+            if pattern_own_cuts(src, a, pattern).len() != 0 {
+                return false
+            }
+            match a.expr(subject).kind {
+                ast::ExprKind.Name => {
+                    interpolated_pattern(
+                        mut s.reports,
+                        src,
+                        node.start,
+                        text,
+                        source_of(src, a, subject),
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.MethodCall => {
+            if node.kind.args.count != 0 || node.kind.arrow || node.kind.type_args != null {
+                return false
+            }
+            match a.expr(node.kind.object).kind {
+                ast::ExprKind.Name => not_string_pattern(mut s.reports, src, node.start, text)
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    return true
+}
+
+fn (p: ForwardPatterns).match_row(
+    out: mut checked::Bodies,
+    subject: checked::ExprId,
+) checked::Stmt {
+    let null_block: ?checked::BlockId
+    if p.null_arm != null {
+        null_block = out->add_block(p.null_arm)
+    } else {
+        null_block = null
+    }
+    return checked::Stmt.Match{
+        match_: checked::Match{
+            subject: subject,
+            values: out->add_values(p.values),
+            arms: out->add_words(p.arms),
+            blocks: out->add_blocks(p.blocks),
+            null_block: null_block,
+            strings: out->add_text_run(p.text),
+        },
+    }
+}
+
+// The arm is checked and leaves no block behind, whether or not the warning
+// is shown.
+fn (s: mut Forward)->unreachable_default(
+    b: BodyInput,
+    src: diag::Source,
+    at: u32,
+    base: checked::Type,
+    variants: bool,
+) {
+    let ty: String = b.table_type_name(base, src, b.units)
+    let what: String
+    if variants {
+        what = "list every variant of `${ty}`"
+    } else {
+        what = "cover every value of `${ty}`"
+    }
+    s.warnings->add(
+        src,
+        at,
+        "unreachable-arm",
+        "this `_` never matches: the arms before it ${what}",
+        "remove it",
+    )
+}
+
+// Report now, but let the rest of the body contribute later diagnostics.
+// No checked row can be published for a rejected match.
+fn (s: mut Forward)->bad_match() checked::Type {
+    s->missing(1316)
+    return checked::VOID
+}
+
+fn (s: mut Forward)->incomplete_enum(
+    b: BodyInput,
+    src: diag::Source,
+    at: u32,
+    base: checked::Type,
+    id: u32,
+    seen: []u32,
+    null_missing: bool,
+) checked::Type {
+    let variants: ?List<Variant> = b.types.row(id).variants
+    if variants == null || b.types.row(id).generic != null {
+        return s->stop(38)
+    }
+    let name: String = b.table_type_name(base, src, b.units)
+    var names = List<String>.new()
+    for i, covered in seen {
+        if covered == 0 {
+            names->push("${name}.${variants[i].name.text}")
+        }
+    }
+    incomplete_match(mut s.reports, src, at, own names, false, null_missing)
+    return s->bad_match()
+}
+
+// The successful path counts disjoint ranges. Sort the recorded intervals
+// only to list missing values in an incomplete-match diagnostic.
+fn (s: mut Forward)->incomplete_number(
+    src: diag::Source,
+    at: u32,
+    t: checked::Type,
+    patterns: ForwardPatterns,
+    null_missing: bool,
+) checked::Type {
+    var coverage = EngineCoverage{ .. }
+    for span in patterns.values {
+        coverage.pieces->push(EngineCoveragePiece{ values: span, line: 0 })
+    }
+    coverage.pieces->sort_by(EngineCoveragePiece.engine_coverage_add_less_than)
+    let all = checked::Values{
+        min: Exact.of_bound(t.min()).bits(),
+        max: Exact.of_bound(t.max()).bits(),
+    }
+    var names = List<String>.new()
+    for gap in coverage.engine_coverage_missing(all) {
+        match_gap(mut names, Exact.of_bits(gap.min), Exact.of_bits(gap.max))
+    }
+    incomplete_match(mut s.reports, src, at, own names, true, null_missing)
+    return s->bad_match()
+}
+
+// All non-null values are covered and every arm has checked.
+fn (s: mut Forward)->optional_match_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    saw_null: bool,
+    wildcard: bool,
+) checked::Type {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Match => {
+            let subject: ast::ExprRef = k.value.subject
+            match a.expr(subject).kind {
+                ast::ExprKind.Name, ast::ExprKind.Field => {}
+                _ => return s->stop(38)
+            }
+            if saw_null {
+                match_null(mut s.reports, src, a, e)
+            } else {
+                let arms: []ast::Arm = a.arms.get(k.value.arms)
+                let arm: ast::Arm = arms[arms.len() - 1]
+                let last: ?ast::Pattern
+                if wildcard {
+                    last = a.patterns.get(arm.patterns)[0]
+                } else {
+                    last = null
+                }
+                let ty: String = b.table_type_name(t, src, b.units)
+                missing_null(mut s.reports, src, a, e, last, arm, source_of(src, a, subject), ty)
+            }
+            return s->bad_match()
+        }
+        _ => return s->stop(38)
+    }
+}
+
+// Keep source locations and sorted coverage off successful matches. On
+// collision the checked intervals already contain each explicit value in
+// source order. Only the corresponding diagnostic anchors are needed.
+struct NamedPattern {
+    name: String,
+    value: Exact,
+}
+
+fn c_pattern(a: ast::Arena, p: ast::Pattern) ?NamedPattern {
+    match p.kind {
+        ast::PatternKind.Value => {
+            let k: ast::ExprKind = a.expr(p.kind.value.strip_parens(a)).kind
+            match k {
+                ast::ExprKind.Int => {
+                    if k.c == null {
+                        return null
+                    }
+                    return NamedPattern{
+                        name: a.from_c.get(k.c).name.clone(),
+                        value: Exact.literal(k.magnitude, k.negative),
+                    }
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+// Two names of C can share a value on this target alone.
+fn (s: mut Forward)->c_overlap(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    choice: ast::Match,
+    p: ast::Pattern,
+) bool {
+    let last: ?NamedPattern = c_pattern(a, p)
+    let header: ?ForeignHeader = b.c
+    if last == null || header == null {
+        return false
+    }
+    let k: String = last.name
+    for arm in a.arms.get(choice.arms) {
+        for q in a.patterns.get(arm.patterns) {
+            if q.start >= p.start {
+                return false
+            }
+            let first: ?NamedPattern = c_pattern(a, q)
+            if first == null || first.value != last.value {
+                continue
+            }
+            let j: String = first.name
+            if j == k {
+                continue
+            }
+            let target: c_table::Target = header.table.target()
+            let arch: String
+            match target.arch {
+                c_table::Arch.X8664 => arch = "x86_64"
+                c_table::Arch.Arm64 => arch = "arm64"
+            }
+            let os: String
+            match target.os {
+                c_table::Os.Linux => os = "linux"
+                c_table::Os.Macos => os = "macos"
+                c_table::Os.Windows => os = "windows"
+            }
+            let subject: String = source_of(src, a, choice.subject)
+            s.reports->add(
+                src,
+                p.start,
+                "overlapping-arms",
+                "`c::${j}` and `c::${k}` are both ${last.value.text()} on ${arch}-${os}, so this arm shares its value with the arm on line ${src.line_col(q.start).line}: two explicit patterns of a `match` never share a value",
+                "test before the `match`, `if ${subject} == c::${j} || ${subject} == c::${k} {`; keep both names, they differ on other targets",
+            )
+            return true
+        }
+    }
+    return false
+}
+
+fn (s: mut Forward)->pattern_overlap(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    choice: ast::Match,
+    t: checked::Type,
+    patterns: ForwardPatterns,
+    wildcard: bool,
+) checked::Type {
+    var first = List<ast::ExprRef>.new()
+    var coverage = EngineCoverage{ .. }
+    var i: usize = 0
+    for arm in a.arms.get(choice.arms) {
+        for p in a.patterns.get(arm.patterns) {
+            if i == patterns.values.len() {
+                break
+            }
+            let line: u32 = src.line_col(p.start).line
+            let added: EngineCoverageAdded = coverage->engine_coverage_add(patterns.values[i], line)
+            if t == checked::STRING {
+                let slot: usize = usize(patterns.values[i].min.low)
+                if slot == first.len() {
+                    match p.kind {
+                        ast::PatternKind.Value => first->push(parser::strip_parens(p.kind.value, a))
+                        _ => return s->stop(24)
+                    }
+                } else if slot < first.len() && added.shared.len() != 0 {
+                    let text: String = source_of(src, a, first[slot])
+                    overlap_report(mut s.reports, src, p.start, added, "`${text}`", "")
+                } else {
+                    return s->stop(24)
+                }
+                i += 1
+                continue
+            }
+            i += 1
+            if added.shared.len() != 0 && !s->c_overlap(b, src, a, choice, p) {
+                overlap_report(
+                    mut s.reports,
+                    src,
+                    p.start,
+                    added,
+                    number_spans(added.shared_spans()),
+                    number_spans(added.new),
+                )
+            }
+        }
+    }
+    if t == checked::STRING {
+        if !wildcard {
+            return s->stop(24)
+        }
+        return s->bad_match()
+    }
+    let all = checked::Values{
+        min: Exact.of_bound(t.min()).bits(),
+        max: Exact.of_bound(t.max()).bits(),
+    }
+    if wildcard == (coverage.engine_coverage_missing(all).len() == 0) {
+        return s->stop(24)
+    }
+    return s->bad_match()
+}
+
+// With no match domain the reference still visits every arm. Open ranges,
+// ownership words and would-be bindings need their own recovery first.
+fn unbound_pattern(src: diag::Source, a: ast::Arena, p: ast::Pattern) bool {
+    match p.kind {
+        ast::PatternKind.Value => {
+            let k: ast::ExprKind = a.expr(p.kind.value.strip_parens(a)).kind
+            match k {
+                ast::ExprKind.Name => return src.spelling(k.text) == "_"
+                ast::ExprKind.Null, ast::ExprKind.Int, ast::ExprKind.Bool, ast::ExprKind.String => {
+                    return true
+                }
+                _ => return false
+            }
+        }
+        ast::PatternKind.Range => return false
+    }
+}
+
+fn (s: mut Forward)->invalid_subject(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    subject: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    if s.pending != 0 || t == checked::ERR || t.is_union() {
+        return false
+    }
+    match a.expr(subject).kind {
+        ast::ExprKind.Name, ast::ExprKind.Binary, ast::ExprKind.StructLit => {}
+        _ => return false
+    }
+    let text: String = source_of(src, a, subject)
+    let at: u32 = a.expr(e).start
+    if t == checked::BOOL {
+        bool_match(mut s.reports, src, at, text)
+        return true
+    }
+    let id: ?u32 = t.base().named_index()
+    if id != null && (!b.types.holds(id) || b.types.row(id).variants != null) {
+        return false
+    }
+    let named: String = b.table_type_name(t, src, b.units)
+    if t.is_optional() && t.depth() != 1 {
+        let slot: usize = s.slot(text)
+        if (
+            slot == 0
+            || s.locals[slot - 1].type != t
+            || s.locals[slot - 1].writable
+            || b.scope.is_test_file
+            || b.result == null
+            || s.iterator_
+        ) {
+            return false
+        }
+        nested_optional_match(
+            mut s.reports,
+            src,
+            at,
+            text,
+            named,
+            "test it first, as in `if ${text} == null { return … }`, then write `match ${text} {`, whose `null` arm takes the inner null",
+        )
+    } else if t.is_optional() {
+        optional_match(mut s.reports, src, at, text, named)
+    } else if t.is_float() {
+        float_match(mut s.reports, src, at, text, named)
+    } else if id != null {
+        let row: TypeRow = b.types.row(id)
+        if row.param {
+            param_match(mut s.reports, src, at, text, named)
+        } else if b.time_value(t) {
+            let fix: String = time_match_fix(text, row.name == "std::Duration")
+            struct_match(mut s.reports, src, at, text, named, own fix)
+        } else if row.iface != null && id >= b.types.frozen_len() && !b.forward_std(row.src) {
+            var methods: usize = 0
+            for decl in b.sigs {
+                if (
+                    decl.callee.owner == id
+                    && decl.callee.kind == SignatureKind.Dispatch
+                    && !(decl.callee.short == "format" && decl.line == 0 && decl.name_start == 0)
+                ) {
+                    methods += 1
+                }
+            }
+            interface_match(mut s.reports, src, at, text, named, methods)
+        } else if !src.in_std && (b.types.default_list(t) || b.types.is_slice(t)) {
+            let list: ?String = b.attached_methods(src, t, row.decl(id), false)
+            if list == null || list.len() == 0 {
+                return s->unmatched(src, at, text, t, named)
+            }
+            struct_match(
+                mut s.reports,
+                src,
+                at,
+                text,
+                named,
+                "test what its functions give with `if`: the functions of `${named}` are ${list}",
+            )
+        } else if row.iface == null && !b.forward_std(row.src) && b.forward_sees(src, row.src) {
+            struct_match(mut s.reports, src, at, text, named, fields_match_fix(text, row.fields))
+        } else {
+            return s->unmatched(src, at, text, t, named)
+        }
+    } else {
+        return s->unmatched(src, at, text, t, named)
+    }
+    return true
+}
+
+// Only an enum, an integer or a `String` has patterns, whatever this is.
+fn (s: mut Forward)->unmatched(
+    src: diag::Source,
+    at: u32,
+    text: String,
+    t: checked::Type,
+    named: String,
+) bool {
+    if t.is_optional() || t.is_int() || t == checked::STRING {
+        return false
+    }
+    s.reports->add(
+        src,
+        at,
+        "match-type",
+        "`${text}` is ${diag::an(named)}, and a `match` works on an enum, an integer or a `String`",
+        "`match` on one of those that it holds or gives, or test it with `if`",
+    )
+    return true
+}
+
+// A field selected from a local is not a type-qualified variant. The arm
+// stays live, but gains neither a value for coverage nor a variant proof.
+fn (s: mut Forward)->invalid_enum_key(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    p: ast::Pattern,
+    subject: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) || s.reason != 0 {
+        return false
+    }
+    let row: TypeRow = b.types.row(id)
+    let variants: ?List<Variant> = row.variants
+    if row.generic != null || variants == null {
+        return false
+    }
+    let start: u32
+    let text: String
+    match p.kind {
+        ast::PatternKind.Range => {
+            start = p.start
+            text = src.text[usize(start)..<usize(p.end)]
+            if p.kind.value.start == null || p.kind.value.end == null {
+                if pattern_own_cuts(src, a, p).len() != 0 {
+                    return false
+                }
+                s.reports->add(
+                    src,
+                    start,
+                    "pattern-range",
+                    "`${text}` is not a pattern: a range in a pattern has two bounds",
+                    "write both bounds, as in `0..=9`",
+                )
+                return true
+            }
+        }
+        ast::PatternKind.Value => {
+            let e: ast::ExprRef = p.kind.value.strip_parens(a)
+            let k: ast::ExprKind = a.expr(e).kind
+            start = a.expr(e).start
+            text = source_of(src, a, e)
+            match k {
+                ast::ExprKind.Field => {
+                    let obj: ast::ExprKind = a.expr(k.object.strip_parens(a)).kind
+                    match obj {
+                        ast::ExprKind.Name => {
+                            if s.slot(src.spelling(obj.text)) == 0 {
+                                return false
+                            }
+                        }
+                        _ => return false
+                    }
+                }
+                ast::ExprKind.Name => {
+                    if row.engine_variant(text) != null || !s.fresh_result(b, src, text) {
+                        return false
+                    }
+                    if !ast::is_type_shaped(text) {
+                        let x: ast::ExprKind = a.expr(subject.strip_parens(a)).kind
+                        match x {
+                            ast::ExprKind.Name => {
+                                pattern_name(
+                                    mut s.reports,
+                                    src,
+                                    start,
+                                    text,
+                                    pattern_name_fix(src.spelling(x.text)),
+                                )
+                                return true
+                            }
+                            _ => return false
+                        }
+                    }
+                }
+                ast::ExprKind.Int, ast::ExprKind.Bool, ast::ExprKind.String => {}
+                _ => return false
+            }
+        }
+    }
+    let name: String = b.table_type_name(t, src, b.units)
+    var labels = List<String>.new()
+    for v in variants {
+        labels->push("${name}.${v.name.text}")
+    }
+    s.reports->add(
+        src,
+        start,
+        "type-mismatch",
+        not_enum_pattern(text, name),
+        variant_list(name, labels),
+    )
+    return true
+}
+
+// The parser has already diagnosed the missing range operator. Like the
+// reference, read both bounds as exclusive but do not assume coverage.
+fn bare_match_range(a: ast::Arena, m: ast::Match) bool {
+    for arm in a.arms.get(m.arms) {
+        for pattern in a.patterns.get(arm.patterns) {
+            match pattern.kind {
+                ast::PatternKind.Range => {
+                    let r: ast::PatternRange = pattern.kind.value
+                    if r.bare && r.start != null && r.end != null {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return false
+}

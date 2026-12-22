@@ -1,6 +1,10 @@
 //! Recover the item type of a raw pointer from the type table.
 
 import kova_selfhost::checked
+import kova_selfhost::ast
+import kova_selfhost::host
+import std
+import c
 
 // The functions of `std::ptr` a package calls, for a fix.
 const PACKAGE_FORMS: String = "a package's are `ptr::read(p)`, `ptr::write(p, x)`, `ptr::copy(mut buf, p)` and `ptr::copy(p, items)`, `ptr::add(p, i)`, `ptr::of(place)` or `ptr::of(mut place)`, `ptr::read_string(p)`, `ptr::read_bytes(p, n)`, `ptr::cast(p)`, and `ptr::call(f, …)` of a C function pointer"
@@ -19,3 +23,145 @@ fn (types: TypeStore).raw_pointee(t: checked::Type) ?checked::Type {
     }
     return item
 }
+
+// zig: pointers.zig:isCRecord
+pub fn (c: mut Engine)->engine_is_c_record(t: checked::Type) bool!BodyError {
+    return try c->engine_is_c_record_inner(t, host::stack_low())
+}
+
+#c(blocks)
+fn (c: mut Engine)->engine_is_c_record_inner(t: checked::Type, fresh: bool) bool!BodyError {
+    if fresh {
+        let turn = EngineRecordTypeTurn{ type: t }
+        var reply = EngineRecordTypeReply{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_is_c_record_continue, mut c, turn, mut reply)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if reply.failure != null {
+            return reply.failure
+        }
+        return reply.yes
+    }
+    let i: ?u32 = t.base().named_index()
+    if i == null {
+        return false
+    }
+    let info: TypeRow = try c->engine_info_at(i)
+    if info.c_record != null {
+        return true
+    }
+    if (try c->engine_info_at(i)).array == null || (try c->engine_info_at(i)).generic == i {
+        return false
+    }
+    let item: checked::Type = (try c->engine_info_at(i)).args[0]
+    return try c->engine_is_c_record(item)
+}
+
+struct EngineRecordTypeTurn {
+    type: checked::Type,
+}
+
+struct EngineRecordTypeReply {
+    yes: bool = false,
+    failure: ?BodyError = null,
+}
+
+export fn engine_is_c_record_continue(
+    c: mut Engine,
+    turn: EngineRecordTypeTurn,
+    reply: mut EngineRecordTypeReply,
+) {
+    let result: bool!BodyError = c->engine_is_c_record_inner(turn.type, false)
+    reply.failure = result.error
+    if result.error == null {
+        reply.yes = result
+    }
+}
+
+fn engine_pointer_form(name: String) ?EngineForm {
+    match name {
+        "read" => return EngineForm{ name: EnginePointerName.Read, form: "ptr::read(p)", count: 1 }
+        "write" => {
+            return EngineForm{ name: EnginePointerName.Write, form: "ptr::write(p, x)", count: 2 }
+        }
+        "copy" => {
+            return EngineForm{
+                name: EnginePointerName.Copy,
+                form: "ptr::copy(mut buf, p)",
+                count: 2,
+            }
+        }
+        "add" => return EngineForm{ name: EnginePointerName.Add, form: "ptr::add(p, i)", count: 2 }
+        "of" => return EngineForm{ name: EnginePointerName.Of, form: "ptr::of(place)", count: 1 }
+        "cast" => {
+            return EngineForm{
+                name: EnginePointerName.Cast,
+                form: "let typed: ?Ptr<u8> = ptr::cast(p)",
+                count: 1,
+            }
+        }
+        "read_bytes" => {
+            return EngineForm{
+                name: EnginePointerName.ReadBytes,
+                form: "ptr::read_bytes(p, n)",
+                count: 2,
+            }
+        }
+        "read_string" => {
+            return EngineForm{
+                name: EnginePointerName.ReadString,
+                form: "ptr::read_string(p)",
+                count: 1,
+            }
+        }
+        _ => return null
+    }
+}
+
+fn private_pointer_edit(node: ast::Expr, name: String, parts: [2]String) EngineEdit {
+    let text: String
+    let note: String
+    match name {
+        "item" => {
+            text = "ptr::read(ptr::add(${parts[0]}, ${parts[1]}))"
+            note = ""
+        }
+        "move_out" => {
+            text = "ptr::read(${parts[0]})"
+            note = ", which copies plain data; a value that owns is taken with a parameter mode, `x: own T`"
+        }
+        "move_in" => {
+            text = "ptr::write(${parts[0]}, ${parts[1]})"
+            note = ", which copies plain data there; a value that owns is given with a parameter mode, `x: own T`"
+        }
+        _ => panic("expected a pointer form with an edit")
+    }
+    return EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: own text,
+        import_: "std::ptr",
+        note: own note,
+        ..
+    }
+}
+
+enum EnginePointerName implements std::Equality {
+    Read,
+    Write,
+    Copy,
+    Add,
+    Of,
+    ReadString,
+    ReadBytes,
+    Cast,
+}
+
+struct EngineForm {
+    name: EnginePointerName,
+    form: String,
+    count: usize,
+}
+
+const ENGINE_COPY_FORMS: String = "write `ptr::copy(mut buf, p)` to fill `buf` from `p`, or `ptr::copy(p, items)` to copy `items` to `p`"

@@ -1,7 +1,4 @@
-import c
-import std::utf8
 import kova_selfhost::diag
-import kova_selfhost::host
 import kova_selfhost::parser
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -212,13 +209,7 @@ fn (c: mut Engine)->engine_expect_condition(
     }
     let how: checked::ExprId
     if ordered {
-        let code: u64
-        match op {
-            ast::BinOp.Lt => code = 0
-            ast::BinOp.Le => code = 1
-            ast::BinOp.Gt => code = 2
-            _ => code = 3
-        }
+        let code: u64 = expect_order_code(op)
         how = c->engine_new(
             checked::TYPE_U8,
             checked::ExprKind.Int{ value: checked::Int128.of_u64(code) },
@@ -298,28 +289,7 @@ fn (c: Engine).engine_error_read(e: ast::ExprRef) ?ast::ExprRef {
 
 // zig: expect.zig:operands
 fn (c: Engine).engine_operands(cond: checked::ExprId) ?[2]checked::ExprId {
-    let k: checked::ExprKind = c.out.expr(cond).kind
-    let x: checked::ExprId
-    match k {
-        checked::ExprKind.Not => x = k.operand
-        _ => x = cond
-    }
-    let kind: checked::ExprKind = c.out.expr(x).kind
-    match kind {
-        checked::ExprKind.Binary => {
-            if cond == x && kind.op.is_comparison() {
-                return [kind.lhs, kind.rhs]
-            }
-        }
-        checked::ExprKind.Call => {
-            if kind.call.through == null && kind.call.args.count == 2 {
-                let args: []checked::ExprId = c.out.item_run(kind.call.args)
-                return [args[0], args[1]]
-            }
-        }
-        _ => {}
-    }
-    return null
+    return assertion_operands(c.out, cond)
 }
 
 // zig: expect.zig:labels
@@ -328,102 +298,15 @@ fn (c: mut Engine)->engine_labels(
     sides: [2]checked::ExprId,
 ) [2]String!BodyError {
     var texts: [2]String = ["", ""]
-    var width: usize = 0
     for i, side in written {
         if !c.engine_expect_literal(side) && !c.engine_bare_variant(sides[i]) {
             texts[i] = parser::one_line(try c->engine_text(side))
         }
-        let n: usize = engine_count(texts[i])
-        if n > width {
-            width = n
-        }
     }
-    for i in 0..<texts.len() {
-        if texts[i].len() == 0 {
-            continue
-        }
-        let pad: String = " ".repeat(width - engine_count(texts[i]))
-        texts[i] = "${texts[i]}: ${pad}"
-    }
-    return texts
-}
-
-// zig: expect.zig:count
-fn engine_count(text: String) usize {
-    if !utf8::is_valid(text) {
-        return text.len()
-    }
-    return utf8::count(text)
+    return padded_labels(own texts)
 }
 
 // zig: expect.zig:bareVariant
 fn (c: Engine).engine_bare_variant(v: checked::ExprId) bool {
-    let k: checked::ExprKind = c.out.expr(v).kind
-    let x: checked::ExprId
-    match k {
-        checked::ExprKind.Wrap => x = k.operand
-        _ => x = v
-    }
-    let kind: checked::ExprKind = c.out.expr(x).kind
-    match kind {
-        checked::ExprKind.Variant => return kind.fields.count == 0
-        _ => return false
-    }
-}
-
-// zig: expect.zig:literal
-fn (c: Engine).engine_expect_literal(e: ast::ExprRef) bool {
-    if host::stack_low() {
-        var request = EngineLiteralRequest{ exprs: List<ast::ExprRef>.from([e]) }
-        var answer = ReadAnswer{ .. }
-        request->resume_literal(c, mut answer)
-        return answer.yes
-    }
-    let k: ast::ExprKind = c.file.arena.expr(parser::strip_parens(e, c.file.arena)).kind
-    match k {
-        ast::ExprKind.Int,
-        ast::ExprKind.Float,
-        ast::ExprKind.Span,
-        ast::ExprKind.Bool,
-        ast::ExprKind.String,
-        ast::ExprKind.Char => return true
-        ast::ExprKind.ArrayLit => {
-            for item in c.file.arena.operands.get(k.items) {
-                if !c.engine_expect_literal(item) {
-                    return false
-                }
-            }
-            return true
-        }
-        _ => return false
-    }
-}
-
-struct EngineLiteralRequest {
-    exprs: List<ast::ExprRef>,
-}
-
-#c(blocks)
-fn (request: mut EngineLiteralRequest)->resume_literal(engine: Engine, result: mut ReadAnswer) {
-    let err: i32 = c::kova_host_fresh_stack(
-        engine_literal_continue,
-        mut request,
-        engine,
-        mut result,
-    )
-    if err != 0 {
-        panic("could not start a thread for a deeply nested check: ${err}")
-    }
-}
-
-export fn engine_literal_continue(
-    request: mut EngineLiteralRequest,
-    engine: Engine,
-    result: mut ReadAnswer,
-) {
-    let expr: ?ast::ExprRef = request.exprs->pop()
-    if expr == null {
-        panic("missing literal expression")
-    }
-    result.yes = engine.engine_expect_literal(expr)
+    return bare_variant(c.out, v)
 }

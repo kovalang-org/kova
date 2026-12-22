@@ -1,0 +1,791 @@
+//! Fixes retain original byte offsets. A kept expression is a gap between
+//! two pieces, never a second copy of the text of a nested expression.
+
+import c
+import std::ascii
+import std::mem
+import kova_selfhost::host
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::lexer
+import kova_selfhost::checked
+import kova_selfhost::parser
+
+// zig: tables.zig:Modules.path
+fn (m: Modules).engine_module_path(i: u32) String in m {
+    return m.paths[usize(i)]
+}
+
+// zig: tables.zig:lastName
+fn engine_path_last(p: String) String in p {
+    let sep: ?usize = p.last_index_of("::")
+    if sep == null {
+        return p
+    }
+    return p[(sep + 2)..]
+}
+
+// zig: tables.zig:Modules.last
+fn (m: Modules).engine_module_last(i: u32) String in m {
+    return engine_path_last(m.paths[usize(i)])
+}
+
+// The binding decision already rendered the line with its optional alias.
+// zig: tables.zig:FixModule.importLine
+fn (b: FixModule).engine_import_line() ?String in b {
+    return b.import_line
+}
+
+// zig: tables.zig:FixModule.hint
+fn (b: FixModule).engine_hint() String {
+    let line: ?String = b.engine_import_line()
+    if line == null {
+        return ""
+    }
+    return ", with `${line}` at the top of the file"
+}
+
+// zig: tables.zig:importAlias
+fn engine_import_alias(path: String) String {
+    let last: String = engine_path_last(path)
+    if path.len() == last.len() {
+        return "root_${last}"
+    }
+    let parent: String = engine_path_last(path[..<(path.len() - last.len() - 2)])
+    return "${parent}_${last}"
+}
+
+// zig: tables.zig:FileScope.imported
+pub fn (scope: FileScope).engine_imported(m: u32) bool {
+    return scope.imports[usize(m)] != null
+}
+
+// zig: tables.zig:FileScope.importIt
+pub fn (scope: FileScope).engine_import_it(modules: Modules, m: u32) String {
+    if scope.engine_imported(m) {
+        return ""
+    }
+    let path: String = modules.engine_module_path(m)
+    return ", with `import ${path}` at the top of the file"
+}
+
+// zig: tables.zig:FileScope.replaceUnusedImport
+fn (c: Engine).engine_replace_unused_import(
+    replacement: diag::Piece,
+    line: String,
+) ?EngineImportSwap {
+    var edit = List<diag::Piece>.new()
+    edit->push(replacement.clone())
+    edit->push(c.engine_import_piece(line))
+    if c.engine_left_unused(mut edit) == "" {
+        return null
+    }
+    // The removal includes at most one preceding newline. Read inside the
+    // import line, retaining indentation, aliases and any trailing comment.
+    let span: [2]u32 = c.src.line_span(edit[2].start + 1)
+    let old: String = c.src.text[usize(span[0])..<usize(span[1])]
+    return EngineImportSwap{ edit: own edit, old_line: old.trim_suffix("\n").clone() }
+}
+
+// zig: tables.zig:FileScope.importPiece
+pub fn (c: Engine).engine_import_piece(line: String) diag::Piece {
+    return c.src.import_piece(c.input.scope.last_import, line)
+}
+
+// zig: tables.zig:FileScope.bindsName
+fn (c: Engine).engine_file_binds_name(name: String) bool {
+    if c.input.scope.c_import != null && name == "c" {
+        return true
+    }
+    let m: ?u32 = c.input.scope.engine_file_scope_lookup(c.input.modules, name)
+    return m != null && c.input.scope.binds[usize(m)] == name
+}
+
+// zig: tables.zig:FileScope.fixModule
+pub fn (c: Engine).engine_fix_module(m: u32) FixModule!BodyError {
+    let path: String = c.input.modules.engine_module_path(m)
+    let bind: ?String = c.input.scope.binds[usize(m)]
+    if bind != null {
+        return FixModule{ name: bind.clone(), .. }
+    }
+    let last: String = c.input.modules.engine_module_last(m)
+    if !c.engine_file_binds_name(last) {
+        return FixModule{ name: last.clone(), import_line: "import ${path}" }
+    }
+    let alias: String = try c.engine_file_scope_fresh_name(null, [], engine_import_alias(path))
+    let line = "import ${path} as ${alias}"
+    return FixModule{ name: own alias, import_line: own line }
+}
+
+// A null span is the import-only search: no table and empty source text.
+// zig: tables.zig:FileScope.freshName
+pub fn (c: Engine).engine_file_scope_fresh_name(
+    span: ?checked::Span,
+    taken: []String,
+    base: String,
+) String!BodyError {
+    let sep: String
+    if base.len() > 0 && ascii::is_digit(base[base.len() - 1]) {
+        sep = "_"
+    } else {
+        sep = ""
+    }
+    var k: u32 = 1
+    for {
+        let name: String
+        if k == 1 {
+            name = base.clone()
+        } else {
+            name = "${base}${sep}${k}"
+        }
+        if try c.engine_file_scope_is_free(span, taken, name) {
+            return name
+        }
+        k += 1
+    }
+}
+
+// zig: tables.zig:FileScope.isFree
+pub fn (c: Engine).engine_file_scope_is_free(
+    span: ?checked::Span,
+    taken: []String,
+    name: String,
+) bool!BodyError {
+    if (
+        checked::Type.from_name(name) != null
+        || lexer::word_tag(name) != lexer::Tag.Ident
+        || c.engine_file_binds_name(name)
+    ) {
+        return false
+    }
+    for other in taken {
+        if other == name {
+            return false
+        }
+    }
+    if span == null {
+        return true
+    }
+    let prefix: String = c.src.prefix()
+    if prefix.len() != 0 && prefix.len() + 2 + name.len() > 256 {
+        return false
+    }
+    let key: String
+    if prefix.len() == 0 {
+        key = name.clone()
+    } else {
+        key = "${prefix}::${name}"
+    }
+    if try c.engine_table_find(key) != null {
+        return false
+    }
+    let slot: ?u32!RowError = c.input.consts.by_name.get(c.input.types.installed(), key)
+    if slot.error != null {
+        return BodyError.PrefixDamage
+    }
+    if slot != null {
+        return false
+    }
+    return !c.engine_written_in(span, name)
+}
+
+// zig: tables.zig:writtenIn
+fn (c: Engine).engine_written_in(run: checked::Span, name: String) bool {
+    return source_mentions(c.src, run, name)
+}
+
+#c(blocks)
+fn source_mentions(src: diag::Source, run: checked::Span, name: String) bool {
+    if host::stack_low() {
+        var request = EngineNameSearch{ run: run, name: name.clone() }
+        var answer = ReadAnswer{ .. }
+        let err: i32 = c::kova_host_fresh_stack(
+            engine_written_continue,
+            mut request,
+            src,
+            mut answer,
+        )
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        return answer.yes
+    }
+    let text: String = src.text[usize(run.start)..<usize(run.end)]
+    var k: usize = 0
+    for k < text.len() {
+        let ch: u8 = text[k]
+        if text[k..].starts_with("//") {
+            k += text[k..].index_of("\n") ?? (text.len() - k)
+        } else if ch == '"' {
+            let end: usize = (
+                lexer::string_end(text, k) ?? (k + (text[k..].index_of("\n") ?? (text.len() - k)))
+            )
+            let holes = checked::Span{ start: run.start + u32(k) + 1, end: run.start + u32(end) }
+            if source_mentions_in_holes(src, holes, name) {
+                return true
+            }
+            k = end
+        } else if ch == '\'' {
+            k += 1
+            for k < text.len() && text[k] != '\'' && text[k] != '\n' {
+                if text[k] == '\\' && k + 1 < text.len() && text[k + 1] != '\n' {
+                    k += 2
+                } else {
+                    k += 1
+                }
+            }
+            if k < text.len() && text[k] == '\'' {
+                k += 1
+            }
+        } else if engine_is_name_byte(ch) {
+            let start: usize = k
+            for k < text.len() && engine_is_name_byte(text[k]) {
+                k += 1
+            }
+            if text[start..<k] == name && engine_name_at(text, start, k) {
+                return true
+            }
+        } else {
+            k += 1
+        }
+    }
+    return false
+}
+
+// zig: tables.zig:inHoles
+fn source_mentions_in_holes(src: diag::Source, run: checked::Span, name: String) bool {
+    let s: String = src.text[usize(run.start)..<usize(run.end)]
+    var i: usize = 0
+    for i < s.len() {
+        if s[i] == '\\' {
+            i += 2
+        } else if s[i..].starts_with("\${") {
+            var scan = lexer::ValueScan{ .. }
+            let end: usize = lexer::value_end(s, i + 2, mut scan) ?? s.len()
+            let hole = checked::Span{ start: run.start + u32(i) + 2, end: run.start + u32(end) }
+            if source_mentions(src, hole, name) {
+                return true
+            }
+            i = end + 1
+        } else {
+            i += 1
+        }
+    }
+    return false
+}
+
+// zig: tables.zig:namedAt
+fn engine_name_at(text: String, at: usize, end: usize) bool {
+    if at > 0 && (text[at - 1] == '.' || text[at - 1] == '\\') {
+        return false
+    }
+    if text[..<at].ends_with("::") || text[..<at].ends_with("->") {
+        return false
+    }
+    return !engine_field_label(text, at, end)
+}
+
+// zig: tables.zig:fieldLabel
+fn engine_field_label(text: String, start: usize, end: usize) bool {
+    var r: usize = end
+    for r < text.len() && (text[r] == ' ' || text[r] == '\t') {
+        r += 1
+    }
+    if r == text.len() || text[r] != ':' || (r + 1 < text.len() && text[r + 1] == ':') {
+        return false
+    }
+    var k: usize = start
+    for (
+        k > 0
+        && (text[k - 1] == ' ' || text[k - 1] == '\t' || text[k - 1] == '\r' || text[k - 1] == '\n')
+    ) {
+        k -= 1
+    }
+    if k == 0 || (text[k - 1] != '{' && text[k - 1] != ',') {
+        return false
+    }
+    var depth: usize = 0
+    for k > 0 {
+        k -= 1
+        match text[k] {
+            ')', ']', '}' => depth += 1
+            '(', '[', '{' => {
+                if depth == 0 {
+                    return text[k] == '{'
+                }
+                depth -= 1
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+// zig: tables.zig:isNameByte
+fn engine_is_name_byte(ch: u8) bool {
+    return ascii::is_letter(ch) || ascii::is_digit(ch) || ch == '_'
+}
+
+struct EngineNameSearch {
+    run: checked::Span,
+    name: String,
+}
+
+export fn engine_written_continue(
+    request: mut EngineNameSearch,
+    src: diag::Source,
+    answer: mut ReadAnswer,
+) {
+    let name: String = mem::replace(mut request.name, "")
+    answer.yes = source_mentions(src, request.run, name)
+}
+
+struct EngineEdit {
+    start: u32,
+    end: u32,
+    text: String,
+    import_: ?String = null,
+    import_also: ?String = null,
+    io: bool = false,
+    cpu: bool = false,
+    fails: bool = false,
+    lead: String = "write ",
+    note: String = "",
+    also: List<diag::Piece> = List<diag::Piece>.new(),
+    product: bool = false,
+    fragment: bool = false,
+    typed: bool = false,
+    keep: ?[2]u32 = null,
+    after: String = "",
+}
+
+// zig: checker.zig:Edit.of
+pub fn EngineEdit.of(e: ast::Expr, written: own String) EngineEdit {
+    return EngineEdit{ start: e.start, end: e.end, text: own written, .. }
+}
+
+// zig: checker.zig:Edit.around
+pub fn EngineEdit.around(
+    e: ast::Expr,
+    before: own String,
+    kept: ast::Expr,
+    after: own String,
+) EngineEdit {
+    return EngineEdit{
+        start: e.start,
+        end: e.end,
+        text: own before,
+        keep: [kept.start, kept.end],
+        after: own after,
+        ..
+    }
+}
+
+struct EngineFix {
+    text: String,
+    edit: List<diag::Piece> = List<diag::Piece>.new(),
+    typed: bool = false,
+    kept: ?[2]u32 = null,
+}
+
+struct EngineRename {
+    m: u32,
+    to: String,
+}
+
+// zig: tables.zig:qualifiedBy
+fn engine_qualified_by(text: String, name: String) List<usize> {
+    var out = List<usize>.new()
+    let tokens: List<lexer::Token> = lexer::code_tokens(text)
+    for i, t in tokens {
+        if (
+            t.tag == lexer::Tag.Ident
+            && text[usize(t.start)..<usize(t.end)] == name
+            && i + 1 < tokens.len()
+            && tokens[i + 1].tag == lexer::Tag.ColonColon
+            && (i == 0 || tokens[i - 1].tag != lexer::Tag.ColonColon)
+        ) {
+            out->push(usize(t.start))
+        }
+    }
+    return out
+}
+
+struct EngineRenameAt {
+    offset: usize,
+    rename: usize,
+}
+
+// zig: checker.zig:requalify.At.less
+fn (a: EngineRenameAt).before(b: EngineRenameAt) bool {
+    return a.offset < b.offset
+}
+
+// zig: checker.zig:bitwiseBeside
+fn engine_bitwise_beside(before: String, after: String) bool {
+    let n: usize = before.len()
+    if n > 0 {
+        let last: u8 = before[n - 1]
+        let prev: u8 = byte_before(before, 2)
+        if (
+            last == '^'
+            || last == '~'
+            || (last == '&' && prev != '&')
+            || (last == '|' && prev != '|')
+            || ((last == '<' || last == '>') && prev == last)
+        ) {
+            return true
+        }
+    }
+    return (
+        after.starts_with("^")
+        || (after.starts_with("&") && !after.starts_with("&&"))
+        || (after.starts_with("|") && !after.starts_with("||"))
+        || after.starts_with("<<")
+        || after.starts_with(">>")
+    )
+}
+
+struct EngineRemovedImport {
+    piece: diag::Piece,
+    line: String,
+}
+
+// zig: tables.zig:FileScope.removeImport
+fn engine_remove_import(src: diag::Source, at: u32, pieces: []diag::Piece) EngineRemovedImport {
+    let file: String = src.text
+    let span: [2]u32 = src.line_span(at)
+    var start: u32 = span[0]
+    var end: u32 = span[1]
+    let text: String = file[usize(start)..<usize(end)]
+    let line: String = text[..<(text.index_of("\n") ?? text.len())]
+    let alone: bool = start == 0 || (start >= 2 && file[usize(start - 2)] == '\n')
+    if usize(end) < file.len() && file[usize(end)] == '\n' {
+        if !alone {
+            start -= 1
+            end -= 1
+        } else {
+            var shared = false
+            for p in pieces {
+                if p.file == null && p.start == end {
+                    shared = true
+                    break
+                }
+            }
+            if !shared {
+                end += 1
+            }
+        }
+    }
+    return EngineRemovedImport{
+        piece: diag::Piece{ start: start, end: end, text: "", .. },
+        line: line.clone(),
+    }
+}
+
+// zig: tables.zig:FileScope.leftUnused
+fn (c: Engine).engine_left_unused(pieces: mut List<diag::Piece>) String {
+    return c.input.scope.left_unused(c.src, mut pieces)
+}
+
+fn (scope: FileScope).left_unused(src: diag::Source, pieces: mut List<diag::Piece>) String {
+    for m, at in scope.imports {
+        if at == null || u32(m) == ROOT_MODULE {
+            continue
+        }
+        let bind: ?String = scope.binds[m]
+        if bind == null {
+            continue
+        }
+        let uses: List<usize> = engine_import_uses(src.text, bind)
+        if uses.len() == 0 {
+            continue
+        }
+        var gone: usize = 0
+        for p in pieces {
+            if p.file == null {
+                for k in uses {
+                    if usize(p.start) <= k && k < usize(p.end) {
+                        gone += 1
+                    }
+                }
+            }
+        }
+        if gone < uses.len() {
+            continue
+        }
+        var written = false
+        for p in pieces {
+            if p.file == null && engine_import_uses(p.text, bind).len() > 0 {
+                written = true
+                break
+            }
+        }
+        if written {
+            continue
+        }
+        let removal: EngineRemovedImport = engine_remove_import(src, at, pieces)
+        pieces->push(own removal.piece)
+        return ", and remove `${removal.line}`: nothing else in this file uses `${bind}`"
+    }
+    return ""
+}
+
+// zig: checker.zig:fixOf
+fn (c: mut Engine)->fix_of(edit: own EngineEdit) EngineFix!BodyError {
+    let scope: RepairScope
+    if edit.io || edit.cpu || edit.fails {
+        scope = try c->repair_scope()
+    } else {
+        scope = RepairScope{ .. }
+    }
+    let u: ?EngineUntyped = c.ctx.statement.untyped_let
+    let binding: ?UntypedBinding
+    if u != null {
+        let v: ast::Expr = c.file.arena.expr(u.value)
+        binding = UntypedBinding{
+            value: [v.start, v.end],
+            whole: [u.span.start, u.span.end],
+            written: String.over(c.out.text(u.decl)).clone(),
+        }
+    } else {
+        binding = null
+    }
+    let fix: EngineFix!RowError = c.input->fix_of(c.src, scope, own edit, binding)
+    if fix.error != null {
+        return BodyError.PrefixDamage
+    }
+    return fix
+}
+
+struct EngineImportSwap {
+    edit: List<diag::Piece>,
+    old_line: String,
+}
+
+pub fn (c: mut Engine)->engine_edit_span(
+    b: FixModule,
+    start: u32,
+    end: u32,
+    at: u32,
+    code: String,
+    msg: String,
+    text: String,
+) !BodyError {
+    let piece = diag::Piece{ start: start, end: end, text: text.clone(), .. }
+    let line: ?String = b.engine_import_line()
+    if line != null {
+        let swap: ?EngineImportSwap = c.engine_replace_unused_import(piece, line)
+        if swap != null {
+            let fix = EngineFix{
+                text: "write `${text}` and replace `${swap.old_line}` with `${line}`",
+                edit: own swap.edit,
+                ..
+            }
+            c->engine_report_fix(at, code.clone(), msg.clone(), own fix)
+            return
+        }
+    } else {
+        var pieces = List<diag::Piece>.new()
+        pieces->push(own piece)
+        if c.engine_left_unused(mut pieces) != "" {
+            // The removal may start one newline before the import.
+            let span: [2]u32 = c.src.line_span(pieces[1].start + 1)
+            let original: String = c.src.text[usize(span[0])..<usize(span[1])]
+            let gone: String = original.trim_suffix("\n")
+            let fix = EngineFix{
+                text: "write `${text}` and remove `${gone}`",
+                edit: own pieces,
+                ..
+            }
+            c->engine_report_fix(at, code.clone(), msg.clone(), own fix)
+            return
+        }
+    }
+    let edit = EngineEdit{ start: start, end: end, text: text.clone(), import_: "std::utf8", .. }
+    try c->engine_report_edit(at, code.clone(), msg.clone(), own edit)
+}
+
+fn engine_import_uses(text: String, bind: String) List<usize> {
+    var uses = List<usize>.new()
+    var k: usize = 0
+    var quote_end: usize = 0
+    var at_start: bool = true
+    for k < text.len() {
+        let ch: u8 = text[k]
+        if ch == '\n' {
+            quote_end = 0
+            at_start = true
+        } else if at_start && (ch == ' ' || ch == '\t') {
+            // The import keyword can follow indentation.
+        } else if (
+            (at_start && text[k..].starts_with("import "))
+            || (k >= quote_end && text[k..].starts_with("//"))
+        ) {
+            k += text[k..].index_of("\n") ?? (text.len() - k)
+            continue
+        } else {
+            at_start = false
+            if k >= quote_end && ch == '"' {
+                quote_end = (
+                    lexer::string_end(text, k)
+                    ?? (k + (text[k..].index_of("\n") ?? (text.len() - k)))
+                )
+            } else if k >= quote_end && ch == '\'' {
+                k += 1
+                for k < text.len() && text[k] != '\'' && text[k] != '\n' {
+                    if text[k] == '\\' && k + 1 < text.len() && text[k + 1] != '\n' {
+                        k += 1
+                    }
+                    k += 1
+                }
+                if k < text.len() && text[k] == '\'' {
+                    k += 1
+                }
+                continue
+            } else if (k == 0 || !name_byte(text[k - 1])) && text[k..].starts_with(bind) {
+                let after: String = text[(k + bind.len())..]
+                if (
+                    after.starts_with("::")
+                    || (after.starts_with(".") && (k == 0 || text[k - 1] != '.'))
+                ) {
+                    uses->push(k)
+                    k += bind.len()
+                    continue
+                }
+            }
+        }
+        k += 1
+    }
+    return uses
+}
+
+fn trim_spaces_end(text: String) String in text {
+    var n: usize = text.len()
+    for n > 0 && text[n - 1] == ' ' {
+        n -= 1
+    }
+    return text[..<n]
+}
+
+fn trim_spaces_start(text: String) String in text {
+    var k: usize = 0
+    for k < text.len() && text[k] == ' ' {
+        k += 1
+    }
+    return text[k..]
+}
+
+fn name_byte(c: u8) bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+fn writes_operator(text: String, kept: String, keeps: bool, after: String) bool {
+    var scan = OperatorScan{ .. }
+    let first: ?bool = scan->next(text)
+    if first != null {
+        return first
+    }
+    if keeps && scan.depth == 0 {
+        let second: ?bool = scan->next(kept)
+        if second != null {
+            return second
+        }
+    }
+    return scan->next(after) ?? false
+}
+
+struct OperatorScan {
+    depth: usize = 0,
+    // The part before ended in a space outside any brackets.
+    space: bool = false,
+}
+
+const OPERATOR_BYTES: String = "+-*/%<>=!&|^"
+
+fn (s: mut OperatorScan)->next(text: String) ?bool {
+    if s.space && s.depth == 0 && text.len() > 0 && OPERATOR_BYTES.contains(text[..<1]) {
+        return true
+    }
+    s.space = false
+    var k: usize = 0
+    for k < text.len() {
+        let c: u8 = text[k]
+        if c == '"' {
+            let close: ?usize = lexer::string_end(text, k)
+            if close == null {
+                return false
+            }
+            k = close - 1
+        } else if c == '(' || c == '[' || c == '{' {
+            s.depth += 1
+        } else if c == ')' || c == ']' || c == '}' {
+            if s.depth > 0 {
+                s.depth -= 1
+            }
+        } else if c == ' ' && s.depth == 0 {
+            if k + 1 == text.len() {
+                s.space = true
+            } else if OPERATOR_BYTES.contains(text[(k + 1)..<(k + 2)]) {
+                return true
+            }
+        }
+        k += 1
+    }
+    return null
+}
+
+fn after_operator(before: String) bool {
+    if before.len() == 0 || before.ends_with("=>") {
+        return false
+    }
+    let last: u8 = before[before.len() - 1]
+    if last == '=' {
+        let prev: u8 = byte_before(before, 2)
+        let prev2: u8 = byte_before(before, 3)
+        return prev == '=' || prev == '!' || ((prev == '<' || prev == '>') && prev2 != prev)
+    }
+    return before.ends_with("??") || "!~+-*/%<>&|^".contains(before[(before.len() - 1)..])
+}
+
+fn byte_before(text: String, k: usize) u8 {
+    if text.len() >= k {
+        return text[text.len() - k]
+    }
+    return ' '
+}
+
+fn before_operator(after: String) bool {
+    // A comment after the edit is no operator.
+    if after.len() == 0 || after.starts_with("//") {
+        return false
+    }
+    if after[0] == '=' {
+        return after.len() > 1 && after[1] == '='
+    }
+    return ".[?+-*/%<>&|^!".contains(after[..<1])
+}
+
+export fn engine_stable_place_continue(state: mut Engine, e: ast::ExprRef, answer: mut ReadAnswer) {
+    answer.yes = state->engine_stable_place(e)
+}
+
+#c(blocks)
+fn (c: mut Engine)->engine_stable_place(e: ast::ExprRef) bool {
+    if host::stack_low() {
+        var answer = ReadAnswer{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_stable_place_continue, mut c, e, mut answer)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        return answer.yes
+    }
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Name => return true
+        ast::ExprKind.Field => {
+            return c->engine_stable_place(parser::strip_parens(k.object, c.file.arena))
+        }
+        _ => return false
+    }
+}

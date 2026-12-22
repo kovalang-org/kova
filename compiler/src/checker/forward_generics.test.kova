@@ -1,0 +1,640 @@
+import std
+import kova_selfhost::parser
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+test "generic calls check every argument before publishing a type run" {
+    var b = BodyInput.new(TypeStore.new(null))
+    let src = diag::Source.empty()
+    let home = SourceRef.File{ index: 0 }
+    let key_type: checked::Type = b.types->append(
+        TypeRow{ name: "K", src: home, param: true, open: true, std_ifaces: HASH_BOUND, .. },
+    )
+    let item: checked::Type = b.types->append(
+        TypeRow{ name: "V", src: home, param: true, open: true, numeric: INTEGER_BOUND, .. },
+    )
+    let err: checked::Type = b.types->append(TypeRow{ name: "E", src: home, is_error: true, .. })
+    b.type_parameters->put("K", key_type)
+    let f = Callee{
+        slot: 17,
+        types: SignatureTypes{ ret: item.optional().error_union(err), .. },
+        type_params: List<checked::Type>.from([key_type, item]),
+        ..
+    }
+    for t in [checked::TYPE_U32, checked::TYPE_F32] {
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        var g = ForwardBindings.new(mut b, f, checked::ERR, ForwardGenericDecl{ .. })
+        testing::expect(g->bind(mut b, f, item, t))
+        testing::expect(g->bind(mut b, f, key_type, checked::STRING))
+        testing::expect(!g->bind(mut b, f, key_type, checked::BOOL))
+        let result: checked::Type = g.applied(mut b, f, item.optional().error_union(err))
+        testing::expect(result == t.optional().error_union(err))
+        s->reserve_confirmation(
+            ast::ExprKind.Call{
+                callee: ast::Name.span(0, 1),
+                args: ast::Run<ast::ExprRef>{ .. },
+                type_args: null,
+            },
+        )
+        let run: checked::Run<checked::Type> = s->finish_generics(
+            b,
+            src,
+            ast::Arena.new(),
+            null,
+            f,
+            g,
+            result,
+        )
+        if t.is_int() {
+            testing::expect(s.reason == 0 && run.count == 2)
+            testing::expect(same_types(s.out.type_run(run), [checked::STRING, t]))
+            testing::expect(s.confirmed.len() == 1 && s.generic_uses.len() == 1)
+            testing::expect(s.confirmed[0].callee == 17 && s.confirmed[0].args.start == run.start)
+        } else {
+            testing::expect(s.reason == 1206 && run.count == 0)
+            testing::expect(s.confirmed[0].args.count == 0 && s.generic_uses.len() == 0)
+        }
+    }
+}
+
+test "generic inference unifies repeated variables inside a receiver" {
+    var b = BodyInput.new(TypeStore.new(null))
+    let home = SourceRef.File{ index: 0 }
+    let t: checked::Type = b.types->append(
+        TypeRow{ name: "T", src: home, param: true, open: true, .. },
+    )
+    let u: checked::Type = b.types->append(
+        TypeRow{ name: "U", src: home, param: true, open: true, .. },
+    )
+    let decl: u32 = b.types.len()
+    b.types->append(
+        TypeRow{
+            name: "Pair",
+            src: home,
+            generic: decl,
+            args: List<checked::Type>.from([t, u]),
+            open: true,
+            ..
+        },
+    )
+    let both: checked::Type = b.types->instance(decl, [t, t])
+    let good: checked::Type = b.types->instance(decl, [checked::BOOL, checked::BOOL])
+    let bad: checked::Type = b.types->instance(decl, [checked::BOOL, checked::STRING])
+    let receiver = ParamType{ name: "p", type: both, writable: false, owned: false, start: 0 }
+    let f = Callee{
+        slot: 1,
+        types: SignatureTypes{ params: List<ParamType>.from([own receiver]), .. },
+        type_params: List<checked::Type>.from([t]),
+        on_value: true,
+        ..
+    }
+    let g = ForwardBindings.new(mut b, f, good, ForwardGenericDecl{ .. })
+    testing::expect(g.valid && g.args[0] == checked::BOOL)
+    testing::expect(g.applied(mut b, f, both.optional()) == good.optional())
+    testing::expect(!ForwardBindings.new(mut b, f, bad, ForwardGenericDecl{ .. }).valid)
+}
+
+test "a written call names all function variables only when one is unheld" {
+    var b = BodyInput.new(TypeStore.new(null))
+    let src = diag::Source.init("args.kova", "<u8, bool>")
+    let home = SourceRef.File{ index: 0 }
+    let t: checked::Type = b.types->append(
+        TypeRow{ name: "T", src: home, param: true, open: true, .. },
+    )
+    let u: checked::Type = b.types->append(
+        TypeRow{ name: "U", src: home, param: true, open: true, .. },
+    )
+    var f = Callee{
+        slot: 1,
+        types: SignatureTypes{ ret: u, .. },
+        type_params: List<checked::Type>.from([t, u]),
+        ..
+    }
+    f.types.params->push(ParamType{ name: "x", type: t, writable: false, owned: false, start: 0 })
+    var g = ForwardBindings.new(mut b, f, checked::ERR, ForwardGenericDecl{ .. })
+    var written = ast::TypeArgs{
+        list: List<ast::Name>.from([ast::Name.span(1, 3)]),
+        text: diag::Spelling.span(0, 10),
+        start: 0,
+        end: 10,
+        ..
+    }
+    var a = ast::Arena.new()
+    let e: ast::ExprRef = a->add_expr(
+        ast::Expr{ start: 0, end: 10, kind: ast::ExprKind.Name{ text: diag::Spelling.span(0, 0) } },
+    )
+    var short = Forward{ out: checked::Bodies.new(), .. }
+    testing::expect(!short->written_arguments(mut b, src, a, e, f, written, mut g, false))
+    testing::expect(short.reports.items[0].name == "type-arguments")
+    // A transient prefix row is not available through b.loaded_declaration.
+    // Its inherited prefix does not consume a written function argument.
+    let row = SignatureRow{
+        callee: f.clone(),
+        name: "Holder.make",
+        name_start: 0,
+        line: 0,
+        owner_type_params: 1,
+        single_type_params: List<SingleTypeParam>.from([
+            SingleTypeParam{
+                diagnostic: 0,
+                parameter: 1,
+                argument: 0,
+                has_callback: false,
+                concrete: null,
+            },
+        ]),
+        owner_type: t,
+        ..
+    }
+    var inherited = ForwardBindings.new(mut b, f, checked::BOOL, ForwardGenericDecl.of(row))
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    testing::expect(
+        inherited.valid && s->written_arguments(mut b, src, a, e, f, written, mut inherited, false),
+    )
+    testing::expect(same_types(inherited.args, [checked::BOOL, checked::TYPE_U8]))
+    s->finish_generics(b, src, ast::Arena.new(), null, f, inherited, checked::TYPE_U8)
+    testing::expect(s.reason == 0 && s.generic_uses.len() == 1 && s.confirmed.len() == 0)
+    written.list->push(ast::Name.span(5, 9))
+    testing::expect(s->written_arguments(mut b, src, a, e, f, written, mut g, false))
+    testing::expect(s.reports.items.len() == 0)
+    testing::expect(
+        g.applied(mut b, f, u) == checked::BOOL && g.applied(mut b, f, t) == checked::TYPE_U8,
+    )
+    f.types.params->push(
+        ParamType{ name: "y", type: u.optional(), writable: false, owned: false, start: 0 },
+    )
+    // Every parameter is held now: reported, and the call goes on.
+    testing::expect(s->written_arguments(mut b, src, a, e, f, written, mut g, false))
+    testing::expect(s.reason == 0 && s.reports.items[0].name == "type-argument-call")
+}
+
+test "open borrowed formals infer views and optional lifts before binding" {
+    var c: Engine = trial_engine()
+    let home = SourceRef.Std{ index: 0 }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: home, param: true, open: true, .. },
+    )
+    let u: checked::Type = c.input.types->append(
+        TypeRow{ name: "U", src: home, param: true, open: true, .. },
+    )
+    let decl: u32 = c.input.types.len()
+    c.input.types->append(
+        TypeRow{
+            name: SLICE_DECL,
+            src: home,
+            generic: decl,
+            args: List<checked::Type>.from([u]),
+            open: true,
+            ..
+        },
+    )
+    let formal: checked::Type = c.input.types->instance(decl, [t])
+    let list_decl: u32 = c.input.types.len()
+    c.input.types->append(
+        TypeRow{
+            name: "List",
+            src: home,
+            generic: list_decl,
+            args: List<checked::Type>.from([u]),
+            open: true,
+            ..
+        },
+    )
+    let list: checked::Type = c.input.types->instance(list_decl, [checked::BOOL])
+    let array: checked::Type = c.input.types->array(3, checked::BOOL)
+    let slice: checked::Type = c.input.types->instance(decl, [checked::BOOL])
+    let f = Callee{
+        slot: 1,
+        types: SignatureTypes{ .. },
+        type_params: List<checked::Type>.from([t]),
+        ..
+    }
+    var g = ForwardBindings.new(mut c.input, f, checked::ERR, ForwardGenericDecl{ .. })
+    let view: checked::Type = c.input->inferred_borrow(formal, array)
+    testing::expect(view == slice && g->bind(mut c.input, f, formal, view))
+    testing::expect(g.args[0] == checked::BOOL)
+    testing::expect(c.input->inferred_borrow(formal, list) == slice)
+    testing::expect(c.input->inferred_borrow(formal, checked::STRING) == checked::ERR)
+    let wrap: checked::Type = c.input->inferred_borrow(t.optional(), checked::BOOL)
+    testing::expect(wrap == checked::BOOL.optional() && g->bind(mut c.input, f, t.optional(), wrap))
+    testing::expect(c.input->inferred_borrow(t.optional(), wrap) == checked::ERR)
+    testing::expect(c.input->inferred_borrow(t, array) == checked::ERR)
+    testing::expect(c.input->inferred_borrow(formal, slice) == checked::ERR)
+}
+
+test "numeric bounds distinguish incompatible caller types from narrower constraints" {
+    let issue: EngineNumericUnmet = forward_numeric_issue(
+        "wider",
+        "T",
+        INTEGER_BOUND,
+        "F",
+        checked::Type.of_named(0),
+        FLOAT_BOUND,
+        EngineCallUse.Call,
+    )
+    testing::expect(
+        issue.message
+        == "`wider` takes a `T` under `std::Integer`, an integer type, and this call gives `T` the caller's type parameter `F`",
+    )
+    testing::expect(
+        issue.fix
+        == "no type meets both `std::Float` and `std::Integer`: call `wider` where the type is known, in the caller of this function",
+    )
+    let narrower: EngineNumericUnmet = forward_numeric_issue(
+        "wider",
+        "T",
+        INTEGER_BOUND,
+        "U",
+        checked::Type.of_named(0),
+        1,
+        EngineCallUse.Call,
+    )
+    testing::expect(
+        narrower.fix
+        == "constrain `U` by `std::Integer` in place of `std::Number`, where the caller declares it",
+    )
+    let bad: EngineNumericUnmet = forward_numeric_issue(
+        "mid",
+        "T",
+        FLOAT_BOUND,
+        "u32",
+        checked::TYPE_U32,
+        null,
+        EngineCallUse.Call,
+    )
+    testing::expect(bad.fix == "pass `f32` or `f64`: `f64(x)` converts a number to one")
+}
+
+test "the wanted type suggests an edit but cannot supply omitted call types" {
+    var b = BodyInput.new(TypeStore.new(null))
+    let src = diag::Source.init("args.kova", "return make()")
+    let home = SourceRef.File{ index: 0 }
+    let t: checked::Type = b.types->append(
+        TypeRow{ name: "T", src: home, param: true, open: true, .. },
+    )
+    let f = Callee{
+        slot: 1,
+        types: SignatureTypes{ ret: t, .. },
+        type_params: List<checked::Type>.from([t]),
+        short: "make",
+        ..
+    }
+    var a = ast::Arena.new()
+    let call: ast::ExprRef = a->add_expr(
+        ast::Expr{
+            start: 7,
+            end: 13,
+            kind: ast::ExprKind.Call{
+                callee: ast::Name.span(7, 11),
+                args: ast::Run<ast::ExprRef>{ .. },
+                type_args: null,
+            },
+        },
+    )
+    let g = ForwardBindings.new(mut b, f, checked::ERR, ForwardGenericDecl{ .. })
+    for want in [checked::TYPE_U32, checked::ERR] {
+        var s = Forward{ out: checked::Bodies.new(), .. }
+        let decl = ForwardGenericDecl{ wanted: want, .. }
+        let told: ?checked::Type = s->missing_type_arguments(mut b, src, a, call, f, decl, g)
+        testing::expect(told == want && g.args[0] == checked::ERR && s.reports.items.len() == 1)
+        let d: diag::Diagnostic = s.reports.items[0]
+        if want == checked::ERR {
+            testing::expect(d.name == "type-arguments" && d.edit.len() == 0 && s.reason != 0)
+        } else {
+            testing::expect(d.name == "inferred-type-arguments" && d.fix == "write `make<u32>()`")
+            testing::expect(
+                d.edit.len() == 1 && d.edit[0].start == 7 && d.edit[0].text == "make<u32>()",
+            )
+        }
+    }
+    // A parameter that holds `T` gives it: another rule tells what is wrong.
+    var held: Callee = f.clone()
+    held.types.params = List<ParamType>.from([
+        ParamType{ name: "x", type: t, writable: false, owned: false, start: 0 },
+    ])
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    let quiet: ?checked::Type = s->missing_type_arguments(
+        mut b,
+        src,
+        a,
+        call,
+        held,
+        ForwardGenericDecl{ wanted: checked::TYPE_U32, .. },
+        g,
+    )
+    testing::expect(quiet == null && s.reports.items.len() == 0)
+}
+
+test "generic function values infer from held arguments, never from result alone" {
+    var b = BodyInput.new(TypeStore.new(null))
+    b.demand = BodyDemand.Tree
+    b.export_facts = false
+    b.written.start = 2
+    let src = diag::Source.init("body.kova", "id")
+    let home = SourceRef.File{ index: 0 }
+    let t: checked::Type = b.types->append(
+        TypeRow{ name: "T", src: home, param: true, open: true, .. },
+    )
+    b.type_parameters->put("T", t)
+    var row = SignatureRow{
+        callee: Callee{
+            slot: 1,
+            types: SignatureTypes{ ret: t, .. },
+            type_params: List<checked::Type>.from([t]),
+            ..
+        },
+        name: "id",
+        name_start: 0,
+        line: 0,
+        single_type_params: List<SingleTypeParam>.from([
+            SingleTypeParam{
+                diagnostic: 0,
+                parameter: 0,
+                argument: 0,
+                has_callback: false,
+                concrete: null,
+            },
+        ]),
+        ..
+    }
+    let shape = FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true }
+    let want: checked::Type = b.types->function(shape, [checked::BOOL, checked::BOOL])
+    let bad: checked::Type = b.types->function(shape, [checked::BOOL, checked::STRING])
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    var a = ast::Arena.new()
+    let name: ast::ExprRef = a->add_expr(
+        ast::Expr{ start: 0, end: 2, kind: ast::ExprKind.Name{ text: diag::Spelling.span(0, 2) } },
+    )
+    s->function_value(mut b, src, a, name, row, want, null, null)
+    testing::expect(s.reports.items.len() == 1 && s.reports.items[0].name == "type-arguments")
+    testing::expect(s.called.len() == 0)
+    s.reports.items->clear()
+    s.reason = 0
+    row.callee.types.params->push(
+        ParamType{ name: "x", type: t, writable: false, owned: false, start: 0 },
+    )
+    s->function_value(mut b, src, a, name, row, bad, null, null)
+    testing::expect(s.reports.items.len() == 1 && s.reports.items[0].name == "type-mismatch")
+    testing::expect(s.confirmed.len() == 0)
+    s.reason = 0
+    s.reports = diag::DiagnosticList{ .. }
+    testing::expect(s->function_value(mut b, src, a, name, row, want, null, null) == want)
+    testing::expect(s.reason == 0 && s.called.len() == 1 && s.function_values.len() == 1)
+    testing::expect(
+        s.confirmed.len() == 1 && s.generic_uses.len() == 1 && s.generic_uses[0].callback,
+    )
+    testing::expect(same_types(s.out.type_run(s.confirmed[0].args), [checked::BOOL]))
+}
+
+test "a direct numeric result guides only entirely literal arguments" {
+    var b = BodyInput.new(TypeStore.new(null))
+    let home = SourceRef.File{ index: 0 }
+    let t: checked::Type = b.types->append(
+        TypeRow{ name: "T", src: home, param: true, open: true, numeric: INTEGER_BOUND, .. },
+    )
+    let p = ParamType{ name: "x", type: t, writable: false, owned: false, start: 0 }
+    let f = Callee{
+        slot: 0,
+        types: SignatureTypes{ params: List<ParamType>.from([p.clone(), p.clone()]), ret: t, .. },
+        type_params: List<checked::Type>.from([t]),
+        ..
+    }
+    var a = ast::Arena.new()
+    let lit: ast::ExprRef = a->add_expr(
+        ast::Expr{
+            start: 0,
+            end: 1,
+            kind: ast::ExprKind.Int{ magnitude: 2, negative: false, c: null },
+        },
+    )
+    let sibling: ast::ExprRef = a->add_expr(
+        ast::Expr{ start: 2, end: 3, kind: ast::ExprKind.Name{ text: diag::Spelling.span(2, 3) } },
+    )
+    let src = diag::Source.init("args.kova", "2 x")
+    let s = Forward{ out: checked::Bodies.new(), .. }
+    var d = ForwardGenericDecl{ .. }
+    d->literal_result(b, src, a, s, f, [lit, sibling], checked::TYPE_U32)
+    d->literal_result(b, src, a, s, f, [lit, lit], checked::TYPE_F32)
+    testing::expect(d.literal == checked::ERR)
+    d->literal_result(b, src, a, s, f, [lit, lit], checked::TYPE_U32)
+    let g = ForwardBindings.new(mut b, f, checked::ERR, d)
+    testing::expect(g.applied(mut b, f, t) == checked::TYPE_U32)
+}
+
+test "a redundant generic list recovers the hint and edits the first literal" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("args.kova", "fn answer() u32 { return id<u32>(1) }")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: SourceRef.File{ index: 0 }, param: true, open: true, .. },
+    )
+    let p = ParamType{ name: "x", type: t, writable: false, owned: false, start: 0 }
+    let f = Callee{
+        slot: 0,
+        types: SignatureTypes{ params: List<ParamType>.from([own p]), ret: t, .. },
+        type_params: List<checked::Type>.from([t]),
+        short: "id",
+        ..
+    }
+    let decl: ast::Decl = c.file.decls[0]
+    let block: ast::Stmts
+    match decl {
+        ast::Decl.Func => block = decl.value.body
+        _ => panic("expected function")
+    }
+    let a: ast::Arena = c.file.arena
+    let written = ast::Ref<ast::TypeArgs>{ index: 0 }
+    var s = Forward{ out: checked::Bodies.new(), root_stmts: block, depth: 1, .. }
+    var g = ForwardBindings.new(mut c.input, f, checked::ERR, ForwardGenericDecl{ .. })
+    let e: ?ast::ExprRef
+    let stmt: ast::Stmt = a.stmts(block)[0]
+    match stmt {
+        ast::Stmt.Ret => e = stmt.value.value
+        _ => e = null
+    }
+    if e == null {
+        panic("expected a returned value")
+    }
+    let list: ast::TypeArgs = a.type_args.get(written)
+    testing::expect(s->written_arguments(mut c.input, c.src, a, e, f, list, mut g, false))
+    testing::expect(s.reason == 0 && g.args[0] == checked::TYPE_U32 && s.reports.items.len() == 1)
+    testing::expect(s.reports.items[0].edit[0].text == "id(u32(1))")
+}
+
+test "a consuming callback keeps both names but calls its declaration once" {
+    var b = BodyInput.new(TypeStore.new(null))
+    b.written.start = 2
+    b.types->append(TypeRow{ name: "Item", src: SourceRef.File{ index: 0 }, .. })
+    let src = diag::Source.empty()
+    let a = ast::Arena.new()
+    let shape = FuncShape{ modes: List<ParamMode>.from([ParamMode.Own]), ret: false }
+    let want: checked::Type = b.types->function(shape, [checked::STRING])
+    var row = SignatureRow{
+        callee: Callee{ slot: 1, types: SignatureTypes{ .. }, .. },
+        name: "show",
+        name_start: 0,
+        line: 0,
+        ..
+    }
+    row.callee.types.params->push(
+        ParamType{ name: "s", type: checked::STRING, writable: false, owned: false, start: 0 },
+    )
+    var s = Forward{ out: checked::Bodies.new(), .. }
+    testing::expect(
+        s->function_value(mut b, src, a, ast::ExprRef{ index: 0 }, row, want, null, null) == want,
+    )
+    testing::expect(s.reason == 0 && s.called.len() == 1 && s.function_values.len() == 2)
+    testing::expect(s.out.expr_count() == 2)
+    row.callee.types.params[0].owned = true
+    let read = FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: false }
+    let borrowed: checked::Type = b.types->function(read, [checked::STRING])
+    testing::expect(
+        s->function_value(mut b, src, a, ast::ExprRef{ index: 0 }, row, borrowed, null, null)
+        == checked::ERR,
+    )
+    testing::expect(s.reason == 1214 && s.called.len() == 1)
+}
+
+test "a type argument is refused only for a bound it is proven to miss" {
+    var b = BodyInput.new(TypeStore.new(null))
+    let src = diag::Source.empty()
+    let home = SourceRef.File{ index: 0 }
+    let shape: checked::Type = b.types->append(
+        TypeRow{ name: "Shape", src: home, settled: true, iface: ObjectRef{ id: 0 }, .. },
+    )
+    let plain: checked::Type = b.types->append(
+        TypeRow{ name: "Plain", src: home, settled: true, .. },
+    )
+    let caller: checked::Type = b.types->append(
+        TypeRow{ name: "U", src: home, param: true, open: true, .. },
+    )
+    let shaped = TypeRow{
+        name: "T",
+        src: home,
+        param: true,
+        constraints: List<u32>.from([shape.named_index() ?? 0]),
+        ..
+    }
+    let equal = TypeRow{ name: "T", src: home, param: true, std_ifaces: std_bit(EQ_TAG), .. }
+    let float = TypeRow{ name: "T", src: home, param: true, numeric: FLOAT_BOUND, .. }
+    let any = TypeRow{ name: "T", src: home, param: true, .. }
+    let call = EngineCallUse.Call
+    for t in [plain, caller, checked::TYPE_U32] {
+        let missed: ?ForwardUnmet = b.unmet_bound(src, "take", shaped, t, call)
+        testing::expect(missed != null && missed.code == "unmet-constraint")
+        let floats: ?ForwardUnmet = b.unmet_bound(src, "take", float, t, call)
+        testing::expect(floats != null && floats.code == "unmet-constraint")
+    }
+    let lent: ?ForwardUnmet = b.unmet_bound(src, "take", any, shape, call)
+    testing::expect(lent != null && lent.code == "interface-place")
+    testing::expect(b.unmet_bound(src, "take", equal, plain, call) != null)
+    testing::expect(b.unmet_bound(src, "take", equal, checked::TYPE_U32, call) == null)
+    testing::expect(b.unmet_bound(src, "take", float, checked::TYPE_F32, call) == null)
+    testing::expect(b.unmet_bound(src, "take", any, plain, call) == null)
+    // What the walk doesn't know isn't proven wrong.
+    testing::expect(b.unmet_bound(src, "take", shaped, checked::ERR, call) == null)
+    testing::expect(b.unmet_bound(src, "take", shaped, checked::VOID, call) == null)
+}
+
+test "the part without a `clone` is found once in a type that holds itself" {
+    var types = TypeStore.new(null)
+    let home = SourceRef.File{ index: 0 }
+    let res: checked::Type = types->append(
+        TypeRow{ name: "Res", src: home, settled: true, drops: true, .. },
+    )
+    let tree: checked::Type = types->append(TypeRow{ name: "Tree", src: home, settled: true, .. })
+    let field = Field{ name: "kid", start: 0, type: tree.optional(), .. }
+    types.rows[usize(tree.named_index() ?? 0)].fields->push(field.clone())
+    var seen = List<u32>.new()
+    testing::expect(types.uncloned(tree, mut seen) == null)
+    let part = Field{ name: "res", start: 0, type: res.optional(), .. }
+    types.rows[usize(tree.named_index() ?? 0)].fields->push(part.clone())
+    seen->clear()
+    testing::expect(types.uncloned(tree, mut seen) == res)
+    seen->clear()
+    testing::expect(types.uncloned(res, mut seen) == res)
+    seen->clear()
+    testing::expect(types.uncloned(checked::TYPE_U32, mut seen) == null)
+}
+
+test "a function's name matches a type only with the same modes and one meaning of each variable" {
+    var types = TypeStore.new(null)
+    let home = SourceRef.File{ index: 0 }
+    let t: checked::Type = types->append(
+        TypeRow{ name: "T", src: home, param: true, open: true, .. },
+    )
+    let param = ParamType{ name: "x", type: t, writable: false, owned: false, start: 0 }
+    let f = Callee{
+        slot: 3,
+        types: SignatureTypes{
+            params: List<ParamType>.from([param.clone(), param.clone()]),
+            ret: t,
+            ..
+        },
+        type_params: List<checked::Type>.from([t]),
+        ..
+    }
+    let u32_: checked::Type = checked::TYPE_U32
+    let text: checked::Type = checked::STRING
+    let read = List<ParamMode>.from([ParamMode.Borrow, ParamMode.Borrow])
+    let taken = List<ParamMode>.from([ParamMode.Own, ParamMode.Borrow])
+    let changed = List<ParamMode>.from([ParamMode.Mut, ParamMode.Borrow])
+    let good: checked::Type = types->function(
+        FuncShape{ modes: read.clone(), ret: true },
+        [text, text, text],
+    )
+    testing::expect(types->function_match(f, good, []) == Has.Yes)
+    testing::expect(types->function_match(f, good, [text]) == Has.Yes)
+    testing::expect(types->function_match(f, good, [u32_]) == Has.No)
+    // A type that gives its argument away is met by a function that reads it.
+    let given: checked::Type = types->function(
+        FuncShape{ modes: taken, ret: true },
+        [text, text, text],
+    )
+    testing::expect(types->function_match(f, given, []) == Has.Yes)
+    let write: checked::Type = types->function(
+        FuncShape{ modes: changed, ret: true },
+        [text, text, text],
+    )
+    testing::expect(types->function_match(f, write, []) == Has.No)
+    for args in [[text, u32_, text], [text, text, u32_]] {
+        let bad: checked::Type = types->function(FuncShape{ modes: read.clone(), ret: true }, args)
+        testing::expect(types->function_match(f, bad, []) == Has.No)
+    }
+    testing::expect(types->function_match(f, text, []) == Has.Unknown)
+}
+
+test "a shape is never met only where no type argument can meet it" {
+    var b = BodyInput.new(TypeStore.new(null))
+    let home = SourceRef.File{ index: 0 }
+    let t: checked::Type = b.types->append(
+        TypeRow{ name: "T", src: home, param: true, open: true, .. },
+    )
+    var decls = List<u32>.new()
+    for name in ["Wrap", "Other"] {
+        let decl: u32 = b.types.len()
+        b.types->append(
+            TypeRow{
+                name: name.clone(),
+                src: home,
+                generic: decl,
+                args: List<checked::Type>.from([t]),
+                open: true,
+                ..
+            },
+        )
+        decls->push(decl)
+    }
+    let wrap: checked::Type = b.types->instance(decls[0], [t])
+    let wrapped: checked::Type = b.types->instance(decls[0], [checked::TYPE_U8])
+    let other: checked::Type = b.types->instance(decls[1], [checked::TYPE_U8])
+    let deep: checked::Type = b.types->instance(decls[1], [wrap])
+    testing::expect(b.never_shaped(wrap, checked::TYPE_U8, [t], 0))
+    testing::expect(b.never_shaped(wrap, other, [t], 0))
+    testing::expect(b.never_shaped(deep, other, [t], 0))
+    testing::expect(!b.never_shaped(wrap, wrapped, [t], 0))
+    testing::expect(!b.never_shaped(t, other, [t], 0))
+    testing::expect(!b.never_shaped(wrap, checked::ERR, [t], 0))
+}

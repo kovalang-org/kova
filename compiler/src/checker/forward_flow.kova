@@ -1,0 +1,167 @@
+//! Ownership state for the decision walk. Only changes to bindings that
+//! predate a fork are journaled. Each arm contributes its fallthrough state.
+//! Transfers check the edge where they occur, never by replaying the body.
+import kova_selfhost::checked
+import std
+
+// A subsequent write rules out a single-assignment fix even if only
+// some paths have already written. A read requires all paths to have done so.
+enum ForwardStores implements std::Equality {
+    Unset,
+    Set,
+    Mixed,
+}
+
+struct ForwardState implements std::Equality {
+    live: bool = true,
+    maybe: bool = false,
+    // Zero for ordinary bindings, one for an unset let, otherwise the
+    // statement index + 2 of its first assignment on a reaching path.
+    once: u32 = 0,
+    unset: u32 = 0,
+    stores: ForwardStores = ForwardStores.Unset,
+    // Number of consecutive payloads proved on every incoming edge.
+    present: u8 = 0,
+    // Independent of liveness: a null wrapper is still a readable value.
+    writer_done: bool = false,
+    present_field: u32 = 0,
+    loan: u32 = 0,
+    // The places it may be a view of, if `loan` is itself: a choice of several.
+    sources: u32 = 0,
+    invalid: bool = false,
+    // Fields moved on some path, and those moved on every path.
+    missing: u32 = 0,
+    gone: u32 = 0,
+    sender: ForwardSender = ForwardSender.Unknown,
+    // The lists that a `clear()` left empty and nothing has written since, but
+    // for a local list of clones, whose `sender` says it.
+    emptied: u32 = 0,
+}
+
+struct ForwardDelta {
+    slot: usize,
+    state: ForwardState,
+}
+
+struct ForwardFork {
+    // The arms are blocks, not operands.
+    blocks: bool = false,
+    start: usize,
+    saved: usize,
+    outer: usize,
+    arms: usize = 0,
+    implicit: bool = false,
+    first_arm: u32 = 0,
+    current_arm: u32 = 0,
+    sender_guard: u32 = 0,
+    // The tasks started before it, and before the arm being checked.
+    tasks: u32 = 0,
+    arm_tasks: u32 = 0,
+    jumps: u32 = 0,
+    apart: usize = 0,
+}
+
+struct ForwardLoop {
+    first_loan: usize = 0,
+    changed_loan: usize = 0,
+    iterator_header: bool = false,
+    holder: ?ForwardDrainHolder = null,
+    dead_break: bool = false,
+    endless: bool = false,
+    number: u32 = 1,
+    // Where the loop is written.
+    start: u32 = 0,
+    // The errors, and `rested`, when it began.
+    reports: usize = 0,
+    rested: usize = 0,
+    exits: ForwardFork,
+    limit: usize,
+    scopes: usize,
+    guards: usize,
+}
+
+fn (s: mut Forward)->fork() ForwardFork {
+    let result = ForwardFork{
+        start: s.undo.len(),
+        saved: s.merged.len(),
+        outer: s.limit,
+        tasks: s.tasks,
+        arm_tasks: s.tasks,
+        jumps: s.jumps,
+        apart: s.apart.len(),
+        ..
+    }
+    s.limit = s.locals.len()
+    s.forks += 1
+    return result
+}
+
+// The journal as a statement found it.
+struct ForwardMarks {
+    forks: usize,
+    limit: usize,
+    undo: usize,
+    merged: usize,
+    tasks: u32,
+    apart: usize,
+}
+
+// A fork whose arm holds an error is never joined, yet the walk goes on once
+// the error is reported. No fork outlives its statement, so its marks and what
+// it recorded about locals the outer forks don't know end here. Those locals
+// can be gone when an outer fork rolls back, and an arm it had merged would
+// count as an arm of the outer fork. What the arms did to older locals isn't
+// known, so nothing may be accepted after it.
+fn (s: mut Forward)->close_forks(marks: ForwardMarks) {
+    if s.forks == marks.forks {
+        return
+    }
+    if s.reports.items.len() == 0 && s.pending == 0 {
+        s->stop(1128)
+    }
+    s->join_tasks(marks.tasks, marks.apart)
+    s.forks = marks.forks
+    s.limit = marks.limit
+    s.merged->keep_first(marks.merged)
+    var kept: usize = marks.undo
+    for i in marks.undo..<s.undo.len() {
+        let d: ForwardDelta = s.undo[i]
+        if d.slot <= marks.limit {
+            s.undo[kept] = d
+            kept += 1
+        }
+    }
+    s.undo->keep_first(kept)
+}
+
+fn (s: mut Forward)->update(slot: usize, state: ForwardState) {
+    if slot <= s.limit {
+        s.undo->push(ForwardDelta{ slot: slot, state: s.locals[slot - 1].state })
+    }
+    s.locals[slot - 1].state = state
+}
+
+fn (s: mut Forward)->rollback(start: usize) {
+    for s.undo.len() > start {
+        let d: ForwardDelta = s.undo[s.undo.len() - 1]
+        s.locals[d.slot - 1].state = d.state
+        s.undo->pop()
+    }
+}
+
+fn (s: Forward).source_name(id: checked::LocalId) String {
+    for i in (0..<s.locals.len()).reversed() {
+        if s.locals[i].id != 0 && checked::LocalId.of(s.local_base + s.locals[i].index) == id {
+            return s.parameter_name(i + 1).clone()
+        }
+    }
+    return String.over(s.out.text(s.out.local_row(id).name)).clone()
+}
+
+fn (s: Forward).root(path: u32) usize {
+    var p: u32 = path
+    for (p & 1) != 0 {
+        p = s.parent(p)
+    }
+    return usize(p >> 1)
+}

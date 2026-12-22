@@ -1,0 +1,176 @@
+//! Confusing a method with a type function needs a receiver edit, not
+//! a count that includes the receiver. Vector reductions have a separate
+//! lookup diagnostic for the unavailable lane-wise operation.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (s: mut Forward)->receiver_count_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    f: Callee,
+    receiver: checked::Type,
+    static_call: bool,
+    args: []ast::ExprRef,
+) {
+    if (
+        s.depth != 1
+        || s.lookup_root(a) != e
+        || !f.access.src.in_std()
+        || f.iterator_
+        || f.types.params.len() == 0
+    ) {
+        return
+    }
+    let node: ast::Expr = a.expr(e)
+    let k: ast::ExprKind = node.kind
+    let object: String
+    let at: u32
+    let arrow: bool
+    match k {
+        ast::ExprKind.MethodCall => {
+            if k.name.text(src) != f.short || k.type_args != null {
+                return
+            }
+            object = source_of(src, a, k.object)
+            at = k.name.start
+            arrow = k.arrow
+        }
+        _ => return
+    }
+    if receiver.is_vector() {
+        if !s.single_receiver(a) || arrow {
+            return
+        }
+        let ty: String = b.types.type_name(receiver)
+        if !static_call {
+            // Paired min/max do not name the single-vector reductions.
+            if (
+                (f.short == "min" || f.short == "max")
+                && s.slot(object) != 0
+                && s.lookup_args(b, src, a, args)
+            ) {
+                let advice: LaneAdvice = lane_advice(receiver, ty, f.short, object, object)
+                s.reports->add(
+                    src,
+                    at,
+                    "unknown-function",
+                    advice.message.clone(),
+                    advice.text.clone(),
+                )
+                s->refuse(31)
+            }
+            return
+        }
+        if args.len() != 1 || (f.short != "min" && f.short != "max" && f.short != "sum") {
+            return
+        }
+        let arg: String = source_of(src, a, args[0])
+        let slot: usize = s.slot(arg)
+        if (
+            slot == 0
+            || slot > s.parameters
+            || s.locals[slot - 1].type != receiver
+            || s.locals[slot - 1].writable
+        ) {
+            return
+        }
+        s->value_call_edit(src, node, at, f.short, ty, "v", "${arg}.${f.short}()")
+        return
+    }
+    if !s.lookup_args(b, src, a, args) {
+        return
+    }
+    let row: SignatureRow!RowError = b.sig_at(f.slot)
+    if row.error != null || arrow != row.arrow() {
+        return
+    }
+    let params: []ParamType = f.types.params
+    if static_call {
+        if (
+            receiver != checked::STRING
+            || !s.single_receiver(a)
+            || args.len() != 2
+            || params.len() != 2
+            || params[1].type != checked::STRING
+            || arrow
+        ) {
+            return
+        }
+        let arg: String = source_of(src, a, args[0])
+        if s.slot(arg) == 0 || params[0].owned || params[1].owned || params[1].writable {
+            return
+        }
+        let edit = "${arg}.${f.short}(${source_of(src, a, args[1])})"
+        s->value_call_edit(src, node, at, f.short, "String", params[0].name, own edit)
+        return
+    }
+    let slot: usize = s.slot(object)
+    if slot == 0 || !b.display_ready(params[0].type, 0) {
+        return
+    }
+    let count: usize = params.len() - 1
+    let takes: String
+    let example: String
+    if count == 0 && b.types.default_list(receiver) {
+        takes = "no values"
+        example = ""
+    } else if (
+        count == 1
+        && (
+            (receiver == checked::STRING && params[1].type == checked::STRING)
+            || (row.name == "[]T.sort_by" && args.len() == 0)
+        )
+    ) {
+        takes = "1 value"
+        example = params[1].name.clone()
+    } else {
+        return
+    }
+    let joint: String
+    if arrow {
+        if !s.locals[slot - 1].writable {
+            // Counting arguments bypassed the normal receiver borrow.
+            if s.path == 0 || s.root(s.path) != slot || s.locals[slot - 1].type != receiver {
+                return
+            }
+            s->immutable(b, src, a, s.path, node.start, "->", false)
+        }
+        joint = "->"
+    } else {
+        joint = "."
+    }
+    let ty: String = b.table_type_name(params[0].type, src, b.units)
+    s.reports->add(
+        src,
+        node.start,
+        "argument-count",
+        "`${row.name}` takes ${takes} besides the `${ty}` it is called on, but is given ${args.len()}",
+        "write `${object}${joint}${f.short}(${example})`",
+    )
+    s->lookup_failure(a, 31)
+}
+
+fn (s: mut Forward)->value_call_edit(
+    src: diag::Source,
+    node: ast::Expr,
+    at: u32,
+    name: String,
+    ty: String,
+    param: String,
+    edit: own String,
+) {
+    let fix = "write `${edit}`"
+    let piece = diag::Piece{ start: node.start, end: node.end, text: own edit, .. }
+    s.reports->add_edit(
+        src,
+        at,
+        "call-on-value",
+        "`${ty}.${name}` is declared on a value, `fn (${param}: ${ty}).${name}(…)`, so it is called on a value, not on the type",
+        own fix,
+        List<diag::Piece>.from([own piece]),
+    )
+    s->refuse(31)
+}

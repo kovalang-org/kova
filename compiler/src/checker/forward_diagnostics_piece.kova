@@ -1,0 +1,107 @@
+//! `buf[..<got]`, where `got` is the piece `read` filled and not a count.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// Whether a binding's value is what `try r->read(mut buf, io)` gave.
+fn (s: Forward).reads_piece(b: BodyInput, value: checked::ExprId) bool {
+    let bound: checked::ExprKind = s.out.expr(value).kind
+    let call: checked::ExprKind
+    match bound {
+        checked::ExprKind.Try => call = s.out.expr(bound.operand).kind
+        _ => return false
+    }
+    match call {
+        checked::ExprKind.Call => {
+            let sig: SignatureRow!RowError = b.sig_at(call.call.func)
+            return call.call.through == null && sig.error == null && sig.callee.reader_read
+        }
+        _ => return false
+    }
+}
+
+// The name whose bytes the piece in `slot` lies in, as the call wrote it.
+fn (s: Forward).read_buffer(src: diag::Source, a: ast::Arena, slot: usize) ?String in src {
+    let value: ?ast::ExprRef = s.binding_value(a, slot)
+    if value == null || !s.locals[slot - 1].piece {
+        return null
+    }
+    let k: ast::ExprKind = a.expr(value.strip_parens(a)).kind
+    let call: ast::ExprKind
+    match k {
+        ast::ExprKind.Try => call = a.expr(k.value.strip_parens(a)).kind
+        _ => return null
+    }
+    let buffer: ast::ExprKind
+    match call {
+        ast::ExprKind.MethodCall => {
+            if call.args.count != 2 {
+                return null
+            }
+            let first: ast::ExprRef = a.operands.get(call.args)[0]
+            let given: ast::ExprKind = a.expr(first.strip_parens(a)).kind
+            match given {
+                ast::ExprKind.BorrowMut => buffer = a.expr(given.value.strip_parens(a)).kind
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+    match buffer {
+        ast::ExprKind.Name => return src.spelling(buffer.text)
+        _ => return null
+    }
+}
+
+// The end of the slice `e` failed its fit. Reported if it is a piece of the
+// very buffer the slice is taken of.
+fn (s: mut Forward)->piece_as_end(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) {
+    if s.reason != 11 || s.child || s.poisoned || s.refusal != 0 || !s.result_evidence() {
+        return
+    }
+    let node: ast::Expr = a.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Slice => {
+            if (
+                k.inclusive
+                || k.end == null
+                || (k.start != null && source_of(src, a, k.start) != "0")
+                || s.actual.is_optional()
+                || s.actual.is_union()
+                || !b.forward_is_slice(s.actual)
+            ) {
+                return
+            }
+            let object: ast::ExprKind = a.expr(k.object.strip_parens(a)).kind
+            let end: ast::ExprKind = a.expr(k.end.strip_parens(a)).kind
+            let buffer: String
+            match object {
+                ast::ExprKind.Name => buffer = src.spelling(object.text)
+                _ => return
+            }
+            let piece: String
+            match end {
+                ast::ExprKind.Name => piece = src.spelling(end.text)
+                _ => return
+            }
+            let slot: usize = s.slot(piece)
+            if slot == 0 || s.read_buffer(src, a, slot) != buffer {
+                return
+            }
+            let edit = diag::Piece{ start: node.start, end: node.end, text: piece.clone(), .. }
+            var pieces = List<diag::Piece>.from([own edit])
+            let unused: String = b.scope.left_unused(src, mut pieces)
+            s.reports->add_edit(
+                src,
+                node.start,
+                "read-piece",
+                "`read` gives the filled piece of `${buffer}`, not a byte count",
+                "use the returned piece: `${piece}`${unused}",
+                own pieces,
+            )
+            s->reported()
+        }
+        _ => return
+    }
+}

@@ -2221,22 +2221,13 @@ pub fn (c: mut Engine)->engine_loop_names(
     }
     let end: u32 = c.file.arena.expr(x.items).end
     if parser::is_position_name(name) {
-        let message = "`${name}` names the item here, and reads as the index: in a loop the index comes first, and its item second"
+        let message: String = loop_order_message(name)
         if first_text == "_" {
-            let fix: String
-            let note: String
-            if form == EngineLoopNamesKey.ListValue {
-                fix = "for ${name} in 0..<${text}.len()"
-                note = ", for the indices alone"
-            } else {
-                fix = "for ${name}, _ in ${text}"
-                note = ", for the count alone"
-            }
             try c->engine_report_edit(
                 x.item.start,
                 "loop-order",
                 own message,
-                EngineEdit{ start: at, end: end, text: own fix, note: own note, .. },
+                count_alone_edit(at, end, name, text, form == EngineLoopNamesKey.Counted),
             )
         } else if parser::is_position_name(first_text) {
             let fresh: String = try c.engine_fresh_named("x")
@@ -2244,7 +2235,7 @@ pub fn (c: mut Engine)->engine_loop_names(
                 x.item.start,
                 "loop-order",
                 own message,
-                "give the item a name that doesn't read as an index, as in `for ${first_text}, ${fresh} in ${text}`: `${first_text}` reads as one too",
+                two_indices_fix(first_text, fresh, text),
             )
         } else {
             try c->engine_report_edit(
@@ -2307,21 +2298,6 @@ fn (c: Engine).engine_map_changed(
         }
     }
     return false
-}
-
-// zig: loops.zig:goRangeMessage
-fn engine_go_range_message(x: ast::Each, reason: String) String {
-    let at: ?u32 = x.go_range
-    if at == null {
-        panic("expected Go range")
-    }
-    let written: String
-    if x.item.start == at {
-        written = "`range`"
-    } else {
-        written = "`:= range`"
-    }
-    return "there is no ${written} in a `for`: ${reason}"
 }
 
 // zig: loops.zig:goRange
@@ -2414,7 +2390,7 @@ fn (c: mut Engine)->engine_go_reported(before: usize, f: ast::For, x: ast::Each)
 
 // zig: loops.zig:notIterableMessage
 fn (c: mut Engine)->engine_not_iterable_message(text: String, t: checked::Type) String!BodyError {
-    return "`${text}` is ${diag::an(try c->engine_tn(t))}, and a `for` loops over the items of an array, a `List` or a slice, counts over a range, or names an iterator after `in`"
+    return not_iterable_message(text, try c->engine_tn(t))
 }
 
 // zig: loops.zig:notIterable
@@ -2437,7 +2413,7 @@ pub fn (c: mut Engine)->engine_not_iterable(
         )
     }
     if t == checked::STRING && x.go_range != null {
-        let message = "a loop over `${text}`, a `String`, says whether it walks its bytes or its code points, and Go's walks its code points"
+        let message: String = go_string_message(text)
         let position: ?String
         if x.position != null {
             position = c.engine_binds_name(x.position)
@@ -2468,55 +2444,18 @@ pub fn (c: mut Engine)->engine_not_iterable(
             )
             return
         }
-        let note: String
-        if x.position != null {
-            note = ", whose first name counts the passes"
-        } else {
-            note = ""
-        }
-        let lead = "loop over its items, read in place: write "
-        if x.go_range != null {
-            let prefix: String
-            if x.position != null {
-                prefix = "${x.position.text(c.src)}, "
-            } else {
-                prefix = ""
-            }
-            let edit = EngineEdit{
-                start: f.start,
-                end: end,
-                text: "for ${prefix}${item} in ${text}.items()",
-                lead: own lead,
-                note: own note,
-                ..
-            }
-            return try c->engine_report_edit(at, "not-iterable", own message, own edit)
-        }
-        let edit = EngineEdit{
-            start: at,
-            end: end,
-            text: "${text}.items()",
-            lead: own lead,
-            note: own note,
-            ..
-        }
+        let edit: EngineEdit = set_loop_edit(c.src, f.start, at, end, x, item, text)
         return try c->engine_report_edit(at, "not-iterable", own message, own edit)
     }
     let named: ?u32 = t.named_index()
     if named != null && try c->engine_channel_kind(named) == EngineChannelKind.Receiver {
-        let head: String
-        if item == "_" {
-            head = "for ${text}.receive(${c.engine_wait_capability()}) != null"
-        } else {
-            head = "for let ${item} = ${text}.receive(${c.engine_wait_capability()})"
-        }
-        let edit = EngineEdit{
-            start: f.start,
-            end: end,
-            text: own head,
-            lead: "receive until null: write ",
-            ..
-        }
+        let edit: EngineEdit = receiver_loop_edit(
+            f.start,
+            end,
+            item,
+            text,
+            c.engine_wait_capability(),
+        )
         return try c->engine_report_edit(at, "not-iterable", own message, own edit)
     }
     if x.go_range != null && t.is_int() {
@@ -2576,20 +2515,9 @@ pub fn (c: mut Engine)->engine_not_iterable(
             if callee.owner != ours {
                 continue
             }
-            if count == 3 {
-                walks->append(", or another of its iterators")
+            if !offer_walk(mut walks, count, callee, item, text) {
                 break
             }
-            if count != 0 {
-                walks->append(", or ")
-            }
-            let args: String
-            if callee.types.params.len() > 1 {
-                args = "…"
-            } else {
-                args = ""
-            }
-            walks->append("`for ${item} in ${text}.${callee.short}(${args}) {`")
             count += 1
         }
     }
@@ -2601,11 +2529,8 @@ pub fn (c: mut Engine)->engine_not_iterable(
     } else if t.is_int() {
         let bound: String = c.engine_bound_spelling(x.items)
         fix = "count with a range, as in `for ${item} in 0..<${bound} {`"
-    } else if t.is_vector() {
-        let lane: String = checked::BUILTIN_NAMES[usize(t.lane().word())]
-        fix = "work on all the lanes at once, as `${text}.sum()`; or store them in an array, `${text}.store(mut lanes)` with `var lanes: [${t.lane_count()}]${lane} = …`, and loop over that"
-    } else if t.is_mask() {
-        fix = "read it with `${text}.any()`, `${text}.all()`, `${text}.count()` or `${text}.first()`"
+    } else if t.is_lanes() {
+        fix = lanes_loop_fix(t, text)
     } else if held != null {
         fix = "loop over what it holds, as in `${held} {`"
     } else if ours != null {
@@ -2628,7 +2553,7 @@ fn (c: mut Engine)->engine_map_loop(
     let at: u32 = c.file.arena.expr(x.items).start
     let end: u32 = c.file.arena.expr(x.items).end
     let item: String = x.item.text(c.src).clone()
-    let words: String = "loop over its entries, `for e in ${text}.entries() {`, each `e.key` and `e.value`, read in place"
+    let words: String = map_loop_words(text)
     if x.mut_ != null {
         c->engine_report(
             at,
@@ -2670,55 +2595,28 @@ fn (c: mut Engine)->engine_map_loop(
     }
     ast::walk(f.body, c.file.arena, mut uses)
     if uses.changed {
-        let fix = "entries are read-only: for a local change, walk `for e in ${text}.entries() {` and copy `e.key` or `e.value` into a `var` (use `.clone()` if needed); to update values in a writable map, use `for v in mut ${text}->values() {`, assigning the whole value with `v.* = …`; to replace a key, remove the old key and insert the new one after the loop"
-        c->engine_report(at, "not-iterable", own message, own fix)
+        c->engine_report(at, "not-iterable", own message, changed_entry_fix(text))
         return
     }
     if uses.single {
         // One name: read as an entry, it is one; `_` counts the entries.
         if value == null || uses.reads_entry {
-            let fixed: String = "for ${item} in ${text}.entries()"
-            let edit = EngineEdit{
-                start: f.start,
-                end: end,
-                text: own fixed,
-                lead: "loop over its entries, read in place: write ",
-                ..
-            }
+            let edit: EngineEdit = single_entry_edit(f.start, end, item, text)
             return try c->engine_report_edit(at, "not-iterable", own message, own edit)
         }
-        let fix = "${words}; then `e.key` for `${item}` where it means the key, `e.value` where it means the value"
+        let fix: String = single_entry_fix(text, item)
         c->engine_report(at, "not-iterable", own message, own fix)
         return
     }
     // A second name that reads as the key, as `for v, k in m`, may be the
     // writer's order or a swap: which part each names isn't sure.
     if value != null && (value == "k" || value == "key") {
-        let fix = "${words}; `${item}` reads as the key, and a loop's first name was its key: `e.key` for the one meant as the key, `e.value` for the other"
+        let fix: String = ambiguous_key_fix(words, item)
         c->engine_report(at, "not-iterable", own message, own fix)
         return
     }
-    let key_part: String
-    let value_part: String
-    let both: String
-    if key != null && value != null {
-        both = " and "
-    } else {
-        both = ""
-    }
     if uses.anon {
-        if key != null {
-            key_part = "`e.key` for `${key}`"
-        } else {
-            key_part = ""
-        }
-        if value != null {
-            value_part = "`e.value` for `${value}`"
-        } else {
-            value_part = ""
-        }
-        let fix = "${words}; then ${key_part}${both}${value_part} in the body, but not in the anonymous function that names it again"
-        c->engine_report(at, "not-iterable", own message, own fix)
+        c->engine_report(at, "not-iterable", own message, shadowed_entry_fix(text, key, value))
         return
     }
     // An entry the body never reads is `_`.
@@ -2728,146 +2626,8 @@ fn (c: mut Engine)->engine_map_loop(
     } else {
         e = try c.engine_entry_name()
     }
-    let fixed: String = "for ${e} in ${text}.entries()"
-    var pieces = List<diag::Piece>.new()
-    for u in uses.found {
-        let written: ast::Expr = c.file.arena.expr(u)
-        let name: String = c.engine_source(u)
-        let part: String
-        if key != null && name == key {
-            part = "key"
-        } else {
-            part = "value"
-        }
-        pieces->push(
-            diag::Piece{ start: written.start, end: written.end, text: "${e}.${part}", .. },
-        )
-    }
-    let note: String
-    if uses.found.len() == 0 {
-        note = ""
-    } else {
-        let k: String
-        if key != null {
-            k = "`${e}.key` for `${key}`"
-        } else {
-            k = ""
-        }
-        let v: String
-        if value != null {
-            v = "`${e}.value` for `${value}`"
-        } else {
-            v = ""
-        }
-        note = ", then ${k}${both}${v} in the body"
-    }
-    let edit = EngineEdit{
-        start: f.start,
-        end: end,
-        text: own fixed,
-        lead: "loop over its entries, each `e.key` and `e.value`, read in place: write ",
-        note: own note,
-        also: own pieces,
-        ..
-    }
+    let edit: EngineEdit = entries_loop_edit(c.file.arena, f.start, end, text, e, uses)
     return try c->engine_report_edit(at, "not-iterable", own message, own edit)
-}
-
-struct EngineEntryUses implements ast::Visitor {
-    // The file's text, which the names spell.
-    src: diag::Source,
-    key: ?String,
-    value: ?String,
-    single: bool,
-    found: List<ast::ExprRef>,
-    changed: bool = false,
-    reads_entry: bool = false,
-    anon: bool = false,
-}
-
-// zig: loops.zig:EntryUses.binds
-fn (u: EngineEntryUses).binds(name: String) bool {
-    let key: ?String = u.key
-    let value: ?String = u.value
-    return (key != null && key == name) || (value != null && value == name)
-}
-
-// zig: loops.zig:EntryUses.changes
-fn (u: mut EngineEntryUses)->changes(place: ast::ExprRef, arena: ast::Arena) {
-    let root: ast::ExprRef = engine_part_root(place.whole_write(arena) ?? place, arena)
-    let kind: ast::ExprKind = arena.expr(root).kind
-    match kind {
-        ast::ExprKind.Name => {
-            if u.binds(u.src.spelling(kind.text)) {
-                u.changed = true
-            }
-        }
-        _ => {}
-    }
-}
-
-// zig: loops.zig:EntryUses.expr
-fn (u: mut EngineEntryUses)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
-    if u.changed {
-        return ast::Walked.Next
-    }
-    let kind: ast::ExprKind = arena.expr(e).kind
-    match kind {
-        ast::ExprKind.Name => {
-            if !u.single && u.binds(u.src.spelling(kind.text)) {
-                u.found->push(e)
-            }
-        }
-        ast::ExprKind.Field => {
-            if u.single {
-                let object: ast::ExprKind = (
-                    arena.expr(parser::strip_parens(kind.object, arena)).kind
-                )
-                match object {
-                    ast::ExprKind.Name => {
-                        let field: String = u.src.spelling(kind.name.spelling)
-                        if (
-                            u.binds(u.src.spelling(object.text))
-                            && (field == "key" || field == "value")
-                        ) {
-                            u.reads_entry = true
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        ast::ExprKind.BorrowMut => u->changes(kind.value, arena)
-        ast::ExprKind.MethodCall => {
-            if kind.arrow {
-                u->changes(kind.object, arena)
-            }
-        }
-        ast::ExprKind.Anon => {
-            for p in arena.anon_params.get(kind.value.params) {
-                if u.binds(u.src.spelling(p.name.spelling)) {
-                    u.anon = true
-                    return ast::Walked.Next
-                }
-            }
-        }
-        _ => {}
-    }
-    return ast::Walked.Descend
-}
-
-// zig: loops.zig:EntryUses.assign
-fn (u: mut EngineEntryUses)->assign(a: ast::Assign, arena: ast::Arena) ast::Walked {
-    u->changes(a.target, arena)
-    return ast::Walked.Descend
-}
-
-fn (_: mut EngineEntryUses)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
-    return ast::Walked.Descend
-}
-
-fn (_: mut EngineEntryUses)->loop(_: ast::For, _: ast::Arena) ast::Walked {
-    return ast::Walked.Descend
 }
 
 // zig: loops.zig:entryName
@@ -2923,10 +2683,10 @@ fn (c: mut Engine)->engine_step_fix(
         let params: []ParamType = sig.callee.types.params
         let short: String = sig.callee.short
         if params.len() == 1 && params[0].writable && place {
-            return "step it with `${short}` in a `for let`: `for let ${item} = ${text}->${short}() {`"
+            return step_in_place(short, item, text)
         }
         if params.len() == 1 && params[0].writable {
-            return "step it with `${short}` in a `for let`: `var at = ${text}`, then `for let ${item} = at->${short}() {`"
+            return step_copy(short, item, text, "at")
         }
         if params.len() != 2 || !params[1].writable {
             continue
@@ -2949,9 +2709,9 @@ fn (c: mut Engine)->engine_step_fix(
                 break
             }
         }
-        return "walk it with a position, stepped by `${short}` in a `for let`: `var at = ${start}`, then `for let ${item} = ${text}.${short}(mut at) {`"
+        return step_position(short, item, text, start, "at")
     }
-    return "walk it with a position of plain data, as an index or a handle, and a function of `${type_name}` that steps it, as `fn (t: ${type_name}).next(at: mut Pos) ?V in t`, null at the end; then `var at = …` and `for let ${item} = ${text}.next(mut at) {`"
+    return step_plain(type_name, item, text)
 }
 
 // zig: loops.zig:counts
@@ -3063,7 +2823,7 @@ pub fn (c: Engine).engine_loop_binding() FixModule!BodyError {
 
 pub fn (c: Engine).engine_string_loop_fix(text: String) String!BodyError {
     let b: FixModule = try c.engine_loop_binding()
-    return "loop over its bytes, `for b in ${text}.bytes() {`, or its pieces, as `for line in ${text}.lines() {`, `.split(sep)` or `.words()`; for code points write `for cp in ${b.name}::code_points(${text}) {`${b.engine_hint()}"
+    return b.string_loop_fix(text)
 }
 
 pub fn (c: mut Engine)->engine_go_range_fix(
@@ -3095,12 +2855,6 @@ pub fn (c: mut Engine)->engine_go_range_fix(
     let n: checked::Text = c.out->intern(next)
     let also: checked::Run<checked::Text> = c.out->add_text_run([i, r, n])
     let u: String = try c.engine_fresh_avoiding("u", also)
-    let read: String
-    if item != null {
-        read = ", and `${u}.code_point` for `${item}`"
-    } else {
-        read = ""
-    }
-    let fix = "for the byte offset each code point starts at, `${position}`, write `var ${next}: usize = 0` and `for let ${u} = ${b.name}::get(${text}, ${next}) {`, whose body starts `let ${position} = ${next}` and `${next} += ${u}.encoded_length`${read}${b.engine_hint()}"
+    let fix: String = b.offset_loop_fix(text, position, item, next, u)
     c->engine_report(at, "not-iterable", msg.clone(), own fix)
 }

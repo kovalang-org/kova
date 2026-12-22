@@ -13,7 +13,7 @@ import std::mem
 // Site, spellings, diagnostic code, answer. An empty answer uses the source
 // to build a fix instead. Qualified calls include the separator as written.
 // A one-word type answer replaces the name, preserving its arguments.
-const LOOKUP_RULES: [38][4]String = [
+const LOOKUP_RULES: [40][4]String = [
     [
         "call",
         "int",
@@ -82,6 +82,18 @@ const LOOKUP_RULES: [38][4]String = [
         "format format! sprintf snprintf fmt.Sprintf fmt::Sprintf",
         "string-format",
         "interpolate values in the text, as in `\"value: \${x}\"`, with options after a colon, as in `\"\${x:>8.2}\"`",
+    ],
+    [
+        "form",
+        ".{…}",
+        "tuple",
+        "write an array literal, `[a, b]`, or a struct literal, which names its type, as in `Point{ x: 1, y: 2 }`; a value printed goes in the text, as in `\"n=\${n}\\n\"`",
+    ],
+    [
+        "form",
+        "...x",
+        "pack",
+        "pass a slice as it is: a function takes many values of one type as `[]T`, and a callback gets no arguments passed beside it",
     ],
     ["io", "println print", "print", ""],
     ["io", "exit", "exit", ""],
@@ -366,8 +378,8 @@ pub fn (c: mut Engine)->engine_report_join(
         panic("missing string addition rule")
     }
     let message = "`+` doesn't join strings: a new `String` is made by interpolation, which allocates where it is written"
-    let left: ?String = c.engine_join_operand(l)
-    let right: ?String = c.engine_join_operand(r)
+    let left: ?String = join_operand(c.src, c.file.arena, l)
+    let right: ?String = join_operand(c.src, c.file.arena, r)
     if left != null && right != null {
         let edit = EngineEdit{ start: start, end: end, text: "${prefix}\"${left}${right}\"", .. }
         try c->engine_report_edit(at, own rule.code, own message, own edit)
@@ -376,13 +388,13 @@ pub fn (c: mut Engine)->engine_report_join(
     }
 }
 
-fn (c: Engine).engine_join_operand(e: ast::ExprRef) ?String {
-    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
-    let source: String = c.engine_source(x)
+fn join_operand(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ?String {
+    let x: ast::ExprRef = parser::strip_parens(e, a)
+    let source: String = source_of(src, a, x)
     if source.contains("\r") || source.contains("\n") {
         return null
     }
-    match c.file.arena.expr(x).kind {
+    match a.expr(x).kind {
         ast::ExprKind.String => {
             if source[0] == '"' && lexer::quote_width(source, 0) == 1 {
                 let body: String = source[1..<(source.len() - 1)]
@@ -570,32 +582,78 @@ pub fn (c: mut Engine)->engine_print_fix(
     newline: bool,
     to_err: bool,
 ) !BodyError {
+    let arena: ast::Arena = c.file.arena
+    let given: PrintedArgs = PrintedArgs.of(arena, arena.operands.get(written_args))
+    var types = List<checked::Type>.new()
+    for a in given.args {
+        types->push(try c->engine_arg_alone_type(a))
+    }
+    let given_io: bool = (
+        types.len() > 0
+        && try c->engine_types_capability(types[types.len() - 1]) == EngineCapability.Io
+    )
+    let p: PrintRepair = given.repair(
+        c.src,
+        c.file.arena,
+        e,
+        what,
+        types,
+        given_io,
+        newline,
+        to_err,
+    )
+    let at: u32 = c.file.arena.expr(e).start
+    let edit: ?EngineEdit = p.edit
+    if edit == null {
+        c->engine_report(at, own p.code, own p.message, own p.fix)
+        return
+    }
+    let ret: checked::Type = try c->engine_std_ret(edit.import_ ?? "", "print")
+    let fix: EngineFix = try c->engine_call_fix(edit, ret)
+    c->engine_report_fix(at, own p.code, own p.message, own fix)
+}
+
+// The values of a print call from another language, out of Zig's `.{…}`.
+struct PrintedArgs {
+    args: List<ast::ExprRef>,
+    zig: bool,
+}
+
+struct PrintRepair {
+    code: String,
+    message: String,
+    // Null where only the words say what to write.
+    edit: ?EngineEdit,
+    fix: String,
+}
+
+fn PrintedArgs.of(arena: ast::Arena, written: []ast::ExprRef) PrintedArgs {
     var flat = List<ast::ExprRef>.new()
     var zig = false
-    for a in c.file.arena.operands.get(written_args) {
-        let kind: ast::ExprKind = c.file.arena.expr(a).kind
+    for a in written {
+        let kind: ast::ExprKind = arena.expr(a).kind
         match kind {
             ast::ExprKind.Tuple => {
-                flat->append(c.file.arena.operands.get(kind.items))
+                flat->append(arena.operands.get(kind.items))
                 zig = true
             }
             _ => flat->push(a)
         }
     }
-    var types = List<checked::Type>.new()
-    for a in flat {
-        types->push(try c->engine_arg_alone_type(a))
-    }
-    var given_io = false
-    if flat.len() > 0 {
-        let cap: ?EngineCapability = try c->engine_types_capability(types[flat.len() - 1])
-        if cap != null {
-            match cap {
-                EngineCapability.Io => given_io = true
-                _ => {}
-            }
-        }
-    }
+    return PrintedArgs{ args: own flat, zig: zig }
+}
+
+fn (p: PrintedArgs).repair(
+    src: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    what: ?String,
+    types: []checked::Type,
+    given_io: bool,
+    newline: bool,
+    to_err: bool,
+) PrintRepair {
+    let flat: []ast::ExprRef = p.args
     var n: usize = flat.len()
     if given_io {
         n -= 1
@@ -606,22 +664,24 @@ pub fn (c: mut Engine)->engine_print_fix(
     } else {
         nl = ""
     }
-    var style = EngineStyleKey.Any
-    if zig {
-        style = EngineStyleKey.Zig
-    } else if what != null {
-        if what.ends_with("!") {
-            style = EngineStyleKey.Braces
-        } else if what.ends_with("f") {
-            style = EngineStyleKey.Percent
-        }
-    }
     let written: ?String
-    if n == 1 && style == EngineStyleKey.Any && c.engine_body(flat[0]) != null {
-        let body: String = c.engine_body(flat[0]) ?? ""
+    if (
+        n == 1
+        && !p.zig
+        && what != null
+        && !what.ends_with("f")
+        && !what.ends_with("!")
+        && literal_body(src, arena, flat[0]) != null
+    ) {
+        let body: String = literal_body(src, arena, flat[0]) ?? ""
         written = "\"${body}${nl}\""
-    } else if n == 1 && !newline && types[0] == checked::STRING && c.engine_body(flat[0]) == null {
-        written = c.engine_source(flat[0])
+    } else if (
+        n == 1
+        && !newline
+        && types[0] == checked::STRING
+        && literal_body(src, arena, flat[0]) == null
+    ) {
+        written = source_of(src, arena, flat[0])
     } else if n == 0 {
         let empty: String
         if newline {
@@ -631,9 +691,13 @@ pub fn (c: mut Engine)->engine_print_fix(
         }
         written = "\"${empty}${nl}\""
     } else {
-        let args: ast::Run<ast::ExprRef> = c.file.arena.operands->add(flat[0..<n])
-        let run: checked::Run<checked::Type> = c.out->add_types(types[0..<n])
-        written = c.engine_interpolation_text(args, run, style, nl)
+        let style: String
+        if !p.zig && what != null {
+            style = what.clone()
+        } else {
+            style = ".{"
+        }
+        written = printed_text(src, arena, style, flat[..<n], types[..<n], nl)
     }
     let call: String
     let module: String
@@ -655,29 +719,26 @@ pub fn (c: mut Engine)->engine_print_fix(
     }
     let stream: String
     if given_io {
-        stream = c.engine_source(flat[n])
+        stream = source_of(src, arena, flat[n])
     } else {
         stream = "io"
     }
-    let node: ast::Expr = c.file.arena.expr(e)
+    let node: ast::Expr = arena.expr(e)
     if written == null {
-        c->engine_report(
-            node.start,
-            own code,
-            own message,
-            "write `${call}(\"…\", ${stream})`, each value in the text as `\${x}`, its options after a colon, as `\${x:>8.2}` for a width of 8 and 2 places",
-        )
-        return
+        return PrintRepair{
+            code: own code,
+            message: own message,
+            edit: null,
+            fix: "write `${call}(\"…\", ${stream})`, each value in the text as `\${x}`, its options after a colon, as `\${x:>8.2}` for a width of 8 and 2 places",
+        }
     }
     let edit = EngineEdit{
         start: node.start,
         end: node.end,
         text: "${call}(${written}, ${stream})",
-        import_: module.clone(),
+        import_: own module,
         io: !given_io,
         ..
     }
-    let ret: checked::Type = try c->engine_std_ret(module, "print")
-    let fix: EngineFix = try c->engine_call_fix(edit, ret)
-    c->engine_report_fix(node.start, own code, own message, own fix)
+    return PrintRepair{ code: own code, message: own message, edit: own edit, fix: "" }
 }

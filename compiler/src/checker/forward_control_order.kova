@@ -1,0 +1,340 @@
+//! The decision order is test, block, test, block. The wire numbers all
+//! tests before any block. Move only the intervening packet segments, not
+//! the decisions: later tests depend on the earlier arms' false exits.
+import kova_selfhost::checked
+
+struct ForwardCut {
+    uses: usize,
+    places: usize,
+    points: usize,
+    fields: usize,
+}
+
+fn (f: ForwardEvents).cut() ForwardCut {
+    return ForwardCut{
+        uses: f.uses.len(),
+        places: f.projections.len(),
+        points: f.cleanup.len(),
+        fields: f.components.len(),
+    }
+}
+
+struct ForwardShift {
+    from: u32,
+    to: u32,
+    before: u32,
+    after: u32,
+    repeat: bool = false,
+    // How far a repeated run lies behind the one it copies.
+    runs: u32 = 0,
+}
+
+fn (d: ForwardShift).site(id: u32) u32 {
+    return id - d.from + d.to
+}
+
+fn (d: ForwardShift).place(id: u32) u32 {
+    return id - d.before + d.after
+}
+
+// Each test or block is a complete subtree. Only its root has a parent
+// outside the segment. Call and injection tables use explicit links, so
+// they stay in decision order; only embedded occurrence/place IDs move.
+fn (f: mut ForwardEvents)->shift_use(d: ForwardShift, original: ForwardUse, root: bool) ForwardUse {
+    var use: ForwardUse = original
+    if !root {
+        use.parent = d.site(use.parent)
+    }
+    use.end = d.site(use.end)
+    var edge: ForwardEdge = use.edge
+    match edge {
+        ForwardEdge.Iterate => {
+            if edge.outer > d.from {
+                edge.outer = d.site(edge.outer)
+            }
+        }
+        ForwardEdge.Store => {
+            edge.target = d.site(edge.target)
+            edge.input = d.site(edge.input)
+        }
+        ForwardEdge.Join => {
+            edge.rhs = d.site(edge.rhs)
+            if use.value.backing == checked::Backing.Place {
+                use.value.place.index = d.place(use.value.place.index)
+            }
+        }
+        ForwardEdge.NullTest => edge.input = d.site(edge.input)
+        ForwardEdge.Subject => edge.home = d.place(edge.home)
+        ForwardEdge.Spawn => {
+            if edge.home != null {
+                edge.home = d.place(edge.home)
+            }
+        }
+        ForwardEdge.Destination => {
+            if edge.projected {
+                use.value.place.index = d.place(use.value.place.index)
+            }
+        }
+        ForwardEdge.ErrorArm, ForwardEdge.Projected => {
+            use.value.place.index = d.place(use.value.place.index)
+        }
+        ForwardEdge.Call => {
+            if d.repeat {
+                let first = u32(f.arguments.len())
+                for i in 0..<edge.count {
+                    let arg: ForwardArgument = f.arguments[usize(edge.first + i)]
+                    f.arguments->push(arg)
+                }
+                edge.first = first
+            }
+            for i in 0..<edge.count {
+                let arg: mut ForwardArgument = mut f.arguments[usize(edge.first + i)]
+                arg.input = d.site(arg.input)
+                if arg.run != 0 {
+                    arg.run += d.runs
+                }
+            }
+        }
+        ForwardEdge.Foreign => {
+            if d.repeat {
+                let first = u32(f.foreign.len())
+                for i in 0..<edge.count {
+                    let arg: ForwardForeignEdge = f.foreign[usize(edge.first + i)]
+                    f.foreign->push(arg)
+                }
+                edge.first = first
+            }
+            for i in 0..<edge.count {
+                let arg: mut ForwardForeignEdge = mut f.foreign[usize(edge.first + i)]
+                if arg.input != 0 {
+                    arg.input = d.site(arg.input)
+                }
+            }
+        }
+        _ => {}
+    }
+    use.edge = edge
+    var link: u32 = use.injection
+    for link != 0 {
+        var item: ForwardInjection = f.injections[usize(link - 1)]
+        if item.value.backing == checked::Backing.Place {
+            item.value.place.index = d.place(item.value.place.index)
+        }
+        let next: u32 = item.inner
+        if d.repeat {
+            if link == use.injection {
+                use.injection = u32(f.injections.len()) + 1
+            }
+            if next != 0 {
+                item.inner = u32(f.injections.len()) + 2
+            }
+            f.injections->push(item)
+        } else {
+            f.injections[usize(link - 1)] = item
+        }
+        link = next
+    }
+    return use
+}
+
+fn (f: mut ForwardEvents)->shift_place(d: ForwardShift, old: ForwardProjection) ForwardProjection {
+    var p: ForwardProjection = old
+    p.site = d.site(p.site)
+    // All projections share one run. Only its owner moves the call and home.
+    if p.run != 0 {
+        p.run += d.runs
+    }
+    if p.run != 0 && p.synthetic == checked::SyntheticRole.PendingOwner {
+        let run: mut ForwardRun = mut f.layout.runs[usize(p.run - 1)]
+        run.input = p.site
+        run.call = d.site(run.call)
+        run.home = d.place(run.home)
+    }
+    var step: ?checked::Step = p.step
+    match step {
+        checked::Step.Item => step.index.index = d.site(step.index.index)
+        checked::Step.RawItem => step.index.index = d.site(step.index.index)
+        null, _ => {}
+    }
+    p.step = step
+    if p.previous && p.target != null {
+        p.target = checked::PlaceId{ index: d.place(p.target.index) }
+    }
+    return p
+}
+
+fn (f: mut ForwardEvents)->shift_debt(d: ForwardShift, old: ForwardDebt) ForwardDebt {
+    var debt: ForwardDebt = old
+    debt.site = d.site(debt.site)
+    match debt.role {
+        checked::PointRole.Acquisition => {
+            if debt.run {
+                debt.local += d.runs
+            } else if debt.live && debt.parts != 0 {
+                var member: ForwardMember = f.members[usize(debt.parts - 1)]
+                member.home = d.place(member.home)
+                if d.repeat {
+                    f.members->push(member)
+                    debt.parts = u32(f.members.len())
+                } else {
+                    f.members[usize(debt.parts - 1)] = member
+                }
+            }
+        }
+        checked::PointRole.FailedTry, checked::PointRole.Absent => {
+            if debt.owner {
+                debt.local = d.place(debt.local)
+            }
+        }
+        checked::PointRole.BeginExpression, checked::PointRole.ExpressionFinish => {
+            if debt.retire == 0 {
+                debt.local = d.place(debt.local)
+            }
+        }
+        _ => {}
+    }
+    return debt
+}
+
+// `temps` are the borrowed temporaries before any segment moved. The caller has
+// dropped those of the segments from the list.
+fn (f: mut ForwardEvents)->append_segment(
+    lo: ForwardCut,
+    hi: ForwardCut,
+    d: ForwardShift,
+    temps: []u32,
+) {
+    for site in temps {
+        if usize(site) > lo.uses && usize(site) <= hi.uses {
+            f.borrowed_temps->push(d.site(site))
+        }
+    }
+    for i in lo.uses..<hi.uses {
+        let original: ForwardUse = f.uses[i]
+        let use: ForwardUse = f->shift_use(d, original, original.parent <= d.from)
+        f.uses->push(use)
+    }
+    for i in lo.places..<hi.places {
+        let original: ForwardProjection = f.projections[i]
+        let p: ForwardProjection = f->shift_place(d, original)
+        f.projections->push(p)
+    }
+    for i in lo.points..<hi.points {
+        let original: ForwardDebt = f.cleanup[i]
+        let debt: ForwardDebt = f->shift_debt(d, original)
+        f.cleanup->push(debt)
+    }
+    for i in lo.fields..<hi.fields {
+        var field: checked::Component = f.components[i]
+        field.object.index = d.site(field.object.index)
+        field.input.index = d.site(field.input.index)
+        f.components->push(field)
+    }
+}
+
+// Takes out the borrowed temporaries after the first `uses` sites, and gives the
+// whole list as it was.
+fn (f: mut ForwardEvents)->lift_temps(uses: usize) List<u32> {
+    let before: List<u32> = f.borrowed_temps.clone()
+    f.borrowed_temps->clear()
+    for site in before {
+        if usize(site) <= uses {
+            f.borrowed_temps->push(site)
+        }
+    }
+    return before
+}
+
+// The same block supplies both arms of `null, _`. Give each occurrence
+// fresh places, conversions, arguments, homes and cleanup points. Captures
+// name bindings only, so both share them.
+fn (f: mut ForwardEvents)->repeat_arm(lo: ForwardCut) bool {
+    let hi: ForwardCut = f.cut()
+    for i in lo.points..<hi.points {
+        // The items of a C run have an effect that names its own loop.
+        if f.cleanup[i].run && f.cleanup[i].role != checked::PointRole.Acquisition {
+            return false
+        }
+    }
+    for site in f.borrowed_temps {
+        // Nothing of an arm is still lent at its end.
+        if usize(site) > lo.uses {
+            return false
+        }
+    }
+    let runs: usize = f.layout.runs.len()
+    var first: usize = runs
+    for first != 0 && usize(f.layout.runs[first - 1].input) > lo.uses {
+        first -= 1
+    }
+    for i in first..<runs {
+        let run: ForwardRun = f.layout.runs[i]
+        f.layout.runs->push(run)
+    }
+    f->append_segment(
+        lo,
+        hi,
+        ForwardShift{
+            from: u32(lo.uses),
+            to: u32(hi.uses),
+            before: u32(lo.places),
+            after: u32(hi.places),
+            repeat: true,
+            runs: u32(runs - first),
+        },
+        [],
+    )
+    return true
+}
+
+// Stage the permuted columns in their own spare capacity. The first test
+// and the final blocks stay in place; only intervening segments move.
+fn (f: mut ForwardEvents)->order_tests(cuts: []ForwardCut) {
+    let base: ForwardCut = cuts[0]
+    let end: ForwardCut = f.cut()
+    let temps: List<u32> = f->lift_temps(base.uses)
+    for first in [usize(1), usize(0)] {
+        var k: usize = first
+        for k + 1 < cuts.len() {
+            let lo: ForwardCut = cuts[k]
+            let d = ForwardShift{
+                from: u32(lo.uses),
+                to: u32(base.uses + f.uses.len() - end.uses),
+                before: u32(lo.places),
+                after: u32(base.places + f.projections.len() - end.places),
+                ..
+            }
+            f->append_segment(lo, cuts[k + 1], d, temps)
+            k += 2
+        }
+    }
+    for i in end.uses..<f.uses.len() {
+        f.uses[base.uses + i - end.uses] = f.uses[i]
+    }
+    f.uses->keep_first(end.uses)
+    for i in end.places..<f.projections.len() {
+        f.projections[base.places + i - end.places] = f.projections[i]
+    }
+    f.projections->keep_first(end.places)
+    for i in end.points..<f.cleanup.len() {
+        f.cleanup[base.points + i - end.points] = f.cleanup[i]
+    }
+    f.cleanup->keep_first(end.points)
+    for i in end.fields..<f.components.len() {
+        f.components[base.fields + i - end.fields] = f.components[i]
+    }
+    f.components->keep_first(end.fields)
+}
+
+// A collection PlaceBound or a checked float promotion can become known
+// only after resolving its operand. Insert the parent ahead of that site.
+fn (f: mut ForwardEvents)->operand_parent(first: ForwardCut) u32 {
+    let last: ForwardCut = f.cut()
+    let parent: u32 = f->reserve()
+    f->finish(parent)
+    f->order_tests([first, last, f.cut()])
+    f.current = u32(first.uses) + 1
+    f.uses[first.uses + 1].parent = f.current
+    f.completed = f.current + 1
+    return f.current
+}

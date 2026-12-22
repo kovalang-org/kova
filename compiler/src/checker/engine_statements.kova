@@ -41,7 +41,9 @@ fn (c: mut Engine)->engine_stmt_scoped(ref: ast::Ref<ast::Stmt>) ?checked::Stmt!
         ast::Stmt.Yield => c.ctx.statement.value = s.value.value
         _ => {}
     }
+    c.nesting->enter()
     let result: ?checked::Stmt!BodyError = c->engine_stmt_inner(ref)
+    c.nesting->leave()
     c.ctx.spot = outer_spot
     c.ctx.statement.value = outer.value
     c.ctx.statement.current = outer.current
@@ -71,16 +73,6 @@ pub fn (c: Engine).engine_literal_length(e: ast::ExprRef) ?u64!BodyError {
         }
         ast::ExprKind.ArrayLit => return u64(k.items.len())
         _ => {}
-    }
-    return null
-}
-
-// zig: statements.zig:fieldOfType
-fn engine_field_of_type(fields: []Field, t: checked::Type) ?Field in fields {
-    for f in fields {
-        if f.type == t {
-            return f
-        }
     }
     return null
 }
@@ -299,13 +291,12 @@ pub fn (c: mut Engine)->engine_keep_fix(
 
 // zig: statements.zig:unusedValue
 pub fn (c: mut Engine)->engine_unused_value(e: ast::ExprRef) !BodyError {
-    let fix: String
-    if c.ctx.in_arm {
-        fix = "an arm has no implicit result: assign a typed `let` declared before the match, or write `return` on this line"
-    } else {
-        fix = "bind it with `let`, or check it with `testing::expect`"
-    }
-    c->engine_report(c.file.arena.expr(e).start, "unused-value", "this value is not used", own fix)
+    c->engine_report(
+        c.file.arena.expr(e).start,
+        "unused-value",
+        "this value is not used",
+        unused_value_fix(c.ctx.in_arm),
+    )
 }
 
 // zig: statements.zig:discardedCall
@@ -369,11 +360,6 @@ pub fn (c: mut Engine)->engine_drop_fix(
     }
     let tested: String = engine_test_it(x)
     return EngineFix{ text: "${fix.text}; or ${tested}", edit: own fix.edit, .. }
-}
-
-// zig: statements.zig:testIt
-fn engine_test_it(x: String) String {
-    return "test it: `if ${x}.error != null { … }`; to throw the error away on purpose, leave that block empty"
 }
 
 // zig: statements.zig:callFix
@@ -699,17 +685,7 @@ pub fn (c: Engine).engine_remove_line(l: ast::Local, words: String) EngineFix {
     } else {
         last = l.name.start + 1
     }
-    let start: u32 = c.src.line_starts[usize(c.src.line_col(l.start).line - 1)]
-    let nl: ?usize = c.src.text[usize(last)..].index_of("\n")
-    let end: u32
-    if nl != null {
-        end = last + u32(nl) + 1
-    } else {
-        end = u32(c.src.text.len())
-    }
-    var fix = EngineFix{ text: words.clone(), .. }
-    fix.edit->push(diag::Piece{ start: start, end: end, text: "", .. })
-    return fix
+    return remove_binding(c.src, l.start, last, words)
 }
 
 // zig: statements.zig:firstCall
@@ -1429,27 +1405,8 @@ pub fn (c: mut Engine)->engine_assign_to(a: ast::Assign) ?checked::Stmt!BodyErro
             if op != null {
                 try c->engine_arg_alone(a.target)
                 let by: checked::Type = try c->engine_arg_alone_type(a.value)
-                let object: String = c.engine_source(wk.object)
-                let loop: String
-                if by != checked::ERR && try c->engine_run_items_of(by) != null {
-                    let offset: String
-                    if wk.start != null {
-                        offset = "${c.engine_source(wk.start)} + "
-                    } else {
-                        offset = ""
-                    }
-                    loop = "for i, y in ${c.engine_source(a.value)} { ${object}[${offset}i] ${symbol} y }"
-                } else {
-                    let range: String = c.engine_run_range(written)
-                    loop = "for i in ${range} { ${object}[i] ${symbol} ${c.engine_source(a.value)} }"
-                }
-                let message = "`${symbol}` changes one value, and `${c.engine_source(written)}` is a run of items, which `=` alone copies over"
-                c->engine_report(
-                    a.op_start,
-                    "run-op",
-                    own message,
-                    "change each item in a loop: `${loop}`",
-                )
+                let many: bool = by != checked::ERR && try c->engine_run_items_of(by) != null
+                copy_operation(mut c.diags, c.src, c.file.arena, a, symbol, many)
                 return null
             }
             target = parser::strip_parens(wk.object, c.file.arena)
@@ -2814,32 +2771,6 @@ pub fn (c: mut Engine)->engine_self_grown(i: u32, a: ast::Assign) !BodyError {
     }
 }
 
-// zig: statements.zig:runRange
-fn (c: Engine).engine_run_range(r: ast::ExprRef) String {
-    let x: ast::ExprKind = c.file.arena.expr(r).kind
-    match x {
-        ast::ExprKind.Slice => {
-            let end: String
-            if x.end != null {
-                end = c.engine_bound_spelling(x.end)
-            } else {
-                end = "${c.engine_source(x.object)}.len()"
-            }
-            let start: String
-            if x.start != null {
-                start = c.engine_bound_spelling(x.start)
-            } else {
-                start = "0"
-            }
-            if x.inclusive {
-                return "${start}..=${end}"
-            }
-            return "${start}..<${end}"
-        }
-        _ => panic("expected a range assignment")
-    }
-}
-
 // zig: statements.zig:runItem
 pub fn (c: mut Engine)->engine_statements_run_item(t: checked::Type) checked::Type!BodyError {
     let array: ?EngineTypesArrayOf = try c->engine_array_of(t)
@@ -2908,79 +2839,23 @@ fn (c: mut Engine)->engine_statements_run_length(
     t: checked::Type,
     bounds: [2]?checked::ExprId,
 ) ?u64!BodyError {
-    // Bounds are usize. An inclusive end can be one past the largest usize.
-    var start = Exact{ .. }
-    let first: ?checked::ExprId = bounds[0]
-    if first != null {
-        let k: checked::ExprKind = c.out.expr(first).kind
-        match k {
-            checked::ExprKind.Int => start.lo = k.value.low
-            _ => return null
-        }
-    }
-    let last: ?checked::ExprId = bounds[1]
-    var end = Exact{ .. }
-    if last != null {
-        let k: checked::ExprKind = c.out.expr(last).kind
-        match k {
-            checked::ExprKind.Int => end.lo = k.value.low
-            _ => return null
-        }
-        let x: ast::ExprKind = c.file.arena.expr(r).kind
-        match x {
-            ast::ExprKind.Slice => {
-                if x.inclusive {
-                    end = end + Exact{ lo: 1, .. }
-                }
-            }
-            _ => panic("expected a range assignment")
-        }
-    } else {
+    var length: ?u64 = null
+    if bounds[1] == null {
         let array: ?EngineTypesArrayOf = try c->engine_array_of(t)
-        if array == null {
-            return null
+        if array != null {
+            length = array.len
         }
-        end.lo = array.len
     }
-    if end < start {
-        return null
+    let x: ast::ExprKind = c.file.arena.expr(r).kind
+    match x {
+        ast::ExprKind.Slice => return copy_length(c.out, bounds, x.inclusive, length)
+        _ => panic("expected a range assignment")
     }
-    return (end - start).lo
 }
 
 // zig: statements.zig:oneItem
 fn (c: Engine).engine_one_item(r: ast::ExprRef) bool {
-    let x: ast::ExprKind = c.file.arena.expr(r).kind
-    match x {
-        ast::ExprKind.Slice => {
-            if x.start == null || x.end == null {
-                return false
-            }
-            let end: ast::ExprRef = parser::strip_parens(x.end, c.file.arena)
-            if x.inclusive {
-                return c.engine_source(x.start) == c.engine_source(end)
-            }
-            let b: ast::ExprKind = c.file.arena.expr(end).kind
-            match b {
-                ast::ExprKind.Binary => {
-                    if b.op != ast::BinOp.Add {
-                        return false
-                    }
-                    let one: ast::ExprRef = parser::strip_parens(b.rhs, c.file.arena)
-                    if c.engine_source(x.start) != c.engine_source(b.lhs) {
-                        return false
-                    }
-                    let k: ast::ExprKind = c.file.arena.expr(one).kind
-                    match k {
-                        ast::ExprKind.Int => return k.magnitude == 1 && !k.negative
-                        _ => return false
-                    }
-                }
-                _ => return false
-            }
-        }
-        _ => panic("expected a range assignment")
-    }
+    return copy_one_item(c.src, c.file.arena, r)
 }
 
 // zig: statements.zig:runCopy
@@ -3024,21 +2899,9 @@ pub fn (c: mut Engine)->engine_run_copy(
     }
     if !try c->engine_is_plain(item) {
         let s: ?u32 = item.named_index()
-        let why: String
-        if s != null && (try c->engine_table_type_at(s)).param {
-            why = "`${try c->engine_tn(item)}`, a type parameter, which may own what it holds"
-        } else {
-            why = "`${try c->engine_tn(item)}`s, which own what they hold"
-        }
-        let offset: String
-        if first != null {
-            offset = "${c.engine_source(first)} + "
-        } else {
-            offset = ""
-        }
-        let message = "`${run}` is a run of ${why}, and a copy over a run of values that own is not built yet"
-        let fix = "copy each in a loop, with `.clone()`: `for i, y in ${src} { ${object}[${offset}i] = y.clone() }`"
-        c->engine_report(node.start, "not-built", own message, own fix)
+        let param: bool = s != null && (try c->engine_table_type_at(s)).param
+        let ty: String = try c->engine_tn(item)
+        copy_owners(mut c.diags, c.src, c.file.arena, a, ty, param)
         return null
     }
     let length: ?u64 = try c->engine_statements_run_length(r, t, bounds)
@@ -3895,8 +3758,6 @@ pub fn (c: mut Engine)->engine_checked_return_edge(
     }
     return checked::Stmt.Ret{ value: value, loc: at }
 }
-
-const NEVER_WRAPS: String = "and `try` passes up only an error of the function's own type, never wrapping one"
 
 // zig: statements.zig:returnResult
 pub fn (c: mut Engine)->engine_return_result(
@@ -5271,7 +5132,15 @@ fn (c: mut Engine)->engine_stmt_inner(ref: ast::Ref<ast::Stmt>) ?checked::Stmt!B
             let e: ast::ExprRef = s.value
             let k: ast::ExprKind = c.file.arena.expr(e).kind
             match k {
-                ast::ExprKind.If, ast::ExprKind.Match => return try c->engine_choice_stmt(e)
+                ast::ExprKind.If, ast::ExprKind.Match => {
+                    c.nesting->enter()
+                    let choice: ?checked::Stmt!BodyError = c->engine_choice_stmt(e)
+                    c.nesting->leave()
+                    if choice.error != null {
+                        return choice.error
+                    }
+                    return choice
+                }
                 ast::ExprKind.PathCall => {
                     if !k.value {
                         return try c->engine_check_path_call(e)
@@ -5359,16 +5228,7 @@ fn (c: mut Engine)->engine_stmt_inner(ref: ast::Ref<ast::Stmt>) ?checked::Stmt!B
                                 }
                                 _ => panic("spawn site without a spawned call")
                             }
-                            let word: String = name.text(c.src)
-                            let method_text: String = (
-                                c.src.text[usize(c.file.arena.expr(e).start)..<(
-                                    usize(name.start) + word.len()
-                                )]
-                            )
-                            let at: u32 = c.file.arena.expr(sp).start
-                            let message = "a spawned call is the only argument of the method its result goes to: `${method_text}` would run at the `}`, with its other arguments worked out now"
-                            let fix = "spawn a function that gives all `${word}` takes, into a list declared above the block, `results->push(spawn f(x))`, and call `${method_text}` with each after the `}`"
-                            c->engine_report(at, "spawn-place", own message, own fix)
+                            spawn_method_report(mut c.diags, c.src, c.file.arena, e, sp, name)
                             return null
                         }
                     }

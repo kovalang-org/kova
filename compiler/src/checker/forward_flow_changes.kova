@@ -1,0 +1,737 @@
+//! A write need not conflict: most views have already had their last read.
+//! Save only a syntax witness at an overlap, keyed by stable local ordinal
+//! (scope slots can be reused). Build the report only on a failed read.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct ForwardChange {
+    local: u32,
+    path: u32,
+    statement: u32,
+    call: ?ast::ExprRef,
+    replaceable: bool,
+    // Its call was refused: what an argument reads counts, a `mut` doesn't.
+    read: ?ast::ExprRef = null,
+    reported: bool = false,
+}
+
+struct FlowChangeSite {
+    place: ast::ExprRef,
+    how: String,
+    read: ?ast::ExprRef = null,
+    indexed: bool = false,
+    string_from: bool = false,
+}
+
+fn (s: Forward).change_site(
+    src: diag::Source,
+    a: ast::Arena,
+    change: ForwardChange,
+) ?FlowChangeSite {
+    let call: ?ast::ExprRef = change.call
+    if call != null {
+        let k: ast::ExprKind = a.expr(call).kind
+        let args: ast::Run<ast::ExprRef>
+        match k {
+            ast::ExprKind.MethodCall => {
+                if k.arrow && s.path_of(src, a, k.object) == change.path {
+                    return FlowChangeSite{ place: k.object, how: "borrowed with `->`", .. }
+                }
+                args = k.args
+            }
+            ast::ExprKind.Call => args = k.args
+            _ => return null
+        }
+        for arg in a.operands.get(args) {
+            let node: ast::ExprKind = a.expr(arg).kind
+            match node {
+                ast::ExprKind.BorrowMut => {
+                    if s.path_of(src, a, node.value) == change.path {
+                        return FlowChangeSite{ place: node.value, how: "borrowed with `mut`", .. }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return null
+    }
+    let stmt: ast::Stmt = a.all_statements()[usize(change.statement)]
+    match stmt {
+        ast::Stmt.For => {
+            let h: ast::ForHeader = stmt.value.header
+            match h {
+                ast::ForHeader.Each => {
+                    if h.value.mut_ != null && s.path_of(src, a, h.value.items) == change.path {
+                        return FlowChangeSite{
+                            place: h.value.items,
+                            how: "changed by the loop's `mut`",
+                            ..
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ast::Stmt.Assign => {
+            var dest: ast::ExprRef = stmt.value.target
+            let left: ast::ExprKind = a.expr(dest).kind
+            match left {
+                // `m.* = …` writes the place `m`.
+                ast::ExprKind.Unary => {
+                    if left.op == ast::UnaryOp.DerefAfter {
+                        dest = left.operand
+                    }
+                }
+                _ => {}
+            }
+            let k: ast::ExprKind = a.expr(dest).kind
+            match k {
+                ast::ExprKind.Index => {
+                    if s.item_access(src, a, k.object, change.path) {
+                        return FlowChangeSite{ place: dest, how: "assigned", indexed: true, .. }
+                    }
+                }
+                _ => {}
+            }
+            if s.path_of(src, a, dest) == change.path {
+                return FlowChangeSite{ place: dest, how: "assigned", .. }
+            }
+            if s.place_of(src, a, dest) == change.path {
+                return FlowChangeSite{ place: dest, how: "assigned", indexed: true, .. }
+            }
+        }
+        ast::Stmt.Yield => {
+            let given: ast::ExprRef = stmt.value.value
+            if s.path_of(src, a, given) == change.path {
+                return FlowChangeSite{ place: given, how: "yielded writable", .. }
+            }
+        }
+        ast::Stmt.Local => {
+            let init: ?ast::ExprRef = stmt.value.value
+            if init != null {
+                let k: ast::ExprKind = a.expr(init).kind
+                let given: ?FlowGiven = flow_given(src, a, init)
+                if given != null && s.path_of(src, a, given.place) == change.path {
+                    return FlowChangeSite{
+                        place: given.place,
+                        how: "moved into `${given.name}`",
+                        string_from: given.name == "String.from",
+                        ..
+                    }
+                }
+                match k {
+                    ast::ExprKind.BorrowMut => return s.named_write(src, a, k.value, change.path)
+                    ast::ExprKind.Give => {
+                        if s.path_of(src, a, k.value) == change.path {
+                            return FlowChangeSite{
+                                place: k.value,
+                                how: "moved into `${stmt.value.name.text(src)}`",
+                                ..
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// One of a call's arguments, given away while a view of it is in use.
+fn (s: Forward).given_site(
+    src: diag::Source,
+    a: ast::Arena,
+    change: ForwardChange,
+) ?FlowChangeSite {
+    let call: ?ast::ExprRef = change.call
+    if call == null {
+        let stmt: ast::Stmt = a.all_statements()[usize(change.statement)]
+        var list = AccessList{ .. }
+        ast::walk(stmt, a, mut list)
+        for item in list.items {
+            if item.give != null && s.path_of(src, a, item.place) == change.path {
+                let how: String = moved_into(src, a, stmt, item.give, list.sinks)
+                return FlowChangeSite{ place: item.place, how: own how, .. }
+            }
+        }
+        return null
+    }
+    let k: ast::ExprKind = a.expr(call).kind
+    let named: String
+    let args: ast::Run<ast::ExprRef>
+    match k {
+        ast::ExprKind.Call => {
+            named = k.callee.text(src)
+            args = k.args
+        }
+        ast::ExprKind.MethodCall => {
+            named = k.name.text(src)
+            args = k.args
+        }
+        _ => return null
+    }
+    for arg in a.operands.get(args) {
+        let given: ast::ExprKind = a.expr(arg).kind
+        match given {
+            ast::ExprKind.Give => {
+                if s.path_of(src, a, given.value) == change.path {
+                    return FlowChangeSite{ place: given.value, how: "moved into `${named}`", .. }
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+// The first place in the list that a change of `path` meets, or 0.
+fn (s: mut Forward)->place_in(places: u32, path: u32) u32 {
+    var rest: u32 = places
+    for rest != 0 {
+        let link: ForwardOmission = s.field_link(rest)
+        var place: u32 = link.field
+        for place != 0 {
+            if s.overlap(path, place) {
+                return place
+            }
+            place = s->behind(place)
+        }
+        rest = link.prior
+    }
+    return 0
+}
+
+fn (s: mut Forward)->report_change(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    // The read at `e` comes in the next pass of the loop.
+    next: bool,
+) bool {
+    let slot: usize = s.root(s.path)
+    let local: ForwardLocal = s.locals[slot - 1]
+    if local.state.invalid && local.world != 0 && local.narrowed && !s.dead {
+        return s->world_read(src, a, slot, e)
+    }
+    if (
+        !local.state.invalid
+        || local.state.loan == 0
+        || local.state.once == 1
+        || s.dead
+        || s.writable_binding(slot)
+    ) {
+        return false
+    }
+    let decl: ?ast::Local = s.flow_declaration(a, slot)
+    if decl == null {
+        // A loop's item. Its header holds what the item lies in, so the change
+        // that ended it was an error of its own.
+        for told in s.reports.items {
+            if told.name == "loop-change" {
+                return true
+            }
+        }
+        return false
+    }
+    let late: bool = local.state.once > 1
+    let init: ast::ExprRef
+    let bind_at: u32
+    var loan: u32 = local.state.loan
+    if late {
+        let first: ast::Stmt = a.all_statements()[usize(local.state.once - 2)]
+        match first {
+            ast::Stmt.Assign => {
+                init = first.value.value
+                bind_at = a.expr(first.value.target).start
+            }
+            _ => return false
+        }
+    } else {
+        if decl.value == null {
+            return false
+        }
+        init = decl.value
+        bind_at = local.start
+    }
+    let id: checked::LocalId = checked::LocalId.of(s.local_base + local.index)
+    let name: String = s.source_name(id)
+    let bind_line: u32 = src.line_col(bind_at).line
+    let line: u32 = src.line_col(a.expr(e).start).line
+    let source: String = source_of(src, a, init)
+    var seen = Set<u32>.new()
+    // Null if the view has no copy. Then nothing can make its name an owner.
+    let ty: ?String
+    let held: checked::Type
+    if local.type.is_union() {
+        held = local.type.union_value()
+    } else {
+        held = local.type
+    }
+    if b.types.is_slice(local.type) {
+        let item: checked::Type = b.run_item(local.type)
+        ty = "List<${b.table_type_name(item, src, b.units)}>"
+    } else if b.types.cloned_of(held, mut seen) == Has.Yes {
+        ty = b.table_type_name(held, src, b.units)
+    } else {
+        ty = null
+    }
+    let narrowed: bool = s.narrowed_place(src, a, init)
+    let written: String
+    if late {
+        written = name.clone()
+    } else if decl.pull {
+        written = "for let ${name}"
+    } else if ty == null || source.starts_with("${ty}.") {
+        written = "let ${name}"
+    } else {
+        written = "let ${name}: ${ty}"
+    }
+    let parts: ?String = s.owned_parts(b, src, a, init, local.type, loan)
+    if parts == "" {
+        return false
+    }
+    var found = false
+    for i in 0..<s.changes.len() {
+        let change: ForwardChange = s.changes[i]
+        if change.local != local.index {
+            continue
+        }
+        found = true
+        if change.reported {
+            continue
+        }
+        if !late && local.state.sources != 0 {
+            // One of several places: the one that changed.
+            let place: u32 = s->place_in(local.state.sources, change.path)
+            if place == 0 {
+                return false
+            }
+            loan = place
+        }
+        // It may have been taken through a name of what changed.
+        var held_in: u32 = loan
+        for held_in != 0 && s.root(held_in) != s.root(change.path) {
+            held_in = s->behind(held_in)
+        }
+        var hit: u32 = change.path
+        if held_in != 0 {
+            loan = held_in
+        } else {
+            // Or the change was made through one.
+            for hit != 0 && s.root(hit) != s.root(loan) {
+                hit = s->behind(hit)
+            }
+            if hit == 0 {
+                hit = change.path
+            }
+        }
+        let root_loan: bool = (loan & 1) == 0 && s.within(hit, loan)
+        let joined: bool = s.locals[s.root(loan) - 1].state.sources != 0 && s.overlap(hit, loan)
+        let around: bool = hit != loan && s.within(loan, hit)
+        if !late && hit != loan && !root_loan && !joined && !around {
+            let k: ast::ExprKind = a.expr(init).kind
+            match k {
+                ast::ExprKind.Index => {
+                    if (
+                        !s.item_access(src, a, k.object, loan)
+                        || !s.item_access(src, a, k.object, change.path)
+                    ) {
+                        return false
+                    }
+                }
+                _ => return false
+            }
+        }
+        var site: ?FlowChangeSite = s.change_site(src, a, change)
+        if site == null {
+            site = s.given_site(src, a, change)
+        }
+        if site == null {
+            return false
+        }
+        let bindings: ?FlowBindings
+        if late {
+            bindings = s.late_bindings(src, a, slot, change.path, a.expr(site.place).start)
+            if bindings == null {
+                return false
+            }
+        } else {
+            bindings = null
+        }
+        let binding: String
+        if narrowed && !late && !decl.pull && site.how == "assigned" {
+            binding = "let ${name}"
+        } else {
+            binding = written.clone()
+        }
+        let owner: ?String
+        if ty == null {
+            owner = null
+        } else if bindings != null && b.types.is_slice(local.type) {
+            let on: u32 = src.line_col(local.start).line
+            owner = "make `${name}` an owner: declare it `let ${name}: ${ty}` on line ${on}, and assign it owners, as `${bindings.first}.clone()`"
+        } else if bindings != null && bindings.lines.starts_with("lines") {
+            owner = "make `${name}` an owner where it is bound on ${bindings.lines}, as `${bindings.first}.clone()`"
+        } else if bindings != null {
+            owner = "make `${name}` an owner where it is bound: `${bindings.first}.clone()`"
+        } else if local.type.is_union() {
+            owner = "read a copy made once the error of `${name}` is tested: `let ${name}_owned: ${ty} = ${name}.clone()`"
+        } else if parts != null {
+            owner = "make `${name}` an owner where it is bound: `let ${name} = ${parts}`"
+        } else {
+            match a.expr(init).kind {
+                ast::ExprKind.Try => {
+                    if late || decl.pull || narrowed {
+                        return false
+                    }
+                    owner = "read a copy made on the line after `${name}` is bound: `let ${name}_owned: ${ty} = ${name}.clone()`"
+                }
+                ast::ExprKind.Binary => {
+                    owner = "make `${name}` an owner where it is bound: `${binding} = (${source}).clone()`"
+                }
+                _ => {
+                    owner = "make `${name}` an owner where it is bound: `${binding} = ${source}.clone()`"
+                }
+            }
+        }
+        let place: String = source_of(src, a, site.place)
+        let at: u32 = a.expr(site.place).start
+        let read: String
+        let fix: String
+        if next {
+            read = "on line ${line} in the next pass of the loop"
+            if owner == null {
+                fix = "make the change after the loop"
+            } else {
+                fix = "make the change after the loop; or ${owner}"
+            }
+        } else if line == src.line_col(at).line {
+            if owner == null {
+                return false
+            }
+            read = "after it on this line"
+            fix = owner.clone()
+        } else {
+            read = "on line ${line}"
+            let before: String
+            if (
+                !late
+                && change.replaceable
+                && !site.indexed
+                && !narrowed
+                && source == place
+                && site.how == "assigned"
+            ) {
+                let stmt: ast::Stmt = a.all_statements()[usize(change.statement)]
+                match stmt {
+                    ast::Stmt.Assign => {
+                        let rhs: String = source_of(src, a, stmt.value.value)
+                        before = "to keep the value it replaces, write `${binding} = mem::replace(mut ${place}, ${rhs})` here, in place of the `let` on line ${bind_line}; or "
+                    }
+                    _ => return false
+                }
+            } else {
+                before = ""
+            }
+            let instead: String
+            if owner == null {
+                instead = ""
+            } else {
+                instead = "; or ${owner}"
+            }
+            fix = "${before}move the change below the last read of `${name}`, on line ${line} or later${instead}"
+        }
+        let root: usize = s.root(change.path)
+        let holder: String
+        let changed: String
+        if s.writable_binding(root) {
+            let through: ?String = s.binding_owner(root)
+            if through == null {
+                return false
+            }
+            changed = "`${place}`, a place in `${through}`,"
+            holder = own through
+        } else {
+            changed = "`${place}`"
+            if root_loan && (site.indexed || change.path != loan) {
+                let origin = checked::LocalId.of(s.local_base + s.locals[s.root(loan) - 1].index)
+                holder = s.source_name(origin)
+            } else {
+                match a.expr(init).kind {
+                    ast::ExprKind.Index => holder = source.clone()
+                    _ => {
+                        if s.place_of(src, a, init) == loan {
+                            // Two items share one path, so what changed may be another.
+                            holder = source.clone()
+                        } else if around {
+                            let lies: ?String = s.place_text(loan)
+                            if lies == null {
+                                return false
+                            }
+                            holder = lies.clone()
+                        } else {
+                            holder = place.clone()
+                        }
+                    }
+                }
+            }
+        }
+        let bound: String
+        let viewed: String
+        if bindings == null {
+            bound = "line ${bind_line}"
+            viewed = "`${holder}`"
+        } else {
+            bound = bindings.lines.clone()
+            viewed = bindings.places.clone()
+        }
+        let message = "${changed} is borrowed while `${name}` is in use, so it can't be ${site.how}: `${name}`, bound on ${bound}, is a view of ${viewed} and is read ${read}"
+        if site.string_from {
+            s.reports->add(src, at, "borrowed", own message, engine_string_over_alternatives(place))
+        } else {
+            s.reports->add(src, at, "borrowed", own message, own fix)
+        }
+        s.changes[i].reported = true
+    }
+    return found
+}
+
+// The assignments which gave a `let` without a value a view of one place.
+struct FlowBindings {
+    // "line 19", or "lines 19 and 21".
+    lines: String,
+    // The first of them, as written.
+    first: String,
+    // What the views lie in, as in "`p.a` or `p.b`".
+    places: String,
+}
+
+// Those above `end` whose view meets `path`. Null if what one of them gives
+// has a place that isn't written there, or if one of several may have left the
+// body or the loop before `end`: then its view may not be the one in use.
+fn (s: Forward).late_bindings(
+    src: diag::Source,
+    a: ast::Arena,
+    slot: usize,
+    path: u32,
+    end: u32,
+) ?FlowBindings {
+    let local: ForwardLocal = s.locals[slot - 1]
+    var lines = List<u32>.new()
+    var names = List<String>.new()
+    var first = ""
+    var leaves = false
+    for stmt in a.all_statements() {
+        match stmt {
+            ast::Stmt.Ret => {
+                leaves = leaves || (stmt.value.start > local.start && stmt.value.start < end)
+            }
+            ast::Stmt.Break => leaves = leaves || (stmt.start > local.start && stmt.start < end)
+            ast::Stmt.Continue => leaves = leaves || (stmt.start > local.start && stmt.start < end)
+            ast::Stmt.Expr => {
+                let x: ast::Expr = a.expr(stmt.value)
+                match x.kind {
+                    ast::ExprKind.Call => {
+                        if x.kind.callee.text(src) == "panic" && x.start > local.start {
+                            leaves = leaves || x.start < end
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ast::Stmt.Assign => {
+                let target: ast::ExprRef = stmt.value.target
+                if (
+                    a.expr(target).start < local.start
+                    || a.expr(target).start >= end
+                    || s.path_of(src, a, target) != u32(slot) * 2
+                    || forward_null_literal(s.access_kind(src, a, stmt.value.value))
+                ) {
+                    continue
+                }
+                let place: ast::ExprRef
+                let k: ast::ExprKind = s.access_kind(src, a, stmt.value.value)
+                match k {
+                    ast::ExprKind.MethodCall => place = k.object
+                    ast::ExprKind.Slice => place = k.object
+                    ast::ExprKind.String => continue
+                    _ => place = stmt.value.value
+                }
+                let from: u32 = s.path_of(src, a, place)
+                if (
+                    from == 0
+                    || (from != local.state.loan && !s.field_present(local.state.sources, from))
+                ) {
+                    return null
+                }
+                if !s.overlap(path, from) {
+                    continue
+                }
+                if first == "" {
+                    first = "${source_of(src,a,target)} = ${source_of(src,a,stmt.value.value)}"
+                }
+                lines->push(src.line_col(a.expr(target).start).line)
+                let shown = "`${source_of(src,a,place)}`"
+                if !names.contains(shown) {
+                    names->push(own shown)
+                }
+            }
+            _ => {}
+        }
+    }
+    if lines.len() == 0 || (leaves && lines.len() > 1) {
+        return null
+    }
+    var listed = "line ${lines[0]}"
+    if lines.len() > 1 {
+        listed = "lines ${lines[0]}"
+        for i in 1..<lines.len() {
+            if i + 1 == lines.len() {
+                listed->append(" and ${lines[i]}")
+            } else {
+                listed->append(", ${lines[i]}")
+            }
+        }
+    }
+    return FlowBindings{ lines: own listed, first: own first, places: names.join(" or ") }
+}
+
+fn (s: Forward).narrowed_place(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    let path: u32 = s.path_of(src, a, e)
+    return path != 0 && !s.fixed_address(path)
+}
+
+// A writable name aliases its source. Follow the live binding loans,
+// never the slot numbers of intervening, already-popped scopes.
+fn (s: Forward).binding_owner(slot: usize) ?String {
+    var root: usize = slot
+    for loan in s.loans.reversed() {
+        if loan.binding != u32(root) {
+            continue
+        }
+        if (loan.path & 1) != 0 {
+            return null
+        }
+        root = s.root(loan.path)
+        if !s.writable_binding(root) {
+            let id: checked::LocalId = checked::LocalId.of(s.local_base + s.locals[root - 1].index)
+            return s.source_name(id)
+        }
+    }
+    return null
+}
+
+// The written call, not a nested receiver method, names the destination.
+struct FlowGiven {
+    name: String,
+    place: ast::ExprRef,
+}
+
+fn flow_given(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ?FlowGiven in src {
+    var call: ast::ExprKind = a.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            if (
+                call.args.count == 1
+                && call.name.text(src) == "from"
+                && source_of(src, a, call.object) == "String"
+            ) {
+                let arg: ast::ExprKind = a.expr(a.operands.get(call.args)[0]).kind
+                match arg {
+                    ast::ExprKind.Give => return FlowGiven{ name: "String.from", place: arg.value }
+                    _ => return null
+                }
+            }
+            call = a.expr(call.object).kind
+        }
+        _ => {}
+    }
+    match call {
+        ast::ExprKind.Call => {
+            if call.args.count != 1 {
+                return null
+            }
+            let arg: ast::ExprKind = a.expr(a.operands.get(call.args)[0]).kind
+            match arg {
+                ast::ExprKind.Give => {
+                    return FlowGiven{ name: call.callee.text(src), place: arg.value }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// A struct literal with a copy of each value in it that is a view of the
+// changed place. A copy of the whole struct would still be made of views.
+fn (s: Forward).owned_parts(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    init: ast::ExprRef,
+    t: checked::Type,
+    path: u32,
+) ?String {
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return null
+    }
+    let k: ast::ExprKind = a.expr(init).kind
+    match k {
+        ast::ExprKind.StructLit => {
+            var text = ""
+            var from = usize(a.expr(init).start)
+            for field in a.field_inits.get(k.value.fields) {
+                let at: ?u32 = engine_record_field(b.types.row(id).fields, field.name.text(src))
+                if (
+                    at == null
+                    || b.types.body_plain(b.types.row(id).fields[usize(at)].type)
+                    || !s.views_place(b, src, a, field.value, path)
+                ) {
+                    continue
+                }
+                let end = usize(a.expr(field.value).end)
+                text->append("${src.text[from..<end]}.clone()")
+                from = end
+            }
+            if text == "" {
+                return text
+            }
+            text->append(src.text[from..<usize(a.expr(init).end)])
+            return text
+        }
+        _ => return null
+    }
+}
+
+// Whether a value is a view of this place: itself, or by an argument of
+// the call that gives it.
+fn (s: Forward).views_place(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    path: u32,
+) bool {
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Call => {
+            for arg in a.operands.get(k.args) {
+                if s.views_place(b, src, a, arg, path) {
+                    return true
+                }
+            }
+            return false
+        }
+        _ => {
+            let place: ?FlowPlace = s.held_place(b, src, a, e, 0)
+            return place != null && s.overlap(path, place.path)
+        }
+    }
+}

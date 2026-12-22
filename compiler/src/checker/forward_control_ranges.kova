@@ -1,0 +1,211 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// A bad interval contributes no coverage, but its arm and subsequent
+// alternatives must still be checked. Edits replace the whole pattern.
+fn (s: mut Forward)->pattern_edit(
+    src: diag::Source,
+    p: ast::Pattern,
+    at: u32,
+    code: own String,
+    message: own String,
+    lead: String,
+    text: own String,
+) {
+    let fix = "${lead}write `${text}`"
+    let piece = diag::Piece{ start: p.start, end: p.end, text: own text, .. }
+    s.reports->add_edit(
+        src,
+        at,
+        own code,
+        own message,
+        own fix,
+        List<diag::Piece>.from([own piece]),
+    )
+}
+
+fn (s: mut Forward)->open_pattern(
+    src: diag::Source,
+    a: ast::Arena,
+    t: checked::Type,
+    r: ast::PatternRange,
+    p: ast::Pattern,
+) bool {
+    let text: String = src.text[usize(p.start)..<usize(p.end)]
+    let message = "`${text}` is not a pattern: a range in a pattern has two bounds"
+    let replacement: String
+    if r.start != null {
+        let lo: String = parser::range_bound_text(src.text, r.start, a)
+        replacement = "${lo}..=${t.max().magnitude}"
+    } else if r.end != null {
+        let hi: String = parser::range_bound_text(src.text, r.end, a)
+        let lo: String = Exact.of_bound(t.min()).text()
+        if r.bare {
+            s.reports->add(
+                src,
+                p.start,
+                "pattern-range",
+                own message,
+                "write `${lo}..<${hi}` to stop before `${hi}`, or `${lo}..=${hi}` to include it",
+            )
+            return true
+        }
+        if r.inclusive {
+            replacement = "${lo}..=${hi}"
+        } else {
+            replacement = "${lo}..<${hi}"
+        }
+    } else {
+        return false
+    }
+    s->control_edit(src, p.start, p.end, p.start, "pattern-range", own message, own replacement)
+    return true
+}
+
+fn misfit_pattern(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    name: String,
+) ?String {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Int => {
+            if k.c != null {
+                return null
+            }
+        }
+        _ => return null
+    }
+    let value: String = source_of(src, a, e)
+    return "`${value}` doesn't fit in `${name}`, which holds ${Exact.of_bound(t.min()).text()} to ${t.max().magnitude}"
+}
+
+fn (s: mut Forward)->misfit_number(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    if !t.is_int() {
+        return false
+    }
+    let name: String = b.table_type_name(t, src, b.units)
+    let message: ?String = misfit_pattern(src, a, e, t, name)
+    if message == null {
+        return false
+    }
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "literal-range",
+        own message,
+        "the value matched is ${diag::an(name)}, so this arm can't match: remove it, or correct the number",
+    )
+    return true
+}
+
+fn (s: mut Forward)->range_problem(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    t: checked::Type,
+    p: ast::Pattern,
+    first: ast::ExprRef,
+    last: ast::ExprRef,
+    lo: Exact,
+    bound: Exact,
+    hi: Exact,
+) bool {
+    let op: String
+    if bound == hi {
+        op = "..="
+    } else {
+        op = "..<"
+    }
+    let x: String = parser::range_bound_text(src.text, first, a)
+    let y: String = parser::range_bound_text(src.text, last, a)
+    if lo.fits(t) && bound.fits(t) {
+        let message = "`${x}${op}${y}` is empty, so this arm matches nothing"
+        if lo > bound {
+            s->pattern_edit(
+                src,
+                p,
+                p.start,
+                "empty-range",
+                own message,
+                "the smaller bound comes first: ",
+                "${y}${op}${x}",
+            )
+        } else {
+            s->pattern_edit(
+                src,
+                p,
+                p.start,
+                "empty-range",
+                own message,
+                "to match `${x}` alone, ",
+                own x,
+            )
+        }
+        return true
+    }
+    let offending: ast::ExprRef
+    if lo.fits(t) {
+        offending = last.strip_parens(a)
+    } else {
+        offending = first.strip_parens(a)
+    }
+    let name: String = b.table_type_name(t, src, b.units)
+    let message: ?String = misfit_pattern(src, a, offending, t, name)
+    if message == null {
+        return false
+    }
+    let at: u32 = a.expr(offending).start
+    let min: Exact = Exact.of_bound(t.min())
+    let max: Exact = Exact.of_bound(t.max())
+    if lo.max_with(min) > hi.min_with(max) {
+        s.reports->add(
+            src,
+            at,
+            "literal-range",
+            own message,
+            "the value matched is ${diag::an(name)}, so this arm can't match: remove it, or correct the range",
+        )
+    } else if lo <= min && hi >= max {
+        s->pattern_edit(
+            src,
+            p,
+            at,
+            "literal-range",
+            own message,
+            "the range holds every `${name}`: ",
+            "_",
+        )
+    } else if lo < min {
+        s->pattern_edit(
+            src,
+            p,
+            at,
+            "literal-range",
+            own message,
+            "start the range at the smallest `${name}`: ",
+            "${min.text()}${op}${y}",
+        )
+    } else {
+        s->pattern_edit(
+            src,
+            p,
+            at,
+            "literal-range",
+            own message,
+            "end the range at the largest `${name}`: ",
+            "${x}..=${max.text()}",
+        )
+    }
+    return true
+}
