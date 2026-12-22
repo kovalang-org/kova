@@ -544,12 +544,13 @@ class Pass:
 @dataclass(frozen=True)
 class Native:
     """What a target's lane runs on its machine: its passes over the cases, in order, the native probes known to
-    fail there, each with why, whether it runs the compiler's package tests, the TLS suites (tools/tls_suites) it runs when
-    asked."""
+    fail there, each with why, whether it runs the compiler's package tests, whether it compares builds after an edit
+    with fresh ones (tools/incremental), the TLS suites (tools/tls_suites) it runs when asked."""
     passes: tuple
     share: float  # of the machine's CPUs, for the cases at once
     known_probe_failures: dict = field(default_factory=dict)
     units: bool = False
+    pairs: bool = False
     tls: tuple = ()
     tls_env: dict = field(default_factory=dict)  # beside the user's, for the suites' reference tools
     tls_path: tuple = ()  # put first on the PATH, for the same
@@ -561,7 +562,8 @@ MACOS_PROBE_FAILURES = {
 }
 NATIVE = {
     # Linux on arm64 runs no program in memory yet: its programs and tests are written executables.
-    'linux-arm64': Native((Pass('linux-arm64', ('--mode=written-static', '--target=linux-arm64')),), share=1),
+    'linux-arm64': Native((Pass('linux-arm64', ('--mode=written-static', '--target=linux-arm64')),), share=1,
+                          pairs=True),
     # On macOS the ordinary pass is kova's own route there: `run` and `test` in memory, `build` through Apple's
     # linker; the written pass builds every program and test with kova's own Mach-O linker and runs it; the
     # checking-heap pass runs the ordinary one's programs and tests under the checking heap, every case where
@@ -660,6 +662,9 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False, candi
         if native.units and not filtered:
             with part('units'):
                 ok &= native_units(target, binary)
+        if native.pairs and not filtered:
+            with part('pairs'):
+                ok &= native_pairs(target, binary)
         if tls:
             with part('tls-suites'):
                 ok &= native_tls(target, native, kova)
@@ -748,6 +753,29 @@ def native_units(target, kova):
             failures.insert(0, f'exit {ran.returncode}: kova test')
     print(f'target units: {target}: ' + (f'FAIL: {"; ".join(failures)}' if failures else 'passed'), flush=True)
     return not failures
+
+
+def native_pairs(target, kova):
+    """Builds after an edit against fresh ones, and reuse of an unchanged executable, which the Linux linker's own
+    system calls decide: they differ between processors."""
+    failed = []
+    for label, script, env, verdict in build_pairs(ROOT):
+        ran = subprocess.run([sys.executable, '-B', str(script), kova], cwd=ROOT, env=os.environ | env,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+        if ran.returncode or verdict not in ran.stdout.splitlines():
+            print(ran.stdout, end='', flush=True)
+            failed.append(f'{label}: exit {ran.returncode}')
+    print(f'target pairs: {target}: ' + (f'FAIL: {"; ".join(failed)}' if failed else 'passed'), flush=True)
+    return not failed
+
+
+def build_pairs(root):
+    """Each comparison: its label, script, environment beside the caller's, and the line it prints when it passes."""
+    pairs = ROOT / 'tools/incremental'
+    source = {'KOVA_SELFHOST_STD_SOURCE': str(root / 'lib/std')}
+    return (('signatures', pairs / 'signature_pairs.py', {}, 'signature pairs: 9 passed'),
+            ('programs', pairs / 'program_pairs.py', {}, 'program pairs: installed std passed'),
+            ('programs-live', pairs / 'program_pairs.py', source, 'program pairs: live std passed'))
 
 
 def native_tls(target, native, kova):

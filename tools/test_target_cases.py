@@ -512,6 +512,25 @@ class Native(unittest.TestCase):
                 self.assertFalse(ok)
                 self.assertIn('target units: macos-arm64: FAIL: ', line)
 
+    def test_build_pairs_need_every_comparisons_own_line(self):
+        def verdict(*bad, code=0):
+            def run(argv, *, env, **_):
+                live = env.get('KOVA_SELFHOST_STD_SOURCE') == str(tc.ROOT / 'lib/std')
+                name = Path(argv[2]).stem
+                line = {'signature_pairs': 'signature pairs: 9 passed'}.get(
+                    name, f'program pairs: {"live" if live else "installed"} std passed')
+                return unittest.mock.Mock(returncode=code, stdout='' if line in bad else f'x passed\n{line}\n')
+
+            with patch.object(tc.subprocess, 'run', run), patch.dict('os.environ', clear=True), \
+                    patch('sys.stdout', io.StringIO()) as out:
+                return tc.native_pairs('linux-arm64', self.kova), out.getvalue().splitlines()[-1]
+
+        self.assertEqual(verdict(), (True, 'target pairs: linux-arm64: passed'))
+        for label, line in (('signatures', 'signature pairs: 9 passed'), ('programs', 'program pairs: installed std passed'),
+                            ('programs-live', 'program pairs: live std passed')):
+            self.assertEqual(verdict(line), (False, f'target pairs: linux-arm64: FAIL: {label}: exit 0'))
+        self.assertFalse(verdict(code=1)[0])
+
     def test_a_candidate_runs_every_part(self):
         candidate = self.root / 'candidate'
         candidate.touch()
@@ -529,12 +548,15 @@ class Native(unittest.TestCase):
             with (self.subTest(target), patch.object(tc.subprocess, 'run', run), patch('sys.stdout', io.StringIO()),
                   patch.dict('os.environ', KOVA_SELFHOST_RUNTIME_BIN='/install/bin'),
                   patch.object(tc, 'native_units', return_value=True) as package,
+                  patch.object(tc, 'native_pairs', return_value=True) as pairs,
                   patch.object(tc, 'native_probes', return_value=True) as probes,
                   patch.object(tc, 'native_tls', return_value=True) as tls):
                 self.assertEqual(tc.run_native(target, jobs=1, tls=True, candidate=candidate), 0)
                 passes = [argv for argv, _ in calls if str(tc.ROOT / 'tools/gate/check_cases.py') in argv]
                 self.assertEqual(len(passes), len(tc.NATIVE[target].passes))
                 self.assertEqual([c.args for c in package.call_args_list], units)
+                self.assertEqual([c.args for c in pairs.call_args_list],
+                                 [(target, candidate)] if target == 'linux-arm64' else [])
                 self.assertEqual(sum(str(candidate) in argv for argv, _ in calls), len(passes) + 1)  # and difftest
                 self.assertEqual(tls.call_args.args[-1], str(candidate))
                 self.assertEqual(probes.call_args.args[3], str(candidate))
@@ -625,7 +647,7 @@ class Native(unittest.TestCase):
 
         out = io.StringIO()
         with patch.object(tc.subprocess, 'run', run), patch.object(tc, 'native_probes', return_value=True), \
-                patch('sys.stdout', out):
+                patch.object(tc, 'native_pairs', return_value=True), patch('sys.stdout', out):
             self.assertEqual(tc.run_native('linux-arm64', jobs=1), 1)
         self.assertIn('target cases: linux-arm64: FAIL: the case runner stopped mid-report (exit 1; its error is above): '
                       'its last row is cut off', out.getvalue())

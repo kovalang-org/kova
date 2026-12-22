@@ -339,7 +339,7 @@ LANE_PATHS = {
     'value-fuzz': r'tools/soundness/(?:value_fuzz\.py$|declines/)',
     'matrix': MATRIX_CODE,
     'facts-matrix': rf'(?:{MATRIX_CODE}|tools/facts_check\.py$)',
-    'core': r'tools/core_(?:(?:check|casebook|computed)\.py$|cases/)',
+    'core': r'tools/core_(?:(?:check|casebook|computed|programs)\.py$|cases/)',
     'core-acceptance': r'tools/core_acceptance\.(?:py|json)$',
     'core-lox': r'(?:tools/core_lox\.py$|bench/scoreboard_inputs\.py$|bench/frozen/oracle/)',
     'facts': r'(?:tools/(?:facts_check|gate/(?:check_cases|run_cases|chunks))\.py$|bench/(?:build_cost|scoreboard_inputs)\.py$)',

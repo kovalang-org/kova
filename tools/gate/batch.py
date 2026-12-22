@@ -1073,6 +1073,8 @@ def target_lane(g, lane, tls=False, sample=False):
         required.append((start, start + rf'sha256={digest} version=.+'))
     if native.units:
         required.append(('target units:', rf'target units: {name}: passed'))
+    if native.pairs:
+        required.append(('target pairs:', rf'target pairs: {name}: passed'))
     if tls:
         required += [(None, pattern) for suite in native.tls
                      for pattern in ([verdicts.fuzz(t) for t in verdicts.FUZZ_TARGETS] if suite == 'fuzz'
@@ -1579,13 +1581,8 @@ def build_pairs(g, kova):
     lane = 'build-pairs'
     g.start(lane)
     failures = []
-    pairs = ROOT / 'tools/incremental'
-    source = {'KOVA_SELFHOST_STD_SOURCE': str(g.root / 'lib/std')}
-    for label, script, env, verdict in (
-            ('signatures', 'signature_pairs.py', {}, 'signature pairs: 9 passed'),
-            ('programs', 'program_pairs.py', {}, 'program pairs: installed std passed'),
-            ('programs-live', 'program_pairs.py', source, 'program pairs: live std passed')):
-        step = g.run(lane, label, [sys.executable, '-B', pairs / script, kova], suite_cap=True, env=env)
+    for label, script, env, verdict in target_cases().build_pairs(g.root):
+        step = g.run(lane, label, [sys.executable, '-B', script, kova], suite_cap=True, env=env)
         errors = step.errors() + [e for e in [verdicts.require(step.summary, verdict, candidates=verdict.partition(':')[0] + ':')] if e]
         if errors:
             g.alarm(lane, label, errors)

@@ -2480,7 +2480,8 @@ class TargetLane(unittest.TestCase):
         lane = 'linux-arm64'
         summary = ['target host: runner, Linux 7.0 aarch64, 4096-byte pages',
                    f'target cases: {lane}: 2 passed (0 beyond the ratchet), 0 not yet, 0 failed (0 known), 0 not run',
-                   f'target probes: {lane}: 150 passed, 0 failed (0 known), 9 skipped', self.difftest]
+                   f'target probes: {lane}: 150 passed, 0 failed (0 known), 9 skipped', self.difftest,
+                   f'target pairs: {lane}: passed']
         pair = [f'compiler: candidate kova sha256={1:064x} version=kova',
                 f'compiler: candidate-threaded kova-threads sha256={2:064x} version=kova']
         for lines, verdict in [(pair, 'pass'), (pair[:1], 'FAIL'), ([pair[0].replace('1 ', '3 '), pair[1]], 'FAIL'),
@@ -2504,13 +2505,14 @@ class TargetLane(unittest.TestCase):
         cases = 'target cases: linux-arm64: 2 passed (0 beyond the ratchet), 139 not yet, 1 failed (1 known), 1384 not run'
         probes = ('target probes: linux-arm64: 150 passed, 0 failed (0 known), 9 skipped by the table, '
                   '0 skipped for a missing tool; paired-c-abi: passed')
-        difftest = self.difftest
-        self.assertEqual(self.verdict(0, [host, cases, probes, difftest]), ('pass', []))
-        self.assertEqual(self.verdict(0, [host, cases, probes, difftest], binaries=('kova',))[0], 'FAIL')
-        self.assertEqual(self.verdict(0, [host, cases, probes, difftest], tls=True), ('pass', []))  # none in the VM
-        self.assertEqual(self.verdict(1, [host, cases, probes, difftest])[0], 'FAIL')
-        self.assertEqual(self.verdict(0, [cases, probes, difftest])[0], 'FAIL')  # no host: not the VM's verdict
-        self.assertEqual(self.verdict(0, [host, cases, difftest])[0], 'FAIL')  # the probes didn't run
+        difftest, pairs = self.difftest, 'target pairs: linux-arm64: passed'
+        self.assertEqual(self.verdict(0, [host, cases, probes, difftest])[0], 'FAIL')  # no build pairs
+        self.assertEqual(self.verdict(0, [host, cases, probes, difftest, pairs]), ('pass', []))
+        self.assertEqual(self.verdict(0, [host, cases, probes, difftest, pairs], binaries=('kova',))[0], 'FAIL')
+        self.assertEqual(self.verdict(0, [host, cases, probes, difftest, pairs], tls=True), ('pass', []))  # none in the VM
+        self.assertEqual(self.verdict(1, [host, cases, probes, difftest, pairs])[0], 'FAIL')
+        self.assertEqual(self.verdict(0, [cases, probes, difftest, pairs])[0], 'FAIL')  # no host: not the VM's verdict
+        self.assertEqual(self.verdict(0, [host, cases, difftest, pairs])[0], 'FAIL')  # the probes didn't run
         self.assertEqual(self.verdict(0, [host, cases, probes])[0], 'FAIL')  # nor difftest
         not_run = 'target cases: linux-arm64: not run (the Mac or its VM is out of reach; see remote_run above)'
         self.assertEqual(self.verdict(75, [not_run]), ('skip', [not_run]))
@@ -2924,6 +2926,8 @@ class IntegratedRun(unittest.TestCase):
         for lane, path in (('native-probes', 'tests/probes/watchdog.py'),
                            ('core', 'tools/core_cases/c_boundary/host.c'),
                            ('core', 'tools/core_casebook.py'),
+                           ('core', 'tools/core_computed.py'),
+                           ('core', 'tools/core_programs.py'),
                            ('matrix', 'tools/soundness/packs.py'),
                            ('facts', 'tools/gate/run_cases.py'),
                            ('facts-matrix', 'tools/soundness/packed.py')):
