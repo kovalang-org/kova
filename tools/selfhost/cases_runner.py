@@ -546,8 +546,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('reference', type=Path, nargs='?')
     parser.add_argument('candidate', type=Path, nargs='?')
-    parser.add_argument('--qualify', choices=('live-python', 'baseline-runner', 'baseline-python'),
-                        help='cold check comparison; baseline modes take only the candidate positional path')
+    parser.add_argument('--qualify', choices=('baseline-python',),
+                        help='check the candidate, the only positional path, against the reviewed baseline')
     parser.add_argument('--runner', type=Path, default=oracle.ROOT / 'zig-out/bin/cases')
     parser.add_argument('--candidate-commands', default=os.environ.get('KOVA_COMMAND_CANDIDATE_COMMANDS', ','.join(COMMANDS)),
                         help='comma-separated implemented commands')
@@ -575,13 +575,12 @@ def main():
         if (not args.no_crash or not ratchet or any(key[1] != 'check' for key in ratchet)
                 or not X86_LINUX):
             parser.error('--qualify requires the Linux x86-64 check-only ratchet and --no-crash')
-        if args.qualify != 'live-python':
-            if args.candidate:
-                parser.error('baseline modes take only the candidate path')
-            args.candidate, args.reference = args.reference, None
+        if args.candidate:
+            parser.error('--qualify takes only the candidate path')
+        args.candidate, args.reference = args.reference, None
     elif not args.candidate and os.environ.get('KOVA_COMMAND_CANDIDATE'):
         args.candidate = Path(os.environ['KOVA_COMMAND_CANDIDATE'])
-    if not args.candidate or (not args.reference and args.qualify in (None, 'live-python')):
+    if not args.candidate or (not args.reference and not args.qualify):
         parser.error('reference and candidate compiler paths required (candidate may be set by KOVA_COMMAND_CANDIDATE)')
     if args.output and args.output.suffix != '.md':
         parser.error('--output must end in .md')

@@ -83,19 +83,9 @@ One warm check has two reviewed receipts: `memory/dev_array_init_stack`, `check`
 
 Use `fast --only command-ratchet` to run it directly. For a manual parity comparison with a different install, set `KOVA_COMMAND_CANDIDATE` and, if it implements fewer than four commands, `KOVA_COMMAND_CANDIDATE_COMMANDS`.
 
-On Linux x86-64, `python3 tools/test.py fast --only command-ratchet` and `python3 tools/test.py main --only compiler-package` default to `baseline-python`. To compare the same candidate with the live reference instead, set `KOVA_COMMAND_QUALIFY=live-python`. For baseline review, compare the results of both runs as described below. Each explicit qualification gets a fresh receipt. The candidate is automatic, the sidecars absent, and no qualification reads or fills the reference cache.
+On Linux x86-64, `python3 tools/test.py fast --only command-ratchet` and `python3 tools/test.py main --only compiler-package` run `--qualify=baseline-python`: Python captures the candidate's checks, which must equal the [reviewed checks](check_baseline/README.md) and follow their default-test decisions, and a separate inventory covers every case. The candidate is automatic, the sidecars absent, and the run neither reads nor fills the reference cache.
 
-| Value | Expected checks and default-test decisions | Candidate checks and separate all-case inventory |
-| --- | --- | --- |
-| `live-python` | Cold reference with the original runner | Python |
-| `baseline-runner` | [Reviewed checks](check_baseline/README.md) | Original runner |
-| `baseline-python` (default) | Reviewed checks | Python |
-
-For hosted comparisons, dispatch `tests.yml` at one fixed revision with `tier=main`, `only=compiler-package`, `at=<commit>` and `qualify` set to `default` or one of the three values above. All modes validate baseline integrity. Only the baseline modes use its expectations or default-test decisions.
-
-Require matching seed, bootstrap generations, rebuilt package compiler and runtime hashes across runs. For the Zig reference and case runner, compare the source revision, pinned Zig version, platform and build command. Keep their executable hashes for provenance within each run, not as a cross-run equality test: both ReleaseFast binaries include the temporary checkout path in debug information, and the default Zig target uses the host CPU.
-
-Other package checks still use the reference. Compare `commands.tsv` from each compiler-package artifact in `cases-ratchet.tsv` order. Check the inventory counts and individual skip reasons in `commands.log`. Qualification checks the ordered check arguments and occurrences for every eligible fixture; only target exclusions from `needs.txt` count as skips.
+Compare `commands.tsv` from each compiler-package artifact in `cases-ratchet.tsv` order. Check the inventory counts and individual skip reasons in `commands.log`. Qualification checks the ordered check arguments and occurrences for every eligible fixture; only target exclusions from `needs.txt` count as skips.
 
 ## Inventory thin-check refusals
 

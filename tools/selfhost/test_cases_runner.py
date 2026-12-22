@@ -879,7 +879,7 @@ class CheckBaseline(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read(bad)
 
-    def test_corrupt_index_blocks_all_four_comparisons_before_capture(self):
+    def test_corrupt_index_blocks_both_comparisons_before_capture(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(frozen, 'DATA', Path(tmp)):
             runner = Path(tmp) / 'cases'
             runner.touch()
@@ -889,9 +889,9 @@ class CheckBaseline(unittest.TestCase):
             with patch('builtins.print'), patch('cases_runner.X86_LINUX', True):
                 with self.assertRaisesRegex(ValueError, 'baseline index'):
                     sweep(args, [case], [case])
-                for args.qualify in ('live-python', 'baseline-runner', 'baseline-python'):
-                    with self.subTest(mode=args.qualify), self.assertRaisesRegex(ValueError, 'baseline index'):
-                        qualification.qualify(args, [case], [case], set())
+                args.qualify = 'baseline-python'
+                with self.assertRaisesRegex(ValueError, 'baseline index'):
+                    qualification.qualify(args, [case], [case], set())
 
     def test_rejects_corrupt_evidence_and_edited_file(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(frozen, 'DATA', Path(tmp)):

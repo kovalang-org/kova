@@ -4,7 +4,6 @@ import io
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -53,14 +52,12 @@ def validate(paths, receipt, *, frozen=None, inventory=False):
     return count, rows
 
 
-def collect(compiler, receipt, observer, *, record=False):
+def collect(compiler, receipt, observer):
     root = receipt.parent
     exe = root / 'active/bin/kova'
 
     def observe(side, i):
         oracle.install(compiler, exe.parent, sidecars=False)
-        if record:
-            runner.record(side)
         observer(side, i)
 
     oracle.collect(exe, root, observe, receipt)
@@ -114,41 +111,17 @@ def qualify(args, paths, health_paths, ratchet):
     with tempfile.TemporaryDirectory(prefix='kova-command-', dir=args.scratch) as work:
         root = Path(work).resolve()
         left, right = root / 'reference', root / 'candidate'
-        if args.qualify != 'baseline-python':
-            tool = shutil.copy2(args.runner.resolve(strict=True), root / 'cases')
         frozen = baseline.load(root)
-        if args.qualify == 'live-python':
-            reference = oracle.install(args.reference, root / 'probe', sidecars=False)
-            (reference.parent / 'kova-runtime/commit').unlink(missing_ok=True)
-            oracle.check_installed(False, [reference], root)
-            collect(reference, left, oracle.case_observer(tool, paths, args.jobs, 'command', {
-                'KOVA_CASE_TRACE_COMMANDS': ','.join(runner.COMMANDS),
-            }), record=True)
-            validate(paths, left)
-            frozen = None
-            parity_inputs = inputs
-        else:
-            parity_inputs = frozen_inputs(root, inputs, args.candidate)
-            for path in paths:
-                case = frozen[path.relative_to(oracle.CASES).as_posix()]
-                decision = left / path.name / 'run-eligible'
-                decision.parent.mkdir(parents=True)
-                decision.write_bytes(b'1' if case.run_eligible else b'0')
-
-        if args.qualify == 'baseline-runner':
-            env = {'KOVA_CASE_TRACE_COMMANDS': 'check'}
-            parity = oracle.case_observer(tool, paths, args.jobs, 'command',
-                                          parity_inputs | env | {'KOVA_CASE_TRACE_REFERENCE': str(left)})
-            inventory = oracle.case_observer(tool, health_paths, args.jobs, 'command',
-                                             inputs | env | {'KOVA_SELFHOST_INVENTORY': '/dev/stderr'})
-        else:
-            parity = oracle.check_observer(paths, args.jobs, reference=left, candidate_inputs=parity_inputs)
-            inventory = oracle.check_observer(health_paths, args.jobs, inventory=True, candidate_inputs=inputs)
-        collect(args.candidate, right, parity, record=args.qualify == 'baseline-runner')
+        parity_inputs = frozen_inputs(root, inputs, args.candidate)
+        for path in paths:
+            case = frozen[path.relative_to(oracle.CASES).as_posix()]
+            decision = left / path.name / 'run-eligible'
+            decision.parent.mkdir(parents=True)
+            decision.write_bytes(b'1' if case.run_eligible else b'0')
+        parity = oracle.check_observer(paths, args.jobs, reference=left, candidate_inputs=parity_inputs)
+        inventory = oracle.check_observer(health_paths, args.jobs, inventory=True, candidate_inputs=inputs)
+        collect(args.candidate, right, parity)
         _, rows = validate(paths, right, frozen=frozen)
-        if frozen is None:
-            rows = [row for row in runner.compare_cases(paths, [left, right], 'absent', ratchet=True)
-                    if row[1:5] in ratchet]
         collect(args.candidate, root / 'inventory', inventory)
         count, _ = validate(health_paths, root / 'inventory', inventory=True)
         print(f'check no-crash: {count} actions, 0 failures')
