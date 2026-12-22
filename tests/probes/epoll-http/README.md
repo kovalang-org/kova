@@ -1,6 +1,6 @@
 # Stock HTTP on one, two and four epoll workers
 
-From the repository root, run `zig build native-probes -Dfilter=epoll-http`. Requires x86-64 Linux, procfs, IPv4 loopback, Python 3 and Clang with ASan/LSan/UBSan and TSan. Each mode builds the same app with `kova build --release --out-dir=.` for 1, 2 and 4 internal workers. Temporary binaries and logs are isolated and removed; C objects come from the probe run's shared cache.
+From the repository root, run `python3 tests/probes/run.py "$PWD/kova-out/compiler/bin/kova" --filter=epoll-http`. Requires x86-64 Linux, procfs, IPv4 loopback, Python 3 and Clang with ASan/LSan/UBSan and TSan. Each mode builds the same app with `kova build --release --out-dir=.` for 1, 2 and 4 internal workers. Temporary binaries and logs are isolated and removed; C objects come from the probe run's shared cache.
 
 The app uses the unmodified `std::http::serve`. All ports are ephemeral. The driver checks:
 

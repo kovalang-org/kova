@@ -84,12 +84,12 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
+from dev_compiler import KOVA  # noqa: E402
 from difftest import Random  # noqa: E402  SplitMix64: the seed-to-source mapping needs no Python RNG
 from fuzz import call, classify, HEAP, SAN_KIND  # noqa: E402
 from kova_output import PANIC, blockers, diagnostic_codes  # noqa: E402
 from no_core_dumps import no_core_dumps  # noqa: E402
 
-KOVA = HERE.parent.parent / "zig-out" / "bin" / "kova"
 DECLINES = HERE / "declines"
 STAMP = hashlib.sha256(Path(__file__).read_bytes() + inspect.getsource(Random).encode()).hexdigest()[:12]
 TIMEOUT = 60

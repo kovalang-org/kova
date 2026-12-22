@@ -51,8 +51,7 @@ OPEN_FILES = 256
 
 def build(kova, package, out):
     """`kova build` of a copy of `package` (a development build rewrites unformatted files) into `out`."""
-    prefix = Path(kova).resolve().parents[1]
-    env = dict(os.environ, **cread.compiler_env(ROOT, host_target(), prefix, os.environ))
+    env = dict(os.environ, **cread.compiler_env(ROOT, host_target(), env=os.environ))
     subprocess.run([kova, 'build', f'--out-dir={out}', str(package)], check=True, env=cread.tool_env(env),
                    stdout=subprocess.DEVNULL)
 

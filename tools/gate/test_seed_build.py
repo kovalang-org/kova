@@ -282,7 +282,7 @@ class NativeBuild(unittest.TestCase):
             final = 'C'
             with self.assertRaisesRegex(ValueError, 'fixpoint mismatch'):
                 self.request('drift', 'hosted', cross=True)
-            with self.assertRaisesRegex(ValueError, 'hosted run'):
+            with self.assertRaisesRegex(ValueError, 'whole install'):
                 self.request('local', 'main')
 
     def test_a_hosted_mac_names_its_own_seed(self):

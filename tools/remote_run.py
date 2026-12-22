@@ -7,12 +7,14 @@
 
 KOVA_REMOTE_HOST is the Mac's ssh destination (non-interactive login; nothing there needs sudo). A run pushes
 REF's commit (default HEAD; uncommitted changes stay behind) to ~/kova.git on the Mac, checks it out fresh in
-the host's run directory, builds kova with `zig build` (unless --no-build), then runs COMMAND in the checkout,
-streaming its output, and exits with its status, or the build's when the build fails. On the Mac, the build and
+the host's run directory, builds its development compiler with tools/dev_compiler.py as kova-out/compiler/bin/kova
+(unless --no-build), then runs COMMAND in the checkout, streaming its output, and exits with its status, or the
+build's when the build fails; a commit without that tool is refused (exit 75) unless --no-build is given. On the Mac, the build and
 COMMAND see the environment of a login shell of the user's, as in their terminal: the Mac side starts in one and
 keeps what it had before python3 started, not what Apple's python3 (an xcrun shim) adds, as SDKROOT; then
-Zig, Lima and, where macOS's own python3 is older than the 3.11 the repository's tools need, the newest
-Homebrew one go first on the PATH. The default host is
+Lima and, where macOS's own python3 is older than the 3.11 the repository's tools need, the newest
+Homebrew one go first on the PATH. Nothing here needs Zig. A host that has one, for the benchmarks' Zig lanes or the
+frozen reference compiler, keeps it: on the Mac, a ~/opt/zig-* goes last on the PATH. The default host is
 linux-arm64. Pushes don't wait: each run pushes to a ref of its own, so runs from any checkout, of one commit or
 several, never fail each other's. Ending the caller ends the run. Exit 75 with "not run: ..." when
 KOVA_REMOTE_HOST is unset, the Mac is unreachable, the VM won't start or the connection drops: never a pass.
@@ -33,10 +35,10 @@ linux-arm64 and linux-arm64-16k are one VM (remote_run_vm.yaml next to this file
 or 16 KiB-page kernel; a run that needs the other page size restarts the VM first, so every use of the VM, --exec
 included, also takes linux.lock.
 
-setup installs what is missing, idempotently: Zig and Lima under ~/opt on the Mac, the bare repository, the
+setup installs what is missing, idempotently: Lima under ~/opt on the Mac, the bare repository, the
 VM, and in it the C libraries the cases link (VM_PACKAGES). On the Mac, ~/kova-runs/ holds the locks,
-the macOS checkout and its Zig cache; in the VM, ~/kova.git borrows the Mac's objects through a read-only mount
-and ~/kova-runs/ holds the checkout and cache.
+and the macOS checkout; in the VM, ~/kova.git borrows the Mac's objects through a read-only mount
+and ~/kova-runs/ holds the checkout. The bootstrap seed is fetched on a host's first build.
 
 The same file runs on the Mac and in the VM, sent over ssh, so it stays Python 3.9 compatible.
 """
@@ -56,14 +58,10 @@ import tempfile
 import threading
 import time
 
-ZIG = '0.17.1'
-ZIG_MACOS_SHA256 = '75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d'
-# The hosted runners' (tools/gate/workflow.py); the VM's is in remote_run_vm.yaml.
-ZIG_LINUX_X64_SHA256 = '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a'
-ZIG_LINUX_ARM64_SHA256 = 'a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795'
 LIMA = '2.3.1'
 LIMA_SHA256 = '79d2b6c357cfd1c4a93ead440d7f545c5b5e159d1c2090c4a2b418cfa4198bc1'
 VM = 'kova-arm64'
+BUILDER = 'tools/dev_compiler.py'
 # The C libraries cases link (their needs.txt headers), installed in the VM by setup beside what its provisioning
 # installs: kept here, not in remote_run_vm.yaml, so a VM made before a library was added gets it without a rebuild.
 # Each is what a package provides, as Fedora's zlib-ng-compat-devel provides zlib-devel.
@@ -285,18 +283,19 @@ def timed(label, argv, **kw):
 
 
 def checkout_build_run(repo, runs, sha, build, command):
-    """A fresh worktree at one fixed path per host, so the Zig cache beside it stays warm across runs."""
+    """A fresh worktree at one fixed path per host."""
     src = runs / 'src'
     git = ['git', '--git-dir=' + str(repo)]
     spawn(git + ['worktree', 'remove', '--force', str(src)], quiet=True)
     shutil.rmtree(src, ignore_errors=True)
     must(git + ['worktree', 'prune'], 'git worktree prune')
     must(git + ['worktree', 'add', '--detach', '--quiet', str(src), sha], 'git worktree add')
+    # Keeps a COMMAND's own build of the frozen reference compiler warm across runs.
     env = dict(os.environ, ZIG_LOCAL_CACHE_DIR=str(runs / 'zig-cache'))
     if build:
-        helper = src / 'tools/zig_reference.py'
-        argv = ['python3', '-B', str(helper)] if helper.exists() else ['zig', 'build']
-        code = timed('zig build', argv, cwd=src, env=env)
+        if not (src / BUILDER).exists():
+            raise NotRun(f'{sha[:12]} has no {BUILDER} to build its compiler with; pass --no-build')
+        code = timed(BUILDER, ['python3', '-B', BUILDER], cwd=src, env=env)
         if code != 0:
             say('the build failed; command not run')
             return code
@@ -376,8 +375,8 @@ def mac_env(home):
         os.environ.update(item.split('=', 1) for item in base64.b64decode(login).decode().split('\0') if '=' in item)
         for name in ('PWD', 'OLDPWD'):  # the shell's, not the checkout's
             os.environ.pop(name, None)
-    os.environ['PATH'] = (f'{home}/opt/zig-aarch64-macos-{ZIG}:{home}/opt/lima-{LIMA}/bin:{python3(runs)}'
-                          + os.environ['PATH'])
+    zig = ''.join(f':{path}' for path in sorted((home / 'opt').glob('zig-*')))
+    os.environ['PATH'] = f'{home}/opt/lima-{LIMA}/bin:{python3(runs)}{os.environ["PATH"]}{zig}'
     return runs
 
 
@@ -506,8 +505,6 @@ def setup(vm_config):
     opt.mkdir(exist_ok=True)
     watch_caller()
     with heavy(runs, 'setup', False), lock(runs / 'linux.lock', 'the VM', 'setup'):  # it may start or restart the VM
-        install(f'https://ziglang.org/download/{ZIG}/zig-aarch64-macos-{ZIG}.tar.xz', ZIG_MACOS_SHA256,
-                opt / f'zig-aarch64-macos-{ZIG}', 1)
         install(f'https://github.com/lima-vm/lima/releases/download/v{LIMA}/lima-{LIMA}-Darwin-arm64.tar.gz',
                 LIMA_SHA256, opt / f'lima-{LIMA}', 0)
         repo = home / 'kova.git'
@@ -528,8 +525,8 @@ def setup(vm_config):
         packages = ' '.join(VM_PACKAGES)
         must(vm_ssh(home, f'rpm -q --quiet --whatprovides {packages} || sudo dnf -y install --setopt=install_weak_deps=False '
                           f'{packages}'), 'installing the C libraries cases link')
-        say('macOS: zig ' + must(['zig', 'version'], 'zig version') + ', ' + must(['limactl', '--version'], 'limactl'))
-        say('VM: Linux ' + must(vm_ssh(home, 'echo "$(uname -r), zig $(zig version)"'), 'VM'))
+        say('macOS: ' + must(['limactl', '--version'], 'limactl'))
+        say('VM: Linux ' + must(vm_ssh(home, 'uname -r'), 'VM'))
         stop_vm()
     return 0
 

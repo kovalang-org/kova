@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 fixture=$(dirname "$(realpath "$0")")
-kova=$(realpath "${1:-$fixture/../../../zig-out/bin/kova}")
+kova=$(realpath "${1:?usage: check.sh KOVA ...}")
 out=$(mktemp -d "${TMPDIR:-/var/tmp}/kova-epoll.XXXXXXXX")
 trap 'rm -rf "$out"' EXIT
 cd "$out"

@@ -3,10 +3,10 @@
 From the repository root on x86-64 Linux with Clang, GNU `timeout` and `nm`:
 
 ```sh
-"$H" test -- zig build native-probes -Dfilter=tasks -Djobs=1
+"$H" test -- python3 tests/probes/run.py "$PWD/kova-out/compiler/bin/kova" --filter=tasks --jobs=1
 ```
 
-The matrix is opt-in, not part of the default checks. Run it after changes to task scheduling, group cancellation or deadlines, or simulated task ordering. Filter a single row with e.g. `-Dfilter=tasks-matrix-io-records` for a narrow change. The language cases and ownership matrix cover the common forms; this matrix couples nested schedulers and 100,000-job cases with both dispatchers, sanitizer runs and exact seeded traces. Failed lanes print their captured commands, statuses and output in the probe log. To keep logs for passing lanes too, run `gen.py` and `run.py` with a private scratch directory and an installed `kova` (`run.py --kova /absolute/path`) alongside `kova-threads`.
+The matrix is opt-in, not part of the default checks. Run it after changes to task scheduling, group cancellation or deadlines, or simulated task ordering. Filter a single row with e.g. `--filter=tasks-matrix-io-records` for a narrow change. The language cases and ownership matrix cover the common forms; this matrix couples nested schedulers and 100,000-job cases with both dispatchers, sanitizer runs and exact seeded traces. Failed lanes print their captured commands, statuses and output in the probe log. To keep logs for passing lanes too, run `gen.py` and `run.py` with a private scratch directory and an installed `kova` (`run.py --kova /absolute/path`) alongside `kova-threads`.
 
 The scenario table is a set of targeted interactions, not a Cartesian product. Each row has its axes and expected verdict in `expect.json`. `--only SUBSTRING` selects rows; `run.py` can also select one backend or sanitizer. Run each matrix on its own scratch directory.
 

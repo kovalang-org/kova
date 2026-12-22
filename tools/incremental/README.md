@@ -29,11 +29,12 @@ A lookup hint only selects a history. The exact root binds the closed library, t
 For a smaller reproduction with an installed compiler:
 
 ```sh
-python3 tools/incremental/replay_pairs.py fixed --kova zig-out/bin/kova
-python3 tools/incremental/replay_pairs.py cache-probe --kova zig-out/bin/kova
-python3 tools/incremental/replay_pairs.py fragment-probe --kova zig-out/bin/kova
-python3 tools/incremental/replay_pairs.py mutations --form check --n 20 --kova zig-out/bin/kova
-python3 tools/incremental/replay_pairs.py mutations --kova zig-out/bin/kova --pkg bench/lox/kova --seed 3 --n 20
+kova=$(python3 tools/dev_compiler.py)
+python3 tools/incremental/replay_pairs.py fixed --kova "$kova"
+python3 tools/incremental/replay_pairs.py cache-probe --kova "$kova"
+python3 tools/incremental/replay_pairs.py fragment-probe --kova "$kova"
+python3 tools/incremental/replay_pairs.py mutations --form check --n 20 --kova "$kova"
+python3 tools/incremental/replay_pairs.py mutations --kova "$kova" --pkg bench/lox/kova --seed 3 --n 20
 ```
 
 Use `KOVA_CACHE=0` for a key-only comparison without requiring package world hits, or when the compiler has no body store. `--form test` builds the tests instead. Pass `--pkg` a compatible checkout of a larger package such as raft to mutate that package, or add `--std lib/std` to mutate the library as used by the package. `commits --repo DIR --pkg RELATIVE-DIR --commits FILE` compares each revision listed in the file (one per line) with its first parent, for a package that builds at both revisions. None of these commands edits the input tree.

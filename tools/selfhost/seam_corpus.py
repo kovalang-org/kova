@@ -18,6 +18,7 @@ rather than keeping copies.
 import argparse
 import base64
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -230,10 +231,11 @@ def remote(host, out, ref, only):
     if out.exists():
         raise SystemExit(f'{out} exists')
     scratch = 'kova-out/seam-corpus'  # inside the run's fresh checkout, which the next run replaces
-    command = ['python3', '-B', 'tools/selfhost/seam_corpus.py', 'zig-out/bin/kova', scratch, '--emit',
-               *(['--only', *only] if only else [])]
-    run = [sys.executable, str(ROOT / 'tools/remote_run.py'), '--host', host, *(['--at', ref] if ref else []),
-           '--', *command]
+    # The seams are the frozen reference compiler's: this builds it there, with that host's own Zig.
+    command = ('python3 -B tools/zig_reference.py install --summary none && python3 -B tools/selfhost/seam_corpus.py '
+               f'zig-out/bin/kova {scratch} --emit' + (' --only ' + shlex.join(only) if only else ''))
+    run = [sys.executable, str(ROOT / 'tools/remote_run.py'), '--host', host, '--no-build',
+           *(['--at', ref] if ref else []), '--', 'sh', '-c', command]
     out.parent.mkdir(parents=True, exist_ok=True)
     child = subprocess.Popen(run, stdout=subprocess.PIPE, text=True, cwd=ROOT)
     received, inside = False, False

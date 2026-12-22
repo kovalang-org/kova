@@ -1,6 +1,6 @@
 # Whole-body C dispatch gate
 
-Run `zig build native-probes -Dfilter=epoll-c-blocks` on x86-64 Linux with Clang, its sanitizers and `/proc` access to the test child.
+Run `python3 tests/probes/run.py "$PWD/kova-out/compiler/bin/kova" --filter=epoll-c-blocks` on x86-64 Linux with Clang, its sanitizers and `/proc` access to the test child.
 
 - In the real-I/O executable, a group owner reaches `#c(blocks)` through an ordinary Kova call. It must hop to a helper under epoll and stay inline in the threaded control. `EXPECT_EPOLL` controls the C assertions only; Kova selects the scheduler. The CPU task in the same executable and the separate simulated test both require inline calls.
 - `gated<Token>` runs directly and as a function value. It keeps a mutable borrow across a blocked read, enters an `export fn` through its C ABI and invokes a Kova callback through a function parameter. The nested `#c(blocks)` call and cleanup stay on the same pthread with the invocation's TLS and `errno`. Success and error return owned strings; each token drops once.

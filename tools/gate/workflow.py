@@ -54,20 +54,20 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
-# The project's Zig, pinned there for the Mac and its VM too.
-from remote_run import ZIG, ZIG_LINUX_ARM64_SHA256, ZIG_LINUX_X64_SHA256, ZIG_MACOS_SHA256  # noqa: E402
 import target_cases  # noqa: E402
 from target_cases import host_target  # noqa: E402
 
+# The Zig of the frozen reference compiler, the interoperability check and bench/Containerfile.
+ZIG = '0.17.1'
 ZIG_MIRRORS = 'https://ziglang.org/download/community-mirrors.txt'
 GO = '1.26.12'
 # Each runner's platform (target_cases.py's host_target): Zig's and Go's names for it, and their archives' SHA-256.
 PLATFORMS = {
-    'linux-x86_64': ('x86_64-linux', ZIG_LINUX_X64_SHA256,
+    'linux-x86_64': ('x86_64-linux', '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a',
                      'linux-amd64', '625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f'),
-    'linux-arm64': ('aarch64-linux', ZIG_LINUX_ARM64_SHA256,
+    'linux-arm64': ('aarch64-linux', 'a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795',
                     'linux-arm64', 'f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428'),
-    'macos-arm64': ('aarch64-macos', ZIG_MACOS_SHA256,
+    'macos-arm64': ('aarch64-macos', '75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d',
                     'darwin-arm64', '8b4ad658d0e26c675a8ea1577dd19720e0abaa71d1b74745fb780e271889674d'),
 }
 # The lanes no job of this workflow runs: a job runs the lanes its machine runs (tools/gate/batch.py not_here), and

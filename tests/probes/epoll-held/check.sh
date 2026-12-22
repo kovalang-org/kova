@@ -2,7 +2,7 @@
 set -euo pipefail
 probe=$(dirname "$(realpath "$0")")
 fixture=$probe/../../cases/tooling/dev_io_worker_held
-kova=$(realpath "${1:-$(dirname "$0")/../../../zig-out/bin/kova}")
+kova=$(realpath "${1:?usage: check.sh KOVA ...}")
 out=$(mktemp -d "${TMPDIR:-/var/tmp}/kova-epoll.XXXXXXXX")
 trap 'rm -rf "$out"' EXIT
 cd "$out"

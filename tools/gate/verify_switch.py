@@ -366,8 +366,9 @@ def require_switch(source, mode):
             'use --bootstrap-only for a development install')
 
 
-def mac_bootstrap(root, out, source, *, threaded=False):
-    """The Mac's compiler and full install from the public seed: the release recipe, with development builds."""
+def mac_bootstrap(root, out, source, *, kits, threaded=False):
+    """The Mac's compiler and install from the public seed: the release recipe, with development builds. With `kits`,
+    the install links for the Linux targets too."""
     host = 'macos-arm64'
     pin = seed_build.PUBLIC[host].manifest
     builder = seed_build.location(pin)
@@ -403,10 +404,13 @@ def mac_bootstrap(root, out, source, *, threaded=False):
     second = build('B', first)
     binary = build('C', second)
     require(digest(second) == digest(binary), 'macOS compiler fixpoint mismatch')
-    # The Linux targets need Linux's C tools. Another job builds them from this commit.
-    kits = Path(os.environ['RUNNER_TEMP']) / 'kits.tar.gz'
-    env = cross_install(root, native, target, (kits, os.environ['LINUX_KITS']), macos=True)
-    assets = target / seed.ASSETS
+    if kits:
+        # The Linux targets need Linux's C tools. Another job builds them from this commit.
+        archive = Path(os.environ['RUNNER_TEMP']) / 'kits.tar.gz'
+        env = cross_install(root, native, target, (archive, os.environ['LINUX_KITS']), macos=True)
+        assets = target / seed.ASSETS
+    else:
+        env = runtime(root, native)
     bind_driver(binary, assets)
     if threaded:
         fixture = build('threads', binary, 'kova_threads').rename(binary.with_name('kova-threads'))
@@ -431,8 +435,8 @@ def bootstrap(root, out, source, *, mode, compare=False, cross=False, reference=
     require(compiler_mode == 'development' or (mode == 'fast' and compiler_mode == 'release'),
             'only fast can request a release compiler')
     if platform.system() == 'Darwin':
-        require(mode == 'hosted', 'the Mac bootstrap needs the kits a hosted run builds')
-        return mac_bootstrap(root, out, source, threaded=threaded)
+        require(mode in ('hosted', 'install'), 'the Mac bootstrap builds a whole install')
+        return mac_bootstrap(root, out, source, kits=mode == 'hosted', threaded=threaded)
     require(not os.environ.get('KOVA_SELFHOST_CHECKER'), 'remove checker override; test the default dispatch')
     out.mkdir()
     prefix = out / 'reference'
@@ -695,7 +699,7 @@ def defaults(sha, fast):
 
 
 def write_environment(out, binary, runtime_env):
-    deps = cread.compiler_env(ROOT, 'linux-x86_64', out / 'reference')
+    deps = cread.compiler_env(ROOT, 'linux-x86_64')
     env = cread.tool_env(dict(runtime_env, KOVA=str(binary), **deps))
     # Keep the sourcing shell's search path, not the one used to build the install.
     search = [shlex.quote(str(binary.parent))]

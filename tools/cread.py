@@ -8,7 +8,6 @@ import sys
 from bootstrap import seed
 
 HEADER = '5277619042b82f1488ef37b1e6c0823176ccd4647420de8ed222cbb8bccdd04d'
-LOCAL = ('linux-arm64', 'macos-arm64')
 ARCHIVES = {
     'macos-arm64': '194fdaf5f8aee23f48f59e9b27b3cf81d3a70ed0ceb75270c0b4be41886866f9',
     'linux-arm64': 'a56b35e2870320101e44d9479f74523bd813a75bae67eece9c8f1d8c0f8b9ea4',
@@ -30,18 +29,10 @@ def verified(root, variant):
     return directory
 
 
-def reader_dirs(root, host, prefix):
-    if host in LOCAL:
-        # Ordinary arm64 builds still use the local prefix.
-        return prefix / 'include', prefix / 'lib'
-    directory = verified(root, host)
-    return directory, directory
-
-
-def driver(host, env, library):
+def driver(env, library):
     cc = env.get('CC', 'cc')
     # An earlier -L or -I can silently substitute an unverified reader.
-    if host not in LOCAL and cc.split() != [cc]:
+    if cc.split() != [cc]:
         raise SystemExit('C reader: set CC to a compiler executable without arguments')
     return cc + ' ' + shlex.quote(f'-L{library}')
 
@@ -49,15 +40,16 @@ def driver(host, env, library):
 def release_env(root, host):
     # No prefix, inherited flags or search paths from the bootstrap kit.
     pair = verified(root, host)
-    return {'CC': driver(host, {}, pair), 'CPATH': str(pair)}
+    return {'CC': driver({}, pair), 'CPATH': str(pair)}
 
 
-def compiler_env(root, host, prefix, env=None):
-    include, library = reader_dirs(root, host, prefix)
+def compiler_env(root, host, prefix=None, env=None):
+    """The pinned reader with the caller's C compiler and search path. `prefix`, an install, is not read: no install
+    carries a reader."""
+    reader = verified(root, host)
     env = env or {}
-    includes = str(include), env.get('CPATH')
-    return {'CC': driver(host, env, library),
-            'CPATH': os.pathsep.join(filter(None, includes))}
+    return {'CC': driver(env, reader),
+            'CPATH': os.pathsep.join(filter(None, (str(reader), env.get('CPATH'))))}
 
 
 def tool_env(env):

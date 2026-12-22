@@ -42,7 +42,7 @@ class CoreLLVMTest(unittest.TestCase):
                 self.assertEqual(frozen.call_count, 1 if row == 'sort-main' else 0)
                 prepare, timing = [call.args[0] for call in run.call_args_list]
                 self.assertEqual(prepare[:3], [board.HEAVY, 'build', '--'])
-                self.assertEqual(prepare[-3:], [out, (inputs.ROOT / 'zig-out/bin/kova').resolve(), row])
+                self.assertEqual(prepare[-3:], [out, (inputs.ROOT / 'kova-out/compiler/bin/kova').resolve(), row])
                 self.assertEqual(timing[:3], [board.HEAVY, 'measure', '--'])
                 self.assertEqual(timing[-3:], ['_measure', out, '1'])
 

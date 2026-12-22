@@ -10,6 +10,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
 import cread  # noqa: E402
+from dev_compiler import KOVA  # noqa: E402
 from target_cases import host_target  # noqa: E402
 
 FIXTURE = ROOT / 'compiler/pilots/c_table'
@@ -77,7 +78,7 @@ def main(scratch: Path, compiler: Path):
     shutil.copyfile(FIXTURE / 'main.kova', command / 'main.kova')
     shutil.copytree(FIXTURE / 'input', scratch / 'input')
     env = dict(os.environ, LC_ALL='C', SOURCE_DATE_EPOCH='1', KOVA_CACHE='0')
-    env['CC'] = cread.driver(target, env, library)
+    env['CC'] = cread.driver(env, library)
 
     def run(*argv):
         subprocess.run(argv, cwd=scratch, env=env, check=True)
@@ -100,4 +101,4 @@ def main(scratch: Path, compiler: Path):
 
 
 if __name__ == '__main__':
-    main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() if len(sys.argv) == 3 else ROOT / 'zig-out/bin/kova')
+    main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() if len(sys.argv) == 3 else KOVA)

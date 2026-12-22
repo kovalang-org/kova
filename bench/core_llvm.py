@@ -16,6 +16,7 @@ import tempfile
 import bench
 import build_cost
 from common import ROOT, capture, chosen, pair, table, uptime, values
+from dev_compiler import KOVA
 import frontend_row
 from kova_output import build_output_flags
 import scoreboard_inputs as inputs
@@ -264,7 +265,7 @@ def scoreboard_report(out, data):
 
 
 def macos(out, at, reps, max_load, selected, *, scoreboard=False):
-    """The rows on macOS through tools/remote_run.py, which builds a Debug kova at `at` there: the receipt and
+    """The rows on macOS through tools/remote_run.py, which builds a development kova at `at` there: the receipt and
     REPORT.md in `out`."""
     host = os.environ.get('KOVA_REMOTE_HOST')
     if not host:
@@ -292,14 +293,13 @@ def macos(out, at, reps, max_load, selected, *, scoreboard=False):
 
 
 def measure_macos(reps, max_load, selected):
-    """On the Mac, in the checkout remote_run made: build each row's lanes with its Debug kova, wait for the load
+    """On the Mac, in the checkout remote_run made: build each row's lanes with its development kova, wait for the load
     to fall to `max_load`, time `reps` rotating rounds, and print the receipt."""
     work = Path(tempfile.mkdtemp(prefix='kova-core-llvm-'))
     try:
         targets.build_launcher(work)
-        kova = ROOT / 'zig-out/bin/kova'
         clang = sp.run(['clang', '--version'], capture_output=True, text=True).stdout.splitlines()[0]
-        receipt = dict(host=targets.host_info(), clang=clang, kova=dict(sha256=inputs.digest(kova), build='Debug'),
+        receipt = dict(host=targets.host_info(), clang=clang, kova=dict(sha256=inputs.digest(KOVA), build='development'),
                        reps=reps, rows={})
         rows = {}
         for key in selected:
@@ -307,8 +307,8 @@ def measure_macos(reps, max_load, selected):
             package = work / 'packages' / key.replace('/', '-')
             package.mkdir(parents=True)
             source = ROOT / 'bench' / name
-            lanes = {'native': targets.build_kova(kova, source / 'kova', package / 'native', True),
-                     'llvm-o2-release': Path(core_binary(package / 'llvm-o2-release', source / 'kova', name, kova,
+            lanes = {'native': targets.build_kova(KOVA, source / 'kova', package / 'native', True),
+                     'llvm-o2-release': Path(core_binary(package / 'llvm-o2-release', source / 'kova', name, KOVA,
                                                          oracle=True, release=True)['exe'])}
             if key == frontend_row.ROW:
                 lanes['zig'] = Path(inputs.zig_frontend(work, package, source / 'zig')['exe'])
@@ -334,7 +334,7 @@ def measure_macos(reps, max_load, selected):
 def macos_report(data):
     host = data['host']
     lines = ['# Core SSA through LLVM on macOS arm64',
-             f'{host["cpu"]}, {host["os"]}; {data["clang"]}; Debug kova at `{data["git"][:12]}`; {data["reps"]} '
+             f'{host["cpu"]}, {host["os"]}; {data["clang"]}; {data["kova"]["build"]} kova at `{data["git"][:12]}`; {data["reps"]} '
              f'rotating rounds after one untimed run per lane. Load at the gate {data["gate"]["load"]}, at the end '
              f'{data["load_end"]}. Cycles and instructions are the process\'s own counters (`proc_pid_rusage`, as '
              '`/usr/bin/time -l`); ratios are of medians.']
@@ -362,7 +362,7 @@ def macos_report(data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=Path, help='fresh output directory')
-    parser.add_argument('--kova', type=Path, default=ROOT / 'zig-out/bin/kova')
+    parser.add_argument('--kova', type=Path, default=KOVA)
     parser.add_argument('--reps', type=int, help='rounds per row (default: 7); 1 times one row without a quiet slot')
     parser.add_argument('--scoreboard', action='store_true', help='compare release CPU over all scoreboard inputs')
     parser.add_argument('--only', nargs='+', choices=sorted({*ROWS, *targets.FULL_ROWS}), metavar='ROW',
@@ -370,7 +370,7 @@ def main():
     parser.add_argument('--hold-tests', action='store_true', help='also exclude test jobs in the quiet slot')
     parser.add_argument('--macos', action='store_true',
                         help='on macOS arm64 on the Mac KOVA_REMOTE_HOST names; --only defaults to the front end')
-    parser.add_argument('--at', default='HEAD', help='with --macos: the commit whose Debug kova builds the lanes')
+    parser.add_argument('--at', default='HEAD', help='with --macos: the commit whose development kova builds the lanes')
     parser.add_argument('--max-load', type=float, default=targets.MAX_LOAD,
                         help='with --macos: time once the 1-minute load is at most this')
     args = parser.parse_args()
@@ -429,7 +429,7 @@ if __name__ == '__main__':
     elif sys.argv[1:2] == ['_macos_scoreboard']:
         with tempfile.TemporaryDirectory(prefix='kova-scoreboard-') as scratch:
             out = Path(scratch) / 'run'
-            prepare_scoreboard(out, ROOT / 'zig-out/bin/kova')
+            prepare_scoreboard(out, KOVA)
             json.dump(measure_scoreboard(out), sys.stdout, indent=1)
             print()
     else:

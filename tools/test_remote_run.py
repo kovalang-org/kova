@@ -70,5 +70,34 @@ class Stop(unittest.TestCase):
         self.assertEqual(0, child.wait(30))
 
 
+class Build(unittest.TestCase):
+    def test_the_checkout_builds_its_own_compiler_or_is_not_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, runs, trace = Path(tmp, 'repo'), Path(tmp, 'runs'), Path(tmp, 'trace')
+            runs.mkdir()
+
+            def git(*args):
+                return subprocess.run(['git', '-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', *args],
+                                      check=True, capture_output=True, text=True).stdout.strip()
+
+            repo.mkdir()
+            git('init', '-q')
+            git('commit', '-q', '--allow-empty', '-m', 'one')
+            old = git('rev-parse', 'HEAD')
+            (repo / 'tools').mkdir()
+            (repo / rr.BUILDER).write_text(f'open({str(trace)!r}, "a").write("built ")\n')
+            git('add', '.')
+            git('commit', '-qm', 'two')
+            new = git('rev-parse', 'HEAD')
+            command = [sys.executable, '-c', f'open({str(trace)!r}, "a").write("ran ")']
+            with patch.object(rr, 'say'):
+                self.assertEqual(rr.checkout_build_run(repo / '.git', runs, new, True, command), 0)
+                self.assertEqual(trace.read_text(), 'built ran ')
+                with self.assertRaisesRegex(rr.NotRun, '--no-build'):
+                    rr.checkout_build_run(repo / '.git', runs, old, True, command)
+                self.assertEqual(rr.checkout_build_run(repo / '.git', runs, old, False, command), 0)
+            self.assertEqual(trace.read_text(), 'built ran ran ')
+
+
 if __name__ == '__main__':
     unittest.main()

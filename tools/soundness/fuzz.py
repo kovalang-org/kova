@@ -36,7 +36,7 @@ that is no ownership verdict (`VERDICTS`), or whose check timed out, crashed or 
 the program asked nothing, most often because the generator wrote a form the language doesn't have
 (a generator bug), and the summary names each code, its count and lowest seed (`SLIP` in results.tsv); else 2 if any accepted program was declined
 (it ran nothing, so it is not a pass: a coverage gap, not a soundness finding); else 0. Run it under
-the host gate, a ReleaseSafe `kova` (`zig build -Doptimize=ReleaseSafe -p DIR`):
+the host gate, a release `kova` (DIR as `tools/kova_at.py HEAD` prints it):
 `heavy.sh cases -- timeout --preserve-status --kill-after=5s 565s python3 fuzz.py run --minutes 5
 -j 2 --kova DIR/bin/kova --start N --out OUT` (~0.85 CPU-s a program, ~45% accepted). Repeat
 with the reported next seed and a new OUT for each token. If killed before the summary, do not
@@ -81,6 +81,7 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
+from dev_compiler import KOVA  # noqa: E402
 from difftest import Random  # noqa: E402  SplitMix64: the seed-to-source mapping needs no Python RNG
 from driver import OWNERSHIP  # noqa: E402
 from kova_output import ERROR_LEFT_TEST, PANIC, blockers, diagnostic_codes  # noqa: E402
@@ -93,7 +94,6 @@ from no_core_dumps import no_core_dumps  # noqa: E402
 # model-valid program rejected with either still shows among the over-rejection samples.
 VERDICTS = OWNERSHIP | {"assign-let", "own-new"}
 
-KOVA = HERE.parent.parent / "zig-out" / "bin" / "kova"
 FILE = "p.test.kova"
 # a seed replays with the generator that wrote it (this file and difftest's SplitMix64): runs and
 # findings name this

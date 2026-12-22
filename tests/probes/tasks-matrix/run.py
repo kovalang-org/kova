@@ -14,10 +14,10 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tools'))
+from dev_compiler import KOVA  # noqa: E402
 from kova_output import diagnostic_codes  # noqa: E402
 
 
-KOVA = Path(__file__).resolve().parents[3] / "zig-out/bin/kova"
 # The compiler each backend lane builds with. The epoll backend is Linux's; elsewhere the runtime has the thread
 # backend alone, which the ordinary compiler builds, so the one lane is threads and needs no kova-threads.
 LANES = {"threads": "kova-threads", "epoll": "kova"} if sys.platform == "linux" else {"threads": "kova"}

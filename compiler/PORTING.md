@@ -2,7 +2,7 @@
 
 The lexer, syntax tree, parser, document printer and formatter mirror the Zig front end at `666185402`, with the omissions below. This package builds `kova_format` and a cold `kova check`, not the full compiler. It uses the repository's [licence](../LICENSE).
 
-From the repository root on x86-64 Linux, verify the [host C reader](../vendor/cread/VENDOR.md) before building. For arm64 Linux or macOS use the local reader in `zig-out/include` and `zig-out/lib` instead.
+From the repository root, verify the [host C reader](../vendor/cread/VENDOR.md) before building: `linux-x86_64` below, or `linux-arm64` or `macos-arm64` on those hosts. To build the working tree's compiler in one step, run `python3 tools/dev_compiler.py`; it writes `kova-out/compiler/bin/kova`.
 
 The compiler, its test drivers and pilots resolve [kstash](../vendor/kstash/VENDOR.md) through the normal Kova dependency cache. For [offline builds](../tools/gate/README.md#compiler-git-dependency), provision it first and set `GIT_ALLOW_PROTOCOL=none`.
 
@@ -33,8 +33,8 @@ A development install finds `kova-runtime` next to the real executable. The opti
 For a mutable checkout, build just the command and explicitly give it the installed declarations image and the matching std source directory:
 
 ```sh
-zig-out/bin/kova build compiler/cmd/kova
-export KOVA_SELFHOST_STD_PREFIX="$PWD/zig-out/bin/kova-runtime/std-prefix.image"
+"$KOVA" build compiler/cmd/kova
+export KOVA_SELFHOST_STD_PREFIX="$(dirname "$KOVA")/kova-runtime/std-prefix.image"
 export KOVA_SELFHOST_STD_SOURCE="$PWD/lib/std"
 compiler/kova-out/dev/kova check tests/cases/native/dev_core_overflow/main.kova
 ```

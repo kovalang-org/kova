@@ -5,20 +5,21 @@ If a Kova test file and `expected.txt` can show the behavior, add a [case](../ca
 From the repository root, with the host test gate:
 
 ```sh
-"$H" test -- zig build native-probes -Dfilter=iterator,held
-"$H" test -- zig build native-probes -Djobs=2
-"$H" test -- zig build native-probes -Dprobe-tier=fast
-"$H" test -- zig build native-probes -Dprobe-list=true
+kova=$(python3 tools/dev_compiler.py)
+"$H" test -- python3 tests/probes/run.py "$kova" --filter=iterator,held
+"$H" test -- python3 tests/probes/run.py "$kova" --jobs=2
+"$H" test -- python3 tests/probes/run.py "$kova" --tier=fast
+"$H" test -- python3 tests/probes/run.py "$kova" --list
 ```
 
-For a focused check, run just the probe families that cover the changed code. `-Dprobe-list=true` includes opt-in probes and runs nothing. `-Dprobe-tier=fast` (`run.py --tier=fast`) leaves out the heavy probes and the epoll matrix's extra rows, which only the full tier, the default, runs; `--list --tier=full` marks them `(tier: full)`. `-Dfilter` takes comma-separated probe name prefixes; every prefix must match. `-Djobs` defaults to 2; use 1 on an overloaded host and at most 3. The probes share the enclosing `heavy.sh` admission and CPU/memory limits; `test` has no token, and workers do not acquire tokens of their own. The runner prints results in name order, then the ten slowest by wall time. `zig-out/native-probes.tsv` records each verdict and wall and CPU seconds (user + system, including reaped children). Use `-Dprobe-timings=/path/to/probes.tsv` to keep a separate receipt. With an already installed compiler:
+For a focused check, run just the probe families that cover the changed code. `--list` includes opt-in probes and runs nothing. `--tier=fast` leaves out the heavy probes and the epoll matrix's extra rows, which only the full tier, the default, runs; `--list --tier=full` marks them `(tier: full)`. `--filter` takes comma-separated probe name prefixes; every prefix must match. `--jobs` defaults to 2; use 1 on an overloaded host and at most 3. The probes share the enclosing `heavy.sh` admission and CPU/memory limits; `test` has no token, and workers do not acquire tokens of their own. The runner prints results in name order, then the ten slowest by wall time. `zig-out/native-probes.tsv` records each verdict and wall and CPU seconds (user + system, including reaped children). Use `--timings=/path/to/probes.tsv` to keep a separate receipt. With an already installed compiler:
 
 ```sh
 "$H" test -- python3 tests/probes/run.py /absolute/path/to/kova \
     --filter=iterator,held --jobs=2 --timings=/path/to/probes.tsv
 ```
 
-`zig build native-probes` runs on x86-64 Linux. On arm64 Linux and on macOS, the target lanes (`tools/target_cases.py`, in the arm64 VM and on the Mac) run `run.py` natively over every probe but those whose header says they test what only x86-64 has, such as its instructions (`# x86-64-only`, below), and on macOS those whose header says they test what only Linux has (`# linux-only`, below: epoll, ELF, the static musl bundle, sanitizers); each skip says why, and each target's `known_probe_failures` names those that fail there today, each with why. A probe that reads the machine (its system call numbers, its C runtime bundle `kova-runtime/<arch>-linux-musl`, its disassembly) asks `uname -m` rather than assuming x86-64; one whose Linux check has no macOS counterpart (a build with no C compiler, `--sanitize`) keeps that row behind `uname -s` (`sys.platform`) and runs the rest there.
+`main`'s `native-probes` lane runs them on x86-64 Linux. On arm64 Linux and on macOS, the target lanes (`tools/target_cases.py`, in the arm64 VM and on the Mac) run `run.py` natively over every probe but those whose header says they test what only x86-64 has, such as its instructions (`# x86-64-only`, below), and on macOS those whose header says they test what only Linux has (`# linux-only`, below: epoll, ELF, the static musl bundle, sanitizers); each skip says why, and each target's `known_probe_failures` names those that fail there today, each with why. A probe that reads the machine (its system call numbers, its C runtime bundle `kova-runtime/<arch>-linux-musl`, its disassembly) asks `uname -m` rather than assuming x86-64; one whose Linux check has no macOS counterpart (a build with no C compiler, `--sanitize`) keeps that row behind `uname -s` (`sys.platform`) and runs the rest there.
 
 No probe needs a Zig executable. The [external Zig consumer](../../tools/gate/README.md) runs only on explicit dispatch.
 
@@ -39,7 +40,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 
 ## Families
 
-| Change | Probe prefixes for `-Dfilter=` |
+| Change | Probe prefixes for `--filter=` |
 |---|---|
 | User iterators, their captures, continuations and exits | `iterator` |
 | Held views and resources, lock identities and operands | `held,guarded-strlen` |

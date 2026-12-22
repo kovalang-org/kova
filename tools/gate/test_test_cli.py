@@ -72,8 +72,7 @@ class Routing(unittest.TestCase):
     def check_reader(self, host):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            load = (partial(t.cread.compiler_env, root, host, root) if host == 'linux-x86_64'
-                    else partial(t.cread.release_env, root, host))
+            load = partial(t.cread.compiler_env, root, host)
             source = t.ROOT / 'vendor/cread' / host
             reader = root / 'vendor/cread' / host
             reader.mkdir(parents=True)
@@ -87,11 +86,11 @@ class Routing(unittest.TestCase):
             env = load()
             self.assertEqual(env['CPATH'], str(reader))
             self.assertEqual(env['CC'], f'cc -L{reader}')
-            if host == 'linux-x86_64':
-                inherited = t.cread.compiler_env(root, host, root, {'CPATH': '/other'})
-                self.assertEqual(inherited['CPATH'], f'{reader}:/other')
-                with self.assertRaisesRegex(SystemExit, 'CC'):
-                    t.cread.compiler_env(root, host, root, {'CC': 'cc -L/other'})
+            self.assertEqual(t.cread.release_env(root, host), env)
+            inherited = t.cread.compiler_env(root, host, env={'CPATH': '/other'})
+            self.assertEqual(inherited['CPATH'], f'{reader}:/other')
+            with self.assertRaisesRegex(SystemExit, 'CC'):
+                t.cread.compiler_env(root, host, env={'CC': 'cc -L/other'})
             for suffix in ('so', 'dylib', 'tbd'):
                 shadow = reader / f'libkova_cread.{suffix}'
                 shadow.touch()

@@ -15,11 +15,11 @@ from threading import Event
 from time import monotonic
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from dev_compiler import KOVA  # noqa: E402
 from kova_output import PANIC, TIMED_OUT, blockers, diagnostic_codes, test_report  # noqa: E402
 from process_group import signal_group  # noqa: E402
 from source_layout import source_target  # noqa: E402
 
-KOVA = Path(__file__).resolve().parents[2] / 'zig-out/bin/kova'
 CHECK_BATCH = '--internal-check-batch'
 CHECKED_HEAP = '--internal-checked-heap'
 MAX_SECONDS = 570  # Leave time to persist completed rows and release a 10-minute token.
