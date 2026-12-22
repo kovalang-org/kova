@@ -18,8 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # every path: a link or a literal path may name any file, or a line of it.
 READS = r''
 REPO_PREFIX = r"(?:lib|tests|tools|vendor|bench|design|compiler)/|src/(?=[^\s`]*\.(?:zig|md)(?:$|[:#]))"
-SRC_PREFIX = r"(?:native|opt|checker|emit)/"
-SOURCES = ("compiler/src", "src")  # what such a path starts from: the compiler's sources, or the frozen Zig ones
+SRC_PREFIX = r"(?:opt|checker|native|emit)/"  # from the compiler's sources, compiler/src
 PATH_PREFIX = re.compile(rf"(?:/|(?:\.\.?/)*)(?:{REPO_PREFIX}|{SRC_PREFIX})")
 # Commands, templates, globs and paths under shell variables aren't literal paths.
 CODE_PATH = re.compile(r"[\w./@+%'-]+(?::\d+(?::\d+)?)?")
@@ -202,7 +201,7 @@ def target_error(root, doc, dest, code=False):
         fragment = ""
         prefix = root
         if re.match(SRC_PREFIX, name):
-            prefix = next((root / base for base in SOURCES if (root / base / name).exists()), root)
+            prefix = root / "compiler/src"
         if name.startswith(("./", "../")):
             prefix = doc.parent
     else:

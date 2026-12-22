@@ -39,7 +39,7 @@ class DocLinksTest(unittest.TestCase):
             "![image](<target (a(b)).md> \"title\"), [tag](<target (a(b)).md#manual>)\n"
             "[wrapped](\n  ../src/native/new+impl.zig#L1-L2 \"with range\")\n\n"
             "[ref]:\n  <target (a(b)).md#manual>\n\n"
-            "`src/native/new+impl.zig`, `native/new+impl.zig:2`, `checker/new.kova`, `compiler/src/checker/new.kova`,\n"
+            "`src/native/new+impl.zig`, `checker/new.kova:1`, `checker/new.kova`, `compiler/src/checker/new.kova`,\n"
             "`../src/native/new+impl.zig`, `./a-user-filename`\n"
             "[outside](https://invalid.example/missing.md#anything) and [mail](mailto:no@example.com)\n"
         ), [])
