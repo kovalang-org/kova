@@ -803,7 +803,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
 
     def host_pass(name, why, case_pass, where, names, report, *flags, prepare=None):
         """The step `name`: `case_pass` of this machine's lane over `names` in `where`, judged by its ratchet."""
-        add(name, why, [*queued('cases'), 'zig-out/bin/cases', native, str(where), *case_pass.flags, *flags,
+        add(name, why, [*queued('cases'), 'zig-out/bin/cases', native, str(where), *case_pass.zig_flags, *flags,
                         f'--jobs={CASE_JOBS}', f'--report={report}'],
             passing=(0, 1, 125), prepare=prepare,  # a failed or declined case is its ratchet's to judge
             validate=partial(target_verdict, case_pass.ratchet, report, update and recordable(case_pass.ratchet, False),
