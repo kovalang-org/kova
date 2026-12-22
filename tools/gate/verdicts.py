@@ -227,7 +227,7 @@ def acceptance(log, compiler, sha, tier, verify, lines):
 
 
 # The runner's line for a case whose `needs.txt` says it runs on other targets than the lane's
-# (`targets: …`, `absentNeed` in src/cases/case_files.zig): a skip the case asks for, with its
+# (`targets: …`, `absent_need` in case_snapshot.py): a skip the case asks for, with its
 # reason in that file. Any other skip is a prerequisite this machine lacks.
 TARGET_SKIP = re.compile(r'skip (\S+): the build is for `[^`]+`, not `[^`]+`, which its `needs\.txt` names; expected\.txt kept')
 # The runner's count of the skips, whatever the lane: not a lane's verdict, though it shares a prefix.
