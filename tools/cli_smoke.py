@@ -93,6 +93,12 @@ def measurement_layout(kova, work, env):
     assert subprocess.run([exe], cwd=work, timeout=10).returncode == 17
     bad = build(KOVA_INTERNAL_LAYOUT_SEED='oops')
     assert bad.returncode == 1 and bad.stderr == b'error: KOVA_INTERNAL_LAYOUT_SEED: `oops` is not a whole number\n', bad
+    order = work / 'order'
+    order.write_text('gone\nmain\n')
+    build(KOVA_INTERNAL_FUNCTION_ORDER=str(order)).check_returncode()
+    assert subprocess.run([exe], cwd=work, timeout=10).returncode == 17
+    bad_order = build(KOVA_INTERNAL_FUNCTION_ORDER=str(work / 'no-order'))
+    assert bad_order.returncode == 1 and bad_order.stderr.startswith(b'error: KOVA_INTERNAL_FUNCTION_ORDER: '), bad_order
     source.write_text('pub export fn answer() u8 {\n    return 17\n}\n')
     library = build(KOVA_INTERNAL_LAYOUT_SEED='oops')
     assert library.returncode == 1 and library.stderr == bad.stderr, library

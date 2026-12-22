@@ -13,7 +13,7 @@ import tempfile
 import time
 import tomllib
 
-from bootstrap import seed
+from bootstrap import function_order, seed
 import build_darwin
 import check_cread_archive
 import cread
@@ -199,12 +199,21 @@ def generate(source, proof, *, public, target=TARGET):
             env['KOVA'] = str(FLOOR_SEED)
         return env
 
+    order = proof / 'function-order.txt'
+
+    def record(compiler):
+        print('function order', flush=True)
+        work = proof / 'order'
+        order.write_text(function_order.record(compiler, root, work, environment(work, compiler)))
+
     def build(name, driver=None, *, release=False, command='kova'):
         work = proof / name
         env = environment(work, driver)
         builder = driver or parent / 'bin/kova'
         seed.require(products[builder] == seed.digest(builder), f'{name} driver changed')
         flags = ['--no-cache', *(['--release'] if release else [])]
+        if release and command == 'kova' and order.exists():
+            env['KOVA_INTERNAL_FUNCTION_ORDER'] = str(order)
         run(name, [env['KOVA'], 'build', *flags, f'--out-dir={work}', f'cmd/{command}'], env)
         product = work / command
         if not driver and command == 'kova':
@@ -240,7 +249,7 @@ def generate(source, proof, *, public, target=TARGET):
     if public:
         seed.require(binding[:32].hex() == stamp, 'runtime does not match release inputs')
         inventory = seed.inventory(assets)
-    c = qualify(build, bridge, old_fmt)
+    c = qualify(build, bridge, old_fmt, None if mac else record)
     if public:
         with chdir(root):
             current = native_assets.darwin_stamp(build_darwin.sdk_inputs()) if mac else native_assets.asset_stamp(root, metadata)
@@ -260,6 +269,8 @@ def generate(source, proof, *, public, target=TARGET):
                     parent_source=origin['source'], builds=results,
                     std_writer=seed.digest(bridge))
     if public:
+        if order.exists():
+            manifest['function_order'] = seed.digest(order)
         manifest.update(target=target, checks=True, assets=inventory, inputs=metadata,
                         index_writer=writer, runtime_id=stamp)
     else:
@@ -275,10 +286,13 @@ def check_package(run, proof, compiler, env):
     seed.require(not errors, '; '.join(errors))
 
 
-def qualify(build, bridge, old_fmt):
+def qualify(build, bridge, old_fmt, record):
     a = build('A', bridge, release=True)
     seed.require(seed.digest(a) != seed.digest(bridge), 'release A matches development bridge')
+    if record:
+        record(a)
     b = build('B', a, release=True)
+    seed.require(not record or seed.digest(a) != seed.digest(b), 'the function order changed nothing')
     c = build('C', b, release=True)
     seed.require(seed.digest(b) == seed.digest(c), 'release fixpoint mismatch')
     seed.require(seed.digest(c) != seed.digest(bridge), 'release product matches development bridge')

@@ -101,11 +101,23 @@ class ReleaseBuild(unittest.TestCase):
                 mode = 'dev '
             if release and mismatch == 'old ' + ('A' if name == 'A' else command):
                 mode = 'old dev '
+            if release and command == 'kova' and recorded:
+                mode += 'ordered '
             product.write_text('changed' if name == mismatch else mode + command)
             return product
 
+        def record(compiler):
+            self.assertEqual(compiler, root / 'A')
+            recorded.append(compiler)
+
         mismatch = None
-        self.assertEqual(release_seed.qualify(build, bridge, fmt), root / 'C')
+        recorded = []
+        self.assertEqual(release_seed.qualify(build, bridge, fmt, None), root / 'C')
+        self.assertEqual(release_seed.qualify(build, bridge, fmt, record), root / 'C')
+        self.assertEqual(recorded, [root / 'A'])
+        recorded = []
+        with self.assertRaisesRegex(ValueError, 'the function order changed nothing'):
+            release_seed.qualify(build, bridge, fmt, lambda _: None)
         for mismatch, error in [('C', 'release fixpoint mismatch'),
                                 ('rebuilt-format', 'release formatter mismatch'),
                                 ('bridge-development', 'development compiler mismatch'),
@@ -119,7 +131,7 @@ class ReleaseBuild(unittest.TestCase):
                                 ('kova', 'release compiler matches development compiler'),
                                 ('kova_format', 'release formatter matches development formatter')]:
             with self.subTest(mismatch=mismatch), self.assertRaisesRegex(ValueError, error):
-                release_seed.qualify(build, bridge, fmt)
+                release_seed.qualify(build, bridge, fmt, None)
 
 
 class NativeBuild(unittest.TestCase):

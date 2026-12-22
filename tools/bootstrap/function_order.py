@@ -1,0 +1,151 @@
+"""Record which of the compiler's own functions run, so its release build can lay them side by side.
+
+A small command runs about a fifth of the compiler's code. In the order it was compiled that fifth lies all over the
+executable, and the kernel maps 64 KiB or more around each page touched, so most of the code counts as resident. Side
+by side, a small build or test saves about 11 MiB of its peak memory.
+
+release_seed.py records its first release compiler and builds the next two in that order. The list is made from the
+source it orders and kept nowhere, so it can't go stale. Recording is a debugger's: a breakpoint at each function,
+lifted when it is first hit. It needs Linux on x86-64 or arm64, and no privileges.
+"""
+import ctypes
+import os
+from pathlib import Path
+import platform
+import signal
+import subprocess
+
+SMALL = {
+    'kova.toml': 'name = "small"\nversion = "0.1.0"\n',
+    'src/main.kova': 'import std\nimport std::stdout\n\npub fn greeting(name: String) String {\n'
+                     '    return "hello, ${name}"\n}\n\nfn main(io: std::Io) !std::IoError {\n'
+                     '    try stdout::print("${greeting("world")}\\n", io)\n}\n',
+    'src/main.test.kova': 'import std::testing\n\ntest "greeting" {\n'
+                          '    testing::expect(greeting("Kova") == "hello, Kova")\n}\n',
+}
+
+# <sys/ptrace.h>; the breakpoint, the words of NT_PRSTATUS, the pc among them, and how far past a breakpoint it stops.
+TRACEME, CONT, DETACH, SETOPTIONS, GETEVENTMSG, GETREGSET, SETREGSET = 0, 7, 17, 0x4200, 0x4201, 0x4204, 0x4205
+FORK, VFORK, CLONE, EXEC = 1, 2, 3, 4
+EXITKILL = 1 << 20
+PRSTATUS = 1
+WALL = 0x40000000
+MACHINES = {'x86_64': (b'\xcc', 27, 16, 1), 'aarch64': (b'\x00\x00\x20\xd4', 34, 32, 0)}
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+class Iovec(ctypes.Structure):
+    _fields_ = [('base', ctypes.c_void_p), ('len', ctypes.c_size_t)]
+
+
+def ptrace(request, pid, address=0, data=0):
+    libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+    libc.ptrace.restype = ctypes.c_long
+    if libc.ptrace(request, pid, address, data) < 0:
+        raise OSError(ctypes.get_errno(), 'ptrace')
+
+
+def functions(kova):
+    """{address: symbol} of the functions Kova compiled, which the linker keeps together."""
+    rows = {}
+    for line in subprocess.check_output(['nm', '--defined-only', kova], text=True).splitlines():
+        address, kind, *name = line.split(None, 2)
+        if kind in 'tT' and name:
+            rows[int(address, 16)] = name[0]
+    own = [address for address, name in rows.items() if '::' in name]
+    first, last = min(own), max(own)
+    return {address: name for address, name in sorted(rows.items()) if first <= address <= last}
+
+
+def run(kova, args, rows, cwd, env):
+    """The addresses in rows that this command enters."""
+    trap, words, pc, past = MACHINES[platform.machine()]
+    pid = os.fork()
+    if not pid:
+        try:
+            log = os.open(cwd / 'log', os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+            os.dup2(log, 1)
+            os.dup2(log, 2)
+            os.chdir(cwd)
+            ptrace(TRACEME, 0)
+            os.execve(kova, [str(kova), *args], env)
+        finally:
+            os._exit(127)
+    _, state = os.waitpid(pid, 0)
+    if not os.WIFSTOPPED(state):
+        raise ValueError(f'cannot trace {kova}: {(cwd / "log").read_text()[-2000:]}')
+    base = int(Path(f'/proc/{pid}/maps').read_text().split('-')[0], 16)
+    ptrace(SETOPTIONS, pid, data=EXITKILL | 1 << FORK | 1 << VFORK | 1 << CLONE | 1 << EXEC)
+    memory = os.open(f'/proc/{pid}/mem', os.O_RDWR)
+    code = {address: os.pread(memory, len(trap), base + address) for address in rows}
+    for address in rows:
+        os.pwrite(memory, trap, base + address)
+    ptrace(CONT, pid)
+    hit, started, forked = set(), set(), set()
+    registers = (ctypes.c_uint64 * words)()
+    vector = Iovec(ctypes.addressof(registers), ctypes.sizeof(registers))
+
+    def leave(child):
+        # A forked child has its own copy of the code: lift what is left there and let it go.
+        with open(f'/proc/{child}/mem', 'r+b', buffering=0) as copy:
+            for address in rows.keys() - hit:
+                copy.seek(base + address)
+                copy.write(code[address])
+        ptrace(DETACH, child)
+
+    status = None
+    while status is None:
+        task, state = os.waitpid(-1, WALL)
+        if not os.WIFSTOPPED(state):
+            if task == pid:
+                status = os.waitstatus_to_exitcode(state)
+            continue
+        stop, event = os.WSTOPSIG(state), state >> 16
+        deliver = 0
+        if event == FORK:
+            child = ctypes.c_ulong()
+            ptrace(GETEVENTMSG, task, data=ctypes.addressof(child))
+            if child.value in started:
+                leave(child.value)
+            else:
+                forked.add(child.value)
+        elif event == EXEC:
+            ptrace(DETACH, task)
+            continue
+        elif event:
+            pass
+        elif stop == signal.SIGTRAP:
+            ptrace(GETREGSET, task, PRSTATUS, ctypes.addressof(vector))
+            address = registers[pc] - past - base
+            if address in rows:
+                hit.add(address)
+                os.pwrite(memory, code[address], base + address)
+                registers[pc] = base + address
+                ptrace(SETREGSET, task, PRSTATUS, ctypes.addressof(vector))
+        elif stop == signal.SIGSTOP and task not in started:
+            started.add(task)
+            if task in forked:
+                leave(task)
+                continue
+        else:
+            deliver = stop
+        ptrace(CONT, task, data=deliver)
+    os.close(memory)
+    if status:
+        raise ValueError(f'kova {" ".join(args)}: exit {status}\n{(cwd / "log").read_text()[-2000:]}')
+    return hit
+
+
+def record(kova, source, work, env):
+    """The symbols of the functions of KOVA that run, a line each: those of a small command first, then what each
+    further command adds, the last two over SOURCE, the compiler's own. WORK is an empty directory."""
+    for name, text in SMALL.items():
+        (work / 'small' / name).parent.mkdir(parents=True, exist_ok=True)
+        (work / 'small' / name).write_text(text)
+    rows = functions(kova)
+    order = {}
+    for args in (['check', 'small'], ['build', '--out-dir=out', 'small'], ['test', 'small'],
+                 ['build', '--release', '--out-dir=out', 'small'],
+                 ['check', str(source)], ['build', '--out-dir=out', str(source / 'cmd/kova')]):
+        order.update(dict.fromkeys(sorted(run(kova, args, rows, work, env))))
+    return ''.join(f'{rows[address]}\n' for address in order)
