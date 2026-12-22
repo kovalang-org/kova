@@ -720,7 +720,29 @@ static void test_executable(const char *argv0) {
     free(resolved);
     bool one = false;
     CHECK(kova_native_os_same_file(&path, REF(text(argv0)), &one, here) == 0 && one);
+    // Run by a link that names another file by the time it asks (`relinked`, in the child).
+    char link[PATH_MAX];
+    snprintf(link, sizeof link, "%s.link", (const char *)path.ptr);
+    unlink(link);
+    CHECK(symlink((const char *)path.ptr, link) == 0);
+    fflush(stderr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        execl(link, link, "relinked", (const char *)path.ptr, (char *)NULL);
+        _exit(errno == ENOEXEC ? 0 : 1);  // another processor's program, which only the emulator runs
+    }
+    int status = 0;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    unlink(link);
     kova_drop_string(&path);
+}
+
+static int relinked(const char *link, const char *file) {
+    kova_string path = {0};
+    const bool kept = unlink(link) == 0 && symlink("/bin/sh", link) == 0 &&
+                      kova_os_process_executable(NULL, &path, here) == 0 && same(path, file);
+    kova_drop_string(&path);
+    return kept ? 0 : 1;
 }
 
 // ── The controlling terminal ────────────────────────────────────────────────────────────────
@@ -993,8 +1015,8 @@ static void test_fixed(void) {
 }
 
 int main(int argc, char **argv) {
-    (void)argc;
     kova_start();
+    if (argc == 3 && strcmp(argv[1], "relinked") == 0) return relinked(argv[0], argv[2]);
     test_fixed();
     test_address();
     test_wakeup();

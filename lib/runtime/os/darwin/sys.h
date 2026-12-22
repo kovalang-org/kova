@@ -216,33 +216,12 @@ KOVA_SYS int kova_sys_tty_open(void) {
     return -1;
 }
 
-// `_NSGetExecutablePath` gives the path the program was run by, which may name links: `realpath`
-// resolves them.
+// The kernel's path of the file this process runs, as `/proc/self/exe` on Linux. Not
+// `_NSGetExecutablePath`: that names the link the program was run by, which can name another
+// file by now, as after an upgrade.
 KOVA_SYS char *kova_sys_executable(void) {
-    uint32_t cap = 256;
-    char *path = malloc(cap);
-    if (path == NULL) return NULL;
-    if (_NSGetExecutablePath(path, &cap) != 0) {
-        // `cap` is now the size it needs.
-        free(path);
-        path = malloc(cap);
-        if (path == NULL) return NULL;
-        if (_NSGetExecutablePath(path, &cap) != 0) {
-            free(path);
-            errno = ENAMETOOLONG;
-            return NULL;
-        }
-    }
-    // Into a buffer of its own, not one `realpath` allocates with the C library's `malloc`,
-    // which the checking heap doesn't know.
-    char resolved[PATH_MAX];
-    const bool found = realpath(path, resolved) != NULL;
-    const int e = errno;
-    free(path);
-    if (!found) {
-        errno = e;
-        return NULL;
-    }
+    char resolved[PROC_PIDPATHINFO_MAXSIZE];
+    if (proc_pidpath(getpid(), resolved, sizeof resolved) <= 0) return NULL;
     const size_t n = strlen(resolved) + 1;
     char *copy = malloc(n);
     if (copy != NULL) memcpy(copy, resolved, n);

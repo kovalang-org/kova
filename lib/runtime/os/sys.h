@@ -180,7 +180,7 @@ KOVA_SYS void kova_sys_test_undumpable(void);
 //
 // This program's own file: its path, absolute, with every link resolved, NUL-terminated on the
 // C heap (`free`), or NULL with `errno` set. Linux: the target of `/proc/self/exe`. macOS:
-// `_NSGetExecutablePath`, then `realpath`.
+// `proc_pidpath`.
 KOVA_SYS char *kova_sys_executable(void);
 // A directory in which each open descriptor's number names its file: `open` there opens the
 // file anew, with an offset and access mode of its own, and `linkat` with `AT_SYMLINK_FOLLOW`

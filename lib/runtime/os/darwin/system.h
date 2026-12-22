@@ -8,7 +8,6 @@
 #include <errno.h>
 #include <libproc.h>
 #include <limits.h>
-#include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <signal.h>
 #include <stdlib.h>
