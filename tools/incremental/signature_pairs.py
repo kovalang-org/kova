@@ -77,3 +77,4 @@ if __name__ == '__main__':
         with tempfile.TemporaryDirectory() as tmp:
             exercise(Path(sys.argv[1]).resolve(), Path(tmp), *edit)
         print(edit[0], 'passed')
+    print(f'signature pairs: {len(list(edits()))} passed')

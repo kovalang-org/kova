@@ -313,4 +313,5 @@ def exercise(root, compiler):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         exercise(Path(tmp), Path(sys.argv[1]).resolve())
-    print('program receipt pairs passed')
+    std = 'live' if 'KOVA_SELFHOST_STD_SOURCE' in os.environ else 'installed'
+    print(f'program pairs: {std} std passed')
