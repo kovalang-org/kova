@@ -67,6 +67,7 @@ static bool kova_register_worker_stack(uintptr_t top, size_t reach) {
 struct kova_stack_hooks {
     int (*fiber_low)(uintptr_t);
     bool (*register_worker)(uintptr_t, size_t);
+    void (**panic_first)(void);
 };
 
 // ELF libraries bind the section start locally at the partial link, before
@@ -77,7 +78,7 @@ const struct kova_stack_hooks kova_compiler_stack KOVA_SYS_STACK_LABEL
 __attribute__((used, section(KOVA_SYS_STACK_SECTION)))
 static const struct kova_stack_hooks kova_compiler_stack
 #endif
-    = {kova_fiber_low, kova_register_worker_stack};
+    = {kova_fiber_low, kova_register_worker_stack, &kova_panic_first};
 
 // Install the program's signal dispositions before checking can fail. No Kova
 // allocations occur before the checking heap takes over (including argv). A runtime

@@ -1686,12 +1686,117 @@ int32_t kova_host_stat(const uint8_t *path, size_t path_len, int32_t fd, int64_t
 struct stack_hooks {
     int (*fiber_low)(uintptr_t);
     bool (*register_worker)(uintptr_t top, size_t reach);
+    // Run before a panic's first line. A compiler may be built with an older runtime, whose
+    // table ends before this (`panic_hook`).
+    void (**panic_first)(void);
 };
+// A library binds only the table's start, so the end is weak there.
 #ifdef __APPLE__
 extern const struct stack_hooks stack_hooks __asm("section$start$__DATA_CONST$__kova_stack");
+extern const char stack_hooks_end[] __asm("section$end$__DATA_CONST$__kova_stack");
 #else
 extern const struct stack_hooks stack_hooks __asm("__start_kova_stack");
+extern const char stack_hooks_end[] __asm("__stop_kova_stack") __attribute__((weak));
 #endif
+
+static void (**panic_hook(void))(void) {
+    const uintptr_t start = (uintptr_t)&stack_hooks, end = (uintptr_t)stack_hooks_end;
+    return end >= start + sizeof stack_hooks ? stack_hooks.panic_first : NULL;
+}
+
+// ---- the compiler's own crash ----
+
+// The faults a bug in the compiler ends it by, and `abort()`, which libc calls on a corrupt heap.
+static const struct {
+    int sig;
+    const char *what;
+} crashes[] = {
+    {SIGSEGV, "Segmentation fault"}, {SIGBUS, "Bus error"}, {SIGILL, "Illegal instruction"},
+    {SIGFPE, "Arithmetic exception"}, {SIGTRAP, "Trap"}, {SIGABRT, "Aborted"},
+};
+#define CRASHES (sizeof crashes / sizeof crashes[0])
+static struct sigaction crash_before[CRASHES];
+static char crash_line[512];
+static size_t crash_line_len;
+// 0, 1 while a thread writes the line, 2 once it has.
+static _Atomic int crash_told;
+
+static size_t crash_put(char *out, size_t at, size_t room, const char *text) {
+    while (*text != 0 && at < room) out[at++] = *text++;
+    return at;
+}
+
+// Says once a process that it crashed and where to report it, then `what` happened, at `addr`
+// where the processor raised it. In a signal handler: only async-signal-safe calls.
+static void crash_tell(const char *what, const void *addr) {
+    int none = 0;
+    if (!atomic_compare_exchange_strong(&crash_told, &none, 1)) {
+        // Another thread's crash must not end the process before the line is out. Bounded, as
+        // the line may be stuck on a full pipe.
+        for (int i = 0; i < 100 && atomic_load(&crash_told) == 1; i++) poll(NULL, 0, 10);
+        return;
+    }
+    char out[sizeof crash_line + 64];
+    memcpy(out, crash_line, crash_line_len);
+    size_t at = crash_line_len;
+    if (what != NULL) {
+        at = crash_put(out, at, sizeof out, what);
+        if (addr != NULL) {
+            char hex[2 * sizeof(uintptr_t) + 1];
+            char *digit = hex + sizeof hex - 1;
+            *digit = 0;
+            for (uintptr_t rest = (uintptr_t)addr; rest != 0; rest >>= 4) *--digit = "0123456789abcdef"[rest & 15];
+            at = crash_put(out, at, sizeof out, " at address 0x");
+            at = crash_put(out, at, sizeof out, digit);
+        }
+        at = crash_put(out, at, sizeof out, "\n");
+    }
+    kova_host_write_stderr((const uint8_t *)out, at);
+    atomic_store(&crash_told, 2);
+}
+
+static void crash_panic(void) {
+    const int saved = errno;
+    crash_tell(NULL, NULL);
+    errno = saved;
+}
+
+// The process ends as it would have with no handler, by the same signal. A fault goes back to
+// what handled it before, as the instruction runs again: the runtime's handler, which makes a
+// stack overflow a panic.
+static void crash_caught(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    const int saved = errno;
+    size_t i = 0;
+    while (i < CRASHES - 1 && crashes[i].sig != sig) i++;
+    bool sent = info->si_code == SI_USER || info->si_code == SI_QUEUE;
+#ifdef SI_TKILL
+    sent = sent || info->si_code == SI_TKILL;
+#endif
+    // Another process that aborts this one, as a watchdog does, found no bug in it.
+    if (sig != SIGABRT || info->si_pid == getpid()) crash_tell(crashes[i].what, sent || sig == SIGABRT ? NULL : info->si_addr);
+    if (sent || sig == SIGABRT || sig == SIGTRAP) {
+        // Nothing runs again to raise it: it is raised here, and taken as the handler returns.
+        kova_host_raise_default(sig);
+    } else {
+        sigaction(sig, &crash_before[i], NULL);
+    }
+    errno = saved;
+}
+
+void kova_host_tell_crashes(const uint8_t *line, size_t line_len) {
+    if (line_len > sizeof crash_line) line_len = sizeof crash_line;
+    memcpy(crash_line, line, line_len);
+    crash_line_len = line_len;
+    void (**first)(void) = panic_hook();
+    if (first != NULL) *first = crash_panic;
+    struct sigaction caught;
+    memset(&caught, 0, sizeof caught);
+    caught.sa_sigaction = crash_caught;
+    caught.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&caught.sa_mask);
+    for (size_t i = 0; i < CRASHES; i++) sigaction(crashes[i].sig, &caught, &crash_before[i]);
+}
 
 #define FRESH_STACK_SIZE ((size_t)64 << 20)
 

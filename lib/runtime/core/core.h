@@ -108,7 +108,12 @@ KOVA_COLD kova_invariant_trap(void) {
     __builtin_trap();
 }
 
+// Runs before a panic's first line. Only the compiler sets it (`kova_compiler_stack`), to say that
+// a panic of its own is a bug in it; NULL in every other program.
+KOVA_STATE void (*kova_panic_first)(void);
+
 KOVA_FN void kova_panic_line(const char *reason, const char *at) {
+    if (kova_panic_first != NULL) kova_panic_first();
     struct kova_diag *d = &kova_panic_diag;
     if (d->failed) return;
     KOVA_DIAG_RECORD(d, kova_diag_text("panic: "), kova_diag_text(reason),

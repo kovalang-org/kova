@@ -135,6 +135,9 @@ void kova_host_forget(void);
 void kova_host_raise(int32_t sig);
 // Ends this process by `sig`, its default action restored.
 void kova_host_raise_default(int32_t sig);
+// From here on, a crash of this process, a panic, a fault or an `abort()`, first writes `line`,
+// which ends in a newline, to standard error; it still ends as it would have.
+void kova_host_tell_crashes(const uint8_t *line, size_t line_len);
 
 // The hosted helper's files. Linux: sealed memory files, the image's seals all four, the
 // report's all but the write seal and one byte long; macOS: unlinked files, the report 16 bytes.
