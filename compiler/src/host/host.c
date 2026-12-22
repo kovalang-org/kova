@@ -1784,26 +1784,34 @@ static void crash_panic(void) {
     errno = saved;
 }
 
-// The process ends as it would have with no handler, by the same signal. A fault goes back to
-// what handled it before, as the instruction runs again: the runtime's handler, which makes a
-// stack overflow a panic.
+// Whether the signal is known to be sent (`raise()` too), not a fault: it has no address then.
+static bool crash_sent(int sig, const siginfo_t *info) {
+#ifdef __APPLE__
+    // `si_code` is never SI_USER here. A sent SIGTRAP or SIGABRT names its sender and a sent
+    // SIGFPE has no code. The rest look like faults: a sent SIGILL where the thread was, a sent
+    // SIGSEGV or SIGBUS at the last page the system gave the thread, or at none.
+    return info->si_pid != 0 || (sig == SIGFPE && info->si_code == 0);
+#else
+    (void)sig;
+    return info->si_code == SI_USER || info->si_code == SI_QUEUE || info->si_code == SI_TKILL;
+#endif
+}
+
+// The process ends as it would have with no handler, by the same signal: raised here, and taken
+// as the handler returns. The instruction is not left to run again and fault, as nothing would if
+// the signal was sent. A bad access goes first to what handled it before, the runtime's handler,
+// which makes a stack overflow a panic and returns from any other.
 static void crash_caught(int sig, siginfo_t *info, void *context) {
-    (void)context;
     const int saved = errno;
     size_t i = 0;
     while (i < CRASHES - 1 && crashes[i].sig != sig) i++;
-    bool sent = info->si_code == SI_USER || info->si_code == SI_QUEUE;
-#ifdef SI_TKILL
-    sent = sent || info->si_code == SI_TKILL;
-#endif
+    const void *addr = crash_sent(sig, info) || sig == SIGABRT ? NULL : info->si_addr;
     // Another process that aborts this one, as a watchdog does, found no bug in it.
-    if (sig != SIGABRT || info->si_pid == getpid()) crash_tell(crashes[i].what, sent || sig == SIGABRT ? NULL : info->si_addr);
-    if (sent || sig == SIGABRT || sig == SIGTRAP) {
-        // Nothing runs again to raise it: it is raised here, and taken as the handler returns.
-        kova_host_raise_default(sig);
-    } else {
-        sigaction(sig, &crash_before[i], NULL);
-    }
+    if (sig != SIGABRT || info->si_pid == getpid()) crash_tell(crashes[i].what, addr);
+    const struct sigaction *before = &crash_before[i];
+    if ((sig == SIGSEGV || sig == SIGBUS) && addr != NULL && (before->sa_flags & SA_SIGINFO) != 0)
+        before->sa_sigaction(sig, info, context);
+    kova_host_raise_default(sig);
     errno = saved;
 }
 

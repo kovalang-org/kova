@@ -6,6 +6,7 @@ import re
 import resource
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 
@@ -25,14 +26,27 @@ def forced(kind):
     return dict(os.environ, KOVA_CRASH=kind, **{'DYLD_INSERT_LIBRARIES' if mac else 'LD_PRELOAD': str(force)})
 
 
-def small_stack():
-    resource.setrlimit(resource.RLIMIT_STACK, (4 << 20, resource.getrlimit(resource.RLIMIT_STACK)[1]))
+def stack(size):
+    """Below 8 MiB, as macOS's default is, the compiler runs its command on a second thread, which would
+    go on and print while the main one crashes. Only the panic needs that thread."""
+    resource.setrlimit(resource.RLIMIT_STACK, (size, resource.getrlimit(resource.RLIMIT_STACK)[1]))
 
 
-def start(kind):
-    return subprocess.Popen([kova, 'check', scratch / 'package'], cwd=scratch, env=forced(kind), text=True,
+def hooks(exe):
+    """The size of the ELF section `kova_stack`: the table of what the compiler's runtime offers it."""
+    data = Path(exe).read_bytes()
+    table, (each, count, names) = struct.unpack_from('<Q', data, 40)[0], struct.unpack_from('<HHH', data, 58)
+    # Of each section: its name, type, flags, address, offset and size.
+    sections = [struct.unpack_from('<IIQQQQ', data, table + each * i) for i in range(count)]
+    text = sections[names][4]
+    [size] = [s[5] for s in sections if data.startswith(b'kova_stack\0', text + s[0])]
+    return size
+
+
+def start(kind, exe=kova):
+    return subprocess.Popen([exe, 'check', scratch / 'package'], cwd=scratch, env=forced(kind), text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            preexec_fn=small_stack if kind == 'panic' else None)
+                            preexec_fn=lambda: stack((4 if kind == 'panic' else 16) << 20))
 
 
 def ended(kind, child, status, said):
@@ -45,8 +59,7 @@ def ended(kind, child, status, said):
 # Each ends by the signal it would have without the line, which its parent sees.
 address = r'at address 0x[0-9a-f]+\n'
 trap = signal.SIGTRAP if os.uname().machine in ('arm64', 'aarch64') else signal.SIGILL
-# macOS gives a trap no address; Linux does on both processors.
-trapped = r'Trap\n' if mac else ('Trap ' if trap == signal.SIGTRAP else 'Illegal instruction ') + address
+trapped = ('Trap ' if trap == signal.SIGTRAP else 'Illegal instruction ') + address
 overflow = r'(?:Segmentation fault|Bus error) ' + address + r'panic: stack overflow [^\n]*\n(?:  [^\n]*\n)*'
 for kind, status, said in [
         ('access', signal.SIGSEGV, 'Segmentation fault at address 0x10\n'),
@@ -55,19 +68,38 @@ for kind, status, said in [
         ('divide', signal.SIGFPE, 'Arithmetic exception\n'),
         ('abort', signal.SIGABRT, 'Aborted\n'),
         # On the alternate stack; the runtime's panic follows.
-        ('overflow', signal.SIGABRT, overflow),
-        ('panic', signal.SIGABRT, r"panic: the system can't start another thread[^\n]*\n(?:  [^\n]*\n)*")]:
+        ('overflow', signal.SIGABRT, overflow)]:
     ended(kind, start(kind), status, LINE + said)
+# A panic is told through the runtime the compiler is linked with. `kova-threads` always has this
+# checkout's. On Linux `kova` may come straight from an older compiler, with its older runtime, whose
+# table is shorter: the line then comes only as the panic aborts. Any other says it first.
+panic = r"panic: the system can't start another thread[^\n]*\n(?:  [^\n]*\n)*"
+threads = Path(kova).with_name('kova-threads')
+ended('panic, threads', start('panic', threads), signal.SIGABRT, LINE + panic)
+older = not mac and hooks(kova) < hooks(threads)
+ended('panic', start('panic'), signal.SIGABRT, panic + LINE + r'Aborted\n' if older else LINE + panic)
 # Threads that crash at once say it once, whole.
 for _ in range(20):
     ended('race', start('race'), signal.SIGSEGV, LINE + r'Segmentation fault at address 0x10\n')
 
 # An abort another process sends is no bug of the compiler's; a fault's signal ends it too.
-for sent, said in [(signal.SIGABRT, ''), (signal.SIGSEGV, LINE + r'Segmentation fault\n')]:
+for sent, said in [
+        (signal.SIGABRT, ''),
+        (signal.SIGSEGV, LINE + r'Segmentation fault\n'),
+        (signal.SIGBUS, LINE + r'Bus error\n'),
+        (signal.SIGFPE, LINE + r'Arithmetic exception\n'),
+        (signal.SIGTRAP, LINE + r'Trap\n')]:
     child = start('wait')
     assert child.stdout.read(5) == 'ready'
     child.send_signal(sent)
     ended(f'sent {sent.name}', child, sent, said)
+# Sent to a compiler at work, it ends it the first time too. macOS gives it the address of the last
+# page the thread was given, as a fault's.
+for sent, what in [(signal.SIGSEGV, 'Segmentation fault'), (signal.SIGBUS, 'Bus error')] * 5:
+    child = start('busy')
+    assert child.stdout.read(5) == 'ready'
+    child.send_signal(sent)
+    ended(f'sent {sent.name} at work', child, sent, LINE + what + (r'(?: at address 0x[0-9a-f]+)?\n' if mac else r'\n'))
 
 
 def ran(*args):
@@ -81,7 +113,7 @@ def ran(*args):
 for release in ([], ['--release']):
     status, text = ran('run', *release, 'package')
     assert status == 128 + signal.SIGSEGV, (status, text)
-    for package, test, number in [('package', 'a bad access', signal.SIGSEGV), ('loaded', 'a fault raised', signal.SIGILL)]:
+    for package, test, number in [('package', 'a bad access', signal.SIGSEGV), ('loaded', 'a signal sent', signal.SIGILL)]:
         status, text = ran('test', *release, package)
         assert status == 1 and f'"{test}"\n      killed by signal {number}\n' in text, (status, text)
         assert '1 test: 0 passed, 1 failed' in text, text

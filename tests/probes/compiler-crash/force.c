@@ -81,6 +81,17 @@ static void crash(int sig) {
         if (write(STDOUT_FILENO, "ready", 5) != 5) _exit(92);
         for (;;) pause();
     }
+    if (!strcmp(kind, "busy")) {
+        // Always at a page's first use: macOS gives a signal sent then that page's address.
+        const size_t page = (size_t)sysconf(_SC_PAGESIZE), len = 512 * page;
+        for (int round = 0;; round++) {
+            volatile char *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (p == MAP_FAILED) _exit(93);
+            for (size_t at = 0; at < len; at += page) p[at] = 1;
+            munmap((void *)p, len);
+            if (round == 0 && write(STDOUT_FILENO, "ready", 5) != 5) _exit(92);
+        }
+    }
 }
 
 static void *watch(void *arg) {
