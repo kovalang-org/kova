@@ -73,7 +73,7 @@ def check_tool_capabilities(config, tools, env, scratch):
     def probe(label, argv, *, source=None, environ=env):
         try:
             return subprocess.run(argv, input=source, text=True, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, cwd=scratch, env=environ, timeout=15, check=True).stdout
+                                  stderr=subprocess.STDOUT, cwd=scratch, env=environ, timeout=60, check=True).stdout
         except subprocess.CalledProcessError as exc:
             raise ValueError(f'preflight: {label} unavailable:\n{exc.stdout.strip()}') from None
         except (OSError, subprocess.TimeoutExpired) as exc:
