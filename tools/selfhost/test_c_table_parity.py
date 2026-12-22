@@ -60,7 +60,7 @@ class TableParity(unittest.TestCase):
             reader.mkdir(parents=True)
             shutil.copyfile(parity.ROOT / 'vendor/cread' / host / 'kova_cread.h', reader / 'kova_cread.h')
             (reader / 'libkova_cread.a').write_bytes(b'substituted')
-            (root / 'compiler/src/c_table').mkdir(parents=True)
+            (root / 'src/c_table').mkdir(parents=True)
             with (patch.object(parity, 'ROOT', root), patch.object(parity, 'host_target', return_value=host),
                   self.assertRaisesRegex(SystemExit, 'libkova_cread.a')):
                 parity.main(root / 'scratch', root / 'bin/kova')

@@ -8,17 +8,20 @@ from pathlib import Path
 import subprocess
 
 
+# What every module is built with.
+SHARED = ('kova.toml', 'c.h', 'tools/std_demand.txt')
+
+
 def test_modules(paths):
     """Edited modules, or None for inputs shared by the whole package."""
     modules = set()
     for path in paths:
-        if path.startswith(('compiler/src/', 'compiler/cmd/')):
-            relative = Path(path).relative_to('compiler')
+        if path.startswith(('src/', 'cmd/')):
+            relative = Path(path)
             if 'testdata' in relative.parts:
                 relative = Path(*relative.parts[:relative.parts.index('testdata') + 1])
             modules.add(relative.parent.as_posix())
-        elif path.startswith('compiler/') and not path.endswith('.md'):
-            # The manifest, shared header or an unfamiliar package input.
+        elif path in SHARED:
             return None
     return sorted(modules)
 

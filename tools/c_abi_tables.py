@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Writes the C ABI placement tables, compiler/src/abi/testdata/<convention>.txt: where Clang
+"""Writes the C ABI placement tables, src/abi/testdata/<convention>.txt: where Clang
 passes every scalar leaf of the arguments and the result of each case in CASES, under x86-64 SysV
 (`sysv`), AAPCS64 on Linux (`aapcs64`), Apple arm64 (`apple_arm64`) and Win64 (`win64`).
-compiler/src/abi/placement.test.kova checks the compiler's placement functions against every line. It
+src/abi/placement.test.kova checks the compiler's placement functions against every line. It
 also reads sysv_corpus.txt there, a fixed record this script doesn't write.
 
 Run from anywhere: `python3 tools/c_abi_tables.py` writes the tables; `--check` only compares and
@@ -56,7 +56,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TABLES = os.path.join(ROOT, 'compiler', 'src', 'abi', 'testdata')
+TABLES = os.path.join(ROOT, 'src', 'abi', 'testdata')
 
 TARGETS = {
     'sysv': 'x86_64-linux-gnu',

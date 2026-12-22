@@ -20,6 +20,7 @@ def rebuild(work, variant):
     for name in ('first', 'shifted-source'):
         source = shutil.copytree(VENDOR / 'source', work / name)
         shutil.copytree(ROOT / 'vendor/aro', source / 'vendor/aro')
+        shutil.copyfile(ROOT / 'src/host/kova_cread.h', source / 'kova_cread.h')
         subprocess.run(['sh', 'build.sh', variant], cwd=source, check=True)
         copies.append(source)
     for name in ('binding.zig', 'libkova_cread.a', 'kova_cread.h'):

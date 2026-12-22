@@ -10,6 +10,7 @@ import time
 from typing import NamedTuple
 
 from bootstrap import seed
+import compiler_package
 import shared_build
 from shared_build import baseline
 
@@ -57,12 +58,16 @@ def main_builder():
     return dict(manifest=PIN, toolchain=toolchain())
 
 
-def sources(directory):
+def sources(directory, parts=None):
+    """One digest of a tree or, with `parts`, of those entries of it alone."""
     def fail(error):
         raise error
 
     files = {}
     for base, dirs, names in os.walk(directory, onerror=fail):
+        if parts and base == str(directory):
+            dirs[:] = [name for name in dirs if name in parts]
+            names = [name for name in names if name in parts]
         if 'kova-out' in dirs:
             dirs.remove('kova-out')
         for name in dirs + names:
@@ -70,6 +75,10 @@ def sources(directory):
             seed.require(not path.is_symlink(), f'unexpected compiler input symlink: {path}')
             files[str(path.relative_to(directory))] = None if path.is_dir() else seed.digest(path)
     return baseline.digest(files)
+
+
+def compiler_sources(root):
+    return sources(root, compiler_package.PARTS)
 
 
 def toolchain():
@@ -86,7 +95,7 @@ def toolchain():
 def inputs(root, builder, compiler_mode='development', pin=None, *, reader_host=None):
     recipe = [Path(__file__), Path(seed.__file__), Path(__file__).with_name('verify_switch.py'),
               Path(__file__).parents[1] / 'cread.py']
-    return dict(seed=pin or PIN, mode=compiler_mode, path=str(builder), compiler=sources(root / 'compiler'), toolchain=toolchain(),
+    return dict(seed=pin or PIN, mode=compiler_mode, path=str(builder), compiler=compiler_sources(root), toolchain=toolchain(),
                 reader=sources(root / 'vendor/cread' / (reader_host or linux_host())),
                 recipe=[baseline.file_digest(path) for path in recipe])
 
@@ -106,7 +115,7 @@ def candidate(root, out, build, deps, compiler_mode, pin):
     env.pop('LIBRARY_PATH')
     env.update(deps)
     metadata = inputs(root, builder, compiler_mode, pin)
-    seed.require(sources(out / 'compiler') == metadata['compiler'], 'compiler inputs changed while copying')
+    seed.require(compiler_sources(out / 'compiler') == metadata['compiler'], 'compiler inputs changed while copying')
     key = baseline.digest(metadata)
     binary = out / 'dev/bin/kova'
     entry, stage = STORE / key, STORE / f'stage-{key}'

@@ -70,7 +70,7 @@ def main():
     roots = sorted({name for (_, name), count in counts.items() if count >= 2})
     if not roots:
         raise SystemExit('no demand found')
-    (ROOT / 'compiler/std_demand.txt').write_text(''.join(name + '\n' for name in roots))
+    (ROOT / 'tools/std_demand.txt').write_text(''.join(name + '\n' for name in roots))
 
 
 if __name__ == '__main__':

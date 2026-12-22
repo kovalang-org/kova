@@ -23,7 +23,7 @@ For a focused check, run just the probe families that cover the changed code. `-
 
 No probe needs a Zig executable. The [external Zig consumer](../../tools/gate/README.md) runs only on explicit dispatch.
 
-Direct runs of threaded probes need a matching `kova-threads` beside `kova`. On x86-64 Linux `tools/test.py` builds the private `compiler/cmd/kova_threads` entry point with the selected Kova compiler and binds both binaries to the same runtime. The ordinary compiler selects I/O automatically; `kova-threads` runs only the threaded variants. A local run can supply `KOVA_PROBE_RELEASE` to select a separate compiler for the epoll checking-heap, ASan and TSan variants. On x86-64 Linux with a musl host or target, only `static-runtime` is available.
+Direct runs of threaded probes need a matching `kova-threads` beside `kova`. On x86-64 Linux `tools/test.py` builds the private `cmd/kova_threads` entry point with the selected Kova compiler and binds both binaries to the same runtime. The ordinary compiler selects I/O automatically; `kova-threads` runs only the threaded variants. A local run can supply `KOVA_PROBE_RELEASE` to select a separate compiler for the epoll checking-heap, ASan and TSan variants. On x86-64 Linux with a musl host or target, only `static-runtime` is available.
 
 ## Checking C hosts without running them
 

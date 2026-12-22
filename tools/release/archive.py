@@ -70,7 +70,7 @@ LINUX_ONLY = ('glibc/LICENSES', 'gcc/COPYING3', 'gcc/COPYING.RUNTIME')
 def check_components(root):
     # The reader and static link bundles share licences with Aro and musl.
     vendors = {p.name for p in (root / 'vendor').iterdir() if p.is_dir()}
-    package = tomllib.loads((root / 'compiler/kova.toml').read_text())
+    package = tomllib.loads((root / 'kova.toml').read_text())
     if (vendors != {'aro', 'cread', 'mimalloc', 'runtime'} or 'deps' in package
             or set(package['c']['libs']) != {'kova_cread', 'm'}):
         raise ValueError('compiler dependencies changed; review THIRD_PARTY_NOTICES.md')

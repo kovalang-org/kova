@@ -136,7 +136,7 @@ def generate(source, proof, *, public, target=TARGET):
         archive.seek(0)
         with tarfile.open(fileobj=archive) as tar:
             tar.extractall(root, filter='data')
-    package = tomllib.loads((root / 'compiler/kova.toml').read_text())
+    package = tomllib.loads((root / 'kova.toml').read_text())
     seed.require(package.get('release', {}).get('checks', True) is True, 'compiler disables release checks')
     std = verify_switch.std_inputs(root)
     reference = proof / 'reference'
@@ -161,7 +161,7 @@ def generate(source, proof, *, public, target=TARGET):
     def inputs():
         if mac:
             with chdir(root):
-                return dict(seed=pin, compiler=seed_build.sources(root / 'compiler'),
+                return dict(seed=pin, compiler=seed_build.compiler_sources(root),
                             reader=seed_build.sources(root / 'vendor/cread' / target),
                             toolchain=build_darwin.sdk_inputs().record)
         return seed_build.inputs(root, parent, pin=pin, reader_host=target)
@@ -182,7 +182,7 @@ def generate(source, proof, *, public, target=TARGET):
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
         cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
         print(f'{name}: {cpu:.2f}s CPU, {time.monotonic() - start:.2f}s wall', flush=True)
-        seed.require(seed_build.sources(root / 'compiler') == metadata['compiler'], f'{name} changed compiler sources')
+        seed.require(seed_build.compiler_sources(root) == metadata['compiler'], f'{name} changed compiler sources')
 
     def environment(work, driver):
         work.mkdir()
@@ -205,7 +205,7 @@ def generate(source, proof, *, public, target=TARGET):
         builder = driver or parent / 'bin/kova'
         seed.require(products[builder] == seed.digest(builder), f'{name} driver changed')
         flags = ['--no-cache', *(['--release'] if release else [])]
-        run(name, [env['KOVA'], 'build', *flags, f'--out-dir={work}', f'compiler/cmd/{command}'], env)
+        run(name, [env['KOVA'], 'build', *flags, f'--out-dir={work}', f'cmd/{command}'], env)
         product = work / command
         if not driver and command == 'kova':
             staged = work / 'identified'
@@ -268,8 +268,8 @@ def generate(source, proof, *, public, target=TARGET):
 
 
 def check_package(run, proof, compiler, env):
-    run('list', [compiler, 'test', '--list', 'compiler'], env)
-    run('tests', [compiler, 'test', '--no-cache', 'compiler'], env)
+    run('list', [compiler, 'test', '--list', '.'], env)
+    run('tests', [compiler, 'test', '--no-cache', '.'], env)
     errors = verdicts.package_results((proof / 'list.log').read_text().splitlines(),
                                       (proof / 'tests.log').read_text().splitlines())
     seed.require(not errors, '; '.join(errors))

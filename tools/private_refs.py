@@ -62,8 +62,8 @@ STD = {
     'brief': r'\bBRIE[F]\b',
     'cases path': COMPONENT + r'tests/case[s]/',
     'numbered question': r'(?i:\bquestions?\s+[0-9]+[a-z]?\b)',
-    # A package can use its own vendor directory for C sources.
-    'repository path': (COMPONENT + r'(?:compiler/(?:src|cmd)/|src/(?:[\w.-]+/)*[\w.-]+\.md|'
+    # A package can use its own vendor directory for C sources, and has src/ and cmd/ as the compiler's does.
+    'repository path': (COMPONENT + r'(?:src/(?:abi|checker|core|mir|opt)/|cmd/kova/|src/(?:[\w.-]+/)*[\w.-]+\.md|'
                         r'lib/(?:std|runtime)(?:/|\b)|tests/probes/|tools/|bench/|vendor/(?:aro|mimalloc)(?:/|\b)|'
                         r'docs/[\w.-]+\.md|(?:\.\./)+[\w.-]+\.kova)'),
 }
@@ -77,7 +77,7 @@ PRIVATE_SCAN = patterns(PRIVATE)
 STD_SCAN = patterns(STD)
 STD_TREES = ('lib/std/', 'docs/', 'lib/runtime/')
 # The compiler's sources: the text in their literals reaches users.
-COMPILER = re.compile(r'compiler/(?:src|cmd)/.*(?<!\.test)\.kova')
+COMPILER = re.compile(r'(?:src|cmd)/.*(?<!\.test)\.kova')
 # How a refusal names the function it stands for in the Zig compiler this one was ported from, as `zig:FILE:NAME`.
 PORTED_FROM = re.compile(r'\bzig:[\w./-]+')
 # A comment, to skip, or a string literal.

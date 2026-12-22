@@ -66,7 +66,7 @@ def compare(target, name, expected, actual, guard, text):
 def main(scratch: Path, compiler: Path):
     target = host_target()
     package = scratch / 'package'
-    shutil.copytree(ROOT / 'compiler/src/c_table', package / 'src/c_table',
+    shutil.copytree(ROOT / 'src/c_table', package / 'src/c_table',
                     ignore=shutil.ignore_patterns('*.test.kova'))
     include = library = cread.verified(ROOT, target)
     shutil.copyfile(include / 'kova_cread.h', package / 'c.h')

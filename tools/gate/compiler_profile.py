@@ -105,7 +105,7 @@ def build(native, work, *, runtime=None, profile=None, expected_ir=None):
     env.update(KOVA_INTERNAL_LLVM_IR='core.ll',
                KOVA_INTERNAL_LLVM_CLANG=clang_wrapper(work, clang, *flags, objcopy=objcopy,
                                                      expected_ir=expected_ir))
-    subprocess.run([native, '--internal-llvm', '--release', '--out-dir=bin', ROOT / 'compiler/cmd/kova'],
+    subprocess.run([native, '--internal-llvm', '--release', '--out-dir=bin', ROOT / 'cmd/kova'],
                    cwd=work, env=env, check=True)
     return work / 'bin/kova'
 
@@ -156,7 +156,7 @@ def main():
                      for key in ('source', 'ir', 'profile')), 'invalid profile manifest')
         profile = manifest.with_name('compiler.profdata')
         seed.require(digest(profile) == recorded['profile'], 'wrong profile')
-        seed.require(seed_build.sources(ROOT / 'compiler') == recorded['source'], 'training source differs')
+        seed.require(seed_build.compiler_sources(ROOT) == recorded['source'], 'training source differs')
         binary = build(native, work, profile=profile, expected_ir=recorded['ir'])
         print(f'{binary} sha256={digest(binary)}')
 

@@ -227,7 +227,7 @@ class Slots:
 
 
 class Gate:
-    def __init__(self, directory, config, sha, lock_fd=None, verbose=False):
+    def __init__(self, directory, config, sha, lock_fd=None, verbose=False, scratch=None):
         self.root = ROOT
         self.verbose = verbose
         self.directory = directory
@@ -235,7 +235,7 @@ class Gate:
         runs.mkdir(exist_ok=True)
         self.artifacts = Path(tempfile.mkdtemp(prefix='run-', dir=runs))
         write(self.artifacts / 'candidate', sha + '\n')
-        self.tmp = directory / 'tmp'
+        self.tmp = scratch or directory / 'tmp'
         self.lock_fd = lock_fd
         self.tmp.mkdir(exist_ok=True)
         self.config = config
@@ -915,7 +915,7 @@ def plan(cfg):
             ('facts-value', 'fixed value generator seeds')):
         rows[lane] = triggered(lane, why)
     if cfg.get('compiler') == 'development':
-        rows['compiler-package'] = (True, 'development bootstrap: build and test compiler/, verify'
+        rows['compiler-package'] = (True, 'development bootstrap: build and test the compiler package, verify'
                                     ' candidate facts census, formatter, command ratchet and check inventories')
     required = partial(prerequisites, cfg=cfg)
     if only := cfg.get('only'):
@@ -1681,9 +1681,9 @@ def compiler_package(g, candidate):
     lane = 'compiler-package'
     g.start(lane)
     out = g.artifacts / lane
-    source, package = g.root / 'compiler', g.tmp / 'compiler'
+    package = g.tmp / 'compiler'
     env = routing().package_environment(g.root)
-    routing().mirror(source, package)
+    routing().mirror(g.root, package)
     products = {}
 
     def fail(label, errors):
@@ -1703,14 +1703,14 @@ def compiler_package(g, candidate):
         dest = g.tmp / lane / label
         dest.mkdir(parents=True)
         step = g.run(lane, label, [builder, 'build', '--no-cache', f'--out-dir={dest}', target], env=env, suite_cap=True)
-        errors = step.errors() + routing().rewritten(source, package)
+        errors = step.errors() + routing().rewritten(g.root, package)
         (out / label).mkdir()
         for name in names:
             path = dest / name
             if path.is_symlink() or not path.is_file() or not path.stat().st_size or not os.access(path, os.X_OK):
                 errors.append(f'missing or invalid product: {path}')
             else:
-                saved = path.rename(out / label / name)
+                saved = Path(shutil.move(path, out / label / name))
                 products[saved] = verdicts.compiler_digest(saved)
         write(out / 'SHA256SUMS', ''.join(f'{digest}  {path.relative_to(out)}\n' for path, digest in products.items()))
         if errors:
@@ -1744,12 +1744,12 @@ def compiler_package(g, candidate):
     if errors := catalog.errors():
         return fail('list', errors)
     rows = verdicts.command_output(out / 'list.log')
-    errors = routing().rewritten(source, package) or verdicts.unit_selection(source, rows, UNIT_TEST_FILES)
+    errors = routing().rewritten(g.root, package) or verdicts.unit_selection(g.root, rows, UNIT_TEST_FILES)
     if errors:
         return fail('list', errors)
     tests = g.run(lane, 'tests', [candidate, 'test', '--no-cache', package], env=env, suite_cap=True, cpus=4)
     failures = tests.errors() or verdicts.package_results(rows, verdicts.command_output(out / 'tests.log'))
-    failures += routing().rewritten(source, package)
+    failures += routing().rewritten(g.root, package)
     if failures:
         g.alarm(lane, 'tests', failures)
 
@@ -1758,7 +1758,7 @@ def compiler_package(g, candidate):
         label = focus.removesuffix('.test.kova').replace('/', '.') + '-release'
         release = g.run(lane, label, [candidate, 'test', '--no-cache', '--release', target],
                         env=env, suite_cap=True, cpus=4)
-        errors = release.errors() or routing().rewritten(source, package) or verdicts.package_results(
+        errors = release.errors() or routing().rewritten(g.root, package) or verdicts.package_results(
             verdicts.file_listing(rows, focus), verdicts.command_output(out / f'{label}.log'), selector=target)
         if errors:
             g.alarm(lane, label, errors)
@@ -2267,8 +2267,9 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
                                                  indent=2) + '\n')
     for stale in ('REPORT.md', 'verdicts.json', 'ordinary-cases.jsonl'):
         (directory / stale).unlink(missing_ok=True)
-    shutil.rmtree(directory / 'tmp', ignore_errors=True)
-    g = Gate(directory, config, sha, lock_fd, verbose=verbose)
+    # Outside the repository, whose root is a package: a folder without a manifest of its own would find that one.
+    scratch = Path(tempfile.mkdtemp(prefix='kova-run.', dir=Path('/var/tmp').resolve()))
+    g = Gate(directory, config, sha, lock_fd, verbose=verbose, scratch=scratch)
     print(headline(config, changed, sha), flush=True)
     if verbose:
         print(f'Test receipts: {directory}', flush=True)
@@ -2304,7 +2305,7 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
                 logs = g.artifacts / 'bootstrap'
                 logs.mkdir()
                 for log in bootstrap.glob('*.log'):
-                    log.rename(logs / log.name)
+                    shutil.move(log, logs / log.name)
                 raise
             g.bootstrap['compiler_sha256'] = verdicts.compiler_digest(binary)
             # The compiler must not inherit an ambient std path or runtime.

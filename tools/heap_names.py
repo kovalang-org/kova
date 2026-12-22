@@ -31,7 +31,7 @@ HEAP = ROOT / 'vendor/mimalloc'
 HEADER = HEAP / 'kova_names.h'
 MACOS = Path(__file__).with_name('heap_names_macos.json')
 # The paths it reads, from the repository root: `test.py fast` runs it after a change to one.
-READS = (r'(?:vendor/(?:mimalloc|runtime)/|compiler/src/target/target\.kova$|'
+READS = (r'(?:vendor/(?:mimalloc|runtime)/|src/target/target\.kova$|'
          r'tools/(?:(?:build_runtime|macos_target|std_c_names)\.py|heap_names_macos\.json)$)')
 FLAGS = ('-c', '-O2', '-w', '-fPIC', '-fvisibility=hidden', '-DNDEBUG', f'-I{HEAP / "include"}', HEAP / 'src/static.c')
 

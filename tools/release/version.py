@@ -6,8 +6,9 @@ import sys
 import tomllib
 from pathlib import Path
 
-PACKAGE = 'compiler/kova.toml'  # the release version: the others must match it
-DRIVER = 'compiler/src/start.kova'
+PACKAGE = 'kova.toml'  # the release version: the others must match it
+EARLIER = 'compiler/kova.toml'  # the same manifest, before the package moved to the repository root
+DRIVER = 'src/start.kova'
 
 
 def trigger(text):
@@ -17,6 +18,14 @@ def trigger(text):
     if not isinstance(version, str) or not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}', version):
         raise ValueError(f'{PACKAGE}: expected a compiler package version, got {version!r}')
     return version
+
+
+def at(commit):
+    """The version a commit has, in the manifest where that commit keeps it."""
+    listed = subprocess.check_output(['git', 'ls-tree', '--name-only', commit, '--', PACKAGE, EARLIER], text=True)
+    if len(paths := listed.splitlines()) != 1:
+        raise ValueError(f'{commit}: expected one of {PACKAGE} and {EARLIER}, got {paths}')
+    return trigger(subprocess.check_output(['git', 'show', f'{commit}:{paths[0]}'], text=True))
 
 
 def checkout(root):
@@ -48,6 +57,6 @@ if __name__ == '__main__':
         if len(sys.argv) == 1:
             print(checkout(Path.cwd())[0])
         else:
-            print(trigger(subprocess.check_output(['git', 'show', f'{sys.argv[1]}:{PACKAGE}'], text=True)))
+            print(at(sys.argv[1]))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f'version: {error}')

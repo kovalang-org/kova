@@ -13,8 +13,8 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-READS = r'compiler/src/checker/(?:forward|forward_facts|forward_demand|forward_cleanup|forward_iteration|forward_finish_aliases)\.kova$'
-WHERE = 'compiler/src/checker'
+READS = r'src/checker/(?:forward|forward_facts|forward_demand|forward_cleanup|forward_iteration|forward_finish_aliases)\.kova$'
+WHERE = 'src/checker'
 
 # (file, record, the function that empties it)
 RECORDS = [

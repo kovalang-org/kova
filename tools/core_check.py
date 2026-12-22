@@ -2505,8 +2505,8 @@ def section(run, *, fixtures=(), cases=(), native=(), hosted=(), paths=()):
 
 
 # Where C calls and entries are placed and lowered: a change there reruns the C sections.
-C_ABI_SOURCES = ('compiler/src/abi', 'compiler/src/core/foreign_calls.kova', 'compiler/src/core/c_entries.kova',
-                 'compiler/src/core/plan_foreign.kova')
+C_ABI_SOURCES = ('src/abi', 'src/core/foreign_calls.kova', 'src/core/c_entries.kova',
+                 'src/core/plan_foreign.kova')
 
 # What a computed program or a section's casebook comes from.
 COMPUTED_SOURCES = ('tools/core_casebook.py', 'tools/core_computed.py')
@@ -2578,7 +2578,7 @@ SECTIONS = {
     'numeric': section(numeric_section, paths=COMPUTED_SOURCES, hosted=NUMERIC_TESTS,
                        native=('dev_core_numeric', 'dev_core_numeric_bad_conversion', 'dev_core_numeric_bad_division')),
     'asan-lifetimes': section(asan_lifetimes, paths=PROGRAM_SOURCES, fixtures=('asan_lifetime',)),
-    'bulk-memory': section(bulk_memory, fixtures=('large_array',), paths=(*PROGRAM_SOURCES, 'compiler/src/llvm')),
+    'bulk-memory': section(bulk_memory, fixtures=('large_array',), paths=(*PROGRAM_SOURCES, 'src/llvm')),
     'text': section(text_images, paths=(*PROGRAM_SOURCES, 'bench/sort/kova'), hosted=TEXT_TESTS,
                     cases=('strings/dev_core_byte_text', 'effects/fs_walk', 'strings/dev_core_numeric_text',
                            'strings/dev_core_byte_bounds', 'strings/dev_core_text_range'),
@@ -2593,7 +2593,7 @@ SECTIONS = {
 }
 SMOKE = ('scalar', 'discovery')
 SMOKE_FILES = ('tools/core_check.py', 'tools/no_core_dumps.py')
-SMOKE_PREFIXES = ('compiler/src/core/', 'tests/cases/native/dev_core_', 'tools/core_cases/')
+SMOKE_PREFIXES = ('src/core/', 'tests/cases/native/dev_core_', 'tools/core_cases/')
 
 
 def routed_sections(paths, *, shared_change=False):

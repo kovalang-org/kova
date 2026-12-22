@@ -16,8 +16,8 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / 'compiler/src/abi/arm_encode.test.kova'
-ENCODER = ROOT / 'compiler/src/abi/arm_encode.kova'
+SOURCE = ROOT / 'src/abi/arm_encode.test.kova'
+ENCODER = ROOT / 'src/abi/arm_encode.kova'
 METHOD = re.compile(r'^pub fn \(\w+: mut ArmEncoder\)->(\w+)\(', re.M)
 CHOICES = re.compile(r'^pub enum (Arm\w+)[^{\n]*\{\n(.*?)^\}', re.M | re.S)
 # `word` takes the bits as they are. `shift_imm` and `extend` write `bitfield`'s forms.

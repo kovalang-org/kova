@@ -1,6 +1,6 @@
 # Compiler source
 
-The compiler is a Kova package, [compiler/](../../compiler/), whose command is [compiler/cmd/kova](../../compiler/cmd/kova/main.kova). Paths below are under `compiler/src/`; a path without a directory is a file of the package itself. The [standard library](../../lib/std/) has its own [public name index](../../lib/std/API.txt); [runtime support](../../lib/runtime/) is C built separately from Kova code.
+The compiler is the Kova package at the repository root ([kova.toml](../../kova.toml)), whose command is [cmd/kova](../../cmd/kova/main.kova). Paths below are under `src/`; a path without a directory is a file of the package itself. The [standard library](../../lib/std/) has its own [public name index](../../lib/std/API.txt); [runtime support](../../lib/runtime/) is C built separately from Kova code.
 
 Design notes: [Builds](build.md), [Checked facts](facts.md), [Core SSA](core.md), [Core lowering](core-lowering.md), [Optimiser](optimiser.md), [Machine form](machine.md). What users see is in the [language design](../README.md).
 

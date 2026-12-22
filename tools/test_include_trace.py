@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 
-HOST = Path(__file__).resolve().parents[1] / 'compiler/src/host'
+HOST = Path(__file__).resolve().parents[1] / 'src/host'
 
 # Exercise the real stopped launcher. Check the mode in the observer itself:
 # comparing two full traces after an installation failure proves nothing.

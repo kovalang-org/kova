@@ -215,7 +215,7 @@ def load_probe_runner():
 
 
 def host_target():
-    """This machine's target, named as compiler/src/target/target.kova names it (`linux-arm64`), or None for another."""
+    """This machine's target, named as src/target/target.kova names it (`linux-arm64`), or None for another."""
     os_name = {'Linux': 'linux', 'Darwin': 'macos', 'Windows': 'windows'}.get(platform.system())
     arch = {'x86_64': 'x86_64', 'AMD64': 'x86_64', 'aarch64': 'arm64', 'arm64': 'arm64'}.get(platform.machine())
     return f'{os_name}-{arch}' if os_name and arch else None
@@ -223,7 +223,7 @@ def host_target():
 
 def cross_c_tools(env=os.environ):
     """The programs `kova` runs here to build a program with C of its own for another Linux, as it picks
-    them (compiler/src/cross_cc.kova): `$CC` when it is a Clang driver, else `clang`, and `ld.lld`."""
+    them (src/cross_cc.kova): `$CC` when it is a Clang driver, else `clang`, and `ld.lld`."""
     words = env.get('CC', '').split()
     clang = words[0] if words and re.fullmatch(r'clang(-[0-9]+)?', os.path.basename(words[0])) else 'clang'
     return [clang, 'ld.lld']
@@ -730,20 +730,21 @@ def native_probes(target, native, scope, kova, scratch, words=None):
 def native_units(target, kova):
     """The Kova compiler's own package tests on the target's machine, the macOS ones (its SDK lookup) among them: every
     test its files declare is listed, runs and passes."""
+    import compiler_package
     import cread
     from verdicts import package_results, unit_selection
     import verify_switch
     # A copy, since a development build can rewrite its sources, but inside the checkout: the tests of std's sources
     # and the guides look for them in the directories above the package.
-    source, package = ROOT / 'compiler', ROOT / 'kova-out/package-tests/compiler'
+    package = ROOT / 'kova-out/package-tests/compiler'
     shutil.rmtree(package.parent, ignore_errors=True)
-    shutil.copytree(source, package, ignore=shutil.ignore_patterns('kova-out'))
+    compiler_package.copy(ROOT, package)
     prefix = kova.with_name('kova-runtime').resolve(strict=True).parents[1]
     env = cread.tool_env(os.environ | verify_switch.runtime(ROOT, prefix) | cread.compiler_env(ROOT, target, env=os.environ))
     listed = subprocess.run([kova, 'test', '--list', package], cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
     rows = listed.stdout.splitlines()
-    files = sorted(str(p.relative_to(source)) for p in (source / 'src').rglob('*.test.kova'))
-    failures = [f'exit {listed.returncode}: kova test --list'] if listed.returncode else unit_selection(source, rows, files)
+    files = sorted(str(p.relative_to(ROOT)) for p in (ROOT / 'src').rglob('*.test.kova'))
+    failures = [f'exit {listed.returncode}: kova test --list'] if listed.returncode else unit_selection(ROOT, rows, files)
     if not failures:
         ran = subprocess.run([kova, 'test', '--no-cache', package], cwd=ROOT, env=env, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True, errors='replace')

@@ -3,7 +3,6 @@
 import argparse
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,13 +10,14 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
 from bootstrap import seed  # noqa: E402
+import compiler_package  # noqa: E402
 import seed_build  # noqa: E402
 
 
 def inputs(work):
     compiler = work / 'compiler'
-    shutil.copytree(ROOT / 'compiler', compiler, ignore=shutil.ignore_patterns('kova-out'))
-    return seed_build.sources(compiler)
+    compiler_package.copy(ROOT, compiler)
+    return seed_build.compiler_sources(compiler)
 
 
 def cold(work):
@@ -37,7 +37,7 @@ def qualify(work, native, candidate):
             out = work / mode / name
             subprocess.run([producer, 'build', *flags, f'--out-dir={out}', 'compiler/cmd/kova'],
                            cwd=work, env=cold(out), check=True)
-            seed.require(seed_build.sources(work / 'compiler') == source, 'changed compiler sources')
+            seed.require(seed_build.compiler_sources(work / 'compiler') == source, 'changed compiler sources')
             hashes.append(seed.digest(out / 'kova'))
             print(f'{mode} {name}: {hashes[-1]}', flush=True)
         seed.require(hashes[0] == hashes[1], f'{mode} compiler product mismatch')

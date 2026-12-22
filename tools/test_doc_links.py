@@ -32,15 +32,16 @@ class DocLinksTest(unittest.TestCase):
         self.write("design/target (a(b)).md", "# `Vec<T>` &amp; [details](page.md)\n"
                    "# `Vec<T>` &amp; [details](page.md)\n<a name='manual'></a>\n")
         self.write("src/native/new+impl.zig", "one\ntwo\n")
-        self.write("compiler/src/checker/new.kova", "one\n")
+        self.write("lib/native/new+impl.zig", "one\ntwo\n")
+        self.write("src/checker/new.kova", "one\n")
         self.assertEqual(self.findings(
             "# _Self_\n\n"
             "[self](#self), [label [with [brackets]]](target%20(a(b)).md#vect--details-1)\n"
             "![image](<target (a(b)).md> \"title\"), [tag](<target (a(b)).md#manual>)\n"
             "[wrapped](\n  ../src/native/new+impl.zig#L1-L2 \"with range\")\n\n"
             "[ref]:\n  <target (a(b)).md#manual>\n\n"
-            "`src/native/new+impl.zig`, `checker/new.kova:1`, `checker/new.kova`, `compiler/src/checker/new.kova`,\n"
-            "`../src/native/new+impl.zig`, `./a-user-filename`\n"
+            "`lib/native/new+impl.zig`, `checker/new.kova:1`, `checker/new.kova`, `src/checker/new.kova`,\n"
+            "`../lib/native/new+impl.zig`, `./a-user-filename`\n"
             "[outside](https://invalid.example/missing.md#anything) and [mail](mailto:no@example.com)\n"
         ), [])
 
@@ -52,7 +53,7 @@ class DocLinksTest(unittest.TestCase):
             "[bad anchor](target.md#typo)\n"
             "[fake anchor](target.md#fake) [code anchor](target.md#example)\n"
             "[missing parent](absent/../target.md) [not a directory](target.md/)\n"
-            "`native/old+impl.zig` and `../src/deleted.zig`, `tests/cases/SUBJECT/NAME` but `tests/SUBJECT_x/gone/`\n"
+            "`native/old+impl.zig` and `../lib/deleted.zig`, `tests/cases/SUBJECT/NAME` but `tests/SUBJECT_x/gone/`\n"
             "[lines](../src/native/new.zig#L2-L3)\n\n"
             "[def]:\n  missing.md\n\n"
             "<a href='target.md#missing'>HTML link</a>\n"
@@ -64,7 +65,7 @@ class DocLinksTest(unittest.TestCase):
             (4, "missing path", "absent/../target.md"),
             (4, "missing path", "target.md/"),
             (5, "missing path", "native/old+impl.zig"),
-            (5, "missing path", "../src/deleted.zig"),
+            (5, "missing path", "../lib/deleted.zig"),
             (5, "missing path", "tests/SUBJECT_x/gone/"),
             (6, "missing anchor", "../src/native/new.zig#L2-L3"),
             (8, "missing path", "missing.md"),
@@ -86,8 +87,15 @@ class DocLinksTest(unittest.TestCase):
             "``[code](not-a-link.md)``\n"
             "[live](#gone)\n"
             "## Why we rejected an idea\n"
-            "`src/live-but-gone.zig`\n"
-        ), [(12, "missing anchor", "#gone"), (14, "missing path", "src/live-but-gone.zig")])
+            "`lib/live-but-gone.zig`\n"
+        ), [(12, "missing anchor", "#gone"), (14, "missing path", "lib/live-but-gone.zig")])
+
+    def test_a_package_path_is_the_readers_in_the_language_docs_alone(self):
+        text = "`src/gone.kova` and `cmd/gone/`\n"
+        self.assertEqual(self.findings(text), [])
+        doc = self.write("design/compiler/test.md", text)
+        self.assertEqual(list(doc_links.findings(self.root, doc)),
+                         [(1, "missing path", "src/gone.kova"), (1, "missing path", "cmd/gone/")])
 
     def test_revision_pin_in_first_paragraph_after_setext_title(self):
         self.assertEqual(self.findings(

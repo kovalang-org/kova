@@ -87,7 +87,7 @@ import uuid
 #   gate    main: lanes beyond the always-on checks (GATE_ALWAYS)
 C_ABI = ('c_library', 'export', 'cabi')
 RUNTIME_LANES = frozenset({'sanitized-runtime', 'written-static', 'runtime-probes'})
-CORE_SOURCE = r'compiler/(?:cmd/kova/|src/(?:(?:core|mir|checked)/|start\.|native_|target_route|route_gap|check_report))'
+CORE_SOURCE = r'(?:cmd/kova/|src/(?:(?:core|mir|checked)/|start\.|native_|target_route|route_gap|check_report))'
 
 
 @dataclass(frozen=True)
@@ -112,11 +112,11 @@ PYTHON_ONLY['selfhost-units'] = 'tools/selfhost'
 
 # Kova modules split several former files (notably the driver, instruction
 # encoders and checker). Match their contracts, including tests and generated inputs.
-KOVA_NATIVE = (r'compiler/src/(?:(?:abi|core|lower|mir|native|opt|image|link|target)/|native_|cross_cc|target_route'
+KOVA_NATIVE = (r'src/(?:(?:abi|core|lower|mir|native|opt|image|link|target)/|native_|cross_cc|target_route'
                r'|sanitized_image|c_build/system_link|(?:build|run|test)_command|test_cache|backend_report|route_gap'
                r'|library_outputs|checker/target_limit|seam/fragment_hashes)')
-KOVA_ABI = r'compiler/src/(?:abi/|core/(?:c_entries|(?:plan_)?foreign))'
-KOVA_CLI = (r'compiler/(?:cmd/kova/|src/(?:start\.|command_|\w+_command\.|\w+_report\.|diag/|host/io_failure'
+KOVA_ABI = r'src/(?:abi/|core/(?:c_entries|(?:plan_)?foreign))'
+KOVA_CLI = (r'(?:cmd/kova/|src/(?:start\.|command_|\w+_command\.|\w+_report\.|diag/|host/io_failure'
             r'|test_|build_outputs|library_outputs|output_products|native_|target_route|route_gap|core/backend_report'
             r'|build_package_c|c_build/cross|c_objects|format_probe|package_io|hosted/launch|sanitized_image'
             r'|source_std|std_executable|std_units|checker/target_limit))')
@@ -124,15 +124,15 @@ KOVA_CLI = (r'compiler/(?:cmd/kova/|src/(?:start\.|command_|\w+_command\.|\w+_re
 ROUTES = (
     Route('library, runtime or vendored source', r'(?:lib|vendor)/(?!.*\.md$)',
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
-    Route('C reader archive', r'(?:vendor/(?:aro|cread)/(?!.*\.md$)|tools/(?:cread|check_cread_archive)\.py$)',
+    Route('C reader archive', r'(?:vendor/(?:aro|cread)/(?!.*\.md$)|src/host/kova_cread\.h$|tools/(?:cread|check_cread_archive)\.py$)',
           fast=frozenset({'cread-archive'})),
-    Route('C table parity', r'(?:compiler/(?:src/c_table/|c\.h$)|vendor/(?:aro|cread)/(?!.*\.md$)'
+    Route('C table parity', r'(?:src/c_table/|src/host/kova_cread\.h$|c\.h$|vendor/(?:aro|cread)/(?!.*\.md$)'
           r'|tools/selfhost/c_table(?:/(?!.*\.md$)|_parity\.py$))', fast=frozenset({'c-table-parity'})),
     # What a program for arm64 Linux is made of: by hand, a sample of the cases that pass there.
     Route('code generation or std', KOVA_NATIVE + r'|lib/std/(?!.*\.md$)',
           fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64'})),
     # How a program for arm64 Linux is built: by hand, every case, to find new passes too.
-    Route('arm64 code', r'compiler/src/(?:abi/arm|native/arm64/|mir/(?:emit_arm64|env)|link/elf|target/|target_route)',
+    Route('arm64 code', r'src/(?:abi/arm|native/arm64/|mir/(?:emit_arm64|env)|link/elf|target/|target_route)',
           fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64 corpus'})),
     # The lane's own tooling, which runs and judges the cases: the sample; by hand, every case.
     Route('arm64 case lane', r'(?:tests/targets/|tools/target_cases\.py$)',
@@ -142,28 +142,28 @@ ROUTES = (
           fast=frozenset({'check sample'})),
     Route('written runner', r'tools/gate/(?:written_cases|case_program)\.py$', fast=frozenset({'linux-arm64'})),
     # Build the compiler, then test the edited modules (fast_plan's kova_steps).
-    Route('compiler package', r'compiler/', fast=frozenset({'compiler-tests'})),
-    Route('compiler implementation', r'compiler/(?:src/|cmd/|vendor/|c\.h$|kova\.toml$|.*\.kova$)',
+    Route('compiler package', r'(?:src/|cmd/|c\.h$|kova\.toml$|tools/std_demand\.txt$)', fast=frozenset({'compiler-tests'})),
+    Route('compiler implementation', r'(?:src/|cmd/|c\.h$|kova\.toml$)',
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
     # Standalone formatter examples: what it reads (lexer, parser, syntax tree, doc comments) and the command.
-    Route('compiler comparison', r'(?:tools/selfhost/|compiler/(?:src/(?:lexer|parser|ast|doc)|cmd/kova_format)/)',
+    Route('compiler comparison', r'(?:tools/selfhost|src/(?:lexer|parser|ast|doc)|cmd/kova_format)/',
           fast=frozenset({'selfhost'})),
     Route('self-host tools', r'tools/selfhost/', python=('tools/selfhost',)),
     Route('docs', r'(?:docs/.*\.md$|tools/(?:check_docs(?:_integration)?|test_check_docs|unwrap_md)\.py$)',
           fast=frozenset({'docs'})),
     # Each std module's C, built for programs and libraries; a library's object keeps its exports alone.
-    Route('std C', r'compiler/src/(?:c_build/|build_package_c|std_|target/cflags|sanitized_image|seam/fragment_hashes)|'
+    Route('std C', r'src/(?:c_build/|build_package_c|std_|target/cflags|sanitized_image|seam/fragment_hashes)|'
           r'(?:lib/std/.*\.(?:c|h|S|inc)|lib/std/kova\.toml)$',
           cases=('crypto', 'math', 'password')),
-    Route('library symbols', r'compiler/src/(?:library_outputs|link/elf_keep)', cases=C_ABI),
+    Route('library symbols', r'src/(?:library_outputs|link/elf_keep)', cases=C_ABI),
     # Whether a warm build reuses every C object: a flag the cache refuses recompiles all C each build.
-    Route('C object cache', r'compiler/src/(?:c_build/|c_objects|c_input|build_package_c|target/cflags)',
+    Route('C object cache', r'src/(?:c_build/|c_objects|c_input|build_package_c|target/cflags)',
           gate=frozenset({'native-probes'})),
     # Where C calls and entries are placed: the probe that pairs Kova and C across every shape.
     Route('C calling convention', KOVA_ABI, cases=C_ABI, gate=frozenset({'native-probes'})),
     # Only the native lanes exercise musl and the macOS SDK on their respective hosts.
     Route('runtime conformance inputs', r'tools/(?:build_runtime|macos_target)\.py$|vendor/runtime/.*\.tar\.xz$|'
-          r'compiler/src/target/target\.kova$', gate=frozenset({'runtime-conformance'})),
+          r'src/target/target\.kova$', gate=frozenset({'runtime-conformance'})),
     Route('runtime conformance suite', r'tools/runtime_conformance\.py$', fast=frozenset({'runtime-conformance'}),
           hand=frozenset({'runtime-conformance targets'}), gate=frozenset({'runtime-conformance'})),
     # The heap the macOS runtime links under names of its own.
@@ -171,7 +171,7 @@ ROUTES = (
           fast=frozenset({'runtime-conformance'}), hand=frozenset({'runtime-conformance targets'}),
           gate=frozenset({'runtime-conformance'})),
     # The tables two of the tools' tests check: the arm64 encoder's and the C ABI's, whose test also reads Clang's.
-    Route('arm64 instruction vectors and C ABI tables', r'compiler/src/abi/(?:arm_encode\.test\.kova$|testdata/)', python=('tools',)),
+    Route('arm64 instruction vectors and C ABI tables', r'src/abi/(?:arm_encode\.test\.kova$|testdata/)', python=('tools',)),
     Route('tools', r'(?:tools|tests/probes)/.*\.py$', python=GATE_PYTHON),
     # Git hooks are Python scripts without the suffix; tools/test_private_refs.py runs them.
     Route('git hooks', r'tools/hooks/', python=('tools',)),
@@ -190,17 +190,17 @@ ROUTES = (
     # The independent check baseline binds the entire case, including its snapshot.
     Route('case', r'tests/cases/[^/]+/([^/]+)/', cases=(r'\1',), python=('tools/selfhost',),
           fast=frozenset({'checked-heap', 'linux-arm64 cases'})),
-    Route('command line and package lookup', r'compiler/(?:cmd/kova/|src/(?:start\.|command_|doc_command|test_selection|std_executable|std_units))',
+    Route('command line and package lookup', r'(?:cmd/kova/|src/(?:start\.|command_|doc_command|test_selection|std_executable|std_units))',
           fast=frozenset({'api'}), gate=frozenset({'native-probes'})),
     # buildSearchIndex uses docTopicsModule's top-level Markdown and loadStdEmbedded's Kova sources.
     # Match whole std files: declarations as well as comments affect search and lookup.
-    Route('doc lookup and search', r'(?s)(?:compiler/src/doc_(?:api|command|search|topics)(?:\.test)?\.kova'
+    Route('doc lookup and search', r'(?s)(?:src/doc_(?:api|command|search|topics)(?:\.test)?\.kova'
           r'|docs/[^/]*\.md|lib/std/.*\.kova)\Z', case_globs=('*/*/docs.txt', '*/*/expected-doc.txt')),
     Route('CLI output contract', KOVA_CLI + r'|tools/(?:kova_output|cli_smoke|gate/extras)\.py$',
           fast=frozenset({'cli-smoke'})),
-    Route('build outputs', r'compiler/src/(?:build_outputs|library_outputs|output_products)', gate=frozenset({'native-probes'})),
-    Route('package initialization', r'compiler/src/(?:package|command_line|init\.)', gate=frozenset({'native-probes'})),
-    Route('Git dependencies', r'compiler/src/(?:package|command_line|add\.)',
+    Route('build outputs', r'src/(?:build_outputs|library_outputs|output_products)', gate=frozenset({'native-probes'})),
+    Route('package initialization', r'src/(?:package|command_line|init\.)', gate=frozenset({'native-probes'})),
+    Route('Git dependencies', r'src/(?:package|command_line|add\.)',
           cases=('deps', 'err_manifest', 'doc_deps', 'doc_written_deps', 'doc_written_partial_deps'),
           gate=frozenset({'native-probes'})),
     Route('native probe', r'tests/probes/([^/]+)/', probes=(r'\1',)),
@@ -228,19 +228,19 @@ ROUTES = (
     Route('runtime', r'lib/runtime/', cases=C_ABI, gate=RUNTIME_LANES | {'runtime-conformance'},
           fast=frozenset({'runtime-conformance', 'probe-c'}),
           hand=frozenset({'checked-heap', 'sanitized-runtime', 'written-static', 'runtime-conformance targets'})),
-    Route('value walks', r'compiler/src/(?:core/|opt/memory|checker/.*(?:format|operators))',
+    Route('value walks', r'src/(?:core/|opt/memory|checker/.*(?:format|operators))',
           gate=frozenset({'runtime-probes'})),
-    Route('link or std I/O', r'compiler/src/(?:link/|native_link|native/(?:static_)?link)|'
+    Route('link or std I/O', r'src/(?:link/|native_link|native/(?:static_)?link)|'
           r'lib/std/(?:net|io|fs|task|process)\b', gate=RUNTIME_LANES),
-    Route('lowering, optimiser or native', KOVA_NATIVE + r'|compiler/src/(?:host|hosted|store)/',
+    Route('lowering, optimiser or native', KOVA_NATIVE + r'|src/(?:host|hosted|store)/',
           gate=frozenset({'native-probes'})),
     # Syntax, formatting and diagnostic handling can all change the check verdict.
-    Route('front end', r'compiler/src/(?:(?:parser|lexer|ast|diag|doc)/|format_probe|fixes|apply[._]|check_report'
+    Route('front end', r'src/(?:(?:parser|lexer|ast|diag|doc)/|format_probe|fixes|apply[._]|check_report'
           r'|check_command|test_command|source_std|std_headers)',
           fast=frozenset({'check'}), hand=frozenset({'check sample'})),
-    Route('checker', r'compiler/src/(?:checker|checked|seam)/',
+    Route('checker', r'src/(?:checker|checked|seam)/',
           fast=frozenset({'check'}), hand=frozenset({'check sample'})),
-    Route('move, view or spawn rules', r'compiler/src/checker/',
+    Route('move, view or spawn rules', r'src/checker/',
           gate=frozenset({'ownership-fuzz'})),
     Route('crypto, x509 or tls', r'lib/std/(?:crypto|x509|tls)/',
           gate=frozenset({'tls-suites', 'native-probes'})),  # crypto-key-wipe reads what they free
@@ -343,13 +343,14 @@ ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / 'tools/gate'
 CHECK_RUNNER = str(GATE / 'check_cases.py')
 HEAVY = str(ROOT / 'tools/heavy.sh')
-# The copy of compiler/ that fast builds and tests, one per checkout, kept between runs.
+# The copy of the compiler's package that fast builds and tests, one per checkout, kept between runs.
 COMPILER_SCRATCH = ROOT / 'kova-out/fast-compiler'
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(GATE), str(ROOT / 'tools')]
 from core_check import routed_sections  # noqa: E402
 from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, diagnostic_only, select, stage_cases  # noqa: E402
 from verdicts import DIFFTEST, SUMMARY, c_table as table_verdict, excerpt, probe_receipts, require  # noqa: E402
+import compiler_package  # noqa: E402
 import cread  # noqa: E402
 import verify_switch  # noqa: E402
 import native_assets  # noqa: E402
@@ -612,7 +613,7 @@ def darwin_case(path):
 def fast_compiler(modules, cases):
     # Estimate routing.run_tests before we have a compiler to list tests. Missing
     # module tests mean a whole-package run. Never narrow the actual selection.
-    counts = [len(list((ROOT / 'compiler' / module).glob('*.test.kova'))) for module in modules or ()]
+    counts = [len(list((ROOT / module).glob('*.test.kova'))) for module in modules or ()]
     if modules is None or 0 in counts:
         return 'release', 'whole package tests'
     # The 11 CPU-s build premium paid off at 18 files but not 11. Case
@@ -626,7 +627,7 @@ def fast_compiler(modules, cases):
 
 def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snapshot_checks=False, update=False,
               cold=False, compiler_mode=None, no_darwin=None):
-    """The steps `fast` runs for `changed`, and the routes behind them; `cold` runs compiler/'s tests without the
+    """The steps `fast` runs for `changed`, and the routes behind them; `cold` runs the compiler's tests without the
     pass cache."""
     routes = matches(changed)
     cases, touched, probes, extra, hand = list(filters), set(), [], {}, {}
@@ -822,13 +823,13 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         tool_env = package_environment(ROOT)
         # A development build may rewrite its inputs, so it and the tests check a copy, in the same place each run:
         # the compiler's caches reuse what they compiled of unchanged modules and the passes of unchanged tests. A
-        # rewrite of the copy fails the step: compiler/ stays a fixed point of its own development build.
+        # rewrite of the copy fails the step: the compiler stays a fixed point of its own development build.
         # Share bootstrap's candidate budget. The ratchet takes its own cases token.
         candidate = queued('candidate')
         add('compiler-build', 'development build of the formatter',
             [*candidate, dev, 'build', f'--out-dir={output}', str(package / 'cmd/kova_format')],
-            prepare=partial(mirror, ROOT / 'compiler', package), env=tool_env,
-            validate=lambda _: rewritten(ROOT / 'compiler', package))
+            prepare=partial(mirror, ROOT, package), env=tool_env,
+            validate=lambda _: rewritten(ROOT, package))
         if package_tests:
             modules = test_modules(changed.paths) if only is None else None
         if modules != []:
@@ -836,7 +837,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             argv = ([sys.executable, '-B', str(ROOT / 'tools/selfhost/routing.py'), dev, str(package), *modules, *flags]
                     if modules else [dev, 'test', *flags, str(package)])
             add('compiler-tests', extra.get('compiler-tests', '--only=compiler-tests'), [*candidate, *argv],
-                after=('compiler-build',), env=tool_env, validate=lambda _: rewritten(ROOT / 'compiler', package))
+                after=('compiler-build',), env=tool_env, validate=lambda _: rewritten(ROOT, package))
         if compare:
             add('selfhost', extra.get('selfhost', '--only=selfhost'),
                 [sys.executable, '-B', str(ROOT / 'tools/selfhost/formatter_smoke.py'),
@@ -1013,27 +1014,29 @@ def package_environment(root):
     return cread.tool_env(compiler_env)
 
 
-def mirror(source, target):
-    """Make `target` a copy of `source`, keeping the kova-out folder `target` has and the files' times."""
+def mirror(root, target):
+    """Make `target` a copy of `root`'s compiler package, keeping the kova-out folder `target` has and the files' times."""
     if target.exists():
         for entry in target.iterdir():
             if entry.name != 'kova-out':
                 shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
-    shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns('kova-out'), dirs_exist_ok=True)
+    compiler_package.copy(root, target)
 
 
-def rewritten(source, target):
-    """A failure naming the sources a development build rewrote in `target`, a mirror of `source`: committed code
-    the formatter would change, which every development build of the checkout rewrites in place."""
-    def files(root):
-        return {p.relative_to(root) for p in root.rglob('*') if 'kova-out' not in p.relative_to(root).parts and p.is_file()}
+def rewritten(root, target):
+    """A failure naming the sources a development build rewrote in `target`, a mirror of `root`'s compiler package:
+    committed code the formatter would change, which every development build of the checkout rewrites in place."""
+    def files(base, entries):
+        found = (p for entry in entries for p in (entry, *entry.rglob('*')) if p.is_file())
+        return {p.relative_to(base) for p in found}
 
-    before, after = files(source), files(target)
-    changed = {p for p in before & after if (source / p).read_bytes() != (target / p).read_bytes()}
+    before = files(root, (root / name for name in compiler_package.PARTS))
+    after = files(target, (entry for entry in target.iterdir() if entry.name != 'kova-out'))
+    changed = {p for p in before & after if (root / p).read_bytes() != (target / p).read_bytes()}
     names = sorted(map(str, changed | (before ^ after)))
     if names:
         return [f'a development build rewrites {len(names)} committed file{"s" * (len(names) != 1)} '
-                f'(commit what `kova check {source.name}` writes): {", ".join(names)}']
+                f'(commit what `kova check` writes at the repository root): {", ".join(names)}']
     return []
 
 
@@ -1767,7 +1770,7 @@ def main(argv=None):
     fast_parser.add_argument('--compiler-mode', choices=('development', 'release'),
                              help='override how fast builds the local compiler on x86-64 Linux, not what it builds')
     fast_parser.add_argument('--no-cache', action='store_true',
-                             help="run compiler/'s package tests without their pass cache, even where a receipt "
+                             help="run the compiler's package tests without their pass cache, even where a receipt "
                                   'says this tree passed')
     # A single-dash multi-letter option would let argparse accept even bare -D.
     fast_parser.add_argument('-D', dest='update', choices=['update=true'], metavar='update=true',

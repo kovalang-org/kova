@@ -16,7 +16,7 @@ from test_verdicts import sequential
 
 t = routing()
 SHA = 'c' * 40
-PATHS = ('compiler/src/opt/a.kova',)  # main also runs native-probes and value-fuzz
+PATHS = ('src/opt/a.kova',)  # main also runs native-probes and value-fuzz
 
 
 def setUpModule():

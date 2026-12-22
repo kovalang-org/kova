@@ -27,7 +27,7 @@ class PrivateReferences(unittest.TestCase):
 
     def test_private_citation_fails_in_each_area(self):
         for path in ('README.md', 'lib/std/net/net.kova', 'lib/runtime/net.c', 'docs/net.md',
-                     'compiler/src/checker/check.kova', 'compiler/cmd/kova/main.kova',
+                     'src/checker/check.kova', 'cmd/kova/main.kova',
                      'tools/a.py', 'tests/probes/demo/readme.md', 'tests/cases/demo/expected.txt',
                      'design/net.md', 'bench/README.md'):
             with self.subTest(path=path):
@@ -40,14 +40,14 @@ class PrivateReferences(unittest.TestCase):
 
     def test_strict_audience_includes_compiler_prose(self):
         reference = 'desig' + 'n/locks.md'
-        self.write('compiler/src/help.kova', f'// See {reference}.\nlet help: String = "For details, see {reference}"\n'
+        self.write('src/help.kova', f'// See {reference}.\nlet help: String = "For details, see {reference}"\n'
                    'let from: String = "zig:core/build.zig:fragments: no such lane"\n')
-        self.write('compiler/src/help.test.kova', f'let help: String = "For details, see {reference}"\n')
+        self.write('src/help.test.kova', f'let help: String = "For details, see {reference}"\n')
         for path in ('docs/net.md', 'lib/std/net/net.kova', 'lib/runtime/net.c', 'tools/readme.md', 'tests/probes/readme.md'):
             self.write(path, reference)
         self.assertEqual({(path, line, rule) for path, line, rule, _ in refs.scan(self.root)}, {
             (path, 1, 'design path') for path in ('docs/net.md', 'lib/std/net/net.kova', 'lib/runtime/net.c')
-        } | {('compiler/src/help.kova', 2, 'design path')})
+        } | {('src/help.kova', 2, 'design path')})
 
     def test_patterns_and_normal_uses(self):
         planted = ('D' '5', 'S' '155', 'B' '54', 'ap' 'e/task.md', 're' 'f/note.md',
@@ -66,10 +66,11 @@ class PrivateReferences(unittest.TestCase):
             with self.subTest(sample=sample):
                 self.assertEqual(list(refs.matches(sample, refs.PRIVATE_SCAN)), [])
         for sample in ('BRIE' 'F', 'questio' 'n 12', 'questio' 'ns 64a', 'tests/case' 's/err',
-                       'src/MAP.md', 'compiler/src/checker', 'See vendor/aro/builtin_headers.zig', 'see lib/' 'std'):
+                       'src/MAP.md', 'src/checker/views.kova', 'See vendor/aro/builtin_headers.zig', 'see lib/' 'std'):
             with self.subTest(sample=sample):
                 self.assertTrue(list(refs.matches(sample, refs.STD_SCAN)))
-        self.assertEqual(list(refs.matches('sources = ["vendor/fold.c"]', refs.STD_SCAN)), [])
+        for sample in ('sources = ["vendor/fold.c"]', 'src/main.kova', 'cmd/<name>/'):
+            self.assertEqual(list(refs.matches(sample, refs.STD_SCAN)), [])
 
     def test_named_paths(self):
         note = 'See ' + 'T' + '123'

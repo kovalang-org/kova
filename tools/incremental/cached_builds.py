@@ -28,9 +28,9 @@ CONTROLS = '''controls (--break):
 
 # What each control removes, and what replaces it. A control whose text has moved is an error, never a pass.
 BREAKS = {
-    'receipt': [('compiler/src/program_receipt.kova', '        hash->add(src.text)\n', '        hash->add("")\n'),
-                ('compiler/src/program_receipt.kova', 'hash->add(try package::read_file(name, io))', 'hash->add("")'),
-                ('compiler/src/program_receipt.kova',
+    'receipt': [('src/program_receipt.kova', '        hash->add(src.text)\n', '        hash->add("")\n'),
+                ('src/program_receipt.kova', 'hash->add(try package::read_file(name, io))', 'hash->add("")'),
+                ('src/program_receipt.kova',
                  'hash->add(try package::read_file(package::join(chosen.dir, name), io))', 'hash->add("")')],
 }
 

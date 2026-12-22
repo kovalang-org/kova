@@ -483,7 +483,7 @@ class Native(unittest.TestCase):
     def test_the_package_tests_must_all_be_listed_run_and_pass(self):
         import cread
         import verify_switch
-        source = self.root / 'compiler/src'
+        source = self.root / 'src'
         source.mkdir(parents=True)
         (source / 'sdk.test.kova').write_text('test "one" {\n}\n\ntest "two" {\n}\n')
         runtime = self.root / 'install/bin/kova-runtime'

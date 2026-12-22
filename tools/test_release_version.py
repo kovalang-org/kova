@@ -22,7 +22,6 @@ class ReleaseVersion(unittest.TestCase):
         scripts.mkdir(parents=True)
         for name in ('version.sh', 'version.py'):
             shutil.copy(Path(__file__).parent / 'release' / name, scripts)
-        (self.root / 'compiler/src').mkdir(parents=True)
         self.before = self.revision('1.2.3')
 
     def git(self, *args, cwd=None):
@@ -35,6 +34,7 @@ class ReleaseVersion(unittest.TestCase):
         return self.git('rev-parse', 'HEAD')
 
     def revision(self, number):
+        (self.root / 'src').mkdir(exist_ok=True)
         (self.root / version.PACKAGE).write_text(f'version = "{number}"\n')
         (self.root / version.DRIVER).write_text(f'const COMPILER_VERSION: String = "{number}"\n')
         return self.commit()
@@ -57,6 +57,19 @@ class ReleaseVersion(unittest.TestCase):
         self.decide('0' * 40, 'version=1.2.4\nrelease=false\n')
         self.git('remote', 'set-url', 'origin', str(self.root / 'missing'))
         self.decide(self.before)
+
+    def test_push_that_moves_the_package_to_the_root(self):
+        """The version before the move is read where that commit has it; only a new version releases."""
+        old = self.root / version.EARLIER
+        old.parent.mkdir()
+        (self.root / version.PACKAGE).rename(old)
+        before = self.commit()
+        old.unlink()
+        moved = self.revision('1.2.3')
+        self.decide(before, 'version=1.2.3\nrelease=false\n')
+        self.revision('1.2.4')
+        for commit in (before, moved):
+            self.decide(commit, 'version=1.2.4\nrelease=true\n')
 
     def test_wrong_workflow_commit(self):
         self.env['GITHUB_SHA'] = self.before

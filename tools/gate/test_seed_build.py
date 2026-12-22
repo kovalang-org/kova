@@ -70,10 +70,10 @@ class ReleaseBuild(unittest.TestCase):
 
         def run(name, args, env):
             flag = '--list' if name == 'list' else '--no-cache'
-            self.assertEqual(args, ['C', 'test', flag, 'compiler'])
+            self.assertEqual(args, ['C', 'test', flag, '.'])
             (root / f'{name}.log').write_text(logs[name])
 
-        logs = {'list': 'package kova_selfhost at compiler\na.test.kova: first\n',
+        logs = {'list': 'package kova_selfhost at .\na.test.kova: first\n',
                 'tests': 'pass  a.test.kova "first"\n1 test: 1 passed, 0 failed\n'}
         release_seed.check_package(run, root, 'C', {})
         logs['list'] += 'b.test.kova: second\n'
@@ -125,14 +125,13 @@ class ReleaseBuild(unittest.TestCase):
 class NativeBuild(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        (self.root / 'compiler').mkdir()
-        (self.root / 'compiler/kova.toml').write_text('name = "example"')
+        (self.root / 'kova.toml').write_text('name = "example"')
         for name in ('lib/std/main.kova', 'lib/runtime/object.c', 'docs/guide.md'):
             path = self.root / name
             path.parent.mkdir(parents=True)
             path.write_text('original')
         (self.root / 'vendor').symlink_to(verify_switch.ROOT / 'vendor')
-        self.input = self.root / 'compiler/vendor/local/src/local.kova'
+        self.input = self.root / 'src/local.kova'
         self.input.parent.mkdir(parents=True)
         self.input.write_text('original')
         self.builder = self.root / 'builder'
@@ -323,7 +322,7 @@ class NativeBuild(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'source mismatch'):
             verify_switch.verify_snapshot(assets, snapshot, original, verify_switch.binding(assets, original))
 
-    def test_index_writer_hashes_and_stages_declared_dependencies(self):
+    def test_index_writer_hashes_and_stages_the_package_without_its_commands(self):
         runtime = native_assets.runtime
         self.enterContext(chdir(self.root))
         self.enterContext(patch.dict(os.environ, CPATH=str(self.builder), LIBRARY_PATH=str(self.builder),
@@ -331,13 +330,10 @@ class NativeBuild(unittest.TestCase):
         self.enterContext(patch.object(runtime.shutil, 'which', return_value='/bin/sh'))
         self.enterContext(patch.object(runtime.subprocess, 'run'))
         self.enterContext(patch.object(runtime, 'verify_indexes'))
-        Path('compiler/src').mkdir()
-        Path('compiler/c.h').touch()
-        Path('compiler/kova.toml').write_text('[deps]\nlocal = { path = "vendor/local" }')
-        Path('compiler/vendor/local/kova.toml').write_text('[deps]\nother = { path = "../other" }')
-        other = Path('compiler/vendor/other')
-        other.mkdir()
-        (other / 'kova.toml').write_text('name = "other"')
+        Path('c.h').touch()
+        Path('cmd/kova').mkdir(parents=True)
+        Path('cmd/kova/main.kova').touch()
+        manifest = Path('kova.toml')
         runtime.WRITER.parent.mkdir()
         runtime.WRITER.touch()
         Path('tools/build_runtime.py').touch()
@@ -349,17 +345,18 @@ class NativeBuild(unittest.TestCase):
             return stamp, seed_build.sources(work / 'compiler')
 
         original = snapshot('original')
-        for path in (self.input, other / 'kova.toml'):
+        for path in (self.input, manifest):
             saved = path.read_text()
             path.write_text(saved + '\n')
-            changed = snapshot(path.name)
+            changed = snapshot(f'changed-{path.name}')
             self.assertNotEqual(original[0], changed[0])
             self.assertNotEqual(original[1], changed[1])
             path.write_text(saved)
         self.assertEqual(original, snapshot('restored'))
-        external = other.rename(self.root / 'external')
-        other.symlink_to(external)
-        with self.assertRaisesRegex(ValueError, 'linked compiler dependency'):
+        self.assertEqual(sorted(p.name for p in (self.root / 'original/compiler').rglob('*.kova')), ['local.kova', 'main.kova'])
+        self.assertFalse((self.root / 'original/compiler/cmd/kova').exists())
+        manifest.write_text('[deps]\nlocal = { path = "vendor/local" }')
+        with self.assertRaisesRegex(ValueError, 'without dependencies'):
             list(runtime.writer_inputs())
 
     def test_runtime_build_covers_each_local_tier_and_backend(self):
@@ -423,8 +420,7 @@ class NativeBuild(unittest.TestCase):
         writer = self.root / native_assets.runtime.WRITER
         writer.parent.mkdir()
         writer.write_text('one')
-        hints = self.root / 'compiler/std_demand.txt'
-        hints.parent.mkdir(exist_ok=True)
+        hints = self.root / 'tools/std_demand.txt'
         hints.write_text('roots')
         binary = self.root / 'kova'
         binary.write_text('first')
@@ -458,8 +454,7 @@ class NativeBuild(unittest.TestCase):
         writer = self.root / native_assets.runtime.WRITER
         writer.parent.mkdir()
         writer.write_text('index writer')
-        hints = self.root / 'compiler/std_demand.txt'
-        hints.parent.mkdir(exist_ok=True)
+        hints = self.root / 'tools/std_demand.txt'
         hints.write_text('roots')
         binary = self.root / 'kova'
         binary.write_text('bridge')
@@ -480,8 +475,7 @@ class NativeBuild(unittest.TestCase):
         writer = self.root / native_assets.runtime.WRITER
         writer.parent.mkdir()
         writer.write_text('index writer')
-        hints = self.root / 'compiler/std_demand.txt'
-        hints.parent.mkdir(exist_ok=True)
+        hints = self.root / 'tools/std_demand.txt'
         hints.write_text('roots')
         binary = self.root / 'kova'
         binary.write_text('compiler')
@@ -578,11 +572,10 @@ class NativeBuild(unittest.TestCase):
 
     def test_darwin_install_rechecks_pack_roots_before_publishing(self):
         self.enterContext(chdir(self.root))
-        roots = Path('compiler/std_demand.txt')
-        roots.parent.mkdir(exist_ok=True)
+        roots = Path('tools/std_demand.txt')
+        roots.parent.mkdir()
         roots.write_text('original')
         writer = native_assets.runtime.WRITER
-        writer.parent.mkdir()
         writer.write_text('writer')
         sdk = build_darwin.SDK({}, 'sdk', {})
         prefix = self.root / 'install'
@@ -645,7 +638,7 @@ class NativeBuild(unittest.TestCase):
                 (directory / f'{name}.idx').write_bytes(b'KOVARIX\x03' + stamp)
         self.assets(assets)
         (assets / 'commit').write_text('source\n')
-        package = self.root / 'compiler/kova.toml'
+        package = self.root / 'kova.toml'
         package.write_text('version = "1.2.3"\n' + package.read_text())
         checked = self.enterContext(patch.object(release_seed.version, 'check_install'))
         self.enterContext(patch('platform.machine', return_value='x86_64'))

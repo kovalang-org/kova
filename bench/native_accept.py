@@ -20,6 +20,7 @@ import tempfile
 import time
 
 from common import ROOT, capture, executable
+import compiler_package
 from kova_output import blockers, executable_path, test_report, without_package_banner
 from source_layout import program_name, source_target
 
@@ -267,7 +268,7 @@ def main():
         parser.error('native compiler acceptance requires x86-64 Linux')
     tracer, reader = map(executable, ('strace', 'readelf'))
     sha = capture('git', '-C', ROOT, 'rev-parse', 'HEAD')
-    sp.run(['git', 'diff', '--quiet', 'HEAD', '--', 'compiler', 'lib', 'vendor', 'docs', 'tests/cases', FIXTURES], check=True, cwd=ROOT)
+    sp.run(['git', 'diff', '--quiet', 'HEAD', '--', *compiler_package.PARTS, 'lib', 'vendor', 'docs', 'tests/cases', FIXTURES], check=True, cwd=ROOT)
     with tempfile.TemporaryDirectory(prefix='kova-native-') as directory:
         root = Path(directory)
         kova = options.installed.resolve(strict=True)

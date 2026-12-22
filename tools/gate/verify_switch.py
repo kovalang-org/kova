@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PY = [sys.executable, '-B']
 sys.path.insert(0, str(ROOT / 'tools'))
 import build_darwin  # noqa: E402
+import compiler_package  # noqa: E402
 import cread  # noqa: E402
 import native_assets  # noqa: E402
 import std_objects  # noqa: E402
@@ -307,8 +308,8 @@ def mac_bootstrap(root, out, source, *, kits, threaded=False):
     pin = seed_build.PUBLIC[host].manifest
     builder = seed_build.location(pin)
     out.mkdir()
-    shutil.copytree(root / 'compiler', out / 'compiler', ignore=shutil.ignore_patterns('kova-out'))
-    sources, inputs = seed_build.sources(root / 'compiler'), std_inputs(root)
+    compiler_package.copy(root, out / 'compiler')
+    sources, inputs = seed_build.compiler_sources(root), std_inputs(root)
     deps = dict(cread.release_env(root, host), MACOSX_DEPLOYMENT_TARGET=MACOS_MIN, ZERO_AR_DATE='1')
     native, target = out / 'reference', out / 'target'
 
@@ -350,7 +351,7 @@ def mac_bootstrap(root, out, source, *, kits, threaded=False):
         bind_driver(fixture, assets, 'driver-threads')
     binary.with_name('kova-runtime').symlink_to(os.path.relpath(assets, binary.parent))
     seed.verify(builder, pin)
-    require(sources == seed_build.sources(out / 'compiler') == seed_build.sources(root / 'compiler')
+    require(sources == seed_build.compiler_sources(out / 'compiler') == seed_build.compiler_sources(root)
             and inputs == std_inputs(root), 'sources changed during bootstrap')
     (out / 'builder.txt').write_text(f'builder: seed manifest={pin} A={digest(first)} B={digest(second)} '
                                      f'C={digest(binary)}\n')
@@ -377,7 +378,7 @@ def bootstrap(root, out, source, *, mode, cross=False, queue_log=None, compiler_
         return [root / 'tools/heavy.sh', kind, '--'] if SHARED_HOST else []
 
     environment = os.environ | ({'KOVA_SELFHOST_QUEUE_LOG': str(queue_log)} if queue_log else {})
-    shutil.copytree(root / 'compiler', out / 'input', ignore=shutil.ignore_patterns('kova-out'))
+    compiler_package.copy(root, out / 'input')
     shutil.copytree(out / 'input', out / 'compiler')
 
     def check(name, *args, **kwargs):
@@ -510,8 +511,9 @@ def main():
     def clean():
         require(subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip() == sha and
                 not subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT), 'need clean checkout at requested SHA')
-        ignored = subprocess.check_output(['git', 'ls-files', '-oi', '--exclude-standard', 'compiler'], cwd=ROOT)
-        require(not any(b'/kova-out/' not in p for p in ignored.splitlines()), 'ignored compiler inputs')
+        ignored = subprocess.check_output(['git', 'ls-files', '-oi', '--exclude-standard', '--', *compiler_package.PARTS],
+                                          cwd=ROOT)
+        require(not ignored, 'ignored compiler inputs')
 
     clean()
     binary, env = bootstrap(ROOT, out, sha, mode='install')

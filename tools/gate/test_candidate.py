@@ -513,12 +513,12 @@ class CompilerPackage(unittest.TestCase):
         g = batch.Gate(root, dict(base='base', compiler='development', only=lane), 'commit')
         g.root = root
         (root / 'vendor').symlink_to(batch.ROOT / 'vendor')
-        (root / 'compiler/cmd/kova_format').mkdir(parents=True)
-        focused = root / 'compiler/src/parser/format.test.kova'
+        (root / 'cmd/kova_format').mkdir(parents=True)
+        focused = root / 'src/parser/format.test.kova'
         focused.parent.mkdir(parents=True)
         focused.write_text('test "second" {}')
-        (root / 'compiler/src/a.test.kova').write_text('test "first" {}')
-        source = root / 'compiler/main.kova'
+        (root / 'src/a.test.kova').write_text('test "first" {}')
+        source = root / 'src/main.kova'
         source.write_text('original')
         reference = root / 'reference/bin/kova'
         executable(reference, 'reference', 1)
@@ -552,11 +552,11 @@ if [ "$1" = test ]; then
     [ "$2" = --no-cache ]
     if [ "$3" = --release ]; then
         case "$4" in
-            */compiler/src/a.test.kova)
+            */src/a.test.kova)
                 echo 'pass  src/a.test.kova "first"'
                 echo "1 of 1 tests ($4): 1 passed"
                 exit 0 ;;
-            */compiler/src/parser/format.test.kova) ;;
+            */src/parser/format.test.kova) ;;
             *) exit 2 ;;
         esac
         if [ "$FAULT" = release-rewrite ]; then echo changed > "$4"; fi
@@ -585,7 +585,7 @@ case "$out" in
     */rebuild)
         case "$0" in */build/kova) ;; *) exit 2 ;; esac
         if [ "$FAULT" = touch ]; then
-            src="$4/../../main.kova"
+            src="$4/../../src/main.kova"
             cp -p "$src" "$out/stamp"
             printf modified > "$src"
             touch -r "$out/stamp" "$src"
@@ -767,7 +767,7 @@ class FastCandidate(FastCheckout):
         self.assertFalse((self.root / '.git/kova-test/fast').exists())
 
     def test_mismatched_runtime_blocks_dispatch(self):
-        self.write('compiler/src/checker/new.kova')
+        self.write('src/checker/new.kova')
         bootstrap = self.bootstrap
 
         def mismatched(*args, **kwargs):

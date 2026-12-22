@@ -1,11 +1,11 @@
 #!/bin/sh
 # Whether to release the checked-out commit, as the release workflow's outputs: `version=` (the
-# `version` of compiler/kova.toml) and `release=true` or `false`.
+# `version` of kova.toml) and `release=true` or `false`.
 #
 #   sh tools/release/version.sh [BEFORE]
 #
 # A release is cut when tag v<version> doesn't exist yet and, given BEFORE (the commit a push to main
-# moved it from), the version differs from BEFORE's: a push that changes only the rest of compiler/kova.toml
+# moved it from), the version differs from BEFORE's: a push that changes only the rest of kova.toml
 # releases nothing, nor does a push that made the branch (BEFORE all zeros), which has nothing to
 # compare with. Without BEFORE (a run by hand), the missing tag alone decides. Any error (the remote
 # or BEFORE unreadable) exits non-zero: it never reads as a release.

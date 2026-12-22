@@ -10,7 +10,7 @@
 - Outside `arch/`, no assembly, no processor intrinsics and none of their headers.
 - A `*_test.c`, a host program of its own around a runtime file, may include system headers.
 - Only `object.c` and `prelude.h` include runtime files (`#include "..."`), by their paths from
-  the runtime's directory, which the system-C route flattens (`runtime_source` in compiler/src/build_package_c.kova).
+  the runtime's directory, which the system-C route flattens (`runtime_source` in src/build_package_c.kova).
 
 Comments are skipped, and string literals but for the Linux paths. Exit status 1 lists each line that
 breaks a rule.

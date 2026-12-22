@@ -33,15 +33,13 @@ def digest(path):
         return hashlib.file_digest(f, 'sha256').hexdigest()
 
 
-def files(root, *, skip_outputs=False):
+def files(root):
     # Fail on unreadable directories and links to untracked subtrees.
     for path in sorted(root.iterdir()):
-        if skip_outputs and path.name == 'kova-out' and path.is_dir():
-            continue
         if path.is_file():
             yield path
         elif path.is_dir() and not path.is_symlink():
-            yield from files(path, skip_outputs=skip_outputs)
+            yield from files(path)
         else:
             raise SystemExit(f'unsupported runtime input: {path}')
 
@@ -55,27 +53,12 @@ def bundle(triple):
 
 
 def writer_inputs():
-    # Hash and stage the same package closure. Like the isolated compiler build,
-    # require local dependencies inside compiler/ and leave build outputs behind.
-    root = Path('compiler')
-    yield root / 'kova.toml'
-    yield root / 'c.h'
-    yield from files(root / 'src', skip_outputs=True)
-    pending = [root]
-    seen = {root}
-    while pending:
-        package = pending.pop()
-        manifest = tomllib.loads((package / 'kova.toml').read_text())
-        for dep in manifest.get('deps', {}).values():
-            path = Path(os.path.normpath(package / dep['path']))
-            if not path.is_relative_to(root):
-                raise ValueError(f'compiler dependency outside {root}: {path}')
-            if path.resolve() != path.absolute():
-                raise ValueError(f'linked compiler dependency: {path}')
-            if path not in seen:
-                pending.append(path)
-                seen.add(path)
-                yield from files(path, skip_outputs=True)
+    # Hash and stage the same files of the compiler's package: all but its commands.
+    if 'deps' in tomllib.loads(Path('kova.toml').read_text()):
+        raise ValueError('the index writer is built without dependencies')
+    yield Path('kova.toml')
+    yield Path('c.h')
+    yield from files(Path('src'))
 
 
 def identity(headers):
@@ -233,7 +216,7 @@ def build_host(runtime, obj, base, std, sources, flags, host_linker):
 def build_index_writer(work, kova, env):
     # Compile a command in the compiler package without modifying the checkout.
     for path in writer_inputs():
-        dest = work / path
+        dest = work / 'compiler' / path
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, dest)
     command = work / 'compiler/cmd/runtime_index'

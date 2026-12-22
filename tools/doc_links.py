@@ -17,8 +17,11 @@ ROOT = Path(__file__).resolve().parents[1]
 # The paths it reads, from the repository root: `test.py fast` runs it after a change to one;
 # every path: a link or a literal path may name any file, or a line of it.
 READS = r''
-REPO_PREFIX = r"(?:lib|tests|tools|vendor|bench|design|compiler)/|src/(?=[^\s`]*\.(?:zig|md)(?:$|[:#]))"
-SRC_PREFIX = r"(?:opt|checker|native|emit)/"  # from the compiler's sources, compiler/src
+REPO_PREFIX = r"(?:lib|tests|tools|vendor|bench|design|src|cmd)/"
+SRC_PREFIX = r"(?:opt|checker|native|emit)/"  # from the compiler's sources, src/
+# In the language's design and guides a path like these is in a reader's package, not in this repository.
+PACKAGE_PATH = re.compile(r"(?:src|cmd)/")
+LANGUAGE_DOCS = ("design", "docs")
 PATH_PREFIX = re.compile(rf"(?:/|(?:\.\.?/)*)(?:{REPO_PREFIX}|{SRC_PREFIX})")
 # Commands, templates, globs and paths under shell variables aren't literal paths.
 CODE_PATH = re.compile(r"[\w./@+%'-]+(?::\d+(?::\d+)?)?")
@@ -201,7 +204,7 @@ def target_error(root, doc, dest, code=False):
         fragment = ""
         prefix = root
         if re.match(SRC_PREFIX, name):
-            prefix = root / "compiler/src"
+            prefix = root / "src"
         if name.startswith(("./", "../")):
             prefix = doc.parent
     else:
@@ -238,6 +241,7 @@ def first_paragraph(lines, heading_lines):
 
 def findings(root, doc):
     lines = markdown(doc)
+    package_paths = doc.parent in [root / name for name in LANGUAGE_DOCS]
     sections = {start: (end, level, title) for start, end, level, title in headings(lines)}
     heading_lines = {i for start, (end, _, _) in sections.items() for i in range(start, end + 1)}
     # A hash on its own is not a pin (it could be an example or a checksum).
@@ -263,7 +267,7 @@ def findings(root, doc):
         block = "\n".join(lines[index:end])
         refs = [(m.start(), dest, True) for m in CODE.finditer(block)
                 if PATH_PREFIX.match(dest := m[2].strip()) and CODE_PATH.fullmatch(dest)
-                and not PLACEHOLDER.search(dest)]
+                and not PLACEHOLDER.search(dest) and not (package_paths and PACKAGE_PATH.match(dest))]
         refs.extend((pos, dest, False) for pos, _, _, dest in inline_links(block))
         prose = without_code(block)
         for ref in DEFINITION.finditer(prose):

@@ -9,11 +9,11 @@ import routing
 
 class Selection(unittest.TestCase):
     def test_module_selection_includes_deleted_sources_and_commands_not_other_packages(self):
-        paths = ['compiler/src/nested/checker/check.linux.kova', 'compiler/src/nested/checker/a.test.kova',
-                 'compiler/src/deleted.kova', 'compiler/cmd/tool/main.kova', 'tests/cases/a/main.kova',
-                 'compiler/README.md', 'compiler/src/host/host.c', 'compiler/src/lower/testdata/example.kova']
+        paths = ['src/nested/checker/check.linux.kova', 'src/nested/checker/a.test.kova',
+                 'src/deleted.kova', 'cmd/tool/main.kova', 'tests/cases/a/main.kova',
+                 'README.md', 'src/host/host.c', 'src/lower/testdata/example.kova']
         self.assertEqual(routing.test_modules(paths), ['cmd/tool', 'src', 'src/host', 'src/lower', 'src/nested/checker'])
-        self.assertIsNone(routing.test_modules([*paths, 'compiler/kova.toml']))
+        self.assertIsNone(routing.test_modules([*paths, 'kova.toml']))
 
     def test_test_targets_do_not_include_unaffected_descendants(self):
         files = set(map(Path, ['src/root.test.kova', 'src/a/own.test.kova', 'src/a/sub/child.test.kova',
@@ -25,7 +25,7 @@ class Selection(unittest.TestCase):
     def test_formatter_edits_keep_the_parser_module_in_development(self):
         focus = Path('src/parser/format.test.kova')
         files = {focus, Path('src/parser/parser.test.kova'), Path('src/checker/format.test.kova')}
-        for path in ('compiler/src/parser/format.kova', f'compiler/{focus}'):
+        for path in ('src/parser/format.kova', str(focus)):
             modules = set(map(Path, routing.test_modules([path])))
             self.assertEqual(routing.test_targets(files, modules), [focus.parent])
 

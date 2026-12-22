@@ -61,7 +61,7 @@ def other_driver():
     deps = cread.release_env(root, host_target())  # the pinned reader: an install carries none
     deps['CC'] += ' -fno-inline -fno-omit-frame-pointer'
     copy_kova.unlink()
-    subprocess.run([kova, 'build', '--no-cache', f'--out-dir={copy_bin}', 'compiler/cmd/kova'],
+    subprocess.run([kova, 'build', '--no-cache', f'--out-dir={copy_bin}', 'cmd/kova'],
                    cwd=root, env=cread.tool_env(os.environ | deps), check=True, timeout=120)
     assert compiler_id(copy_kova) != compiler_id(kova), 'same ID for different builds'
 

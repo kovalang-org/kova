@@ -139,7 +139,7 @@ class Notices(unittest.TestCase):
     def test_missing_altered_and_unaccounted_notices(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for source in [*archive.LICENSES.values(), 'compiler/kova.toml', 'tools/release/notices.sha256',
+            for source in [*archive.LICENSES.values(), 'kova.toml', 'tools/release/notices.sha256',
                            'LICENSE', 'THIRD_PARTY_NOTICES.md', archive.build_runtime.bundle(archive.build_runtime.TARGET)]:
                 path = root / source
                 path.parent.mkdir(parents=True, exist_ok=True)
