@@ -321,6 +321,55 @@ fn (w: mut BodyLowering)->iterate(
     )
 }
 
+// Whether the loop of `pass` in a producer only yields its own item, of the
+// type that the producer yields. The producer's consumer can take the item
+// itself then, so an item costs one call however many such loops are nested.
+fn (w: BodyLowering).hands_on(
+    m: checked::Module,
+    body: Lowered,
+    outline: IteratorOutline,
+    captures: usize,
+) bool {
+    let producer: ?Producer = w.producer
+    let pass: checked::IteratorPass = outline.pass
+    let loop: checked::Stmt = m.bodies.stmt(outline.stmt)
+    match loop {
+        checked::Stmt.Iterate => {
+            let item: ?u32 = loop.iterate.item
+            let given: ?checked::ValueType = iterator_item_type(
+                m.bodies.fact_rows(),
+                body.facts,
+                pass,
+            )
+            if (
+                producer == null
+                || item == null
+                || given == null
+                || given.source != producer.item.source
+                || given.mode != producer.item.mode
+                || pass.index != null
+                || captures != 0
+                || loop.iterate.body.count != 1
+            ) {
+                return false
+            }
+            let only: checked::Stmt = m.bodies.stmt_run(loop.iterate.body)[0]
+            match only {
+                checked::Stmt.Yield => {
+                    let value: checked::ExprKind = m.bodies.expr(only.value).kind
+                    match value {
+                        checked::ExprKind.Local => return value.local == item
+                        checked::ExprKind.Moved => return value.local == item
+                        _ => return false
+                    }
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
 // The call of a producer once its operands are lowered: the context, the
 // call, and the edge on which the loop returned from this body.
 fn (w: mut BodyLowering)->invoke_iterator(
@@ -340,7 +389,8 @@ fn (w: mut BodyLowering)->invoke_iterator(
     if k == null {
         return LowerFault.BadPlan
     }
-    let pass: checked::IteratorPass = w.types.plan.outlines[usize(k)].pass
+    let outline: IteratorOutline = w.types.plan.outlines[usize(k)]
+    let pass: checked::IteratorPass = outline.pass
     try cursor->finish(b, body, c.site)
     let result: checked::ValueType = try w.logical_result(m, body, plan)
     // Nested loops share the final destination, apart from every checked
@@ -359,6 +409,20 @@ fn (w: mut BodyLowering)->invoke_iterator(
     }
     let rows: checked::FactRows = b.fact_rows()
     let captures: []checked::Capture = capture_entries(rows, rows.template(body.facts.template), at)
+    let producer: ?Producer = w.producer
+    if producer != null && w.hands_on(m, body, outline, captures.len()) {
+        w.operands->append([producer.code, producer.context])
+        let out: ValueId = try w->call_producer(m, body, c, base, plan)
+        let none: ValueId = w->status(0)
+        let stopped: ValueId = w.graph->emit(
+            Lane.Bool,
+            Op.Compare{ kind: Comparison.Ne, pair: [out, none] },
+        )
+        // The consumer's own status, which the inner producer relayed.
+        w->write(producer.stop, out)
+        try w->leave_iterator(m, body, mut cursor, at, pass, plan, stopped, result, home)
+        return
+    }
     var words: u32 = 0
     if home != null {
         words += 1
@@ -387,7 +451,6 @@ fn (w: mut BodyLowering)->invoke_iterator(
     if home != null {
         w->context_store(mut env, home)
     }
-    let producer: ?Producer = w.producer
     if producer != null {
         w->context_store(mut env, producer.code)
         w->context_store(mut env, producer.context)
@@ -442,17 +505,32 @@ fn (w: mut BodyLowering)->invoke_iterator(
             }
         }
     }
-    var args = List<ValueId>.new()
-    args->append(w.operands[usize(base)..<w.operands.len()])
+    let code: ValueId = w.graph->emit(Lane.Ptr, Op.OutlineAddr{ ordinal: k })
+    w.operands->append([code, env.base])
+    let out: ValueId = try w->call_producer(m, body, c, base, plan)
+    let two: ValueId = w->status(2)
+    let returned: ValueId = w.graph->emit(
+        Lane.Bool,
+        Op.Compare{ kind: Comparison.Eq, pair: [out, two] },
+    )
+    try w->leave_iterator(m, body, mut cursor, at, pass, plan, returned, result, home)
+}
+
+// Call the producer with the operands from `base` on, its consumer last.
+fn (w: mut BodyLowering)->call_producer(
+    m: checked::Module,
+    body: Lowered,
+    c: CallTurn,
+    base: u32,
+    plan: BodyPlan,
+) ValueId!LowerFault {
+    let values: Run<ValueId> = w.payloads->add_values(w.operands[usize(base)..<w.operands.len()])
     w.operands->keep_first(usize(base))
-    args->push(w.graph->emit(Lane.Ptr, Op.OutlineAddr{ ordinal: k }))
-    args->push(env.base)
-    let values: Run<ValueId> = w.payloads->add_values(args[0..])
     let loc: ?checked::LocId = c.loc
     let site: ?SiteId
     if loc != null {
-        let written: checked::Loc = b.loc(loc)
-        site = w->site(b, written)
+        let written: checked::Loc = m.bodies.loc(loc)
+        site = w->site(m.bodies, written)
     } else {
         site = null
     }
@@ -461,11 +539,22 @@ fn (w: mut BodyLowering)->invoke_iterator(
     w->write_back(c.site)
     let out: ValueId = try w->lane_of(STATUS, call ?? Repr.Unit)
     try w->actions(m, body, c.site, checked::PointRole.CallReturn, plan, null)
-    let two: ValueId = w->status(2)
-    let returned: ValueId = w.graph->emit(
-        Lane.Bool,
-        Op.Compare{ kind: Comparison.Eq, pair: [out, two] },
-    )
+    return out
+}
+
+// After the call: leave this body if the loop did, else go on behind the loop.
+fn (w: mut BodyLowering)->leave_iterator(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    at: checked::OccId,
+    pass: checked::IteratorPass,
+    plan: BodyPlan,
+    returned: ValueId,
+    result: checked::ValueType,
+    home: ?ValueId,
+) !LowerFault {
+    let producer: ?Producer = w.producer
     let return_block: BlockId = w.graph->block([])
     let done: BlockId = w.graph->block([])
     w.graph->end(Term.Branch{ cond: returned, yes: return_block, no: done })
@@ -483,7 +572,7 @@ fn (w: mut BodyLowering)->invoke_iterator(
     }
     w.graph->begin(done)
     try w->actions(m, body, at, checked::PointRole.LoopExhausted, plan, null)
-    try cursor->finish(b, body, pass.scope)
+    try cursor->finish(m.bodies, body, pass.scope)
 }
 
 // The loop returned from this body: its result is in `home` (Zig
