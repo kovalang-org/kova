@@ -1598,6 +1598,11 @@ def places(check):
     test_images(check, PLACE_TESTS)
 
 
+def ownership_section(check):
+    booked(check, core_casebook.Ownership(check.kova, check.out, ROOT, OWNERSHIP_TESTS), core_casebook.OWNERSHIP_RECEIPT, ownership)
+    computed_programs(check, 'ownership')
+
+
 def ownership(check):
     kova, out, env, report = check.kova, check.out, check.env, check.report
     build, execute, agree, llvm_build = check.build, check.execute, check.agree, check.llvm_build
@@ -1679,7 +1684,6 @@ def ownership(check):
     boxed_json_drop(kova, out, env, test_agreement)
     written_images(check, OWNERSHIP_VERDICTS, ('list_cleanup',))
     test_images(check, OWNERSHIP_TESTS)
-    computed_programs(check, 'ownership')
 
 
 def error_stderr(stderr, text, tier):
@@ -2500,7 +2504,7 @@ SECTIONS = {
                               *(f'dev_core_{case}' for case in PLACE_VERDICTS)),
                       fixtures=('result_view_layout', 'borrowed_index_backing', 'addressed_output', 'optional_place_injection',
                                 'writable_local_slice', 'record_success', 'bound_success')),
-    'ownership': section(ownership, paths=COMPUTED_SOURCES, hosted=OWNERSHIP_TESTS,
+    'ownership': section(ownership_section, paths=COMPUTED_SOURCES, hosted=OWNERSHIP_TESTS,
                           cases=('memory/mut_result', 'errors/try_field_move', 'memory/dev_boxed_drop_chain',
                                  'errors/dev_view_error_union', 'expressions/short_circuit_temporary_cleanup',
                                  'encoding/boxed_json_drop'),

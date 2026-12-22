@@ -341,16 +341,21 @@ class CasebookTests(unittest.TestCase):
         return {'scalar': book.Scalar(pair, out, core_check.ROOT),
                 'numeric': book.Numeric(pair, out, core_check.ROOT, core_check.NUMERIC_TESTS),
                 'layout': book.Layout(pair, out, core_check.ROOT),
-                'places': core_check.places_book(SimpleNamespace(kova=pair, out=out))}
+                'places': core_check.places_book(SimpleNamespace(kova=pair, out=out)),
+                'ownership': book.Ownership(pair, out, core_check.ROOT, core_check.OWNERSHIP_TESTS)}
 
     def test_fixture_books_inventory_and_changed_fixtures(self):
         books = self.fixture_books()
         self.assertEqual({name: (len(b.actions), len(b.reports), len(b.copies)) for name, b in books.items()},
-                         {'scalar': (71, 15, 0), 'numeric': (84, 39, 1), 'layout': (93, 22, 1), 'places': (269, 120, 36)})
+                         {'scalar': (71, 15, 0), 'numeric': (84, 39, 1), 'layout': (93, 22, 1), 'places': (269, 120, 36), 'ownership': (184, 68, 7)})
         for name, b in books.items():
             self.assertTrue(any(f'{name} source=' in line and f'commands={len(b.actions)} ' in line for line in book.receipts()))
-        with patch.object(book, 'tree_digest', return_value='changed'), self.assertRaisesRegex(AssertionError, 'changed scalar'):
-            self.fixture_books()
+        with patch.object(book, 'tree_digest', return_value='changed'):
+            with self.assertRaisesRegex(AssertionError, 'changed scalar'):
+                self.fixture_books()
+            with self.assertRaisesRegex(AssertionError, 'changed ownership'):
+                book.Ownership(core_check.Compilers(Path('/native'), Path('/llvm'), True), Path('/out'), core_check.ROOT,
+                               core_check.OWNERSHIP_TESTS)
 
     def test_fixture_books_refuse_every_wrong_result(self):
         limits = {'wide-wide_layout': b'has a value of more than 2 GiB', 'wide-wide_frame': b'needs a stack frame of more than 2 GiB'}
@@ -360,6 +365,13 @@ class CasebookTests(unittest.TestCase):
                 output, errors = action.stdout, action.stderr
                 if not isinstance(errors, re.Pattern):
                     native = errors if errors else native
+                elif name == 'ownership' and not native:
+                    source = Path(action.argv[-1])
+                    link = b'c.h:2:10: error[c-link]: the linker finds no `%b`, which `c.h` declares\n\n1 error\n'
+                    errors = b.fixture(source, source)[1] + link % b'route_undefined_symbol'
+                    with self.assertRaises(AssertionError), book.expect(name, [action]):  # Another function is missing.
+                        book.observe(subprocess.CompletedProcess(action.argv, 1, b'', errors.replace(b'route_', b'other_')),
+                                     {'cwd': action.cwd})
                 elif name == 'layout':
                     source = Path(action.argv[-1])
                     errors = b.fixture(source, source)[1] + b'src/main.kova:1:1: error[target-limit]: `big` ' + limits[action.cwd.name] + b' of storage\n'

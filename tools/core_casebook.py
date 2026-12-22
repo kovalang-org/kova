@@ -209,7 +209,7 @@ def computed_line(section, name):
 def receipts():
     computed = [computed_line(section, name) for section, programs in COMPUTED.items() for name in programs]
     return [*scale_receipts(), ITERATION_RECEIPT, WORKLOADS_RECEIPT, COLLECTIONS_RECEIPT,
-            SCALAR_RECEIPT, NUMERIC_RECEIPT, LAYOUT_RECEIPT, PLACES_RECEIPT, *computed]
+            SCALAR_RECEIPT, NUMERIC_RECEIPT, LAYOUT_RECEIPT, PLACES_RECEIPT, OWNERSHIP_RECEIPT, *computed]
 
 
 # One-based test positions from the fixtures' `panics` declarations. These
@@ -271,9 +271,13 @@ class Images:
         entry, = programs or files
         return target / entry.name, b''
 
+    def snapshot(self, source, flags):
+        """The report that a test image of `source` must print, and its status."""
+        return test_snapshot(source)
+
     def tests(self, source, target, flags, cwd, llvm=None, index=None):
         arg, banner = self.fixture(source, target)
-        output, status = test_snapshot(source)
+        output, status = self.snapshot(source, flags)
         rows = re.findall(rb'^(?:pass|FAIL)  .*$', output, re.M)
         results = [row.split()[0].lower().decode() for row in rows]
         for i in PANICS.get(source.name, ()):
@@ -656,13 +660,13 @@ class Collections(Images):
 FRAMES = rb'(?: +(?:in [^\n]*|\xe2\x80\xa6 \d+ frames?(?: in std)?)\n)*'
 
 
-def panics(source, tier):
-    """The written stderr of a program that panics, and what the LLVM route must print of it."""
+def panics(source, tier, status=134):
+    """The written stderr of a program that ends with `status`, 134 for a panic, and what the LLVM route must print of it."""
     run = b'\nrun: --release main\n' if tier == 'release' else b'\nrun: main\n'
     snapshot = (source / 'expected.txt').read_bytes().replace(b'\nrun: .\n', b'\nrun: main\n')
-    lines = snapshot.split(run)[1].split(b'exit: 134')[0].splitlines(keepends=True)
+    lines = snapshot.split(run)[1].split(b'exit: %d' % status)[0].splitlines(keepends=True)
     if lines[0] != b'stderr:\n' or not all(line.startswith(b'| ') for line in lines[1:]):
-        raise AssertionError(f'expected a panic in {source}')
+        raise AssertionError(f'expected exit {status} in {source}')
     text = b''.join(line[2:] for line in lines[1:])
     first, _, _ = text.partition(b'\n')
     return text, re.compile(re.escape(first + b'\n') + FRAMES)
@@ -802,3 +806,119 @@ class Places(Images):
                 self.program(source, source, out / f'{tier}-{case}', 'main', flags, repeat=True)
         self.matrix(root, tests)
         self.check_sources(root, PLACES_DIGEST)
+
+
+# Each fixture checks for itself which owners are dropped, and when, and a snapshot or the source states what the others
+# print. core_computed.py's `owners` computes every drop of its values apart from any compiler.
+OWNERSHIP_DIGEST = '3f085ff13954d085699967367faf814f84a50bf323f38dd9a6316a2b50395560'
+OWNERSHIP_RECEIPT = f'core casebook: ownership source={OWNERSHIP_DIGEST} commands=184 native+LLVM'
+
+
+def sited(source, file, *sites):
+    """`FILE:LINE:COLUMN` of each text, which one line of the fixture holds, at its last character if `end`."""
+    lines = (source / file).read_text().splitlines()
+    for text, end in sites:
+        (line, column), = [(n, line.index(text) + 1) for n, line in enumerate(lines, 1) if text in line]
+        yield f'{file}:{line}:{column + (len(text) - 1 if end else 0)}'
+
+
+class Ownership(Images):
+    def __init__(self, kova, out, root, tests):
+        super().__init__('ownership', kova, out)
+        cases, fixtures = root / 'tests/cases', root / 'tools/core_cases'
+        heap, asan = '--internal-checked-heap', '--sanitize'
+        # A program that can't be linked names the missing C function at its declaration, once.
+        missing = 'route_undefined_symbol'
+        self.ended(fixtures / 'route_link_error', re.compile(
+            rb'c\.h:\d+:\d+: error\[c-link\]: the linker finds no `%b`,(?:(?!error\[).)*\n1 error\n.*' % missing.encode(), re.S), 1)
+        self.unresolved = fixtures / 'cleanup_unresolved'
+        hook, end, call = sited(self.unresolved, 'src/main.kova', ('panic("', False), ('fn dispose(_: own ?Part) {}', True), ('dispose(Part{', False))
+        panic = f'panic: ran cleanup hook at {hook}\n'
+        trace = f'{panic}  in Part.cleanup {hook}\n  in dispose      {end}\n  in main         {call}\n'.encode()
+        self.ended(self.unresolved, trace, 134)
+
+        source = fixtures / 'partial_large_record'
+        for mode in (heap, asan):
+            self.tests(source, source, ('--release', mode), out, out / f'partial-large-record-{mode[2:]}-llvm')
+        source = cases / 'native/dev_core_cleanup_gap'
+        self.program(source, source, out / 'dev-cleanup_gap-heap', 'main', (heap,), repeat=True)
+        for mode, suffix in ((heap, 'heap'), (asan, 'asan')):
+            self.program(self.unresolved, self.unresolved, out / f'dev-cleanup_unresolved-{suffix}', 'cleanup_unresolved', (mode,),
+                         stderr=trace, status=-6, repeat=True, llvm_stderr=re.compile(re.escape(panic.encode()) + FRAMES))
+
+        for case, action in (('memory/mut_result', 'test'), ('errors/try_field_move', 'test'), ('memory/dev_boxed_drop_chain', 'test'),
+                             ('memory/dev_boxed_drop_chain', 'build'), ('errors/dev_view_error_union', 'test')):
+            source = cases / case
+            copy = out / 'fixtures' / source.name
+            for tier in ('dev', 'release'):
+                for mode in (heap, asan):
+                    flags = (*(('--release',) if tier == 'release' else ()), mode)
+                    cwd = out / f'{source.name}-{action}-{tier}-{mode[2:]}'
+                    if action == 'test':
+                        self.tests(source, copy, flags, cwd, out / f'{cwd.name}-llvm')
+                    else:
+                        self.program(source, copy, cwd, self.name(source), flags, stdout=b'1222 2386092942 12\n')
+        source, copy = cases / 'expressions/short_circuit_temporary_cleanup', out / 'lazy-temporaries'
+        self.tests(source, copy, ('--release', heap), copy)
+
+        for case in ('own_param_early_return', 'owner_entry_and_reentry', 'map_duplicate_key', 'set_duplicate_item'):
+            source = fixtures / case
+            for mode in (heap, asan):
+                self.run(source, out, mode)
+                self.program(source, source, out / f'{case}-{mode[2:]}', self.name(source), (mode,))
+                del self.reports[self.actions[-4]], self.actions[-4:-2]  # Only the LLVM product is built apart.
+        source = cases / 'native/dev_core_projected_take'
+        self.tests(source, source, (heap,), out / 'projected-take-test', out / 'projected-take-test-llvm')
+        self.program(source, source, out / 'projected-take-build', self.name(source), (asan,), native_only=True)
+        for case in ('pass_group_error', 'pass_mixed_errors'):
+            source = fixtures / case
+            self.tests(source, source, (heap,), out, out / (case.replace('_', '-') + '-llvm'))
+            self.tests(source, source, (asan,), out)
+        for mode in (heap, asan):
+            self.run(fixtures / 'owned_projection', out, mode)
+
+        tree = cases / 'native/dev_core_recursive_tree'
+        failed = {tier: panics(tree, tier, status=1)[0] for tier in ('dev', 'release')}
+        for source, stderr, status in ((tree, failed['dev'], 1), (cases / 'native/dev_core_enum_cleanup', b'', 0)):
+            for mode, suffix in ((heap, 'heap'), (asan, 'asan')):
+                self.program(source, source, out / f'dev-{source.name.removeprefix("dev_core_")}-{suffix}', 'main', (mode,),
+                             stderr=stderr, status=status, repeat=True)
+        for tier, flags in (('dev', ()), ('release', ('--release',))):
+            copy = out / f'json-drop-{tier}'
+            self.tests(cases / 'encoding/boxed_json_drop', copy, (heap, *flags), copy, out / f'{copy.name}-llvm')
+        lists = cases / 'native/dev_core_list_cleanup'
+        for tier, flags in (('dev', ()), ('release', ('--release',))):
+            self.program(lists, lists, out / f'{tier}-list_cleanup', 'main', flags, repeat=True)
+            self.program(tree, tree, out / f'{tier}-recursive_tree', 'main', flags, stderr=failed[tier], status=1, repeat=True)
+            self.program(lists, lists, out / f'{tier}-list_cleanup-heap', 'main', (*flags, heap), repeat=True)
+        self.matrix(root, tests)
+        self.check_sources(root, OWNERSHIP_DIGEST)
+
+    def ended(self, source, stderr, status):
+        """A `kova run` that ends with a status other than 0."""
+        self.run(source, self.out, '--internal-checked-heap')
+        ran = self.actions.pop()
+        after = re.compile(re.escape(ran.stderr) + stderr.pattern, stderr.flags) if isinstance(stderr, re.Pattern) else ran.stderr + stderr
+        self.actions.append(Action(ran.cwd, ran.argv, b'', after, status))
+        self.reports[self.actions[-1]] = self.reports.pop(ran)
+
+    def snapshot(self, source, flags):
+        output, status = self.mixed(source) if source.name == 'pass_mixed_errors' else test_snapshot(source)
+        if '--release' in flags:  # The written report is a development build's.
+            output = re.sub(rb'^      error trace:\n(?:        [^\n]+\n)+', b'', output, flags=re.M)
+        named = ' '.join(flag for flag in flags if flag != '--internal-checked-heap')
+        return output.replace(b'<kova> test --name', f'<kova> test {named} --name'.encode()) if named else output, status
+
+    def mixed(self, source):
+        """The report of two failing tests, from docs/errors.md "Error Traces": where the error is made, then the end of
+        the task group that passes it on, then the test."""
+        file, rows = 'src/mixed.test.kova', []
+        named, code = sited(source, file, ('Named.Message{', False), ('Code{ code', False))
+        lines = (source / file).read_text().splitlines()
+        for title, made, function, literal in (('the second pass reports an owned error', named, 'named', 'Named.Message{ text: "named 2" }'),
+                                               ('the third pass reports a plain error', code, 'code', 'Code{ code: 3 }')):
+            left = f'{file}:{lines.index("        }", lines.index(f'test "{title}" (io: std::Io) {{')) + 1}:9'
+            rows += [f'FAIL  {file} "{title}"', f'      an error left the test through the `try` at {left}: {literal}', '      error trace:',
+                     f'        {made} in {function} (returned)', f'        {left} in {title} (task group)',
+                     f"    replay: <kova> test --name='{title}' {file}"]
+        return '\n'.join([*rows, '2 tests: 0 passed, 2 failed', '']).encode(), b'1'
