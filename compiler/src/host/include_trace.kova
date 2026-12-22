@@ -3,7 +3,9 @@
 
 import c
 import std
+import std::ascii
 import std::fs
+import kova_selfhost::target
 
 // GCC can use this stable spelling for the pwd portion of prefix-map flags.
 pub const TRACE_VIRTUAL_CWD: String = "/proc/self/cwd"
@@ -125,20 +127,51 @@ pub fn system_tools(exe: String, env: []String, io: std::Io) ?List<String> {
         assembler == null
         || linker == null
         || !executable(exe)
-        || !system_tool(exe, ["/usr/bin/gcc"], io)
-        || !system_tool(assembler, ["/usr/bin/as"], io)
-        || !system_tool(linker, ["/usr/bin/ld.bfd", "/usr/bin/lld"], io)
+        || !system_tool(exe, SystemTool.Compiler, io)
+        || !system_tool(assembler, SystemTool.Assembler, io)
+        || !system_tool(linker, SystemTool.Linker, io)
     ) {
         return null
     }
     return List<String>.from([exe.clone(), own assembler, own linker])
 }
 
+enum SystemTool {
+    Compiler,
+    Assembler,
+    Linker,
+}
+
+// Whether `real`, with its links resolved, is where a distribution keeps this
+// tool. Debian and Ubuntu name the binary for the machine it builds for, and
+// GCC for its major version too: /usr/bin/gcc leads to x86_64-linux-gnu-gcc-13.
+fn (tool: SystemTool).installed_as(real: String, arch: target::Arch) bool {
+    let debian = "/usr/bin/${arch.triple()}-linux-gnu-"
+    match tool {
+        SystemTool.Compiler => {
+            let versioned = "${debian}gcc-"
+            if !real.starts_with(versioned) || real.len() == versioned.len() {
+                return real == "/usr/bin/gcc"
+            }
+            for b in real[versioned.len()..].bytes() {
+                if !ascii::is_digit(b) {
+                    return false
+                }
+            }
+            return true
+        }
+        SystemTool.Assembler => return real == "/usr/bin/as" || real == "${debian}as"
+        SystemTool.Linker => {
+            return real == "/usr/bin/ld.bfd" || real == "/usr/bin/lld" || real == "${debian}ld.bfd"
+        }
+    }
+}
+
 // A system name can point at a wrapper or be a script itself. Helper
 // symlinks are fine when they select a known binary.
-fn system_tool(exe: String, targets: []String, io: std::Io) bool {
+fn system_tool(exe: String, tool: SystemTool, io: std::Io) bool {
     let real: ?String!std::IoError = fs::realpath(exe, io)
-    if real.error != null || real == null || !targets.contains(real) {
+    if real.error != null || real == null || !tool.installed_as(real, running_target().arch) {
         return false
     }
     let file: fs::FileReader!std::IoError = fs::FileReader.open(real, io)
