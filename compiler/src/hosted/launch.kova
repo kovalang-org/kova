@@ -334,6 +334,24 @@ fn (report: Descriptor).byte() u8 {
     return byte[0]
 }
 
+// The address a helper on macOS loaded its image at, which its report keeps at byte 8; 0 before
+// it did, and elsewhere.
+// zig: src/host/platform/helper.zig:report_size
+#c(blocks)
+fn (report: Descriptor).loaded() u64 {
+    var base: [8]u8 = [0, 0, 0, 0, 0, 0, 0, 0]
+    if c::kova_host_read_at(report.fd, mut base, 8, 8) != 8 {
+        return 0
+    }
+    return u64.from_little_endian(base)
+}
+
+// A helper started: its process, and once a signal ended it, where it had loaded its image.
+pub struct Launched {
+    pub pid: i32 = 0,
+    pub base: u64 = 0,
+}
+
 // zig: src/host/platform/linux.zig:checkSetup
 fn check_setup(byte: u8) !LaunchFailure {
     let setup: !HelperError = setup_result(byte)
@@ -350,7 +368,7 @@ fn launch_exec(
     capture: bool,
     timeout: ?u32,
     runtime_file: ?i32,
-    started: mut i32,
+    started: mut Launched,
 ) host::RunResult!LaunchFailure {
     try interrupted()
     var pipes: ?host::TestCapture = null
@@ -363,11 +381,11 @@ fn launch_exec(
         streams = null
     }
     var process: Spawned = try spawn_helper(os, state, packet, streams, runtime_file, [])
-    started.* = process.child.id()
+    started.pid = process.child.id()
     var result = host::RunResult.empty()
     if pipes != null {
         pipes->close_writers()
-        let drained: host::RunResult!host::RunError = pipes->drain(started, timeout)
+        let drained: host::RunResult!host::RunError = pipes->drain(started.pid, timeout)
         if drained.error != null {
             if drained.error == host::RunError.Timeout {
                 let reaped: host::Term!host::SystemError = process.child->wait()
@@ -387,7 +405,7 @@ fn launch_exec(
     }
     match term {
         host::Term.Exited => try check_setup(process.report.byte())
-        _ => {}
+        _ => started.base = process.report.loaded()
     }
     result.term = term
     return result
@@ -412,7 +430,7 @@ fn linux_program(
     state: host::LaunchState,
     packet: image::Packet<image::Request>,
 ) host::Term!LaunchFailure {
-    var started: i32 = 0
+    var started = Launched{ .. }
     let result: host::RunResult = try launch_exec(os, state, packet, false, null, null, mut started)
     return result.term
 }
@@ -434,7 +452,7 @@ pub fn launch_test(
     root: image::Ref,
     selection: ?[]u32,
     test_case: image::Test,
-    started: mut i32,
+    started: mut Launched,
 ) host::RunResult!LaunchFailure {
     if !native(options.machine) {
         return LaunchFailure.Setup{ reason: HelperError.Unsupported }
@@ -493,7 +511,7 @@ fn linux_test(
     root: image::Ref,
     selection: ?[]u32,
     test_case: image::Test,
-    started: mut i32,
+    started: mut Launched,
 ) host::RunResult!LaunchFailure {
     let line: host::Lifeline!host::LifelineError = host::Lifeline.of_this_process()
     if line.error != null {
@@ -578,6 +596,8 @@ pub fn entry_of(entries: ?List<image::Ref>, i: usize) image::Ref {
 
 pub struct TestPool {
     servers: Servers,
+    // The image its helper loaded: these fragments of the run's, in this order.
+    sent: List<u32>,
     root_of: List<u32>,
 }
 
@@ -645,7 +665,7 @@ pub fn start_servers(
         backend,
         workers,
     )
-    return TestPool{ servers: own servers, root_of: own root_of }
+    return TestPool{ servers: own servers, sent: own fragments, root_of: own root_of }
 }
 
 pub struct WrittenTests {
@@ -806,6 +826,7 @@ fn (run: TestRun).one(
 ) TestOutcome!LaunchFailure {
     let job: TestJob = run.jobs[i]
     let timeout = LaunchFailure.Run{ reason: host::RunError.Timeout }
+    var crash = TestCrash.mark()
     if run.written != null {
         let written: host::RunResult!LaunchFailure = run.written.run_written_test(
             run.state,
@@ -820,11 +841,11 @@ fn (run: TestRun).one(
             }
             return written.error
         }
-        return finished(own written, run.written.fragments)
+        crash.launched.pid = written.pid
+        return finished(own written, run.written.fragments, crash, run.code, null, io)
     }
     let entry: image::Ref = entry_of(run.entries, i)
     let n: usize = run.code.rows.fragments().len()
-    var pid: i32 = 0
     if run.pool != null {
         let forked: host::RunResult!LaunchFailure = run.pool.servers.run(
             os,
@@ -832,11 +853,12 @@ fn (run: TestRun).one(
             run.pool.root_of[i],
             run.code,
             job.launch,
-            mut pid,
+            mut crash.launched.pid,
             io,
         )
         if forked.error == null {
-            return finished(own forked, n)
+            crash.launched.base = run.pool.servers.loaded()
+            return finished(own forked, n, crash, run.code, run.pool.sent, io)
         }
         if forked.error != LaunchFailure.NotForked {
             return forked.error
@@ -860,7 +882,7 @@ fn (run: TestRun).one(
         entry,
         selection,
         job.launch,
-        mut pid,
+        mut crash.launched,
     )
     if result.error != null {
         if result.error == timeout {
@@ -888,11 +910,24 @@ fn (run: TestRun).one(
         }
         return result.error
     }
-    return finished(own result, n)
+    return finished(own result, n, crash, run.code, selection, io)
 }
 
-// Linux has no crash notes: even a signalled process contributes an empty string.
+// What a test ran to, with where it crashed, if a signal ended it: read as it ends, as notes
+// are kept only until a few more tests crash.
 // zig: src/driver/run_tests.zig:Runner.finished
-fn finished(result: own host::RunResult, fragments: usize) TestOutcome {
-    return TestOutcome.Ran{ result: own result, fragments: fragments, crash: "" }
+fn finished(
+    result: own host::RunResult,
+    fragments: usize,
+    crash: TestCrash,
+    code: image::Packet<image::Image>,
+    sent: ?[]u32,
+    io: std::Io,
+) TestOutcome {
+    var note = ""
+    match result.term {
+        host::Term.Signal => note = crash.told(code, sent, io)
+        _ => {}
+    }
+    return TestOutcome.Ran{ result: own result, fragments: fragments, crash: own note }
 }

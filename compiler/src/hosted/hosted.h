@@ -86,3 +86,17 @@ bool kova_hosted_seal(int32_t fd, bool report);
 bool kova_hosted_socket_pair(int32_t *pair);
 // One sendmsg: both streams with the first bytes, none thereafter. Bytes sent or -errno.
 int64_t kova_hosted_send_rights(int32_t socket, const uint8_t *bytes, size_t len, const int32_t *streams, size_t count);
+
+// Where a process this one started crashed (`crash_note.kova`), on macOS; nothing elsewhere.
+// Takes the crash messages of this process and of every one it starts from here on, so that no
+// crash report is written; false where the system refuses.
+bool kova_hosted_note_crashes(void);
+// The number of the next note.
+uint64_t kova_hosted_crash_mark(void);
+// The first note on process `pid` numbered `from` or later, into `out`: its length, 0 for none.
+// `from` moves past it. Its first line, of fields between tabs, is the signal, the exception
+// and its two codes, and the process's name; then one for each frame: `at`, `lr` or `from`, the
+// address and, where it is mapped, its region's address, the file offset there and the file.
+size_t kova_hosted_crash_note(uint64_t *from, int32_t pid, uint8_t *out, size_t out_len);
+// The library and symbol of an address in the system's shared cache; its length, 0 for none.
+size_t kova_hosted_shared_code(uint64_t at, uint8_t *out, size_t out_len);

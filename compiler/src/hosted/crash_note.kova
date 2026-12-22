@@ -1,0 +1,354 @@
+//! Where a test crashed, on macOS: the signal and the hardware exception that raised it, if any
+//! (a `brk`, a bad access, an illegal instruction), its address and the return addresses of its
+//! frames, each named by its image and nearest symbol. `crash_note.c` takes the message of each
+//! crash of the processes `kova test` starts, so no crash report is written, and notes it
+//! while the process waits; a test that ends by a signal is told by what was noted on it since
+//! it started. `abort()`, which ends every panic, is noted by no one: its message is on standard
+//! error. Elsewhere there are no notes.
+
+import c
+import std
+import std::fs
+import std::path
+import kova_selfhost::image
+
+// Notes the crashes of the processes started from here on. Without it, a crash is
+// the system's to report.
+#c(never_blocks)
+pub fn note_crashes() {
+    if !c::kova_hosted_note_crashes() {}
+}
+
+// A test about to start: the notes on it are those from this one on.
+pub struct TestCrash {
+    from: u64,
+    pub launched: Launched = Launched{ .. },
+}
+
+#c(never_blocks)
+pub fn TestCrash.mark() TestCrash {
+    return TestCrash{ from: c::kova_hosted_crash_mark(), .. }
+}
+
+const NOTE_SIZE: usize = 8192
+
+#c(never_blocks)
+fn next_note(from: mut u64, pid: i32, out: mut []u8) usize {
+    return c::kova_hosted_crash_note(mut from, pid, mut out, out.len())
+}
+
+// The notes on the test, as its report shows them; empty for none. `code` is the run's image,
+// of which the test's process loaded the fragments `sent`, in that order, or all.
+// zig: host/crash_note.zig:writeSince
+pub fn (crash: TestCrash).told(
+    code: image::Packet<image::Image>,
+    sent: ?[]u32,
+    io: std::Io,
+) String {
+    var out = ""
+    var from: u64 = crash.from
+    var note = List<u8>.filled(NOTE_SIZE, 0)
+    for {
+        let n: usize = next_note(mut from, crash.launched.pid, mut note)
+        if n == 0 {
+            return out
+        }
+        out->append(told_note(String.over(note[..<n]), crash.launched, code, sent, io))
+    }
+}
+
+const EXCEPTIONS: [14]String = [
+    "no exception (sent by kill or raise)",
+    "EXC_BAD_ACCESS",
+    "EXC_BAD_INSTRUCTION",
+    "EXC_ARITHMETIC",
+    "EXC_EMULATION",
+    "EXC_SOFTWARE",
+    "EXC_BREAKPOINT",
+    "EXC_SYSCALL",
+    "EXC_MACH_SYSCALL",
+    "EXC_RPC_ALERT",
+    "EXC_CRASH",
+    "EXC_RESOURCE",
+    "EXC_GUARD",
+    "EXC_CORPSE_NOTIFY",
+]
+
+// zig: host/crash_note.zig:describe
+fn told_note(
+    note: String,
+    launched: Launched,
+    code: image::Packet<image::Image>,
+    sent: ?[]u32,
+    io: std::Io,
+) String {
+    var out = ""
+    var file = MachoFile{ .. }
+    for i, line in note.lines() {
+        var fields = List<String>.new()
+        for field in line.split("\t") {
+            fields->push(field.clone())
+        }
+        if i == 0 {
+            if fields.len() < 5 {
+                return ""
+            }
+            let exception: usize = usize.parse(fields[1]) ?? 0
+            out->append(
+                "      ${fields[4]} (pid ${launched.pid}) crashed by signal ${fields[0]}: ${EXCEPTIONS.get(exception) ?? "exception"}",
+            )
+            if exception != 0 {
+                let first: u64 = u64.parse(fields[2]) ?? 0
+                let second: u64 = u64.parse(fields[3]) ?? 0
+                out->append(" (code 0x${first:x}, 0x${second:x})")
+            }
+            out->append("\n")
+            continue
+        }
+        if fields.len() < 2 {
+            continue
+        }
+        let at: u64 = u64.parse(fields[1]) ?? 0
+        out->append("        ${fields[0]} 0x${at:x}")
+        if fields.len() == 5 {
+            let region: u64 = u64.parse(fields[2]) ?? 0
+            let offset: u64 = u64.parse(fields[3]) ?? 0
+            if fields[4] != "" {
+                out->append(" ${path::basename(fields[4])}+0x${offset:x}")
+                file->open(fields[4], io)
+                out->append(macho_symbol(file.bytes, offset))
+            } else if launched.base != 0 && region <= launched.base && launched.base <= at {
+                // Anonymous memory: the image the test was loaded in, whose mapping starts
+                // with its code, or the system's shared cache.
+                out->append(" test image+0x${at - launched.base:x}")
+                out->append(in_image(code, sent, at - launched.base))
+            } else {
+                let shared: String = shared_code(at)
+                if shared != "" {
+                    out->append(" ${shared}")
+                }
+            }
+        }
+        out->append("\n")
+    }
+    return out
+}
+
+#c(never_blocks)
+fn shared_code(at: u64) String {
+    var name: [1024]u8 = [1024]u8.filled(0)
+    let n: usize = c::kova_hosted_shared_code(at, mut name, 1024)
+    return String.over(name[..<n]).clone()
+}
+
+// The file of the last frame named: most of a crash's are in one.
+struct MachoFile {
+    path: String = "",
+    bytes: String = "",
+}
+
+fn (file: mut MachoFile)->open(name: String, io: std::Io) {
+    if file.path == name {
+        return
+    }
+    file.path = name.clone()
+    file.bytes = ""
+    let read: String!std::IoError = read_file(name, io)
+    if read.error == null {
+        file.bytes = own read
+    }
+}
+
+fn read_file(name: String, io: std::Io) String!std::IoError {
+    var file = try fs::FileReader.open(name, io)
+    return try file->read_all(1 << 30, io)
+}
+
+// ` name+0x…`, the function of the image that holds the code at `offset` as `link::load_image`
+// lays out its fragments: the nearest symbol of its section at or before it, as a written
+// executable names it. Empty where none holds it.
+// zig: host/crash_note.zig:inImage
+fn in_image(code: image::Packet<image::Image>, sent: ?[]u32, offset: u64) String {
+    let all: []image::Fragment = code.rows.fragments()
+    let count: usize
+    if sent != null {
+        count = sent.len()
+    } else {
+        count = all.len()
+    }
+    var end: u64 = 0
+    for i in 0..<count {
+        let from: usize
+        if sent != null {
+            from = usize(sent[i])
+        } else {
+            from = i
+        }
+        let f: image::Fragment = all[from]
+        for si, s in code.rows.sections(f) {
+            if s.permissions != image::Permissions.Code {
+                continue
+            }
+            let alignment: u64 = u64(1) << u64(s.alignment_log)
+            let start: u64 = (end + alignment - 1) & ~(alignment - 1)
+            end = start + u64(s.bytes.len) + s.zero_fill
+            if offset < start {
+                return ""
+            }
+            if offset < end {
+                return in_section(code, f, i, si, offset - start)
+            }
+        }
+    }
+    return ""
+}
+
+fn in_section(
+    code: image::Packet<image::Image>,
+    f: image::Fragment,
+    fragment: usize,
+    section: usize,
+    within: u64,
+) String {
+    let symbols: []image::Symbol = code.rows.symbols(f)
+    var best: ?usize = null
+    var start: u64 = 0
+    for i, sym in symbols {
+        let range: ?image::Range = sym.range()
+        if range == null || usize(range.section) != section || range.offset > within {
+            continue
+        }
+        if best != null && range.offset <= start {
+            continue
+        }
+        match sym.linkage {
+            image::Linkage.Local => {
+                if sym.local_code == null {
+                    continue
+                }
+            }
+            _ => {}
+        }
+        best = i
+        start = range.offset
+    }
+    if best == null {
+        return ""
+    }
+    let sym: image::Symbol = symbols[best]
+    var name: String = global_name(code, sym)
+    if name == "" {
+        let role: String
+        if sym.local_code != null {
+            role = String.over(code.bytes(sym.local_code.role)).clone()
+        } else {
+            role = ""
+        }
+        let owner: String = global_name(code, symbols[0])
+        if owner != "" {
+            name = "${owner}$${role}.${best}"
+        } else {
+            name = "${role}.${fragment}.${best}"
+        }
+    }
+    return " ${name}+0x${within - start:x}"
+}
+
+fn global_name(code: image::Packet<image::Image>, sym: image::Symbol) String {
+    match sym.linkage {
+        image::Linkage.Global => return String.from(code.elf_name(sym.linkage.definition.name))
+        image::Linkage.Exported => return String.from(code.elf_name(sym.linkage.definition.name))
+        _ => return ""
+    }
+}
+
+const MH_MAGIC_64: u64 = 0xfeed_facf
+const LC_SEGMENT_64: u64 = 0x19
+const LC_SYMTAB: u64 = 0x2
+const N_STAB: u64 = 0xe0
+const N_TYPE: u64 = 0x0e
+const N_SECT: u64 = 0x0e
+
+// The file ends before a field its header promises.
+enum MachoError implements std::Error {
+    Truncated,
+}
+
+// The little-endian integer of `size` bytes at `at`.
+fn read_int(bytes: []u8, at: u64, size: u64) u64!MachoError {
+    let len = u64(bytes.len())
+    if at > len || len - at < size {
+        return MachoError.Truncated
+    }
+    var value: u64 = 0
+    for i in 0..<size {
+        value |= u64(bytes[usize(at + i)]) << (8 * i)
+    }
+    return value
+}
+
+// ` name+0x…`, the nearest symbol at or before `file_offset` in a 64-bit Mach-O file; empty
+// where the file has none or isn't one.
+// zig: host/crash_note.zig:symbol
+fn macho_symbol(bytes: []u8, file_offset: u64) String {
+    let found: String!MachoError = find_symbol(bytes, file_offset)
+    if found.error != null {
+        return ""
+    }
+    return found
+}
+
+fn find_symbol(bytes: []u8, file_offset: u64) String!MachoError {
+    if (try read_int(bytes, 0, 4)) != MH_MAGIC_64 {
+        return ""
+    }
+    var at: u64 = 32
+    var target: ?u64 = null
+    var table: ?u64 = null
+    for _ in 0..<try read_int(bytes, 16, 4) {
+        let command: u64 = try read_int(bytes, at, 4)
+        let size: u64 = try read_int(bytes, at + 4, 4)
+        if command == LC_SEGMENT_64 {
+            let start: u64 = try read_int(bytes, at + 40, 8)
+            if file_offset >= start && file_offset - start < (try read_int(bytes, at + 48, 8)) {
+                target = (try read_int(bytes, at + 24, 8)) +% (file_offset - start)
+            }
+        } else if command == LC_SYMTAB {
+            table = at
+        }
+        if size == 0 {
+            return ""
+        }
+        at += size
+    }
+    if target == null || table == null {
+        return ""
+    }
+    let symbols: u64 = try read_int(bytes, table + 8, 4)
+    var best: ?u64 = null
+    var name: u64 = 0
+    for i in 0..<try read_int(bytes, table + 12, 4) {
+        let entry: u64 = symbols + i * 16
+        let kind: u64 = try read_int(bytes, entry + 4, 1)
+        if (kind & N_STAB) != 0 || (kind & N_TYPE) != N_SECT {
+            continue
+        }
+        let value: u64 = try read_int(bytes, entry + 8, 8)
+        if value <= target && (best == null || value > best) {
+            best = value
+            name = try read_int(bytes, entry, 4)
+        }
+    }
+    if best == null {
+        return ""
+    }
+    let start: u64 = (try read_int(bytes, table + 16, 4)) + name
+    if start >= u64(bytes.len()) {
+        return ""
+    }
+    var stop = usize(start)
+    for stop < bytes.len() && bytes[stop] != 0 {
+        stop += 1
+    }
+    return " ${String.over(bytes[usize(start)..<stop])}+0x${target - best:x}"
+}

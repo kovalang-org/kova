@@ -1,0 +1,133 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::image
+
+fn put(bytes: mut List<u8>, at: usize, value: u64, size: usize) {
+    for i in 0..<size {
+        bytes[at + i] = u8((value >> u64(8 * i)) & 0xff)
+    }
+}
+
+// A header, `__TEXT` from file offset 0 at 0x1_0000_0000, and two symbols: `_a` at 0x10, `_b`
+// at 0x40.
+fn macho() List<u8> {
+    var bytes = List<u8>.filled(256, 0)
+    put(mut bytes, 0, 0xfeed_facf, 4)
+    put(mut bytes, 16, 2, 4)
+    put(mut bytes, 32, 0x19, 4)
+    put(mut bytes, 36, 72, 4)
+    put(mut bytes, 32 + 24, 0x1_0000_0000, 8)
+    put(mut bytes, 32 + 48, 0x100, 8)
+    put(mut bytes, 104, 0x2, 4)
+    put(mut bytes, 108, 24, 4)
+    put(mut bytes, 112, 128, 4)
+    put(mut bytes, 116, 2, 4)
+    put(mut bytes, 120, 160, 4)
+    let values: [2]u64 = [0x1_0000_0010, 0x1_0000_0040]
+    let names: [2]u64 = [1, 4]
+    for i in 0..<2 {
+        put(mut bytes, 128 + 16 * i, names[i], 4)
+        bytes[128 + 16 * i + 4] = 0x0e
+        put(mut bytes, 128 + 16 * i + 8, values[i], 8)
+    }
+    put(mut bytes, 161, 0x615f, 2)
+    put(mut bytes, 164, 0x625f, 2)
+    return bytes
+}
+
+// zig: host/crash_note.zig:test.symbol
+test "code of a Mach-O file is named by the nearest symbol before it" {
+    let bytes: List<u8> = macho()
+    testing::expect(macho_symbol(bytes, 0x24) == " _a+0x14")
+    testing::expect(macho_symbol(bytes, 0x40) == " _b+0x0")
+    testing::expect(macho_symbol(bytes, 0x8) == "")
+    testing::expect(macho_symbol(bytes, 0x100) == "")
+    testing::expect(macho_symbol(bytes[..<100], 0x24) == "")
+    testing::expect(macho_symbol([], 0) == "")
+}
+
+fn code_range(offset: u64, size: u64) image::Range {
+    return image::Range{ section: 0, offset: offset, size: size }
+}
+
+// `a`'s 8 bytes of code at 0, then `b`'s 4 at 16, its last 2 a helper of its own; data between.
+fn two_fragments() image::Packet<image::Image>!image::WireError {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let bytes: image::Span = try p->append_bytes([u8(0), 0, 0, 0, 0, 0, 0, 0])
+    let four: image::Span = try p->append_bytes([u8(0), 0, 0, 0])
+    let role: image::Span = try p->append_bytes("cleanup")
+    let a: image::Name = try p->name("C", "a")
+    let b: image::Name = try p->name("C", "b")
+    let global_a = image::Definition{ name: a, range: code_range(0, 8) }
+    let global_b = image::Definition{ name: b, range: code_range(0, 2) }
+    try p.rows->append_fragment(
+        [
+            image::Section{
+                permissions: image::Permissions.Code,
+                alignment_log: 2,
+                bytes: bytes,
+                ..
+            },
+            image::Section{ permissions: image::Permissions.Writable, zero_fill: 64, .. },
+        ],
+        [image::Symbol{ linkage: image::Linkage.Global{ definition: global_a }, .. }],
+        [],
+        [],
+        false,
+    )
+    try p.rows->append_fragment(
+        [image::Section{ permissions: image::Permissions.Code, alignment_log: 4, bytes: four, .. }],
+        [
+            image::Symbol{ linkage: image::Linkage.Global{ definition: global_b }, .. },
+            image::Symbol{ linkage: image::Linkage.Local{ range: code_range(0, 0) }, .. },
+            image::Symbol{
+                linkage: image::Linkage.Local{ range: code_range(2, 2) },
+                local_code: image::LocalCode{ role: role, .. },
+                ..
+            },
+        ],
+        [],
+        [],
+        false,
+    )
+    return p
+}
+
+// zig: host/crash_note.zig:test.inImage
+test "code of a loaded image is named by the fragments the test was sent, in their order" {
+    let p: image::Packet<image::Image> = try two_fragments()
+    let offsets: [5]u64 = [4, 17, 19, 10, 20]
+    let names: [5]String = [" a+0x4", " b+0x1", " b$cleanup.2+0x1", "", ""]
+    for i, offset in offsets {
+        testing::expect(in_image(p, null, offset) == names[i])
+    }
+    let sent: [2]u32 = [1, 0]
+    testing::expect(in_image(p, sent, 1) == " b+0x1")
+    testing::expect(in_image(p, sent, 5) == " a+0x1")
+    let one: [1]u32 = [1]
+    testing::expect(in_image(p, one, 4) == "")
+}
+
+fn write_all(name: String, bytes: []u8, io: std::Io) !std::IoError {
+    var file = try fs::FileWriter.open(name, fs::IfExists.Fail, io)
+    try file->write(bytes, io)
+}
+
+test "a note names its signal, exception and frames" (io: std::Io) {
+    let p: image::Packet<image::Image> = try two_fragments()
+    let dir: String = try fs::mkdtemp(io)
+    try write_all("${dir}/lib.dylib", macho(), io)
+    let note = "10\t1\t2\t16\tkova\nat\t4100\t4096\t0\t\nlr\t99\nfrom\t8228\t8192\t36\t${dir}/lib.dylib\n"
+    let launched = Launched{ pid: 7, base: 4096 }
+    let told: String = told_note(note, launched, p, null, io)
+    try fs::remove_tree(dir, io)
+    testing::expect(
+        told
+        == "      kova (pid 7) crashed by signal 10: EXC_BAD_ACCESS (code 0x2, 0x10)\n        at 0x1004 test image+0x4 a+0x4\n        lr 0x63\n        from 0x2024 lib.dylib+0x24 _a+0x14\n",
+    )
+    testing::expect(
+        told_note("5\t0\t0\t0\tx\n", launched, p, null, io)
+        == "      x (pid 7) crashed by signal 5: no exception (sent by kill or raise)\n",
+    )
+}
