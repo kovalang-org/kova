@@ -2,7 +2,7 @@
 // `kova_find` (`find.h`) against byte loops: every alignment and length 0..64 (and lengths about
 // each multiple of 32 to 800) with the byte or part at each place and outside the range, ranges
 // that end or start at a page with no access beside it, random ranges, and a part whose rare
-// bytes are everywhere; on x86-64 with SSE2 alone and with AVX2. `system_cc.zig`'s test
+// bytes are everywhere; on x86-64 with SSE2 alone and with AVX2. `system_cc.test.kova`'s test
 // compiles and runs it.
 #define _GNU_SOURCE
 // The wider blocks from 256 bytes in, not a KB, so the lengths below reach them.

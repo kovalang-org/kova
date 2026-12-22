@@ -13,7 +13,8 @@ compiled hidden, so a shared library of the module exports those alone.
 
 Every compile of the module's sources, C and assembly (`.S`, preprocessed), takes the header
 first, `--include=<id>_names.h`, with the module's directory on the include path:
-`src/std_c.zig` for the system C compiler, `build.zig` for the shipped libraries.
+`compiler/src/c_build/std_objects.kova` for the system C compiler, tools/build_runtime.py,
+tools/build_darwin.py and tools/gate/std_objects.py for the shipped libraries.
 
 The names are those each source defines, global or weak, compiled by Clang for x86-64 and AArch64
 Linux, whose sources differ by processor (the Vale assembly is x86-64's). The C library headers are

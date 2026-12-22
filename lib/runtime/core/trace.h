@@ -8,7 +8,7 @@
 // Walking needs no debug information and allocates nothing, so the stack-overflow handler can
 // trace from the alternate stack too.
 
-// A row (`emit.zig`'s `pcTable`). Each `int32_t` is an address relative to its own field,
+// A row (`mir/pc_table.kova`). Each `int32_t` is an address relative to its own field,
 // or 0 for none: the code's start and the row's details, which a stop row has none of.
 struct kova_pc_func {
     int32_t code;
@@ -43,7 +43,7 @@ static const void *kova_pc_field(const int32_t *field) {
 
 // The rows of this image, one after another in their code's order: those the hosted loader
 // laid out (`kova_pc_register`), or those a linker bounds with these symbols, the system
-// linker's for the section `kova_pc` or `elf.zig`'s, where the OS's object format has them
+// linker's for the section `kova_pc` or `link/elf.kova`'s, where the OS's object format has them
 // (`os/sys.h`).
 #ifdef KOVA_SYS_PC_START
 extern const struct kova_pc_func KOVA_SYS_PC_START[] KOVA_SYS_PC_LABEL(start) __attribute__((weak, visibility("hidden")));
@@ -449,7 +449,7 @@ __attribute__((noreturn)) static void kova_trace_overflow(void) {
 }
 
 // An inlined call-free body has no frame until it panics: the trace names it first, and the
-// call it was inlined at names the suspended caller's line (`emit.zig`).
+// call it was inlined at names the suspended caller's line (`mir/emit.kova`).
 KOVA_RT_COLD kova_inline_panic(const char *reason, const char *at, const char *name, const char *caller) {
     (void)caller;
     kova_trace_inlined = name;

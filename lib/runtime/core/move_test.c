@@ -2,7 +2,7 @@
 // start of either range mod 16, apart; every length 0..200 with the destination at each distance
 // before and after the source, overlapping or not; 4 KiB; and ranges that end or start at a page
 // with no access beside them. Each checks the whole buffer, so a byte written outside the
-// destination counts. `system_cc.zig`'s test compiles and runs it.
+// destination counts. `system_cc.test.kova`'s test compiles and runs it.
 #define _GNU_SOURCE
 #include "move.h"
 

@@ -3,7 +3,7 @@
 // at each place, one byte of it wrong at each of its bytes, and over either end of the range;
 // ranges that end or start at a page with no access beside it; random ranges, starts and sets;
 // and the sets it refuses. On x86-64 with each scan: SSSE3's, and AVX2's where the processor
-// has it. `system_cc.zig`'s test compiles and runs it.
+// has it. `system_cc.test.kova`'s test compiles and runs it.
 #define _GNU_SOURCE
 #include "find_byte.h"
 #include "teddy_arch.h"

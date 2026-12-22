@@ -2,7 +2,7 @@
 // `bcmp`, against a byte loop: every length 0..80 at every start of either range mod 16, equal
 // and with one byte unequal at each place, that byte above and below, the bytes after it
 // different too; lengths to 300 at two pairs of starts and 4 KiB at four; and ranges that end or start at a
-// page with no access beside them. `system_cc.zig`'s test compiles and runs it.
+// page with no access beside them. `system_cc.test.kova`'s test compiles and runs it.
 #define _GNU_SOURCE
 #include "compare_arch.h"
 #include "compare.h"
