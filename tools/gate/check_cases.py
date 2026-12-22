@@ -25,8 +25,10 @@ import written_cases
 
 
 BUILD_ONLY = {b'c-header', b'c-source', b'c-lib', b'c-link', b'c-left-out', b'c-disagree', b'c-name'}
-CACHE_COMMANDS = {'check-cache': ('check',), 'fragment-cache': ('build', 'run', 'test')}
+CACHE_COMMANDS = {'check-cache': ('check',), 'fragment-cache': ('build', 'run', 'test'),
+                  'std-pack-diff': ('build', 'run', 'test')}
 CACHE_PASSES = ('prime', 'cold', 'verify', 'reuse')
+PACK_PASSES = ('prime', 'source', 'pack')
 
 
 def expected(case):
@@ -72,7 +74,63 @@ def fragments(path, require_hit):
     return rows
 
 
+def pack_hits(source, installed):
+    """How many fragments the build with packs took from them, by image form. Each must be, byte for byte, the
+    definition the build from source compiled under the same form and symbol, one definition for each hit. The source
+    build can emit helpers no fixup reaches: only definitions taken from a pack need a match."""
+    results, hits = {}, {'hosted': 0, 'written': 0}
+    for rows, packed in ((source, False), (installed, True)):
+        for row in rows:
+            _, form, name, key, *hashes = row.split(b'\t')  # hashes: combined, code, data, fixups, PC
+            if len(hashes) != 5:
+                raise ValueError(f'invalid fragment row: {row!r}')
+            symbol, hit = (form, name), key.startswith(b'pack:')
+            if not packed:
+                if hit:
+                    raise ValueError(f'the build from source took {name!r} from a pack')
+                if symbol in results:
+                    raise ValueError(f'the build from source defined {name!r} twice')
+                results[symbol] = hashes
+            elif hit:
+                want = results.pop(symbol, None)
+                if want != hashes:
+                    raise ValueError(f'{form.decode()} {name.decode(errors="replace")} (combined, code, data, fixups, '
+                                     f'PC)\nsource: {want}\npack:   {hashes}')
+                hits[form.decode()] += 1  # KeyError: a form no pack has
+    return hits
+
+
+def compare_packs(job):
+    """Each command's fragments with the installed std packs against those compiled from source; the receipts of
+    what matched go to `job.notes`."""
+    env = job.env | dict(KOVA_CACHE='0', KOVA_CACHE_VERIFY='0', KOVA_INTERNAL_RESULT_HASHES='.fragment-results',
+                         KOVA_INTERNAL_RESULT_HASHES_ONLY='1', KOVA_INTERNAL_RESULT_HASHES_ALL='1')
+    for command in CACHE_COMMANDS['std-pack-diff']:
+        for phase in PACK_PASSES:
+            settings = env if phase == 'pack' else env | {'KOVA_INTERNAL_NO_STD_PACK': '1'}
+            with job.action('build', command):
+                result = case_program.command([job.kova, command, job.target], job.copy, settings)
+                code, out, err = result
+                if code not in (0, 1):
+                    return f'{phase} {command}: exit {code}\n{(out + err).decode(errors="replace")}'
+                try:
+                    rows = fragments(job.copy / '.fragment-results', False)
+                    if phase == 'source':
+                        source, source_rows = result, rows
+                    elif phase == 'pack':
+                        hits = pack_hits(source_rows, rows)
+                        if result != source:
+                            return f'pack {command} differs from source: {result!r} != {source!r}'
+                        job.notes.append(f'std pack matched: {job.case.name} {command} '
+                                       f'hosted={hits["hosted"]} written={hits["written"]}')
+                except (OSError, ValueError, KeyError) as exc:
+                    return f'{phase} {command}: {exc}'
+    return None
+
+
 def verify_cache(job, cache):
+    if cache == 'std-pack-diff':
+        return compare_packs(job)
     # Prime one disposable copy before comparing: development may rewrite the sources.
     cwd = job.copy
     env = job.env.copy()
@@ -132,7 +190,7 @@ def check(kova, case, work, shared, cache=None):
     job = run_cases.Case(kova, case, work, case_files.environment(case, tmp, cc), actions)
     problem = verify_cache(job, cache) if cache else check_snapshot(job, want, build_only)
     row['status'] = 'fail' if problem else 'pass'
-    return row, actions, f'FAIL {case.name}: {problem}' if problem else ''
+    return row, actions, f'FAIL {case.name}: {problem}' if problem else '\n'.join(job.notes)
 
 
 def check_actions(cache):
@@ -143,7 +201,8 @@ def check_actions(cache):
                 ('check', 'check cold cache=0 verify=0'),
                 ('check', 'check verify cache=1 verify=1'),
                 ('check', 'check reuse cache=1 verify=0')]
-    return [('build', command) for command in CACHE_COMMANDS[cache] for _ in CACHE_PASSES]
+    passes = PACK_PASSES if cache == 'std-pack-diff' else CACHE_PASSES
+    return [('build', command) for command in CACHE_COMMANDS[cache] for _ in passes]
 
 
 def action_key(action):
@@ -378,12 +437,15 @@ def main():
     for lane in CACHE_COMMANDS:
         key = 'KOVA_INTERNAL_' + lane.upper().replace('-', '_')
         if key in os.environ:
-            if cache or args.mode != 'check' or os.environ.get('KOVA_INTERNAL_CONTAIN') != '1':
-                parser.error(f'{key} requires a separate contained check pass')
+            # The cache sweeps also audit what a body's key leaves out; packs have no such key.
+            contain = None if lane == 'std-pack-diff' else '1'
+            if cache or args.mode != 'check' or os.environ.get('KOVA_INTERNAL_CONTAIN') != contain:
+                parser.error(f'{key} requires a separate {"contained " if contain else ""}check pass')
             cache = lane
     # Only the runner selects a sweep. Warm-up and case children get the actual cache controls.
     os.environ.pop('KOVA_INTERNAL_CHECK_CACHE', None)
-    for key in ('KOVA_CASE_TRACE', 'KOVA_INTERNAL_STD_PREFIX_DIFF', 'KOVA_INTERNAL_STD_PACK_DIFF'):
+    os.environ.pop('KOVA_INTERNAL_STD_PACK_DIFF', None)
+    for key in ('KOVA_CASE_TRACE', 'KOVA_INTERNAL_STD_PREFIX_DIFF'):
         if key in os.environ:
             parser.error(f'{key} requests a different pass, not a focused pass')
     kova = args.kova.resolve(strict=True)

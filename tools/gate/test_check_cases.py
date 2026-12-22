@@ -127,7 +127,7 @@ class CheckCases(unittest.TestCase):
         (case / 'expected.txt').write_text('1 test: 1 passed, 0 failed\nexit: 0\n')
         (case / 'runs.txt').write_text('main\n')
         lane = chunks.Lane('release-compile', {'example'}, 24, 'release-compile')
-        gate = batch.Gate(self.root, batch.development_roles('full', None), 'commit')
+        gate = batch.Gate(self.root, batch.development_roles(None), 'commit')
         gate.root = root
         gate.candidate.parent.mkdir(parents=True)
         gate.candidate.touch()
@@ -426,6 +426,62 @@ class CheckCases(unittest.TestCase):
                     self.report.write_text(json.dumps(self.row) + '\n')
                     self.assertTrue(check_cases.validate(self.report, {'example': self.case}, self.lines,
                                                          cache='fragment-cache'))
+
+    def test_std_pack_fragments_match_what_source_compiles(self):
+        """Each fault alone is red: only packs that hold exactly what the source compiles to pass."""
+        (self.case / 'main.kova').touch()
+        entry = b'frag\thosted\tmain\tkey\ta\tb\tc\td\te\n'
+        std = b'frag\twritten\tstd.f\tkey\t1\t2\t3\t4\t5\n'
+        unused = std.replace(b'std.f', b'std.unused')
+        packed = std.replace(b'key', b'pack:std')
+        good = entry + packed
+        faults = {'changed code': good.replace(b'\t2\t', b'\t9\t'), 'changed PC rows': good.replace(b'\t5\n', b'\t9\n'),
+                  'only in the pack': good + packed.replace(b'std.f', b'std.gone'), 'taken twice': good + packed,
+                  'other form': good.replace(b'written', b'hosted'), 'unknown form': good.replace(b'written', b'other'),
+                  'short row': good.replace(b'\t5\n', b'\n')}
+
+        def run(installed, source=entry + std + unused, results=((0, b'', b''),) * 2):
+            def command(argv, cwd, env):
+                self.assertNotIn('KOVA_INTERNAL_CONTAIN', env)
+                phase = len(calls) % 3
+                self.assertEqual(env.get('KOVA_INTERNAL_NO_STD_PACK'), None if phase == 2 else '1')
+                self.assertEqual((env['KOVA_CACHE'], env['KOVA_INTERNAL_RESULT_HASHES_ALL']), ('0', '1'))
+                calls.append(argv[1])
+                (cwd / '.fragment-results').write_bytes(installed if phase == 2 else source)
+                return results[phase == 2]
+
+            calls = []
+            with TemporaryDirectory() as work, patch('case_program.command', command):
+                return check_cases.check('kova', self.case, Path(work), self.root, 'std-pack-diff'), calls
+
+        (row, actions, message), calls = run(good)
+        self.assertEqual(row['status'], 'pass', message)
+        self.assertEqual(calls, [command for command in ('build', 'run', 'test') for _ in range(3)])
+        self.assertEqual(message.splitlines(), [f'std pack matched: example {command} hosted=0 written=1'
+                                                for command in ('build', 'run', 'test')])
+
+        def validate(plan):
+            self.row['timing']['actions'] = plan
+            self.report.write_text(json.dumps(self.row) + '\n')
+            return check_cases.validate(self.report, {'example': self.case}, self.lines, cache='std-pack-diff')
+
+        self.assertFalse(validate(actions))
+        self.assertTrue(validate(actions[:-1]))
+        # No hit passes the case, with zeroes in its receipt: verdicts.pack_diff refuses a pass without hits.
+        self.assertIn('hosted=0 written=0', run(entry + std)[0][2])
+        for fault, installed in faults.items():
+            with self.subTest(fault=fault):
+                self.assertNotEqual(installed, good)
+                (row, _, message), _ = run(installed)
+                self.assertEqual(row['status'], 'fail')
+                self.assertIn('pack build', message)
+        for fault, source in (('source from a pack', good), ('source twice', entry + std + std)):
+            with self.subTest(fault=fault):
+                self.assertEqual(run(good, source)[0][0]['status'], 'fail')
+        for pack in ((1, b'', b''), (0, b'other', b''), (0, b'', b'warning')):
+            with self.subTest(pack=pack):
+                self.assertEqual(run(good, results=((0, b'', b''), pack))[0][0]['status'], 'fail')
+        self.assertEqual(run(good, results=((2, b'', b''),) * 2)[0][0]['status'], 'fail')
 
     def test_target_and_silent_rewrite(self):
         (self.case / 'main.test.kova').touch()

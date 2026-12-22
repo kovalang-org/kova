@@ -124,6 +124,7 @@ class Case:
         self.mode = mode
         self.kova, self.case, self.work = kova, case, work
         self.env, self.actions = env, actions
+        self.notes = []  # what a passing case's log says beside its row
         self.target = case_files.target(case)
         self.name = case.name
         self.dev = self.name.startswith('dev_')
