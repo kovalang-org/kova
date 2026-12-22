@@ -33,7 +33,7 @@ fn (s: Forward).lent_from(
                 return null
             }
             let l: ForwardLocal = s.locals[slot - 1]
-            if l.state.sources != 0 || l.state.invalid || l.state.once != 0 {
+            if l.state.invalid || l.state.once != 0 {
                 return null
             }
             if (l.owned && l.state.loan == 0) || l.lock_data || slot <= s.parameters {
@@ -54,6 +54,33 @@ fn (s: Forward).lent_from(
             let d: ?ast::Local = s.flow_declaration(a, slot)
             if d == null || d.value == null || d.pull || l.writable {
                 return null
+            }
+            let given: ast::ExprRef = d.value.strip_parens(a)
+            let held: ast::ExprKind = a.expr(given).kind
+            match held {
+                ast::ExprKind.Name, ast::ExprKind.Field => {}
+                ast::ExprKind.StructLit => {
+                    return s.lent_literal(b, src, a, given, l.type, depth + 1)
+                }
+                ast::ExprKind.Binary => {
+                    if held.op != ast::BinOp.Default {
+                        return null
+                    }
+                    let left: ?LentFrom = s.lent_by(b, src, a, held.lhs, depth + 1)
+                    let right: ?LentFrom = s.lent_by(b, src, a, held.rhs, depth + 1)
+                    if left == null || right == null {
+                        return null
+                    }
+                    if left.text == right.text {
+                        return left
+                    }
+                    return LentFrom{ text: "${left.text} or ${right.text}", .. }
+                }
+                _ => {
+                    if l.state.sources != 0 {
+                        return null
+                    }
+                }
             }
             var from: ?LentFrom = s.lent_by(b, src, a, d.value, depth)
             if from == null || from.root == 0 || depth != 0 {
@@ -137,6 +164,62 @@ fn (s: Forward).lent_by(
         return made_there(src, a, x)
     }
     return s.lent_from(b, src, a, x, depth + 1)
+}
+
+// What a struct literal that a `let` holds is a view of: the places its fields lie in.
+fn (s: Forward).lent_literal(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    depth: usize,
+) ?LentFrom {
+    let id: ?u32 = t.named_index()
+    if depth == 16 || id == null || !b.types.holds(id) {
+        return null
+    }
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.StructLit => {
+            var places = List<String>.new()
+            var root: usize = 0
+            for field in a.field_inits.get(k.value.fields) {
+                let row: ?u32 = engine_record_field(b.types.row(id).fields, field.name.text(src))
+                if row == null {
+                    return null
+                }
+                let ft: checked::Type = b.types.row(id).fields[usize(row)].type
+                if b.types.body_plain(ft) {
+                    continue
+                }
+                let part: ast::ExprRef = field.value.strip_parens(a)
+                let lent: ?LentFrom
+                match a.expr(part).kind {
+                    ast::ExprKind.String, ast::ExprKind.Null => continue
+                    ast::ExprKind.StructLit => lent = s.lent_literal(b, src, a, part, ft, depth + 1)
+                    _ => lent = s.lent_from(b, src, a, part, depth + 1)
+                }
+                if lent == null {
+                    return null
+                }
+                if places.contains(lent.text) {
+                    continue
+                }
+                if places.len() == 0 {
+                    root = lent.root
+                } else {
+                    root = 0
+                }
+                places->push(lent.text.clone())
+            }
+            if places.len() == 0 {
+                return null
+            }
+            return LentFrom{ text: places.join(" and "), root: root, .. }
+        }
+        _ => return null
+    }
 }
 
 fn made_there(src: diag::Source, a: ast::Arena, e: ast::ExprRef) LentFrom {

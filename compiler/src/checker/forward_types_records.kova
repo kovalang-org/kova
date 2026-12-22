@@ -119,6 +119,9 @@ fn (s: mut Forward)->record_literal(
     var backing: u32 = 0
     // Only such a record is a view when its fields are.
     let viewable: bool = variant == null && b.types.view_copies(t, 0)
+    // Only a `let` holds a view, and an operator reads one. Anything else that takes
+    // the record needs an owner, and is told so at the field that is given none.
+    let viewed: bool = viewable && (s.let_value == e.index || s.passed == e.index)
     // A field views text or a constant; one views a value nothing names.
     var fixed = false
     var unnamed = false
@@ -185,7 +188,12 @@ fn (s: mut Forward)->record_literal(
             if ends && !ft.is_optional() {
                 s.bound_part = written[next].value.strip_parens(a).index
             }
+            let bound: ?u32 = s.let_value
+            if viewed {
+                s.let_value = written[next].value.strip_parens(a).index
+            }
             s->literal_part(mut b, src, a, written[next].value, ft, parts)
+            s.let_value = bound
             s.bound_part = parent
             s.returned_field = outer
             if s.reason != 0 {
@@ -217,10 +225,15 @@ fn (s: mut Forward)->record_literal(
             if v != null {
                 values->push(v)
             }
+            let named: bool = (
+                (viewed || (returning && viewable))
+                && s.reason == 0
+                && s.names_view(src, a, written[next].value)
+            )
             if returning && s.reason == 0 {
-                s->returned_part(b, a, written[next].value, i, ft, mut proof)
+                s->returned_part(b, a, written[next].value, i, ft, viewable, named, mut proof)
             }
-            var view: bool = parts || (returning && (s.view || proof.moved == i))
+            var view: bool = parts || (returning && (s.view || named))
             // A record made of views can itself be held by a let. Keep
             // the backing through nested literals, but never mix a view
             // with a field that needs its own cleanup.
@@ -228,7 +241,9 @@ fn (s: mut Forward)->record_literal(
                 if !viewable && !lending && s.record_loan(src, a, written[next].value) {
                     // This holds no view. The store below reports it.
                     view = false
-                } else if s.record_loan(src, a, written[next].value) || (lending && s.path != 0) {
+                } else if (
+                    named || s.record_loan(src, a, written[next].value) || (lending && s.path != 0)
+                ) {
                     let path: u32 = s.origin(s.path)
                     if backing == 0 {
                         backing = path
@@ -293,6 +308,7 @@ fn (s: mut Forward)->record_literal(
                 )
             }
             if !view && ft == checked::STRING && s.path != 0 && s.reason == 0 {
+                let told: usize = s.reports.items.len()
                 s->field_parameter(
                     b,
                     src,
@@ -302,6 +318,9 @@ fn (s: mut Forward)->record_literal(
                     written[next],
                     variant == null && !b.types.row(id).drops,
                 )
+                if returning && s.reports.items.len() != told {
+                    return s->refuse(1423)
+                }
             }
             if !view && ft == checked::STRING && s.unmarked_string(a, written[next].value) {
                 s->unmarked(
@@ -409,7 +428,7 @@ fn (s: mut Forward)->record_literal(
     if values.len() != count {
         return s->missing_value(t)
     }
-    if returning && (proof.moved != null || proof.other != 0) {
+    if returning && proof.other != 0 {
         if s.final_return(a, e) && b.result == t {
             s->record_origin_error(b, src, a, e, b.types.row(id).name, written, proof)
         }

@@ -335,7 +335,6 @@ struct ForwardRecordView {
     other: usize = 0,
     first: usize = 0,
     at: usize = 0,
-    moved: ?usize = null,
     owner: bool = false,
     array: ?usize = null,
 }
@@ -369,6 +368,8 @@ fn (s: mut Forward)->returned_part(
     e: ast::ExprRef,
     pos: usize,
     t: checked::Type,
+    viewable: bool,
+    named: bool,
     proof: mut ForwardRecordView,
 ) {
     // A direct nested literal has just proved its own fields against
@@ -405,7 +406,7 @@ fn (s: mut Forward)->returned_part(
         }
         _ => {}
     }
-    if t != checked::STRING {
+    if t != checked::STRING && !(named && !s->plain(b, t)) {
         let id: ?u32 = t.named_index()
         if id != null && b.types.holds(id) && b.types.row(id).array != null && proof.array == null {
             proof.array = pos
@@ -421,27 +422,18 @@ fn (s: mut Forward)->returned_part(
     let k: ast::ExprKind = a.expr(e).kind
     match k {
         ast::ExprKind.String => return
-        ast::ExprKind.Name => {
-            let slot: usize = s.root(s.path)
-            if (
-                slot != 0
-                && slot <= s.parameters
-                && !s.locals[slot - 1].owned
-                && !s.locals[slot - 1].writable
-                && s.locals[slot - 1].type == checked::STRING
-                && proof.moved == null
-            ) {
-                proof.moved = pos
-                return
-            }
-        }
-        ast::ExprKind.Slice, ast::ExprKind.MethodCall, ast::ExprKind.Call => {
+        ast::ExprKind.Name,
+        ast::ExprKind.Field,
+        ast::ExprKind.Index,
+        ast::ExprKind.Slice,
+        ast::ExprKind.MethodCall,
+        ast::ExprKind.Call => {
             if !s.view && s.path == 0 {
                 proof.owner = true
                 return
             }
             let slot: usize = s.root(s.origin(s.path))
-            if s.view && slot != 0 && slot <= s.parameters && !s.locals[slot - 1].owned {
+            if (s.view || named) && slot != 0 && slot <= s.parameters && !s.locals[slot - 1].owned {
                 // The view may lie anywhere in the parameter it is returned from.
                 if s.locals[slot - 1].index != b.view {
                     if proof.other != 0 || s.locals[slot - 1].type != checked::STRING {
@@ -454,6 +446,10 @@ fn (s: mut Forward)->returned_part(
                     proof.loans += 1
                     proof.first = pos
                 }
+                return
+            }
+            // A record that can't be a view takes an owner: the caller says so.
+            if !s.view && slot == s.root(s.path) && !viewable {
                 return
             }
         }
@@ -474,33 +470,6 @@ fn (s: mut Forward)->record_origin_error(
     proof: ForwardRecordView,
 ) {
     if !s.simple_view_header(b) || b.view == null || proof.owner {
-        return
-    }
-    let moved: ?usize = proof.moved
-    if moved != null {
-        if proof.other != 0 || proof.loans != 0 {
-            return
-        }
-        let part: ast::FieldInit = fields[moved]
-        let key: String = part.name.text(src)
-        let x: String = source_of(src, a, part.value)
-        let copy = "take it with `own`, `${x}: own String`, so its callers give it away, with `own` before it; or move a copy: `${key}: ${x}.clone()`"
-        let fix: String
-        if proof.array != null {
-            fix = own copy
-        } else if x == s.parameter_name(usize(b.view) + 1) {
-            fix = "for a view of it, a slice of all of it: `${key}: ${x}[0..]`; or ${copy}"
-        } else {
-            fix = "${copy}; or, for a view of it, a slice of all of it: `${key}: ${x}[0..]`"
-        }
-        s.reports->add(
-            src,
-            a.expr(part.value).start,
-            "move-parameter",
-            "`${x}` is a parameter, which borrows a `String` the caller still owns, so it can't be moved into `${name}.${key}`",
-            own fix,
-        )
-        s->refuse(1423)
         return
     }
     if proof.array != null || proof.loans > 1 || (proof.loans == 1 && proof.first > proof.at) {
