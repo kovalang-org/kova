@@ -243,8 +243,10 @@ def run(probes, jobs, kova, zig, scratch, report, interrupted, skipped=None):
                 # a run, without writing in the user's cache or other runs' caches.
                 env = dict(os.environ, TMPDIR=str(work), XDG_CACHE_HOME=str(scratch / 'cache'),
                            KOVA_TEST_FRESH='1')
-                if probe.name == 'static-bundle' and platform.machine() == 'x86_64':
-                    # This probe rebuilds the compiler with different C flags.
+                if probe.name == 'static-bundle' and (platform.machine() == 'x86_64'
+                                                      or not os.environ.get('KOVA_PROBE_ZIG_SHA256')):
+                    # This probe rebuilds the compiler with different C flags, unless it is the frozen
+                    # reference, which other machines test without the compiler's dependency.
                     env['XDG_CACHE_HOME'] = str(work / 'cache')
                     seed.compiler_deps(probe.script.parents[3], env)
                 if probe.out_of_line:
