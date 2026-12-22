@@ -60,7 +60,7 @@ To update, select a fixed [Debian snapshot](https://snapshot.debian.org/) of `ma
 | Copies of small records and sums: each lane read inside one store | `copy-widths` |
 | How deep code may nest: the parser's limit, and code at it in both tiers | `nesting` |
 | The development body store's containment check and its cost | `body-store` |
-| Hosted, written and sanitized execution, I/O and launch | `decline,helper-protocol,hosted,launch-state,main-,nonblocking,paired-test-io,ptr-,static-io,test-fork,tty-,written` |
+| Hosted, written and sanitized execution, I/O and launch | `decline,helper-protocol,hosted,launch-,main-,nonblocking,paired-test-io,ptr-,static-io,test-fork,tty-,written` |
 
 ## Add a probe
 
