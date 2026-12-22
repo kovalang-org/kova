@@ -15,7 +15,7 @@ import case_cache
 import case_files
 import case_program as program
 from case_program import lines, words, plain, variable, status
-from case_runtime import HEAP, SANITIZE, injected, leaves
+from case_runtime import HEAP, SANITIZE, injected, lacks_full, leaves
 import case_snapshot as snapshot
 
 
@@ -350,7 +350,7 @@ class Case:
             for section in remaining:
                 if section.startswith(header):
                     actual.extend(section)
-                    if ordinary:
+                    if lacks_full(kind, args):
                         print(f'{self.name}: host lacks /dev/full; kept snapshot of {line}', file=sys.stderr)
                     return True
             raise ValueError(f'missing snapshot section: {line}')

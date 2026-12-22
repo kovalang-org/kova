@@ -607,7 +607,9 @@ class Native(unittest.TestCase):
                 patch.object(tc, 'native_probes', return_value=True) as probes, \
                 patch.object(tc, 'native_units', return_value=True) as units, patch('sys.stdout', io.StringIO()):
             self.assertEqual(tc.run_native('macos-arm64', jobs=1, sampled=True), 0)
-        cases = str(tc.CASES)
+        # A copy outside the checkout, whose manifest a case without its own would find.
+        cases = ran['report'][0]
+        self.assertFalse(Path(cases).is_relative_to(tc.ROOT))
         self.assertEqual(ran, {'report': (cases, ['--filter==a,=b']), 'report-written': (cases, ['--filter==c']),
                                'report-checked-heap': (cases, ['--filter==a']), 'difftest': 'whole'})
         units.assert_called_once()

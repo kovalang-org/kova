@@ -10,10 +10,15 @@ HEAP = '--internal-checked-heap'
 SANITIZE = '--sanitize'
 
 
+def lacks_full(kind, args):
+    """Whether the action writes to /dev/full, which macOS lacks."""
+    return (sys.platform == 'darwin' and kind == 'run' and [plain(word) for word in args[-2:]] == ['>', '/dev/full']
+            and not Path('/dev/full').exists())
+
+
 def leaves(mode, kind, flags, args=()):
     """Only the heap census repeats actions that explicitly choose its runtime."""
-    if (mode == 'ordinary' and sys.platform == 'darwin' and kind == 'run'
-            and [plain(word) for word in args[-2:]] == ['>', '/dev/full'] and not Path('/dev/full').exists()):
+    if lacks_full(kind, args):
         return True
     if mode == 'ordinary':
         return False

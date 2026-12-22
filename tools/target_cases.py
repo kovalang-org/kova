@@ -103,7 +103,7 @@ from remote_run import PAGE_SIZES
 
 sys.path.append(str(Path(__file__).resolve().parent / 'gate'))
 from verdicts import compiler, verify_compilers  # noqa: E402
-from chunks import CASE_JOBS, FILTER_FORMS, case_filter, select  # noqa: E402
+from chunks import CASE_JOBS, FILTER_FORMS, case_filter, select, stage_cases  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / 'tests/cases'
@@ -628,13 +628,19 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False, candi
                   f'{",".join(probe_words) or "none"}; difftest and package tests not run', flush=True)
         case_filter = [f'--filter={",".join(case_words)}'] if filtered else []
         paths = case_paths() if sampled else {}
-        for case_pass in native.passes if case_words or not filtered else ():
+        passes = native.passes if case_words or not filtered else ()
+        cases = Path(scratch) / 'cases'
+        if passes:
+            # Outside the checkout, whose root is a package: a case with no manifest of its own would find that one.
+            staged = case_paths()
+            stage_cases(staged, cases, sorted(staged))
+        for case_pass in passes:
             # Its rows go out before its time, the line `remote` judges the pass on.
             with part(case_pass.part):
                 report = case_pass.report(Path(scratch) / 'report.jsonl')
                 if sampled:  # exactly the sample's cases, each by its whole name
                     case_filter = ['--filter=' + ','.join(f'={name}' for name in sorted(pass_sample(case_pass, paths)))]
-                ran = subprocess.run([*scope, sys.executable, '-B', str(ROOT / 'tools/gate/check_cases.py'), kova, str(CASES), *case_pass.flags,
+                ran = subprocess.run([*scope, sys.executable, '-B', str(ROOT / 'tools/gate/check_cases.py'), kova, str(cases), *case_pass.flags,
                                       *case_filter, f'--jobs={jobs}', f'--report={report}'], cwd=ROOT)
                 if not report.is_file():
                     return ran.returncode or 1

@@ -60,6 +60,15 @@ class RunCases(unittest.TestCase):
             self.assertEqual(list(run_cases.expected_actions(self.case, 'ordinary')), expected)
             self.assertEqual([check_cases.action_key(a) for a in actions], expected)
 
+    def test_every_pass_leaves_the_device_macos_lacks(self):
+        exists = Path.exists
+        with patch.object(Path, 'exists', lambda path: str(path) != '/dev/full' and exists(path)):
+            for system, left in (('darwin', True), ('linux', False)):
+                with patch('sys.platform', system):
+                    for mode in ('ordinary', 'checked-heap', 'sanitized-runtime'):
+                        self.assertEqual(run_cases.leaves(mode, 'run', [], ['main', '>', '/dev/full']), left)
+                        self.assertFalse(run_cases.leaves(mode, 'run', [], ['main']))
+
     def test_fixture_archive(self):
         lib = self.case / 'libs' / 'demo'
         lib.mkdir(parents=True)
