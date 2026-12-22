@@ -261,6 +261,15 @@ class NativeProbes(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn('FAIL probe needs-tool: skipped for a missing tool', text)
 
+    def test_a_machine_without_zig_gives_the_probe_runner_none(self):
+        for zig, given in ((None, []), ('/tools/zig', ['/tools/zig'])):
+            run = unittest.mock.Mock(return_value=unittest.mock.Mock(returncode=1))
+            with (self.subTest(zig=zig), tempfile.TemporaryDirectory(dir='/var/tmp') as tmp,
+                  patch.object(tc.subprocess, 'run', run), patch('sys.stdout', io.StringIO())):
+                tc.native_probes('linux-arm64', tc.NATIVE['linux-arm64'], [], 'kova', zig, Path(tmp), reference_sha256='')
+            argv = run.call_args.args[0]
+            self.assertEqual([a for a in argv[2:] if not a.startswith('--')], ['kova', *given])
+
     def test_the_arm64_lanes_skip_the_probes_their_headers_call_x86_64_only(self):
         # frame-sharing says `# x86-64-only` in its header; nothing in this file names it.
         self.assertTrue(self.verdict({'paired-c-abi': 'passed', 'frame-sharing': 'skipped'}, 0)[0])
@@ -487,6 +496,7 @@ class Native(unittest.TestCase):
             calls.clear()
             with (self.subTest(target), patch.object(tc.subprocess, 'run', run), patch('sys.stdout', io.StringIO()),
                   patch.dict('os.environ', KOVA_SELFHOST_RUNTIME_BIN='/install/bin'),
+                  patch.object(tc.shutil, 'which', return_value=None),
                   patch.object(tc, 'native_probes', return_value=True) as probes,
                   patch.object(tc, 'native_tls', return_value=True) as tls):
                 self.assertEqual(tc.run_native(target, jobs=1, tls=True, candidate=candidate), 0)
@@ -497,7 +507,7 @@ class Native(unittest.TestCase):
                 self.assertFalse([k for _, options in zig for k in options['env'] if k.startswith('KOVA_SELFHOST_')])
                 self.assertEqual(sum(str(candidate) in argv for argv, _ in calls), len(passes) + 1)  # and difftest
                 self.assertEqual(tls.call_args.args[-1], str(candidate))
-                self.assertEqual(probes.call_args.args[3], str(candidate))
+                self.assertEqual(probes.call_args.args[3:5], (str(candidate), None))  # no Zig on the PATH
                 self.assertEqual(probes.call_args.kwargs['reference_sha256'], '')
                 self.assertEqual([c.args for c in tc.compiler.call_args_list[-2:]],
                                  [(candidate, 'candidate'), (candidate.with_name('kova-threads'), 'candidate-threaded')])

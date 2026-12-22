@@ -612,7 +612,7 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False, candi
                 built = subprocess.run(['zig', 'build', 'install', 'kova-threads', '--summary', 'line'], cwd=checkout)
             if built.returncode:
                 return built.returncode
-        binary, zig = Path(candidate or ROOT / 'zig-out/bin/kova'), shutil.which('zig') or 'zig'
+        binary, zig = Path(candidate or ROOT / 'zig-out/bin/kova'), shutil.which('zig')
         kova = str(binary)
         roles = ('candidate', 'candidate-threaded') if candidate else ('zig-target', 'zig-target')
         identities = {path: compiler(path, role)
@@ -701,12 +701,13 @@ IN_PLACE_LANE = in_place_lane(host_target(), os.sysconf('SC_PAGE_SIZE'))
 
 def native_probes(target, native, scope, kova, zig, scratch, words=None, *, reference_sha256):
     """Run every native probe but those the runner skips on this machine by their headers (`# x86-64-only`, and on
-    macOS `# linux-only`), or those whose name starts with one of `words`; print the verdict; whether it passes."""
+    macOS `# linux-only`), or those whose name starts with one of `words`; print the verdict; whether it passes.
+    `zig`: the Zig executable, or None on a machine without one, where the runner refuses a probe that requires it."""
     timings = scratch / 'probes.tsv'
     runner = load_probe_runner()
     by_design = {p.name for p in runner.platform_skips(runner.discover(PROBES, None, listing=True))}
-    ran = subprocess.run([*scope, sys.executable, str(ROOT / 'tests/probes/run.py'), kova, zig, f'--jobs={CASE_JOBS}',
-                          f'--timings={timings}', *([f'--filter={",".join(words)}'] if words else [])],
+    ran = subprocess.run([*scope, sys.executable, str(ROOT / 'tests/probes/run.py'), kova, *([zig] if zig else []),
+                          f'--jobs={CASE_JOBS}', f'--timings={timings}', *([f'--filter={",".join(words)}'] if words else [])],
                          cwd=ROOT, env=dict(os.environ, KOVA_PROBE_RELEASE=kova,
                                             KOVA_PROBE_ZIG_SHA256=reference_sha256))
     if not timings.is_file():
