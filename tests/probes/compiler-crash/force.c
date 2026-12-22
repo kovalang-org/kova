@@ -1,9 +1,10 @@
-// Loaded into the compiler: once the compiler says its crashes, its main thread crashes as
-// KOVA_CRASH says. The helpers it starts don't load this.
+// Loaded into the compiler: as it installs the last handler of its crashes, its main thread
+// crashes as KOVA_CRASH says. The helpers it starts don't load this.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,7 +12,15 @@
 #include <unistd.h>
 
 static const char *kind;
-static pthread_t main_thread;
+static void crash(void);
+
+// SIGABRT is the last signal the compiler takes; its runtime takes none of it.
+static void installed(int sig, const struct sigaction *now) {
+    static bool done;
+    if (done || sig != SIGABRT || now == NULL || kind == NULL) return;
+    done = true;
+    crash();
+}
 
 // Under a small stack limit the compiler runs its command in a task, on a thread: one the system
 // refuses is a panic of its runtime.
@@ -20,8 +29,13 @@ static int new_thread(pthread_t *thread, const pthread_attr_t *attr, void *(*run
     if (kind != NULL && !strcmp(kind, "panic")) return EAGAIN;
     return pthread_create(thread, attr, run, arg);
 }
+static int new_action(int sig, const struct sigaction *now, struct sigaction *before) {
+    const int result = sigaction(sig, now, before);
+    installed(sig, now);
+    return result;
+}
 __attribute__((used, section("__DATA,__interpose"))) static const void *const interpose[] = {
-    (const void *)new_thread, (const void *)pthread_create};
+    (const void *)new_thread, (const void *)pthread_create, (const void *)new_action, (const void *)sigaction};
 #else
 #include <dlfcn.h>
 static int (*new_thread)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
@@ -29,6 +43,13 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*run)(v
     if (new_thread == NULL) *(void **)&new_thread = dlsym(RTLD_NEXT, "pthread_create");
     if (kind != NULL && !strcmp(kind, "panic")) return EAGAIN;
     return new_thread(thread, attr, run, arg);
+}
+int sigaction(int sig, const struct sigaction *now, struct sigaction *before) {
+    static int (*next)(int, const struct sigaction *, struct sigaction *);
+    if (next == NULL) *(void **)&next = dlsym(RTLD_NEXT, "sigaction");
+    const int result = next(sig, now, before);
+    installed(sig, now);
+    return result;
 }
 #endif
 
@@ -53,8 +74,7 @@ static void *racer(void *arg) {
     return NULL;
 }
 
-static void crash(int sig) {
-    (void)sig;
+static void crash(void) {
     if (!strcmp(kind, "access")) bad_access();
     if (!strcmp(kind, "bus")) {
         // A page of a mapping past its file's end.
@@ -94,20 +114,6 @@ static void crash(int sig) {
     }
 }
 
-static void *watch(void *arg) {
-    (void)arg;
-    struct sigaction now;
-    // The last signal the compiler takes; its runtime takes none of SIGABRT.
-    for (int i = 0; i < 100000; i++) {
-        if (sigaction(SIGABRT, NULL, &now) == 0 && now.sa_handler != SIG_DFL) {
-            pthread_kill(main_thread, SIGUSR2);
-            return NULL;
-        }
-        usleep(50);
-    }
-    return NULL;
-}
-
 __attribute__((constructor)) static void start(void) {
     kind = getenv("KOVA_CRASH");
     unsetenv("LD_PRELOAD");
@@ -115,13 +121,4 @@ __attribute__((constructor)) static void start(void) {
     // An update of the compiler just as it starts: the link it was run by names another program.
     const char *link = getenv("KOVA_RELINK");
     if (link != NULL && (unlink(link) != 0 || symlink("/bin/sh", link) != 0)) _exit(94);
-    if (kind == NULL || !strcmp(kind, "panic")) return;
-    main_thread = pthread_self();
-    struct sigaction on;
-    memset(&on, 0, sizeof on);
-    on.sa_handler = crash; // on the thread's own stack, for "overflow"
-    sigemptyset(&on.sa_mask);
-    sigaction(SIGUSR2, &on, NULL);
-    pthread_t thread;
-    pthread_create(&thread, NULL, watch, NULL);
 }
