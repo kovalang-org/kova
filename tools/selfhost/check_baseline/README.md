@@ -25,7 +25,8 @@ Retired `c-abi/err_c_callbacks`, `control-flow/err_match`, `control-flow/err_mat
 Retired `c-abi/err_c_check_header_borrow`, `collections/err_slice_method_parens`, `collections/err_user_len_method_parens`, `control-flow/err_if`, `control-flow/err_increment`, `control-flow/err_iterator_held_read_escape`, `control-flow/err_iterator_result_escape`, `control-flow/err_match_statements`, `control-flow/err_reversed_runs`, `encoding/err_serde_written_cascade`, `errors/err_narrowed_value_method`, `errors/err_result_dot_value`, `errors/err_result_optional_success_view`, `expressions/err_body_integer_overflow`, `expressions/err_known_shift_amount`, `memory/err_nested_nullable_escape`, `memory/err_writable_let_types`, `modules/err_import_paths`, `modules/err_naming`, `modules/err_sibling_file_import`, `modules/err_sibling_import_local`, `modules/err_sibling_import_wrong_member`, `regex/regex_limit_class`, `regex/regex_limit_depth`, `regex/regex_limit_length`, `regex/regex_limit_size`, `strings/err_string_open`, `tooling/err_syntax`, `tooling/err_syntax_declared`: prints the same, only the recorded inner data of a refused program differs.
 
 Retired `c-abi/err_c_fn_pointers`, `c-abi/err_c_numbers`: their macOS snapshots are refreshed for the new checker, and the fixture digest covers them.
-Retired `c-abi/c_unnamed_bitfield_records`, `memory/err_indirect`, `memory/err_pack`, `memory/indirect_plain`, `memory/narrowed_optional_array_store_bounds`, `modules/err_import_apply_words`, `native/bool_join_threading`, `native/dev_core_scalar`, `native/native_shape_bytes_optstruct_store`, `native/native_shape_optional_result_borrowed_for_let`, `tooling/err_optional_mut_parameter`: the place of an assignment is read before its value, on purpose, so `i = step(i)` visits what it uses in another order. Exit status and output are unchanged.
+
+Retired `c-abi/c_unnamed_bitfield_records`, `memory/err_indirect`, `memory/err_pack`, `memory/indirect_plain`, `memory/narrowed_optional_array_store_bounds`, `modules/err_import_apply_words`, `native/bool_join_threading`, `native/dev_core_scalar`, `native/native_shape_bytes_optstruct_store`, `native/native_shape_optional_result_borrowed_for_let`, `tooling/err_optional_mut_parameter`: the place of an assignment is read before its value, on purpose, so `i = step(i)` visits what it uses in another order. Exit status and output are unchanged. The second check of `native/dev_core_scalar`, which reuses the first's results, still matched and went with its case.
 
 The retained checks cover 539 cases.
 
@@ -35,10 +36,10 @@ The retained checks cover 539 cases.
 
 | Command shape | Equal | Prerequisite state |
 | --- | ---: | ---: |
-| Explicit `tests.txt` check | 3 | 17 |
-| Default release check | 41 | 472 |
-| Formatter writes | 18 | 0 |
-| Format probe | 540 | 0 |
+| Explicit `tests.txt` check | 3 | 16 |
+| Default release check | 40 | 463 |
+| Formatter writes | 16 | 0 |
+| Format probe | 530 | 0 |
 
 All 589 equality results and 479 prerequisites include the full reference observation. Only the resulting files are required to match at prerequisites. The two later formatter writes in `tooling/fmt_range_pattern` are health checks, not equality results. The separately pinned warm-array comparison and the rules for missing checked-body evidence still apply.
 
