@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -229,44 +230,64 @@ class NativeBuild(unittest.TestCase):
         (prefix / seed.MUSL / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + b'y' * 32)
         self.assets(prefix / seed.ASSETS)
 
-    def test_arm64_uses_the_verified_seed_then_each_generation_and_rejects_drift(self):
-        pin = seed_build.PublicSeed('source', seed_build.PIN, 'archive')
-        homes = set()
+    def test_mac_bootstrap_builds_each_generation_and_binds_the_pair_without_zig(self):
+        mac = 'macos-arm64'
+        homes, drivers, final = set(), [], 'B'
 
         def run(cwd, driver, action, *args, env):
             if action == '--internal-finish-compiler':
+                self.assertEqual(driver.read_text(), 'unfilled')
                 args[0].write_text('A')
                 return
-            self.assertIn('--no-cache', args)
-            self.assertNotIn(env['HOME'], homes)
+            self.assertEqual((action, args[0]), ('build', '--no-cache'))
+            self.assertNotIn(env['HOME'], homes)  # no generation reads another's cache
             homes.add(env['HOME'])
-            self.drivers.append(driver.read_text())
-            product = Path(args[-2].removeprefix('--out-dir='))
-            (product / 'kova').write_text(product.name)
+            self.assertEqual(env['CPATH'], str(self.root / 'vendor/cread' / mac))
+            self.assertNotIn('LIBRARY_PATH', env)
+            # Only the seed reads its own std; the rest use the checkout's install.
+            first = driver == self.builder / 'bin/kova'
+            self.assertEqual('KOVA_SELFHOST_STD_SOURCE' in env, first)
+            self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], ('00' if first else '79') * 32)
+            drivers.append(driver.read_text())
+            command = args[-1].rpartition('/')[2]
+            products = {'builder': 'unfilled', 'A': 'B', 'B': final}
+            binary = Path(args[1].removeprefix('--out-dir=')) / command
+            binary.write_text(command if command == 'kova_threads' else products[driver.read_text()])
+            binary.chmod(0o755)
 
-        with (patch.dict(seed_build.PUBLIC, {'linux-arm64': pin}), patch.object(verify_switch, 'run', run),
-              self.assertRaisesRegex(ValueError, 'fixpoint mismatch')):
-            verify_switch.arm64_compiler(self.root, self.root / 'cold', 'linux-arm64')
-        self.assertEqual(self.drivers, ['builder', 'A', 'B'])
+        def install_darwin(prefix, binary, builder):
+            self.assertEqual((Path.cwd(), binary.read_text(), builder), (self.root, 'A', self.builder))
+            (prefix / seed.MUSL).mkdir(parents=True)
+            (prefix / seed.MUSL / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + b'y' * 32)
+            self.assets(prefix / seed.ASSETS)
 
-    def test_arm64_candidate_regenerates_std_instead_of_copying_reference_packs(self):
-        prefix = self.root / 'zig'
-        self.reference_assets(prefix)
-        (prefix / seed.ASSETS / 'commit').write_text('source')
-        binary = self.root / 'C/kova'
-        binary.parent.mkdir()
-        binary.write_text('candidate')
+        def cross_install(root, native, target, cross, *, macos):
+            self.assertEqual((cross, macos), ((self.root / 'kits.tar.gz', 'digest'), True))
+            self.assertEqual((native / seed.ASSETS / 'commit').read_text(), 'source\n')
+            shutil.copytree(native / seed.ASSETS, target / seed.ASSETS,
+                            ignore=shutil.ignore_patterns('snapshot', 'std.inputs'))
+            verify_switch.bind_std(target / seed.ASSETS, verify_switch.std_inputs(root))
+            return verify_switch.runtime(root, target)
 
-        def generate(driver, assets, env):
-            self.assertEqual(driver, binary)
-            self.assertEqual(env['KOVA_SELFHOST_STD_SOURCE'], str(self.root / 'lib/std'))
-            self.assertFalse((assets / 'std-prefix.image').exists())
-            self.assets(assets)
+        with (patch.dict(seed_build.PUBLIC, {mac: seed_build.PublicSeed('source', seed_build.PIN, 'archive')}),
+              patch.object(verify_switch.platform, 'system', return_value='Darwin'),
+              patch.dict(os.environ, RUNNER_TEMP=str(self.root), LINUX_KITS='digest'),
+              patch.object(native_assets, 'install_darwin', install_darwin),
+              patch.object(verify_switch, 'cross_install', cross_install), patch.object(verify_switch, 'run', run)):
+            binary, env = self.request('mac', 'hosted', cross=True, threaded=True)
+            self.assertEqual(drivers, ['builder', 'A', 'B', 'B'])
+            self.assertEqual(env, verify_switch.runtime(self.root, self.root / 'mac/target'))
+            self.assertEqual(verify_switch.threaded_digest(binary), seed.digest(binary.with_name('kova-threads')))
+            self.assertIn(f'manifest={seed_build.PIN} A=', (self.root / 'mac/builder.txt').read_text())
+            final = 'C'
+            with self.assertRaisesRegex(ValueError, 'fixpoint mismatch'):
+                self.request('drift', 'hosted', cross=True)
+            with self.assertRaisesRegex(ValueError, 'hosted run'):
+                self.request('local', 'main')
 
-        with patch.object(native_assets, 'write_std', generate):
-            verify_switch.arm64_install(self.root, binary, prefix)
-        self.assertEqual((binary.with_name('kova-runtime') / 'std-prefix.image').read_text(), 'generated')
-        self.assertEqual((prefix / seed.ASSETS / 'std-prefix.image').read_text(), 'wrong producer')
+    def test_a_hosted_mac_names_its_own_seed(self):
+        with patch.dict(os.environ, GITHUB_ACTIONS='true'), patch.object(seed_build.sys, 'platform', 'darwin'):
+            self.assertEqual(seed_build.main_builder()['manifest'], seed_build.PUBLIC['macos-arm64'].manifest)
 
     def test_fast_bootstrap_uses_the_current_compiler_for_std_without_a_reference(self):
         binary, env = self.request('local')
@@ -506,6 +527,24 @@ class NativeBuild(unittest.TestCase):
               self.assertRaisesRegex(ValueError, 'asset inputs changed')):
             native_assets.install(self.root, self.root / 'prefix', binary, metadata, {}, [], {},
                                   cold=True, reader_host='linux-arm64')
+
+    def test_install_rechecks_the_reader_of_its_own_machine(self):
+        writer = self.root / native_assets.runtime.WRITER
+        writer.parent.mkdir()
+        writer.write_text('index writer')
+        hints = self.root / 'src/std_demand.txt'
+        hints.parent.mkdir(exist_ok=True)
+        hints.write_text('roots')
+        binary = self.root / 'kova'
+        binary.write_text('compiler')
+        self.enterContext(patch.object(native_assets, 'c_inputs', return_value='c'))
+        self.enterContext(patch.object(subprocess, 'run'))
+        self.enterContext(patch.object(seed_build.seed, 'verify'))
+        for host in ('linux-x86_64', 'linux-arm64'):
+            with (self.subTest(host=host), patch.object(seed_build, 'linux_host', return_value=host),
+                  patch.object(native_assets, 'cached', lambda _, root, dest, inputs, build: build(dest, inputs()))):
+                metadata = seed_build.inputs(self.root, self.builder)
+                native_assets.install(self.root, self.root / 'prefix', binary, metadata, {}, [], {})
 
     def test_successful_writer_must_produce_both_pack_forms(self):
         def produce(args, *, env, check):

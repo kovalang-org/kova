@@ -132,7 +132,7 @@ def asset_stamp(root, metadata):
                                  pack_roots=runtime.digest(root / 'src/std_demand.txt')))
 
 
-def install(root, prefix, binary, metadata, seed_env, queue, environment, *, cold=False, reader_host='linux-x86_64'):
+def install(root, prefix, binary, metadata, seed_env, queue, environment, *, cold=False, reader_host=None):
     sdk = metadata['toolchain']['tools']
     linker = metadata['toolchain']['linker']
 

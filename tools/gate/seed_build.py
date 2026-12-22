@@ -52,7 +52,7 @@ def linux_host():
 
 def main_builder():
     if os.environ.get('GITHUB_ACTIONS') == 'true':
-        pin = PUBLIC[linux_host()]
+        pin = PUBLIC['macos-arm64' if sys.platform == 'darwin' else linux_host()]
         return dict(manifest=pin.manifest, archive=pin.archive)
     return dict(manifest=PIN, toolchain=toolchain())
 

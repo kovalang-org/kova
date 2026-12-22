@@ -2,6 +2,7 @@
 """Collect development compiler evidence. Never change source, baselines or the default compiler."""
 import argparse
 from collections import Counter
+from contextlib import chdir
 import csv
 import hashlib
 import json
@@ -23,6 +24,7 @@ import build_darwin  # noqa: E402
 import cread  # noqa: E402
 import native_assets  # noqa: E402
 import std_objects  # noqa: E402
+from macos_target import MACOS_MIN  # noqa: E402
 from remote_run import NotRun  # noqa: E402
 from bootstrap import seed  # noqa: E402
 import seed_build  # noqa: E402
@@ -364,49 +366,58 @@ def require_switch(source, mode):
             'use --bootstrap-only for a development install')
 
 
-def arm64_compiler(root, out, target):
-    """Cold native fixpoint with only the public kit and the pinned Git dependency."""
-    pin = seed_build.PUBLIC[target].manifest
+def mac_bootstrap(root, out, source, *, threaded=False):
+    """The Mac's compiler and full install from the public seed: the release recipe, with development builds."""
+    host = 'macos-arm64'
+    pin = seed_build.PUBLIC[host].manifest
     builder = seed_build.location(pin)
-    source = seed_build.sources(root / 'compiler')
+    out.mkdir()
     shutil.copytree(root / 'compiler', out / 'compiler', ignore=shutil.ignore_patterns('kova-out'))
-    driver = builder / 'bin/kova'
-    products = {}
-    for name in 'ABC':
-        work = out / name
-        work.mkdir()
+    sources, inputs = seed_build.sources(root / 'compiler'), std_inputs(root)
+    deps = dict(cread.release_env(root, host), MACOSX_DEPLOYMENT_TARGET=MACOS_MIN, ZERO_AR_DATE='1')
+    native, target = out / 'reference', out / 'target'
+
+    def build(name, driver, command='kova'):
+        work, dest = out / name, out / name / 'bin'
+        dest.mkdir(parents=True)
         env = seed.environment(builder, pin, work)
+        env.pop('LIBRARY_PATH')
+        env.update(deps)
         seed.compiler_deps(root, env)
-        run(out, driver, 'build', '--no-cache', f'--out-dir={work}', 'compiler/cmd/kova', env=env)
-        driver = work / 'kova'
-        if name == 'A':
-            staged = work / 'identified'
-            run(out, driver, '--internal-finish-compiler', staged, env=env)
-            staged.replace(driver)
-        require(seed_build.sources(out / 'compiler') == source, 'changed compiler sources')
-        products[name] = digest(driver)
-    seed.verify(builder, pin)
-    print(f'builder: seed manifest={pin}', *(f'{k}={v}' for k, v in products.items()), flush=True)
-    require(products['B'] == products['C'], 'arm64 compiler fixpoint mismatch')
-    return driver
+        if name != 'A':
+            env.pop('KOVA_SELFHOST_STD_SOURCE')
+            env.update(runtime(root, native), KOVA=str(driver))
+        run(out, driver, 'build', '--no-cache', f'--out-dir={dest}', f'compiler/cmd/{command}', env=env)
+        binary = dest / command
+        if name == 'A':  # The seed leaves the ID reservation empty.
+            run(out, binary, '--internal-finish-compiler', dest / 'identified', env=env)
+            (dest / 'identified').replace(binary)
+        return binary
 
-
-def arm64_install(root, binary, prefix):
-    # Publish the checkout's native assets, never the seed's historical runtime.
-    source = prefix / seed.ASSETS
-    assets = binary.with_name('kova-runtime')
-    for name in sorted([*runtime_files(source), 'commit']):
-        path = assets / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source / name, path)
-    inputs = std_inputs(root)
-    with tempfile.TemporaryDirectory() as tmp:
-        native_assets.write_std(binary, assets, dict(PATH='/usr/bin', LC_ALL='C', HOME=tmp, TMPDIR=tmp,
-                                KOVA_SELFHOST_RUNTIME_ID=binding(assets, inputs)[:32].hex(),
-                                KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std')))
-    require(inputs == std_inputs(root), 'std changed during install')
+    first = build('A', builder / 'bin/kova')
+    with chdir(root):
+        native_assets.install_darwin(native, first, builder)
+    assets = native / seed.ASSETS
+    (assets / 'commit').write_text(source + '\n')
     bind_std(assets, inputs)
+    second = build('B', first)
+    binary = build('C', second)
+    require(digest(second) == digest(binary), 'macOS compiler fixpoint mismatch')
+    # The Linux targets need Linux's C tools. Another job builds them from this commit.
+    kits = Path(os.environ['RUNNER_TEMP']) / 'kits.tar.gz'
+    env = cross_install(root, native, target, (kits, os.environ['LINUX_KITS']), macos=True)
+    assets = target / seed.ASSETS
     bind_driver(binary, assets)
+    if threaded:
+        fixture = build('threads', binary, 'kova_threads').rename(binary.with_name('kova-threads'))
+        bind_driver(fixture, assets, 'driver-threads')
+    binary.with_name('kova-runtime').symlink_to(os.path.relpath(assets, binary.parent))
+    seed.verify(builder, pin)
+    require(sources == seed_build.sources(out / 'compiler') == seed_build.sources(root / 'compiler')
+            and inputs == std_inputs(root), 'sources changed during bootstrap')
+    (out / 'builder.txt').write_text(f'builder: seed manifest={pin} A={digest(first)} B={digest(second)} '
+                                     f'C={digest(binary)}\n')
+    return binary, env
 
 
 def bootstrap(root, out, source, *, mode, compare=False, cross=False, reference=False, queue_log=None,
@@ -419,6 +430,9 @@ def bootstrap(root, out, source, *, mode, compare=False, cross=False, reference=
         require(mode in ('fast', 'main', 'hosted', 'install'), f'unknown bootstrap mode: {mode}')
     require(compiler_mode == 'development' or (mode == 'fast' and compiler_mode == 'release'),
             'only fast can request a release compiler')
+    if platform.system() == 'Darwin':
+        require(mode == 'hosted', 'the Mac bootstrap needs the kits a hosted run builds')
+        return mac_bootstrap(root, out, source, threaded=threaded)
     require(not os.environ.get('KOVA_SELFHOST_CHECKER'), 'remove checker override; test the default dispatch')
     out.mkdir()
     prefix = out / 'reference'

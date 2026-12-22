@@ -98,7 +98,7 @@ class AsMain(unittest.TestCase):
 
 
 class Setup(unittest.TestCase):
-    def test_arm64_jobs_fetch_their_own_seed_and_keep_reference_fixtures(self):
+    def test_arm64_jobs_fetch_their_own_seed_and_only_the_mac_installs_zig(self):
         import seed_build
 
         def unpack(url, digest, dest):
@@ -110,7 +110,7 @@ class Setup(unittest.TestCase):
             with (self.subTest(target=target), TemporaryDirectory() as tmp,
                   patch.dict('os.environ', TIER='main', SHARD='', GREEN='', ONLY=target, USER='runner', HOME=tmp),
                   patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value=target),
-                  patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
+                  patch.object(workflow, 'output') as output, patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
                   patch.object(workflow, 'install_go'), patch.object(workflow, 'fetch', side_effect=unpack) as fetch,
                   patch.object(seed_build.seed, 'verify', return_value={'source': pin.source}) as verify):
                 workflow.setup('/tools')
@@ -118,7 +118,9 @@ class Setup(unittest.TestCase):
                 self.assertTrue(url.endswith(f'/bootstrap-seed-{target}-{pin.source[:9]}/kova-bootstrap-{target}.tar.gz'))
                 self.assertEqual(archive, pin.archive)
                 verify.assert_called_once_with(dest, pin.manifest)
-                zig.assert_called_once()
+                # The Mac's unit tests are Zig's; on Linux, tests.yml then requires a PATH without it.
+                self.assertEqual(zig.called, target == 'macos-arm64')
+                self.assertEqual(unittest.mock.call('GITHUB_OUTPUT', 'no_zig=true') in output.mock_calls, not zig.called)
 
     def test_bad_offline_seed_is_rejected_before_unpacking(self):
         import seed_build
@@ -220,7 +222,7 @@ class Setup(unittest.TestCase):
                 install.assert_called_once_with()
                 zig.assert_called_once()
 
-    def test_std_pack_on_arm_uses_the_candidate_only_on_linux(self):
+    def test_arm_machines_test_the_candidate_and_only_linux_its_packs(self):
         for host in ('linux-arm64', 'macos-arm64'):
             linux = host == 'linux-arm64'
             for only in ('', host, 'std-pack'):
@@ -230,12 +232,34 @@ class Setup(unittest.TestCase):
                       patch('subprocess.run'), patch.object(workflow, 'zig') as zig, patch.object(workflow, 'fetch'),
                       patch.object(workflow, 'install_seed') as install):
                     workflow.setup('/tools')
-                    self.assertEqual(install.called, linux or only != 'std-pack')
+                    groups = {'c-table-parity', host} if only != 'std-pack' else set()
+                    if linux:
+                        groups.add('std-pack')
+                    self.assertEqual(install.called, bool(groups))
                     self.assertEqual(zig.called, not linux or only != 'std-pack')
                     self.assertEqual(batch.development_roles('full', only, host),
-                                     {'development_groups': ['std-pack']} if linux else {})
+                                     {'development_groups': sorted(groups)} if groups else {})
             self.assertFalse(batch.development_roles('full', 'std-pack-diff', host))
-            self.assertFalse(batch.development_roles('main', host, host))
+            for only in ('', host):  # its own lane names the machine's whole share
+                self.assertEqual(batch.development_roles('main', only, host),
+                                 {'development_groups': sorted(['c-table-parity', host])})
+                self.assertTrue(batch.needs_threads(batch.development_roles('main', only, host)))
+            alone = batch.development_roles('main', 'c-table-parity', host)
+            self.assertEqual(alone, {'development_groups': ['c-table-parity']})
+            self.assertFalse(batch.needs_threads(dict(alone, only='c-table-parity')))
+
+    def test_each_machine_gets_the_other_system_s_kits(self):
+        text = (WORKFLOWS / 'tests.yml').read_text()
+        kits = text.split('\n  linux-kits:\n', 1)[1].split('\n  tests:\n', 1)[0]
+        lanes = {lane for lane in batch.ORDER for tier in ('main', 'full') if batch.development_roles(tier, lane, 'macos-arm64')}
+        self.assertEqual(set(json.loads(re.search(r"fromJSON\('(\[.*?\])'\)", kits)[1])), lanes)
+        self.assertIn('tools/release/linux_kits.py', kits)
+        self.assertIn("needs.darwin.result != 'failure' && needs.linux-kits.result != 'failure'", text)
+        self.assertIn("if: runner.os == 'macOS' && needs.linux-kits.result == 'success'", text)
+        self.assertIn('LINUX_KITS: ${{ needs.linux-kits.outputs.sha256 }}', text)
+        # The Linux job fetches Darwin's in both tiers.
+        self.assertIn("if: runner.os == 'Linux' && github.job != 'prepare' && needs.darwin.result == 'success'", text)
+        self.assertIn("inputs.tier == 'full' && contains(fromJSON('[\"c-table-parity\",\"linux-arm64\"]'), inputs.only)", text)
 
     def test_full_installs_the_seed_for_the_sweep_and_static_bundle_probes(self):
         for only in ('', 'fragment-cache', *sorted(batch.FULL_NATIVE)):

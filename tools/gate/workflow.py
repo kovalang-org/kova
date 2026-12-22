@@ -206,11 +206,9 @@ def setup(directory, *, archive=False):
     from batch import development_roles
     if (not shard or shard == 'bootstrap') and (roles := development_roles(os.environ.get('TIER'), only, target)):
         install_seed()
-        if not needs_zig(dict(roles, only=only, shard=shard)):
+        if not needs_zig(dict(roles, only=only, shard=shard, full=os.environ.get('TIER') == 'full')):
             output('GITHUB_OUTPUT', 'no_zig=true')
             return install_go(directory) if only == 'tls-suites' else 0
-    elif target in ('linux-arm64', 'macos-arm64') and (not only or only == target):
-        install_seed()
     if extra := WORKER_EXTRA.get(shard):
         output('GITHUB_OUTPUT', f'extra={extra}')
     if not shard_needs_zig(shard):

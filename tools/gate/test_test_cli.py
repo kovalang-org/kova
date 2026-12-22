@@ -2782,6 +2782,27 @@ class TargetLane(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs['cpus'], 3)
             return verdict
 
+    def test_a_hosted_lane_needs_the_staged_pair_on_its_own_receipts(self):
+        lane = 'linux-arm64'
+        summary = ['target host: runner, Linux 7.0 aarch64, 4096-byte pages',
+                   f'target cases: {lane}: 2 passed (0 beyond the ratchet), 0 not yet, 0 failed (0 known), 0 not run',
+                   f'target probes: {lane}: 150 passed, 0 failed (0 known), 9 skipped', self.difftest]
+        pair = [f'compiler: candidate kova sha256={1:064x} version=kova',
+                f'compiler: candidate-threaded kova-threads sha256={2:064x} version=kova']
+        for lines, verdict in [(pair, 'pass'), (pair[:1], 'FAIL'), ([pair[0].replace('1 ', '3 '), pair[1]], 'FAIL'),
+                               ([line.replace('candidate', 'zig-target') for line in pair], 'FAIL')]:
+            with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
+                g = Gate(Path(tmp), {'development_groups': ['c-table-parity', lane]}, 'commit')
+                g.identities[g.candidate] = f'{1:064x}', ''
+                g.threaded = f'{2:064x}'
+                g.compilers[lane] = [pair[0] + ' source=commit']
+                with patch.object(target_cases(), 'IN_PLACE_LANE', lane), redirect_stdout(io.StringIO()), \
+                        patch.object(g, 'run', return_value=Step(lane, 'run', 0, 1, 1, summary + lines)) as run:
+                    target_lane(g, lane)
+                self.assertEqual(run.call_args.args[2][-2:], ['--kova', g.candidate])
+                self.assertEqual(g.verdicts[lane][0], verdict, lines)
+                self.assertTrue(g.used_candidate(lane))
+
     difftest = 'difftest: 128 seeds (0..127), fast native = optimised native = recorded results; 0 mismatches'
 
     def test_passes_on_the_vm_verdict_and_skips_an_unreachable_mac(self):
