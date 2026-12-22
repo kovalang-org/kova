@@ -1,0 +1,288 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::package
+import kova_selfhost::target
+
+struct ReachProgram {
+    // The one function the threaded note names, or null for a program that keeps epoll.
+    bound: ?String,
+    source: String,
+}
+
+const REACH_HEADER: String = r"""
+    typedef int (*tick_fn)(void);
+    static inline int tick(void) { return 42; }
+    static inline void clear(int *n) { *n = 0; }
+    static inline int run_tick(tick_fn tick) { return tick(); }
+
+    """
+
+fn check_reach(dir: String, source: String, io: std::Io) checked::Module!std::IoError {
+    let path = "${dir}/src/gate.kova"
+    if try fs::lstat(path, io) != null {
+        try fs::remove(path, io)
+    }
+    try put_product(path, source, io)
+    var layout = package::Layout.new()
+    var reports = diag::DiagnosticList{ .. }
+    let local: package::Local = try package::local_files(
+        dir,
+        package::Programs.None,
+        mut layout,
+        mut reports,
+        io,
+    )
+    let input = CheckInput{
+        dir: dir.clone(),
+        local: own local,
+        release: false,
+        report_format: false,
+        skip_format: true,
+        inputs: SourceInputs.new(),
+        program: true,
+        build_for: target::LINUX_X86_64,
+        ..
+    }
+    var inv = checker::CheckInventory{ .. }
+    var assets = CommandStd{ .. }
+    let result: CheckAttempt = input.run_with_library(mut assets, null, mut inv, io)
+    match result {
+        CheckAttempt.Checked => {
+            for d in result.snapshot.diags {
+                if !d.warning {
+                    panic("${d.file}:${d.line}: ${d.message}")
+                }
+            }
+            let m: ?checked::Module = own result.module
+            if m == null {
+                panic("no checked module: ${result.note}")
+            }
+            return m
+        }
+        _ => panic("the program was not checked")
+    }
+}
+
+fn expect_reach(programs: []ReachProgram, io: std::Io) !std::IoError {
+    let dir: String = try fs::mkdtemp(io)
+    try fs::mkdir("${dir}/src", io)
+    try put_product("${dir}/kova.toml", "name = \"gate\"\nversion = \"0.1.0\"\n", io)
+    try put_product("${dir}/c.h", REACH_HEADER, io)
+    for p in programs {
+        let m: checked::Module = try check_reach(dir, p.source, io)
+        let e: Eligibility = select(m, Entry.Program, target::LINUX_X86_64, false)
+        let sites: []Site = e.note_sites()
+        if p.bound == null {
+            testing::expect(sites.len() == 0)
+            testing::expect(e.runtime_backend() == host::IoBackend.Auto)
+        } else {
+            testing::expect(sites.len() == 1)
+            testing::expect(String.over(m.text(sites[0].at.name)) == p.bound)
+            testing::expect(e.runtime_backend() == host::IoBackend.Threads)
+        }
+        testing::expect(
+            select(m, Entry.Program, target::LINUX_X86_64, true).note_sites().len() == 0,
+        )
+        testing::expect(
+            select(m, Entry.Library, target::LINUX_X86_64, false).note_sites().len() == 0,
+        )
+    }
+    try fs::remove_tree(dir, io)
+}
+
+test "a thread-bound function reached only by a value, a drop or C keeps the program on threads" (
+    io: std::Io,
+) {
+    try expect_reach(
+        [
+            // A handler a library calls through a function value.
+            ReachProgram{ bound: "handler", source: r"""
+                import c
+                import std
+                import std::http
+                import std::net
+
+                struct App {
+                    seed: u32,
+                }
+
+                #c(thread_bound)
+                fn handler(_: http::Request, _: App, _: std::Io) http::Response!std::IoError {
+                    c::tick()
+                    return http::Response.empty(204)
+                }
+
+                fn main(io: std::Io) !std::IoError {
+                    var listener = try net::Listener.open("127.0.0.1:0", io)
+                    var routes = http::Routes<App>.new()
+                    routes->add(http::Method.Get, "/", handler)
+                    http::serve(mut listener, routes, App{ seed: 0 }, http::Limits{ .. }, std::Stop.new(), http::report_faults_to_stderr, io)
+                }
+
+                """ },
+            ReachProgram{ bound: "call_pointer", source: r"""
+                import c
+                import std::ptr
+
+                #c(thread_bound)
+                fn call_pointer(f: c::tick_fn) i32 {
+                    if f == null {
+                        panic("missing callback")
+                    }
+                    return ptr::call(f)
+                }
+
+                fn main() {
+                    call_pointer(c::tick)
+                }
+
+                """ },
+            ReachProgram{ bound: "Item.cleanup", source: r"""
+                import c
+                import std
+
+                struct Item implements std::Cleanup {
+                    value: i32,
+                }
+
+                #c(thread_bound)
+                fn (item: mut Item)->cleanup() {
+                    c::clear(mut item.value)
+                }
+
+                #c(never_blocks)
+                fn outer() i32 {
+                    let item = Item{ value: 42 }
+                    return item.value
+                }
+
+                fn main() {
+                    outer()
+                }
+
+                """ },
+            // The cleanup of a field, of a type made for these arguments.
+            ReachProgram{ bound: "Item<T>.cleanup", source: r"""
+                import c
+                import std
+
+                struct Item<T> implements std::Cleanup {
+                    value: T,
+                }
+
+                #c(thread_bound)
+                fn (_: mut Item<T>)->cleanup() {
+                    var n: i32 = 0
+                    c::clear(mut n)
+                }
+
+                struct Crate {
+                    item: Item<i32>,
+                }
+
+                #c(never_blocks)
+                fn outer() i32 {
+                    let box = Crate{ item: Item<i32>{ value: 42 } }
+                    return box.item.value
+                }
+
+                fn main() {
+                    outer()
+                }
+
+                """ },
+            // C can call an exported function no Kova code names.
+            ReachProgram{ bound: "callback", source: r"""
+                import c
+
+                #c(thread_bound)
+                export fn callback() i32 {
+                    return c::tick()
+                }
+
+                fn main() {}
+
+                """ },
+            ReachProgram{ bound: "callback", source: r"""
+                import c
+
+                #c(thread_bound)
+                export fn callback() i32 {
+                    return c::tick()
+                }
+
+                #c(never_blocks)
+                fn run_callback() i32 {
+                    return c::run_tick(callback)
+                }
+
+                fn main() {
+                    run_callback()
+                }
+
+                """ },
+        ],
+        io,
+    )
+}
+
+test "an unreached mark, a C function's address and std's own C leave the program on epoll" (
+    io: std::Io,
+) {
+    try expect_reach([ReachProgram{ bound: null, source: r"""
+        import c
+        import std::ptr
+
+        #c(thread_bound)
+        pub fn unrelated() i32 {
+            return c::tick()
+        }
+
+        #c(never_blocks)
+        fn direct<T>(value: own T) T {
+            c::tick()
+            return value
+        }
+
+        #c(blocks)
+        fn call_pointer(f: export fn() i32) i32 {
+            return ptr::call(f)
+        }
+
+        fn main() {
+            direct(call_pointer(c::tick))
+        }
+
+        """ }, ReachProgram{ bound: null, source: r"""
+            import c
+
+            pub fn address() export fn() i32 {
+                return c::tick
+            }
+
+            fn main() {
+                address()
+            }
+
+            """ }, ReachProgram{ bound: null, source: r"""
+                import std
+                import std::crypto
+                import std::math
+
+                fn main(io: std::Io) !crypto::CryptoError {
+                    math::sin(1.0)
+                    var hash = crypto::Sha256.new()
+                    hash->update("ex")
+                    hash->update("ample")
+                    hash.digest()
+                    let record = try crypto::hash_password("example", io)
+                    try crypto::verify_password("example", record)
+                }
+
+                """ }], io)
+}
