@@ -25,8 +25,6 @@ struct ForwardLoan {
     part_call: ?ast::ExprRef = null,
     indexing: checked::Type = checked::ERR,
     item_slot: usize = 0,
-    // A read-only loop over a part of a writable name holds all of it.
-    whole: bool = false,
     // The place a loop reads its items from, item by item and field by
     // field. Zero if only `path`, which may be more, is known.
     place: u32 = 0,
@@ -166,24 +164,57 @@ fn (s: Forward).moves_item(path: u32, held: u32) bool {
 // as an inner loop over the same list does. Its own loop, and those around
 // it, let items be written.
 fn (s: mut Forward)->item_overlap(write: u32, held: usize) bool {
+    return s->named_overlap(write, held) || s->item_meets(write, held)
+}
+
+// Follows `write` through the names made before the loop, writable `let`s and
+// `mut` items, to the name the loop's source begins with. There the two are
+// places in one value, and meet unless they part at a field.
+fn (s: mut Forward)->named_overlap(write: u32, held: usize) bool {
     let loan: ForwardLoan = s.loans[held]
-    if loan.whole {
-        let whole: usize = s.root(loan.path)
-        var slot: usize = s.root(write)
-        for i in (0..<held).reversed() {
-            let outer: ForwardLoan = s.loans[i]
-            if slot == whole {
-                return true
-            }
-            if outer.item_slot == slot || usize(outer.binding) == slot {
-                slot = s.root(outer.path)
-            }
+    let source: u32
+    if loan.place != 0 {
+        source = loan.place
+    } else {
+        source = loan.path
+    }
+    let root: usize = s.root(source)
+    if !s.writable_binding(root) {
+        return false
+    }
+    var path: u32 = write
+    for i in (0..<held).reversed() {
+        let slot: usize = s.root(path)
+        if slot == root {
+            break
         }
-        if slot == whole {
-            return true
+        let outer: ForwardLoan = s.loans[i]
+        if outer.item_slot == slot {
+            path = s->in_list(path, outer.path)
+        } else if usize(outer.binding) == slot {
+            if outer.handed {
+                path = outer.path
+            } else {
+                path = s->rebased(path, outer.path)
+            }
         }
     }
-    return s->item_meets(write, held)
+    if s.root(path) != root {
+        return false
+    }
+    // Two matches of one value give their variants a tag each. The parts of a
+    // variant are compared as parts of the value.
+    let base: u32 = u32(root) * 2
+    let changed: u32 = s->rebased(path, base)
+    let read: u32 = s->rebased(source, base)
+    if !s.overlap(changed, read) {
+        return false
+    }
+    if loan.vague {
+        s->stop(52)
+        return false
+    }
+    return true
 }
 
 // Whether the place in an item, told as one in its list, meets what the loop reads.
