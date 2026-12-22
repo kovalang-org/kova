@@ -85,7 +85,7 @@ def exercise(root, compiler):
         (package / 'c.h').write_text('#define ARG 1\n')
         main.write_text('import c\nimport std::math\n\nfn main() u8 {\n    return u8(math::acos(f64(c::ARG)))\n}\n')
         receipt, expected = prime()
-        index = assets / 'std-pie/x86_64-linux-gnu/receipts'
+        index = assets / f'std-pie/{os.uname().machine}-linux-gnu/receipts'
         original = index.read_bytes()
         stamp = receipt.stat().st_mtime_ns
         index.write_bytes(b'invalid\n')
@@ -241,8 +241,9 @@ def exercise(root, compiler):
     os.utime(receipt, ns=(1, receipt.stat().st_mtime_ns))
     assert compare('flag', '--no-cache') == expected
     assert receipt.stat().st_atime_ns == 1
-    arm = compare('target', '--target=linux-arm64')
-    assert arm[0] == 0 and arm[3] != expected[3], arm[:3]
+    other = {'x86_64': 'linux-arm64', 'aarch64': 'linux-x86_64'}[os.uname().machine]
+    crossed = compare('target', f'--target={other}')
+    assert crossed[0] == 0 and crossed[3] != expected[3], crossed[:3]
     assert receipt.stat().st_atime_ns == 1
     for label, path in [('std', next(p for p in std.rglob('*') if p.is_file())),
                         ('install', assets / 'std-prefix.image'), ('runtime', assets / (os.uname().machine + '-linux-musl/libkova-runtime-dev.a')),
