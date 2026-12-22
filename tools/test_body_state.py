@@ -22,18 +22,18 @@ class BodyState(unittest.TestCase):
 
     def test_the_two_fields_that_were_once_left_over(self):
         # A number of one file vouched for a view in the next; a method's name was read in another file's text.
-        file = 'forward.kova'
+        file = 'walk.kova'
         for name, line in (('scalars', '    s.scalars->clear()\n'), ('method', '    s.method = null\n')):
             with self.subTest(field=name):
                 self.assertEqual(self.texts[file].count(line), 1)
                 changed = self.texts | {file: self.texts[file].replace(line, '')}
-                self.assertEqual([found.split('`')[1] for found in body_state.findings(changed)], [f'Forward.{name}'])
+                self.assertEqual([found.split('`')[1] for found in body_state.findings(changed)], [f'Walk.{name}'])
 
     def test_a_field_that_is_set_back_no_longer_stays(self):
-        file = 'forward.kova'
+        file = 'walk.kova'
         changed = self.texts | {file: self.texts[file].replace('    s.hidden_places->clear()\n',
                                                               '    s.hidden_places->clear()\n    s.walks = 0\n', 1)}
-        self.assertEqual([line.split('`')[1] for line in body_state.findings(changed)], ['Forward.walks'])
+        self.assertEqual([line.split('`')[1] for line in body_state.findings(changed)], ['Walk.walks'])
 
 
 if __name__ == '__main__':

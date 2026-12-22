@@ -1,0 +1,162 @@
+//! `->` calls and `::` reaches into a module. Neither reads a field or a
+//! constant, whatever the names on both sides are.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (s: mut Walk)->arrow_member(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    at: u32,
+    object: String,
+    name: String,
+) {
+    let word: String
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Field => word = k.name.text(src)
+        _ => panic("expected a field")
+    }
+    let text = "${object}.${name}"
+    s.reports->add_edit(
+        src,
+        at,
+        "arrow-field",
+        "`->` calls a function that may change the value it is called on, and `${word}` is not called",
+        "read a field with `.`: `${text}`",
+        piece_of(a.expr(e), own text),
+    )
+}
+
+// `u64::MAX` and `u8->max`. A constant keeps its value for what follows.
+fn (s: mut Walk)->marked_member(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    ty: String,
+) checked::Type {
+    let node: ast::Expr = a.expr(e)
+    let word: ast::Name
+    let arrow: ?u32
+    match node.kind {
+        ast::ExprKind.Field => {
+            word = node.kind.name
+            arrow = node.kind.arrow
+        }
+        _ => panic("expected a field")
+    }
+    let name: String = word.text(src)
+    let canonical: String = float_constant_name(name)
+    let value: ?checked::ExprKind = number_constant(t, canonical)
+    if arrow != null {
+        if value == null {
+            s->arrow_member(src, a, e, arrow, ty, name)
+            return s->fail_site(a, 304)
+        }
+        s->arrow_member(src, a, e, arrow, ty, canonical)
+        return s->emit(t, value)
+    }
+    if value != null {
+        let written = "${ty}.${canonical}"
+        s.reports->add_edit(
+            src,
+            node.start,
+            "type-constant",
+            constant_spelling_message(source_of(src, a, e), written, name, canonical, true),
+            "write `${written}`",
+            piece_of(node, own written),
+        )
+        return s->emit(t, value)
+    }
+    if t.is_float() && canonical == "MIN" {
+        report_float_minimum(mut s.reports, src, node.start, t, source_of(src, a, e))
+        return s->fail_site(a, 304)
+    }
+    if t.is_number() && checked::Type.from_name(ty) == t {
+        return s->builtin_member(b, src, a, e, word, t, ty)
+    }
+    return s->stop(304)
+}
+
+fn number_constant(t: checked::Type, name: String) ?checked::ExprKind {
+    if t.is_int() && name == "MIN" {
+        return checked::ExprKind.Int{ value: Exact.of_bound(t.min()).bits() }
+    }
+    if t.is_int() && name == "MAX" {
+        return checked::ExprKind.Int{ value: Exact.of_bound(t.max()).bits() }
+    }
+    if t.is_float() {
+        let bits: ?u64 = float_constant(t, name)
+        if bits != null {
+            return checked::ExprKind.Float{ bits: bits }
+        }
+    }
+    return null
+}
+
+// `p->field`. A raw pointer has no fields, so `.` would not help there.
+fn (s: mut Walk)->marked_field(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    writing: bool,
+) checked::Type {
+    if t == checked::ERR {
+        return s->stop(304)
+    }
+    let node: ast::Expr = a.expr(e)
+    match node.kind {
+        ast::ExprKind.Field => {
+            let object: String = source_of(src, a, node.kind.object)
+            let word: String = node.kind.name.text(src)
+            if b.types.pointee(t.base()) != null {
+                s->pointer_field(src, a, e, t, writing)
+            } else if node.kind.arrow != null {
+                s->arrow_member(src, a, e, node.kind.arrow, object, word)
+            }
+        }
+        _ => panic("expected a field")
+    }
+    return s->fail_site(a, 304)
+}
+
+fn (s: mut Walk)->pointer_field(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    writing: bool,
+) {
+    let node: ast::Expr = a.expr(e)
+    let word: ast::Name
+    let p: String
+    match node.kind {
+        ast::ExprKind.Field => {
+            word = node.kind.name
+            p = source_of(src, a, node.kind.object.strip_parens(a))
+        }
+        _ => panic("expected a field")
+    }
+    let field: String = word.text(src)
+    let read = "ptr::read(${p}).${field}"
+    let fix: String
+    if writing {
+        fix = "`ptr::write` stores a whole value: `var v = ptr::read(${p})`, `v.${field} = …`, then `ptr::write(${p}, v)`; or have a C function assign it"
+    } else if t.is_optional() {
+        fix = "test it first, `if ${p} != null { … }`, and read `${read}` inside, which reads that field and no byte outside it"
+    } else {
+        fix = "write `${read}`, which reads that field and no byte outside it"
+    }
+    s.reports->add(
+        src,
+        word.start,
+        "pointer-field",
+        "`${p}` is a raw pointer, which has no fields: what it points to is read with `ptr::read`, which marks the line",
+        own fix,
+    )
+}

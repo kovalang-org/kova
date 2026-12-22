@@ -4,9 +4,9 @@
 
 import std
 import std::mem
-import kova_selfhost::ast
-import kova_selfhost::checked
-import kova_selfhost::diag
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
 
 // Only the declaration observer needs the original expression trees, including
 // operations deferred to specialization. Discard these before checking bodies.
@@ -57,7 +57,7 @@ fn (input: mut BodyInput)->check_package_defaults(
     inventory: mut CheckInventory,
 ) ?CheckGap!RowError {
     let first: Unit = input.units[0]
-    var engine = Engine{
+    var rules = Rules{
         src: first.src.clone(),
         file: first.file.clone(),
         decl: 0,
@@ -69,11 +69,11 @@ fn (input: mut BodyInput)->check_package_defaults(
         ..
     }
     var gaps = List<CheckGap>.new()
-    engine.input.field_defaults.collecting = true
-    engine->source_default_declarations(mut gaps, !inventory.enabled)
-    engine.input.field_defaults.collecting = false
-    mem::swap(mut input, mut engine.input)
-    mem::swap(mut diags, mut engine.diags)
+    rules.input.field_defaults.collecting = true
+    rules->source_default_declarations(mut gaps, !inventory.enabled)
+    rules.input.field_defaults.collecting = false
+    mem::swap(mut input, mut rules.input)
+    mem::swap(mut diags, mut rules.diags)
     try input.types.prefix_status()
     for gap in gaps {
         if inventory->stop(gap, "dependent field defaults and bodies") {
@@ -82,8 +82,8 @@ fn (input: mut BodyInput)->check_package_defaults(
     }
     // The declaration cache includes nested uses. Copy closed declaration
     // values out of the temporary bodies, not specializations of open ones.
-    for entry in engine.rows.defaults.values {
-        let key: EngineDefaultKey = entry.default
+    for entry in rules.rows.defaults.values {
+        let key: RulesDefaultKey = entry.default
         if entry.owner != checked::Type.of_named(key.decl) {
             continue
         }
@@ -97,14 +97,14 @@ fn (input: mut BodyInput)->check_package_defaults(
         for arg in row.args {
             literal.scope->push(Scoped{ name: input.types.type_name(arg), type: arg })
         }
-        let specialize: bool = engine.default_specialize(key)
+        let specialize: bool = rules.default_specialize(key)
         if specialize {
             let u: Unit = input.units[usize(file)]
             let e: ast::Expr = u.file.arena.expr(ast::ExprRef{ index: key.expr.id })
             literal.text = u.src.text[usize(e.start)..<usize(e.end)].clone()
         }
         input.declaration_values.defaults->put(storage, own literal)
-        let t: checked::Type = engine.out.expr(entry.value).type
+        let t: checked::Type = rules.out.expr(entry.value).type
         if t == checked::ERR {
             input.field_defaults.erred->add(storage)
         } else if (
@@ -115,7 +115,7 @@ fn (input: mut BodyInput)->check_package_defaults(
         ) {
             let begin: u32 = u32(input.field_defaults.end_types.len())
             let part: u32 = input.field_defaults.values->fold_literal(
-                engine.out,
+                rules.out,
                 entry.value,
                 input.types,
                 mut input.field_defaults.end_types,
@@ -142,21 +142,21 @@ fn (input: mut BodyInput)->check_package_defaults(
             }
             let prior: ?RecordFieldSource = input.record_sources.get(field.source_key(file))
             if prior != null && prior.leaf != null {
-                let id: checked::ExprId = prior.leaf.make(mut engine.out, field.type)
+                let id: checked::ExprId = prior.leaf.make(mut rules.out, field.type)
                 var literal = DefaultLiteral{ value: id, .. }
                 for arg in row.args {
                     literal.scope->push(Scoped{ name: input.types.type_name(arg), type: arg })
                 }
                 if input.types.producing {
-                    let part: u32 = input.field_defaults.values->store_literal(engine.out, id)
+                    let part: u32 = input.field_defaults.values->store_literal(rules.out, id)
                     input.field_defaults.roots->put(field.source_key(file), part)
                 }
                 input.declaration_values.defaults->put(field.source_key(file), own literal)
             }
         }
     }
-    input.declaration_values.out = own engine.out
-    for k in engine.rows.consts {
+    input.declaration_values.out = own rules.out
+    for k in rules.rows.consts {
         if k >= input.consts.frozen {
             input.consts.rows[usize(k - input.consts.frozen)].used = true
         }
@@ -174,15 +174,14 @@ fn (input: mut BodyInput)->bind_default_file(file: u32) {
     input.units = own units
 }
 
-// zig: field_defaults.zig:checkDeclarations
-fn (engine: mut Engine)->source_default_declarations(gaps: mut List<CheckGap>, fail_fast: bool) {
+fn (rules: mut Rules)->source_default_declarations(gaps: mut List<CheckGap>, fail_fast: bool) {
     var bound: ?u32 = null
-    for i in engine.input.nominal.start..<engine.input.nominal.end {
-        let row: TypeRow = engine.input.types.row(i)
+    for i in rules.input.nominal.start..<rules.input.nominal.end {
+        let row: TypeRow = rules.input.types.row(i)
         let source: SourceRef = row.src
         let count: usize = row.fields.len()
         for k in 0..<count {
-            let declared: Field = engine.input.types.row(i).fields[k]
+            let declared: Field = rules.input.types.row(i).fields[k]
             let expr: ?ObjectRef = declared.default
             if expr == null {
                 continue
@@ -191,7 +190,7 @@ fn (engine: mut Engine)->source_default_declarations(gaps: mut List<CheckGap>, f
             if file == null {
                 panic("a source default has no declaring file")
             }
-            let prior: ?RecordFieldSource = engine.input.record_sources.get(
+            let prior: ?RecordFieldSource = rules.input.record_sources.get(
                 declared.source_key(file),
             )
             // These values were folded while indexing field sites, including
@@ -203,28 +202,28 @@ fn (engine: mut Engine)->source_default_declarations(gaps: mut List<CheckGap>, f
             // every layout, including those without a default to check.
             let field: Field = declared.clone()
             if bound != file {
-                engine.input->bind_default_file(file)
+                rules.input->bind_default_file(file)
                 bound = file
             }
-            let key = EngineDefaultKey{ decl: i, field: k, expr: expr }
-            let before: usize = engine.diags.items.len()
-            engine.refused = ""
-            let value: checked::ExprId!BodyError = engine->engine_check_declaration(field, key)
+            let key = RulesDefaultKey{ decl: i, field: k, expr: expr }
+            let before: usize = rules.diags.items.len()
+            rules.refused = ""
+            let value: checked::ExprId!BodyError = rules->check_declaration(field, key)
             if value.error != null {
-                engine.diags.items->keep_first(before)
+                rules.diags.items->keep_first(before)
                 match value.error {
-                    BodyError.PrefixDamage => engine.input.types.bad_bucket = true
+                    BodyError.PrefixDamage => rules.input.types.bad_bucket = true
                     _ => {}
                 }
-                let reason: String = engine.refused.clone()
+                let reason: String = rules.refused.clone()
                 let name: String
                 if reason == "" {
-                    name = "zig:field_defaults.zig:checkDeclaration"
+                    name = "field_defaults:checkDeclaration"
                 } else {
                     name = reason.clone()
                 }
-                let src: diag::Source = engine.input.units[usize(file)].src
-                gaps->push(unported(own name, src, field.start))
+                let src: diag::Source = rules.input.units[usize(file)].src
+                gaps->push(unhandled(own name, src, field.start))
                 if fail_fast {
                     return
                 }

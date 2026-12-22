@@ -1,0 +1,354 @@
+//! A copy bound can fail on the value itself or on the condition that
+//! grants its container a clone. Don't blame a resource's private fields.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (s: mut Walk)->clone_call_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    f: Callee,
+    p: TypeRow,
+    actual: checked::Type,
+) {
+    if (
+        p.numeric != 0
+        || p.constraints.len() != 0
+        || p.constraint_error
+        || p.is_error
+        || p.lanes != null
+        || f.on_value
+        || !b.display_ready(actual, 0)
+        || s.reports.items.len() != 0
+    ) {
+        return
+    }
+    let root: ?ast::ExprRef = s.lookup_root(a)
+    let id: ?u32 = actual.named_index()
+    if root != null && b.types.is_slice(actual) {
+        s->slice_clone_error(b, src, a, root, f, p.name, actual)
+        return
+    }
+    let bound = Target.Std{ tag: CLONE_TAG }
+    if (
+        s.depth != 1
+        || root == null
+        || id == null
+        || b.types.meets(actual, bound) != Has.No
+        || b.types.iface_in(actual) != null
+        || b.types.slice_in(actual) != null
+        || b.types.written_capability(actual, src) != null
+    ) {
+        return
+    }
+    let name: String
+    let k: ast::ExprKind = a.expr(root).kind
+    match k {
+        ast::ExprKind.Call => {
+            if f.owner != null || k.callee.text(src) != f.short || k.type_args != null {
+                return
+            }
+            name = f.short.clone()
+        }
+        ast::ExprKind.MethodCall => {
+            if (
+                k.arrow
+                || k.type_args != null
+                || !f.access.src.in_std()
+                || f.short != k.name.text(src)
+            ) {
+                return
+            }
+            let sig: SignatureRow!RowError = b.sig_at(f.slot)
+            if sig.error != null || sig.name != "List<T>.filled" {
+                return
+            }
+            name = sig.name.clone()
+        }
+        _ => return
+    }
+    let at: u32 = a.expr(root).start
+    let row: TypeRow = b.types.row(id)
+    let given: String = b.table_type_name(actual, src, b.units)
+    let lead = "`${name}` takes ${diag::an(p.name)} that has `clone`, and"
+    if row.param {
+        let fix: ?RulesFix = b.clone_header_fix(src, row, actual, given)
+        if fix == null {
+            return
+        }
+        s.reports->add_edit(
+            src,
+            at,
+            "unmet-constraint",
+            "${lead} this call gives `${p.name}` the caller's type parameter `${given}`, which doesn't",
+            own fix.text,
+            own fix.edit,
+        )
+    } else {
+        let why: ?String = b.clone_failure(src, actual, id)
+        if why == null {
+            return
+        }
+        s.reports->add(
+            src,
+            at,
+            "unmet-constraint",
+            "${lead} `${p.name}` is ${diag::an(given)} in this call, which doesn't: ${why}",
+            "pass a value that has `clone`, or borrow or move the original where it is needed instead of copying it",
+        )
+    }
+    s->lookup_failure(a, 1206)
+}
+
+// An unconstrained parameter can be repaired where it is declared. The
+// call and the copy spelling supply their own explanation and use-site edit.
+fn (b: BodyInput).clone_header_fix(
+    src: diag::Source,
+    row: TypeRow,
+    actual: checked::Type,
+    given: String,
+) ?RulesFix {
+    if (
+        row.src != b.source_ref
+        || b.type_parameters.get(given) != actual
+        || row.constraint_error
+        || row.constraints.len() != 0
+        || row.std_ifaces != 0
+        || row.is_error
+        || b.deferred_header != null
+    ) {
+        return null
+    }
+    let start = usize(row.name_start)
+    let end: usize = start + given.len()
+    if (
+        end >= src.text.len()
+        || src.text[start..<end] != given
+        || (src.text[end] != '>' && src.text[end] != ',')
+    ) {
+        return null
+    }
+    let change = "${given}: std::Clone"
+    var pieces = List<diag::Piece>.new()
+    pieces->push(diag::Piece{ start: row.name_start, end: u32(end), text: change.clone(), .. })
+    var fix = "write `${change}` on this function's header"
+    if !b.scope.imported(0) {
+        pieces->push(b.scope.import_piece(src, "import std"))
+        fix->append(", with `import std` at the top of the file")
+    }
+    return RulesFix{ text: own fix, edit: own pieces, .. }
+}
+
+fn (b: BodyInput).clone_failure(src: diag::Source, t: checked::Type, id: u32) ?String {
+    let row: TypeRow = b.types.row(id)
+    if b.mutex_info(t) != null {
+        return "a copy of a lock is never wanted"
+    }
+    let decl: TypeRow = b.types.row(row.decl(id))
+    if b.types.default_list(t) && row.args.len() == 1 {
+        let item: checked::Type = row.args[0]
+        let i: ?u32 = item.named_index()
+        if i == null {
+            return null
+        }
+        let given: String = b.table_type_name(item, src, b.units)
+        let held: ?String = b.uncloned_part(src, item)
+        let tail: String
+        if held == null {
+            tail = ""
+        } else {
+            tail = ": it holds ${diag::an(held)}"
+        }
+        return "`List` has `clone` if `T: std::Clone`, and its `T` is ${diag::an(given)}, which has no `clone`${tail}"
+    }
+    if b.types.handle(id) {
+        for j in 0..<row.lists() {
+            for field in row.list(j) {
+                var seen = List<u32>.new()
+                if b.types.holds_pointer(field.type, mut seen) {
+                    return "it holds a raw pointer, `${field.name}`, and a copy would be a second way into the C object it reaches"
+                }
+            }
+        }
+    }
+    if row.drops && (decl.std_ifaces & std_bit(CLONE_TAG)) == 0 && !b.types.c_owner(id) {
+        return "it implements `std::Cleanup` and writes no `clone`: a resource has no meaningful copy"
+    }
+    let held: ?String = b.uncloned_part(src, t)
+    if held == null {
+        return null
+    }
+    return "it holds ${diag::an(held)}, which has no `clone`"
+}
+
+// The name of the type within `t` that keeps it from having a `clone`.
+fn (b: BodyInput).uncloned_part(src: diag::Source, t: checked::Type) ?String {
+    var seen = List<u32>.new()
+    let part: ?checked::Type = b.types.uncloned(t, mut seen)
+    if part == null || part == t.base() || !b.spelling_ready(part, 0, true) {
+        return null
+    }
+    return b.table_type_name(part, src, b.units)
+}
+
+fn (types: TypeStore).uncloned(t: checked::Type, seen: mut List<u32>) ?checked::Type {
+    if t == checked::ERR {
+        return null
+    }
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        let part: ?checked::Type = types.uncloned(base.union_value(), mut seen)
+        if part != null {
+            return part
+        }
+        return types.uncloned(base.union_error(), mut seen)
+    }
+    let id: ?u32 = base.named_index()
+    if id == null || !types.holds(id) || seen.contains(id) {
+        return null
+    }
+    seen->push(id)
+    if types.meets(base, Target.Std{ tag: CLONE_TAG }) != Has.No {
+        return null
+    }
+    let row: TypeRow = types.row(id)
+    // `List<T>` has its own `clone`, for a `T` that has one.
+    if (types.row(row.decl(id)).std_ifaces & std_bit(CLONE_TAG)) != 0 {
+        for arg in row.args {
+            let part: ?checked::Type = types.uncloned(arg, mut seen)
+            if part != null {
+                return part
+            }
+        }
+    } else if !row.drops && !row.param {
+        for i in 0..<row.lists() {
+            for f in row.list(i) {
+                let part: ?checked::Type = types.uncloned(f.type, mut seen)
+                if part != null {
+                    return part
+                }
+            }
+        }
+    }
+    return base
+}
+
+// A rejected initializer supplies no receiver type. A zero-argument
+// projection therefore contributes no diagnostic of its own. Only stop at
+// the last assertion, with no independent operand still to check.
+fn (s: Walk).poisoned_comparison(a: ast::Arena, use: ast::ExprRef) bool {
+    let compare: ?u32 = s.events.comparison
+    let root: ?ast::ExprRef = s.lookup_root(a)
+    if (
+        compare == null
+        || root == null
+        || s.discard_depth != 1
+        || s.drops.scopes[0].statement + 1 != s.root_stmts.start + s.root_stmts.count
+    ) {
+        return false
+    }
+    let call: ast::ExprKind = a.expr(root).kind
+    match call {
+        ast::ExprKind.PathCall => {
+            if call.args.count != 1 || a.operands.get(call.args)[0].index != compare {
+                return false
+            }
+        }
+        _ => return false
+    }
+    let k: ast::ExprKind = a.expr(ast::ExprRef{ index: compare }).kind
+    match k {
+        ast::ExprKind.Binary => {
+            let rhs: ast::ExprKind = a.expr(k.rhs).kind
+            match rhs {
+                ast::ExprKind.Int => {
+                    if rhs.c != null || rhs.negative || rhs.magnitude > u64(u32.MAX) {
+                        return false
+                    }
+                }
+                _ => return false
+            }
+            let lhs: ast::ExprKind = a.expr(k.lhs).kind
+            match lhs {
+                ast::ExprKind.MethodCall => {
+                    return (
+                        lhs.object == use
+                        && !lhs.arrow
+                        && lhs.type_args == null
+                        && lhs.args.count == 0
+                    )
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+// Placement is checked before Clone. A failed receiver poisons a trailing
+// zero-argument call, but its siblings would still need checking.
+fn (s: mut Walk)->slice_clone_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    root: ast::ExprRef,
+    f: Callee,
+    param: String,
+    actual: checked::Type,
+) {
+    let item: ?checked::Type = b.types.slice_item(actual)
+    if (
+        item == null
+        || f.owner != null
+        || f.types.params.len() != 1
+        || f.types.params[0].type != f.type_params[0]
+        || f.types.params[0].owned
+        || f.types.params[0].writable
+        || b.types.iface_in(actual) != null
+        || b.types.written_capability(actual, src) != null
+        || s.root_stmts.count != 1
+    ) {
+        return
+    }
+    match a.stmts(s.root_stmts)[0] {
+        ast::Stmt.Ret => {}
+        _ => return
+    }
+    var e: ast::ExprRef = root
+    let outer: ast::ExprKind = a.expr(root).kind
+    match outer {
+        ast::ExprKind.MethodCall => {
+            if s.depth != 2 || outer.arrow || outer.type_args != null || outer.args.count != 0 {
+                return
+            }
+            e = outer.object
+        }
+        ast::ExprKind.Call => {
+            if s.depth != 1 {
+                return
+            }
+        }
+        _ => return
+    }
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Call => {
+            if k.callee.text(src) != f.short || k.type_args != null || k.args.count != 1 {
+                return
+            }
+        }
+        _ => return
+    }
+    let name: String = f.short
+    let ty: String = b.table_type_name(actual, src, b.units)
+    let of: String = b.table_type_name(item, src, b.units)
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "view-place",
+        "`${name}` takes a type parameter `${param}`, which this call makes ${diag::an(ty)}: a slice is a view of items another value holds, and `${name}` may keep ${diag::an(param)}, or return it, as an owner",
+        "pass an owner, `.clone()` of the slice, a `List<${of}>`; or have `${name}` take a slice, `[]${param}`, where it takes ${diag::an(param)}",
+    )
+    s->refuse(1206)
+}

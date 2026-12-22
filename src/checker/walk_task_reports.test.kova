@@ -1,0 +1,193 @@
+import std
+import std::testing
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+test "spawn outside a group waits for argument diagnostics" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init(
+        "tasks.kova",
+        "fn f() {\n    spawn work(1)\n    spawn work(unknown)\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    testing::expect(c.diags.items.len() == 0)
+    let d: ast::Decl = c.file.decls[0]
+    let rows: ast::Stmts
+    match d {
+        ast::Decl.Func => rows = d.value.body
+        _ => panic("expected function")
+    }
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let stmts: []ast::Stmt = c.file.arena.stmts(rows)
+    s->outside_task(c.input, c.src, c.file.arena, stmts[1])
+    testing::expect(s.reason == 0 && s.reports.items.len() == 0)
+    s->outside_task(c.input, c.src, c.file.arena, stmts[0])
+    testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+    testing::expect(s.reports.items[0].name == "spawn-outside" && s.reports.items[0].line == 2)
+}
+
+test "anonymous return suggests a declaration with the original signature" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init(
+        "tasks.kova",
+        "fn f() fn(bool) bool {\n    return fn(x: bool) bool {\n        return x\n    }\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    testing::expect(c.diags.items.len() == 0)
+    let d: ast::Decl = c.file.decls[0]
+    let stmt: ast::Stmt
+    match d {
+        ast::Decl.Func => stmt = c.file.arena.stmts(d.value.body)[0]
+        _ => panic("expected function")
+    }
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    match stmt {
+        ast::Stmt.Ret => {
+            if stmt.value.value == null {
+                panic("missing function value")
+            }
+            s->returned_anon(c.src, c.file.arena, stmt.value.value)
+        }
+        _ => panic("expected return")
+    }
+    testing::expect(s.reason == 1128 && s.reports.items.len() == 1)
+    let fix: ?String = s.reports.items[0].fix
+    testing::expect(fix != null && fix.contains("`fn name(x: bool) bool { … }`"))
+}
+
+test "a misplaced callback distinguishes a captured name from a literal or field" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init(
+        "tasks.kova",
+        "fn f() fn(Item) bool {\n    return fn(x: Item) bool {\n        return x.name == \"name\" && ready\n    }\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    testing::expect(c.diags.items.len() == 0)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "name", 0, checked::STRING, false, false, true, 0)
+    s->bind(c.input, "ready", 0, checked::BOOL, false, false, true, 0)
+    let d: ast::Decl = c.file.decls[0]
+    match d {
+        ast::Decl.Func => s.root_stmts = d.value.body
+        _ => panic("expected function")
+    }
+    let value: ?ast::ExprRef = s.sole_result(c.file.arena)
+    if value == null {
+        panic("expected return")
+    }
+    s->misplaced_anon(c.src, c.file.arena, value)
+    testing::expect(s.reason == 1128 && s.reports.items.len() == 1)
+    let fix: ?String = s.reports.items[0].fix
+    testing::expect(fix != null && fix.starts_with("it reads `ready`"))
+}
+
+test "a diagnosed worker publication still retires its unread slot" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("tasks.kova", "var total: u32 = 0\n")
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "total", 4, checked::TYPE_U32, true, false, true, 0)
+    s.locals[0].branch = 2
+    s.locals[0].state.stores = WalkStores.Set
+    s.reports->add(c.src, 4, "spawn-place", "invalid destination", null)
+    s->hide_locals(0, false)
+    s.locals->clear()
+    testing::expect(s.reason == 0 && s.branch_slot == 0 && s.slot("total") == 0)
+}
+
+test "restoring an outer hold after an error leaves unknown names unbound" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("tasks.kova", "hold take() {}\n")
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s.reports->add(c.src, 0, "hold-empty", "empty block", null)
+    s.locals->push(WalkLocal{ index: 0, start: 0, id: 0, type: checked::STRING, .. })
+    s->restore_bindings(1)
+    testing::expect(s.slot("unknown") == 0)
+    s->bind(c.input, "total", 4, checked::TYPE_U32, true, false, true, 0)
+    s->restore_bindings(2)
+    testing::expect(s.slot("total") == 2 && s.slot("unknown") == 0)
+}
+
+test "only an index that is the loop's own counter gives each pass a place of its own" (
+    io: std::Io,
+) {
+    for i, text in [
+        "xs[i]",
+        "xs[usize(i)].name",
+        "(rows[i])[0]",
+        "xs[i + 1]",
+        "xs[j]",
+        "xs",
+        "p.i",
+    ] {
+        var c: Rules = trial_rules()
+        c.src = diag::Source.init("place.kova", "fn f() { ${text} = 1 }")
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        let stmt: ast::Stmt = c.file.arena.all_statements()[0]
+        match stmt {
+            ast::Stmt.Assign => {
+                let target: ast::ExprRef = stmt.value.target
+                testing::expect(indexed_by(c.src, c.file.arena, target, "i") == (i < 3))
+            }
+            _ => panic("not an assignment")
+        }
+    }
+}
+
+test "a task of every pass may read a `let` for one view, not one that may be another" {
+    // A parameter, a `let` for a view of it, and the same with `var` or with
+    // more than one place it may lie in.
+    for i in 0..<4 {
+        var c: Rules = trial_rules()
+        c.src = diag::Source.init("tasks.kova", "")
+        var s = Walk{ out: checked::Bodies.new(), parameters: 1, .. }
+        s.locals->push(WalkLocal{ index: 0, start: 0, id: 0, type: checked::STRING, .. })
+        s.locals->push(WalkLocal{ index: 1, start: 0, id: 1, type: checked::STRING, .. })
+        s.locals[1].state.loan = 2
+        s.locals[1].writable = i == 1
+        if i == 2 {
+            s.locals[1].state.sources = 1
+        }
+        testing::expect(s->worker_kept(c.file.arena, 4, i == 3) == (i == 0))
+        testing::expect(!s.unmet)
+    }
+}
+
+test "a view of static text has nothing to go on to" {
+    // The loan of the second local: its own path, as static text has it, and
+    // the first one, a list that the loop changed before the `spawn` or didn't.
+    for i, loan in [_]u32([4, 2, 2]) {
+        let c: Rules = trial_rules()
+        var s = Walk{ out: checked::Bodies.new(), group: 3, .. }
+        s.locals->push(
+            WalkLocal{ index: 0, start: 0, writable: true, id: 0, type: checked::STRING, .. },
+        )
+        s.locals->push(WalkLocal{ index: 1, start: 0, id: 1, type: checked::STRING, .. })
+        s.locals[1].state.loan = loan
+        testing::expect((s.taken_from(2) == null) == (i == 0) && s.taken_from(1) == null)
+        testing::expect(s.origin(4) == loan)
+        if i == 2 {
+            // Several views: which one it is isn't known.
+            s.locals[1].state.sources = 1
+        }
+        testing::expect(s->worker_kept(c.file.arena, 4, false) == (i != 2))
+    }
+}
+
+test "a change refused beside a task leaves the views it would have ended" {
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    for i in 0..<3 {
+        s.locals->push(WalkLocal{ index: u32(i), start: 0, id: u32(i), type: checked::STRING, .. })
+        s.locals[i].state.invalid = i != 0
+    }
+    s.changes->push(
+        WalkChange{ local: 1, path: 2, statement: 7, call: null, replaceable: false, .. },
+    )
+    s.changes->push(
+        WalkChange{ local: 2, path: 2, statement: 6, call: null, replaceable: false, .. },
+    )
+    s->keep_changed_views(7)
+    // Only what statement 7 ended: what an earlier one did still counts.
+    testing::expect(!s.locals[1].state.invalid && s.locals[2].state.invalid)
+}

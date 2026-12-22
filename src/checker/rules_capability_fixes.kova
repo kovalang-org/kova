@@ -1,0 +1,130 @@
+import kova_compiler::checked
+import kova_compiler::ast
+
+pub fn (c: mut Rules)->is_std_type(t: checked::Type, name: String) bool!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let info: TypeRow = try c->table_type_at(i)
+    return c.source_in_std(info.src) && info.name == name
+}
+
+pub fn (c: mut Rules)->is_generator(t: checked::Type) bool!BodyError {
+    let s: ?u32 = t.named_index()
+    if s == null {
+        return false
+    }
+    let info: TypeRow = try c->table_type_at(s)
+    return c.source_in_std(info.src) && info.name == "random::PredictableGenerator"
+}
+
+pub fn (c: mut Rules)->passes_io_error() bool!BodyError {
+    let scope: RepairScope = try c->repair_scope()
+    let passes: bool!RowError = c.input->header_passes_io_error(scope)
+    if passes.error != null {
+        return BodyError.PrefixDamage
+    }
+    return passes
+}
+
+pub fn (c: mut Rules)->header_edit(
+    need: ?RulesCapability,
+    fails: bool,
+) RulesHeaderEditResult!BodyError {
+    let scope: RepairScope = try c->repair_scope()
+    let result: RulesHeaderEditResult!RowError = c.input->header_edit(c.src, scope, need, fails)
+    if result.error != null {
+        return BodyError.PrefixDamage
+    }
+    return result
+}
+
+fn (c: mut Rules)->repair_scope() RepairScope!BodyError {
+    let scope: RulesScope = c.scope(null)
+    var out = RepairScope{
+        header: c.current_header(),
+        is_main: scope.is_main,
+        public: scope.public,
+        fixed_by: try c.fixed_by(null),
+        io: c.repair_local("io"),
+        cpu: c.repair_local("cpu"),
+        sim: c.repair_local("sim"),
+        ..
+    }
+    let sig: ?RulesSignature = scope.signature
+    if sig != null {
+        out.callee = c.table_callee(sig).clone()
+        out.name = try c->named(sig)
+    }
+    return out
+}
+
+fn (c: Rules).repair_local(name: String) ?checked::Type {
+    let i: ?u32 = c.find_local(name)
+    if i == null {
+        return null
+    }
+    return c.rows.locals.rows[usize(i)].type
+}
+
+pub fn (c: Rules).fixed_by(key: ?usize) ?String!BodyError {
+    let scope: RulesScope = c.scope(key)
+    if scope.signature == null || scope.anon {
+        return null
+    }
+    let d: ast::Decl = c.file.decls[c.decl]
+    match d {
+        ast::Decl.Func => {
+            if d.value.exported != null {
+                return "C"
+            }
+        }
+        _ => return null
+    }
+    if key != null {
+        return diagnostic_text(c.rows.enclosing[key].fixed_by)
+    }
+    return diagnostic_text(c.input.fixed_by)
+}
+
+pub fn (c: mut Rules)->missing_capability(at: u32, cap: RulesCapability) !BodyError {
+    let bit: u64 = cap.lacked_bit()
+    if (c.ctx.lacks & bit) != 0 {
+        return
+    }
+    c.ctx.lacks |= bit
+    let scope: RepairScope = try c->repair_scope()
+    let result: !RowError = c.input->missing_capability(
+        c.src,
+        c.file.arena,
+        scope,
+        at,
+        cap,
+        mut c.diags,
+    )
+    if result.error != null {
+        return BodyError.PrefixDamage
+    }
+}
+
+pub fn (c: mut Rules)->sig_without(skip: usize) String!BodyError {
+    let header: ?RulesHeader = c.current_header()
+    if header == null {
+        panic("expected a function header")
+    }
+    var h: ?ast::FnHeader = own header.decl
+    if h == null {
+        panic("expected a function declaration")
+    }
+    var k: usize = skip
+    if h.value != null {
+        k -= 1
+    }
+    h.params->remove_at(k)
+    let sig: SignatureRow = try c->signature_declaration(RulesSignature.Current)
+    if sig.callee.access.public {
+        return "pub ${h.render(c.src)}"
+    }
+    return h.render(c.src)
+}

@@ -1,0 +1,490 @@
+//! A failed lookup can finish a body only after ruling out competing
+//! declarations and fixes. Do the module probes only on that cold path.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+fn (s: Walk).lookup_root(a: ast::Arena) ?ast::ExprRef {
+    if (
+        s.reason != 0
+        || s.pending != 0
+        || s.root_stmts.count == 0
+        || s.drops.scopes.len() != 1
+        || s.try_guards.len() != 0
+        || s.warnings.items.len() != 0
+    ) {
+        return null
+    }
+    let stmts: []ast::Stmt = a.stmts(s.root_stmts)
+    let i = usize(s.drops.scopes[0].statement - s.root_stmts.start)
+    let stmt: ast::Stmt = stmts[i]
+    match stmt {
+        ast::Stmt.Ret => {
+            if i + 1 != stmts.len() {
+                return null
+            }
+            return stmt.value.value
+        }
+        ast::Stmt.Expr => return stmt.value
+        ast::Stmt.Local => {
+            let d: ast::Local = stmt.value
+            if d.pull || d.place != null || d.type_name != null || d.go != null || d.mutable {
+                return null
+            }
+            return d.value
+        }
+        _ => return null
+    }
+}
+
+// A direct try operand fails with its call. A failed if condition must not hide
+// errors in either arm. Neither rule extends to nested arguments or operators.
+fn (s: Walk).lookup_site(a: ast::Arena) ?ast::ExprRef {
+    let root: ?ast::ExprRef = s.lookup_root(a)
+    if root == null {
+        return root
+    }
+    let k: ast::ExprKind = a.expr(root).kind
+    match k {
+        ast::ExprKind.Try => {
+            // An earlier binding may still owe a writer finish on this exit.
+            for i, local in s.locals {
+                if local.writer && s.writer_open(i + 1) {
+                    return null
+                }
+            }
+            return k.value
+        }
+        ast::ExprKind.If => {
+            if k.value.branches.count == 1 {
+                return a.branches.get(k.value.branches)[0].cond
+            }
+        }
+        _ => return root
+    }
+    return null
+}
+
+fn (s: mut Walk)->fail_site(a: ast::Arena, reason: usize) checked::Type {
+    let root: ?ast::ExprRef = s.lookup_root(a)
+    if root != null {
+        match a.expr(root).kind {
+            ast::ExprKind.If => {
+                // This value only lets checking continue into the arms.
+                // The report keeps every dependent row unpublished.
+                return s->emit(checked::BOOL, checked::ExprKind.Bool{ value: false })
+            }
+            _ => {}
+        }
+    }
+    return s->lookup_failure(a, reason)
+}
+
+// Only a complete statement or initializer can resume at its boundary.
+fn (s: mut Walk)->lookup_failure(a: ast::Arena, reason: usize) checked::Type {
+    let i = usize(s.drops.scopes[0].statement - s.root_stmts.start)
+    if i + 1 == usize(s.root_stmts.count) {
+        match a.stmts(s.root_stmts)[i] {
+            ast::Stmt.Ret, ast::Stmt.Expr => return s->refuse(reason)
+            _ => {}
+        }
+    }
+    return s->stop(1128)
+}
+
+fn (b: BodyInput).module_misses(names: Names, module: u32, name: String) bool {
+    let slot: ?u32!RowError = names.in_module(b.types.installed(), b.modules, module, name)
+    return slot.error == null && slot == null
+}
+
+fn (b: BodyInput).absent_from_modules(names: Names, name: String) bool {
+    for i in 0..<b.modules.prefixes.len() {
+        if !b.module_misses(names, u32(i), name) {
+            return false
+        }
+    }
+    return true
+}
+
+// A visible expected enum takes precedence over every other enum,
+// including for a null-like spelling such as None.
+fn (b: mut BodyInput)->visible_variant(src: diag::Source, name: String, want: checked::Type) ?u32 {
+    let id: ?u32 = want.named_index()
+    if id == null || b.types->demand(id) == null {
+        return null
+    }
+    let row: TypeRow = b.types.row(id)
+    if row.variant(name) == null || (!row.public && !b.sees_source(src, row.src)) {
+        return null
+    }
+    return id
+}
+
+// A failed receiver short-circuits field reads and method calls, but
+// an index still checks its operand. Keep the first access for module
+// lookup, which may repair it rather than diagnosing an unknown name.
+fn first_access(
+    src: diag::Source,
+    a: ast::Arena,
+    root: ast::ExprRef,
+    e: ast::ExprRef,
+) ?ast::ExprRef {
+    var access: ast::ExprRef = root
+    for access != e {
+        let k: ast::ExprKind = a.expr(access).kind
+        let object: ast::ExprRef
+        match k {
+            ast::ExprKind.Field => {
+                if (
+                    k.arrow != null
+                    || k.colons
+                    || parser::is_one_of(k.name.text(src), ["await", "lock", "spawn"])
+                ) {
+                    return null
+                }
+                object = k.object
+            }
+            ast::ExprKind.MethodCall => {
+                if k.arrow || k.type_args != null {
+                    return null
+                }
+                object = k.object
+            }
+            ast::ExprKind.Index => {
+                let arg: ast::ExprKind = a.expr(k.index).kind
+                match arg {
+                    ast::ExprKind.Int => {
+                        if arg.c != null || arg.negative || arg.magnitude > 0x7fffffff {
+                            return null
+                        }
+                    }
+                    _ => return null
+                }
+                object = k.object
+            }
+            _ => return null
+        }
+        if object == e {
+            return access
+        }
+        access = object
+    }
+    return null
+}
+
+// A failed call can be the receiver of a longer expression. As with a
+// missing name, later selections have no type to dispatch on. Do not
+// resume a conditional with a stand-in for only part of its condition.
+fn (s: Walk).lookup_receiver(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    let root: ?ast::ExprRef = s.lookup_site(a)
+    if root == null || root == e {
+        return root == e
+    }
+    return s.lookup_root(a) == root && first_access(src, a, root, e) != null
+}
+
+// These arguments neither need a contextual type nor introduce another
+// diagnostic. A failed call still checks them independently of any formal.
+fn (s: Walk).lookup_args(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    args: []ast::ExprRef,
+) bool {
+    return s.lookup_operands(b, src, a, args, false)
+}
+
+fn (s: Walk).lookup_operands(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    args: []ast::ExprRef,
+    standalone: bool,
+) bool {
+    for arg in args {
+        let k: ast::ExprKind = a.expr(arg).kind
+        match k {
+            // A missing function supplies no formal for an anonymous
+            // argument. Its body is not checked in isolation.
+            ast::ExprKind.Anon => {
+                if !standalone {
+                    return false
+                }
+            }
+            ast::ExprKind.BorrowMut => {
+                // Without a formal, mut only marks a borrowed place. A
+                // writable slice parameter at entry has no earlier loans.
+                if !standalone || s.drops.scopes[0].statement != s.root_stmts.start {
+                    return false
+                }
+                let inner: ast::ExprKind = a.expr(k.value).kind
+                let slot: usize
+                match inner {
+                    ast::ExprKind.Name => slot = s.slot(src.spelling(inner.text))
+                    _ => return false
+                }
+                if slot == 0 || slot > s.parameters {
+                    return false
+                }
+                let local: WalkLocal = s.locals[slot - 1]
+                if !local.state.live || !local.writable || !b.is_loaded_slice(local.type) {
+                    return false
+                }
+            }
+            ast::ExprKind.Name => {
+                let slot: usize = s.slot(src.spelling(k.text))
+                if slot == 0 {
+                    return false
+                }
+                let local: WalkLocal = s.locals[slot - 1]
+                if (
+                    !local.state.live
+                    || (
+                        slot > s.parameters
+                        && (
+                            local.writable
+                            || local.state.once != 0
+                            || local.state.invalid
+                            || local.state.maybe
+                            || local.state.loan != 0
+                            || local.state.missing != 0
+                            || local.writer
+                        )
+                    )
+                    || (
+                        !local.type.is_number()
+                        && !local.type.is_lanes()
+                        && local.type != checked::BOOL
+                        && local.type != checked::STRING
+                        && !(
+                            slot <= s.parameters
+                            && (b.is_loaded_slice(local.type) || b.plain_capability(local.type))
+                        )
+                    )
+                ) {
+                    return false
+                }
+            }
+            ast::ExprKind.Float => {
+                if k.c != null || (f64.parse(src.spelling(k.digits)) ?? f64.INF) == f64.INF {
+                    return false
+                }
+            }
+            ast::ExprKind.Bool, ast::ExprKind.String => {}
+            ast::ExprKind.Int => {
+                if k.c != null {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    return true
+}
+
+// The `for` range that ends in `e`.
+fn (s: Walk).range_ending(a: ast::Arena, e: ast::ExprRef) ?ast::Range {
+    if s.constant {
+        return null
+    }
+    let at: u32 = s.drops.scopes[s.drops.scopes.len() - 1].statement
+    let stmt: ast::Stmt = a.all_statements()[usize(at)]
+    match stmt {
+        ast::Stmt.For => {
+            let header: ast::ForHeader = stmt.value.header
+            match header {
+                ast::ForHeader.Range => {
+                    if header.value.end.strip_parens(a) == e {
+                        return header.value
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (s: mut Walk)->lookup_edit(
+    b: BodyInput,
+    src: diag::Source,
+    at: u32,
+    code: own String,
+    message: own String,
+    proposed: RulesEdit,
+) {
+    var edit: RulesEdit = proposed.clone()
+    edit->group(src.text, trim_spaces_end(src.text[..<usize(edit.start)]), "")
+    let piece = diag::Piece{ start: edit.start, end: edit.end, text: edit.text.clone(), .. }
+    var pieces = List<diag::Piece>.from([own piece])
+    let unused: String = b.scope.left_unused(src, mut pieces)
+    s.reports->add_edit(
+        src,
+        at,
+        own code,
+        own message,
+        "${edit.lead}`${edit.text}`${edit.note}${unused}",
+        own pieces,
+    )
+}
+
+// Parsing a named float is a legitimate probe. Only a required f64
+// or a default asks for the constant itself. Replace the whole default
+// only when its right side cannot have an independent diagnostic.
+fn (s: mut Walk)->parse_constant(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    key: RulesConstantKey,
+) bool {
+    if (
+        s.drops.scopes.len() != 1
+        || s.root_stmts.count == 0
+        || s.reason != 0
+        || s.pending != 0
+        || s.warnings.items.len() != 0
+        || s.try_guards.len() != 0
+    ) {
+        return false
+    }
+    let current: u32 = s.drops.scopes[0].statement
+    let stmt: ast::Stmt = a.all_statements()[usize(current)]
+    let value: ?ast::ExprRef
+    let required: bool
+    match stmt {
+        ast::Stmt.Ret => {
+            if current + 1 != s.root_stmts.start + s.root_stmts.count || s.child {
+                return false
+            }
+            value = stmt.value.value
+            required = b.result == checked::TYPE_F64
+        }
+        ast::Stmt.Local => {
+            let d: ast::Local = stmt.value
+            if d.mutable || d.pull || d.place != null || d.go != null {
+                return false
+            }
+            value = d.value
+            required = d.type_name != null && d.type_name.text(src) == "f64"
+        }
+        _ => return false
+    }
+    if value == null {
+        return false
+    }
+    if value == e {
+        if !required {
+            return true
+        }
+    } else {
+        let k: ast::ExprKind = a.expr(value).kind
+        match k {
+            ast::ExprKind.Binary => {
+                if k.op != ast::BinOp.Default || k.lhs.strip_parens(a) != e {
+                    return false
+                }
+                match a.expr(k.rhs).kind {
+                    ast::ExprKind.Float => {}
+                    _ => return false
+                }
+                if !s.lookup_args(b, src, a, [k.rhs]) {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    s->lookup_edit(
+        b,
+        src,
+        a.expr(e).start,
+        "parse-constant",
+        parse_constant_message(source_of(src, a, e), key),
+        RulesEdit.of(a.expr(value), key.parse_constant_text()),
+    )
+    s->lookup_failure(a, 1140)
+    return false
+}
+
+// A qualified receiver may still name a known type. Recover only when
+// the import or the builtin spelling is the sole obstacle to lookup,
+// so normal method checks still diagnose the arguments and the result.
+fn (s: mut Walk)->qualified_receiver(
+    b: mut BodyInput,
+    src: diag::Source,
+    text: String,
+    at: u32,
+) checked::Type {
+    let sep: ?usize = text.index_of("::")
+    if sep == null || src.in_std || s.reason != 0 || b.scope.dotted_repair(at) != null {
+        return checked::ERR
+    }
+    let head: String = text[..<sep]
+    let tail: String = text[(sep + 2)..]
+    if b.scope.rejected_import(head) != null || !ast::is_type_shaped(tail) {
+        return checked::ERR
+    }
+    let module: ?u32 = b.scope.lookup(b.modules, head)
+    if (
+        module == null
+        || module >= b.modules.user
+        || b.modules.last(module) != head
+        || b.modules.std_only(module)
+    ) {
+        return checked::ERR
+    }
+    if module == ROOT_MODULE {
+        let bare: ?String = b.scope.std_builtin(b.modules, text)
+        if bare == null || (!tail.ends_with(">") && tail != "String") {
+            return checked::ERR
+        }
+        let t: checked::Type = b->resolve_type_name(src, tail, 0, at + u32(sep + 2), false)
+        if t == checked::ERR {
+            return checked::ERR
+        }
+        s.reports->add(
+            src,
+            at,
+            "builtin-path",
+            "`${bare}` is a built-in container, written bare in every file: there is no `std::${bare}`",
+            "write `${bare}`",
+        )
+        return t
+    }
+    if (
+        b.scope.imported(module) || tail.contains("<") || tail.contains(":") || module == PTR_MODULE
+    ) {
+        return checked::ERR
+    }
+    let id: ?u32!RowError = b.type_names.in_module(b.types.installed(), b.modules, module, tail)
+    // resolve_type_name has already demanded the row before checking
+    // whether the spelling of its module is visible in this file.
+    if id.error != null || id == null || !b.types.holds(id) {
+        return checked::ERR
+    }
+    let row: TypeRow = b.types.row(id)
+    if (
+        !row.public
+        || row.generic != null
+        || row.alias != null
+        || row.in_test_file
+        || row.iface != null
+    ) {
+        return checked::ERR
+    }
+    b.scope.missing_import(
+        src,
+        at,
+        "`${head}` is not imported in this file",
+        module,
+        b.modules,
+        b.packages,
+        mut s.reports,
+    )
+    let t: checked::Type = checked::Type.of_named(id)
+    b->mark_written_type(t, at)
+    return t
+}

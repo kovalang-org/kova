@@ -1,7 +1,7 @@
 import std::mem
-import kova_selfhost::ast
-import kova_selfhost::checked
-import kova_selfhost::diag
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
 
 // The package declaration pass has already exposed public names and reported
 // spelling errors. Resolve against that same scope here, keeping type state
@@ -13,8 +13,7 @@ struct ConstantDecl {
     origin: ?ConstantOrigin = null,
 }
 
-// zig: declarations.zig:constType
-fn (c: mut Engine)->const_type(k: usize) !BodyError {
+fn (c: mut Rules)->const_type(k: usize) !BodyError {
     if (
         k >= c.input.consts.values.declarations.len()
         || c.input.consts.values.declarations[k].type_state != ConstState.Unchecked
@@ -33,7 +32,7 @@ fn (c: mut Engine)->const_type(k: usize) !BodyError {
     c.input.consts.rows[k].type = result
 }
 
-fn (c: mut Engine)->resolve_constant_type(k: usize) checked::Type!BodyError {
+fn (c: mut Rules)->resolve_constant_type(k: usize) checked::Type!BodyError {
     let slot: usize = c.input.consts.values.declarations[k].slot
     let d: ast::Decl = c.file.decls[slot].clone()
     let decl: ast::Const
@@ -82,40 +81,36 @@ fn (c: mut Engine)->resolve_constant_type(k: usize) checked::Type!BodyError {
     }
     // This pass runs after fill_pending: the complete field graph is available
     // even for instances. Reject the annotation before checking the literal.
-    if try c->engine_not_const_type(written.start, decl, t) {
+    if try c->not_const_type(written.start, decl, t) {
         return checked::ERR
     }
-    if (
-        try c->engine_aggregate_const_type(t)
-        && try c->engine_clock_in_const(written.start, decl, t)
-    ) {
+    if try c->aggregate_const_type(t) && try c->clock_in_const(written.start, decl, t) {
         return checked::ERR
     }
     return t
 }
 
-// zig: declarations.zig:constLength
-pub fn (c: mut Engine)->const_length(name: ast::Name) ?EngineLength!BodyError {
+pub fn (c: mut Rules)->const_length(name: ast::Name) ?RulesLength!BodyError {
     let text: String = name.text(c.src).clone()
-    let slot: ?u32 = try c.engine_find_const(text)
+    let slot: ?u32 = try c.find_const(text)
     if slot == null {
         return null
     }
     if slot < c.input.consts.frozen {
-        return try c->engine_length_of(name, slot)
+        return try c->length_of(name, slot)
     }
     let k: usize = usize(slot - c.input.consts.frozen)
     if (
         k < c.input.consts.values.declarations.len()
         && c.input.consts.values.declarations[k].type_state == ConstState.Checking
     ) {
-        c->engine_report(
+        c->report(
             name.start,
             "constant-cycle",
             "`${text}` is the length of an array in its own type",
             "write the length itself, as `[4]`",
         )
-        return EngineLength{ type: checked::ERR, .. }
+        return RulesLength{ type: checked::ERR, .. }
     }
     try c->const_type(k)
     c.input.consts.rows[k].used = true
@@ -124,7 +119,7 @@ pub fn (c: mut Engine)->const_length(name: ast::Name) ?EngineLength!BodyError {
     }
     let t: checked::Type = c.input.consts.rows[k].type
     if c.input.types.aggregate_const_type(t) {
-        return EngineLength{ type: t, .. }
+        return RulesLength{ type: t, .. }
     }
     if c.input.consts.rows[k].state != ConstState.Checked {
         let resolving: bool = c.input.consts.values.resolving
@@ -135,12 +130,12 @@ pub fn (c: mut Engine)->const_length(name: ast::Name) ?EngineLength!BodyError {
             return result.error
         }
     }
-    return try c->engine_length_of(name, slot)
+    return try c->length_of(name, slot)
 }
 
 // WrittenType reads decimal lengths. Resolve bracket names before handing it
 // the spelling; the lookup and diagnostics use original source positions.
-fn (c: mut Engine)->constant_lengths(text: String, start: u32) ?String!BodyError {
+fn (c: mut Rules)->constant_lengths(text: String, start: u32) ?String!BodyError {
     var result: String = ""
     var first: usize = 0
     for i in 0..<text.len() {
@@ -159,9 +154,9 @@ fn (c: mut Engine)->constant_lengths(text: String, start: u32) ?String!BodyError
         }
         let at: u32 = start + u32(a)
         let name = ast::Name{ start: at, spelling: diag::Spelling.span(at, start + u32(b)) }
-        let length: ?EngineLength = try c->const_length(name)
+        let length: ?RulesLength = try c->const_length(name)
         if length == null {
-            c->engine_report(
+            c->report(
                 at,
                 "array-length",
                 "the length of an array is an integer literal or a constant, and there is no constant `${word}`",
@@ -173,14 +168,14 @@ fn (c: mut Engine)->constant_lengths(text: String, start: u32) ?String!BodyError
             return null
         }
         if !length.type.is_int() {
-            let ty: String = try c->engine_tn(length.type)
+            let ty: String = try c->type_text(length.type)
             let fix: String
             if ty == "std::Duration" {
                 fix = "declare a count of it in a unit, as `const ${word}_SECONDS: usize = usize(${word} / 1s)`, and write `[${word}_SECONDS]`"
             } else {
                 fix = "declare `${word}` with an integer type, as `const ${word}: usize = …`"
             }
-            c->engine_report(
+            c->report(
                 at,
                 "array-length",
                 "the length of an array is an integer, and `${word}` is ${diag::an(ty)}",
@@ -194,7 +189,7 @@ fn (c: mut Engine)->constant_lengths(text: String, start: u32) ?String!BodyError
         }
         let n = Exact.of_bits(value)
         if n.negative {
-            c->engine_report(
+            c->report(
                 at,
                 "array-length",
                 "`${word}` is ${n.text()}, and an array's length is 0 or more",
@@ -210,8 +205,8 @@ fn (c: mut Engine)->constant_lengths(text: String, start: u32) ?String!BodyError
     return result
 }
 
-// Zig's `aggregateConstType`: whether `t`, or the item of the arrays it is,
-// is a struct or an enum, whose value is checked field by field.
+// Whether `t`, or the item of the arrays it is, is a struct or an enum, whose
+// value is checked field by field.
 fn (s: TypeStore).aggregate_const_type(t: checked::Type) bool {
     var item: checked::Type = t
     for let of = s.array_item(item) {
@@ -234,9 +229,9 @@ fn (s: TypeStore).aggregate_const_type(t: checked::Type) bool {
     )
 }
 
-// Zig's `notConstType`, negated and without its reports: whether a constant
-// can hold `t`, a number, a `bool`, a `String`, a `std::Duration`, a
-// plain-data struct or enum, an array of those, or an empty container.
+// Whether a constant can hold `t`, a number, a `bool`, a `String`, a
+// `std::Duration`, a plain-data struct or enum, an array of those, or an empty
+// container.
 fn (s: TypeStore).holds_constant(t: checked::Type) bool {
     if s.std_container(t) {
         return true
@@ -262,7 +257,7 @@ fn (s: TypeStore).holds_constant(t: checked::Type) bool {
     return !clock && s.aggregate_const_type(item) && s.is_plain(item)
 }
 
-// Zig's `isContainer`: a `List`, `Map` or `Set` of `std`.
+// A `List`, `Map` or `Set` of `std`.
 fn (s: TypeStore).std_container(t: checked::Type) bool {
     let i: ?u32 = t.named_index()
     if i == null {
@@ -281,8 +276,7 @@ fn (r: TypeRow).std_time(name: String) bool {
     return r.src.in_std() && r.name == name
 }
 
-// zig: declarations.zig:notConstType
-fn (c: mut Engine)->not_constant_type(at: u32, d: ?ast::Const, t: checked::Type) bool!BodyError {
+fn (c: mut Rules)->not_constant_type(at: u32, d: ?ast::Const, t: checked::Type) bool!BodyError {
     if c.input.types.holds_constant(t) {
         return false
     }
@@ -291,17 +285,17 @@ fn (c: mut Engine)->not_constant_type(at: u32, d: ?ast::Const, t: checked::Type)
         item = of
     }
     let i: ?u32 = item.named_index()
-    let written: String = try c->engine_tn(t)
+    let written: String = try c->type_text(t)
     let cap: ?String = c.input.types.capability_in(t)
     if item.is_optional() {
-        let base: String = try c->engine_tn(item.base())
+        let base: String = try c->type_text(item.base())
         let fix: String
         if d == null {
             fix = "use `${base}` in place of the optional field type, or build the value in a function instead"
         } else {
             fix = "a constant always has its value: write `${base}`"
         }
-        c->engine_report(
+        c->report(
             at,
             "not-built",
             "`${written}` is an optional, and a constant of an optional type is not built yet",
@@ -316,21 +310,21 @@ fn (c: mut Engine)->not_constant_type(at: u32, d: ?ast::Const, t: checked::Type)
             "std::Cpu" => source = "a program derives one with `let cpu = io.cpu()`"
             _ => source = "a program uses `io: std::Io` or derives `let cpu = io.cpu()`"
         }
-        c->engine_report(
+        c->report(
             at,
             "constant-type",
             "a constant can't hold `${written}`: `${cap}` is a capability, which only a parameter or a local holds, and ${source}",
             capability_pass_fix(cap),
         )
     } else if i != null && c.input.types.row(i).std_time("std::Instant") {
-        c->engine_report(
+        c->report(
             at,
             "constant-type",
             "a constant can't hold `${written}`: a point in time has no literal, and only a clock gives one, `time::monotonic(io)`, when the program runs",
             "read the clock in the function that needs the point, `time::monotonic(io)`; a constant holds a span of time, as `const IDLE: std::Duration = 30s`, and `time::monotonic(io) + IDLE` is a point that far ahead",
         )
     } else if i != null && c.input.types.row(i).std_time("std::Timestamp") {
-        c->engine_report(
+        c->report(
             at,
             "constant-type",
             "a constant can't hold `${written}`: a timestamp has no literal",
@@ -350,7 +344,7 @@ fn (c: mut Engine)->not_constant_type(at: u32, d: ?ast::Const, t: checked::Type)
         } else {
             fix = "write the value it comes to; or make it once, in `main` or in a constructor, and pass it to what needs it"
         }
-        c->engine_report(
+        c->report(
             at,
             "constant-type",
             "a constant holds a number, a `bool`, a `String`, a `std::Duration`, a plain-data struct or enum, an array of those, or an empty `List`, `Map` or `Set`, and `${written}` is not one",

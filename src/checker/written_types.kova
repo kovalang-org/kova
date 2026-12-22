@@ -1,24 +1,24 @@
 //! Written types: a type as the parser spells it, as `?[]Pair<u8, String>`,
 //! read into a checked type against the type table, with the errors of a type
-//! written wrong. The table is the `TypeStore`, which owns its rows and
-//! interns the instances; the names declaration collection made are behind
-//! `NameScope`. This module only reads the spelling and decides which rows it
-//! names and which instances it asks for, in Zig's order.
+//! written wrong. The table is the `TypeStore`, which owns its rows and interns
+//! the instances; the names declaration collection made are behind `NameScope`.
+//! This module only reads the spelling and decides which rows it names and
+//! which instances it asks for, in the order written.
 //!
 //! The reading recurses on the spelling's nesting, which the parser bounds by
 //! its type depth guard.
 
 import c
-import kova_selfhost::host
+import kova_compiler::host
 import std
 import std::ascii
 import std::math
 import std::mem
-import kova_selfhost::ast
-import kova_selfhost::package
-import kova_selfhost::checked
-import kova_selfhost::diag
-import kova_selfhost::lexer
+import kova_compiler::ast
+import kova_compiler::package
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::lexer
 
 // What a written type reads of the names declaration collection made: the
 // declaration a name names in a file, a type alias's target, and the
@@ -142,12 +142,12 @@ pub struct Written {
     // Keep the spelling separate from the resolved type: two aliases of
     // the same type can have different bindings in the reader's module.
     alias: ?u32 = null,
-    spelling: ?EngineAliasSpelling = null,
+    spelling: ?RulesAliasSpelling = null,
     // A local array length reads constants in the active body's scope.
     local: bool = false,
-    body: List<Engine> = List<Engine>.new(),
+    body: List<Rules> = List<Rules>.new(),
     failure: ?BodyError = null,
-    references: List<EngineAliasReference> = List<EngineAliasReference>.new(),
+    references: List<RulesAliasReference> = List<RulesAliasReference>.new(),
     names_c: bool = false,
     pointee: bool = false,
     exposed: ?ForeignExposure = null,
@@ -160,7 +160,6 @@ pub struct Written {
 }
 
 // Reads `w`, reporting a type written wrong; `checked::ERR` after an error.
-// zig: declarations.zig:resolve
 pub fn (w: WrittenType).resolve(
     src: diag::Source,
     scope: []Scoped,
@@ -185,7 +184,6 @@ pub fn (w: WrittenType).resolve_over(
     return r->resolve_over(w, hole, src, scope, mut names, mut store, mut diags)
 }
 
-// zig: declarations.zig:resolveOver
 fn (r: mut Written)->resolve_over(
     w: WrittenType,
     hole: ?u64,
@@ -206,9 +204,8 @@ fn (r: mut Written)->resolve_over(
     r.names_c = false
     let t: checked::Type = r->resolve(0, w.text.len(), src, scope, mut names, mut store, mut diags)
     r.spelling = r.resolved_spelling(t, store)
-    // zig: written_types.zig:resolveWritten
     if store.collecting_declarations && r.spelling != null && !r.local {
-        let site = EngineTypeSite{ src: SourceRef.File{ index: w.file }, start: w.start }
+        let site = RulesTypeSite{ src: SourceRef.File{ index: w.file }, start: w.start }
         store.type_spellings->put(site, r.spelling.clone())
     }
     if t == checked::ERR {
@@ -291,7 +288,6 @@ fn top_bang(text: String, a: usize, b: usize) ?usize {
 }
 
 // A side of `!` without the parentheses around the whole of it.
-// zig: written_types.zig:unparen
 fn unparen(text: String, a: usize, b: usize) [2]usize {
     if b - a < 2 || text[a] != '(' || text[b - 1] != ')' {
         return [a, b]
@@ -578,7 +574,7 @@ fn (w: mut Written)->resolve_inner(
             }
         }
     }
-    if !src.in_std && store.capability_of(t) == EngineCapability.Capability {
+    if !src.in_std && store.capability_of(t) == RulesCapability.Capability {
         diags->add(
             src,
             w.part_start(src, r, b),
@@ -598,7 +594,6 @@ fn (w: mut Written)->resolve_inner(
         )
         return checked::ERR
     }
-    // zig: written_types.zig:Written.resolve
     // A written instance supersedes a construction site, but not an earlier spelling.
     let i: ?u32 = t.named_index()
     if i != null && i >= store.frozen_len() {
@@ -632,24 +627,18 @@ fn (w: mut Written)->checked_pointer(
     diags: mut diag::DiagnosticList,
 ) checked::Type {
     let parsed = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
-    var c: Engine = store->take_type_reader(src.clone(), own parsed, w.file, mut diags)
+    var c: Rules = store->take_type_reader(src.clone(), own parsed, w.file, mut diags)
     if !src.root && !src.in_std {
         c.input.units = names.module_units()
     }
-    let key = EngineWkey{ start: w.start, len: w.text.len(), at: w.at, .. }
-    let invalid: bool!BodyError = c->engine_written_value_meant(
-        key,
-        r,
-        w.text[a..<r],
-        w.text[r..<b],
-        to,
-    )
+    let key = RulesWkey{ start: w.start, len: w.text.len(), at: w.at, .. }
+    let invalid: bool!BodyError = c->written_value_meant(key, r, w.text[a..<r], w.text[r..<b], to)
     store.* = own c.input.types
     diags.* = own c.diags
     if invalid.error != null {
         match invalid.error {
             BodyError.PrefixDamage => store.bad_bucket = true
-            _ => return w->unported(src, w.inner_start(r), own c.refused)
+            _ => return w->unhandled(src, w.inner_start(r), own c.refused)
         }
         return checked::ERR
     }
@@ -671,9 +660,9 @@ fn (w: mut Written)->c_named(
     diags: mut diag::DiagnosticList,
 ) checked::Type {
     let parsed = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
-    var c: Engine = store->take_type_reader(src.clone(), own parsed, w.file, mut diags)
-    let key = EngineWkey{ start: w.start, len: w.text.len(), .. }
-    let result: checked::Type!BodyError = c->engine_written_c_named(
+    var c: Rules = store->take_type_reader(src.clone(), own parsed, w.file, mut diags)
+    let key = RulesWkey{ start: w.start, len: w.text.len(), .. }
+    let result: checked::Type!BodyError = c->written_c_named(
         key,
         a,
         w.text[a..<b],
@@ -686,21 +675,21 @@ fn (w: mut Written)->c_named(
     if result.error != null {
         match result.error {
             BodyError.PrefixDamage => store.bad_bucket = true
-            _ => return w->unported(src, w.inner_start(r), own c.refused)
+            _ => return w->unhandled(src, w.inner_start(r), own c.refused)
         }
         return checked::ERR
     }
     return result
 }
 
-fn (w: Written).resolved_spelling(t: checked::Type, store: TypeStore) ?EngineAliasSpelling {
+fn (w: Written).resolved_spelling(t: checked::Type, store: TypeStore) ?RulesAliasSpelling {
     if t == checked::ERR || w.alias == null {
         return null
     }
     if w.references.len() == 0 {
-        return EngineAliasSpelling{ text: w.text.clone(), declaration: w.alias, .. }
+        return RulesAliasSpelling{ text: w.text.clone(), declaration: w.alias, .. }
     }
-    return EngineAliasSpelling{
+    return RulesAliasSpelling{
         text: w.text.clone(),
         declaration: null,
         references: w.references.clone(),
@@ -708,7 +697,7 @@ fn (w: Written).resolved_spelling(t: checked::Type, store: TypeStore) ?EngineAli
     }
 }
 
-fn (w: mut Written)->unported(src: diag::Source, start: u32, name: own String) checked::Type {
+fn (w: mut Written)->unhandled(src: diag::Source, start: u32, name: own String) checked::Type {
     if w.gap == null {
         w.gap = CheckGap.of(src, start, own name)
     }
@@ -739,7 +728,6 @@ fn (names: Declared).bound_header(file: u32) ?ForeignHeader in names {
     return names.headers[usize(number)]
 }
 
-// zig: declarations.zig:resolveOver.Names.lookup
 pub fn (names: mut Declared)->lookup_written(
     w: mut Written,
     a: usize,
@@ -791,16 +779,16 @@ pub fn (names: mut Declared)->lookup_written(
     }
     if text.starts_with("c::") {
         if usize(w.file) >= names.files.len() {
-            return w->unported(src, start, "zig:c_names.zig:written")
+            return w->unhandled(src, start, "c_names:written")
         }
         let number: ?u32 = names.files[usize(w.file)].c
         if number != null && names.bound_header(w.file) == null {
-            return w->unported(src, start, "zig:c_names.zig:written")
+            return w->unhandled(src, start, "c_names:written")
         }
         if names.arguments.len() != 0 {
             // Declaration and body reads must intern the same C records, including
             // their callback fields. Lend the declaring file's header to the reader.
-            let c: mut Engine = mut names.arguments[0]
+            let c: mut Rules = mut names.arguments[0]
             c->argument_source(SourceRef.File{ index: w.file })
             mem::swap(mut c.input.scope, mut names.files[usize(w.file)])
             if number != null {
@@ -809,7 +797,7 @@ pub fn (names: mut Declared)->lookup_written(
             mem::swap(mut c.input.types, mut store)
             mem::swap(mut c.diags, mut diags)
             c.refused = ""
-            let result: checked::Type!BodyError = c->engine_written(text, start, w.exposed)
+            let result: checked::Type!BodyError = c->written_c_type(text, start, w.exposed)
             mem::swap(mut c.diags, mut diags)
             mem::swap(mut c.input.types, mut store)
             if number != null {
@@ -819,7 +807,7 @@ pub fn (names: mut Declared)->lookup_written(
             if result.error != null {
                 match result.error {
                     BodyError.PrefixDamage => store.bad_bucket = true
-                    _ => return w->unported(src, start, c.refused.clone())
+                    _ => return w->unhandled(src, start, c.refused.clone())
                 }
                 return checked::ERR
             }
@@ -847,10 +835,10 @@ pub fn (names: mut Declared)->lookup_written(
             match t.error {
                 BodyError.PrefixDamage => store.bad_bucket = true
                 _ => {
-                    if work.refused.starts_with("zig:") {
-                        return w->unported(src, start, own work.refused)
+                    if work.refused != "" {
+                        return w->unhandled(src, start, own work.refused)
                     }
-                    return w->unported(src, start, "zig:c_names.zig:written")
+                    return w->unhandled(src, start, "c_names:written")
                 }
             }
             return checked::ERR
@@ -912,7 +900,6 @@ pub fn (names: mut Declared)->lookup_written(
     }
     let split: ?usize = text.index_of("::")
     if split == null {
-        // zig: written_types.zig:moduleType
         if is_builtin_name(text) {
             let builtin_slot: ?u32!RowError = names.types.get(store.installed(), "std::${text}")
             if builtin_slot.error != null {
@@ -1027,9 +1014,7 @@ pub fn (names: mut Declared)->lookup_written(
         return checked::ERR
     }
     if text.len() != w.text.len() {
-        w.references->push(
-            EngineAliasReference{ text: text.clone(), index: found, constant: false },
-        )
+        w.references->push(RulesAliasReference{ text: text.clone(), index: found, constant: false })
     }
     if !has_args && store.row(found).alias != null {
         let alias: ?checked::Type = names->expand_alias(found, src, start, mut store, mut diags)
@@ -1150,7 +1135,7 @@ fn Written.check_arity(
             "write them after it, as in `${d_name}<${fixed}>`",
         )
     } else {
-        // Zig writes the given arguments as written; this reader keeps their types.
+        // The given arguments keep their types.
         var fixed = ""
         for k in 0..<params {
             if k > 0 {
@@ -1355,13 +1340,13 @@ pub fn (n: mut Declared)->apply_args(
     if n.arguments.len() == 0 {
         return store->instance(decl, types)
     }
-    let args = EngineTypeArgs{ types: own types, texts: own texts }
+    let args = RulesTypeArgs{ types: own types, texts: own texts }
     let at: u32 = w.part_start(src, a, lt)
     n.arguments[0]->argument_source(SourceRef.File{ index: w.file })
     mem::swap(mut n.arguments[0].input.types, mut store)
     mem::swap(mut n.arguments[0].diags, mut diags)
     n.arguments[0].refused = ""
-    let result: checked::Type!BodyError = n.arguments[0]->engine_with_args(
+    let result: checked::Type!BodyError = n.arguments[0]->with_args(
         at,
         w.text[a..<lt],
         decl,
@@ -1375,7 +1360,7 @@ pub fn (n: mut Declared)->apply_args(
             BodyError.PrefixDamage => store.bad_bucket = true
             _ => {}
         }
-        return w->unported(src, at, n.arguments[0].refused.clone())
+        return w->unhandled(src, at, n.arguments[0].refused.clone())
     }
     return result
 }
@@ -1391,7 +1376,7 @@ enum FunctionCheck {
 }
 
 fn (w: mut Written)->check_function_part(
-    c: mut Engine,
+    c: mut Rules,
     a: usize,
     b: usize,
     close: usize,
@@ -1406,25 +1391,19 @@ fn (w: mut Written)->check_function_part(
     mem::swap(mut c.input.types, mut store)
     mem::swap(mut c.diags, mut diags)
     c.refused = ""
-    let key = EngineWkey{ start: w.start, len: w.text.len(), .. }
+    let key = RulesWkey{ start: w.start, len: w.text.len(), .. }
     let text: String = w.text[a..<b]
     let result: bool!BodyError
     match part {
         FunctionCheck.Parameter => {
             let last: usize = args.len() - 1
-            result = c->engine_written_func_inner(key, text, written[last], part.mode, args[last])
+            result = c->written_func_inner(key, text, written[last], part.mode, args[last])
         }
         FunctionCheck.Capabilities => {
-            result = c->engine_written_func_scoped(key, text, close - a, written, args)
+            result = c->written_func_scoped(key, text, close - a, written, args)
         }
         FunctionCheck.Result => {
-            result = c->engine_written_func_inner(
-                key,
-                text,
-                [close + 2 - a, b - a],
-                null,
-                part.type,
-            )
+            result = c->written_func_inner(key, text, [close + 2 - a, b - a], null, part.type)
         }
     }
     mem::swap(mut c.diags, mut diags)
@@ -1434,7 +1413,7 @@ fn (w: mut Written)->check_function_part(
             BodyError.PrefixDamage => store.bad_bucket = true
             _ => {}
         }
-        w->unported(src, w.start, c.refused.clone())
+        w->unhandled(src, w.start, c.refused.clone())
         return false
     }
     return result
@@ -1645,7 +1624,6 @@ pub fn (names: mut Declared)->function_type(
     return store->function(FuncShape{ modes: modes, ret: returns }, args)
 }
 
-// zig: written_types.zig:Written.variadic
 fn (w: mut Written)->variadic(
     a: usize,
     b: usize,
@@ -1767,7 +1745,6 @@ fn Written.slice_of(
     return store->slice(item)
 }
 
-// zig: written_types.zig:holeLength
 fn (w: Written).hole_length(
     text: String,
     item: String,
@@ -1799,7 +1776,6 @@ fn (w: Written).hole_length(
     return null
 }
 
-// zig: written_types.zig:Written.length
 fn (w: mut Written)->length(
     text: String,
     at: u32,
@@ -1842,14 +1818,14 @@ fn (w: mut Written)->length(
     }
     let read: LengthRead
     if w.body.len() != 0 {
-        let c: mut Engine = mut w.body[0]
+        let c: mut Rules = mut w.body[0]
         if c.src.name == "" {
             c.src = src.clone()
         }
         mem::swap(mut c.input.types, mut store)
         mem::swap(mut c.diags, mut diags)
         let name = ast::Name{ start: at + 1, spelling: c.src->save_spelling(at + 1, text) }
-        let n: ?EngineLength!BodyError = c->engine_resolve_local_type_names_length(name)
+        let n: ?RulesLength!BodyError = c->resolve_local_type_names_length(name)
         mem::swap(mut c.diags, mut diags)
         mem::swap(mut c.input.types, mut store)
         if n.error != null {
@@ -1861,10 +1837,10 @@ fn (w: mut Written)->length(
         read = names->length_constant(w.file, src, text, at + 1, mut store, mut diags)
     }
     if read.gap != null {
-        w->unported(src, at + 1, read.gap.clone())
+        w->unhandled(src, at + 1, read.gap.clone())
         return null
     }
-    let found: ?EngineLength = read.length
+    let found: ?RulesLength = read.length
     if found == null {
         report(
             mut diags,
@@ -1881,7 +1857,7 @@ fn (w: mut Written)->length(
     }
     if found.declaration != null {
         w.references->push(
-            EngineAliasReference{ text: text.clone(), index: found.declaration, constant: true },
+            RulesAliasReference{ text: text.clone(), index: found.declaration, constant: true },
         )
     }
     if !found.type.is_int() {
@@ -1921,7 +1897,6 @@ fn (w: mut Written)->length(
     return n.lo
 }
 
-// zig: written_types.zig:lengthFix
 fn length_fix(text: String) String {
     if ast::is_constant_name(text) {
         return "declare it, as `const ${text}: usize = 4`, or write the length itself, as `[4]`"
@@ -2061,7 +2036,6 @@ fn (s: TypeStore).is_error(t: checked::Type) bool {
     return i != null && s.row(i).is_error
 }
 
-// zig: types.zig:TypeInfo.declName
 fn (r: TypeRow).declaration_name(s: TypeStore, i: u32) String {
     let d: u32 = r.decl(i)
     if d == i {
@@ -2071,7 +2045,6 @@ fn (r: TypeRow).declaration_name(s: TypeStore, i: u32) String {
 }
 
 // A declaration can name itself while its fields are being resolved.
-// zig: types.zig:Types.sliceItem
 fn (s: TypeStore).declared_slice_item(t: checked::Type) ?checked::Type {
     let i: ?u32 = t.named_index()
     if i == null {
@@ -2117,26 +2090,23 @@ pub fn (s: TypeStore).slice_return_owner(ret: checked::Type, item: checked::Type
     return "if the items can be cloned, return `List<${name}>` in place of the slice: clone the slice itself and keep any absence or error unchanged"
 }
 
-// zig: types.zig:Capability.named
-fn named_capability(name: String) ?EngineCapability {
+fn named_capability(name: String) ?RulesCapability {
     match name {
-        "std::Io" => return EngineCapability.Io
-        "std::Cpu" => return EngineCapability.Cpu
-        "std::Capability" => return EngineCapability.Capability
+        "std::Io" => return RulesCapability.Io
+        "std::Cpu" => return RulesCapability.Cpu
+        "std::Capability" => return RulesCapability.Capability
         _ => return null
     }
 }
 
-// zig: types.zig:TypeInfo.capability
-fn (r: TypeRow).row_capability() ?EngineCapability {
+fn (r: TypeRow).row_capability() ?RulesCapability {
     if r.param || !r.src.in_std() {
         return null
     }
     return named_capability(r.name)
 }
 
-// zig: types.zig:Types.capability
-fn (s: TypeStore).capability_of(t: checked::Type) ?EngineCapability {
+fn (s: TypeStore).capability_of(t: checked::Type) ?RulesCapability {
     let i: ?u32 = t.named_index()
     if i == null {
         return null
@@ -2393,39 +2363,39 @@ fn unknown_type(
 ) checked::Type {
     let text: String = w.text[a..<b]
     let parsed = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
-    var engine: Engine = store->take_declaration_file(
+    var rules: Rules = store->take_declaration_file(
         src.clone(),
         own parsed,
         w.file,
         names,
         mut diags,
     )
-    engine.input.nominal = names.nominal
-    let result: checked::Type!BodyError = engine->diagnose_missing_type(start, text)
-    store.* = own engine.input.types
-    diags.* = own engine.diags
+    rules.input.nominal = names.nominal
+    let result: checked::Type!BodyError = rules->diagnose_missing_type(start, text)
+    store.* = own rules.input.types
+    diags.* = own rules.diags
     if result.error != null {
         match result.error {
             BodyError.PrefixDamage => store.bad_bucket = true
-            _ => return w->unported(src, start, own engine.refused)
+            _ => return w->unhandled(src, start, own rules.refused)
         }
         return checked::ERR
     }
     return result
 }
 
-fn (c: mut Engine)->diagnose_missing_type(at: u32, text: String) checked::Type!BodyError {
-    let mode: EngineNameDiagnostics
+fn (c: mut Rules)->diagnose_missing_type(at: u32, text: String) checked::Type!BodyError {
+    let mode: RulesNameDiagnostics
     if text.starts_with("std::") && reported_std_import(c.src, c.diags) {
-        mode = EngineNameDiagnostics.ImportReported
+        mode = RulesNameDiagnostics.ImportReported
     } else {
-        mode = EngineNameDiagnostics.All
+        mode = RulesNameDiagnostics.All
     }
-    let found: ?checked::Type = try c->engine_module_type(at, text, mode)
+    let found: ?checked::Type = try c->module_type(at, text, mode)
     if found != null {
         return found
     }
-    try c->engine_unknown_type(at, text)
+    try c->unknown_type(at, text)
     return checked::ERR
 }
 
@@ -2468,7 +2438,6 @@ fn (h: TypeRow).decl_keyword() String {
     return "struct"
 }
 
-// zig: src/checker/written_types.zig:exportFn
 fn (w: mut Written)->export_fn(
     a: usize,
     b: usize,
@@ -2504,7 +2473,6 @@ struct Callback {
     signature: CallbackSignature,
 }
 
-// zig: src/checker/fn_pointers.zig:written
 fn (s: mut TypeStore)->written_callback(
     src: diag::Source,
     file: u32,
@@ -2604,7 +2572,6 @@ fn (s: mut TypeStore)->written_callback(
     return s->pointer(checked::Type.of_named(i))
 }
 
-// zig: src/checker/fn_pointers.zig:allowed
 fn (s: TypeStore).callback_allowed(
     src: diag::Source,
     at: u32,
@@ -2643,7 +2610,6 @@ fn (s: TypeStore).callback_allowed(
     return false
 }
 
-// zig: src/checker/exports.zig:optionalHandle
 fn (s: TypeStore).callback_handle(t: checked::Type) bool {
     if t.is_optional() {
         return t.depth() == 1 && s.export_handle(t.item()) != null
@@ -2651,7 +2617,6 @@ fn (s: TypeStore).callback_handle(t: checked::Type) bool {
     return s.export_handle(t) != null
 }
 
-// zig: exports.zig:handleOf
 fn (s: TypeStore).export_handle(t: checked::Type) ?u32 {
     let i: ?u32 = t.named_index()
     if i == null {
@@ -2671,13 +2636,11 @@ fn (s: TypeStore).export_handle(t: checked::Type) ?u32 {
     return i
 }
 
-// zig: src/checker/exports.zig:exportStruct
 fn (s: TypeStore).export_struct(t: checked::Type) bool {
     let i: ?u32 = t.named_index()
     return i != null && (s.row(i).exported || s.row(i).c_record != null)
 }
 
-// zig: src/checker/fn_pointers.zig:kindOf
 fn (s: TypeStore).callback_kind(mode: ParamMode, t: checked::Type) ?checked::ExportKind {
     if s.callback_handle(t) {
         if t.is_optional() && mode == ParamMode.Mut {
@@ -2713,7 +2676,6 @@ fn (s: TypeStore).callback_kind(mode: ParamMode, t: checked::Type) ?checked::Exp
     return null
 }
 
-// zig: src/checker/fn_pointers.zig:retKind
 fn (s: TypeStore).callback_result(t: checked::Type) ?checked::ExportRet {
     if export_scalar(t) || s.export_struct(t) {
         return checked::ExportRet.Value
@@ -2727,7 +2689,6 @@ fn (s: TypeStore).callback_result(t: checked::Type) ?checked::ExportRet {
     return null
 }
 
-// zig: src/checker/fn_pointers.zig:intText
 fn callback_int_text(t: checked::Type) String {
     if t == checked::USIZE {
         return "size_t"
@@ -2755,7 +2716,6 @@ fn reported_std_import(src: diag::Source, diags: diag::DiagnosticList) bool {
     return false
 }
 
-// zig: written_types.zig:selfType
 fn report_self_type(
     src: diag::Source,
     start: u32,
@@ -2796,7 +2756,6 @@ struct PlainFn {
     reported: bool = false,
 }
 
-// zig: declarations.zig:isParamShaped
 fn is_param_shaped(name: String) bool {
     if name.len() == 0 || name[0] < 'A' || name[0] > 'Z' {
         return false
@@ -2809,7 +2768,6 @@ fn is_param_shaped(name: String) bool {
     return true
 }
 
-// zig: declarations.zig:undeclaredParam
 fn undeclared_param(
     src: diag::Source,
     at: u32,
@@ -2856,7 +2814,6 @@ fn undeclared_param(
     )
 }
 
-// zig: written_types.zig:otherModuleType
 fn (d: Declared).other_module_type(
     file: u32,
     src: diag::Source,
@@ -2901,12 +2858,10 @@ fn (d: Declared).other_module_type(
     return found
 }
 
-// zig: tables.zig:sameModule
 fn (m: Modules).same_origin(src: diag::Source, home: u32) bool {
     return src.in_std == (home < m.user) && src.module == m.paths[usize(home)]
 }
 
-// zig: written_types.zig:spelledIn
 fn (m: Modules).spelled_at(src: diag::Source, home: ?u32, full: String) String in full {
     if (
         home == null
@@ -2927,7 +2882,6 @@ fn (m: Modules).spelled_at(src: diag::Source, home: ?u32, full: String) String i
     return full
 }
 
-// zig: written_types.zig:testOnlyType
 fn (m: Modules).test_only_type(
     src: diag::Source,
     at: u32,
@@ -2948,7 +2902,6 @@ fn (m: Modules).test_only_type(
     )
 }
 
-// zig: written_types.zig:reportSpan
 fn report_span(
     diags: mut diag::DiagnosticList,
     src: diag::Source,

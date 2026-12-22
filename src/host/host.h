@@ -45,7 +45,7 @@ int64_t kova_host_open_fds(int32_t *out, size_t out_len);
 // Executes `words[0]` with the rest as its arguments and this process's environment: the
 // words NUL-separated, `count` of them. Returns errno.
 int32_t kova_host_exec(const uint8_t *words, size_t words_len, size_t count);
-// errno's name as Zig's `E` spells it ("NOENT"), into `out`; its length.
+// errno's name without its E ("NOENT"), into `out`; its length.
 size_t kova_host_errno_name(int32_t err, uint8_t *out, size_t out_len);
 // errno's value: 0 ENOENT, 1 EACCES, 2 ENOTDIR.
 int32_t kova_host_errno_code(int32_t which);
@@ -235,6 +235,6 @@ int32_t kova_host_fresh_written(kova_written_resume resume, void *reader, const 
                                 void *names, void *store, void *diags, void *call);
 
 // A body check borrows both the source and its syntax arena read-only.
-typedef void (*kova_forward_resume)(void *, const void *, const void *, void *, void *);
-int32_t kova_host_fresh_forward(kova_forward_resume resume, void *state, const void *source,
+typedef void (*kova_walk_resume)(void *, const void *, const void *, void *, void *);
+int32_t kova_host_fresh_walk(kova_walk_resume resume, void *state, const void *source,
                                 const void *arena, void *input, void *call);

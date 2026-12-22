@@ -1,0 +1,174 @@
+//! A returned view that lies in a place its signature doesn't name, however
+//! many names lead there. The repairs that quote more of the function are in
+//! `walk_errors_views` and `walk_errors_copies`, which run first.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+struct WalkLies {
+    // The first name outside the parameter, and whether another way leads into it.
+    slot: usize = 0,
+    inside: bool = false,
+}
+
+// What the name in `slot` stands for, as `lies_in_parameter` follows it.
+fn (s: Walk).follow_lies(slot: usize, parameter: u32, found: mut WalkLies) {
+    // What such a way ends at isn't known, so nothing is said of it.
+    if slot == 0 {
+        return
+    }
+    let local: WalkLocal = s.locals[slot - 1]
+    let given: bool = local.state.once > 1 && !local.writable
+    if slot <= s.parameters {
+        if local.index == parameter && !local.owned {
+            found.inside = true
+            return
+        }
+    } else if local.unnamed != 0 {} else if local.walks() != 0 {
+        s.follow_lies(s.root(s.origin(local.walks())), parameter, mut found)
+        return
+    } else if local.return_item && !local.writable {
+        found.inside = true
+        return
+    } else if local.lock_data {} else if s.writable_binding(slot) {
+        s.follow_lies(s.root(s.origin(s.named_by(slot))), parameter, mut found)
+        return
+    } else if given && local.owned && local.state.loan == 0 && local.state.live {
+        // Every way that gives it a value gives it an owner.
+    } else if given && !(local.state.maybe && local.state.live) {
+        let loan: u32 = local.state.loan
+        if loan == 0 || !local.state.live {
+            return
+        }
+        if loan != u32(slot) * 2 {
+            s.follow_lies(s.root(loan), parameter, mut found)
+        }
+        var rest: u32 = local.state.sources
+        for rest != 0 {
+            let link: WalkOmission = s.field_link(rest)
+            s.follow_lies(s.root(link.field), parameter, mut found)
+            rest = link.prior
+        }
+        return
+    } else if !given && !local.owned {
+        let from: usize = s.root(local.state.loan)
+        if local.state.loan == 0 || from == slot {
+            return
+        }
+        s.follow_lies(from, parameter, mut found)
+        return
+    }
+    if found.slot == 0 {
+        found.slot = slot
+    }
+}
+
+fn (s: mut Walk)->lies_elsewhere(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    slot: usize,
+    parameter: u32,
+) bool {
+    let result: ?checked::Type = b.result
+    // A parameter named `_` has no slot.
+    var from: usize = 0
+    for i in 0..<s.parameters {
+        if s.locals[i].index == parameter {
+            from = i + 1
+        }
+    }
+    if result == null || from == 0 || s.child || !s.result_evidence() || s.reason != 0 {
+        return false
+    }
+    var found = WalkLies{ .. }
+    s.follow_lies(slot, parameter, mut found)
+    if found.slot == 0 {
+        return false
+    }
+    let local: WalkLocal = s.locals[found.slot - 1]
+    let whole: bool = local.owned && local.state.loan == 0
+    let given: bool = local.state.once > 1 && !local.writable && !whole
+    let name: String = s.parameter_name(found.slot)
+    let p: String = s.parameter_name(from)
+    let x: String = source_of(src, a, e.strip_parens(a))
+    let word: String
+    let body: String
+    let ends: String
+    if s.iterator_ {
+        word = "yield"
+        body = "the iterator"
+        ends = "ends"
+    } else {
+        word = "return"
+        body = "the function"
+        ends = "returns"
+    }
+    var payload: checked::Type = result
+    if payload.is_union() {
+        payload = payload.union_value()
+    }
+    var fix = "${word} an owner"
+    let copied: bool = payload.base() == checked::STRING || b.is_loaded_slice(payload)
+    if copied && whole && x == name {
+        fix->append(", `${x}`")
+    } else if copied {
+        fix->append(", `${x}.clone()`")
+    }
+    let header: ?String = s.escape_header(b, src, result)
+    if header != null {
+        if copied {
+            fix->append(",")
+        }
+        fix->append(" from `${header}`")
+    }
+    let borrowed: bool = found.slot <= s.parameters && !local.owned
+    if header == null || !borrowed {
+        fix->append(", without `in ${p}`")
+    }
+    let why: String
+    if borrowed {
+        let lies: String
+        if x == name {
+            lies = "is the parameter `${name}`"
+        } else {
+            lies = "lies in the parameter `${name}`"
+        }
+        if found.inside {
+            why = "${lies} too: a view ${word}ed lies in one parameter"
+        } else {
+            why = own lies
+            let view: ?String = s.return_header(b, src, result, false)
+            if view != null {
+                fix = "name the parameter it lies in: `${view} in ${name}`; or ${fix}"
+            }
+        }
+    } else {
+        let owns: String
+        if local.unnamed != 0 {
+            owns = "lies in a value that nothing names, which is dropped as its loop ends"
+        } else if local.lock_data {
+            owns = "is the data the mutex keeps, borrowed by this `lock`'s block alone"
+        } else if given {
+            owns = "is given an owner on some path: there ${body} drops it as it ${ends}"
+        } else if x == name {
+            owns = "is a value ${body} owns, which it drops as it ${ends}"
+        } else {
+            owns = "${body} owns and drops as it ${ends}"
+        }
+        if x == name || local.unnamed != 0 {
+            why = own owns
+        } else {
+            why = "lies in `${name}`, which ${owns}"
+        }
+    }
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "view-lies",
+        "`${b.name}` ${word}s a view into `${p}`, and `${x}` ${why}",
+        own fix,
+    )
+    return true
+}

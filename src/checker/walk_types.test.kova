@@ -1,0 +1,897 @@
+import std
+import std::testing
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+test "scalar operators retain distinct operand rows" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("scalar.kova", "fn f() bool {\nreturn !false && (true != false)\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    testing::expect(c.diags.items.len() == 0)
+    let e: ast::ExprRef = returned_expr(c.file)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    let t: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+    testing::expect(t == checked::BOOL && s.reason == 0 && s.pending == 0)
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        panic("missing operator")
+    }
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Binary => {
+            testing::expect(k.op == ast::BinOp.And && k.loc.line == 2 && k.loc.col == 15)
+            match s.out.expr(k.lhs).kind {
+                checked::ExprKind.Not => {}
+                _ => panic("missing negation")
+            }
+            let r: checked::ExprKind = s.out.expr(k.rhs).kind
+            match r {
+                checked::ExprKind.Binary => testing::expect(r.op == ast::BinOp.Ne && r.lhs != r.rhs)
+                _ => panic("missing comparison")
+            }
+        }
+        _ => panic("missing conjunction")
+    }
+}
+
+test "inferred lengths select the frozen array and check each signed item" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init(
+        "array.kova",
+        "fn f() {\nlet xs: [_]i8 = [-128, 127]\nlet ys: [_]i8 = [-128, 128]\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    testing::expect(c.diags.items.len() == 0)
+    c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+    let array: checked::Type = c.input.types->array(2, checked::TYPE_I8)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->index(c.input.types)
+    let d: ast::Decl = c.file.decls[0]
+    let body: ast::Stmts
+    match d {
+        ast::Decl.Func => body = d.value.body
+        _ => panic("expected function")
+    }
+    for i, stmt in c.file.arena.stmts(body) {
+        let decl: ast::Local
+        match stmt {
+            ast::Stmt.Local => decl = stmt.value
+            _ => panic("expected binding")
+        }
+        let value: ?ast::ExprRef = decl.value
+        if value == null {
+            panic("expected initializer")
+        }
+        let t: checked::Type = c.input->local_decl_type(c.src, c.file.arena, decl, "[_]i8")
+        testing::expect(t == array)
+        s->expr(mut c.input, c.src, c.file.arena, value, t)
+        if i == 1 {
+            testing::expect(s.reports.items.len() == 1)
+            testing::expect(s.reports.items[0].name == "literal-range")
+            continue
+        }
+        let id: ?checked::ExprId = s.value
+        if id == null {
+            panic("missing array")
+        }
+        testing::expect(s.reason == 0 && s.pending == 0)
+        let k: checked::ExprKind = s.out.expr(id).kind
+        match k {
+            checked::ExprKind.ArrayLit => {
+                let items: []checked::ExprId = s.out.item_run(k.items)
+                testing::expect(items.len() == 2 && items[0] != items[1])
+                let first: checked::ExprKind = s.out.expr(items[0]).kind
+                match first {
+                    checked::ExprKind.Int => {
+                        testing::expect(first.value == Exact.literal(128, true).bits())
+                    }
+                    _ => panic("expected signed item")
+                }
+            }
+            _ => panic("expected array")
+        }
+    }
+}
+
+fn returned_expr(file: ast::File) ast::ExprRef {
+    let d: ast::Decl = file.decls[0]
+    let e: ast::ExprRef
+    match d {
+        ast::Decl.Func => {
+            let stmt: ast::Stmt = file.arena.stmts(d.value.body)[0]
+            match stmt {
+                ast::Stmt.Ret => {
+                    let result: ?ast::ExprRef = stmt.value.value
+                    if result == null {
+                        panic("missing result")
+                    }
+                    e = result
+                }
+                _ => panic("expected return")
+            }
+        }
+        _ => panic("expected function")
+    }
+    return e
+}
+
+test "record gaps use admitted defaults in declaration order" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("flags.kova", "fn f() Flags {\nreturn Flags{ count: 7, .. }\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    testing::expect(c.diags.items.len() == 0)
+    let e: ast::ExprRef = returned_expr(c.file)
+    let enabled = Field{
+        name: "enabled",
+        start: 3,
+        type: checked::BOOL,
+        default: ObjectRef{ id: 1 },
+        public: true,
+        ..
+    }
+    let count = Field{ name: "count", start: 7, type: checked::TYPE_U8, public: true, .. }
+    let row = TypeRow{
+        name: "Flags",
+        src: SourceRef.File{ index: 0 },
+        public: true,
+        fields: List<Field>.from([own enabled, own count]),
+        ..
+    }
+    let t: checked::Type = c.input.types->append(own row)
+    try c.input.type_names->claim(null, "Flags", 0)
+    c.input.record_sources->put(
+        record_field_key(0, 3),
+        RecordFieldSource{ line: 1, leaf: RecordDefault.Boolean{ value: true } },
+    )
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->index(c.input.types)
+    s.file = s.out->intern(c.src.name)
+    s->expr(mut c.input, c.src, c.file.arena, e, t)
+    testing::expect(s.pending == 0 && s.reason == 0)
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        panic("missing record")
+    }
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.StructLit => {
+            let values: []checked::ExprId = s.out.item_run(k.fields)
+            testing::expect(values.len() == 2 && k.loc.line == 2 && k.loc.col == 8)
+            let leaf: checked::ExprId = values[0]
+            testing::expect(s.out.expr(leaf).type == checked::BOOL)
+            testing::expect(s.out.expr(values[1]).type == checked::TYPE_U8)
+            testing::expect(s->record_default(c.input, 0, 0, checked::BOOL) == leaf)
+        }
+        _ => panic("expected record")
+    }
+}
+
+test "only reaching arms contribute optional proofs to later tests" {
+    for exits in [false, true] {
+        var s = Walk{ out: checked::Bodies.new(), .. }
+        let t: checked::Type = checked::TYPE_U8.optional()
+        s.locals->push(WalkLocal{ index: 0, start: 0, id: 1, type: t, .. })
+        var outer: WalkFork = s->fork()
+        var inner: WalkFork = s->fork()
+        s.refinements->push(WalkGuard{ path: 2, .. })
+        s->guard_arrival(0, false)
+        s->restore(0)
+        s->arm(mut inner)
+        testing::expect(s.narrow(2, t) == t)
+        s.terminal = exits
+        s->arm(mut inner)
+        s->join(inner)
+        testing::expect((s.narrow(2, t) == checked::TYPE_U8) == exits)
+        s->arm(mut outer)
+        s->arm(mut outer)
+        s->join(outer)
+        testing::expect(s.reason == 0 && s.narrow(2, t) == t)
+    }
+}
+
+test "self-typed first item supplies the array type without rechecking" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("items.kova", "fn f() [2]bool {\nreturn [true, false]\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    testing::expect(c.diags.items.len() == 0)
+    c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+    let array: checked::Type = c.input.types->array(2, checked::BOOL)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->index(c.input.types)
+    s.file = s.out->intern(c.src.name)
+    let e: ast::ExprRef = returned_expr(c.file)
+    let t: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
+    testing::expect(s.pending == 0 && s.reason == 0 && t == array)
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        panic("missing inferred array")
+    }
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.ArrayLit => testing::expect(k.items.count == 2)
+        _ => panic("expected inferred array")
+    }
+}
+
+test "literal refusals choose the first representable width and signedness" {
+    let c: Rules = trial_rules()
+    let negative = checked::IntBound{ negative: true, magnitude: 129 }
+    testing::expect(
+        c.input.wider_int_fix(checked::TYPE_U8, negative)
+        == "use a type that holds it, such as `i16`",
+    )
+    let max = checked::IntBound{ negative: false, magnitude: u64.MAX }
+    testing::expect(
+        c.input.wider_int_fix(checked::TYPE_I64, max) == "use a type that holds it, such as `u64`",
+    )
+    let past = checked::IntBound{ negative: true, magnitude: u64.MAX }
+    testing::expect(c.input.wider_int_fix(checked::TYPE_I64, past) == null)
+}
+
+test "comparison bounds use the converted operand type rather than its input" {
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->emit(checked::TYPE_U8, checked::ExprKind.Int{ value: Exact.of_u64(255).bits() })
+    let source: ?checked::ExprId = s.value
+    if source == null {
+        panic("missing upper bound")
+    }
+    testing::expect(s.fixed_bound(source, true) && !s.fixed_bound(source, false))
+    s->emit(
+        checked::USIZE,
+        checked::ExprKind.Convert{
+            operand: source,
+            loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
+        },
+    )
+    let cast: ?checked::ExprId = s.value
+    if cast == null {
+        panic("missing conversion")
+    }
+    testing::expect(!s.fixed_bound(cast, true))
+}
+
+test "folded optional defaults share one complete value per body" {
+    var c: Rules = trial_rules()
+    let t: checked::Type = checked::BOOL.optional()
+    let field = Field{ name: "enabled", start: 9, type: t, default: ObjectRef{ id: 1 }, .. }
+    let src = SourceRef.File{ index: 1 }
+    c.input.field_defaults.values.parts->push(
+        ConstPart.Scalar{ type: checked::BOOL, bits: Exact.of_u64(1).bits() },
+    )
+    c.input.field_defaults.values.parts->push(ConstPart.Wrapped{ type: t, operand: 0 })
+    c.input.field_defaults.roots->put(field.source_key(1), 1)
+    c.input.types->append(
+        TypeRow{ name: "Flags", src: src, fields: List<Field>.from([own field]), .. },
+    )
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let id: ?checked::ExprId = s->record_default(c.input, 0, 0, t)
+    if id == null {
+        panic("missing folded default")
+    }
+    testing::expect(s->record_default(c.input, 0, 0, t) == id)
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Wrap => testing::expect(s.out.expr(k.operand).type == checked::BOOL)
+        _ => panic("expected optional default")
+    }
+}
+
+test "float comparisons distinguish runtime values from known NaNs" {
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    for i, value in [0.5, f64.NAN] {
+        s->emit(checked::TYPE_F64, checked::ExprKind.Float{ bits: f64.to_bits(value) })
+        let operand: ?checked::ExprId = s.value
+        if operand == null {
+            panic("missing float")
+        }
+        testing::expect(s.float_operand(operand, true) == (i == 0))
+    }
+}
+
+test "array length refusal yields to item errors" (io: std::Io) {
+    for i, value in ["7", "256"] {
+        var c: Rules = trial_rules()
+        c.src = diag::Source.init("len.kova", "fn f() [2]u8 {\nreturn [${value}]\n}\n")
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        testing::expect(c.diags.items.len() == 0)
+        c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+        let t: checked::Type = c.input.types->array(2, checked::TYPE_U8)
+        var s = Walk{ out: checked::Bodies.new(), .. }
+        let e: ast::ExprRef = returned_expr(c.file)
+        s->literal_return_error(mut c.input, c.src, c.file.arena, e, t)
+        testing::expect((s.refusal == 1008) == (i == 0))
+    }
+}
+
+test "a borrowed nested field conflicts with a writable sibling at call depth" {
+    let c: Rules = trial_rules()
+    var s = Walk{ out: checked::Bodies.new(), depth: 3, borrow_depth: 1, path: 2, .. }
+    s.locals->push(
+        WalkLocal{ index: 0, start: 0, writable: true, id: 1, type: checked::STRING, .. },
+    )
+    s->reserve(2, true, 1)
+    testing::expect(s.reason == 0)
+    s->part(c.input, ast::ExprRef{ index: 0 }, checked::STRING, true, false)
+    testing::expect(s.reason == 52)
+}
+
+test "array equality compares two whole views" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("equal.kova", "fn f() bool {\nreturn [true] == [false]\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    testing::expect(c.diags.items.len() == 0)
+    let origin = SourceRef.Std{ index: 0 }
+    let item: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: origin, param: true, open: true, .. },
+    )
+    let decl: u32 = c.input.types.len()
+    c.input.types->append(
+        TypeRow{
+            name: SLICE_DECL,
+            src: origin,
+            generic: decl,
+            args: List<checked::Type>.from([item]),
+            open: true,
+            ..
+        },
+    )
+    try c.input.type_names->claim(null, SLICE_DECL, decl)
+    let slice: checked::Type = c.input.types->slice(checked::BOOL)
+    let array: checked::Type = c.input.types->array(1, checked::BOOL)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->index(c.input.types)
+    s.file = s.out->intern(c.src.name)
+    let e: ast::ExprRef = returned_expr(c.file)
+    s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+    let id: ?checked::ExprId = s.value
+    if id == null || s.reason != 0 || s.pending != 0 {
+        panic("missing array comparison: ${s.reason}, pending ${s.pending}")
+    }
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Binary => {
+            for side in [k.lhs, k.rhs] {
+                let row: checked::Expr = s.out.expr(side)
+                testing::expect(row.type == slice)
+                match row.kind {
+                    checked::ExprKind.ArraySlice => {
+                        testing::expect(s.out.expr(row.kind.operand).type == array)
+                    }
+                    _ => panic("expected whole array")
+                }
+            }
+        }
+        _ => panic("expected comparison")
+    }
+}
+
+test "missing record defaults insert the marker before the closing brace" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("flags.kova", "fn f() Flags {\nreturn Flags{}\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    c.input.source_modules->push(c.src.module.clone())
+    let field = Field{ name: "on", start: 3, type: checked::BOOL, default: ObjectRef{ id: 1 }, .. }
+    let row = TypeRow{
+        name: "Flags",
+        src: SourceRef.File{ index: 0 },
+        fields: List<Field>.from([own field]),
+        ..
+    }
+    let t: checked::Type = c.input.types->append(own row)
+    try c.input.type_names->claim(null, "Flags", 0)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->literal_return_error(mut c.input, c.src, c.file.arena, returned_expr(c.file), t)
+    testing::expect(s.refusal == 1009 && s.reports.items.len() == 1)
+    let piece: diag::Piece = s.reports.items[0].edit[0]
+    testing::expect(piece.start == 28 && piece.end == 28 && piece.text == " .. ")
+}
+
+test "generic defaults share only unchanged declaration leaves" {
+    var c: Rules = trial_rules()
+    let field = Field{ name: "on", start: 7, type: checked::BOOL, default: ObjectRef{ id: 1 }, .. }
+    let src = SourceRef.File{ index: 0 }
+    c.input.types->append(
+        TypeRow{ name: "Flags", src: src, fields: List<Field>.from([own field]), generic: 0, .. },
+    )
+    c.input.record_sources->put(
+        record_field_key(0, 7),
+        RecordFieldSource{ line: 1, leaf: RecordDefault.Boolean{ value: true } },
+    )
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let first: ?checked::ExprId = s->record_default(c.input, 0, 0, checked::BOOL)
+    testing::expect(first != null)
+    testing::expect(s->record_default(c.input, 0, 0, checked::BOOL) == first)
+    let default_key = RulesDefaultKey{ decl: 0, field: 0, expr: ObjectRef{ id: 1 } }
+    testing::expect(s.defaults.values.len() == 1)
+    testing::expect(s.defaults.cached(checked::Type.of_named(0), default_key) == first)
+    testing::expect(s->record_default(c.input, 0, 0, checked::BOOL.optional()) == null)
+}
+
+test "only a literal that ends in two dots takes defaults" (io: std::Io) {
+    for text in ["fn f() {\nlet x = P{ a: 1, .. }\n}", "fn f() {\nlet x = P{ a: 1 }\n}"] {
+        var c: Rules = trial_rules()
+        c.src = diag::Source.init("body.kova", text.clone())
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        testing::expect(takes_defaults(c.file.arena.all_exprs()) == text.contains(".."))
+    }
+}
+
+test "declared less or equal reverses the call but preserves evaluation order" {
+    var c: Rules = trial_rules()
+    c.input.export_facts = true
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "Rank", src: SourceRef.File{ index: 0 }, .. },
+    )
+    var f: Callee = call_reader(t)
+    f.types.params->push(call_param(t, false))
+    f.types.ret = checked::BOOL
+    c.input.operators->push(
+        DeclaredOperator{ op: ast::Operator.Lt, name: "Rank < Rank", callee: own f, .. },
+    )
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let loc = checked::Loc{ file: s.out->intern("rank.kova"), line: 1, col: 9, .. }
+    for name in ["lhs", "rhs"] {
+        s->add_local(checked::Local{ name: s.out->intern(name), type: t, .. })
+    }
+    let lhs: checked::ExprId = s->put_expr(
+        checked::Expr{ type: t, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let rhs: checked::ExprId = s->put_expr(
+        checked::Expr{ type: t, kind: checked::ExprKind.Local{ local: 1 }, .. },
+    )
+    s.depth = 1
+    s.events->reset(true)
+    s.events->reserve()
+    let site: u32 = s.events->reserve()
+    for operand in [lhs, rhs] {
+        let input: u32 = s.events->reserve()
+        s->expression_fact(c.input, input, operand)
+    }
+    s->declared_comparison(c.input, c.src, t, ast::BinOp.Le, lhs, rhs, loc)
+    let result: ?checked::ExprId = s.value
+    s->expression_fact(c.input, site, result)
+    testing::expect(s.pending == 0 && s.events.injections.len() == 2)
+    testing::expect(s.events.arguments.len() == 2 && s.events.arguments[0].input == site + 1)
+    if result == null {
+        panic("missing comparison")
+    }
+    let k: checked::ExprKind = s.out.expr(result).kind
+    match k {
+        checked::ExprKind.Not => {
+            let inner: checked::ExprKind = s.out.expr(k.operand).kind
+            match inner {
+                checked::ExprKind.Call => {
+                    let args: []checked::ExprId = s.out.item_run(inner.call.args)
+                    testing::expect(inner.call.reversed && args[0] == lhs && args[1] == rhs)
+                    testing::expect(s.called.len() == 1 && s.called[0] == inner.call.func)
+                }
+                _ => panic("missing call")
+            }
+        }
+        _ => panic("missing negation")
+    }
+}
+
+test "only a written test negation suppresses its origin" (io: std::Io) {
+    for i, text in ["!true", "(!true)", "true != false", "1 <= 2"] {
+        var c: Rules = trial_rules()
+        c.src = diag::Source.init("test.kova", "fn f() bool {\nreturn ${text}\n}\n")
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        let k: ast::ExprKind = c.file.arena.expr(returned_expr(c.file)).kind
+        testing::expect(operands_are_tests(k, true) == (i < 2))
+    }
+}
+
+test "numeric parameter literals respect every admitted width" (io: std::Io) {
+    for i, text in ["127", "128", "-1", "-128", "1.0000000596046448", "1e40"] {
+        var c: Rules = trial_rules()
+        c.src = diag::Source.init("number.kova", "fn f() T {\nreturn ${text}\n}\n")
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        let bounds: u8
+        if i < 3 {
+            bounds = INTEGER_BOUND
+        } else if i == 3 {
+            bounds = SIGNED_BOUND
+        } else {
+            bounds = FLOAT_BOUND
+        }
+        let t: checked::Type = c.input.types->append(
+            TypeRow{
+                name: "T",
+                src: SourceRef.File{ index: 0 },
+                param: true,
+                open: true,
+                numeric: bounds,
+                ..
+            },
+        )
+        var s = Walk{ out: checked::Bodies.new(), .. }
+        s->index(c.input.types)
+        s.file = s.out->intern(c.src.name)
+        s->expr(mut c.input, c.src, c.file.arena, returned_expr(c.file), t)
+        testing::expect((s.reports.items.len() == 0) == (i == 0 || i == 3 || i == 4))
+        if i == 4 {
+            let id: ?checked::ExprId = s.value
+            if id == null {
+                panic("missing generic float")
+            }
+            let k: checked::ExprKind = s.out.expr(id).kind
+            match k {
+                checked::ExprKind.ParamFloat => testing::expect(k.f32_bits != k.f64_bits)
+                _ => panic("expected both widths")
+            }
+        }
+    }
+}
+
+test "a number its type can't hold leaves the rest of the body checkable" (io: std::Io) {
+    let bad = "let a: u8 = 256\nlet b = n << 300\nif at == -1 {}\nif 0 <= at {}\nlet c: i8 = -129"
+    let good = "let a: u8 = 255\nlet b = n << 7\nif at == null {}\nlet c: i8 = -128\nif a == 0 || b == 0 || c == 0 {}"
+    for i, body in [bad, good] {
+        var c: Rules = trial_rules()
+        c.input.name = "f"
+        c.input.params->push(checked::TYPE_U8)
+        c.input.params->push(checked::USIZE.optional())
+        c.src = diag::Source.init("number.kova", "fn f(n: u8, at: ?usize) {\n${body}\n}\n")
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        var s = Walk{ out: checked::Bodies.new(), .. }
+        s->diagnostic_job(mut c)
+        if i == 1 {
+            testing::expect(s.reports.items.len() == 0)
+            continue
+        }
+        testing::expect(s.reports.items.len() == 5)
+        for j, name in [
+            "literal-range",
+            "shift-amount",
+            "optional-value",
+            "optional-value",
+            "literal-range",
+        ] {
+            testing::expect(s.reports.items[j].name == name)
+        }
+        testing::expect(s.reports.items[2].fix == "write `at == null`")
+        testing::expect(s.reports.items[3].fix == "write `at != null`")
+    }
+}
+
+test "a decimal larger than f32 still fits f64" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("wide.kova", "fn f() f64 {\nreturn 1e39\n}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let e: ast::ExprRef = returned_expr(c.file)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s->expr(mut c.input, c.src, c.file.arena, e, checked::TYPE_F64)
+    testing::expect(s.reason == 0 && s.value != null)
+    s->float_range_error(c.src, c.file.arena.expr(e), checked::TYPE_F32, false, false, "1e39")
+    testing::expect(s.reports.items.len() == 1 && s.reports.items[0].edit.len() == 0)
+}
+
+test "an own byte slice copies a String's bytes without consuming the source" (io: std::Io) {
+    var c: Rules = trial_rules()
+    let e: ast::ExprRef = try c->parse_name_call("text", io)
+    let origin = SourceRef.Std{ index: 0 }
+    let decl: u32 = c.input.types.len()
+    c.input.types->append(TypeRow{ name: SLICE_DECL, src: origin, .. })
+    let slice: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "[]u8",
+            src: origin,
+            generic: decl,
+            args: List<checked::Type>.from([checked::TYPE_U8]),
+            ..
+        },
+    )
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->index(c.input.types)
+    s->bind(c.input, "text", 0, checked::STRING, false, false, true, 0)
+    var p: ParamType = call_param(slice, false)
+    p.owned = true
+    let t: checked::Type = s->argument(mut c.input, c.src, c.file.arena, e, slice, p, false)
+    let id: ?checked::ExprId = s.value
+    testing::expect(s.reason == 0 && t == slice)
+    if id == null {
+        panic("missing byte view")
+    }
+    let kind: checked::ExprKind = s.out.expr(id).kind
+    match kind {
+        checked::ExprKind.StrBytes => {
+            testing::expect(s.out.expr(kind.operand).type == checked::STRING)
+        }
+        _ => panic("expected a byte view")
+    }
+}
+
+test "optional arithmetic injects the result, never the left operand" (io: std::Io) {
+    var c: Rules = trial_rules()
+    let e: ast::ExprRef = try c->parse_name_call("n - 1", io)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    let t: checked::Type = checked::TYPE_U32
+    s->bind(c.input, "n", 0, t, false, false, true, 0)
+    s->expr(mut c.input, c.src, c.file.arena, e, t.optional())
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        panic("missing optional result")
+    }
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Wrap => testing::expect(s.out.expr(k.operand).type == t && s.reason == 0)
+        _ => panic("missing optional injection")
+    }
+}
+
+test "an inferred array can store a record, but not a slice" {
+    var c: Rules = trial_rules()
+    let slice: checked::Type = c->i8_slice_type()
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "Id", src: SourceRef.File{ index: 0 }, .. },
+    )
+    testing::expect(c.input->inferred_item(t))
+    testing::expect(c.input->inferred_item(t.optional()))
+    testing::expect(c.input->inferred_item(checked::USIZE.optional()))
+    testing::expect(!c.input->inferred_item(slice.optional()))
+    testing::expect(!c.input->inferred_item(slice))
+    testing::expect(!c.input->inferred_item(checked::VOID))
+}
+
+test "own slice calls name the plain array immediately below the item run" (io: std::Io) {
+    var c: Rules = trial_rules()
+    let slice: checked::Type = c->i8_slice_type()
+    c.input.types->array(2, checked::TYPE_I8)
+    var sink: Callee = call_reader(slice)
+    sink.types.params[0].owned = true
+    c.input.callees->put("sink", own sink)
+    let t: checked::Template = try c->trial_packet("fn main() { sink([-128, 127]) }", io)
+    let rows: checked::FactRows = c.out.fact_rows()
+    let edge: checked::Boundary = rows.boundary_rows(t)[0]
+    testing::expect(edge.adjustment == checked::Adjustment.Take)
+    let items: ?checked::ItemAdaptation = edge.items
+    if items == null {
+        panic("missing item adaptation")
+    }
+    match items {
+        checked::ItemAdaptation.Array => {
+            testing::expect(items.items.source.index == edge.input.index + 1)
+            testing::expect(items.items.owner == null)
+        }
+        _ => panic("expected array transfer")
+    }
+}
+
+test "declared negation calls the unary slot but never assumes self recursion is legal" {
+    var c: Rules = trial_rules()
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "Delta", src: SourceRef.File{ index: 0 }, .. },
+    )
+    var f: Callee = call_reader(t)
+    f.types.ret = t
+    c.input.operators->push(
+        DeclaredOperator{ op: ast::Operator.Neg, name: "-Delta", callee: own f, .. },
+    )
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let loc = checked::Loc{ file: s.out->intern("delta.kova"), line: 1, col: 1, .. }
+    let x: checked::ExprId = s->put_expr(
+        checked::Expr{ type: t, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    s->declared_operator(c.input, c.src, t, ast::Operator.Neg, x, null, loc, null)
+    testing::expect(s.reason == 0 && s.called.len() == 1 && s.called[0] == 1)
+    c.input.fact_key.ordinal = 1
+    s->declared_operator(c.input, c.src, t, ast::Operator.Neg, x, null, loc, null)
+    testing::expect(s.reason == 1001 && s.called.len() == 1)
+}
+
+test "written optional parameter wraps the substitution, not its base" {
+    var c: Rules = trial_rules()
+    c.input.type_parameters->put("T", checked::TYPE_U32.optional())
+    let src = diag::Source.init("parameter.kova", "?T")
+    let t: checked::Type = c.input->resolve_written_name(src, "?T")
+    testing::expect(t == checked::TYPE_U32.optional().optional())
+}
+
+struct DefaultQueue<T: std::Hash & std::Equality> {
+    counts: Map<T, usize> = Map<T, usize>.new(),
+    seen: Set<T> = Set<T>.new(),
+    items: List<T> = List<T>.new(),
+    high_water: usize = 0,
+}
+
+fn DefaultQueue<T>.new() DefaultQueue<T> {
+    return DefaultQueue<T>{ .. }
+}
+
+test "open container defaults replay separately for each item type" {
+    var bytes = DefaultQueue<u8>.new()
+    var names = DefaultQueue<String>.new()
+    bytes.counts->put(17, 1)
+    names.seen->add("one")
+    testing::expect(bytes.counts.at(17) == 1 && names.seen.contains("one"))
+    testing::expect(bytes.seen.len() == 0 && names.counts.len() == 0)
+    bytes.items->push(17)
+    names.items->push("one")
+    testing::expect(bytes.high_water == 0 && names.high_water == 0)
+    testing::expect(bytes.items[0] == 17)
+    testing::expect(names.items[0] == "one")
+}
+
+test "a move classifies its type" (io: std::Io) {
+    var w = BodyWorkspace.new()
+    var c: Rules = trial_rules()
+    let field = Field{ name: "n", start: 3, type: checked::TYPE_U32, public: true, .. }
+    c.input.types->append(
+        TypeRow{
+            name: "Crate",
+            src: SourceRef.File{ index: 0 },
+            public: true,
+            fields: List<Field>.from([own field]),
+            settled: true,
+            ..
+        },
+    )
+    try c.input.type_names->claim(null, "Crate", 0)
+    c.input.result = checked::TYPE_U32
+    let text = "fn value() u32 {\nlet b = Crate{ n: 4 }\nreturn b.n\n}"
+    c.input.span.end = u32(text.len())
+    c.src = diag::Source.init("job.kova", text.clone())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    for _ in 0..<2 {
+        try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+        testing::expect(w.walk.accepted != null)
+        let held = Held{ plain: Plain.Plain, copies: true, copies_depth: 0 }
+        testing::expect(c.input.types.row(0).held == HeldState.Known{ held: held })
+    }
+}
+
+test "worker proof journals held children before the thread answer" {
+    var c: Rules = trial_rules()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let src = SourceRef.File{ index: 0 }
+    c.input.types->append(TypeRow{ name: "Inner", src: src, settled: true, .. })
+    let field = Field{ name: "item", start: 0, type: checked::Type.of_named(0), .. }
+    c.input.types->append(
+        TypeRow{
+            name: "Outer",
+            src: src,
+            fields: List<Field>.from([own field]),
+            settled: true,
+            ..
+        },
+    )
+    c.input.types.ready = true
+    let mark: JobMark = c.input.types->begin()
+    testing::expect(s->thread_safe(mut c.input, checked::Type.of_named(1)))
+    let journal: List<u32> = c.input.types.journal()
+    testing::expect(journal.len() == 2 && journal[0] == 0 && journal[1] == 1)
+    for i in 0..<2 {
+        testing::expect(c.input.types.row(u32(i)).thread == ThreadState.Known{ bound: null })
+    }
+    c.input.types->abort(mark)
+    testing::expect(c.input.types.row(0).held == HeldState.Unknown)
+    testing::expect(c.input.types.row(1).thread == ThreadState.Unknown)
+}
+
+test "moving an open parameter touches the journal without freezing its answer" {
+    var c: Rules = trial_rules()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: SourceRef.File{ index: 0 }, param: true, .. },
+    )
+    let field = Field{ name: "item", start: 3, type: t, .. }
+    let box: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Box",
+            src: SourceRef.File{ index: 0 },
+            fields: List<Field>.from([own field]),
+            ..
+        },
+    )
+    let mark: JobMark = c.input.types->begin()
+    testing::expect(s->move_plain(mut c.input, box) == Plainness.Not)
+    testing::expect(c.input.types.journal().len() == 2)
+    testing::expect(c.input.types.row(1).held == HeldState.Unknown)
+    testing::expect(c.input.types.row(0).held == HeldState.Unknown)
+    c.input.types->abort(mark)
+}
+
+test "a projected argument classifies its owner" (io: std::Io) {
+    var c: Rules = trial_rules()
+    let field = Field{ name: "n", start: 3, type: checked::TYPE_U32, public: true, .. }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Crate",
+            src: SourceRef.File{ index: 0 },
+            public: true,
+            fields: List<Field>.from([own field]),
+            settled: true,
+            ..
+        },
+    )
+    c.input.params->push(t)
+    c.input.result = checked::TYPE_U32
+    try c->trial_packet("fn main(b: Crate) u32 { return b.n }", io)
+    let held = Held{ plain: Plain.Plain, copies: true, copies_depth: 0 }
+    testing::expect(c.input.types.row(0).held == HeldState.Known{ held: held })
+}
+
+test "a local default retains the folded aggregate dependencies below its root" (io: std::Io) {
+    let input: BodyInput = try default_input(
+        "struct Leaf { name: String = \"\" }\nstruct Pair { a: Leaf = Leaf{ .. } }\nstruct Crate { pair: Pair = Pair{ .. } }\n",
+        io,
+    )
+    let start: u32 = input.types.row(2).fields[0].start
+    let storage: u64 = record_field_key(0, start)
+    let run: ?checked::Run<checked::Type> = input.field_defaults.ends.get(storage)
+    testing::expect(run != null && run.count == 1)
+    if run != null {
+        testing::expect(
+            input.field_defaults.end_types[usize(run.start)] == checked::Type.of_named(0),
+        )
+    }
+}
+
+test "an implicit borrowed array is first seen at its call" (io: std::Io) {
+    var c: Rules = trial_rules()
+    let slice: checked::Type = c->i8_slice_type()
+    c.input.callees->put("sink", call_reader(slice))
+    try c->trial_packet("fn main() { sink([1, 2]) }", io)
+    let array: checked::Type = c.input.types->array(2, checked::TYPE_I8)
+    let id: ?u32 = array.named_index()
+    if id == null {
+        panic("missing array")
+    }
+    let seen: ?Seen = c.input.types.row(id).seen
+    testing::expect(seen != null && !seen.written && seen.at == 12)
+}
+
+test "lane comparisons feed mask operators without scalar promotion" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.params->push(checked::F32_X4)
+    c.input.params->push(checked::F32_X4)
+    c.input.result = checked::MASK32X4
+    try c->trial_packet(
+        "fn main(x: f32x4, y: f32x4) mask32x4 { return ~(x < -y) & (x + y == y) }",
+        io,
+    )
+    testing::expect(!lane_operator(checked::MASK32X4, ast::BinOp.Eq))
+    testing::expect(!lane_operator(checked::MASK32X4, ast::BinOp.BitXor))
+    testing::expect(!lane_operator(checked::F32_X4, ast::BinOp.AddWrap))
+    testing::expect(!lane_operator(checked::I8_X16, ast::BinOp.Add))
+    testing::expect(lane_operator(checked::I8_X16, ast::BinOp.AddWrap))
+}
+
+test "a written export callback needs no imported header" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.types->append(TypeRow{ name: "Item", src: SourceRef.File{ index: 0 }, .. })
+    c.input.source_ref = SourceRef.File{ index: 0 }
+    c.input.result = checked::BOOL
+    try c->trial_packet(
+        "fn main() bool { let f: ?export fn(?AnyPtr) = null\nreturn f == null }",
+        io,
+    )
+}
+
+test "a number that is the argument itself is told the range it takes" {
+    let src = diag::Source.init("fit.kova", "f(300, 1 + 300)")
+    var a = ast::Arena.new()
+    let kind = ast::ExprKind.Int{ magnitude: 300, negative: false, c: null }
+    let whole: ast::ExprRef = a->add_expr(ast::Expr{ start: 2, end: 5, kind: kind })
+    let sum: ast::ExprRef = a->add_expr(ast::Expr{ start: 7, end: 14, kind: kind })
+    for start, arg in [whole, sum] {
+        var s = Walk{ out: checked::Bodies.new(), .. }
+        let at: u32
+        if start == 0 {
+            at = 2
+        } else {
+            at = 11
+        }
+        s.reports->add(src, at, "literal-range", "no", "use a type that holds it, such as `u16`")
+        s->misfit_argument(src, a, arg, checked::TYPE_U8)
+        let fix: String = s.reports.items[0].fix.clone() ?? ""
+        testing::expect(fix.starts_with("pass a value from 0 to 255, or use") == (start == 0))
+        testing::expect(fix.ends_with("use a type that holds it, such as `u16`"))
+    }
+}

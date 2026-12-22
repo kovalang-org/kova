@@ -1,45 +1,40 @@
 //! Packets exchanged by distinct checker walks. Private declarations live beside their functions.
 import std
-import kova_selfhost::c_table
-import kova_selfhost::ast
-import kova_selfhost::checked
+import kova_compiler::c_table
+import kova_compiler::ast
+import kova_compiler::checked
 
-// types.zig:Capability
-enum EngineCapability implements std::Equality {
+enum RulesCapability implements std::Equality {
     Io,
     Cpu,
     Capability,
 }
 
-// zig: types.zig:TypeInfo.FieldDefault
-struct EngineDefaultKey implements std::Equality {
+struct RulesDefaultKey implements std::Equality {
     decl: u32,
     field: usize,
     expr: ObjectRef,
 }
 
-// types.zig:TypeSite
-struct EngineTypeSite implements std::Equality, std::Hash {
+struct RulesTypeSite implements std::Equality, std::Hash {
     src: SourceRef,
     start: u32,
 }
 
-// types.zig:AliasSpelling
-struct EngineAliasReference {
+struct RulesAliasReference {
     text: String,
     index: u32,
     constant: bool,
 }
 
-struct EngineAliasSpelling {
+struct RulesAliasSpelling {
     text: String,
     declaration: ?u32,
-    references: List<EngineAliasReference> = List<EngineAliasReference>.new(),
+    references: List<RulesAliasReference> = List<RulesAliasReference>.new(),
     repeatable: bool = true,
 }
 
-// c_borrow.zig:Param
-enum EngineCparam {
+enum RulesCparam {
     Number {
         type: checked::Type,
     },
@@ -52,22 +47,19 @@ enum EngineCparam {
     Extra,
 }
 
-// RawIo
-struct EngineRawIo {
+struct RulesRawIo {
     name: String,
     module: String,
     value: String,
     type: String,
 }
 
-// Types.CloneBlocker
-struct EngineCloneBlocker {
+struct RulesCloneBlocker {
     type: checked::Type,
     bound: Target = Target.Std{ tag: CLONE_TAG },
 }
 
-// fn_pointers.Mismatch
-enum EngineSignatureMismatch {
+enum RulesSignatureMismatch {
     Signature,
     Parameter {
         index: usize,
@@ -75,29 +67,28 @@ enum EngineSignatureMismatch {
     Result,
 }
 
-struct EngineCallback {
+struct RulesCallback {
     func: u32,
     symbol: String,
 }
 
-struct EngineBridge {
+struct RulesBridge {
     symbol: String,
     native: ?String,
     params: List<checked::ExternType>,
     ret: checked::ExternType,
 }
 
-struct EngineMacroField {
+struct RulesMacroField {
     holder: String,
-    field: EngineCfieldKey,
+    field: RulesCfieldKey,
 }
 
 // A direct member uses a slot in the immutable table. A macro refers to
 // the derived place in the header's MacroFields list instead.
 const MACRO_FIELD: u32 = 0x8000_0000
 
-// CField
-struct EngineCfieldKey {
+struct RulesCfieldKey {
     place: List<String>,
     offset: u64,
     size: u64,
@@ -108,27 +99,27 @@ struct EngineCfieldKey {
 
 // Resolve the stored C member path against the immutable header. Rows made
 // during declaration collection have no member reference; those fields are
-// direct and retain their C name, even when held members precede them.
-// storage: Decode the C field reference and its chain of enclosing member slots.
-fn (c: mut Engine)->record_field_place(holder: u32, slot: usize) ?EngineCfieldKey!BodyError {
+// direct and retain their C name, even when held members precede them. Decode
+// the C field reference and its chain of enclosing member slots.
+fn (c: mut Rules)->record_field_place(holder: u32, slot: usize) ?RulesCfieldKey!BodyError {
     var s: u32 = holder
     var k: usize = slot
     var path = List<String>.new()
     var offset: u64 = 0
     for {
-        let row: TypeRow = try c->engine_stored_type_at(s)
+        let row: TypeRow = try c->stored_type_at(s)
         let data: ?ForeignLayout = c.input.types.record_layout(checked::Type.of_named(s))
         if data == null || data.record == null {
             return null
         }
-        let h: ForeignHeader = c.engine_abi_header(data.header)
+        let h: ForeignHeader = c.abi_header(data.header)
         let rec: c_table::Record = h.table.records()[usize(data.record)].value
         let field: Field = row.fields[k]
         var ref: ?ObjectRef = field.c
         if ref == null {
             for j, f in rec.fields {
                 if h.table.bytes(f.name) == field.name.bytes() {
-                    ref = engine_placed(j, false)
+                    ref = placed_member(j, false)
                     break
                 }
             }
@@ -138,7 +129,7 @@ fn (c: mut Engine)->record_field_place(holder: u32, slot: usize) ?EngineCfieldKe
         }
         if (ref.id & MACRO_FIELD) != 0 {
             let header: u32 = data.header
-            let item: HeaderItem = c.input.types.engine_c_entry(
+            let item: HeaderItem = c.input.types.c_entry(
                 header,
                 HeaderList.MacroFields,
                 ref.id & ~MACRO_FIELD,
@@ -146,7 +137,7 @@ fn (c: mut Engine)->record_field_place(holder: u32, slot: usize) ?EngineCfieldKe
             if item.field == null {
                 return BodyError.PrefixDamage
             }
-            var result: EngineCfieldKey = item.field.field.clone()
+            var result: RulesCfieldKey = item.field.field.clone()
             if path.len() > 0 {
                 path->append(own result.place)
                 result.place = own path
@@ -174,7 +165,7 @@ fn (c: mut Engine)->record_field_place(holder: u32, slot: usize) ?EngineCfieldKe
             path->push(own word)
         }
         if direct == k {
-            return EngineCfieldKey{
+            return RulesCfieldKey{
                 place: own path,
                 offset: offset,
                 size: f.size,
@@ -189,8 +180,8 @@ fn (c: mut Engine)->record_field_place(holder: u32, slot: usize) ?EngineCfieldKe
         }
         let name: String = field.name.clone()
         s = child
-        try c->engine_stored_type_at(s)
-        let next: ?u32 = c.engine_types_field(s, name)
+        try c->stored_type_at(s)
+        let next: ?u32 = c.types_field(s, name)
         if next == null {
             return BodyError.PrefixDamage
         }
@@ -198,21 +189,19 @@ fn (c: mut Engine)->record_field_place(holder: u32, slot: usize) ?EngineCfieldKe
     }
 }
 
-// LiteralLoop.untyped is a separate mutable argument. Null for a call;
-// present with no index until a direct loop reports an untyped array.
-struct EngineLiteralOut {
+// Where a literal reports an untyped array: null for a call; present with no
+// index until a direct loop reports an untyped array.
+struct RulesLiteralOut {
     diag: ?usize = null,
 }
 
-// loops.zig:PrefixPass
-struct EnginePrefixPass {
+struct RulesPrefixPass {
     index: u32,
     run: u32,
     confirmed: bool = false,
 }
 
-// Reader
-enum EngineReaderKey {
+enum RulesReaderKey {
     Call,
     Op {
         op: ast::BinOp,
@@ -227,48 +216,45 @@ enum EngineReaderKey {
     },
 }
 
-// ReceiveDrain
-struct EngineReceiveDrainKey {
+struct RulesReceiveDrainKey {
     head: ast::ExprRef,
     body: ast::Stmts,
-    end: ?EngineDrainEnd = null,
+    end: ?RulesDrainEnd = null,
 }
 
-// SearchTest
-struct EngineSearchTestKey {
+struct RulesSearchTestKey {
     e: ast::ExprRef,
     call: ast::ExprRef,
     holds: bool,
     minus_one: bool,
 }
 
-// Types.MapOf
-struct EngineTypesMapOfKey {
+struct RulesTypesMapOfKey {
     key: checked::Type,
     value: checked::Type,
 }
 
-// concurrency.zig:Pass is a sender snapshot, not flow.zig:Pass.
-struct EngineDrainUses {
+// A sender's snapshot, not the flow's `Pass`.
+struct RulesDrainUses {
     reads: u32,
     writes: u32,
 }
 
-struct EngineDrainPass {
-    flows: checked::Run<checked::Id<EngineFlow>>,
+struct RulesDrainPass {
+    flows: checked::Run<checked::Id<RulesFlow>>,
     tracked: checked::Run<bool>,
-    uses: checked::Run<EngineDrainUses>,
+    uses: checked::Run<RulesDrainUses>,
 }
 
-struct EngineDrainEnd {
+struct RulesDrainEnd {
     channel: checked::Text,
-    original: EnginePath,
-    entry: EngineDrainPass,
+    original: RulesPath,
+    entry: RulesDrainPass,
 }
 
 // A named declaration and a pointer's native signature have distinct type
 // runs. Keep the spans in the table while checking the arguments.
-enum EnginePrototype {
+enum RulesPrototype {
     Declared {
         index: u32,
     },
@@ -277,7 +263,7 @@ enum EnginePrototype {
     },
 }
 
-struct EnginePrototypeRow {
+struct RulesPrototypeRow {
     params: c_table::TypeRun,
     result: c_table::TypeId,
     c_result: c_table::Span,
@@ -286,12 +272,12 @@ struct EnginePrototypeRow {
     variadic: bool,
 }
 
-// storage: Project the fields of c_header.Function used by callable.
-fn (h: ForeignHeader).engine_prototype(f: EnginePrototype) EnginePrototypeRow {
+// The fields of a C function or function type that a call uses.
+fn (h: ForeignHeader).prototype(f: RulesPrototype) RulesPrototypeRow {
     match f {
-        EnginePrototype.Declared => {
+        RulesPrototype.Declared => {
             let row: c_table::Function = h.table.functions()[usize(f.index)].value
-            return EnginePrototypeRow{
+            return RulesPrototypeRow{
                 params: row.params,
                 result: row.result,
                 c_result: row.c_result,
@@ -300,9 +286,9 @@ fn (h: ForeignHeader).engine_prototype(f: EnginePrototype) EnginePrototypeRow {
                 variadic: row.variadic,
             }
         }
-        EnginePrototype.Indirect => {
+        RulesPrototype.Indirect => {
             let row: c_table::Signature = h.table.signature(f.signature)
-            return EnginePrototypeRow{
+            return RulesPrototypeRow{
                 params: row.params,
                 result: row.result,
                 c_result: row.c_result,
@@ -314,42 +300,42 @@ fn (h: ForeignHeader).engine_prototype(f: EnginePrototype) EnginePrototypeRow {
     }
 }
 
-// storage: The parameter spellings are parallel to the selected type run.
-fn (h: ForeignHeader).engine_prototype_params(f: EnginePrototype) []c_table::Span in h {
+// The parameter spellings are parallel to the selected type run.
+fn (h: ForeignHeader).prototype_params(f: RulesPrototype) []c_table::Span in h {
     match f {
-        EnginePrototype.Declared => return h.table.functions()[usize(f.index)].value.c_params
-        EnginePrototype.Indirect => return h.table.signature(f.signature).c_params
+        RulesPrototype.Declared => return h.table.functions()[usize(f.index)].value.c_params
+        RulesPrototype.Indirect => return h.table.signature(f.signature).c_params
     }
 }
 
 // Before interning, a function type is a signature in its own header table.
-struct EngineHeaderFnType {
+struct RulesHeaderFnType {
     header: u32,
     signature: u32,
 }
 
-// storage: Qualify a table-local function signature with its declaring header.
-pub fn EngineHeaderFnType.of(h: ForeignHeader, signature: u32) EngineHeaderFnType {
-    return EngineHeaderFnType{ header: h.number, signature: signature }
+// Qualify a table-local function signature with its declaring header.
+pub fn RulesHeaderFnType.of(h: ForeignHeader, signature: u32) RulesHeaderFnType {
+    return RulesHeaderFnType{ header: h.number, signature: signature }
 }
 
-// storage: A native callback is indexed by the header that owns the type run.
-fn (c: Engine).engine_native_callback(ft: EngineFnTypeKey) EngineHeaderFnType {
+// A native callback is indexed by the header that owns the type run.
+fn (c: Rules).native_callback(ft: RulesFnTypeKey) RulesHeaderFnType {
     let r: ?ForeignLayout = c.input.types.record_layout(ft.record)
     if r == null || r.signature == null {
         panic("expected a C callback")
     }
-    return EngineHeaderFnType{ header: r.header, signature: r.signature }
+    return RulesHeaderFnType{ header: r.header, signature: r.signature }
 }
 
-struct EngineCallbackParams {
+struct RulesCallbackParams {
     short: String,
     params: List<ParamType>,
     ret: ?checked::Type,
 }
 
-// storage: Keep only the type, mode and name across a call that can intern a pointee.
-fn (c: mut Engine)->engine_callback_params(sig: EngineSignature) EngineCallbackParams!BodyError {
+// Keep only the type, mode and name across a call that can intern a pointee.
+fn (c: mut Rules)->callback_params(sig: RulesSignature) RulesCallbackParams!BodyError {
     let decl: SignatureRow = try c->signature_declaration(sig)
     var out = List<ParamType>.new()
     for p in decl.callee.types.params {
@@ -363,15 +349,15 @@ fn (c: mut Engine)->engine_callback_params(sig: EngineSignature) EngineCallbackP
             },
         )
     }
-    return EngineCallbackParams{
+    return RulesCallbackParams{
         short: decl.callee.short.clone(),
         params: own out,
         ret: decl.callee.types.ret,
     }
 }
 
-// storage: ExportFn's parameters and result live on the callback's function row.
-fn (c: Engine).engine_export_shape(record: checked::Type) EngineTypesFuncOf {
+// ExportFn's parameters and result live on the callback's function row.
+fn (c: Rules).export_shape(record: checked::Type) RulesTypesFuncOf {
     let r: ?ForeignLayout = c.input.types.record_layout(record)
     if r == null || r.callback == null {
         panic("expected an export callback")
@@ -385,17 +371,17 @@ fn (c: Engine).engine_export_shape(record: checked::Type) EngineTypesFuncOf {
     if shape == null || info.generic == i {
         panic("missing export function shape")
     }
-    return info.engine_func_shape(i, shape)
+    return info.func_shape(i, shape)
 }
 
-// c_header.FnType, projected through the pointee record in TypeStore.
-struct EngineFnTypeKey {
+// A C function type, by the record a pointer to it names in TypeStore.
+struct RulesFnTypeKey {
     record: checked::Type,
 }
 
 // A native signature keeps its header even when this file does not bind `c`.
 // An export signature lives on the pointee record, not in the C table.
-enum EngineAbiKey implements std::Equality {
+enum RulesAbiKey implements std::Equality {
     Native {
         header: u32,
         signature: u32,
@@ -405,15 +391,15 @@ enum EngineAbiKey implements std::Equality {
     },
 }
 
-struct EngineAbiSignature {
+struct RulesAbiSignature {
     count: usize,
     variadic: bool = false,
     convention: bool = false,
     primitive_abi: bool,
 }
 
-// storage: Header owning a type, independent of the current file's namespace.
-fn (c: Engine).engine_abi_header(number: u32) ForeignHeader in c {
+// Header owning a type, independent of the current file's namespace.
+fn (c: Rules).abi_header(number: u32) ForeignHeader in c {
     let bound: ?ForeignHeader = c.input.c
     if bound != null && bound.number == number {
         return bound
@@ -425,21 +411,22 @@ fn (c: Engine).engine_abi_header(number: u32) ForeignHeader in c {
     panic("a native signature must belong to the package header")
 }
 
-// storage: Native signature slot or written callback on a function pointee.
-fn (c: Engine).engine_abi_key(record: checked::Type) EngineAbiKey {
+// Native signature slot or written callback on a function pointee.
+fn (c: Rules).abi_key(record: checked::Type) RulesAbiKey {
     let layout: ?ForeignLayout = c.input.types.record_layout(record)
     if layout == null {
         panic("a function pointee must have a layout")
     }
     let signature: ?u32 = layout.signature
     if signature != null {
-        return EngineAbiKey.Native{ header: layout.header, signature: signature }
+        return RulesAbiKey.Native{ header: layout.header, signature: signature }
     }
-    return EngineAbiKey.Written{ record: record }
+    return RulesAbiKey.Written{ record: record }
 }
 
-// storage: Written callback signature, whose type and mode lists belong to the type store.
-fn (c: Engine).engine_written_abi(record: checked::Type) CallbackSignature in c {
+// Written callback signature, whose type and mode lists belong to the type
+// store.
+fn (c: Rules).written_abi(record: checked::Type) CallbackSignature in c {
     let layout: ?ForeignLayout = c.input.types.record_layout(record)
     if layout != null {
         let callback: ?Callback = layout.callback
@@ -450,27 +437,28 @@ fn (c: Engine).engine_written_abi(record: checked::Type) CallbackSignature in c 
     panic("expected a written callback signature")
 }
 
-// storage: C signature flags and parameter count. Written callbacks use the ordinary C convention.
-fn (c: Engine).engine_abi_signature(key: EngineAbiKey) EngineAbiSignature {
+// C signature flags and parameter count. Written callbacks use the ordinary C
+// convention.
+fn (c: Rules).abi_signature(key: RulesAbiKey) RulesAbiSignature {
     match key {
-        EngineAbiKey.Native => {
-            let table: c_table::Table = c.engine_abi_header(key.header).table
+        RulesAbiKey.Native => {
+            let table: c_table::Table = c.abi_header(key.header).table
             let ft: c_table::Signature = table.signature(key.signature)
-            return EngineAbiSignature{
+            return RulesAbiSignature{
                 count: ft.params.len,
                 variadic: ft.variadic,
                 convention: ft.convention,
                 primitive_abi: ft.primitive_abi,
             }
         }
-        EngineAbiKey.Written => {
-            let ft: CallbackSignature = c.engine_written_abi(key.record)
-            return EngineAbiSignature{ count: ft.params.len(), primitive_abi: ft.primitive_abi, .. }
+        RulesAbiKey.Written => {
+            let ft: CallbackSignature = c.written_abi(key.record)
+            return RulesAbiSignature{ count: ft.params.len(), primitive_abi: ft.primitive_abi, .. }
         }
     }
 }
 
-enum EngineAbiPart {
+enum RulesAbiPart {
     Native {
         header: u32,
         id: c_table::TypeId,
@@ -485,35 +473,35 @@ enum EngineAbiPart {
     },
 }
 
-// storage: The C spelling of the signature, including its declarator.
-fn (c: Engine).engine_abi_spelling(key: EngineAbiKey) String {
+// The C spelling of the signature, including its declarator.
+fn (c: Rules).abi_spelling(key: RulesAbiKey) String {
     match key {
-        EngineAbiKey.Native => {
-            let h: ForeignHeader = c.engine_abi_header(key.header)
+        RulesAbiKey.Native => {
+            let h: ForeignHeader = c.abi_header(key.header)
             return h.text(h.table.signature(key.signature).spelling)
         }
-        EngineAbiKey.Written => return c.engine_written_abi(key.record).spelling.clone()
+        RulesAbiKey.Written => return c.written_abi(key.record).spelling.clone()
     }
 }
 
-// storage: The parameter name from the imported declaration, not its interned type.
-fn (c: Engine).engine_native_param_name(key: EngineAbiKey, k: usize) String {
+// The parameter name from the imported declaration, not its interned type.
+fn (c: Rules).native_param_name(key: RulesAbiKey, k: usize) String {
     match key {
-        EngineAbiKey.Native => {
-            let h: ForeignHeader = c.engine_abi_header(key.header)
+        RulesAbiKey.Native => {
+            let h: ForeignHeader = c.abi_header(key.header)
             return h.text(h.table.signature(key.signature).names[k])
         }
-        EngineAbiKey.Written => panic("a named import must have a native signature")
+        RulesAbiKey.Written => panic("a named import must have a native signature")
     }
 }
 
-// storage: Tag of the immediate pointee after callbackSignature found a function.
-fn (c: Engine).engine_direct_callback(part: EngineAbiPart) bool {
-    let p: EngineAbiType = c.engine_abi_type(part)
+// Tag of the immediate pointee of a pointer to a function.
+fn (c: Rules).direct_callback(part: RulesAbiPart) bool {
+    let p: RulesAbiType = c.abi_type(part)
     match p {
-        EngineAbiType.Pointer => {
-            match c.engine_abi_type(p.to) {
-                EngineAbiType.Function => return true
+        RulesAbiType.Pointer => {
+            match c.abi_type(p.to) {
+                RulesAbiType.Function => return true
                 _ => return false
             }
         }
@@ -521,25 +509,22 @@ fn (c: Engine).engine_direct_callback(part: EngineAbiPart) bool {
     }
 }
 
-// storage: Parameter by ordinal, or result when the ordinal is absent.
-fn (c: Engine).engine_abi_part(key: EngineAbiKey, param: ?usize) EngineAbiPart {
+// Parameter by ordinal, or result when the ordinal is absent.
+fn (c: Rules).abi_part(key: RulesAbiKey, param: ?usize) RulesAbiPart {
     match key {
-        EngineAbiKey.Native => {
-            let table: c_table::Table = c.engine_abi_header(key.header).table
+        RulesAbiKey.Native => {
+            let table: c_table::Table = c.abi_header(key.header).table
             let ft: c_table::Signature = table.signature(key.signature)
             if param == null {
-                return EngineAbiPart.Native{ header: key.header, id: ft.result }
+                return RulesAbiPart.Native{ header: key.header, id: ft.result }
             }
-            return EngineAbiPart.Native{
-                header: key.header,
-                id: table.parameters(ft.params)[param],
-            }
+            return RulesAbiPart.Native{ header: key.header, id: table.parameters(ft.params)[param] }
         }
-        EngineAbiKey.Written => return EngineAbiPart.Written{ record: key.record, param: param }
+        RulesAbiKey.Written => return RulesAbiPart.Written{ record: key.record, param: param }
     }
 }
 
-enum EngineAbiType {
+enum RulesAbiType {
     Void,
     Bool,
     Int {
@@ -549,61 +534,61 @@ enum EngineAbiType {
         bits: u16,
     },
     Pointer {
-        to: EngineAbiPart,
+        to: RulesAbiPart,
         const_: bool,
     },
     Record {
         name: String,
     },
     Function {
-        key: EngineAbiKey,
+        key: RulesAbiKey,
     },
     Array {
         len: u64,
-        item: EngineAbiPart,
+        item: RulesAbiPart,
     },
     Unsupported,
 }
 
-// storage: Read one node of the C table or the callback's private pointee run.
-fn (c: Engine).engine_abi_type(part: EngineAbiPart) EngineAbiType {
+// Read one node of the C table or the callback's private pointee run.
+fn (c: Rules).abi_type(part: RulesAbiPart) RulesAbiType {
     let record: checked::Type
     let ct: CallbackCtype
     match part {
-        EngineAbiPart.Native => {
-            let table: c_table::Table = c.engine_abi_header(part.header).table
+        RulesAbiPart.Native => {
+            let table: c_table::Table = c.abi_header(part.header).table
             let t: c_table::Ctype = table.type_at(part.id)
             match t {
-                c_table::Ctype.Void => return EngineAbiType.Void
-                c_table::Ctype.Bool => return EngineAbiType.Bool
-                c_table::Ctype.Int => return EngineAbiType.Int{ value: t.value }
-                c_table::Ctype.Float => return EngineAbiType.Float{ bits: t.bits }
+                c_table::Ctype.Void => return RulesAbiType.Void
+                c_table::Ctype.Bool => return RulesAbiType.Bool
+                c_table::Ctype.Int => return RulesAbiType.Int{ value: t.value }
+                c_table::Ctype.Float => return RulesAbiType.Float{ bits: t.bits }
                 c_table::Ctype.Pointer => {
-                    return EngineAbiType.Pointer{
-                        to: EngineAbiPart.Native{ header: part.header, id: t.to },
+                    return RulesAbiType.Pointer{
+                        to: RulesAbiPart.Native{ header: part.header, id: t.to },
                         const_: t.const_,
                     }
                 }
                 c_table::Ctype.Record => {
-                    return EngineAbiType.Record{ name: String.over(table.bytes(t.name)).clone() }
+                    return RulesAbiType.Record{ name: String.over(table.bytes(t.name)).clone() }
                 }
                 c_table::Ctype.Function => {
-                    return EngineAbiType.Function{
-                        key: EngineAbiKey.Native{ header: part.header, signature: t.signature },
+                    return RulesAbiType.Function{
+                        key: RulesAbiKey.Native{ header: part.header, signature: t.signature },
                     }
                 }
                 c_table::Ctype.Array => {
-                    return EngineAbiType.Array{
+                    return RulesAbiType.Array{
                         len: t.len,
-                        item: EngineAbiPart.Native{ header: part.header, id: t.item },
+                        item: RulesAbiPart.Native{ header: part.header, id: t.item },
                     }
                 }
-                c_table::Ctype.Unsupported => return EngineAbiType.Unsupported
+                c_table::Ctype.Unsupported => return RulesAbiType.Unsupported
             }
         }
-        EngineAbiPart.Written => {
+        RulesAbiPart.Written => {
             record = part.record
-            let ft: CallbackSignature = c.engine_written_abi(record)
+            let ft: CallbackSignature = c.written_abi(record)
             let param: ?usize = part.param
             if param == null {
                 ct = ft.result.ct
@@ -611,31 +596,31 @@ fn (c: Engine).engine_abi_type(part: EngineAbiPart) EngineAbiType {
                 ct = ft.params[param].ct
             }
         }
-        EngineAbiPart.Pointee => {
+        RulesAbiPart.Pointee => {
             record = part.record
-            ct = c.engine_written_abi(record).pointees[part.index]
+            ct = c.written_abi(record).pointees[part.index]
         }
     }
     match ct {
-        CallbackCtype.Void => return EngineAbiType.Void
-        CallbackCtype.Bool => return EngineAbiType.Bool
-        CallbackCtype.Int => return EngineAbiType.Int{ value: ct.value }
-        CallbackCtype.Float => return EngineAbiType.Float{ bits: ct.bits }
+        CallbackCtype.Void => return RulesAbiType.Void
+        CallbackCtype.Bool => return RulesAbiType.Bool
+        CallbackCtype.Int => return RulesAbiType.Int{ value: ct.value }
+        CallbackCtype.Float => return RulesAbiType.Float{ bits: ct.bits }
         CallbackCtype.Pointer => {
-            return EngineAbiType.Pointer{
-                to: EngineAbiPart.Pointee{ record: record, index: ct.to },
+            return RulesAbiType.Pointer{
+                to: RulesAbiPart.Pointee{ record: record, index: ct.to },
                 const_: ct.const_,
             }
         }
-        CallbackCtype.Record => return EngineAbiType.Record{ name: ct.name.clone() }
+        CallbackCtype.Record => return RulesAbiType.Record{ name: ct.name.clone() }
         CallbackCtype.Function => {
-            return EngineAbiType.Function{ key: c.engine_abi_key(checked::Type.of_named(ct.row)) }
+            return RulesAbiType.Function{ key: c.abi_key(checked::Type.of_named(ct.row)) }
         }
     }
 }
 
-// storage: The C integer rank in the equality-capable checked representation.
-fn engine_abi_rank(r: c_table::Rank) checked::ForeignRank {
+// The C integer rank in the equality-capable checked representation.
+fn abi_rank(r: c_table::Rank) checked::ForeignRank {
     match r {
         c_table::Rank.Byte => return checked::ForeignRank.Byte
         c_table::Rank.Short => return checked::ForeignRank.Short
@@ -645,24 +630,24 @@ fn engine_abi_rank(r: c_table::Rank) checked::ForeignRank {
     }
 }
 
-enum EngineOpKey {
+enum RulesOpKey {
     FromLittleEndian,
     ToLittleEndian,
     FromBigEndian,
     ToBigEndian,
 }
 
-fn (op: EngineOpKey).tag_name() String {
+fn (op: RulesOpKey).tag_name() String {
     match op {
-        EngineOpKey.FromLittleEndian => return "from_little_endian"
-        EngineOpKey.ToLittleEndian => return "to_little_endian"
-        EngineOpKey.FromBigEndian => return "from_big_endian"
-        EngineOpKey.ToBigEndian => return "to_big_endian"
+        RulesOpKey.FromLittleEndian => return "from_little_endian"
+        RulesOpKey.ToLittleEndian => return "to_little_endian"
+        RulesOpKey.FromBigEndian => return "from_big_endian"
+        RulesOpKey.ToBigEndian => return "to_big_endian"
     }
 }
 
-// storage: project a function shape from its row and parameter modes.
-fn (info: TypeRow).engine_func_shape(i: u32, shape: FuncShape) EngineTypesFuncOf {
+// Project a function shape from its row and parameter modes.
+fn (info: TypeRow).func_shape(i: u32, shape: FuncShape) RulesTypesFuncOf {
     let n: usize = shape.modes.len()
     let ret: ?checked::Type
     if shape.ret {
@@ -670,10 +655,10 @@ fn (info: TypeRow).engine_func_shape(i: u32, shape: FuncShape) EngineTypesFuncOf
     } else {
         ret = null
     }
-    return EngineTypesFuncOf{ index: i, count: n, ret: ret }
+    return RulesTypesFuncOf{ index: i, count: n, ret: ret }
 }
 
-// storage: Export signatures are published in the order of their type rows.
+// Export signatures are published in the order of their type rows.
 fn (s: mut TypeStore)->append_callback(slot: u32) checked::ExportFnId {
     let id = checked::ExportFnId{ index: u32(s.callback_slots.len()) }
     s.callback_slots->push(checked::Type.of_named(slot))

@@ -1,0 +1,376 @@
+//! What a loop's header still proves and holds. The walk enters a loop's body
+//! with every proof and value there is before it. Where a way back to the
+//! header has lost one, no pass may rest on it: the job is dropped, and its body is walked again with
+//! those proofs gone at that header. The walk goes on after a loss, to find the
+//! others in one go, and the set only grows. Each loss is real: what isn't
+//! proven under all the proofs assumed isn't under fewer.
+import std
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+enum WalkLoss implements std::Equality {
+    Proof,
+    // The value itself: some pass starts without it.
+    Value,
+    // Some pass finds a field again that was given away before the loop.
+    Absence,
+}
+
+// A proof that a way back to the header of the loop at `loop` doesn't have.
+// Path numbers belong to one walk, so the place is told by its declaration
+// and the fields to it, the last one first.
+struct WalkLost {
+    loop: u32,
+    declared: u32,
+    steps: List<u32>,
+    // How many payloads of a whole local every pass proves.
+    present: u8 = 0,
+    kind: WalkLoss = WalkLoss.Proof,
+    // The statement that moved it, plus 1.
+    taken: u32 = 0,
+}
+
+fn (s: Walk).names_lost(lost: WalkLost, path: u32) bool {
+    var at: u32 = path
+    for step in lost.steps {
+        if (at & 1) == 0 {
+            return false
+        }
+        let row: WalkPath = s.parents[usize(at >> 1)]
+        if row.field != step {
+            return false
+        }
+        at = row.parent
+    }
+    return (at & 1) == 0 && at != 0 && s.locals[usize(at >> 1) - 1].start == lost.declared
+}
+
+// Whether an open loop started without the proof of `path`.
+fn (s: Walk).lost_here(path: u32) bool {
+    if path == 0 {
+        return false
+    }
+    for lost in s.lost {
+        for edge in s.edges {
+            if edge.start == lost.loop && lost.kind == WalkLoss.Proof && s.names_lost(lost, path) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Take from the state what the passes of the loop at `loop` lose. Returns the
+// states this changed.
+fn (s: mut Walk)->forget_lost(loop: u32) List<WalkDelta> {
+    var before = List<WalkDelta>.new()
+    if s.reason != 0 || s.lost.len() == 0 {
+        return before
+    }
+    for slot in 1..=s.locals.len() {
+        let prior: WalkState = s.locals[slot - 1].state
+        var state: WalkState = prior
+        for i in 0..<s.lost.len() {
+            if s.lost[i].loop != loop {
+                continue
+            }
+            match s.lost[i].kind {
+                WalkLoss.Value => {
+                    state = s->without(slot, state, i)
+                    continue
+                }
+                WalkLoss.Absence => {
+                    let path: u32 = s->lost_path(slot, i)
+                    if path != 0 {
+                        state.gone = s->refill(state.gone, path)
+                    }
+                    continue
+                }
+                WalkLoss.Proof => {}
+            }
+            if state.present > s.lost[i].present && s.names_lost(s.lost[i], u32(slot) * 2) {
+                state.present = s.lost[i].present
+            }
+            var rest: u32 = state.present_field
+            for rest != 0 {
+                let link: WalkOmission = s.field_link(rest)
+                if s.names_lost(s.lost[i], link.field) {
+                    state.present_field = s->refill(state.present_field, link.field)
+                }
+                rest = link.prior
+            }
+            rest = state.emptied
+            for rest != 0 {
+                let link: WalkOmission = s.field_link(rest)
+                if s.names_lost(s.lost[i], link.field) {
+                    state.emptied = s->filled(state.emptied, link.field)
+                }
+                rest = link.prior
+            }
+            // A list that a pass changes.
+            if (
+                s.locals[slot - 1].writable
+                && state.sender.tells()
+                && s.names_lost(s.lost[i], u32(slot) * 2)
+            ) {
+                state.sender = WalkSender.Unknown
+            }
+        }
+        if state != prior {
+            before->push(WalkDelta{ slot: slot, state: prior })
+            s->update(slot, state)
+        }
+    }
+    return before
+}
+
+// `state` of the local in `slot` at a header that a pass may reach without
+// what `s.lost[i]` names, as where two branches meet.
+fn (s: mut Walk)->without(slot: usize, state: WalkState, i: usize) WalkState {
+    let path: u32 = s->lost_path(slot, i)
+    if path == 0 || state.once != 0 {
+        return state
+    }
+    var result: WalkState = state
+    if (path & 1) == 0 {
+        if !state.live && state.maybe {
+            return state
+        }
+        result.live = false
+        result.maybe = true
+    } else {
+        if s.field_present(state.missing, path) {
+            return state
+        }
+        result.missing = s->omit(state.missing, path)
+    }
+    if state.live && s.lost[i].taken != 0 {
+        s.locals[slot - 1].take_statement = s.lost[i].taken
+        s.locals[slot - 1].take_loop = true
+        s.locals[slot - 1].take_round = true
+    }
+    return result
+}
+
+// The place in the local of `slot` that `s.lost[i]` names, or 0 for another's.
+fn (s: mut Walk)->lost_path(slot: usize, i: usize) u32 {
+    if s.locals[slot - 1].start != s.lost[i].declared {
+        return 0
+    }
+    var path: u32 = u32(slot) * 2
+    for j in (0..<s.lost[i].steps.len()).reversed() {
+        let step: u32 = s.lost[i].steps[j]
+        path = s->project(path, step)
+    }
+    return path
+}
+
+// Only an equality tests for null.
+fn holds_equality(a: ast::Arena, cond: ast::ExprRef) bool {
+    let whole: ast::Expr = a.expr(cond)
+    for e in a.all_exprs() {
+        if e.start < whole.start || e.start >= whole.end {
+            continue
+        }
+        match e.kind {
+            ast::ExprKind.Binary => {
+                if e.kind.op == ast::BinOp.Eq || e.kind.op == ast::BinOp.Ne {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+// The end of a pass, or a `continue`.
+fn (s: mut Walk)->next_pass(b: BodyInput, src: diag::Source, a: ast::Arena) {
+    s->drop_results()
+    s->meet_round(b, src, a)
+    s->lose_proofs(src)
+    s->edge()
+}
+
+fn (s: mut Walk)->lose_proofs(src: diag::Source) {
+    if s.reason != 0 || s.dead {
+        return
+    }
+    let loop: WalkLoop = s.edges[s.edges.len() - 1]
+    var seen = Set<usize>.new()
+    for i in loop.exits.start..<s.undo.len() {
+        let slot: usize = s.undo[i].slot
+        // The first change of a slot in the pass saved its state at the head.
+        if slot > loop.limit || seen.contains(slot) {
+            continue
+        }
+        seen->add(slot)
+        let head: WalkState = s.undo[i].state
+        let now: WalkState = s.locals[slot - 1].state
+        // An error of the pass itself comes first, but for one that says
+        // nothing of the values it reads. A waiting one that the next
+        // walk disproves leaves this to that walk.
+        if (
+            head.once == 0
+            && s.locals[slot - 1].owned
+            && s.told_nothing(loop.reports)
+            && s.loop_reports.items.len() == 0
+        ) {
+            s->lose_value(loop.start, slot, head, now)
+        } else if head.live && head.once == 0 && (!now.live || now.missing != head.missing) {
+            s->unmarked_each_pass(src, slot, loop.reports)
+        }
+        if now.present < head.present {
+            s->lose(loop.start, u32(slot) * 2, now.present, WalkLoss.Proof)
+        }
+        if s.locals[slot - 1].writable && now.sender != head.sender && head.sender.tells() {
+            s->lose(loop.start, u32(slot) * 2, now.present, WalkLoss.Proof)
+        }
+        var rest: u32 = head.present_field
+        for rest != 0 && rest != now.present_field {
+            let link: WalkOmission = s.field_link(rest)
+            if !s.field_present(now.present_field, link.field) {
+                s->lose(loop.start, link.field, 0, WalkLoss.Proof)
+            }
+            rest = link.prior
+        }
+        rest = head.emptied
+        for rest != 0 && rest != now.emptied {
+            let link: WalkOmission = s.field_link(rest)
+            if !s.field_present(now.emptied, link.field) {
+                s->lose(loop.start, link.field, now.present, WalkLoss.Proof)
+            }
+            rest = link.prior
+        }
+    }
+}
+
+fn (s: Walk).told_nothing(since: usize) bool {
+    for d in s.reports.items[since..] {
+        if d.name != "receive-holds-sender" {
+            return false
+        }
+    }
+    return true
+}
+
+// A value that the header holds and this way back doesn't, or the reverse:
+// a store must know whether a pass may find something to drop.
+fn (s: mut Walk)->lose_value(loop: u32, slot: usize, head: WalkState, now: WalkState) {
+    if head.live != now.live && (head.live || !head.maybe) {
+        s->lose(loop, u32(slot) * 2, 0, WalkLoss.Value)
+    }
+    var rest: u32 = now.missing
+    for rest != 0 && rest != head.missing {
+        let link: WalkOmission = s.field_link(rest)
+        if !s.field_present(head.missing, link.field) {
+            s->lose(loop, link.field, 0, WalkLoss.Value)
+        }
+        rest = link.prior
+    }
+    if !now.live && !now.maybe {
+        return
+    }
+    // What waits for a sender must know that the next pass has it again.
+    rest = head.gone
+    for rest != 0 && rest != now.gone {
+        let link: WalkOmission = s.field_link(rest)
+        if now.gone == 0 || !s.missing_read(now.gone, link.field, true) {
+            s->lose(loop, link.field, 0, WalkLoss.Absence)
+        }
+        rest = link.prior
+    }
+}
+
+fn (s: mut Walk)->lose(loop: u32, path: u32, present: u8, kind: WalkLoss) {
+    if !s.rewalks {
+        s->stop(60)
+        return
+    }
+    for i in 0..<s.lost.len() {
+        if s.lost[i].loop == loop && s.lost[i].kind == kind && s.names_lost(s.lost[i], path) {
+            if present < s.lost[i].present {
+                s.lost[i].present = present
+                s.again = true
+            } else if !s.again {
+                // The header forgot it, so it can't be lost again.
+                s->stop(60)
+            }
+            return
+        }
+    }
+    var steps = List<u32>.new()
+    var at: u32 = path
+    for (at & 1) != 0 {
+        let row: WalkPath = s.parents[usize(at >> 1)]
+        if kind != WalkLoss.Proof && row.field == u32.MAX {
+            // The arm that found this variant isn't found again by its path.
+            s->stop(60)
+            return
+        }
+        steps->push(row.field)
+        at = row.parent
+    }
+    s.lost->push(
+        WalkLost{
+            loop: loop,
+            declared: s.locals[usize(at >> 1) - 1].start,
+            steps: own steps,
+            present: present,
+            kind: kind,
+            taken: s.locals[usize(at >> 1) - 1].take_statement,
+        },
+    )
+    s.again = true
+}
+
+// Whether the place at `path` can owe its type `t` to a proof. In a loop an
+// error that says so waits in `loop_reports`: a later pass may lose the proof.
+fn (s: Walk).may_rest_on_proof(path: u32, t: checked::Type) bool {
+    return path != 0 && ((path & 1) != 0 || s.locals[usize(path >> 1) - 1].type != t)
+}
+
+// The only errors so far are ones that the loop's next pass may disprove.
+fn (s: Walk).waits_for_loop() bool {
+    return s.rewalks && s.reports.items.len() == 0 && s.loop_reports.items.len() != 0
+}
+
+// A walk that stops inside a loop never sees the way back to the header. If a
+// proof the pass read by is of a place that the loop changes, that way may lose
+// it, and then the program isn't what the walk took it for.
+fn (s: mut Walk)->doubt_loop(src: diag::Source, a: ast::Arena, stmt: ast::Stmt) {
+    let loop: WalkLoop = s.edges[s.edges.len() - 1]
+    if s.reason == 0 || s.again || loop.rested == s.rested.len() {
+        return
+    }
+    var list = AccessList{ .. }
+    ast::walk(stmt, a, mut list)
+    for i in loop.rested..<s.rested.len() {
+        let path: u32 = s.rested[i]
+        if s.root(path) > loop.limit || !s.proven_at_head(loop, path) {
+            continue
+        }
+        for item in list.items {
+            if item.read == null && s.within(path, s.place_of(src, a, item.place)) {
+                s.doubted = true
+                return
+            }
+        }
+    }
+}
+
+fn (s: Walk).proven_at_head(loop: WalkLoop, path: u32) bool {
+    let slot: usize = s.root(path)
+    var state: WalkState = s.locals[slot - 1].state
+    for i in loop.exits.start..<s.undo.len() {
+        if s.undo[i].slot == slot {
+            state = s.undo[i].state
+            break
+        }
+    }
+    if (path & 1) == 0 {
+        return state.present != 0
+    }
+    return s.field_present(state.present_field, path)
+}

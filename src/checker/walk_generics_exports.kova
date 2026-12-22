@@ -1,0 +1,371 @@
+//! A named `export fn` used as a typed function pointer names the
+//! entry adapter or the callback bridge for the expected C header type.
+import kova_compiler::ast
+import kova_compiler::c_table
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::image
+
+fn (s: mut Walk)->export_value(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    f: Callee,
+    want: checked::Type,
+) checked::Type {
+    if f.type_params.len() != 0 || f.owner != null {
+        return s->stop(1212)
+    }
+    // An entry's symbol has the module that declares it, however it is named here.
+    let file: ?u32 = f.access.src.declaration_unit()
+    if file == null || usize(file) >= b.units.len() {
+        return s->stop(1212)
+    }
+    let module: String = b.units[usize(file)].src.module.clone()
+    let record: ?checked::Type = b.types.pointee(want.base())
+    if record == null || !b.types.is_known_type(record) {
+        return s->stop(1212)
+    }
+    let layout: ?ForeignLayout = b.types.c_function(want)
+    if layout == null {
+        return s->stop(1212)
+    }
+    let symbol: ?String
+    if layout.callback != null && b.types.is_known_type(layout.callback.func) {
+        let target: ?TypeRow = b.types.func_of(layout.callback.func)
+        if target == null {
+            return s->stop(1212)
+        }
+        let given: ?bool = b.entry_takes_io(f)
+        if given == null {
+            return s->stop(1212)
+        }
+        if given {
+            return s->entry_io_error(b, src, a, e, f, want, target)
+        }
+        if !f.export_matches(target) {
+            return s->export_mismatch(mut b, src, a, e, f, want, target.clone())
+        }
+        symbol = b->export_symbol(module, f, want.base())
+    } else if layout.signature != null && b.c != null && layout.header == b.c.number {
+        let sig: u32 = layout.signature
+        if b.entry_takes_io(f) == true {
+            return s->entry_io_error(b, src, a, e, f, want, null)
+        }
+        if b.adapter_slot(src, f.slot, sig) == null {
+            return s->stop(1212)
+        }
+        symbol = b->callback_symbol(module, f.short.clone(), f.slot, sig)
+    } else {
+        return s->stop(1212)
+    }
+    if symbol == null {
+        return s->stop(1212)
+    }
+    s.called->push(f.slot)
+    s.path = 0
+    let name: checked::Text = s.out->intern(symbol)
+    return s->emit(want, checked::ExprKind.Prototype{ name: name })
+}
+
+// Whether C's call of `f` by name gives it the `io`. Null when C has no
+// entry for it.
+fn (b: BodyInput).entry_takes_io(f: Callee) ?bool {
+    for x in b.entries.roots {
+        if x.sig == f.slot {
+            return x.info.io
+        }
+    }
+    return null
+}
+
+fn (s: mut Walk)->entry_io_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    f: Callee,
+    want: checked::Type,
+    target: ?TypeRow,
+) checked::Type {
+    let after = "with no `io`, it records what it needs where its caller reads it, and the caller does the I/O after C returns"
+    let fix: String
+    if target == null {
+        fix = "pass an `export fn` of that type that takes no `io`: ${after}"
+    } else {
+        fix = "declare at the top level `${b.export_header(src, "${f.short}_c", target)} { … }`, which C calls, and pass `${f.short}_c`: ${after}"
+    }
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "c-callback",
+        "`${source_of(src, a, e)}` takes the `io` that only C's call of it by name gives, and C takes `${b.table_type_name(want, src, b.units)}` here, a function pointer, through which it would get none",
+        own fix,
+    )
+    s->reported()
+    return checked::ERR
+}
+
+// A function C has no entry for, where C takes an address to call.
+fn (s: mut Walk)->entry_missing(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    row: SignatureRow,
+    want: checked::Type,
+) checked::Type {
+    let f: Callee = row.callee
+    let layout: ?ForeignLayout = b.types.c_function(want)
+    if layout == null || layout.callback == null || f.type_params.len() != 0 || f.owner != null {
+        return s->stop(1212)
+    }
+    let target: ?TypeRow = b.types.func_of(layout.callback.func)
+    if target == null {
+        return s->stop(1212)
+    }
+    let x: String = source_of(src, a, e)
+    let fix: String
+    if f.export_matches(target) {
+        fix = "write `export` before the `fn` of `${f.short}`, so C has an entry for it, and pass `${x}`"
+    } else {
+        fix = "declare at the top level `${b.export_header(src, "${f.short}_c", target)} { … }`, which C calls, and pass `${f.short}_c`"
+    }
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "c-callback",
+        "`${x}` is a function of this language, and C takes `${b.table_type_name(want, src, b.units)}` here: C calls only an `export fn`, whose entry takes C's arguments",
+        own fix,
+    )
+    s->reported()
+    return checked::ERR
+}
+
+fn (s: mut Walk)->export_mismatch(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    f: Callee,
+    want: checked::Type,
+    target: TypeRow,
+) checked::Type {
+    let actual: checked::Type = b->concrete_function(f)
+    if actual == checked::ERR {
+        return s->stop(1212)
+    }
+    let from: String = b.table_type_name(actual, src, b.units)
+    let to: String = b.table_type_name(want, src, b.units)
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "type-mismatch",
+        "`${source_of(src, a, e)}` has type `export ${from}`, but this place takes `${to}`: `export fn` signatures must match, including modes and `?`",
+        "declare it with the expected signature: `${b.export_header(src, f.short, target)}`",
+    )
+    s->reported()
+    return checked::ERR
+}
+
+fn (b: BodyInput).export_header(src: diag::Source, name: String, target: TypeRow) String {
+    let shape: FuncShape = target.shape()
+    var header = "export fn ${name}("
+    for i, mode in shape.modes {
+        if i > 0 {
+            header->append(", ")
+        }
+        let ty: String = b.table_type_name(target.args[i], src, b.units)
+        if i < 26 {
+            header->push(u8('a' + u8(i)))
+        } else {
+            header->append("p${i}")
+        }
+        header->append(": ${mode.word()}${ty}")
+    }
+    header->append(")")
+    if shape.ret {
+        header->append(" ${b.table_type_name(target.args[shape.modes.len()], src, b.units)}")
+    }
+    return header
+}
+
+fn (f: Callee).export_matches(target: TypeRow) bool {
+    let shape: FuncShape = target.shape()
+    if shape.modes.len() != f.types.params.len() || shape.ret != (f.types.ret != null) {
+        return false
+    }
+    for i, p in f.types.params {
+        let mode: ParamMode = shape.modes[i]
+        if (
+            p.type != target.args[i]
+            || p.writable != (mode == ParamMode.Mut)
+            || p.owned != (mode == ParamMode.Own)
+        ) {
+            return false
+        }
+    }
+    return !shape.ret || f.types.ret == target.args[shape.modes.len()]
+}
+
+// Encode the scalar, nominal and raw pointer subset of the adapter ABI.
+// Do not guess a name for an imported C record or a generic instance.
+fn (b: BodyInput).export_suffix(t: checked::Type, depth: usize) ?String {
+    if depth > 16 || !b.types.is_known_type(t) || t.base().is_union() {
+        return null
+    }
+    let base: checked::Type = t.base()
+    let id: ?u32 = base.named_index()
+    let part: String
+    if id == null {
+        if base == checked::STRING {
+            part = "string"
+        } else if base == checked::VOID {
+            part = "void"
+        } else if base.is_number() || base == checked::BOOL {
+            part = SPELLINGS[usize(base.word())].clone()
+        } else {
+            return null
+        }
+    } else {
+        let row: TypeRow = b.types.row(id)
+        let layout: ?ForeignLayout = b.types.record_layout(base)
+        if layout != null {
+            if layout.callback == null {
+                part = record_suffix(row.identity_header, layout)
+            } else {
+                if row.identity_header != null || !b.types.is_known_type(layout.callback.func) {
+                    return null
+                }
+                let target: ?TypeRow = b.types.func_of(layout.callback.func)
+                if target == null {
+                    return null
+                }
+                let shape: ?String = b.callback_suffix(target, layout.spelling, depth)
+                if shape == null {
+                    return null
+                }
+                part = own shape
+            }
+        } else if (
+            row.generic != null
+            && row.args.len() == 1
+            && b.types.holds(row.generic)
+            && b.types.is_slice(base)
+        ) {
+            let item: ?String = b.export_suffix(row.args[0], depth + 1)
+            if item == null {
+                return null
+            }
+            part = "std_Slice_1_${item}"
+        } else if row.pointer && row.args.len() == 1 && row.generic != id {
+            let item: ?String = b.export_suffix(row.args[0], depth + 1)
+            if item == null {
+                return null
+            }
+            part = "ptr_${item}"
+        } else if (
+            row.generic != null || row.c_record != null || row.func != null || row.array != null
+        ) {
+            return null
+        } else if row.name.starts_with("std::") {
+            part = "std_${row.name[5..]}"
+        } else if !row.name.contains("::") {
+            part = row.name.clone()
+        } else {
+            let file: SourceRef = row.src
+            match file {
+                SourceRef.File => {
+                    let i = usize(file.index)
+                    if i >= b.source_modules.len() {
+                        return null
+                    }
+                    part = "${c_module(b.source_modules[i])}__${path_last(row.name)}"
+                }
+                _ => return null
+            }
+        }
+    }
+    if t.is_optional() {
+        return "o${t.depth()}_${part}"
+    }
+    return part
+}
+
+// An export signature can itself take or return callback pointers.
+fn (b: BodyInput).callback_suffix(target: TypeRow, spelling: String, depth: usize) ?String {
+    let shape: FuncShape = target.shape()
+    var bytes = List<u8>.from([0])
+    bytes->append(spelling)
+    for i, t in target.args {
+        let part: ?String = b.export_suffix(t, depth + 1)
+        if part == null {
+            return null
+        }
+        if i < shape.modes.len() {
+            let mode: ParamMode = shape.modes[i]
+            bytes->push(0)
+            bytes->push(u8(mode == ParamMode.Mut) + 2 * u8(mode == ParamMode.Own))
+        } else {
+            bytes->push(1)
+        }
+        bytes->append(part)
+    }
+    return "${name_digest(bytes)}_fn"
+}
+
+fn name_digest(bytes: []u8) String {
+    let hash: u64 = image::wyhash(0, bytes)
+    let digits = "${hash:x}"
+    let pad: String = "0000000000000000"[digits.len()..]
+    return "c${pad}${digits}"
+}
+
+// A header's own type is named by the header's package and name, never by
+// its path in the file system.
+fn record_suffix(header: ?IdentityHeader, layout: ForeignLayout) String {
+    var bytes = List<u8>.new()
+    if header != null {
+        bytes->append(header.package)
+        bytes->push(0)
+        bytes->append(header.name)
+    }
+    bytes->push(0)
+    bytes->append(layout.spelling)
+    let digest: String = name_digest(bytes)
+    if layout.signature != null {
+        return "${digest}_fn"
+    }
+    return "${digest}_${layout.spelling.replace_all(" ", "_").replace_all(".", "_")}"
+}
+
+fn (b: mut BodyInput)->export_symbol(module: String, f: Callee, t: checked::Type) ?String {
+    for entry in b.types.fn_entries {
+        match entry.target {
+            RulesFnEntryTarget.Kova => {
+                if entry.target.func == f.slot && entry.type == t {
+                    return entry.symbol.clone()
+                }
+            }
+            _ => {}
+        }
+    }
+    let suffix: ?String = b.export_suffix(t, 0)
+    if suffix == null {
+        return null
+    }
+    let symbol: String = c_table::SymbolRole.CallbackEntry.internal_symbol([
+        c_module(module),
+        f.short,
+        suffix,
+    ])
+    b.types.fn_entries->push(
+        RulesFnEntry{
+            target: RulesFnEntryTarget.Kova{ func: f.slot },
+            type: t,
+            symbol: symbol.clone(),
+        },
+    )
+    return symbol
+}

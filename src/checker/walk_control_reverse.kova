@@ -1,0 +1,106 @@
+import kova_compiler::ast
+import kova_compiler::diag
+
+// These spellings stand for a reversed run, never a call to user code.
+// Keep the written arena intact; use the run as the actual loop operand.
+fn (s: Walk).reverse_source(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    k: ast::ExprKind,
+) ?ast::ExprRef {
+    match k {
+        ast::ExprKind.MethodCall => {
+            if k.name.text(src) == "Backward" && k.args.count == 1 {
+                let inner: ast::ExprKind = a.expr(k.object.strip_parens(a)).kind
+                match inner {
+                    ast::ExprKind.Name => {
+                        if src.spelling(inner.text) == "slices" && s.slot("slices") == 0 {
+                            return a.operands.get(k.args)[0]
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if k.name.text(src) == "rev" && k.args.count == 0 {
+                let inner: ast::ExprKind = a.expr(k.object.strip_parens(a)).kind
+                match inner {
+                    ast::ExprKind.MethodCall => {
+                        if !inner.arrow && inner.args.count == 0 && inner.name.text(src) == "iter" {
+                            let slot: usize = s.slot(
+                                source_of(src, a, inner.object.strip_parens(a)),
+                            )
+                            if (
+                                slot != 0
+                                && b.types.run_items_in(s.locals[slot - 1].type, b.units) != null
+                            ) {
+                                return inner.object
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// A reversed loop has no position binding. Only range-loop is reported here,
+// and *both* written names are checked as failed bindings.
+fn (s: mut Walk)->backward_names(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    start: u32,
+    x: ast::Each,
+    at: u32,
+    source: String,
+) {
+    let first: ast::Name = x.position ?? x.item
+    let pos: String = first.text(src)
+    let item: String
+    if x.position == null {
+        item = "_"
+    } else {
+        item = x.item.text(src)
+    }
+    let message: String = go_range_message(
+        x,
+        "a loop names what it binds before `in`, the index first, then the item",
+    )
+    if pos == "_" {
+        s->control_edit(
+            src,
+            start,
+            a.expr(x.items).end,
+            at,
+            "range-loop",
+            own message,
+            "for ${item} in ${source}.reversed()",
+        )
+    } else if item == "_" {
+        s->control_edit(
+            src,
+            start,
+            a.expr(x.items).end,
+            at,
+            "range-loop",
+            own message,
+            "for ${pos} in (0..<${source}.len()).reversed()",
+        )
+    } else {
+        s.reports->add(
+            src,
+            at,
+            "range-loop",
+            own message,
+            "write `for ${pos} in (0..<${source}.len()).reversed()`, and `${source}[${pos}]` for `${item}`",
+        )
+    }
+    s->missing(1314)
+    if !s->failed_loop_names(b, src, x) {
+        s->stop(1314)
+    }
+}

@@ -1,0 +1,1018 @@
+//! A value whose type its place doesn't take. The walk only records that the
+//! fit failed; the caller that knows the operand reports it here. One wording
+//! serves every place.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import std
+
+// Report `e`, whose fit into `want` just failed, at `at`. Only the caller's
+// own operand qualifies: an inner fit failed at a greater depth, and its own
+// caller reports it. False leaves the body undecided.
+fn (s: mut Walk)->misfit(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    want: checked::Type,
+    at: ?u32,
+) bool {
+    if s.untyped_stop() {
+        return s->literal_misfit(b, src, a, e, want)
+    }
+    if s.reason != 11 {
+        return false
+    }
+    // An operand that was reported leaves the whole value without a type.
+    if s.reported_in(src, a, e) {
+        s->missing_value(checked::ERR)
+        s.reason = 0
+        return true
+    }
+    let from: checked::Type = s.actual
+    let inner: ast::ExprRef = written_value(a, e)
+    if (
+        s.misfit_depth != s.depth + 1
+        || s.value == null
+        || s.poisoned
+        || s.refusal != 0
+        || s.literals.len() != 0
+        || !s.result_evidence()
+        || from == checked::ERR
+        || want == checked::ERR
+        || s.out.expr(s.value).type != from
+        || !(typed_value(a.expr(inner).kind) || (from.is_union() && spawn_of(a, inner) == inner))
+    ) {
+        return false
+    }
+    // An argument lends a string's bytes as a slice; an operator doesn't.
+    let bytes: bool = at != null && from == checked::STRING && b.types.is_slice(want)
+    if !bytes && !b.never_converts(from, want, s.named_value(s.value)) {
+        return false
+    }
+    let x: String = source_of(src, a, inner)
+    let missing: bool = (
+        from.is_optional() && (from.item() == want || b.native_callback_fit(from.item(), want))
+    )
+    let failing: bool = from.is_union() && from.union_value() == want
+    if (missing || failing) && s->lost_proof(b, src, a, e, from) {
+        return true
+    }
+    // Whether a proof was lost isn't asked in an anonymous function.
+    if (
+        s.child
+        && (
+            from.is_union()
+            || (missing && s.tested_earlier(src, a, inner, s.path_of(src, a, inner)))
+        )
+    ) {
+        return false
+    }
+    // Only a name that is given a value meets a whole result as another type;
+    // elsewhere the result is used as if it were its value.
+    let declared: bool = s.fitting == WalkFitting.Declared
+    if from.is_union() && (s.fitting == WalkFitting.Used || (declared && s.view)) {
+        if want.is_union() {
+            return false
+        }
+        s->result_used(b, src, a, e, from, want)
+        return true
+    }
+    let ty: String = b.table_type_name(from, src, b.units)
+    let to: String = b.table_type_name(want, src, b.units)
+    let subject: String
+    if x.contains("\n") {
+        subject = "this"
+    } else {
+        subject = "`${x}`"
+    }
+    let shown: String
+    if x.contains("\n") {
+        shown = "…"
+    } else {
+        shown = x
+    }
+    let cast: bool = b.casts(from, want)
+    let quoted: ?String
+    if want.base() == checked::STRING {
+        quoted = double_quoted(
+            a.expr(inner.strip_parens(a)).kind,
+            source_of(src, a, inner.strip_parens(a)),
+        )
+    } else {
+        quoted = null
+    }
+    let fix: String
+    if quoted != null {
+        fix = "write a string in double quotes: `${quoted}`"
+    } else if cast {
+        // Only the value of a `let` or `var` with a pointer type is a cast.
+        var pointer: checked::Type = want
+        if want.is_union() {
+            pointer = want.union_value()
+        }
+        let tested: bool = from.is_optional() && !pointer.is_optional()
+        if declared && !want.is_union() && !tested {
+            fix = "cast it: `ptr::cast(${shown})`, with `import std::ptr` at the top of the file"
+        } else {
+            pointer = pointer.base()
+            if from.is_optional() {
+                pointer = pointer.optional()
+            }
+            let after: String
+            if tested {
+                after = ", test `typed` for null"
+            } else {
+                after = ""
+            }
+            fix = "bind the cast first, `let typed: ${b.table_type_name(pointer, src, b.units)} = ptr::cast(${shown})`${after}, and use `typed` here"
+        }
+    } else if from.is_union() && spawn_of(a, inner) != null {
+        fix = SPAWNED_FIX
+    } else if failing && !declared {
+        fix = "pass its error up with `try` where the value is made, or hold the whole result and test its `.error` first"
+    } else if failing {
+        fix = "pass the error up, as in `try ${shown}`, or leave the type out and test `.error` first"
+    } else if b.types.is_slice(want) && b.run_item(want) == from && b.types.primitive(from) {
+        fix = "give it as the one item of an array: `[${shown}]`"
+    } else if converts(from, want) {
+        let decl: ?ast::Local = s.defaulted_float(src, a, inner, from, want)
+        if decl != null {
+            fix = "write its type where it is declared, as in `${literal_declaration(src, decl)}: f32 = …`; or convert it here: `f32(${shown})`"
+        } else {
+            fix = "convert it: `${to}(${shown})`"
+        }
+    } else if want == checked::BOOL && from.is_number() {
+        fix = "compare it: `${shown} != 0`"
+    } else if missing {
+        fix = "test it for null first, or give a default: `${shown} ?? …`"
+    } else if want == checked::STRING && b.run_item(from) == checked::TYPE_U8 {
+        fix = "read the bytes as a `String`: `String.over(${shown})`, with `.clone()` after it where an owner goes"
+    } else if bytes && b.run_item(want) == checked::TYPE_U8 {
+        fix = "take the string's bytes: `${shown}.bytes()`"
+    } else if b.interface_type(want) {
+        fix = "give a value whose type implements `${to}`"
+    } else {
+        fix = "give ${diag::an(to)} here, or change the type wanted here to `${ty}`"
+    }
+    let code: String
+    if cast && (declared || defaulted(a, inner)) {
+        code = "pointer-cast-needed"
+    } else {
+        code = "type-mismatch"
+    }
+    let kind: String
+    if quoted != null {
+        kind = "a character literal, a `u8`"
+    } else {
+        kind = "${diag::an(ty)}"
+    }
+    s.reports->add(
+        src,
+        at ?? a.expr(e).start,
+        own code,
+        "${subject} is ${kind}, and ${diag::an(to)} is wanted here",
+        own fix,
+    )
+    s->reported()
+    return true
+}
+
+// The character literal `x` as a string. Each kind of quote is escaped only
+// between quotes of its own.
+fn double_quoted(k: ast::ExprKind, x: String) ?String {
+    match k {
+        ast::ExprKind.Char => {
+            if x == "'\"'" {
+                return "\"\\\"\""
+            }
+            if x == "'\\''" {
+                return "\"'\""
+            }
+            return "\"${x[1..<x.len() - 1]}\""
+        }
+        _ => return null
+    }
+}
+
+const SPAWNED_FIX: String = "write `try` before `spawn`, which passes the error up at the `}` of the block; or give the whole result to a place of its type, declared above the block, and test its error after the `}`"
+
+// The declaration of `e`, where an `f32` is wanted and `e` is a name that is
+// an `f64` only because its literal says no type.
+fn (s: Walk).defaulted_float(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    from: checked::Type,
+    want: checked::Type,
+) ?ast::Local {
+    if from != checked::TYPE_F64 || want != checked::TYPE_F32 {
+        return null
+    }
+    match a.expr(e).kind {
+        ast::ExprKind.Name => {}
+        _ => return null
+    }
+    let slot: usize = s.root(s.path_of(src, a, e))
+    if slot == 0 {
+        return null
+    }
+    let start: u32 = s.locals[slot - 1].start
+    for stmt in a.all_statements() {
+        match stmt {
+            ast::Stmt.Local => {
+                let d: ast::Local = stmt.value
+                if d.name.start == start && d.type_name == null && d.value != null {
+                    if literal_sites(a, d.value) != 0 && floats_default(a, [d.value]) {
+                        return d
+                    }
+                    return null
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+// What a value that failed its fit is for.
+enum WalkFitting implements std::Equality {
+    Used,
+    Declared,
+    Assigned,
+}
+
+// What `??` gives for null is a value, never another optional.
+fn (s: mut Walk)->optional_default(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    left: ast::ExprRef,
+    e: ast::ExprRef,
+    given: checked::Type,
+) {
+    if (
+        s.misfit_depth != s.depth + 1
+        || s.value == null
+        || s.poisoned
+        || s.child
+        || s.refusal != 0
+        || !s.result_evidence()
+        || s.out.expr(s.value).type != given
+    ) {
+        return
+    }
+    let x: String = source_of(src, a, left)
+    let y: String = source_of(src, a, e)
+    let ty: String = b.table_type_name(given, src, b.units)
+    let to: String = b.table_type_name(given.item(), src, b.units)
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "optional-default",
+        "`${y}` is ${diag::an(ty)}, but it is what `??` gives when `${x}` is null, so it must be ${diag::an(to)}",
+        "give it a default too, as in `${x} ?? (${y} ?? …)`, or test `${y}` first",
+    )
+    s->reported()
+}
+
+// A whole result as an operand or a condition, where nothing tested it.
+fn (s: mut Walk)->result_value(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    from: checked::Type,
+) {
+    if s.value == null || s.poisoned || s.child || s.refusal != 0 || !s.result_evidence() {
+        s->stop(310)
+    } else if !s->lost_proof(b, src, a, e, from) {
+        s->result_used(b, src, a, e, from, null)
+    }
+}
+
+// A result used where only its value, or only its error, fits.
+fn (s: mut Walk)->result_used(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    from: checked::Type,
+    want: ?checked::Type,
+) {
+    let x: String = source_of(src, a, e)
+    let ty: String = b.table_type_name(from, src, b.units)
+    let value: String = b.table_type_name(from.union_value(), src, b.units)
+    let error: checked::Type = from.union_error()
+    let takes_error: bool
+    if want == error {
+        takes_error = true
+    } else if want != null && b.interface_type(want) {
+        let id: ?u32 = want.base().named_index()
+        takes_error = (
+            id != null
+            && b.types.satisfies(error, id) == Has.Yes
+            && b.types.satisfies(from.union_value(), id) == Has.No
+        )
+    } else {
+        takes_error = false
+    }
+    let message: String
+    let fix: String
+    if takes_error {
+        let to: String = b.table_type_name(want ?? error, src, b.units)
+        message = "`${x}` is ${diag::an(ty)}, which may hold a value, and only its error, ${diag::an(b.table_type_name(error, src, b.units))}, is ${diag::an(to)}"
+        let y: WalkTested = b.bound_result(src, a, e, from)
+        fix = "${y.first}pass `${y.name}.error` inside `if ${y.name}.error != null { … }`"
+    } else {
+        if from.union_value() == checked::VOID {
+            message = "`${x}` is ${diag::an(ty)}, which holds no value: only an error, or nothing"
+        } else {
+            message = "`${x}` is ${diag::an(ty)}, which may hold an error, so it can't be used as ${diag::an(value)} here"
+        }
+        fix = s.untested_fix(b, src, a, e, from)
+    }
+    s.reports->add(src, a.expr(e).start, "result-value", own message, own fix)
+    s->reported()
+}
+
+// The name a fix gives a result, and the words that bind it first where it
+// has none.
+struct WalkTested {
+    name: String,
+    first: String,
+}
+
+fn (b: BodyInput).bound_result(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) WalkTested {
+    let x: String = source_of(src, a, e)
+    match a.expr(written_value(a, e)).kind {
+        ast::ExprKind.Name => return WalkTested{ name: x.clone(), first: "" }
+        _ => {
+            let ty: String = b.table_type_name(t, src, b.units)
+            return WalkTested{
+                name: "y",
+                first: "bind it first, as in `let y: ${ty} = ${x}`, then ",
+            }
+        }
+    }
+}
+
+// How a result whose error nothing tested is used.
+fn (s: Walk).untested_fix(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) String {
+    if spawn_of(a, written_value(a, e)) != null {
+        return SPAWNED_FIX
+    }
+    if t.union_value() == checked::VOID {
+        return "use it only to test its error, as in `if ${source_of(src, a, e)}.error != null { … }`"
+    }
+    let y: WalkTested = b.bound_result(src, a, e, t)
+    let value: String = b.table_type_name(t.union_value(), src, b.units)
+    if b.pass_header(src, t) == "" {
+        if y.first != "" {
+            return "pass its error up: `${b.tried(src, "let", "y", t.union_value(), source_of(src, a, e))}`, after which `y` is the `${value}`"
+        }
+        let binding: ?String = s.bound_by_call(b, src, a, y.name, t.union_value())
+        if binding != null {
+            return "pass its error up where it is bound: ${binding}, after which `${y.name}` is the `${value}`"
+        }
+    }
+    return "${y.first}test its error, as in `if ${y.name}.error != null { return … }`, after which `${y.name}` is the `${value}`"
+}
+
+// The declaration of `x` with a `try`, if a call gives it its only value.
+fn (s: Walk).bound_by_call(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    x: String,
+    value: checked::Type,
+) ?String {
+    let slot: usize = s.slot(x)
+    if slot <= s.parameters || s.locals[slot - 1].changed {
+        return null
+    }
+    for stmt in a.all_statements() {
+        match stmt {
+            ast::Stmt.Local => {
+                let d: ast::Local = stmt.value
+                if d.name.start == s.locals[slot - 1].start {
+                    if d.pull || d.go != null {
+                        return null
+                    }
+                    return b.result_binding(src, a, stmt, x, value)
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+// The walk goes on after the statement, so what stands right of the reported
+// value is never read: the package counts the functions named there as reached.
+fn (s: mut Walk)->reported() {
+    // What refuses an anonymous function refuses the body around it.
+    if s.child {
+        s.refusal = 1128
+    }
+    s.reason = 1128
+    s.skipped = true
+    let last: diag::Diagnostic = s.reports.items[s.reports.items.len() - 1]
+    s.failure.told = diag::LineCol{ line: last.line, col: last.col }
+}
+
+// The fit also fails where it can't tell, or where a conversion isn't built
+// yet. Only a pair that no conversion joins is the program's error.
+fn (b: BodyInput).never_converts(from: checked::Type, want: checked::Type, named: bool) bool {
+    if !b.types.is_known_type(from) || !b.types.is_known_type(want) {
+        return false
+    }
+    var held: checked::Type = want
+    if held.is_union() {
+        held = held.union_value()
+        if held.depth() > 1 {
+            return false
+        }
+    }
+    let to: checked::Type = held.base()
+    let given: checked::Type = from.base()
+    if to.is_union() {
+        return false
+    }
+    // An address without its item's type is cast, not converted. Where the
+    // other pointer can't be cast to, the old rule isn't known here.
+    if (
+        given != to
+        && b.types.pointee(to) != null
+        && (b.types.untyped(given) || (b.types.untyped(to) && b.types.pointee(given) != null))
+    ) {
+        return b.casts(from, want)
+    }
+    // Function types are compared by their C signatures; one of another
+    // header, or a function's own name, isn't compared here.
+    let out: ?ForeignLayout = b.types.c_function(given)
+    let into: ?ForeignLayout = b.types.c_function(to)
+    if (out != null && (named || !b.compared(out))) || (into != null && !b.compared(into)) {
+        return false
+    }
+    if b.native_callback_fit(from, held) {
+        return false
+    }
+    let id: ?u32 = to.named_index()
+    if id == null {
+        return true
+    }
+    // A function's own name also stands for a type with other modes.
+    if named && b.types.is_func(given) && b.types.is_func(to) {
+        return false
+    }
+    if b.types.row(id).iface != null {
+        return (
+            b.types.wholly_known(from)
+            && b.interface_borrow(from, id) == null
+            && b.types.satisfies(from, id) != Has.Yes
+        )
+    }
+    // Only a plain or an optional slice takes a whole collection.
+    return want.is_union() || !b.types.is_slice(to) || b.items_of(from) != b.types.row(id).args[0]
+}
+
+// Whether `ptr::cast` gives `want` from the `AnyPtr` in `from`.
+fn (b: BodyInput).casts(from: checked::Type, want: checked::Type) bool {
+    var to: checked::Type = want
+    if to.is_union() {
+        to = to.union_value()
+    }
+    return (
+        b.types.foreign_pointer(from)
+        && b.types.untyped(from.base())
+        && !b.types.untyped(to.base())
+        && b.types.c_function(to) == null
+        && b.types.cast_target(to)
+    )
+}
+
+fn (types: TypeStore).untyped(t: checked::Type) bool {
+    return types.pointee(t) == checked::VOID
+}
+
+fn (b: BodyInput).compared(f: ForeignLayout) bool {
+    return f.callback != null || b.native_signature(f) != null
+}
+
+// An interface may be implemented on a condition over any type inside `t`.
+fn (types: TypeStore).wholly_known(t: checked::Type) bool {
+    if !types.is_known_type(t) {
+        return false
+    }
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        return types.wholly_known(base.union_value()) && types.wholly_known(base.union_error())
+    }
+    let id: ?u32 = base.named_index()
+    if id != null {
+        for arg in types.row(id).args {
+            if !types.wholly_known(arg) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// A place among the items of `t`. A map is indexed by its keys.
+fn (s: mut Walk)->place_misfit(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    t: checked::Type,
+    e: ast::ExprRef,
+) {
+    if b.items_of(t) != checked::ERR {
+        s->index_misfit(b, src, a, e)
+    }
+}
+
+fn (s: mut Walk)->index_misfit(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) {
+    if s.reason == 11 || s.untyped_stop() {
+        let given: checked::Type = s.actual
+        if (
+            s.reason == 11
+            && s.misfit_depth == s.depth + 1
+            && given == checked::USIZE.optional()
+            && !s.reported_in(src, a, e)
+            && (
+                s->lost_proof(b, src, a, e, given)
+                || s->optional_use(b, src, a, "it can't be an index", e, given)
+            )
+        ) {
+            return
+        }
+        s->misfit(b, src, a, e, checked::USIZE, null)
+    }
+}
+
+// Whether something inside `e` was reported just now.
+fn (s: Walk).reported_in(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    let n: usize = s.reports.items.len()
+    if n == 0 {
+        return false
+    }
+    let first: diag::LineCol = src.line_col(a.expr(e).start)
+    let end: diag::LineCol = src.line_col(a.expr(e).end)
+    let last: diag::Diagnostic = s.reports.items[n - 1]
+    return (
+        (last.line > first.line || (last.line == first.line && last.col >= first.col))
+        && (last.line < end.line || (last.line == end.line && last.col < end.col))
+    )
+}
+
+fn defaulted(a: ast::Arena, e: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Binary => return k.op == ast::BinOp.Default
+        _ => return false
+    }
+}
+
+fn written_value(a: ast::Arena, e: ast::ExprRef) ast::ExprRef {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Give => return k.value
+        _ => return e
+    }
+}
+
+// An index compared with 0 or -1 as if absence were a number: the question
+// is about null, which has an error of its own.
+fn absence_test(
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    t: checked::Type,
+    other: ast::ExprRef,
+) bool {
+    if !op.is_comparison() || !t.is_optional() || !t.item().is_int() {
+        return false
+    }
+    let x: String = source_of(src, a, other.strip_parens(a))
+    return x == "0" || x == "-1"
+}
+
+// A name where a raw pointer is taken: a borrow can't be kept, which has an
+// error of its own.
+fn (s: Walk).lent_name(b: BodyInput, a: ast::Arena, arg: ast::ExprRef, want: checked::Type) bool {
+    match a.expr(arg.strip_parens(a)).kind {
+        ast::ExprKind.Name => {
+            return b.types.pointee(want.base()) != null && b.types.pointee(s.actual.base()) == null
+        }
+        _ => return false
+    }
+}
+
+// Numbers without a type of their own, `null` and blocks are explained by
+// their own rules.
+fn typed_value(k: ast::ExprKind) bool {
+    match k {
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Null,
+        ast::ExprKind.If,
+        ast::ExprKind.Match,
+        ast::ExprKind.Anon,
+        ast::ExprKind.Spawn,
+        ast::ExprKind.BorrowMut,
+        ast::ExprKind.Bad => return false
+        _ => return true
+    }
+}
+
+fn (b: BodyInput).interface_type(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    return id != null && b.types.holds(id) && b.types.row(id).iface != null
+}
+
+// A place already in use is reported before the value's type.
+fn (s: mut Walk)->assigned_misfit(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    t: checked::Type,
+    target: u32,
+) bool {
+    let failed: usize = s.reason
+    let op: ?ast::BinOp = write.op
+    if (failed != 11 && !s.untyped_stop()) || target == 0 {
+        return false
+    }
+    let local: WalkLocal = s.locals[s.root(target) - 1]
+    // The one assignment of a `let` declared without a value.
+    let first: bool = local.state.once == 1
+    if !first && (!local.writable || local.state.once != 0) {
+        return false
+    }
+    // Where nothing branches, the assignment itself is the error.
+    if first && s.root(target) > s.drops.scopes[s.drops.scopes.len() - 1].base {
+        return false
+    }
+    if op != null && failed != 11 {
+        if !t.is_lanes() && !((op == ast::BinOp.Add || op == ast::BinOp.Sub) && b.time_value(t)) {
+            return false
+        }
+    } else if op != null {
+        let numbers: bool = t.is_number() && !op.is_integer_only()
+        let used: bool = s.actual.is_union() || s.actual.base().is_number()
+        if !(numbers || (t.is_vector() && used)) {
+            return false
+        }
+    }
+    let free: bool
+    if first {
+        free = true
+    } else {
+        s.reason = 0
+        s->write_place(target, WalkWrite.Replace)
+        free = s.reason == 0
+        s.reason = failed
+    }
+    // The value goes to the name as it is; an operator uses it first.
+    if op == null {
+        s.fitting = WalkFitting.Assigned
+    }
+    let told: bool = free && s->misfit(b, src, a, write.value, t, null)
+    s.fitting = WalkFitting.Used
+    return told
+}
+
+// A refused value was still the one assignment of its `let`: later reads
+// have no error of their own.
+fn (s: mut Walk)->assigned_anyway(target: u32) {
+    if target == 0 || (target & 1) != 0 {
+        return
+    }
+    let slot: usize = s.root(target)
+    if s.locals[slot - 1].state.once == 1 {
+        let statement: u32 = s.drops.scopes[s.drops.scopes.len() - 1].statement
+        s->update(slot, WalkState{ once: statement + 2, .. })
+    }
+}
+
+// The type wanted of an operation is only a hint to its left operand. A number,
+// a `bool` or lanes of another type still give the operation its type, which then fits
+// its place no better: the error is the whole value's.
+fn (s: mut Walk)->keep_operand(b: BodyInput, given: checked::Type, hint: checked::Type) bool {
+    if (
+        s.misfit_depth != s.depth + 1
+        || s.value == null
+        || s.out.expr(s.value).type != given
+        || !(given.is_number() || given.is_lanes() || given.is_union() || given == checked::BOOL)
+        || !b.never_converts(given, hint, false)
+    ) {
+        return false
+    }
+    s.reason = 0
+    s.misfit_depth = 0
+    return true
+}
+
+// The left operand is already typed and gave the right one its context.
+// Operands the operator doesn't take at all have an error of their own.
+fn (s: mut Walk)->operand_misfit(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    at: u32,
+    left: checked::Type,
+    lhs: ast::ExprRef,
+    rhs: ast::ExprRef,
+) bool {
+    let right: checked::Type = s.actual
+    let takes: bool
+    if op == ast::BinOp.Eq || op == ast::BinOp.Ne {
+        // A time beside another type is an error of its own.
+        let timed: bool = b.time_value(left) || b.time_value(right)
+        takes = !timed && b.equal_operand(left.base()) && b.equal_operand(right.base())
+    } else if left.is_vector() || right.is_vector() {
+        takes = left.is_vector() && right.is_vector()
+    } else if op.is_integer_only() {
+        takes = left.is_int() && right.is_int()
+    } else {
+        takes = left.is_number() && right.is_number()
+    }
+    return takes && !absence_test(src, a, op, right, lhs) && s->misfit(b, src, a, rhs, left, at)
+}
+
+// An operand that may be null, of an operator that takes no null.
+fn (s: mut Walk)->optional_operand(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    op: String,
+    e: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    return s->optional_use(b, src, a, "it can't be an operand of `${op}`", e, t)
+}
+
+fn (s: mut Walk)->optional_use(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    lacks: String,
+    e: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    if (
+        s.poisoned
+        || s.refusal != 0
+        || !s.result_evidence()
+        // Whether a proof was lost isn't asked in an anonymous function.
+        || (s.child && s.tested_earlier(src, a, e.strip_parens(a), s.path_of(src, a, e)))
+    ) {
+        return false
+    }
+    let x: String = source_of(src, a, e)
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "optional-value",
+        "`${x}` is ${diag::an(b.table_type_name(t, src, b.units))}, which may be null, so ${lacks}",
+        "test it for null first, or give a default: `${x} ?? …`",
+    )
+    s.reason = 0
+    s.misfit_depth = 0
+    if s.child {
+        s->reported()
+    }
+    return true
+}
+
+// The right operand is no operand of `op` at all, whatever the left one is.
+fn (s: mut Walk)->operand_kind(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    left: checked::Type,
+) bool {
+    let right: checked::Type = s.actual
+    if (
+        s.misfit_depth != s.depth + 1
+        || s.value == null
+        || s.out.expr(s.value).type != right
+        || s.poisoned
+        || s.child
+        || s.refusal != 0
+        || !s.result_evidence()
+    ) {
+        return false
+    }
+    s.reason = 0
+    if !s->operand_fault(b, src, a, e, left, right) {
+        s.reason = 11
+        return false
+    }
+    s.misfit_depth = 0
+    return true
+}
+
+// A struct or an enum of its own: whether it has `==` matters only beside a
+// value of the same type.
+fn (b: BodyInput).plain_nominal(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    if id == null || t.is_optional() || t.is_union() || !b.types.holds(id) {
+        return false
+    }
+    let row: TypeRow = b.types.row(id)
+    return row.iface == null && !row.param && row.func == null && !row.pointer
+}
+
+fn (b: BodyInput).equal_operand(t: checked::Type) bool {
+    let item: checked::Type = b.run_item(t)
+    return (
+        t.is_number()
+        || t == checked::BOOL
+        || t == checked::STRING
+        || item.is_number()
+        || item == checked::BOOL
+        || item == checked::STRING
+        || (!t.is_optional() && b.types.pointee(t) != null)
+        || b.plain_nominal(t)
+    )
+}
+
+// `print(io, text)` is one mistake at the call, not one in each argument.
+fn (s: mut Walk)->swapped_print(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    f: Callee,
+    args: []ast::ExprRef,
+) bool {
+    if (
+        f.short != "print"
+        || !f.access.src.in_std()
+        || args.len() != 2
+        || f.types.params.len() != 2
+        || s.actual != f.types.params[1].type
+    ) {
+        return false
+    }
+    let value: ?checked::ExprId = s.value
+    let actual: checked::Type = s.actual
+    s.reason = 0
+    let text: checked::Type = s->expr(mut b, src, a, args[1], checked::ERR)
+    let swapped: bool = s.reason == 0 && text == checked::STRING
+    s.reason = 11
+    s.value = value
+    s.actual = actual
+    if swapped {
+        let words: String = source_of(src, a, e)
+        s.reports->add(
+            src,
+            a.expr(e).start,
+            "type-mismatch",
+            "the arguments of `${words[..<(words.index_of("(") ?? words.len())]}` are swapped: pass the text first, then `io`",
+            "write the text first, then `${source_of(src, a, args[0])}`",
+        )
+    }
+    return swapped
+}
+
+// An optional lent to a generic call fixes its type as the optional or, once
+// proven, as what it holds. A value that is neither is explained at the lent
+// place, whose two readings are the choice.
+fn (s: mut Walk)->lent_misfit(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    f: Callee,
+    before: []ast::ExprRef,
+    offset: usize,
+    arg: ast::ExprRef,
+    want: checked::Type,
+) bool {
+    if f.type_params.len() == 0 || s.misfit_depth != s.depth + 1 || s.value == null {
+        return false
+    }
+    let given: checked::Type = s.actual
+    for i, lent in before {
+        if !f.types.params[offset + i].writable {
+            continue
+        }
+        let place: ast::ExprRef = lent_place(a, lent)
+        let held: checked::Type = s.declared_type(b, src, a, place)
+        if (
+            !held.is_optional()
+            || want != held.item()
+            || s.poisoned
+            || s.child
+            || s.refusal != 0
+            || !s.result_evidence()
+            || !b.never_converts(given, held, s.named_value(s.value))
+        ) {
+            continue
+        }
+        let x: String = source_of(src, a, place)
+        let y: String = source_of(src, a, arg)
+        let ty: String = b.table_type_name(held, src, b.units)
+        s.reports->add(
+            src,
+            a.expr(place).start,
+            "type-mismatch",
+            "`${f.short}` takes one type for `${x}` and `${y}`, and they are ${diag::an(ty)} and ${diag::an(b.table_type_name(given, src, b.units))}",
+            "give a value of the type of `${x}`, or a place of the type of `${y}`",
+        )
+        s->reported()
+        return true
+    }
+    return false
+}
+
+// `mut x` where `x` has another type than the call writes: a place borrowed
+// with `mut` is never converted. A `?T` for a `T` is asked for its proof. A
+// string's bytes have a rule of their own.
+fn (s: mut Walk)->wrong_place(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+    actual: checked::Type,
+    want: checked::Type,
+) bool {
+    if (
+        s.reason != 0
+        || s.child
+        || s.spawn_depth != null
+        || s.poisoned
+        || s.path == 0
+        || !s.locals[s.root(s.path) - 1].writable
+        || s.refusal != 0
+        || (actual == checked::STRING && b.types.is_slice(want))
+        || actual.is_union()
+        || want.is_union()
+        || b.types.pointee(actual.base()) != null
+        || b.types.pointee(want.base()) != null
+        || b.types.c_function(actual.base()) != null
+        || b.types.c_function(want.base()) != null
+        || !b.never_converts(actual, want, false)
+        || !b.spelling_ready(actual, 0, true)
+        || !b.spelling_ready(want, 0, true)
+    ) {
+        return false
+    }
+    let place: ast::ExprRef = lent_place(a, arg)
+    let x: String = source_of(src, a, place)
+    let ty: String = b.table_type_name(actual, src, b.units)
+    let to: String = b.table_type_name(want, src, b.units)
+    if actual.is_optional() && actual.item() == want {
+        if !s->lost_proof(b, src, a, place, actual) {
+            s.reports->add(
+                src,
+                a.expr(place.strip_parens(a)).start,
+                "optional-value",
+                "`${x}` is ${diag::an(ty)}, which may be null, so it can't be borrowed with `mut` as ${diag::an(to)}",
+                "test it first, as in `if ${x} == null { ${s.null_leave(b, x)} }`, then pass `mut ${x}`",
+            )
+            s->reported()
+        }
+        return true
+    }
+    let why: String
+    if want.is_optional() && want.item() == actual {
+        why = "the call may store null in it"
+    } else {
+        why = "the call writes to it"
+    }
+    s.reports->add(
+        src,
+        a.expr(place.strip_parens(a)).start,
+        "type-mismatch",
+        "`${x}` is ${diag::an(ty)}, and ${diag::an(to)} is wanted here",
+        "pass a place declared as ${diag::an(to)}: one borrowed with `mut` is never converted, as ${why}",
+    )
+    s->reported()
+    return true
+}
+
+fn lent_place(a: ast::Arena, e: ast::ExprRef) ast::ExprRef {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.BorrowMut => return k.value
+        _ => return e
+    }
+}

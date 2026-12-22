@@ -1,0 +1,121 @@
+import kova_compiler::checked
+import kova_compiler::diag
+
+// The type spelling is canonical. A comma inside a nested argument is
+// not a parameter separator. The result, when present, follows the modes.
+fn (b: mut BodyInput)->callback_type(
+    src: diag::Source,
+    text: String,
+    depth: usize,
+    at: ?u32,
+) checked::Type {
+    var modes = List<ParamMode>.new()
+    var args = List<checked::Type>.new()
+    var first: usize = 3
+    var level: usize = 0
+    for i in first..<text.len() {
+        let ch: u8 = text[i]
+        if ch == '(' || ch == '<' {
+            level += 1
+        } else if level != 0 && (ch == ')' || ch == '>') {
+            level -= 1
+        } else if level == 0 && (ch == ',' || ch == ')') {
+            if i != first {
+                for first < i && text[first] <= ' ' {
+                    first += 1
+                }
+                let param: String = text[first..<i].trim()
+                let mode: ParamMode
+                let start: usize
+                if param.starts_with("mut ") {
+                    mode = ParamMode.Mut
+                    start = 4
+                } else if param.starts_with("own ") {
+                    mode = ParamMode.Own
+                    start = 4
+                } else {
+                    mode = ParamMode.Borrow
+                    start = 0
+                }
+                let t: checked::Type = b->callback_part(
+                    src,
+                    param[start..],
+                    depth,
+                    type_offset(at, first + start),
+                    mode,
+                    ch == ')',
+                )
+                if t == checked::ERR {
+                    return t
+                }
+                if (
+                    mode == ParamMode.Own
+                    && !b.types.is_func(t)
+                    && (b.types.is_slice(t) || b.types.primitive(t) || b.types.is_plain(t))
+                ) {
+                    return checked::ERR
+                }
+                modes->push(mode)
+                args->push(t)
+            }
+            first = i + 1
+            if ch == ')' {
+                let ret: bool = first < text.len()
+                if ret {
+                    for first < text.len() && text[first] <= ' ' {
+                        first += 1
+                    }
+                    let offset: ?u32 = type_offset(at, first)
+                    // Unlike parameters, a callback result can be fallible.
+                    // The usual capability, interface and slice checks apply
+                    // through both arms of the result.
+                    let result: checked::Type = b->resolve_type_name(
+                        src,
+                        text[first..].trim(),
+                        depth + 1,
+                        offset,
+                        false,
+                    )
+                    if (
+                        result == checked::ERR
+                        || b.types.iface_in(result) != null
+                        || b.types.written_capability(result, src) != null
+                        || b.types.slice_in(result) != null
+                    ) {
+                        return checked::ERR
+                    }
+                    args->push(result)
+                }
+                return b.types->function(FuncShape{ modes: modes, ret: ret }, args)
+            }
+        }
+    }
+    return checked::ERR
+}
+
+fn (b: mut BodyInput)->callback_part(
+    src: diag::Source,
+    text: String,
+    depth: usize,
+    at: ?u32,
+    mode: ParamMode,
+    last: bool,
+) checked::Type {
+    let t: checked::Type = b->resolve_type_name(src, text, depth + 1, at, false)
+    if t == checked::ERR || t.base().is_union() {
+        return checked::ERR
+    }
+    let iface: ?u32 = b.types.iface_in(t)
+    if iface != null && (mode == ParamMode.Own || t.named_index() != iface) {
+        return checked::ERR
+    }
+    // A single direct capability may be borrowed last. Do not extend
+    // this to a nested capability or a result.
+    if b.types.written_capability(t, src) != null {
+        let cap: ?RulesCapability = b.types.capability_of(t)
+        if !last || mode != ParamMode.Borrow || cap == null || cap == RulesCapability.Capability {
+            return checked::ERR
+        }
+    }
+    return t
+}

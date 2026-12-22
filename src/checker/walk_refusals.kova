@@ -1,0 +1,233 @@
+//! Refusal and warning triggers: binding legality, usage and operator checks.
+import kova_compiler::ast
+import kova_compiler::checked
+
+fn (s: mut Walk)->stop(why: usize) checked::Type {
+    if s.reason == 0 {
+        s.reason = why
+    }
+    return checked::ERR
+}
+
+fn (s: mut Walk)->bind(
+    b: BodyInput,
+    name: String,
+    start: u32,
+    t: checked::Type,
+    owner: bool,
+    writable: bool,
+    live: bool,
+    loan: u32,
+) {
+    let issue: usize = s->try_bind(b, name, start, t, owner, writable, live, loan)
+    if issue != 0 {
+        s->stop(issue)
+    }
+}
+
+// A local declaration can turn a rejected spelling into a complete report
+// before the caller stops the walk. Other binders still decline directly.
+fn (s: mut Walk)->try_bind(
+    b: BodyInput,
+    name: String,
+    start: u32,
+    t: checked::Type,
+    owner: bool,
+    writable: bool,
+    live: bool,
+    loan: u32,
+) usize {
+    return s->bind_checked(b, name, start, t, owner, writable, live, loan, false)
+}
+
+fn (s: mut Walk)->bind_checked(
+    b: BodyInput,
+    name: String,
+    start: u32,
+    t: checked::Type,
+    owner: bool,
+    writable: bool,
+    live: bool,
+    loan: u32,
+    recovery: bool,
+) usize {
+    // A name goes in together with its row, which a stopped walk doesn't
+    // write. The declaration's own recovery binds the name after that.
+    if s.reason != 0 && !recovery {
+        return s.reason
+    }
+    if name == "_" {
+        if owner && t.is_union() && b.is_writer(t.union_value()) {
+            s->stop(329)
+        }
+        return 0
+    }
+    let named: ?u32 = t.named_index()
+    if named != null && !b.types.holds(named) {
+        return 44
+    }
+    // Checking std itself uses file rows rather than an installed prefix.
+    let cap: ?RulesCapability
+    if named != null && !b.types.row(named).param && b.is_from_std(b.types.row(named).src) {
+        cap = named_capability(b.types.row(named).name)
+    } else {
+        cap = null
+    }
+    let parameter: bool = (
+        t == checked::ERR
+        && s.poisoned
+        && s.next_local < u32(b.params.len())
+        && b.params[usize(s.next_local)] == checked::ERR
+    )
+    let word: ?String = ast::capability_word(name)
+    if cap != null {
+        if cap == RulesCapability.Capability {
+            if name != cap.word() {
+                return 44
+            }
+        } else if word != cap.word() {
+            return 44
+        }
+    } else if (
+        // A failed initializer leaves open whether the name says what it is.
+        (word != null && !parameter && !(recovery && t == checked::ERR))
+        || !ast::is_snake_case(name)
+        || checked::Type.from_name(name) != null
+    ) {
+        return 44
+    }
+    let callee: ?Callee = b.callees.get(name)
+    if callee != null {
+        // The std generator constructor names its parameter after the module function.
+        // It is the sole exception to binding.
+        if (
+            s.next_local >= u32(b.params.len())
+            || !b.is_from_std(b.source_ref)
+            || b.fact_key.test_
+            || b.name != "random::PredictableGenerator.new"
+        ) {
+            return 44
+        }
+        let sig: ?SignatureRow = b.written_signature(callee.slot)
+        if sig == null || sig.name != "random::seed" {
+            return 44
+        }
+    }
+    let id: u32 = s.names->identify(name).index
+    for s.slots.len() <= usize(id) {
+        s.slots->push(0)
+    }
+    if (
+        s.slots[usize(id)] != 0
+        || (t == checked::ERR && !parameter && !recovery)
+        || t == checked::VOID
+    ) {
+        return 2
+    }
+    // Inside std the caller has no such obligation.
+    var payload: checked::Type = t
+    if t.is_union() {
+        payload = t.union_value()
+    }
+    let writer: bool = owner && b.is_writer(payload) && !b.is_from_std(b.source_ref)
+    if writer {
+        // is_writer also guards unresolved generic declarations.
+        let writer_id: ?u32 = payload.base().named_index()
+        if (
+            !live
+            || loan != 0
+            || payload.depth() > 1
+            || writer_id == null
+            || !b.types.holds(b.types.row(writer_id).decl(writer_id))
+        ) {
+            return 329
+        }
+    }
+    s->install_binding(id, start, t, owner, writable, live, loan)
+    if writer {
+        s.locals[s.locals.len() - 1].writer = true
+        if t.is_union() || payload.is_optional() {
+            s.optional_writer = true
+        }
+    }
+    return 0
+}
+
+fn (s: mut Walk)->install_binding(
+    id: u32,
+    start: u32,
+    t: checked::Type,
+    owner: bool,
+    writable: bool,
+    live: bool,
+    loan: u32,
+) {
+    var state = WalkState{ live: live, loan: loan, .. }
+    if !live {
+        state.once = 1
+    }
+    s.locals->push(
+        WalkLocal{
+            index: s.next_local,
+            start: start,
+            state: state,
+            owned: owner,
+            writable: writable,
+            id: id,
+            type: t,
+            ..
+        },
+    )
+    s.slots[usize(id)] = s.locals.len()
+}
+
+fn (local: WalkLocal).warning(parameter: bool) usize {
+    if local.once_issue != 0 {
+        return 0
+    }
+    // Inspecting the error of a held value does not move it.
+    if local.held && !local.taken {
+        return 2008
+    }
+    if !local.read && (local.owned || !local.changed) {
+        return 63
+    }
+    if (
+        local.writable
+        && (!local.changed || local.only_locked)
+        && !(parameter && local.owned && local.taken)
+    ) {
+        return 64
+    }
+    return 0
+}
+
+// Keep the rows live until the caller has prepared any warnings.
+fn (s: mut Walk)->hide_locals(base: usize, parameters: bool) usize {
+    if s.sender_clones.len() != 0 && base < s.locals.len() {
+        s->retire_clones(base)
+    }
+    s.branch_slot = 0
+    var warning: usize = 0
+    for i in base..<s.locals.len() {
+        let local: WalkLocal = s.locals[i]
+        if local.state.stores == WalkStores.Mixed {
+            // A reachable explicit path kept the initializer. Only the
+            // omitted outer else is allowed to do that (handled at join).
+            s.locals[i].branch = 0
+        } else if local.branch > 1 {
+            // Nothing is chosen for a name that nothing reads. One unset here
+            // may have been given its value in arms that all leave.
+            if !local.read && !local.taken {
+                s.locals[i].branch = 0
+            } else if s.branch_slot == 0 {
+                s.branch_slot = i + 1
+            }
+        }
+        if warning == 0 || (local.held && !local.taken) {
+            warning = local.warning(parameters)
+        }
+        s.slots[usize(local.id)] = 0
+    }
+    return warning
+}

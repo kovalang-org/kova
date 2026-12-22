@@ -1,0 +1,368 @@
+//! Two members of one C union are one place. Report the call or the view
+//! that would reach it through both.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+const UNION_BYTES: String = "they are fields of one C union, which share their bytes"
+
+// The path a writable name stands for: what it was bound to, through every
+// name between.
+fn (s: Walk).lent_place(place: u32) u32 {
+    var path: u32 = s.origin(place)
+    for loan in s.loans.reversed() {
+        if path != 0 && loan.binding != 0 && usize(loan.binding) == s.root(path) {
+            path = loan.path
+        }
+    }
+    return path
+}
+
+// Where two places meet as members of one union, each told by the name it
+// is written with or by one that name was bound to. A name's own fields are
+// lost once it is replaced by its place.
+fn (s: Walk).lent_members(x: u32, y: u32) ?[2]u32 {
+    var from: u32 = s.origin(x)
+    for from != 0 {
+        var to: u32 = s.origin(y)
+        for to != 0 {
+            if s.unions_meet(from, to) {
+                return [from, to]
+            }
+            to = s.lent_step(to)
+        }
+        from = s.lent_step(from)
+    }
+    return null
+}
+
+// The place a writable name was bound to. Zero if the path has another root.
+fn (s: Walk).lent_step(path: u32) u32 {
+    for loan in s.loans.reversed() {
+        if loan.binding != 0 && usize(loan.binding) == s.root(path) {
+            return loan.path
+        }
+    }
+    return 0
+}
+
+// The place written where a name was bound. Null for one a call returned.
+fn (s: Walk).bound_place(a: ast::Arena, slot: usize) ?ast::ExprRef {
+    let decl: ?ast::Local = s.flow_declaration(a, slot)
+    if decl == null || decl.value == null {
+        return null
+    }
+    let init: ast::ExprKind = a.expr(decl.value).kind
+    match init {
+        ast::ExprKind.BorrowMut => return init.value
+        _ => return null
+    }
+}
+
+// Through a chain of names, the place in `root` that the first one took.
+fn (s: Walk).first_place(src: diag::Source, a: ast::Arena, slot: usize, root: usize) ?String {
+    var at: usize = slot
+    for _ in 0..<s.locals.len() {
+        let place: ?ast::ExprRef = s.bound_place(a, at)
+        if place == null {
+            return null
+        }
+        let next: usize = s.root(s.place_of(src, a, place))
+        if next == 0 {
+            return null
+        }
+        if next == root {
+            return source_of(src, a, place).clone()
+        }
+        at = next
+    }
+    return null
+}
+
+// A place as the message writes it, with the place its name was bound to.
+fn (s: Walk).lent_text(src: diag::Source, a: ast::Arena, e: ast::ExprRef) String {
+    let text: String = source_of(src, a, e)
+    let slot: usize = s.root(s.place_of(src, a, e))
+    if slot == 0 || !s.writable_binding(slot) {
+        return "`${text}`"
+    }
+    let place: ?ast::ExprRef = s.bound_place(a, slot)
+    if place == null || s.place_of(src, a, place) == 0 {
+        return "`${text}`"
+    }
+    return "`${text}`, a place in `${source_of(src, a, place)}`,"
+}
+
+// A range borrows the place it is a part of.
+fn borrowed_place(a: ast::Arena, e: ast::ExprRef) ast::ExprRef {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.BorrowMut => return borrowed_place(a, k.value)
+        ast::ExprKind.Paren => return borrowed_place(a, k.value)
+        ast::ExprKind.Slice => return borrowed_place(a, k.object)
+        _ => return e
+    }
+}
+
+// An open call's own writable argument ended this name, through another
+// member of the union the name lies in.
+fn (s: Walk).union_pending(path: u32, slot: usize) bool {
+    if !s.unions || !s.unions_meet(path, s.lent_place(u32(slot) * 2)) {
+        return false
+    }
+    for loan in s.loans {
+        if loan.depth != 0 && loan.write && s.within(loan.path, path) {
+            return true
+        }
+    }
+    return false
+}
+
+// A number is copied at its turn, which reads its place while a writable
+// name in this call lies in another member of the same union.
+fn (s: mut Walk)->union_read(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    named: ast::ExprRef,
+    copied: ast::ExprRef,
+) bool {
+    let slot: usize = s.root(s.place_of(src, a, named))
+    if slot == 0 || !s.writable_binding(slot) {
+        return false
+    }
+    if s.name_reported(slot) {
+        return true
+    }
+    let held: u32 = s.place_of(src, a, named)
+    var source: ?String = s.first_place(src, a, slot, s.binding_root(slot))
+    let decl: ?ast::Local = s.flow_declaration(a, slot)
+    let bound: ?ast::ExprRef = s.bound_place(a, slot)
+    if source == null || decl == null || bound == null {
+        return false
+    }
+    if (s.lent_step(u32(slot) * 2) & 1) != 0 && !source.contains(".") {
+        // The first name took all of the union; this one says which member.
+        source = source_of(src, a, bound).clone()
+    }
+    var list = AccessList{ .. }
+    ast::walk(copied, a, mut list)
+    for item in list.items {
+        if s.lent_members(held, s.place_of(src, a, item.place)) == null {
+            continue
+        }
+        let name: String = decl.name.text(src)
+        let line: u32 = src.line_col(s.locals[slot - 1].start).line
+        let place: String = source_of(src, a, item.place)
+        let fix: String
+        let read: ?ast::ExprRef = item.read
+        if read != null {
+            let first: ?String = s.read_first(
+                b,
+                src,
+                a,
+                read,
+                item.place,
+                slot,
+                s.binding_root(slot),
+            )
+            if first != null {
+                fix = own first
+            } else {
+                fix = "read `${source_of(src, a, read)}` into a `let`, use that here, and bind `${name}` on a line after it"
+            }
+        } else {
+            fix = "make the change before the `let` on line ${line}, bind what it gives with `let`, and use that here"
+        }
+        s.reports->add(
+            src,
+            a.expr(item.place).start,
+            "borrowed",
+            "`${place}` is borrowed while `${name}` is in use, so it can't be ${item.how}: `${name}`, bound on line ${line} by a writable `let`, is a place in `${source}`, which shares its bytes with `${place}` as another member of the same C union, and is borrowed by this call",
+            own fix,
+        )
+        // A later use of the name would report the same read again.
+        for i in 0..<s.changes.len() {
+            if s.changes[i].local == s.locals[slot - 1].index {
+                s.changes[i].reported = true
+            }
+        }
+        return true
+    }
+    return false
+}
+
+fn (s: Walk).name_reported(slot: usize) bool {
+    if slot == 0 {
+        return false
+    }
+    for change in s.changes {
+        if change.local == s.locals[slot - 1].index && change.reported {
+            return true
+        }
+    }
+    return false
+}
+
+// The last argument met a loan. Name the earlier argument that reaches the
+// same union through another member, when that is why.
+fn (s: mut Walk)->union_alias(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    named: String,
+    params: []ParamType,
+    receives: bool,
+    view: ?u32,
+    args: []ast::ExprRef,
+    j: usize,
+) bool {
+    if !s.unions || args.len() == 0 || !(s.reason == 51 || s.reason == 52 || s.reason == 100) {
+        return false
+    }
+    let arg: ast::ExprRef = args[args.len() - 1]
+    let second: ast::ExprRef = borrowed_place(a, arg)
+    let offset: usize = usize(receives)
+    let right: ParamType = params[j]
+    let to: u32 = s.place_of(src, a, second)
+    let copies: bool = s.lent_place(to) == 0 || (b.types.primitive(right.type) && view != u32(j))
+    if right.owned {
+        return false
+    }
+    for i in 0..<j {
+        let left: ParamType = params[i]
+        let receiver: bool = i < offset
+        if left.owned || (!left.writable && !right.writable) {
+            continue
+        }
+        let first: ast::ExprRef
+        if receiver {
+            let k: ast::ExprKind = s.access_kind(src, a, call)
+            match k {
+                ast::ExprKind.MethodCall => first = k.object.strip_parens(a)
+                _ => return false
+            }
+        } else {
+            first = borrowed_place(a, args[i - offset])
+        }
+        let from: u32 = s.place_of(src, a, first)
+        if !right.writable && copies {
+            if s->union_read(b, src, a, first, arg) {
+                return true
+            }
+            continue
+        }
+        if (
+            !left.writable
+            && (s.lent_place(from) == 0 || (b.types.primitive(left.type) && view != u32(i)))
+        ) {
+            if s->union_read(b, src, a, second, first) {
+                return true
+            }
+            continue
+        }
+        let met: ?[2]u32 = s.lent_members(from, to)
+        if met == null {
+            continue
+        }
+        // Reading the first argument ended the name the second one lends, and
+        // that is reported.
+        if s.name_reported(s.root(s.place_of(src, a, second))) {
+            return true
+        }
+        let label: String = flow_label(right.name, j - offset)
+        let how: String
+        if receiver {
+            how = "with `->`"
+        } else {
+            how = "with `mut` ${flow_label(left.name, i - offset)}"
+        }
+        let x: String = s.lent_text(src, a, first)
+        let y: String = s.lent_text(src, a, second)
+        let at: u32 = a.expr(arg).start
+        if left.writable && right.writable {
+            s.reports->add(
+                src,
+                at,
+                "same-place",
+                "`${named}` borrows ${x} ${how}, and borrows `${source_of(src, a, second)}` with `mut` ${label} in the same call: ${UNION_BYTES}, so the call would change one place through two names",
+                "pass one field of the union per call, and another place ${label}",
+            )
+            return true
+        }
+        let writer: String
+        let reader: String
+        let role: String
+        let read: ast::ExprRef
+        let copied: checked::Type
+        if left.writable {
+            writer = "${x} ${how}"
+            reader = y.clone()
+            role = label.clone()
+            read = second
+            copied = right.type
+        } else {
+            writer = "${y} with `mut` ${label}"
+            reader = x.clone()
+            read = first
+            copied = left.type
+            if receiver {
+                role = "as the value it is called on"
+            } else {
+                role = flow_label(left.name, i - offset)
+            }
+        }
+        let text: String = source_of(src, a, read)
+        let before: String = src.text[usize(a.expr(call).start)..<usize(a.expr(read).start)]
+        let after: String = src.text[usize(a.expr(read).end)..<usize(a.expr(call).end)]
+        let fix: String
+        if b.types.is_slice(copied) {
+            // Another name for the slice still lies in the union.
+            fix = "pass a copy ${role}, which only reads it: `${before}${text}.clone()${after}`"
+        } else if s.can_suggest_y(b, src) {
+            let ty: String = b.table_type_name(copied, src, b.units)
+            fix = "bind a copy on a line before the call, `let y: ${ty} = ${text}`, and pass that: `${before}y${after}`"
+        } else {
+            fix = "bind a copy of `${text}` on a line before the call, and pass that"
+        }
+        if s.unions_meet_inside(met[0], met[1]) {
+            s.reports->add(
+                src,
+                at,
+                "same-place",
+                "`${named}` borrows ${writer}, and borrows ${reader} read-only ${role}, in the same call: ${UNION_BYTES}, so the call would read a value while it changes it",
+                own fix,
+            )
+            return true
+        }
+        s.reports->add(
+            src,
+            at,
+            "same-value",
+            "`${named}` borrows ${writer}, and borrows ${reader} read-only ${role}, in the same call: the call would read a value while it changes it",
+            own fix,
+        )
+        return true
+    }
+    return false
+}
+
+fn (s: mut Walk)->union_call(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    f: Callee,
+    args: []ast::ExprRef,
+    j: usize,
+) bool {
+    if !s.unions {
+        return false
+    }
+    let sig: SignatureRow!RowError = b.sig_at(f.slot)
+    if sig.error != null {
+        return false
+    }
+    return s->union_alias(b, src, a, call, sig.name, f.types.params, f.on_value, f.view, args, j)
+}

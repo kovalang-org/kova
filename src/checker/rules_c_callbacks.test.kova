@@ -1,0 +1,279 @@
+import std
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::parser
+import std::testing
+import kova_compiler::c_table
+import kova_compiler::checked
+
+test "callback names use the first public typedef of the same spelling in this header" {
+    // KCR1: four pointers to void functions, then a pointer to void and a bool.
+    var wire = List<u8>.from(['K', 'C', 'R', 1, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0])
+    for name in ['_', 'a', 'b', 'c', 'p', 'v'] {
+        wire->append([1, 0, 0, 0, name])
+    }
+    for spelling in ['x', 'y', 'y', 'z'] {
+        wire->append([4, 6])
+        wire->append([18]u8.filled(0))
+        wire->append([1, 0, 0, 0, spelling])
+        wire->append([32]u8.filled(0))
+    }
+    wire->push(4)
+    wire->append([27]u8.filled(0))
+    wire->push(1)
+    wire->append([53]u8.filled(0))
+    let size: usize = wire.len()
+    let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
+    let table: c_table::Table = try c_table::decode(".", target, own wire, size)
+    let h: ForeignHeader = ForeignHeader.of(7, "pkg", "c.h", "c.h", null, own table)
+    let rows: []c_table::Named<c_table::Typedef> = h.table.typedefs()
+    let signature: ?u32 = h.typedef_signature(rows[2].value)
+    if signature == null {
+        panic("missing function pointer typedef")
+    }
+    let ft: RulesHeaderFnType = RulesHeaderFnType.of(h, signature)
+    testing::expect(ft.header == 7 && ft.signature == 2)
+    testing::expect(h.typedef_signature(rows[4].value) == null)
+    testing::expect(h.typedef_signature(rows[5].value) == null)
+    testing::expect(h.shown_name(0) == "x")
+    testing::expect(h.shown_name(2) == "c::a")
+    testing::expect(h.shown_name(3) == "c::c")
+
+    var c: Rules = trial_rules()
+    c.input.c = own h
+    let before: JobMark = c.input.types->begin()
+    let src = SourceRef.Std{ index: 0 }
+    let t: checked::Type = try c->fn_type(ft, src)
+    let layout: ?ForeignLayout = c.input.types.record_layout(t)
+    testing::expect(layout != null && layout.signature == 2 && layout.header == 7)
+    testing::expect(layout != null && layout.pointer_shown == "c::a" && layout.spelling == "y")
+    let row: TypeRow = c.input.types.row(0)
+    testing::expect(row.public && row.name == "c::a" && row.src == src)
+    testing::expect(row.identity_header != null && row.identity_header.package == "pkg")
+    var m = checked::Module.new()
+    let decl: ?checked::TypeDecl = c.input.types.c_layout_row(
+        ForeignHeader.bound(c.input.c),
+        0,
+        mut m,
+    )
+    if decl == null || decl.c_signature == null {
+        panic("missing callback declaration signature")
+    }
+    testing::expect(
+        decl.generic && decl.export_fn == null && String.over(m.text(decl.name)) == "c::a",
+    )
+    testing::expect(String.over(m.text(m.fn_type(decl.c_signature).spelling)) == "y")
+    // Distinct table slots and spellings, but the same void(void) ABI.
+    testing::expect(ForeignHeader.bound(c.input.c).table.same_signature(2, 3))
+    testing::expect(c.input.types.native_record(ForeignHeader.bound(c.input.c), 3) == 0)
+    let alias = RulesHeaderFnType{ header: 7, signature: 3 }
+    testing::expect(try c->fn_type(alias, src) == t)
+    testing::expect(try c->fn_type(ft, src) == t)
+    testing::expect(c.input.types.len() == 1)
+    c.input.types->abort(before)
+    testing::expect(c.input.types.len() == 0 && c.input.types.record_layout(t) == null)
+}
+
+fn counted_callback(signed: bool, rank: u8) Rules!c_table::ReadError {
+    // KCR1: typedef void (*f)(const char *s, size_t n).
+    var wire = List<u8>.from(['K', 'C', 'R', 1, 0, 0, 0, 0, 0, 0])
+    wire->append([1, 0, 0, 0, 1, 0, 0, 0, 'f', 4, 6, 2, 0, 0, 0])
+    wire->append([4, 2, 8, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0])
+    wire->append([2, 64, 0])
+    if signed {
+        wire->push(1)
+    } else {
+        wire->push(0)
+    }
+    wire->append([rank, 0, 0, 0])
+    wire->append([2, 0, 0, 0, 12, 0, 0, 0])
+    wire->append("const char *")
+    wire->append([6, 0, 0, 0])
+    wire->append("size_t")
+    wire->append([4, 0, 0, 0])
+    wire->append("void")
+    wire->append([2, 0, 0, 0, 1, 0, 0, 0, 's', 1, 0, 0, 0, 'n', 0])
+    wire->append([68]u8.filled(0))
+    let size: usize = wire.len()
+    let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
+    let table: c_table::Table = try c_table::decode(".", target, own wire, size)
+    var c: Rules = trial_rules()
+    c.input.c = ForeignHeader.of(0, "pkg", "c.h", "c.h", null, own table)
+    return c
+}
+
+test "C callback spelling preserves nested pointer stars and handle qualifiers" {
+    var c: Rules = trial_rules()
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "pkg::Sink", src: SourceRef.File{ index: 0 }, .. },
+    )
+    testing::expect((try c->c_text(t.optional(), false, true)) == "const Sink *")
+    let ptr: checked::Type = c.input.types->pointer(checked::TYPE_I16)
+    let outer: checked::Type = c.input.types->pointer(ptr)
+    testing::expect((try c->c_text(outer.optional(), false, false)) == "int16_t **")
+    testing::expect((try c->c_text(checked::USIZE, true, false)) == "size_t *")
+}
+
+test "a deeply nested callback pointer keeps all its stars across stack changes" {
+    var c: Rules = trial_rules()
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    c.input.types->append(TypeRow{ name: "Seed", src: SourceRef.File{ index: 0 }, .. })
+    var t: checked::Type = checked::TYPE_U8
+    for _ in 0..<1500 {
+        t = c.input.types->pointer(t)
+    }
+    let text: String = try c->c_text(t, false, false)
+    testing::expect(text.len() == 1508 && text.starts_with("uint8_t *"))
+}
+
+test "a declaration and a body share the callback with a pointer parameter" {
+    var c: Rules = try counted_callback(false, 4)
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let src = SourceRef.File{ index: 3 }
+    var types = TypeStore.new(null)
+    let ft: RulesHeaderFnType = RulesHeaderFnType.of(h, 0)
+    let t: checked::Type = try types->c_function_pointer(h, src, false, 0)
+    let to: ?checked::Type = types.pointee(t.base())
+    if to == null {
+        panic("missing callback pointee")
+    }
+    testing::expect(t.is_optional())
+    testing::expect(types.c_parameter_row(h.callback_slot(0)) == to.named_index())
+    c.input.types = own types
+    testing::expect(try c->fn_type(ft, src) == to)
+}
+
+fn (types: TypeStore).c_parameter_row(parameter_key: Made) u32 {
+    let found: ?u32!RowError = types.find(parameter_key)
+    if found.error != null || found == null {
+        panic("a C pointer parameter was not interned")
+    }
+    return found
+}
+
+test "nested C callback parameters keep each nullable function boundary" {
+    // KCR1: a pointer typedef with 140 nested callback signatures, near
+    // the C table depth limit. The innermost takes a bool; all return void.
+    var wire = List<u8>.from(['K', 'C', 'R', 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 'f'])
+    var expected = ""
+    for _ in 0..<140 {
+        wire->append([4, 6, 1, 0, 0, 0])
+        expected->append("?export fn(")
+    }
+    wire->push(1)
+    expected->append("bool")
+    for _ in 0..<140 {
+        wire->append([0, 1, 0, 0, 0])
+        wire->append([8]u8.filled(0))
+        wire->append([1, 0, 0, 0])
+        wire->append([20]u8.filled(0))
+        expected->append(")")
+    }
+    wire->append([53]u8.filled(0))
+    let size: usize = wire.len()
+    let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
+    let table: c_table::Table = try c_table::decode(".", target, own wire, size)
+    let h: ForeignHeader = ForeignHeader.of(0, "pkg", "c.h", "c.h", null, own table)
+    let c: Rules = trial_rules()
+    testing::expect(h.written_for(139, c.model()) == expected)
+}
+
+test "dependency export recipes are visible to the callback reader" (io: std::Io) {
+    var src = diag::Source.init("api.kova", "export fn echo(n: u8) u8 { return n }\n")
+    src.package = 1
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
+    var types = SignatureTypes{ ret: checked::TYPE_U8, .. }
+    types.params->push(
+        ParamType{ name: "n", type: checked::TYPE_U8, writable: false, owned: false, start: 0 },
+    )
+    let callee = Callee{ slot: 7, types: own types, .. }
+    let job = PackageJob{
+        unit: 0,
+        decl: 0,
+        span: checked::Span{ start: 0, end: 0 },
+        export_entry: ExportEntry.Dependency,
+        slot: 7,
+        callee: own callee,
+        ..
+    }
+    var c: Rules = trial_rules()
+    c.input->index_exports([job], units)
+    let recipe: ?checked::Export = c.exported_of(7)
+    testing::expect(recipe != null && !recipe.header && recipe.params.count == 1)
+    testing::expect(c.exported_of(0) == null)
+}
+
+test "a callback string consumes a pointer and an unsigned length regardless of rank" {
+    let ft = RulesHeaderFnType{ header: 0, signature: 0 }
+    var sig = RulesCallbackParams{ short: "send", params: List<ParamType>.new(), ret: null }
+    sig.params->push(
+        ParamType{ name: "s", type: checked::STRING, writable: false, owned: false, start: 0 },
+    )
+    var c: Rules = try counted_callback(false, 4)
+    testing::expect((try c->mismatch(ft, sig)) == null)
+    sig.params[0].writable = true
+    let write: ?String = try c->mismatch(ft, sig)
+    testing::expect(write != null && write.contains("changes the items"))
+    sig.params[0].writable = false
+    var bad: Rules = try counted_callback(true, 3)
+    let length: ?String = try bad->mismatch(ft, sig)
+    testing::expect(length != null && length.contains("which is no `size_t`"))
+    sig.ret = checked::BOOL
+    let result: ?String = try c->mismatch(ft, sig)
+    testing::expect(result != null && result.contains("C reads no result"))
+    sig.params[0].type = checked::ERR
+    testing::expect((try c->mismatch(ft, sig)) == null)
+}
+
+test "native calls keep parameter rank and constness when the Kova types coincide" {
+    var c: Rules = try counted_callback(false, 4)
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let row: c_table::Signature = h.table.signature(0)
+    let ids: []c_table::TypeId = h.table.parameters(row.params)
+    let first: c_table::TypeId = ids[0]
+    let second: c_table::TypeId = ids[1]
+    let result: c_table::TypeId = row.result
+    let p: checked::ExternType = try c->extern_type(first)
+    match p {
+        checked::ExternType.Pointer => testing::expect(p.read_only)
+        _ => panic("expected a pointer")
+    }
+    let n: checked::ExternType = try c->extern_type(second)
+    match n {
+        checked::ExternType.Int => {
+            testing::expect(n.int.rank == checked::ForeignRank.LongLong && !n.int.signed)
+        }
+        _ => panic("expected a length")
+    }
+    let ret: checked::ExternType = try c->extern_type(result)
+    match ret {
+        checked::ExternType.Value => testing::expect(ret.type == checked::VOID)
+        _ => panic("expected void")
+    }
+}
+
+test "an indirect prototype reads its parameter spans without a named function" {
+    var c: Rules = try counted_callback(false, 4)
+    let f = RulesPrototype.Indirect{ signature: 0 }
+    var params = List<RulesCparam>.new()
+    let ret: ?checked::Type = try c->callable_prototype(0, 0, "f", f, mut params, false)
+    testing::expect(ret == checked::VOID && params.len() == 2)
+    let first: RulesCparam = params[0]
+    match first {
+        RulesCparam.Pointer => {
+            testing::expect(first.pointer.read_only && first.pointer.chars)
+            testing::expect(
+                ForeignHeader.bound(c.input.c).text(first.pointer.c_type) == "const char *",
+            )
+        }
+        _ => panic("expected a pointer")
+    }
+    let second: RulesCparam = params[1]
+    match second {
+        RulesCparam.Number => testing::expect(second.type == checked::TYPE_U64)
+        _ => panic("expected a length")
+    }
+}

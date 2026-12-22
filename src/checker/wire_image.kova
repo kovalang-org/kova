@@ -2,10 +2,10 @@
 //! comes from the virtual file; the symbol and location belong to the type.
 import std
 import std::mem
-import kova_selfhost::ast
-import kova_selfhost::checked
-import kova_selfhost::diag
-import kova_selfhost::parser
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
 
 // A local declaration, or a compiler-written method in the type's file
 // scope. The caller publishes the function only after checking the body.
@@ -15,7 +15,6 @@ struct Unchecked {
     skipped: bool = false,
 }
 
-// zig: checker.zig:Unchecked.pending
 fn (later: Unchecked).pending(slot: u32, input: BodyInput, prefix: ?LivePrefix) bool {
     if slot < input.written.start || slot - input.written.start >= u32(input.sigs.len()) {
         return false
@@ -28,23 +27,22 @@ fn (later: Unchecked).pending(slot: u32, input: BodyInput, prefix: ?LivePrefix) 
     }
 }
 
-// zig: checker.zig:Unchecked.check
 fn (later: mut Unchecked)->check(
     w: mut BodyWorkspace,
     prefix: ?LivePrefix,
     wires: ?[]Wire,
     io: std::Io,
 ) !BodyError {
-    let c: mut Engine = mut w.engine
+    let c: mut Rules = mut w.rules
     let slot: u32 = c.input.fact_key.ordinal
     if !later.pending(slot, c.input, prefix) {
         return
     }
     let first: usize = c.diags.items.len()
     later.erred = true
-    let twin: bool = (try c->engine_signature_row(EngineSignature.Current)).callee.twin
+    let twin: bool = (try c->signature_row(RulesSignature.Current)).callee.twin
     if wires != null {
-        if !try c->engine_wire_file(wires) {
+        if !try c->wire_file(wires) {
             later.skipped = true
             return
         }
@@ -70,8 +68,8 @@ fn (later: mut Unchecked)->check(
         _ => return BodyError.WrongDeclaration
     }
     c.input.twin = twin
-    let result: BodyOutcome!BodyError = w->check_bound(w.engine.decl, io)
-    w.engine.input.deferred_header = null
+    let result: BodyOutcome!BodyError = w->check_bound(w.rules.decl, io)
+    w.rules.input.deferred_header = null
     if result.error != null {
         return result.error
     }
@@ -79,8 +77,7 @@ fn (later: mut Unchecked)->check(
         BodyOutcome.Unparsed => return
         BodyOutcome.Published => {
             later.erred = (
-                w.engine.out.body(result.body).erred
-                || has_check_error(w.engine.diags.items[first..])
+                w.rules.out.body(result.body).erred || has_check_error(w.rules.diags.items[first..])
             )
         }
     }
@@ -88,7 +85,7 @@ fn (later: mut Unchecked)->check(
 }
 
 fn (image: mut PackageImage)->publish_wire(
-    forward: mut Forward,
+    walk: mut Walk,
     input: mut BodyInput,
     src: diag::Source,
     wires: []Wire,
@@ -113,24 +110,22 @@ fn (image: mut PackageImage)->publish_wire(
     input.view = callee.view
     input.place = callee.place
     var w = BodyWorkspace.new()
-    mem::swap(mut w.forward, mut forward)
-    w.engine.src = src.clone()
+    mem::swap(mut w.walk, mut walk)
+    w.rules.src = src.clone()
     let before: usize = diags.items.len()
-    w.engine->exchange_job(mut input, mut image.module.bodies, mut diags)
+    w.rules->exchange_job(mut input, mut image.module.bodies, mut diags)
     var later = Unchecked{ .. }
     let status: !BodyError = later->check(mut w, null, wires, io)
-    mem::swap(mut w.forward, mut forward)
-    w.engine->exchange_job(mut input, mut image.module.bodies, mut diags)
+    mem::swap(mut w.walk, mut walk)
+    w.rules->exchange_job(mut input, mut image.module.bodies, mut diags)
     if status.error != null {
         match status.error {
             BodyError.PrefixDamage => return RowError.Malformed
-            BodyError.WrongDeclaration => {
-                return unported("zig:wire.zig:provenance", src, slot.name_start)
-            }
+            BodyError.WrongDeclaration => return unhandled("wire:provenance", src, slot.name_start)
             BodyError.OutsideSlice => {}
         }
-        if w.engine.refused != "" {
-            return CheckGap.of(src, slot.name_start, w.engine.refused.clone())
+        if w.rules.refused != "" {
+            return CheckGap.of(src, slot.name_start, w.rules.refused.clone())
         }
         return CheckGap.of(src, slot.name_start, w.refused.clone())
     }
@@ -139,23 +134,23 @@ fn (image: mut PackageImage)->publish_wire(
         return null
     }
     let result: BodyOutcome = later.outcome
-    if diags.items.len() != before || w.engine.warnings.items.len() != 0 {
-        return unported("zig:wire.zig:provenance", src, slot.name_start)
+    if diags.items.len() != before || w.rules.warnings.items.len() != 0 {
+        return unhandled("wire:provenance", src, slot.name_start)
     }
     if w.fact_gap != null {
         return CheckGap.of(src, slot.name_start, w.fact_gap.clone())
     }
     match result {
-        BodyOutcome.Unparsed => return unported("zig:wire.zig:provenance", src, slot.name_start)
+        BodyOutcome.Unparsed => return unhandled("wire:provenance", src, slot.name_start)
         BodyOutcome.Published => {
             mono.walk.source_unit = usize(slot.unit ?? 0)
             mono.generated->add(callee.slot)
             let i = usize(callee.slot - mono.walk.prefix)
-            if forward.published != null {
+            if walk.published != null {
                 let run: checked::Range = mono.walk->publish_demands(
                     image.module.bodies,
                     result.body,
-                    forward.demands,
+                    walk.demands,
                     true,
                 )
                 mono.walk.rows[i].demands = run

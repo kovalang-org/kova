@@ -1,0 +1,640 @@
+//! Return repairs for a single proven backing place. Leave
+//! divergent loans and owner conversions to their own
+//! recipes: those change both the header and the suggested copy.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (s: Walk).simple_view_header(b: BodyInput) bool {
+    return (
+        !s.iterator_
+        && s.parameters == b.params.len()
+        && !b.name.contains(".")
+        && !b.name.contains(":")
+        && s.result_evidence()
+        && s.reason == 0
+    )
+}
+
+fn (s: mut Walk)->wrong_view(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    slot: usize,
+    parameter: u32,
+) bool {
+    if s->temporary_escape(b, src, a, e, slot, parameter) {
+        return true
+    }
+    if slot > s.parameters && s->escaping_local(b, src, a, e, slot, parameter) {
+        return true
+    }
+    let result: ?checked::Type = b.result
+    if (
+        result == null
+        || usize(parameter) >= s.parameters
+        || (!s.iterator_ && !s.simple_view_header(b))
+    ) {
+        return false
+    }
+    let inner: ast::ExprRef = e.strip_parens(a)
+    let k: ast::ExprKind = a.expr(inner).kind
+    let x: String = source_of(src, a, inner)
+    let header: String
+    var element: ?checked::Type = null
+    if s.iterator_ {
+        let row: ?SignatureRow = b.written_signature(b.fact_key.ordinal)
+        if (
+            result != checked::STRING
+            || s.actual != result
+            || !s.result_evidence()
+            || s.reason != 0
+            || row == null
+            || row.owner_text == null
+            || !row.callee.on_value
+            || s.parameters != 1
+            || b.params.len() != 1
+            || s.locals[0].writable
+            || s.locals[0].owned
+            || (slot != 0 && !s.locals[slot - 1].owned)
+        ) {
+            return false
+        }
+        header = "iterator (${s.parameter_name(1)}: ${row.owner_text}).${row.callee.short}() String"
+    } else if b.is_loaded_slice(result.base()) {
+        let item: ?checked::Type = b.types.slice_item(result.base())
+        if slot == 0 || item == null || (!b.types.primitive(item) && item != checked::STRING) {
+            return false
+        }
+        let local: WalkLocal = s.locals[slot - 1]
+        if local.writable || local.lock_data {
+            return false
+        }
+        if slot <= s.parameters && !local.owned && !result.is_optional() {
+            match k {
+                ast::ExprKind.Name => {
+                    if (
+                        x != s.parameter_name(slot)
+                        || (!b.types.default_list(local.type) && local.type != result)
+                    ) {
+                        return false
+                    }
+                }
+                ast::ExprKind.Call, ast::ExprKind.MethodCall, ast::ExprKind.Slice => {
+                    if s.actual != result || !s.view {
+                        return false
+                    }
+                }
+                _ => return false
+            }
+            element = item
+            header = "fn ${b.name}(…) []${b.types.type_name(item)}"
+        } else {
+            // An implicit whole slice can return the local owner itself.
+            // An array obtained from a view may instead need the copy fix.
+            if (
+                slot <= s.parameters
+                || !local.owned
+                || x != s.parameter_name(slot)
+                || result.depth() > 1
+                || !b.display_ready(local.type, 0)
+            ) {
+                return false
+            }
+            if !b.types.default_list(local.type) && local.type != checked::STRING {
+                let source: ?ast::ExprRef = s.binding_value(a, slot)
+                if source == null || b.types.array_item(local.type) != item {
+                    return false
+                }
+                match a.expr(source).kind {
+                    ast::ExprKind.ArrayLit => {}
+                    _ => return false
+                }
+            }
+            let owner: String = b.table_type_name(local.type, src, b.units)
+            if result.is_optional() {
+                header = "fn ${b.name}(…) ?${owner}"
+            } else {
+                header = "fn ${b.name}(…) ${owner}"
+            }
+        }
+    } else if result == checked::STRING && s.actual == checked::STRING {
+        header = "fn ${b.name}(…) String"
+    } else {
+        // A local owner cannot back a borrowed success. A plain value
+        // would instead need the copy diagnostic, even for a direct read.
+        if !result.is_union() || slot <= s.parameters || x != s.parameter_name(slot) {
+            return false
+        }
+        let payload: checked::Type = result.union_value()
+        if (
+            payload != s.locals[slot - 1].type
+            || !b.ordinary_payload(payload)
+            || s->plain(b, payload)
+        ) {
+            return false
+        }
+        header = "fn ${b.name}(…) ${b.table_type_name(result, src, b.units)}"
+    }
+    let p: String = s.parameter_name(usize(parameter) + 1)
+    let why: String
+    let fix: String
+    if element != null {
+        let other: String = s.parameter_name(slot)
+        let owner = "fn ${b.name}(…) List<${b.types.type_name(element)}>"
+        if x == other {
+            why = "is the parameter `${other}`"
+        } else {
+            why = "lies in the parameter `${other}`"
+        }
+        fix = "name the parameter it lies in: `${header} in ${other}`; or return an owner, `${x}.clone()`, from `${owner}`"
+    } else if slot == 0 {
+        match k {
+            ast::ExprKind.MethodCall => {
+                if k.name.text(src) != "clone" || s.view {
+                    return false
+                }
+            }
+            _ => return false
+        }
+        if s.iterator_ {
+            why = "is a new value, which the loop would never drop"
+            fix = "yield owners from `${header}`, without `in ${p}`"
+        } else {
+            why = "is a new value, which the caller would never drop"
+            fix = "return an owner from `${header}`, without `in ${p}`"
+        }
+    } else if slot > s.parameters && !s.locals[slot - 1].owned && result == checked::STRING {
+        let owner: ?String = s.item_owner(src, a, slot)
+        if owner == null {
+            return false
+        }
+        let item: String = s.parameter_name(slot)
+        if x != item && !x.starts_with("${item}.") {
+            return false
+        }
+        why = "lies in `${owner}`, which the function owns and drops as it returns"
+        fix = "return an owner, `${x}.clone()`, from `${header}`, without `in ${p}`"
+    } else {
+        let local: WalkLocal = s.locals[slot - 1]
+        if (
+            (result == checked::STRING && local.type != checked::STRING)
+            || local.state.loan != 0
+            || local.writable
+            || local.state.maybe
+        ) {
+            return false
+        }
+        let name: String = s.parameter_name(slot)
+        let direct: bool = name == x
+        if !direct && (!s.view || (!x.starts_with("${name}[") && !x.starts_with("${name}."))) {
+            return false
+        }
+        if slot <= s.parameters && !local.owned {
+            if direct {
+                why = "is the parameter `${name}`"
+            } else {
+                why = "lies in the parameter `${name}`"
+            }
+            fix = "name the parameter it lies in: `${header} in ${name}`; or return an owner, `${x}.clone()`, from `${header}`"
+        } else if slot > s.parameters && local.owned && !local.changed {
+            if s.iterator_ && direct {
+                why = "is a value the iterator owns, which it drops as it ends"
+                fix = "yield an owner, `${x}`, from `${header}`, without `in ${p}`"
+            } else if s.iterator_ {
+                why = "lies in `${name}`, which the iterator owns and drops as it ends"
+                fix = "yield an owner, `${x}.clone()`, from `${header}`, without `in ${p}`"
+            } else if direct {
+                why = "is a value the function owns, which it drops as it returns"
+                fix = "return an owner, `${x}`, from `${header}`, without `in ${p}`"
+            } else {
+                why = "lies in `${name}`, which the function owns and drops as it returns"
+                fix = "return an owner, `${x}.clone()`, from `${header}`, without `in ${p}`"
+            }
+        } else {
+            return false
+        }
+    }
+    let gives: String
+    if s.iterator_ {
+        gives = "yields"
+    } else {
+        gives = "returns"
+    }
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "view-lies",
+        "`${b.name}` ${gives} a view into `${p}`, and `${x}` ${why}",
+        own fix,
+    )
+    return true
+}
+
+// Zero path alone can mean a temporary. Prove that this is a constant
+// instead. For a lending call inspect only the designated input, never
+// a different constant argument or the last argument evaluated.
+fn (s: Walk).static_return(b: BodyInput, src: diag::Source, a: ast::Arena, k: ast::ExprKind) bool {
+    var root: ast::ExprKind = k
+    var value: ?checked::ExprId = s.value
+    // The fallback of a view with no path was a constant, or it stopped.
+    for value != null {
+        let whole: checked::ExprKind = s.out.expr(value).kind
+        match root {
+            ast::ExprKind.Binary => {
+                match whole {
+                    checked::ExprKind.Default => {
+                        value = whole.optional
+                        root = a.expr(root.lhs.strip_parens(a)).kind
+                    }
+                    _ => return false
+                }
+            }
+            _ => break
+        }
+    }
+    match k {
+        ast::ExprKind.Try => root = a.expr(k.value.strip_parens(a)).kind
+        _ => {}
+    }
+    let source: ast::ExprKind = root
+    match source {
+        ast::ExprKind.MethodCall => {
+            // Dispatch has already selected the signature. Its lending
+            // argument counts the receiver, unlike the written run.
+            if !s.view || value == null {
+                return false
+            }
+            let call: checked::ExprKind = s.out.expr(value).kind
+            match call {
+                checked::ExprKind.Call => {
+                    let row: SignatureRow!RowError = b.sig_at(call.call.func)
+                    if row.error != null || !row.callee.on_value {
+                        return false
+                    }
+                    let pos: ?u32 = row.callee.view
+                    if pos == null || pos > source.args.count {
+                        return false
+                    }
+                    if pos == 0 {
+                        root = a.expr(source.object.strip_parens(a)).kind
+                    } else {
+                        root = (
+                            a.expr(a.operands.get(source.args)[usize(pos - 1)].strip_parens(a)).kind
+                        )
+                    }
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Call => {
+            if !s.view {
+                return false
+            }
+            let name: String = source.callee.text(src)
+            let f: ?Callee = b.callees.get(name)
+            if f == null || f.view == null || f.view >= source.args.count || s.slot(name) != 0 {
+                return false
+            }
+            root = a.expr(a.operands.get(source.args)[usize(f.view)].strip_parens(a)).kind
+        }
+        _ => {}
+    }
+    for {
+        match root {
+            ast::ExprKind.String => return s.view
+            ast::ExprKind.MethodCall => {
+                if !s.view || root.name.text(src) != "bytes" || root.args.count != 0 {
+                    return false
+                }
+                match a.expr(root.object.strip_parens(a)).kind {
+                    ast::ExprKind.String => return true
+                    _ => return false
+                }
+            }
+            ast::ExprKind.Name => return s.slot(src.spelling(root.text)) == 0
+            ast::ExprKind.PathCall => return root.value
+            ast::ExprKind.Index => root = a.expr(root.object.strip_parens(a)).kind
+            ast::ExprKind.Slice => root = a.expr(root.object.strip_parens(a)).kind
+            _ => return false
+        }
+    }
+}
+
+// Check a returned record while each field's origin is still available.
+// A literal of constants is an ordinary struct; only an actual loan sets
+// the view bit. Neither can own a value that would need dropping.
+struct WalkRecordView {
+    loans: usize = 0,
+    other: usize = 0,
+    first: usize = 0,
+    at: usize = 0,
+    owner: bool = false,
+    array: ?usize = null,
+}
+
+fn (s: Walk).returned_record(b: BodyInput, a: ast::Arena, e: ast::ExprRef, t: checked::Type) bool {
+    if (
+        b.result == null
+        || b.result.base() != t
+        || b.place != checked::ResultPlace.None
+        || s.drops.scopes.len() == 0
+    ) {
+        return false
+    }
+    let slot: u32 = s.drops.scopes[s.drops.scopes.len() - 1].statement
+    let stmt: ast::Stmt = a.all_statements()[usize(slot)]
+    match stmt {
+        ast::Stmt.Ret => return stmt.value.value == e
+        ast::Stmt.Yield => return s.iterator_ && stmt.value.value == e
+        _ => return false
+    }
+}
+
+fn (s: mut Walk)->returned_part(
+    b: BodyInput,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    pos: usize,
+    t: checked::Type,
+    viewable: bool,
+    named: bool,
+    proof: mut WalkRecordView,
+) {
+    // A direct nested literal has just proved its own fields against
+    // the same parameter. Propagate only real loans, not constants.
+    match a.expr(e).kind {
+        ast::ExprKind.StructLit => {
+            if s.value != null && s.static_part(s.value) {
+                return
+            }
+            if s.value != null && t.named_index() != null && b.types.view_copies(t, 1) {
+                let inner: checked::ExprKind = s.out.expr(s.value).kind
+                match inner {
+                    checked::ExprKind.StructLit => {
+                        if inner.view {
+                            proof.loans += 1
+                            proof.first = pos
+                        }
+                        return
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ast::ExprKind.Null, ast::ExprKind.String => {
+            if t == checked::STRING.optional() {
+                return
+            }
+        }
+        // A variant with no fields has nothing to lend or to drop.
+        ast::ExprKind.Field => {
+            if s.value != null && s.static_part(s.value) {
+                return
+            }
+        }
+        _ => {}
+    }
+    if t != checked::STRING && !(named && !s->plain(b, t)) {
+        let id: ?u32 = t.named_index()
+        if id != null && b.types.holds(id) && b.types.row(id).array != null && proof.array == null {
+            proof.array = pos
+        } else if id != null || t.is_union() || t.is_optional() {
+            // A plain field can travel by value alongside the returned
+            // loans only when its storage also permits a view copy.
+            if id == null || !s->plain(b, t) || !b.types.view_copies(t, 1) {
+                s->stop(1407)
+            }
+        }
+        return
+    }
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.String => return
+        ast::ExprKind.Name,
+        ast::ExprKind.Field,
+        ast::ExprKind.Index,
+        ast::ExprKind.Slice,
+        ast::ExprKind.MethodCall,
+        ast::ExprKind.Call => {
+            if !s.view && s.path == 0 {
+                proof.owner = true
+                return
+            }
+            let slot: usize = s.root(s.origin(s.path))
+            if (s.view || named) && slot != 0 && slot <= s.parameters && !s.locals[slot - 1].owned {
+                // The view may lie anywhere in the parameter it is returned from.
+                if s.locals[slot - 1].index != b.view {
+                    if proof.other != 0 || s.locals[slot - 1].type != checked::STRING {
+                        s->stop(1407)
+                        return
+                    }
+                    proof.other = slot
+                    proof.at = pos
+                } else {
+                    proof.loans += 1
+                    proof.first = pos
+                }
+                return
+            }
+            // A record that can't be a view takes an owner: the caller says so.
+            if !s.view && slot == s.root(s.path) && !viewable {
+                return
+            }
+        }
+        _ => {}
+    }
+    s->stop(1407)
+}
+
+// Only the cold repair needs source spellings. Keep the two field
+// positions that can participate in a mixed-origin diagnostic.
+fn (s: mut Walk)->record_origin_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    name: String,
+    fields: []ast::FieldInit,
+    proof: WalkRecordView,
+) {
+    if !s.simple_view_header(b) || b.view == null || proof.owner {
+        return
+    }
+    if proof.array != null || proof.loans > 1 || (proof.loans == 1 && proof.first > proof.at) {
+        return
+    }
+    let p: String = s.parameter_name(usize(b.view) + 1)
+    let other: String = s.parameter_name(proof.other)
+    let node: ast::Expr = a.expr(e)
+    let x: String = source_of(src, a, e)
+    let end: usize = usize(a.expr(fields[proof.at].value).end)
+    let last = "${src.text[usize(node.start)..<end]}.clone()${src.text[end..<usize(node.end)]}"
+    let header = "fn ${b.name}(…) ${name}"
+    let why: String
+    let fix: String
+    if proof.loans == 0 {
+        why = ""
+        fix = "name the parameter it lies in: `${header} in ${other}`; or return an owner, `${last}`, from `${header}`"
+    } else {
+        let first: usize = usize(a.expr(fields[proof.first].value).end - node.start)
+        why = " too: a view returned lies in one parameter"
+        fix = "return an owner, `${last[..<first]}.clone()${last[first..]}`, from `${header}`"
+    }
+    s.reports->add(
+        src,
+        node.start,
+        "view-lies",
+        "`${b.name}` returns a view into `${p}`, and `${x}` lies in the parameter `${other}`${why}",
+        own fix,
+    )
+    s->refuse(1423)
+}
+
+fn (s: mut Walk)->record_owner(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    id: u32,
+    proof: WalkRecordView,
+) {
+    if (
+        proof.loans != 0
+        || s.parameters != b.params.len()
+        || !s.final_return(a, e)
+        || b.view == null
+        || b.result == null
+        || b.result != checked::Type.of_named(id)
+        || b.name.contains(":")
+    ) {
+        return
+    }
+    let p: String = s.parameter_name(usize(b.view) + 1)
+    let name: String = b.types.row(id).name
+    let header: String
+    let why: String
+    if proof.owner {
+        let prefix = "${name}."
+        if (
+            !b.name.starts_with(prefix)
+            || b.view != 0
+            || b.params.len() != 1
+            || b.params[0] != b.result
+        ) {
+            return
+        }
+        header = "fn (${p}: ${name}).${b.name[prefix.len()..]}() ${name}"
+        why = ", which the caller would never drop"
+    } else {
+        if proof.array == null || !s.simple_view_header(b) {
+            return
+        }
+        let field: Field = b.types.row(id).fields[proof.array]
+        let ty: String = b.table_type_name(field.type, src, b.units)
+        header = "fn ${b.name}(…) ${name}"
+        why = ": a struct literal that owns nothing is returned as a view only where its type's fields are numbers, `bool`s, `String`s, optionals of them, or such structs or enums, and `${name}.${field.name}` is ${diag::an(ty)}"
+    }
+    let x: String = source_of(src, a, e)
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "view-lies",
+        "`${b.name}` returns a view into `${p}`, and `${x}` is a new value${why}",
+        "return an owner from `${header}`, without `in ${p}`",
+    )
+    s->refuse(1423)
+}
+
+// The return borrows the fitted result, not every child. Its outermost
+// occurrence may be an injected optional or success. Errors keep their
+// by-value mode and never enter this path.
+fn (s: mut Walk)->read_result_fact(id: checked::ExprId, output: checked::OutputIntent) {
+    let f: mut WalkEvents = mut s.events
+    let site: usize = usize(f.current)
+    if site >= f.uses.len() || f.uses[site].expr != id {
+        s->missing(1424)
+        return
+    }
+    let mode: checked::Mode = f.outer_value(f.current + 1).mode
+    if (
+        mode == checked::Mode.Value
+        || mode == checked::Mode.Copy
+        || output == checked::OutputIntent.BorrowSuccess
+    ) {
+        f->borrow_outer(f.current + 1)
+    }
+}
+
+// A read-only item of local storage dies with that storage. Recover the
+// collection spelling only for this cold diagnostic; indexing a temporary
+// or following a chain of bindings needs a different explanation.
+fn (s: Walk).item_collection(src: diag::Source, a: ast::Arena, slot: usize) ?ast::ExprRef {
+    for edge in s.edges {
+        if slot != edge.limit + 1 || edge.scopes == 0 {
+            continue
+        }
+        let stmt: u32 = s.drops.scopes[edge.scopes - 1].statement
+        let loop: ast::Stmt = a.all_statements()[usize(stmt)]
+        let items: ast::ExprRef
+        match loop {
+            ast::Stmt.For => {
+                let header: ast::ForHeader = loop.value.header
+                match header {
+                    ast::ForHeader.Each => {
+                        if (
+                            header.value.mut_ != null
+                            || header.value.item.text(src) != s.parameter_name(slot)
+                        ) {
+                            return null
+                        }
+                        items = header.value.items
+                    }
+                    _ => return null
+                }
+            }
+            _ => return null
+        }
+        return items
+    }
+    return null
+}
+
+fn (s: Walk).item_owner(src: diag::Source, a: ast::Arena, slot: usize) ?String in src {
+    let items: ?ast::ExprRef = s.item_collection(src, a, slot)
+    if items == null {
+        return null
+    }
+    let k: ast::ExprKind = a.expr(items).kind
+    let base: ast::ExprRef
+    let target: ast::ExprRef
+    match k {
+        ast::ExprKind.Name => {
+            base = items
+            target = items
+        }
+        ast::ExprKind.Field => {
+            base = k.object
+            target = items
+        }
+        ast::ExprKind.MethodCall => {
+            if k.args.count != 0 {
+                return null
+            }
+            base = k.object
+            target = k.object
+        }
+        _ => return null
+    }
+    let owner: usize = s.slot(source_of(src, a, base))
+    if (
+        owner <= s.parameters
+        || owner >= slot
+        || !s.locals[owner - 1].owned
+        || s.locals[owner - 1].state.loan != 0
+    ) {
+        return null
+    }
+    return source_of(src, a, target)
+}

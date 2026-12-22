@@ -1,0 +1,289 @@
+//! Move decisions populate the shared type journal, not just the job's boolean
+//! plainness memo. The walk's transaction owns these edits.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::host
+
+fn (s: mut Walk)->move_plain(b: mut BodyInput, t: checked::Type) Plainness {
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        let v: Plainness = s->move_plain(mut b, base.union_value())
+        if v == Plainness.Not || v == Plainness.Cycle {
+            return v
+        }
+        let err: Plainness = s->move_plain(mut b, base.union_error())
+        if err == Plainness.Plain {
+            return v
+        }
+        return err
+    }
+    if base == checked::STRING {
+        return Plainness.Not
+    }
+    let i: ?u32 = base.named_index()
+    if i == null {
+        return Plainness.Plain
+    }
+    if !s->indexed(b.types, i) {
+        s->stop(50)
+        return Plainness.Unknown
+    }
+    let held: ?Held = s->held_of_record(mut b, i)
+    if held != null {
+        s.records[usize(i)] = held.plain == Plain.Plain
+        return held.plain.plainness()
+    }
+    if b.types.row(i).held == HeldState.Walking {
+        return Plainness.Cycle
+    }
+    if host::stack_low() {
+        s->stop(50)
+        return Plainness.Unknown
+    }
+    // An open row cannot keep a classification. Journal its temporary
+    // cycle guard and the children actually needed to decide the move.
+    let writable: bool = i >= b.types.frozen_len()
+    if writable {
+        b.types->mark_held(i, HeldState.Walking)
+    }
+    let p: Plainness = s->open_move(mut b, i)
+    if writable {
+        b.types->mark_held(i, HeldState.Unknown)
+    }
+    return p
+}
+
+fn (s: mut Walk)->open_move(b: mut BodyInput, i: u32) Plainness {
+    let r: TypeRow = b.types.row(i)
+    if r.param || r.drops || b.types.row(r.decl(i)).name == SLICE_DECL {
+        var walk = PlainWalk{ callbacks: true, .. }
+        return b.types.plain_named(i, mut walk)
+    }
+    let lists: usize = r.lists()
+    for k in 0..<lists {
+        for f in r.list(k) {
+            if f.is_indirect {
+                return Plainness.Not
+            }
+        }
+    }
+    if b.types.has_handle(i, true) || b.types.c_owner(i) {
+        return Plainness.Not
+    }
+    var answer: Plainness = Plainness.Plain
+    for k in 0..<lists {
+        let count: usize = b.types.row(i).list(k).len()
+        for j in 0..<count {
+            let t: checked::Type = b.types.row(i).list(k)[j].type
+            if t == checked::ERR {
+                answer = Plainness.Unknown
+                continue
+            }
+            let p: Plainness = s->move_plain(mut b, t)
+            if p == Plainness.Cycle || p == Plainness.Not {
+                return p
+            }
+            if p == Plainness.Unknown {
+                answer = p
+            }
+        }
+    }
+    return answer
+}
+
+fn (s: mut Walk)->held_of_record(b: mut BodyInput, i: u32) ?Held {
+    if b.types->demand(i) == null {
+        s->stop(50)
+        return null
+    }
+    let row: TypeRow = b.types.row(i)
+    match row.held {
+        HeldState.Known => return row.held.held
+        HeldState.Walking => return null
+        HeldState.Unknown => {}
+    }
+    if !row.settled || i < b.types.frozen_len() {
+        return null
+    }
+    if host::stack_low() {
+        s->stop(50)
+        return null
+    }
+    let lists: usize = row.lists()
+    b.types->mark_held(i, HeldState.Walking)
+    for k in 0..<lists {
+        let count: usize = b.types.row(i).list(k).len()
+        for j in 0..<count {
+            let field: Field = b.types.row(i).list(k)[j]
+            let t: checked::Type = field.type
+            if !field.is_indirect && !s->held_children(mut b, t) {
+                b.types->mark_held(i, HeldState.Unknown)
+                return null
+            }
+        }
+    }
+    let held: Held = b.settled_held(i)
+    b.types->mark_held(i, HeldState.Known{ held: held })
+    return held
+}
+
+fn (s: mut Walk)->held_children(b: mut BodyInput, t: checked::Type) bool {
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        return (
+            s->held_children(mut b, base.union_value())
+            && s->held_children(mut b, base.union_error())
+        )
+    }
+    let i: ?u32 = base.named_index()
+    return i == null || s->held_of_record(mut b, i) != null
+}
+
+// Every inline child is now Known. Copy depth is independent of plainness:
+// e.g. a String field prevents plain moves but permits a view copy.
+fn (b: BodyInput).settled_held(i: u32) Held {
+    let r: TypeRow = b.types.row(i)
+    let slice: bool = b.types.row(r.decl(i)).name == SLICE_DECL
+    let local: bool = !b.is_from_std(r.src) && !r.exported && !r.param && r.c_record == null
+    let owner: bool = local && !r.pointer && r.array == null && r.func == null && r.iface == null
+    var copies: bool = (
+        !r.param
+        && r.c_record == null
+        && !r.pointer
+        && r.array == null
+        && r.func == null
+        && r.iface == null
+    )
+    copies = copies && !r.open && !r.drops && r.used_up == null && !slice
+    var depth: u32 = 0
+    var cut: ?FieldSite = null
+    var handle: ?FieldSite = null
+    var foreign: ?ForeignOwner = null
+    var plain: Plain = Plain.Plain
+    for k in 0..<r.lists() {
+        for j, f in r.list(k) {
+            let site = FieldSite{ list: u32(k), index: u32(j) }
+            if local && handle == null {
+                var met = List<u32>.new()
+                if b.types.pointer_within(f.type, mut met, true) {
+                    handle = site
+                }
+            }
+            if owner && foreign == null && f.c_written != null {
+                foreign = ForeignOwner.LocalField{ site: site }
+            }
+            if f.is_indirect {
+                if cut == null {
+                    cut = site
+                }
+                continue
+            }
+            let t: checked::Type = f.type.base()
+            if t.is_union() {
+                copies = false
+            }
+            let child: ?u32 = t.named_index()
+            if child != null {
+                let nested: TypeRow = b.types.row(child)
+                if nested.param || b.types.row(nested.decl(child)).name != SLICE_DECL {
+                    match nested.held {
+                        HeldState.Known => {
+                            copies = copies && nested.held.held.copies
+                            let next: u32 = 1 + nested.held.held.copies_depth
+                            if next > depth {
+                                depth = next
+                            }
+                        }
+                        _ => panic("expected a settled inline child")
+                    }
+                }
+            }
+            if plain == Plain.Plain || plain == Plain.Unknown {
+                var walk = PlainWalk{ callbacks: true, .. }
+                if f.type == checked::ERR {
+                    plain = Plain.Unknown
+                } else {
+                    match b.types.plain_at(f.type, mut walk) {
+                        Plainness.Plain => {}
+                        Plainness.Unknown => plain = Plain.Unknown
+                        Plainness.Cycle => plain = Plain.Cycle
+                        Plainness.Not => {
+                            if r.array != null {
+                                plain = Plain.Items{ type: f.type }
+                            } else {
+                                plain = Plain.Field{ site: site }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if owner && foreign == null && r.generic != null {
+        for j, arg in r.args {
+            if b.types.names_c_record(arg) {
+                foreign = ForeignOwner.Arg{ index: u32(j) }
+                break
+            }
+        }
+    }
+    copies = copies && cut == null && handle == null && foreign == null
+    if r.param {
+        plain = Plain.Parameter
+        if r.numeric != 0 || r.lanes != null {
+            plain = Plain.Plain
+        }
+    } else if r.drops {
+        plain = Plain.Cleanup
+    } else if slice {
+        plain = Plain.Slice
+    } else if cut != null {
+        plain = Plain.Indirect{ site: cut }
+    } else if handle != null {
+        plain = Plain.LocalHandle{ site: handle }
+    } else if foreign != null {
+        plain = Plain.ForeignOwned{ owner: foreign }
+    }
+    return Held{ plain: plain, copies: copies, copies_depth: depth }
+}
+
+// A hidden writable result keeps its caller path through this lexical
+// block. Reading that place observes the value type of each projection,
+// including a dot call's result even when the result has no path itself.
+fn (s: mut Walk)->hidden_read(
+    b: mut BodyInput,
+    at: u32,
+    k: ast::ExprKind,
+    t: checked::Type,
+    base: bool,
+) {
+    match k {
+        ast::ExprKind.Name, ast::ExprKind.Field => {
+            if !base && s.path != 0 && s.place_read != at {
+                var i: u32 = s.active_place
+                for i != 0 {
+                    let h: WalkHiddenPlace = s.hidden_places[usize(i - 1)]
+                    if h.path != 0 && s.overlap(h.path, s.path) {
+                        s.place_read = at
+                        let root: checked::Type = s.locals[s.root(s.path) - 1].type
+                        if root != t {
+                            s->move_plain(mut b, root)
+                        }
+                        break
+                    }
+                    i = h.prior
+                }
+            }
+        }
+        ast::ExprKind.Index => {}
+        ast::ExprKind.MethodCall => {
+            if k.arrow {
+                return
+            }
+        }
+        _ => return
+    }
+    if s.place_read == at {
+        s->move_plain(mut b, t)
+    }
+}

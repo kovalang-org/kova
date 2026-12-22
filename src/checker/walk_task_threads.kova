@@ -1,0 +1,209 @@
+//! Reports of a value that a `spawn` hands to another thread, or takes back
+//! from it, though its type stays on the thread that made it.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// The first field through which `t` holds what stays on its thread.
+fn (types: TypeStore).thread_field(t: checked::Type) ?Field {
+    let i: ?u32 = t.base().named_index()
+    if i == null || types.row(i).src.in_std() || types.row(i).param {
+        return null
+    }
+    for k in 0..<types.row(i).lists() {
+        for f in types.row(i).list(k) {
+            if types.task_thread_bound(f.type) != null {
+                return f.clone()
+            }
+        }
+    }
+    return null
+}
+
+// Whether the names of both types can be written.
+fn (b: BodyInput).thread_ready(t: checked::Type, bound: ThreadBound) bool {
+    if !b.spelling_ready(t, 0, true) {
+        return false
+    }
+    match bound {
+        ThreadBound.Handle => {
+            return bound.written != null || b.spelling_ready(bound.field_type, 0, true)
+        }
+        _ => return true
+    }
+}
+
+fn (b: BodyInput).thread_why(src: diag::Source, t: checked::Type, bound: ThreadBound) String {
+    match bound {
+        ThreadBound.Param => {
+            return "`${b.table_type_name(bound.type, src, b.units)}` could be a type tied to its thread"
+        }
+        ThreadBound.Pointer => {
+            return "${diag::an(b.table_type_name(bound.type, src, b.units))} is a raw pointer, to memory a C library may tie to its thread"
+        }
+        ThreadBound.Iface => {
+            return "`${b.table_type_name(bound.type, src, b.units)}` is an interface, which a value tied to its thread may implement"
+        }
+        ThreadBound.Handle => {
+            let holder: String = b.table_type_name(bound.holder, src, b.units)
+            let written: ?String = bound.written
+            let holds: String
+            if written != null {
+                holds = "`${holder}` holds `${bound.field}: ${written}`, a type of `c.h`, which may hold a pointer on another target"
+            } else {
+                holds = "`${holder}` holds `${bound.field}: ${b.table_type_name(bound.field_type, src, b.units)}`"
+            }
+            if t.base() == bound.holder.base() {
+                return holds
+            }
+            let via: ?Field = b.types.thread_field(t)
+            if via == null || via.type.base() == bound.holder.base() {
+                return holds
+            }
+            return "`${b.table_type_name(t.base(), src, b.units)}.${via.name}` is ${diag::an(b.table_type_name(via.type, src, b.units))}, and ${holds}"
+        }
+    }
+}
+
+fn (b: BodyInput).spawn_thread_fix(src: diag::Source, bound: ThreadBound) String {
+    match bound {
+        ThreadBound.Param => {
+            let row: ?SignatureRow = b.written_signature(b.fact_key.ordinal)
+            if (
+                row != null
+                && row.callee.owner == null
+                && row.callee.type_params.contains(bound.type)
+            ) {
+                let name: String = b.table_type_name(bound.type, src, b.units)
+                return "write `fn ${row.callee.short}<${name}: std::AnyThread>(…)`, so its callers give a type that may go to another thread"
+            }
+        }
+        _ => {}
+    }
+    return b.types.transport_fix(bound, src, b.units, b.packages)
+}
+
+// Reports each argument of a worker, and its result, that can't change
+// threads. False if the types of the call don't prove one.
+fn (s: mut Walk)->thread_bound_error(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    target: ast::ExprRef,
+    ret: checked::Type,
+) bool {
+    let node: ast::Expr = a.expr(target)
+    var written = List<ast::ExprRef>.new()
+    let callee: String
+    match node.kind {
+        ast::ExprKind.Call => {
+            callee = node.kind.callee.text(src).clone()
+            for arg in a.operands.get(node.kind.args) {
+                written->push(arg)
+            }
+        }
+        ast::ExprKind.MethodCall => {
+            callee = ""
+            written->push(node.kind.object)
+            for arg in a.operands.get(node.kind.args) {
+                written->push(arg)
+            }
+        }
+        _ => return false
+    }
+    if src.in_std || written.len() != s.worker_inputs.len() {
+        return false
+    }
+    let before: usize = s.reports.items.len()
+    for i, arg in written {
+        let sent: ?checked::Type = s.worker_inputs[i].sent
+        if sent == null || s->thread_safe(mut b, sent) {
+            continue
+        }
+        let bound: ?ThreadBound = b.types.task_thread_bound(sent)
+        if bound == null || !b.thread_ready(sent, bound) {
+            return false
+        }
+        let inner: ast::ExprRef
+        let k: ast::ExprKind = a.expr(arg).kind
+        match k {
+            ast::ExprKind.BorrowMut => inner = k.value
+            ast::ExprKind.Give => inner = k.value
+            _ => inner = arg
+        }
+        let at: u32
+        match k {
+            ast::ExprKind.Give => at = a.expr(inner).start
+            _ => at = a.expr(arg).start
+        }
+        let x: String = source_of(src, a, inner.strip_parens(a))
+        let message: String
+        match bound {
+            ThreadBound.Param => {
+                message = "`${x}` ${tie_verb(sent, bound.type)} ${diag::an(b.table_type_name(bound.type, src, b.units))} and goes to another task here, which runs on another thread: ${b.thread_why(src, sent, bound)}"
+            }
+            ThreadBound.Pointer => {
+                message = "`${x}` ${tie_verb(sent, bound.type)} a raw pointer, ${diag::an(b.table_type_name(bound.type, src, b.units))}, and goes to another task here, which runs on another thread: what it points to may be tied to the thread that made it"
+            }
+            _ => {
+                message = "`${x}` goes to another task here, which runs on another thread, and ${b.thread_why(src, sent, bound)}: a C library may tie an object to the thread that made it"
+            }
+        }
+        s.reports->add(src, at, "thread-bound", own message, b.spawn_thread_fix(src, bound))
+    }
+    if !s->thread_safe(mut b, ret) {
+        if callee == "" {
+            return false
+        }
+        if ret.is_union() {
+            if (
+                !s->thread_result_error(mut b, src, node.start, callee, "result", ret.union_value())
+                || !s->thread_result_error(
+                    mut b,
+                    src,
+                    node.start,
+                    callee,
+                    "error",
+                    ret.union_error(),
+                )
+            ) {
+                return false
+            }
+        } else if !s->thread_result_error(mut b, src, node.start, callee, "result", ret) {
+            return false
+        }
+    }
+    return s.reports.items.len() != before
+}
+
+fn tie_verb(t: checked::Type, bound: checked::Type) String {
+    if t.base() == bound {
+        return "is"
+    }
+    return "holds"
+}
+
+fn (s: mut Walk)->thread_result_error(
+    b: mut BodyInput,
+    src: diag::Source,
+    at: u32,
+    callee: String,
+    what: String,
+    t: checked::Type,
+) bool {
+    if t == checked::VOID || s->thread_safe(mut b, t) {
+        return true
+    }
+    let bound: ?ThreadBound = b.types.task_thread_bound(t)
+    if bound == null || !b.thread_ready(t, bound) {
+        return false
+    }
+    s.reports->add(
+        src,
+        at,
+        "thread-bound",
+        "`${callee}`'s ${what}, ${diag::an(b.table_type_name(t, src, b.units))}, comes back from another task here, which ran on another thread, and ${b.thread_why(src, t, bound)}",
+        b.spawn_thread_fix(src, bound),
+    )
+    return true
+}

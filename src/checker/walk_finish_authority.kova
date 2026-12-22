@@ -1,0 +1,124 @@
+//! Count the two compute contexts separately from all occurrences of the
+//! same parameter name. An I/O parameter cannot be shadowed within its body.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (s: mut Walk)->note_authority(src: diag::Source, name: diag::Spelling, compute: bool) {
+    for row in mut s.io_reads {
+        if row.name != null && src.spelling(row.name) == src.spelling(name) {
+            if compute {
+                row.compute_reads += 1
+            } else {
+                row.reads += 1
+            }
+            return
+        }
+    }
+}
+
+fn (s: mut Walk)->compute_argument(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    f: Callee,
+    args: []ast::ExprRef,
+) {
+    if !f.access.src.in_std() || args.len() == 0 {
+        return
+    }
+    let last: ast::ExprKind = a.expr(args[args.len() - 1].strip_parens(a)).kind
+    match last {
+        ast::ExprKind.Name => {
+            let t: checked::Type = f.types.params[f.types.params.len() - 1].type
+            let id: ?u32 = t.named_index()
+            if (
+                id != null
+                && b.types.holds(id)
+                && b.types.capability_of(t) == RulesCapability.Capability
+            ) {
+                s->note_authority(src, last.text, true)
+            }
+        }
+        _ => {}
+    }
+}
+
+// PackageAuthority reads exactly the parameter prefix. Publish at most the
+// first parameter used only for computation, even with several Io arguments.
+fn (s: Walk).publish_authority(decls: mut List<LocalDecl>, d: ast::Decl) {
+    let params: []ast::Param
+    match d {
+        ast::Decl.Func => params = d.value.params
+        ast::Decl.Test => params = d.value.params
+        _ => return
+    }
+    var next: usize = 0
+    var found = false
+    for p in params {
+        var local = LocalDecl{ name: p.name.spelling, start: p.name.start, .. }
+        if next < s.io_reads.len() && s.io_reads[next].start == p.name.start {
+            let row: LocalDecl = s.io_reads[next]
+            next += 1
+            local.reads = row.reads
+            if !found && row.reads != 0 && row.reads == row.compute_reads {
+                local.compute_reads = row.reads
+                found = true
+            }
+        }
+        decls->push(local)
+    }
+}
+
+// The receiver is known to be Io here. Keep checking the call and its
+// enclosing expression so independent errors still precede warnings.
+fn (s: mut Walk)->report_cpu_initializer(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    object: ast::ExprRef,
+) {
+    let start: u32 = a.expr(e).start
+    let x: String = source_of(src, a, object)
+    let root: ?ast::ExprRef = s.let_initializer
+    if root != null {
+        let outer: ast::ExprKind = a.expr(root).kind
+        match outer {
+            ast::ExprKind.MethodCall => {
+                if (
+                    outer.object.strip_parens(a) == e
+                    && outer.args.len() == 1
+                    && outer.name.text(src) == "until"
+                ) {
+                    let arg: ast::ExprRef = a.operands.get(outer.args)[0]
+                    s.reports->add(
+                        src,
+                        start,
+                        "cpu-initializer",
+                        "`.cpu()` comes last in an `io` narrowing chain",
+                        "write `${x}.until(${source_of(src, a, arg)}).cpu()`",
+                    )
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    let local: String
+    if s.callback_name_free(b, src, "cpu") {
+        local = "cpu"
+    } else if s.callback_name_free(b, src, "cpu_work") {
+        local = "cpu_work"
+    } else {
+        s->stop(1903)
+        return
+    }
+    s.reports->add(
+        src,
+        start,
+        "cpu-initializer",
+        "`.cpu()` must be the whole initializer of a `let`, and comes last in an `io` narrowing chain",
+        "bind it first with `let ${local} = ${x}.cpu()`, then pass `${local}`; to narrow by a stop first, write `let ${local} = ${x}.until(stop).cpu()`",
+    )
+}

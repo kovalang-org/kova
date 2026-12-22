@@ -1,0 +1,110 @@
+//! A comma separates expressions in a Go-style parallel assignment.
+//! Check every written operand; none of them is an actual store.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (s: mut Walk)->multi_assign(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    more: ast::GoMore,
+) {
+    if more.targets.len() != 1 || more.values.len() != 1 {
+        s->stop(309)
+        return
+    }
+    let first: ast::ExprRef = write.target
+    let second: ast::ExprRef = more.targets[0]
+    let last: ast::ExprRef = more.values[0]
+    for operand in [first, second, write.value, last] {
+        let t: checked::Type = s->expr(mut b, src, a, operand, checked::ERR)
+        if s.reason != 0 || !t.is_int() {
+            s->stop(309)
+            return
+        }
+    }
+    let x: String = source_of(src, a, first)
+    let y: String = source_of(src, a, second)
+    let left: String = source_of(src, a, write.value)
+    let right: String = source_of(src, a, last)
+    let message = "there is no assignment of several values: an assignment changes one place"
+    if left != y || right != x {
+        if !s.fresh_result(b, src, "next") {
+            s->stop(309)
+            return
+        }
+        s.reports->add(
+            src,
+            write.op_start,
+            "multi-assign",
+            own message,
+            "write one assignment a line, the second value kept first: `let next: ${b.table_type_name(s.actual,src,b.units)} = ${right}`, then `${x} = ${left}` and `${y} = next`",
+        )
+        return
+    }
+    let start: u32 = a.expr(first).start
+    let end: u32 = a.expr(last).end
+    let lhs: ast::ExprKind = a.expr(first.strip_parens(a)).kind
+    let rhs: ast::ExprKind = a.expr(second.strip_parens(a)).kind
+    match lhs {
+        ast::ExprKind.Index => {
+            match rhs {
+                ast::ExprKind.Index => {
+                    let object: String = source_of(src, a, lhs.object)
+                    if object == source_of(src, a, rhs.object) {
+                        let edit = RulesEdit{
+                            start: start,
+                            end: end,
+                            text: "${object}->swap(${source_of(src,a,lhs.index)}, ${source_of(src,a,rhs.index)})",
+                            note: ", which swaps them",
+                            ..
+                        }
+                        s->lookup_edit(b, src, write.op_start, "multi-assign", own message, edit)
+                        return
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let xs: usize = s.slot(x)
+    let ys: usize = s.slot(y)
+    if xs == 0 || ys == 0 {
+        s->stop(309)
+        return
+    }
+    for slot in [xs, ys] {
+        let local: WalkLocal = s.locals[slot - 1]
+        if slot <= s.parameters && !local.owned && !local.writable {
+            let xt: String = b.table_type_name(s.locals[xs - 1].type, src, b.units)
+            let yt: String = b.table_type_name(s.locals[ys - 1].type, src, b.units)
+            s.reports->add(
+                src,
+                write.op_start,
+                "multi-assign",
+                own message,
+                "a parameter taken read-only can't change: copy them into `var`s and swap those, as `var ${x}_copy: ${xt} = ${x}` and `var ${y}_copy: ${yt} = ${y}`, then `mem::swap(mut ${x}_copy, mut ${y}_copy)`, and read the copies after it",
+            )
+            return
+        }
+        if !local.writable {
+            s->stop(309)
+            return
+        }
+    }
+    if b.modules.find("std::mem") == null {
+        s->stop(309)
+        return
+    }
+    let module: FixModule = b.scope.fix_module(b.modules, "std::mem")
+    let text = "${module.name}::swap(mut ${x}, mut ${y})"
+    let fix = "write `${text}`${module.hint()}"
+    var pieces = List<diag::Piece>.from([diag::Piece{ start: start, end: end, text: own text, .. }])
+    if module.import_line != null {
+        pieces->push(b.scope.import_piece(src, module.import_line))
+    }
+    s.reports->add_edit(src, write.op_start, "multi-assign", own message, own fix, own pieces)
+}

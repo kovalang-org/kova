@@ -1,0 +1,258 @@
+//! Type arguments written after a function's name: the legal ones bind the
+//! call, and each wrong one is reported where it stands.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// The list of `e`, a call or a function named as a value. Yes: the bindings
+// have what it gives, though something may be reported. No: the call ends
+// here, with a report or a stop.
+fn (s: mut Walk)->written_arguments(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    f: Callee,
+    list: ast::TypeArgs,
+    bindings: mut WalkBindings,
+    value: bool,
+) bool {
+    let first: usize = bindings.inherited
+    let free: ?bool = b.unheld_parameter(f, first)
+    if first > bindings.args.len() || free == null {
+        s->stop(1207)
+        return false
+    }
+    let node: ast::Expr = a.expr(e)
+    let callee: String = src.text[usize(node.start)..<usize(list.start)].trim()
+    let text: String = src.text[usize(list.start)..<usize(list.end)]
+    if !free {
+        if value {
+            s->list_cut(
+                src,
+                node,
+                list,
+                list.start,
+                list.end,
+                "`${callee}` takes its type arguments from the function type wanted where it goes, so `${text}` is never written after it: a type argument is written only for a type parameter no parameter holds",
+            )
+            s->reported()
+            return false
+        }
+        s->unwanted_list(src, a, e, f, list, callee, first)
+        s->missing(1128)
+        // What the call would work out may hang on the list, as with literals.
+        if list.list.len() == bindings.args.len() - first {
+            for i, name in list.list {
+                let t: checked::Type = s.written_literal(mut b, src, name)
+                if t != checked::VOID {
+                    bindings.args[first + i] = t
+                }
+            }
+        }
+        return true
+    }
+    if list.colons {
+        s->list_cut(
+            src,
+            node,
+            list,
+            list.start,
+            list.start + 2,
+            "type arguments follow a function's name directly: `::<…>` is Rust's spelling",
+        )
+        s->missing(1128)
+    }
+    let params: []checked::Type = f.type_params[first..]
+    if list.list.len() != params.len() {
+        s->list_length(b, src, list, params, callee, value)
+        return false
+    }
+    for i, name in list.list {
+        var t: checked::Type = b->source_type(src, name)
+        if t == checked::ERR {
+            t = s->read_written(mut b, src, name.text(src), name.start, null)
+        }
+        if t == checked::ERR {
+            s->stop(1207)
+            return false
+        }
+        bindings.args[first + i] = t
+    }
+    return true
+}
+
+// Reports the list, with an edit that removes `from..<to` from the call.
+fn (s: mut Walk)->list_cut(
+    src: diag::Source,
+    node: ast::Expr,
+    list: ast::TypeArgs,
+    from: u32,
+    to: u32,
+    message: own String,
+) {
+    let fixed = "${src.text[usize(node.start)..<usize(from)]}${src.text[usize(to)..<usize(node.end)]}"
+    let fix = "write `${fixed}`"
+    let piece: diag::Piece
+    if fixed.contains("\n") {
+        piece = diag::Piece{ start: from, end: to, text: "", .. }
+    } else {
+        piece = diag::Piece{ start: node.start, end: node.end, text: own fixed, .. }
+    }
+    s.reports->add_edit(
+        src,
+        list.start,
+        "type-argument-call",
+        own message,
+        own fix,
+        List<diag::Piece>.from([own piece]),
+    )
+}
+
+// After a conversion, which has no parameters to fill.
+fn (s: mut Walk)->unclaimed_list(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    list: ast::TypeArgs,
+) {
+    let node: ast::Expr = a.expr(e)
+    let callee: String = src.text[usize(node.start)..<usize(list.start)].trim()
+    let text: String = src.text[usize(list.start)..<usize(list.end)]
+    s->list_cut(
+        src,
+        node,
+        list,
+        list.start,
+        list.end,
+        "`${callee}` takes no type arguments, so `${text}` is never written after it: a call writes type arguments only for a type parameter no parameter holds",
+    )
+}
+
+fn (s: mut Walk)->unwanted_list(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    f: Callee,
+    list: ast::TypeArgs,
+    callee: String,
+    inherited: usize,
+) {
+    let node: ast::Expr = a.expr(e)
+    let text: String = src.text[usize(list.start)..<usize(list.end)]
+    var fixed: String = callee.clone()
+    var from: u32 = list.end
+    if list.list.len() == 1 && checked::Type.from_name(list.list[0].text(src)) != null {
+        // Move the type to the first bare literal, if any.
+        for arg in a.operands.get(call_operands(node.kind)) {
+            let x: ast::Expr = a.expr(arg)
+            if is_number_literal(x.kind) {
+                fixed->append(
+                    "${src.text[usize(from)..<usize(x.start)]}${list.list[0].text(src)}(${src.text[usize(x.start)..<usize(x.end)]})",
+                )
+                from = x.end
+                break
+            }
+        }
+    }
+    fixed->append(src.text[usize(from)..<usize(node.end)])
+    let why: String
+    if f.type_params.len() == inherited {
+        why = "has no type parameters of its own"
+    } else {
+        why = "works out its type parameters from its arguments"
+    }
+    let fix: String
+    if fixed.contains("\n") {
+        fix = "remove `${text}` after `${callee}`"
+    } else {
+        fix = "write `${fixed}`"
+    }
+    let piece = diag::Piece{ start: node.start, end: node.end, text: own fixed, .. }
+    s.reports->add_edit(
+        src,
+        list.start,
+        "type-argument-call",
+        "`${callee}` ${why}, so `${text}` is never written after it: a call writes type arguments only for a type parameter no parameter holds",
+        own fix,
+        List<diag::Piece>.from([own piece]),
+    )
+}
+
+fn call_operands(k: ast::ExprKind) ast::Run<ast::ExprRef> {
+    match k {
+        ast::ExprKind.Call => return k.args
+        ast::ExprKind.MethodCall => return k.args
+        ast::ExprKind.PathCall => return k.args
+        _ => return ast::Run<ast::ExprRef>{ .. }
+    }
+}
+
+fn (s: mut Walk)->list_length(
+    b: BodyInput,
+    src: diag::Source,
+    list: ast::TypeArgs,
+    params: []checked::Type,
+    callee: String,
+    value: bool,
+) {
+    let given: usize = list.list.len()
+    var names = List<String>.new()
+    // The list as it should be, and what is missing from it or too much.
+    var right = List<String>.new()
+    var off = List<String>.new()
+    for i, p in params {
+        let name: String = b.table_type_name(p, src, b.units)
+        if i < given {
+            right->push(list.list[i].text(src).clone())
+        } else {
+            right->push(name.clone())
+            off->push(name.clone())
+        }
+        names->push(own name)
+    }
+    for i in params.len()..<given {
+        off->push(list.list[i].text(src).clone())
+    }
+    let plural: String
+    if params.len() == 1 {
+        plural = ""
+    } else {
+        plural = "s"
+    }
+    let call: String
+    if value {
+        call = ""
+    } else {
+        call = "(…)"
+    }
+    let change: String
+    if given < params.len() {
+        change = "with a type for"
+    } else {
+        change = "without"
+    }
+    s.reports->add(
+        src,
+        list.start,
+        "type-arguments",
+        "`${callee}` takes ${params.len()} type argument${plural}, ${quoted_names(names)}, and is given ${given}: a call writes every one, in the order the function declares them",
+        "write `${callee}<${right.join(", ")}>${call}`, ${change} ${quoted_names(off)}",
+    )
+    s->reported()
+}
+
+fn quoted_names(names: []String) String {
+    var out = ""
+    for i, name in names {
+        if i > 0 {
+            if i + 1 == names.len() {
+                out->append(" and ")
+            } else {
+                out->append(", ")
+            }
+        }
+        out->append("`${name}`")
+    }
+    return out
+}

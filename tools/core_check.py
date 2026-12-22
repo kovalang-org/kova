@@ -153,7 +153,7 @@ def invoke(argv, *, llvm=False, **kwargs):
         stderr = result.stderr or ''
         if isinstance(stderr, bytes):
             stderr = stderr.decode(errors='replace')
-        if re.search(r'^unported:', stderr, re.M):
+        if re.search(r'^unhandled:', stderr, re.M):
             raise AssertionError(stderr.strip())
     return result
 

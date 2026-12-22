@@ -3,9 +3,9 @@
 //! to this check, and loading a template needs no image codec.
 import std
 import std::mem
-import kova_selfhost::ast
-import kova_selfhost::checked
-import kova_selfhost::diag
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
 
 struct LivePrefix {
     durable: PrefixDeclarations = PrefixDeclarations{ .. },
@@ -17,7 +17,7 @@ struct LivePrefix {
     callback_slots: List<checked::Type> = List<checked::Type>.new(),
     made: MadeIndex = MadeIndex{ .. },
     marks: List<UsedUp> = List<UsedUp>.new(),
-    indexes: EngineTypeIndexes = EngineTypeIndexes{ .. },
+    indexes: RulesTypeIndexes = RulesTypeIndexes{ .. },
     sigs: List<SignatureRow> = List<SignatureRow>.new(),
     published: List<PublishedSignature> = List<PublishedSignature>.new(),
     functions: List<checked::Function> = List<checked::Function>.new(),
@@ -48,7 +48,7 @@ struct LiveOperator {
 pub struct LiveTemplate {
     pub names: List<LiveName> = List<LiveName>.new(),
     pub header: ?u32 = null,
-    entries: List<EngineFnEntry> = List<EngineFnEntry>.new(),
+    entries: List<RulesFnEntry> = List<RulesFnEntry>.new(),
     pub calls: List<u32>,
 }
 
@@ -58,7 +58,6 @@ pub struct LiveName {
     pub declares: bool,
 }
 
-// zig: checker/std_prefix.zig:Name.of
 fn LiveName.of(h: ForeignHeader, use: UsedName) LiveName {
     let f: ?u32 = h.functions.get(use.name)
     if f != null {
@@ -75,7 +74,6 @@ fn LiveName.of(h: ForeignHeader, use: UsedName) LiveName {
     panic("unknown name in checked C header")
 }
 
-// zig: declarations.zig:importMembers
 fn import_members(units: []Unit) List<ImportMember> {
     var items = List<ImportMember>.new()
     for file, u in units {
@@ -150,25 +148,25 @@ fn (p: mut LivePrefix)->check_template(
 ) ?CheckGap!RowError {
     let file: usize = job.unit
     let slot: u32 = job.slot
-    w.engine.decl = job.decl
+    w.rules.decl = job.decl
     let done: !BodyError = later->check(mut w, p, null, io)
     if done.error != null {
         match done.error {
             BodyError.PrefixDamage => return RowError.Malformed
-            _ => return unported(w.refused.clone(), w.engine.src, job.span.start)
+            _ => return unhandled(w.refused.clone(), w.rules.src, job.span.start)
         }
     }
     if later.erred {
         return null
     }
     var t = LiveTemplate{
-        entries: mem::replace(mut w.engine.input.types.fn_entries, List<EngineFnEntry>.new()),
+        entries: mem::replace(mut w.rules.input.types.fn_entries, List<RulesFnEntry>.new()),
         calls: w.called.clone(),
         ..
     }
-    if header != null && usize(header) < w.engine.input.types.headers.len() {
+    if header != null && usize(header) < w.rules.input.types.headers.len() {
         let uses: HeaderUse = mem::replace(
-            mut w.engine.input.types.headers[usize(header)],
+            mut w.rules.input.types.headers[usize(header)],
             HeaderUse{ .. },
         )
         for list in uses.lists {
@@ -178,7 +176,7 @@ fn (p: mut LivePrefix)->check_template(
             }
         }
         for name in uses.used.names {
-            let h = ForeignHeader.bound(w.engine.input.c)
+            let h = ForeignHeader.bound(w.rules.input.c)
             t.names->push(LiveName.of(h, name))
         }
         if t.names.len() != 0 {
@@ -189,10 +187,9 @@ fn (p: mut LivePrefix)->check_template(
     return null
 }
 
-// zig: checker/std_prefix.zig:freeze
 fn (p: mut LivePrefix)->freeze(
     image: mut PackageImage,
-    c: mut Engine,
+    c: mut Rules,
     units: mut List<Unit>,
     endless: EndlessGraph,
     originals: []Unit,
@@ -213,7 +210,7 @@ fn (p: mut LivePrefix)->freeze(
         return image.gap.clone()
     }
     for i in 0..<c.input.types.len() {
-        let held: ?Held!BodyError = c->engine_held_of(i)
+        let held: ?Held!BodyError = c->held_of(i)
         if held.error != null {
             return RowError.Malformed
         }
@@ -222,11 +219,11 @@ fn (p: mut LivePrefix)->freeze(
             return RowError.Malformed
         }
     }
-    var layouts: Layouts!BodyError = c->engine_layout_decls()
+    var layouts: Layouts!BodyError = c->layout_decls()
     if layouts.error != null {
         return RowError.Malformed
     }
-    layouts->engine_lay_out()
+    layouts->lay_out_all()
     p.imports = import_members(units)
     for i, u in units {
         p.sources->put(u.src.name.clone(), u32(i))
@@ -375,7 +372,7 @@ fn (p: mut LivePrefix)->publish_table(
         }
     }
     p.marks = mem::replace(mut input.types.used_up_marks, List<UsedUp>.new())
-    p.indexes = mem::replace(mut input.types.source_indexes, EngineTypeIndexes{ .. })
+    p.indexes = mem::replace(mut input.types.source_indexes, RulesTypeIndexes{ .. })
     for k in 0..<p.indexes.lines.len() {
         p.indexes.lines[k].src = p.indexes.lines[k].src.frozen_source()
     }
@@ -440,26 +437,25 @@ fn (p: mut LivePrefix)->layout_rows(
             layout = walk.instance_image_type(mut image.module, mut input.types, i)
         }
         if layout == null {
-            return unported("zig:checker.zig:layoutProperties", units[0].src, 0)
+            return unhandled("checker:layoutProperties", units[0].src, 0)
         }
         p.layouts->push(layout)
     }
     return null
 }
 
-// zig: checker.zig:layoutProperties
-fn (c: mut Engine)->layout_properties(
+fn (c: mut Rules)->layout_properties(
     m: mut checked::Module,
     rows: mut List<checked::TypeDecl>,
     hashes: bool,
 ) !BodyError {
-    let end: u32 = try c.engine_table_all_types()
+    let end: u32 = try c.table_all_types()
     for i in 0..<end {
         let s: TypeRow = c.input.types.row(i).clone()
         let t = checked::Type.of_named(i)
         var out: checked::TypeDecl = rows[usize(i)]
         if !s.open {
-            let identity: ?String = try c->engine_concrete_type(t)
+            let identity: ?String = try c->concrete_type(t)
             if identity != null {
                 out.identity = m->intern(identity)
             }
@@ -468,9 +464,9 @@ fn (c: mut Engine)->layout_properties(
         // The source library has no package dependencies. The declaration
         // projection already carries the export signature of a C callback.
         out.header = s.exported
-        out.mutex = try c->engine_mutex_of(t) != null
-        if !s.open && c.engine_source_in_std(s.src) && s.drops {
-            let base: String = (try c->engine_table_type_at(s.engine_types_decl(i))).name
+        out.mutex = try c->mutex_of(t) != null
+        if !s.open && c.source_in_std(s.src) && s.drops {
+            let base: String = (try c->table_type_at(s.types_decl(i))).name
             match base {
                 "Map", "Set" => out.drop_storage = checked::DropStorage.TableEntries
                 "std::HandleMap" => out.drop_storage = checked::DropStorage.HandleSlots
@@ -482,30 +478,28 @@ fn (c: mut Engine)->layout_properties(
             }
         }
         out.drops = s.drops
-        out.handle = !s.open && try c->engine_handle_pointer(i) != null
-        out.needs_drop = (
-            !s.open && !try c->engine_is_plain_in(t) && !try c->engine_types_is_slice(t)
-        )
-        out.primitive = try c->engine_types_primitive(t)
+        out.handle = !s.open && try c->handle_pointer(i) != null
+        out.needs_drop = !s.open && !try c->is_plain_in(t) && !try c->types_is_slice(t)
+        out.primitive = try c->types_primitive(t)
         let aggregate: bool = (
             !s.open
             && !s.param
             && !s.pointer
             && s.iface == null
             && !out.primitive
-            && !try c->engine_types_is_slice(t)
+            && !try c->types_is_slice(t)
         )
-        out.copies_view = aggregate && try c->engine_view_copies_in(t)
+        out.copies_view = aggregate && try c->view_copies_in(t)
         out.slice = null
         out.list = null
         if !s.open {
-            out.slice = try c->engine_slice_item(t)
-            let list: ?EngineTypesListOf = try c->engine_types_list_of(t)
+            out.slice = try c->slice_item(t)
+            let list: ?RulesTypesListOf = try c->types_list_of(t)
             if list != null {
                 out.list = checked::ListFields{ items: list.items, count: list.count }
             }
         }
-        out.equality = !s.open && !s.param && try c->engine_unequal(t) == null
+        out.equality = !s.open && !s.param && try c->unequal(t) == null
         out.derived_hash = (
             hashes
             && !s.open
@@ -514,15 +508,11 @@ fn (c: mut Engine)->layout_properties(
             && (
                 s.array != null
                 || (
-                    (
-                            (try c->engine_table_type_at(s.engine_types_decl(i))).std_ifaces
-                            & (u8(1) << HASH_TAG)
-                        )
-                        != 0
-                    && !(try c->engine_table_type_at(s.engine_types_decl(i))).own_hash
+                    ((try c->table_type_at(s.types_decl(i))).std_ifaces & (u8(1) << HASH_TAG)) != 0
+                    && !(try c->table_type_at(s.types_decl(i))).own_hash
                 )
             )
-            && try c->engine_hashed(t)
+            && try c->hashed(t)
         )
         rows[usize(i)] = out
     }

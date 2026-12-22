@@ -1,0 +1,975 @@
+import std
+import std::testing
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+test "match shares blocks for alternatives and keeps null separate" {
+    var out: checked::Bodies = checked::Bodies.new()
+    let src: diag::Source = diag::Source.init("match.kova", "")
+    var p = WalkPatterns{ .. }
+    let negative = ast::ExprKind.Int{ magnitude: 128, negative: true, c: null }
+    let large = ast::ExprKind.Int{ magnitude: 128, negative: false, c: null }
+    testing::expect(p->admit(mut out, src, checked::TYPE_I8, negative))
+    testing::expect(!p->admit(mut out, src, checked::TYPE_I8, negative))
+    testing::expect(!p->admit(mut out, src, checked::TYPE_I8, large))
+    p->alternative(checked::Int128.of_u64(3))
+    let block = checked::Block{ stmts: out->add_stmts([]), .. }
+    p.blocks->push(block)
+    p.null_arm = block
+    p->alternative(checked::Int128.of_u64(4))
+    p.blocks->push(block)
+    let subject: checked::ExprId = out->add_expr(
+        checked::Expr{ type: checked::TYPE_I8.optional(), kind: checked::ExprKind.Null, .. },
+    )
+    let row: checked::Stmt = p.match_row(mut out, subject)
+    match row {
+        checked::Stmt.Match => {
+            let m: checked::Match = row.match_
+            testing::expect(m.subject == subject && m.null_block != null)
+            testing::expect(m.blocks.count == 2 && m.values.count == 3)
+            let arms: []u32 = out.word_run(m.arms)
+            testing::expect(arms.len() == 3 && arms[0] == 0 && arms[1] == 0 && arms[2] == 1)
+            let first: checked::Values = out.values_run(m.values)[0]
+            testing::expect(first.min == first.max && first.min.high == u64.MAX)
+        }
+        _ => panic("expected match")
+    }
+}
+
+test "optional fit wraps the actual value exactly once" {
+    let c: Rules = trial_rules()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let t: checked::Type = s->emit(checked::BOOL, checked::ExprKind.Bool{ value: true })
+    let operand: ?checked::ExprId = s.value
+    let result: checked::Type = s->fit(c.input, t, t.optional())
+    let wrapped: ?checked::ExprId = s.value
+    testing::expect(result == t.optional() && wrapped != null)
+    if wrapped != null {
+        let k: checked::ExprKind = s.out.expr(wrapped).kind
+        match k {
+            checked::ExprKind.Wrap => testing::expect(k.operand == operand)
+            _ => panic("expected wrap")
+        }
+    }
+    s->fit(c.input, result, result)
+    testing::expect(s.value == wrapped && s.pending == 0 && s.reason == 0)
+}
+
+test "erasing a data pointer never drops null or adds a second wrapper" {
+    var c: Rules = trial_rules()
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    c.input.types->append(TypeRow{ name: SLICE_DECL, src: SourceRef.Std{ index: 0 }, .. })
+    let raw: checked::Type = c.input.types->pointer(checked::TYPE_U32)
+    let erased: checked::Type = c.input.types->pointer(checked::VOID)
+    for source in [raw, raw.optional()] {
+        var s = Walk{ out: checked::Bodies.new(), .. }
+        s->emit(source, checked::ExprKind.Local{ local: 0 })
+        let operand: ?checked::ExprId = s.value
+        let to: checked::Type = s->fit(c.input, source, erased.optional())
+        testing::expect(to == erased.optional() && s.value != null)
+        if s.value != null {
+            let k: checked::ExprKind = s.out.expr(s.value).kind
+            match k {
+                checked::ExprKind.AsVoid => testing::expect(k.operand == operand)
+                _ => panic("expected a single pointer erasure")
+            }
+        }
+    }
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->emit(raw.optional(), checked::ExprKind.Local{ local: 0 })
+    s->fit(c.input, raw.optional(), erased)
+    testing::expect(s.reason == 11)
+}
+
+test "a contextual number carries its origin through both layers of an optional success" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("result.kova", "1")
+    let e: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{
+            start: 0,
+            end: 1,
+            kind: ast::ExprKind.Int{ magnitude: 1, negative: false, c: null },
+        },
+    )
+    let result: checked::Type = checked::USIZE.optional().error_union(checked::Type.of_named(0))
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    let t: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, result)
+    testing::expect(t == result && s.reason == 0 && s.pending == 0)
+    if s.value == null {
+        panic("missing result")
+    }
+    let row: checked::Expr = s.out.expr(s.value)
+    testing::expect(row.origin != null)
+    match row.kind {
+        checked::ExprKind.Ok => {
+            let id: ?checked::ExprId = row.kind.operand
+            testing::expect(id != null && s.out.expr(id).origin != null)
+        }
+        _ => panic("expected success")
+    }
+}
+
+test "breaks bypass unfinished branches and join only live loop exits" {
+    let c: Rules = trial_rules()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "x", 0, checked::BOOL.optional(), false, false, true, 0)
+    for zero in [true, false] {
+        var exits: WalkFork = s->fork()
+        if zero {
+            exits.arms = 1
+        }
+        s.edges->push(WalkLoop{ exits: exits, limit: 1, scopes: 0, guards: 0, .. })
+        var branch: WalkFork = s->fork()
+        for _ in 0..<2 {
+            s->update(1, WalkState{ present: 1, .. })
+            s->break_edge()
+            s.terminal = true
+            s->arm(mut branch)
+        }
+        s->join(branch)
+        testing::expect(s.terminal && s.locals[0].state.present == 0)
+        s->join_loop()
+        testing::expect(!s.terminal && (s.locals[0].state.present != 0) != zero)
+        testing::expect(s.reason == 0 && s.undo.len() == 0 && s.breaks.len() == 0)
+    }
+}
+
+test "a divergent loan checks both sources until the last read" {
+    let c: Rules = trial_rules()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "one", 0, checked::STRING, true, false, true, 0)
+    s->bind(c.input, "two", 0, checked::STRING, true, false, true, 0)
+    s->bind(c.input, "view", 0, checked::STRING, false, false, false, 0)
+    var fork: WalkFork = s->fork()
+    for loan in [u32(2), u32(4)] {
+        s->update(3, WalkState{ loan: loan, .. })
+        s->arm(mut fork)
+    }
+    s->join(fork)
+    testing::expect(s.reason == 0 && s.origin(6) == 6)
+    testing::expect(s.overlap(2, 6) && s.overlap(4, 6))
+    s->invalidate(4, 0)
+    testing::expect(s.reason == 0 && s.locals[2].state.invalid)
+    s->read_path(6, false, true)
+    testing::expect(s.reason == 51)
+}
+
+test "a loan retired by a back edge cannot be read in another iteration" {
+    let c: Rules = trial_rules()
+    for early in [true, false] {
+        var s = Walk{ out: checked::Bodies.new(), .. }
+        s->bind(c.input, "xs", 0, checked::STRING, true, true, true, 0)
+        s->bind(c.input, "v", 0, checked::STRING, false, false, true, 2)
+        s->read_path(4, false, true)
+        let exits: WalkFork = s->fork()
+        s.loop_number = 1
+        s.edges->push(WalkLoop{ exits: exits, limit: 2, scopes: 0, guards: 0, .. })
+        if early {
+            s->read_path(4, false, true)
+        }
+        s->invalidate(2, 0)
+        s->edge()
+        if !early {
+            testing::expect(s.reason == 0)
+            s->rollback(exits.start)
+            s->read_path(4, false, true)
+        }
+        testing::expect(s.reason == 60)
+    }
+}
+
+test "integer match coverage counts disjoint ranges beyond a machine word" {
+    var p = WalkPatterns{ .. }
+    let lo: checked::Int128 = checked::Int128.of_u64(0)
+    let hi: checked::Int128 = checked::Int128.of_u64(u64.MAX - 1)
+    p.values->push(checked::Values{ min: lo, max: hi })
+    p.extra_values = Exact.of_bits(hi)
+    testing::expect(!p.covers(checked::TYPE_U64))
+    testing::expect(!p->integer_key(hi))
+    testing::expect(p->integer_key(checked::Int128.of_u64(u64.MAX)))
+    testing::expect(p.covers(checked::TYPE_U64))
+}
+
+test "projected optional proofs intersect by path, not insertion order" {
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let a: u32 = s->add_proof(1, 3)
+    let b: u32 = s->add_proof(3, 1)
+    let c: u32 = s->add_proof(b, 5)
+    let shared: u32 = s->common_fields(a, c)
+    testing::expect(s.field_present(shared, 1) && s.field_present(shared, 3))
+    testing::expect(!s.field_present(shared, 5))
+    testing::expect(s->common_fields(a, 3) == 3)
+}
+
+test "a field moved on either live arm cannot be read after the join" {
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let before = WalkState{ missing: 1, .. }
+    let other = WalkState{ missing: 3, .. }
+    let state: WalkState = s->combine(
+        1,
+        before,
+        other,
+        WalkFork{ start: 0, saved: 0, outer: 0, .. },
+    )
+    testing::expect(s.reason == 0 && s.field_present(state.missing, 1))
+    testing::expect(s.field_present(state.missing, 3))
+    testing::expect(!s.field_present(state.missing, 5))
+    s.events.enabled = true
+    s->combine(1, before, other, WalkFork{ start: 0, saved: 0, outer: 0, .. })
+    testing::expect(s.pending == 0)
+}
+
+test "an item view follows the written payload but not its hidden optional field" (io: std::Io) {
+    var c: Rules = trial_rules()
+    let src = SourceRef.File{ index: 0 }
+    var more = TypeRow{ name: "More", src: src, .. }
+    more.fields->push(Field{ name: "ok", start: 0, type: checked::BOOL, public: true, .. })
+    let inner: checked::Type = c.input.types->append(own more)
+    var row = TypeRow{ name: "Row", src: src, .. }
+    row.fields->push(Field{ name: "more", start: 0, type: inner.optional(), public: true, .. })
+    let item: checked::Type = c.input.types->append(own row)
+    let origin = SourceRef.Std{ index: 0 }
+    let decl: u32 = c.input.types.len()
+    c.input.types->append(TypeRow{ name: SLICE_DECL, src: origin, .. })
+    var run = TypeRow{ name: "[]Row", src: origin, generic: decl, .. }
+    run.args->push(item)
+    for name in ["items", "count"] {
+        run.fields->push(Field{ name: name.clone(), start: 0, type: checked::USIZE, .. })
+    }
+    let rows: checked::Type = c.input.types->append(own run)
+    c.input.params->push(rows)
+    c.input.result = checked::BOOL
+    let text = "fn main(rows: []Row) bool { for r in rows { if r.more != null { return r.more.ok } }\nreturn false }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    var visible = false
+    var hidden = false
+    for v in c.out.fact_rows().value_rows(t) {
+        if v.source == inner {
+            visible = v.mode == checked::Mode.ReadView
+        } else if v.source == inner.optional() && v.mode == checked::Mode.Value {
+            hidden = true
+        }
+    }
+    testing::expect(visible && hidden)
+}
+
+test "writing a parent retires its descendants but not its sibling or its payload guard" {
+    let c: Rules = trial_rules()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "x", 0, checked::BOOL, true, true, true, 0)
+    let parent: u32 = s->project(2, 1)
+    let child: u32 = s->project(parent, 2)
+    let other: u32 = s->project(2, 3)
+    let pair: u32 = s->add_proof(parent, child)
+    let all: u32 = s->add_proof(pair, other)
+    s.locals[0].state.present_field = all
+    let fork: WalkFork = s->fork()
+    s->write_place(parent, WalkWrite.Payload)
+    let surviving: u32 = s.locals[0].state.present_field
+    testing::expect(s.reason == 0 && !s.field_present(surviving, child))
+    testing::expect(s.field_present(surviving, parent) && s.field_present(surviving, other))
+    s->rollback(fork.start)
+    testing::expect(s.locals[0].state.present_field == all)
+    s->write_place(parent, WalkWrite.Replace)
+    testing::expect(s.locals[0].state.present_field == other)
+}
+
+test "else-if tests precede the blocks without changing their parents" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.params->push(checked::BOOL)
+    c.input.params->push(checked::BOOL)
+    c.input.result = checked::BOOL
+    let text = "fn main(a: bool, b: bool) bool { if a { return b } else if b { return false } else { return true } }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    let uses: []checked::Occurrence = c.out.fact_rows().occurrence_rows(t)
+    testing::expect(uses[4].end == 5 && uses[5].end == 6)
+    testing::expect(uses[5].parent.index == 3 && uses[6].parent.index == 3)
+    testing::expect(uses[6].end == 9 && uses[7].parent.index == 6 && uses[8].parent.index == 7)
+}
+
+test "a shared null arm gets two independent optional payload projections" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.params->push(checked::TYPE_U8.optional())
+    c.input.params->push(checked::TYPE_U8.optional())
+    c.input.result = checked::TYPE_U8
+    let text = "fn main(a: ?u8, b: ?u8) u8 { if b == null { return 0 }\nmatch a { 1 => return 1\nnull, _ => return b } }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    testing::expect(c.out.fact_rows().place_rows(t).len() == 2)
+}
+
+test "a short-circuit write cannot recreate the left guard on arrival" {
+    let c: Rules = trial_rules()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "x", 0, checked::BOOL, true, true, true, 0)
+    let field: u32 = s->project(2, 1)
+    let t: checked::Type = checked::BOOL.optional()
+    s.limit = 1
+    s->prove_test(field, 1)
+    s->write_place(2, WalkWrite.Borrow)
+    s->finish_test(0)
+    s->prove_test(field, 1)
+    s->guard_arrival(0, false)
+    // The place reads as it is declared, until another test proves it again.
+    testing::expect(s.reason == 0 && s.narrow(field, t) == t)
+    s->prove_test(field, 2)
+    testing::expect(s.reason == 0 && s.narrow(field, t) == checked::BOOL)
+    s->restore(0)
+    testing::expect(s.narrow(field, t) == t)
+}
+
+test "a joined optional guard can be replaced and tested again" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.params->push(checked::TYPE_U8.optional())
+    c.input.params->push(checked::TYPE_U8.optional())
+    c.input.result = checked::TYPE_U8
+    let text = "fn main(a: ?u8, b: ?u8) u8 { var x: ?u8 = a\nif x == null { return 0 }\nif x == 1 { x = b }\nif x == null { return 2 }\nreturn x }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    testing::expect(c.out.fact_rows().occurrence_rows(t).len() > 0)
+}
+
+test "an inner back edge repeats only loans live at its header" {
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let fork: WalkFork = s->fork()
+    s.edges->push(WalkLoop{ number: 1, exits: fork, limit: 1, scopes: 0, guards: 0, .. })
+    s.edges->push(WalkLoop{ number: 3, exits: fork, limit: 2, scopes: 0, guards: 0, .. })
+    testing::expect(s.repeated_read(1, 2))
+    testing::expect(!s.repeated_read(2, 2))
+    testing::expect(s.repeated_read(2, 3))
+}
+
+test "a null alternative may follow the wildcard in a shared arm" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.params->push(checked::TYPE_U8.optional())
+    c.input.result = checked::TYPE_U8
+    let text = "fn main(a: ?u8) u8 { match a { 1 => return 1\n_, null => return 2 } }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    testing::expect(c.out.fact_rows().occurrence_rows(t).len() > 0)
+}
+
+test "a variant proof survives a sibling replacement, not a live join" {
+    let c: Rules = trial_rules()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "x", 0, checked::BOOL, true, true, true, 0)
+    let tag: u32 = s->case_proof(2)
+    let field: u32 = s->project(2, 1)
+    s->write_place(field, WalkWrite.Replace)
+    testing::expect(s.field_present(s.locals[0].state.present_field, tag))
+    var fork: WalkFork = s->fork()
+    s->write_place(2, WalkWrite.Replace)
+    s->arm(mut fork)
+    testing::expect(s.field_present(s.locals[0].state.present_field, tag))
+    s->arm(mut fork)
+    s->join(fork)
+    testing::expect(!s.field_present(s.locals[0].state.present_field, tag))
+}
+
+test "mixed equality borrows only the array operand" {
+    var c: Rules = trial_rules()
+    let slice: checked::Type = c->i8_slice_type()
+    let array: checked::Type = c.input.types->array(2, checked::TYPE_I8)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let items: checked::ExprRun = s.out->add_items([])
+    s->emit(array, checked::ExprKind.BorrowedItems{ items: items })
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        panic("missing array")
+    }
+    let view: checked::ExprId = s->comparison_view(c.input, id, slice, 0)
+    testing::expect(view != id && s.out.expr(view).type == slice)
+    testing::expect(s->comparison_view(c.input, view, slice, 0) == view)
+    testing::expect(c.input.run_item(array) == c.input.run_item(slice))
+    testing::expect(c.input.run_item(checked::STRING) == checked::ERR)
+}
+
+test "a field take clears its own part and leaves the binding drop installed" (io: std::Io) {
+    var c: Rules = trial_rules()
+    var row = TypeRow{ name: "Pair", src: SourceRef.File{ index: 0 }, .. }
+    for name in ["a", "b"] {
+        row.fields->push(
+            Field{ name: name.clone(), start: 0, type: checked::STRING, public: true, .. },
+        )
+    }
+    let pair: checked::Type = c.input.types->append(own row)
+    c.input.params->push(pair)
+    c.input.result = checked::STRING
+    let t: checked::Template = try c->trial_packet("fn main(x: own Pair) String { return x.a }", io)
+    testing::expect(t.tracked_parts.count == 1 && t.part_paths.count == 1)
+    var set = false
+    var clear = false
+    for action in c.out.fact_rows().action_rows(t) {
+        match action.target {
+            checked::Target.Part => {
+                testing::expect(action.target.part.ordinal == 0)
+                set = set || action.kind == checked::ActionKind.SetLive
+                clear = clear || action.kind == checked::ActionKind.ClearLive
+            }
+            _ => {}
+        }
+    }
+    testing::expect(set && clear)
+}
+
+test "a loop retires a loan on exit but not in a disjoint branch" {
+    let c: Rules = trial_rules()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "owner", 0, checked::STRING, true, false, true, 0)
+    s->bind(c.input, "view", 0, checked::STRING, false, false, true, 2)
+    var branch: WalkFork = s->fork()
+    var exits: WalkFork = s->fork()
+    exits.arms = 1
+    s.loop_number = 1
+    s.edges->push(WalkLoop{ exits: exits, limit: 2, scopes: 0, guards: 0, .. })
+    s->invalidate_views(2)
+    s->edge()
+    s->join_loop()
+    testing::expect(!s->record_read(4, false, true))
+    s.terminal = true
+    s->arm(mut branch)
+    testing::expect(s->record_read(4, false, true) && s.reason == 0)
+}
+
+test "a bad match keeps later diagnostics and publishes no rows" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.params->push(checked::TYPE_U8)
+    c.src = diag::Source.init(
+        "bad.kova",
+        "fn f(x: u8) {\n    match x {\n        null => {}\n        _ => {}\n    }\n    match x {\n        1 => {}\n    }\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(s.refusal != 0 && s.accepted == null && rows.len() == 2)
+    testing::expect(rows[0].name == "type-mismatch" && rows[0].edit.len() == 1)
+    testing::expect(rows[1].name == "incomplete-match" && rows[1].line == 6)
+}
+
+test "a missing collection operand preserves the first pending fact" {
+    var c: Rules = trial_rules()
+    let slice: checked::Type = c->i8_slice_type()
+    let array: checked::Type = c.input.types->array(0, checked::TYPE_I8)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->missing(1607)
+    s->fit(c.input, array, slice)
+    testing::expect(s.reason == 1607 && s.value == null)
+}
+
+test "an exhausted default warns without creating a falling path" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.result = checked::BOOL
+    c.input.params->push(checked::TYPE_U8)
+    c.src = diag::Source.init(
+        "dead.kova",
+        "fn f(n: u8) bool {\n    match n {\n        0..=255 => return true\n        _ => {}\n    }\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(s.warning_only && rows.len() == 1 && !s.dead)
+    testing::expect(rows[0].name == "unreachable-arm" && rows[0].line == 4)
+    // The dead arm leaves no block: the match runs one of the others.
+    testing::expect(s.accepted != null)
+    var blocks: u32 = 0
+    for row in s.rows {
+        match row {
+            checked::Stmt.Match => blocks = row.match_.blocks.count
+            _ => {}
+        }
+    }
+    testing::expect(blocks == 1)
+}
+
+test "either deciding operand proves the same optional" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.params->push(checked::TYPE_U8.optional())
+    c.input.params->push(checked::BOOL)
+    c.input.result = checked::TYPE_U8
+    let text = "fn main(n: ?u8, left: bool) u8 { if (left && n != null) || (!left && n != null) { return n }\nreturn 0 }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    testing::expect(c.out.fact_rows().occurrence_rows(t).len() > 0)
+}
+
+test "a back edge can remove the initializer's proof before a loop test" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.params->push(checked::TYPE_U8)
+    c.input.params->push(checked::TYPE_U8.optional())
+    c.input.result = checked::TYPE_U8
+    let text = "fn main(first: u8, next: ?u8) u8 { var p: ?u8 = first\nvar total: u8 = 0\nfor p != null { total += p\np = next }\nreturn total }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    testing::expect(c.out.fact_rows().occurrence_rows(t).len() > 0)
+}
+
+test "a returned choice reports the statement rather than checking its blocks" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.result = checked::TYPE_U8
+    c.input.params->push(checked::BOOL)
+    c.src = diag::Source.init(
+        "choice.kova",
+        "fn f(ok: bool) u8 { return if ok { nope } else { 2 } }\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    testing::expect(s.refusal == 1302 && s.reports.items.len() == 1)
+    testing::expect(s.reports.items[0].name == "if-value")
+}
+
+test "overlap advice keeps the gaps and the original line" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.name = "f"
+    c.input.export_facts = false
+    c.input.demand = BodyDemand.Tree
+    c.input.result = checked::TYPE_U8
+    c.input.params->push(checked::TYPE_U8)
+    c.src = diag::Source.init(
+        "overlap.kova",
+        "fn f(n: u8) u8 { match n {\n4 => return 1\n0..=9 => return 2\n_ => return 0\n} }\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    testing::expect(s.reports.items.len() == 1)
+    let d: diag::Diagnostic = s.reports.items[0]
+    testing::expect(d.name == "overlapping-arms" && d.line == 3)
+    testing::expect(d.fix == "write it as two arms, `0..=3` and `5..=9`")
+}
+
+test "a guard read before replacement matters on re-entry, not on break" {
+    let c: Rules = trial_rules()
+    for exits in [true, false] {
+        var s = Walk{ out: checked::Bodies.new(), .. }
+        s->bind(c.input, "x", 0, checked::BOOL.optional(), true, true, true, 0)
+        s.refinements->push(WalkGuard{ read_in: 1, path: 2, .. })
+        let fork: WalkFork = s->fork()
+        s.edges->push(WalkLoop{ number: 1, exits: fork, limit: 1, scopes: 0, guards: 1, .. })
+        s->write_place(2, WalkWrite.Replace)
+        if exits {
+            s->break_edge()
+            testing::expect(s.reason == 0)
+        } else {
+            s->edge()
+            testing::expect(s.reason == 40)
+        }
+    }
+}
+
+test "a narrowed optional supplies the inner tag of a nested success" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.params->push(checked::TYPE_U8)
+    let payload: checked::Type = checked::TYPE_U8.optional().optional()
+    c.input.types->append(
+        TypeRow{ name: "Miss", src: SourceRef.File{ index: 0 }, settled: true, .. },
+    )
+    c.input.result = payload.error_union(checked::Type.of_named(0))
+    let text = "fn main(n: u8) ??u8!Miss { let x: ?u8 = n\nreturn x }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    testing::expect(c.out.fact_rows().occurrence_rows(t).len() > 0)
+}
+
+test "alternative exits keep just the optional layers they both proved" {
+    let c: Rules = trial_rules()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let inner: checked::Type = checked::BOOL.optional()
+    let outer: checked::Type = inner.optional()
+    s->bind(c.input, "x", 0, outer, false, false, true, 0)
+    var fork: WalkFork = s->fork()
+    for count in [u32(2), u32(1)] {
+        for _ in 0..<count {
+            s->prove_test(2, 1)
+        }
+        s->branch_proofs(0)
+        testing::expect(s.refinements.len() == 0)
+        testing::expect(s.narrow(2, outer).depth() == 2 - u8(count))
+        s->arm(mut fork)
+    }
+    s->join(fork)
+    testing::expect(s.narrow(2, outer) == inner && s.reason == 0)
+}
+
+test "checked integer to float injects the conversion at the same site" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.params->push(checked::TYPE_U32)
+    c.input.result = checked::TYPE_F32.optional()
+    let text = "fn main(n: u32) ?f32 { return f32.checked(n) }"
+    let t: checked::Template = try c->trial_packet(text, io)
+    testing::expect(c.out.fact_rows().occurrence_rows(t).len() > 0)
+}
+
+test "condition mistakes leave the body and later headers checkable" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.name = "f"
+    c.input.params->push(checked::TYPE_U8)
+    c.src = diag::Source.init(
+        "condition.kova",
+        "fn f(n: u8) { for true { if n { break } }\nlet lost = if false { 1 }\nif n - 1 {} }\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    testing::expect(s.refusal != 0 && s.reports.items.len() == 4)
+    for i, code in ["endless-loop", "condition-type", "if-value", "condition-type"] {
+        testing::expect(s.reports.items[i].name == code)
+    }
+}
+
+test "an arithmetic pattern reports only its first invalid bound" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.name = "f"
+    c.input.params->push(checked::TYPE_U8)
+    c.src = diag::Source.init(
+        "bounds.kova",
+        "fn f(n: u8) { match n { 1 + 2..=5 + 6 => return\n_ => return } }\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+    testing::expect(s.reports.items[0].name == "pattern-range")
+}
+
+test "negation and parenthesized tests give different comparisons" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.name = "f"
+    c.input.params->push(checked::TYPE_U8)
+    c.src = diag::Source.init("test.kova", "fn f(n: u8) { if !n {}\nif (n) {} }\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    testing::expect(s.refusal != 0 && s.reports.items.len() == 2)
+    testing::expect(s.reports.items[0].name == "operand-type")
+    testing::expect(s.reports.items[1].fix == "compare it, as in `if n != 0 {`")
+}
+
+test "logical tests diagnose only the first bad side, after the right" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.name = "f"
+    c.input.params->push(checked::TYPE_U8)
+    c.src = diag::Source.init("tests.kova", "fn f(n: u8) { if n && n {}\nif n || !n {} }\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    testing::expect(s.refusal != 0 && s.reports.items.len() == 3)
+    testing::expect(s.reports.items[0].fix == "compare it, as in `n != 0`")
+    testing::expect(s.reports.items[1].fix == "to test a number, compare it, as in `n == 0`")
+    testing::expect(s.reports.items[2].fix == s.reports.items[0].fix)
+}
+
+test "a callback captures a wrapper and reads its proven payload" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.export_facts = true
+    c.input.types = boxed()
+    let e: ast::ExprRef = try c->parse_name_call("apply(fn(x: bool) bool { return n && x })", io)
+    let t: checked::Type = c.input.types->function(
+        FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true },
+        [checked::BOOL, checked::BOOL],
+    )
+    var apply: Callee = call_reader(t)
+    apply.types.ret = checked::BOOL
+    c.input.callees->put("apply", own apply)
+    c->call_table()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s.events->reset(true)
+    s.events->reserve()
+    let wrapper: checked::Type = checked::BOOL.optional().optional()
+    s->bind(c.input, "n", 0, wrapper, true, true, true, 0)
+    s->add_local(checked::Local{ name: s.out->intern("n"), type: wrapper, mutable: true, .. })
+    s.locals[0].state.present = 1
+    s.refinements->push(WalkGuard{ path: 2, .. })
+    s.loop_number = 1
+    let result: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+    testing::expect(result == checked::BOOL && s.reason == 0 && s.pending == 0)
+    testing::expect(s.anons.len() == 1)
+    let capture: checked::AnonCapture = s.out.anon_capture_run(s.anons[0].captures)[0]
+    testing::expect(s.out.expr(capture.value).type == wrapper)
+}
+
+test "a range must fit at both written endpoints before exclusion" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.name = "f"
+    c.input.params->push(checked::TYPE_U8)
+    c.src = diag::Source.init(
+        "bounds.kova",
+        "fn f(n: u8) { match n { 1..<256 => return\n5..<5 => return\n..=4 => return\n_ => return } }\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    testing::expect(s.refusal != 0 && s.reports.items.len() == 3)
+    testing::expect(s.reports.items[0].name == "literal-range")
+    testing::expect(s.reports.items[0].edit[0].text == "1..=255")
+    testing::expect(s.reports.items[1].name == "empty-range")
+    testing::expect(s.reports.items[2].name == "pattern-range")
+}
+
+test "a final pull retains the null exit even if its binding was rejected" (io: std::Io) {
+    for rejected in [false, true] {
+        var c: Rules = trial_rules()
+        c.input.name = "summed"
+        c.input.result = checked::TYPE_U32
+        let ty: String
+        if rejected {
+            ty = "u32"
+            c.input.params->push(checked::TYPE_U32)
+        } else {
+            ty = "?u32"
+            c.input.params->push(checked::TYPE_U32.optional())
+        }
+        c.src = diag::Source.init(
+            "ends.kova",
+            "fn summed(n: ${ty}) u32 {\nvar total: u32 = 0\nfor let x = n { total += x }\n}",
+        )
+        c.input.span.end = u32(c.src.text.len())
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        var w = BodyWorkspace.new()
+        try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+        testing::expect(w.walk.refusal != 0)
+        let reports: []diag::Diagnostic = c.diags.items
+        testing::expect(reports[reports.len() - 1].name == "missing-return")
+        if rejected {
+            testing::expect(reports.len() == 2 && reports[0].name == "pull-value")
+        }
+    }
+}
+
+test "a reversed bit conversion repairs the whole call, not its operand" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.name = "f"
+    c.input.params->push(checked::TYPE_U64)
+    c.input.result = checked::TYPE_F64
+    c.src = diag::Source.init("bits.kova", "fn f(n: u64) f64 { return f64.to_bits(n) }\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->diagnostic_job(mut c)
+    testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+    let issue: diag::Diagnostic = s.reports.items[0]
+    testing::expect(issue.name == "type-mismatch" && issue.edit.len() == 1)
+    testing::expect(issue.edit[0].text == "f64.from_bits(n)")
+}
+
+test "an optional read on the null edge retains the complete return path" (io: std::Io) {
+    for body in [
+        "if x == null { return x }\nreturn 1",
+        "if x != null { return 1 }\nreturn x",
+        "if !(x != null) { return x }\nreturn 0",
+    ] {
+        var c: Rules = trial_rules()
+        c.input.name = "f"
+        c.input.params->push(checked::TYPE_U8.optional())
+        c.input.result = checked::TYPE_U8
+        c.src = diag::Source.init("guard.kova", "fn f(x: ?u8) u8 { ${body} }")
+        c.input.span.end = u32(c.src.text.len())
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        var w = BodyWorkspace.new()
+        try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+        let reports: []diag::Diagnostic = c.diags.items
+        testing::expect(w.walk.refusal != 0 && reports.len() == 1)
+        testing::expect(reports[0].name == "maybe-null")
+        testing::expect(reports[0].message == "`x` is a `?u8`, and it may be null here")
+    }
+}
+
+test "a rejected choice still leaves the other path missing its return" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.name = "f"
+    c.input.params->push(checked::BOOL)
+    c.input.result = checked::TYPE_U8
+    c.src = diag::Source.init(
+        "choice.kova",
+        "fn f(ok: bool) u8 { if ok { return if ok { 1 } else { 2 } } }",
+    )
+    c.input.span.end = u32(c.src.text.len())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var w = BodyWorkspace.new()
+    try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+    let reports: []diag::Diagnostic = c.diags.items
+    testing::expect(w.walk.refusal != 0 && reports.len() == 2)
+    testing::expect(reports[0].name == "if-value" && reports[1].name == "missing-return")
+}
+
+test "a failed return fit names the conversion or comparison" (io: std::Io) {
+    for t in [checked::TYPE_U32, checked::BOOL] {
+        var c: Rules = trial_rules()
+        c.input.name = "f"
+        c.input.params->push(checked::TYPE_U8)
+        c.input.result = t
+        let ty: String = c.input.types.type_name(t)
+        c.src = diag::Source.init("fit.kova", "fn f(n: u8) ${ty} { return n }")
+        c.input.span.end = u32(c.src.text.len())
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        var w = BodyWorkspace.new()
+        try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+        let reports: []diag::Diagnostic = c.diags.items
+        testing::expect(w.walk.refusal != 0 && reports.len() == 1)
+        testing::expect(reports[0].name == "type-mismatch")
+        testing::expect(reports[0].message == "`n` is a `u8`, and a `${ty}` is wanted here")
+        let fix: String = reports[0].fix.clone() ?? ""
+        testing::expect(fix == "convert it: `u32(n)`" || fix == "compare it: `n != 0`")
+    }
+}
+
+test "a non-iterable loop can still run zero passes" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.name = "f"
+    c.input.params->push(checked::TYPE_U32)
+    c.input.result = checked::TYPE_U32
+    c.src = diag::Source.init("count.kova", "fn f(n: u32) u32 { for _ in n { return 1 } }")
+    c.input.span.end = u32(c.src.text.len())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var w = BodyWorkspace.new()
+    try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+    let reports: []diag::Diagnostic = c.diags.items
+    testing::expect(w.walk.refusal != 0 && reports.len() == 2)
+    testing::expect(reports[0].name == "not-iterable" && reports[1].name == "missing-return")
+}
+
+test "a recovered if-let publishes a source fix without changing the parser" (io: std::Io) {
+    var c: Rules = trial_rules()
+    let held = Variant{
+        name: Name{ text: "Held", start: 0 },
+        fields: List<Field>.from([Field{ name: "count", start: 0, type: checked::TYPE_U32, .. }]),
+        ..
+    }
+    let empty = Variant{ name: Name{ text: "Empty", start: 0 }, .. }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Slot",
+            src: c.input.source_ref,
+            variants: List<Variant>.from([own held, own empty]),
+            ..
+        },
+    )
+    c.input.name = "f"
+    c.input.params->push(t)
+    c.input.result = checked::TYPE_U32
+    c.src = diag::Source.init(
+        "slot.kova",
+        "fn f(slot: Slot) u32 {\n    if let Slot.Held{ count: n } = slot {\n        return n\n    }\n    return 0\n}",
+    )
+    c.input.span.end = u32(c.src.text.len())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var w = BodyWorkspace.new()
+    try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+    testing::expect(w.walk.accepted != null && c.diags.items.len() == 1)
+    let edit: []diag::Piece = c.diags.items[0].edit
+    testing::expect(diag::apply_edit(c.src.text, edit).contains("Slot.Held => return slot.count"))
+    testing::expect(c.file.arena.if_lets.get(c.file.if_lets[0]).edit.len() == 0)
+}
+
+test "a rejected Some binding still leaves a fallthrough on null" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.name = "f"
+    c.input.params->push(checked::TYPE_U32.optional())
+    c.input.result = checked::TYPE_U32
+    c.src = diag::Source.init(
+        "some.kova",
+        "fn f(x: ?u32) u32 {\n    match x {\n        Some(n) => return n\n        null => {}\n    }\n}",
+    )
+    c.input.span.end = u32(c.src.text.len())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var w = BodyWorkspace.new()
+    try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+    let reports: []diag::Diagnostic = c.diags.items
+    testing::expect(w.walk.refusal != 0 && reports.len() == 2)
+    testing::expect(reports[0].name == "some" && reports[1].name == "missing-return")
+}
+
+test "a named format count fails before a conflicting whole-float suffix" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.name = "f"
+    c.input.params->push(checked::TYPE_F64)
+    c.input.params->push(checked::TYPE_U32)
+    c.input.result = checked::STRING
+    c.src = diag::Source.init(
+        "places.kova",
+        "fn f(x: f64, p: u32) String { return \"\${x:.p$no_dot_zero} \${x:.101no_dot_zero}\" }",
+    )
+    c.input.span.end = u32(c.src.text.len())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var w = BodyWorkspace.new()
+    try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+    let reports: []diag::Diagnostic = c.diags.items
+    testing::expect(w.walk.refusal != 0 && reports.len() == 2)
+    testing::expect(reports[0].edit.len() == 0 && reports[1].edit.len() == 1)
+}
+
+test "a rejected nested optional match still checks every exit" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.name = "f"
+    c.input.params->push(checked::TYPE_U32.optional().optional())
+    c.input.result = checked::TYPE_U32
+    c.src = diag::Source.init(
+        "nested.kova",
+        "fn f(x: ??u32) u32 {\n    match x {\n        null => return 1\n        _ => {}\n    }\n}",
+    )
+    c.input.span.end = u32(c.src.text.len())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var w = BodyWorkspace.new()
+    try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+    let reports: []diag::Diagnostic = c.diags.items
+    testing::expect(w.walk.refusal != 0 && reports.len() == 2)
+    testing::expect(reports[0].name == "not-built" && reports[1].name == "missing-return")
+}
+
+test "a place counts the proofs above it, and its own where its value is read" {
+    let c: Rules = trial_rules()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "x", 0, checked::BOOL, true, true, true, 0)
+    let tag: u32 = s->case_proof(2)
+    s.cases->push(WalkCase{ proof: tag, path: 2, owner: 0, variant: 0, arm: checked::ArmId.of(0) })
+    let field: u32 = s->project(2, 1)
+    let part: u32 = s->project(field, 2)
+    s.locals[0].state.present_field = s->add_proof(s.locals[0].state.present_field, field)
+    testing::expect(s.proofs_over(2, false) == 0 && s.proofs_over(2, true) == 1)
+    testing::expect(s.proofs_over(field, false) == 1 && s.proofs_over(field, true) == 2)
+    testing::expect(s.proofs_over(part, false) == 2)
+    // A sibling's change ends neither; the field's ends its own, the whole's both.
+    let sibling: u32 = s->project(2, 3)
+    s->write_place(sibling, WalkWrite.Replace)
+    testing::expect(s.proofs_over(part, true) == 2)
+    s->write_place(field, WalkWrite.Replace)
+    testing::expect(s.proofs_over(part, true) == 1)
+    s->write_place(2, WalkWrite.Replace)
+    testing::expect(s.proofs_over(part, true) == 0)
+}
+
+test "a way out of a group takes back what its tasks write at the end" {
+    let c: Rules = trial_rules()
+    let moved = WalkState{ live: false, .. }
+    // The loop around the group, or one inside it, which the group outlives.
+    for scopes in [_]usize([0, 5]) {
+        // A second result went to a place that covers the first, or went first.
+        for second in [_]usize([0, 1, 2]) {
+            var s = Walk{ out: checked::Bodies.new(), .. }
+            s->bind(c.input, "x", 0, checked::STRING, true, true, true, 0)
+            let exits: WalkFork = s->fork()
+            s.edges->push(WalkLoop{ exits: exits, limit: 1, scopes: scopes, guards: 0, .. })
+            // Given away before the `spawn`, which writes it.
+            for i in 0..=second {
+                if i == second % 2 {
+                    s.results->push(WalkResult{ state: moved, scope: 2, .. })
+                } else {
+                    s.results->push(WalkResult{ state: WalkState{ .. }, scope: 2, .. })
+                }
+                s.loans->push(WalkLoan{ depth: 0, path: 2, write: true, given: u32(i + 1), .. })
+            }
+            s->break_edge()
+            let after: WalkState = s.locals[0].state
+            testing::expect(s.reason == 0)
+            testing::expect((after.live && !after.maybe) == (scopes == 5))
+        }
+    }
+}

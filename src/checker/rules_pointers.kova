@@ -1,0 +1,1530 @@
+import kova_compiler::parser
+import kova_compiler::diag
+import kova_compiler::ast
+import kova_compiler::checked
+
+pub fn (c: mut Rules)->expr_in_place(
+    e: ast::ExprRef,
+    want: ?checked::Type,
+) checked::ExprId!BodyError {
+    try c->pointers_enter(e)
+    let result: checked::ExprId!BodyError = c->expr(e, want)
+    try c->pointers_leave()
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+pub fn (c: mut Rules)->pointers_enter(e: ast::ExprRef) !BodyError {
+    c.rows.in_place->push(parser::strip_parens(e, c.file.arena))
+}
+
+pub fn (c: mut Rules)->pointers_leave() !BodyError {
+    c.rows.in_place->pop()
+}
+
+pub fn (c: mut Rules)->handle_read(v: checked::ExprId) ?RulesHeldPointer!BodyError {
+    var at: checked::ExprId = v
+    for {
+        let row: checked::Expr = c.out.expr(at)
+        let kind: checked::ExprKind = row.kind
+        match kind {
+            checked::ExprKind.PtrAdd => {
+                at = kind.ptr
+                continue
+            }
+            checked::ExprKind.Payload => {
+                at = kind.operand
+                continue
+            }
+            _ => {}
+        }
+        break
+    }
+    // A C record that holds a pointer follows the whole-value rule instead.
+    let t: checked::Type = c.out.expr(at).type
+    if !try c->holds_pointer(t) || try c->is_c_record(t) {
+        return null
+    }
+    return try c->holder_of(at)
+}
+
+pub fn (c: mut Rules)->holder_of(v: checked::ExprId) ?RulesHeldPointer!BodyError {
+    var at: checked::ExprId = v
+    for {
+        let kind: checked::ExprKind = c.out.expr(at).kind
+        let object: checked::ExprId
+        match kind {
+            checked::ExprKind.Field => object = kind.object
+            checked::ExprKind.ListIndex => object = kind.object
+            checked::ExprKind.Payload => object = kind.operand
+            _ => return null
+        }
+        let holder: checked::Type = c.out.expr(object).type
+        let k: ?u32 = holder.base().named_index()
+        if k != null {
+            try c->info_at(k)
+            let field: ?FieldSite = try c->handle_pointer(k)
+            if field != null {
+                return RulesHeldPointer{ holder: holder, field: field }
+            }
+        }
+        at = object
+    }
+}
+
+pub fn (c: mut Rules)->whole_read(e: ast::ExprRef, v: checked::ExprId) checked::ExprId!BodyError {
+    let value: checked::Expr = c.out.expr(v)
+    let kind: checked::ExprKind = value.kind
+    match kind {
+        checked::ExprKind.Field => {
+            let s: ?u32 = c.out.expr(kind.object).type.base().named_index()
+            if s != null {
+                let fields: []Field = (try c->info_at(s)).fields
+                let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+                let borrowed: bool = c.rows.borrowed_pointers.contains(inner)
+                let k: usize = usize(kind.index)
+                if (
+                    k < fields.len()
+                    && fields[k].is_indirect
+                    && fields[k].c_written != null
+                    && !borrowed
+                ) {
+                    let x: String = c.source(inner)
+                    let field: String = try c->first_field(value.type)
+                    c->report(
+                        c.file.arena.expr(e).start,
+                        "indirect-copy",
+                        "`${x}` is an `indirect` field of a C type, which stays at one address, as C may keep it, and isn't read whole: a copy elsewhere is a value C doesn't know",
+                        "pass it where it lies, `mut ${x}` or `${x}` to a function, or `ptr::of(mut ${x})` where C keeps the address; or read the fields wanted, as `${x}.${field}`",
+                    )
+                    return c->err_expr()
+                }
+            }
+        }
+        checked::ExprKind.ListIndex => {}
+        _ => return v
+    }
+    if !try c->is_c_record(value.type) || !try c->holds_pointer(value.type) {
+        return v
+    }
+    let read: ?RulesHeldPointer = try c->holder_of(v)
+    if read == null {
+        return v
+    }
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let x: String = c.source(inner)
+    let holder: String = try c->type_text(read.holder)
+    let field: String = try c->first_field(value.type)
+    let root: String = c.pointers_root_name(inner)
+    c->report(
+        c.file.arena.expr(e).start,
+        "handle-pointer",
+        "`${x}` is a C struct that holds a raw pointer, in `${holder}`, a handle: a copy would be a second way into the C object, which `mut` and `lock` on the handle can't see",
+        "use it in place: pass it to a C function, or read the fields wanted, as `${x}.${field}`; or declare the helper on the handle, `fn (${root}: mut ${holder})->…()`",
+    )
+    return c->err_expr()
+}
+
+pub fn (c: Rules).pointers_root_name(e: ast::ExprRef) String {
+    var root: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(root).kind
+        let next: ast::ExprRef
+        match k {
+            ast::ExprKind.Field => next = k.object
+            ast::ExprKind.Index => next = k.object
+            ast::ExprKind.PathCall => {
+                if k.args.len() == 0 {
+                    return "h"
+                }
+                next = c.file.arena.operands.get(k.args)[0]
+            }
+            ast::ExprKind.Name => return c.src.spelling(k.text).clone()
+            _ => return "h"
+        }
+        root = parser::strip_parens(next, c.file.arena)
+    }
+}
+
+fn (c: mut Rules)->first_field(t: checked::Type) String!BodyError {
+    var i: ?u32 = t.base().named_index()
+    for i != null {
+        let row: TypeRow = try c->info_at(i)
+        if row.array == null || (try c->info_at(i)).generic == i {
+            let count: usize = (try c->info_at(i)).fields.len()
+            for k in 0..<count {
+                let ty: checked::Type = c.input.types.row(i).fields[k].type
+                if !try c->holds_pointer(ty) && (try c->c_function(ty)) == null {
+                    return c.input.types.row(i).fields[k].name.clone()
+                }
+            }
+            break
+        }
+        i = (try c->info_at(i)).args[0].base().named_index()
+    }
+    return "field"
+}
+
+pub fn (c: mut Rules)->pointers_in_place(
+    e: ast::ExprRef,
+    v: checked::ExprId,
+) checked::ExprId!BodyError {
+    if c.src.in_std || c.out.expr(v).type == checked::ERR {
+        return v
+    }
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    if c.rows.in_place.contains(inner) {
+        return v
+    }
+    let read: ?RulesHeldPointer = try c->handle_read(v)
+    if read == null {
+        return try c->whole_read(e, v)
+    }
+    let x: String = c.source(inner)
+    let holder: String = try c->type_text(read.holder)
+    let name: String = c.pointers_root_name(inner)
+    c->report(
+        c.file.arena.expr(e).start,
+        "handle-pointer",
+        "`${x}` is `${holder}`'s pointer, used where it lies: a copy would be a second way into the C object, which `mut` and `lock` on `${name}` can't see",
+        "use it in place, in a comparison or as an argument of a `ptr::` call, and test it again where a narrowing is needed; or declare the helper on the handle, `fn (${name}: mut ${holder})->…()`",
+    )
+    return c->err_expr()
+}
+
+pub fn (c: mut Rules)->pointee_may_change(
+    a: ast::ExprRef,
+    v: checked::ExprId,
+    cause: String,
+) bool!BodyError {
+    if c.src.in_std || c.out.expr(v).type == checked::ERR {
+        return true
+    }
+    let read: ?RulesHeldPointer = try c->handle_read(v)
+    if read == null {
+        return true
+    }
+    var at: checked::ExprId = v
+    for {
+        let kind: checked::ExprKind = c.out.expr(at).kind
+        match kind {
+            checked::ExprKind.PtrAdd => at = kind.ptr
+            checked::ExprKind.Payload => at = kind.operand
+            checked::ExprKind.Field => at = kind.object
+            checked::ExprKind.ListIndex => at = kind.object
+            _ => break
+        }
+    }
+    var root: ast::ExprRef = parser::strip_parens(a, c.file.arena)
+    for {
+        let written: ast::ExprKind = c.file.arena.expr(root).kind
+        let next: ast::ExprRef
+        match written {
+            ast::ExprKind.Field => next = written.object
+            ast::ExprKind.Index => next = written.object
+            ast::ExprKind.PathCall => {
+                if written.args.len() == 0 {
+                    break
+                }
+                next = c.file.arena.operands.get(written.args)[0]
+            }
+            _ => break
+        }
+        root = parser::strip_parens(next, c.file.arena)
+    }
+    let value: checked::Expr = c.out.expr(at)
+    match value.kind {
+        checked::ExprKind.Local => {
+            return try c->changes_local(a, value.kind.local, root, read.holder, cause)
+        }
+        _ => {}
+    }
+    // A view a call gives changes what it lies in; a temporary it owns is the statement's to change.
+    let paths: ?checked::Run<RulesPath> = try c->view_in(root, value.type)
+    if paths == null {
+        return true
+    }
+    for i in paths.start..<paths.end() {
+        let w: RulesPath = c.rows.paths[usize(i)]
+        if w.kind == RulesWithinKind.Place && w.local != null {
+            if !try c->changes_local(a, w.local, null, read.holder, cause) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+pub fn (c: mut Rules)->changes_local(
+    a: ast::ExprRef,
+    i: u32,
+    root: ?ast::ExprRef,
+    holder_type: checked::Type,
+    cause: String,
+) bool!BodyError {
+    let l: RulesLocal = c.rows.locals.rows[usize(i)]
+    let at: u32 = c.file.arena.expr(a).start
+    if l.locked_data != null && l.locked_data.mut_ == null {
+        try c->lock_read(at, l, "be changed: ${cause}")
+        return false
+    }
+    let param: bool = l.param == ParamMode.Borrow || l.param == ParamMode.Mut
+    if param && !l.mutable {
+        let name: String = c.local_name(l)
+        let message = "${cause}, and `${name}` is read-only here"
+        let decl: ast::Decl = c.file.decls[c.decl]
+        let fix: String
+        match decl {
+            ast::Decl.Func => {
+                if i == 0 && decl.value.on_value {
+                    let short: String = decl.value.name.text(c.src).clone()
+                    let value: String = try c->mut_value(short, name, l.type)
+                    fix = "${value}, and call it with `->`"
+                } else {
+                    fix = "take it as `mut`, `${name}: mut ${try c->type_text(l.type)}`, so its callers pass it with `mut`"
+                }
+            }
+            _ => fix = "leave the test parameter unchanged and pass a writable local to C instead"
+        }
+        c->report(at, "c-changes", own message, own fix)
+        return false
+    }
+    if !l.mutable && !param && l.binding == null && l.item == null && !l.capture {
+        let name: String = c.local_name(l)
+        c->report(
+            at,
+            "c-changes",
+            "${cause}, and `${name}` is declared with `let`, which is deeply immutable",
+            "declare it with `var` on line ${l.line}: `var ${name}`",
+        )
+        return false
+    }
+    let holder: String = try c->type_text(holder_type)
+    if root != null {
+        match c.file.arena.expr(root).kind {
+            ast::ExprKind.Name => {
+                let text: checked::Text = c.out->intern(holder)
+                let how = RulesHow{
+                    arrow: false,
+                    callee: text,
+                    param: checked::EMPTY_TEXT,
+                    short: text,
+                    want: l.type,
+                    change: c.out->intern("be changed: ${cause}"),
+                    ..
+                }
+                if !try c->borrowable(root, how, null) {
+                    return false
+                }
+            }
+            _ => {}
+        }
+    }
+    c.rows.locals->edit(i).writes += 1
+    try c->write_backing(i)
+    return true
+}
+
+fn (c: mut Rules)->void_fix(a: ast::ExprRef, named: checked::Type, nonnull: bool) String!BodyError {
+    let name: String = try c.fresh_named("typed")
+    let binding = "let ${name}: ${try c->type_text(named)} = ptr::cast(${c.source(a)})"
+    if named.is_optional() && nonnull {
+        return "bind `${binding}`, test `${name}` for null, then use it"
+    }
+    return "bind the cast on its own line, `${binding}`, and use that pointer"
+}
+
+pub fn (c: mut Rules)->cast_target(bare: checked::Type) bool!BodyError {
+    let to: ?checked::Type = try c->types_pointee(bare)
+    if to == null {
+        return false
+    }
+    if !try c->c_reads(to) || (try c->c_function(bare)) != null {
+        return false
+    }
+    var item: checked::Type = to
+    for {
+        let t: checked::Type = item.base()
+        let next: ?checked::Type = try c->types_pointee(t)
+        if next != null {
+            item = next
+        } else {
+            let i: ?u32 = t.named_index()
+            return i == null || !(try c->table_type_at(i)).param
+        }
+    }
+}
+
+pub fn (c: mut Rules)->ptr_cast(
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    want: ?checked::Type,
+) checked::ExprId!BodyError {
+    let p: checked::ExprId = try c->expr_in_place(arg, null)
+    let pt: checked::Type = c.out.expr(p).type
+    if pt == checked::ERR {
+        return p
+    }
+    let at: u32 = c.file.arena.expr(arg).start
+    // A pointer derived with ptr::add is still the handle's pointer.
+    if !c.src.in_std {
+        let held: ?RulesHeldPointer = try c->handle_read(p)
+        if held != null {
+            c->report(
+                at,
+                "handle-pointer",
+                "`${c.source(arg)}` is a pointer into `${try c->type_text(held.holder)}`, a handle: casting it would copy the pointer away from the handle",
+                "use the pointer in place at its declared type, or wrap the operation in C and pass the field directly to that wrapper",
+            )
+            return c->err_expr()
+        }
+    }
+    let site: ?RulesInitializer = c.ctx.initializer
+    let root: ?RulesInitializer
+    if site != null {
+        let init: ?ast::ExprRef = site.local.value
+        if init == null {
+            panic("expected a local initializer")
+        }
+        if parser::strip_parens(init, c.file.arena) == e {
+            root = site
+        } else {
+            root = null
+        }
+    } else {
+        root = null
+    }
+    let named: ?checked::Type
+    if root != null {
+        named = root.declared
+    } else {
+        named = null
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let from_fn: bool = (try c->c_function(pt)) != null
+    if from_fn && root != null && named != null && (try c->c_function(named)) != null {
+        let message: String = "`ptr::cast` takes a raw data pointer, not a function pointer"
+        let fitted: checked::ExprId = try c->coerce(p, named)
+        if c.out.expr(fitted).type == named {
+            try c->report_edit(
+                node.start,
+                "type-mismatch",
+                own message,
+                RulesEdit{ start: node.start, end: node.end, text: c.source(arg), .. },
+            )
+        } else {
+            c->report(
+                at,
+                "type-mismatch",
+                own message,
+                "give `${root.local.name.text(c.src).clone()}` a callback of type `${try c->type_text(named)}` directly, without `ptr::cast`",
+            )
+        }
+        return c->err_expr()
+    }
+    let from: ?checked::Type
+    if pt.is_union() {
+        from = null
+    } else {
+        from = try c->c_names_raw_pointer(pt)
+    }
+    if from == null || from_fn {
+        c->report(
+            at,
+            "type-mismatch",
+            "`ptr::cast` takes a raw data pointer, not an integer or a function pointer",
+            "pass a `Ptr<T>` or a `?Ptr<T>`",
+        )
+        return c->err_expr()
+    }
+    if named == checked::ERR {
+        return c->err_expr()
+    }
+    if named == null {
+        let item: checked::Type
+        if try c->types_pointee(from) == checked::TYPE_U8 {
+            item = checked::TYPE_I8
+        } else {
+            item = checked::TYPE_U8
+        }
+        var t: checked::Type = try c->c_pointer(item)
+        if want != null {
+            let w: ?checked::Type = try c->c_names_raw_pointer(want)
+            if (
+                w != null
+                && try c->cast_target(w)
+                && try c->types_pointee(w) != checked::VOID
+                && w != from
+            ) {
+                t = w
+            }
+        }
+        if pt.is_optional() {
+            t = t.optional()
+        }
+        let shown: String = try c->type_text(t)
+        let name: String
+        if root != null {
+            name = root.local.name.text(c.src).clone()
+        } else {
+            name = try c.fresh_named("typed")
+        }
+        let message: String = "`ptr::cast` must be the value of a `let` or `var` with a written pointer type"
+        let text = "${name}: ${shown} = ${c.source(e)}"
+        if root != null {
+            let bind: String
+            if root.local.mutable {
+                bind = "var"
+            } else {
+                bind = "let"
+            }
+            c->report(
+                node.start,
+                "pointer-cast-place",
+                own message,
+                "write the target type on `${name}`, as in `${bind} ${text}`",
+            )
+        } else {
+            c->report(
+                node.start,
+                "pointer-cast-place",
+                own message,
+                "bind it first, as in `let ${text}`, and use `${name}` here",
+            )
+        }
+        return c->err_expr()
+    }
+    let t: checked::Type = named
+    let to: ?checked::Type = try c->c_names_raw_pointer(t)
+    if t.is_union() || to == null || !try c->cast_target(to) {
+        c->report(
+            node.start,
+            "pointer-cast-type",
+            "`ptr::cast` needs a raw data pointer to a type C can read as its target",
+            "write a `Ptr<T>` or a `?Ptr<T>` on the binding, with a C-readable pointee",
+        )
+        return c->err_expr()
+    }
+    if pt.is_optional() && !t.is_optional() {
+        c->report(
+            at,
+            "optional-use",
+            "`ptr::cast` carries null; it cannot cast a pointer that may be null to a non-null pointer",
+            "cast to `${try c->type_text(to.optional())}`, or test the input for null before casting",
+        )
+        return c->err_expr()
+    }
+    if from == to || try c->types_pointee(to) == checked::VOID {
+        try c->report_edit(
+            node.start,
+            "pointer-cast-unneeded",
+            "this pointer already fits without `ptr::cast`",
+            RulesEdit{ start: node.start, end: node.end, text: c.source(arg), .. },
+        )
+        return c->err_expr()
+    }
+    return c->new_expr(t, checked::ExprKind.AsVoid{ operand: p })
+}
+
+const RULES_POINTER_PACKAGE_FORMS: String = "a package's are `ptr::read(p)`, `ptr::write(p, x)`, `ptr::copy(mut buf, p)` and `ptr::copy(p, items)`, `ptr::add(p, i)`, `ptr::of(place)` or `ptr::of(mut place)`, `ptr::read_string(p)`, `ptr::read_bytes(p, n)`, `ptr::cast(p)`, and `ptr::call(f, …)` of a C function pointer"
+
+pub fn (_: mut Rules)->is_form(name: String) bool!BodyError {
+    return name == "call" || pointer_form(name) != null
+}
+
+pub fn (c: mut Rules)->form_of(e: ast::ExprRef) ?RulesForm!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let written: ast::ExprKind = node.kind
+    match written {
+        ast::ExprKind.PathCall => {
+            let name: String = written.name.text(c.src).clone()
+            let args: ast::Run<ast::ExprRef> = written.args
+            let form: ?RulesForm = pointer_form(name)
+            if form == null {
+                var first: checked::Type = checked::ERR
+                for i in 0..<args.len() {
+                    let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+                    let t: checked::Type = try c->arg_alone_type(a)
+                    if i == 0 {
+                        first = t
+                    }
+                }
+                let fix: String
+                let count: usize
+                match name {
+                    "nowhere" => {
+                        fix = "a pointer that may be null is a `?Ptr<T>`, and its null is `null`"
+                        count = 0
+                    }
+                    "item" => {
+                        fix = "read item `i` with `ptr::read(ptr::add(p, i))`"
+                        count = 2
+                    }
+                    "resize", "sub", "drops" => {
+                        fix = RULES_POINTER_PACKAGE_FORMS
+                        count = 0
+                    }
+                    "free" => {
+                        fix = "memory C allocated is freed by C, as `c::free(p)`"
+                        count = 0
+                    }
+                    "move_items" => {
+                        fix = "a package copies plain data between a slice and the memory a raw pointer points to with `ptr::copy(mut buf, p)` or `ptr::copy(p, items)`, the slice giving the count; between two of C's buffers, with C's `memmove`"
+                        count = 0
+                    }
+                    "try_fill_bytes" => {
+                        fix = "make a filled list with `List<T>.filled(n, value)`, or write to existing memory one item at a time with `ptr::write`"
+                        count = 0
+                    }
+                    "move_out" => {
+                        fix = RULES_POINTER_PACKAGE_FORMS
+                        count = 1
+                    }
+                    "move_in" => {
+                        fix = RULES_POINTER_PACKAGE_FORMS
+                        count = 2
+                    }
+                    _ => {
+                        c->report(
+                            written.name.start,
+                            "unknown-function",
+                            "`std::ptr` has no function `${name}`",
+                            RULES_POINTER_PACKAGE_FORMS,
+                        )
+                        return null
+                    }
+                }
+                let message: String = "`ptr::${name}` is `std`'s own, of its lowest layer: a package follows a pointer with the public functions of `std::ptr`"
+                let fits: bool = try c->types_pointee(first) != null
+                if count > 0 && args.len() == count && fits {
+                    var parts: [2]String = ["", ""]
+                    for i in 0..<args.len() {
+                        var a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+                        let kind: ast::ExprKind = c.file.arena.expr(a).kind
+                        match kind {
+                            ast::ExprKind.BorrowMut => a = kind.value
+                            _ => {}
+                        }
+                        parts[i] = c.source(parser::strip_parens(a, c.file.arena))
+                    }
+                    let edit: RulesEdit = private_pointer_edit(node, name, parts)
+                    try c->report_edit(
+                        written.name.start,
+                        "unknown-function",
+                        own message,
+                        own edit,
+                    )
+                } else {
+                    c->report(written.name.start, "unknown-function", own message, own fix)
+                }
+                return null
+            }
+            if form.name == RulesPointerName.Read && args.len() == 2 && try c->read_into(e) {
+                return null
+            }
+            if args.len() != form.count {
+                for i in 0..<args.len() {
+                    try c->arg_alone(c.file.arena.operands.get(args)[i])
+                }
+                let suffix: String
+                if form.count == 1 {
+                    suffix = ""
+                } else {
+                    suffix = "s"
+                }
+                c->report(
+                    node.start,
+                    "argument-count",
+                    "`ptr::${name}` takes ${form.count} value${suffix}, but is given ${args.len()}",
+                    "write `${form.form}`",
+                )
+                return null
+            }
+            return form
+        }
+        _ => panic("expected a path call")
+    }
+}
+
+pub fn (c: mut Rules)->pointers_call(
+    e: ast::ExprRef,
+    want: ?checked::Type,
+) checked::ExprId!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let written: ast::ExprKind = node.kind
+    match written {
+        ast::ExprKind.PathCall => {
+            if written.name.text(c.src) == "call" {
+                let v: checked::ExprId = try c->ptr_call(e, false)
+                if c.out.expr(v).type != checked::VOID {
+                    return v
+                }
+                let first: ast::ExprRef = c.file.arena.operands.get(written.args)[0]
+                c->report(
+                    node.start,
+                    "no-value",
+                    "`${c.source(parser::strip_parens(first, c.file.arena))}` returns nothing, so its `ptr::call` has no value",
+                    "call it on a line of its own",
+                )
+                return c->err_expr()
+            }
+            let form: ?RulesForm = try c->form_of(e)
+            if form == null {
+                return c->err_expr()
+            }
+            let args: ast::Run<ast::ExprRef> = written.args
+            let first: ast::ExprRef = c.file.arena.operands.get(args)[0]
+            match form.name {
+                RulesPointerName.Cast => return try c->ptr_cast(e, first, want)
+                RulesPointerName.ReadBytes => {
+                    return try c->read_bytes(e, first, c.file.arena.operands.get(args)[1])
+                }
+                RulesPointerName.Read => {
+                    let p: ?checked::ExprId = try c->pointers_pointer_arg(first, "read")
+                    if p == null {
+                        return c->err_expr()
+                    }
+                    let base_ty: checked::Type = c.out.expr(p).type
+                    let to: ?checked::Type = try c->types_pointee(base_ty)
+                    if to == null {
+                        panic("expected a pointer argument")
+                    }
+                    if !try c->pointee_copies(e, first, to, "read") {
+                        return c->err_expr()
+                    }
+                    return c->new_expr(to, checked::ExprKind.PtrRead{ operand: p })
+                }
+                RulesPointerName.Add => {
+                    let p: ?checked::ExprId = try c->pointers_pointer_arg(first, "add")
+                    let second: ast::ExprRef = c.file.arena.operands.get(args)[1]
+                    let n: checked::ExprId = try c->expr(second, checked::USIZE)
+                    let nt: checked::Type = c.out.expr(n).type
+                    if p == null || nt == checked::ERR {
+                        return c->err_expr()
+                    }
+                    if nt != checked::USIZE {
+                        c->report(
+                            c.file.arena.expr(second).start,
+                            "type-mismatch",
+                            "`ptr::add` takes a `usize` after the pointer, and `${c.source(second)}` is ${diag::an(try c->type_text(nt))}",
+                            "write `ptr::add(p, i)`, with `usize(i)` for another integer",
+                        )
+                        return c->err_expr()
+                    }
+                    let t: checked::Type = c.out.expr(p).type
+                    let to: ?checked::Type = try c->types_pointee(t)
+                    if to == null {
+                        panic("expected a pointer argument")
+                    }
+                    if !try c->pointee_sized(e, first, to, "add") {
+                        return c->err_expr()
+                    }
+                    // Adding an offset to a handle's pointer still counts as that pointer.
+                    let v: checked::ExprId = c->new_expr(
+                        t,
+                        checked::ExprKind.PtrAdd{ ptr: p, index: n, wraps: !c.src.in_std },
+                    )
+                    return try c->pointers_in_place(e, v)
+                }
+                RulesPointerName.ReadString => {
+                    let bytes: checked::Type = try c->c_pointer(checked::TYPE_U8)
+                    let p: checked::ExprId = try c->expr_in_place(first, bytes.optional())
+                    let t: checked::Type = c.out.expr(p).type
+                    if t == checked::ERR {
+                        return c->err_expr()
+                    }
+                    if t != bytes && t != bytes.optional() {
+                        c->report(
+                            c.file.arena.expr(first).start,
+                            "type-mismatch",
+                            "`ptr::read_string` takes the C string at a `?Ptr<u8>`, and `${c.source(first)}` is ${diag::an(try c->type_text(t))}",
+                            "give it a `?Ptr<u8>`, the address of a NUL-ended run of bytes",
+                        )
+                        return c->err_expr()
+                    }
+                    return c->new_expr(
+                        checked::STRING.optional(),
+                        checked::ExprKind.PtrReadString{ operand: p },
+                    )
+                }
+                RulesPointerName.Of => return try c->address_of(e, first, want)
+                RulesPointerName.Write, RulesPointerName.Copy => {
+                    for i in 0..<args.len() {
+                        try c->arg_alone(c.file.arena.operands.get(args)[i])
+                    }
+                    c->report(
+                        node.start,
+                        "operand-type",
+                        "`ptr::${written.name.text(c.src)}` gives no value",
+                        "call it on a line of its own",
+                    )
+                    return c->err_expr()
+                }
+            }
+        }
+        _ => panic("expected a path call")
+    }
+}
+
+pub fn (c: mut Rules)->read_bytes(
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    length: ast::ExprRef,
+) checked::ExprId!BodyError {
+    let void_ptr: checked::Type = try c->c_pointer(checked::VOID)
+    let p: checked::ExprId = try c->expr_in_place(arg, void_ptr.optional())
+    let n: checked::ExprId = try c->expr(length, checked::USIZE)
+    let ptr: checked::Expr = c.out.expr(p)
+    let count: checked::Expr = c.out.expr(n)
+    if ptr.type == checked::ERR || count.type == checked::ERR {
+        return c->err_expr()
+    }
+    let bare: checked::Type
+    if ptr.type.is_optional() && ptr.type.depth() == 1 {
+        bare = ptr.type.item()
+    } else {
+        bare = ptr.type
+    }
+    let to: ?checked::Type = try c->types_pointee(bare)
+    if to != checked::VOID && to != checked::TYPE_U8 {
+        c->report(
+            c.file.arena.expr(arg).start,
+            "type-mismatch",
+            "`ptr::read_bytes` reads from a `Ptr<u8>` or an `AnyPtr`, and `${c.source(arg)}` is ${diag::an(try c->type_text(ptr.type))}",
+            "pass a `Ptr<u8>` or an `AnyPtr`, optional or not",
+        )
+        return c->err_expr()
+    }
+    if count.type != checked::USIZE {
+        c->report(
+            c.file.arena.expr(length).start,
+            "type-mismatch",
+            "`ptr::read_bytes` takes a `usize` length, and `${c.source(length)}` is ${diag::an(try c->type_text(count.type))}",
+            "give the number of bytes as a `usize`",
+        )
+        return c->err_expr()
+    }
+    let at: u32 = c.file.arena.expr(e).start
+    let buffer: checked::ExprKind = ptr.kind
+    let size: checked::ExprKind = count.kind
+    match buffer {
+        checked::ExprKind.Null => {
+            match size {
+                checked::ExprKind.Int => {
+                    if size.value.low != 0 || size.value.high != 0 {
+                        c->report(
+                            at,
+                            "null-pointer",
+                            "`ptr::read_bytes` cannot read a nonempty buffer from null",
+                            "pass a pointer to the bytes, or use a length of zero for an empty buffer",
+                        )
+                        return c->err_expr()
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let bytes: checked::Type = try c->types_byte_list()
+    let loc: checked::Loc = c.loc(at)
+    return c->new_expr(bytes, checked::ExprKind.PtrReadBytes{ ptr: p, count: n, loc: loc })
+}
+
+pub fn (c: mut Rules)->pointers_stmt(e: ast::ExprRef) ?checked::Stmt!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let written: ast::ExprKind = node.kind
+    match written {
+        ast::ExprKind.PathCall => {
+            let name: String = written.name.text(c.src).clone()
+            if name == "call" {
+                let v: checked::ExprId = try c->ptr_call(e, true)
+                var row: checked::Expr = c.out.expr(v)
+                if row.type == checked::ERR {
+                    return null
+                }
+                // Checked here, not by expr, which normally supplies the position.
+                if row.origin == null && !has_loc(row.kind) {
+                    let loc: checked::Loc = c.loc(node.start)
+                    row.origin = c.out->add_loc(loc)
+                    c->patch_expr(v, row)
+                }
+                return checked::Stmt.Eval{ value: v }
+            }
+            if name == "copy" {
+                let v: ?checked::ExprId = try c->ptr_copy(e)
+                if v == null {
+                    return null
+                }
+                var row: checked::Expr = c.out.expr(v)
+                let loc: checked::Loc = c.loc(node.start)
+                row.origin = c.out->add_loc(loc)
+                c->patch_expr(v, row)
+                return checked::Stmt.Eval{ value: v }
+            }
+            if name != "write" {
+                let v: checked::ExprId = try c->pointers_call(e, null)
+                if c.out.expr(v).type != checked::ERR {
+                    try c->unused_value(e)
+                }
+                return null
+            }
+            if (try c->form_of(e)) == null {
+                return null
+            }
+            let first: ast::ExprRef = c.file.arena.operands.get(written.args)[0]
+            let second: ast::ExprRef = c.file.arena.operands.get(written.args)[1]
+            let p: ?checked::ExprId = try c->pointers_pointer_arg(first, "write")
+            if p == null {
+                try c->arg_alone(second)
+                return null
+            }
+            let base_ty: checked::Type = c.out.expr(p).type
+            let pointee: ?checked::Type = try c->types_pointee(base_ty)
+            if pointee == null {
+                panic("expected a pointer argument")
+            }
+            let to: checked::Type = pointee
+            if (
+                !try c->pointee_copies(e, first, to, "write")
+                || !try c->pointee_may_change(
+                    first,
+                    p,
+                    "`ptr::write` changes what `${c.source(parser::strip_parens(first, c.file.arena))}` points to",
+                )
+            ) {
+                try c->arg_alone(second)
+                return null
+            }
+            let v: checked::ExprId = try c->expr(second, to)
+            let t: checked::Type = c.out.expr(v).type
+            if t == checked::ERR {
+                return null
+            }
+            if t != to {
+                if try c->write_run(e, v, to) {
+                    return null
+                }
+                c->report(
+                    c.file.arena.expr(second).start,
+                    "type-mismatch",
+                    "`${c.source(first)}` points to ${diag::an(try c->type_text(to))}, and `${c.source(second)}` is ${diag::an(try c->type_text(t))}",
+                    "write a value of the type the pointer points to",
+                )
+                return null
+            }
+            return checked::Stmt.PtrWrite{ ptr: p, value: v }
+        }
+        _ => panic("expected a path call")
+    }
+}
+
+pub fn (c: mut Rules)->pointers_pointer_arg(
+    arg: ast::ExprRef,
+    name: String,
+) ?checked::ExprId!BodyError {
+    let p: checked::ExprId = try c->expr_in_place(arg, null)
+    let t: checked::Type = c.out.expr(p).type
+    if t == checked::ERR {
+        return null
+    }
+    let x: String = c.source(arg)
+    let optional: bool = t.is_optional() && t.depth() == 1
+    let item: checked::Type
+    if optional {
+        item = t.item()
+    } else {
+        item = t
+    }
+    if try c->types_pointee(item) == checked::VOID {
+        let fix: String
+        if name == "add" {
+            fix = "cast it to the pointer it is on a typed binding first, as `let bytes: Ptr<u8> = ptr::cast(p)` to count in bytes"
+        } else {
+            fix = "cast it to the pointer it is on a typed binding first, as `let p: Ptr<Point> = ptr::cast(raw)`; or pass it back to C, which knows what it points to"
+        }
+        c->report(
+            c.file.arena.expr(arg).start,
+            "type-mismatch",
+            "`ptr::${name}` takes a raw pointer, `Ptr<T>`, and `${x}` is ${diag::an(try c->type_text(t))}, which points to something the program can't name",
+            own fix,
+        )
+        return null
+    }
+    if optional && try c->types_pointee(item) != null {
+        // A test that narrowed it, ended since, as by assigning another field of its union.
+        if try c->not_narrowed(arg, t) {
+            return null
+        }
+        c->report(
+            c.file.arena.expr(arg).start,
+            "optional-use",
+            "`${x}` is ${diag::an(try c->type_text(t))}, which may be null, and `ptr::${name}` follows it",
+            "test it first, `if ${x} != null { … }`, and call `ptr::${name}` inside",
+        )
+        return null
+    }
+    if try c->types_pointee(t) == null {
+        c->report(
+            c.file.arena.expr(arg).start,
+            "type-mismatch",
+            "`ptr::${name}` takes a raw pointer, `Ptr<T>`, and `${x}` is ${diag::an(try c->type_text(t))}",
+            "give it a `Ptr<T>`: a field or a local of one, `ptr::of(place)` or `ptr::add(p, i)`",
+        )
+        return null
+    }
+    return p
+}
+
+pub fn (c: mut Rules)->pointee_sized(
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    to: checked::Type,
+    name: String,
+) bool!BodyError {
+    let x: String = c.source(arg)
+    let k: ?u32 = to.named_index()
+    if k == null {
+        return true
+    }
+    try c->table_type_at(k)
+    let record: ?ForeignLayout = c.input.types.record_layout(to)
+    if record == null || record.unbuilt == null {
+        return true
+    }
+    let at: u32 = c.file.arena.expr(e).start
+    if record.signature != null || record.callback != null {
+        // Both C function-type constructors store the pointer spelling as the row name.
+        let shown: String = c.input.types.row(k).name
+        c->report(
+            at,
+            "pointee-size",
+            "`${x}` is a C function pointer, `${shown}`, whose function no value of the program holds, so `ptr::${name}` has nothing to go by",
+            "pass it to the C function that calls it",
+        )
+        return false
+    }
+    let t: String = try c->type_text(to)
+    c->report(
+        at,
+        "pointee-size",
+        "`${x}` points to ${diag::an(t)}, a C struct reached only through a pointer here, so `ptr::${name}` has no size to go by",
+        "pass the pointer back to C, whose functions read and change what it points to",
+    )
+    return false
+}
+
+pub fn (c: mut Rules)->pointee_copies(
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    to: checked::Type,
+    name: String,
+) bool!BodyError {
+    if !try c->pointee_sized(e, arg, to, name) {
+        return false
+    }
+    if try c->is_plain(to) {
+        return true
+    }
+    let t: String = try c->type_text(to)
+    let named: ?u32 = to.named_index()
+    let param: bool = named != null && (try c->table_type_at(named)).param
+    let what: String
+    if param {
+        what = "`${t}` could be a type that owns"
+    } else {
+        what = "${diag::an(t)} owns what it holds"
+    }
+    let read: bool = name == "read"
+    let node: ast::Expr = c.file.arena.expr(e)
+    if name == "copy" {
+        let message = "`ptr::copy` copies items bit for bit, and ${what}: a second owner would free it twice"
+        let fix: String
+        if c.src.in_std {
+            fix = "move items that own between two raw pointers with `ptr::move_items(to, from, count)`"
+        } else {
+            fix = "copy only plain data through a pointer; build a list of values that own in the program, each with `.clone()`"
+        }
+        c->report(node.start, "pointer-owner", own message, own fix)
+        return false
+    }
+    let verb: String
+    if read {
+        verb = "copies what it points to"
+    } else {
+        verb = "copies a value there"
+    }
+    let message = "`ptr::${name}` ${verb}, and ${what}: a second owner would free it twice"
+    if c.src.in_std {
+        let written: ast::ExprKind = node.kind
+        match written {
+            ast::ExprKind.PathCall => {
+                let move: String
+                let does: String
+                if read {
+                    move = "ptr::move_out"
+                    does = "moves it out and leaves the place holding nothing"
+                } else {
+                    move = "ptr::move_in"
+                    does = "moves it into a place that holds nothing"
+                }
+                try c->report_edit(
+                    node.start,
+                    "pointer-owner",
+                    own message,
+                    RulesEdit{
+                        start: written.module.start,
+                        end: written.name.start + u32(name.len()),
+                        text: own move,
+                        note: ", which ${does}",
+                        ..
+                    },
+                )
+            }
+            _ => panic("expected a path call")
+        }
+        return false
+    }
+    c->report(
+        node.start,
+        "pointer-owner",
+        own message,
+        "take the value with a parameter mode, not a pointer: `x: ${t}`, `x: mut ${t}` or `x: own ${t}`",
+    )
+    return false
+}
+
+pub fn (c: Rules).last_name(place: ast::ExprRef) String {
+    var p: ast::ExprRef = place
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(p).kind
+        match k {
+            ast::ExprKind.Paren => p = k.value
+            ast::ExprKind.Field => return k.name.text(c.src).clone()
+            ast::ExprKind.Name => return c.src.spelling(k.text).clone()
+            _ => return "v"
+        }
+    }
+}
+
+pub fn (c: mut Rules)->address_of(
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    want: ?checked::Type,
+) checked::ExprId!BodyError {
+    let kind: ast::ExprKind = c.file.arena.expr(arg).kind
+    let with_mut: bool
+    let place: ast::ExprRef
+    match kind {
+        ast::ExprKind.BorrowMut => {
+            with_mut = true
+            place = kind.value
+        }
+        _ => {
+            with_mut = false
+            place = arg
+        }
+    }
+    let how = RulesHow{
+        arrow: false,
+        callee: c.out->intern("ptr::of"),
+        param: c.out->intern("the place"),
+        short: c.out->intern("of"),
+        want: checked::ERR,
+        ..
+    }
+    try c->pointers_enter(place)
+    let outer: ?ast::ExprRef = c.ctx.read_address
+    if !with_mut {
+        c.ctx.read_address = place
+    }
+    let result: checked::ExprId!BodyError = c->place_expr(place)
+    c.ctx.read_address = outer
+    try c->pointers_leave()
+    if result.error != null {
+        return result.error
+    }
+    let v: checked::ExprId = result
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::ERR {
+        return c->err_expr()
+    }
+    // Taking the address of a handle's pointer gives a second way to copy it out.
+    if !c.src.in_std {
+        let read: ?RulesHeldPointer = try c->handle_read(v)
+        if read != null {
+            let x: String = c.source(place)
+            c->report(
+                c.file.arena.expr(e).start,
+                "handle-pointer",
+                "`${x}` is `${try c->type_text(read.holder)}`'s pointer, used where it lies: its address is a second way to it, which `ptr::read` copies out, and `mut` and `lock` on the handle can't see",
+                "give C the pointer itself, `${x}`; where C writes one there during the call, pass the field, `mut ${x}`",
+            )
+            return c->err_expr()
+        }
+    }
+    if want != null && try c->refuse_buffer_address(e, place, t, want, with_mut) {
+        return c->err_expr()
+    }
+    if !try c->pointee_stays(place, v, with_mut) {
+        return c->err_expr()
+    }
+    if with_mut && !try c->borrowable(place, how, v) {
+        return c->err_expr()
+    }
+    // A String byte's address is where the checked index finds it, without a borrow.
+    let value_kind: checked::ExprKind = c.out.expr(v).kind
+    match value_kind {
+        checked::ExprKind.ListIndex => {
+            match c.out.expr(value_kind.object).kind {
+                checked::ExprKind.StrBytes => {
+                    let ty: checked::Type = try c->c_pointer(t)
+                    return c->new_expr(ty, checked::ExprKind.PtrOf{ operand: v })
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let borrow: ?RulesBorrowResult = try c->borrowed_ref(place, v, t, how)
+    if borrow == null {
+        return c->err_expr()
+    }
+    // A field C put off its alignment is borrowed as a copy, whose address stays nowhere.
+    let off: ?RulesOffAlign = try c->off_align_of(borrow.value)
+    if off != null {
+        let x: String = c.source(place)
+        let last: String = c.last_name(place)
+        let y: String = try c.fresh_named(last)
+        let lies: String = try c->lies(off)
+        c->report(
+            c.file.arena.expr(e).start,
+            "off-alignment",
+            "`${x}` is a field C put off its alignment: ${lies}, and ${diag::an(try c->type_text(t))} is aligned to ${off.need}, so no pointer to one reaches it",
+            "copy it into a `var` and take that one's address: `var ${y} = ${x}`, `ptr::of(mut ${y})`; then, where C has written it, `${x} = ${y}`",
+        )
+        return c->err_expr()
+    }
+    if with_mut {
+        let call: ast::ExprKind = c.file.arena.expr(e).kind
+        match call {
+            ast::ExprKind.PathCall => {
+                if try c->borrowed_narrowed(
+                    e,
+                    null,
+                    call.args,
+                    borrow.borrowing,
+                    RulesNarrowedBy.Call,
+                ) {
+                    return c->err_expr()
+                }
+            }
+            _ => panic("expected a path call")
+        }
+        try c->end_borrowed(borrow.borrowing)
+        try c->borrowed_change(borrow.borrowing)
+    }
+    let ty: checked::Type = try c->c_pointer(t)
+    return c->new_expr(ty, checked::ExprKind.PtrOf{ operand: borrow.value })
+}
+
+pub fn (c: mut Rules)->refuse_buffer_address(
+    e: ast::ExprRef,
+    place: ast::ExprRef,
+    t: checked::Type,
+    want: checked::Type,
+    borrows: bool,
+) bool!BodyError {
+    let w: checked::Type
+    if want.is_optional() && want.depth() == 1 {
+        w = want.item()
+    } else {
+        w = want
+    }
+    let to: ?checked::Type = try c->types_pointee(w)
+    if to == null {
+        return false
+    }
+    let item: checked::Type
+    let list: ?RulesTypesListOf = try c->types_list_of(t)
+    if list != null {
+        item = list.item
+    } else {
+        let array: ?RulesTypesArrayOf = try c->array_of(t)
+        if array == null {
+            return false
+        }
+        item = array.item
+    }
+    if item != to {
+        return false
+    }
+    let x: String = c.source(place)
+    let prefix: String
+    if borrows {
+        prefix = "mut "
+    } else {
+        prefix = ""
+    }
+    let first = "ptr::of(${prefix}${x}[0])"
+    let node: ast::Expr = c.file.arena.expr(e)
+    let message = "`${c.source(e)}` is the address of ${diag::an(try c->type_text(t))} itself, and ${diag::an(try c->type_text(want))} is wanted here: its first item's address is `${first}`"
+    try c->report_edit(
+        node.start,
+        "type-mismatch",
+        own message,
+        RulesEdit{ start: node.start, end: node.end, text: own first, import_: "std::ptr", .. },
+    )
+    return true
+}
+
+pub fn (c: mut Rules)->pointee_stays(
+    place: ast::ExprRef,
+    v: checked::ExprId,
+    with_mut: bool,
+) bool!BodyError {
+    let inner: ast::ExprRef = parser::strip_parens(place, c.file.arena)
+    let x: String = c.source(inner)
+    var at: checked::ExprId = v
+    var base: ast::ExprRef = inner
+    var array: ?RulesArrayKey = null
+    var heap = false
+    for {
+        let value: checked::Expr = c.out.expr(at)
+        let kind: checked::ExprKind = value.kind
+        match kind {
+            checked::ExprKind.Field => {
+                let written: ast::ExprKind = (
+                    c.file.arena.expr(parser::strip_parens(base, c.file.arena)).kind
+                )
+                match written {
+                    ast::ExprKind.Field => base = written.object
+                    _ => {}
+                }
+                at = kind.object
+            }
+            checked::ExprKind.Payload => at = kind.operand
+            checked::ExprKind.ListIndex => {
+                let written: ast::ExprKind = (
+                    c.file.arena.expr(parser::strip_parens(base, c.file.arena)).kind
+                )
+                match written {
+                    ast::ExprKind.Index => {
+                        base = written.object
+                        match kind.at.of {
+                            checked::IndexOf.Array => {
+                                array = RulesArrayKey{
+                                    expr: base,
+                                    type: c.out.expr(kind.object).type,
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                match kind.at.of {
+                    checked::IndexOf.Array => {}
+                    _ => heap = true
+                }
+                at = kind.object
+            }
+            checked::ExprKind.StrBytes => {
+                if with_mut {
+                    return try c->made_here(place, base, value.type, array, with_mut)
+                }
+                at = kind.operand
+            }
+            checked::ExprKind.Local => break
+            _ => return try c->made_here(place, base, value.type, array, with_mut)
+        }
+    }
+    let root: checked::ExprKind = c.out.expr(at).kind
+    let local: u32
+    match root {
+        checked::ExprKind.Local => local = root.local
+        _ => panic("expected a local at the base of the address")
+    }
+    let l: RulesLocal = c.rows.locals.rows[usize(local)]
+    if !with_mut && !heap && !l.caller_param() && try c->held_as_copy(local) {
+        var t: checked::Type = l.type.base()
+        if t.is_union() {
+            t = t.union_value().base()
+        }
+        let held: String = try c->type_text(t)
+        let last: String = c.last_name(inner)
+        let y: String = try c.fresh_named(last)
+        let copy: String
+        let ty: checked::Type = c.out.expr(v).type
+        if try c->is_plain(ty) {
+            copy = ""
+        } else {
+            copy = ".clone()"
+        }
+        let name: String = c.local_name(l)
+        c->report(
+            c.file.arena.expr(place).start,
+            "borrow-copy",
+            "`${name}` views ${diag::an(held)} and holds it as a copy: the address of `${x}` would be the copy's, not that of the place `${name}` views",
+            "take the address through a writable view of that place, `ptr::of(mut …)`; or copy it into a local and take that one's address: `let ${y} = ${x}${copy}`, `ptr::of(${y})`",
+        )
+        return false
+    }
+    if with_mut || !l.caller_param() || l.param == ParamMode.Mut || heap {
+        return true
+    }
+    let t: String = try c->type_text(l.type)
+    let name: String = c.local_name(l)
+    c->report(
+        c.file.arena.expr(place).start,
+        "borrow-parameter",
+        "`${name}` is a parameter taken read-only, which may be a copy of the caller's value, so its address ends with the call",
+        "take it as `mut`, `${name}: mut ${t}`, and write `ptr::of(mut ${x})`",
+    )
+    return false
+}
+
+pub fn (c: mut Rules)->made_here(
+    place: ast::ExprRef,
+    base: ast::ExprRef,
+    t: checked::Type,
+    array: ?RulesArrayKey,
+    with_mut: bool,
+) bool!BodyError {
+    let inner: ast::ExprRef = parser::strip_parens(place, c.file.arena)
+    if with_mut && base == inner {
+        return true
+    }
+    let message = "`ptr::of` takes the address of a place that stays, and `${c.source(inner)}` is a value made here, which ends with its line"
+    let fix: String = try c->address_fix(inner, base, t, array, with_mut)
+    c->report(c.file.arena.expr(place).start, "borrow-value", own message, own fix)
+    return false
+}
+
+pub fn (c: mut Rules)->address_fix(
+    place: ast::ExprRef,
+    base: ast::ExprRef,
+    t: checked::Type,
+    array: ?RulesArrayKey,
+    with_mut: bool,
+) String!BodyError {
+    let within: ?checked::Run<RulesPath> = try c->view_in(base, t)
+    if within != null {
+        if with_mut {
+            return "take the address of a place in a named, writable buffer with `ptr::of(mut …)`; this view is read-only"
+        }
+        if try c->copied_view(t) {
+            let from: String
+            if (
+                within.count == 1 && c.rows.paths[usize(within.start)].kind == RulesWithinKind.Place
+            ) {
+                from = "`${String.over(c.out.text(c.rows.paths[usize(within.start)].text))}`"
+            } else {
+                from = "the local or parameter that holds it"
+            }
+            if array == null {
+                return "a `let` copies ${diag::an(try c->type_text(t))}, so naming `${c.source(base)}` would give C the copy's address: write the place it views, starting from ${from}"
+            }
+            let a: ?RulesTypesArrayOf = try c->array_of(array.type)
+            if a == null {
+                panic("expected an array backing a view")
+            }
+            let last: String = c.last_name(array.expr)
+            let name: String = try c.fresh_named(last)
+            let tail: String = (
+                c.src.text[usize(c.file.arena.expr(array.expr).end)..<usize(
+                    c.file.arena.expr(place).end
+                )]
+            ).clone()
+            return "name the array as a slice, a view of it, as in `let ${name}: []${try c->type_text(a.item)} = ${c.source(array.expr)}`, then write `ptr::of(${name}${tail})`"
+        }
+    }
+    let inner: ast::ExprRef = parser::strip_parens(base, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(inner).kind
+    var hint: String = "held"
+    if base != place {
+        match k {
+            ast::ExprKind.MethodCall => hint = k.name.text(c.src).clone()
+            _ => {}
+        }
+    }
+    let name: String = try c.fresh_named(hint)
+    let p: ast::Expr = c.file.arena.expr(place)
+    let b: ast::Expr = c.file.arena.expr(base)
+    let mark: String
+    let binding: String
+    if with_mut {
+        mark = "mut "
+        binding = "var"
+    } else {
+        mark = ""
+        binding = "let"
+    }
+    let fixed = "ptr::of(${mark}${c.src.text[usize(p.start)..<usize(b.start)]}${name}${c.src.text[usize(b.end)..<usize(p.end)]})"
+    if base == place {
+        return "hold it in a local first, as in `let ${name} = ${c.source(base)}`, then write `${fixed}`"
+    }
+    return "name what holds it first, as in `${binding} ${name} = ${c.source(base)}`, then write `${fixed}`"
+}
+
+pub fn (c: mut Rules)->pointer_field(
+    e: ast::ExprRef,
+    t: checked::Type,
+    write: bool,
+) bool!BodyError {
+    let optional: bool = t.is_optional() && t.depth() == 1 && try c->types_pointee(t.item()) != null
+    if !optional && try c->types_pointee(t) == null {
+        return false
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let name: ast::Name
+    let object: ast::ExprRef
+    let f: ast::ExprKind = node.kind
+    match f {
+        ast::ExprKind.Field => {
+            name = f.name
+            object = f.object
+        }
+        _ => panic("expected a field expression")
+    }
+    let p: String = c.source(parser::strip_parens(object, c.file.arena))
+    let field: String = name.text(c.src).clone()
+    let message = "`${p}` is a raw pointer, ${diag::an(try c->type_text(t))}, which has no fields: what it points to is read with `ptr::read`, which marks the line"
+    if write {
+        let fix = "`ptr::write` stores a whole value: `var v = ptr::read(${p})`, `v.${field} = …`, then `ptr::write(${p}, v)`; or have a C function assign it"
+        c->report(name.start, "pointer-field", own message, own fix)
+        return true
+    }
+    let read = "ptr::read(${p}).${field}"
+    if optional {
+        let fix = "test it first, `if ${p} != null { … }`, and read `${read}` inside, which reads that field and no byte outside it"
+        c->report(name.start, "pointer-field", own message, own fix)
+        return true
+    }
+    try c->report_edit(
+        name.start,
+        "pointer-field",
+        own message,
+        RulesEdit{
+            start: node.start,
+            end: node.end,
+            text: own read,
+            import_: "std::ptr",
+            note: ", which reads that field and no byte outside it",
+            ..
+        },
+    )
+    return true
+}
+
+struct RulesHeldPointer {
+    holder: checked::Type,
+    field: FieldSite,
+}
+
+struct RulesArrayKey {
+    expr: ast::ExprRef,
+    type: checked::Type,
+}

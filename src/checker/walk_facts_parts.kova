@@ -1,0 +1,206 @@
+//! Field and array decisions have already visited the written operands.
+//! Consume their root slots, checking the completed literal's immediate
+//! inputs (including any defaults) before admitting it.
+import kova_compiler::ast
+import kova_compiler::checked
+
+fn (f: WalkEvents).after_input(input: u32, expr: checked::ExprId) u32 {
+    if input == 0 || usize(input) > f.uses.len() {
+        return 0
+    }
+    let use: WalkUse = f.uses[usize(input - 1)]
+    if use.expr != expr {
+        return 0
+    }
+    return use.end
+}
+
+fn (f: WalkEvents).slice_inputs(site: u32, slice: checked::Slicing) u32 {
+    var input: u32 = f.after_input(site + 1, slice.object)
+    if slice.start != null {
+        input = f.after_input(input, slice.start)
+    }
+    if slice.end != null {
+        input = f.after_input(input, slice.end)
+    }
+    if input == 0 {
+        return 0
+    }
+    return input - 1
+}
+
+fn (f: mut WalkEvents)->parts(
+    b: BodyInput,
+    site: u32,
+    fields: []checked::ExprId,
+    record: bool,
+    variant: ?u32,
+    owned: bool,
+) u32 {
+    var pending: u32 = 0
+    var last_owner = false
+    var input: u32 = site + 1
+    for i, field in fields {
+        let end: u32 = f.after_input(input, field)
+        if end == 0 {
+            return 0
+        }
+        if owned && b.facts_census != null {
+            f.uses[usize(input - 1)].handed = true
+        }
+        match f.uses[usize(input - 1)].owner {
+            WalkOwner.Argument => {
+                if !owned || i + 1 == fields.len() {
+                    return 0
+                }
+                pending += 1
+            }
+            WalkOwner.Value => {
+                last_owner = true
+                if !owned || i + 1 != fields.len() || !f->taken(input - 1, field) {
+                    return 0
+                }
+            }
+            _ => {}
+        }
+        if record {
+            let t: checked::Type = f.outer_value(input).source
+            if t.is_union() {
+                return 0
+            }
+            if !b.types.primitive(t) {
+                let step: checked::ComponentStep
+                if variant != null {
+                    step = checked::ComponentStep.VariantField{
+                        at: checked::VariantField{ variant: variant, field: u32(i) },
+                    }
+                } else {
+                    step = checked::ComponentStep.Field{ field: u32(i) }
+                }
+                let component = checked::Component{
+                    object: checked::OccId{ index: site },
+                    input: checked::OccId{ index: input },
+                    step: step,
+                }
+                // Components follow field completion, not aggregate completion.
+                // Only nested components of later siblings can be out of order.
+                var j: usize = f.components.len()
+                f.components->push(component)
+                for j != 0 && f.components[j - 1].input.index >= end {
+                    f.components[j] = f.components[j - 1]
+                    j -= 1
+                }
+                f.components[j] = component
+            }
+        }
+        input = end
+    }
+    // An array with no owning elements is not itself a fresh result,
+    // even when the literal does not have constant storage.
+    if b.facts_census != null && !record && owned {
+        f.uses[usize(site - 1)].static_array = pending == 0 && !last_owner
+    }
+    if pending != 0 {
+        f->commit_inputs(site, checked::PointRole.ExpressionFinish, pending)
+    }
+    return input - 1
+}
+
+// A constant read uses immutable declaration inputs instead of evaluating
+// field syntax. Give each such operand its own occurrence before emitting
+// the read. Nested constants share declaration data, never occurrences.
+fn (s: mut Walk)->constant_inputs(b: mut BodyInput, kind: checked::ExprKind) {
+    var fields = checked::ExprRun{ .. }
+    var operand: ?checked::ExprId = null
+    match kind {
+        checked::ExprKind.StructLit => fields = kind.fields
+        checked::ExprKind.Variant => fields = kind.fields
+        checked::ExprKind.ArrayLit => fields = kind.items
+        // An open default keeps the arithmetic each instance folds.
+        checked::ExprKind.Binary => {
+            s->constant_input(mut b, kind.lhs, false)
+            if kind.op == ast::BinOp.And || kind.op == ast::BinOp.Or {
+                s.events->bypass()
+            }
+            operand = kind.rhs
+        }
+        checked::ExprKind.Neg => operand = kind.operand
+        checked::ExprKind.Not => operand = kind.operand
+        checked::ExprKind.BitNot => operand = kind.operand
+        checked::ExprKind.Convert => operand = kind.operand
+        checked::ExprKind.CheckedConvert => operand = kind.operand
+        _ => return
+    }
+    if operand != null {
+        s->constant_input(mut b, operand, false)
+    }
+    for i in 0..<fields.count {
+        let input: checked::ExprId = s.out.item_run(fields)[usize(i)]
+        s->constant_input(mut b, input, i + 1 < fields.count)
+    }
+}
+
+// This is the use decision for an omitted field or a constant member. It
+// has no syntax operand or flow temporary. A non-final owned member still
+// needs a pending home until the containing constructor succeeds.
+fn (s: mut Walk)->constant_input(b: mut BodyInput, id: checked::ExprId, pending: bool) {
+    let site: u32 = s.events->reserve()
+    let kind: checked::ExprKind = s.out.expr(id).kind
+    match kind {
+        checked::ExprKind.Wrap => {
+            let inner: checked::ExprKind = s.out.expr(kind.operand).kind
+            s->constant_inputs(mut b, inner)
+            s->expression_fact(b, site, kind.operand)
+            s->injection_fact(b, site, id)
+        }
+        _ => {
+            s->constant_inputs(mut b, kind)
+            s->expression_fact(b, site, id)
+        }
+    }
+    if pending {
+        s->fact_input(b, id)
+    }
+    if pending && s.events->taken(site - 1, id) {
+        s.events.uses[usize(site - 1)].owner = WalkOwner.Argument
+        s.events->owner_home(site, true, checked::Extent.Expression)
+    }
+}
+
+// A record is known to be a view only after its last field. A variant made in
+// one of its fields then keeps its own cleanup, to the end of the expression.
+fn (s: mut Walk)->lend_parts(fields: []checked::ExprId) {
+    if !s.events.enabled || s.reason != 0 || s.pending != 0 {
+        return
+    }
+    var input: u32 = s.events.current + 1
+    for field in fields {
+        let end: u32 = s.events.after_input(input, field)
+        if end == 0 {
+            return
+        }
+        let owner: WalkOwner = s.events.uses[usize(input - 1)].owner
+        if owner == WalkOwner.Value {
+            s->pending_owner(input, field, false, false)
+        } else if owner == WalkOwner.Argument {
+            s.events->lend_pending(input, end)
+        }
+        input = end
+    }
+}
+
+fn (f: mut WalkEvents)->lend_pending(input: u32, end: u32) {
+    f.uses[usize(input - 1)].owner = WalkOwner.Borrowed
+    for i in 0..<f.cleanup.len() {
+        let debt: mut WalkDebt = mut f.cleanup[i]
+        if debt.site == input && debt.role == checked::PointRole.Acquisition {
+            debt.live = true
+        }
+    }
+    // Temporaries of later fields were staged first, and end first.
+    var at: usize = f.borrowed_temps.len()
+    for at != 0 && f.borrowed_temps[at - 1] >= end {
+        at -= 1
+    }
+    f.borrowed_temps->insert_at(at, input)
+}

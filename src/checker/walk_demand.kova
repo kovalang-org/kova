@@ -1,0 +1,569 @@
+//! A value carries a chain of just its demands, not a list of operands to
+//! visit later. At the decision that owns an operand, splice its chain in
+//! witness order. Discarded trials and the unused result of a statement call
+//! therefore never reach the package. Links are one-based; zero is empty.
+import kova_compiler::checked
+
+struct DemandRun {
+    first: u32 = 0,
+    last: u32 = 0,
+    linked: bool = false,
+    // A function value, table or locationless target inherits the nearest call.
+    enclosing: bool = false,
+}
+
+enum DemandEvent {
+    Header {
+        id: checked::BodyId,
+    },
+    Held {
+        type: checked::Type,
+    },
+    Foreign {
+        type: checked::Type,
+    },
+    Call {
+        index: u32,
+    },
+    Leave,
+    Value {
+        id: checked::ExprId,
+        slot: u32,
+        args: checked::Run<checked::Type>,
+        type: checked::Type,
+    },
+    Table {
+        id: checked::ExprId,
+        iface: u32,
+        impl: checked::Type,
+    },
+    Prototype {
+        name: checked::Text,
+    },
+    Hash,
+}
+
+struct DemandLink {
+    event: DemandEvent,
+    next: u32 = 0,
+}
+
+struct DemandTarget {
+    call: checked::Call,
+    site: DirectSite,
+    nested: bool,
+}
+
+struct WalkDemands {
+    peer: WalkPeer = WalkPeer{ .. },
+    // The type wanted of what the last `try` gives, for advice only.
+    tried: WalkPeer = WalkPeer{ .. },
+    // Calls that took their type from the other side, which finish after it.
+    late: List<u32> = List<u32>.new(),
+    // Whether the package has a C call mark, set once for all its bodies.
+    c_marked: bool = false,
+    // Expression order, independent of the witness walk's operand order.
+    reach: List<u32> = List<u32>.new(),
+    folded: Set<DefaultCall> = Set<DefaultCall>.new(),
+    expr_base: u32 = 0,
+    stmt_base: u32 = 0,
+    exprs: List<DemandRun> = List<DemandRun>.new(),
+    stmts: List<DemandRun> = List<DemandRun>.new(),
+    links: List<DemandLink> = List<DemandLink>.new(),
+    calls: List<DemandTarget> = List<DemandTarget>.new(),
+}
+
+fn (d: mut WalkDemands)->reset(exprs: u32, stmts: u32) {
+    d.reach->clear()
+    d.late->clear()
+    d.folded->clear()
+    d.expr_base = exprs
+    d.stmt_base = stmts
+    d.exprs->clear()
+    d.stmts->clear()
+    d.links->clear()
+    d.calls->clear()
+    d.peer = WalkPeer{ .. }
+    d.tried = WalkPeer{ .. }
+}
+
+fn (d: mut WalkDemands)->join(run: mut DemandRun, child: DemandRun) {
+    if child.first == 0 {
+        return
+    }
+    if run.last == 0 {
+        run.first = child.first
+    } else {
+        d.links[usize(run.last - 1)].next = child.first
+    }
+    run.last = child.last
+    run.enclosing = run.enclosing || child.enclosing
+}
+
+fn (d: mut WalkDemands)->single(event: DemandEvent) DemandRun {
+    d.links->push(DemandLink{ event: event, .. })
+    let i = u32(d.links.len())
+    return DemandRun{ first: i, last: i, .. }
+}
+
+fn (d: mut WalkDemands)->note(run: mut DemandRun, event: DemandEvent) {
+    let child: DemandRun = d->single(event)
+    d->join(mut run, child)
+}
+
+fn (d: mut WalkDemands)->operand(run: mut DemandRun, id: ?checked::ExprId) {
+    if id != null {
+        let pos = usize(id.index - d.expr_base)
+        let child: DemandRun = d.exprs[pos]
+        if child.first == 0 {
+            return
+        }
+        d.exprs[pos].linked = true
+        d->splice(mut run, child)
+    }
+}
+
+// Literal children can be shared, as can the statements of a match arm
+// covering both null and a variant. Never link a chain to itself.
+fn (d: mut WalkDemands)->splice(run: mut DemandRun, child: DemandRun) {
+    if !child.linked {
+        d->join(mut run, child)
+        return
+    }
+    run.enclosing = run.enclosing || child.enclosing
+    var at: u32 = child.first
+    for {
+        let link: DemandLink = d.links[usize(at - 1)]
+        d->note(mut run, link.event)
+        if at == child.last {
+            break
+        }
+        at = link.next
+    }
+}
+
+fn (d: mut WalkDemands)->items(run: mut DemandRun, items: []checked::ExprId) {
+    for id in items {
+        d->operand(mut run, id)
+    }
+}
+
+fn (d: mut WalkDemands)->steps(run: mut DemandRun, path: []checked::PathStep) {
+    for step in path {
+        match step {
+            checked::PathStep.Item => d->operand(mut run, step.at.index)
+            _ => {}
+        }
+    }
+}
+
+fn (d: mut WalkDemands)->statements(run: mut DemandRun, rows: checked::Run<checked::Stmt>) {
+    if rows.count != 0 {
+        let pos = usize(rows.end() - d.stmt_base - 1)
+        let child: DemandRun = d.stmts[pos]
+        if child.first == 0 {
+            return
+        }
+        d.stmts[pos].linked = true
+        d->splice(mut run, child)
+    }
+}
+
+// Statement runs are always owned whole. The last row carries the
+// accumulated events, even when every statement in the block is silent.
+fn (d: WalkDemands).statement_run(rows: checked::Run<checked::Stmt>) DemandRun {
+    if rows.count == 0 {
+        return DemandRun{ .. }
+    }
+    return d.stmts[usize(rows.end() - d.stmt_base - 1)]
+}
+
+fn (d: mut WalkDemands)->blocks(run: mut DemandRun, blocks: []checked::Block) {
+    for block in blocks {
+        d->statements(mut run, block.stmts)
+        d->operand(mut run, block.value)
+    }
+}
+
+fn (d: mut WalkDemands)->target(
+    run: mut DemandRun,
+    b: checked::Bodies,
+    call: checked::Call,
+    site: DirectSite,
+) {
+    // A call that is its own statement has no expression to hold what it gives.
+    let given: ?checked::Type = call.facts_result
+    if given != null {
+        let held: DemandRun = d->held(given)
+        d->join(mut run, held)
+    }
+    var args = DemandRun{ .. }
+    d->items(mut args, b.item_run(call.args))
+    d->operand(mut args, call.through)
+    let pos = u32(d.calls.len())
+    d.calls->push(DemandTarget{ call: call, site: site, nested: args.enclosing })
+    d->note(mut run, DemandEvent.Call{ index: pos })
+    let scope: bool = args.enclosing
+    args.enclosing = false
+    d->join(mut run, args)
+    if scope {
+        d->note(mut run, DemandEvent.Leave)
+    }
+    if call.loc == null && call.through == null {
+        run.enclosing = true
+    }
+}
+
+fn (s: mut Walk)->put_expr(row: checked::Expr) checked::ExprId {
+    s->demand_rows()
+    let id: checked::ExprId = s.out->add_expr(row)
+    if s.pending == 0 && s.reason == 0 && !s.constant {
+        let discarded: bool = s.discard_depth != 0 && s.discard_depth == s.depth
+        s.demands->value(s.out, id, row, discarded)
+    }
+    return id
+}
+
+// A demand is looked up by its row's position, so every row written so far
+// gets its place before another is recorded: the postorder batch a literal
+// builder publishes, and what the walk wrote while a reported stop stood.
+fn (s: mut Walk)->demand_rows() {
+    if s.pending == 0 && s.reason == 0 && !s.constant {
+        let d: mut WalkDemands = mut s.demands
+        for i in (d.expr_base + u32(d.exprs.len()))..<s.out.expr_count() {
+            let id = checked::ExprId{ index: i }
+            d->value(s.out, id, s.out.expr(id), false)
+        }
+    }
+}
+
+fn (d: mut WalkDemands)->held(t: checked::Type) DemandRun {
+    if d.c_marked || t.base().is_union() || t.base().named_index() != null {
+        return d->single(DemandEvent.Held{ type: t })
+    }
+    return DemandRun{ .. }
+}
+
+// A move replaces a field read after its demands were linked. The read is
+// the entire suffix of the current value: move_read peels only unary lifts
+// and payloads. Keep their prefix, then let Taken own just the projection.
+fn (s: mut Walk)->take_demands(
+    id: checked::ExprId,
+    t: checked::Type,
+    projection: ?checked::ExprId,
+) {
+    let value: ?checked::ExprId = s.value
+    if value == null || s.pending != 0 || s.reason != 0 || s.constant {
+        return
+    }
+    let d: mut WalkDemands = mut s.demands
+    let field: DemandRun = d.exprs[usize(id.index - d.expr_base)]
+    if field.first == 0 {
+        return
+    }
+    let pos = usize(value.index - d.expr_base)
+    var run = DemandRun{ .. }
+    var at: u32 = d.exprs[pos].first
+    for at != field.first {
+        if run.first == 0 {
+            run.first = at
+        }
+        run.last = at
+        at = d.links[usize(at - 1)].next
+    }
+    let held: DemandRun = d->held(t)
+    d->join(mut run, held)
+    d->operand(mut run, projection)
+    d.exprs[pos] = run
+}
+
+fn (d: mut WalkDemands)->default_reach(calls: Set<DefaultCall>) {
+    for call in calls.items() {
+        if !d.folded.contains(call) {
+            d.folded->add(call)
+            d.reach->push(call.slot)
+        }
+    }
+}
+
+fn (d: mut WalkDemands)->value(
+    b: checked::Bodies,
+    id: checked::ExprId,
+    row: checked::Expr,
+    discarded: bool,
+) {
+    let t: checked::Type = row.type
+    let k: checked::ExprKind = row.kind
+    match k {
+        checked::ExprKind.Func => {
+            d.reach->push(k.func)
+            var run: DemandRun = d->single(
+                DemandEvent.Value{ id: id, slot: k.func, args: k.type_args, type: t },
+            )
+            run.enclosing = true
+            d.exprs->push(run)
+            return
+        }
+        _ => {}
+    }
+    var run: DemandRun = d->held(t)
+    match k {
+        checked::ExprKind.Dyn => {
+            run.enclosing = true
+            d->operand(mut run, k.operand)
+            let iface: ?u32 = t.named_index()
+            if iface == null {
+                panic("an interface borrow of no named type")
+            }
+            d->note(
+                mut run,
+                DemandEvent.Table{ id: id, iface: iface, impl: b.expr(k.operand).type },
+            )
+        }
+        checked::ExprKind.Call => {
+            // Statement calls and spawns own the target; iterator headers
+            // remain expressions for error reach.
+            if !discarded {
+                d.reach->push(k.call.func)
+            }
+            d->target(mut run, b, k.call, DirectSite.Expression{ id: id })
+        }
+        checked::ExprKind.Prototype => {
+            run.enclosing = true
+            d->note(mut run, DemandEvent.Prototype{ name: k.name })
+        }
+        checked::ExprKind.Hash => {
+            d->note(mut run, DemandEvent.Hash)
+            d->operand(mut run, k.operand)
+        }
+        checked::ExprKind.Binary => d->items(mut run, [k.lhs, k.rhs])
+        checked::ExprKind.Select => d->items(mut run, [k.mask, k.a, k.b])
+        checked::ExprKind.PlaceBound => d->items(mut run, [k.call, k.then])
+        checked::ExprKind.Default => d->items(mut run, [k.optional, k.alt])
+        checked::ExprKind.ArrayLit => d->items(mut run, b.item_run(k.items))
+        checked::ExprKind.BorrowedItems => d->items(mut run, b.item_run(k.items))
+        checked::ExprKind.StructLit => d->items(mut run, b.item_run(k.fields))
+        checked::ExprKind.Variant => d->items(mut run, b.item_run(k.fields))
+        checked::ExprKind.If => {
+            d->items(mut run, b.item_run(k.conds))
+            d->blocks(mut run, b.block_run(k.blocks))
+        }
+        checked::ExprKind.Interp => {
+            d->operand(mut run, k.out)
+            for p in b.piece_run(k.pieces) {
+                match p {
+                    checked::Piece.Value => {
+                        d->operand(mut run, p.expr)
+                        d->operand(mut run, p.width)
+                        d->operand(mut run, p.places)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        checked::ExprKind.Format => d->items(mut run, [k.value, k.out])
+        checked::ExprKind.Ref => d->steps(mut run, b.step_run(k.path))
+        checked::ExprKind.Taken => d->operand(mut run, k.projection)
+        checked::ExprKind.ListIndex => d->items(mut run, [k.object, k.at.index])
+        checked::ExprKind.StrSlice => {
+            d->operand(mut run, k.slice.object)
+            d->operand(mut run, k.slice.start)
+            d->operand(mut run, k.slice.end)
+        }
+        checked::ExprKind.ListSlice => {
+            d->operand(mut run, k.slice.object)
+            d->operand(mut run, k.slice.start)
+            d->operand(mut run, k.slice.end)
+        }
+        checked::ExprKind.Field => d->operand(mut run, k.object)
+        checked::ExprKind.TakenFrom => d->operand(mut run, k.object)
+        checked::ExprKind.ArrayFilled => d->operand(mut run, k.value)
+        checked::ExprKind.PtrAdd => d->items(mut run, [k.ptr, k.index])
+        checked::ExprKind.PtrAt => d->items(mut run, [k.ptr, k.index])
+        checked::ExprKind.PtrReadBytes => d->items(mut run, [k.ptr, k.count])
+        checked::ExprKind.PtrResize => d->items(mut run, [k.ptr, k.count])
+        checked::ExprKind.PtrTryFillBytes => d->items(mut run, [k.ptr, k.count, k.seed])
+        checked::ExprKind.PointerCall => {
+            d->operand(mut run, k.through)
+            d->foreign_args(mut run, b.foreign_arg_run(k.args))
+        }
+        checked::ExprKind.ForeignCall => d->foreign_args(mut run, b.foreign_arg_run(k.args))
+        checked::ExprKind.PtrCopyItems => d->foreign_args(mut run, b.foreign_arg_run(k.args))
+        checked::ExprKind.ListStr => d->operand(mut run, k.operand)
+        checked::ExprKind.StrLen => d->operand(mut run, k.operand)
+        checked::ExprKind.AsSlice => d->operand(mut run, k.operand)
+        checked::ExprKind.ArraySlice => d->operand(mut run, k.operand)
+        checked::ExprKind.OwnItems => d->operand(mut run, k.operand)
+        checked::ExprKind.StrBytes => d->operand(mut run, k.operand)
+        checked::ExprKind.BytesStr => d->operand(mut run, k.operand)
+        checked::ExprKind.BorrowedSlice => d->operand(mut run, k.operand)
+        checked::ExprKind.Parse => d->operand(mut run, k.operand)
+        checked::ExprKind.CheckedConvert => d->operand(mut run, k.operand)
+        checked::ExprKind.WrapConvert => d->operand(mut run, k.operand)
+        checked::ExprKind.BitsConvert => d->operand(mut run, k.operand)
+        checked::ExprKind.Neg => d->operand(mut run, k.operand)
+        checked::ExprKind.Not => d->operand(mut run, k.operand)
+        checked::ExprKind.BitNot => d->operand(mut run, k.operand)
+        checked::ExprKind.Convert => d->operand(mut run, k.operand)
+        checked::ExprKind.Clone => d->operand(mut run, k.operand)
+        checked::ExprKind.Wrap => d->operand(mut run, k.operand)
+        checked::ExprKind.Payload => d->operand(mut run, k.operand)
+        checked::ExprKind.ErrorOf => d->operand(mut run, k.operand)
+        checked::ExprKind.Ok => d->operand(mut run, k.operand)
+        checked::ExprKind.Fail => d->operand(mut run, k.operand)
+        checked::ExprKind.Try => d->operand(mut run, k.operand)
+        checked::ExprKind.Upcast => d->operand(mut run, k.operand)
+        checked::ExprKind.PtrOf => d->operand(mut run, k.operand)
+        checked::ExprKind.AsVoid => d->operand(mut run, k.operand)
+        checked::ExprKind.PtrRead => d->operand(mut run, k.operand)
+        checked::ExprKind.PtrReadString => d->operand(mut run, k.operand)
+        _ => {}
+    }
+    d.exprs->push(run)
+}
+
+fn (d: mut WalkDemands)->foreign_args(run: mut DemandRun, args: []checked::ForeignArg) {
+    for a in args {
+        match a {
+            checked::ForeignArg.Value => d->operand(mut run, a.value)
+            checked::ForeignArg.Pointer => d->operand(mut run, a.value)
+            checked::ForeignArg.Read => d->operand(mut run, a.value)
+            checked::ForeignArg.Borrowed => d->operand(mut run, a.value)
+            checked::ForeignArg.Context => d->operand(mut run, a.value)
+            checked::ForeignArg.Items => d->operand(mut run, a.value)
+            checked::ForeignArg.String => d->operand(mut run, a.value)
+            checked::ForeignArg.Counted => d->operand(mut run, a.value)
+            _ => {}
+        }
+    }
+}
+
+fn (s: mut Walk)->put_stmts(start: usize) checked::Run<checked::Stmt> {
+    s->demand_rows()
+    let rows: []checked::Stmt = s.rows[start..]
+    if s.reason != 0 || s.pending != 0 {
+        return s.out->add_stmts(rows)
+    }
+    let first: u32 = s.out.stmt_count()
+    for usize(s.demands.stmt_base) + s.demands.stmts.len() < usize(first) {
+        s.demands.stmts->push(DemandRun{ .. })
+    }
+    var run = DemandRun{ .. }
+    for i, row in rows {
+        s.demands->statement(mut run, s.out, checked::StmtId{ index: first + u32(i) }, row)
+        s.demands.stmts->push(run)
+    }
+    return s.out->add_stmts(rows)
+}
+
+fn (d: mut WalkDemands)->statement(
+    run: mut DemandRun,
+    b: checked::Bodies,
+    id: checked::StmtId,
+    s: checked::Stmt,
+) {
+    let site = DirectSite.Statement{ id: id }
+    match s {
+        checked::Stmt.Local => d->operand(mut run, s.value)
+        checked::Stmt.Ret => d->operand(mut run, s.value)
+        checked::Stmt.Yield => d->operand(mut run, s.value)
+        checked::Stmt.Eval => d->operand(mut run, s.value)
+        checked::Stmt.Call => d->target(mut run, b, s.call, site)
+        checked::Stmt.Assign => {
+            let a: checked::Assign = s.assign
+            if d.c_marked {
+                d->note(mut run, DemandEvent.Foreign{ type: a.type })
+            }
+            let func: ?u32 = a.func
+            if func != null {
+                d->target(
+                    mut run,
+                    b,
+                    checked::Call{
+                        func: func,
+                        args: checked::ExprRun{ .. },
+                        type_args: a.type_args,
+                        ..
+                    },
+                    site,
+                )
+            }
+            // A place that a call gives is found after the value.
+            if a.bind != null {
+                d->operand(mut run, a.value)
+            }
+            d->operand(mut run, a.bind)
+            d->steps(mut run, b.step_run(a.path))
+            if a.bind == null {
+                d->operand(mut run, a.value)
+            }
+        }
+        checked::Stmt.Block => d->statements(mut run, s.stmts)
+        checked::Stmt.If => {
+            d->items(mut run, b.item_run(s.conds))
+            d->blocks(mut run, b.block_run(s.blocks))
+        }
+        checked::Stmt.Match => {
+            d->operand(mut run, s.match_.subject)
+            d->blocks(mut run, b.block_run(s.match_.blocks))
+            let more: ?checked::BlockId = s.match_.null_block
+            if more != null {
+                d->blocks(mut run, [b.block(more)])
+            }
+        }
+        checked::Stmt.Loop => {
+            d->operand(mut run, s.cond)
+            d->statements(mut run, s.body)
+        }
+        checked::Stmt.Range => {
+            if d.c_marked {
+                d->note(mut run, DemandEvent.Foreign{ type: s.range.type })
+            }
+            d->items(mut run, [s.range.start, s.range.end])
+            d->statements(mut run, s.range.body)
+        }
+        checked::Stmt.Each => {
+            d->operand(mut run, s.each.list)
+            d->statements(mut run, s.each.body)
+            d->operand(mut run, s.each.chunk)
+        }
+        checked::Stmt.Iterate => {
+            d->target(mut run, b, s.iterate.call, site)
+            d->statements(mut run, s.iterate.body)
+        }
+        checked::Stmt.Panic => d->operand(mut run, s.message)
+        checked::Stmt.DebugPrint => d->operand(mut run, s.line)
+        checked::Stmt.Group => {
+            d->operand(mut run, s.group.cap)
+            d->operand(mut run, s.group.limit)
+            d->statements(mut run, s.group.body)
+            d->operand(mut run, s.group.fail)
+        }
+        checked::Stmt.Spawn => {
+            d->target(mut run, b, s.spawn_.call, site)
+            let write: ?checked::StmtId = s.spawn_.write
+            if write != null {
+                d->statements(mut run, checked::Run<checked::Stmt>{ start: write.index, count: 1 })
+            }
+            d->items(mut run, b.item_run(s.spawn_.slots))
+        }
+        checked::Stmt.Lock => {
+            d->operand(mut run, s.lock_.mutex)
+            d->statements(mut run, s.lock_.body)
+        }
+        checked::Stmt.PtrWrite => d->items(mut run, [s.ptr, s.value])
+        checked::Stmt.PtrFree => d->operand(mut run, s.ptr)
+        checked::Stmt.PtrCopy => d->items(mut run, [s.to, s.from, s.count])
+        checked::Stmt.CopyRun => {
+            let r: checked::CopyRun = s.copy
+            if d.c_marked {
+                d->note(mut run, DemandEvent.Foreign{ type: r.type })
+            }
+            d->steps(mut run, b.step_run(r.path))
+            d->operand(mut run, r.start)
+            d->operand(mut run, r.end)
+            d->operand(mut run, r.src)
+        }
+        checked::Stmt.Break, checked::Stmt.Continue, checked::Stmt.AdoptRun => {}
+    }
+}

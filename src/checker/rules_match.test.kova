@@ -1,0 +1,89 @@
+import std::testing
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::checked
+
+test "rewriting result arms preserves comments and applies only the arm's edits" {
+    let notes: String = arm_notes(["match // first\n", " { // second\nOk(x) => // third"])
+    testing::expect(notes == "// first\n// second\n// third\n")
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("body.kova", "x => f(x)")
+    let parts: [_]diag::Piece = [
+        diag::Piece{ start: 0, end: 1, text: "_", .. },
+        diag::Piece{ start: 7, end: 8, text: "r.error", .. },
+    ]
+    testing::expect(edited_span(c.src, 5, 9, parts) == "f(r.error)")
+}
+
+test "scalar recovery checks the deepest operand before emitting edits" {
+    var c: Rules = trial_rules()
+    let bad: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Bad },
+    )
+    var e: ast::ExprRef = bad
+    for _ in 0..<1500 {
+        let k = ast::ExprKind.Binary{
+            op: ast::BinOp.Add,
+            op_start: 1,
+            lhs: e,
+            rhs: bad,
+            catch: false,
+        }
+        e = c.file.arena->add_expr(ast::Expr{ start: 0, end: 1, kind: k })
+    }
+    var reads = RulesScalarReads{
+        refs: RulesArmReferencesKey{ subject: "v", fields: ast::Run<ast::FieldInit>{ .. }, .. },
+        record: RulesRecordKey{ index: 0, .. },
+        want: checked::TYPE_U8,
+        ..
+    }
+    testing::expect(!c.scalar_reads(mut reads, e))
+    testing::expect(reads.pieces.len() == 0)
+}
+
+test "lifting a block keeps both comments but never shadows a parameter" {
+    for name in ["y", "x"] {
+        var c: Rules = trial_rules()
+        c.src = diag::Source.init(
+            "body.kova",
+            "// file\nfn f(x: u8) {\n    if true { // before\n        let ${name} = 1\n    } // after\n}\n",
+        )
+        c.input.span.start = 8
+        c.input.span.end = 80
+        c.ctx.statement.repair = c.input.span
+        let e: ast::ExprRef = c.file.arena->add_expr(
+            ast::Expr{ start: 26, end: 69, kind: ast::ExprKind.Bad },
+        )
+        let local = ast::Local{
+            start: 54,
+            mutable: false,
+            name: ast::Name{ start: 58, spelling: diag::Spelling.span(58, 59) },
+            type_name: null,
+            value: null,
+            ..
+        }
+        let stmts: ast::Stmts = c.file.arena->add_stmts(
+            List<ast::Stmt>.from([ast::Stmt.Local{ value: local }]),
+        )
+        let block = ast::Block{ stmts: stmts, start: 34, end: 68, .. }
+        let fix: RulesFix = c.block_in_place("lift", e, block)
+        if name == "x" {
+            testing::expect(fix.edit.len() == 0)
+        } else {
+            testing::expect(
+                diag::apply_edit(c.src.text, fix.edit)
+                == "// file\nfn f(x: u8) {\n    // before\n    let y = 1\n    // after\n}\n",
+            )
+        }
+    }
+}
+
+test "removing a lone statement leaves an empty block on one line" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("body.kova", "fn f() {\n    if false {}\n}\n")
+    let gone: ?List<diag::Piece> = c.statement_gone(13, 24)
+    if gone == null {
+        panic("expected a line edit")
+    }
+    testing::expect(diag::apply_edit(c.src.text, gone) == "fn f() {}\n")
+}

@@ -1,0 +1,605 @@
+//! Forms of other languages that the parser accepts only to explain them.
+//! Each is an error whatever its parts hold, and none gives a value.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// One is reported at its first byte, so nothing inside it is shown earlier.
+fn (s: mut Walk)->foreign_form(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    k: ast::ExprKind,
+    want: checked::Type,
+) checked::Type {
+    let at: u32 = a.expr(e).start
+    match k {
+        ast::ExprKind.Question => {
+            return s->question(mut b, src, a, e, k.operand, k.at, k.chained, k.unwrap)
+        }
+        ast::ExprKind.NamedArg => return s->keyword_value(src, a, e, k.name, k.value)
+        ast::ExprKind.Repeat => s->repeat_form(b, src, a, e, k.item, k.count, want)
+        ast::ExprKind.Positional => {
+            s->positional_literal(mut b, src, a, e, k.type_name, k.variant, k.items, want)
+        }
+        ast::ExprKind.DotVariant => s->bare_variant(b, src, a, e, k.name.text(src), want)
+        ast::ExprKind.Tuple => s->form_rule(src, at, ".{…}")
+        ast::ExprKind.Spread => s->form_rule(src, at, "...x")
+        _ => return s->stop(29)
+    }
+    if s.reason != 0 {
+        return checked::ERR
+    }
+    return s->failed_form(a, e)
+}
+
+// A form whose advice needs no types.
+fn (s: mut Walk)->form_rule(src: diag::Source, at: u32, form: String) {
+    let rule: ?LookupRule = lookup_rule("form", form)
+    if rule == null {
+        s->stop(29)
+        return
+    }
+    s.reports->add(src, at, rule.code.clone(), "there is no `${form}`", rule.answer.clone())
+}
+
+// A rejected initializer leaves a name of unknown type, and the walk goes on.
+// Anywhere else the enclosing expression has no operand to continue with.
+fn (s: mut Walk)->failed_form(a: ast::Arena, e: ast::ExprRef) checked::Type {
+    if s.lookup_root(a) == e {
+        return s->fail_site(a, 29)
+    }
+    return s->refuse(29)
+}
+
+fn piece_of(node: ast::Expr, text: own String) List<diag::Piece> {
+    return List<diag::Piece>.from([
+        diag::Piece{ start: node.start, end: node.end, text: own text, .. },
+    ])
+}
+
+// Rust's `?` after a value. It is reported behind its operand, whose own
+// errors come first.
+fn (s: mut Walk)->question(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    operand: ast::ExprRef,
+    at: u32,
+    chained: bool,
+    unwrap: ast::Ref<ast::Unwrap>,
+) checked::Type {
+    let t: checked::Type = s->expr(mut b, src, a, operand, checked::ERR)
+    if s.reason != 0 {
+        return checked::ERR
+    }
+    let node: ast::Expr = a.expr(e)
+    let x: String = source_of(src, a, operand)
+    if !t.is_union() {
+        if t.is_optional() {
+            let u: ast::Unwrap = a.unwraps.get(unwrap)
+            // The parser's example binds the value without its type.
+            var example: String = u.detail.clone()
+            if example.starts_with("    let ") {
+                let end: ?usize = example.index_of(" = ")
+                if end != null && !example[..<end].contains(":") {
+                    let ty: String = b.table_type_name(t, src, b.units)
+                    example = "${example[..<end]}: ${ty}${example[end..]}"
+                }
+            }
+            s.reports->add_detail(src, at, "unwrap", u.message.clone(), u.fix.clone(), own example)
+        } else {
+            let ty: String = b.table_type_name(t, src, b.units)
+            s.reports->add_edit(
+                src,
+                at,
+                "unwrap",
+                "there is no `?` after a value, and `${x}` is ${diag::an(ty)}, never null or an error",
+                "write `${x}` alone",
+                piece_of(node, x.clone()),
+            )
+        }
+        return s->failed_form(a, e)
+    }
+    let first: usize = s.reports.items.len()
+    let ret: checked::Type = b.result ?? checked::VOID
+    let call: bool
+    match a.expr(operand.strip_parens(a)).kind {
+        ast::ExprKind.Call, ast::ExprKind.PathCall, ast::ExprKind.MethodCall => call = true
+        _ => call = false
+    }
+    if !call {
+        s->bad_try_operand(b, src, a, e, operand, t, false)
+    } else if (
+        (!b.fact_key.test_ || s.child) && (!ret.is_union() || t.union_error() != ret.union_error())
+    ) {
+        s->try_mismatch(b, src, a, e, operand, t, ret)
+    } else {
+        let ty: String = b.table_type_name(t, src, b.units)
+        let text: String
+        if chained {
+            text = "(try ${x})"
+        } else {
+            text = "try ${x}"
+        }
+        s.reports->add_edit(
+            src,
+            at,
+            "question-try",
+            "there is no `?` after a value: `${x}` is ${diag::an(ty)}, and `try` before a call passes its error up",
+            "write `${text}`",
+            piece_of(node, text.clone()),
+        )
+        return s->failed_form(a, e)
+    }
+    for i in first..<s.reports.items.len() {
+        let d: mut diag::Diagnostic = mut s.reports.items[i]
+        d.message = "there is no `?` after a value, and `try`, which passes an error up, can't here: ${d.message}"
+    }
+    return checked::ERR
+}
+
+// Rust's `[x; n]`.
+fn (s: mut Walk)->repeat_form(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    item: ast::ExprRef,
+    count: ast::ExprRef,
+    want: checked::Type,
+) {
+    let node: ast::Expr = a.expr(e)
+    let x: String = source_of(src, a, item)
+    let n: String = source_of(src, a, count)
+    let message = "there is no `[${x}; ${n}]`: an array of one value repeated is made by its type's `filled`"
+    let filled: ?String = b.filled(src, a, item, count, want)
+    if filled != null {
+        s.reports->add_edit(
+            src,
+            node.start,
+            "array-repeat",
+            own message,
+            "write `${filled}`",
+            piece_of(node, filled.clone()),
+        )
+        return
+    }
+    s.reports->add(
+        src,
+        node.start,
+        "array-repeat",
+        own message,
+        "write `[${n}]T.filled(${x})`, `T` the type of an item, as in `[${n}]u32.filled(${x})`",
+    )
+}
+
+fn (b: BodyInput).filled(
+    src: diag::Source,
+    a: ast::Arena,
+    item: ast::ExprRef,
+    count: ast::ExprRef,
+    want: checked::Type,
+) ?String {
+    let n: String = source_of(src, a, count)
+    var t: checked::Type = want.base()
+    if t.is_union() {
+        t = t.union_value().base()
+    }
+    if t == checked::ERR {
+        // A conversion names the type of its value.
+        let k: ast::ExprKind = a.expr(item).kind
+        match k {
+            ast::ExprKind.Call => {
+                let name: String = source_of(src, a, item)
+                let end: ?usize = name.index_of("(")
+                if end != null && checked::Type.from_name(name[..<end]) != null {
+                    return "[${n}]${name[..<end]}.filled(${name})"
+                }
+            }
+            _ => {}
+        }
+        return null
+    }
+    let list: bool = b.types.default_list(t)
+    let of: ?checked::Type = b.item_of(t)
+    if of == null {
+        return null
+    }
+    var x: String = source_of(src, a, item).clone()
+    let inner: ast::ExprKind = a.expr(item).kind
+    match inner {
+        ast::ExprKind.Repeat => {
+            let nested: ?String = b.filled(src, a, inner.item, inner.count, of)
+            if nested != null {
+                x = nested.clone()
+            }
+        }
+        _ => {}
+    }
+    if list {
+        return "${b.table_type_name(t, src, b.units)}.filled(${n}, ${x})"
+    }
+    return "[${n}]${b.table_type_name(of, src, b.units)}.filled(${x})"
+}
+
+// What an array, a slice or a list holds.
+fn (b: BodyInput).item_of(t: checked::Type) ?checked::Type {
+    if b.types.default_list(t) {
+        let id: ?u32 = t.named_index()
+        if id != null {
+            return b.types.row(id).args[0]
+        }
+    }
+    let part: ?checked::Type = b.types.slice_item(t)
+    if part != null {
+        return part
+    }
+    return b.types.array_item(t)
+}
+
+// C's and Go's braces without field names.
+fn (s: mut Walk)->positional_literal(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    type_name: ?ast::Name,
+    variant: ?ast::Name,
+    list: ast::Run<ast::ExprRef>,
+    want: checked::Type,
+) {
+    let node: ast::Expr = a.expr(e)
+    let items: []ast::ExprRef = a.operands.get(list)
+    var named: usize = 0
+    for item in items {
+        match a.expr(item).kind {
+            ast::ExprKind.NamedArg => named += 1
+            _ => {}
+        }
+    }
+    let wanted: checked::Type = want.base()
+    if type_name == null && named == 0 && b.item_of(wanted) != null && !b.types.is_slice(wanted) {
+        let array: String
+        if items.len() == 0 {
+            array = "[]"
+        } else {
+            let start: u32 = a.expr(items[0]).start
+            let end: u32 = a.expr(items[items.len() - 1]).end
+            array = "[${src.text[usize(start)..<usize(end)]}]"
+        }
+        let message = "there is no `{…}` without a type: an array literal is written in brackets"
+        if b.types.default_list(wanted) {
+            let fix = "write `List.from(${array})`, which moves the items of an array into a new list"
+            s.reports->add(src, node.start, "positional-literal", own message, own fix)
+        } else {
+            s.reports->add_edit(
+                src,
+                node.start,
+                "positional-literal",
+                own message,
+                "write `${array}`",
+                piece_of(node, array.clone()),
+            )
+        }
+        return
+    }
+    let message: String
+    if type_name == null {
+        message = "there is no `{…}` without a type: a struct literal names its type, and gives each field as `name: value`"
+    } else {
+        let what: String
+        if variant == null {
+            what = "struct"
+        } else {
+            what = "variant's"
+        }
+        let how: String
+        if named != 0 && named == items.len() {
+            how = "not `name = value`"
+        } else {
+            how = "never by position"
+        }
+        message = "a ${what} literal gives each field as `name: value`, ${how}"
+    }
+    let literal: ?String = b->literal_form(src, type_name, variant, wanted)
+    let fix: String
+    if literal != null {
+        fix = "write `${literal}`, with a value for each `…`"
+    } else if type_name != null {
+        fix = "give each field by its name, as in `${type_name.text(src)}{ x: 1, y: 2 }`"
+    } else {
+        fix = "write the struct's literal, as in `Point{ x: 1, y: 2 }`, or an array literal, `[a, b]`"
+    }
+    s.reports->add(src, node.start, "positional-literal", own message, own fix)
+}
+
+// The literal of a struct or a variant, with its fields still open.
+fn (b: mut BodyInput)->literal_form(
+    src: diag::Source,
+    type_name: ?ast::Name,
+    variant: ?ast::Name,
+    want: checked::Type,
+) ?String {
+    let t: checked::Type
+    let name: String
+    if type_name != null {
+        t = b->source_type(src, type_name)
+        if variant != null {
+            name = "${type_name.text(src)}.${variant.text(src)}"
+        } else {
+            name = type_name.text(src).clone()
+        }
+    } else {
+        t = want
+        name = b.table_type_name(want, src, b.units)
+    }
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return null
+    }
+    let row: TypeRow = b.types.row(id)
+    if row.param || row.iface != null || row.c_record != null {
+        return null
+    }
+    let fields: []Field
+    if variant != null {
+        let arm: ?u32 = row.record_variant(variant.text(src))
+        if arm == null || row.variants == null {
+            return null
+        }
+        fields = row.variants[usize(arm)].fields
+    } else {
+        if row.variants != null {
+            return null
+        }
+        fields = row.fields
+    }
+    if fields.len() == 0 {
+        return null
+    }
+    var text = "${name}{ "
+    for i, f in fields {
+        if i != 0 {
+            text->append(", ")
+        }
+        text->append("${f.name}: …")
+    }
+    text->append(" }")
+    return text
+}
+
+// What `[...x]` spreads.
+fn spread_alone(a: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.ArrayLit => {
+            if k.items.len() != 1 {
+                return null
+            }
+            let item: ast::ExprKind = a.expr(a.operands.get(k.items)[0]).kind
+            match item {
+                ast::ExprKind.Spread => return item.value
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+// JavaScript's `[...x].length`.
+fn (s: mut Walk)->spread_length(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    of: ast::ExprRef,
+) checked::Type {
+    let t: checked::Type = s->expr(mut b, src, a, of, checked::ERR)
+    if s.reason != 0 {
+        return checked::ERR
+    }
+    let node: ast::Expr = a.expr(e)
+    let x: String = source_of(src, a, of)
+    if t == checked::STRING {
+        s.reports->add(
+            src,
+            node.start,
+            "utf8-habit",
+            "there is no `[...${x}].length`: a `String` holds UTF-8, and `utf8::count` counts its code points",
+            "write `utf8::count(${x})`, with `import std::utf8` at the top of the file",
+        )
+    } else {
+        s.reports->add_edit(
+            src,
+            node.start,
+            "pack",
+            "there is no spread, as `[...${x}]`: a slice, an array or a list is used as it is",
+            "write `${x}.len()`",
+            piece_of(node, "${x}.len()"),
+        )
+    }
+    return s->failed_form(a, e)
+}
+
+// `.Name` where Zig and Swift take the enum from the type wanted.
+fn (s: mut Walk)->bare_variant(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    name: String,
+    want: checked::Type,
+) {
+    let node: ast::Expr = a.expr(e)
+    let message = "a variant is written after the name of its enum, and `.${name}` doesn't name one"
+    let id: ?u32 = want.base().named_index()
+    if id != null && b.types.holds(id) && b.types.row(id).variant(name) != null {
+        let text = "${b.table_type_name(want.base(), src, b.units)}.${name}"
+        s.reports->add_edit(
+            src,
+            node.start,
+            "bare-variant",
+            own message,
+            "write `${text}`",
+            piece_of(node, text.clone()),
+        )
+        return
+    }
+    s.reports->add(
+        src,
+        node.start,
+        "bare-variant",
+        own message,
+        "write the name of its enum before it, as in `Color.${name}`",
+    )
+}
+
+// `name = value` where a value goes. A declared call explains its own
+// arguments, with the names of its parameters.
+fn (s: mut Walk)->keyword_value(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    name: ast::Name,
+    value: ast::ExprRef,
+) checked::Type {
+    if !in_conversion(src, a, e) {
+        return s->stop(1911)
+    }
+    let word: String = name.text(src)
+    if s.slot(word) != 0 {
+        s->assignment_value(src, a, e, name)
+    } else {
+        s.reports->add(
+            src,
+            a.expr(e).start,
+            "named-argument",
+            "there are no keyword arguments, as `${word} = …`: a call passes each argument in the place of its parameter",
+            "write `${source_of(src, a, value)}` alone, in the place of the parameter `${word}`",
+        )
+    }
+    return s->refuse(29)
+}
+
+fn (s: mut Walk)->assignment_value(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    name: ast::Name,
+) {
+    let after: usize = usize(name.start) + name.text(src).len()
+    let eq: usize = src.text[after..].index_of("=") ?? 0
+    s.reports->add(
+        src,
+        u32(after + eq),
+        "assignment-value",
+        "an assignment is a statement, never a value",
+        "write `${source_of(src, a, e)}` on a line of its own; to compare, write `==`",
+    )
+}
+
+// Whether `e` is the argument of a number type's conversion.
+fn in_conversion(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    for i in 0..<a.expr_count() {
+        let k: ast::ExprKind = a.expr(ast::ExprRef{ index: i }).kind
+        match k {
+            ast::ExprKind.Call => {
+                if a.operands.get(k.args).contains(e) {
+                    return checked::Type.from_name(k.callee.text(src)) != null
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+// A call with an argument written as `name = value`. The names of the
+// parameters say where each value goes.
+fn (s: mut Walk)->keyword_arguments(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    f: Callee,
+    args: []ast::ExprRef,
+    offset: usize,
+) bool {
+    let params: []ParamType = f.types.params[offset..]
+    var first: ?ast::Name = null
+    var in_order: bool = args.len() == params.len()
+    for i, arg in args {
+        let k: ast::ExprKind = a.expr(arg).kind
+        match k {
+            ast::ExprKind.NamedArg => {
+                let word: String = k.name.text(src)
+                var known = false
+                for p in params {
+                    known = known || p.name == word
+                }
+                if !known && s.slot(word) != 0 {
+                    s->assignment_value(src, a, arg, k.name)
+                    s.refusal = 29
+                    return true
+                }
+                in_order = in_order && params[i].name == word
+                if first == null {
+                    first = k.name
+                }
+            }
+            _ => {}
+        }
+    }
+    if first == null {
+        return false
+    }
+    let node: ast::Expr = a.expr(e)
+    let written: String = src.text[usize(node.start)..<usize(a.expr(args[0]).start)]
+    let name: String
+    if f.owner != null && offset != 0 {
+        name = "${b.types.row(f.owner).name}.${f.short}"
+    } else {
+        name = written[..<(written.index_of("(") ?? 0)].clone()
+    }
+    let message = "`${name}` takes its arguments by position: there are no keyword arguments, as `${first.text(src)} = …`"
+    let after: String = src.text[usize(a.expr(args[args.len() - 1]).end)..<usize(node.end)]
+    var list = ""
+    for i, p in params {
+        if i != 0 {
+            list->append(", ")
+        }
+        if !in_order {
+            list->append(p.name)
+            continue
+        }
+        let k: ast::ExprKind = a.expr(args[i]).kind
+        match k {
+            ast::ExprKind.NamedArg => list->append(source_of(src, a, k.value))
+            _ => list->append(source_of(src, a, args[i]))
+        }
+    }
+    let call = "${written}${list}${after}"
+    if in_order {
+        s.reports->add_edit(
+            src,
+            node.start,
+            "named-argument",
+            own message,
+            "write `${call}`",
+            piece_of(node, call.clone()),
+        )
+    } else {
+        s.reports->add(
+            src,
+            node.start,
+            "named-argument",
+            own message,
+            "write `${call}`, with each value in the place of the parameter it is for; a call evaluates its arguments in the order written",
+        )
+    }
+    s.refusal = 29
+    return true
+}

@@ -1,0 +1,285 @@
+//! An unused binding may hide a call. Keep the call, and never turn a
+//! tested or propagated error into an unchecked expression statement.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// Empty means no call; null means the spelling does not establish whether
+// this is a conversion. Only an assignment keeps the whole outer call.
+fn (b: BodyInput).value_call(
+    src: diag::Source,
+    a: ast::Arena,
+    value: ast::ExprRef,
+    outer: bool,
+) ?String in src {
+    let inner: ast::ExprRef = value.strip_parens(a)
+    let expr: ast::Expr = a.expr(inner)
+    var children = RulesExpressions{ .. }
+    if outer {
+        children.refs->push(inner)
+    }
+    expr.children(a, mut children)
+    for child in children.refs {
+        let k: ast::ExprKind = a.expr(child).kind
+        match k {
+            ast::ExprKind.Anon => return null
+            ast::ExprKind.Try => {
+                if child.index != inner.index {
+                    continue
+                }
+            }
+            ast::ExprKind.Call => {
+                if checked::Type.from_name(k.callee.text(src)) != null {
+                    continue
+                }
+                if b.callees.get(k.callee.text(src)) == null {
+                    return null
+                }
+            }
+            ast::ExprKind.MethodCall => {
+                if is_copy_word(k.name.text(src)) {
+                    continue
+                }
+            }
+            ast::ExprKind.PathCall => {
+                if k.value {
+                    continue
+                }
+            }
+            ast::ExprKind.Spawn => {}
+            _ => continue
+        }
+        return source_of(src, a, child)
+    }
+    return ""
+}
+
+fn (row: WalkUnused).unused_fix(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    s: Walk,
+    value: ast::ExprRef,
+    end: u32,
+) ?RulesFix {
+    let inner: ast::ExprRef = value.strip_parens(a)
+    let written: ast::ExprKind = a.expr(inner).kind
+    // With its type written, a second name's value is the call without its `mut`.
+    let place: bool = row.decl.place != null
+    if !place && is_call_statement(src, written) {
+        let id: ?checked::ExprId = row.bound
+        if id == null {
+            return null
+        }
+        let kind: checked::ExprKind = s.out.expr(id).kind
+        let text: String = source_of(src, a, inner)
+        match kind {
+            checked::ExprKind.Call => {
+                return s.keep_result(
+                    b,
+                    src,
+                    text,
+                    kind.call,
+                    s.out.expr(id).type,
+                    false,
+                    row.decl.start,
+                    end,
+                )
+            }
+            checked::ExprKind.Try => {
+                let operand: checked::Expr = s.out.expr(kind.operand)
+                match operand.kind {
+                    checked::ExprKind.Call => {
+                        return s.keep_result(
+                            b,
+                            src,
+                            text,
+                            operand.kind.call,
+                            operand.type,
+                            true,
+                            row.decl.start,
+                            end,
+                        )
+                    }
+                    _ => return null
+                }
+            }
+            _ => {
+                // The declared type wrapped what the call gives.
+                match written {
+                    ast::ExprKind.Try => {
+                        if !s.out.expr(id).type.is_union() {
+                            return b.keep_call_line(src, text, row.decl.start, end)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let call: ?String = b.value_call(src, a, inner, place)
+    if call == null {
+        return null
+    }
+    if call != "" {
+        return RulesFix{
+            text: "to run `${call}` and drop its result, write it on a line of its own; to run nothing, remove the line",
+            ..
+        }
+    }
+    return remove_binding(src, row.decl.start, end, "remove it")
+}
+
+fn remove_binding(src: diag::Source, start: u32, end: u32, words: String) RulesFix {
+    let first: u32 = src.line_span(start)[0]
+    let last: u32 = src.line_span(end)[1]
+    let cut = diag::Piece{ start: first, end: last, text: "", .. }
+    return RulesFix{ text: words.clone(), edit: List<diag::Piece>.from([own cut]), .. }
+}
+
+fn (s: Walk).keep_result(
+    b: BodyInput,
+    src: diag::Source,
+    text: String,
+    call: checked::Call,
+    ret: checked::Type,
+    tried: bool,
+    start: u32,
+    end: u32,
+) ?RulesFix {
+    if call.through == null {
+        let sig: SignatureRow!RowError = b.sig_at(call.func)
+        if sig.error != null || sig.callee.reader_read {
+            return null
+        }
+        if sig.callee.must_use {
+            return b.keep_marked(src, text, ret, tried)
+        }
+    }
+    if ret.is_union() && !tried {
+        return s.dropped_error_fix(b, src, text, ret, start, end)
+    }
+    return b.keep_call_line(src, text, start, end)
+}
+
+fn (b: BodyInput).keep_call_line(src: diag::Source, text: String, start: u32, end: u32) ?RulesFix {
+    if !b.stable_qualifiers(text) || text.contains("…") {
+        return null
+    }
+    let keep = diag::Piece{ start: start, end: end, text: text.clone(), .. }
+    var pieces = List<diag::Piece>.from([own keep])
+    let unused: String = b.scope.left_unused(src, mut pieces)
+    return RulesFix{
+        text: "to run the call and drop its result, write it on a line of its own: `${text}`${unused}",
+        edit: own pieces,
+        ..
+    }
+}
+
+fn (b: BodyInput).keep_marked(
+    src: diag::Source,
+    text: String,
+    ret: checked::Type,
+    tried: bool,
+) ?RulesFix {
+    var result: checked::Type = b.result ?? checked::VOID
+    var value: checked::Type = ret
+    var returned = "return ${text}"
+    if ret.is_union() {
+        value = ret.union_value()
+        if !tried {
+            returned = "return try ${text}"
+        }
+    }
+    if result.is_union() {
+        if ret.is_union() && result.union_error() != ret.union_error() {
+            return RulesFix{ text: "return it or pass it on", .. }
+        }
+        result = result.union_value()
+    } else if ret.is_union() {
+        result = checked::VOID
+    }
+    if result == value {
+        return RulesFix{ text: "return it: `${returned}`", .. }
+    }
+    if b.fixed_by != null {
+        return RulesFix{ text: "return it or pass it on", .. }
+    }
+    if !b.display_ready(ret, 0) || (b.result != null && b.result.is_union() && !ret.is_union()) {
+        return null
+    }
+    let gives: String = b.table_type_name(ret, src, b.units)
+    return RulesFix{
+        text: "give it back to the caller: declare `${b.name}` to return `${gives}`, and `${returned}`",
+        ..
+    }
+}
+
+fn (s: Walk).dropped_error_fix(
+    b: BodyInput,
+    src: diag::Source,
+    text: String,
+    ret: checked::Type,
+    start: u32,
+    end: u32,
+) ?RulesFix {
+    if !b.stable_qualifiers(text) || text.contains("…") {
+        return null
+    }
+    if b.is_writer(ret.union_value()) {
+        return null
+    }
+    if s.child {
+        return s.wrap_dropped(b, src, text, ret)
+    }
+    let tested: String = test_it(text)
+    if (
+        b.fact_key.test_
+        || (b.result != null && b.result.is_union() && b.result.union_error() == ret.union_error())
+    ) {
+        let pass = diag::Piece{ start: start, end: end, text: "try ${text}", .. }
+        var pieces = List<diag::Piece>.from([own pass])
+        let unused: String = b.scope.left_unused(src, mut pieces)
+        return RulesFix{
+            text: "pass its error up: `try ${text}`${unused}; or ${tested}",
+            edit: own pieces,
+            ..
+        }
+    }
+    if b.result != null && b.result.is_union() {
+        return s.wrap_dropped(b, src, text, ret)
+    }
+    let header: ?String = b.pass_header(src, ret)
+    if header != null {
+        return RulesFix{ text: "pass its error up: `try ${text}`${header}; or ${tested}", .. }
+    }
+    let err: ?u32 = ret.union_error().named_index()
+    if err == null || !b.types.holds(err) {
+        return null
+    }
+    let test_error = diag::Piece{
+        start: start,
+        end: end,
+        text: "if ${text}.error != null { … }",
+        ..
+    }
+    var pieces = List<diag::Piece>.from([own test_error])
+    let unused: String = b.scope.left_unused(src, mut pieces)
+    return RulesFix{ text: "${tested}${unused}", .. }
+}
+
+// A replacement copied from the source needs no import trial if none of
+// its qualifiers is subject to an alias rewrite in this file.
+fn (b: BodyInput).stable_qualifiers(text: String) bool {
+    if text.contains("::") {
+        for i, bind in b.scope.binds {
+            if bind != null {
+                let last: String = b.modules.last(u32(i))
+                if bind != last && qualified_by(text, last).len() != 0 {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}

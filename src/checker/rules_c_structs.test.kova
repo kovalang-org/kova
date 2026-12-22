@@ -1,0 +1,273 @@
+import kova_compiler::ast
+import std::testing
+import kova_compiler::c_table
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn node_rules() Rules!c_table::ReadError {
+    var c: Rules = trial_rules()
+    // KCR1: typedef struct node Node;
+    var wire = List<u8>.from(['K', 'C', 'R', 1, 0, 0, 0, 0, 0, 0])
+    wire->append([1, 0, 0, 0, 4, 0, 0, 0])
+    wire->append("Node")
+    wire->append([5, 11, 0, 0, 0])
+    wire->append("struct node")
+    wire->append([53]u8.filled(0))
+    let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
+    let size: usize = wire.len()
+    let table: c_table::Table = try c_table::decode(".", target, own wire, size)
+    c.input.c = ForeignHeader.of(1, "sample", "sample/c.h", "c.h", null, own table)
+    for path in ["other/c.h", "sample/c.h"] {
+        let i: u32 = c.input.types.len()
+        c.input.types->append(
+            TypeRow{
+                name: "c::Node",
+                src: SourceRef.File{ index: 0 },
+                c_record: ObjectRef{ id: i },
+                ..
+            },
+        )
+        c.input.types->intern(
+            Made.ForeignRecord{ header: path.clone(), spelling: "struct node" },
+            i,
+        )
+    }
+    return c
+}
+
+test "a recursive C record reference finds the reserved row by header and spelling" {
+    var c: Rules = try node_rules()
+    let t: checked::Type = try c->record_type(1, "struct node")
+    testing::expect(t == checked::Type.of_named(1))
+    testing::expect(c.input.types.len() == 2)
+}
+
+test "an exported C record uses the typedef's row and reports the written spelling" {
+    var c: Rules = try node_rules()
+    c.src = diag::Source.init("sample.kova", "c::Node c::long")
+    let exposed = ForeignExposure{
+        name: "read",
+        part: "its signature",
+        public: true,
+        header: "sample.h",
+        exported_module: true,
+    }
+    let t: checked::Type = try c->written_c_type("c::Node", 0, exposed)
+    testing::expect(t == checked::Type.of_named(1))
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "c-in-export")
+    let bad: checked::Type = try c->written_c_type("c::long", 8, null)
+    testing::expect(bad == checked::ERR && c.diags.items.len() == 2)
+    testing::expect(c.diags.items[1].name == "c-habit")
+    let edit: diag::Piece = c.diags.items[1].edit[0]
+    testing::expect(edit.start == 8 && edit.end == 15 && edit.text == "i64")
+}
+
+test "an opaque C record keeps its defining header's pointer alias in another file" {
+    var c: Rules = try node_rules()
+    let layout = ForeignLayout{
+        header: 0,
+        spelling: "struct node",
+        record: null,
+        pointer_shown: "c::NodePtr",
+        unbuilt: "opaque",
+        ..
+    }
+    c.input.types->finish_record(0, own layout, List<Field>.new())
+    let record: ?RulesUnbuilt = try c->unbuilt(checked::Type.of_named(0))
+    testing::expect(
+        record != null && record.why == "opaque" && record.pointer_shown == "c::NodePtr",
+    )
+}
+
+test "nested field macros hide the current expansion, not subsequent uses" {
+    var c: Rules = trial_rules()
+    // KCR1: 1,500 macros M1000 through M2499, each naming the next.
+    // The last names M1000 again, which is hidden during this expansion.
+    var wire = List<u8>.from(['K', 'C', 'R', 1, 0, 0])
+    wire->append([20]u8.filled(0))
+    wire->append([220, 5, 0, 0])
+    for i in 0..<1500 {
+        wire->append([5, 0, 0, 0])
+        wire->append("M${1000 + i}")
+    }
+    for i in 0..<1500 {
+        wire->append([7]u8.filled(0))
+        wire->append([1, 0, 0, 0, 5, 0, 0, 0])
+        wire->append("M${1000 + (i + 1) % 1500}")
+        wire->append([17]u8.filled(0))
+    }
+    wire->append([16]u8.filled(0))
+    let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
+    let size: usize = wire.len()
+    let table: c_table::Table = try c_table::decode(".", target, own wire, size)
+    c.input.c = ForeignHeader.of(1, "sample", "sample/c.h", "c.h", null, own table)
+    var expansion = RulesFieldExpansion{ .. }
+    c->expand_field_macro(1, 0, mut expansion)
+    c->expand_field_macro(1, 1, mut expansion)
+    testing::expect(expansion.hide.len() == 0)
+    testing::expect(
+        expansion.out.len() == 2 && expansion.out[0] == "M1000" && expansion.out[1] == "M1001",
+    )
+}
+
+test "a packed record can cross a bit-field boundary but cannot skip bits" {
+    let name = c_table::Span{ start: 0, len: 1 }
+    let at = c_table::Location{
+        file: c_table::FilePath{ local: true, name: name },
+        line: 1,
+        col: 1,
+        text: name,
+    }
+    let c: Rules = try node_rules()
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let offsets: [2]u64 = [0, 5]
+    var members = List<c_table::Field>.new()
+    for offset in offsets {
+        members->push(
+            c_table::Field{
+                name: name,
+                type_: h.table.typedefs()[0].value.type_,
+                offset_bits: offset,
+                bits: 5,
+                size: 1,
+                alignment: 1,
+                volatile_: false,
+                c_type: name,
+                plain: null,
+            },
+        )
+    }
+    var record = c_table::Record{
+        union_: false,
+        size: 2,
+        alignment: 1,
+        natural_alignment: 1,
+        fields: own members,
+        at: at,
+        c_type: null,
+    }
+    testing::expect(representable_layout(record))
+    record.fields[1].offset_bits = 6
+    testing::expect(!representable_layout(record))
+    record.fields[1].offset_bits = 8
+    testing::expect(representable_layout(record))
+}
+
+fn packed_node_rules() Rules!c_table::ReadError {
+    // KCR1: packed struct node { volatile _Bool busy; struct node *next; }.
+    var wire = List<u8>.from(['K', 'C', 'R', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    wire->append([1, 0, 0, 0, 11, 0, 0, 0])
+    wire->append("struct node")
+    wire->push(0)
+    for n in [u64(9), u64(1), u64(8)] {
+        wire->append(u64.to_little_endian(n))
+    }
+    wire->append([2, 0, 0, 0, 4, 0, 0, 0])
+    wire->append("busy")
+    wire->push(1)
+    wire->append([9]u8.filled(0))
+    wire->append(u64.to_little_endian(1))
+    wire->append(u64.to_little_endian(1))
+    wire->append([1, 0, 0, 0, 0, 0, 4, 0, 0, 0])
+    wire->append("next")
+    wire->append([4, 5, 11, 0, 0, 0])
+    wire->append("struct node")
+    wire->append([5]u8.filled(0))
+    wire->append(u64.to_little_endian(8))
+    wire->push(0)
+    wire->append(u64.to_little_endian(8))
+    wire->append(u64.to_little_endian(8))
+    wire->append([32]u8.filled(0))
+    // #define link next
+    wire->append([1, 0, 0, 0, 4, 0, 0, 0])
+    wire->append("link")
+    wire->append([7]u8.filled(0))
+    wire->append([1, 0, 0, 0, 4, 0, 0, 0])
+    wire->append("next")
+    wire->append([33]u8.filled(0))
+    let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
+    let size: usize = wire.len()
+    let table: c_table::Table = try c_table::decode(".", target, own wire, size)
+    var c: Rules = trial_rules()
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    c.input.c = ForeignHeader.of(1, "sample", "sample/c.h", "c.h", null, own table)
+    return c
+}
+
+test "an incomplete C record keeps pointer identity without declaring a layout" {
+    var c: Rules = try node_rules()
+    let t: checked::Type = try c->record_type(1, "struct file")
+    let why: ?RulesUnbuilt = try c->unbuilt(t)
+    testing::expect(why != null && why.why.contains("declares without its fields"))
+    testing::expect(try c->record_type(1, "struct file") == t)
+    testing::expect(c.input.types.c_name_use(1, "struct_file") == null)
+}
+
+test "only members without a Kova field explain a held C member" {
+    var c: Rules = try packed_node_rules()
+    try c->record_type(1, "struct node")
+    let held: ?RulesHeldMember = try c->held_member(0, "busy")
+    testing::expect(held != null && held.no_form && held.why == "a `volatile` field")
+    testing::expect(try c->held_member(0, "next") == null)
+    testing::expect(try c->held_member(0, "missing") == null)
+}
+
+test "ordinary C fields keep their declaration index for reads and writes" {
+    var c: Rules = try node_rules()
+    c.src = diag::Source.init("body.kova", "p.x")
+    let object: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Null },
+    )
+    let layout = ForeignLayout{ header: 1, spelling: "struct node", record: null, .. }
+    var members = List<Field>.new()
+    for n in ["a", "x"] {
+        members->push(Field{ name: n.clone(), start: 0, type: checked::TYPE_U8, public: true, .. })
+    }
+    c.input.types->finish_record(1, own layout, own members)
+    for write in [false, true] {
+        testing::expect(
+            try c->c_struct_field(1, ObjectRef{ id: 1 }, object, ast::Name.span(2, 3), write) == 1,
+        )
+    }
+    testing::expect(c.diags.items.len() == 0)
+}
+
+test "alignment visits an optional payload before its field without keeping scratch steps" {
+    var c: Rules = trial_rules()
+    let record: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Flags",
+            src: SourceRef.File{ index: 0 },
+            fields: List<Field>.from([Field{ name: "ok", start: 0, type: checked::BOOL, .. }]),
+            ..
+        },
+    )
+    let base: checked::ExprId = c->new_expr(record.optional(), checked::ExprKind.Null)
+    let object: checked::ExprId = c->new_expr(record, checked::ExprKind.Payload{ operand: base })
+    let field: checked::ExprId = c->new_expr(
+        checked::BOOL,
+        checked::ExprKind.Field{ object: object, index: 0, arm: null },
+    )
+    let before: checked::BodyMark = c.out.extent()
+    testing::expect(try c->off_align_of(field) == null)
+    testing::expect(c.out.extent() == before)
+    let place: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Null },
+    )
+    testing::expect(!try c->borrowed_bool(place, field))
+}
+
+test "extern records by value reuse the checked call slot from the declaring header" {
+    var c: Rules = try node_rules()
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let id: c_table::TypeId = h.table.typedefs()[0].value.type_
+    let published: checked::ExternType = try h.extern_type(id, c.input.types)
+    let call: checked::ExternType = try c->extern_type(id)
+    for abi in [published, call] {
+        match abi {
+            checked::ExternType.Value => testing::expect(abi.type == checked::Type.of_named(1))
+            _ => panic("expected a record value")
+        }
+    }
+    testing::expect(c.input.types.len() == 2)
+}

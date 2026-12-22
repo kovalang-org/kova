@@ -1,0 +1,154 @@
+//! `c::memcpy` and `c::memmove`: between raw pointers they are C's own copy.
+//! Given the program's own memory, nothing checks their count against it.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+// Reports a checked call that copies to or from the program's own memory.
+fn (s: mut Walk)->own_memcpy(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    whole: ast::ExprRef,
+    name: String,
+    args: []ast::ExprRef,
+    values: []checked::ForeignArg,
+) bool {
+    if !parser::is_one_of(name, ["memcpy", "memmove"]) || values.len() != 3 || s.child {
+        return false
+    }
+    let at: usize
+    if own_memory(values[0]) {
+        at = 0
+    } else if own_memory(values[1]) {
+        at = 1
+    } else {
+        return false
+    }
+    let other: usize = 1 - at
+    let place: ast::ExprRef = address_place(a, args[at])
+    let x: String = source_of(src, a, place)
+    let does: String
+    if at == 0 {
+        does = "writes as many bytes as its count says, which nothing checks against `${x}`: past its end, it writes over the program's memory"
+    } else {
+        does = "reads as many bytes as its count says, which nothing checks against `${x}`: past its end, it copies what lies beyond"
+    }
+    let message = "`c::${name}` is given `${x}`, the program's own memory, and ${does}"
+    let start: u32 = a.expr(whole).start
+    if own_memory(values[other]) {
+        s.reports->add(
+            src,
+            start,
+            "c-memcpy",
+            own message,
+            "between the program's own lists, arrays and slices, copy with `=`, as `dst[..<n] = src[..<n]`, for plain data",
+        )
+        return true
+    }
+    let run: ?String = s.copied_run(b, src, a, place, args[2], values[at], values[other], at == 1)
+    if run == null {
+        s.reports->add(
+            src,
+            start,
+            "c-memcpy",
+            own message,
+            "copy between a slice and a raw pointer with `ptr::copy(mut buf, p)` or `ptr::copy(p, items)`, whose count is the slice's: cut the slice to the run, as `buf[0..<n]`; a single value is read with `ptr::read(p)` and written with `ptr::write(p, x)`",
+        )
+        return true
+    }
+    let module: FixModule = b.scope.fix_module(b.modules, "std::ptr")
+    let p: String = source_of(src, a, args[other].strip_parens(a))
+    let text: String
+    if at == 0 {
+        text = "${module.name}::copy(mut ${run}, ${p})"
+    } else {
+        text = "${module.name}::copy(${p}, ${run})"
+    }
+    s->control_fix(
+        b,
+        src,
+        start,
+        "c-memcpy",
+        own message,
+        RulesEdit{
+            start: start,
+            end: a.expr(whole).end,
+            text: own text,
+            import_: "std::ptr",
+            note: ", whose count is the slice's",
+            ..
+        },
+    )
+    return true
+}
+
+// The slice that `ptr::copy` takes in place of the memory and the count: only
+// of bytes, to or from a pointer to such items or to anything.
+fn (s: Walk).copied_run(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    place: ast::ExprRef,
+    n: ast::ExprRef,
+    memory: checked::ForeignArg,
+    pointer: checked::ForeignArg,
+    reads: bool,
+) ?String {
+    let to: checked::Type
+    match pointer {
+        checked::ForeignArg.Pointer => {
+            to = b.types.pointee(s.out.expr(pointer.value).type.base()) ?? checked::ERR
+        }
+        _ => return null
+    }
+    let x: String = source_of(src, a, place)
+    var bytes: ?String = null
+    match memory {
+        checked::ForeignArg.Items => {
+            let item: checked::Type = b.run_item(s.out.expr(memory.value).type)
+            if (
+                (item == checked::TYPE_U8 || item == checked::TYPE_I8)
+                && (to == item || (to == checked::VOID && item == checked::TYPE_U8))
+            ) {
+                bytes = x.clone()
+            }
+        }
+        checked::ForeignArg.String => {
+            if reads && (to == checked::TYPE_U8 || to == checked::VOID) {
+                match a.expr(place).kind {
+                    ast::ExprKind.Binary => bytes = "(${x}).bytes()"
+                    _ => bytes = "${x}.bytes()"
+                }
+            }
+        }
+        _ => {}
+    }
+    if bytes == null {
+        return null
+    }
+    let count: String = source_of(src, a, n.strip_parens(a))
+    if (
+        count == "${bytes}.len()"
+        || (bytes.ends_with(".bytes()") && count == "${bytes[..<(bytes.len() - 8)]}.len()")
+    ) {
+        return bytes.clone()
+    }
+    let bound: String = parser::range_bound_text(src.text, n, a)
+    let k: ast::ExprKind = a.expr(place).kind
+    match k {
+        ast::ExprKind.Slice => {
+            if k.end != null {
+                return null
+            }
+            let object: String = source_of(src, a, k.object)
+            if k.start == null {
+                return "${object}[..<${bound}]"
+            }
+            let first: String = parser::range_bound_text(src.text, k.start, a)
+            return "${object}[${first}..<(${first} + ${count})]"
+        }
+        _ => return "${bytes}[0..<${bound}]"
+    }
+}

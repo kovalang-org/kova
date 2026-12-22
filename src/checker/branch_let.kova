@@ -1,10 +1,10 @@
 //! Path states and syntax queries for the definite-assignment proof.
 
 import std
-import kova_selfhost::ast
-import kova_selfhost::host
-import kova_selfhost::checked
-import kova_selfhost::diag
+import kova_compiler::ast
+import kova_compiler::host
+import kova_compiler::checked
+import kova_compiler::diag
 
 // What every path that reaches a point has done to the local, joined: no
 // path goes on, none assigned it, each assigned it once, or they differ.
@@ -107,8 +107,7 @@ fn literal_operand(arena: ast::Arena, e: ast::ExprRef) bool {
     }
 }
 
-// zig: branch_let.zig:Use.expr
-pub fn (c: Engine).engine_use_expr(key: checked::Text, e: ast::ExprRef) bool!BodyError {
+pub fn (c: Rules).use_expr(key: checked::Text, e: ast::ExprRef) bool!BodyError {
     if host::stack_low() {
         let turn = ReadTurn.UseExpr{ key: key, e: e }
         let reply: ReadAnswer = c.read_fresh(turn)
@@ -117,10 +116,10 @@ pub fn (c: Engine).engine_use_expr(key: checked::Text, e: ast::ExprRef) bool!Bod
         }
         return reply.yes
     }
-    return try c.engine_use_expr_inner(key, e)
+    return try c.use_expr_inner(key, e)
 }
 
-fn (c: Engine).engine_use_expr_inner(key: checked::Text, e: ast::ExprRef) bool!BodyError {
+fn (c: Rules).use_expr_inner(key: checked::Text, e: ast::ExprRef) bool!BodyError {
     let k: ast::ExprKind = c.file.arena.expr(e).kind
     let name: String
     match k {
@@ -128,51 +127,49 @@ fn (c: Engine).engine_use_expr_inner(key: checked::Text, e: ast::ExprRef) bool!B
         ast::ExprKind.Call => name = k.callee.text(c.src)
         _ => name = ""
     }
-    if c.engine_eql(name, String.over(c.out.text(key))) {
+    if c.eql(name, String.over(c.out.text(key))) {
         return false
     }
-    var v = EngineExpressions{ direct: true, .. }
+    var v = RulesExpressions{ direct: true, .. }
     c.file.arena.expr(e).children(c.file.arena, mut v)
     for child in v.refs {
-        if !(try c.engine_use_expr(key, child)) {
+        if !(try c.use_expr(key, child)) {
             return false
         }
     }
     return true
 }
 
-// zig: branch_let.zig:eql
-pub fn (_: Engine).engine_eql(a: String, b: String) bool {
+pub fn (_: Rules).eql(a: String, b: String) bool {
     return a == b
 }
 
 // The arena can walk assignments directly. Suspend on expressions to pass
 // the source alongside the arena to the expression hook.
-struct EngineStable implements ast::Visitor {
+struct RulesStable implements ast::Visitor {
     current: ?ast::ExprRef = null,
 }
 
-fn (v: mut EngineStable)->expr(e: ast::ExprRef, _: ast::Arena) ast::Walked {
+fn (v: mut RulesStable)->expr(e: ast::ExprRef, _: ast::Arena) ast::Walked {
     v.current = e
     return ast::Walked.Stop
 }
 
-// zig: branch_let.zig:Stable.assign
-fn (v: mut EngineStable)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+fn (v: mut RulesStable)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
     v.current = null
     return ast::Walked.Stop
 }
 
-fn (_: mut EngineStable)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+fn (_: mut RulesStable)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
     return ast::Walked.Descend
 }
 
-fn (_: mut EngineStable)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+fn (_: mut RulesStable)->loop(_: ast::For, _: ast::Arena) ast::Walked {
     return ast::Walked.Descend
 }
 
 fn branch_stable(src: diag::Source, a: ast::Arena, node: ast::Walkable) bool {
-    var v = EngineStable{ .. }
+    var v = RulesStable{ .. }
     var w = ast::Walker.new()
     if node.parts(mut w, a, mut v) == ast::Walked.Stop {
         return false
@@ -187,7 +184,6 @@ fn branch_stable(src: diag::Source, a: ast::Arena, node: ast::Walkable) bool {
     return true
 }
 
-// zig: branch_let.zig:Stable.expr
 fn branch_stable_expr(src: diag::Source, k: ast::ExprKind) bool {
     match k {
         ast::ExprKind.BorrowMut, ast::ExprKind.Give, ast::ExprKind.Spawn => return false
@@ -200,10 +196,9 @@ fn branch_stable_expr(src: diag::Source, k: ast::ExprKind) bool {
     }
 }
 
-struct EnginePlain implements ast::Visitor {}
+struct RulesPlain implements ast::Visitor {}
 
-// zig: branch_let.zig:Plain.expr
-fn (_: mut EnginePlain)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+fn (_: mut RulesPlain)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
     let k: ast::ExprKind = arena.expr(e).kind
     match k {
         ast::ExprKind.Int,
@@ -226,7 +221,7 @@ fn (_: mut EnginePlain)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
                 ast::BinOp.Le,
                 ast::BinOp.Gt,
                 ast::BinOp.Ge => {
-                    if !engine_plain_literal(k.lhs, arena) && !engine_plain_literal(k.rhs, arena) {
+                    if !plain_literal(k.lhs, arena) && !plain_literal(k.rhs, arena) {
                         return ast::Walked.Stop
                     }
                 }
@@ -238,20 +233,19 @@ fn (_: mut EnginePlain)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
     return ast::Walked.Descend
 }
 
-fn (_: mut EnginePlain)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+fn (_: mut RulesPlain)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
     return ast::Walked.Descend
 }
 
-fn (_: mut EnginePlain)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+fn (_: mut RulesPlain)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
     return ast::Walked.Descend
 }
 
-fn (_: mut EnginePlain)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+fn (_: mut RulesPlain)->loop(_: ast::For, _: ast::Arena) ast::Walked {
     return ast::Walked.Descend
 }
 
-// zig: branch_let.zig:Plain.literal
-fn engine_plain_literal(e: ast::ExprRef, arena: ast::Arena) bool {
+fn plain_literal(e: ast::ExprRef, arena: ast::Arena) bool {
     match arena.expr(e.strip_parens(arena)).kind {
         ast::ExprKind.Int,
         ast::ExprKind.Float,
@@ -268,7 +262,6 @@ fn init_list_call(name: String) bool {
     return name == "List<T>.len" || name == "List<T>.new"
 }
 
-// zig: branch_let.zig:Init.total
 fn init_total(op: ast::BinOp, left: checked::Expr, right: checked::Expr) bool {
     match op {
         ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul => {
@@ -333,7 +326,6 @@ fn init_total(op: ast::BinOp, left: checked::Expr, right: checked::Expr) bool {
     }
 }
 
-// zig: branch_let.zig:Init.scalar
 fn init_scalar(ty: checked::Type) bool {
     let t: checked::Type = ty.base()
     return t.is_number() || t.is_lanes() || t == checked::BOOL || t == checked::STRING

@@ -1,0 +1,169 @@
+import kova_compiler::checked
+
+// The builder exists before the first hole is evaluated. It is a place,
+// not a value: every exit from a hole must release its storage, while a
+// completed interpolation transfers it to the resulting string.
+fn (f: mut WalkEvents)->begin_text(destination: ?checked::ExprId) ?WalkDebt {
+    if !f.enabled || destination != null || f.current == 0 {
+        return null
+    }
+    var debt = WalkDebt{
+        site: f.current,
+        role: checked::PointRole.BeginExpression,
+        local: u32(f.projections.len()),
+        ..
+    }
+    f.projections->push(
+        WalkProjection{
+            site: f.current,
+            step: null,
+            synthetic: checked::SyntheticRole.TextBuilder,
+            ..
+        },
+    )
+    f.cleanup->push(debt)
+    debt.role = checked::PointRole.ExpressionFinish
+    return debt
+}
+
+fn (f: mut WalkEvents)->finish_text(builder: ?WalkDebt) {
+    if builder != null {
+        var finish: WalkDebt = builder
+        finish.keep = f.retained(finish.site)
+        f.cleanup->push(finish)
+    }
+}
+
+fn (p: mut WalkPacket)->text_builder(
+    rows: mut checked::FactRows,
+    site: checked::OccId,
+    debt: WalkDebt,
+    home: u32,
+) {
+    let role: checked::PointRole = debt.role
+    let place = checked::PlaceId{ index: home }
+    let point = checked::Point{ site: site, role: role, .. }
+    let target = checked::Target.Storage{ place: place }
+    if role == checked::PointRole.BeginExpression {
+        rows->add_storage(
+            checked::Storage{
+                place: place,
+                begin: point,
+                extent: checked::Extent.Expression,
+                acquisition: checked::Acquisition.TextBuilder{ site: site },
+            },
+        )
+        let release = checked::Action{
+            target: target,
+            kind: checked::ActionKind.ReleaseStorage,
+            ..
+        }
+        let actions: checked::Range = rows->add_actions(p.mark, [release])
+        if p.census != null {
+            p.census->keep(
+                p.tail,
+                Duty{ target: target, resource: RulesDutyResource.Allocation, .. },
+            )
+        }
+        p.tail = rows->add_tail(p.mark, p.tail, actions)
+        return
+    }
+    // Transfer only the builder. A borrowed hole outlives the formatter.
+    var builder: WalkDebt = debt
+    builder.retire = 1
+    p->end_inputs(mut rows, site, builder)
+    let transfer = checked::Action{ target: target, kind: checked::ActionKind.Transfer, .. }
+    p->transition(mut rows, site, role, [transfer])
+}
+
+// A computed non-plain subject needs a match-scoped home. Reserve it after
+// evaluating the subject, before a block can insert another place.
+fn (s: mut Walk)->match_storage(id: checked::ExprId) {
+    let f: mut WalkEvents = mut s.events
+    let stmt: u32 = f.current
+    if stmt == 0 || usize(stmt) >= f.uses.len() {
+        s->missing(1611)
+        return
+    }
+    let input: WalkUse = f.uses[usize(stmt)]
+    if input.expr != id {
+        s->missing(1611)
+        return
+    }
+    let value: checked::ValueRow = f.outer_value(stmt + 1)
+    if value.backing == checked::Backing.Place {
+        return
+    }
+    // A method's expression may sit outside its call, and a fitted
+    // subject outside that. The home always belongs to the outer value.
+    if input.injection == 0 {
+        match input.edge {
+            WalkEdge.None => f.uses[usize(stmt)].edge = WalkEdge.Projected
+            // A coalesced subject keeps its present and absent boundaries.
+            WalkEdge.Join => {}
+            _ => {
+                s->missing(1611)
+                return
+            }
+        }
+    }
+    let depth: u32 = f.depth_of(input.injection)
+    let owned: bool = f->taken(stmt, id)
+    let home = u32(f.projections.len())
+    f.projections->push(
+        WalkProjection{
+            site: stmt + 1,
+            step: null,
+            synthetic: checked::SyntheticRole.MatchSubject,
+            depth: depth,
+            ..
+        },
+    )
+    var placed: checked::ValueRow = value
+    placed.backing = checked::Backing.Place
+    placed.place.index = home
+    if input.injection == 0 {
+        f.uses[usize(stmt)].value = placed
+    } else {
+        f.injections[usize(input.injection - 1)].value = placed
+    }
+    f.uses[usize(stmt - 1)].edge = WalkEdge.Subject{ home: home, owned: owned }
+    f.cleanup->push(WalkDebt{ site: stmt, role: checked::PointRole.Entry, .. })
+    s.drops->transfer()
+}
+
+fn (p: mut WalkPacket)->keep_subject(
+    rows: mut checked::FactRows,
+    statement: checked::OccId,
+    home: u32,
+    owned: bool,
+) {
+    let site = checked::OccId{ index: statement.index + 1 }
+    let acquisition: checked::Acquisition
+    if owned {
+        acquisition = checked::Acquisition.OwnedValue{ site: site }
+    } else {
+        acquisition = checked::Acquisition.Cell
+    }
+    rows->add_storage(
+        checked::Storage{
+            place: checked::PlaceId{ index: home },
+            begin: checked::Point{ site: site, role: checked::PointRole.Acquisition, .. },
+            extent: checked::Extent.Match,
+            acquisition: acquisition,
+        },
+    )
+    let end = checked::Action{
+        target: checked::Target.Temporary{ site: site },
+        kind: checked::ActionKind.EndStorage,
+        ..
+    }
+    let actions: checked::Range = rows->add_actions(p.mark, [end])
+    if p.census != null {
+        p.census->keep(p.tail, null)
+    }
+    p.tail = rows->add_tail(p.mark, p.tail, actions)
+    if owned {
+        p->pending_owner(mut rows, site)
+    }
+}

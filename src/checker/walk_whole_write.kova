@@ -1,0 +1,108 @@
+//! An assignment to the bare name of a writable view. The name alone would be
+//! the function's own: the value behind it is written with `.*`, and the
+//! items of a slice with `[..]`.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (s: Walk).bare_view(b: BodyInput, target: u32, t: checked::Type, through: bool) bool {
+    if target == 0 || (target & 1) != 0 {
+        return false
+    }
+    let local: WalkLocal = s.locals[usize(target >> 1) - 1]
+    return local.writable && !local.owned && (!through || b.types.is_slice(t))
+}
+
+// Returns whether the statement ends here: nothing is written to a slice.
+// Any other write goes on as the one it was meant to be.
+fn (s: mut Walk)->wrong_whole_write(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    written: ast::ExprRef,
+    target: u32,
+    t: checked::Type,
+) bool {
+    // A `let` without a value may still get its view here.
+    if s.child || s.poisoned || s.locals[usize(target >> 1) - 1].state.once != 0 {
+        s->stop(203)
+        return true
+    }
+    let name: String = source_of(src, a, written)
+    let start: u32 = a.expr(write.target).start
+    let op: ?ast::BinOp = write.op
+    let symbol: String
+    if op == null {
+        symbol = "="
+    } else {
+        symbol = "${op.symbol()}="
+    }
+    if b.types.is_slice(t) {
+        let message = "`${name}` is a slice, which views the same items for as long as it is in scope, so it can't be given another view"
+        if op != null {
+            s.reports->add(
+                src,
+                start,
+                "slice-assign",
+                own message,
+                "change its items, as in `${name}[i] ${symbol} …`; for another run of items, slice where it is used, as `${name}[a..<b]`, or bind a `let` to it",
+            )
+        } else if written.index != write.target.index {
+            let edit: diag::Piece = assigned_piece(src, a, write, "${name}[..]")
+            s.reports->add_edit(
+                src,
+                start,
+                "slice-assign",
+                own message,
+                "write `${edit.text}`, which copies the items over its own",
+                List<diag::Piece>.from([own edit]),
+            )
+        } else {
+            let items: String = source_of(src, a, write.value)
+            s.reports->add(
+                src,
+                start,
+                "slice-assign",
+                own message,
+                "to copy the items of `${items}` over its own, write `${name}[..] = ${items}`; to view other items, slice where they are used, as `${name}[a..<b]`, or bind a `let` to them",
+            )
+        }
+        s->missing(203)
+        s->expr(mut b, src, a, write.value, checked::ERR)
+        return true
+    }
+    let what: String
+    if usize(target >> 1) <= b.params.len() {
+        what = "a parameter taken `mut`, the caller's value"
+    } else {
+        what = "a writable name for a place it only views"
+    }
+    let edit: diag::Piece = assigned_piece(src, a, write, "${name}.*")
+    s.reports->add_edit(
+        src,
+        start,
+        "write-through",
+        "`${name}` is ${what}, and a bare name left of `${symbol}` is the function's own: the whole value through a view is written with `.*`",
+        "write `${edit.text}`",
+        List<diag::Piece>.from([own edit]),
+    )
+    s->missing(203)
+    return false
+}
+
+// The assignment with another target, where it stands on one line.
+fn assigned_piece(
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    target: String,
+) diag::Piece {
+    let old: ast::Expr = a.expr(write.target)
+    let end: u32 = a.expr(write.value).end
+    let rest: String = src.text[usize(old.end)..<usize(end)]
+    if rest.contains("\n") {
+        return diag::Piece{ start: old.start, end: old.end, text: target.clone(), .. }
+    }
+    return diag::Piece{ start: old.start, end: end, text: "${target}${rest}", .. }
+}

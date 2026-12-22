@@ -1,0 +1,125 @@
+//! A fresh record used for a member take already owns an expression home.
+//! Keep that home, but replace the speculative read with a fresh value.
+import kova_compiler::checked
+
+struct WalkMember {
+    home: u32,
+    paths: checked::Run<checked::Run<checked::Part>>,
+}
+
+fn (s: mut Walk)->temporary_take_fact(
+    b: BodyInput,
+    read: checked::ExprId,
+    owner: checked::ExprId,
+    path: checked::Run<checked::Part>,
+) {
+    s->take_field_proofs(read, usize(path.count))
+    let f: mut WalkEvents = mut s.events
+    let site: u32 = f.completed
+    let source: u32 = site + path.count
+    if (
+        path.count == 0
+        || site == 0
+        || usize(source) > f.uses.len()
+        || f.projections.len() <= usize(path.count)
+        || f.cleanup.len() == 0
+    ) {
+        s->missing(1507)
+        return
+    }
+    let at = usize(site - 1)
+    let use: WalkUse = f.uses[at]
+    let input: WalkUse = f.uses[usize(source - 1)]
+    let home: usize = f.projections.len() - usize(path.count) - 1
+    let last: usize = f.cleanup.len() - 1
+    let debt: WalkDebt = f.cleanup[last]
+    // A method call sits inside its receiver's decision, so its owner
+    // can be acquired beneath the outermost occurrence.
+    let depth: u32 = f.depth_of(input.injection)
+    if (
+        !f->move_operand(site, read)
+        || use.owner != WalkOwner.None
+        || input.expr != owner
+        || input.owner != WalkOwner.Borrowed
+        || f.projections[f.projections.len() - 1].site != site
+        || f.projections[home].site != source
+        || debt.site != source
+        || debt.role != checked::PointRole.Acquisition
+        || !debt.live
+        || debt.local != depth
+        || f.projections[home].depth != depth
+    ) {
+        s->missing(1507)
+        return
+    }
+    for i in 1..<usize(path.count) {
+        let part: WalkUse = f.uses[at + i]
+        if (
+            part.injection != 0
+            || part.owner != WalkOwner.None
+            || f.projections[home + i].site != source - u32(i)
+        ) {
+            s->missing(1507)
+            return
+        }
+    }
+    f.projections->keep_first(home + 1)
+    if path.count > 1 {
+        f->lift_producer(site, source)
+    }
+    f.uses[at] = WalkUse{
+        parent: use.parent,
+        injection: use.injection,
+        end: use.end - (path.count - 1),
+        expr: use.expr,
+        value: checked::ValueRow{ source: use.value.source, .. },
+        ..
+    }
+    f->acquire(site)
+    let paths: checked::Run<checked::Run<checked::Part>> = s.out->add_part_paths([path])
+    f.members->push(WalkMember{ home: u32(home), paths: paths })
+    f.cleanup[last].parts = u32(f.members.len())
+    f.cleanup[last].is_indirect = b.types.indirect_part(s.out.expr(owner).type, s.drops.fields)
+}
+
+// The take names the producer directly. Move its whole subtree, with the
+// homes and cleanup of its own operands, over the intervening projections.
+fn (f: mut WalkEvents)->lift_producer(site: u32, source: u32) {
+    let end: WalkCut = f.cut()
+    var lo = WalkCut{
+        uses: usize(source - 1),
+        places: end.places,
+        points: end.points,
+        fields: end.fields,
+    }
+    for lo.places != 0 && f.projections[lo.places - 1].site >= source {
+        lo.places -= 1
+    }
+    for lo.points != 0 && f.cleanup[lo.points - 1].site >= source {
+        lo.points -= 1
+    }
+    for lo.fields != 0 && f.components[lo.fields - 1].object.index >= source {
+        lo.fields -= 1
+    }
+    let d = WalkShift{ from: source - 1, to: site, before: 0, after: 0, .. }
+    let temps: List<u32> = f->lift_temps(lo.uses)
+    f->append_segment(lo, end, d, temps)
+    let uses: usize = usize(site) + f.uses.len() - end.uses
+    for i in end.uses..<f.uses.len() {
+        f.uses[usize(site) + i - end.uses] = f.uses[i]
+    }
+    f.uses->keep_first(uses)
+    f.uses[usize(site)].parent = site
+    for i in end.places..<f.projections.len() {
+        f.projections[lo.places + i - end.places] = f.projections[i]
+    }
+    f.projections->keep_first(end.places)
+    for i in end.points..<f.cleanup.len() {
+        f.cleanup[lo.points + i - end.points] = f.cleanup[i]
+    }
+    f.cleanup->keep_first(end.points)
+    for i in end.fields..<f.components.len() {
+        f.components[lo.fields + i - end.fields] = f.components[i]
+    }
+    f.components->keep_first(end.fields)
+}

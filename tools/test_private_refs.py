@@ -41,7 +41,7 @@ class PrivateReferences(unittest.TestCase):
     def test_strict_audience_includes_compiler_prose(self):
         reference = 'desig' + 'n/locks.md'
         self.write('src/help.kova', f'// See {reference}.\nlet help: String = "For details, see {reference}"\n'
-                   'let from: String = "zig:core/build.zig:fragments: no such lane"\n')
+                   'let from: String = "core/build:fragments: no such lane"\n')
         self.write('src/help.test.kova', f'let help: String = "For details, see {reference}"\n')
         for path in ('docs/net.md', 'lib/std/net/net.kova', 'lib/runtime/net.c', 'tools/readme.md', 'tests/probes/readme.md'):
             self.write(path, reference)

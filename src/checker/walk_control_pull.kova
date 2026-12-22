@@ -1,0 +1,264 @@
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// The pull binding exists even when its initializer cannot supply an
+// optional. Do not let either the synthetic test or the body assume a type.
+// Returns whether the value is an optional that a test proved: a later pass may
+// lose the proof, so the report waits and the loop is read as one that can end.
+fn (s: mut Walk)->rejected_pull(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    d: ast::Local,
+    t: checked::Type,
+) bool {
+    let e: ?ast::ExprRef = d.value
+    if (
+        e == null
+        || s.child
+        || d.mutable
+        || t == checked::ERR
+        || !b.display_ready(t, 0)
+        // What moves out of a place has rules of its own, checked first.
+        || (!handed_out(a, e) && !s->plain(b, t))
+    ) {
+        s->stop(1315)
+        return false
+    }
+    let node: ast::Expr = a.expr(e)
+    match node.kind {
+        ast::ExprKind.Call,
+        ast::ExprKind.MethodCall,
+        ast::ExprKind.PathCall,
+        ast::ExprKind.Field,
+        ast::ExprKind.Name => {}
+        _ => {
+            s->stop(1315)
+            return false
+        }
+    }
+    let proven: bool = !t.is_union() && s.may_rest_on_proof(s.pulled_path(src, a, e), t)
+    if !proven && !s->bind_poison(b, src, d) {
+        s->stop(1315)
+        return false
+    }
+    let x: String = d.name.text(src)
+    let v: String = source_of(src, a, e)
+    let loop: String = "`for let` loops until its value is null"
+    let ty: String = b.table_type_name(t, src, b.units)
+    if t.is_union() && t.union_value().is_optional() {
+        let out = "write the loop out, `for {` with `let ${x}: ${ty} = ${v}` first in its body, then its error tested, `if ${x}.error != null { … }`, then `if ${x} == null { break }`"
+        let message = "`${v}` is ${diag::an(ty)}, whose error is tested before its null, and ${loop}"
+        if (
+            b.fact_key.test_
+            || (
+                b.result != null && b.result.is_union() && b.result.union_error() == t.union_error()
+            )
+        ) {
+            let piece = diag::Piece{ start: node.start, end: node.end, text: "try ${v}", .. }
+            s.reports->add_edit(
+                src,
+                node.start,
+                "pull-value",
+                own message,
+                "pass its error up: write `try ${v}`; or, to handle it here, ${out}",
+                List<diag::Piece>.from([own piece]),
+            )
+        } else {
+            s.reports->add(src, node.start, "pull-value", own message, own out)
+        }
+        s->missing(1315)
+        return false
+    }
+    let message = "`${v}` is ${diag::an(ty)}, which is never null, and ${loop}"
+    var end = usize(d.start)
+    for end > 0 && src.text[end - 1] == ' ' {
+        end -= 1
+    }
+    if t == checked::BOOL && src.text[..<end].ends_with("for") {
+        let piece = diag::Piece{ start: u32(end - 3), end: node.end, text: "for ${v}", .. }
+        s.reports->add_edit(
+            src,
+            node.start,
+            "pull-value",
+            own message,
+            "to loop while it holds, write `for ${v}`",
+            List<diag::Piece>.from([own piece]),
+        )
+    } else {
+        s.reports->add(
+            src,
+            node.start,
+            "pull-value",
+            own message,
+            "to loop while a condition holds, write `for cond {`; to work a value out each pass, `for {` with `let ${x}: ${ty} = ${v}` in its body, and `break` where the loop ends",
+        )
+    }
+    s->missing(1315)
+    if proven {
+        let row: ?diag::Diagnostic = s.reports.items->pop()
+        if row != null {
+            s.loop_reports.items->push(own row)
+        }
+    }
+    return proven
+}
+
+// The place that a pull reads or copies.
+fn (s: Walk).pulled_path(src: diag::Source, a: ast::Arena, e: ast::ExprRef) u32 {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            if k.name.text(src) == "clone" && !k.arrow && k.args.count == 0 {
+                return s.path_of(src, a, k.object)
+            }
+            return 0
+        }
+        _ => return s.path_of(src, a, e)
+    }
+}
+
+// A failed header gives only error bindings. Finish checking the target
+// without inventing an integer value for a read of one of these names.
+fn (s: Walk).pull_operand(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    if s.edges.len() == 0 || s.refusal != 0 {
+        return false
+    }
+    if s.pending != 1314 && s.pending != 1315 && s.pending != 1321 {
+        return false
+    }
+    let base: usize = s.edges[s.edges.len() - 1].limit
+    if s.pending == 1321 {
+        return s.failed_item(src, a, e, base, true)
+    }
+    var read: ast::ExprRef = e
+    let expr: ast::ExprKind = a.expr(e).kind
+    match expr {
+        ast::ExprKind.Binary => {
+            if s.pending == 1314 {
+                if s.failed_item(src, a, e, base, true) {
+                    return true
+                }
+                // A scaled integer local cannot itself contain a failed
+                // read. The walk therefore reached the failed addend.
+                if expr.op == ast::BinOp.Add && s.failed_item_name(src, a, expr.rhs, base) {
+                    let left: ast::ExprKind = a.expr(expr.lhs).kind
+                    match left {
+                        ast::ExprKind.Binary => {
+                            if (
+                                left.op == ast::BinOp.Mul
+                                && scalar_literal_fits(a.expr(left.rhs).kind, t)
+                            ) {
+                                let slot: usize = s.slot(source_of(src, a, left.lhs))
+                                return slot != 0 && s.locals[slot - 1].type == t
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // Only a fitting literal can accompany the rejected index
+            // without another operand error or any effect of its own.
+            if (
+                s.pending != 1314
+                || expr.op != ast::BinOp.Add
+                || !scalar_literal_fits(a.expr(expr.rhs).kind, t)
+            ) {
+                return false
+            }
+            read = expr.lhs
+        }
+        _ => {}
+    }
+    let k: ast::ExprKind = a.expr(read).kind
+    match k {
+        ast::ExprKind.Name => {
+            let slot: usize = s.slot(src.spelling(k.text))
+            return (
+                (slot == base + 1 || (s.pending == 1314 && slot == base + 2))
+                && s.locals[slot - 1].type == checked::ERR
+            )
+        }
+        _ => return false
+    }
+}
+
+// A count made from failed bindings has no checked value. Only accept
+// forms where all operands are those bindings, never skip a sibling call.
+fn (s: Walk).failed_item(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    base: usize,
+    sum: bool,
+) bool {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Binary => {
+            return (
+                sum
+                && (k.op == ast::BinOp.Add || k.op == ast::BinOp.Mul)
+                && s.failed_item(src, a, k.lhs, base, false)
+                && s.failed_item(src, a, k.rhs, base, false)
+            )
+        }
+        ast::ExprKind.Name => return s.failed_item_name(src, a, e, base)
+        ast::ExprKind.MethodCall => {
+            return (
+                !k.arrow
+                && k.args.count == 0
+                && k.type_args == null
+                && k.name.text(src) == "len"
+                && s.failed_item_name(src, a, k.object, base)
+            )
+        }
+        ast::ExprKind.Call => {
+            return (
+                k.args.count == 1
+                && k.type_args == null
+                && (k.callee.text(src) == "usize" || k.callee.text(src) == "u32")
+                && s.failed_item_name(src, a, a.operands.get(k.args)[0], base)
+            )
+        }
+        _ => return false
+    }
+}
+
+fn (s: Walk).failed_item_name(src: diag::Source, a: ast::Arena, e: ast::ExprRef, base: usize) bool {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Name => {
+            let slot: usize = s.slot(src.spelling(k.text))
+            return slot > base && slot <= base + 2 && s.locals[slot - 1].type == checked::ERR
+        }
+        _ => return false
+    }
+}
+
+// No expect helper can be instantiated for a failed binding. Only a
+// plain literal or another failed name can follow it without a check.
+fn (s: Walk).failed_loop_comparison(
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    left: ast::ExprRef,
+    right: ast::ExprRef,
+) bool {
+    if s.edges.len() == 0 || s.refusal != 0 || !op.is_comparison() {
+        return false
+    }
+    let base: usize = s.edges[s.edges.len() - 1].limit
+    return (
+        s.failed_item(src, a, left, base, false)
+        && (
+            s.failed_item_name(src, a, right, base)
+            || scalar_literal_fits(a.expr(right).kind, checked::TYPE_U32)
+        )
+    )
+}

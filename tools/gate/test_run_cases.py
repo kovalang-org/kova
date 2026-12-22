@@ -678,7 +678,7 @@ sys.stdout.buffer.write(b'one\\ntwo\\n')
             source.write_bytes(b'edited')
             (scratch / 'empty').mkdir(mode=0o700, exist_ok=True)
             if len(calls) == 1:
-                return 3, b'', b'unported: fixture\n'
+                return 3, b'', b'unhandled: fixture\n'
             return (-15 if len(calls) == 2 else -34), b'\xff', b'\0'
 
         with patch.object(program, 'command', raw):
@@ -710,7 +710,7 @@ sys.stdout.buffer.write(b'one\\ntwo\\n')
         scratch = self.root / 'program'
         scratch.mkdir()
         trace = self.root / 'trace'
-        with patch.object(program, 'command', side_effect=[(3, b'', b'unported: fixture\n'), (0, b'', b'inventory')]) as run:
+        with patch.object(program, 'command', side_effect=[(3, b'', b'unhandled: fixture\n'), (0, b'', b'inventory')]) as run:
             check_trace.Trace('kova', self.case, self.root / 'work', {'TMPDIR': str(scratch)}, []).capture(
                 trace, None, True)
         self.assertEqual((trace / 'complete').read_text(), '3')

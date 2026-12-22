@@ -1,0 +1,553 @@
+import std::mem
+import std::ascii
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (c: mut Rules)->unhandled(name: String) BodyError {
+    if c.refused == "" {
+        c.refused = name.clone()
+    }
+    return BodyError.OutsideSlice
+}
+
+pub fn (c: Rules).erred_since(n: usize) bool {
+    for d in c.diags.items[n..] {
+        if !d.warning {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (c: mut Rules)->report(at: u32, name: own String, message: own String, fix: own ?String) {
+    c.diags->add(c.src, at, own name, own message, own fix)
+}
+
+fn missing_builtin(diags: mut diag::DiagnosticList, src: diag::Source, at: u32, name: String) {
+    report(
+        mut diags,
+        src,
+        at,
+        "missing-builtin",
+        "`std` is missing `${name}`, which this compiler requires",
+        "restore the declaration in `std` or use the standard library that comes with this compiler",
+    )
+}
+
+pub fn (c: mut Rules)->report_edit(
+    at: u32,
+    name: own String,
+    message: own String,
+    edit: own RulesEdit,
+) !BodyError {
+    let fix: RulesFix = try c->fix_of(own edit)
+    c->report_fix(at, own name, own message, own fix)
+}
+
+pub fn (c: mut Rules)->report_fix(
+    at: u32,
+    name: own String,
+    message: own String,
+    fix: own RulesFix,
+) {
+    c.diags->add_edit(c.src, at, own name, own message, own fix.text, own fix.edit)
+    let i: usize = c.diags.items.len() - 1
+    c.diags.items[i].kept = fix.kept
+    if fix.typed {
+        c.rows.typed_fixes->push(RulesFixFlag{ index: i, warning: false, typed: true })
+    }
+}
+
+fn unused_c_io(
+    warnings: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    name: String,
+    call: String,
+    sig: String,
+) {
+    warnings->add(
+        src,
+        at,
+        "unused-parameter",
+        "the parameter `${name}` is never read: `c::${call}` is C and can't be handed it, so no limit, stop or simulated world of `${name}` reaches that call",
+        "remove it, here and at each call: `${sig}`. A limit for the C call is a value C takes, as a `std::Duration`; a loop that should end with its `${name}` asks `${name}.cancelled()` where the loop is",
+    )
+    warnings.items[warnings.items.len() - 1].warning = true
+}
+
+pub fn (c: mut Rules)->type_text(t: checked::Type) String!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
+    return try c->type_name_in(t, type_reader)
+}
+
+pub fn (c: mut Rules)->named(sig: RulesSignature) String!BodyError {
+    match sig {
+        RulesSignature.Current => return c.input.name.clone()
+        RulesSignature.Named => return String.over(c.out.text(sig.name)).clone()
+        RulesSignature.Installed => return try c->signature_std_name(sig.slot)
+        RulesSignature.ProjectedFunction => {
+            let callee: ?Callee = c.signature_callee(sig)
+            if callee == null {
+                return c->missing_callee(sig)
+            }
+            return callee.short.clone()
+        }
+        _ => {}
+    }
+    let slot: u32 = try c->signature_slot(sig)
+    if slot < c.input.written.start {
+        return try c->signature_std_name(slot)
+    }
+    let k = usize(slot - c.input.written.start)
+    if k >= c.input.sigs.len() {
+        return c->missing_callee(sig)
+    }
+    let row: SignatureRow = c.input.sigs[k]
+    let short: String = row.callee.short
+    let owner: ?u32 = row.callee.owner
+    if row.callee.kind != SignatureKind.Declared && owner != null {
+        return "${c.spelled_in(c.input.types.row(owner), c.input.source_ref)}.${short}"
+    }
+    let source: SourceRef = row.callee.access.src
+    match source {
+        SourceRef.File => {
+            let op: ?ast::Operator = row.operator
+            if op != null {
+                // An operator's label is made in the declaring file, not the caller.
+                return try c->operator_name(usize(source.index), op, k)
+            }
+            let decl: diag::Source = c.declaration_source(usize(source.index))
+            let receiver: ?String = row.owner_text
+            let name: String
+            if receiver != null {
+                name = "${ast::without_type_constraints(receiver)}.${short}"
+            } else {
+                name = short.clone()
+            }
+            // The last module component goes only in the module's own files.
+            if decl.root || (!c.src.in_std && c.src.module == decl.module) {
+                return name
+            }
+            return declared_name(decl, name)
+        }
+        _ => return c->missing_callee(sig)
+    }
+}
+
+fn (c: mut Rules)->operator_name(file: usize, op: ast::Operator, k: usize) String!BodyError {
+    if file == c.rows.defaults.active {
+        return try c->operator_name_scoped(op, k)
+    }
+    mem::swap(mut c.src, mut c.input.units[file].src)
+    let result: String!BodyError = c->operator_name_scoped(op, k)
+    mem::swap(mut c.src, mut c.input.units[file].src)
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Rules)->operator_name_scoped(op: ast::Operator, k: usize) String!BodyError {
+    let params: List<ParamType> = c.input.sigs[k].callee.types.params.clone()
+    let left: String = try c->type_text(params[0].type)
+    let name: String
+    if params.len() == 1 {
+        name = "-${left}"
+    } else {
+        name = "${left} ${op.symbol()} ${try c->type_text(params[1].type)}"
+    }
+
+    return name
+}
+
+pub fn (c: Rules).c_call_note() String {
+    if c.ctx.anon || c.ctx.iter_sig != null {
+        return "; put the C call in a named `fn` marked `#c(…)`; use `#c(thread_bound)` if unsure"
+    }
+    if c.ctx.test_c_mark == null {
+        return "; add a `#c(…)` mark on the line above the declaration, `#c(thread_bound)` if unsure"
+    }
+    return ""
+}
+
+pub fn (c: Rules).loc(at: u32) checked::Loc {
+    var location: checked::Loc = source_loc(c.src, c.file_name, at)
+    if location.in_std && !c.ctx.anon && !c.input.fact_key.test_ {
+        let slot: u32 = c.input.fact_key.ordinal
+        if (
+            slot >= c.input.written.start
+            && usize(slot - c.input.written.start) < c.input.sigs.len()
+            && c.input.sigs[usize(slot - c.input.written.start)].operator != null
+        ) {
+            location.in_std = false
+        }
+    }
+    return location
+}
+
+pub fn (c: mut Rules)->text(e: ast::ExprRef) String!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    let inner: ast::ExprRef
+    match k {
+        ast::ExprKind.Paren => inner = k.value
+        _ => inner = e
+    }
+    let node: ast::ExprKind = c.file.arena.expr(inner).kind
+    match node {
+        ast::ExprKind.If => {
+            let cond: ast::ExprRef = c.file.arena.branches.get(node.value.branches)[0].cond
+            let suffix: String
+            if node.value.len() > 1 {
+                suffix = " else { … }"
+            } else {
+                suffix = ""
+            }
+            let text: String = try c->text(cond)
+            return "if ${text} { … }${suffix}"
+        }
+        ast::ExprKind.Match => {
+            let subject: String = try c->text(node.value.subject)
+            return "match ${subject} { … }"
+        }
+        ast::ExprKind.Slice => {
+            if node.colon != null {
+                return c.colon_slice_spelling(inner, false)
+            }
+        }
+        _ => {}
+    }
+    return c.source(inner)
+}
+
+fn (modules: Modules).erred_key(prefix: String, name: String) bool {
+    if modules.erred.len() == 0 {
+        return false
+    }
+    if prefix.len() == 0 {
+        return modules.erred.contains(name)
+    }
+    if prefix.len() + 2 + name.len() > 256 {
+        return false
+    }
+    return modules.erred.contains("${prefix}::${name}")
+}
+
+fn (modules: Modules).module_erred_in(m: u32, name: String) bool {
+    return modules.erred_key(modules.prefixes[usize(m)], name)
+}
+
+fn (c: Rules).file_erred(text: String) bool {
+    if c.input.modules.erred.len() == 0 {
+        return false
+    }
+    let name: String = text[..<(text.index_of("<") ?? text.len())]
+    let sep: ?usize = name.last_index_of("::")
+    if sep == null {
+        return c.input.modules.erred_key(c.src.prefix(), name)
+    }
+    let m: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, name[..<sep])
+    return m != null && c.input.modules.module_erred_in(m, name[(sep + 2)..])
+}
+
+fn (scope: FileScope).std_builtin(modules: Modules, text: String) ?String {
+    let k: ?usize = text.index_of("::")
+    if k == null {
+        return null
+    }
+    var end: usize = k + 2
+    for (
+        end < text.len()
+        && (ascii::is_letter(text[end]) || ascii::is_digit(text[end]) || text[end] == '_')
+    ) {
+        end += 1
+    }
+    let bare: String = text[(k + 2)..<end]
+    if !is_library_type_name(bare) || scope.file_scope_lookup(modules, text[..<k]) != 0 {
+        return null
+    }
+    return bare.clone()
+}
+
+fn (c: Rules).near_module(name: String) ?String {
+    var found: Nearest = Nearest{ name: last_name(name).clone(), .. }
+    if found.name.len() == 0 {
+        return null
+    }
+    for i, path in c.input.modules.paths {
+        let n: String = last_name(path)
+        if (
+            n.len() > 0
+            && ascii::equal_ignore_case(n[..<1], found.name[..<1])
+            && c.input.modules.importable(u32(i), c.input.packages)
+        ) {
+            found->add(n, path)
+        }
+    }
+    return found.fix()
+}
+
+fn (left: Leave).warn_unreachable(src: diag::Source, at: u32, warnings: mut diag::DiagnosticList) {
+    let line: u32 = src.line_col(left.at).line
+    let message: String
+    let what: String
+    match left.kind {
+        LeaveKind.Return => {
+            message = "this line can't be reached: the `return` on line ${line} leaves before it"
+            what = "`return`"
+        }
+        LeaveKind.Break => {
+            message = "this line can't be reached: the `break` on line ${line} leaves before it"
+            what = "`break`"
+        }
+        LeaveKind.Continue => {
+            message = "this line can't be reached: the `continue` on line ${line} leaves before it"
+            what = "`continue`"
+        }
+        LeaveKind.Panic => {
+            message = "this line can't be reached: the `panic` on line ${line} stops the program before it"
+            what = "`panic`"
+        }
+        LeaveKind.Loop => {
+            message = "this line can't be reached: no `break` leaves the loop on line ${line}"
+            what = "loop"
+        }
+        LeaveKind.If => {
+            message = "this line can't be reached: every block of the `if` on line ${line} leaves"
+            what = "`if`"
+        }
+        LeaveKind.Match => {
+            message = "this line can't be reached: every arm of the `match` on line ${line} leaves"
+            what = "`match`"
+        }
+    }
+    warnings->add(
+        src,
+        at,
+        "unreachable",
+        own message,
+        "remove it, or move it before the ${what} on line ${line}",
+    )
+    warnings.items[warnings.items.len() - 1].warning = true
+}
+
+fn capability_name_report(
+    diags: mut diag::DiagnosticList,
+    src: diag::Source,
+    name: ast::Name,
+    required: String,
+    label: String,
+    parameter: bool,
+) {
+    let text: String = name.text(src)
+    let fix: String
+    if parameter {
+        fix = "rename it `${required}`"
+    } else {
+        fix = "use `${required}` itself, or rename this one `${required}_` and a suffix, as `${required}_main`"
+    }
+    diags->add(
+        src,
+        name.start,
+        "capability-name",
+        "`${text}` holds ${diag::an(label)}, a capability, so it is named `${required}`, or `${required}_` and a suffix: a reader sees by the name what a call can reach",
+        own fix,
+    )
+}
+
+pub fn (c: mut Rules)->is_plain(t: checked::Type) bool!BodyError {
+    return try c->is_plain_in(t)
+}
+
+pub fn (c: Rules).source(e: ast::ExprRef) String {
+    return source_of(c.src, c.file.arena, e).clone()
+}
+
+// Read the shared error expression ID, allocating its checked row on first
+// use.
+pub fn (c: mut Rules)->err_expr() checked::ExprId {
+    let existing: ?checked::ExprId = c.ctx.err_expr
+    if existing != null {
+        return existing
+    }
+    let id: checked::ExprId = c->new_expr(checked::ERR, checked::ExprKind.Bool{ value: false })
+    c.ctx.err_expr = id
+    return id
+}
+
+// Record overload.
+pub fn (c: mut Rules)->record_named(r: RulesRecordKey) String!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
+    if c.input.types->demand(r.index) == null {
+        return BodyError.PrefixDamage
+    }
+    let of: String = try c->named_in(r.index, type_reader)
+    let v: ?u32 = r.variant
+    if v == null {
+        return of
+    }
+    let variants: ?List<Variant> = c.input.types.row(r.index).variants
+    if variants == null || usize(v) >= variants.len() {
+        return BodyError.PrefixDamage
+    }
+    return "${of}.${variants[usize(v)].name.text}"
+}
+
+struct RulesWarned {
+    unit: usize,
+    decl: usize,
+    slot: ?u32,
+    lacks: u64,
+    calls: List<u32>,
+    first: usize,
+    end: usize,
+}
+
+// A caller's unused parameter may be the argument a missing capability fix adds.
+fn (c: mut Rules)->unused_for_lack(bodies: []RulesWarned) !BodyError {
+    var any = false
+    for b in bodies {
+        if b.slot != null && b.lacks != 0 {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return
+    }
+    let first: u32 = c.input.written.start
+    var lacks = List<u64>.new()
+    var callers = List<?usize>.new()
+    for _ in c.input.sigs {
+        lacks->push(0)
+        callers->push(null)
+    }
+    for i, b in bodies {
+        if b.slot != null {
+            let local = usize(b.slot - first)
+            lacks[local] = b.lacks
+            callers[local] = i
+        }
+    }
+    var changed = true
+    for changed {
+        changed = false
+        let count: usize = (try c.local_sigs()).len()
+        for i in 0..<count {
+            let caller: ?usize = callers[i]
+            if caller == null {
+                continue
+            }
+            for j in bodies[caller].calls {
+                var more: u64 = 0
+                if j >= first {
+                    more = lacks[usize(j - first)] & ~lacks[i]
+                }
+                for k in 0..<c.input.sigs[i].callee.types.params.len() {
+                    let t: checked::Type = c.input.sigs[i].callee.types.params[k].type
+                    let cap: ?RulesCapability = try c->types_capability(t)
+                    if cap != null {
+                        match cap {
+                            RulesCapability.Io => more &= ~u64(1)
+                            RulesCapability.Cpu => more &= ~u64(2)
+                            RulesCapability.Capability => more &= ~u64(4)
+                        }
+                    }
+                }
+                if more != 0 {
+                    lacks[i] |= more
+                    changed = true
+                }
+            }
+        }
+    }
+    var dropped = Set<usize>.new()
+    for b in bodies {
+        var needed: u64 = 0
+        for j in b.calls {
+            if j >= first {
+                needed |= lacks[usize(j - first)]
+            }
+        }
+        let unit: Unit = c.input.units[b.unit]
+        let d: ast::Decl = unit.file.decls[b.decl]
+        let params: []ast::Param
+        match d {
+            ast::Decl.Func => params = d.value.params[0..]
+            ast::Decl.Test => params = d.value.params[0..]
+            _ => panic("expected a function or test")
+        }
+        for p in params {
+            let bit: u64
+            match p.name.text(unit.src) {
+                "io" => bit = 1
+                "cpu" => bit = 2
+                "capability" => bit = 4
+                _ => continue
+            }
+            if (needed & bit) == 0 {
+                continue
+            }
+            let at: diag::LineCol = unit.src.line_col(p.name.start)
+            for i in b.first..<b.end {
+                let warning: diag::Diagnostic = c.diags.items[i]
+                if (
+                    warning.line == at.line
+                    && warning.col == at.col
+                    && warning.name == "unused-parameter"
+                ) {
+                    dropped->add(i)
+                }
+            }
+        }
+    }
+    var kept: usize = 0
+    for i in 0..<c.diags.items.len() {
+        if !dropped.contains(i) {
+            if kept != i {
+                c.diags.items->swap(kept, i)
+            }
+            kept += 1
+        }
+    }
+    c.diags.items->keep_first(kept)
+}
+
+fn lock_data_warning(
+    warnings: mut diag::DiagnosticList,
+    src: diag::Source,
+    name: String,
+    start: u32,
+    at: ?u32,
+    rw_write: bool,
+    read: bool,
+    t: checked::Type,
+) {
+    if !read {
+        warnings->add(
+            src,
+            start,
+            "unused-local",
+            "this `lock` holds the mutex, but the block never uses its data, `${name}`",
+            "put the shared resource itself in `${name}` and use it under the lock; for output, use a `std::Mutex<fs::FileWriter>` and call `->write` on its data",
+        )
+    } else if at != null && t != checked::ERR {
+        let reads: String
+        if rw_write {
+            reads = "reads beside other tasks that read"
+        } else {
+            reads = "only reads"
+        }
+        warnings->add(
+            src,
+            at,
+            "unchanged-mut",
+            "this `lock mut` changes nothing: the block never assigns `${name}`, nor passes it with `mut` or `->`",
+            "write `lock ${name} {`, which ${reads}",
+        )
+    } else {
+        return
+    }
+    warnings.items[warnings.items.len() - 1].warning = true
+}

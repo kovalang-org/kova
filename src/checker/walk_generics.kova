@@ -1,0 +1,881 @@
+import kova_compiler::host
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (b: mut BodyInput)->instance_of(generic: u32, args: List<checked::Type>) checked::Type {
+    if generic >= b.types.len() || b.types->demand(generic) == null {
+        return checked::ERR
+    }
+    let row: TypeRow = b.types.row(generic)
+    if row.generic != generic || row.args.len() != args.len() {
+        return checked::ERR
+    }
+    if !b.types.type_args_safe(row, args) {
+        return checked::ERR
+    }
+    return b.types->instance(generic, args)
+}
+
+// An open formal cannot hint the operand. Infer the adjustment only
+// after seeing its type, before fitting and publishing expression facts.
+// Binding still checks that substitution explains the entire fitted type.
+fn (b: mut BodyInput)->inferred_borrow(formal: checked::Type, actual: checked::Type) checked::Type {
+    if formal.is_optional() && formal.item().depth() == actual.depth() {
+        return actual.optional()
+    }
+    let a: ?u32 = actual.named_index()
+    let p: ?u32 = formal.named_index()
+    if a == null || p == null || !b.types.holds(a) || !b.types.holds(p) {
+        return checked::ERR
+    }
+    let decl: ?u32 = b.types.row(p).generic
+    if decl == null || !b.types.holds(decl) || !b.types.is_slice(formal) {
+        return checked::ERR
+    }
+    let collection: ?u32 = b.types.row(a).generic
+    if collection == null || !b.types.holds(collection) || b.types.row(a).args.len() != 1 {
+        return checked::ERR
+    }
+    if b.types.row(a).array == null {
+        let row: TypeRow = b.types.row(collection)
+        if !b.is_from_std(row.src) || row.name != "List" {
+            return checked::ERR
+        }
+    }
+    let item: checked::Type = b.types.row(a).args[0]
+    return b->instance_of(decl, List<checked::Type>.from([item]))
+}
+
+// Copy the few declaration fields that survive recursive argument checks.
+// A transient installed signature need not be decoded or looked up again.
+struct WalkGenericDecl {
+    owner_type: checked::Type = checked::ERR,
+    inherited: usize = 0,
+    single: bool = false,
+    // The number that the result is wanted as, for the type parameter `result`.
+    literal: checked::Type = checked::ERR,
+    result: usize = 0,
+    // The number wanted of a result only literals fill, if its bounds don't admit it.
+    unmet: checked::Type = checked::ERR,
+    // The type wanted of the call's result, for advice only.
+    wanted: checked::Type = checked::ERR,
+}
+
+fn WalkGenericDecl.of(row: SignatureRow) WalkGenericDecl {
+    return WalkGenericDecl{
+        owner_type: row.owner_type ?? checked::ERR,
+        inherited: row.owner_type_params,
+        single: row.single_type_params.len() != 0,
+        ..
+    }
+}
+
+fn (b: BodyInput).generic_decl_of(f: Callee) WalkGenericDecl {
+    if f.type_params.len() != 0 && f.slot >= b.written.start && f.slot < b.written.end {
+        return WalkGenericDecl.of(b.loaded_declaration(f.slot))
+    }
+    return WalkGenericDecl{ .. }
+}
+
+// Context resolves an otherwise entirely literal result variable. Check
+// the operand tags only: a typed sibling would bind it instead, and a
+// missing operand never lets the result invent a type argument.
+fn (d: mut WalkGenericDecl)->literal_result(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    s: Walk,
+    f: Callee,
+    args: []ast::ExprRef,
+    want: checked::Type,
+) {
+    d.wanted = want
+    let offset = usize(f.on_value)
+    let target: checked::Type
+    if want.is_optional() {
+        target = want.item()
+    } else {
+        target = want
+    }
+    if (
+        (!target.is_number() && b.types.param_numeric_bound(target) == 0)
+        || f.types.ret == null
+        || args.len() + offset != f.types.params.len()
+    ) {
+        return
+    }
+    let slot: ?usize = f.type_params.index_of(f.types.ret)
+    if slot == null || slot < d.inherited {
+        return
+    }
+    var found = false
+    for i, arg in args {
+        let formal: checked::Type = f.types.params[i + offset].type
+        if formal != f.types.ret {
+            if b.types.mentions_parameter(formal, f.type_params[slot]) {
+                return
+            }
+            continue
+        }
+        if !s.literal_like(b, src, a, arg, 0) {
+            return
+        }
+        found = true
+    }
+    let id: ?u32 = f.type_params[slot].named_index()
+    if !found || id == null || !b.types.holds(id) {
+        return
+    }
+    if numeric_meets(b.types.row(id).numeric, target, b.types.param_numeric_bound(target)) {
+        d.literal = target
+        d.result = slot
+    } else if target.is_number() {
+        d.unmet = target
+    }
+}
+
+// One row per call, in declaration order. An unbound variable cannot supply
+// a contextual type; only the first matching operand fixes its argument.
+struct WalkBindings {
+    args: List<checked::Type>,
+    valid: bool = true,
+    value: bool = false,
+    inherited: usize = 0,
+    single: bool = false,
+}
+
+fn WalkBindings.new(
+    b: mut BodyInput,
+    f: Callee,
+    receiver: checked::Type,
+    decl: WalkGenericDecl,
+) WalkBindings {
+    if f.type_params.len() == 0 {
+        return WalkBindings{ args: List<checked::Type>.new(), .. }
+    }
+    var bindings = WalkBindings{
+        args: List<checked::Type>.filled(f.type_params.len(), checked::ERR),
+        inherited: decl.inherited,
+        single: decl.single,
+        ..
+    }
+    if decl.literal != checked::ERR {
+        bindings.args[decl.result] = decl.literal
+    }
+    if receiver == checked::ERR {
+        return bindings
+    }
+    let written: checked::Type
+    if f.on_value {
+        written = f.types.params[0].type
+    } else {
+        written = decl.owner_type
+    }
+    if written != checked::ERR {
+        bindings.valid = bindings->bind(mut b, f, written, receiver)
+    }
+    return bindings
+}
+
+fn (g: mut WalkBindings)->bind(
+    b: mut BodyInput,
+    f: Callee,
+    formal: checked::Type,
+    actual: checked::Type,
+) bool {
+    if actual == checked::ERR || formal == checked::ERR {
+        return false
+    }
+    g->unify(b.types, f.type_params, formal, actual, 0)
+    // A new binding must explain the entire operand, including variables
+    // repeated in another position. Coercions need a checked adjustment.
+    return g.applied(mut b, f, formal) == actual
+}
+
+fn (g: mut WalkBindings)->unify(
+    types: TypeStore,
+    params: []checked::Type,
+    formal: checked::Type,
+    actual: checked::Type,
+    depth: usize,
+) {
+    if depth % 16 == 15 && host::stack_low() {
+        return
+    }
+    let base: checked::Type = formal.base()
+    if base.is_union() || actual.base().is_union() {
+        if base.is_union() && actual.is_union() && formal.depth() == actual.depth() {
+            g->unify(types, params, base.union_value(), actual.union_value(), depth + 1)
+            g->unify(types, params, base.union_error(), actual.union_error(), depth + 1)
+        }
+        return
+    }
+    var value: checked::Type = actual
+    for _ in 0..<formal.depth() {
+        if value.is_optional() {
+            value = value.item()
+        }
+    }
+    for j, p in params {
+        if p == base {
+            if g.args[j] == checked::ERR {
+                g.args[j] = value
+            }
+            return
+        }
+    }
+    let pi: ?u32 = base.named_index()
+    let ai: ?u32 = value.named_index()
+    if pi == null || ai == null || !types.holds(pi) || !types.holds(ai) {
+        return
+    }
+    let p: TypeRow = types.row(pi)
+    let a: TypeRow = types.row(ai)
+    if p.generic == null || p.generic != a.generic || p.args.len() != a.args.len() {
+        return
+    }
+    if p.pointer && a.args[0] == checked::VOID {
+        return
+    }
+    for i, arg in p.args {
+        g->unify(types, params, arg, a.args[i], depth + 1)
+    }
+}
+
+fn (g: WalkBindings).applied(b: mut BodyInput, f: Callee, t: checked::Type) checked::Type {
+    if f.type_params.len() == 0 {
+        return t
+    }
+    return g.substitute(mut b, f.type_params, t, 0)
+}
+
+fn (g: WalkBindings).substitute(
+    b: mut BodyInput,
+    params: []checked::Type,
+    t: checked::Type,
+    depth: usize,
+) checked::Type {
+    if depth % 16 == 15 && host::stack_low() {
+        return checked::ERR
+    }
+    let base: checked::Type = t.base()
+    var result: checked::Type = base
+    if base.is_union() {
+        let value: checked::Type = g.substitute(mut b, params, base.union_value(), depth + 1)
+        let err: checked::Type = g.substitute(mut b, params, base.union_error(), depth + 1)
+        if value.base().is_union() || err.named_index() == null {
+            return checked::ERR
+        }
+        result = value.error_union(err)
+    } else {
+        let id: ?u32 = base.named_index()
+        if id == null {
+            return t
+        }
+        let j: ?usize = params.index_of(base)
+        if j != null {
+            result = g.args[j]
+        } else {
+            if !b.types.holds(id) {
+                return checked::ERR
+            }
+            let row: TypeRow = b.types.row(id)
+            if !row.open {
+                return t
+            }
+            if row.generic == null {
+                return checked::ERR
+            }
+            var args = List<checked::Type>.new()
+            let generic: u32 = row.generic
+            for i in 0..<row.args.len() {
+                let arg: checked::Type = b.types.row(id).args[i]
+                let item: checked::Type = g.substitute(mut b, params, arg, depth + 1)
+                if item == checked::ERR {
+                    return checked::ERR
+                }
+                args->push(item)
+            }
+            // Substitution can turn an owned variable into plain data.
+            // Rebuild function modes before choosing the instance.
+            let shape: ?FuncShape = b.types.row(id).func.clone()
+            if shape != null {
+                result = b.types->function(shape, args)
+            } else {
+                result = b->instance_of(generic, args)
+            }
+        }
+    }
+    if (
+        result == checked::ERR
+        || usize(result.depth()) + usize(t.depth()) > usize(checked::MAX_DEPTH)
+    ) {
+        return checked::ERR
+    }
+    for _ in 0..<t.depth() {
+        result = result.optional()
+    }
+    return result
+}
+
+fn (types: TypeStore).is_known_type(t: checked::Type) bool {
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        return types.is_known_type(base.union_value()) && types.is_known_type(base.union_error())
+    }
+    let id: ?u32 = base.named_index()
+    return t != checked::ERR && (id == null || types.holds(id))
+}
+
+fn (b: BodyInput).unheld_parameter(f: Callee, first: usize) ?bool {
+    for variable in f.type_params[first..] {
+        let held: ?bool = b.held_parameter(f, variable)
+        if held != true {
+            if held == null {
+                return null
+            }
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a parameter of `f` holds the type parameter. Null if a type isn't known.
+fn (b: BodyInput).held_parameter(f: Callee, variable: checked::Type) ?bool {
+    for p in f.types.params {
+        if !b.types.is_known_type(p.type) {
+            return null
+        }
+        if b.types.mentions_parameter(p.type, variable) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (s: mut Walk)->generic_expr(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    k: ast::ExprKind,
+    want: checked::Type,
+) checked::Type {
+    match k {
+        ast::ExprKind.TypedValue => {
+            let target: ast::ExprKind = a.expr(k.value).kind
+            match target {
+                ast::ExprKind.Name => {
+                    let name: String = src.spelling(target.text)
+                    let constant: ?u32!RowError = b.consts.by_name.get(
+                        b.types.installed(),
+                        key_of(src.prefix(), name),
+                    )
+                    if s.slot(name) == 0 && constant.error == null && constant == null {
+                        return s->named_function(mut b, src, a, e, name, want, k.type_args)
+                    }
+                }
+                ast::ExprKind.Field => {
+                    let object: ast::ExprKind = a.expr(target.object).kind
+                    let text: String
+                    match object {
+                        ast::ExprKind.Name => text = src.spelling(object.text)
+                        _ => return s->stop(1200)
+                    }
+                    if target.arrow != null || target.colons || s.slot(text) != 0 {
+                        return s->stop(1200)
+                    }
+                    let on: checked::Type = b->spelled_type(src, text, a.expr(target.object).start)
+                    let id: ?u32 = on.named_index()
+                    if id == null || !b.types.holds(id) || b.types.row(id).variants != null {
+                        return s->stop(1200)
+                    }
+                    let slot: ?u32 = s->direct_method(b, on, target.name.text(src))
+                    if slot == null || slot < b.written.start || slot >= b.written.end {
+                        return s->stop(1200)
+                    }
+                    let row: SignatureRow = b.loaded_declaration(slot).clone()
+                    if !row.misdeclared && !row.shape_error {
+                        return s->function_value(mut b, src, a, e, row, want, k.type_args, on)
+                    }
+                }
+                ast::ExprKind.PathCall => {
+                    let module: ?u32 = b.scope.lookup(b.modules, target.module.text(src))
+                    if (
+                        module != null
+                        && target.value
+                        && target.type_args == null
+                        && b.scope.imported(module)
+                        && b.scope.binds[usize(module)] == target.module.text(src)
+                    ) {
+                        let name: String = target.name.text(src)
+                        if !src.in_std && b.modules.std_only(module) {
+                            return s->stop(322)
+                        }
+                        let constant: ?u32!RowError = b.consts.by_name.in_module(
+                            b.types.installed(),
+                            b.modules,
+                            module,
+                            name,
+                        )
+                        if constant.error == null && constant == null {
+                            return s->path_function(
+                                mut b,
+                                src,
+                                a,
+                                k.value,
+                                module,
+                                name,
+                                want,
+                                k.type_args,
+                            )
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return s->stop(1200)
+}
+
+fn (s: mut Walk)->named_function(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    name: String,
+    want: checked::Type,
+    written: ?ast::Ref<ast::TypeArgs>,
+) checked::Type {
+    let f: ?Callee = b.callees.get(name)
+    if f == null || f.slot < b.written.start || f.slot >= b.written.end {
+        return s->stop(14)
+    }
+    return s->function_value(
+        mut b,
+        src,
+        a,
+        e,
+        b.loaded_declaration(f.slot).clone(),
+        want,
+        written,
+        null,
+    )
+}
+
+fn (s: mut Walk)->path_function(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    module: u32,
+    name: String,
+    want: checked::Type,
+    written: ?ast::Ref<ast::TypeArgs>,
+) checked::Type {
+    let slot: ?u32!RowError = b.function_names.in_module(
+        b.types.installed(),
+        b.modules,
+        module,
+        name,
+    )
+    if slot.error == null && slot == null && written == null {
+        return s->unknown_path(mut b, src, a, e, [])
+    }
+    if slot.error != null || slot == null || slot >= b.written.end {
+        return s->stop(27)
+    }
+    if slot < b.written.start && !b.types.prefix_signatures.contains(slot) {
+        let prefix: ?Prefix = b.types.installed()
+        if prefix == null {
+            return s->stop(27)
+        }
+        let row: SignatureRow!BodyError = prefix.frozen_signature(slot)
+        if row.error != null {
+            return s->stop(27)
+        }
+        return s->function_value(mut b, src, a, e, row, want, written, null)
+    }
+    return s->function_value(
+        mut b,
+        src,
+        a,
+        e,
+        b.loaded_declaration(slot).clone(),
+        want,
+        written,
+        null,
+    )
+}
+
+fn (s: mut Walk)->function_value(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    row: SignatureRow,
+    want: checked::Type,
+    written: ?ast::Ref<ast::TypeArgs>,
+    receiver: ?checked::Type,
+) checked::Type {
+    let f: Callee = row.callee
+    let on: checked::Type = receiver ?? checked::ERR
+    let id: ?u32 = on.named_index()
+    let owner: ?u32
+    if id != null {
+        owner = b.types.row(id).decl(id)
+    } else {
+        owner = null
+    }
+    // The receiver fixes the owner prefix. Only the remaining variables
+    // need to be held by arguments of the expected function type.
+    let inherited: bool = receiver != null && row.owner_type_params != 0
+    let bound: bool = (
+        f.bound_static()
+        || (
+            receiver != null
+            && f.on_value
+            && f.types.params.len() != 0
+            && f.types.params[0].type == on
+            && (f.kind == SignatureKind.Constraint || f.kind == SignatureKind.Dispatch)
+        )
+    )
+    if f.iterator_ && written == null {
+        s->iterator_use_error(b, src, a, f, true)
+    }
+    if (
+        s.reason != 0
+        || (f.kind != SignatureKind.Declared && !bound)
+        || f.owner != owner
+        || (receiver != null && row.owner_type != on && !inherited && !bound)
+        || row.owner_type_params > f.type_params.len()
+        || (owner != null && f.access.src.in_std() && f.on_value && !b.capability_query(on, f))
+        || f.iterator_
+        || f.place != checked::ResultPlace.None
+        || f.twin
+        || (f.required_header != null && !bound)
+        || !b.can_call(src, f)
+    ) {
+        if (
+            written == null
+            && want == checked::ERR
+            && receiver != null
+            && f.access.src.in_std()
+            && f.on_value
+        ) {
+            s->method_value_error(b, src, a, f, on, e)
+        }
+        return s->stop(1211)
+    }
+    if f.slot < b.written.start {
+        b.types->demand_signature_types(f.types)
+    }
+    if inherited || f.slot < b.written.start {
+        for p in f.type_params {
+            b.types->demand_type(p)
+        }
+        if row.owner_type != null {
+            b.types->demand_type(row.owner_type)
+        }
+    }
+    var g = WalkBindings.new(mut b, f, on, WalkGenericDecl.of(row))
+    if !g.valid {
+        return s->stop(1211)
+    }
+    // What the receiver fixes, before the wanted type binds the rest.
+    var owner_types = List<checked::Type>.new()
+    if inherited {
+        owner_types->append(g.args[..<g.inherited])
+    }
+    if (
+        written != null
+        && !s->written_arguments(mut b, src, a, e, f, a.type_args.get(written), mut g, true)
+    ) {
+        return checked::ERR
+    }
+    if f.view != null || (want == checked::ERR && g.args.contains(checked::ERR)) {
+        if written == null && want == checked::ERR {
+            if s->unheld_value(b, src, a, e, f, row.owner_type_params) {
+                return checked::ERR
+            }
+            s->unhinted_value_error(b, src, a, e, f, row.owner_type_params)
+        }
+        return s->stop(1211)
+    }
+    var t: checked::Type = want
+    if want.is_optional() {
+        t = want.item()
+    } else if (
+        want == checked::ERR && (written != null || f.type_params.len() == row.owner_type_params)
+    ) {
+        t = g.function_type(mut b, f)
+    }
+    if !b.types.is_known_type(t) {
+        return s->stop(1211)
+    }
+    // An interface borrows the concrete function; it does not supply
+    // a signature. Leave witness conversion to the ordinary argument fit,
+    // and to its words where no function goes at all.
+    let expected: ?u32 = t.named_index()
+    let alone: bool
+    if expected != null && b.types.row(expected).iface != null {
+        alone = !row.exported
+    } else {
+        alone = !b.takes_function(t)
+    }
+    if alone && f.type_params.len() == 0 {
+        t = g.function_type(mut b, f)
+        if !b.types.is_known_type(t) {
+            return s->stop(1211)
+        }
+    }
+    let target: ?TypeRow = b.types.func_of(t).clone()
+    if target == null {
+        if row.exported && written == null && receiver == null {
+            return s->export_value(mut b, src, a, e, f, want)
+        }
+        if written == null && receiver == null {
+            return s->entry_missing(b, src, a, e, row, want)
+        }
+        return s->stop(1212)
+    }
+    if written == null && b.unheld_parameter(f, row.owner_type_params) != false {
+        if s->unheld_value(b, src, a, e, f, row.owner_type_params) {
+            return checked::ERR
+        }
+        return s->stop(1213)
+    }
+    let actual: checked::Type = g->match_function(mut b, mut s, f, t, target)
+    if actual == checked::ERR {
+        if (
+            s->stored_callback(mut b, src, a, e, f, t, target, owner_types)
+            || s->function_mismatch(mut b, src, a, e, f, t, owner_types)
+        ) {
+            return checked::ERR
+        }
+        return s->stop(1214)
+    }
+    if want == checked::ERR && g.single {
+        return s->stop(1211)
+    }
+    g.value = true
+    if b.type_parameters.len() != 0 && f.type_params.len() != 0 && s.confirm_site == null {
+        s->confirmation_slot()
+    }
+    let args: checked::Run<checked::Type> = s->finish_generics(b, src, a, e, f, g, t)
+    if s.reason != 0 {
+        return checked::ERR
+    }
+    s.called->push(f.slot)
+    s.path = 0
+    if actual != t {
+        // Coercion gives the same declaration a consuming signature. Keep
+        // both checked names, but only the adapted one reaches the caller.
+        s->function_name(b, actual, f.slot, args)
+        s.adapted_name = actual
+    }
+    return s->function_name(b, t, f.slot, args)
+}
+
+fn (s: mut Walk)->function_name(
+    b: BodyInput,
+    t: checked::Type,
+    slot: u32,
+    args: checked::Run<checked::Type>,
+) checked::Type {
+    if slot < b.written.start + u32(b.sigs.len()) {
+        s.function_values->push(slot)
+    }
+    return s->emit(t, checked::ExprKind.Func{ func: slot, type_args: args })
+}
+
+// A consuming callback may borrow or mutate its argument instead. Its
+// declared shape still determines whether an anonymous argument is safe.
+fn (g: mut WalkBindings)->match_function(
+    b: mut BodyInput,
+    s: mut Walk,
+    f: Callee,
+    want: checked::Type,
+    target: TypeRow,
+) checked::Type {
+    let shape: ?FuncShape = target.func
+    let ret: ?checked::Type = f.types.ret
+    if shape == null || shape.modes.len() != f.types.params.len() || shape.ret != (ret != null) {
+        return checked::ERR
+    }
+    var adapt = false
+    for i, p in f.types.params {
+        let mode: ParamMode = shape.modes[i]
+        let t: checked::Type = target.args[i]
+        if !b.types.is_known_type(t) || !b.types.is_known_type(p.type) {
+            return checked::ERR
+        }
+        let owned: bool = p.owned && !b.types->own_means_nothing(t)
+        if (
+            p.owned
+            && b.types.ready
+            && !b.types.primitive(t)
+            && !b.types.is_open(t)
+            && !b.types.is_func(t)
+            && !b.types.is_slice(t)
+            && b.types.iface_in(t) == null
+        ) {
+            s->move_plain(mut b, t)
+        }
+        if mode == ParamMode.Own {
+            adapt = adapt || !owned
+        } else if owned || p.writable != (mode == ParamMode.Mut) {
+            return checked::ERR
+        }
+        if (
+            (!owned && !p.writable && b.types.is_func(t) && !b.types.is_func(p.type))
+            || !g->bind(mut b, f, p.type, t)
+        ) {
+            return checked::ERR
+        }
+    }
+    if (
+        g.args.contains(checked::ERR)
+        || (ret != null && g.applied(mut b, f, ret) != target.args[shape.modes.len()])
+    ) {
+        return checked::ERR
+    }
+    if adapt {
+        return b.types->function(f.fn_shape(), target.args)
+    }
+    return want
+}
+
+fn (f: Callee).fn_shape() FuncShape {
+    var modes = List<ParamMode>.new()
+    for p in f.types.params {
+        if p.writable {
+            modes->push(ParamMode.Mut)
+        } else if p.owned {
+            modes->push(ParamMode.Own)
+        } else {
+            modes->push(ParamMode.Borrow)
+        }
+    }
+    return FuncShape{ modes: own modes, ret: f.types.ret != null }
+}
+
+fn (g: WalkBindings).function_type(b: mut BodyInput, f: Callee) checked::Type {
+    var args = List<checked::Type>.new()
+    for p in f.types.params {
+        args->push(g.applied(mut b, f, p.type))
+    }
+    let ret: ?checked::Type = f.types.ret
+    if ret != null {
+        args->push(g.applied(mut b, f, ret))
+    }
+    if args.contains(checked::ERR) {
+        return checked::ERR
+    }
+    return b.types->function(f.fn_shape(), args)
+}
+
+fn (b: mut BodyInput)->concrete_function(f: Callee) checked::Type {
+    let g = WalkBindings{ args: List<checked::Type>.new(), .. }
+    return g.function_type(mut b, f)
+}
+
+// A named generic callback may precede the operand that fixes its type.
+// Consult only a self-typed leaf of the call. Its normal argument turn
+// still checks the expression and records any reads, loans and moves.
+fn (s: Walk).callback_peer(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    args: []ast::ExprRef,
+) checked::Type {
+    let first: ast::ExprKind = a.expr(args[0]).kind
+    match first {
+        ast::ExprKind.Name => {
+            let name: String = src.spelling(first.text)
+            let callback: ?Callee = b.callees.get(name)
+            if callback == null || callback.type_params.len() == 0 || s.slot(name) != 0 {
+                return checked::ERR
+            }
+        }
+        ast::ExprKind.PathCall, ast::ExprKind.Field => {}
+        _ => return checked::ERR
+    }
+    let k: ast::ExprKind = a.expr(args[args.len() - 1]).kind
+    match k {
+        ast::ExprKind.Name => {
+            let i: usize = s.slot(src.spelling(k.text))
+            if i != 0 {
+                let t: checked::Type = s.locals[i - 1].type
+                let id: ?u32 = t.named_index()
+                if (
+                    t.is_number()
+                    || t == checked::BOOL
+                    || t == checked::STRING
+                    || (id != null && b.types.holds(id) && b.types.row(id).param)
+                ) {
+                    return t
+                }
+            }
+        }
+        ast::ExprKind.Float => return checked::TYPE_F64
+        ast::ExprKind.String => return checked::STRING
+        ast::ExprKind.Bool => return checked::BOOL
+        ast::ExprKind.Call => {
+            let t: ?checked::Type = checked::Type.from_name(k.callee.text(src))
+            if (
+                t != null
+                && t.is_number()
+                && k.args.count == 1
+                && k.type_args == null
+                && is_number_literal(a.expr(a.operands.get(k.args)[0]).kind)
+            ) {
+                return t
+            }
+        }
+        _ => {}
+    }
+    return checked::ERR
+}
+
+fn (s: Walk).inferred_callback(b: BodyInput) bool {
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        return false
+    }
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Func => {
+            if k.type_args.count == 0 || k.func >= b.written.end {
+                return false
+            }
+            return (
+                k.func < b.written.start
+                || usize(k.type_args.count) > b.loaded_declaration(k.func).owner_type_params
+            )
+        }
+        _ => return false
+    }
+}
+
+// Narrowings borrow their receiver and must remain direct calls. A public
+// predicate has no such lifetime: its result is just a boolean.
+fn (b: BodyInput).capability_query(on: checked::Type, f: Callee) bool {
+    let cap: ?RulesCapability = b.types.capability_of(on)
+    return (
+        cap != null
+        && cap.public_method(f.short)
+        && cap.narrowing_example(f.short) == null
+        && f.types.params.len() == 1
+        && f.types.params[0].type == on
+        && f.types.ret == checked::BOOL
+    )
+}
+
+// Whether the name of some function may stand where `t` is wanted.
+fn (b: BodyInput).takes_function(t: checked::Type) bool {
+    return b.types.is_func(t) || b.types.c_function(t) != null || b.types.pointee(t) != null
+}

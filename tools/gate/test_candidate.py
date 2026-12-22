@@ -544,7 +544,7 @@ if [ -n "${KOVA_INTERNAL_FACTS_CENSUS:-}" ]; then
 fi
 if [ "$1" = test ]; then
     if [ "$2" = --list ]; then
-        echo "package kova_selfhost at $3" >&2
+        echo "package kova_compiler at $3" >&2
         if [ "$FAULT" != dropped ]; then echo 'src/a.test.kova: first'; fi
         echo 'src/parser/format.test.kova: second'
         exit 0

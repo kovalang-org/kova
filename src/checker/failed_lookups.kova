@@ -1,10 +1,10 @@
-//! What a name that means nothing here is told: the rules both walks share
-//! once the lookup itself has failed.
-import kova_selfhost::ast
-import kova_selfhost::checked
-import kova_selfhost::parser
+//! What a name that means nothing here is told: the rules the walk asks once
+//! the lookup itself has failed.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::parser
 
-fn (c: mut Engine)->failed_name(
+fn (c: mut Rules)->failed_name(
     e: ast::ExprRef,
     parent: ?ast::ExprRef,
     name: String,
@@ -15,22 +15,22 @@ fn (c: mut Engine)->failed_name(
         match k {
             ast::ExprKind.MethodCall => {
                 let member: String = k.name.text(c.src).clone()
-                if c.engine_is_rejected(name, member) || try c->failed_type(e) {
+                if c.is_rejected(name, member) || try c->failed_type(e) {
                     return
                 }
-                if try c->engine_unknown_receiver(parent, name, member, k.args) {
+                if try c->unknown_receiver(parent, name, member, k.args) {
                     return
                 }
             }
             ast::ExprKind.Field => {
-                if try c->failed_type(e) || try c->engine_module_dot_name(parent) {
+                if try c->failed_type(e) || try c->module_dot_name(parent) {
                     return
                 }
             }
             _ => {}
         }
         try c->proven_absent(name)
-        try c->engine_unknown_value(e, name, null)
+        try c->unknown_value(e, name, null)
         return
     }
     try c->proven_absent(name)
@@ -39,27 +39,22 @@ fn (c: mut Engine)->failed_name(
         let stmt: ast::Stmt = c.file.arena.all_statements()[usize(current.index)]
         match stmt {
             ast::Stmt.Assign => {
-                if (
-                    c.engine_place_root(stmt.value.target) == e
-                    && !try c->engine_written_types_names_type(name)
-                ) {
-                    try c->engine_unknown_name(c.file.arena.expr(e).start, name, "var")
+                if c.place_root(stmt.value.target) == e && !try c->written_types_names_type(name) {
+                    try c->unknown_name(c.file.arena.expr(e).start, name, "var")
                     return
                 }
             }
             _ => {}
         }
     }
-    try c->engine_unknown_value(e, name, want)
+    try c->unknown_value(e, name, want)
 }
 
 // A name the walk doesn't bind may still be declared: a function another
 // rule refuses here, or a constant.
-fn (c: mut Engine)->proven_absent(name: String) !BodyError {
+fn (c: mut Rules)->proven_absent(name: String) !BodyError {
     let found: bool = (
-        c.engine_find_local(name) != null
-        || try c.engine_find_const(name) != null
-        || try c->engine_find_fn(name) != null
+        c.find_local(name) != null || try c.find_const(name) != null || try c->find_fn(name) != null
     )
     if found {
         return BodyError.OutsideSlice
@@ -67,31 +62,31 @@ fn (c: mut Engine)->proven_absent(name: String) !BodyError {
 }
 
 // A written type with an error of its own. A sound one is no failed lookup.
-fn (c: mut Engine)->failed_type(e: ast::ExprRef) bool!BodyError {
-    let t: ?checked::Type = try c->engine_type_named(e)
+fn (c: mut Rules)->failed_type(e: ast::ExprRef) bool!BodyError {
+    let t: ?checked::Type = try c->type_named(e)
     if t != null && t != checked::ERR {
         return BodyError.OutsideSlice
     }
     return t != null
 }
 
-fn (c: mut Engine)->failed_call(e: ast::ExprRef, want: ?checked::Type) !BodyError {
+fn (c: mut Rules)->failed_call(e: ast::ExprRef, want: ?checked::Type) !BodyError {
     let k: ast::ExprKind = c.file.arena.expr(e).kind
     match k {
         ast::ExprKind.Call => {
             let name: String = k.callee.text(c.src).clone()
-            if try c->engine_called_variant(e, name, want) {
+            if try c->called_variant(e, name, want) {
                 return
             }
-            if try c->engine_written_types_names_type(name) {
+            if try c->written_types_names_type(name) {
                 try c->failed_type_call(e, k.callee, k.args)
                 return
             }
             try c->proven_absent(name)
             // A statement of its own gives its value to nothing.
             let alone: bool = c.ctx.statement.alone == e && !c.ctx.statement.alone_ret
-            if alone || (try c->engine_wrapped_value(name, k.callee, k.args, want)) == null {
-                try c->engine_unknown_call(e, name)
+            if alone || (try c->wrapped_value(name, k.callee, k.args, want)) == null {
+                try c->unknown_call(e, name)
             }
         }
         _ => panic("expected a bare call")
@@ -100,22 +95,20 @@ fn (c: mut Engine)->failed_call(e: ast::ExprRef, want: ?checked::Type) !BodyErro
 
 // A type called as if it were a function. Numbers convert, and an array
 // around its literal is one: neither is a failed lookup.
-fn (c: mut Engine)->failed_type_call(
+fn (c: mut Rules)->failed_type_call(
     e: ast::ExprRef,
     name: ast::Name,
     args: ast::Run<ast::ExprRef>,
 ) !BodyError {
-    let ty: checked::Type = try c->engine_resolve_type(name)
-    if (
-        ty.is_number() || ty.is_lanes() || ty == checked::BOOL || try c->engine_array_of(ty) != null
-    ) {
+    let ty: checked::Type = try c->resolve_type(name)
+    if ty.is_number() || ty.is_lanes() || ty == checked::BOOL || try c->array_of(ty) != null {
         return BodyError.OutsideSlice
     }
-    try c->engine_struct_call(e, ty, name, args)
+    try c->struct_call(e, ty, name, args)
 }
 
 // A module or its member that isn't there, or that this file didn't import.
-fn (c: mut Engine)->failed_path(e: ast::ExprRef) !BodyError {
+fn (c: mut Rules)->failed_path(e: ast::ExprRef) !BodyError {
     let node: ast::Expr = c.file.arena.expr(e)
     let k: ast::ExprKind = node.kind
     match k {
@@ -124,9 +117,9 @@ fn (c: mut Engine)->failed_path(e: ast::ExprRef) !BodyError {
             let path: String = k.module.text(c.src)
             if (
                 k.type_args != null
-                && c.input.scope.engine_file_scope_lookup(c.input.modules, path) == null
-                && c.input.modules.engine_modules_find(path) == null
-                && try c->engine_parse_habit(e, null, false)
+                && c.input.scope.file_scope_lookup(c.input.modules, path) == null
+                && c.input.modules.modules_find(path) == null
+                && try c->parse_habit(e, null, false)
             ) {
                 return
             }
@@ -135,12 +128,12 @@ fn (c: mut Engine)->failed_path(e: ast::ExprRef) !BodyError {
             if (
                 !k.value
                 && ast::is_type_shaped(word)
-                && try c->engine_written_types_names_type(written.text(c.src).clone())
+                && try c->written_types_names_type(written.text(c.src).clone())
             ) {
                 try c->failed_type_call(e, written, k.args)
                 return
             }
-            let m: ?u32 = try c->engine_path_module(e)
+            let m: ?u32 = try c->path_module(e)
             if m == null {
                 return
             }
@@ -149,25 +142,25 @@ fn (c: mut Engine)->failed_path(e: ast::ExprRef) !BodyError {
                 return BodyError.OutsideSlice
             }
             let name: String = k.name.text(c.src).clone()
-            if (try c->engine_module_fn(m, name)) != null {
+            if (try c->module_fn(m, name)) != null {
                 return
             }
             if k.value {
-                if try c.engine_module_const_slot(m, name) != null {
+                if try c.module_const_slot(m, name) != null {
                     return
                 }
-                if try c->engine_unknown_module_const(e, m) {
+                if try c->unknown_module_const(e, m) {
                     return
                 }
             }
-            try c->engine_module_unknown(e, m)
+            try c->module_unknown(e, m)
         }
         _ => panic("expected a path")
     }
 }
 
 // The place the statement being checked assigns.
-fn (c: Engine).c_target() ?ast::ExprRef {
+fn (c: Rules).c_target() ?ast::ExprRef {
     let current: ?ast::Ref<ast::Stmt> = c.ctx.statement.current
     if current == null {
         return null
@@ -180,7 +173,7 @@ fn (c: Engine).c_target() ?ast::ExprRef {
 }
 
 // A function of `c.h` whose signature isn't the one wanted here.
-fn (c: mut Engine)->failed_c_function(e: ast::ExprRef, want: checked::Type) !BodyError {
+fn (c: mut Rules)->failed_c_function(e: ast::ExprRef, want: checked::Type) !BodyError {
     let k: ast::ExprKind = c.file.arena.expr(e).kind
     match k {
         ast::ExprKind.PathCall => {
@@ -192,13 +185,13 @@ fn (c: mut Engine)->failed_c_function(e: ast::ExprRef, want: checked::Type) !Bod
                 return BodyError.OutsideSlice
             }
             let signature: u32 = h.table.functions()[usize(f)].value.signature
-            let ft: ?EngineFnTypeKey = try c->engine_c_function(want)
+            let ft: ?RulesFnTypeKey = try c->c_function(want)
             if ft == null {
                 return BodyError.OutsideSlice
             }
-            let adapted: bool = (try c->engine_ours(want)) != null
-            let wanted: EngineAbiKey = c.engine_abi_key(ft.record)
-            let actual = EngineAbiKey.Native{ header: number, signature: signature }
+            let adapted: bool = (try c->export_fn_record(want)) != null
+            let wanted: RulesAbiKey = c.abi_key(ft.record)
+            let actual = RulesAbiKey.Native{ header: number, signature: signature }
             if !try c->native_mismatch(e, name, f, want, actual, wanted, adapted) {
                 return BodyError.OutsideSlice
             }
@@ -209,7 +202,7 @@ fn (c: mut Engine)->failed_c_function(e: ast::ExprRef, want: checked::Type) !Bod
 
 // A name after `c::` that is no function, constant or type of `c.h`: C's
 // variables and the macros only C can expand among them.
-fn (c: mut Engine)->failed_c_name(e: ast::ExprRef) !BodyError {
+fn (c: mut Rules)->failed_c_name(e: ast::ExprRef) !BodyError {
     let k: ast::ExprKind = c.file.arena.expr(e).kind
     match k {
         ast::ExprKind.PathCall => {
@@ -219,7 +212,7 @@ fn (c: mut Engine)->failed_c_name(e: ast::ExprRef) !BodyError {
                 return BodyError.OutsideSlice
             }
             let constant: ?u32 = h.constants.get(name)
-            let type_: bool = h.typedefs.contains(name) || c.engine_spelling_of(name) != null
+            let type_: bool = h.typedefs.contains(name) || c.spelling_of(name) != null
             if constant != null || type_ {
                 // Neither is called or assigned here.
                 if !k.value || c.c_target() == e {
@@ -240,7 +233,7 @@ fn (c: mut Engine)->failed_c_name(e: ast::ExprRef) !BodyError {
                         if stmt.value.target == e {
                             let op: ?ast::BinOp = stmt.value.op
                             let given: ast::ExprRef = stmt.value.value
-                            if !try c->engine_assigned(e, op, given) {
+                            if !try c->refuse_c_assignment(e, op, given) {
                                 return BodyError.OutsideSlice
                             }
                             return
@@ -255,18 +248,18 @@ fn (c: mut Engine)->failed_c_name(e: ast::ExprRef) !BodyError {
             } else {
                 called = k.args.len()
             }
-            try c->engine_not_found(k.name, h.number, true, called)
+            try c->c_name_not_found(k.name, h.number, true, called)
         }
         _ => panic("expected a path")
     }
 }
 
 // `[N]T.filled(x)` of an item without `clone`.
-fn (c: mut Engine)->failed_filled(e: ast::ExprRef, item: checked::Type) !BodyError {
+fn (c: mut Rules)->failed_filled(e: ast::ExprRef, item: checked::Type) !BodyError {
     let k: ast::ExprKind = c.file.arena.expr(e).kind
     match k {
         ast::ExprKind.MethodCall => {
-            let x: String = c.engine_source(k.object)
+            let x: String = c.source(k.object)
             if !try c->uncopied_item(k.name.start, item, x) {
                 return BodyError.OutsideSlice
             }
@@ -276,7 +269,7 @@ fn (c: mut Engine)->failed_filled(e: ast::ExprRef, item: checked::Type) !BodyErr
 }
 
 // A constant that its module, or its test files, keep to themselves.
-fn (c: mut Engine)->failed_constant(e: ast::ExprRef, slot: u32) !BodyError {
+fn (c: mut Rules)->failed_constant(e: ast::ExprRef, slot: u32) !BodyError {
     let node: ast::Expr = c.file.arena.expr(e)
     let k: ast::ExprKind = node.kind
     match k {
@@ -292,76 +285,76 @@ fn (c: mut Engine)->failed_constant(e: ast::ExprRef, slot: u32) !BodyError {
         }
         _ => {}
     }
-    let name: String = c.engine_source(e)
+    let name: String = c.source(e)
     if try c->const_shown(node.start, name, slot) {
         return BodyError.OutsideSlice
     }
 }
 
-fn (c: mut Engine)->failed_variant(e: ast::ExprRef, id: u32) !BodyError {
+fn (c: mut Rules)->failed_variant(e: ast::ExprRef, id: u32) !BodyError {
     let k: ast::ExprKind = c.file.arena.expr(e).kind
     match k {
         ast::ExprKind.MethodCall => {
             let name: String = k.name.text(c.src).clone()
-            let variant: ?u32 = (try c->engine_table_type_at(id)).record_variant(name)
-            let label = "${c.engine_source(k.object)}.${name}"
-            let record = EngineRecordKey{ index: id, variant: variant }
-            try c->engine_variant_called(e, k.name.start, label, label, record, k.args)
+            let variant: ?u32 = (try c->table_type_at(id)).record_variant(name)
+            let label = "${c.source(k.object)}.${name}"
+            let record = RulesRecordKey{ index: id, variant: variant }
+            try c->variant_called(e, k.name.start, label, label, record, k.args)
         }
         _ => panic("expected a method call")
     }
 }
 
-fn (c: mut Engine)->failed_count(
+fn (c: mut Rules)->failed_count(
     e: ast::ExprRef,
     slot: u32,
     on_value: bool,
     args: ast::Run<ast::ExprRef>,
 ) !BodyError {
-    let sig: EngineSignature = try c->engine_signature_at(slot)
-    let name: String = try c->engine_named(sig)
+    let sig: RulesSignature = try c->signature_at(slot)
+    let name: String = try c->named(sig)
     let params = checked::Run<u32>{
         start: u32(on_value),
-        count: u32((try c->engine_signature_row(sig)).callee.types.params.len()) - u32(on_value),
+        count: u32((try c->signature_row(sig)).callee.types.params.len()) - u32(on_value),
     }
-    if try c->engine_keyword_args(sig, e, name, params, args) {
+    if try c->keyword_args(sig, e, name, params, args) {
         return
     }
-    try c->engine_wrong_count(sig, e, on_value, name, args)
+    try c->wrong_count(sig, e, on_value, name, args)
 }
 
 // A function that was found, but is no call its declaration allows: an
 // iterator outside a loop's header, the wrong arrow, or a value in place of
 // the type or the other way round. `walked` is the call a loop walks.
-fn (c: mut Engine)->failed_use(e: ast::ExprRef, slot: u32, on_type: bool, walked: bool) !BodyError {
-    let sig: EngineSignature = try c->engine_signature_at(slot)
+fn (c: mut Rules)->failed_use(e: ast::ExprRef, slot: u32, on_type: bool, walked: bool) !BodyError {
+    let sig: RulesSignature = try c->signature_at(slot)
     if walked {
-        c.ctx.form = EngineLoopForm{ call: e, item: c.out->intern(""), writable: false, at: 0, .. }
+        c.ctx.form = RulesLoopForm{ call: e, item: c.out->intern(""), writable: false, at: 0, .. }
     }
     let node: ast::Expr = c.file.arena.expr(e)
     let k: ast::ExprKind = node.kind
     match k {
         ast::ExprKind.MethodCall => {
             if on_type {
-                if (try c->engine_signature_row(sig)).callee.on_value {
-                    try c->engine_call_on_value(e, sig)
+                if (try c->signature_row(sig)).callee.on_value {
+                    try c->call_on_value(e, sig)
                 } else {
-                    try c->engine_iterator_in_loop(e, k.name.start, sig, k.args)
+                    try c->iterator_in_loop(e, k.name.start, sig, k.args)
                 }
                 return
             }
             let receiver: checked::ExprId = try c->lent_value(k.object)
-            try c->engine_call_told(e, slot, receiver)
+            try c->call_told(e, slot, receiver)
         }
-        ast::ExprKind.Call => try c->engine_iterator_in_loop(e, node.start, sig, k.args)
-        ast::ExprKind.PathCall => try c->engine_iterator_in_loop(e, node.start, sig, k.args)
+        ast::ExprKind.Call => try c->iterator_in_loop(e, node.start, sig, k.args)
+        ast::ExprKind.PathCall => try c->iterator_in_loop(e, node.start, sig, k.args)
         _ => return BodyError.OutsideSlice
     }
 }
 
 // A function that the type of `object`, or the type written there, doesn't
 // have. One that exists, or that the compiler provides, is no failed lookup.
-fn (c: mut Engine)->failed_method(e: ast::ExprRef, on_type: ?checked::Type) !BodyError {
+fn (c: mut Rules)->failed_method(e: ast::ExprRef, on_type: ?checked::Type) !BodyError {
     let k: ast::ExprKind = c.file.arena.expr(e).kind
     match k {
         ast::ExprKind.MethodCall => {
@@ -371,13 +364,13 @@ fn (c: mut Engine)->failed_method(e: ast::ExprRef, on_type: ?checked::Type) !Bod
             }
             let receiver: checked::ExprId = try c->lent_value(k.object)
             let t: checked::Type = c.out.expr(receiver).type
-            if try c->engine_range_end_reversed(e, t) {
+            if try c->range_end_reversed(e, t) {
                 return
             }
             try c->failed_value_method(e, receiver, k.object, k.name, k.args)
             let object: ast::ExprRef = parser::strip_parens(k.object, c.file.arena)
             match c.file.arena.expr(object).kind {
-                ast::ExprKind.Name => try c->engine_module_on_local(e, 0)
+                ast::ExprKind.Name => try c->module_on_local(e, 0)
                 _ => {}
             }
         }
@@ -386,7 +379,7 @@ fn (c: mut Engine)->failed_method(e: ast::ExprRef, on_type: ?checked::Type) !Bod
 }
 
 // Whether the statement being checked is a loop.
-fn (c: Engine).names_loop() bool {
+fn (c: Rules).names_loop() bool {
     let current: ?ast::Ref<ast::Stmt> = c.ctx.statement.current
     if current == null {
         return true
@@ -397,17 +390,17 @@ fn (c: Engine).names_loop() bool {
     }
 }
 
-fn (c: mut Engine)->failed_optional(e: ast::ExprRef, t: checked::Type) !BodyError {
+fn (c: mut Rules)->failed_optional(e: ast::ExprRef, t: checked::Type) !BodyError {
     let k: ast::ExprKind = c.file.arena.expr(e).kind
     match k {
         ast::ExprKind.MethodCall => {
-            try c->engine_optional_call_told(k.object, t, k.name, k.args, k.arrow)
+            try c->optional_call_told(k.object, t, k.name, k.args, k.arrow)
             // The advice binds the value: the walk has its type.
             let last: usize = c.diags.items.len() - 1
             let fix: String = c.diags.items[last].fix.clone() ?? ""
-            let bound: ?usize = fix.index_of(" = ${try c->engine_text(k.object)}`")
+            let bound: ?usize = fix.index_of(" = ${try c->text(k.object)}`")
             if bound != null && fix[..<bound].contains("as in `let ") {
-                let ty: String = try c->engine_tn(t)
+                let ty: String = try c->type_text(t)
                 c.diags.items[last].fix = "${fix[..<bound]}: ${ty}${fix[bound..]}"
             }
         }
@@ -415,7 +408,7 @@ fn (c: mut Engine)->failed_optional(e: ast::ExprRef, t: checked::Type) !BodyErro
     }
 }
 
-fn (c: mut Engine)->failed_value_method(
+fn (c: mut Rules)->failed_value_method(
     e: ast::ExprRef,
     receiver: checked::ExprId,
     object: ast::ExprRef,
@@ -424,21 +417,21 @@ fn (c: mut Engine)->failed_value_method(
 ) !BodyError {
     let name: String = word.text(c.src).clone()
     let t: checked::Type = c.out.expr(receiver).type
-    let ty: String = try c->engine_tn(t)
+    let ty: String = try c->type_text(t)
     // An optional or an error is tested first, whatever its value has.
-    if t == checked::ERR || t.is_optional() || t.is_union() || c.engine_is_rejected(ty, name) {
+    if t == checked::ERR || t.is_optional() || t.is_union() || c.is_rejected(ty, name) {
         return BodyError.OutsideSlice
     }
     if (
         parser::is_one_of(name, ["chunks", "reversed", "rev", "reverse", "toReversed"])
-        && (try c->engine_types_list_of(t) != null || try c->engine_array_of(t) != null)
+        && (try c->types_list_of(t) != null || try c->array_of(t) != null)
     ) {
         if name == "chunks" {
-            try c->engine_chunks_form(e, receiver, false)
+            try c->chunks_form(e, receiver, false)
             return
         }
         if name == "reversed" {
-            try c->engine_reversed_form(e, receiver, false)
+            try c->reversed_form(e, receiver, false)
             return
         }
         // Another spelling of the loop form, which the loop reports.
@@ -446,12 +439,12 @@ fn (c: mut Engine)->failed_value_method(
             return BodyError.OutsideSlice
         }
     }
-    if name == "hash" && try c->engine_compiler_hashes(t) {
-        try c->engine_hash_call(e, receiver)
+    if name == "hash" && try c->compiler_hashes(t) {
+        try c->hash_call(e, receiver)
         return
     }
-    if try c->engine_array_of(t) != null {
-        if try c->engine_array_receiver(e, receiver) != null {
+    if try c->array_of(t) != null {
+        if try c->array_receiver(e, receiver) != null {
             return BodyError.OutsideSlice
         }
         return
@@ -459,11 +452,11 @@ fn (c: mut Engine)->failed_value_method(
     let named: ?u32 = t.named_index()
     var field: ?checked::Type = null
     if named != null {
-        if try c->engine_find_attached(named, name) != null {
+        if try c->find_attached(named, name) != null {
             return BodyError.OutsideSlice
         }
-        let row: TypeRow = try c->engine_table_type_at(named)
-        let member: ?u32 = c.engine_types_field(named, name)
+        let row: TypeRow = try c->table_type_at(named)
+        let member: ?u32 = c.types_field(named, name)
         if member != null {
             field = row.fields[usize(member)].type
         }
@@ -471,23 +464,23 @@ fn (c: mut Engine)->failed_value_method(
             return
         }
     } else {
-        if try c->engine_find_builtin(t, name) != null {
+        if try c->find_builtin(t, name) != null {
             return BodyError.OutsideSlice
         }
         if try c->failed_operator(e, t, false) {
             return
         }
     }
-    let cap: ?EngineCapability = try c->engine_types_capability(t)
+    let cap: ?RulesCapability = try c->types_capability(t)
     if cap != null && (cap.public_method(name) || name == "within") {
-        if cap != EngineCapability.Cpu || name != "within" {
+        if cap != RulesCapability.Cpu || name != "within" {
             return BodyError.OutsideSlice
         }
-        try c->engine_cpu_within(word, args)
+        try c->refuse_cpu_within(word, args)
         return
     }
     if t == checked::STRING {
-        if !try c->engine_string_told(e) {
+        if !try c->string_told(e) {
             return BodyError.OutsideSlice
         }
         return
@@ -496,108 +489,108 @@ fn (c: mut Engine)->failed_value_method(
         if t.is_mask() && name == "select" {
             return BodyError.OutsideSlice
         }
-        try c->engine_vectors_method(e, receiver)
+        try c->vectors_method(e, receiver)
         return
     }
-    if named == null || try c->engine_types_func_of(t) != null {
+    if named == null || try c->types_func_of(t) != null {
         if (t.is_number() || t == checked::BOOL) && try c->failed_line(e, t, "no-function") {
             return
         }
-        try c->engine_builtin_miss(e, t)
+        try c->builtin_miss(e, t)
         return
     }
     if field != null {
         // A C function's pointer has rules of its own.
-        if try c->engine_c_function(field) != null {
+        if try c->c_function(field) != null {
             return BodyError.OutsideSlice
         }
-        if try c->engine_types_func_of(field.base()) != null {
-            try c->engine_field_called(e, t, field)
+        if try c->types_func_of(field.base()) != null {
+            try c->field_called(e, t, field)
             return
         }
     }
-    try c->engine_attached(e, named, object, word, args, false)
+    try c->attached_call(e, named, object, word, args, false)
 }
 
-fn (c: mut Engine)->failed_type_method(
+fn (c: mut Rules)->failed_type_method(
     e: ast::ExprRef,
     t: checked::Type,
     word: ast::Name,
     args: ast::Run<ast::ExprRef>,
 ) !BodyError {
     let name: String = word.text(c.src).clone()
-    let ty: String = try c->engine_tn(t)
-    if c.engine_is_rejected(ty, name) || try c->engine_array_of(t) != null {
+    let ty: String = try c->type_text(t)
+    if c.is_rejected(ty, name) || try c->array_of(t) != null {
         return BodyError.OutsideSlice
     }
     let named: ?u32 = t.named_index()
     if named != null {
-        if try c->engine_find_attached(named, name) != null {
+        if try c->find_attached(named, name) != null {
             return BodyError.OutsideSlice
         }
-        if (name == "wrap" || name == "checked") && (try c->engine_table_type_at(named)).param {
+        if (name == "wrap" || name == "checked") && (try c->table_type_at(named)).param {
             // What a numeric constraint grants has rules of its own.
             return BodyError.OutsideSlice
         }
         if !try c->failed_operator(e, t, true) {
             let written: ast::ExprRef = c.method_object(e)
-            try c->engine_attached(e, named, written, word, args, true)
+            try c->attached_call(e, named, written, word, args, true)
         }
         return
     }
-    if try c->engine_find_builtin(t, name) != null {
+    if try c->find_builtin(t, name) != null {
         return BodyError.OutsideSlice
     }
     if try c->failed_operator(e, t, true) {
         return
     }
     if t.is_lanes() {
-        try c->engine_vectors_type_miss(e, t)
+        try c->vectors_type_miss(e, t)
         return
     }
     let one: bool = args.len() == 1
     if t == checked::STRING {
         if name == "new" && args.len() == 0 {
-            try c->engine_empty_string(e, word.start)
+            try c->empty_string(e, word.start)
         } else if name != "from" && name != "over" {
-            try c->engine_string_type_miss(word, args)
+            try c->string_type_miss(word, args)
         } else if one {
             return BodyError.OutsideSlice
         } else if name == "from" {
-            try c->engine_sole_arg(e, "String.from", "the list of bytes", "String.from(own list)")
+            try c->sole_arg(e, "String.from", "the list of bytes", "String.from(own list)")
         } else {
-            try c->engine_sole_arg(e, "String.over", "the bytes", "String.over(bytes)")
+            try c->sole_arg(e, "String.over", "the bytes", "String.over(bytes)")
         }
         return
     }
-    let op: ?EngineNumberTypeOp = number_type_op(name)
+    let op: ?RulesNumberTypeOp = number_type_op(name)
     if op != null {
         let callee = "${ty}.${name}"
         match op {
-            EngineNumberTypeOp.Bits => {
+            RulesNumberTypeOp.Bits => {
                 if t.is_float() {
                     if one {
                         return BodyError.OutsideSlice
                     }
                     if name.starts_with("f") {
-                        try c->engine_sole_arg(e, callee, "the integer", "${callee}(n)")
+                        try c->sole_arg(e, callee, "the integer", "${callee}(n)")
                     } else {
-                        try c->engine_sole_arg(e, callee, "the float", "${callee}(x)")
+                        try c->sole_arg(e, callee, "the float", "${callee}(x)")
                     }
                     return
                 }
                 let given: String
                 if one {
-                    given = c.engine_source(c.file.arena.operands.get(args)[0])
+                    given = c.source(c.file.arena.operands.get(args)[0])
                 } else if name.starts_with("f") {
                     given = "n"
                 } else {
                     given = "x"
                 }
-                try c->engine_no_bits(e, t, given)
+                try c->no_bits(e, t, given)
                 return
             }
-            EngineNumberTypeOp.Checked, EngineNumberTypeOp.Wrap => {
+            RulesNumberTypeOp.Checked, RulesNumberTypeOp.Wrap => {
                 if one || !(t.is_int() || (t == checked::TYPE_F32 && name == "checked")) {
                     return BodyError.OutsideSlice
                 }
@@ -607,32 +600,32 @@ fn (c: mut Engine)->failed_type_method(
                 } else {
                     what = "the number"
                 }
-                try c->engine_sole_arg(e, callee, what, "${callee}(x)")
+                try c->sole_arg(e, callee, what, "${callee}(x)")
                 return
             }
-            EngineNumberTypeOp.Parse => {
+            RulesNumberTypeOp.Parse => {
                 if t == checked::BOOL {
                     let given: String
                     if one {
-                        given = c.engine_source(c.file.arena.operands.get(args)[0])
+                        given = c.source(c.file.arena.operands.get(args)[0])
                     } else {
                         given = "text"
                     }
-                    try c->engine_no_bool_parse(e, word.start, given)
+                    try c->no_bool_parse(e, word.start, given)
                     return
                 }
                 if one {
                     return BodyError.OutsideSlice
                 }
-                try c->engine_sole_arg(e, callee, "the text", "${callee}(text)")
+                try c->sole_arg(e, callee, "the text", "${callee}(text)")
                 return
             }
-            EngineNumberTypeOp.ByteOrder => {
-                if engine_byte_order_word(t) != null {
+            RulesNumberTypeOp.ByteOrder => {
+                if byte_order_word(t) != null {
                     return BodyError.OutsideSlice
                 }
             }
-            EngineNumberTypeOp.ParseUnsigned => {
+            RulesNumberTypeOp.ParseUnsigned => {
                 if t.is_int() && !t.is_signed() {
                     return BodyError.OutsideSlice
                 }
@@ -640,12 +633,12 @@ fn (c: mut Engine)->failed_type_method(
         }
     }
     if !try c->failed_line(e, t, "unknown-function") {
-        try c->engine_number_type_miss(e, t)
+        try c->number_type_miss(e, t)
     }
 }
 
 // A comparison called by a name, as in `a.equals(b)` or `Money.less(a, b)`.
-fn (c: mut Engine)->failed_operator(
+fn (c: mut Rules)->failed_operator(
     e: ast::ExprRef,
     t: checked::Type,
     on_type: bool,
@@ -653,7 +646,7 @@ fn (c: mut Engine)->failed_operator(
     let k: ast::ExprKind = c.file.arena.expr(e).kind
     match k {
         ast::ExprKind.MethodCall => {
-            let base: ?ast::Operator = engine_comparison_habit(k.name.text(c.src))
+            let base: ?ast::Operator = comparison_habit(k.name.text(c.src))
             if base == null || k.arrow {
                 return false
             }
@@ -665,7 +658,7 @@ fn (c: mut Engine)->failed_operator(
                     return false
                 }
                 left = c.file.arena.operands.get(k.args)[0]
-                lt = try c->engine_arg_alone_type(left)
+                lt = try c->arg_alone_type(left)
                 type_on = t
             } else {
                 if k.args.len() != 1 {
@@ -676,7 +669,7 @@ fn (c: mut Engine)->failed_operator(
                 type_on = null
             }
             let right: ast::ExprRef = c.file.arena.operands.get(k.args)[k.args.len() - 1]
-            var rt: checked::Type = try c->engine_arg_alone_type(right)
+            var rt: checked::Type = try c->arg_alone_type(right)
             if rt == checked::ERR {
                 // A literal is lent without a type, and takes that of the left.
                 let literal: ast::ExprKind = (
@@ -696,7 +689,7 @@ fn (c: mut Engine)->failed_operator(
             if lt == checked::ERR {
                 return BodyError.OutsideSlice
             }
-            try c->engine_operator_told(e, base, left, right, lt, rt, type_on)
+            try c->operator_told(e, base, left, right, lt, rt, type_on)
             return true
         }
         _ => panic("expected a method call")
@@ -705,7 +698,7 @@ fn (c: mut Engine)->failed_operator(
 
 // A function of an interface that builtins implement one by one, which this
 // one doesn't.
-fn (c: mut Engine)->failed_line(e: ast::ExprRef, t: checked::Type, code: String) bool!BodyError {
+fn (c: mut Rules)->failed_line(e: ast::ExprRef, t: checked::Type, code: String) bool!BodyError {
     let k: ast::ExprKind = c.file.arena.expr(e).kind
     match k {
         ast::ExprKind.MethodCall => {
@@ -717,12 +710,12 @@ fn (c: mut Engine)->failed_line(e: ast::ExprRef, t: checked::Type, code: String)
                 let arg: ast::ExprKind = c.file.arena.expr(given).kind
                 match arg {
                     ast::ExprKind.BorrowMut => {
-                        let i: ?u32 = try c->engine_std_fn("std::serde", helper)
+                        let i: ?u32 = try c->std_fn("std::serde", helper)
                         let v: ?LentValue = c.lent_at(arg.value)
                         if i == null || v == null || !c.writable_name(arg.value) {
                             return BodyError.OutsideSlice
                         }
-                        let sig: EngineSignature = try c->engine_signature_at(i)
+                        let sig: RulesSignature = try c->signature_at(i)
                         if v.type != c.table_callee(sig).types.params[0].type {
                             return BodyError.OutsideSlice
                         }
@@ -731,17 +724,17 @@ fn (c: mut Engine)->failed_line(e: ast::ExprRef, t: checked::Type, code: String)
                     _ => {}
                 }
             }
-            return try c->engine_line_told(e, t, code, taken)
+            return try c->line_told(e, t, code, taken)
         }
         _ => panic("expected a method call")
     }
 }
 
-fn (c: Engine).writable_name(e: ast::ExprRef) bool {
+fn (c: Rules).writable_name(e: ast::ExprRef) bool {
     let k: ast::ExprKind = c.file.arena.expr(e).kind
     match k {
         ast::ExprKind.Name => {
-            let i: ?u32 = c.engine_find_local(c.src.spelling(k.text))
+            let i: ?u32 = c.find_local(c.src.spelling(k.text))
             return i != null && c.rows.locals.rows[usize(i)].mutable
         }
         _ => return false
@@ -749,26 +742,26 @@ fn (c: Engine).writable_name(e: ast::ExprRef) bool {
 }
 
 // `.copy()`, or a `.clone()` that the type has no bound for.
-fn (c: mut Engine)->failed_copy(e: ast::ExprRef, object: ast::ExprRef) !BodyError {
+fn (c: mut Rules)->failed_copy(e: ast::ExprRef, object: ast::ExprRef) !BodyError {
     let receiver: checked::ExprId = try c->lent_value(object)
     let t: checked::Type = c.out.expr(receiver).type
-    if try c->engine_copy_told(e, t) {
+    if try c->copy_told(e, t) {
         return
     }
     let k: ast::ExprKind = c.file.arena.expr(e).kind
     match k {
         ast::ExprKind.MethodCall => {
-            if k.args.count == 0 || try c->engine_types_is_slice(t) {
+            if k.args.count == 0 || try c->types_is_slice(t) {
                 return BodyError.OutsideSlice
             }
             let word: String = k.name.text(c.src).clone()
-            try c->engine_copy_given(e, object, t, word, usize(k.args.count))
+            try c->copy_given(e, object, t, word, usize(k.args.count))
         }
         _ => return BodyError.OutsideSlice
     }
 }
 
-fn (c: Engine).method_object(e: ast::ExprRef) ast::ExprRef {
+fn (c: Rules).method_object(e: ast::ExprRef) ast::ExprRef {
     let k: ast::ExprKind = c.file.arena.expr(e).kind
     match k {
         ast::ExprKind.MethodCall => return k.object

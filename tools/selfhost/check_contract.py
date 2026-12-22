@@ -196,10 +196,10 @@ def check_rows(step, expected, trace, reference, errors=None):
     # The compiler records no checked bodies: a candidate owes the exit, the streams and the files.
     allow_gap = not reference
     if allow_gap and not path.exists():
-        return 'unported', 'rows', 'candidate lacks checked-body dump'
+        return 'unhandled', 'rows', 'candidate lacks checked-body dump'
     data = path.read_bytes()
     if allow_gap and runner.missing_rows(data):
-        return 'unported', 'rows', data.decode().rstrip()
+        return 'unhandled', 'rows', data.decode().rstrip()
     observed = runner.checked_rows(data)
     if errors and not reference:
         expected, observed = without_refused(expected, observed, errors)

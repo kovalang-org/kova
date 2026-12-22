@@ -1,0 +1,174 @@
+//! A literal lent to a call can borrow several places. The conflicting
+//! part, not the whole array or record, needs a copy.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (s: mut Walk)->literal_conflict(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    f: Callee,
+    args: []ast::ExprRef,
+    j: usize,
+) bool {
+    if s.child || s.spawn_depth != null || s.loans.len() == 0 {
+        return false
+    }
+    // Invalidation marks the first conflicting loan. A literal may
+    // contain the same place more than once; edit only that first use.
+    var i: usize = 0
+    for i < s.loans.len() && s.loans[i].conflict == 0 {
+        i += 1
+    }
+    if i == s.loans.len() {
+        return false
+    }
+    let held: WalkLoan = s.loans[i]
+    let part: ?ast::ExprRef = held.part
+    if part == null || held.depth == 0 || held.depth > s.depth {
+        return false
+    }
+    // Remember the inner call before its arguments unwind. Only the
+    // enclosing call knows the extent of the literal and the repair.
+    if held.depth < s.depth {
+        if held.part_call == null && (f.types.params[j].owned || f.types.params[j].writable) {
+            s.loans[i].part_call = call
+        }
+        return false
+    }
+    let item: ast::Expr = a.expr(part)
+    let literal: ast::ExprRef
+    let ordinal: usize
+    let caller: ast::Expr = a.expr(call)
+    if f.on_value {
+        match caller.kind {
+            ast::ExprKind.MethodCall => literal = caller.kind.object
+            _ => return false
+        }
+        ordinal = 0
+    } else {
+        if j >= args.len() {
+            return false
+        }
+        var n: usize = j
+        if n > 0 && a.expr(args[n]).start > item.start {
+            n -= 1
+        }
+        literal = args[n]
+        ordinal = n
+    }
+    let node: ast::Expr = a.expr(literal)
+    if node.start > item.start || node.end < item.end {
+        return false
+    }
+    match node.kind {
+        ast::ExprKind.ArrayLit, ast::ExprKind.StructLit => {}
+        _ => return false
+    }
+    let root: usize = s.root(held.path)
+    let t: checked::Type = s.locals[root - 1].type
+    match item.kind {
+        ast::ExprKind.Name => {
+            if t != checked::STRING || s.path_of(src, a, part) != held.path {
+                return false
+            }
+        }
+        ast::ExprKind.Index => {
+            if (
+                !b.types.default_list(t)
+                || b.run_item(t) != checked::STRING
+                || !s.item_access(src, a, item.kind.object, held.path)
+            ) {
+                return false
+            }
+        }
+        _ => return false
+    }
+    let x: String = source_of(src, a, part)
+    let whole: String = source_of(src, a, literal)
+    let view = "`${whole}`, a view of `${x}`"
+    let before: String = src.text[usize(caller.start)..<usize(item.end)]
+    let after: String = src.text[usize(item.end)..<usize(caller.end)]
+    let edit = "`${before}.clone()${after}`"
+    let nested: ?ast::ExprRef = held.part_call
+    if nested == null {
+        if (
+            f.on_value
+            || j != ordinal + 1
+            || f.types.params[j].type != checked::STRING
+            || !f.types.params[j].owned
+        ) {
+            return false
+        }
+        let sig: ?SignatureRow = b.written_signature(f.slot)
+        let last: ast::Expr = a.expr(args[j])
+        if sig == null {
+            return false
+        }
+        match last.kind {
+            ast::ExprKind.Give => {
+                if source_of(src, a, last.kind.value) != x {
+                    return false
+                }
+            }
+            _ => return false
+        }
+        let take: String = flow_label(f.types.params[j].name, j)
+        let read: String = flow_label(f.types.params[ordinal].name, ordinal)
+        let message = "`${sig.name}` takes `${x}` with `own` ${take}, and borrows ${view}, read-only ${read}, in the same call: the call would read a value it had given away"
+        s.reports->add(
+            src,
+            last.start,
+            "same-value",
+            own message,
+            "pass a copy to one of them: ${edit}",
+        )
+        return true
+    }
+    let inner: ast::Expr = a.expr(nested)
+    if inner.start < item.end || inner.end > caller.end || s.called.len() == 0 {
+        return false
+    }
+    let later: String
+    if inner.end <= node.end {
+        later = "a later part of `${whole}`"
+    } else {
+        later = "a later argument"
+    }
+    let why = "so the call can't borrow ${view}: a call borrows its arguments only once all of them have been evaluated"
+    let place = FlowPlace{ path: held.path, text: x.clone(), .. }
+    let taken: ?FlowTaken = s.later_mark(b, src, a, nested, place)
+    if taken == null || taken.name == null {
+        return false
+    }
+    let mark: FlowMark = taken.mark
+    let name: String = taken.name
+    let y: String = source_of(src, a, mark.place)
+    if mark.owned {
+        let fix: ?String = s.later_keep(b, src, a, mark, name)
+        if fix == null {
+            return false
+        }
+        s.reports->add(
+            src,
+            node.start,
+            "moved",
+            "`${y}` is moved into ${name} by ${later}, ${why}",
+            own fix,
+        )
+        s.reports.items[s.reports.items.len() - 1].cause = a.expr(mark.place).start
+        return true
+    }
+    let how: String
+    if mark.arrow {
+        how = "->"
+    } else {
+        how = "mut"
+    }
+    let message = "`${y}` is borrowed with `${how}` by ${name} in ${later}, ${why}"
+    let fix = "to read it as it was, pass a copy: ${edit}; to read it changed, make the change on a line before the call"
+    s.reports->add(src, node.start, "same-value", own message, own fix)
+    return true
+}

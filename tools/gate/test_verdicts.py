@@ -123,7 +123,7 @@ class Verdicts(unittest.TestCase):
             header = 'sidecars\tcase\tcommand\tfixture\toccurrence\tverdict\tstream\tdetail\tstreams_equal\n'
             keys = [('a/b', 'check', 'format check', i) for i in (1, 2)]
             first = 'absent\ta/b\tcheck\tformat check\t1\tequal\t\t\tTrue\n'
-            second = 'absent\ta/b\tcheck\tformat check\t2\tunported\trows\tmissing\tTrue\n'
+            second = 'absent\ta/b\tcheck\tformat check\t2\tunhandled\trows\tmissing\tTrue\n'
             self.assertTrue(verdicts.qualified_checks(report, keys))
             report.write_text(header + first + second)
             self.assertEqual(verdicts.qualified_checks(report, keys), [])

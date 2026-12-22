@@ -1,0 +1,195 @@
+import std
+import std::testing
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+test "a default folds in its declaring file and shares its value" (io: std::Io) {
+    var c: Rules = trial_rules()
+    var src: diag::Source = diag::Source.init(
+        "decl.kova",
+        "struct Flags { count: u32 = u32(2) + 3 }\n",
+    )
+    let file: ast::File = try parser::parse(mut src, mut c.diags, io)
+    let d: ast::Decl = file.decls[0]
+    let ref: ?ast::ExprRef
+    match d {
+        ast::Decl.Struct => ref = d.value.fields[0].default
+        _ => panic("expected struct")
+    }
+    if ref == null {
+        panic("expected default")
+    }
+    let field = Field{
+        name: "count",
+        start: 15,
+        type: checked::TYPE_U32,
+        default: ObjectRef{ id: ref.index },
+        ..
+    }
+    var row = TypeRow{ name: "Flags", src: SourceRef.File{ index: 0 }, .. }
+    row.fields->push(field.clone())
+    let owner: checked::Type = c.input.types->append(own row)
+    c.input.units->push(Unit{ src: own src, file: own file, .. })
+    c.input.file_scopes->push(FileScope{ is_test_file: true, .. })
+    let parsed: u32 = c.input.units[0].file.arena.expr_count()
+    var slot: checked::ExprId = c->err_expr()
+    try c->use_default(owner, field, 0, 0, mut slot)
+    let kind: checked::ExprKind = c.out.expr(slot).kind
+    match kind {
+        checked::ExprKind.Int => testing::expect(kind.value == Exact.literal(5, false).bits())
+        _ => panic("expected folded integer")
+    }
+    var second: checked::ExprId = c->err_expr()
+    try c->use_default(owner, field, 0, 0, mut second)
+    testing::expect(slot == second && c.rows.defaults.values.len() == 1)
+    testing::expect(c.src.name == "body.kova" && !c.input.scope.is_test_file)
+    testing::expect(c.input.units[0].src.name == "decl.kova" && c.input.file_scopes[0].is_test_file)
+    testing::expect(c.input.units[0].file.arena.expr_count() == parsed)
+    testing::expect(c.input.types.spot == null && c.rows.defaults.checking.len() == 0)
+}
+
+test "default probes retain the first failing assignment and discard their scratch results" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("field.kova", "1 / 0")
+    c.file_name = c.out->intern(c.src.name)
+    let e: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 5, kind: ast::ExprKind.Null },
+    )
+    let default_id = RulesDefaultKey{ decl: 0, field: 0, expr: ObjectRef{ id: e.index } }
+    let src = SourceRef.Std{ index: 0 }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: src, param: true, open: true, numeric: INTEGER_BOUND, .. },
+    )
+    let u: checked::Type = c.input.types->append(
+        TypeRow{ name: "U", src: src, param: true, open: true, numeric: INTEGER_BOUND, .. },
+    )
+    let one: checked::ExprId = c->new_expr(
+        u,
+        checked::ExprKind.Int{ value: Exact.literal(1, false).bits() },
+    )
+    let zero: checked::ExprId = c->new_expr(
+        u,
+        checked::ExprKind.Int{ value: Exact.literal(0, false).bits() },
+    )
+    let loc: checked::Loc = c.loc(2)
+    let v: checked::ExprId = c->new_expr(
+        u,
+        checked::ExprKind.Binary{ op: ast::BinOp.Div, lhs: one, rhs: zero, loc: loc },
+    )
+    let mark: checked::BodyMark = c.out.extent()
+    testing::expect(!try c->check_members(default_id, v, t, 0))
+    testing::expect(c.rows.fold_bindings.len() == 0 && c.out.extent() == mark)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "constant-range")
+    testing::expect(
+        c.diags.items[0].message.starts_with(
+            "default `1 / 0` fails when `T` is `u8` and `U` is `u8`: ",
+        ),
+    )
+    testing::expect(
+        c.diags.items[0].fix
+        == "use a default that is valid for every admitted type, or remove it and give the field in the literal",
+    )
+    testing::expect(try c->check_members(default_id, one, u, 0))
+    testing::expect(c.out.extent() == mark && c.rows.fold_bindings.len() == 0)
+}
+
+test "installed defaults keep template offsets distinct from body IDs" {
+    var bytes = Out{ .. }
+    bytes->word(0)
+    bytes->word(0)
+    bytes->word(1)
+    bytes->word(7)
+    bytes->word(1)
+    bytes->type(checked::Type.of_named(3))
+    bytes->word(55)
+    bytes->word(91)
+    var r = In{ form: RefForm.Image, .. }
+    var c: Rules = trial_rules()
+    c.input.written.start = 8
+    c.builtin_indexes = RulesTypeIndexes{ default_uses: try r->index_default_uses(bytes.bytes), .. }
+    let run: List<RulesDefaultUse> = try c->field_defaults_uses_of(7)
+    testing::expect(run.len() == 1 && run[0].owner == checked::Type.of_named(3))
+    let site: RulesDefaultSite = run[0].site
+    match site {
+        RulesDefaultSite.Installed => testing::expect(site.key.id == 55 && site.value.id == 91)
+        _ => panic("expected installed references")
+    }
+}
+
+test "aggregate constants find a clock under deep record fields" (io: std::Io) {
+    var c: Rules = trial_rules()
+    let src = SourceRef.Std{ index: 0 }
+    var t: checked::Type = c.input.types->append(TypeRow{ name: "std::Instant", src: src, .. })
+    for _ in 0..<1500 {
+        var row = TypeRow{ name: "Box", src: src, .. }
+        row.fields->push(Field{ name: "item", start: 0, type: t, .. })
+        t = c.input.types->append(own row)
+    }
+    c.src = diag::Source.init("body.kova", "const THEN: Box = Box{ .. }\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let d: ast::Decl = c.file.decls[0].clone()
+    match d {
+        ast::Decl.Const => testing::expect(try c->clock_in_const(12, d.value, t))
+        _ => panic("expected constant")
+    }
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].message.contains("std::Instant"))
+}
+
+test "a default used by another declaration takes that one's parameter in every operand" {
+    var c: Rules = trial_rules()
+    let origin = SourceRef.File{ index: 0 }
+    let inner: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: origin, param: true, open: true, numeric: INTEGER_BOUND, .. },
+    )
+    let outer: checked::Type = c.input.types->append(
+        TypeRow{ name: "U", src: origin, param: true, open: true, numeric: INTEGER_BOUND, .. },
+    )
+    let decl: u32 = c.input.types.len()
+    let default_key = RulesDefaultKey{ decl: decl, field: 0, expr: ObjectRef{ id: 10 } }
+    var owners = List<checked::Type>.new()
+    for t in [inner, outer] {
+        let field = Field{ name: "limit", start: 0, type: t, default: default_key.expr, .. }
+        owners->push(
+            c.input.types->append(
+                TypeRow{
+                    name: "Box",
+                    src: origin,
+                    fields: List<Field>.from([own field]),
+                    generic: decl,
+                    args: List<checked::Type>.from([t]),
+                    open: true,
+                    ..
+                },
+            ),
+        )
+    }
+    // The checked declaration of Box<T>.limit = 3 / 2.
+    let number = checked::ExprKind.Int{ value: checked::Int128.of_u64(3) }
+    let three: checked::ExprId = c->new_expr(inner, number)
+    let loc: checked::Loc = c.loc(0)
+    let limit: checked::ExprId = c->new_expr(
+        inner,
+        checked::ExprKind.Binary{ op: ast::BinOp.Div, lhs: three, rhs: three, loc: loc },
+    )
+    c.rows.defaults.values->push(
+        RulesDefaultValue{ owner: owners[0], default: default_key, value: limit },
+    )
+    c->set_default_specialize(default_key, true)
+    let field: Field = c.input.types.row(decl + 1).fields[0].clone()
+    var slot: checked::ExprId = limit
+    try c->use_default(owners[1], field, 0, 0, mut slot)
+    testing::expect(c.out.expr(slot).type == outer)
+    let kind: checked::ExprKind = c.out.expr(slot).kind
+    match kind {
+        checked::ExprKind.Binary => {
+            testing::expect(c.out.expr(kind.lhs).type == outer)
+            testing::expect(c.out.expr(kind.rhs).type == outer)
+            testing::expect(kind.lhs.index < slot.index && kind.rhs.index < slot.index)
+        }
+        _ => panic("expected the unfolded operator")
+    }
+    testing::expect(c.out.expr(three).type == inner)
+    testing::expect(c.rows.defaults.uses.len() == 0)
+}

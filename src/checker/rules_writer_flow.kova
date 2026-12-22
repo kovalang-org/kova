@@ -1,0 +1,178 @@
+import kova_compiler::parser
+import kova_compiler::checked
+import kova_compiler::ast
+
+pub fn (c: mut Rules)->used_up_of(t: checked::Type) ?ObjectRef!BodyError {
+    var inner: checked::Type = t
+    for {
+        let next: ?checked::Type = narrowed_type(inner)
+        if next == null {
+            break
+        }
+        inner = next
+    }
+    let s: ?u32 = inner.named_index()
+    if s == null {
+        return null
+    }
+    let decl: u32 = (try c->table_type_at(s)).generic ?? s
+    return (try c->table_type_at(decl)).used_up
+}
+
+pub fn (c: mut Rules)->value_name(t: checked::Type) String!BodyError {
+    var inner: checked::Type = t
+    for {
+        let next: ?checked::Type = narrowed_type(inner)
+        if next == null {
+            break
+        }
+        inner = next
+    }
+    let i: ?u32 = inner.named_index()
+    if i == null {
+        return BodyError.PrefixDamage
+    }
+    let base: String = ast::to_snake_case(last_name((try c->table_type_at(i)).name))
+    return try c.fresh_named(base)
+}
+
+pub fn (c: mut Rules)->read_used_up(
+    e: ast::ExprRef,
+    t: checked::Type,
+    field: String,
+) bool!BodyError {
+    if c.src.in_std || c.ctx.dead {
+        return false
+    }
+    let mark: ?ObjectRef = try c->used_up_of(t)
+    if mark == null {
+        return false
+    }
+    let u: UsedUp = try c.used_up_mark(mark)
+    let x: String = c.source(e)
+    let y: String = try c->value_name(t)
+    let where: String
+    if t.is_union() {
+        let leave: String = try c->guard_leave(y, RulesGuardLeave.ErrorValue)
+        where = " where it holds no error, after `if ${y}.error != null { ${leave} }` or inside `if ${y}.error == null { … }`"
+    } else {
+        where = ""
+    }
+    let message: String = u.read_writer_message(x, field)
+    let end: String = try c->end_words(t, y)
+    let fix: String = "bind it, `let ${y} = ${x}`, and read `${y}.${field}` in place of `${x}.${field}`; then end it${where}: ${end}"
+    c->report(c.file.arena.expr(e).start, "unfinished-writer", own message, own fix)
+    return true
+}
+
+pub fn (c: mut Rules)->bind_and_end(
+    value: String,
+    t: checked::Type,
+    header: String,
+) ?String!BodyError {
+    let mark: ?ObjectRef = try c->used_up_of(t)
+    if mark == null {
+        return null
+    }
+    let u: UsedUp = try c.used_up_mark(mark)
+    let y: String = try c->value_name(t)
+    return u.writer_binding(y, value, header)
+}
+
+pub fn (c: mut Rules)->bind_test_and_end(value: String, t: checked::Type) ?String!BodyError {
+    if try c->used_up_of(t) == null {
+        return null
+    }
+    let y: String = try c->value_name(t)
+    let sig: ?RulesSignature = c.scope(null).signature
+    let r: checked::Type
+    if sig != null {
+        r = (try c->signature_result(sig)).ret ?? checked::VOID
+    } else {
+        r = checked::VOID
+    }
+    let tested: String
+    if r.is_union() {
+        let w: RulesWrapFix = try c->wrap_fix(t, r, y)
+        tested = "${w.lead} `if ${y}.error != null { ${w.leave} }`"
+    } else {
+        let leave: String = try c->guard_leave(y, RulesGuardLeave.ErrorValue)
+        tested = "test its error, `if ${y}.error != null { ${leave} }`"
+    }
+    let end: String = try c->end_words(t, y)
+    return "bind it, `let ${y} = ${value}`, then ${tested}, then end it: ${end}"
+}
+
+pub fn (c: mut Rules)->end_words(t: checked::Type, x: String) String!BodyError {
+    let mark: ?ObjectRef = try c->used_up_of(t)
+    if mark == null {
+        return BodyError.WrongDeclaration
+    }
+    let u: UsedUp = try c.used_up_mark(mark)
+    if !try c->passes_io_error() && u.fix_without_try != null {
+        return used_up_fill(u.fix_without_try, x, 0)
+    }
+    return used_up_fill(u.fix, x, 0)
+}
+
+pub fn (c: mut Rules)->report_ended(
+    at: u32,
+    l: RulesLocal,
+    m: RulesMove,
+    mark: ObjectRef,
+    ender: RulesEnder,
+    earlier: bool,
+) !BodyError {
+    let u: UsedUp = try c.used_up_mark(mark)
+    let by = String.over(c.out.text(ender.name))
+    let x: String = c.local_name(l)
+    let line: u32 = c.src.line_col(m.at).line
+    let where: String
+    if c.src.line_col(at).line == line {
+        where = "on this line"
+    } else {
+        where = "on line ${line}"
+    }
+    let pass: String
+    if earlier {
+        pass = " in an earlier pass of the loop"
+    } else {
+        pass = ""
+    }
+    let again: ?String = u.again
+    var fix: String = "end it once, after its last use"
+    if again != null && by == u.ends[0] {
+        fix->append("; ${used_up_fill(again, x, line)}")
+    } else if ender.bare {
+        fix->append(": `${x}.${by}()` there")
+    }
+    let renew: ?String = u.renew
+    if l.mutable && l.param != ParamMode.Own && renew != null {
+        fix->append("; or give `${x}` a new value after line ${line}, as ${renew}")
+    }
+    c->report(
+        at,
+        "moved",
+        "`${x}` was ended by `${by}` ${where}${pass}, so it can't be used here: ${u.used_up_named("and")} use ${u.what} up",
+        own fix,
+    )
+}
+
+pub fn (c: mut Rules)->writer_ended(object: ast::ExprRef) !BodyError {
+    let x: ast::ExprRef = parser::strip_parens(object, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    match k {
+        ast::ExprKind.Name => {
+            if c.ctx.dead {
+                return
+            }
+            let i: ?u32 = c.local_token(x)
+            if i != null && c.rows.locals.rows[usize(i)].writer {
+                var flow: RulesFlow = c.flow_at(i, null)
+                flow.gone = true
+                c->put_flow_at(i, null, flow)
+            }
+        }
+        _ => return
+    }
+}

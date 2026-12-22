@@ -1,0 +1,130 @@
+//! On an optional, a refused Some(value) still participates in coverage.
+//! Some(name) covers the remaining values, but does not demand last place.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (s: mut Walk)->absent_pattern(b: BodyInput, src: diag::Source, node: ast::Expr) bool {
+    match node.kind {
+        ast::ExprKind.Name => {
+            let n: String = src.spelling(node.kind.text)
+            if (n == "None" || n == "nil" || n == "nullptr") && s.fresh_result(b, src, n) {
+                s->control_edit(
+                    src,
+                    node.start,
+                    node.end,
+                    node.start,
+                    "null-word",
+                    "there is no `${n}`: the absent value of an optional is `null`",
+                    "null",
+                )
+                s->missing(1322)
+                return true
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+// Returns whether this is a catch-all rather than one literal key.
+fn (s: mut Walk)->some_pattern(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    node: ast::Expr,
+    choice: ast::Match,
+    last: bool,
+    t: checked::Type,
+    patterns: mut WalkPatterns,
+) ?bool {
+    let k: ast::ExprKind = node.kind
+    let arg: ast::ExprRef
+    let at: u32
+    match k {
+        ast::ExprKind.Call => {
+            if (
+                k.callee.text(src) != "Some" || k.args.len() != 1 || !s.fresh_result(b, src, "Some")
+            ) {
+                return null
+            }
+            at = k.callee.start
+            arg = a.operands.get(k.args)[0].strip_parens(a)
+        }
+        _ => return null
+    }
+    let ty: String = b.table_type_name(t, src, b.units)
+    let message = "there is no `Some`: a pattern of a `match` on ${diag::an(ty)} matches the value it holds as it is"
+    let value: ast::Expr = a.expr(arg)
+    let pair: bool = choice.arms.len() == 2
+    let text: String
+    match value.kind {
+        ast::ExprKind.Name => {
+            text = src.spelling(value.kind.text).clone()
+            if patterns.covers(t.base()) || ast::is_type_shaped(text) {
+                return null
+            }
+            if text == "_" && last && !pair {
+                s->control_edit(src, node.start, node.end, at, "some", own message, "_")
+                return true
+            }
+            if text != "_" {
+                let n = ast::Name{ start: value.start, spelling: value.kind.text }
+                if !s.fresh_result(b, src, text) || !s->poison_name(b, src, n, true) {
+                    return null
+                }
+            }
+        }
+        _ => {
+            if !patterns->admit(mut s.out, src, t.base(), value.kind) {
+                return null
+            }
+            s->control_edit(
+                src,
+                node.start,
+                node.end,
+                at,
+                "some",
+                own message,
+                source_of(src, a, arg).clone(),
+            )
+            return false
+        }
+    }
+    let name: String
+    let first: String
+    match a.expr(choice.subject.strip_parens(a)).kind {
+        ast::ExprKind.Name => {
+            name = source_of(src, a, choice.subject.strip_parens(a)).clone()
+            first = "write "
+        }
+        ast::ExprKind.Call => {
+            if !pair || !s.fresh_result(b, src, "matched") {
+                return null
+            }
+            name = "matched"
+            first = "name the subject first, `let ${name}: ${ty} = ${source_of(src, a, choice.subject)}`, then write "
+        }
+        _ => return null
+    }
+    var fix: String = own first
+    let where: String
+    if pair {
+        fix->append(
+            "`if ${name} == null { … } else { … }` in place of the `match`, with the other arm's body in the `if` and this arm's in the `else`",
+        )
+        where = "there"
+    } else {
+        fix->append("`_`, which matches every value but `null`")
+        if !last {
+            fix->append(", in the last arm")
+        }
+        where = "in the arm"
+    }
+    if text != "_" {
+        let item: String = b.table_type_name(t.base(), src, b.units)
+        fix->append(", and read `${name}` for `${text}` ${where}, where it is ${diag::an(item)}")
+    }
+    s.reports->add(src, at, "some", own message, own fix)
+    return true
+}

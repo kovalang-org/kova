@@ -71,7 +71,7 @@ def main(scratch: Path, compiler: Path):
     include = library = cread.verified(ROOT, target)
     shutil.copyfile(include / 'kova_cread.h', package / 'c.h')
     # The fixture links only the reader, independently of other compiler modules.
-    (package / 'kova.toml').write_text('name = "kova_selfhost"\nversion = "0.1.0"\n'
+    (package / 'kova.toml').write_text('name = "kova_compiler"\nversion = "0.1.0"\n'
                                       'public = ["c_table"]\n\n[c]\nlibs = ["kova_cread"]\n')
     command = package / 'cmd/table_parity'
     command.mkdir(parents=True)

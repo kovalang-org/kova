@@ -1,0 +1,88 @@
+import kova_compiler::ast
+import std::testing
+import kova_compiler::checked
+
+test "C alignment follows the declared list fields, not just the generic argument" {
+    var c: Rules = trial_rules()
+    let src = SourceRef.Std{ index: 0 }
+    let item: checked::Type = c.input.types->append(TypeRow{ name: "T", src: src, param: true, .. })
+    let ptr: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Ptr<T>",
+            src: src,
+            args: List<checked::Type>.from([item]),
+            pointer: true,
+            ..
+        },
+    )
+    let g: u32 = c.input.types.len()
+    let list: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "List",
+            src: src,
+            fields: List<Field>.from([
+                Field{ name: "count", start: 0, type: checked::USIZE, .. },
+                Field{ name: "items", start: 0, type: ptr, .. },
+            ]),
+            generic: g,
+            args: List<checked::Type>.from([item]),
+            ..
+        },
+    )
+    testing::expect(try c->alignment_indexed(list) == item)
+    testing::expect(try c->alignment_indexed(list.optional()) == null)
+}
+
+test "a C result wants the pointer but a C argument borrows its pointee" {
+    var c: Rules = trial_rules()
+    let src = SourceRef.File{ index: 0 }
+    let err: checked::Type = c.input.types->append(TypeRow{ name: "Failure", src: src, .. })
+    let p: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Ptr<u8>",
+            src: src,
+            args: List<checked::Type>.from([checked::TYPE_U8]),
+            pointer: true,
+            ..
+        },
+    )
+    let result: checked::Type = p.optional().error_union(err)
+    testing::expect(try c->c_names_raw_pointer(result) == p)
+    testing::expect(try c->raw_pointer(result) == null)
+    testing::expect(try c->raw_pointer(p) == checked::TYPE_U8)
+    testing::expect(try c->raw_pointer(p.optional()) == checked::TYPE_U8)
+    testing::expect(try c->raw_pointer(p.optional().optional()) == null)
+    testing::expect(try c->c_names_raw_pointer(p.optional().optional()) == null)
+}
+
+test "matching and untyped C pointers keep the checked argument and its optional type" {
+    var c: Rules = trial_rules()
+    let a: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Null },
+    )
+    c.input.types->append(TypeRow{ name: "Host", src: SourceRef.File{ index: 0 }, .. })
+    let pointer: checked::Type = c.input.types->pointer(checked::TYPE_U8)
+    let v: checked::ExprId = c->new_expr(pointer.optional(), checked::ExprKind.Null)
+    for ptr in [
+        RulesBorrowPointer{ read_only: true, to: checked::TYPE_U8, c_type: "const uint8_t *", .. },
+        RulesBorrowPointer{ read_only: false, to: null, c_type: "...", .. },
+    ] {
+        let result: ?RulesCheckedKey = try c->pointer_value(
+            "f",
+            "its first value",
+            a,
+            v,
+            checked::TYPE_U8,
+            ptr,
+        )
+        if result == null {
+            panic("expected a pointer argument")
+        }
+        testing::expect(result.type == pointer.optional())
+        match result.arg {
+            checked::ForeignArg.Pointer => testing::expect(result.arg.value == v)
+            _ => panic("expected a pointer")
+        }
+    }
+    testing::expect(c.diags.items.len() == 0)
+}

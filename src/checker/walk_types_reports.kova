@@ -1,0 +1,627 @@
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// Only a sole return with no parameter, sibling or enclosing expression can
+// certify that this diagnostic is the entire ordered result of the body.
+fn (s: mut Walk)->literal_return_error(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    want: checked::Type,
+) {
+    let node: ast::Expr = a.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.StructLit => {
+            let lit: ast::StructLit = k.value
+            let id: ?u32 = want.named_index()
+            if id == null || !b.types.holds(id) || lit.variant != null {
+                return
+            }
+            let row: TypeRow = b.types.row(id)
+            let written: []ast::FieldInit = a.field_inits.get(lit.fields)
+            if (
+                row.generic != null
+                || row.open
+                || row.param
+                || row.iface != null
+                || row.variants != null
+                || row.c_record != null
+                || row.name != lit.type_name.text(src)
+                || !b.sees_module(src, row.src)
+            ) {
+                return
+            }
+            // No diagnostic scratch on well-shaped literals. Inspect names
+            // only; child decisions still belong to record_literal.
+            if (lit.rest != null) == (written.len() < row.fields.len()) {
+                var next: usize = 0
+                var valid = true
+                for field in row.fields {
+                    if next < written.len() && written[next].name.text(src) == field.name {
+                        next += 1
+                    } else if lit.rest == null || field.default == null {
+                        valid = false
+                        break
+                    }
+                }
+                if valid && next == written.len() {
+                    return
+                }
+            }
+            if b->resolve_written_name(src, lit.type_name.text(src)) == want {
+                s->record_error(src, a, node, lit, b.types.row(id))
+            }
+        }
+        ast::ExprKind.ArrayLit => {
+            let id: ?u32 = want.named_index()
+            if id == null || !b.types.holds(id) {
+                return
+            }
+            let row: TypeRow = b.types.row(id)
+            let len: u64 = u64(k.items.len())
+            let expected: ?u64 = row.array
+            if expected == null || expected == len || row.args.len() != 1 {
+                return
+            }
+            // Item failures are reported instead of the length. Certify only a run of
+            // fitting scalar literals; otherwise decline it.
+            let t: checked::Type = row.args[0]
+            if !t.is_int() && t != checked::BOOL {
+                return
+            }
+            for item in a.operands.get(k.items) {
+                if !scalar_literal_fits(a.expr(item).kind, t) {
+                    s->stop(37)
+                    return
+                }
+            }
+            let name: String = b.types.type_name(want)
+            s.reports->add(
+                src,
+                node.start,
+                "array-length",
+                "${diag::an(name)} is wanted here, and this literal has ${len} item${array_plural(len)}",
+                "give ${expected} item${array_plural(expected)}; ${expected} of one value is `${name}.filled(x)`",
+            )
+            s->refuse(1008)
+        }
+        ast::ExprKind.Null => {
+            if !want.is_number() && want != checked::STRING && want != checked::BOOL {
+                return
+            }
+            let t: String = b.types.type_name(want)
+            s.reports->add(
+                src,
+                node.start,
+                "type-mismatch",
+                "expected ${diag::an(t)}, found `null`: only an optional can be null",
+                "give ${diag::an(t)}; to allow null, make the type `?${t}` where it is declared",
+            )
+            s->refuse(1006)
+        }
+        ast::ExprKind.Binary => {
+            if (
+                want == checked::BOOL
+                && (k.op == ast::BinOp.Eq || k.op == ast::BinOp.Ne)
+                && is_null_literal(a.expr(k.lhs).kind)
+                && is_null_literal(a.expr(k.rhs).kind)
+            ) {
+                s.reports->add(
+                    src,
+                    node.start,
+                    "untyped-null",
+                    "`null` on both sides compares nothing: `null` always equals `null`",
+                    "compare a value with `null`, as in `x == null`",
+                )
+                s->refuse(1007)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_null_literal(k: ast::ExprKind) bool {
+    match k {
+        ast::ExprKind.Null => return true
+        _ => return false
+    }
+}
+
+fn (b: BodyInput).wider_int_fix(want: checked::Type, n: checked::IntBound) ?String {
+    let signed: [_]checked::Type = [
+        checked::TYPE_I8,
+        checked::TYPE_I16,
+        checked::TYPE_I32,
+        checked::TYPE_I64,
+    ]
+    let unsigned: [_]checked::Type = [
+        checked::TYPE_U8,
+        checked::TYPE_U16,
+        checked::TYPE_U32,
+        checked::TYPE_U64,
+    ]
+    let first: bool = want.is_signed() || n.negative
+    for pass in [first, !first] {
+        for i, t in signed {
+            let candidate: checked::Type
+            if pass {
+                candidate = t
+            } else {
+                candidate = unsigned[i]
+            }
+            if candidate.bits() >= want.bits() && n >= candidate.min() && n <= candidate.max() {
+                return "use a type that holds it, such as `${b.types.type_name(candidate)}`"
+            }
+        }
+    }
+    return null
+}
+
+fn scalar_literal_fits(v: ast::ExprKind, t: checked::Type) bool {
+    match v {
+        ast::ExprKind.Bool => return t == checked::BOOL
+        ast::ExprKind.String => return t == checked::STRING
+        ast::ExprKind.Int => {
+            let n = checked::IntBound{ negative: v.negative, magnitude: v.magnitude }
+            return (
+                t.is_int()
+                && v.c == null
+                && !(v.negative && v.magnitude == 0)
+                && n >= t.min()
+                && n <= t.max()
+            )
+        }
+        _ => return false
+    }
+}
+
+// Child failures precede shape errors. Only independent, fitting literals
+// can also be reordered without changing the order of effects or moves.
+fn (s: mut Walk)->record_error(
+    src: diag::Source,
+    a: ast::Arena,
+    node: ast::Expr,
+    lit: ast::StructLit,
+    row: TypeRow,
+) {
+    let written: []ast::FieldInit = a.field_inits.get(lit.fields)
+    var texts = List<?String>.new()
+    for _ in row.fields {
+        texts->push(null)
+    }
+    var previous: usize = 0
+    var order: ?u32 = null
+    for j, f in written {
+        let i: ?usize = literal_field_index(row.fields, f.name.text(src), 0)
+        if (
+            i == null
+            || texts[i] != null
+            || !scalar_literal_fits(a.expr(f.value).kind, row.fields[i].type)
+        ) {
+            return
+        }
+        if order == null && (i < previous || (written.len() == row.fields.len() && i != j)) {
+            order = f.name.start
+        }
+        previous = i + 1
+        texts[i] = source_of(src, a, f.value).clone()
+    }
+    var defaults = false
+    var missing = List<String>.new()
+    for i, field in row.fields {
+        if texts[i] == null {
+            if field.default != null {
+                defaults = true
+            } else {
+                missing->push("`${field.name}`")
+                texts[i] = "…"
+            }
+        }
+    }
+    if missing.len() != 0 {
+        var names = ""
+        for i, name in missing {
+            if i != 0 {
+                if i + 1 == missing.len() {
+                    names->append(" and ")
+                } else {
+                    names->append(", ")
+                }
+            }
+            names->append(name)
+        }
+        let why: String
+        if lit.rest != null || defaults {
+            why = "`..` only fills fields with declared defaults"
+        } else {
+            why = "a literal gives every field"
+        }
+        let text: String = write_fields_rest(row.name, row.fields, texts)
+        s.reports->add(
+            src,
+            lit.type_name.start,
+            "missing-field",
+            "this `${row.name}` has no value for ${names}: ${why}",
+            "write `${text}`",
+        )
+    } else if defaults != (lit.rest != null) {
+        s->rest_error(src, a, node.end - 1, lit)
+    } else if order != null && !src.text[usize(node.start)..<usize(node.end)].contains("//") {
+        let text: String = write_fields_rest(row.name, row.fields, texts)
+        if text.contains("…") {
+            return
+        }
+        let edit = diag::Piece{ start: node.start, end: node.end, text: text.clone(), .. }
+        s.reports->add_edit(
+            src,
+            order,
+            "field-order",
+            "the fields of a struct literal are written in the order of the declaration, because they are evaluated in the order written",
+            "write `${text}`",
+            List<diag::Piece>.from([own edit]),
+        )
+    } else {
+        return
+    }
+    s->refuse(1009)
+}
+
+fn (s: mut Walk)->rest_error(src: diag::Source, a: ast::Arena, close: u32, lit: ast::StructLit) {
+    let fields: []ast::FieldInit = a.field_inits.get(lit.fields)
+    var before: u32 = lit.open + 1
+    if fields.len() != 0 {
+        before = a.expr(fields[fields.len() - 1].value).end
+    }
+    let at: ?u32 = lit.rest
+    if at == null {
+        let gap: String = src.text[usize(before)..<usize(close)]
+        let line: ?usize = gap.last_index_of("\n")
+        var edit = diag::Piece{ start: before, end: before, text: ", ..", .. }
+        if line != null {
+            edit = diag::Piece{ start: close, end: close, text: "    ..\n${gap[line + 1..]}", .. }
+        } else if fields.len() == 0 {
+            edit.text = " .. "
+        }
+        s.reports->add_edit(
+            src,
+            lit.type_name.start,
+            "missing-defaults",
+            "this literal omits fields with defaults; taking them must be explicit",
+            "add `..` at the end of the literal, or give the omitted fields explicitly",
+            List<diag::Piece>.from([own edit]),
+        )
+        return
+    }
+    let end: u32 = at + 2
+    let gap: String = src.text[usize(before)..<usize(at)]
+    let tail: String = src.text[usize(end)..<usize(close)]
+    var pieces = List<diag::Piece>.new()
+    var plain = true
+    for part in [gap, tail] {
+        for b in part.bytes() {
+            if b != ',' && b != ' ' && b != '\r' && b != '\n' && b != '\t' {
+                plain = false
+                break
+            }
+        }
+    }
+    let prior: ?usize = gap.last_index_of("\n")
+    let next: ?usize = tail.index_of("\n")
+    if plain && (fields.len() == 0 || prior == null) {
+        let text: String
+        if fields.len() != 0 {
+            text = " "
+        } else {
+            text = ""
+        }
+        pieces->push(diag::Piece{ start: before, end: close, text: own text, .. })
+    } else if plain && prior != null && next != null {
+        pieces->push(diag::Piece{ start: before + u32(prior), end: end + u32(next), text: "", .. })
+    } else {
+        // Don't drop a comment with the marker.
+        pieces->push(diag::Piece{ start: at, end: end, text: "", .. })
+        if lit.rest_comma != 0 {
+            pieces->push(
+                diag::Piece{ start: lit.rest_comma, end: lit.rest_comma + 1, text: "", .. },
+            )
+        }
+    }
+    s.reports->add_edit(
+        src,
+        at,
+        "redundant-defaults",
+        "`..` has no omitted field default to fill",
+        "remove `..`",
+        own pieces,
+    )
+}
+
+// A finite wider value calls for a type change. Only decimals that also
+// overflow f64 get an edit replacing the literal with a named infinity.
+fn (s: mut Walk)->float_range_error(
+    src: diag::Source,
+    node: ast::Expr,
+    t: checked::Type,
+    negative: bool,
+    from_c: bool,
+    digits: String,
+) checked::Type {
+    let text: String = src.text[usize(node.start)..<usize(node.end)]
+    let message: String
+    let name: String
+    if t == checked::TYPE_F32 {
+        message = "`${text}` doesn't fit in `f32`, which holds about -3.4e38 to 3.4e38"
+        // A C macro has digits too, but not the infinity edit.
+        if from_c || f64.parse(digits) != null {
+            s.reports->add(
+                src,
+                node.start,
+                "literal-range",
+                own message,
+                "use a type that holds it, such as `f64`",
+            )
+            return s->missing_value(t)
+        }
+        name = "f32(f64.INF)"
+    } else {
+        message = "`${text}` doesn't fit in `f64`, which holds about -1.8e308 to 1.8e308"
+        if from_c {
+            s.reports->add(
+                src,
+                node.start,
+                "literal-range",
+                own message,
+                "the largest type is `f64`",
+            )
+            return s->missing_value(t)
+        }
+        name = "f64.INF"
+    }
+    let replacement: String
+    if negative {
+        replacement = "-${name}"
+    } else {
+        replacement = own name
+    }
+    let edit = diag::Piece{ start: node.start, end: node.end, text: replacement.clone(), .. }
+    s.reports->add_edit(
+        src,
+        node.start,
+        "literal-range",
+        "${message}: it rounds to an infinity, and a value that isn't finite is written by its name",
+        "write `${replacement}`",
+        List<diag::Piece>.from([own edit]),
+    )
+    return s->missing_value(t)
+}
+
+// An integer literal that its type can't hold. The walk goes on with that
+// type, which is right whatever the number should have been.
+fn (s: mut Walk)->integer_misfit(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    n: checked::IntBound,
+) checked::Type {
+    let name: String = b.types.type_name(t)
+    var from: ?ast::Ref<ast::FromC> = null
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Int => from = k.c
+        _ => {}
+    }
+    let message: String
+    if from != null {
+        let c: ast::FromC = a.from_c.get(from)
+        message = "`c::${c.name}` is ${bound_text(n)} (C: `${c.c_type}`), which doesn't fit in `${name}`"
+    } else {
+        let text: String = source_of(src, a, e)
+        message = "`${text}` doesn't fit in `${name}`, which holds ${bound_text(t.min())} to ${t.max().magnitude}"
+    }
+    let fix: ?String = b.wider_int_fix(t, n)
+    s.reports->add(src, a.expr(e).start, "literal-range", own message, own fix)
+    return s->missing_value(t)
+}
+
+// A parameter's type is often not the caller's to change, so the fix of a
+// number that is the argument itself starts with the range it takes.
+fn (s: mut Walk)->misfit_argument(
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+    t: checked::Type,
+) {
+    let last: usize = s.reports.items.len() - 1
+    let at: diag::LineCol = src.line_col(a.expr(arg.strip_parens(a)).start)
+    let d: diag::Diagnostic = s.reports.items[last]
+    let fix: ?String = d.fix
+    if (
+        !t.is_int()
+        || d.name != "literal-range"
+        || d.line != at.line
+        || d.col != at.col
+        || fix == null
+        || !fix.starts_with("use a type that holds it")
+    ) {
+        return
+    }
+    s.reports.items[last].fix = "pass a value from ${bound_text(t.min())} to ${bound_text(t.max())}, or ${fix}"
+}
+
+fn bound_text(n: checked::IntBound) String {
+    if n.negative {
+        return "-${n.magnitude}"
+    }
+    return "${n.magnitude}"
+}
+
+// A type parameter holds only what every type its constraints admit holds.
+fn (s: mut Walk)->parameter_misfit(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    bounds: u8,
+    short: checked::Type,
+    v: Exact,
+) checked::Type {
+    let x: String = source_of(src, a, e)
+    let p: String = b.table_type_name(t, src, b.units)
+    let fix: String
+    if v.negative && v.lo <= 128 && (bounds & SIGNED_BOUND) == 0 {
+        fix = numeric_added_fix(bounds, RulesNumeric.Signed, p, "its types each hold -128 to 127")
+    } else {
+        let wide: String
+        if v.negative {
+            if v.fits(checked::TYPE_I32) {
+                wide = "i32"
+            } else {
+                wide = "i64"
+            }
+        } else if v.fits(checked::TYPE_U32) {
+            wide = "u32"
+        } else {
+            wide = "u64"
+        }
+        fix = "convert a value with a type, as in `${p}(${wide}(${x}))`, which fails its check for a type argument that can't hold it"
+    }
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "literal-range",
+        "`${x}` doesn't fit every type `${spelled_in(bounds)}` admits: `${b.types.type_name(short)}`, given for `${p}`, holds ${bound_text(short.min())} to ${bound_text(short.max())}",
+        own fix,
+    )
+    return s->missing_value(t)
+}
+
+// The comparison that says the same with its sides exchanged.
+fn mirrored(op: ast::BinOp) ast::BinOp {
+    match op {
+        ast::BinOp.Lt => return ast::BinOp.Gt
+        ast::BinOp.Le => return ast::BinOp.Ge
+        ast::BinOp.Gt => return ast::BinOp.Lt
+        ast::BinOp.Ge => return ast::BinOp.Le
+        _ => return op
+    }
+}
+
+// What a search found, compared with the -1 of other languages.
+fn (s: mut Walk)->minus_one_test(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    found: ast::ExprRef,
+    number: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    if s.reason != 0 || !t.is_optional() || !t.item().is_int() || t.item().is_signed() {
+        return false
+    }
+    let k: ast::ExprKind = a.expr(e).kind
+    let op: ast::BinOp
+    match k {
+        ast::ExprKind.Binary => {
+            if k.lhs == found {
+                op = k.op
+            } else {
+                op = mirrored(k.op)
+            }
+        }
+        _ => return false
+    }
+    let n: ?Exact = step_literal(a.expr(number.strip_parens(a)).kind)
+    if n == null {
+        return false
+    }
+    let holds: bool
+    if n == Exact.literal(1, true) {
+        if op == ast::BinOp.Ne || op == ast::BinOp.Gt {
+            holds = true
+        } else if op == ast::BinOp.Eq || op == ast::BinOp.Le {
+            holds = false
+        } else {
+            return false
+        }
+    } else if n.is_zero() && (op == ast::BinOp.Ge || op == ast::BinOp.Lt) {
+        holds = op == ast::BinOp.Ge
+    } else {
+        return false
+    }
+    let x: String = source_of(src, a, found.strip_parens(a))
+    let sign: String
+    if holds {
+        sign = "!="
+    } else {
+        sign = "=="
+    }
+    let node: ast::Expr = a.expr(e)
+    let text = "${x} ${sign} null"
+    let edit = diag::Piece{ start: node.start, end: node.end, text: text.clone(), .. }
+    s.reports->add_edit(
+        src,
+        node.start,
+        "optional-value",
+        "`${source_of(src, a, e)}` asks whether `${x}` holds a value: it is ${diag::an(b.table_type_name(t, src, b.units))}, null where there is none, never -1, so the test is against `null`",
+        "write `${text}`",
+        List<diag::Piece>.from([own edit]),
+    )
+    return true
+}
+
+// A shift by a literal its left type can't even hold.
+fn (s: mut Walk)->far_shift(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    start: u32,
+    lhs: ast::ExprRef,
+    rhs: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    if s.reason != 0 || (op != ast::BinOp.Shl && op != ast::BinOp.Shr) {
+        return false
+    }
+    let n: ?Exact = step_literal(a.expr(rhs.strip_parens(a)).kind)
+    if n == null {
+        return false
+    }
+    let bounds: u8 = b.types.param_numeric_bound(t)
+    if bounds != 0 && !n.fits(checked::TYPE_I8) {
+        let sign: String = op.symbol()
+        s.reports->add(
+            src,
+            start,
+            "shift-amount",
+            "`${sign}` shifts a `${b.table_type_name(t, src, b.units)}` by ${n.text()}, and an 8-bit type, which `${spelled_in(bounds)}` admits, shifts by 0 to 7, so it fails a check every time for one",
+            "shift by 0 to 7, as every type `${spelled_in(bounds)}` admits does",
+        )
+        return true
+    }
+    if !t.is_int() || n.fits(t) {
+        return false
+    }
+    let amount = RulesShiftAmountKey{ magnitude: n.lo, negative: n.negative }
+    amount.report(
+        mut s.reports,
+        src,
+        start,
+        op,
+        "",
+        true,
+        SPELLINGS[usize(t.word())],
+        u64(t.bits()),
+        t.is_signed(),
+        source_of(src, a, lhs),
+        a.expr(rhs),
+    )
+    return true
+}

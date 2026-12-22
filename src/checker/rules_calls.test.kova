@@ -1,0 +1,120 @@
+import kova_compiler::diag
+import kova_compiler::checked
+import std::testing
+
+test "a local call recovers either kind of attachment error from its declaration" {
+    var c: Rules = trial_rules()
+    c.input.sigs->push(dispatch_row(0, 7, "size", SignatureKind.Declared, 1))
+    let slot: u32 = c.input.written.start
+    testing::expect(!(try c->signature_row(c.signature_scan_key(slot))).any_shape())
+    c.input.sigs[0].misdeclared = true
+    testing::expect((try c->signature_row(c.signature_scan_key(slot))).any_shape())
+    c.input.sigs[0].misdeclared = false
+    c.input.sigs[0].shape_error = true
+    testing::expect((try c->signature_row(c.signature_scan_key(slot))).any_shape())
+}
+
+test "standard helper lookup needs a name slot but no signature" {
+    var c: Rules = trial_rules()
+    c.input.fact_key.ordinal = 41
+    c.input.modules = Modules.of(["std::testing"], c.input.units)
+    let first: ?u32 = try c.input.function_names->claim(null, "std::testing::expect_equality", 41)
+    testing::expect(first == null)
+    let slot: ?u32 = try c->std_fn("std::testing", "expect_equality")
+    testing::expect(slot == 41)
+    let absent: ?u32 = try c->std_fn("std::testing", "expect_order")
+    testing::expect(absent == null)
+    let missing: ?u32 = try c->std_fn("std::absent", "expect_equality")
+    testing::expect(missing == null)
+}
+
+test "builtin interface names include static requirements but not automatic format" {
+    var c: Rules = trial_rules()
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let src: SourceRef = c.input.source_ref
+    let k: u32 = c.input.types.len()
+    c.input.types->append(TypeRow{ name: "Wire", src: src, iface: ObjectRef{ id: 0 }, .. })
+    c.input.sigs->push(dispatch_row(0, k, "format", SignatureKind.Dispatch, 0))
+    c.input.sigs->push(dispatch_row(1, k, "serialize", SignatureKind.Dispatch, 2))
+    c.input.sigs->push(dispatch_row(2, k, "deserialize", SignatureKind.Required, 3))
+    var indexes = RulesTypeIndexes{ .. }
+    indexes.lines->push(
+        RulesBuiltinLine{
+            of: checked::TYPE_U32,
+            src: src,
+            at: 0,
+            name: "u32",
+            implemented: List<u32>.from([k]),
+            implements_at: List<Path>.new(),
+            std_ifaces: 0,
+            ..
+        },
+    )
+    c.builtin_indexes = own indexes
+    testing::expect(try c->line_iface(checked::TYPE_U8, "format") == null)
+    testing::expect(try c->line_iface(checked::TYPE_U8, "serialize") == k)
+    testing::expect(try c->line_iface(checked::TYPE_U8, "deserialize") == k)
+    testing::expect(try c->line_iface(checked::TYPE_U32, "deserialize") == null)
+}
+
+test "std call spelling ties respect argument types and imported function values" {
+    var c: Rules = trial_rules()
+    c.input.modules = Modules.of(["std::alpha", "std::beta"], c.input.units)
+    c.input.scope.imports = List<?u32>.from([null, null, 0, null])
+    for i, module in ["alpha", "beta"] {
+        var src: diag::Source = c.src.clone()
+        src.in_std = true
+        src.module = "std::${module}"
+        c.input.units->push(Unit{ src: own src, file: c.file.clone(), .. })
+        var row: SignatureRow = dispatch_row(u32(i), 0, "read", SignatureKind.Declared, 1)
+        row.name = "${module}::read"
+        row.callee.owner = null
+        row.callee.access.src = SourceRef.File{ index: u32(i) }
+        row.callee.access.public = true
+        let types: [_]checked::Type = [checked::TYPE_U8, checked::BOOL]
+        row.callee.types.params->push(
+            ParamType{ name: "x", type: types[i], writable: false, owned: false, start: 0 },
+        )
+        c.input.sigs->push(own row)
+        let taken: ?u32 = try c.input.function_names->claim(null, "std::${module}::read", u32(i))
+        testing::expect(taken == null)
+    }
+    c.input.written.end = 2
+    let args: checked::Run<checked::Type> = c.out->add_types([checked::BOOL])
+    let exact: String = try c->std_function_fix("read", args)
+    testing::expect(
+        exact
+        == "`read` is in `std::beta`: write `beta::read(…)`, with `import std::beta` at the top of the file",
+    )
+    let value: String = try c->std_function_fix("read", null)
+    testing::expect(value.contains("alpha::read") && !value.contains("beta::read"))
+    let near: String = try c->std_function_fix("reed", args)
+    testing::expect(near.contains("beta::read") && !near.contains("alpha::read"))
+}
+
+test "module suggestions omit attached and test functions and preserve declaration order" {
+    var c: Rules = trial_rules()
+    c.src.module = "shop"
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    c.input.modules = Modules.of([], c.input.units)
+    for i, name in ["open", "other", "close", "clear"] {
+        var row: SignatureRow = dispatch_row(u32(i), 0, name, SignatureKind.Declared, 1)
+        if i != 1 {
+            row.callee.owner = null
+        }
+        row.callee.access.in_test_file = i == 3
+        if i == 0 {
+            row.callee.types.params->push(
+                ParamType{ name: "v", type: checked::BOOL, writable: true, owned: false, start: 0 },
+            )
+            row.callee.types.ret = checked::BOOL
+        }
+        c.input.sigs->push(own row)
+    }
+    c.input.written.end = 4
+    testing::expect(try c->module_functions(2) == "`open(v: mut bool) bool` and `close()`")
+    var near = Nearest{ name: "closs", .. }
+    try c->near_functions(mut near, 2)
+    testing::expect(near.fix() != null && near.fix() == try c->similar_function("closs"))
+    testing::expect(c.input.qualified_added.len() == 0)
+}

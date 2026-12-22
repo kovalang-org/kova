@@ -1,21 +1,20 @@
-//! Declaration collection's pass over the declared types, run with no job
-//! open, as the existing compiler runs it. Each struct, enum, interface and
-//! type alias of the package gets its row, in declaration order, and claims
-//! its name, the first declaration's; each generic struct and enum then gets
-//! a row per type parameter. Then the constants' written types, the aliases'
-//! targets and the fields are read; an instance made meanwhile waits for its
-//! fields, which `fill_pending` gives every waiting one once each declaration
-//! has its own.
+//! Declaration collection's pass over the declared types, run with no job open.
+//! Each struct, enum, interface and type alias of the package gets its row, in
+//! declaration order, and claims its name, the first declaration's; each
+//! generic struct and enum then gets a row per type parameter. Then the
+//! constants' written types, the aliases' targets and the fields are read; an
+//! instance made meanwhile waits for its fields, which `fill_pending` gives
+//! every waiting one once each declaration has its own.
 //!
 //! Other steps of the pass write other columns of these rows, and are not
 //! here: the rules on type parameters' shadowing; implementations and constraints apart from `std::Error`;
 //! conditions; interfaces' functions; marks; and a constant's value and the
 //! rules on its type.
 
-import kova_selfhost::ast
-import kova_selfhost::checked
-import kova_selfhost::diag
-import kova_selfhost::package
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::package
 
 pub fn (d: Declared).lookup(prefix: ?Prefix, file: u32, text: String) ?u32!RowError {
     let k = usize(file)
@@ -127,12 +126,12 @@ fn (d: mut Declared)->collect_declarations(
             ast::Decl.Alias => name = decl.value.name
             _ => panic("expected a type declaration")
         }
-        engine_report_type_name(mut diags, src, name, what, own rename)
+        report_type_name(mut diags, src, name, what, own rename)
         if (
             !src.in_std
-            && (engine_is_builtin_name(h.declared_name) || engine_is_pointer_name(h.declared_name))
+            && (is_library_type_name(h.declared_name) || is_pointer_name(h.declared_name))
         ) {
-            engine_builtin_name(mut diags, src, d.packages, name, what)
+            report_builtin_name(mut diags, src, d.packages, name, what)
         }
         let previous: ?u32 = try d.types->claim(
             store.installed(),
@@ -221,7 +220,6 @@ fn (d: mut Declared)->collect_declarations(
     if store.origin == null {
         store.origin = store.std_origin
     }
-    // zig: declarations.zig:collect
     // Even resolving a signature can construct a slice. Stop before type
     // resolution if the replacement library lacks a required declaration.
     if d.std_names == StdNames.Required {
@@ -245,7 +243,7 @@ fn (d: mut Declared)->collect_declarations(
                         break
                     }
                 }
-                engine_missing_builtin(mut diags, units[file].src, 0, r[0])
+                missing_builtin(mut diags, units[file].src, 0, r[0])
                 d.std_names = StdNames.Missing
                 return
             }
@@ -466,7 +464,7 @@ fn (store: TypeStore).report_growth(
     diags: mut diag::DiagnosticList,
 ) {
     let row: TypeRow = store.row(i)
-    for x in store.engine_endless() {
+    for x in store.endless_sites() {
         if x.src == row.src && x.at == row.name_start {
             let name: String = field_type_name(checked::Type.of_named(i), src, units, store)
             type_growth(mut diags, src, row.name_start, name)
@@ -474,7 +472,6 @@ fn (store: TypeStore).report_growth(
     }
 }
 
-// zig: declarations.zig:checkVariants
 fn check_variants(diags: mut diag::DiagnosticList, src: diag::Source, e: ast::Enum) List<Variant> {
     if e.variants.len() == 0 {
         report(
@@ -488,7 +485,7 @@ fn check_variants(diags: mut diag::DiagnosticList, src: diag::Source, e: ast::En
     }
     var out = List<Variant>.new()
     for k, v in e.variants {
-        engine_check_type_name(mut diags, src, v.name, "variant")
+        check_type_name(mut diags, src, v.name, "variant")
         let text: String = v.name.text(src)
         for prev in e.variants[..<k] {
             if prev.name.text(src) == text {
@@ -510,7 +507,6 @@ fn check_variants(diags: mut diag::DiagnosticList, src: diag::Source, e: ast::En
     return out
 }
 
-// zig: declarations.zig:checkFieldName
 fn check_field_name(src: diag::Source, field: ast::Name, diags: mut diag::DiagnosticList) {
     let name: String = field.text(src)
     if name == "error" {
@@ -540,7 +536,6 @@ fn check_field_name(src: diag::Source, field: ast::Name, diags: mut diag::Diagno
     }
 }
 
-// zig: helpers.zig:namesC
 fn names_c(text: String) bool {
     var from: usize = 0
     for from < text.len() {
@@ -557,7 +552,6 @@ fn names_c(text: String) bool {
     return false
 }
 
-// zig: interfaces.zig:resolveFields
 fn (d: mut Declared)->resolve_fields(
     units: []Unit,
     file: u32,
@@ -731,7 +725,6 @@ fn (d: mut Declared)->resolve_fields(
 // A row per type parameter of a declaration in `src`, the package's file
 // `unit`: each a type of its own until an instance puts a type argument in
 // its place.
-// zig: interfaces.zig:typeParams
 fn (d: Declared).checked_params(
     units: []Unit,
     file: u32,
@@ -949,7 +942,6 @@ struct Exposer {
     reported: Set<u32> = Set<u32>.new(),
 }
 
-// zig: declarations.zig:exposes
 fn (e: mut Exposer)->exposes(
     src: diag::Source,
     text: String,
@@ -1014,7 +1006,7 @@ fn (e: mut Exposer)->written(
         let path: String = text[a..<k]
         // Written.resolve consumes pointer syntax before looking up names.
         // Only the pointee can expose a declaration, never the constructor.
-        if engine_is_pointer_name(path) {
+        if is_pointer_name(path) {
             continue
         }
         let i: ?u32 = try names.lookup(types.installed(), file, path)
@@ -1041,7 +1033,6 @@ fn (e: mut Exposer)->signature(
     }
 }
 
-// zig: written_types.zig:seesType
 fn (m: Modules).sees_type(src: diag::Source, row: TypeRow, files: ?StdFiles) bool {
     if row.public || row.param {
         return true
@@ -1060,7 +1051,6 @@ fn (m: Modules).sees_type(src: diag::Source, row: TypeRow, files: ?StdFiles) boo
     )
 }
 
-// zig: written_types.zig:privateType
 fn (d: Declared).private_type_error(
     src: diag::Source,
     start: u32,

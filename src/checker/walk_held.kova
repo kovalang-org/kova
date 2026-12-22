@@ -1,0 +1,700 @@
+//! A body that already holds a proven error is refused with it, even when
+//! the walk then meets something it can't decide. What follows may only add
+//! errors that are shown after the held one.
+import std::math
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+struct WalkFailure {
+    // Errors still unknown start at or after this position: at the undecided
+    // statement, or at the outermost one around it that is still open.
+    at: diag::LineCol = diag::LineCol{ line: 0, col: 0 },
+    // The first value the block still has to use up. It's reported at its
+    // binding once the scope ends.
+    unheld: ?u32 = null,
+    // A later write or use can still reword the first held error.
+    open: bool = false,
+    // End of the malformed expression the walk stopped at. The parser
+    // explained it, so its own statement is decided up to here.
+    malformed: ?u32 = null,
+    // Nothing before that expression was left open. The enclosing calls and
+    // operators then miss an operand, which says nothing about the program.
+    settled: bool = false,
+    // A failed lookup that stopped the walk after its report. Whatever is
+    // written before it was checked first, and what it is part of has no
+    // type to be wrong about.
+    told: ?diag::LineCol = null,
+    // It has no text of its own: the parser's error stands just behind it.
+    empty: bool = false,
+    // The statement whose place starts with a call, which alone left the walk
+    // unsure. If that call's lookup fails, the place says nothing.
+    placed: ?u32 = null,
+    // The innermost expression the walk last stopped in.
+    stuck: ?ast::ExprRef = null,
+}
+
+// Ends the walk at a report the caller has just added for `e`, which it has
+// proven. The value has no type, so what it is part of has nothing to add.
+fn (s: mut Walk)->proven_part(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    reason: usize,
+) checked::Type {
+    if s.reason == 0 && s.drops.scopes.len() != 0 {
+        s->told(b, src, a, e)
+    }
+    return s->stop(reason)
+}
+
+// Runs in each enclosing block on the way out, innermost first.
+fn (s: mut Walk)->undecided(
+    src: diag::Source,
+    a: ast::Arena,
+    stmt: ast::Stmt,
+    statement: u32,
+    base: u32,
+    short: ?usize,
+) {
+    let start: u32 = stmt_start(a, statement)
+    s.stopped->note(start)
+    // Without a report the first error is one printed before the walk, or
+    // one a statement around this one adds.
+    let held: bool = s.reports.items.len() != 0
+    var at: diag::LineCol = src.line_col(start)
+    if s.failure.told != null {
+        at = s.failure.told
+        at.col += 1
+        s.failure.told = null
+    }
+    let inner: bool = !shown_above(s.failure.at, src.line_col(start))
+    if !inner {
+        if s.reason == 29 && s.failure.malformed != null {
+            at = src.line_col(s.failure.malformed)
+            if s.failure.empty {
+                at.col = u32.MAX
+            }
+        }
+        let row: usize
+        var first: u32 = 0
+        if held {
+            row = s.first_held()
+            first = s.reports.items[row].line
+        } else {
+            row = 0
+            if s.printed != null {
+                first = s.printed.at.line
+            }
+        }
+        s.failure.unheld = null
+        s.failure.open = (
+            held && s.inline_move.slot != 0 && row >= s.inline_move.first && row < s.inline_move.end
+        )
+        // A name whose place changed above is reported there once it is used.
+        for change in s.changes {
+            var from: u32 = stmt_start(a, change.statement)
+            if change.reported || src.line_col(from).line > first {
+                continue
+            }
+            if held && s.reports.items[row].name == "same-value" {
+                // The call that changes the place has reported this use of it.
+                let shown: diag::Diagnostic = s.reports.items[row]
+                from = math::max(from, src.line_starts[usize(shown.line - 1)] + shown.col)
+            }
+            for local in s.locals {
+                if local.index == change.local {
+                    let name: checked::LocalId = checked::LocalId.of(s.local_base + local.index)
+                    s.failure.open = (
+                        s.failure.open
+                        || named_between(
+                            src,
+                            a,
+                            String.over(s.out.text(s.out.local_row(name).name)),
+                            from,
+                            s.end,
+                        )
+                    )
+                }
+            }
+        }
+        for local in s.locals {
+            if held && local.once_issue == u32(row) + 2 {
+                s.failure.open = true
+            }
+            if (
+                local.held
+                && !local.taken
+                && (s.failure.unheld == null || local.start < s.failure.unheld)
+            ) {
+                s.failure.unheld = local.start
+            }
+        }
+    }
+    // A plain `if` has nothing left to say above its arms, nor has a `match`
+    // that covers its type. A loop's next pass can reject code above the
+    // error, unless no pass changes anything for the next, a `lock` words some
+    // errors of its block once it ends, and a `taskgroup` speaks there too.
+    var plain = false
+    match stmt {
+        ast::Stmt.For => {
+            // What a loop walks is worked out once, before its first pass.
+            let header: ast::ForHeader = stmt.value.header
+            let opens: bool = returns_at_once(a, stmt.value.body)
+            let end: u32
+            if held {
+                end = s.held_offset(src)
+            } else {
+                end = stmt.value.body.end
+            }
+            plain = (
+                (inner && s.wrong_at_once())
+                || (!s.generic && s.quiet_loop(src, a, stmt.value, end))
+            )
+            match header {
+                ast::ForHeader.Each => {
+                    if inner && !opens {
+                        at = src.line_col(a.expr(header.value.items).end)
+                    }
+                    plain = plain || opens
+                }
+                ast::ForHeader.Range => {
+                    if inner && !opens {
+                        at = src.line_col(a.expr(header.value.end).end)
+                    }
+                    plain = plain || opens
+                }
+                ast::ForHeader.Endless => {
+                    // Nothing in the loop stands before what `for let` reads.
+                    let pull: ?ast::Local = stmt.value.pull(a)
+                    if inner && pull != null && pull.value != null {
+                        at = src.line_col(a.expr(pull.value).start + 1)
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The parser has reported the block itself.
+        ast::Stmt.Unsafe => plain = true
+        ast::Stmt.Expr => {
+            match a.expr(stmt.value).kind {
+                ast::ExprKind.If => plain = true
+                ast::ExprKind.Match => {
+                    // A `same-value` here can still be a `borrowed`.
+                    plain = (
+                        s.covered.contains(stmt.value.index)
+                        && (!held || s.reports.items[s.first_held()].name != "same-value")
+                    )
+                }
+                _ => {}
+            }
+        }
+        ast::Stmt.Lock => plain = held && !s.names_mutex(src, a, stmt.value.mutex)
+        // What it holds is judged before its block.
+        ast::Stmt.Hold => plain = inner
+        ast::Stmt.Taskgroup => plain = inner && opens_with(src, a, stmt.value.body, s.failure.at)
+        _ => {}
+    }
+    if !inner || !plain {
+        s.failure.at = at
+    }
+    // A short declaration is explained at the end of its block.
+    if short != null {
+        s.failure.at = src.line_col(stmt_start(a, base + u32(short)))
+    }
+}
+
+// Errors that names, declarations, types and the way a line is written prove
+// by themselves. The first pass of a loop has them, whatever a later one moves,
+// borrows or loses the proof of.
+const FIRST_PASS_ERRORS: [_]String = [
+    "argument-count",
+    "callback-value",
+    "close",
+    "copy-word",
+    "enum-field",
+    "exit",
+    "extra-arrow",
+    "format-mutex",
+    "generic-value",
+    "if-value",
+    "index-loop",
+    "key-index",
+    "literal-range",
+    "lock-form",
+    "loop-mut",
+    "loop-order",
+    "loop-position",
+    "module-dot",
+    "module-path",
+    "no-function",
+    "not-a-value",
+    "not-iterable",
+    "operand-type",
+    "optional-depth",
+    "private",
+    "string-call",
+    "string-format",
+    "type-argument-call",
+    "type-arguments",
+    "type-mismatch",
+    "type-parameter",
+    "type-path",
+    "unknown-field",
+    "unknown-function",
+    "unknown-module",
+    "unknown-name",
+    "unknown-type",
+    "unknown-variant",
+    "unmet-constraint",
+    "untyped-literal",
+    "unwrap",
+]
+
+// Whether the first error stands however often its loop runs. A later pass may
+// have an error above it, which the next check then shows. What was printed
+// before the walk was judged without any pass.
+fn (s: Walk).wrong_at_once() bool {
+    if s.printed != null && !s.reported_above(s.printed.at) {
+        return true
+    }
+    return (
+        s.reports.items.len() != 0
+        && parser::is_one_of(s.reports.items[s.first_held()].name, FIRST_PASS_ERRORS)
+    )
+}
+
+// Whether a `match` has a pattern for every value of `t`, or one that is
+// rejected, after which coverage is not judged. Read from the patterns alone.
+fn (b: BodyInput).covers_type(
+    src: diag::Source,
+    a: ast::Arena,
+    arms: ast::Run<ast::Arm>,
+    t: checked::Type,
+) bool {
+    if t.is_optional() || t.is_union() {
+        return false
+    }
+    var left = Set<String>.new()
+    let id: ?u32 = t.named_index()
+    if id != null && b.types.holds(id) {
+        let variants: ?List<Variant> = b.types.row(id).variants
+        if variants != null {
+            for v in variants {
+                left->add(v.name.text.clone())
+            }
+        }
+    }
+    let enum_: bool = left.len() != 0
+    for arm in a.arms.get(arms) {
+        for p in a.patterns.get(arm.patterns) {
+            match p.kind {
+                ast::PatternKind.Value => {
+                    let k: ast::ExprKind = a.expr(p.kind.value.strip_parens(a)).kind
+                    match k {
+                        ast::ExprKind.Name => {
+                            if src.spelling(k.text) == "_" {
+                                return true
+                            }
+                        }
+                        ast::ExprKind.Field => left->remove(k.name.text(src))
+                        ast::ExprKind.Call, ast::ExprKind.PathCall, ast::ExprKind.MethodCall => {
+                            return true
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return enum_ && left.len() == 0
+}
+
+// Whether the undecided place is in the first statement of a block, one that
+// holds no others: only what is written before it in there could speak later.
+fn opens_with(src: diag::Source, a: ast::Arena, body: ast::Block, at: diag::LineCol) bool {
+    let stmts: []ast::Stmt = a.stmts(body.stmts)
+    if stmts.len() == 0 {
+        return false
+    }
+    let first: ast::Stmt = stmts[0]
+    let end: u32
+    match first {
+        ast::Stmt.Expr => {
+            let e: ast::Expr = a.expr(first.value)
+            match e.kind {
+                ast::ExprKind.If, ast::ExprKind.Match => return false
+                _ => {}
+            }
+            end = e.end
+        }
+        ast::Stmt.Assign => end = a.expr(first.value.value).end
+        ast::Stmt.Local => {
+            let value: ?ast::ExprRef = first.value.value
+            if value == null {
+                return false
+            }
+            end = a.expr(value).end
+        }
+        _ => return false
+    }
+    return shown_above(at, src.line_col(end))
+}
+
+// Whether a loop's body begins with a `return`, after which no pass follows.
+fn returns_at_once(a: ast::Arena, body: ast::Block) bool {
+    let stmts: []ast::Stmt = a.stmts(body.stmts)
+    if stmts.len() == 0 {
+        return false
+    }
+    match stmts[0] {
+        ast::Stmt.Ret => return true
+        _ => return false
+    }
+}
+
+// Whether the end of a `lock` can still add to the first error that its block
+// names the data and not the mutex.
+fn (s: Walk).names_mutex(src: diag::Source, a: ast::Arena, mutex: ast::ExprRef) bool {
+    let first: diag::Diagnostic = s.reports.items[s.first_held()]
+    if first.detail != null {
+        return false
+    }
+    var place: ast::ExprRef = mutex.strip_parens(a)
+    let k: ast::ExprKind = a.expr(place).kind
+    match k {
+        ast::ExprKind.Field => place = k.object.strip_parens(a)
+        _ => {}
+    }
+    let root: ast::ExprKind = a.expr(place).kind
+    match root {
+        ast::ExprKind.Name => {
+            // It adds that to a line which names the mutex.
+            if !named_on(src, a, src.spelling(root.text), first.line) {
+                return false
+            }
+        }
+        _ => {}
+    }
+    return (
+        parser::is_one_of(
+            first.name,
+            ["unknown-function", "lock-form", "unknown-field", "no-field", "private-field"],
+        )
+        || first.message.contains("`std::Mutex<")
+        || first.message.contains("`std::ReadWriteMutex<")
+    )
+}
+
+fn named_on(src: diag::Source, a: ast::Arena, x: String, line: u32) bool {
+    for i in 0..<a.expr_count() {
+        let e: ast::Expr = a.expr(ast::ExprRef{ index: i })
+        match e.kind {
+            ast::ExprKind.Name => {
+                if src.spelling(e.kind.text) == x && src.line_col(e.start).line == line {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+fn shown_above(a: diag::LineCol, b: diag::LineCol) bool {
+    return a.line < b.line || (a.line == b.line && a.col < b.col)
+}
+
+// A path that needs a `return` and has none is reported once the body is
+// checked, at the statement where it starts.
+fn (s: Walk).above_fall(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    block: ast::Block,
+    at: diag::LineCol,
+) bool {
+    if b.result == null || error_only(b.result) || s.iterator_ {
+        return true
+    }
+    let fall: ?FallOff = fall_off(a, [], block.stmts, block.end)
+    return fall == null || shown_above(at, src.line_col(fall.at))
+}
+
+fn (s: Walk).held_above_fall(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    block: ast::Block,
+) bool {
+    let first: diag::Diagnostic = s.reports.items[s.first_held()]
+    return s.above_fall(b, src, a, block, diag::LineCol{ line: first.line, col: first.col })
+}
+
+// Whether a name from outside the statement at `start` is read there above
+// `end` and is a view, or was one until a change ended it.
+fn (s: Walk).outer_views(src: diag::Source, a: ast::Arena, start: u32, end: u32) bool {
+    for local in s.locals {
+        if local.start >= start {
+            continue
+        }
+        var view: bool = local.state.loan != 0
+        for change in s.changes {
+            view = view || change.local == local.index
+        }
+        let id: checked::LocalId = checked::LocalId.of(s.local_base + local.index)
+        let name: String = String.over(s.out.text(s.out.local_row(id).name))
+        if view && times_named(src, a, name, start, end) != 0 {
+            return true
+        }
+    }
+    return false
+}
+
+// Where the first error shown stands in the source.
+fn (s: Walk).held_offset(src: diag::Source) u32 {
+    let first: diag::Diagnostic = s.reports.items[s.first_held()]
+    return src.line_starts[usize(first.line - 1)] + first.col - 1
+}
+
+fn (s: Walk).first_held() usize {
+    var first: usize = 0
+    for i, d in s.reports.items {
+        let best: diag::Diagnostic = s.reports.items[first]
+        if d.line < best.line || (d.line == best.line && d.col < best.col) {
+            first = i
+        }
+    }
+    return first
+}
+
+// Whether the first error shown stands, whatever the rest of the body holds.
+// Only then can a body the walk could not finish be refused.
+fn (s: Walk).held_stands(src: diag::Source, a: ast::Arena, block: ast::Block) bool {
+    if (
+        s.reports.items.len() == 0
+        // Something unresolved came before the first held error.
+        || s.unsure
+        || s.poisoned
+        || s.failure.open
+        // A guard is explained once its block ends.
+        || s.try_guards.len() != 0
+        // These carry fixes for the parser's own reports.
+        || s.if_let_fix != null
+        || s.anon_fixes.len() != 0
+    ) {
+        return false
+    }
+    let first: diag::Diagnostic = s.reports.items[s.first_held()]
+    let at = diag::LineCol{ line: first.line, col: first.col }
+    if first.file != src.name || !shown_above(at, s.failure.at) {
+        return false
+    }
+    for d in s.reports.items {
+        if d.warning {
+            return false
+        }
+    }
+    if s.failure.unheld != null && shown_above(src.line_col(s.failure.unheld), at) {
+        return false
+    }
+    // A C call without its mark is reported at the function's name.
+    if s.unmarked_c(src, a, block) {
+        return false
+    }
+    // The end of the body still picks the fix of these.
+    if first.name == "view-outlives" {
+        return false
+    }
+    for p in first.edit {
+        if p.text == "true" || p.text == "false" {
+            return false
+        }
+        // A later use turns `own x` into a copy of it.
+        let own_at: ?usize = p.text.index_of("own ")
+        if own_at != null {
+            let given: String = p.text[(own_at + 4)..]
+            // `f(own x)` ends the name at its parenthesis.
+            let end: usize = given.index_of(")") ?? given.len()
+            if named_between(src, a, given[..<end], p.end, block.end) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Whether a mark may be missing that isn't reported.
+fn (s: Walk).unmarked_c(src: diag::Source, a: ast::Arena, block: ast::Block) bool {
+    if s.c_marked {
+        return false
+    }
+    for d in s.reports.items {
+        if d.name == "c-call-mark" {
+            return false
+        }
+    }
+    for i in 0..<a.expr_count() {
+        let e: ast::Expr = a.expr(ast::ExprRef{ index: i })
+        if e.start < block.start || e.start >= block.end {
+            continue
+        }
+        match e.kind {
+            ast::ExprKind.PathCall => {
+                let module: String = e.kind.module.text(src)
+                // A name alone, as in `c::counter`, calls nothing.
+                if (
+                    !e.kind.value
+                    && (module == "c" || (module == "ptr" && e.kind.name.text(src) == "call"))
+                    && !s.reported_in(src, a, ast::ExprRef{ index: i })
+                ) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+// Whether the place's root is named between `from` and `to`.
+fn named_between(src: diag::Source, a: ast::Arena, place: String, from: u32, to: u32) bool {
+    let end: usize = place.index_of(".") ?? place.len()
+    let x: String = place[..<end]
+    if x.contains("[") || x.contains("(") || x.contains(")") {
+        return true
+    }
+    return times_named(src, a, x, from, to) != 0
+}
+
+fn times_named(src: diag::Source, a: ast::Arena, x: String, from: u32, to: u32) usize {
+    var times: usize = 0
+    for i in 0..<a.expr_count() {
+        let e: ast::Expr = a.expr(ast::ExprRef{ index: i })
+        if e.start < from || e.start >= to {
+            continue
+        }
+        match e.kind {
+            ast::ExprKind.Name => {
+                if src.spelling(e.kind.text) == x {
+                    times += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    return times
+}
+
+// Whether the next pass of the loop finds everything above `end` as the first
+// did: none moves a value or replaces one that isn't a number or a `bool`, and
+// what a pass changes is named there only by the changes themselves.
+fn (s: Walk).quiet_loop(src: diag::Source, a: ast::Arena, loop: ast::For, end: u32) bool {
+    var pulled: ?ast::ExprRef = null
+    let pull: ?ast::Local = loop.pull(a)
+    if pull != null && pull.value != null {
+        pulled = pull.value.strip_parens(a)
+        let k: ast::ExprKind = a.expr(pulled).kind
+        match k {
+            ast::ExprKind.Try => pulled = k.value.strip_parens(a)
+            _ => {}
+        }
+    }
+    var v = QuietWalk{ pulled: pulled, .. }
+    ast::walk(loop, a, mut v)
+    if !v.quiet || (v.changed.len() != 0 && s.outer_views(src, a, loop.start, end)) {
+        return false
+    }
+    for target in v.assigned {
+        let k: ast::ExprKind = a.expr(target.strip_parens(a)).kind
+        match k {
+            ast::ExprKind.Name => {
+                // A name of the loop's own body is new in each pass.
+                let slot: usize = s.slot(src.spelling(k.text))
+                if (
+                    slot != 0
+                    && !s.locals[slot - 1].type.is_number()
+                    && s.locals[slot - 1].type != checked::BOOL
+                ) {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    for changed in v.changed {
+        let name: String = place_root(src, a, changed) ?? ""
+        if name == "" {
+            return false
+        }
+        var changes: usize = 0
+        for other in v.changed {
+            if a.expr(other).start < end && place_root(src, a, other) == name {
+                changes += 1
+            }
+        }
+        if times_named(src, a, name, loop.start, end) != changes {
+            return false
+        }
+    }
+    return true
+}
+
+// The name that the fields of a place are reached from.
+fn place_root(src: diag::Source, a: ast::Arena, place: ast::ExprRef) ?String {
+    var at: ast::ExprRef = place.strip_parens(a)
+    for {
+        let k: ast::ExprKind = a.expr(at).kind
+        match k {
+            ast::ExprKind.Name => return src.spelling(k.text).clone()
+            ast::ExprKind.Field => at = k.object.strip_parens(a)
+            _ => return null
+        }
+    }
+}
+
+struct QuietWalk implements ast::Visitor {
+    // What a `for let` reads each pass, which may change what it reads from.
+    pulled: ?ast::ExprRef = null,
+    // The places called with `->` or lent with `mut`.
+    changed: List<ast::ExprRef> = List<ast::ExprRef>.new(),
+    assigned: List<ast::ExprRef> = List<ast::ExprRef>.new(),
+    quiet: bool = true,
+}
+
+fn (v: mut QuietWalk)->expr(e: ast::ExprRef, a: ast::Arena) ast::Walked {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            if k.arrow && e != v.pulled {
+                v.changed->push(k.object)
+            }
+        }
+        ast::ExprKind.BorrowMut => v.changed->push(k.value)
+        ast::ExprKind.Give,
+        ast::ExprKind.Spawn,
+        ast::ExprKind.Anon,
+        // What the parser refused can have moved anything.
+        ast::ExprKind.Bad => v.quiet = false
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+fn (v: mut QuietWalk)->assign(x: ast::Assign, _: ast::Arena) ast::Walked {
+    if x.op == null {
+        v.assigned->push(x.target)
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut QuietWalk)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut QuietWalk)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}

@@ -1,0 +1,578 @@
+import std
+import std::testing
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+test "a body remembers the full spelling of a compound alias" (io: std::Io) {
+    var c: Rules = trial_rules()
+    var source = diag::Source.init("aliases.kova", "type Count = u32\n")
+    let file: ast::File = try parser::parse(mut source, mut c.diags, io)
+    c.input.units->push(Unit{ src: own source, file: own file, .. })
+    var names = Declared.of(Modules.of([], c.input.units))
+    names.files->push(FileScope{ is_test_file: false, .. })
+    try names->collect_types(c.input.units, mut c.input.types, mut c.diags)
+    c.input.type_names = own names.types
+    c.input.alias_targets->put(0, checked::TYPE_U32)
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    // An array can be the first type in a body. Reading its length must leave
+    // the file's names available both inside the array and in later annotations.
+    c.src = diag::Source.init("read.kova", "[2]Count ?Count")
+    let array: checked::Type = try c->resolve_local_type(
+        ast::Name.span(0, 8),
+        RulesResolveOptions{ .. },
+    )
+    testing::expect(c.input.types.array_item(array) == checked::TYPE_U32)
+    let src: SourceRef = c.input.source_ref
+    let t: checked::Type = try c->resolve_local_type(
+        ast::Name.span(9, 15),
+        RulesResolveOptions{ .. },
+    )
+    testing::expect(t.is_optional() && t.base() == checked::TYPE_U32)
+    let spelling: ?RulesAliasSpelling = try c->alias_spelling(src, 9)
+    testing::expect(
+        spelling != null
+        && spelling.text == "?Count"
+        && spelling.declaration == null
+        && spelling.references.len() == 1
+        && spelling.references[0].index == 0
+        && spelling.repeatable,
+    )
+    let plain: checked::Type = try c->resolve_local_type(
+        ast::Name.span(10, 15),
+        RulesResolveOptions{ .. },
+    )
+    let bare: ?RulesAliasSpelling = try c->alias_spelling(src, 10)
+    testing::expect(plain == checked::TYPE_U32 && bare != null && bare.declaration == 0)
+    testing::expect(bare != null && bare.references.len() == 0 && bare.repeatable)
+}
+
+// The hook conditions drive the search without a field-owner probe.
+test "clone follows deep hook conditions to the first open argument" {
+    var c: Rules = trial_rules()
+    let src = SourceRef.File{ index: 0 }
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: src, param: true, .. },
+    )
+    let on = Target.Std{ tag: CLONE_TAG }
+    var t: checked::Type = param
+    for _ in 0..<1500 {
+        t = c.input.types->append(
+            TypeRow{
+                name: "Hook",
+                src: src,
+                args: List<checked::Type>.from([t]),
+                std_ifaces: std_bit(CLONE_TAG),
+                drops: true,
+                conditions: List<Condition>.from([
+                    Condition{ on: on, parameter: 0, bound: on, at: 0, part: ObjectRef{ id: 0 } },
+                ]),
+                ..
+            },
+        )
+    }
+    let blocked: ?RulesCloneBlocker = try c->types_clone_blocker(t, [])
+    testing::expect(blocked != null && blocked.type == param && blocked.bound == on)
+    let allowed: ?RulesCloneBlocker = try c->types_clone_blocker(t, [param])
+    testing::expect(allowed == null && c.refused == "")
+}
+
+test "clone stack handoff restores the path and reports the unmet Order bound" {
+    var c: Rules = trial_rules()
+    let on = Target.Std{ tag: CLONE_TAG }
+    let bound = Target.Std{ tag: ORD_TAG }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Hook",
+            src: SourceRef.File{ index: 0 },
+            args: List<checked::Type>.from([checked::BOOL]),
+            std_ifaces: std_bit(CLONE_TAG),
+            drops: true,
+            conditions: List<Condition>.from([
+                Condition{ on: on, parameter: 0, bound: bound, at: 0, part: ObjectRef{ id: 0 } },
+            ]),
+            ..
+        },
+    )
+    c.rows.clone_path->push(100)
+    var walk = RulesCloneWalk{ met: List<checked::Type>.new(), .. }
+    c->clone_fresh(RulesCloneRequest{ type: t }, mut walk)
+    testing::expect(walk.path.len() == 0)
+    testing::expect(c.rows.clone_path.len() == 1 && c.rows.clone_path[0] == 100)
+    c.rows.clone_path->push(t.named_index() ?? 99)
+    testing::expect((try c->types_clone_blocker(t, [])) == null)
+    testing::expect(walk.failure == null && c.refused == "")
+    let blocked: ?RulesCloneBlocker = walk.answer
+    testing::expect(blocked != null && blocked.type == checked::BOOL && blocked.bound == bound)
+}
+
+test "substitution keeps both optional layers and the error of a result" {
+    var c: Rules = trial_rules()
+    let src = SourceRef.File{ index: 0 }
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: src, param: true, open: true, .. },
+    )
+    let err: checked::Type = c.input.types->append(
+        TypeRow{ name: "Failure", src: src, is_error: true, .. },
+    )
+    let from: checked::Run<checked::Type> = c.out->add_types([param])
+    let to: checked::Run<checked::Type> = c.out->add_types([checked::BOOL.optional()])
+    let t: checked::Type = param.optional().error_union(err).optional()
+    let result: checked::Type = try c->types_subst(t, from, to)
+    testing::expect(result == checked::BOOL.optional().optional().error_union(err).optional())
+    testing::expect(c.refused == "")
+}
+
+test "substitution checks optional depth before composing the result" {
+    var c: Rules = trial_rules()
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: SourceRef.File{ index: 0 }, param: true, open: true, .. },
+    )
+    var nested: checked::Type = checked::BOOL
+    for _ in 0..<checked::MAX_DEPTH {
+        nested = nested.optional()
+    }
+    let from: checked::Run<checked::Type> = c.out->add_types([param])
+    let to: checked::Run<checked::Type> = c.out->add_types([nested])
+    let result: checked::Type = try c->types_subst(param.optional(), from, to)
+    testing::expect(result == checked::ERR && c.refused == "")
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "optional-depth")
+}
+
+test "sealed capabilities require a concrete standard declaration" {
+    var c: Rules = trial_rules()
+    let src = SourceRef.Std{ index: 0 }
+    for name in ["std::Io", "std::Cpu", "std::Capability"] {
+        let t: checked::Type = c.input.types->append(TypeRow{ name: name.clone(), src: src, .. })
+        let cap: ?RulesCapability = try c->types_capability(t)
+        testing::expect(cap != null && cap.capability_type_name() == name)
+        testing::expect(try c->types_is_io(t) == (name == "std::Io"))
+        testing::expect(try c->types_capability(t.optional()) == null)
+    }
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let local: checked::Type = c.input.types->append(
+        TypeRow{ name: "std::Io", src: SourceRef.File{ index: 0 }, .. },
+    )
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "std::Io", src: src, param: true, .. },
+    )
+    testing::expect(!try c->types_is_io(local) && try c->types_capability(local) == null)
+    testing::expect(try c->types_is_io(param) && try c->types_capability(param) == null)
+}
+
+test "a nullable C pointer takes the typedef spelling exactly once" {
+    var c: Rules = trial_rules()
+    let type_reader: SourceRef = c.input.source_ref
+    let target: checked::Type = c.input.types->append(
+        TypeRow{ name: "c::File", src: c.input.source_ref, c_record: ObjectRef{ id: 0 }, .. },
+    )
+    c.input.types->finish_record(
+        0,
+        ForeignLayout{ header: 0, spelling: "File", record: 0, pointer_shown: "c::Handle", .. },
+        List<Field>.new(),
+    )
+    let p: checked::Type = c.input.types->pointer(target)
+    testing::expect(try c->type_name_in(p, type_reader) == "Ptr<c::File>")
+    testing::expect(try c->type_name_in(p.optional(), type_reader) == "c::Handle")
+    testing::expect(try c->type_name_in(p.optional().optional(), type_reader) == "??Ptr<c::File>")
+}
+
+test "a deeply nested capability is held by containers but not function signatures" {
+    var c: Rules = trial_rules()
+    let src = SourceRef.Std{ index: 0 }
+    let capability: checked::Type = c.input.types->append(TypeRow{ name: "std::Io", src: src, .. })
+    var t: checked::Type = capability.optional()
+    for _ in 0..<1500 {
+        t = c.input.types->append(
+            TypeRow{ name: "Box", src: src, args: List<checked::Type>.from([t]), .. },
+        )
+    }
+    let cap: ?RulesCapability = try c->types_capability_in(t)
+    testing::expect(cap != null && cap.word() == "io" && cap.param() == "io: std::Io")
+    let callback: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Callback",
+            src: src,
+            args: List<checked::Type>.from([t]),
+            func: FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: false },
+            ..
+        },
+    )
+    testing::expect(try c->types_capability_in(callback) == null)
+}
+
+test "a function name overrides only the parts with written aliases" {
+    var c: Rules = trial_rules()
+    let type_reader: SourceRef = c.input.source_ref
+    let f = FuncShape{ modes: List<ParamMode>.from([ParamMode.Mut, ParamMode.Own]), ret: true }
+    let args: [_]checked::Type = [checked::TYPE_U32, checked::STRING, checked::BOOL]
+    let names: [_]?String = ["Count", null, "Flag"]
+    testing::expect(
+        try c->function_name(f, args, names, type_reader) == "fn(mut Count, own String) Flag",
+    )
+    testing::expect(
+        try c->function_name(f, args, null, type_reader) == "fn(mut u32, own String) bool",
+    )
+}
+
+test "growth counts nested instance arguments but not declaration parameters" {
+    var c: Rules = trial_rules()
+    let src = SourceRef.Std{ index: 0 }
+    let g: u32 = c.input.types.len()
+    let decl: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Box",
+            src: src,
+            generic: g,
+            args: List<checked::Type>.from([checked::BOOL]),
+            ..
+        },
+    )
+    var t: checked::Type = decl
+    testing::expect(try c->types_size(t) == 1)
+    for i in 0..<1500 {
+        t = c.input.types->append(
+            TypeRow{ name: "Box", src: src, generic: g, args: List<checked::Type>.from([t]), .. },
+        )
+        if i == 62 || i == 63 {
+            testing::expect(try c->grew_too_far([t], [decl]) == (i == 63))
+        }
+    }
+    testing::expect(try c->types_size(t.optional()) == 1501)
+}
+
+test "function ownership waits for recursive fields but not for primitives" {
+    var c: Rules = trial_rules()
+    let src = SourceRef.File{ index: 0 }
+    let i: u32 = c.input.types.len()
+    var t: checked::Type = c.input.types->append(TypeRow{ name: "Node", src: src, .. })
+    testing::expect(try c->own_means_nothing(checked::TYPE_U32))
+    testing::expect(!try c->own_means_nothing(checked::ERR))
+    testing::expect(!try c->own_means_nothing(t))
+    c.input.types.ready = true
+    c.input.types.filling->push(i)
+    for _ in 0..<1500 {
+        let f = Field{ name: "child", start: 0, type: t, .. }
+        t = c.input.types->append(
+            TypeRow{ name: "Link", src: src, fields: List<Field>.from([own f]), .. },
+        )
+    }
+    testing::expect(!try c->own_means_nothing(t))
+    testing::expect(c.input.types.unsure && c.refused == "")
+}
+
+test "function types intern normalized modes and rewind declarations with their parameters" {
+    var c: Rules = trial_rules()
+    let src = SourceRef.Std{ index: 0 }
+    c.input.types->append(TypeRow{ name: "Start", src: src, .. })
+    let before: JobMark = c.input.types->begin()
+    let g: u32 = c.input.types.len()
+    let bare = FuncShape{ modes: List<ParamMode>.new(), ret: false }
+    let empty: checked::Type = try c->types_function(bare.clone(), [])
+    testing::expect(empty == checked::Type.of_named(g))
+    testing::expect(try c->types_function(own bare, []) == empty)
+    let a = FuncShape{ modes: List<ParamMode>.from([ParamMode.Own]), ret: true }
+    let b = FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true }
+    let args: [_]checked::Type = [checked::TYPE_U32, checked::BOOL]
+    let f: checked::Type = try c->types_function(own a, args)
+    testing::expect(f == checked::Type.of_named(g + 4))
+    testing::expect(try c->types_function(own b, args) == f)
+    testing::expect(c.input.types.row(g + 4).name == "fn(u32) bool")
+    testing::expect(c.input.types.interned().len() == 3)
+    c.input.types->abort(before)
+    testing::expect(c.input.types.len() == g && c.input.types.interned().len() == 0)
+}
+
+test "diagnostic names shorten only in the declaring module" {
+    var c: Rules = trial_rules()
+    c.src.root = false
+    c.src.module = "pkg::geo"
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let row = TypeRow{ name: "geo::Point", src: SourceRef.File{ index: 0 }, .. }
+    testing::expect(c.spelled_in(row, c.input.source_ref) == "Point")
+    c.src.module = "other::geo"
+    testing::expect(c.spelled_in(row, c.input.source_ref) == "geo::Point")
+    c.src.module = "pkg::geo"
+    c.input.units[0].src.in_std = true
+    testing::expect(c.spelled_in(row, c.input.source_ref) == "geo::Point")
+}
+
+test "instance fields substitute in order and optional overflow rolls back with its job" {
+    var c: Rules = trial_rules()
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let src: SourceRef = c.input.source_ref
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: src, param: true, open: true, .. },
+    )
+    let g: u32 = c.input.types.len()
+    let value = Field{ name: "value", start: 17, type: param.optional(), .. }
+    let some = Variant{
+        name: Name{ text: "Some", start: 9 },
+        fields: List<Field>.from([own value]),
+        tuple: true,
+    }
+    c.input.types->append(
+        TypeRow{
+            name: "Maybe",
+            src: src,
+            variants: List<Variant>.from([own some]),
+            generic: g,
+            args: List<checked::Type>.from([param]),
+            open: true,
+            ..
+        },
+    )
+    c.input.types.ready = true
+    let first: JobMark = c.input.types->begin()
+    let made: checked::Type = try c->types_instance(g, [checked::BOOL])
+    testing::expect(made == checked::Type.of_named(g + 1))
+    let row: TypeRow = c.input.types.row(g + 1)
+    testing::expect(row.settled && !row.pending && row.list(1)[0].type == checked::BOOL.optional())
+    testing::expect(row.list(1)[0].start == 17 && c.input.types.blame == null)
+    c.input.types->abort(first)
+    let second: JobMark = c.input.types->begin()
+    var nested: checked::Type = checked::BOOL
+    for _ in 0..<checked::MAX_DEPTH {
+        nested = nested.optional()
+    }
+    let made_deep: checked::Type = try c->types_instance(g, [nested])
+    testing::expect(made_deep == made && c.refused == "")
+    testing::expect(c.input.types.row(g + 1).list(1)[0].type == checked::ERR)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "optional-depth")
+    testing::expect(c.diags.items[0].message.starts_with("`Maybe<T>` makes a type with "))
+    testing::expect(c.input.types.endless_sites().len() == 1)
+    testing::expect(c.input.types.filling.len() == 0 && c.input.types.refill.len() == 0)
+    testing::expect(!c.input.types.unsure && c.input.types.blame == null)
+    c.input.types->abort(second)
+    testing::expect(c.input.types.endless_sites().len() == 0)
+    testing::expect(c.input.types.len() == g + 1 && c.input.types.interned().len() == 0)
+}
+
+test "a reached function promotes its growth error without reporting it twice" {
+    var c: Rules = trial_rules()
+    let blame = Blame{
+        src: c.input.source_ref,
+        at: 0,
+        name: "walk",
+        kind: BlameKind.Function,
+        reached: false,
+        via: BlameRoute.Index,
+        ..
+    }
+    try c->report_growth(blame)
+    testing::expect(c.diags.items.len() == 1)
+    testing::expect(c.diags.items[0].message.contains("whose `[]` is compiled"))
+    testing::expect(c.diags.items[0].unreached == "walk")
+    c.input.types.blame = Blame{
+        src: c.input.source_ref,
+        at: 0,
+        name: "walk",
+        kind: BlameKind.Function,
+        ..
+    }
+    try c->too_deep(u32(checked::MAX_DEPTH), 1)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].unreached == null)
+    testing::expect(c.input.types.endless[0].unreached == null)
+}
+
+test "optional overflow without blame follows the current location and deduplicates per file" {
+    var c: Rules = trial_rules()
+    c.input.types.origin = c.input.source_ref
+    try c->too_deep(u32(checked::MAX_DEPTH), 1)
+    try c->too_deep(u32(checked::MAX_DEPTH), 1)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].col == 1)
+    c.ctx.spot = 1
+    try c->too_deep(u32(checked::MAX_DEPTH), 1)
+    testing::expect(c.diags.items.len() == 2 && c.diags.items[1].col == 2)
+    testing::expect(c.input.types.endless.len() == 0)
+}
+
+test "pointer argument fixes keep optionality on the field and name the pointed-to type" {
+    var c: Rules = trial_rules()
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: c.input.source_ref, param: true, .. },
+    )
+    let box: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Box",
+            src: c.input.source_ref,
+            args: List<checked::Type>.from([param]),
+            ..
+        },
+    )
+    let i: u32 = box.named_index() ?? 0
+    let ptr: checked::Type = c.input.types->pointer(checked::TYPE_U8)
+    let text: RulesPointerArgText = try c->pointer_arg_text(
+        i,
+        param,
+        ptr.optional(),
+        RulesPointerCall{ name: "make", gives: box },
+    )
+    testing::expect(
+        text.message.starts_with("`make` gives a `Box`, whose `T` is a raw pointer, `?Ptr<u8>`"),
+    )
+    testing::expect(text.fix.contains("`?Ptr<T>`") && text.fix.contains("`Box<u8>`"))
+    let any: checked::Type = c.input.types->pointer(checked::VOID)
+    let bare: RulesPointerArgText = try c->pointer_arg_text(i, param, any, null)
+    testing::expect(bare.fix.contains("`AnyPtr`"))
+}
+
+test "interface conditions keep the assumed parameters across fresh stacks" {
+    var c: Rules = trial_rules()
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let src: SourceRef = c.input.source_ref
+    let iface: checked::Type = c.input.types->append(
+        TypeRow{ name: "Readable", src: src, iface: ObjectRef{ id: 0 }, .. },
+    )
+    let i: ?u32 = iface.named_index()
+    if i == null {
+        panic("an interface has a type row")
+    }
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "A", src: src, param: true, .. },
+    )
+    let on = Target.Iface{ index: i }
+    var t: checked::Type = param
+    for _ in 0..<1500 {
+        t = c.input.types->append(
+            TypeRow{
+                name: "Wrapper",
+                src: src,
+                args: List<checked::Type>.from([t]),
+                implemented: List<u32>.from([i]),
+                conditions: List<Condition>.from([
+                    Condition{ on: on, parameter: 0, bound: on, at: 0, part: ObjectRef{ id: 0 } },
+                ]),
+                ..
+            },
+        )
+    }
+    testing::expect(!try c->satisfies(t, i))
+    testing::expect(try c->satisfies_but(t, i, [param]))
+    testing::expect(c.refused == "")
+}
+
+test "a builtin implementation reaches inherited interfaces only when its condition holds" {
+    var c: Rules = trial_rules()
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let src: SourceRef = c.input.source_ref
+    let parent: u32 = c.input.types.len()
+    c.input.types->append(TypeRow{ name: "Parent", src: src, iface: ObjectRef{ id: 0 }, .. })
+    let child: u32 = c.input.types.len()
+    c.input.types->append(
+        TypeRow{
+            name: "Child",
+            src: src,
+            iface: ObjectRef{ id: 1 },
+            implemented: List<u32>.from([parent]),
+            ..
+        },
+    )
+    let on = Target.Iface{ index: child }
+    var indexes = RulesTypeIndexes{ .. }
+    indexes.lines->push(
+        RulesBuiltinLine{
+            of: checked::TYPE_U8,
+            src: src,
+            at: 0,
+            name: "u8",
+            implemented: List<u32>.from([child]),
+            implements_at: List<Path>.new(),
+            std_ifaces: 0,
+            ..
+        },
+    )
+    indexes.lines->push(
+        RulesBuiltinLine{
+            of: checked::ERR,
+            param: checked::TYPE_U8,
+            src: src,
+            at: 0,
+            name: "?A",
+            implemented: List<u32>.from([child]),
+            implements_at: List<Path>.new(),
+            std_ifaces: 0,
+            conditions: List<Condition>.from([
+                Condition{ on: on, parameter: 0, bound: on, at: 0, part: ObjectRef{ id: 0 } },
+            ]),
+            ..
+        },
+    )
+    c.builtin_indexes = own indexes
+    let before: JobMark = c.input.types->begin()
+    testing::expect(try c->satisfies(checked::TYPE_U8.optional(), parent))
+    c.input.types->abort(before)
+    testing::expect(!try c->satisfies(checked::BOOL.optional(), parent))
+    testing::expect(try c->satisfies(checked::TYPE_U8, parent))
+}
+
+test "array lengths share one declaration across item types and rewind with the trial" {
+    var c: Rules = trial_rules()
+    c.input.types->append(TypeRow{ name: "Start", src: SourceRef.Std{ index: 0 }, .. })
+    let before: JobMark = c.input.types->begin()
+    let a: checked::Type = try c->types_array(5, checked::TYPE_U8)
+    let b: checked::Type = try c->types_array(5, checked::BOOL)
+    testing::expect(a != b && try c->types_array(5, checked::TYPE_U8) == a)
+    testing::expect(c.input.types.len() == 5)
+    let array: ?RulesTypesArrayOf = try c->array_of(b)
+    testing::expect(array != null && array.len == 5 && array.item == checked::BOOL)
+    c.input.types->abort(before)
+    testing::expect(
+        c.input.types.len() == 1 && (try c.input.types.find(Made.Array{ len: 5 })) == null,
+    )
+}
+
+test "view classification follows deep primitive arrays" {
+    var c: Rules = trial_rules()
+    var t: checked::Type = checked::TYPE_U8
+    for _ in 0..<1500 {
+        t = c.input.types->append(
+            TypeRow{
+                name: "Array",
+                src: SourceRef.File{ index: 0 },
+                args: List<checked::Type>.from([t]),
+                array: 1,
+                ..
+            },
+        )
+    }
+    testing::expect(!try c->view_type(t))
+}
+
+test "a type is spelled by its own name where it is declared" {
+    var c: Rules = trial_rules()
+    c.input.types->append(TypeRow{ name: "Wrap", src: c.input.source_ref, generic: 0, .. })
+    testing::expect(try c->type_text(checked::TYPE_U8) == "u8")
+    testing::expect(try c->named_in(0, null) == "Wrap")
+}
+
+test "a generated call can be traced to a field holding its exact optional argument" {
+    var c: Rules = trial_rules()
+    let item: checked::Type = checked::STRING.optional()
+    var t: checked::Type = item.optional()
+    for _ in 0..<1500 {
+        t = c.input.types->append(
+            TypeRow{
+                name: "Cell",
+                src: c.input.source_ref,
+                args: List<checked::Type>.from([t]),
+                ..
+            },
+        )
+    }
+    testing::expect(try c->holds_type(t, item))
+    testing::expect(try c->holds_type(t, checked::STRING))
+    testing::expect(!try c->holds_type(t, checked::BOOL))
+    testing::expect(!try c->holds_type(checked::ERR, checked::ERR))
+}
+
+test "a specialization site is in a package file, not an installed source" {
+    var c: Rules = trial_rules()
+    c.input.units->push(
+        Unit{ src: diag::Source.init("field.kova", "a\nbc"), file: c.file.clone(), .. },
+    )
+    let site: ?InstanceSite = c.instance_site(SourceRef.File{ index: 0 }, 3)
+    testing::expect(site != null && site.line == 2 && site.col == 2)
+    testing::expect(c.instance_site(SourceRef.Std{ index: 0 }, 3) == null)
+}

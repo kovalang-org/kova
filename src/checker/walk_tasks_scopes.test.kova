@@ -1,0 +1,227 @@
+import std
+import std::testing
+import kova_compiler::ast
+import kova_compiler::diag
+import kova_compiler::parser
+import kova_compiler::checked
+
+test "hold requires opaque cleanup and excludes readable records" {
+    var c: Rules = trial_rules()
+    let origin = SourceRef.Std{ index: 0 }
+    let field = Field{ name: "token", start: 0, type: checked::BOOL, .. }
+    let hidden: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Guard",
+            src: origin,
+            fields: List<Field>.from([own field]),
+            drops: true,
+            ..
+        },
+    )
+    let visible: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "State",
+            src: origin,
+            fields: List<Field>.from([
+                Field{ name: "open", start: 0, type: checked::BOOL, public: true, .. },
+            ]),
+            drops: true,
+            ..
+        },
+    )
+    testing::expect(c.input.must_be_held(c.src, hidden))
+    testing::expect(!c.input.must_be_held(c.src, visible))
+    testing::expect(!c.input.must_be_held(c.src, checked::BOOL))
+    let wrapper: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Session",
+            src: origin,
+            fields: List<Field>.from([Field{ name: "guard", start: 0, type: hidden, .. }]),
+            ..
+        },
+    )
+    testing::expect(!c.input.must_be_held(c.src, wrapper))
+    testing::expect(c.input.contains_guard(c.src, wrapper))
+    c.src.in_std = true
+    testing::expect(!c.input.contains_guard(c.src, wrapper))
+    testing::expect(!c.input.must_be_held(c.src, hidden))
+}
+
+test "mutex resolves the two field offsets by name" {
+    var c: Rules = trial_rules()
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "std::ReadWriteMutex",
+            src: SourceRef.Std{ index: 0 },
+            fields: List<Field>.from([
+                Field{ name: "value", start: 0, type: checked::BOOL, .. },
+                Field{ name: "state", start: 0, type: checked::USIZE, .. },
+            ]),
+            args: List<checked::Type>.from([checked::BOOL]),
+            ..
+        },
+    )
+    let found: ?MutexInfo = c.input.mutex_info(t)
+    testing::expect(
+        found != null
+        && found.rw
+        && found.item == checked::BOOL
+        && found.state == 1
+        && found.value == 0,
+    )
+    testing::expect(c.input.mutex_info(checked::BOOL) == null)
+}
+
+test "lock restores the mutex name after a nested block" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init(
+        "locks.kova",
+        "fn f() {\n    lock mut m {\n        debug_print(\"held\")\n    }\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    testing::expect(c.diags.items.len() == 0)
+    let d: ast::Decl = c.file.decls[0]
+    let stmt: ast::Stmt
+    match d {
+        ast::Decl.Func => stmt = c.file.arena.stmts(d.value.body)[0]
+        _ => panic("expected function")
+    }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "std::Mutex", src: SourceRef.Std{ index: 0 }, .. },
+    )
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->index(c.input.types)
+    s->bind(c.input, "m", 0, t, false, false, true, 0)
+    let name: checked::Text = s.out->intern("m")
+    s->add_local(checked::Local{ name: name, type: t, .. })
+    let v: checked::ExprId = s->put_expr(
+        checked::Expr{ type: t, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let mutex = MutexInfo{ item: checked::BOOL, state: 0, value: 1, rw: false }
+    match stmt {
+        ast::Stmt.Lock => s->lock_data(mut c.input, c.src, c.file.arena, stmt.value, 2, mutex, v)
+        _ => panic("expected lock")
+    }
+    testing::expect(s.reason == 0 && s.pending == 0 && s.rows.len() == 1)
+    testing::expect(s.warnings.items.len() == 1)
+    let issue: diag::Diagnostic = s.warnings.items[0]
+    testing::expect(issue.warning && issue.name == "unused-local" && issue.col == 14)
+    testing::expect(s.locals.len() == 1 && s.slot("m") == 1 && s.locals[0].changed)
+    let row: checked::Stmt = s.rows[0]
+    match row {
+        checked::Stmt.Lock => {
+            testing::expect(
+                row.lock_.hold_ == 1 && row.lock_.item == 2 && row.lock_.body.count == 1,
+            )
+        }
+        _ => testing::expect(false)
+    }
+}
+
+test "world replacement invalidates only the old deadline and keeps its owner live" {
+    let c: Rules = trial_rules()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "sim", 0, checked::BOOL, true, true, true, 0)
+    s->bind(c.input, "deadline", 1, checked::BOOL, true, true, true, 0)
+    s->bind(c.input, "other", 2, checked::BOOL, true, false, true, 0)
+    s.locals[0].frozen_world = true
+    s.locals[1].world = 2
+    s.group = 1
+    s->replace_world(c.input, 1, 2)
+    testing::expect(s.locals[0].frozen_world && !s.locals[1].state.invalid)
+    s.group = null
+    s->assigned(c, 2, checked::BOOL, 0)
+    testing::expect(s.reason == 0 && !s.locals[0].frozen_world)
+    testing::expect(s.locals[1].state.invalid && s.locals[1].state.live)
+    testing::expect(!s.locals[2].state.invalid)
+    s->assigned(c, 4, checked::BOOL, 1)
+    testing::expect(s.reason == 0 && !s.locals[1].state.invalid && s.locals[1].world == 0)
+}
+
+test "a `Cpu` narrowed by a stop runs on the world it was made on, and a group may run on it" (
+    io: std::Io,
+) {
+    let world = "var sim = testing::World.new(1)\n    let io_sim: std::Io = sim.io()\n    let cpu = io_sim.cpu()\n    "
+    let cut = "${world}let cpu_cut = cpu.until(std::Stop.new())\n    "
+    let replace = "sim = testing::World.new(2)\n    "
+    let group = "taskgroup (cpu_cut) {\n    }\n    "
+    let rows: [_][2]String = [
+        ["${world}let off = cpu.cancelled()\n    ${replace}return off || sim.io().idle()", ""],
+        ["${cut}let off = cpu_cut.cancelled()\n    ${replace}return off || sim.io().idle()", ""],
+        ["${cut}${group}${replace}return sim.io().idle()", ""],
+        ["${world}${replace}return cpu.cancelled() || sim.io().idle()", "borrowed"],
+        ["${cut}${replace}return cpu_cut.cancelled() || sim.io().idle()", "borrowed"],
+        ["${cut}${replace}${group}return sim.io().idle()", "borrowed"],
+        [
+            "${cut}taskgroup (cpu_cut) {\n        ${replace}}\n    return sim.io().idle()",
+            "borrowed-by-task",
+        ],
+        [
+            "${world}let cpu_cut = cpu.until(std::Stop.new()).until(std::Stop.new())\n    ${replace}return cpu_cut.cancelled() || sim.io().idle()",
+            "borrowed",
+        ],
+        [
+            "${cut}let other = own sim\n    return cpu_cut.cancelled() || other.io().idle()",
+            "borrowed",
+        ],
+        // The world of another name of a `Cpu` isn't known, so none may change.
+        [
+            "${world}let cpu_same = cpu\n    let cpu_cut = cpu_same.until(std::Stop.new())\n    ${replace}return cpu_cut.cancelled() || sim.io().idle()",
+            "stopped at 1753",
+        ],
+        [
+            "${world}let cpu_same = cpu\n    let cpu_cut = cpu_same.until(std::Stop.new())\n    ${group}return sim.io().idle()",
+            "stopped at 1725",
+        ],
+    ]
+    expect_verdicts("import std\nimport std::testing\n", "() bool", "", rows, io)
+}
+
+test "a world is replaced only while each capability in the body says whose world it runs on" (
+    io: std::Io,
+) {
+    let world = "var sim = testing::World.new(1)\n    let io_sim: std::Io = sim.io()\n    "
+    let cut = "${world}var io_cut: std::Io = io_sim.until(std::Stop.new())\n    io_cut = io_sim.until(std::Stop.new())\n    "
+    let replace = "sim = testing::World.new(2)\n    "
+    let other = "let sim_b = testing::World.new(3)\n    let io_b: std::Io = sim_b.io()\n    var io_to: std::Io = io_b.until(std::Stop.new())\n    "
+    let rows: [_][2]String = [
+        // Straight from the call, and again from the new world.
+        [
+            "${cut}let off = io_cut.idle()\n    ${replace}let io_new: std::Io = sim.io()\n    io_cut = io_new.until(std::Stop.new())\n    return off || io_cut.idle()",
+            "",
+        ],
+        ["${cut}${replace}return io_cut.idle()", "stopped at 51"],
+        // Moved, given back, and written through another name.
+        ["${cut}let io_to = own io_cut\n    ${replace}return io_to.idle()", "stopped at 1753"],
+        [
+            "${cut}let io_to = own io_cut\n    let kept = own sim\n    return io_to.idle() || kept.io().idle()",
+            "stopped at 1753",
+        ],
+        ["${other}${cut}io_to = own io_cut\n    ${replace}return io_to.idle()", "stopped at 1753"],
+        [
+            "${other}${world}let io_name: mut std::Io = mut io_to\n    io_name.* = io_sim.until(std::Stop.new())\n    ${replace}return io_to.idle()",
+            "stopped at 1753",
+        ],
+        // A view of one that is known.
+        [
+            "${cut}let io_same: std::Io = io_cut\n    ${replace}return io_same.idle()",
+            "stopped at 1753",
+        ],
+    ]
+    expect_verdicts("import std\nimport std::testing\n", "() bool", "", rows, io)
+}
+
+test "moving a deadline keeps the original world on the emitted operand" {
+    let c: Rules = trial_rules()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s->bind(c.input, "sim", 0, checked::BOOL, true, true, true, 0)
+    s->bind(c.input, "deadline", 1, checked::STRING, true, false, true, 0)
+    s.locals[1].world = 2
+    s.locals[1].narrowed = true
+    s.locals[1].limited = true
+    s.path = 4
+    s->emit(checked::STRING, checked::ExprKind.Local{ local: 1 })
+    s->take(c.input, checked::STRING, true)
+    testing::expect(s.reason == 0 && s.path == 0 && s.value != null)
+    testing::expect(s.narrowed == s.value && s.narrowed_world == 2 && s.narrowed_limit)
+}

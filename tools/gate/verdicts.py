@@ -26,7 +26,7 @@ def qualified_checks(report, keys):
             for row in csv.DictReader(file, delimiter='\t', strict=True):
                 key = row['case'], row['command'], row['fixture'], int(row['occurrence'])
                 if (row['sidecars'] != 'absent' or row['streams_equal'] != 'True'
-                        or (row['verdict'], row['stream']) not in (('equal', ''), ('unported', 'rows'))):
+                        or (row['verdict'], row['stream']) not in (('equal', ''), ('unhandled', 'rows'))):
                     return [f'failed qualified check: {key}']
                 actual.append(key)
     except (OSError, ValueError, TypeError, KeyError, csv.Error) as error:
@@ -71,7 +71,7 @@ def unit_selection(source, rows, files):
 def package_results(rows, lines, *, selector=None):
     selected = []
     # The log combines the catalog on stdout and the package banner on stderr.
-    if rows and rows[0].startswith('package kova_selfhost at '):
+    if rows and re.match(r'package \w+ at ', rows[0]):
         rows = rows[1:]
     for row in rows:
         path, sep, name = row.partition(': ')

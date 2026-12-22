@@ -78,8 +78,6 @@ STD_SCAN = patterns(STD)
 STD_TREES = ('lib/std/', 'docs/', 'lib/runtime/')
 # The compiler's sources: the text in their literals reaches users.
 COMPILER = re.compile(r'(?:src|cmd)/.*(?<!\.test)\.kova')
-# How a refusal names the function it stands for in the Zig compiler this one was ported from, as `zig:FILE:NAME`.
-PORTED_FROM = re.compile(r'\bzig:[\w./-]+')
 # A comment, to skip, or a string literal.
 TEXT = re.compile(r'//[^\n]*|"(?:\\.|[^"\\\n])*"')
 # Long encoded tokens are data, not prose references even when punctuation
@@ -156,7 +154,7 @@ def scan(root, paths=None):
             if whole:
                 literals = (line,)
             elif COMPILER.fullmatch(name):
-                literals = (PORTED_FROM.sub('', m[0]) for m in TEXT.finditer(line) if not m[0].startswith('//'))
+                literals = (m[0] for m in TEXT.finditer(line) if not m[0].startswith('//'))
             else:
                 continue
             findings = set()

@@ -1,0 +1,1089 @@
+import kova_compiler::diag
+import kova_compiler::parser
+import kova_compiler::ast
+import kova_compiler::c_table
+import kova_compiler::checked
+
+pub fn (c: mut Rules)->bound_header(e: ast::ExprRef) ?u32!BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let h: ?ForeignHeader = c.input.c
+            if h != null {
+                return h.number
+            }
+            for j in 0..<call.args.len() {
+                let arg: ast::ExprRef = c.file.arena.operands.get(call.args)[j]
+                try c->arg_alone(arg)
+            }
+            if c.input.scope.rejected_import("c") != null {
+                return null
+            }
+            c.input.scope.missing_import(
+                c.src,
+                call.module.start,
+                "`c` is not imported in this file",
+                null,
+                null,
+                null,
+                mut c.diags,
+            )
+            return null
+        }
+        _ => panic("C name must be a path call")
+    }
+}
+
+pub fn (c: mut Rules)->c_names_value(
+    e: ast::ExprRef,
+    want: ?checked::Type,
+) checked::ExprId!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let module: ast::Name
+    let at_name: ast::Name
+    let args: ast::Run<ast::ExprRef>
+    let value: bool
+    match call {
+        ast::ExprKind.PathCall => {
+            module = call.module
+            at_name = call.name
+            args = call.args
+            value = call.value
+        }
+        _ => panic("C value must be a path call")
+    }
+    let h: ?u32 = try c->bound_header(e)
+    if h == null {
+        return c->err_expr()
+    }
+    let header: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let name: String = at_name.text(c.src).clone()
+    let f: ?u32 = header.functions.get(name)
+    if f != null {
+        if value {
+            return try c->function_value(e, h, name, f, want)
+        }
+        let v: ?checked::ExprId = try c->call_of(e, h, name, f, false)
+        if v == null {
+            return c->err_expr()
+        }
+        if c.out.expr(v).type == checked::VOID {
+            c->report(
+                node.start,
+                "no-value",
+                "`c::${name}` returns nothing, so its call has no value",
+                "call it on a line of its own",
+            )
+            return c->err_expr()
+        }
+        return v
+    }
+    let k: ?u32 = header.constants.get(name)
+    if k != null {
+        if !value {
+            for j in 0..<args.len() {
+                let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+                try c->arg_alone(arg)
+            }
+            c->report(
+                node.start,
+                "c-call",
+                "`c::${name}` is a constant of `c.h`, not a function",
+                "write `c::${name}`",
+            )
+            return c->err_expr()
+        }
+        try c->unread_constant(e, name, k)
+        return c->err_expr()
+    }
+    if value {
+        if try c->type_as_value(e, name) {
+            return c->err_expr()
+        }
+    }
+    let spelling: ?String = c.spelling_of(name)
+    if spelling != null {
+        for j in 0..<args.len() {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+            try c->arg_alone(arg)
+        }
+        let what = "`c::${name}` is a C struct type, which converts no value"
+        try c->struct_as_value(node.start, h, name, spelling, own what)
+        return c->err_expr()
+    }
+    let typedef_header: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let td: ?u32 = typedef_header.typedefs.get(name)
+    if td != null {
+        let typedef: c_table::Typedef = typedef_header.table.typedefs()[usize(td)].value
+        let c_type: String = typedef_header.text(typedef.c_type)
+        let ft: ?u32 = typedef_header.typedef_signature(typedef)
+        if ft != null {
+            let src: SourceRef = c.input.source_ref
+            let inner: checked::Type = try c->fn_type(RulesHeaderFnType.of(typedef_header, ft), src)
+            let p: checked::Type = (try c->c_pointer(inner)).optional()
+            c.input.types->mark_c_name(h, name, true)
+            var wrong_count: bool = args.len() != 1
+            if !wrong_count {
+                match c.file.arena.expr(c.file.arena.operands.get(args)[0]).kind {
+                    ast::ExprKind.BorrowMut => wrong_count = true
+                    _ => {}
+                }
+            }
+            if wrong_count {
+                for j in 0..<args.len() {
+                    let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+                    try c->arg_alone(arg)
+                }
+                c->report(
+                    node.start,
+                    "argument-count",
+                    "`c::${name}` is a C function pointer's type, which gives one value its type",
+                    "write `c::${name}(f)`, with `f` an `export fn`'s name, or `null`",
+                )
+                return c->err_expr()
+            }
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[0]
+            let at: u32 = c.file.arena.expr(arg).start
+            if parser::needs_context(arg, c.file.arena) {
+                let source: String = c.source(arg).clone()
+                c->report(
+                    at,
+                    "type-mismatch",
+                    "`c::${name}` is `${c_type}`, and `${source}` is a number",
+                    "give it the name of an `export fn` C calls through it, or `null`",
+                )
+                return c->err_expr()
+            }
+            let v: checked::ExprId = try c->expr(arg, p)
+            let ty: checked::Type = c.out.expr(v).type
+            if ty == checked::ERR || ty == p {
+                return v
+            }
+            match c.file.arena.expr(arg).kind {
+                ast::ExprKind.Null => return try c->coerce(v, p)
+                _ => {}
+            }
+            let source: String = c.source(arg).clone()
+            let actual: String = try c->type_text(ty)
+            c->report(
+                at,
+                "type-mismatch",
+                "`c::${name}` is `${c_type}`, and `${source}` is ${diag::an(actual)}",
+                "give it the name of an `export fn` C calls through it",
+            )
+            return c->err_expr()
+        }
+        let ty: ?checked::Type = try c->type_allowed(at_name.start, name, typedef.type_)
+        if ty == null {
+            for j in 0..<args.len() {
+                let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+                try c->arg_alone(arg)
+            }
+            return c->err_expr()
+        }
+        c.input.types->mark_c_name(h, name, true)
+        let text: String = try c->type_text(ty)
+        let callee = ast::Name{ start: module.start, spelling: c.src->synthesize_spelling(text) }
+        return try c->operators_conversion(e, callee, args)
+    }
+    for j in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+        try c->arg_alone(arg)
+    }
+    let count: ?usize
+    if value {
+        count = null
+    } else {
+        count = args.len()
+    }
+    try c->c_name_not_found(at_name, h, true, count)
+    return c->err_expr()
+}
+
+// `c.h` has the constant, but no literal can hold its value.
+fn (c: mut Rules)->unread_constant(e: ast::ExprRef, name: String, k: u32) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let at_name: ast::Name
+    match call {
+        ast::ExprKind.PathCall => at_name = call.name
+        _ => panic("C value must be a path call")
+    }
+    let header: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let constant: c_table::Constant = header.table.constants()[usize(k)].value
+    let ct: c_table::TypeId = constant.type_
+    let kind: c_table::ConstantKind = constant.kind
+    let c_type: String = header.text(constant.c_type)
+    if (try c->type_allowed(at_name.start, name, ct)) == null {
+        return
+    }
+    let noun: String
+    match kind {
+        c_table::ConstantKind.Define => noun = "macro"
+        c_table::ConstantKind.Enumerator => noun = "constant"
+    }
+    let note: String = c.c_call_note()
+    let fix: String = accessor_fix(name, c_type, false, null, note)
+    c->report(
+        node.start,
+        "c-macro",
+        "`c::${name}` is a ${noun} of `c.h` whose value is no number a literal can hold",
+        own fix,
+    )
+}
+
+// `c::point` alone, where `point` names a type of `c.h`.
+fn (c: mut Rules)->type_as_value(e: ast::ExprRef, name: String) bool!BodyError {
+    let start: u32 = c.file.arena.expr(e).start
+    let spelling: ?String = c.spelling_of(name)
+    if spelling != null {
+        let what = "`c::${name}` is a C struct type, not a value"
+        try c->struct_as_value(
+            start,
+            ForeignHeader.bound(c.input.c).number,
+            name,
+            spelling,
+            own what,
+        )
+        return true
+    }
+    if ForeignHeader.bound(c.input.c).typedefs.get(name) == null {
+        return false
+    }
+    c->report(
+        start,
+        "not-a-value",
+        "`c::${name}` is a type of `c.h`, not a value",
+        "convert a value to it, as in `c::${name}(x)`",
+    )
+    return true
+}
+
+fn (c: mut Rules)->struct_as_value(
+    at: u32,
+    h: u32,
+    name: String,
+    spelling: String,
+    what: own String,
+) !BodyError {
+    let r: checked::Type = try c->record_type(h, spelling)
+    let fix: String
+    if (try c->unbuilt(r)) != null {
+        fix = "hold the pointer C hands over, `?Ptr<c::${name}>`"
+    } else {
+        fix = "make one with every byte zero, `c::${name}.zero()`, then assign its fields"
+    }
+    c->report(at, "not-a-value", own what, own fix)
+}
+
+pub fn (c: mut Rules)->function_value(
+    e: ast::ExprRef,
+    h: u32,
+    name: String,
+    f: u32,
+    want: ?checked::Type,
+) checked::ExprId!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let at: ast::Name
+    match call {
+        ast::ExprKind.PathCall => at = call.name
+        _ => panic("expected C function name")
+    }
+    var params = List<RulesCparam>.new()
+    if try c->check_io_export(at, name, f) {
+        return c->err_expr()
+    }
+    let proto = RulesPrototype.Declared{ index: f }
+    if (try c->callable_prototype(h, at.start, name, proto, mut params, false)) == null {
+        return c->err_expr()
+    }
+    let signature: u32 = ForeignHeader.bound(c.input.c).table.functions()[usize(f)].value.signature
+    let src: SourceRef = c.input.source_ref
+    let record: checked::Type = try c->fn_type(
+        RulesHeaderFnType{ header: h, signature: signature },
+        src,
+    )
+    let bare: checked::Type = try c->c_pointer(record)
+    let ty: checked::Type
+    if want != null && !want.is_optional() && (try c->c_function(want)) != null {
+        ty = bare
+    } else {
+        ty = bare.optional()
+    }
+    let symbol: String = ForeignHeader.bound(c.input.c).extern_name(name)
+    if want != null {
+        let ft: ?RulesFnTypeKey = try c->c_function(want)
+        if ft != null {
+            let adapted: bool = (try c->export_fn_record(want)) != null
+            let wanted: RulesAbiKey = c.abi_key(ft.record)
+            let actual = RulesAbiKey.Native{ header: h, signature: signature }
+            if try c->native_mismatch(e, name, f, want, actual, wanted, adapted) {
+                return c->err_expr()
+            }
+            if adapted {
+                let exact: ?String
+                if !try c->exact_abi(wanted, actual) {
+                    exact = null
+                } else {
+                    let header: ForeignHeader = ForeignHeader.bound(c.input.c)
+                    let fun: c_table::Function = header.table.functions()[usize(f)].value
+                    if fun.defined {
+                        exact = symbol.clone()
+                    } else {
+                        exact = header.text(fun.symbol)
+                    }
+                }
+                c.input.types->mark_c_name(h, name, exact != null)
+                let entry: String = try c->imported_entry(
+                    name,
+                    symbol,
+                    RulesHeaderFnType{ header: h, signature: signature },
+                    want,
+                    exact,
+                )
+                let text: checked::Text = c.out->intern(entry)
+                return c->new_expr(want, checked::ExprKind.Prototype{ name: text })
+            }
+        }
+    }
+    c.input.types->mark_c_name(h, name, true)
+    let text: checked::Text = c.out->intern(symbol)
+    return c->new_expr(ty, checked::ExprKind.Prototype{ name: text })
+}
+
+// Reports a function of `c.h` that hasn't the signature wanted for it.
+fn (c: mut Rules)->native_mismatch(
+    e: ast::ExprRef,
+    name: String,
+    f: u32,
+    want: checked::Type,
+    actual: RulesAbiKey,
+    wanted: RulesAbiKey,
+    adapted: bool,
+) bool!BodyError {
+    let mismatch: ?RulesSignatureMismatch = try c->signature_mismatch(wanted, actual, adapted)
+    if mismatch == null {
+        return false
+    }
+    if try c->callback_mismatch(e, name, actual, wanted, mismatch, adapted) {
+        return true
+    }
+    let fix: String
+    if adapted {
+        fix = keep_native_signature(name)
+    } else {
+        fix = "pass a C function of that type, or an `export fn` declared as C calls it"
+    }
+    let header: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let spelling: String = header.text(header.table.functions()[usize(f)].value.c_type)
+    let message = "`c::${name}` is `${spelling}`, and `${try c->type_text(want)}` is taken here"
+    c->report(c.file.arena.expr(e).start, "type-mismatch", own message, own fix)
+    return true
+}
+
+fn (c: mut Rules)->callback_mismatch(
+    e: ast::ExprRef,
+    name: String,
+    native: RulesAbiKey,
+    want: RulesAbiKey,
+    mismatch: RulesSignatureMismatch,
+    adapted: bool,
+) bool!BodyError {
+    let k: ?usize
+    match mismatch {
+        RulesSignatureMismatch.Signature => return false
+        RulesSignatureMismatch.Parameter => k = mismatch.index
+        RulesSignatureMismatch.Result => k = null
+    }
+    let actual: RulesAbiPart = c.abi_part(native, k)
+    let expected: RulesAbiPart = c.abi_part(want, k)
+    let a: ?RulesAbiKey = c.callback_signature(actual)
+    if a == null {
+        return false
+    }
+    let b: ?RulesAbiKey = c.callback_signature(expected)
+    if b == null || try c->same_abi(a, b) {
+        return false
+    }
+    let place: String
+    if k == null {
+        place = "the result"
+    } else {
+        let param: String = c.native_param_name(native, k)
+        if param.len() > 0 {
+            place = "parameter `${param}`"
+        } else {
+            place = "C parameter ${k + 1}"
+        }
+    }
+    let callback_type: ?String
+    if adapted && k != null && c.direct_callback(actual) && c.direct_callback(expected) {
+        match a {
+            RulesAbiKey.Native => {
+                callback_type = c.abi_header(a.header).written_for(a.signature, c.model())
+            }
+            RulesAbiKey.Written => panic("an imported parameter has a native signature")
+        }
+    } else {
+        callback_type = null
+    }
+    let fix: String
+    if callback_type != null {
+        fix = "use `${callback_type[1..]}` for that callback parameter (`${callback_type}` if it may be null)"
+    } else {
+        fix = keep_native_signature(name)
+    }
+    let message = "`c::${name}` uses C callback type `${c.abi_spelling(a)}` for ${place}, not `${c.abi_spelling(b)}`: callback signatures must match exactly"
+    c->report(c.file.arena.expr(e).start, "type-mismatch", own message, own fix)
+    return true
+}
+
+fn keep_native_signature(name: String) String {
+    return "keep the imported function's C signature: bind it as `let f = c::${name}`, or use a matching function-pointer typedef from `c.h`"
+}
+
+fn (c: Rules).callback_signature(t: RulesAbiPart) ?RulesAbiKey {
+    var inner: RulesAbiType = c.abi_type(t)
+    for {
+        match inner {
+            RulesAbiType.Pointer => inner = c.abi_type(inner.to)
+            RulesAbiType.Function => return inner.key
+            _ => return null
+        }
+    }
+}
+
+pub fn (c: mut Rules)->c_names_stmt(e: ast::ExprRef) ?checked::Stmt!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let at: ast::Name
+    match call {
+        ast::ExprKind.PathCall => at = call.name
+        _ => panic("C statement must be a path call")
+    }
+    let header: ?ForeignHeader = c.input.c
+    if header != null {
+        let name: String = at.text(c.src).clone()
+        let f: ?u32 = header.functions.get(name)
+        if f != null {
+            let h: u32 = header.number
+            let v: ?checked::ExprId = try c->call_of(e, h, name, f, true)
+            if v == null {
+                return null
+            }
+            let loc: checked::Loc = c.loc(node.start)
+            var row: checked::Expr = c.out.expr(v)
+            row.origin = c.out->add_loc(loc)
+            c->patch_expr(v, row)
+            return checked::Stmt.Eval{ value: v }
+        }
+    }
+    let v: checked::ExprId = try c->c_names_value(e, null)
+    if c.out.expr(v).type != checked::ERR {
+        try c->unused_value(e)
+    }
+    return null
+}
+
+pub fn (c: mut Rules)->check_io_export(at: ast::Name, name: String, f: ?u32) bool!BodyError {
+    for i in 0..<c.input.entries.io.len() {
+        let entry: IoExport = c.input.entries.io[i]
+        if (
+            !entry.belongs_to(c.src)
+            || (try c->signature_row(c.signature_scan_key(entry.sig))).callee.short != name
+        ) {
+            continue
+        }
+        let what = "`c::${name}` is the C entry of this package's `export fn ${name}`, which gives it the real `io`, and only C's own call of it by name may get that one"
+        if f != null {
+            let without_io = "${name}_c"
+            let signature: u32 = (
+                ForeignHeader.bound(c.input.c).table.functions()[usize(f)].value.signature
+            )
+            let header: String = try c->export_header(
+                RulesCallbackSignature.Native{
+                    key: RulesHeaderFnType.of(ForeignHeader.bound(c.input.c), signature),
+                },
+                without_io,
+                null,
+            )
+            c->report(
+                at.start,
+                "c-callback",
+                "${what}: its address, handed to C, would give the real `io` to whatever calls it, a test on a simulated world too",
+                "declare at the top level `${header} { … }`, with no `io`, which C calls, and pass `${without_io}`: it records what it needs where its caller reads it, and the caller does the I/O after C returns",
+            )
+        } else {
+            c->report(
+                at.start,
+                "c-callback",
+                "${what}: Kova code calls `${name}` as any function, with the `io` it has",
+                "call `${name}(…, io)`, passing the caller's `io` last",
+            )
+        }
+        return true
+    }
+    return false
+}
+
+pub fn (c: mut Rules)->call_of(
+    e: ast::ExprRef,
+    h: u32,
+    name: String,
+    f: u32,
+    alone: bool,
+) ?checked::ExprId!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let args: ast::Run<ast::ExprRef>
+    let at: ast::Name
+    match call {
+        ast::ExprKind.PathCall => {
+            at = call.name
+            args = call.args
+        }
+        _ => panic("expected a C path call")
+    }
+    if c.ctx.c_call == null {
+        c.ctx.c_call = c.out->intern(name)
+    }
+    let fun: c_table::Function = ForeignHeader.bound(c.input.c).table.functions()[usize(f)].value
+    let n: usize = fun.params.len
+    let variadic: bool = fun.variadic
+    var params = List<RulesCparam>.new()
+    let ret: ?checked::Type
+    if try c->check_io_export(at, name, null) {
+        ret = null
+    } else {
+        ret = try c->callable_prototype(
+            h,
+            at.start,
+            name,
+            RulesPrototype.Declared{ index: f },
+            mut params,
+            alone,
+        )
+    }
+    if ret == null {
+        for j in 0..<args.len() {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+            try c->arg_alone(arg)
+        }
+        return null
+    }
+    if args.len() < n || (args.len() > n && !variadic) {
+        for j in 0..<args.len() {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+            try c->arg_alone(arg)
+        }
+        let suffix: String
+        if n == 1 {
+            suffix = ""
+        } else {
+            suffix = "s"
+        }
+        let more: String
+        let rest: String
+        if variadic {
+            more = " or more"
+            rest = ", then the rest `...` takes"
+        } else {
+            more = ""
+            rest = ""
+        }
+        let declared: String = c.c_declaration(name, f)
+        c->report(
+            node.start,
+            "argument-count",
+            "`c::${name}` takes ${n} value${suffix}${more}, but is given ${args.len()}",
+            "pass ${n} value${suffix}${rest}, as C declares it: `${declared}`",
+        )
+        return null
+    }
+    for params.len() < args.len() {
+        params->push(RulesCparam.Extra)
+    }
+    let values: ?checked::Run<checked::ForeignArg> = try c->c_call_args(
+        e,
+        "c::${name}",
+        params,
+        args,
+    )
+    if values == null || try c->refuse_memcpy(e, name, values) {
+        return null
+    }
+    c.input.types->mark_c_name(h, name, true)
+    c->foreign_call(node.start, name)
+    let symbol: String = ForeignHeader.bound(c.input.c).extern_name(name)
+    let text: checked::Text = c.out->intern(symbol)
+    return c->new_expr(ret, checked::ExprKind.ForeignCall{ name: text, args: values })
+}
+
+fn (c: mut Rules)->c_names_pointer_call(
+    e: ast::ExprRef,
+    ft: RulesHeaderFnType,
+    x: String,
+    args: ast::Run<ast::ExprRef>,
+    alone: bool,
+) ?RulesCnamesPointerCallResultKey!BodyError {
+    if c.ctx.c_call == null {
+        c.ctx.c_call = c.out->intern(x)
+    }
+    var params = List<RulesCparam>.new()
+    let f = RulesPrototype.Indirect{ signature: ft.signature }
+    let start: u32 = c.file.arena.expr(e).start
+    let ret: ?checked::Type = try c->callable_prototype(ft.header, start, x, f, mut params, alone)
+    if ret == null {
+        for k in 0..<args.len() {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[k]
+            try c->arg_alone(arg)
+        }
+        return null
+    }
+    let values: ?checked::Run<checked::ForeignArg> = try c->c_call_args(e, x, params, args)
+    if values == null {
+        return null
+    }
+    return RulesCnamesPointerCallResultKey{ ret: ret, args: values }
+}
+
+pub fn (c: mut Rules)->pointer_bridge(ft: RulesHeaderFnType, native: ?String) String!BodyError {
+    let count: u32 = c.input.types.c_count(ft.header, HeaderList.PointerCalls)
+    for k in 0..<count {
+        let item: HeaderItem = c.input.types.c_entry(ft.header, HeaderList.PointerCalls, k)
+        if item.id != ft.signature {
+            continue
+        }
+        let call: ?RulesBridge = item.bridge
+        if call != null {
+            if call.native == native {
+                return call.symbol.clone()
+            }
+        } else if native == null {
+            let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+            return c_table::SymbolRole.PointerCall.internal_symbol([h.prefix.clone(), "${k}"])
+        }
+    }
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let part: String = native.clone() ?? "${count}"
+    let symbol: String = c_table::SymbolRole.PointerCall.internal_symbol([h.prefix.clone(), part])
+    let sig: c_table::Signature = h.table.signature(ft.signature)
+    let run: c_table::TypeRun = sig.params
+    let result: c_table::TypeId = sig.result
+    var params = List<checked::ExternType>.new()
+    for j in 0..<run.len {
+        let t: c_table::TypeId = ForeignHeader.bound(c.input.c).table.parameters(run)[j]
+        params->push(try c->extern_type(t))
+    }
+    let ret: checked::ExternType = try c->extern_type(result)
+    let call = RulesBridge{
+        symbol: symbol.clone(),
+        native: native.clone(),
+        params: own params,
+        ret: ret,
+    }
+    c.input.types->add_c_entry(
+        ft.header,
+        HeaderList.PointerCalls,
+        HeaderItem{ id: ft.signature, bridge: own call, .. },
+    )
+    return symbol
+}
+
+fn (c: Rules).c_declaration(name: String, f: u32) String {
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let ty: String = h.text(h.table.functions()[usize(f)].value.c_type)
+    let k: ?usize = ty.index_of("(*)")
+    if k == null {
+        return ty
+    }
+    return "${ty[..<k]}${name}${ty[k + 3..]}"
+}
+
+fn (h: ForeignHeader).extern_name(name: String) String {
+    return c_table::SymbolRole.Call.internal_symbol([h.prefix.clone(), name.clone()])
+}
+
+pub fn (c: mut Rules)->callable_prototype(
+    h: u32,
+    at: u32,
+    name: String,
+    f: RulesPrototype,
+    params: mut List<RulesCparam>,
+    alone: bool,
+) ?checked::Type!BodyError {
+    let header: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let fun: RulesPrototypeRow = header.prototype(f)
+    let result: c_table::TypeId = fun.result
+    let count: usize = fun.params.len
+    let c_result: String = header.text(fun.c_result)
+    if fun.old_style {
+        c->report(
+            at,
+            "c-prototype",
+            "`c::${name}` is declared in C with no parameter list, as `${c_result} ${name}()`, so C doesn't say what it takes",
+            "declare it in `c.h` with its parameters, as `int ${name}(void)` for none",
+        )
+        return null
+    }
+    if fun.defined && fun.variadic {
+        let decl: String = c_names_named(c_result, "${name}_int(…, int x)")
+        let prefix: String
+        match header.table.type_at(result) {
+            c_table::Ctype.Void => prefix = ""
+            _ => prefix = "return "
+        }
+        let note: String = c.c_call_note()
+        c->report(
+            at,
+            "c-inline",
+            "`c::${name}` is defined in a header, as a `static inline` function is, and takes `...`: it is called through a function of C's, which can't pass on the arguments `...` takes",
+            "add to `c.h` a function with the parameters this call passes that calls it, as `static inline ${decl} { ${prefix}${name}(…, x); }` with its parameters for `…`, and write `c::${name}_int(…)`${note}",
+        )
+        return null
+    }
+    for k in 0..<count {
+        let p: c_table::Ctype = header.table.type_at(header.table.parameters(fun.params)[k])
+        match p {
+            c_table::Ctype.Unsupported => {
+                if header.text(p.spelling) == "a `transparent_union`" {
+                    try c->refuse_transparent(at, name, f, k)
+                    return null
+                }
+            }
+            _ => {}
+        }
+    }
+    for k in 0..<count {
+        let table: c_table::Table = ForeignHeader.bound(c.input.c).table
+        let id: c_table::TypeId = table.parameters(fun.params)[k]
+        let cp: c_table::Span = ForeignHeader.bound(c.input.c).prototype_params(f)[k]
+        let p: c_table::Ctype = table.type_at(id)
+        match p {
+            c_table::Ctype.Pointer => {
+                let inner: c_table::Ctype = table.type_at(p.to)
+                let chars: bool
+                match inner {
+                    c_table::Ctype.Int => chars = inner.value.char
+                    _ => chars = false
+                }
+                let to: ?checked::Type
+                match inner {
+                    c_table::Ctype.Void => to = null
+                    c_table::Ctype.Function => {
+                        let src: SourceRef = c.input.source_ref
+                        to = try c->fn_type(
+                            RulesHeaderFnType{ header: h, signature: inner.signature },
+                            src,
+                        )
+                    }
+                    c_table::Ctype.Pointer => {
+                        to = try c->pointer_here(h, inner.to)
+                        if to == null {
+                            let spelling: String = ForeignHeader.bound(c.input.c).text(cp)
+                            c->report(
+                                at,
+                                "not-built",
+                                "`c::${name}` takes `${spelling}`, a pointer to a C function pointer, which is not built yet",
+                                "until it is, use the C functions whose parameters and result are numbers",
+                            )
+                            return null
+                        }
+                    }
+                    c_table::Ctype.Record => {
+                        let spelling = String.over(table.bytes(inner.name)).clone()
+                        to = try c->record_type(h, spelling)
+                    }
+                    _ => {
+                        to = try c->type_allowed(at, name, p.to)
+                        if to == null {
+                            return null
+                        }
+                    }
+                }
+                params->push(
+                    RulesCparam.Pointer{
+                        pointer: ForeignPointer{
+                            read_only: p.const_,
+                            to: to,
+                            c_type: cp,
+                            chars: chars,
+                        },
+                    },
+                )
+            }
+            c_table::Ctype.Record => {
+                let spelling = String.over(table.bytes(p.name)).clone()
+                let t: ?checked::Type = try c->record_here(h, at, spelling)
+                if t == null {
+                    return null
+                }
+                params->push(RulesCparam.Record{ type: t })
+            }
+            _ => {
+                let t: ?checked::Type = try c->type_allowed(at, name, id)
+                if t == null {
+                    return null
+                }
+                params->push(RulesCparam.Number{ type: t })
+            }
+        }
+    }
+    let ret: c_table::Ctype = ForeignHeader.bound(c.input.c).table.type_at(result)
+    match ret {
+        c_table::Ctype.Record => {
+            let spelling: String = ForeignHeader.bound(c.input.c).text(ret.name)
+            return try c->record_here(h, at, spelling)
+        }
+        c_table::Ctype.Pointer => {
+            if alone {
+                return checked::VOID
+            }
+            let t: ?checked::Type = try c->pointer_here(h, ret.to)
+            if t == null {
+                c->report(
+                    at,
+                    "not-built",
+                    "`c::${name}` returns `${c_result}`, a C function pointer, which is not built yet",
+                    "until it is, call a C function that returns a number or a pointer to data",
+                )
+            }
+            return t
+        }
+        _ => return try c->type_allowed(at, name, result)
+    }
+}
+
+pub fn (c: mut Rules)->refuse_transparent(
+    at: u32,
+    name: String,
+    f: RulesPrototype,
+    k: usize,
+) !BodyError {
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let fun: RulesPrototypeRow = h.prototype(f)
+    let spelling: String = h.text(h.prototype_params(f)[k])
+    var first = "T"
+    let td: ?u32 = h.typedefs.get(spelling)
+    if td != null {
+        let t: c_table::Ctype = h.table.type_at(h.table.typedefs()[usize(td)].value.type_)
+        match t {
+            c_table::Ctype.Record => {
+                let i: ?u32 = h.records.get(h.text(t.name))
+                if i != null {
+                    let record: c_table::Record = h.table.records()[usize(i)].value
+                    if record.fields.len() > 0 {
+                        first = h.text(record.fields[0].c_type)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    var params = ""
+    var args = ""
+    for j, cp in h.prototype_params(f) {
+        if j != 0 {
+            params->append(", ")
+            args->append(", ")
+        }
+        let decl = "a${j}"
+        if j == k {
+            params->append(c_names_named(first, decl))
+        } else {
+            params->append(c_names_named(h.text(cp), decl))
+        }
+        args->append(decl)
+    }
+    let wrapper = "${name}_of"
+    let signature: String = c_names_named(h.text(fun.c_result), "${wrapper}(${params})")
+    let prefix: String
+    match h.table.type_at(fun.result) {
+        c_table::Ctype.Void => prefix = ""
+        _ => prefix = "return "
+    }
+    let note: String = c.c_call_note()
+    c->report(
+        at,
+        "c-type",
+        "`c::${name}` takes `${spelling}` for its ${ordinal_word(k)} value, a `transparent_union`, which C fills from a value of any of its members' types, and which has no form here",
+        "add to `c.h` `static inline ${signature} { ${prefix}${name}(${args}); }`, with the member's type the call passes, and write `c::${wrapper}(…)`${note}",
+    )
+}
+
+pub fn (c: mut Rules)->c_names_raw_pointer(want: checked::Type) ?checked::Type!BodyError {
+    // A wanted type can still refer to an undecoded installed row.
+    let w: checked::Type
+    if want.is_union() {
+        w = c.input.types->demand_type(want.union_value())
+    } else {
+        w = c.input.types->demand_type(want)
+    }
+    if w == checked::ERR {
+        return null
+    }
+    if try c->types_pointee(w) != null {
+        return w
+    }
+    if w.is_optional() && w.depth() == 1 && try c->types_pointee(w.item()) != null {
+        return w.item()
+    }
+    return null
+}
+
+pub fn (c: mut Rules)->record_here(h: u32, at: u32, spelling: String) ?checked::Type!BodyError {
+    let t: checked::Type = try c->record_type(h, spelling)
+    let unbuilt: ?RulesUnbuilt = try c->unbuilt(t)
+    if unbuilt == null {
+        return t
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        panic("expected a named C record")
+    }
+    let shown: String = (try c->table_type_at(i)).name.clone()
+    try c->unbuilt_record(at, unbuilt.why, shown)
+    return null
+}
+
+pub fn (c: mut Rules)->refuse_c_assignment(
+    target: ast::ExprRef,
+    op: ?ast::BinOp,
+    given: ast::ExprRef,
+) bool!BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(target).kind
+    let at: ast::Name
+    match call {
+        ast::ExprKind.PathCall => {
+            if !call.value || call.module.text(c.src) != "c" {
+                return false
+            }
+            at = call.name
+        }
+        _ => return false
+    }
+    let h: ?ForeignHeader = c.input.c
+    if h == null {
+        return false
+    }
+    let name: String = at.text(c.src).clone()
+    let source: String = c.source(given)
+    let v: String
+    if op != null {
+        let rhs: String
+        match c.file.arena.expr(given).kind {
+            ast::ExprKind.Binary => rhs = "(${source})"
+            _ => rhs = source
+        }
+        v = "c::${getter_of(name)}() ${op.symbol()} ${rhs}"
+    } else {
+        v = source
+    }
+    let global: ?u32 = h.globals.get(name)
+    if global != null {
+        let g: c_table::Global = h.table.globals()[usize(global)].value
+        let fixed: ?c_table::Span = g.fixed
+        let ty: String = h.text(g.c_type)
+        let fix: String
+        if fixed != null {
+            let why: String = h.text(fixed)
+            let note: String = c.c_call_note()
+            fix = "C can't assign it, as it is ${why}; to read it, ${accessor_fix(name, ty, false, null, note)}"
+        } else {
+            fix = accessor_fix(name, ty, true, v, c.c_call_note())
+        }
+        c->report(at.start, "c-global", global_message(name), own fix)
+        return true
+    }
+    let macro: ?u32 = h.macros.get(name)
+    if macro == null {
+        return false
+    }
+    let m: c_table::Macro = h.table.macros()[usize(macro)].value
+    if m.function_like {
+        return false
+    }
+    let why: ?c_table::Span = m.why
+    let span: ?c_table::Span = m.c_type
+    let ty: ?String
+    if span != null {
+        ty = h.text(span)
+    } else {
+        ty = null
+    }
+    if why == null || h.text(why) != "not a constant" {
+        let fix: String
+        if ty != null {
+            let note: String = c.c_call_note()
+            fix = "to read it, ${accessor_fix(name, ty, false, null, note)}"
+        } else {
+            fix = "assign a `var` of the program's"
+        }
+        c->report(
+            at.start,
+            "c-macro",
+            "`c::${name}` is a macro of `c.h` that stands for no variable, so nothing assigns it",
+            own fix,
+        )
+        return true
+    }
+    let fix: String = accessor_fix(name, ty, true, v, c.c_call_note())
+    c->report(
+        at.start,
+        "c-macro",
+        "`c::${name}` is a macro of `c.h`, which only C can expand, and so only C can assign",
+        own fix,
+    )
+    return true
+}
+
+pub fn (c: mut Rules)->unbuilt_record(at: u32, why: String, shown: String) !BodyError {
+    report(
+        mut c.diags,
+        c.src,
+        at,
+        "not-built",
+        "${why} not built yet",
+        "until it is, hold the pointer C hands over, `?Ptr<${shown}>`, or wrap it in C: a function of the package's C sources, declared in `c.h`, that takes and gives the numbers of its fields",
+    )
+}
+
+pub fn (c: mut Rules)->extern_type(id: c_table::TypeId) checked::ExternType!BodyError {
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let ct: c_table::Ctype = h.table.type_at(id)
+    match ct {
+        c_table::Ctype.Pointer => return checked::ExternType.Pointer{ read_only: ct.const_ }
+        c_table::Ctype.Record => {
+            let t: checked::Type = try c->record_type(h.number, h.text(ct.name))
+            return checked::ExternType.Value{ type: t }
+        }
+        c_table::Ctype.Int => {
+            let rank: checked::ForeignRank
+            match ct.value.rank {
+                c_table::Rank.Byte => rank = checked::ForeignRank.Byte
+                c_table::Rank.Short => rank = checked::ForeignRank.Short
+                c_table::Rank.Int => rank = checked::ForeignRank.Int
+                c_table::Rank.Long => rank = checked::ForeignRank.Long
+                c_table::Rank.LongLong => rank = checked::ForeignRank.LongLong
+            }
+            return checked::ExternType.Int{
+                int: checked::ForeignInt{
+                    bits: ct.value.bits,
+                    signed: ct.value.signed,
+                    rank: rank,
+                    char: ct.value.char,
+                    size: ct.value.size,
+                },
+            }
+        }
+        _ => return checked::ExternType.Value{ type: c.type_of(id) ?? checked::ERR }
+    }
+}
+
+// struct { ret: Type, args: []const C.CArg }
+struct RulesCnamesPointerCallResultKey {
+    ret: checked::Type,
+    args: checked::Run<checked::ForeignArg>,
+}

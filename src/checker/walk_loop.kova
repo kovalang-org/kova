@@ -1,0 +1,1603 @@
+import std::mem
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+fn (s: mut Walk)->loop_statement(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    stmt: ast::Stmt,
+) {
+    match stmt {
+        ast::Stmt.For => {
+            let base: usize = s.locals.len()
+            let loans: usize = s.loans.len()
+            let h: ast::ForHeader = stmt.value.header
+            var cond: ?checked::ExprId = null
+            var range: ?checked::RangeLoop = null
+            var each: ?checked::Each = null
+            var rejected_map: ?checked::Type = null
+            let unsure: bool = s.unsure
+            let outer_pass: WalkOutline = s.iteration.outline
+            var iteration: ?checked::Iterate = null
+            var width: ?WalkCut = null
+            // Collection and range expressions run even on the zero-pass
+            // path. Commit their moves before opening the loop journal.
+            match h {
+                ast::ForHeader.Range => range = s->range_header(mut b, src, a, h.value)
+                ast::ForHeader.Each => {
+                    each = s->each_header(
+                        mut b,
+                        src,
+                        a,
+                        stmt.value,
+                        h.value,
+                        mut iteration,
+                        mut width,
+                        mut rejected_map,
+                    )
+                }
+                _ => {}
+            }
+            // Opening a loop makes earlier owners pending, including
+            // owned parameters that have not had an initializer move.
+            for i in 0..<base {
+                if i >= s.parameters || s.locals[i].owned {
+                    let t: checked::Type = s.locals[i].type
+                    s->move_plain(mut b, t)
+                }
+            }
+            var link: u32 = s.active_place
+            for link != 0 {
+                let place: WalkHiddenPlace = s.hidden_places[usize(link - 1)]
+                let id: checked::LocalId = checked::LocalId.of(s.local_base + place.local)
+                let t: checked::Type = s.out.local_row(id).type
+                link = place.prior
+                s->move_plain(mut b, t)
+            }
+            // A later pass may arrive holding a writer even if the first
+            // starts empty. Require a fresh null test before replacing it.
+            if s.optional_writer {
+                for i in 0..<base {
+                    if s.locals[i].writable && s.locals[i].state.writer_done {
+                        var state: WalkState = s.locals[i].state
+                        state.writer_done = false
+                        s->update(i + 1, state)
+                    }
+                }
+            }
+            let entry: List<WalkDelta> = s->forget_lost(stmt.value.start)
+            s.loop_number += 1
+            var exits: WalkFork = s->fork()
+            s.limit = base  // Item bindings are fresh on each pass.
+            exits.saved = s.breaks.len()
+            exits.arms = 1  // A conditional or collection loop can run zero times.
+            let guards: usize = s.refinements.len()
+            s.edges->push(
+                WalkLoop{
+                    first_loan: loans,
+                    iterator_header: iteration != null,
+                    number: s.loop_number,
+                    start: stmt.value.start,
+                    reports: s.reports.items.len(),
+                    rested: s.rested.len(),
+                    exits: exits,
+                    limit: base,
+                    scopes: s.drops.scopes.len(),
+                    guards: guards,
+                    ..
+                },
+            )
+            match h {
+                ast::ForHeader.Cond => {
+                    let k: ast::ExprKind = a.expr(h.value.strip_parens(a)).kind
+                    match k {
+                        ast::ExprKind.Bool => {
+                            if k.value {
+                                s.reports->add(
+                                    src,
+                                    a.expr(h.value).start,
+                                    "endless-loop",
+                                    "a loop that runs until a `break` has no condition, so `for true` is written `for`",
+                                    "write `for {`",
+                                )
+                            }
+                        }
+                        ast::ExprKind.Bad => s->counter_type(mut b, src, a, stmt.value.start)
+                        _ => {}
+                    }
+                    cond = s->loop_or_branch_test(mut b, src, a, h.value, true)
+                    match k {
+                        ast::ExprKind.Bad => {
+                            // It stands for the whole header.
+                            s.failure.malformed = stmt.value.body.start
+                            s.failure.empty = false
+                        }
+                        _ => {}
+                    }
+                    // Failure is an exit, even on the very first test.
+                    // It keeps what the test itself changed, as a loan it ended.
+                    let tested: usize = s.refinements.len()
+                    let changed: usize = s.undo.len()
+                    s->refine(src, a, h.value, false)
+                    if s.refinements.len() > tested || s.undo.len() != exits.start {
+                        s.edges[s.edges.len() - 1].exits.arms = 0
+                        s->break_edge()
+                        s->rollback(changed)
+                    }
+                    s->restore(tested)
+                    s->refine(src, a, h.value, true)
+                }
+                ast::ForHeader.Endless => {
+                    s.edges[s.edges.len() - 1].exits.arms = 0
+                    s.edges[s.edges.len() - 1].endless = true
+                    s.pull_at = pull_head(src, a, stmt.value)
+                }
+                _ => {}
+            }
+            if s.reason == 316 || s.reason == 13 {
+                s->header_error(b, src, a, stmt.value)
+            }
+            // Do not roll a header mutation back on the zero-pass exit.
+            if s.undo.len() != exits.start {
+                s->edge()
+            }
+            // Like a selected branch, the loop body starts with the
+            // test's proofs. A write retires them only on that path;
+            // a sibling or a later test can still narrow the place.
+            s->branch_proofs(guards)
+            s.loops += 1
+            if s.reason == 0 {
+                let outer: WalkRunTake = s.traversal
+                s.traversal = WalkRunTake{ site: s.events.current, .. }
+                // A header temporary spans every pass. Body statements
+                // close only their own expressions, not this outer one.
+                let site: u32 = s.events.current
+                let retained: u32 = s.events->detach_inputs(site)
+                let pass: WalkCut = s.events.cut()
+                let body: checked::Block = s->nested_block(mut b, src, a, stmt.value.body)
+                // A map has no items, whatever its body holds, and what the
+                // body leaves open is shown after its header.
+                if rejected_map != null {
+                    s.unsure = unsure
+                    match h {
+                        ast::ForHeader.Each => {
+                            s->map_loop_error(b, src, a, stmt.value, h.value, rejected_map)
+                            if s.reason != 0 {
+                                s.failure.at = src.line_col(stmt.value.body.start)
+                            }
+                        }
+                        _ => panic("map without an item header")
+                    }
+                }
+                // The width is checked before the pass but numbered after it.
+                if width != null && s.reason == 0 && s.pending == 0 {
+                    s.events->order_tests([width, pass, s.events.cut()])
+                }
+                s.events->end_detached(site, retained)
+                let take: ?checked::ExprId = s.traversal.take
+                s.traversal = outer
+                if take != null && range == null {
+                    s->stop(1845)
+                }
+                if s.reason == 0 && s.pending == 0 {
+                    if range != null {
+                        var row: checked::RangeLoop = range
+                        row.body = body.stmts
+                        row.body_end = body.end
+                        if take != null {
+                            let run: ?u32 = s.prefix_run(b, row, take)
+                            if run == null {
+                                s->stop(1845)
+                            } else if b.export_facts {
+                                row.prefix_run = run
+                            }
+                        }
+                        s.rows->push(checked::Stmt.Range{ range: row })
+                    } else if iteration != null {
+                        s->finish_iteration(b, iteration, body, outer_pass)
+                    } else if each != null {
+                        var row: checked::Each = each
+                        row.body = body.stmts
+                        row.body_end = body.end
+                        s.rows->push(checked::Stmt.Each{ each: row })
+                    } else {
+                        s.rows->push(
+                            checked::Stmt.Loop{ cond: cond, body: body.stmts, body_end: body.end },
+                        )
+                    }
+                }
+            }
+            let ended: bool = s.terminal && s.jumps == s.edges[s.edges.len() - 1].exits.jumps
+            if !s.terminal {
+                s->next_pass(b, src, a)
+            }
+            s->doubt_loop(src, a, stmt)
+            s->restore(guards)
+            // The parser lowers `for let` to a binding and a null-test
+            // break. Never infer an endless loop without that exit.
+            let loop: WalkLoop = s.edges[s.edges.len() - 1]
+            if stmt.value.pull(a) != null && loop.exits.arms == 0 && !loop.dead_break {
+                s->stop(1315)
+            }
+            if loop.holder != null && s.reason == 0 {
+                s->finish_drain(b, src, a, loop, loop.holder)
+            }
+            s->join_loop()
+            if s.terminal {
+                // Nothing leaves it: code after it starts from what stood before.
+                for d in entry {
+                    s->update(d.slot, d.state)
+                }
+            } else {
+                // The header is a way out, which proves nothing by itself.
+                let bare: bool
+                match h {
+                    ast::ForHeader.Range, ast::ForHeader.Each => bare = true
+                    ast::ForHeader.Cond => bare = !holds_equality(a, h.value)
+                    ast::ForHeader.Endless => bare = false
+                }
+                if bare {
+                    s->forget_lost(loop.start)
+                }
+            }
+            if s.reason == 0 && s.edges.len() == 0 {
+                s.reports.items->append(
+                    mem::replace(mut s.loop_reports.items, List<diag::Diagnostic>.new()),
+                )
+            }
+            s->leave_loop_tasks(loop, base, ended)
+            s->close_scope_loans(loans)
+            s.loops -= 1
+            let warning: usize = s->hide_locals(base, false)
+            if warning != 0 && s.reason == 0 {
+                let unchanged: bool = (
+                    warning == 64 && (iteration != null || (each != null && each.item != null))
+                )
+                if warning != 63 && !unchanged {
+                    s->stop(warning)
+                } else if !s.dead {
+                    // The header precedes its body locals, even though their
+                    // scopes closed first. Item and index are consecutive.
+                    s.unused->push(
+                        WalkWarning.Header{
+                            first: s.locals[base].index,
+                            header: h,
+                            item: !s.locals[base].read,
+                            position: base + 1 < s.locals.len() && !s.locals[base + 1].read,
+                            yielded: iteration != null,
+                            changed: s.locals[base].changed,
+                            run: each != null && each.chunk != null,
+                        },
+                    )
+                }
+            }
+            s->restore_bindings(base)
+        }
+        ast::Stmt.Break, ast::Stmt.Continue => {
+            if s.edges.len() != 0 {
+                let through: usize = s.edges[s.edges.len() - 1].scopes
+                s->unwind(b, through, 8)
+            }
+            if s.loops == 0 {
+                s->stray_leave(b, src, stmt)
+                return
+            }
+            if !s.dead {
+                s.jumps += 1
+            }
+            match stmt {
+                ast::Stmt.Break => {
+                    if s.reason == 329 {
+                        s->writer_exit(mut b, src, a, stmt.start, RulesWriterExit.Break, null)
+                    }
+                    s->break_edge()
+                    s.rows->push(checked::Stmt.Break{ loc: s->location(src, stmt.start) })
+                }
+                ast::Stmt.Continue => {
+                    if s.reason == 329 {
+                        s->writer_exit(mut b, src, a, stmt.start, RulesWriterExit.Continue, null)
+                    }
+                    s->next_pass(b, src, a)
+                    s.rows->push(checked::Stmt.Continue{ loc: s->location(src, stmt.start) })
+                }
+                _ => panic("unexpected loop exit")
+            }
+            s.terminal = true
+        }
+        _ => panic("unexpected statement")
+    }
+}
+
+fn outside_loop(
+    reports: mut diag::DiagnosticList,
+    b: BodyInput,
+    src: diag::Source,
+    stmt: ast::Stmt,
+) {
+    let message: String
+    let at: u32
+    match stmt {
+        ast::Stmt.Break => {
+            at = stmt.start
+            message = "`break` leaves a loop, and this is not inside one"
+        }
+        ast::Stmt.Continue => {
+            at = stmt.start
+            message = "`continue` starts the next pass of a loop, and this is not inside one"
+        }
+        _ => return
+    }
+    let body: String
+    if b.fact_key.test_ {
+        body = "test"
+    } else {
+        body = "function"
+    }
+    reports->add(src, at, "outside-loop", own message, "to leave the ${body} here, write `return`")
+}
+
+fn is_int_literal(k: ast::ExprKind) bool {
+    match k {
+        ast::ExprKind.Int => return true
+        _ => return false
+    }
+}
+
+fn (types: TypeStore).counts(t: checked::Type) bool {
+    return t.is_int() || grant_met(types.param_numeric_bound(t), RulesGrantKey.Integer)
+}
+
+fn (s: mut Walk)->range_header(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    r: ast::Range,
+) ?checked::RangeLoop {
+    // Two literals count in usize. Otherwise a bare leading literal needs
+    // the end's type first; it has no effects to move across that bound.
+    let literals: u32 = literal_sites(a, r.start)
+    let literal: bool = literals != 0
+    let other_literal: bool = literal_sites(a, r.end) != 0
+    if s->range_bound(b, src, a, r, r.start, null) || s->range_bound(b, src, a, r, r.end, null) {
+        return null
+    }
+    let t: checked::Type
+    let start: ?checked::ExprId
+    let end: ?checked::ExprId
+    if literal && !other_literal {
+        let site: u32 = s.events->reserve_literals(literals)
+        t = s->expr(mut b, src, a, r.end, checked::ERR)
+        if (
+            s.reason == 1302
+            && r.counter.text(src) == "_"
+            && scalar_literal_fits(a.expr(r.start).kind, checked::USIZE)
+        ) {
+            // An unused counter needs no guessed type. The fitting literal
+            // cannot fail; keep checking the pass and its zero-pass edge.
+            s->choice_sink(src, a, r.end)
+            return null
+        }
+        if s->range_bound(b, src, a, r, r.end, t) {
+            return null
+        }
+        end = s->control_operand(t)
+        if s.reason == 0 && !b.types.counts(t) {
+            // The end is at fault, not the literal.
+            start = null
+        } else {
+            s->expr(mut b, src, a, r.start, t)
+            s->misfit(b, src, a, r.start, t, null)
+            s->literal_fact(site)
+            start = s->control_operand(t)
+        }
+    } else {
+        let hint: checked::Type
+        if literal {
+            hint = checked::USIZE
+        } else {
+            hint = checked::ERR
+        }
+        t = s->expr(mut b, src, a, r.start, hint)
+        if s->range_bound(b, src, a, r, r.start, t) {
+            return null
+        }
+        start = s->control_operand(t)
+        s->expr(mut b, src, a, r.end, t)
+        s->misfit(b, src, a, r.end, t, r.op_start)
+        end = s->control_operand(t)
+    }
+    s->range_rules(src, a, r, t)
+    if !b.types.counts(t) {
+        let bound: ast::ExprRef
+        if literal && !other_literal {
+            bound = r.end
+        } else {
+            bound = r.start
+        }
+        if s->lost_proof(b, src, a, bound, t) {
+            s->stop(6)
+        } else {
+            s->range_parameter(b, src, a, r, t)
+        }
+    }
+    let counter: ?u32 = s->loop_local(b, src, r.counter, t, false, false)
+    if counter != null {
+        s.locals[s.locals.len() - 1].counter = true
+    }
+    if s.reason != 0 || start == null || end == null {
+        return null
+    }
+    return checked::RangeLoop{
+        counter: counter,
+        type: t,
+        start: start,
+        end: end,
+        inclusive: r.inclusive,
+        reversed: r.reversed,
+        body: checked::Run<checked::Stmt>{ .. },
+        ..
+    }
+}
+
+fn (s: mut Walk)->loop_local(
+    b: BodyInput,
+    src: diag::Source,
+    name: ast::Name,
+    t: checked::Type,
+    writable: bool,
+    by_ref: bool,
+) ?u32 {
+    let text: String = name.text(src)
+    if text == "_" || s.reason != 0 {
+        return null
+    }
+    let issue: usize = s->try_bind(b, text, name.start, t, false, writable, true, 0)
+    if issue == 2 && !writable && !by_ref && t.is_int() {
+        s->recover_binding(b, src, name, t, false, false, issue, 0)
+    } else if issue != 0 {
+        s->stop(issue)
+    }
+    if s.reason != 0 {
+        return null
+    }
+    s.locals[s.locals.len() - 1].passing = true
+    let number: u32 = s.next_local
+    let spelling: checked::Text = s.out->intern(text)
+    s->add_local(
+        checked::Local{
+            name: spelling,
+            type: t,
+            mutable: writable,
+            by_ref: by_ref,
+            read_only: by_ref && !writable,
+            ..
+        },
+    )
+    return number
+}
+
+// A program method with a loop-form spelling remains a normal call.
+fn (s: Walk).declared_form(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    object: ast::ExprRef,
+    name: String,
+) bool {
+    let id: ?u32 = s.declared_type(b, src, a, object).named_index()
+    if id == null || !b.types.holds(id) {
+        return false
+    }
+    let decl: u32 = b.types.row(id).decl(id)
+    return (
+        b.types.holds(decl)
+        && !b.is_from_std(b.types.row(decl).src)
+        && b.method_slot(decl, name) != null
+    )
+}
+
+// What an iterator's arguments hold while its loop runs, item by item and
+// field by field. The loans follow the arguments; one that can't be told from
+// the others keeps the whole list.
+fn (s: mut Walk)->source_places(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    first: usize,
+) {
+    var places = List<u32>.new()
+    var from = List<ast::ExprRef>.new()
+    var known = true
+    let k: ast::ExprKind = a.expr(call).kind
+    let args: []ast::ExprRef
+    match k {
+        ast::ExprKind.Call => args = a.operands.get(k.args)
+        ast::ExprKind.MethodCall => {
+            args = a.operands.get(k.args)
+            if !s.names_type(src, a, k.object) {
+                places->push(s->source_place(b, src, a, k.object))
+                from->push(k.object)
+            }
+        }
+        _ => return
+    }
+    for arg in args {
+        if !s.scalar_operand(a, arg) {
+            places->push(s->source_place(b, src, a, arg))
+            from->push(arg)
+        }
+    }
+    for place in places {
+        if place == 0 {
+            known = false
+        }
+    }
+    for i in first..<s.loans.len() {
+        let loan: WalkLoan = s.loans[i]
+        if loan.write || loan.capture != 0 || loan.path == 0 {
+            continue
+        }
+        var before: usize = 0
+        var same: usize = 0
+        for j in first..<s.loans.len() {
+            if !s.loans[j].write && s.loans[j].path == loan.path {
+                same += 1
+                if j < i {
+                    before += 1
+                }
+            }
+        }
+        var found: usize = 0
+        var fits: usize = 0
+        for j, place in places {
+            if place != 0 && s.within(place, loan.path) {
+                if fits == before {
+                    found = j
+                }
+                fits += 1
+            }
+        }
+        if known && fits == same {
+            s->hold_source(b, src, a, i, from[found], places[found])
+        } else {
+            s.loans[i].vague = true
+        }
+    }
+}
+
+// Whether an argument lends the call nothing: a literal text, or what the walk
+// found to be a number or a `bool`. One it didn't record counts as a source.
+fn (s: Walk).scalar_operand(a: ast::Arena, e: ast::ExprRef) bool {
+    let at: ast::ExprRef = e.strip_parens(a)
+    match a.expr(at).kind {
+        ast::ExprKind.String => return true
+        _ => return s.scalars.contains(at.index)
+    }
+}
+
+// `Look` in `Look.pick(xs)`: no value, so it holds nothing.
+fn (s: Walk).names_type(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    match a.expr(e).kind {
+        ast::ExprKind.Name => return s.path_of(src, a, e) == 0
+        _ => return false
+    }
+}
+
+// The place a loop's source lies in, as it is written. A call's view lies in
+// the one value it was given; null if there are more.
+fn (s: Walk).source_value(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
+    let at: ast::ExprRef = e.strip_parens(a)
+    let k: ast::ExprKind = s.access_kind(src, a, at)
+    let args: []ast::ExprRef
+    var given: ?ast::ExprRef = null
+    match k {
+        ast::ExprKind.Slice => return s.source_value(src, a, k.object)
+        ast::ExprKind.Call => args = a.operands.get(k.args)
+        ast::ExprKind.MethodCall => {
+            if k.arrow {
+                return null
+            }
+            args = a.operands.get(k.args)
+            if !s.names_type(src, a, k.object) {
+                given = k.object
+            }
+        }
+        _ => return at
+    }
+    for arg in args {
+        if !s.scalar_operand(a, arg) {
+            if given != null {
+                return null
+            }
+            given = arg
+        }
+    }
+    if given == null {
+        return null
+    }
+    return s.source_value(src, a, given)
+}
+
+// `found` is where the value `e` gives lies, if that is known. True if it was
+// told through the `let` the loop's name was bound by: the loop holds no more.
+fn (s: mut Walk)->hold_source(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    i: usize,
+    e: ast::ExprRef,
+    found: u32,
+) bool {
+    var from: ?ast::ExprRef = s.source_value(src, a, e)
+    var place: u32 = found
+    var bound = false
+    // A `let` for a view lies where the view it was given lies.
+    for _ in 0..<16 {
+        if place == 0 || from == null || s.root(place) == s.root(s.loans[i].path) {
+            break
+        }
+        let slot: usize = s.root(place)
+        if (
+            place != u32(slot) * 2 || s.locals[slot - 1].state.loan == 0 || s.writable_binding(slot)
+        ) {
+            break
+        }
+        let decl: ?ast::Local = s.flow_declaration(a, slot)
+        if decl == null || decl.mutable || decl.value == null {
+            break
+        }
+        from = s.source_value(src, a, decl.value)
+        if from == null {
+            break
+        }
+        place = s->exact_place(b, src, a, from)
+        bound = true
+    }
+    if place == 0 || s.root(place) != s.root(s.loans[i].path) {
+        s.loans[i].vague = true
+        return false
+    }
+    s.loans[i].place = place
+    if from != null && from.index != e.strip_parens(a).index {
+        s.loans[i].source = from
+    }
+    return bound
+}
+
+fn (s: mut Walk)->source_place(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+) u32 {
+    let from: ?ast::ExprRef = s.source_value(src, a, e)
+    if from == null {
+        return 0
+    }
+    return s->exact_place(b, src, a, from)
+}
+
+// The place an expression names, down to its item and field even where the
+// walk keeps only the list. Zero for anything but names, fields and items.
+fn (s: mut Walk)->exact_place(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) u32 {
+    let k: ast::ExprKind = s.access_kind(src, a, e)
+    match k {
+        ast::ExprKind.Name => return s.path_of(src, a, e)
+        ast::ExprKind.Paren => return s->exact_place(b, src, a, k.value)
+        ast::ExprKind.Field => {
+            let parent: u32 = s->exact_place(b, src, a, k.object)
+            let name: String = k.name.text(src)
+            if b.c != null {
+                // A field of C's may go by several names.
+                let t: checked::Type = s.held_type(b, src, a, k.object)
+                let id: ?u32 = t.named_index()
+                if id == null || !b.types.holds(id) {
+                    return 0
+                }
+                if b.types.row(id).c_record != null {
+                    let i: ?u32 = record_field(b.types.row(id).fields, name)
+                    if i == null {
+                        return 0
+                    }
+                    return s->member_path(b, t, b.types.row(id).fields[usize(i)], parent)
+                }
+            }
+            return s->project(parent, s.names->identify(name).index)
+        }
+        ast::ExprKind.Index => {
+            let parent: u32 = s->exact_place(b, src, a, k.object)
+            return s->project(parent, u32.MAX)
+        }
+        ast::ExprKind.Slice => return s->exact_place(b, src, a, k.object)
+        _ => return 0
+    }
+}
+
+// Whether `whole` is `value` or an error.
+fn result_of(whole: checked::Type, value: checked::Type) bool {
+    return whole.is_union() && whole.union_value() == value
+}
+
+fn (s: mut Walk)->each_header(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    loop: ast::For,
+    written: ast::Each,
+    iteration: mut ?checked::Iterate,
+    width: mut ?WalkCut,
+    rejected_map: mut ?checked::Type,
+) ?checked::Each {
+    let loop_start: u32 = loop.start
+    var x: ast::Each = written
+    let delegate: bool = b.twin && s.iterator_ && delegated_item(src, a, loop.body, x)
+    if delegate {
+        x.mut_ = a.expr(x.items).start
+    }
+    // Loop forms consume a run, not a call result. Evaluate the receiver
+    // once and keep it frozen across both the chunk size and the body.
+    // Parentheses, which the formatter writes around a long header, say nothing.
+    let whole: ast::ExprRef = x.items.strip_parens(a)
+    var items: ast::ExprRef = whole
+    var reversed = false
+    var repair = false
+    var habit = false
+    var size: ?ast::ExprRef = null
+    var at: u32 = a.expr(x.items).start
+    let k: ast::ExprKind = a.expr(items).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            let name: String = k.name.text(src)
+            let alias: bool = name == "rev" || name == "reverse" || name == "toReversed"
+            let source: ?ast::ExprRef = s.reverse_source(b, src, a, k)
+            if source != null {
+                items = source
+                reversed = true
+                habit = true
+            } else if (
+                (name == "reversed" || name == "chunks" || alias)
+                && !s.declared_form(b, src, a, k.object, name)
+            ) {
+                if name == "chunks" && k.type_args == null && k.args.len() != 1 {
+                    let run: String = source_of(src, a, k.object)
+                    s.reports->add(
+                        src,
+                        a.expr(x.items).start,
+                        "argument-count",
+                        "`chunks` takes one value, the number of items in a run, but is given ${k.args.len()}",
+                        "write `${run}.chunks(n)`, as in `${run}.chunks(64)`",
+                    )
+                    s->settled(b, src, a, x.items, 1301)
+                    return null
+                }
+                if k.type_args != null || (x.position != null && (alias || k.arrow)) {
+                    s->stop(1301)
+                    return null
+                }
+                repair = k.arrow || alias
+                if name != "chunks" && k.args.len() == 0 {
+                    reversed = true
+                    at = a.expr(k.object).start
+                } else if name == "chunks" && k.args.len() == 1 {
+                    size = a.operands.get(k.args)[0]
+                    at = k.name.start
+                } else {
+                    s->stop(1301)
+                    return null
+                }
+                items = k.object
+            }
+        }
+        ast::ExprKind.Call => {
+            if (
+                k.args.count == 1
+                && k.callee.text(src) == "reversed"
+                && s.fresh_result(b, src, "reversed")
+            ) {
+                items = a.operands.get(k.args)[0]
+                reversed = true
+                habit = true
+            }
+        }
+        _ => {}
+    }
+    // The header is outside expression and argument scopes. Borrowed
+    // parts live at depth zero until loop_statement releases its loans.
+    var site: u32 = u32(s.events.uses.len()) + 1
+    let inner: ast::ExprRef = items.strip_parens(a)
+    items = inner
+    match a.expr(inner).kind {
+        ast::ExprKind.ArrayLit => {
+            if x.mut_ != null {
+                s->fixed_items(b, src, a, x, inner)
+                return null
+            }
+            // Reversing preserves the literal's borrowed elements.
+            // A chunk receiver is an ordinary array expression.
+            if size == null {
+                s.borrow_literal = inner.index
+            }
+        }
+        _ => {}
+    }
+    if s->constant_items(b, src, a, x) {
+        return null
+    }
+    let writable: bool = x.mut_ != null
+    let start: usize = s.steps.len()
+    let part: bool = writable && writable_range(a, inner)
+    let returned: ?ast::ExprRef
+    if delegate {
+        returned = place_head(a, inner, true).call
+        if (returned != null && returned != inner) || items != whole {
+            s->stop(1906)
+            return null
+        }
+    } else if writable {
+        returned = collection_base(a, inner)
+    } else {
+        returned = null
+    }
+    if writable && returned == null && x.mut_ != null && !delegate {
+        if s->packed_loop(b, src, a, x.item.text(src), x.mut_, items) {
+            s->reported_here(1301)
+            s.reason = 0
+            if !s->failed_loop_names(b, src, x) {
+                s->stop(1301)
+            }
+            return null
+        }
+    }
+    if writable && returned == null {
+        // The slice expression reads the bounds. Only the collection is
+        // a write target, including checks on packed field alignment.
+        let form: ast::ExprKind = a.expr(inner).kind
+        match form {
+            ast::ExprKind.Slice => s.write_expr = form.object.index
+            _ => s.write_expr = items.index
+        }
+        s.retained_place = s.write_expr
+    }
+    if items == whole {
+        match k {
+            ast::ExprKind.Call => {
+                if s.slot(k.callee.text(src)) != 0 {
+                    s->stop(1749)
+                    return null
+                }
+            }
+            _ => {}
+        }
+        s.iteration.header = items.index
+        s.iteration.depth = s.depth + 1
+    }
+    // The places, if several, that the collection may be in.
+    var several: u32 = 0
+    let t: checked::Type
+    var binding: u32 = 0
+    var hidden: u32 = 0
+    var call: ?checked::ExprId = null
+    if returned != null {
+        let first: WalkCut = s.events.cut()
+        let root: checked::Type = s->place_value(
+            mut b,
+            src,
+            a,
+            returned,
+            checked::ResultPlace.Whole,
+        )
+        s->unplaced_items(src, a, x)
+        call = s.value
+        if s.reason != 0 || call == null || s.pending != 0 {
+            s->stop(1301)
+            return null
+        }
+        // Only resolution distinguishes a writable iterator twin from
+        // a collection place. Iterators consume the call directly.
+        if s.iteration.found {
+            s.iteration.header = null
+            s.iteration.found = false
+            iteration.* = s->iterate_header(mut b, src, a, loop_start, x, root, 0, delegate)
+            return null
+        }
+        if delegate {
+            s->stop(1906)
+            return null
+        }
+        if s.events.enabled {
+            binding = s.events->operand_parent(first)
+        }
+        hidden = s->hidden_place(root, returned)
+        s->emit(root, checked::ExprKind.Local{ local: hidden })
+        site = u32(s.events.uses.len()) + 1
+        let bound = WalkBound{
+            base: returned,
+            target: inner,
+            site: 0,
+            local: hidden,
+            borrow: true,
+            collection: true,
+        }
+        t = s->bound_path(mut b, src, a, inner, bound, root)
+        // A writable record does not grant write access through a
+        // read-only slice field. Projected arrays need the field view
+        // preserved through the conversion, unlike whole array returns.
+        if returned != inner && (b.types.is_slice(t) || b.types.array_item(t) != null) {
+            match a.expr(inner).kind {
+                ast::ExprKind.Slice => {}
+                _ => {
+                    s->stop(1301)
+                    return null
+                }
+            }
+        }
+    } else if x.go_range != null && is_int_literal(k) {
+        t = s->expr(mut b, src, a, items, checked::USIZE)
+    } else {
+        let held: WalkPassed = s->passing(a, items)
+        let parts: usize = s.loans.len()
+        s.walked_items = inner.index
+        t = s->expr(mut b, src, a, items, checked::ERR)
+        s.walked_items = null
+        // What a literal in the header holds is read in every pass.
+        for i in parts..<s.loans.len() {
+            s.loans[i].depth = 0
+            s.loans[i].part = null
+        }
+        several = s->passed_places(held)
+        if several != 0 && s.group != null {
+            s->stop(57)
+        }
+    }
+    // A reversed literal is borrowed directly, but the outer form still
+    // supplies the expression origin that a bare literal header lacks.
+    if reversed && s.borrow_literal == inner.index {
+        s->lift_origin(src, a.expr(x.items.strip_parens(a)).start)
+    }
+    s.borrow_literal = null
+    var indexed = false
+    if writable {
+        // An index sets the view bit even when the place walk proved an
+        // owned list or array item writable. Its field keeps that backing.
+        if s.view && s.pending == 0 && !b.types.is_slice(t) {
+            for step in s.steps[start..] {
+                match step {
+                    checked::PathStep.Item => indexed = true
+                    _ => {}
+                }
+            }
+        }
+        s.write_expr = null
+        s.retained_place = null
+        s.steps->keep_first(start)
+    }
+    s.iteration.header = null
+    if (
+        !writable
+        && !reversed
+        && size == null
+        && x.go_range == null
+        && s->untyped_literal(b, src, a, items, null, null)
+    ) {
+        s.reason = 0
+        if !s->failed_loop_names(b, src, x) {
+            s->stop(39)
+        }
+        return null
+    }
+    if s.iteration.found {
+        s.iteration.found = false
+        if x.go_range != null {
+            if writable || x.position != null {
+                s->stop(314)
+                return null
+            }
+            // Unlike a run, a single iterator binding names its yield.
+            s->range_spelling(src, a, loop_start, x, x.go_range, null, false)
+        }
+        iteration.* = s->iterate_header(mut b, src, a, loop_start, x, t, several, false)
+        return null
+    }
+    if t == checked::STRING || t.is_int() {
+        if (
+            writable
+            || reversed
+            || size != null
+            || s.reason != 0
+            || (s.pending != 0 && s.pending != 1321)
+        ) {
+            s->stop(314)
+        } else if t == checked::STRING && x.go_range != null {
+            if !s->go_string(b, src, a, loop_start, x) {
+                s->stop(314)
+            }
+        } else if x.position == null {
+            s->non_run(b, src, a, loop_start, x, t)
+        } else {
+            s->stop(314)
+        }
+        return null
+    }
+    if x.go_range != null && (writable || (reversed && !habit) || size != null) {
+        s->stop(314)
+        return null
+    }
+    let operand: ?checked::ExprId = s->control_operand(t)
+    if operand == null || s.reason != 0 {
+        return null
+    }
+    s->pending_argument(false)
+    var collection: checked::Type = t
+    let element: ?checked::Type = b.types.array_item(t)
+    if element != null {
+        let slice: checked::Type = b->slice_type(element)
+        if slice == checked::ERR {
+            s->stop(1301)
+            return null
+        }
+        collection = s->emit(slice, checked::ExprKind.ArraySlice{ operand: operand })
+        let converted: ?checked::ExprId = s.value
+        s->injection_fact(b, site, converted)
+    }
+    if b.export_facts {
+        s->fact_input(b, operand)
+        if collection != t {
+            s->fact_proof(collection)
+        }
+    }
+    let run: ?RunItems = b.types.run_items_in(collection, b.units)
+    if run == null {
+        if (
+            !writable
+            && !reversed
+            && size == null
+            && (s.pending == 0 || s.pending == 1321 || s.pending == 1314)
+            && s.reason == 0
+            && s->named_non_run(b, src, a, loop, x, t, mut rejected_map)
+        ) {
+            return null
+        }
+        s->not_iterable(b, src, a, x, t)
+        return null
+    }
+    if reversed && !habit && x.position != null {
+        let pos: ast::Name = x.position
+        let source: String = source_of(src, a, items)
+        s.reports->add(
+            src,
+            pos.start,
+            "loop-position",
+            "a reversed loop gives items alone, not an index or a pass count",
+            "for the index, write `for ${pos.text(src)} in (0..<${source}.len()).reversed() {`; for a pass count, increment a counter in the body",
+        )
+        if !s->failed_loop_names(b, src, x) {
+            s->stop(1301)
+        }
+        return null
+    }
+    if habit {
+        if writable || s.pending != 0 || (x.position != null && x.go_range == null) {
+            s->stop(1301)
+            return null
+        }
+        let node: ast::Expr = a.expr(x.items.strip_parens(a))
+        let source: String = source_of(src, a, items)
+        if x.go_range != null {
+            s->backward_names(b, src, a, loop_start, x, x.go_range, source)
+            return null
+        }
+        s->control_edit(
+            src,
+            node.start,
+            node.end,
+            node.start,
+            "reverse-loop",
+            "walk a run backwards with `.reversed()`",
+            "${source}.reversed()",
+        )
+    }
+    // Only a resolved run has the builtin spelling. Keep the corrected
+    // header live for checking both the chunk width and the body.
+    if repair && s.pending == 0 {
+        s->loop_form_spelling(src, a, a.expr(x.items.strip_parens(a)), size)
+    }
+    var position: ?ast::Name = x.position
+    let index_only: bool = x.go_range != null && position == null
+    if x.go_range != null {
+        // Go binds the index, not the element, when only one name is
+        // written. Use the corrected names while checking the body too.
+        if index_only {
+            position = x.item
+        }
+        s->range_spelling(src, a, loop_start, x, x.go_range, position, index_only)
+    } else if position != null && size == null {
+        let item: String = x.item.text(src)
+        if parser::is_position_name(item) {
+            s->wrong_order(b, src, a, loop_start, x, position, false)
+            return null
+        }
+        // A discarded name leaves the other binding well typed. Keep
+        // checking the body and subsequent headers after reporting it.
+        let pos: String = position.text(src)
+        if pos == "_" {
+            s->blank_index(src, position, item, source_of(src, a, inner), writable)
+        } else if item == "_" {
+            let text: String = source_of(src, a, inner)
+            s->control_edit(
+                src,
+                loop_start,
+                a.expr(x.items).end,
+                position.start,
+                "index-loop",
+                "`for ${pos}, _ in ${text}` reads no item, only the index, which a range counts",
+                "for ${pos} in 0..<${text}.len()",
+            )
+        }
+    }
+    if call != null && s.value != null && s.reason == 0 {
+        s->emit(
+            collection,
+            checked::ExprKind.PlaceBound{ local: hidden, call: call, then: s.value },
+        )
+        if binding != 0 {
+            let value: checked::ValueRow = s.events.outer_value(site)
+            s.events.uses[usize(binding - 1)].expr = s.value
+            s.events.uses[usize(binding - 1)].value = value
+            if returned != inner && value.backing == checked::Backing.Place {
+                s.events.uses[usize(binding - 1)].edge = WalkEdge.Projected
+            }
+            s.events->finish(binding)
+        }
+    }
+    let list: ?checked::ExprId = s.value
+    if list == null || s.reason != 0 {
+        return null
+    }
+    if writable {
+        // write_expr already checked packed field alignment. The loan
+        // must still name the collection itself, not a temporary view.
+        if (
+            s.path == 0
+            || (part && s.range_backing(b, t) == null)
+            || (!part && returned == null && s.view && !indexed)
+            || (
+                !part
+                && returned == null
+                && (s.path & 1) == 0
+                && s.locals[s.root(s.path) - 1].type != t
+                // A tested optional or result is the place of its value: the loop keeps it as it is.
+                && s.locals[s.root(s.path) - 1].type != t.optional()
+                && !result_of(s.locals[s.root(s.path) - 1].type, t)
+            )
+        ) {
+            s->stop(1301)
+            return null
+        }
+        s->write_place(s.path, WalkWrite.Payload)
+    }
+    if several == 0 {
+        s->pass_borrow(s.path)
+    }
+    let freeze: usize = s.loans.len()
+    if writable && s.path != 0 && !s.view && !s.locals[s.root(s.path) - 1].writable {
+        s->immutable(b, src, a, s.path, a.expr(inner).start, "for", false)
+        s->reserve(s.path, false, 0)
+    } else {
+        s->reserve(s.path, writable, 0)
+    }
+    if s.reason == 0 && freeze < s.loans.len() {
+        let place: u32 = s->source_place(b, src, a, inner)
+        s->hold_source(b, src, a, freeze, inner, place)
+    }
+    s->reserve_all(several, 0)
+    // A collection loop freezes the collection against replacement or
+    // mutation but still allows reads. A mut iterator receiver, by
+    // contrast, is exclusive until the iterator finishes.
+    if (writable || (s.group != null && s.path != 0 && x.item.text(src) != "_")) && s.reason == 0 {
+        s.loans[s.loans.len() - 1].item_slot = s.locals.len() + 1
+    }
+    let chunk: ?checked::ExprId
+    let item_type: checked::Type
+    if size != null {
+        if s.events.enabled {
+            width.* = s.events.cut()
+        }
+        // The size is read after the list, whose place the items still lie in.
+        let place: u32 = s.path
+        s->expr(mut b, src, a, size, checked::USIZE)
+        // The wrong size is told alone, without what else the header has.
+        let sized: bool = s.reason != 11 || !s->misfit(b, src, a, size, checked::USIZE, null)
+        if sized && x.position != null && s.reason == 0 && s.pending == 0 {
+            s->numbered_runs(src, a, x, x.position)
+        }
+        if (!sized || x.position != null) && s.reason == 0 {
+            if !s->failed_loop_names(b, src, x) {
+                s->stop(1301)
+            }
+            return null
+        }
+        s.path = place
+        chunk = s->control_operand(checked::USIZE)
+        item_type = b->slice_type(run.item)
+        if item_type == checked::ERR {
+            s->stop(1301)
+            return null
+        }
+    } else {
+        chunk = null
+        item_type = run.item
+    }
+    // The collection is frozen for the body. Root derived views at the
+    // non-owning item, so they cannot outlive this iteration. Checked
+    // locals follow declaration order, not the written pair.
+    var payload: checked::Type = item_type
+    if payload.base().is_union() {
+        payload = payload.base().union_value()
+    }
+    let in_place: bool = !writable && size == null && !b.types.primitive(payload)
+    // A writable chunk is itself a slice, not a reference to a slice.
+    let by_ref: bool = in_place || (writable && size == null)
+    let item: ?u32
+    if index_only {
+        item = null
+    } else {
+        item = s->loop_local(b, src, x.item, item_type, writable, by_ref)
+    }
+    if item != null && !b.types.primitive(payload) {
+        s->move_plain(mut b, item_type)
+    }
+    if item != null && size != null && s.events.enabled {
+        s.iteration.views->push(item)
+    }
+    if item != null && in_place && freeze < s.loans.len() {
+        s.loans[freeze].item_slot = s.locals.len()
+    }
+    if item != null && !b.types.primitive(payload) {
+        if s.path != 0 {
+            var held: usize = s.locals[s.root(s.origin(s.path)) - 1].unnamed
+            if held == 0 {
+                held = s.unnamed_in(several)
+            }
+            s.locals[s.locals.len() - 1].unnamed = held
+        } else if !s.static_return(b, src, a, a.expr(inner).kind) {
+            s.locals[s.locals.len() - 1].unnamed = s.locals.len()
+            s.locals[s.locals.len() - 1].walked = LoopWalked{ place: inner, value: list }
+            s.locals[s.locals.len() - 1].made = s.makes(b, src, a, inner, list)
+        }
+    }
+    // Keep the iteration lifetime for ordinary loans. Only the return
+    // proof can follow an element back to its parameter.
+    if item != null && b.view != null {
+        s.locals[s.locals.len() - 1].item_of = s.path
+    }
+    let lent: bool = in_place || delegate || (size != null && !writable)
+    if item != null && lent && b.view != null && s.path != 0 {
+        let origin: usize = s.root(s.origin(s.path))
+        let local: WalkLocal = s.locals[origin - 1]
+        if several != 0 {
+            s.locals[s.locals.len() - 1].return_item = s.all_in(several, b.view)
+        } else if local.state.sources == 0 && s.locals[s.root(s.path) - 1].state.sources == 0 {
+            s.locals[s.locals.len() - 1].return_item = (
+                local.return_item
+                || (origin <= s.parameters && !local.owned && local.index == b.view)
+                || s.lies_in_parameter(origin, b.view)
+            )
+        }
+    }
+    let number: ?u32
+    if position != null {
+        number = s->loop_local(b, src, position, checked::USIZE, false, false)
+    } else {
+        number = null
+    }
+    return checked::Each{
+        item: item,
+        list: list,
+        items: run.items,
+        count: run.count,
+        body: checked::Run<checked::Stmt>{ .. },
+        chunk: chunk,
+        reversed: reversed,
+        loc: s->location(src, at),
+        index: number,
+        ..
+    }
+}
+
+fn (s: mut Walk)->loop_form_spelling(
+    src: diag::Source,
+    a: ast::Arena,
+    node: ast::Expr,
+    size: ?ast::ExprRef,
+) {
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            let x: String = source_of(src, a, k.object)
+            if size != null {
+                let width: String = source_of(src, a, size)
+                s.reports->add(
+                    src,
+                    k.name.start,
+                    "extra-arrow",
+                    "`chunks` only splits `${x}` into runs, so it is called with `.`: `mut` before it makes the runs writable",
+                    "write `for part in mut ${x}.chunks(${width}) {`",
+                )
+                return
+            }
+            let code: String
+            if k.name.text(src) == "reversed" {
+                code = "extra-arrow"
+            } else {
+                code = "reverse-loop"
+            }
+            s->control_edit(
+                src,
+                node.start,
+                node.end,
+                k.name.start,
+                own code,
+                "walk a run backwards with `.reversed()`; `mut` before the run makes its items writable",
+                "${x}.reversed()",
+            )
+        }
+        _ => panic("expected a loop form")
+    }
+}
+
+fn (s: mut Walk)->range_spelling(
+    src: diag::Source,
+    a: ast::Arena,
+    start: u32,
+    x: ast::Each,
+    at: u32,
+    position: ?ast::Name,
+    index_only: bool,
+) {
+    let over: String = source_of(src, a, x.items)
+    let text: String
+    if position != null && position.text(src) != "_" {
+        let pos: String = position.text(src)
+        if index_only || x.item.text(src) == "_" {
+            text = "for ${pos} in 0..<${over}.len()"
+        } else {
+            text = "for ${pos}, ${x.item.text(src)} in ${over}"
+        }
+    } else if index_only {
+        text = "for _ in ${over}"
+    } else {
+        text = "for ${x.item.text(src)} in ${over}"
+    }
+    s->control_edit(
+        src,
+        start,
+        a.expr(x.items).end,
+        at,
+        "range-loop",
+        go_range_message(
+            x,
+            "a loop names what it binds before `in`, the index first, then the item",
+        ),
+        own text,
+    )
+}
+
+// Runs have no index. The caller checks the number of items first.
+fn (s: mut Walk)->numbered_runs(src: diag::Source, a: ast::Arena, x: ast::Each, at: ast::Name) {
+    let runs: String = source_of(src, a, x.items.strip_parens(a))
+    let prefix: String
+    if x.mut_ != null {
+        prefix = "mut "
+    } else {
+        prefix = ""
+    }
+    s.reports->add(
+        src,
+        at.start,
+        "loop-position",
+        "a loop over `${runs}` gives its runs alone, each a slice, with no index",
+        "write `for ${x.item.text(src)} in ${prefix}${runs} {`; to count the runs, add to a counter in the body",
+    )
+}
+
+// Recover names only when a header local is unused. The binding order
+// is item before index even though the index is written first.
+fn (s: mut Walk)->unused_header(
+    src: diag::Source,
+    a: ast::Arena,
+    h: ast::ForHeader,
+    unused: bool,
+    unused_position: bool,
+    yielded: bool,
+    changed: bool,
+    run: bool,
+) {
+    match h {
+        ast::ForHeader.Range => {
+            let r: ast::Range = h.value
+            let counter = Counter{
+                start: r.start,
+                end: r.end,
+                inclusive: r.inclusive,
+                reversed: r.reversed,
+            }
+            unused_counter(mut s.warnings, src, a, r.counter.start, r.counter.text(src), counter)
+        }
+        ast::ForHeader.Each => {
+            let x: ast::Each = h.value
+            let list: String = source_of(src, a, x.items.strip_parens(a))
+            let item: String = x.item.text(src)
+            let position: ?ast::Name = x.position
+            if x.mut_ != null {
+                let read: String
+                if yielded {
+                    read = read_items(src, a, x)
+                } else {
+                    read = list.clone()
+                }
+                if !changed && item != "_" {
+                    s->unchanged_item(src, x, read, run)
+                }
+                if unused_position && position != null {
+                    // The items the body changes stay places.
+                    let text: String
+                    if changed {
+                        text = "mut ${list}"
+                    } else {
+                        text = read.clone()
+                    }
+                    let role: RulesItemRole = RulesItemRole.Index
+                    let name: String = position.text(src)
+                    unused_item(mut s.warnings, src, position.start, name, role, text, item)
+                }
+                return
+            }
+            let text: String = list
+            if unused && item != "_" {
+                let other: String
+                if position != null {
+                    other = position.text(src)
+                } else {
+                    other = ""
+                }
+                let role: RulesItemRole
+                if yielded {
+                    role = RulesItemRole.Yielded
+                } else {
+                    role = RulesItemRole.Item
+                }
+                unused_item(mut s.warnings, src, x.item.start, item, role, text, other)
+            }
+            if position != null && (unused_position || (unused && item == "_")) {
+                unused_item(
+                    mut s.warnings,
+                    src,
+                    position.start,
+                    position.text(src),
+                    RulesItemRole.Index,
+                    text,
+                    item,
+                )
+            }
+        }
+        _ => s->stop(63)
+    }
+}
+
+// Only promote a declined header when the rest of the function cannot
+// contribute another report. In particular, an unused counter matters.
+fn (s: mut Walk)->header_error(b: BodyInput, src: diag::Source, a: ast::Arena, f: ast::For) {
+    if (
+        s.root_stmts.count != 1
+        || s.drops.scopes.len() != 1
+        || f.body.stmts.count != 0
+        || b.result != null
+        || s.pending != 0
+        || s.reports.items.len() != 0
+    ) {
+        return
+    }
+    match f.header {
+        ast::ForHeader.Range => {
+            let r: ast::Range = f.header.value
+            if b.params.len() != 0 || r.counter.text(src) != "_" {
+                return
+            }
+            let lo: ?checked::IntBound = int_literal_bound(a.expr(r.start).kind)
+            let hi: ?checked::IntBound = int_literal_bound(a.expr(r.end).kind)
+            if lo == null || hi == null {
+                return
+            }
+            let at: u32 = a.expr(r.start).start
+            let start: String = source_of(src, a, r.start)
+            let end: String = source_of(src, a, r.end)
+            let op: String = range_op(r.inclusive)
+            if lo.negative || hi.negative {
+                s.reports->add(
+                    src,
+                    at,
+                    "literal-range",
+                    "a range of two literals counts in `usize`, which has no negative values",
+                    "give one bound a signed type, as in `i32(${start})${op}${end}`",
+                )
+            } else if s.reason == 316 {
+                let fix: String
+                if lo.magnitude > hi.magnitude {
+                    fix = "put the lower bound first; to count down, write `for i in (${end}${op}${start}).reversed() {`"
+                } else {
+                    fix = "write the bounds it counts between, or remove the loop"
+                }
+                s.reports->add(
+                    src,
+                    at,
+                    "empty-range",
+                    "`${start}${op}${end}` is empty, so this loop never runs",
+                    own fix,
+                )
+            } else {
+                return
+            }
+        }
+        _ => return
+    }
+    s.refusal = s.reason
+}
+
+fn (s: mut Walk)->control_edit(
+    src: diag::Source,
+    start: u32,
+    end: u32,
+    at: u32,
+    code: own String,
+    message: own String,
+    text: own String,
+) {
+    let fix: String = "write `${text}`"
+    let piece = diag::Piece{ start: start, end: end, text: own text, .. }
+    s.reports->add_edit(
+        src,
+        at,
+        own code,
+        own message,
+        own fix,
+        List<diag::Piece>.from([own piece]),
+    )
+}
+
+fn int_literal_bound(k: ast::ExprKind) ?checked::IntBound {
+    match k {
+        ast::ExprKind.Int => {
+            if k.c == null {
+                return checked::IntBound{ negative: k.negative, magnitude: k.magnitude }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (s: mut Walk)->blank_index(
+    src: diag::Source,
+    position: ast::Name,
+    item: String,
+    text: String,
+    writable: bool,
+) {
+    let prefix: String
+    if writable {
+        prefix = "mut "
+    } else {
+        prefix = ""
+    }
+    s.reports->add(
+        src,
+        position.start,
+        "loop-position",
+        "`_` binds no index, so the first name adds nothing",
+        "write `for ${item} in ${prefix}${text}`",
+    )
+}

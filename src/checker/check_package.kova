@@ -3,11 +3,11 @@
 
 import std
 import std::mem
-import kova_selfhost::ast
-import kova_selfhost::checked
-import kova_selfhost::diag
-import kova_selfhost::lexer
-import kova_selfhost::std_assets
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::lexer
+import kova_compiler::std_assets
 
 pub struct CheckGap {
     pub reason: String,
@@ -31,7 +31,7 @@ struct Collected {
     input: BodyInput,
     workspace: BodyWorkspace,
     files: List<FileScope> = List<FileScope>.new(),
-    arguments: List<Engine> = List<Engine>.new(),
+    arguments: List<Rules> = List<Rules>.new(),
     functions: PackageFunctions = PackageFunctions{ .. },
     interfaces: CheckedInterfaces = CheckedInterfaces{ .. },
     hashing: ?checked::Hashing = null,
@@ -40,7 +40,6 @@ struct Collected {
 }
 
 // Stop before body checking so documentation can inspect even unreached methods.
-// zig: checker.zig:passOne
 fn pass_one(
     units: mut List<Unit>,
     request: Request,
@@ -166,7 +165,7 @@ fn pass_one(
     }
     try input->index_signatures(first_slot, functions.jobs, units, interfaces)
     var files: List<FileScope> = own declared.files
-    var arguments: List<Engine> = own declared.arguments
+    var arguments: List<Rules> = own declared.arguments
     table.hashing = try index_package_methods(
         mut units,
         mut files,
@@ -224,8 +223,9 @@ fn pass_one(
     return Pass.Ready
 }
 
-// Keep the method engine local to the work that needs it. The caller resumes
-// with the same input and diagnostic stream for constants and defaults.
+// Keep the `Rules` for methods local to the work that needs it. The caller
+// resumes with the same input and diagnostic stream for constants and
+// defaults.
 fn index_package_methods(
     units: mut List<Unit>,
     files: mut List<FileScope>,
@@ -237,15 +237,15 @@ fn index_package_methods(
     first_diag: usize,
 ) ?checked::Hashing!RowError {
     var method_out = checked::Bodies.new()
-    var engine: Engine = workspace.borrow_engine(mut method_out, mut input, mut diags)
+    var rules: Rules = workspace.borrow_rules(mut method_out, mut input, mut diags)
     var hashing: ?checked::Hashing = null
     if producing {
-        for k, sig in engine.input.sigs {
+        for k, sig in rules.input.sigs {
             if sig.builtin() != null {
-                engine.input.types.source_indexes.builtins->push(u32(k))
+                rules.input.types.source_indexes.builtins->push(u32(k))
             }
         }
-        let conformance: !BodyError = engine->builtin_conformance(units, mut interfaces)
+        let conformance: !BodyError = rules->builtin_conformance(units, mut interfaces)
         if conformance.error != null {
             return RowError.Malformed
         }
@@ -257,11 +257,11 @@ fn index_package_methods(
             "std::os::hash_seed",
             "std::os::hash_bytes",
         ] {
-            let slot: ?u32 = try engine.input.function_names.get(null, key)
+            let slot: ?u32 = try rules.input.function_names.get(null, key)
             if slot == null {
                 break
             }
-            let sig: SignatureRow = engine.input.sigs[usize(slot)]
+            let sig: SignatureRow = rules.input.sigs[usize(slot)]
             let file: u32
             match sig.callee.access.src {
                 SourceRef.File => file = sig.callee.access.src.index
@@ -286,19 +286,19 @@ fn index_package_methods(
         if units[k].file.cast_targets.len() == 0 {
             continue
         }
-        mem::swap(mut engine.src, mut units[k].src)
-        mem::swap(mut engine.file, mut units[k].file)
-        mem::swap(mut engine.input.scope, mut files[k])
-        let result: !BodyError = engine->engine_check_cast_targets(first_diag)
-        mem::swap(mut engine.input.scope, mut files[k])
-        mem::swap(mut engine.file, mut units[k].file)
-        mem::swap(mut engine.src, mut units[k].src)
+        mem::swap(mut rules.src, mut units[k].src)
+        mem::swap(mut rules.file, mut units[k].file)
+        mem::swap(mut rules.input.scope, mut files[k])
+        let result: !BodyError = rules->check_cast_targets(first_diag)
+        mem::swap(mut rules.input.scope, mut files[k])
+        mem::swap(mut rules.file, mut units[k].file)
+        mem::swap(mut rules.src, mut units[k].src)
         if result.error != null {
             return RowError.Malformed
         }
     }
-    try engine->index_methods()
-    engine->exchange_job(mut input, mut method_out, mut diags)
+    try rules->index_methods()
+    rules->exchange_job(mut input, mut method_out, mut diags)
     return hashing
 }
 
@@ -323,7 +323,7 @@ fn (request: Request).body_demand(
 
 // Checks every admitted body, including bodies not reached by `main`. The
 // library and type store have one owner throughout. A caller publishes no
-// diagnostics if the attempt encounters an unported form or damaged image.
+// diagnostics if the attempt encounters an unhandled form or damaged image.
 pub fn check_package(
     units: mut List<Unit>,
     request: Request,
@@ -381,16 +381,15 @@ pub fn check_package(
         image.hashing = declared.hashing
     }
     let files: List<FileScope> = own declared.files
-    var arguments: List<Engine> = own declared.arguments
+    var arguments: List<Rules> = own declared.arguments
     let first_slot: u32 = declared.input.written.start
     image.prefix = first_slot
     let functions: PackageFunctions = own declared.functions
     let interfaces: CheckedInterfaces = own declared.interfaces
     var input: BodyInput = own declared.input
     var workspace: BodyWorkspace = own declared.workspace
-    workspace.forward.builtins->index_package_builtins(input)
+    workspace.walk.builtins->index_package_builtins(input)
     input.demand = request.body_demand(image, inventory, producing, shared_arena)
-    // zig: checker.zig:checkImpl
     let exports_gap: ?CheckGap = image->export_constants(units, input, request.library, mut diags)
     if exports_gap != null {
         return exports_gap
@@ -424,10 +423,9 @@ pub fn check_package(
         library.durable->capture(units, interfaces, mut input)
     }
     input.declaration_values = DeclarationValues{ .. }
-    // The fast walk ends at its first error. Only a fix trial asks the
-    // errors walk for further local types (diagnoseWith's reparsed units).
+    // The fast walk ends at its first error. Only a fix trial asks the errors walk
+    // for further local types.
     var fast: bool = !has_error(diags.items[first_diag..])
-    // zig: checker.zig:checkImpl
     // Only a fast emitting pass without public C header entries can link std.
     if !fast || !image.keep {
         image.pack = null
@@ -459,35 +457,35 @@ pub fn check_package(
     }
     var endless = EndlessGraph{ .. }
     var reach = ErrorReach{ .. }
-    var warned = List<EngineWarned>.new()
+    var warned = List<RulesWarned>.new()
     var marks = ForeignReachGraph{ .. }
     // Declaration errors can hide calls in any function or test.
     let declarations_erred: bool = has_error(diags.items)
     let c_marked: bool = package_has_c_mark(functions.jobs, units)
-    workspace.forward.demands.c_marked = c_marked
+    workspace.walk.demands.c_marked = c_marked
     // Bind the package stores once and the parsed tree once per file.
     // Even a refusal must return the active file to the caller.
     var template_error = false
     var walk_error: ?CheckGap!RowError = null
-    workspace.engine->exchange_job(mut input, mut image.module.bodies, mut diags)
+    workspace.rules->exchange_job(mut input, mut image.module.bodies, mut diags)
     for job in functions.jobs {
         let k: usize = job.unit
         if unit != k {
             if unit != null {
-                workspace.engine->exchange_file(mut units[unit].src, mut units[unit].file)
+                workspace.rules->exchange_file(mut units[unit].src, mut units[unit].file)
             }
             unit = k
             reported_missing->clear()
             let u: Unit = units[k]
-            if reported_std_import(u.src, workspace.engine.diags) {
+            if reported_std_import(u.src, workspace.rules.diags) {
                 reported_missing->add("`std` is not imported in this file")
             }
-            let active: mut BodyInput = mut workspace.engine.input
+            let active: mut BodyInput = mut workspace.rules.input
             files[k].file_context(u, u32(k), mut active)
             bindings->activate(k, units, functions, mut active)
-            workspace.engine->exchange_file(mut units[k].src, mut units[k].file)
+            workspace.rules->exchange_file(mut units[k].src, mut units[k].file)
         }
-        let active: mut BodyInput = mut workspace.engine.input
+        let active: mut BodyInput = mut workspace.rules.input
         active.request_types = units[k].typed && (fast || annotations.rechecked)
         active.span = job.span
         active.fact_key = checked::FactKey{ ordinal: job.slot, test_: job.test_, .. }
@@ -506,10 +504,10 @@ pub fn check_package(
             active.type_parameters->put(param.name.clone(), param.type)
         }
         if callee != null {
-            let d: ast::Decl = workspace.engine.file.decls[job.decl]
+            let d: ast::Decl = workspace.rules.file.decls[job.decl]
             match d {
                 ast::Decl.Func => {
-                    active.name = signature_label(d.value, workspace.engine.src, callee)
+                    active.name = signature_label(d.value, workspace.rules.src, callee)
                 }
                 _ => panic("a function job has a function declaration")
             }
@@ -521,7 +519,7 @@ pub fn check_package(
             }
             active.result = callee.types.ret
         } else {
-            let d: ast::Decl = workspace.engine.file.decls[job.decl]
+            let d: ast::Decl = workspace.rules.file.decls[job.decl]
             match d {
                 ast::Decl.Test => {
                     active.name = d.value.name.clone()
@@ -530,17 +528,17 @@ pub fn check_package(
                 _ => panic("a test job has a test declaration")
             }
         }
-        let before: usize = workspace.engine.diags.items.len()
+        let before: usize = workspace.rules.diags.items.len()
         let export_root: bool = (
-            job.export_entry == ExportEntry.Package && !is_test_file(workspace.engine.src.name)
+            job.export_entry == ExportEntry.Package && !is_test_file(workspace.rules.src.name)
         )
-        let root: bool = (job.is_main && (!image.tests || workspace.engine.src.root)) || export_root
+        let root: bool = (job.is_main && (!image.tests || workspace.rules.src.root)) || export_root
         var errors_end: usize = before
         if !image.keep && !shared_arena {
-            workspace.engine.out = checked::Bodies.new()
+            workspace.rules.out = checked::Bodies.new()
         }
-        let first_expr: u32 = workspace.engine.out.expr_count()
-        let first_stmt: u32 = workspace.engine.out.stmt_count()
+        let first_expr: u32 = workspace.rules.out.expr_count()
+        let first_stmt: u32 = workspace.rules.out.stmt_count()
         if inventory.enabled {
             inventory.bodies_reached += 1
         }
@@ -567,8 +565,8 @@ pub fn check_package(
         } else {
             r = workspace->check_bound(job.decl, io)
         }
-        let result_input: BodyInput = workspace.engine.input
-        let src: diag::Source = workspace.engine.src
+        let result_input: BodyInput = workspace.rules.input
+        let src: diag::Source = workspace.rules.src
         if r.error != null {
             match r.error {
                 BodyError.PrefixDamage => {
@@ -598,21 +596,20 @@ pub fn check_package(
             }
         }
         let outcome: BodyOutcome = r
-        // zig: checker/declarations.zig:checkAndPublishBody
         if result_input.request_types {
             annotations->publish_entries(mut workspace.typed)
         }
         if image.census != null {
             match outcome {
                 BodyOutcome.Published => {
-                    if workspace.engine.input.facts_census == null {
+                    if workspace.rules.input.facts_census == null {
                         panic("facts census without ownership inventory")
                     }
-                    if !workspace.engine.input.facts_census.met_err {
+                    if !workspace.rules.input.facts_census.met_err {
                         image.census->inspect_template(
-                            workspace.engine.out,
+                            workspace.rules.out,
                             outcome.body,
-                            mut workspace.engine.input.facts_census.verified,
+                            mut workspace.rules.input.facts_census.verified,
                         )
                     }
                 }
@@ -622,16 +619,16 @@ pub fn check_package(
         // The written body owns shared errors. Keep writable-only errors
         // outside the call-reach ranges: they invalidate the pair even when
         // nothing calls the synthetic function.
-        let completed: BodyInput = workspace.engine.input
-        if completed.twin && workspace.engine.diags.items.len() > before {
-            twin_errors->append(workspace.engine.diags.items[before..].clone())
-            workspace.engine.diags.items->keep_first(before)
+        let completed: BodyInput = workspace.rules.input
+        if completed.twin && workspace.rules.diags.items.len() > before {
+            twin_errors->append(workspace.rules.diags.items[before..].clone())
+            workspace.rules.diags.items->keep_first(before)
         }
         // Only the first
         // use of an unimported module goes into the file's error ranges.
         var body_end: usize = before
-        for i in before..<workspace.engine.diags.items.len() {
-            let d: diag::Diagnostic = workspace.engine.diags.items[i]
+        for i in before..<workspace.rules.diags.items.len() {
+            let d: diag::Diagnostic = workspace.rules.diags.items[i]
             if d.name == "missing-import" {
                 if reported_missing.contains(d.message) {
                     continue
@@ -639,30 +636,30 @@ pub fn check_package(
                 reported_missing->add(d.message.clone())
             }
             if body_end != i {
-                workspace.engine.diags.items->swap(body_end, i)
+                workspace.rules.diags.items->swap(body_end, i)
             }
             body_end += 1
         }
-        workspace.engine.diags.items->keep_first(body_end)
-        if fast && has_error(workspace.engine.diags.items[before..]) {
+        workspace.rules.diags.items->keep_first(body_end)
+        if fast && has_error(workspace.rules.diags.items[before..]) {
             fast = false
         }
-        let recorded: ?ForwardDemands
+        let recorded: ?WalkDemands
         match outcome {
             BodyOutcome.Published => {
-                errors_end = workspace.engine.diags.items.len()
+                errors_end = workspace.rules.diags.items.len()
                 authority->observe(workspace, completed, job)
-                let body: checked::Body = workspace.engine.out.body(outcome.body)
+                let body: checked::Body = workspace.rules.out.body(outcome.body)
                 let scoped: bool = job.scope.len() != 0 && callee != null && !body.erred
                 mono.walk->note_c_addresses(completed.types)
-                if workspace.forward.published != null {
-                    recorded = workspace.forward.demands
+                if workspace.walk.published != null {
+                    recorded = workspace.walk.demands
                 } else {
                     recorded = null
                 }
                 let ordinary: ?ForeignEdges = mono.walk->collect_job(
                     job,
-                    workspace.engine.out,
+                    workspace.rules.out,
                     outcome.body,
                     c_marked
                     && !scoped
@@ -675,16 +672,16 @@ pub fn check_package(
                     && callee.kind == SignatureKind.Declared
                     && callee.type_params.len() != 0
                 ) {
-                    let function_decl: ast::Decl = workspace.engine.file.decls[job.decl]
+                    let function_decl: ast::Decl = workspace.rules.file.decls[job.decl]
                     match function_decl {
                         ast::Decl.Func => {
                             endless->record(
                                 job,
                                 callee,
-                                declared_name(workspace.engine.src, completed.name),
+                                declared_name(workspace.rules.src, completed.name),
                                 function_decl.value.name.start,
                                 workspace,
-                                workspace.engine.out,
+                                workspace.rules.out,
                             )
                         }
                         _ => panic("a function job has a function declaration")
@@ -695,7 +692,7 @@ pub fn check_package(
                     if scoped && callee != null {
                         if callee.kind == SignatureKind.Declared {
                             edges = mark_edges(
-                                workspace.engine.out,
+                                workspace.rules.out,
                                 outcome.body,
                                 true,
                                 callee.on_value,
@@ -706,8 +703,8 @@ pub fn check_package(
                     } else {
                         edges = own ordinary
                     }
-                    // In check-only mode the next body reuses this store.
-                    // Capture hasCall before losing its anonymous functions.
+                    // In check-only mode the next body reuses this store. Keep whether it calls
+                    // before losing its anonymous functions.
                     let kept: ?checked::BodyId
                     if image.keep {
                         kept = outcome.body
@@ -716,13 +713,13 @@ pub fn check_package(
                     }
                     marks->finish(
                         job,
-                        workspace.engine.file.decls[job.decl],
+                        workspace.rules.file.decls[job.decl],
                         src,
                         completed.name,
                         ForeignReachBody{
                             edges: edges,
                             body: kept,
-                            direct: kept == null && has_c_call(workspace.engine.out, outcome.body),
+                            direct: kept == null && has_c_call(workspace.rules.out, outcome.body),
                             erred: declarations_erred || body.erred,
                         },
                     )
@@ -732,16 +729,16 @@ pub fn check_package(
                 }
                 if image.keep {
                     image->publish(
-                        mut workspace.engine.out,
+                        mut workspace.rules.out,
                         src,
                         completed,
                         outcome.body,
-                        workspace.engine.file.decls[job.decl],
+                        workspace.rules.file.decls[job.decl],
                         callee,
                         job,
                     )
                 }
-                for d in workspace.engine.diags.items[before..] {
+                for d in workspace.rules.diags.items[before..] {
                     if partial_scope && (d.name == "unknown-name" || d.name == "unknown-function") {
                         // An omitted declaration may be the name this body needs.
                         let gap: CheckGap = diagnostic_gap(d, "unresolved name and its fixes")
@@ -759,16 +756,16 @@ pub fn check_package(
             }
             BodyOutcome.Unparsed => {
                 recorded = null
-                // As in checkImpl, an incomplete test still occupies its ordinal.
-                // Specialization watches each test's key by its declaration index.
+                // An incomplete test still occupies its ordinal. Specialization watches each
+                // test's key by its declaration index.
                 if job.test_ {
                     mono.walk.tests->push(VisitRow{ reached: true, .. })
                 }
                 // A syntax error may leave an eager body incomplete. A
                 // deferred read must have reported its error on this read.
                 if (
-                    workspace.engine.diags.items.len() == before
-                    && !has_file_error(workspace.engine.diags.items, src.name)
+                    workspace.rules.diags.items.len() == before
+                    && !has_file_error(workspace.rules.diags.items, src.name)
                 ) {
                     let gap: CheckGap = CheckGap.of(
                         src,
@@ -788,18 +785,18 @@ pub fn check_package(
             root,
             workspace.called,
             recorded,
-            workspace.engine.out,
+            workspace.rules.out,
             first_expr,
             first_stmt,
             before,
             errors_end,
         )
         mark_calls(
-            workspace.engine.out,
+            workspace.rules.out,
             first_expr,
             first_stmt,
             mut workspace.function_values,
-            mut workspace.engine.input,
+            mut workspace.rules.input,
         )
         if !job.test_ && workspace.defaults.uses.len() != 0 {
             let signature = usize(job.slot - first_slot)
@@ -807,14 +804,14 @@ pub fn check_package(
                 signature,
                 TemplateDefaults{
                     slot: job.slot,
-                    state: mem::replace(mut workspace.defaults, EngineDefaultState{ .. }),
+                    state: mem::replace(mut workspace.defaults, RulesDefaultState{ .. }),
                     ..
                 },
             )
             if !image.keep && !shared_arena {
                 mono.retained->put(
                     signature,
-                    mem::replace(mut workspace.engine.out, checked::Bodies.new()),
+                    mem::replace(mut workspace.rules.out, checked::Bodies.new()),
                 )
             }
         }
@@ -829,9 +826,9 @@ pub fn check_package(
         )
     }
     if unit != null {
-        workspace.engine->exchange_file(mut units[unit].src, mut units[unit].file)
+        workspace.rules->exchange_file(mut units[unit].src, mut units[unit].file)
     }
-    workspace.engine->exchange_job(mut input, mut image.module.bodies, mut diags)
+    workspace.rules->exchange_job(mut input, mut image.module.bodies, mut diags)
     if walk_error.error != null {
         return walk_error.error
     }
@@ -864,7 +861,7 @@ pub fn check_package(
     }
     if producing {
         let slots: ?CheckGap = try image->publish_interface_slots(
-            mut workspace.forward,
+            mut workspace.walk,
             mut input,
             units,
             interfaces,
@@ -890,7 +887,7 @@ pub fn check_package(
             return rows
         }
         var storage = checked::Bodies.new()
-        var producer: Engine = workspace.borrow_engine(mut storage, mut input, mut diags)
+        var producer: Rules = workspace.borrow_rules(mut storage, mut input, mut diags)
         let frozen: ?CheckGap = try library->freeze(
             mut image,
             mut producer,
@@ -941,10 +938,10 @@ pub fn check_package(
     }
     // Body warning ranges still refer to the unfiltered diagnostic list.
     if arguments.len() != 0 {
-        let checker: mut Engine = mut arguments[0]
+        let checker: mut Rules = mut arguments[0]
         mem::swap(mut checker.input, mut input)
         mem::swap(mut checker.diags, mut diags)
-        let filtered: !BodyError = checker->engine_unused_for_lack(warned)
+        let filtered: !BodyError = checker->unused_for_lack(warned)
         mem::swap(mut checker.diags, mut diags)
         mem::swap(mut checker.input, mut input)
         if filtered.error != null {
@@ -966,7 +963,7 @@ pub fn check_package(
     }
     once_each_import(mut diags.items)
     let slot_gap: ?CheckGap = try image->publish_interface_slots(
-        mut workspace.forward,
+        mut workspace.walk,
         mut input,
         units,
         interfaces,
@@ -979,7 +976,7 @@ pub fn check_package(
         return slot_gap
     }
     if arguments.len() != 0 {
-        let checker: mut Engine = mut arguments[0]
+        let checker: mut Rules = mut arguments[0]
         mem::swap(mut checker.input, mut input)
         mem::swap(mut checker.diags, mut diags)
         checker.src = checker.input.units[0].src.clone()
@@ -988,7 +985,7 @@ pub fn check_package(
         var result: !BodyError = mono->specialize(mut checker, reached, mut templates)
         mem::swap(mut checker.out, mut image.module.bodies)
         if result.error == null && image.keep {
-            let entries: checked::Run<checked::FnEntry>!BodyError = checker->engine_entries(
+            let entries: checked::Run<checked::FnEntry>!BodyError = checker->export_fn_entries(
                 mut image.module,
             )
             if entries.error != null {
@@ -1028,7 +1025,7 @@ pub fn check_package(
         env.units = own input.units
         env.file_scopes = own input.file_scopes
         var scratch = checked::Bodies.new()
-        mono.walk.defaults.checker->push(workspace.borrow_engine(mut scratch, mut env, mut diags))
+        mono.walk.defaults.checker->push(workspace.borrow_rules(mut scratch, mut env, mut diags))
     }
     let image_gap: ?CheckGap = image->publish_types(
         mut mono.walk,
@@ -1041,7 +1038,7 @@ pub fn check_package(
         input.headers,
     )
     if image.keep {
-        let resolver: mut Engine = mut mono.walk.defaults.checker[0]
+        let resolver: mut Rules = mut mono.walk.defaults.checker[0]
         mem::swap(mut diags, mut resolver.diags)
         let failure: ?BodyError = mono.walk.defaults.failure
         if failure != null {
@@ -1056,7 +1053,7 @@ pub fn check_package(
         var sizes = Sizes{ layouts: input.types.layouts(), declared: input.nominal, .. }
         var size_input = BodyInput.new(mem::replace(mut input.types, TypeStore.new(null)))
         var size_out = checked::Bodies.new()
-        var reader: Engine = workspace.borrow_engine(mut size_out, mut size_input, mut diags)
+        var reader: Rules = workspace.borrow_rules(mut size_out, mut size_input, mut diags)
         mem::swap(mut sizes.units, mut units)
         let size_result: !BodyError = reader->report_sizes(mut sizes)
         mem::swap(mut sizes.units, mut units)
@@ -1118,7 +1115,7 @@ fn (image: mut PackageImage)->publish_headers(
         }
         let published: !BodyError = image->append_header(own h, types, asked)
         if published.error != null {
-            return CheckGap.of(src, at, "zig:checker/c_names.zig:headers")
+            return CheckGap.of(src, at, "checker/c_names:headers")
         }
     }
     return null
@@ -1142,7 +1139,6 @@ pub fn (image: mut PackageImage)->append_header(
 
 // Declarations and bodies report independently. Keep the first site in the
 // file, not the first phase that saw it, retaining that diagnostic's edit.
-// zig: checker.zig:onceEachImport
 fn once_each_import(all: mut List<diag::Diagnostic>) {
     var kept: usize = 0
     for i in 0..<all.len() {
@@ -1178,7 +1174,7 @@ fn once_each_import(all: mut List<diag::Diagnostic>) {
 fn refine_parse_errors(units: []Unit, first: usize, items: mut List<diag::Diagnostic>) {
     // Apply edits to the initial prefix before range claims shorten it.
     if first > 0 {
-        engine_apply_if_let_edits(units, mut items[..<first])
+        apply_if_let_edits(units, mut items[..<first])
     }
     for u in units {
         for r in u.file.range_draws {
@@ -1281,8 +1277,8 @@ fn refine_written(
     }
 }
 
-// The test runner can supply only the first parameter. After testParam
-// diagnoses a longer list, checkBody still binds every written name.
+// The test runner can supply only the first parameter. A longer list is an
+// error, but the body still binds every written name.
 fn (input: mut BodyInput)->test_parameters(t: ast::Test, first: ?checked::Type) {
     if first != null {
         for k in 0..<t.params.len() {
@@ -1310,7 +1306,7 @@ fn (walk: mut WitnessReplay)->collect_job(
     id: checked::BodyId,
     collect_c: bool,
     retained: bool,
-    recorded: ?ForwardDemands,
+    recorded: ?WalkDemands,
 ) ?ForeignEdges {
     // A template sink suppresses ordinary demands. Only the separate scoped
     // walk uses one. Formats are already published here, in their original order.
@@ -1343,7 +1339,7 @@ fn (job: PackageJob).record_usage(
     authority: mut PackageAuthority,
     called: mut Set<u32>,
     calls_itself: mut Set<u32>,
-    warned: mut List<EngineWarned>,
+    warned: mut List<RulesWarned>,
     before: usize,
     errors_end: usize,
 ) {
@@ -1370,7 +1366,7 @@ fn (job: PackageJob).record_usage(
         start = errors_end
     }
     warned->push(
-        EngineWarned{
+        RulesWarned{
             unit: job.unit,
             decl: job.decl,
             slot: slot,

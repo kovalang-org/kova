@@ -103,7 +103,7 @@ def check(kova, out, receipt):
         shutil.copytree(ROOT / 'bench/lox/kova', args[-1])
         built = run_command([kova, *args], cwd=work, capture_output=True, timeout=60,
                             env=dict(env, KOVA_INTERNAL_BACKEND_REPORT=str(reports)))
-        if built.returncode or any(line.startswith(b'unported:') for line in built.stderr.splitlines()):
+        if built.returncode or any(line.startswith(b'unhandled:') for line in built.stderr.splitlines()):
             raise ValueError(built)
         report, = reports.glob('*.jsonl')
         image = json.loads(report.read_bytes())

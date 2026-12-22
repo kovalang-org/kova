@@ -2,12 +2,12 @@
 //! Only folded literal trees survive rollback of the scratch body.
 
 import std::mem
-import kova_selfhost::std_assets
-import kova_selfhost::parser
+import kova_compiler::std_assets
+import kova_compiler::parser
 import std
-import kova_selfhost::ast
-import kova_selfhost::checked
-import kova_selfhost::diag
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
 
 pub enum ConstState implements std::Equality {
     Unchecked,
@@ -108,8 +108,8 @@ fn (input: mut BodyInput)->replay_alias(src: diag::Source, written: ast::Name, a
     }
     if alias != null {
         input.types->put_declaration_spelling(
-            EngineTypeSite{ src: input.source_ref, start: at },
-            EngineAliasSpelling{ text: text.clone(), declaration: alias, .. },
+            RulesTypeSite{ src: input.source_ref, start: at },
+            RulesAliasSpelling{ text: text.clone(), declaration: alias, .. },
         )
     }
 }
@@ -141,9 +141,9 @@ pub fn (w: mut BodyWorkspace)->check_constants(
             }
         }
     }
-    var engine: Engine = w.borrow_engine(mut out, mut input, mut diags)
-    let indexed: !RowError = engine->index_methods()
-    engine->exchange_job(mut input, mut out, mut diags)
+    var rules: Rules = w.borrow_rules(mut out, mut input, mut diags)
+    let indexed: !RowError = rules->index_methods()
+    rules->exchange_job(mut input, mut out, mut diags)
     if indexed.error != null {
         panic("invalid recorded method table")
     }
@@ -161,7 +161,7 @@ fn (w: mut BodyWorkspace)->check_prepared_constants(
 ) List<String> {
     let mark: checked::BodyMark = out->mark()
     let saved: PackageConsts = mem::replace(mut input.consts, PackageConsts{ .. })
-    var c = Engine{
+    var c = Rules{
         src: src.clone(),
         file: file.clone(),
         decl: 0,
@@ -185,7 +185,7 @@ fn (w: mut BodyWorkspace)->check_prepared_constants(
         if result.error != null || setup.error != null {
             c.diags.items->keep_first(first)
             if c.refused == "" {
-                c->unported("zig:declarations.zig:checkConstant")
+                c->unhandled("declarations:checkConstant")
             }
             c.input.consts.values.rows[k].state = ConstState.Refused
             c.input.consts.values.rows[k].why = c.refused.clone()
@@ -206,7 +206,7 @@ fn (w: mut BodyWorkspace)->check_prepared_constants(
 }
 
 // Use the same slot namespace as body reads, including the installed prefix.
-fn (c: mut Engine)->prepare_constant_rows() !BodyError {
+fn (c: mut Rules)->prepare_constant_rows() !BodyError {
     let prefix: ?Prefix = c.input.types.installed()
     if prefix != null {
         let n: usize!RowError = prefix.count(std_assets::PrefixSection.Constants)
@@ -273,8 +273,7 @@ fn (c: mut Engine)->prepare_constant_rows() !BodyError {
     c.input.consts.values.qualified->clear()
 }
 
-// zig: declarations.zig:checkConstant
-fn (c: mut Engine)->check_constant(k: usize) !BodyError {
+fn (c: mut Rules)->check_constant(k: usize) !BodyError {
     if c.input.consts.values.rows[k].state != ConstState.Unchecked {
         return
     }
@@ -284,12 +283,12 @@ fn (c: mut Engine)->check_constant(k: usize) !BodyError {
     c.input.consts.values.stack->push(u32(k))
     let outer: usize = c.decl
     c.decl = c.input.consts.values.declarations[k].slot
-    let ctx: EngineContext = mem::replace(mut c.ctx, EngineContext{ .. })
-    var rows: EngineRows = mem::replace(mut c.rows, EngineRows{ .. })
+    let ctx: RulesContext = mem::replace(mut c.ctx, RulesContext{ .. })
+    var rows: RulesRows = mem::replace(mut c.rows, RulesRows{ .. })
     // Defaults belong to the table, not the constant's checker. A nested
     // literal must see the default already being evaluated by its caller.
     mem::swap(mut rows.defaults, mut c.rows.defaults)
-    c.rows.flows->push(EngineFlow{ .. })
+    c.rows.flows->push(RulesFlow{ .. })
     c.ctx.spot = c.input.consts.values.rows[k].name.start
     let d: ast::Decl = c.file.decls[c.decl].clone()
     let result: checked::ExprId!BodyError
@@ -338,10 +337,9 @@ fn (c: mut Engine)->check_constant(k: usize) !BodyError {
     c.input.consts.values.rows[k].state = ConstState.Checked
 }
 
-// zig: exprs.zig:constRead
 // Prepare a dependency before expr constructs its read with constant_named.
-fn (c: mut Engine)->prepare_const_read(e: ast::ExprRef, slot: u32) !BodyError {
-    if slot < c.input.consts.frozen || !(try c.engine_const_visible(slot)) {
+fn (c: mut Rules)->prepare_const_read(e: ast::ExprRef, slot: u32) !BodyError {
+    if slot < c.input.consts.frozen || !(try c.const_visible(slot)) {
         return
     }
     let k: usize = usize(slot - c.input.consts.frozen)
@@ -350,7 +348,7 @@ fn (c: mut Engine)->prepare_const_read(e: ast::ExprRef, slot: u32) !BodyError {
         c.input.consts.values.resolving
         && c.input.types.aggregate_const_type(c.input.consts.rows[k].type)
     ) {
-        c->engine_report(
+        c->report(
             c.file.arena.expr(e).start,
             "constant-value",
             "an array length must be computed without struct or enum values",
@@ -374,7 +372,7 @@ fn (c: mut Engine)->prepare_const_read(e: ast::ExprRef, slot: u32) !BodyError {
         }
         ConstState.Refused => {
             let why: String = c.input.consts.values.rows[k].why.clone()
-            return c->unported(why)
+            return c->unhandled(why)
         }
         ConstState.Checked => {}
     }
@@ -428,18 +426,14 @@ const CONST_CALL_FIX: String = "write a literal and pin it with a test that comp
 const CONST_FIX: String = "write the value itself; or compute it where it is needed, with a `let` in the function"
 const DEFAULT_FIX: String = "write a constant, or remove the default and give the field in the literal"
 
-// zig: exprs.zig:constant
-fn (c: mut Engine)->declaration_constant(
-    d: ast::Const,
-    t: checked::Type,
-) checked::ExprId!BodyError {
+fn (c: mut Rules)->declaration_constant(d: ast::Const, t: checked::Type) checked::ExprId!BodyError {
     c.ctx.in_constant = true
     if d.missing_type {
-        try c->engine_missing_type(d)
-        return c->engine_err_expr()
+        try c->missing_type(d)
+        return c->err_expr()
     }
     if t == checked::ERR {
-        return c->engine_err_expr()
+        return c->err_expr()
     }
     let x: ast::ExprRef = d.value.strip_parens(c.file.arena)
     let kind: ast::ExprKind = c.file.arena.expr(x).kind
@@ -455,13 +449,13 @@ fn (c: mut Engine)->declaration_constant(
             ) {
                 let arg: ast::ExprRef = c.file.arena.operands.get(kind.args)[0]
                 let ty: String = (written ?? kind.callee).text(c.src).clone()
-                c->engine_report(
+                c->report(
                     at,
                     "constant-value",
-                    "a constant's value is a literal, or operators and number conversions applied to literals and other constants, and `${try c->engine_text(d.value)}` converts an array: a constant's type is the one written on its name",
-                    "write the literal alone: `const ${name}: ${ty} = ${try c->engine_text(arg)}`",
+                    "a constant's value is a literal, or operators and number conversions applied to literals and other constants, and `${try c->text(d.value)}` converts an array: a constant's type is the one written on its name",
+                    "write the literal alone: `const ${name}: ${ty} = ${try c->text(arg)}`",
                 )
-                return c->engine_err_expr()
+                return c->err_expr()
             }
             passes = false
         }
@@ -475,52 +469,48 @@ fn (c: mut Engine)->declaration_constant(
         if written != null {
             ty = written.text(c.src).clone()
         } else {
-            ty = try c->engine_tn(t)
+            ty = try c->type_text(t)
         }
-        c->engine_report(
+        c->report(
             at,
             "constant-value",
-            "a constant `List`, `Map` or `Set` is an empty one, `${ty}.new()`, which allocates nothing, and `${try c->engine_text(d.value)}` is not",
+            "a constant `List`, `Map` or `Set` is an empty one, `${ty}.new()`, which allocates nothing, and `${try c->text(d.value)}` is not",
             constant_function_fix(name, ty),
         )
-        return c->engine_err_expr()
+        return c->err_expr()
     }
     if !(try c->constant_form(d.value, t, false)) {
-        return c->engine_err_expr()
+        return c->err_expr()
     }
     let before: usize = c.diags.items.len()
     let v: checked::ExprId = try c->constant_expr(d.value, t)
     let actual: checked::Type = c.out.expr(v).type
-    if actual == checked::ERR || c.engine_erred_since(before) {
-        return c->engine_err_expr()
+    if actual == checked::ERR || c.erred_since(before) {
+        return c->err_expr()
     }
     if actual != t {
         let fix: String
         if converts(actual, t) {
-            let verb: String = c.engine_convert_verb(d.value, "the value")
-            let conversion_text: String = try c->engine_converted(t, d.value)
-            fix = "${verb}, as in `const ${name}: ${try c->engine_tn(t)} = ${conversion_text}`, or declare `${name}: ${try c->engine_tn(actual)}`"
+            let verb: String = c.convert_verb(d.value, "the value")
+            let conversion_text: String = try c->converted(t, d.value)
+            fix = "${verb}, as in `const ${name}: ${try c->type_text(t)} = ${conversion_text}`, or declare `${name}: ${try c->type_text(actual)}`"
         } else {
-            fix = "declare `${name}: ${try c->engine_tn(actual)}`"
+            fix = "declare `${name}: ${try c->type_text(actual)}`"
         }
-        let ty: EngineTypeText = try c->engine_type_at(
-            t,
-            EngineSignature.Current,
-            (written ?? d.name).start,
-        )
-        let value: EngineTypeText = try c->engine_value_type(v)
-        c->engine_report(
+        let ty: RulesTypeText = try c->type_at(t, RulesSignature.Current, (written ?? d.name).start)
+        let value: RulesTypeText = try c->value_type(v)
+        c->report(
             at,
             "type-mismatch",
             "`${name}` is declared ${ty.quoted()}, but its value is ${value.with_article()}",
             own fix,
         )
-        return c->engine_err_expr()
+        return c->err_expr()
     }
-    var parts = EngineConstParts{ outer_at: at, .. }
+    var parts = RulesConstParts{ outer_at: at, .. }
     try c->constant_parts(mut parts, v)
     if !parts.valid {
-        return c->engine_err_expr()
+        return c->err_expr()
     }
     let errors: usize = c.diags.items.len()
     let folded: ?checked::ExprId = try c->fold_initializer(v)
@@ -528,19 +518,19 @@ fn (c: mut Engine)->declaration_constant(
         return folded
     }
     if errors == c.diags.items.len() {
-        c->engine_report(
+        c->report(
             at,
             "constant-value",
-            "a constant's value is a literal, or operators and number conversions applied to literals and other constants, and `${try c->engine_text(d.value)}` is not one",
+            "a constant's value is a literal, or operators and number conversions applied to literals and other constants, and `${try c->text(d.value)}` is not one",
             CONST_FIX,
         )
     }
-    return c->engine_err_expr()
+    return c->err_expr()
 }
 
-fn (c: mut Engine)->fold_initializer(v: checked::ExprId) ?checked::ExprId!BodyError {
+fn (c: mut Rules)->fold_initializer(v: checked::ExprId) ?checked::ExprId!BodyError {
     var needed: ?checked::Type = null
-    return try c->fold_constant(v, EngineFoldTypes{ .. }, mut needed)
+    return try c->fold_constant(v, RulesFoldTypes{ .. }, mut needed)
 }
 
 fn constant_function_fix(name: String, ty: String) String {
@@ -548,7 +538,7 @@ fn constant_function_fix(name: String, ty: String) String {
     return "make it once, as `let ${local}: ${ty} = …` in `main` or in a constructor, and pass `${local}` to what needs it"
 }
 
-fn (c: mut Engine)->constant_expr(e: ast::ExprRef, t: checked::Type) checked::ExprId!BodyError {
+fn (c: mut Rules)->constant_expr(e: ast::ExprRef, t: checked::Type) checked::ExprId!BodyError {
     var scan = ConstantReads{ .. }
     ast::walk(e, c.file.arena, mut scan)
     let before: usize = c.diags.items.len()
@@ -556,7 +546,7 @@ fn (c: mut Engine)->constant_expr(e: ast::ExprRef, t: checked::Type) checked::Ex
         let kind: ast::ExprKind = c.file.arena.expr(ref).kind
         match kind {
             ast::ExprKind.Name => {
-                let slot: ?u32 = try c.engine_find_const(c.src.spelling(kind.text))
+                let slot: ?u32 = try c.find_const(c.src.spelling(kind.text))
                 if slot != null {
                     try c->prepare_const_read(ref, slot)
                 }
@@ -564,8 +554,8 @@ fn (c: mut Engine)->constant_expr(e: ast::ExprRef, t: checked::Type) checked::Ex
             _ => {}
         }
     }
-    if c.engine_erred_since(before) {
-        return c->engine_err_expr()
+    if c.erred_since(before) {
+        return c->err_expr()
     }
     let value: checked::ExprId = try c->initializer(e, t)
     if c.input.consts.values.stack.len() != 0 {
@@ -577,12 +567,7 @@ fn (c: mut Engine)->constant_expr(e: ast::ExprRef, t: checked::Type) checked::Ex
     return value
 }
 
-// zig: exprs.zig:constForm
-fn (c: mut Engine)->constant_form(
-    e: ast::ExprRef,
-    want: checked::Type,
-    field: bool,
-) bool!BodyError {
+fn (c: mut Rules)->constant_form(e: ast::ExprRef, want: checked::Type, field: bool) bool!BodyError {
     let node: ast::Expr = c.file.arena.expr(e)
     let k: ast::ExprKind = node.kind
     match k {
@@ -634,7 +619,7 @@ fn (c: mut Engine)->constant_form(
         }
         ast::ExprKind.Name => {
             let name: String = c.src.spelling(k.text)
-            if (try c.engine_find_const(name)) != null {
+            if (try c.find_const(name)) != null {
                 return true
             }
         }
@@ -665,7 +650,7 @@ fn (c: mut Engine)->constant_form(
             let name: String = k.callee.text(c.src).clone()
             if (
                 (try c->primitive_named(k.callee)) != null
-                || (field && (try c->engine_param_named(name)) != null)
+                || (field && (try c->param_named(name)) != null)
             ) {
                 for i in 0..<k.args.count {
                     let a: ast::ExprRef = c.file.arena.operands.get(k.args)[usize(i)]
@@ -677,7 +662,7 @@ fn (c: mut Engine)->constant_form(
             }
         }
         ast::ExprKind.Field => {
-            if c.engine_type_limit(e) != null || (try c->engine_primitive_named(k.object)) != null {
+            if c.type_limit(e) != null || (try c->primitive_named_expr(k.object)) != null {
                 return true
             }
             if !c.input.consts.values.resolving {
@@ -685,7 +670,7 @@ fn (c: mut Engine)->constant_form(
                 match object {
                     ast::ExprKind.Name => {
                         let name: String = c.src.spelling(object.text).clone()
-                        if try c->engine_written_types_names_type(name) {
+                        if try c->written_types_names_type(name) {
                             return true
                         }
                     }
@@ -715,7 +700,7 @@ fn (c: mut Engine)->constant_form(
         }
         _ => {}
     }
-    let x: String = try c->engine_text(e)
+    let x: String = try c->text(e)
     let written: ?String = c.constant_empty_from(e)
     if written != null {
         let empty: String = "${written}.new()"
@@ -725,11 +710,11 @@ fn (c: mut Engine)->constant_form(
         } else {
             of = "a constant's value"
         }
-        try c->engine_report_edit(
+        try c->report_edit(
             node.start,
             "constant-value",
             "${of} calls no function, and `${x}` calls one: an empty list is `${empty}`, which allocates nothing and is a constant",
-            EngineEdit.of(node, own empty),
+            RulesEdit.of(node, own empty),
         )
         return false
     }
@@ -744,7 +729,7 @@ fn (c: mut Engine)->constant_form(
             }
         }
         ast::ExprKind.Call, ast::ExprKind.MethodCall => {
-            if c.engine_is_call(e) {
+            if c.is_call(e) {
                 what = "calls a function, and nothing runs at compile time"
             } else {
                 what = "is not one"
@@ -754,7 +739,7 @@ fn (c: mut Engine)->constant_form(
         ast::ExprKind.Null => what = "stands for no value, and a constant always has one"
         ast::ExprKind.Name => {
             let n: String = c.src.spelling(k.text).clone()
-            if (try c->engine_find_fn(n)) != null {
+            if (try c->find_fn(n)) != null {
                 what = "names the function `${n}`, which is no constant"
             } else {
                 what = "names no constant"
@@ -764,7 +749,7 @@ fn (c: mut Engine)->constant_form(
         _ => what = "is not one"
     }
     if field {
-        c->engine_report(
+        c->report(
             node.start,
             "constant-value",
             "a field's default must be constant: `${x}` ${what}",
@@ -773,7 +758,7 @@ fn (c: mut Engine)->constant_form(
         return false
     }
     let fix: String
-    if c.engine_is_call(e) {
+    if c.is_call(e) {
         fix = CONST_CALL_FIX
     } else if missing != null {
         var spelled: String = missing.clone()
@@ -798,9 +783,9 @@ fn (c: mut Engine)->constant_form(
             } else if want.is_number() {
                 example = "0"
             } else {
-                example = try c->engine_value_example(want)
+                example = try c->value_example(want)
             }
-            fix = "declare it, as in `const ${spelled}: ${try c->engine_tn(want)} = ${example}`${here}; or write the value itself"
+            fix = "declare it, as in `const ${spelled}: ${try c->type_text(want)} = ${example}`${here}; or write the value itself"
         }
     } else {
         match k {
@@ -810,7 +795,7 @@ fn (c: mut Engine)->constant_form(
             _ => fix = CONST_FIX
         }
     }
-    c->engine_report(
+    c->report(
         node.start,
         "constant-value",
         "a constant's value is a literal, or operators and number conversions applied to literals and other constants, and `${x}` ${what}",

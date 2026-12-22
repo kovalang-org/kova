@@ -1,0 +1,157 @@
+import kova_compiler::ast
+import kova_compiler::c_table
+import kova_compiler::checked
+import kova_compiler::diag
+
+// A bare C function is a prototype, not a call. Its address still interns
+// the header's function type before adapting to a written export signature.
+fn (s: mut Walk)->native_address(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    name: String,
+    want: checked::Type,
+) checked::Type {
+    let h: ?ForeignHeader = b.c
+    if h == null || b.types.jobs.len() == 0 || b.may_be_io_export(src, name) || s.child {
+        return s->stop(27)
+    }
+    let slot: ?u32 = h.functions.get(name)
+    // Without a type written for it, the function keeps C's own, which may be null.
+    let free: bool = want == checked::ERR
+    if (
+        slot == null
+        || (!free && (!b.types.is_known_type(want) || b.types.c_function(want) == null))
+    ) {
+        return s->stop(27)
+    }
+    let fun: c_table::Function = h.table.functions()[usize(slot)].value
+    let signature: u32 = fun.signature
+    let sig: c_table::Signature = h.table.signature(signature)
+    // A struct by value is one that the written type has named, so its row is there.
+    if fun.old_style || sig.variadic || sig.convention || b.c_value(h, sig.result) == null {
+        return s->stop(27)
+    }
+    let symbol: String = h.call_symbol(name)
+    let own_symbol: String
+    if fun.defined {
+        own_symbol = symbol.clone()
+    } else {
+        own_symbol = h.text(fun.symbol)
+    }
+    let number: u32 = h.number
+    let primitive: bool = sig.primitive_abi
+    let params: c_table::TypeRun = sig.params
+    for i in 0..<params.len {
+        if !b->read_param_type(src, params, i) {
+            return s->stop(27)
+        }
+    }
+    let record: checked::Type = b->native_pointee(src, signature)
+    if record == checked::ERR {
+        return s->stop(27)
+    }
+    let bare: checked::Type = b.types->pointer(record)
+    if bare == checked::ERR {
+        return s->stop(27)
+    }
+    if !free && bare != want.base() {
+        let layout: ?ForeignLayout = b.types.c_function(want)
+        if layout == null {
+            return s->stop(27)
+        }
+        // A type of `c.h` has no written form of its own.
+        let abi: ?CallbackSignature
+        if layout.callback == null {
+            abi = null
+        } else {
+            abi = layout.callback.signature
+        }
+        if abi == null || !b.callback_matches(abi, signature, true) {
+            return s->advise(mut b, src, a, e, "", null, [], 27, fn(c: mut Rules) !BodyError {
+                try c->failed_c_function(e, want)
+            })
+        }
+        let direct: bool = (
+            abi.primitive_abi && primitive && b.callback_matches(abi, signature, false)
+        )
+        let exact: ?String
+        if direct {
+            exact = own own_symbol
+        } else {
+            exact = null
+        }
+        s.c_name_count += 1
+        b.types->use_c_name(number, name, direct)
+        let target: ?String = b->native_alias(want, signature, name, symbol, exact)
+        if target == null {
+            return s->stop(27)
+        }
+        let text: checked::Text = s.out->intern(target)
+        return s->emit(want, checked::ExprKind.Prototype{ name: text })
+    }
+    let found: checked::Type
+    if free {
+        found = bare.optional()
+    } else {
+        found = want
+    }
+    s->header_name(mut b, name)
+    let text: checked::Text = s.out->intern(symbol)
+    return s->emit(found, checked::ExprKind.Prototype{ name: text })
+}
+
+// Naming a function reads its parameters' types too, before its own.
+fn (b: mut BodyInput)->read_param_type(src: diag::Source, params: c_table::TypeRun, i: usize) bool {
+    let h: ForeignHeader = ForeignHeader.bound(b.c)
+    let param: c_table::TypeId = h.table.parameters(params)[i]
+    if b.c_value(h, param) != null {
+        return true
+    }
+    let p: c_table::Ctype = h.table.type_at(param)
+    match p {
+        c_table::Ctype.Pointer => {
+            let inner: c_table::Ctype = h.table.type_at(p.to)
+            match inner {
+                c_table::Ctype.Function => {
+                    return b->native_pointee(src, inner.signature) != checked::ERR
+                }
+                _ => return b->reached(p.to) != null
+            }
+        }
+        _ => return false
+    }
+}
+
+// The same ABI permits an alias; any other conversion goes through a bridge.
+fn (b: mut BodyInput)->native_alias(
+    want: checked::Type,
+    signature: u32,
+    name: String,
+    symbol: String,
+    exact: ?String,
+) ?String {
+    let t: checked::Type = want.base()
+    let prior: ?String = b.types.imported_symbol(t, symbol)
+    if prior != null {
+        return prior
+    }
+    let suffix: ?String = b.export_suffix(t, 0)
+    if suffix == null {
+        return null
+    }
+    let alias: String = c_table::SymbolRole.CallbackImport.internal_symbol([symbol, suffix])
+    let target: RulesFnEntryTarget
+    if exact != null {
+        target = RulesFnEntryTarget.ExternAlias{ name: symbol.clone(), symbol: exact.clone() }
+    } else {
+        let bridge: String!BodyError = b->c_bridge(signature, name)
+        if bridge.error != null {
+            return null
+        }
+        target = RulesFnEntryTarget.Imported{ name: symbol.clone(), bridge: own bridge }
+    }
+    b.types.fn_entries->push(RulesFnEntry{ target: own target, type: t, symbol: alias.clone() })
+    return alias
+}

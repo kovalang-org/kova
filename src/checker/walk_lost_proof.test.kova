@@ -1,0 +1,328 @@
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+import std
+import std::testing
+import kova_compiler::ast
+
+const LATER_PASS: String = "`a` is a `?u8`, and it may be null on a later pass of the loop"
+
+struct LostRead {
+    body: String,
+    name: String,
+    message: String = "`a` is a `?u8`, and it may be null here",
+}
+
+// Checks `body`; its reports go to `c`.
+// `x` is the type of the first parameter.
+fn (c: mut Rules)->checked_body(
+    body: String,
+    x: checked::Type,
+    io: std::Io,
+) BodyWorkspace!BodyError {
+    c.input.name = "f"
+    c.input.params->push(x)
+    c.input.params->push(checked::TYPE_U8.optional())
+    c.input.result = checked::TYPE_U8
+    c.src = diag::Source.init("lost.kova", "fn f(x: ?u8, y: ?u8) u8 {\n${body}\n}")
+    c.input.span.end = u32(c.src.text.len())
+    let file: ast::File!parser::Error = parser::parse(mut c.src, mut c.diags, io)
+    if file.error != null {
+        panic("the body doesn't parse")
+    }
+    c.file = own file
+    var w = BodyWorkspace.new()
+    try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+    return w
+}
+
+// Valid programs one step away from an error above.
+fn expect_valid(bodies: []String, io: std::Io) !BodyError {
+    for body in bodies {
+        var c: Rules = trial_rules()
+        let w: BodyWorkspace = try c->checked_body(body, checked::TYPE_U8.optional(), io)
+        if c.diags.items.len() != 0 {
+            panic("not a valid program: ${c.diags.items[0].message}: ${body}")
+        }
+        if w.walk.refusal != 0 {
+            panic("refused: ${body}")
+        }
+    }
+}
+
+// Each read stands where the error is reported.
+fn expect_lost(reads: []LostRead, io: std::Io) !BodyError {
+    for read in reads {
+        var c: Rules = trial_rules()
+        let w: BodyWorkspace = try c->checked_body(read.body, checked::TYPE_U8.optional(), io)
+        if w.walk.refusal == 0 {
+            panic("stopped at ${w.walk.reason}, pending ${w.walk.pending}: ${read.body}")
+        }
+        testing::expect(c.diags.items.len() == 1)
+        let shown: diag::Diagnostic = c.diags.items[0]
+        testing::expect(shown.name == read.name)
+        testing::expect(shown.message == read.message)
+    }
+}
+
+test "a use after a lost proof says only what may be there" (io: std::Io) {
+    try expect_lost(
+        [
+            LostRead{
+                body: "var a = x\nif a == null { return 0 }\na = y\nreturn a",
+                name: "maybe-null",
+                ..
+            },
+            LostRead{
+                body: "var a = x\nif a == null { return 0 }\na = y\nreturn a + 1",
+                name: "maybe-null",
+                ..
+            },
+            LostRead{
+                body: "let a = x\nif a != null { return a }\nreturn a",
+                name: "maybe-null",
+                ..
+            },
+        ],
+        io,
+    )
+}
+
+// The parser refuses `unsafe` here and reads its block on, which is
+// scoped as the body of a `lock` or a `taskgroup`.
+fn expect_scoped(
+    body: String,
+    x: checked::Type,
+    name: String,
+    message: String,
+    io: std::Io,
+) !BodyError {
+    var c: Rules = trial_rules()
+    c.input.types->append(TypeRow{ name: "Failure", src: SourceRef.File{ index: 0 }, .. })
+    let w: BodyWorkspace = try c->checked_body(body, x, io)
+    testing::expect(w.walk.refusal != 0)
+    let shown: diag::Diagnostic = c.diags.items[c.diags.items.len() - 1]
+    testing::expect(shown.name == name && shown.message == message)
+}
+
+test "a null test inside a scoped block proves nothing after it" (io: std::Io) {
+    try expect_scoped(
+        "let a = x\nunsafe {\nif a == null { return 0 }\n}\nreturn a",
+        checked::TYPE_U8.optional(),
+        "maybe-null",
+        "`a` is a `?u8`, and it may be null here",
+        io,
+    )
+}
+
+test "an assignment inside a scoped block proves nothing after it" (io: std::Io) {
+    try expect_scoped(
+        "var a = x\nunsafe {\na = 3\n}\nreturn a",
+        checked::TYPE_U8.optional(),
+        "maybe-null",
+        "`a` is a `?u8`, and it may be null here",
+        io,
+    )
+}
+
+test "an error test inside a scoped block proves nothing after it" (io: std::Io) {
+    try expect_scoped(
+        "unsafe {\nif x.error != null { return 0 }\n}\nreturn x + 1",
+        checked::TYPE_U8.error_union(checked::Type.of_named(0)),
+        "maybe-error",
+        "`x` is a `u8!Failure`, and it may hold an error here",
+        io,
+    )
+}
+
+test "an optional that was never tested is a plain mismatch" (io: std::Io) {
+    try expect_lost(
+        [
+            LostRead{
+                body: "let a = x\nreturn a",
+                name: "type-mismatch",
+                message: "`a` is a `?u8`, and a `u8` is wanted here",
+            },
+            LostRead{
+                body: "let a = x\nif y == null { return 0 }\nreturn a",
+                name: "type-mismatch",
+                message: "`a` is a `?u8`, and a `u8` is wanted here",
+            },
+        ],
+        io,
+    )
+}
+
+test "a refused first value still assigns its name" (io: std::Io) {
+    try expect_lost(
+        [
+            LostRead{
+                body: "let a: u8\nif y == null { a = 1 } else { a = x }\nreturn a",
+                name: "type-mismatch",
+                message: "`x` is a `?u8`, and a `u8` is wanted here",
+            },
+        ],
+        io,
+    )
+}
+
+test "a proof lost on a back edge is reported at the read it reaches" (io: std::Io) {
+    try expect_lost(
+        [
+            LostRead{
+                body: "var a = x\nif a == null { return 0 }\nvar n: u8 = 0\nfor _ in 0..<3 {\nn += a\na = y\n}\nreturn n",
+                name: "maybe-null",
+                message: LATER_PASS,
+            },
+            LostRead{
+                body: "var a: ?u8 = 1\nvar n: u8 = 0\nfor a > n {\nn += 1\na = y\n}\nreturn n",
+                name: "maybe-null",
+                message: LATER_PASS,
+            },
+        ],
+        io,
+    )
+}
+
+test "a proof that was made again is no loss" (io: std::Io) {
+    try expect_valid(
+        [
+            "var a = x\nif a == null { return 0 }\na = 1\nreturn a + (y ?? 0)",
+            "var a = x\nif a == null { a = y }\nif a == null { return 0 }\nreturn a + 1",
+            "var a = x\nif a == null { return 0 }\na = y\nreturn a ?? 1",
+            "var a = x\nif a == null { return 0 }\na = y\nif a == 3 { return 1 }\nreturn 0",
+        ],
+        io,
+    )
+}
+
+test "a loop that restores or tests the proof first is valid" (io: std::Io) {
+    try expect_valid(
+        [
+            "var a = x\nif a == null { return 0 }\nvar n: u8 = 0\nfor _ in 0..<3 {\na = 3\nn += a\na = y\n}\nreturn n",
+            "var a = x\nif a == null { return 0 }\nvar n: u8 = 0\nfor _ in 0..<3 {\nif a != null { n += a }\na = y\n}\nreturn n",
+            "var a = x\nif a == null { return 0 }\nvar n: u8 = 0\nfor _ in 0..<3 {\nif a == 3 { n += 1 }\na = y\n}\nreturn n",
+            "var a = x\nif a == null { return 0 }\nvar n: u8 = 0\nfor _ in 0..<3 {\nn += a\na = y\nbreak\n}\nreturn n",
+        ],
+        io,
+    )
+}
+
+test "a proof lost before a test or a range is reported there" (io: std::Io) {
+    try expect_lost(
+        [
+            LostRead{
+                body: "var a = x\nif a == null { return 0 }\na = y\nif a > 5 { return 1 }\nreturn 0",
+                name: "maybe-null",
+                ..
+            },
+            LostRead{
+                body: "var a = x\nif a == null { return 0 }\na = y\nfor _ in 0..<a { return 1 }\nreturn 0",
+                name: "maybe-null",
+                ..
+            },
+        ],
+        io,
+    )
+    try expect_valid(
+        [
+            "var a = x\na = y\nif a == null { return 0 }\nif a > 5 { return 1 }\nfor _ in 0..<a { return 2 }\nreturn 0",
+        ],
+        io,
+    )
+}
+
+test "a value that converts to the wanted type is no mismatch" (io: std::Io) {
+    try expect_valid(
+        [
+            "var a: ?u8 = 1\na = y\nreturn a ?? (x ?? 0)",
+            "let a: u8 = x ?? 2\nreturn a + (y ?? 1)",
+            "let a: ??u8 = x\nif y == null { return 0 }\nif a == null { return 0 }\nreturn 1",
+        ],
+        io,
+    )
+}
+
+test "an operand that was never tested is reported on its own side" (io: std::Io) {
+    try expect_lost(
+        [
+            LostRead{
+                body: "return x + 1",
+                name: "optional-value",
+                message: "`x` is a `?u8`, which may be null, so it can't be an operand of `+`",
+            },
+            LostRead{
+                body: "if x == null { return 0 }\nreturn (x - y) * 2",
+                name: "optional-value",
+                message: "`y` is a `?u8`, which may be null, so it can't be an operand of `-`",
+            },
+            LostRead{
+                body: "if x == null { return 0 }\nif x < y { return 1 }\nreturn 2",
+                name: "optional-value",
+                message: "`y` is a `?u8`, which may be null, so it can't be an operand of `<`",
+            },
+        ],
+        io,
+    )
+}
+
+test "an operation of another type is the mismatch, not its left operand" (io: std::Io) {
+    try expect_lost(
+        [
+            LostRead{
+                body: "let a: u32 = 3\nreturn a * a",
+                name: "type-mismatch",
+                message: "`a * a` is a `u32`, and a `u8` is wanted here",
+            },
+            LostRead{
+                body: "let a: u32 = 3\nreturn (a + a) * 2",
+                name: "type-mismatch",
+                message: "`(a + a) * 2` is a `u32`, and a `u8` is wanted here",
+            },
+        ],
+        io,
+    )
+}
+
+test "operands that meet their operator are valid" (io: std::Io) {
+    try expect_valid(
+        [
+            "if x == null || y == null { return 0 }\nreturn (x + y) * 2",
+            "if x == y { return 1 }\nreturn (x ?? 1) + (y ?? 2)",
+        ],
+        io,
+    )
+}
+
+// The first warning of a valid body.
+fn expect_warned(body: String, name: String, fix: String, io: std::Io) !BodyError {
+    var c: Rules = trial_rules()
+    c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+    c.input.types->array(2, checked::TYPE_U8)
+    let w: BodyWorkspace = try c->checked_body(body, checked::TYPE_U8.optional(), io)
+    var found = false
+    for d in c.diags.items {
+        if d.name.starts_with("unused-parameter") {
+            continue
+        }
+        if !found && (d.name != name || d.fix != fix) {
+            panic("${d.name}: ${d.fix ?? "no fix"}: ${body}")
+        }
+        found = true
+    }
+    if w.walk.reason != 0 || w.walk.refusal != 0 || found != (name != "") {
+        panic("stopped at ${w.walk.reason}: ${body}")
+    }
+}
+
+test "a writable `let` that changes nothing is named with its type or without" (io: std::Io) {
+    let fix = "drop the `mut`, which names it read-only: write `let w: u8 = n`"
+    let start = "var n: u8 = 1\nn += 1\n"
+    try expect_warned("${start}let w = mut n\nreturn w", "unchanged-mut", fix, io)
+    try expect_warned("${start}let w: mut u8 = mut n\nreturn w", "unchanged-mut", fix, io)
+    try expect_warned("${start}let w = mut n\nreturn n", "unused-local", "remove it", io)
+    try expect_warned("${start}let w: mut u8 = mut n\nreturn n", "unused-local", "remove it", io)
+    try expect_warned("${start}let w = mut n\nw.* += 1\nreturn n", "", "", io)
+    try expect_warned("${start}let w: mut u8 = mut n\nw.* += 1\nreturn n", "", "", io)
+    try expect_warned("var o: ?u8 = 3\nlet w = mut o\nw.* = null\nreturn o ?? 1", "", "", io)
+}

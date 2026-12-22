@@ -1,0 +1,469 @@
+import kova_compiler::ast
+import kova_compiler::diag
+import std::testing
+import kova_compiler::checked
+
+test "only a single optional pointer is readable by C" {
+    var c: Rules = trial_rules()
+    let src = SourceRef.File{ index: 0 }
+    let p: checked::Type = c.input.types->append(
+        TypeRow{ name: "Ptr", src: src, pointer: true, .. },
+    )
+    let record: checked::Type = c.input.types->append(
+        TypeRow{ name: "Packet", src: src, exported: true, .. },
+    )
+    testing::expect(try c->c_reads(p.optional()))
+    testing::expect(!try c->c_reads(p.optional().optional()))
+    testing::expect(try c->c_reads(record))
+    testing::expect(!try c->c_reads(record.optional()))
+    testing::expect(try c->c_reads(checked::BOOL))
+    testing::expect(!try c->c_reads(checked::BOOL.optional()))
+}
+
+test "a taken path uses the last field's declaring file and variant" {
+    var c: Rules = trial_rules()
+    let src = SourceRef.File{ index: 2 }
+    let id: checked::Id<RulesAliasSpelling> = c->add_alias_spelling(
+        RulesAliasSpelling{ text: "Flag", declaration: 1, .. },
+    )
+    c->set_body_type_spelling(RulesTypeSite{ src: src, start: 7 }, id)
+    let field = Field{ name: "flag", start: 7, type: checked::BOOL, .. }
+    let arm = Variant{
+        name: Name{ text: "Some", start: 0 },
+        fields: List<Field>.from([own field]),
+        ..
+    }
+    let inner: checked::Type = c.input.types->append(
+        TypeRow{ name: "Choice", src: src, variants: List<Variant>.from([own arm]), .. },
+    )
+    let item = Field{ name: "item", start: 9, type: inner, .. }
+    let outer: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Wrapper",
+            src: c.input.source_ref,
+            fields: List<Field>.from([own item]),
+            ..
+        },
+    )
+    let root: checked::ExprId = c.out->add_expr(
+        checked::Expr{ type: outer, kind: checked::ExprKind.ZeroRecord, .. },
+    )
+    let path: checked::Run<checked::Part> = c.out->add_parts([
+        checked::Part{ field: 0, .. },
+        checked::Part{ variant: 0, field: 0 },
+    ])
+    let take: checked::ExprId = c.out->add_expr(
+        checked::Expr{
+            type: checked::BOOL,
+            kind: checked::ExprKind.TakenFrom{ object: root, path: path },
+            ..
+        },
+    )
+    let alias: ?RulesAliasSpelling = try c->value_spelling(take)
+    testing::expect(alias != null && alias.text == "Flag")
+    testing::expect(try c->part_spelling(outer, checked::Run<checked::Part>{ .. }) == null)
+}
+
+test "a direct call reads the result spelling and a function value also reads its parameters" {
+    var c: Rules = trial_rules()
+    let src = SourceRef.File{ index: 3 }
+    let arg: checked::Id<RulesAliasSpelling> = c->add_alias_spelling(
+        RulesAliasSpelling{ text: "Flag", declaration: 1, .. },
+    )
+    let ret: checked::Id<RulesAliasSpelling> = c->add_alias_spelling(
+        RulesAliasSpelling{ text: "Count", declaration: 2, .. },
+    )
+    c->set_body_type_spelling(RulesTypeSite{ src: src, start: 4 }, arg)
+    c->set_body_type_spelling(RulesTypeSite{ src: src, start: 9 }, ret)
+    var sig = SignatureTypes{ ret: checked::TYPE_U32, ret_at: 9, .. }
+    sig.params->push(
+        ParamType{ name: "x", type: checked::BOOL, writable: false, owned: false, start: 4 },
+    )
+    c.input.callees->put(
+        "count",
+        Callee{ slot: 3, types: own sig, access: MemberAccess{ src: src, .. }, .. },
+    )
+    let shape = FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true }
+    c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+    let t: checked::Type = c.input.types->function(shape, [checked::BOOL, checked::TYPE_U32])
+    let f: checked::ExprId = c.out->add_expr(
+        checked::Expr{
+            type: t,
+            kind: checked::ExprKind.Func{ func: 3, type_args: checked::Run<checked::Type>{ .. } },
+            ..
+        },
+    )
+    let name: RulesTypeText = try c->value_type(f)
+    testing::expect(name.written == "fn(Flag) Count")
+    var call = checked::Call{ func: 3, args: checked::ExprRun{ .. }, .. }
+    let direct: checked::ExprId = c.out->add_expr(
+        checked::Expr{ type: checked::TYPE_U32, kind: checked::ExprKind.Call{ call: call }, .. },
+    )
+    let result: ?RulesAliasSpelling = try c->value_spelling(direct)
+    testing::expect(result != null && result.text == "Count")
+    call.through = f
+    let via_value: checked::ExprId = c.out->add_expr(
+        checked::Expr{ type: checked::TYPE_U32, kind: checked::ExprKind.Call{ call: call }, .. },
+    )
+    testing::expect(try c->value_spelling(via_value) == null)
+}
+
+test "module type distinguishes constraints from builtins and speculative misses" {
+    var c: Rules = trial_rules()
+    c.input.modules = Modules.of([], c.input.units)
+    c.input.scope.imports = List<?u32>.from([0, null])
+    c.input.scope.binds = List<?String>.from(["std", null])
+    let all = RulesNameDiagnostics.All
+    testing::expect(try c->module_type(0, "String", all) == checked::STRING)
+    testing::expect(try c->module_type(0, "Point", all) == null)
+    testing::expect(
+        try c->module_type(0, "std::Absent", RulesNameDiagnostics.Speculative) == checked::ERR,
+    )
+    testing::expect(c.diags.items.len() == 0)
+    testing::expect(try c->module_type(0, "std::Equality", all) == checked::ERR)
+    testing::expect(try c->module_type(0, "std::Float", all) == checked::ERR)
+    testing::expect(try c->module_type(0, "std::FloatVector", all) == checked::ERR)
+    testing::expect(try c->module_type(0, "std::String", all) == checked::STRING)
+    testing::expect(c.diags.items.len() == 4)
+    testing::expect(c.diags.items[0].name == "constraint-type")
+    testing::expect(c.diags.items[1].name == "numeric-type")
+    testing::expect(c.diags.items[2].name == "std-constraint")
+    testing::expect(c.diags.items[3].name == "builtin-path")
+}
+
+test "written type offsets keep nested commas and skip identifier fragments" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("body.kova", "Box<Ty, _T, T>")
+    let w = RulesWkey{ start: 0, len: c.src.text.len(), .. }
+    testing::expect(c.written_part_start(w, "T") == 12)
+    testing::expect(c.written_part_start(w, "X") == 0)
+    testing::expect(w.written_inner_start(12, "T") == 12)
+    testing::expect(w.written_inner_start(12, "TooLong") == null)
+    testing::expect(w.written_inner_start(null, "T") == null)
+    testing::expect(type_args_end(c.src, 0, "Box") == 14)
+    testing::expect(type_arg_count("Map<K, V>, fn(A, B) C") == 2)
+}
+
+test "written arrays and functions resolve through the shared type declarations" {
+    var c: Rules = trial_rules()
+    c.input.types->append(TypeRow{ name: "Start", src: SourceRef.Std{ index: 0 }, .. })
+    c.src = diag::Source.init("body.kova", "[4]u8")
+    var w = RulesWkey{ start: 0, len: c.src.text.len(), .. }
+    let a: checked::Type = try c->written_array(mut w, 0, c.src.text.clone())
+    testing::expect(a == try c->types_array(4, checked::TYPE_U8))
+    c.src = diag::Source.init("body.kova", "fn(u8) bool")
+    var signature = RulesWkey{ start: 0, len: c.src.text.len(), .. }
+    let f: checked::Type = try c->written_func(mut signature, 0, c.src.text.clone())
+    let shape = FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true }
+    testing::expect(f == try c->types_function(own shape, [checked::TYPE_U8, checked::BOOL]))
+}
+
+test "a void result on a function type removes its leading space" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("body.kova", "fn() void")
+    var w = RulesWkey{ start: 0, len: c.src.text.len(), .. }
+    testing::expect(try c->written_func(mut w, 0, c.src.text.clone()) == checked::ERR)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "void-return")
+    let piece: diag::Piece = c.diags.items[0].edit[0]
+    testing::expect(piece.start == 4 && piece.end == 9 && piece.text == "")
+}
+
+test "a written result records the inner error site only for the lifetime of its trial" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("body.kova", "(?u8)!(E)")
+    let e: checked::Type = c.input.types->append(
+        TypeRow{ name: "E", src: c.input.source_ref, is_error: true, param: true, .. },
+    )
+    let i: ?u32 = e.named_index()
+    if i == null {
+        panic("expected a named type")
+    }
+    c.ctx.field_scope = c.out->add_types([e])
+    let before: JobMark = c.input.types->begin()
+    var w = RulesWkey{ start: 0, len: c.src.text.len(), .. }
+    let t: checked::Type = try c->written_resolve(mut w, 0, c.src.text.clone())
+    testing::expect(t == checked::TYPE_U8.optional().error_union(e))
+    let seen: ?Seen = c.input.types.row(i).seen
+    testing::expect(seen != null && seen.written && seen.at == 7)
+    c.input.types->abort(before)
+    testing::expect(c.input.types.row(i).seen == null)
+}
+
+test "a deeply parenthesised type continues the same spelling walk" {
+    var c: Rules = trial_rules()
+    var text = ""
+    for _ in 0..<1500 {
+        text->append("(")
+    }
+    text->append("?bool")
+    for _ in 0..<1500 {
+        text->append(")")
+    }
+    c.src = diag::Source.init("body.kova", text.clone())
+    var w = RulesWkey{ start: 0, len: text.len(), .. }
+    testing::expect(try c->written_resolve(mut w, 0, text) == checked::BOOL.optional())
+    testing::expect(c.diags.items.len() == 0)
+}
+
+test "written pointers and misplaced error bangs preserve diagnostics and exact edits" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("body.kova", "Ptr<void>!u8")
+    var w = RulesWkey{ start: 0, len: c.src.text.len(), .. }
+    testing::expect(try c->written_resolve(mut w, 0, c.src.text.clone()) == checked::ERR)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "void-type")
+    let piece: diag::Piece = c.diags.items[0].edit[0]
+    testing::expect(piece.start == 0 && piece.end == 9 && piece.text == "AnyPtr")
+    var other = RulesWkey{ start: 9, len: 3, .. }
+    testing::expect(try c->written_resolve(mut other, 0, "!u8") == checked::ERR)
+    testing::expect(c.diags.items.len() == 2 && c.diags.items[1].name == "error-order")
+    testing::expect(is_bracketed_fn("[]?[2]fn(u8) !E"))
+    testing::expect(result_bang("Box<fn() !E>!E") == 12)
+    testing::expect(strip_outer_parens("(T)!(E)") == "(T)!(E)")
+}
+
+test "generic arguments are checked before rejecting arguments on a parameter" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("body.kova", "A<u8: Bound, Self>")
+    let a: checked::Type = c.input.types->append(
+        TypeRow{ name: "A", src: c.input.source_ref, param: true, .. },
+    )
+    c.ctx.field_scope = c.out->add_types([a])
+    var w = RulesWkey{ start: 0, len: c.src.text.len(), .. }
+    testing::expect(try c->written_resolve(mut w, 0, c.src.text.clone()) == checked::ERR)
+    testing::expect(c.diags.items.len() == 3)
+    testing::expect(c.diags.items[0].name == "constraint-place")
+    testing::expect(c.diags.items[1].name == "self-type")
+    testing::expect(c.diags.items[2].name == "type-arguments")
+    testing::expect(
+        try c->bare_builtins("std::Map<std::String, x::std::Set>") == "Map<String, x::std::Set>",
+    )
+}
+
+test "a literal supplies only the outer array length" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("body.kova", "[_][_]u8")
+    var w = RulesWkey.init(0, c.src.text.len(), TypeAt.Local, RulesResolveOptions{ hole: 3, .. })
+    testing::expect(try c->written_resolve(mut w, 0, c.src.text.clone()) == checked::ERR)
+    testing::expect(w.hole == null && w.given)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "array-length")
+    testing::expect(c.diags.items[0].col == 5)
+    testing::expect(try c->written_length(mut w, "0x10", 0) == 16)
+}
+
+test "written arguments check error bounds before interning a type" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("body.kova", "Box<u8>")
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let src: SourceRef = c.input.source_ref
+    let p: checked::Type = c.input.types->append(
+        TypeRow{ name: "E", src: src, is_error: true, param: true, .. },
+    )
+    let i: u32 = c.input.types.len()
+    c.input.types->append(
+        TypeRow{ name: "Box", src: src, generic: i, args: List<checked::Type>.from([p]), .. },
+    )
+    let args = RulesTypeArgs{
+        types: List<checked::Type>.from([checked::TYPE_U8]),
+        texts: List<String>.from(["u8"]),
+    }
+    testing::expect(try c->with_args(0, "Box", i, args, null) == checked::ERR)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "unmet-constraint")
+    testing::expect(try c->with_args(0, "Box", i, null, null) == checked::ERR)
+    testing::expect(c.diags.items.len() == 2 && c.diags.items[1].name == "type-arguments")
+}
+
+test "valid written arguments intern one instance inside the current trial" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("body.kova", "Box<u8>")
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let src: SourceRef = c.input.source_ref
+    let p: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: src, param: true, open: true, .. },
+    )
+    let i: u32 = c.input.types.len()
+    c.input.types->append(
+        TypeRow{
+            name: "Box",
+            src: src,
+            generic: i,
+            args: List<checked::Type>.from([p]),
+            open: true,
+            ..
+        },
+    )
+    c.input.types.ready = true
+    let args = RulesTypeArgs{
+        types: List<checked::Type>.from([checked::TYPE_U8]),
+        texts: List<String>.from(["u8"]),
+    }
+    let before: JobMark = c.input.types->begin()
+    let made: checked::Type = try c->with_args(0, "Box", i, args, null)
+    testing::expect(made == checked::Type.of_named(i + 1))
+    testing::expect(try c->with_args(0, "Box", i, args, null) == made)
+    testing::expect(c.input.types.len() == i + 2 && c.diags.items.len() == 0)
+    c.input.types->abort(before)
+    testing::expect(c.input.types.len() == i + 1 && c.input.types.interned().len() == 0)
+}
+
+test "Self edits follow tokens in the body and flatten only the displayed header" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init(
+        "body.kova",
+        "fn Self.new(\n    x: Self,\n) Point { // Self\n    log(\"Self\")\n    return Self{}\n}",
+    )
+    let f = ast::Fn{
+        start: 0,
+        owner: ast::Name.span(3, 7),
+        name: ast::Name.span(8, 11),
+        params: List<ast::Param>.new(),
+        ret: null,
+        body: ast::Stmts{ .. },
+        end: u32(c.src.text.len() - 1),
+        ..
+    }
+    c->self_owner(f, "Point")
+    testing::expect(c.diags.items.len() == 1)
+    testing::expect(c.diags.items[0].edit.len() == 3)
+    testing::expect(c.diags.items[0].edit[2].text == "Point")
+    testing::expect(
+        c.diags.items[0].fix
+        == "attach `new` to `Point`, the type it returns: `fn Point.new(x: Point) Point`",
+    )
+    c->self_owner(f, null)
+    testing::expect(c.diags.items[1].edit.len() == 0)
+}
+
+test "declarations check hash before equality and report once at a written argument" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("body.kova", "Box<f32>")
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let src: SourceRef = c.input.source_ref
+    let bounds: u8 = (u8(1) << HASH_TAG) | (u8(1) << EQ_TAG)
+    let p: checked::Type = c.input.types->append(
+        TypeRow{ name: "K", src: src, param: true, std_ifaces: bounds, .. },
+    )
+    let i: u32 = c.input.types.len()
+    c.input.types->append(
+        TypeRow{ name: "Box", src: src, generic: i, args: List<checked::Type>.from([p]), .. },
+    )
+    let args = RulesTypeArgs{
+        types: List<checked::Type>.from([checked::TYPE_F32]),
+        texts: List<String>.from(["f32"]),
+    }
+    c.deferred_args = RulesDeferredArgs{ .. }
+    testing::expect(try c->with_args(0, "Box", i, args, null) != checked::ERR)
+    testing::expect(c.diags.items.len() == 0)
+    var pending: ?RulesDeferredArgs = own c.deferred_args
+    c.deferred_args = null
+    if pending == null {
+        panic("expected deferred arguments")
+    }
+    testing::expect(pending.standard.len() == 2 && pending.pointers.len() == 1)
+    try c->check_std_later(mut pending.standard, HASH_TAG)
+    try c->check_std_later(mut pending.standard, EQ_TAG)
+    try c->check_pointer_args(pending.pointers)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].message.contains("std::Hash"))
+}
+
+test "function parameter ownership waits for the field graph and edits its original source" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("fields.kova", "fn(own Point)")
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let point: checked::Type = c.input.types->append(
+        TypeRow{ name: "Point", src: c.input.source_ref, .. },
+    )
+    c.deferred_args = RulesDeferredArgs{ .. }
+    let w = RulesWkey{ start: 0, len: c.src.text.len(), .. }
+    testing::expect(try c->written_func_inner(w, c.src.text.clone(), [3, 12], ParamMode.Own, point))
+    testing::expect(c.diags.items.len() == 0)
+    let pending: ?RulesDeferredArgs = own c.deferred_args
+    c.deferred_args = null
+    if pending == null {
+        panic("expected deferred ownership checks")
+    }
+    c.input.types->fill_pending(0)
+    try c->check_own_plain(pending.ownership)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "own-plain")
+    let piece: diag::Piece = c.diags.items[0].edit[0]
+    testing::expect(piece.start == 3 && piece.end == 7 && piece.text == "")
+}
+
+test "a literal mismatch reads the field spelling in the declaring file" {
+    var c: Rules = trial_rules()
+    let src = SourceRef.File{ index: 2 }
+    let id: checked::Id<RulesAliasSpelling> = c->add_alias_spelling(
+        RulesAliasSpelling{ text: "Flag", declaration: 1, .. },
+    )
+    c->set_body_type_spelling(RulesTypeSite{ src: src, start: 7 }, id)
+    let shown: RulesTypeText = try c->type_at_source(checked::BOOL, src, 7)
+    testing::expect(shown.resolved == "bool" && shown.written == "Flag")
+    let reader: SourceRef = c.input.source_ref
+    let here: RulesTypeText = try c->type_at_source(checked::BOOL, reader, 7)
+    testing::expect(here.written == null)
+}
+
+test "value type follows the local declaration only while the type still matches" {
+    var c: Rules = trial_rules()
+    let id: checked::Id<RulesAliasSpelling> = c->add_alias_spelling(
+        RulesAliasSpelling{ text: "Flag", declaration: 1, .. },
+    )
+    let site = RulesTypeSite{ src: c.input.source_ref, start: 5 }
+    c->set_body_type_spelling(site, id)
+    c->push_local(
+        RulesLocal{
+            local: checked::LocalId.of(0),
+            name: null,
+            type: checked::BOOL,
+            start: 5,
+            line: 1,
+            ..
+        },
+    )
+    let read: checked::ExprId = c.out->add_expr(
+        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let shown: RulesTypeText = try c->value_type(read)
+    testing::expect(shown.resolved == "bool" && shown.written == "Flag")
+    let moved: checked::ExprId = c.out->add_expr(
+        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Moved{ local: 0 }, .. },
+    )
+    let alias: ?RulesAliasSpelling = try c->value_spelling(moved)
+    testing::expect(alias != null && alias.declaration == 1)
+    let changed: checked::ExprId = c.out->add_expr(
+        checked::Expr{
+            type: checked::BOOL.optional(),
+            kind: checked::ExprKind.Local{ local: 0 },
+            ..
+        },
+    )
+    testing::expect(try c->value_spelling(changed) == null)
+    c.rows.consts->push(0)
+    let literal: checked::ExprId = c.out->add_expr(
+        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Bool{ value: true }, .. },
+    )
+    testing::expect(try c->value_spelling(literal) == null)
+    testing::expect(c.refused == "")
+}
+
+test "place diagnostics use a local alias only for its declared type" {
+    var c: Rules = trial_rules()
+    c->push_local(
+        RulesLocal{
+            local: checked::LocalId.of(0),
+            name: null,
+            type: checked::TYPE_U8,
+            start: 4,
+            line: 1,
+            ..
+        },
+    )
+    let alias: checked::Id<RulesAliasSpelling> = c->add_alias_spelling(
+        RulesAliasSpelling{ text: "Byte", declaration: null, .. },
+    )
+    let site = RulesTypeSite{ src: c.input.source_ref, start: 4 }
+    c->set_body_type_spelling(site, alias)
+    let path = checked::Run<checked::PathStep>{ .. }
+    let declared: RulesTypeText = try c->place_type(0, path, checked::TYPE_U8)
+    let changed: RulesTypeText = try c->place_type(0, path, checked::TYPE_U16)
+    testing::expect(declared.written == "Byte" && changed.written == null)
+}

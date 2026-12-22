@@ -1,39 +1,36 @@
 //! Concrete identities for callback symbols. A header's logical name, not
 //! its path, typedef order or the type interner's indices, names its types.
 import c
-import kova_selfhost::host
-import kova_selfhost::checked
-import kova_selfhost::c_table
+import kova_compiler::host
+import kova_compiler::checked
+import kova_compiler::c_table
 
-// zig: body_identity.zig:concreteType
-fn (c: mut Engine)->engine_concrete_type(t: checked::Type) ?String!BodyError {
+fn (c: mut Rules)->concrete_type(t: checked::Type) ?String!BodyError {
     var out = ""
-    if !try c->engine_write_type(mut out, t) {
+    if !try c->write_type(mut out, t) {
         return null
     }
     return out
 }
 
-// zig: body_identity.zig:arguments
-fn (c: mut Engine)->engine_identity_arguments(w: mut String, args: []checked::Type) bool!BodyError {
+fn (c: mut Rules)->identity_arguments(w: mut String, args: []checked::Type) bool!BodyError {
     w->append("${args.len()}:")
     for arg in args {
-        if !try c->engine_write_type(mut w, arg) {
+        if !try c->write_type(mut w, arg) {
             return false
         }
     }
     return true
 }
 
-// zig: body_identity.zig:nominal
-fn (c: Engine).engine_identity_nominal(w: mut String, row: TypeRow) !BodyError {
+fn (c: Rules).identity_nominal(w: mut String, row: TypeRow) !BodyError {
     let src: SourceRef = row.src
     match src {
         SourceRef.File => {
             w->append(image_namespace(c.declaration_source(usize(src.index)), c.input.packages))
         }
         _ => {
-            let path: ?String = c.engine_source_module(src)
+            let path: ?String = c.source_module(src)
             if path == null {
                 return BodyError.PrefixDamage
             }
@@ -43,14 +40,14 @@ fn (c: Engine).engine_identity_nominal(w: mut String, row: TypeRow) !BodyError {
     w->append(identity_part(row.declared_name.clone() ?? row.name.clone()))
 }
 
-struct EngineIdentityResult {
+struct RulesIdentityResult {
     text: String = "",
     yes: bool = false,
     failure: ?BodyError = null,
 }
 
-export fn engine_identity_continue(c: mut Engine, t: checked::Type, out: mut EngineIdentityResult) {
-    let yes: bool!BodyError = c->engine_write_type(mut out.text, t)
+export fn rules_identity_continue(c: mut Rules, t: checked::Type, out: mut RulesIdentityResult) {
+    let yes: bool!BodyError = c->write_type(mut out.text, t)
     out.failure = yes.error
     if yes.error == null {
         out.yes = yes
@@ -58,11 +55,10 @@ export fn engine_identity_continue(c: mut Engine, t: checked::Type, out: mut Eng
 }
 
 #c(blocks)
-// zig: body_identity.zig:writeType
-fn (c: mut Engine)->engine_write_type(w: mut String, t: checked::Type) bool!BodyError {
+fn (c: mut Rules)->write_type(w: mut String, t: checked::Type) bool!BodyError {
     if host::stack_low() {
-        var out = EngineIdentityResult{ .. }
-        let err: i32 = c::kova_host_fresh_stack(engine_identity_continue, mut c, t, mut out)
+        var out = RulesIdentityResult{ .. }
+        let err: i32 = c::kova_host_fresh_stack(rules_identity_continue, mut c, t, mut out)
         if err != 0 {
             panic("could not start a thread for a deeply nested check: ${err}")
         }
@@ -74,13 +70,12 @@ fn (c: mut Engine)->engine_write_type(w: mut String, t: checked::Type) bool!Body
     }
     if t.is_optional() {
         w->append("?")
-        return try c->engine_write_type(mut w, t.item())
+        return try c->write_type(mut w, t.item())
     }
     if t.is_union() {
         w->append("!")
         return (
-            try c->engine_write_type(mut w, t.union_value())
-            && try c->engine_write_type(mut w, t.union_error())
+            try c->write_type(mut w, t.union_value()) && try c->write_type(mut w, t.union_error())
         )
     }
     if t == checked::ERR {
@@ -91,17 +86,17 @@ fn (c: mut Engine)->engine_write_type(w: mut String, t: checked::Type) bool!Body
         w->append("B${identity_part(checked::BUILTIN_NAMES[usize(t.word())])}")
         return true
     }
-    let s: TypeRow = (try c->engine_info_at(i)).clone()
+    let s: TypeRow = (try c->info_at(i)).clone()
     if s.open || s.param {
         return false
     }
     if s.pointer {
         w->append("*")
-        return try c->engine_write_type(mut w, s.args[0])
+        return try c->write_type(mut w, s.args[0])
     }
     if s.array != null {
         w->append("A${s.array}:")
-        return try c->engine_write_type(mut w, s.args[0])
+        return try c->write_type(mut w, s.args[0])
     }
     if s.func != null {
         w->append("F${s.func.modes.len()}:")
@@ -117,7 +112,7 @@ fn (c: mut Engine)->engine_write_type(w: mut String, t: checked::Type) bool!Body
                 ParamMode.Own => w->append(identity_part("own"))
             }
         }
-        return try c->engine_identity_arguments(mut w, s.args)
+        return try c->identity_arguments(mut w, s.args)
     }
     if s.c_record != null {
         let r: ?ForeignLayout = c.input.types.record_layout(t)
@@ -127,13 +122,13 @@ fn (c: mut Engine)->engine_write_type(w: mut String, t: checked::Type) bool!Body
         if r.callback != null {
             w->append("E")
             let func: checked::Type = r.callback.func
-            return try c->engine_write_type(mut w, func)
+            return try c->write_type(mut w, func)
         }
         let header: ?IdentityHeader = s.identity_header
         if header == null {
             return false
         }
-        let h: ForeignHeader = c.engine_abi_header(r.header)
+        let h: ForeignHeader = c.abi_header(r.header)
         let ft: ?u32 = r.signature
         if ft != null {
             w->append("Q")
@@ -143,22 +138,21 @@ fn (c: mut Engine)->engine_write_type(w: mut String, t: checked::Type) bool!Body
         w->append(identity_part(header.package))
         w->append(identity_part(header.name))
         if ft != null {
-            if !h.engine_write_foreign_function(mut w, ft) {
-                h.engine_opaque_callback(mut w, ft)
+            if !h.write_foreign_function(mut w, ft) {
+                h.opaque_callback(mut w, ft)
             }
             return true
         }
-        h.engine_foreign_record_name(mut w, r.spelling)
+        h.foreign_record_name(mut w, r.spelling)
         return true
     }
     w->append("N")
-    let origin: TypeRow = try c->engine_info_at(s.engine_types_decl(i))
-    try c.engine_identity_nominal(mut w, origin)
-    return try c->engine_identity_arguments(mut w, s.args)
+    let origin: TypeRow = try c->info_at(s.types_decl(i))
+    try c.identity_nominal(mut w, origin)
+    return try c->identity_arguments(mut w, s.args)
 }
 
-// zig: body_identity.zig:foreignRecordName
-fn (h: ForeignHeader).engine_foreign_record_name(w: mut String, spelling: String) {
+fn (h: ForeignHeader).foreign_record_name(w: mut String, spelling: String) {
     if spelling.starts_with("struct ") || spelling.starts_with("union ") {
         w->append(identity_part(spelling))
         return
@@ -185,10 +179,9 @@ fn (h: ForeignHeader).engine_foreign_record_name(w: mut String, spelling: String
     w->append("${canonical.len() + path.len()}:${canonical}${path}")
 }
 
-// zig: body_identity.zig:opaqueCallback
-fn (h: ForeignHeader).engine_opaque_callback(w: mut String, ft: u32) {
+fn (h: ForeignHeader).opaque_callback(w: mut String, ft: u32) {
     for td in h.table.typedefs() {
-        if h.engine_callback_path(mut w, h.table.type_at(td.value.type_), ft) {
+        if h.callback_path(mut w, h.table.type_at(td.value.type_), ft) {
             let name: String = h.text(td.name)
             w->append("T${name.len()}:${name}")
             return
@@ -196,9 +189,9 @@ fn (h: ForeignHeader).engine_opaque_callback(w: mut String, ft: u32) {
     }
     for record in h.table.records() {
         for field in record.value.fields {
-            if h.engine_callback_path(mut w, h.table.type_at(field.type_), ft) {
+            if h.callback_path(mut w, h.table.type_at(field.type_), ft) {
                 w->append("M")
-                h.engine_foreign_record_name(mut w, h.text(record.name))
+                h.foreign_record_name(mut w, h.text(record.name))
                 w->append(identity_part(h.text(field.name)))
                 return
             }
@@ -207,11 +200,11 @@ fn (h: ForeignHeader).engine_opaque_callback(w: mut String, ft: u32) {
     for f in h.table.functions() {
         let t = c_table::Ctype.Function{ signature: f.value.signature }
         let name: String = h.text(f.name)
-        if h.engine_callback_path(mut w, t, ft) {
+        if h.callback_path(mut w, t, ft) {
             w->append("F${name.len()}:${name}")
             return
         }
-        if h.engine_signature_path(mut w, f.value.params, f.value.result, ft) {
+        if h.signature_path(mut w, f.value.params, f.value.result, ft) {
             w->append("D${name.len()}:${name}")
             return
         }
@@ -219,33 +212,32 @@ fn (h: ForeignHeader).engine_opaque_callback(w: mut String, ft: u32) {
     panic("a callback has no declaration in its header")
 }
 
-struct EngineForeignIdentity {
+struct RulesForeignIdentity {
     t: c_table::Ctype,
     path: ?u32,
     yes: bool = false,
 }
 
-export fn engine_foreign_identity_continue(
-    out: mut EngineIdentityResult,
+export fn rules_foreign_identity_continue(
+    out: mut RulesIdentityResult,
     h: ForeignHeader,
-    turn: mut EngineForeignIdentity,
+    turn: mut RulesForeignIdentity,
 ) {
     if turn.path != null {
-        turn.yes = h.engine_callback_path(mut out.text, turn.t, turn.path)
+        turn.yes = h.callback_path(mut out.text, turn.t, turn.path)
     } else {
         var seen = Map<u32, EncodedFunction>.new()
-        turn.yes = h.engine_write_foreign_type(mut out.text, turn.t, mut seen)
+        turn.yes = h.write_foreign_type(mut out.text, turn.t, mut seen)
     }
 }
 
 #c(blocks)
-// zig: body_identity.zig:callbackPath
-fn (h: ForeignHeader).engine_callback_path(w: mut String, t: c_table::Ctype, ft: u32) bool {
+fn (h: ForeignHeader).callback_path(w: mut String, t: c_table::Ctype, ft: u32) bool {
     if host::stack_low() {
-        var out = EngineIdentityResult{ .. }
-        var turn = EngineForeignIdentity{ t: t, path: ft, .. }
+        var out = RulesIdentityResult{ .. }
+        var turn = RulesForeignIdentity{ t: t, path: ft, .. }
         let err: i32 = c::kova_host_fresh_stack(
-            engine_foreign_identity_continue,
+            rules_foreign_identity_continue,
             mut out,
             h,
             mut turn,
@@ -257,38 +249,36 @@ fn (h: ForeignHeader).engine_callback_path(w: mut String, t: c_table::Ctype, ft:
         return turn.yes
     }
     match t {
-        c_table::Ctype.Pointer => return h.engine_callback_path(mut w, h.table.type_at(t.to), ft)
-        c_table::Ctype.Array => return h.engine_callback_path(mut w, h.table.type_at(t.item), ft)
+        c_table::Ctype.Pointer => return h.callback_path(mut w, h.table.type_at(t.to), ft)
+        c_table::Ctype.Array => return h.callback_path(mut w, h.table.type_at(t.item), ft)
         c_table::Ctype.Function => {
             let f: c_table::Signature = h.table.signature(t.signature)
-            return t.signature == ft || h.engine_signature_path(mut w, f.params, f.result, ft)
+            return t.signature == ft || h.signature_path(mut w, f.params, f.result, ft)
         }
         _ => return false
     }
 }
 
-// zig: body_identity.zig:signaturePath
-fn (h: ForeignHeader).engine_signature_path(
+fn (h: ForeignHeader).signature_path(
     w: mut String,
     params: c_table::TypeRun,
     result: c_table::TypeId,
     ft: u32,
 ) bool {
     for i, param in h.table.parameters(params) {
-        if h.engine_callback_path(mut w, h.table.type_at(param), ft) {
+        if h.callback_path(mut w, h.table.type_at(param), ft) {
             w->append("p${i}:")
             return true
         }
     }
-    if !h.engine_callback_path(mut w, h.table.type_at(result), ft) {
+    if !h.callback_path(mut w, h.table.type_at(result), ft) {
         return false
     }
     w->append("r")
     return true
 }
 
-// zig: body_identity.zig:writeForeignFunction
-fn (h: ForeignHeader).engine_write_foreign_function(w: mut String, id: u32) bool {
+fn (h: ForeignHeader).write_foreign_function(w: mut String, id: u32) bool {
     var seen = Map<u32, EncodedFunction>.new()
     return h.write_signature(mut w, id, mut seen)
 }
@@ -320,25 +310,24 @@ fn (h: ForeignHeader).write_signature(
     }
     w->append("${ft.params.len}:")
     for param in h.table.parameters(ft.params) {
-        if !h.engine_write_foreign_type(mut w, h.table.type_at(param), mut seen) {
+        if !h.write_foreign_type(mut w, h.table.type_at(param), mut seen) {
             return false
         }
     }
-    return h.engine_write_foreign_type(mut w, h.table.type_at(ft.result), mut seen)
+    return h.write_foreign_type(mut w, h.table.type_at(ft.result), mut seen)
 }
 
 #c(blocks)
-// zig: body_identity.zig:writeForeignType
-fn (h: ForeignHeader).engine_write_foreign_type(
+fn (h: ForeignHeader).write_foreign_type(
     w: mut String,
     t: c_table::Ctype,
     seen: mut Map<u32, EncodedFunction>,
 ) bool {
     if host::stack_low() {
-        var out = EngineIdentityResult{ .. }
-        var turn = EngineForeignIdentity{ t: t, path: null, .. }
+        var out = RulesIdentityResult{ .. }
+        var turn = RulesForeignIdentity{ t: t, path: null, .. }
         let err: i32 = c::kova_host_fresh_stack(
-            engine_foreign_identity_continue,
+            rules_foreign_identity_continue,
             mut out,
             h,
             mut turn,
@@ -377,11 +366,11 @@ fn (h: ForeignHeader).engine_write_foreign_type(
         c_table::Ctype.Float => w->append("5:float${t.bits}:")
         c_table::Ctype.Record => {
             w->append("6:record")
-            h.engine_foreign_record_name(mut w, h.text(t.name))
+            h.foreign_record_name(mut w, h.text(t.name))
         }
         c_table::Ctype.Array => {
             w->append("5:array${t.len}:")
-            return h.engine_write_foreign_type(mut w, h.table.type_at(t.item), mut seen)
+            return h.write_foreign_type(mut w, h.table.type_at(t.item), mut seen)
         }
         c_table::Ctype.Pointer => {
             w->append("7:pointer")
@@ -390,7 +379,7 @@ fn (h: ForeignHeader).engine_write_foreign_type(
             } else {
                 w->append("M")
             }
-            return h.engine_write_foreign_type(mut w, h.table.type_at(t.to), mut seen)
+            return h.write_foreign_type(mut w, h.table.type_at(t.to), mut seen)
         }
         c_table::Ctype.Function => {
             w->append("8:function")

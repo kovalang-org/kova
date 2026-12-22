@@ -1,0 +1,1337 @@
+import kova_compiler::ast
+import kova_compiler::c_table
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::lexer
+import kova_compiler::parser
+import kova_compiler::target
+
+pub fn (c: mut Rules)->c_call_args(
+    e: ast::ExprRef,
+    callee: String,
+    params: []RulesCparam,
+    written: ast::Run<ast::ExprRef>,
+) ?checked::Run<checked::ForeignArg>!BodyError {
+    let sig = RulesSignature.Named{ name: c.out->intern(callee) }
+    let mark: usize = c.rows.borrowed_log.len()
+    var borrowed = List<RulesBorrow>.new()
+    let start = u32(c.rows.given.rows.len())
+    for k, p in params {
+        let a: ast::ExprRef = c.file.arena.operands.get(written)[k]
+        let node: ast::Expr = c.file.arena.expr(a)
+        let kind: ast::ExprKind = node.kind
+        let expr: ast::ExprRef
+        let marked: bool
+        match kind {
+            ast::ExprKind.BorrowMut => {
+                expr = kind.value
+                marked = true
+            }
+            _ => {
+                expr = a
+                marked = false
+            }
+        }
+        let mode: RulesHold
+        match p {
+            RulesCparam.Number, RulesCparam.Record => {
+                if marked {
+                    mode = RulesHold.None
+                } else {
+                    mode = RulesHold.Read
+                }
+            }
+            RulesCparam.Pointer => {
+                if p.pointer.read_only == marked {
+                    mode = RulesHold.None
+                } else if marked {
+                    mode = RulesHold.Write
+                } else {
+                    mode = RulesHold.Read
+                }
+            }
+            RulesCparam.Extra => {
+                if marked {
+                    mode = RulesHold.Write
+                } else {
+                    mode = RulesHold.Read
+                }
+            }
+        }
+        let held: RulesHold
+        match c.file.arena.expr(parser::strip_parens(a, c.file.arena)).kind {
+            ast::ExprKind.Null => held = RulesHold.None
+            _ => held = mode
+        }
+        let label: checked::Text = c.out->intern("for its ${ordinal_word(k)} value")
+        c.rows.given.rows->push(
+            RulesGiven{
+                expr: expr,
+                at: node.start,
+                param: null,
+                held: held,
+                receiver: false,
+                label: label,
+                ..
+            },
+        )
+    }
+    let given = checked::Run<RulesGiven>{ start: start, count: u32(written.len()) }
+    if try c->given_twice(e, sig, given) {
+        for j in 0..<written.len() {
+            let arg: ast::ExprRef = c.file.arena.operands.get(written)[j]
+            try c->arg_alone(arg)
+        }
+        return null
+    }
+    let errors: usize = c.diags.items.len()
+    var out = List<checked::ForeignArg>.new()
+    // From the first borrowed argument onward, save any failure until all
+    // borrows have ended. A diagnosed argument still lets us check the rest.
+    var failure: ?BodyError = null
+    var ok = true
+    for k, p in params {
+        let a: ast::ExprRef = c.file.arena.operands.get(written)[k]
+        let r: ?RulesCheckedKey!BodyError = c->c_call_arg(e, callee, k, a, p)
+        if r.error != null {
+            failure = r.error
+            break
+        }
+        let i: u32 = start + u32(k)
+        var g: RulesGiven = c.rows.given.rows[usize(i)]
+        if r == null {
+            ok = false
+            g.held = RulesHold.None
+            c.rows.given->put(i, g)
+            continue
+        }
+        out->push(r.arg)
+        g.type = r.type
+        match r.arg {
+            checked::ForeignArg.Items => g.view = true
+            _ => g.view = false
+        }
+        c.rows.given->put(i, g)
+        let l: ?RulesBorrow = r.borrowing
+        if l != null {
+            borrowed->push(l)
+        }
+    }
+    if failure == null {
+        for l in borrowed {
+            let changed: !BodyError = c->borrowed_change(l)
+            if changed.error != null {
+                failure = changed.error
+                break
+            }
+        }
+    }
+    if failure == null && ok && c.diags.items.len() == errors {
+        let twice: bool!BodyError = c->given_twice(e, sig, given)
+        if twice.error != null {
+            failure = twice.error
+        } else {
+            ok = !twice
+        }
+    }
+    if failure == null && ok {
+        for i in given.start..<given.end() {
+            let g: RulesGiven = c.rows.given.rows[usize(i)]
+            let t: ?checked::Type = g.type
+            if t == null {
+                panic("missing checked C argument type")
+            }
+            if (
+                g.held == RulesHold.Write
+                || (g.held == RulesHold.Read && (g.view || !try c->primitive(t)))
+            ) {
+                let later: bool!BodyError = c->later_use(e, g, mark, RulesReaderKey.Call)
+                if later.error != null || later {
+                    failure = later.error
+                    ok = false
+                    break
+                }
+            }
+        }
+    }
+    if failure == null && ok {
+        for l in borrowed {
+            let narrowed: bool!BodyError = c->borrowed_narrowed(
+                e,
+                null,
+                written,
+                l,
+                RulesNarrowedBy.Call,
+            )
+            if narrowed.error != null || narrowed {
+                failure = narrowed.error
+                ok = false
+                break
+            }
+        }
+    }
+    let result: ?checked::Run<checked::ForeignArg>
+    if failure == null && ok {
+        result = c.out->add_foreign_args(out)
+    } else {
+        result = null
+    }
+    for l in borrowed {
+        try c->end_borrowed(l)
+    }
+    if failure != null {
+        return failure
+    }
+    return result
+}
+
+// The variadic pointer has a literal spelling rather than a header span.
+struct RulesBorrowPointer {
+    read_only: bool,
+    to: ?checked::Type,
+    c_type: String,
+    chars: bool = false,
+}
+
+pub fn (c: mut Rules)->c_call_arg(
+    e: ast::ExprRef,
+    callee: String,
+    k: usize,
+    a: ast::ExprRef,
+    p: RulesCparam,
+) ?RulesCheckedKey!BodyError {
+    let what = "its ${ordinal_word(k)} value"
+    let node: ast::Expr = c.file.arena.expr(a)
+    let kind: ast::ExprKind = node.kind
+    let marked: ?ast::ExprRef
+    match kind {
+        ast::ExprKind.BorrowMut => marked = kind.value
+        _ => marked = null
+    }
+    match p {
+        RulesCparam.Number, RulesCparam.Record => {
+            let t: checked::Type
+            let number: bool
+            match p {
+                RulesCparam.Number => {
+                    t = p.type
+                    number = true
+                }
+                RulesCparam.Record => {
+                    t = p.type
+                    number = false
+                }
+                _ => panic("expected a parameter passed by value")
+            }
+            if marked != null {
+                try c->arg_alone(marked)
+                let phrase: String
+                if number {
+                    phrase = "a number C is given by value"
+                } else {
+                    phrase = "a C struct C is given a copy of"
+                }
+                let message = "`${callee}` takes ${diag::an(try c->type_text(t))} for ${what}, ${phrase}, so it is passed without `mut`: with `mut`, C borrows a place through a pointer"
+                let x: String = c.source(marked)
+                let call: String = c.call_example(e, a, x)
+                c->report(node.start, "extra-mut", own message, "write `${call}`")
+                return null
+            }
+            let v: checked::Id<checked::Expr> = try c->expr(a, t)
+            let actual: checked::Type = c.out.expr(v).type
+            if actual == checked::ERR {
+                return null
+            }
+            if actual != t {
+                let fix: String
+                if !number {
+                    fix = "pass ${diag::an(try c->type_text(t))}, as `${try c->type_text(t)}.zero()` makes"
+                } else if try c->converts(actual, t) {
+                    let cast_text: String = try c->converted(t, a)
+                    fix = "convert it, as in `${cast_text}`"
+                } else {
+                    fix = "pass ${diag::an(try c->type_text(t))}"
+                }
+                let message = "`${callee}` takes ${diag::an(try c->type_text(t))} for ${what}, but this is ${diag::an(try c->type_text(actual))}"
+                c->report(node.start, "type-mismatch", own message, own fix)
+                return null
+            }
+            return RulesCheckedKey{ arg: checked::ForeignArg.Value{ value: v }, type: t, .. }
+        }
+        RulesCparam.Pointer => {
+            let inner: ast::ExprRef = parser::strip_parens(a, c.file.arena)
+            let literal: bool
+            match c.file.arena.expr(inner).kind {
+                ast::ExprKind.Null => {
+                    return RulesCheckedKey{ arg: checked::ForeignArg.Null, type: checked::ERR, .. }
+                }
+                ast::ExprKind.Int, ast::ExprKind.Float => literal = true
+                _ => literal = false
+            }
+            let to: ?checked::Type = p.pointer.to
+            let ptr = RulesBorrowPointer{
+                read_only: p.pointer.read_only,
+                to: to,
+                c_type: ForeignHeader.bound(c.input.c).text(p.pointer.c_type),
+                chars: p.pointer.chars,
+            }
+            if to == null {
+                let context: RulesContextKey = try c->c_context(e, callee, what, a, ptr)
+                match context {
+                    RulesContextKey.None => {}
+                    RulesContextKey.Err => return null
+                    RulesContextKey.Borrowed => return context.value
+                }
+            }
+            if marked != null {
+                return try c->borrow_place(e, callee, what, a, ptr)
+            }
+            if literal && (to == null || !to.is_number()) {
+                let pointer: String
+                if to == null {
+                    pointer = "?AnyPtr"
+                } else {
+                    let ty: checked::Type = try c->c_pointer(to)
+                    pointer = try c->type_text(ty.optional())
+                }
+                let x: String = c.source(inner)
+                c->report(
+                    node.start,
+                    "type-mismatch",
+                    "`${callee}` takes `${ptr.c_type}` for ${what}, a pointer, `${pointer}`, and `${x}` is a number",
+                    "pass a `${pointer}`, or `null` for none",
+                )
+                return null
+            }
+            let want: ?checked::Type = try c->c_arg_type(ptr, a)
+            let v: checked::Id<checked::Expr> = try c->expr_in_place(a, want)
+            let ty: checked::Type = c.out.expr(v).type
+            if ty == checked::ERR {
+                return null
+            }
+            let target: ?checked::Type = try c->raw_pointer(ty)
+            if target != null {
+                return try c->pointer_value(callee, what, a, v, target, ptr)
+            }
+            if !ptr.read_only {
+                return try c->write_only(e, callee, what, a, v, ptr)
+            }
+            return try c->read_value(callee, what, a, v, to, ptr.c_type, ptr.chars)
+        }
+        RulesCparam.Extra => {
+            let inner: ast::ExprRef = parser::strip_parens(a, c.file.arena)
+            match c.file.arena.expr(inner).kind {
+                ast::ExprKind.Null => {
+                    return RulesCheckedKey{ arg: checked::ForeignArg.Null, type: checked::ERR, .. }
+                }
+                _ => {}
+            }
+            let any = RulesBorrowPointer{ read_only: false, to: null, c_type: "...", .. }
+            if marked != null {
+                return try c->borrow_place(e, callee, what, a, any)
+            }
+            let i: ?u32 = try c->named_fn(inner)
+            if i != null {
+                let name: String = c.source(inner)
+                let sig: RulesSignature = try c->signature_at(i)
+                let td: ?String = try c->typedef_for(sig)
+                let fix: String
+                if td != null {
+                    fix = "write its C type, `c::${td}(${name})`"
+                } else {
+                    fix = "write its C type, a typedef of `c.h` of the function pointer the documentation names, as `c::name_fn(${name})`"
+                }
+                c->report(
+                    node.start,
+                    "c-callback",
+                    "`${name}` is passed to `${callee}` among its variable arguments, where no parameter says the type of function pointer C reads",
+                    own fix,
+                )
+                return null
+            }
+            if (
+                parser::needs_context(inner, c.file.arena)
+                && (try c->literal_default(inner)) == null
+            ) {
+                try c->untyped_extra(callee, a)
+                return null
+            }
+            let v: checked::Id<checked::Expr> = try c->expr_in_place(a, null)
+            let t: checked::Type = c.out.expr(v).type
+            if t == checked::ERR {
+                return null
+            }
+            if t.is_number() {
+                return RulesCheckedKey{ arg: checked::ForeignArg.Value{ value: v }, type: t, .. }
+            }
+            let to: ?checked::Type = try c->raw_pointer(t)
+            if to != null {
+                return try c->pointer_value(callee, what, a, v, to, any)
+            }
+            if t == checked::STRING || try c->is_c_string(t) || try c->run_items_of(t) != null {
+                return try c->read_value(callee, what, a, v, null, "...", true)
+            }
+            let x: String = c.source(inner)
+            var field: ?String = null
+            let s: ?u32 = t.named_index()
+            if s != null {
+                for f in (try c->table_type_at(s)).fields {
+                    if f.type.is_number() {
+                        field = f.name.clone()
+                        break
+                    }
+                }
+            }
+            let fix: String
+            if try c->converts(t, checked::TYPE_I32) {
+                let cast_text: String = try c->converted(checked::TYPE_I32, a)
+                fix = "convert it to the number `%` reads, as in `${cast_text}`"
+            } else if field != null {
+                fix = "pass a number `%` reads, as its field `${x}.${field}`; a C string for `%s`; or a place C writes through, with `mut`, as `sscanf` takes"
+            } else {
+                fix = "pass a number `%` reads; a C string for `%s`; or a place C writes through, with `mut`, as `sscanf` takes"
+            }
+            let message = "`${x}` is ${diag::an(try c->type_text(t))}, passed to `${callee}` among its variable arguments, which C's `%` conversions can't take: they take numbers, C strings and pointers"
+            c->report(node.start, "type-mismatch", own message, own fix)
+            return null
+        }
+    }
+}
+
+pub fn (c: mut Rules)->c_context(
+    e: ast::ExprRef,
+    callee: String,
+    what: String,
+    a: ast::ExprRef,
+    ptr: RulesBorrowPointer,
+) RulesContextKey!BodyError {
+    let node: ast::Expr = c.file.arena.expr(a)
+    let kind: ast::ExprKind = node.kind
+    let place: ast::ExprRef
+    let marked: bool
+    match kind {
+        ast::ExprKind.BorrowMut => {
+            place = kind.value
+            marked = true
+        }
+        _ => {
+            place = a
+            marked = false
+        }
+    }
+    if marked && ptr.read_only {
+        return RulesContextKey.None
+    }
+    let inner: ast::ExprRef = parser::strip_parens(place, c.file.arena)
+    let t: ?checked::Type = try c->path_type(inner)
+    if t == null {
+        return RulesContextKey.None
+    }
+    let ours: bool = try c->optional_handle(t) != null && !t.is_optional()
+    let list: ?RulesTypesListOf = try c->types_list_of(t)
+    if !ours && (list == null || try c->readable(list.item)) {
+        return RulesContextKey.None
+    }
+    let written: String = c.source(a)
+    var found: ?u32 = null
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    let args: ast::Run<ast::ExprRef>
+    match call {
+        ast::ExprKind.PathCall => args = call.args
+        _ => panic("expected a C call")
+    }
+    let taker: ?u32 = try c->context_taker(args, t, marked, mut found)
+    if ours && taker != null {
+        if !marked {
+            let v: checked::ExprId = try c->expr(place, t)
+            let ty: checked::Type = c.out.expr(v).type
+            if ty == checked::ERR {
+                return RulesContextKey.Err
+            }
+            return RulesContextKey.Borrowed{
+                value: RulesCheckedKey{
+                    arg: checked::ForeignArg.Context{ value: v },
+                    type: ty,
+                    ..
+                },
+            }
+        }
+        let name: checked::Text = c.out->intern(callee)
+        let how = RulesHow{
+            arrow: false,
+            callee: name,
+            param: c.out->intern(what),
+            short: name,
+            want: t,
+            ..
+        }
+        if !try c->borrowable(place, how, null) {
+            return RulesContextKey.Err
+        }
+        try c->pointers_enter(place)
+        let result: checked::ExprId!BodyError = c->place_expr(place)
+        try c->pointers_leave()
+        if result.error != null {
+            return result.error
+        }
+        let v: checked::ExprId = result
+        let ty: checked::Type = c.out.expr(v).type
+        if ty == checked::ERR {
+            return RulesContextKey.Err
+        }
+        let borrow: ?RulesBorrowResult = try c->borrowed_ref(place, v, ty, how)
+        if borrow == null {
+            return RulesContextKey.Err
+        }
+        return RulesContextKey.Borrowed{
+            value: RulesCheckedKey{
+                arg: checked::ForeignArg.Borrowed{ value: borrow.value },
+                type: ty,
+                borrowing: borrow.borrowing,
+            },
+        }
+    }
+    try c->arg_alone(place)
+    let shown: String = try c->type_text(t)
+    let mode: String
+    if marked {
+        mode = "mut "
+    } else {
+        mode = ""
+    }
+    if found != null {
+        let sig: RulesSignature = try c->signature_at(found)
+        let f: ?Callee = c.signature_callee(sig).clone()
+        if f == null {
+            panic("missing callback signature")
+        }
+        var name = "_"
+        var takes = ""
+        if f.types.params.len() > 0 {
+            let p: ParamType = f.types.params[0]
+            if p.name.len() != 0 && lexer::word_tag(p.name) == lexer::Tag.Ident {
+                name = p.name.clone()
+            }
+            if ours {
+                let prefix: String
+                if p.writable {
+                    prefix = "mut "
+                } else if p.owned {
+                    prefix = "own "
+                } else {
+                    prefix = ""
+                }
+                takes = " (`${f.short}` takes `${p.name}: ${prefix}${try c->type_text(p.type)}`)"
+            }
+        }
+        if !ours {
+            c->report(
+                node.start,
+                "c-context",
+                "C borrows the first item of `${written}`, ${diag::an(shown)}, as a buffer, and the `export fn` passed beside it can't take a list",
+                "hold the list in a struct such as `struct ListContext { items: ${shown} }`, pass a value of that type as `${mode}list_context`, and declare the callback parameter as `${name}: ${mode}ListContext`",
+            )
+            return RulesContextKey.Err
+        }
+        let fix = "declare the callback on what it gets, `export fn ${f.short}(${name}: ${mode}${shown}, …)`; if C keeps the address past this call, pass `ptr::of(${written})`"
+        c->report(
+            node.start,
+            "c-context",
+            "`${callee}` borrows `${written}`, ${diag::an(shown)}, for ${what}, a `${ptr.c_type}`, and no `export fn` passed in this call takes `${mode}${shown}`${takes}: our layout is the compiler's, so one of our types goes to C only as a callback's own",
+            own fix,
+        )
+        return RulesContextKey.Err
+    }
+    if !ours {
+        return RulesContextKey.None
+    }
+    c->report(
+        node.start,
+        "c-context",
+        "`${callee}` borrows `${written}`, ${diag::an(shown)}, for ${what}, a `${ptr.c_type}`, and its layout is the compiler's, which C can't read: one of our types goes to C only as the context of a callback passed beside it, an `export fn` that takes `${mode}${shown}`",
+        "pass a number, a `bool`, an `export struct` or a C struct, whose layout is C's, or a list, an array or a slice of them; or pass, in this call, the `export fn` C hands it to",
+    )
+    return RulesContextKey.Err
+}
+
+fn (c: mut Rules)->readable(t: checked::Type) bool!BodyError {
+    if t.is_number() || t == checked::BOOL {
+        return true
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let row: TypeRow = try c->table_type_at(i)
+    return row.exported || (try c->table_type_at(i)).c_record != null
+}
+
+pub fn (c: mut Rules)->untyped_extra(callee: String, a: ast::ExprRef) !BodyError {
+    let x: String = try c->text(a)
+    let message = "`${x}` is passed to `${callee}` among its variable arguments, where no parameter gives it a type, and C reads it as the function's documentation says; nothing checks it"
+    let node: ast::Expr = c.file.arena.expr(a)
+    let from: ?ast::Ref<ast::FromC> = parser::from_c(a, c.file.arena)
+    if from != null {
+        let constant: ast::FromC = c.file.arena.from_c.get(from)
+        let t: ?String = constant.type
+        if t != null {
+            let edit = RulesEdit{
+                start: node.start,
+                end: node.end,
+                text: "${t}(${x})",
+                lead: "C's type for `${constant.name}` is `${constant.c_type}`: write ",
+                ..
+            }
+            try c->report_edit(node.start, "untyped-literal", own message, own edit)
+            return
+        }
+    }
+    let platform: ?target::Target = target::Target.parse(
+        ForeignHeader.bound(c.input.c).table.target().name(),
+    )
+    if platform == null {
+        panic("invalid C table target")
+    }
+    let long: String
+    if platform.c_data_model().long_bits == 64 {
+        long = "i64"
+    } else {
+        long = "i32"
+    }
+    c->report(
+        node.start,
+        "untyped-literal",
+        own message,
+        "write its type: `i32(${x})` for an `int`, `${long}(${x})` for a `long` on this target, `f64(${x})` for a `double`",
+    )
+}
+
+pub fn (c: mut Rules)->c_arg_type(
+    ptr: RulesBorrowPointer,
+    a: ast::ExprRef,
+) ?checked::Type!BodyError {
+    let inner: ast::ExprRef = parser::strip_parens(a, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    let to: ?checked::Type = ptr.to
+    match kind {
+        ast::ExprKind.PathCall => {
+            let module: String = kind.module.text(c.src)
+            let cast: bool = module == "ptr" && kind.name.text(c.src) == "cast"
+            if module == "c" || cast {
+                return (try c->c_pointer(to ?? checked::VOID)).optional()
+            }
+        }
+        _ => {}
+    }
+    if to != null && (try c->callback_key(to)) != null {
+        return (try c->c_pointer(to)).optional()
+    }
+    match kind {
+        ast::ExprKind.String, ast::ExprKind.Interp => return null
+        _ => {
+            if to != null && to.is_number() {
+                return to
+            }
+            return null
+        }
+    }
+}
+
+fn (c: mut Rules)->raw_pointer(t: checked::Type) ?checked::Type!BodyError {
+    let to: ?checked::Type = try c->types_pointee(t)
+    if to != null {
+        return to
+    }
+    if t.is_optional() && t.depth() == 1 {
+        return try c->types_pointee(t.item())
+    }
+    return null
+}
+
+fn (c: mut Rules)->pointer_value(
+    callee: String,
+    what: String,
+    a: ast::ExprRef,
+    v: checked::ExprId,
+    to: checked::Type,
+    ptr: RulesBorrowPointer,
+) ?RulesCheckedKey!BodyError {
+    let want: ?checked::Type = ptr.to
+    if want == null || to == want {
+        return try c->c_may_change(callee, what, a, v, ptr)
+    }
+    let x: String = c.source(parser::strip_parens(a, c.file.arena)).clone()
+    let expected: checked::Type = try c->c_pointer(want)
+    let pointer: String = try c->type_text(expected.optional())
+    let actual: checked::Type = c.out.expr(v).type
+    let at: u32 = c.file.arena.expr(a).start
+    if (try c->export_fn_record(actual)) != null {
+        let wf: ?RulesFnTypeKey = try c->callback_key(want)
+        if wf != null {
+            let vf: ?RulesFnTypeKey = try c->callback_key(to)
+            if vf == null {
+                panic("an export function pointer must have a signature")
+            }
+            let wanted: RulesAbiKey = c.abi_key(wf.record)
+            let actual_abi: RulesAbiKey = c.abi_key(vf.record)
+            if try c->same_abi(wanted, actual_abi) {
+                return try c->c_may_change(callee, what, a, v, ptr)
+            }
+            let target: ?ForeignLayout = c.input.types.record_layout(wf.record)
+            if target == null {
+                panic("missing C function layout")
+            }
+            let spelling: String = target.spelling.clone()
+            let native: ?u32 = target.signature
+            let restricted: bool
+            if native != null {
+                let table: ForeignHeader = ForeignHeader.bound(c.input.c)
+                let signature: c_table::Signature = table.table.signature(native)
+                restricted = signature.variadic || signature.convention
+            } else {
+                restricted = false
+            }
+            let fix: String
+            if restricted {
+                fix = "pass a `${pointer}`"
+            } else {
+                let wrap: ?String = c.pointee_rank_fix(wf, c.model())
+                if wrap != null {
+                    fix = "pass a `${pointer}` from C, or ${wrap}"
+                } else {
+                    fix = "pass a `${pointer}`, or declare an `export fn` as C calls it and pass that function by name"
+                }
+            }
+            let signature: String
+            if ptr.c_type == spelling {
+                signature = ""
+            } else {
+                signature = " (`${spelling}`)"
+            }
+            let given: ?ForeignLayout = c.input.types.record_layout(vf.record)
+            if given == null {
+                panic("missing export function layout")
+            }
+            let message = "`${callee}` takes `${ptr.c_type}`${signature} for ${what}, but `${x}` has the C signature `${given.spelling}`"
+            c->report(at, "type-mismatch", own message, own fix)
+            return null
+        }
+    }
+    if to == checked::VOID && (try c->callback_key(want)) == null {
+        let bare: checked::Type = try c->c_pointer(want)
+        let message = "`${callee}` takes `${ptr.c_type}` for ${what}, a `${pointer}`, and `${x}` is ${diag::an(try c->type_text(actual))}, which points to something the program can't name, and is never taken for a pointer to something else"
+        let named: checked::Type
+        if actual.is_optional() {
+            named = bare.optional()
+        } else {
+            named = bare
+        }
+        let fix: String = try c->void_fix(a, named, false)
+        c->report(at, "type-mismatch", own message, own fix)
+        return null
+    }
+    let message = "`${callee}` takes `${ptr.c_type}` for ${what}, a `${pointer}`, and `${x}` is ${diag::an(try c->type_text(actual))}"
+    c->report(at, "type-mismatch", own message, "pass a `${pointer}`")
+    return null
+}
+
+fn (c: mut Rules)->c_may_change(
+    callee: String,
+    what: String,
+    a: ast::ExprRef,
+    v: checked::ExprId,
+    ptr: RulesBorrowPointer,
+) ?RulesCheckedKey!BodyError {
+    if !ptr.read_only {
+        let x: String = c.source(parser::strip_parens(a, c.file.arena))
+        let how: String
+        if ptr.c_type == "..." {
+            how = "`${callee}` takes `${x}` among its variable arguments, where nothing says C only reads what it points to"
+        } else {
+            how = "`${callee}` takes `${ptr.c_type}` for ${what}, with no `const`: C may change what `${x}` points to"
+        }
+        if !try c->pointee_may_change(a, v, how) {
+            return null
+        }
+    }
+    return RulesCheckedKey{
+        arg: checked::ForeignArg.Pointer{ value: v },
+        type: c.out.expr(v).type,
+        ..
+    }
+}
+
+fn (c: mut Rules)->write_only(
+    e: ast::ExprRef,
+    callee: String,
+    what: String,
+    a: ast::ExprRef,
+    v: checked::ExprId,
+    ptr: RulesBorrowPointer,
+) ?RulesCheckedKey!BodyError {
+    let at: u32 = c.file.arena.expr(a).start
+    if at > 0 && c.src.text[usize(at - 1)] == '&' {
+        return null
+    }
+    if c.out.expr(v).type == checked::STRING {
+        try c->string_bytes(
+            a,
+            "`${callee}` takes `${ptr.c_type}` for ${what}, which C may write through, and the bytes of a `String` can't change",
+        )
+        return null
+    }
+    let path: RulesPath = try c->path_of(a)
+    let root: ?u32 = path.local
+    let fix: RulesFix
+    if root != null {
+        let marked = "mut ${c.source(a)}"
+        let call: String = c.call_example(e, a, marked)
+        fix = try c->mut_arg_fix(a, root, call)
+    } else {
+        let name: String = try c.fresh_name()
+        let x: String = c.source(a)
+        let arg: String = try c.fresh_name()
+        fix = RulesFix{
+            text: "with `mut`, C borrows a place: hold the value in a `var` first, as in `var ${name} = ${x}`, and pass `mut ${arg}`",
+            ..
+        }
+    }
+    c->report_fix(
+        at,
+        "missing-mut",
+        "`${callee}` takes `${ptr.c_type}` for ${what}, which C may write through, so the call borrows it with `mut`",
+        own fix,
+    )
+    return null
+}
+
+fn (c: mut Rules)->string_bytes(a: ast::ExprRef, message: String) !BodyError {
+    let x: String = c.source(parser::strip_parens(a, c.file.arena))
+    let at: u32 = c.file.arena.expr(a).start
+    c->report(
+        at,
+        "string-bytes",
+        message.clone(),
+        "pass a buffer C can write: a `List<u8>` or an array, as `var buf = [64]u8.filled(0)`, with `mut buf`; `String.over(buf[0..<n]).clone()` makes a string of the `n` bytes C wrote; or copy the bytes, `var bytes = List<u8>.from(${x})`, and pass `mut bytes`",
+    )
+}
+
+pub fn (c: mut Rules)->borrow_place(
+    e: ast::ExprRef,
+    callee: String,
+    what: String,
+    a: ast::ExprRef,
+    ptr: RulesBorrowPointer,
+) ?RulesCheckedKey!BodyError {
+    let node: ast::Expr = c.file.arena.expr(a)
+    let kind: ast::ExprKind = node.kind
+    let place: ast::ExprRef
+    match kind {
+        ast::ExprKind.BorrowMut => place = kind.value
+        _ => panic("expected a mutable borrow")
+    }
+    if ptr.read_only {
+        try c->arg_alone(place)
+        let x: String = c.source(place)
+        let call: String = c.call_example(e, a, x)
+        c->report(
+            node.start,
+            "extra-mut",
+            "`${callee}` takes `${ptr.c_type}` for ${what}, which C only reads through, so it is passed without `mut`: `mut` marks a value the call may change",
+            "write `${call}`",
+        )
+        return null
+    }
+    let name: checked::Text = c.out->intern(callee)
+    let how = RulesHow{
+        arrow: false,
+        callee: name,
+        param: c.out->intern(what),
+        short: name,
+        want: ptr.to ?? checked::TYPE_I32,
+        ..
+    }
+    let inner: ast::ExprRef = parser::strip_parens(place, c.file.arena)
+    let expr: ast::ExprKind = c.file.arena.expr(inner).kind
+    let whole: ast::ExprRef
+    let sliced: bool
+    match expr {
+        ast::ExprKind.Slice => {
+            whole = expr.object
+            sliced = true
+        }
+        _ => {
+            whole = inner
+            sliced = false
+        }
+    }
+    let mark: usize = c.rows.borrowed_log.len()
+    if (try c->path_type(whole)) == checked::STRING {
+        try c->arg_alone(place)
+        let message = "the bytes of a `String` can't change, so `${c.source(inner)}` can't be borrowed with `mut` by `${callee}`"
+        try c->string_bytes(place, message)
+        return null
+    }
+    let t: ?checked::Type = try c->path_type(whole)
+    if t != null {
+        let to: ?checked::Type = try c->raw_pointer(t)
+        if to != null && !sliced && (ptr.to == null || ptr.to == to) {
+            try c->arg_alone(place)
+            let x: String = c.source(inner)
+            let message = "`${callee}` takes `${ptr.c_type}` for ${what}, the pointer itself, and `mut ${x}` passes the address of `${x}`"
+            let edit = RulesEdit.of(node, own x)
+            try c->report_edit(node.start, "extra-mut", own message, own edit)
+            return null
+        }
+    }
+    if !try c->borrowable(whole, how, null) {
+        return null
+    }
+    try c->pointers_enter(whole)
+    let result: checked::ExprId!BodyError = c->place_expr(whole)
+    try c->pointers_leave()
+    if result.error != null {
+        return result.error
+    }
+    let v: checked::ExprId = result
+    let ty: checked::Type = c.out.expr(v).type
+    if ty == checked::ERR {
+        return null
+    }
+    if ty.base() == checked::STRING {
+        let message = "the bytes of a `String` can't change, so `${c.source(inner)}` can't be borrowed with `mut` by `${callee}`"
+        try c->string_bytes(place, message)
+        return null
+    }
+    let item: ?checked::Type = try c->run_items_of(ty)
+    if item != null {
+        if !try c->c_pointer_fits(callee, what, inner, item, true, ptr.to, ptr.c_type) {
+            return null
+        }
+        let borrow: ?RulesBorrowResult = try c->borrowed_ref(whole, v, ty, how)
+        if borrow == null || try c->items_off(whole, borrow.value) {
+            return null
+        }
+        let items: checked::ExprId
+        if sliced {
+            items = try c->slice_of(inner, v, mark)
+        } else if try c->types_is_slice(ty) {
+            items = v
+        } else if try c->array_of(ty) != null {
+            items = try c->array_slice(v)
+        } else {
+            let slice: checked::Type = try c->slice(item)
+            items = c->new_expr(slice, checked::ExprKind.AsSlice{ operand: v })
+        }
+        if c.out.expr(items).type == checked::ERR {
+            return null
+        }
+        let address: checked::ExprId = try c->made_for(borrow.value, items)
+        if c.input.export_facts {
+            try c->note_writable_items(address)
+        }
+        return RulesCheckedKey{
+            arg: checked::ForeignArg.Items{ value: address },
+            type: ty,
+            borrowing: borrow.borrowing,
+        }
+    }
+    if sliced {
+        try c->slice_of(inner, v, mark)
+        return null
+    }
+    if ptr.chars {
+        return try c->one_char(callee, what, inner, ty, ptr.c_type, true)
+    }
+    if !try c->c_pointer_fits(callee, what, inner, ty, false, ptr.to, ptr.c_type) {
+        return null
+    }
+    let borrow: ?RulesBorrowResult = try c->borrowed_ref(whole, v, ty, how)
+    if borrow == null {
+        return null
+    }
+    return RulesCheckedKey{
+        arg: checked::ForeignArg.Borrowed{ value: borrow.value },
+        type: ty,
+        borrowing: borrow.borrowing,
+    }
+}
+
+pub fn (c: mut Rules)->path_type(e: ast::ExprRef) ?checked::Type!BodyError {
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let p: RulesPath = try c->path_of(inner)
+    let local: ?u32 = p.local
+    if local == null {
+        return null
+    }
+    var t: checked::Type = c.rows.locals.rows[usize(local)].type
+    for j in 0..<p.fields.count {
+        let k: ?u32 = t.base().named_index()
+        if k == null {
+            return null
+        }
+        let fields: []Field
+        if (try c->table_type_at(k)).is_enum() {
+            let subject = RulesPath{
+                local: local,
+                fields: checked::Run<checked::Text>{ start: p.fields.start, count: j },
+                text: p.text,
+                ..
+            }
+            let note: ?RulesNote = c.last_variant(c.rows.notes.rows, subject)
+            if note == null {
+                return null
+            }
+            let arm: ?checked::ArmId = note.variant
+            if arm == null {
+                panic("missing variant")
+            }
+            fields = c.input.types.row(k).variant_record(c.out.arm(arm).index)
+        } else {
+            let record: RulesRecordKey = types_record(k)
+            fields = c.input.types.row(record.index).fields
+        }
+        let name = String.over(c.out.text(c.out.text_run(p.fields)[usize(j)]))
+        let i: ?u32 = record_field(fields, name)
+        if i == null {
+            return null
+        }
+        t = fields[usize(i)].type
+    }
+    return t.base()
+}
+
+fn (c: mut Rules)->read_value(
+    callee: String,
+    what: String,
+    a: ast::ExprRef,
+    v: checked::ExprId,
+    to: ?checked::Type,
+    c_type: String,
+    chars: bool,
+) ?RulesCheckedKey!BodyError {
+    let t: checked::Type = c.out.expr(v).type
+    let at: u32 = c.file.arena.expr(a).start
+    if chars && try c->is_c_string(t) {
+        if t.is_optional() {
+            if try c->not_narrowed(a, t) {
+                return null
+            }
+            let fix: String = try c->guard_fix(a, ["pass `", "`"])
+            c->report(at, "optional-use", "this `?ptr::CString` may be null", own fix)
+            return null
+        }
+        let text: checked::ExprId = c->new_expr(
+            checked::STRING,
+            checked::ExprKind.Field{ object: v, index: 0, arm: null },
+        )
+        return RulesCheckedKey{ arg: checked::ForeignArg.String{ value: text }, type: t, .. }
+    }
+    if t == checked::STRING {
+        if to != null && to != checked::TYPE_U8 && to != checked::TYPE_I8 {
+            let x: String = c.source(parser::strip_parens(a, c.file.arena))
+            let fix = "pass ${diag::an(try c->type_text(to))}, or a list, an array or a slice of them"
+            c->report(
+                at,
+                "type-mismatch",
+                "`${callee}` takes `${c_type}` for ${what}, and `${x}` is a `String`, whose bytes are `u8`s",
+                own fix,
+            )
+            return null
+        }
+        if !try c->c_string(callee, what, a, v, chars) {
+            return null
+        }
+        return RulesCheckedKey{ arg: checked::ForeignArg.String{ value: v }, type: t, .. }
+    }
+    let item: ?checked::Type = try c->run_items_of(t)
+    if item != null {
+        if !try c->c_pointer_fits(callee, what, a, item, true, to, c_type) {
+            return null
+        }
+        let items: checked::ExprId
+        if try c->types_is_slice(t) {
+            items = v
+        } else {
+            let slice: checked::Type = try c->slice(item)
+            items = try c->whole_slice(a, v, slice)
+        }
+        return RulesCheckedKey{
+            arg: checked::ForeignArg.Items{ value: items },
+            type: c.out.expr(items).type,
+            ..
+        }
+    }
+    if chars {
+        return try c->one_char(callee, what, a, t, c_type, false)
+    }
+    if !try c->c_pointer_fits(callee, what, a, t, false, to, c_type) {
+        return null
+    }
+    return RulesCheckedKey{ arg: checked::ForeignArg.Read{ value: v }, type: t, .. }
+}
+
+fn (c: mut Rules)->one_char(
+    callee: String,
+    what: String,
+    a: ast::ExprRef,
+    t: checked::Type,
+    c_type: String,
+    borrowed: bool,
+) ?RulesCheckedKey!BodyError {
+    let pass: String
+    let takes: String
+    if borrowed {
+        pass = "pass a buffer, a list or an array of `u8`s, or a part of one, with `mut`"
+        takes = "a buffer of bytes"
+    } else {
+        pass = "pass a C string (literal, string constant or `ptr::CString`), or a list, an array or a slice of `u8`s"
+        takes = "a C string or a buffer of bytes"
+    }
+    let x: String = c.source(parser::strip_parens(a, c.file.arena))
+    let message = "`${callee}` takes `${c_type}` for ${what}, ${takes}, and `${x}` is ${diag::an(try c->type_text(t))}"
+    c->report(c.file.arena.expr(a).start, "type-mismatch", own message, own pass)
+    return null
+}
+
+fn (c: mut Rules)->is_c_string(t: checked::Type) bool!BodyError {
+    let i: ?u32
+    if t.is_optional() && t.depth() == 1 {
+        i = t.item().named_index()
+    } else {
+        i = t.named_index()
+    }
+    if i == null {
+        return false
+    }
+    let info: TypeRow = c.input.types.row(i)
+    let src: SourceRef = info.src
+    match src {
+        SourceRef.File => {
+            let source: diag::Source = c.declaration_source(usize(src.index))
+            return source.in_std && source.module == "std::ptr" && info.name == "ptr::CString"
+        }
+        SourceRef.Std => {
+            let prefix: ?Prefix = c.input.types.installed()
+            if prefix == null || usize(src.index) >= prefix.std_files().len() {
+                return BodyError.PrefixDamage
+            }
+            return (
+                prefix.std_files().at(usize(src.index)).module == "std::ptr"
+                && info.name == "ptr::CString"
+            )
+        }
+        SourceRef.Object => return c->unhandled("tables:Table.typeAt")
+    }
+}
+
+fn (c: mut Rules)->c_string(
+    callee: String,
+    what: String,
+    a: ast::ExprRef,
+    v: checked::ExprId,
+    chars: bool,
+) bool!BodyError {
+    let inner: ast::ExprRef = parser::strip_parens(a, c.file.arena)
+    let x: String = c.source(inner)
+    let node: ast::Expr = c.file.arena.expr(a)
+    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    let value: checked::ExprKind = c.out.expr(v).kind
+    match value {
+        checked::ExprKind.String => {
+            match kind {
+                ast::ExprKind.String, ast::ExprKind.Name, ast::ExprKind.PathCall => {
+                    if !String.over(c.out.text(value.text)).contains("\x00") {
+                        return true
+                    }
+                    c->report(
+                        node.start,
+                        "c-string-nul",
+                        "`${callee}` takes a C string for ${what}, but `${x}` contains a NUL byte where C would stop",
+                        "remove the NUL if it isn't part of the text; otherwise pass bytes and a separate length to an API that takes both",
+                    )
+                    return false
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let message = "`${callee}` takes a C string for ${what}, and `${x}` is a `String` not known to be free of NUL bytes"
+    match kind {
+        ast::ExprKind.MethodCall => {
+            let literal: ast::ExprRef = parser::strip_parens(kind.object, c.file.arena)
+            let text: ast::ExprKind = c.file.arena.expr(literal).kind
+            if kind.name.text(c.src) == "clone" && kind.args.len() == 0 {
+                match text {
+                    ast::ExprKind.String => {
+                        if !c.src.spelling(text.bytes).contains("\x00") {
+                            let edit = RulesEdit.of(node, c.source(literal))
+                            try c->report_edit(node.start, "c-string", own message, own edit)
+                            return false
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    let receiver: String
+    match kind {
+        ast::ExprKind.Binary => receiver = "(${x})"
+        _ => receiver = x
+    }
+    let over: ?ast::ExprRef = c.string_over_of(inner)
+    let bytes: String
+    if over != null {
+        bytes = c.source(parser::strip_parens(over, c.file.arena))
+    } else {
+        bytes = "${receiver}.bytes()"
+    }
+    let fix: String
+    if chars {
+        let path: RulesPath = try c->path_of(inner)
+        let local: ?u32 = path.local
+        let owns_local: bool
+        if local != null {
+            let l: RulesLocal = c.rows.locals.rows[usize(local)]
+            owns_local = path.fields.count == 0 && l.param == null && l.item == null
+        } else {
+            owns_local = false
+        }
+        let view: bool = (try c->view_in(inner, checked::STRING)) != null
+        let direct: bool
+        match value {
+            checked::ExprKind.Clone => direct = true
+            checked::ExprKind.Call => direct = !view
+            _ => direct = false
+        }
+        let into: String
+        if direct {
+            into = x
+        } else if owns_local && !view {
+            into = "own ${x}"
+        } else {
+            into = "${receiver}.clone()"
+        }
+        let name: String = try c.fresh_named("c_text")
+        fix = "with `import std::ptr`, write `let ${name} = ptr::CString.from(${into})` and test for null before passing `${name}`; if C takes the length too, pass `${bytes}` and its length instead"
+    } else {
+        fix = "pass `${bytes}` and its length to an API that takes both, or use a `const char*` API with `ptr::CString.from(${receiver}.clone())` and a null test"
+    }
+    c->report(node.start, "c-string", own message, own fix)
+    return false
+}
+
+fn (c: mut Rules)->c_pointer_fits(
+    callee: String,
+    what: String,
+    a: ast::ExprRef,
+    t: checked::Type,
+    items: bool,
+    to: ?checked::Type,
+    c_type: String,
+) bool!BodyError {
+    let x: String = c.source(parser::strip_parens(a, c.file.arena))
+    let at: u32 = c.file.arena.expr(a).start
+    let description: String
+    if items {
+        description = "`${x}` holds ${try c->plural(t)}"
+    } else {
+        description = "`${x}` is ${diag::an(try c->type_text(t))}"
+    }
+    if to != null {
+        if t == to {
+            return true
+        }
+        let k: ?u32 = to.named_index()
+        if k != null && (try c->table_type_at(k)).c_record != null {
+            let record: ?ForeignLayout = c.input.types.record_layout(to)
+            if record == null {
+                return c->unhandled("c_structs:recordType")
+            }
+            let built: bool = record.unbuilt == null
+            let pointer: checked::Type = try c->c_pointer(to)
+            let shown: String = try c->type_text(to)
+            let ty: String = try c->type_text(pointer.optional())
+            if built {
+                c->report(
+                    at,
+                    "type-mismatch",
+                    "`${callee}` takes `${c_type}` for ${what}, a pointer to ${diag::an(shown)}, and ${description}",
+                    "pass ${diag::an(shown)}, as `${shown}.zero()` makes, or a list, an array or a slice of them; or pass a `${ty}`",
+                )
+                return false
+            }
+            c->report(
+                at,
+                "type-mismatch",
+                "`${callee}` takes `${c_type}` for ${what}, a pointer to ${diag::an(shown)}, which only C makes, and ${description}",
+                "pass the `${ty}` C handed over",
+            )
+            return false
+        }
+        let held: ?checked::Type = try c->raw_pointer(to)
+        if held != null && !items {
+            if held == checked::VOID && try c->raw_pointer(t) != null {
+                let shown: String = try c->type_text(t)
+                c->report(
+                    at,
+                    "type-mismatch",
+                    "`${callee}` takes `${c_type}` for ${what}: C writes a `void*` here, and `${x}` is ${diag::an(shown)}",
+                    "declare `var ${x}: ?AnyPtr` if it is only passed on, or give `c.h` a `static inline` function that returns the pointer",
+                )
+                return false
+            }
+            let shown: String = try c->type_text(to)
+            let name: String = try c.fresh_name()
+            c->report(
+                at,
+                "type-mismatch",
+                "`${callee}` takes `${c_type}` for ${what}, where C writes a pointer, ${diag::an(shown)}, and ${description}",
+                "pass a place that holds one, as `var ${name}: ${shown} = null`",
+            )
+            return false
+        }
+        let fix: String
+        if !items && try c->converts(t, to) {
+            let name: String = try c.fresh_name()
+            let cast_text: String = try c->converted(to, a)
+            fix = "pass ${diag::an(try c->type_text(to))}: convert it into a `var` first, as in `var ${name}: ${try c->type_text(to)} = ${cast_text}`"
+        } else {
+            fix = "pass ${diag::an(try c->type_text(to))}, or a list, an array or a slice of them"
+        }
+        let message = "`${callee}` takes `${c_type}` for ${what}, a pointer to ${diag::an(try c->type_text(to))}, and ${description}"
+        c->report(at, "type-mismatch", own message, own fix)
+        return false
+    }
+    if try c->readable(t) {
+        return true
+    }
+    c->report(
+        at,
+        "type-mismatch",
+        "`${callee}` takes `${c_type}` for ${what}, and ${description}, whose layout is the compiler's, which C can't read",
+        "pass a number, a `bool`, an `export struct` or a C struct, whose layout is C's, or a list, an array or a slice of them",
+    )
+    return false
+}
+
+fn (c: mut Rules)->plural(t: checked::Type) String!BodyError {
+    return "`${try c->type_text(t)}`s"
+}
+
+struct RulesCheckedKey {
+    arg: checked::ForeignArg,
+    type: checked::Type,
+    borrowing: ?RulesBorrow = null,
+}
+
+enum RulesContextKey {
+    None,
+    Err,
+    Borrowed {
+        value: RulesCheckedKey,
+    },
+}

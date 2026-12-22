@@ -1,17 +1,17 @@
-//! What is wrong with operands that an operator doesn't take, in the words
-//! both walks use: vectors, masks, floats, type parameters and comparisons
-//! that always give the same answer. Each rule reads only what it is given.
+//! What is wrong with operands that an operator doesn't take, in the words the
+//! walk uses: vectors, masks, floats, type parameters and comparisons that
+//! always give the same answer. Each rule reads only what it is given.
 import std::math
-import kova_selfhost::ast
-import kova_selfhost::checked
-import kova_selfhost::diag
-import kova_selfhost::parser
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
 
 struct OperatorAdvice {
     code: String,
     message: String,
     fix: ?String = null,
-    edit: ?EngineEdit = null,
+    edit: ?RulesEdit = null,
 }
 
 // An expression as a message quotes it: without its own parentheses, and
@@ -46,7 +46,6 @@ fn expression_text(src: diag::Source, a: ast::Arena, e: ast::ExprRef) String {
     return source_of(src, a, inner).clone()
 }
 
-// zig: vectors.zig:opOk
 fn lane_operator_advice(
     op: ast::BinOp,
     t: checked::Type,
@@ -127,15 +126,7 @@ fn lane_operator_advice(
                 } else {
                     plain = "*"
                 }
-                let edit: EngineEdit = engine_op_ok_rewrite_of(
-                    start,
-                    end,
-                    a,
-                    b,
-                    plain,
-                    eq,
-                    "write ",
-                )
+                let edit: RulesEdit = op_ok_rewrite_of(start, end, a, b, plain, eq, "write ")
                 return OperatorAdvice{
                     code: "operand-type",
                     message: "`${symbol}` wraps an integer vector, and `${a}` is ${diag::an(ty)}, whose `${plain}` is IEEE's and never overflows",
@@ -210,7 +201,7 @@ fn lane_operator_advice(
             } else {
                 saturating = ""
             }
-            var edit: EngineEdit = engine_op_ok_rewrite_of(start, end, a, b, wrap, eq, "write ")
+            var edit: RulesEdit = op_ok_rewrite_of(start, end, a, b, wrap, eq, "write ")
             edit.note = ", which wraps each lane${saturating}"
             return OperatorAdvice{
                 code: "vector-overflow",
@@ -257,8 +248,7 @@ fn lane_operator_advice(
     }
 }
 
-// zig: vectors.zig:opOk.rewrite.of
-fn engine_op_ok_rewrite_of(
+fn op_ok_rewrite_of(
     s: u32,
     e: u32,
     x: String,
@@ -266,8 +256,8 @@ fn engine_op_ok_rewrite_of(
     sym: String,
     eq: String,
     lead: own String,
-) EngineEdit {
-    return EngineEdit{ start: s, end: e, text: "${x} ${sym}${eq} ${y}", lead: own lead, .. }
+) RulesEdit {
+    return RulesEdit{ start: s, end: e, text: "${x} ${sym}${eq} ${y}", lead: own lead, .. }
 }
 
 fn lane_unary_advice(
@@ -297,7 +287,7 @@ fn lane_unary_advice(
     return OperatorAdvice{
         code: "vector-overflow",
         message: "`-` doesn't negate an integer vector: a check for overflow on every lane would cost what SIMD is for",
-        edit: EngineEdit{
+        edit: RulesEdit{
             start: node.start,
             end: node.end,
             text: "${ty}.filled(0) -% ${receiver}",
@@ -308,11 +298,10 @@ fn lane_unary_advice(
     }
 }
 
-// zig: exprs.zig:floatBits
-fn (op: EngineFloatBits).float_bits_advice(x: String, t: checked::Type) OperatorAdvice {
+fn (op: RulesFloatBits).float_bits_advice(x: String, t: checked::Type) OperatorAdvice {
     let symbol: String
     match op {
-        EngineFloatBits.Bin => {
+        RulesFloatBits.Bin => {
             symbol = op.op.symbol()
             if !op.op.is_bitwise() {
                 let plain: String
@@ -329,7 +318,7 @@ fn (op: EngineFloatBits).float_bits_advice(x: String, t: checked::Type) Operator
                 }
             }
         }
-        EngineFloatBits.BitNot => symbol = "~"
+        RulesFloatBits.BitNot => symbol = "~"
     }
     let whole: String = whole_number_of(x)
     let tag: String
@@ -343,11 +332,11 @@ fn (op: EngineFloatBits).float_bits_advice(x: String, t: checked::Type) Operator
     let on_bits: String
     var power = ""
     match op {
-        EngineFloatBits.BitNot => {
+        RulesFloatBits.BitNot => {
             example = "~${whole}"
             on_bits = "~${bits}"
         }
-        EngineFloatBits.Bin => {
+        RulesFloatBits.Bin => {
             example = "${whole} ${symbol} …"
             on_bits = "${bits} ${symbol} …"
             if op.op == ast::BinOp.BitXor {
@@ -363,7 +352,6 @@ fn (op: EngineFloatBits).float_bits_advice(x: String, t: checked::Type) Operator
     }
 }
 
-// zig: exprs.zig:wholeOf
 fn whole_number_of(x: String) String {
     let v: ?f64 = f64.parse(x)
     if v == null || !math::is_finite(v) || math::abs(v) >= 9.2e18 {
@@ -372,68 +360,66 @@ fn whole_number_of(x: String) String {
     return "i64(${i64(math::trunc(v))})"
 }
 
-// zig: numeric.zig:addFix
-fn numeric_added_fix(s: u8, n: EngineNumeric, p: String, why: String) String {
+fn numeric_added_fix(s: u8, n: RulesNumeric, p: String, why: String) String {
     var to: u8 = s
-    for i, num in ENGINE_NUMERICS {
+    for i, num in RULES_NUMERICS {
         if num == n {
             to |= 1 << u8(i)
         }
     }
     to = numeric_reduced(to)
-    let text: String = engine_spelled_in(to)
+    let text: String = spelled_in(to)
     if (to & s) == s {
-        return "add `${n.engine_numeric_name()}`, as in `${p}: ${text}`: ${why}"
+        return "add `${n.numeric_name()}`, as in `${p}: ${text}`: ${why}"
     }
-    let old: String = engine_spelled_in(s)
+    let old: String = spelled_in(s)
     return "constrain `${p}` by `${text}` in place of `${old}`: ${why}"
 }
 
 fn numeric_integer_of(s: u8) String {
-    return engine_spelled_in(numeric_reduced(s | INTEGER_BOUND))
+    return spelled_in(numeric_reduced(s | INTEGER_BOUND))
 }
 
-// zig: numeric.zig:grantOk
 // Why a type parameter with the numeric constraints `s` doesn't have what the
 // grant gives, and which constraint gives it.
-fn (g: EngineGrantKey).grant_advice(what: String, x: ?String, p: String, s: u8) OperatorAdvice {
-    let now: String = engine_spelled_in(s)
+fn (g: RulesGrantKey).grant_advice(what: String, x: ?String, p: String, s: u8) OperatorAdvice {
+    let now: String = spelled_in(s)
     let why: String
     if s == 0 {
         why = "a body can move or drop a value of a type parameter, and use what its constraints grant"
     } else {
         match g {
-            EngineGrantKey.Divide => {
+            RulesGrantKey.Divide => {
                 if (s & 1) != 0 {
                     why = "`std::Number` has no `/` and `%`, which drop the fraction for an integer and keep it for a float, so the line would mean two things by its caller"
                 } else {
                     why = "`${now}` admits integers and floats, which `/` and `%` treat two ways"
                 }
             }
-            EngineGrantKey.Convert => {
+            RulesGrantKey.Convert => {
                 why = "`${now}` has no `${p}(x)`, which panics for an integer that can't hold `x` and rounds for a float, so the line would mean two things by its caller"
             }
-            EngineGrantKey.Max => {
+            RulesGrantKey.Max => {
                 why = "`${now}` has no `${p}.MAX`, where a running minimum starts for an integer, as a float's starts at `${p}.INF`"
             }
-            EngineGrantKey.Bits, EngineGrantKey.Integer => {
+            RulesGrantKey.Bits, RulesGrantKey.Integer => {
                 let admits: String
                 if (s & FLOAT_BOUND) != 0 {
                     admits = "floats only"
                 } else {
                     admits = "floats"
                 }
-                if g == EngineGrantKey.Bits {
+                if g == RulesGrantKey.Bits {
                     why = "${what} works on integers only, and `${now}` admits ${admits}"
                 } else {
                     why = "${what} is an integer type's, and `${now}` admits ${admits}"
                 }
             }
-            EngineGrantKey.Float => why = "${what} is a float type's, and `${now}` admits integers"
-            EngineGrantKey.Negate => {
+            RulesGrantKey.Float => why = "${what} is a float type's, and `${now}` admits integers"
+            RulesGrantKey.Negate => {
                 why = "`${now}` admits the unsigned integers, for which `-` would be wrong for every value but zero"
             }
-            EngineGrantKey.Arithmetic => panic("every numeric constraint grants arithmetic")
+            RulesGrantKey.Arithmetic => panic("every numeric constraint grants arithmetic")
         }
     }
     let message: String
@@ -450,34 +436,33 @@ fn (g: EngineGrantKey).grant_advice(what: String, x: ?String, p: String, s: u8) 
     }
     let fix: String
     match g {
-        EngineGrantKey.Arithmetic => {
+        RulesGrantKey.Arithmetic => {
             fix = "constrain `${p}` by `std::Number`, as in `${p}: std::Number` where `${p}` is declared: it grants `+`, `-` and `*`"
         }
-        EngineGrantKey.Divide, EngineGrantKey.Convert, EngineGrantKey.Max => {
+        RulesGrantKey.Divide, RulesGrantKey.Convert, RulesGrantKey.Max => {
             let integer: String = numeric_integer_of(s)
             fix = "constrain `${p}` by `${integer}` or `std::Float`${instead}, as in `${p}: std::Float`: each grants `/`, `%`, `${p}(x)` and `${p}.MAX`"
         }
-        EngineGrantKey.Bits => {
+        RulesGrantKey.Bits => {
             fix = "constrain `${p}` by `std::Integer`${instead}, as in `${p}: std::Integer`: it grants the bitwise operators, the shifts, `+%`, `-%` and `*%`"
         }
-        EngineGrantKey.Integer => {
+        RulesGrantKey.Integer => {
             fix = "constrain `${p}` by `std::Integer`${instead}, as in `${p}: std::Integer`: it grants `${p}.MIN`, `${p}.checked(x)` and `${p}.wrap(x)`"
         }
-        EngineGrantKey.Float => {
+        RulesGrantKey.Float => {
             fix = "constrain `${p}` by `std::Float`${instead}, as in `${p}: std::Float`: it grants `${p}.INF`, `${p}.NAN` and `${p}.EPSILON`"
         }
-        EngineGrantKey.Negate => {
+        RulesGrantKey.Negate => {
             if s == 0 {
                 fix = "constrain `${p}` by `std::Signed`, as in `${p}: std::Signed`: it grants `-x`"
             } else {
-                fix = numeric_added_fix(s, EngineNumeric.Signed, p, "it grants `-x`")
+                fix = numeric_added_fix(s, RulesNumeric.Signed, p, "it grants `-x`")
             }
         }
     }
     return OperatorAdvice{ code: "type-parameter", message: own message, fix: own fix, .. }
 }
 
-// zig: operators.zig:namesNan
 fn names_nan(out: checked::Bodies, v: checked::ExprId) bool {
     var current: checked::ExprId = v
     for {
@@ -496,7 +481,6 @@ fn names_nan(out: checked::Bodies, v: checked::ExprId) bool {
     }
 }
 
-// zig: floats.zig:nanTest
 // Both operands are floats. `math` is what the file calls `std::math`.
 fn nan_advice(
     out: checked::Bodies,
@@ -554,7 +538,7 @@ fn nan_advice(
     return OperatorAdvice{
         code: "nan-test",
         message: own message,
-        edit: EngineEdit{
+        edit: RulesEdit{
             start: node.start,
             end: node.end,
             text: "${not}${math}::is_nan(${expression_text(src, a, side)})",
@@ -566,14 +550,13 @@ fn nan_advice(
     }
 }
 
-// zig: operators.zig:operandUse
 fn operand_use(
     out: checked::Bodies,
     src: diag::Source,
     a: ast::Arena,
     e: ast::ExprRef,
     v: checked::ExprId,
-) EngineOperandUseKey {
+) RulesOperandUseKey {
     let value: checked::ExprKind = out.expr(v).kind
     var literal: bool = false
     match value {
@@ -586,37 +569,37 @@ fn operand_use(
         let k: ast::ExprKind = a.expr(x).kind
         match k {
             ast::ExprKind.Int, ast::ExprKind.Float, ast::ExprKind.Char => {
-                return EngineOperandUseKey.Constant
+                return RulesOperandUseKey.Constant
             }
             ast::ExprKind.Name => {
                 if literal {
-                    return EngineOperandUseKey.Constant
+                    return RulesOperandUseKey.Constant
                 }
                 match value {
-                    checked::ExprKind.Local => return EngineOperandUseKey.Binding
-                    _ => return EngineOperandUseKey.Evaluation
+                    checked::ExprKind.Local => return RulesOperandUseKey.Binding
+                    _ => return RulesOperandUseKey.Evaluation
                 }
             }
             ast::ExprKind.Field => {
                 match a.expr(k.object).kind {
                     ast::ExprKind.Name => {
                         if literal {
-                            return EngineOperandUseKey.Constant
+                            return RulesOperandUseKey.Constant
                         }
                         match value {
-                            checked::ExprKind.TypeConstant => return EngineOperandUseKey.Constant
+                            checked::ExprKind.TypeConstant => return RulesOperandUseKey.Constant
                             _ => {}
                         }
                     }
                     _ => {}
                 }
-                return EngineOperandUseKey.Evaluation
+                return RulesOperandUseKey.Evaluation
             }
             ast::ExprKind.PathCall => {
                 if k.value && literal {
-                    return EngineOperandUseKey.Binding
+                    return RulesOperandUseKey.Binding
                 }
-                return EngineOperandUseKey.Evaluation
+                return RulesOperandUseKey.Evaluation
             }
             ast::ExprKind.Call => {
                 if (
@@ -627,16 +610,16 @@ fn operand_use(
                     side = a.operands.get(k.args)[0]
                     continue
                 }
-                return EngineOperandUseKey.Evaluation
+                return RulesOperandUseKey.Evaluation
             }
-            _ => return EngineOperandUseKey.Evaluation
+            _ => return RulesOperandUseKey.Evaluation
         }
     }
 }
 
 // Which end of its type an integer operand stands for. `numeric` holds the
 // constraints of a type parameter.
-fn integer_bound(out: checked::Bodies, v: checked::ExprId, numeric: u8) ?EngineBoundKey {
+fn integer_bound(out: checked::Bodies, v: checked::ExprId, numeric: u8) ?RulesBoundKey {
     let t: checked::Type = out.expr(v).type
     let kind: checked::ExprKind = out.expr(v).kind
     match kind {
@@ -644,10 +627,10 @@ fn integer_bound(out: checked::Bodies, v: checked::ExprId, numeric: u8) ?EngineB
             if t.is_int() {
                 let n = Exact.of_bits(kind.value)
                 if n == Exact.of_bound(t.min()) {
-                    return EngineBoundKey.Lower
+                    return RulesBoundKey.Lower
                 }
                 if n == Exact.of_bound(t.max()) {
-                    return EngineBoundKey.Upper
+                    return RulesBoundKey.Upper
                 }
             }
         }
@@ -656,8 +639,8 @@ fn integer_bound(out: checked::Bodies, v: checked::ExprId, numeric: u8) ?EngineB
                 return null
             }
             match kind.which {
-                checked::TypeConst.Min => return EngineBoundKey.Lower
-                checked::TypeConst.Max => return EngineBoundKey.Upper
+                checked::TypeConst.Min => return RulesBoundKey.Lower
+                checked::TypeConst.Max => return RulesBoundKey.Upper
                 _ => return null
             }
         }
@@ -666,7 +649,6 @@ fn integer_bound(out: checked::Bodies, v: checked::ExprId, numeric: u8) ?EngineB
     return null
 }
 
-// zig: operators.zig:fixedComparison
 fn fixed_comparison(
     out: checked::Bodies,
     src: diag::Source,
@@ -693,7 +675,7 @@ fn fixed_comparison(
             reason = "NaN is neither less than, equal to, nor greater than any value"
             break
         }
-        let bound: ?EngineBoundKey = integer_bound(out, v, numeric)
+        let bound: ?RulesBoundKey = integer_bound(out, v, numeric)
         if bound == null {
             continue
         }
@@ -704,17 +686,17 @@ fn fixed_comparison(
         } else {
             lesser = op == ast::BinOp.Gt || op == ast::BinOp.Ge
         }
-        let fixed: EngineBoundKey
+        let fixed: RulesBoundKey
         if lesser == inclusive {
-            fixed = EngineBoundKey.Lower
+            fixed = RulesBoundKey.Lower
         } else {
-            fixed = EngineBoundKey.Upper
+            fixed = RulesBoundKey.Upper
         }
         if bound != fixed {
             continue
         }
         let end: String
-        if bound == EngineBoundKey.Lower {
+        if bound == RulesBoundKey.Lower {
             end = "least"
         } else {
             end = "greatest"
@@ -735,16 +717,16 @@ fn fixed_comparison(
     }
     let text: String = expression_text(src, a, e)
     let message = "`${text}` is always ${result}, since ${reason}"
-    let left: EngineOperandUseKey = operand_use(out, src, a, l, lv)
-    let right: EngineOperandUseKey = operand_use(out, src, a, r, rv)
-    if left == EngineOperandUseKey.Evaluation || right == EngineOperandUseKey.Evaluation {
+    let left: RulesOperandUseKey = operand_use(out, src, a, l, lv)
+    let right: RulesOperandUseKey = operand_use(out, src, a, r, rv)
+    if left == RulesOperandUseKey.Evaluation || right == RulesOperandUseKey.Evaluation {
         return OperatorAdvice{
             code: "fixed-comparison",
             message: own message,
             fix: "change what the test checks, or keep evaluating both operands in order and use `${result}` as the answer",
             ..
         }
-    } else if left == EngineOperandUseKey.Binding || right == EngineOperandUseKey.Binding {
+    } else if left == RulesOperandUseKey.Binding || right == RulesOperandUseKey.Binding {
         return OperatorAdvice{
             code: "fixed-comparison",
             message: own message,
@@ -752,16 +734,16 @@ fn fixed_comparison(
             ..
         }
     } else {
-        let edit = EngineEdit.of(a.expr(e), own result)
+        let edit = RulesEdit.of(a.expr(e), own result)
         return OperatorAdvice{ code: "fixed-comparison", message: own message, edit: own edit, .. }
     }
 }
 
 // What a type parameter needs for arithmetic; null for a comparison.
-fn binary_grant(op: ast::BinOp) ?EngineGrantKey {
+fn binary_grant(op: ast::BinOp) ?RulesGrantKey {
     match op {
-        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul => return EngineGrantKey.Arithmetic
-        ast::BinOp.Div, ast::BinOp.Rem => return EngineGrantKey.Divide
+        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul => return RulesGrantKey.Arithmetic
+        ast::BinOp.Div, ast::BinOp.Rem => return RulesGrantKey.Divide
         ast::BinOp.AddWrap,
         ast::BinOp.SubWrap,
         ast::BinOp.MulWrap,
@@ -769,7 +751,7 @@ fn binary_grant(op: ast::BinOp) ?EngineGrantKey {
         ast::BinOp.BitOr,
         ast::BinOp.BitXor,
         ast::BinOp.Shl,
-        ast::BinOp.Shr => return EngineGrantKey.Bits
+        ast::BinOp.Shr => return RulesGrantKey.Bits
         _ => return null
     }
 }

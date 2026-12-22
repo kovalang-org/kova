@@ -1,0 +1,51 @@
+import std::testing
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+test "a later argument ends an earlier borrow's narrowing before the call" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("body.kova", "f(mut xs, clear(mut xs))\nlet y = 0")
+    c.ctx.statement.repair = checked::Span{ start: 0, end: u32(c.src.text.len()) }
+    let xs: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 6, end: 8, kind: ast::ExprKind.Null },
+    )
+    let arg: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 2, end: 8, kind: ast::ExprKind.BorrowMut{ value: xs } },
+    )
+    let clear: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 10, end: 23, kind: ast::ExprKind.Null },
+    )
+    let call: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 24, kind: ast::ExprKind.Null },
+    )
+    let args: ast::Run<ast::ExprRef> = c.file.arena.operands->add([arg, clear])
+    let p = RulesPath{ local: 0, text: c.out->intern("xs"), .. }
+    let l = RulesBorrow{
+        path: p,
+        at: 6,
+        keep: 0,
+        end: RulesEnd{ at: 6, borrowed: [6, 8], .. },
+        steps: c.out->add_steps([checked::PathStep.Payload]),
+    }
+    c.rows.notes.rows->push(
+        RulesNote{
+            path: p,
+            test_: xs,
+            kind: RulesNoteKind.Narrowed,
+            ended: RulesEnd{ at: 20, borrowed: [20, 22], .. },
+            by: NoteBy.Assigned,
+            ..
+        },
+    )
+    testing::expect(try c->borrowed_narrowed(call, null, args, l, RulesNarrowedBy.Call))
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "narrowing-ended")
+    testing::expect(
+        c.diags.items[0].message
+        == "`xs` may be null when `xs` is borrowed with `mut`: borrowing `xs` with `mut` on line 1, in an argument, ends the narrowing by the assignment on line 1",
+    )
+    testing::expect(
+        c.diags.items[0].fix
+        == "make the change on a line before, as in `let y2 = clear(mut xs)`, then test `xs` again: `if xs != null { f(mut xs, y2) }`",
+    )
+}

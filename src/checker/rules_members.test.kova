@@ -1,0 +1,80 @@
+import std::testing
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+test "chunks advice names the receiver under parentheses and own" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("body.kova", "(own xs).chunks()")
+    let name = ast::ExprKind.Name{ text: diag::Spelling.span(5, 7) }
+    let xs: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 5, end: 7, kind: name })
+    let give: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 1, end: 7, kind: ast::ExprKind.Give{ value: xs } },
+    )
+    let object: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 8, kind: ast::ExprKind.Paren{ value: give } },
+    )
+    let call = ast::ExprKind.MethodCall{
+        object: object,
+        name: ast::Name{ start: 9, spelling: diag::Spelling.span(9, 15) },
+        args: ast::Run<ast::ExprRef>{ .. },
+        arrow: false,
+        type_args: null,
+    }
+    let e: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 0, end: 17, kind: call })
+    let result: ?RulesMethod = try c->chunks_form(e, checked::ExprId.of(0), false)
+    testing::expect(result == null && c.diags.items.len() == 1)
+    let d: diag::Diagnostic = c.diags.items[0]
+    testing::expect(d.message.starts_with("`xs.chunks(n)`"))
+    testing::expect(
+        d.fix
+        == "loop over the runs where they are used: `for part in xs.chunks(n) {`; one run is a slice, as `xs[0..<n]`",
+    )
+}
+
+test "a call moved to a value wraps a numeric receiver and restores argument modes" {
+    var c: Rules = trial_rules()
+    c.src = diag::Source.init("body.kova", "1 x")
+    let lit = ast::ExprKind.Int{ magnitude: 1, negative: false, c: null }
+    let first: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 0, end: 1, kind: lit })
+    let name = ast::ExprKind.Name{ text: diag::Spelling.span(2, 3) }
+    let x: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 2, end: 3, kind: name })
+    var sig: SignatureRow = dispatch_row(0, 0, "use", SignatureKind.Dispatch, 1)
+    for n in ["self", "out"] {
+        sig.callee.types.params->push(
+            ParamType{
+                name: n.clone(),
+                type: checked::USIZE,
+                writable: true,
+                owned: false,
+                start: 0,
+            },
+        )
+    }
+    testing::expect(c.members_value_call(sig, "<T>", first, [x, x]) == "(1)->use<T>(mut x, x)")
+}
+
+test "field advice preserves the visible subsequence without changing the declaration" {
+    var c: Rules = trial_rules()
+    var other = diag::Source.init("other.kova", "")
+    other.module = "other"
+    c.input.units->push(Unit{ src: own other, file: c.file.clone(), .. })
+    var row = TypeRow{ name: "other::T", src: SourceRef.File{ index: 0 }, .. }
+    for name in ["z", "hidden", "a"] {
+        row.fields->push(
+            Field{
+                name: name.clone(),
+                start: 0,
+                type: checked::STRING,
+                public: name != "hidden",
+                ..
+            },
+        )
+    }
+    let s: u32 = c.input.types.len()
+    let t: checked::Type = c.input.types->append(own row)
+    let seen: RulesSeenRecord = try c->seen_record(s)
+    testing::expect(try c->field_list(seen) == "the fields of `other::T` are `z` and `a`")
+    testing::expect(c.record_fields(seen.key).len() == 3)
+    testing::expect(try c->sliceable_field(t) == "z")
+}

@@ -13,7 +13,7 @@ Design notes: [Builds](build.md), [Checked facts](facts.md), [Core SSA](core.md)
 | Load package | `package_io.kova` reads sources; `package/` reads the manifest, lists sources and resolves dependencies. |
 | Lex and parse | `lexer/` turns text into tokens; `parser/` turns tokens into the syntax tree in `ast/`. |
 | Prepare checker inputs | `c_input.kova` and `c_build/` read `c.h` for files with `import c`; `std_units.kova` loads the installed declarations of `std`, `source_std.kova` prepares them from source, and `checker/std_reach.kova` picks the parts the build reaches. |
-| Check and specialize | `checker/check_package.kova` collects declarations and checks bodies, in the `checker/engine_*.kova` files; `checker/` also specializes the bodies a build needs before returning the checked module in `checked/`. |
+| Check and specialize | `checker/check_package.kova` collects declarations and checks bodies, in one walk over each body (`checker/walk*.kova`) that asks the rules (`checker/rules*.kova`); `checker/` also specializes the bodies a build needs before returning the checked module in `checked/`. |
 | Plan the image | `core/plan.kova` reads the image's closure from the entry points and reports a construct it can't build. |
 | Translate and verify | `core/translate.kova` translates checked computations into the typed graph of `core/graph.kova`, and `core/verify.kova` checks it. |
 | Optimise | `opt/` holds the passes and their order. |

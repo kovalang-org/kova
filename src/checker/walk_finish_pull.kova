@@ -1,0 +1,146 @@
+//! Detect a written or manually expanded pull before checking the loop, but choose
+//! its replacement only once the binding's last use is known.
+import kova_compiler::ast
+import kova_compiler::diag
+
+struct WalkPull {
+    written: bool,
+    start: u32,
+    end: u32,
+    name: ast::Name,
+    value: ast::ExprRef,
+}
+
+fn pull_head(src: diag::Source, a: ast::Arena, f: ast::For) ?WalkPull {
+    let body: []ast::Stmt = a.stmts(f.body.stmts)
+    if body.len() < 2 {
+        return null
+    }
+    let first: ast::Stmt = body[0]
+    let second: ast::Stmt = body[1]
+    let d: ast::Local
+    match first {
+        ast::Stmt.Local => d = first.value
+        _ => return null
+    }
+    if d.mutable || d.value == null || d.type_name != null {
+        return null
+    }
+    if d.pull {
+        // The parser inserted the second statement to test for null.
+        // Propagating an error still uses the result even without a body read.
+        match a.expr(d.value.strip_parens(a)).kind {
+            ast::ExprKind.Try => return null
+            _ => {}
+        }
+        return WalkPull{
+            written: true,
+            start: f.start,
+            end: a.expr(d.value).end,
+            name: d.name,
+            value: d.value,
+        }
+    }
+    let guard_node: ast::Expr
+    match second {
+        ast::Stmt.Expr => guard_node = a.expr(second.value)
+        _ => return null
+    }
+    let branch: ast::Branch
+    let guard: ast::ExprKind = guard_node.kind
+    match guard {
+        ast::ExprKind.If => {
+            if guard.value.branches.len() != 1 || guard.value.else_block != null {
+                return null
+            }
+            branch = a.branches.get(guard.value.branches)[0]
+        }
+        _ => return null
+    }
+    if branch.block.stmts.count != 1 {
+        return null
+    }
+    match a.stmts(branch.block.stmts)[0] {
+        ast::Stmt.Break => {}
+        _ => return null
+    }
+    let k: ast::ExprKind = a.expr(branch.cond.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Binary => {
+            if k.op != ast::BinOp.Eq {
+                return null
+            }
+            let lhs: ast::ExprKind = a.expr(k.lhs).kind
+            match lhs {
+                ast::ExprKind.Name => {
+                    if src.spelling(lhs.text) != d.name.text(src) {
+                        return null
+                    }
+                }
+                _ => return null
+            }
+            match a.expr(k.rhs).kind {
+                ast::ExprKind.Null => {
+                    return WalkPull{
+                        written: false,
+                        start: f.start,
+                        end: guard_node.end,
+                        name: d.name,
+                        value: d.value,
+                    }
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+fn (s: mut Walk)->pull_report(src: diag::Source, a: ast::Arena, pull: WalkPull, base: usize) {
+    let local: WalkLocal = s.locals[base]
+    s.locals[base].read = true
+    if pull.written {
+        if !s.dead && !local.read && !local.taken && !local.changed {
+            s.unused->push(WalkWarning.Pull{ first: local.index, pull: pull })
+        }
+        return
+    }
+    if (s.pending != 0 && s.pending != 1602 && s.pending != 1303) || local.type.is_union() {
+        s->stop(315)
+        return
+    }
+    let start: u32 = pull.start
+    let end: u32 = pull.end
+    let name: String = pull.name.text(src)
+    let written: String = source_of(src, a, pull.value)
+    let node: ast::Expr = a.expr(pull.value)
+    let head: String
+    let message: String
+    if !local.read && !local.taken && !local.changed {
+        match node.kind {
+            ast::ExprKind.Binary => head = "for (${written}) != null {"
+            _ => head = "for ${written} != null {"
+        }
+        message = "this loop works a value out at the start of each pass, ends where it is null and reads `${name}` only in the null test: that is the loop with a condition, which says it in the loop's head"
+    } else {
+        head = "for let ${name} = ${written} {"
+        message = "this loop binds `${name}` at the start of each pass and ends where it is null: that is `for let`, which says it in the loop's head"
+    }
+    let fix = "write `${head}`, in place of the `for {`, the `let` and the null test"
+    if (
+        src.text[usize(start)..<usize(node.start)].contains("//")
+        || src.text[usize(node.end)..<usize(end)].contains("//")
+    ) {
+        s.reports->add(src, start, "pull-loop", own message, own fix)
+    } else {
+        let edit = diag::Piece{ start: start, end: end, text: own head, .. }
+        s.reports->add_edit(
+            src,
+            start,
+            "pull-loop",
+            own message,
+            own fix,
+            List<diag::Piece>.from([own edit]),
+        )
+    }
+}

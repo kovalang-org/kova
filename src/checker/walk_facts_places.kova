@@ -1,0 +1,602 @@
+//! Projection ordinals are assigned when the operands finish. The binding
+//! count offsets both the place ordinal and the operand occurrence.
+import kova_compiler::checked
+
+struct WalkProjection {
+    site: u32,
+    step: ?checked::Step,
+    synthetic: checked::SyntheticRole = checked::SyntheticRole.PendingOwner,
+    depth: u32 = 0,
+    target: ?checked::PlaceId = null,
+    previous: bool = false,
+    intermediate: bool = false,
+    extent: checked::Extent = checked::Extent.Expression,
+    run: u32 = 0,
+}
+
+fn (f: mut WalkEvents)->projection(
+    site: u32,
+    step: checked::Step,
+    follow_raw: bool,
+    value: mut checked::ValueRow,
+) {
+    value.backing = checked::Backing.Place
+    value.place.index = u32(f.projections.len())
+    f.uses[usize(site - 1)].edge = WalkEdge.Projected
+    var projection = WalkProjection{ site: site, step: step, .. }
+    // Only exported facts trace direct projections to the pointee.
+    // Compact packets project from the snapshot operand instead.
+    if follow_raw && usize(site) < f.uses.len() {
+        let base: checked::ValueRow = f.outer_value(site + 1)
+        if base.backing == checked::Backing.RawSource {
+            value.backing = checked::Backing.RawSource
+            projection.target = base.place
+            projection.previous = true
+        }
+    }
+    f.projections->push(projection)
+}
+
+fn (p: WalkProjection).publish(
+    rows: mut checked::FactRows,
+    mark: checked::FactMark,
+    layout: WalkLayout,
+    uses: []WalkUse,
+) {
+    if p.run != 0 {
+        layout.runs[usize(p.run - 1)].storage(mut rows, mark, layout, p.synthetic)
+        return
+    }
+    let site = checked::OccId{ index: layout.inner(p.site) - p.depth }
+    if p.step == null {
+        let home = checked::Synthetic{ value: site, role: p.synthetic }
+        let place: checked::PlaceId = rows->add_place(
+            mark,
+            layout.prefix,
+            checked::Place.Synthetic{ synthetic: home },
+        )
+        if p.synthetic == checked::SyntheticRole.TextBuilder {
+            return
+        }
+        if p.synthetic != checked::SyntheticRole.TaskResult {
+            rows->push_temporary_home(checked::TemporaryHome{ site: site.index, place: place })
+        }
+        if p.synthetic == checked::SyntheticRole.MatchSubject {
+            return
+        }
+        let acquisition: checked::Acquisition
+        var begin = checked::Point{ site: site, role: checked::PointRole.Acquisition, .. }
+        if p.synthetic == checked::SyntheticRole.TaskResult {
+            begin.site.index -= 1
+            begin.role = checked::PointRole.TaskCompleted
+            acquisition = checked::Acquisition.TaskResult{ site: site }
+        } else if p.synthetic == checked::SyntheticRole.ArgumentHome {
+            acquisition = checked::Acquisition.Cell
+        } else {
+            if p.extent == checked::Extent.IteratorPass {
+                begin.site.index = layout.inner(uses[usize(p.site - 1)].end)
+                begin.role = checked::PointRole.Install
+            }
+            acquisition = checked::Acquisition.OwnedValue{ site: site }
+        }
+        rows->add_storage(
+            checked::Storage{
+                place: place,
+                begin: begin,
+                extent: p.extent,
+                acquisition: acquisition,
+            },
+        )
+        return
+    }
+    if p.target != null {
+        var place: checked::PlaceId = p.target
+        if p.previous {
+            place.index += layout.places
+        }
+        var step: checked::Step = p.step
+        match step {
+            checked::Step.Item => step.index.index = layout.start(step.index.index)
+            _ => {}
+        }
+        var projection = checked::Projection{
+            base: checked::ProjectionBase.Place{ place: place },
+            step: step,
+            ..
+        }
+        if !p.intermediate {
+            projection.result = site
+        }
+        rows->add_place(mark, layout.prefix, checked::Place.Projected{ projection: projection })
+        return
+    }
+    let operand = checked::OccId{ index: site.index + 1 }
+    if p.intermediate {
+        // An owned error on the failure edge is not a result place.
+        let arm = checked::Projection{
+            base: checked::ProjectionBase.Operand{ operand: operand },
+            step: p.step,
+            ..
+        }
+        rows->add_place(mark, layout.prefix, checked::Place.Projected{ projection: arm })
+        return
+    }
+    let base: checked::ProjectionBase
+    match p.step {
+        checked::Step.Indirection, checked::Step.RawItem => {
+            base = checked::ProjectionBase.Operand{ operand: operand }
+        }
+        _ => base = rows.operand_base(mark, operand)
+    }
+    var step: checked::Step = p.step
+    match step {
+        checked::Step.Item => step.index.index = layout.start(step.index.index)
+        checked::Step.RawItem => step.index.index = layout.start(step.index.index)
+        _ => {}
+    }
+    let projection = checked::Projection{ base: base, step: step, result: site }
+    rows->add_place(mark, layout.prefix, checked::Place.Projected{ projection: projection })
+}
+
+// A field write has no object reads on the wire. Replace the field chain
+// with a single destination, which holds the indices.
+fn (s: mut Walk)->assignment_target_fact(b: BodyInput, t: checked::Type, replaces: bool) {
+    if !s.events.enabled || s.reason != 0 || s.pending != 0 {
+        return
+    }
+    let replaceable: bool = b.fact_owner(t) || b.is_loaded_slice(t.base())
+    if s.path == 0 || (!s->plain(b, t) && (!replaceable || !replaces)) {
+        s->missing(1612)
+        return
+    }
+    let local: u32 = s.locals[s.root(s.path) - 1].index
+    let f: mut WalkEvents = mut s.events
+    if !f->discard_place(usize(f.current), s.value, t, local, s.steps) {
+        s->missing(1612)
+        return
+    }
+    f->destination(f.current, t, local, s.steps)
+}
+
+// A store and a writable argument both use the resolved path directly.
+// A field-only path has no subscript operands to preserve on the wire.
+fn (f: mut WalkEvents)->discard_place(
+    first: usize,
+    operand: ?checked::ExprId,
+    t: checked::Type,
+    local: u32,
+    path: []checked::PathStep,
+) bool {
+    // Payload projections share the operand reservation. All other
+    // projections have a distinct read between the destination and root.
+    var end: usize = first
+    var deferred = false
+    for step in path {
+        match step {
+            checked::PathStep.Payload => continue
+            checked::PathStep.Item, checked::PathStep.VariantField => deferred = true
+            checked::PathStep.Field => {}
+            _ => return false
+        }
+        end += 1
+    }
+    if (
+        end >= f.uses.len()
+        || f.uses[first].expr != operand
+        || f.outer_value(u32(first) + 1).source != t
+        || path.len() > f.projections.len()
+    ) {
+        return false
+    }
+    let base: checked::ValueRow = f.uses[end].value
+    if base.backing != checked::Backing.Place || base.place.index != local {
+        return false
+    }
+    if deferred {
+        if !f->defer_indices(first, end + 1, path) {
+            return false
+        }
+    } else {
+        if end + 1 != f.uses.len() {
+            return false
+        }
+        f.projections->keep_first(f.projections.len() - path.len())
+    }
+    f.uses->keep_first(first)
+    return !f.names_after(u32(first))
+}
+
+// Whether a table still names a site after `last`. The sites from there on are
+// numbered anew, so what is left would be taken for another expression's.
+// Calls, conversions, members and runs are moved by the row that links to them.
+fn (f: WalkEvents).names_after(last: u32) bool {
+    for site in f.borrowed_temps {
+        if site > last {
+            return true
+        }
+    }
+    for debt in f.cleanup {
+        if debt.site > last {
+            return true
+        }
+    }
+    for part in f.components {
+        if part.object.index > last || part.input.index > last {
+            return true
+        }
+    }
+    for p in f.projections {
+        if p.site > last {
+            return true
+        }
+    }
+    return false
+}
+
+struct WalkIndexPoint {
+    mark: usize,
+    debt: WalkDebt,
+}
+
+// A value that an index lends to a call, until the end of the statement.
+struct WalkIndexTemp {
+    mark: usize,
+    site: u32,
+}
+
+struct WalkIndexPart {
+    mark: usize,
+    part: checked::Component,
+}
+
+// Subscripts survive even though the object reads disappear. Preserve
+// their own projected operands in completion order, interleaved with the
+// destination steps. Site zero marks a step of the destination itself.
+fn (f: mut WalkEvents)->defer_indices(first: usize, start: usize, path: []checked::PathStep) bool {
+    var before: usize = f.projections.len()
+    for before != 0 && usize(f.projections[before - 1].site) > first {
+        before -= 1
+    }
+    let d = WalkShift{ from: u32(start), to: 0, before: u32(before), after: 0, .. }
+    let mark: usize = f.indices.len()
+    for f.components.len() != 0 {
+        let last: usize = f.components.len() - 1
+        var part: checked::Component = f.components[last]
+        if usize(part.object.index) <= first {
+            break
+        }
+        part.object.index = d.site(part.object.index)
+        part.input.index = d.site(part.input.index)
+        f.index_parts->push(WalkIndexPart{ mark: mark, part: part })
+        f.components->keep_first(last)
+    }
+    for f.borrowed_temps.len() != 0 {
+        let last: usize = f.borrowed_temps.len() - 1
+        let site: u32 = f.borrowed_temps[last]
+        if usize(site) <= first {
+            break
+        }
+        if usize(site) <= start {
+            return false
+        }
+        f.index_temps->push(WalkIndexTemp{ mark: mark, site: d.site(site) })
+        f.borrowed_temps->keep_first(last)
+    }
+    // A subscript of a bound result fails after the pending replacement owner
+    // has acquired its home. Keep its exit with the deferred operands.
+    for f.cleanup.len() != 0 {
+        let last: usize = f.cleanup.len() - 1
+        var debt: WalkDebt = f.cleanup[last]
+        if usize(debt.site) <= first {
+            break
+        }
+        if usize(debt.site) <= start {
+            return false
+        }
+        // What an index takes, tests, lends or ends stays with its operand.
+        debt = f->shift_debt(d, debt)
+        f.index_points->push(WalkIndexPoint{ mark: mark, debt: debt })
+        f.cleanup->keep_first(last)
+    }
+    var cursor: usize = start
+    var place: usize = before
+    for step in path {
+        match step {
+            checked::PathStep.Item => {
+                let next: u32 = f.after_input(u32(cursor + 1), step.at.index)
+                if next <= u32(cursor + 1) || usize(next - 1) > f.uses.len() {
+                    return false
+                }
+                let root: usize = cursor
+                for cursor < usize(next - 1) {
+                    let original: WalkUse = f.uses[cursor]
+                    var moved: WalkUse = f->shift_use(d, original, cursor == root)
+                    if cursor == root {
+                        moved.parent = 0
+                    }
+                    f.indices->push(moved)
+                    cursor += 1
+                }
+                for place < f.projections.len() && usize(f.projections[place].site) > start {
+                    place += 1
+                }
+            }
+            _ => {}
+        }
+        if place >= f.projections.len() || usize(f.projections[place].site) > start {
+            return false
+        }
+        let actual: ?checked::Step = f.projections[place].step
+        match step {
+            checked::PathStep.Item => {
+                match actual {
+                    checked::Step.Item => {}
+                    null, _ => return false
+                }
+            }
+            checked::PathStep.VariantField => {
+                match actual {
+                    checked::Step.VariantField => {}
+                    null, _ => return false
+                }
+            }
+            _ => {
+                match actual {
+                    checked::Step.Payload, checked::Step.Field => {}
+                    null, _ => return false
+                }
+            }
+        }
+        place += 1
+    }
+    if cursor != f.uses.len() || place != f.projections.len() {
+        return false
+    }
+    f.indices[mark..]->reverse()
+    for place != before {
+        place -= 1
+        var p: WalkProjection = f.projections[place]
+        if usize(p.site) > start {
+            p = f->shift_place(d, p)
+        } else {
+            let step: ?checked::Step = p.step
+            match step {
+                checked::Step.VariantField, checked::Step.Item => p.site = 0
+                null, _ => continue
+            }
+        }
+        f.index_places->push(p)
+    }
+    f.projections->keep_first(before)
+    return true
+}
+
+fn (f: mut WalkEvents)->restore_step(target: u32, before: u32) checked::Step {
+    let d = WalkShift{ from: 0, to: target, before: 0, after: before, .. }
+    for let p = f.index_places->pop() {
+        if p.site != 0 {
+            let moved: WalkProjection = f->shift_place(d, p)
+            f.projections->push(moved)
+            continue
+        }
+        let step: ?checked::Step = p.step
+        match step {
+            checked::Step.VariantField => return step
+            checked::Step.Item => {
+                let input = u32(f.uses.len()) + 1
+                let end: u32 = d.site(f.indices[f.indices.len() - 1].end)
+                for u32(f.uses.len()) + 1 < end {
+                    let last: usize = f.indices.len() - 1
+                    let original: WalkUse = f.indices[last]
+                    let moved: WalkUse = f->shift_use(d, original, false)
+                    f.indices->keep_first(last)
+                    f.uses->push(moved)
+                }
+                return checked::Step.Item{ index: checked::OccId{ index: input } }
+            }
+            null, _ => break
+        }
+    }
+    panic("missing destination step")
+}
+
+fn (f: mut WalkEvents)->destination(
+    site: u32,
+    t: checked::Type,
+    local: u32,
+    path: []checked::PathStep,
+) {
+    let target = u32(f.uses.len()) + 1
+    f.uses->push(WalkUse{ parent: site, .. })
+    f->finish_destination(target, t, local, path)
+}
+
+fn (f: mut WalkEvents)->finish_destination(
+    target: u32,
+    t: checked::Type,
+    local: u32,
+    path: []checked::PathStep,
+) {
+    let site: u32 = f.uses[usize(target - 1)].parent
+    let before = u32(f.projections.len())
+    var place = checked::PlaceId{ index: local }
+    for i, step in path {
+        let projection: checked::Step
+        match step {
+            checked::PathStep.Field => projection = checked::Step.Field{ field: step.field }
+            checked::PathStep.Payload => projection = checked::Step.Payload
+            checked::PathStep.Item, checked::PathStep.VariantField => {
+                projection = f->restore_step(target, before)
+            }
+            _ => panic("unexpected assignment path")
+        }
+        f.projections->push(
+            WalkProjection{
+                site: target,
+                step: projection,
+                target: place,
+                previous: i != 0,
+                intermediate: i + 1 != path.len(),
+                ..
+            },
+        )
+        place.index = u32(f.projections.len()) - 1
+    }
+    if f.index_points.len() != 0 && f.uses.len() > usize(target) {
+        let d = WalkShift{ from: 0, to: target, before: 0, after: before, .. }
+        for f.index_points.len() != 0 {
+            let last: usize = f.index_points.len() - 1
+            if f.index_points[last].mark != f.indices.len() {
+                break
+            }
+            let saved: WalkDebt = f.index_points[last].debt
+            let debt: WalkDebt = f->shift_debt(d, saved)
+            f.cleanup->push(debt)
+            f.index_points->keep_first(last)
+        }
+    }
+    for f.index_parts.len() != 0 && f.uses.len() > usize(target) {
+        let last: usize = f.index_parts.len() - 1
+        if f.index_parts[last].mark != f.indices.len() {
+            break
+        }
+        var part: checked::Component = f.index_parts[last].part
+        part.object.index += target
+        part.input.index += target
+        f.components->push(part)
+        f.index_parts->keep_first(last)
+    }
+    // What an index lent ends with the statement, wherever the destination stands.
+    for f.index_temps.len() != 0 && f.uses.len() > usize(target) {
+        let last: usize = f.index_temps.len() - 1
+        if f.index_temps[last].mark != f.indices.len() {
+            break
+        }
+        f.borrowed_temps->push(f.index_temps[last].site + target)
+        f.index_temps->keep_first(last)
+    }
+    f.uses[usize(target - 1)] = WalkUse{
+        edge: WalkEdge.Destination{
+            projected: path.len() != 0,
+            path: checked::Run<checked::PathStep>{ .. },
+        },
+        parent: site,
+        end: u32(f.uses.len()) + 1,
+        value: checked::ValueRow{
+            source: t,
+            mode: checked::Mode.WritePlace,
+            place: place,
+            backing: checked::Backing.Place,
+        },
+        ..
+    }
+}
+
+fn (f: mut WalkEvents)->assignment(
+    site: u32,
+    a: checked::Assign,
+    owner: bool,
+    local: checked::Local,
+    path: []checked::PathStep,
+) bool {
+    if usize(site) >= f.uses.len() {
+        return false
+    }
+    let target: u32
+    let input: u32
+    let end = u32(f.uses.len()) + 1
+    // Owners crossing the bound call have already been acquired. Static
+    // strings and null replace an owner without transferring a temporary.
+    let take: bool
+    if a.bind != null {
+        take = owner && f.uses[usize(site)].owner == WalkOwner.Argument
+        // The bound destination follows the entire input, even for +=.
+        input = site + 1
+        target = f.after_input(input, a.value)
+        if (
+            target == 0
+            || f.after_input(target + 1, a.bind) == 0
+            || f.uses[usize(target - 1)].end != end
+        ) {
+            return false
+        }
+        if take {
+            f->commit_inputs(site, checked::PointRole.ExpressionFinish, 1)
+        }
+    } else {
+        target = site + 1
+        if usize(target) > f.uses.len() {
+            return false
+        }
+        let dest: WalkUse = f.uses[usize(target - 1)]
+        input = dest.end
+        if usize(input) > f.uses.len() {
+            return false
+        }
+        match dest.edge {
+            WalkEdge.Destination => {
+                if dest.value.source != a.type {
+                    return false
+                }
+            }
+            _ => return false
+        }
+        take = owner && f->taken(input - 1, a.value)
+    }
+    if owner && a.path.count != 0 {
+        f.uses[usize(target - 1)].edge = WalkEdge.Destination{ projected: true, path: a.path }
+    }
+    if usize(input) > f.uses.len() {
+        return false
+    }
+    let value: WalkUse = f.uses[usize(input - 1)]
+    if value.expr != a.value || (a.bind == null && value.end != end) {
+        return false
+    }
+    if owner {
+        f.cleanup->push(
+            WalkDebt{
+                site: site,
+                role: checked::PointRole.BeforeReplace,
+                local: a.local,
+                owner: path.len() == 0 && !local.by_ref,
+                live: take,
+                ..
+            },
+        )
+    }
+    let binding: ?u32
+    if a.bind == null {
+        binding = a.local
+    } else {
+        binding = null
+    }
+    f.uses[usize(site - 1)].edge = WalkEdge.Store{
+        local: binding,
+        take: take,
+        target: target,
+        input: input,
+    }
+    return true
+}
+
+// Read the final destination after branch relocation. A whole writable
+// parameter is the caller's place and has no projection of its own.
+fn (f: WalkEvents).replacement(site: u32) ?checked::PlaceId {
+    let edge: WalkEdge = f.uses[usize(site - 1)].edge
+    match edge {
+        WalkEdge.Store => {
+            let dest: WalkUse = f.uses[usize(edge.target - 1)]
+            match dest.edge {
+                WalkEdge.Destination => {
+                    if dest.edge.projected {
+                        return dest.value.place
+                    }
+                    return null
+                }
+                _ => panic("missing destination")
+            }
+        }
+        _ => panic("missing store")
+    }
+}

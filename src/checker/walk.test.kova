@@ -1,0 +1,128 @@
+import std
+import std::testing
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+test "a walk publishes its root only on acceptance" (io: std::Io) {
+    var w = BodyWorkspace.new()
+    var c: Rules = trial_rules()
+    for i, text in ["fn main() {}", "fn main() bool {}", "fn main() {}"] {
+        c.src = diag::Source.init("job.kova", text.clone())
+        c.input.span.end = u32(text.len())
+        c.input.result = null
+        if i == 1 {
+            c.input.result = checked::BOOL
+        }
+        c.diags.items->clear()
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        c.input->cache_qualified(1, call_reader(checked::BOOL))
+        let before: u32 = c.out.body_count()
+        let result: BodyOutcome = try w->check_deferred(
+            mut c.out,
+            mut c.src,
+            mut c.file,
+            0,
+            mut c.input,
+            mut c.diags,
+            io,
+        )
+        testing::expect(c.input.qualified_added.len() == 0 && c.input.qualified.contains(1))
+        testing::expect(c.out.body_count() == before + 1)
+        match result {
+            BodyOutcome.Unparsed => panic("expected a parsed function")
+            BodyOutcome.Published => {
+                let row: checked::Body = c.out.body(result.body)
+                if i == 1 {
+                    testing::expect(w.walk.accepted == null && w.walk.refusal != 0)
+                    testing::expect(row.erred && c.diags.items[0].name == "missing-return")
+                } else {
+                    testing::expect(w.walk.accepted == result.body && c.diags.items.len() == 0)
+                    let id: ?checked::FactsId = row.facts
+                    if id == null {
+                        panic("missing root packet")
+                    }
+                    // A caller with a C mark can reach any published function.
+                    testing::expect(w.can_collect_edges(row, true))
+                    let facts: checked::Facts = c.out.fact_rows().facts(id)
+                    let packet: checked::Template = c.out.fact_rows().template(facts.template)
+                    testing::expect(packet.occurrences.count == 1 && packet.binding_count == 0)
+                    try c.out.fact_rows().check_template(packet)
+                    try c.out.fact_rows().check_overlay(facts)
+                }
+            }
+        }
+    }
+}
+
+fn (c: mut Rules)->i8_slice_type() checked::Type {
+    let origin = SourceRef.Std{ index: 0 }
+    let decl: u32 = c.input.types.len()
+    c.input.types->append(TypeRow{ name: SLICE_DECL, src: origin, .. })
+    let slice: checked::Type = checked::Type.of_named(c.input.types.len())
+    c.input.types->append(
+        TypeRow{
+            name: "[]i8",
+            src: origin,
+            generic: decl,
+            args: List<checked::Type>.from([checked::TYPE_I8]),
+            ..
+        },
+    )
+    return slice
+}
+
+test "a whole array passed as a slice retains its backing operand" {
+    var c: Rules = trial_rules()
+    let slice: checked::Type = c->i8_slice_type()
+    let array: checked::Type = c.input.types->array(0, checked::TYPE_I8)
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let items: checked::ExprRun = s.out->add_items([])
+    s->emit(array, checked::ExprKind.BorrowedItems{ items: items })
+    let operand: ?checked::ExprId = s.value
+    let result: checked::Type = s->fit(c.input, array, slice)
+    let fitted: ?checked::ExprId = s.value
+    testing::expect(result == slice && s.reason == 0)
+    if fitted == null {
+        panic("missing array slice")
+    }
+    let k: checked::ExprKind = s.out.expr(fitted).kind
+    match k {
+        checked::ExprKind.ArraySlice => testing::expect(k.operand == operand)
+        _ => panic("missing array backing")
+    }
+}
+
+test "a body sees no expression marked in the body before it" (io: std::Io) {
+    let first = "fn f(x: usize) usize { return x + x + x + x + x + x + x + x + x + x + x + x }"
+    let second = "fn f(x: String) usize {\nlet a = x\nlet b = a\nreturn b.len()\n}"
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    for i, text in [first, second] {
+        var c: Rules = trial_rules()
+        c.src = diag::Source.init("marks.kova", text.clone())
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        if i == 0 {
+            c.input.params->push(checked::USIZE)
+        } else {
+            c.input.params->push(checked::STRING)
+        }
+        c.input.result = checked::USIZE
+        let decl: ast::Decl = c.file.decls[0]
+        let block: ast::Block
+        match decl {
+            ast::Decl.Func => {
+                block = ast::Block{ stmts: decl.value.body, start: 0, end: u32(text.len()), .. }
+            }
+            _ => panic("expected a function")
+        }
+        s.file = s.out->intern(c.src.name)
+        s->decide(mut c.input, c.src, c.file.arena, decl, block, false)
+        testing::expect(s.reason == 0)
+        if i == 0 {
+            testing::expect(s.scalars.len() > 20 && s.scalars.contains(1))
+        } else {
+            testing::expect(s.scalars.len() == 1)
+        }
+    }
+}

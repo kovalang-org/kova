@@ -1,0 +1,528 @@
+import kova_compiler::checked
+
+fn (s: mut Walk)->group_header_fact(site: u32, header: checked::ExprId, input: checked::ExprId) {
+    if site == 0 || s.reason != 0 {
+        return
+    }
+    let f: mut WalkEvents = mut s.events
+    f->finish(site)
+    if header == input || !f.operand(site, input) {
+        s->missing(1725)
+        return
+    }
+    let t: checked::Type = s.out.expr(header).type
+    let use: mut WalkUse = mut f.uses[usize(site - 1)]
+    use.expr = header
+    use.edge = WalkEdge.Header
+    use.value = checked::ValueRow{ source: t, mode: checked::Mode.ReadView, .. }
+}
+
+fn (f: mut WalkEvents)->enter_group(local: u32) {
+    if f.enabled {
+        let site: u32 = f.current
+        f.uses[usize(site - 1)].edge = WalkEdge.Group{ local: local }
+        f.cleanup->push(WalkDebt{ site: site, role: checked::PointRole.Entry, .. })
+    }
+}
+
+fn (s: mut Walk)->group_fact(site: u32, group: checked::Group, fails: bool) {
+    if site == 0 || s.pending != 0 {
+        return
+    }
+    let f: mut WalkEvents = mut s.events
+    var next: u32 = site + 1
+    let operands: [2]?checked::ExprId = [group.cap, group.limit]
+    for expr in operands {
+        if expr != null {
+            if next == 0 || usize(next) > f.uses.len() || f.uses[usize(next - 1)].expr != expr {
+                s->missing(1737)
+                return
+            }
+            next = f.uses[usize(next - 1)].end
+        }
+    }
+    if next == 0 || usize(next) > f.uses.len() || f.cleanup.len() == 0 {
+        s->missing(1737)
+        return
+    }
+    let end: mut WalkDebt = mut f.cleanup[f.cleanup.len() - 1]
+    if end.site != next || end.role != checked::PointRole.ScopeEnd {
+        s->missing(1737)
+        return
+    }
+    // A normal group exit waits and publishes before dropping locals.
+    // An early exit uses the cancellation tail beneath those same locals.
+    end.site = site
+    end.role = checked::PointRole.GroupSuccess
+    end.local = group.local
+    end.live = fails
+}
+
+fn (s: mut Walk)->spawn_fact(b: BodyInput, site: u32, task: checked::Spawn) {
+    let f: mut WalkEvents = mut s.events
+    if usize(site) >= f.uses.len() {
+        s->missing(1738)
+        return
+    }
+    let id: ?checked::ExprId = f.uses[usize(site)].expr
+    if id == null || (task.write == null && !f.operand(site, id)) {
+        s->missing(1738)
+        return
+    }
+    let home: ?u32
+    if f->taken(site, id) && task.call.facts_result != null {
+        home = u32(f.projections.len())
+        f.projections->push(
+            WalkProjection{
+                site: site + 1,
+                step: null,
+                synthetic: checked::SyntheticRole.TaskResult,
+                extent: checked::Extent.TaskGroup,
+                ..
+            },
+        )
+    } else {
+        home = null
+    }
+    let call: WalkEdge = f.uses[usize(site)].edge
+    match call {
+        WalkEdge.Call => {
+            for i in 0..<call.count {
+                let at = usize(call.first + i)
+                f->worker_home(b, at)
+            }
+        }
+        _ => {
+            s->missing(1738)
+            return
+        }
+    }
+    if task.call.facts_result != null {
+        f.uses[usize(site)].value.source = task.call.facts_result
+    }
+    f.uses[usize(site - 1)].edge = WalkEdge.Spawn{
+        group: task.group,
+        publishes: task.write != null,
+        home: home,
+        slots: task.slots.count,
+        fails: task.fails,
+    }
+    let keep: u32 = f.retained(site)
+    f.cleanup->push(WalkDebt{ site: site, role: checked::PointRole.TaskUnstarted, keep: keep, .. })
+}
+
+// A transferred literal (notably null) has no owner during argument
+// evaluation. The task record still needs a home after the result:
+// drop it if unstarted, otherwise transfer it at invocation.
+fn (f: mut WalkEvents)->worker_home(b: BodyInput, at: usize) {
+    let arg: WalkArgument = f.arguments[at]
+    if (
+        (arg.mode != checked::Mode.Value && !arg.retained)
+        || arg.pending
+        || !b.fact_owner(f.outer_value(arg.input).source)
+    ) {
+        return
+    }
+    let link: u32 = f.uses[usize(arg.input - 1)].injection
+    if f.outer_value(arg.input).mode == checked::Mode.Copy {
+        if link == 0 {
+            f.uses[usize(arg.input - 1)].value.mode = checked::Mode.Value
+        } else {
+            f.injections[usize(link - 1)].value.mode = checked::Mode.Value
+        }
+    }
+    f.arguments[at].pending = true
+    f.projections->push(
+        WalkProjection{
+            site: arg.input,
+            step: null,
+            depth: f.depth_of(link),
+            extent: checked::Extent.TaskGroup,
+            ..
+        },
+    )
+}
+
+// The call a task runs is what comes first in its `spawn`. Behind it are the
+// indexes of the place its result goes to, which may call something too.
+fn (f: WalkEvents).worker_call(site: u32) bool {
+    if site != 0 {
+        let parent: u32 = f.uses[usize(site - 1)].parent
+        if parent != 0 && parent + 1 == site {
+            match f.uses[usize(parent - 1)].edge {
+                WalkEdge.Spawn => return true
+                _ => {}
+            }
+        }
+    }
+    return false
+}
+
+// The `spawn` at a site, with the arguments of the call its task runs.
+struct WalkWorker {
+    group: u32,
+    publishes: bool,
+    home: ?u32,
+    slots: u32,
+    fails: bool,
+    first: u32,
+    count: u32,
+}
+
+fn (f: WalkEvents).worker_of(at: u32) WalkWorker {
+    let outer: WalkEdge = f.uses[usize(at - 1)].edge
+    let inner: WalkEdge = f.uses[usize(at)].edge
+    match outer {
+        WalkEdge.Spawn => {
+            match inner {
+                WalkEdge.Call => {
+                    return WalkWorker{
+                        group: outer.group,
+                        publishes: outer.publishes,
+                        home: outer.home,
+                        slots: outer.slots,
+                        fails: outer.fails,
+                        first: inner.first,
+                        count: inner.count,
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    panic("expected the call that a task runs")
+}
+
+fn (f: WalkEvents).worker_arguments(
+    rows: mut checked::FactRows,
+    b: BodyInput,
+    call: checked::OccId,
+    layout: WalkLayout,
+    task: WalkWorker,
+) {
+    let site = checked::OccId{ index: call.index - 1 }
+    let group = checked::BindingId{ index: task.group }
+    for i in 0..<task.count {
+        let arg: WalkArgument = f.arguments[usize(task.first + i)]
+        arg.publish(mut rows, call, site, layout, i, group, b.export_facts)
+    }
+}
+
+// What the task of the `spawn` at a site captures, and its record. Gives the
+// number of captures.
+fn (f: WalkEvents).worker(
+    rows: mut checked::FactRows,
+    b: BodyInput,
+    layout: WalkLayout,
+    at: u32,
+    captures: u32,
+) u32 {
+    let task: WalkWorker = f.worker_of(at)
+    let call = checked::OccId{ index: layout.inner(at + 1) }
+    let site = checked::OccId{ index: call.index - 1 }
+    let binding = checked::BindingId{ index: task.group }
+    let use: WalkUse = f.uses[usize(at)]
+    let publication: ?checked::OccId
+    var slots = checked::Range{ .. }
+    if task.publishes {
+        publication = checked::OccId{ index: layout.start(use.end) }
+        slots.start = f.uses[usize(use.end - 1)].end
+        slots.len = task.slots
+    } else {
+        publication = null
+    }
+    for i in 0..<task.count {
+        let arg: WalkArgument = f.arguments[usize(task.first + i)]
+        let input: u32 = arg.worker_operand()
+        let operand = checked::OccId{ index: layout.start(input) }
+        let mode: checked::Mode = arg.mode
+        let take: bool = (
+            arg.retained || mode == checked::Mode.Value || mode == checked::Mode.ItemRun
+        )
+        let writable: bool = mode == checked::Mode.WritePlace || mode == checked::Mode.WriteView
+        // A record can be passed by view at the call boundary but travel
+        // by value to the worker. Only the capture takes the snapshot.
+        let action: checked::CaptureAction
+        let value: checked::ValueRow = f.outer_value(input)
+        let source: checked::Type = value.source
+        var captured: checked::Mode = mode
+        var delivery: checked::Delivery = checked::Delivery.Direct
+        if take {
+            captured = checked::Mode.Value
+            action = checked::CaptureAction.Take
+            if arg.retained {
+                delivery = checked::Delivery.RetainedByTask
+            } else {
+                delivery = checked::Delivery.PassedToWorker
+            }
+        } else if b.worker_capability(source) != null {
+            action = checked::CaptureAction.Narrow
+        } else if value.mode == checked::Mode.Callback {
+            action = checked::CaptureAction.Snapshot
+            captured = value.mode
+        } else if (
+            writable
+            || (
+                !b.types.is_plain(source)
+                // The task gets a copy of a bare literal's view.
+                && (value.mode != checked::Mode.Copy || source != checked::STRING)
+            )
+        ) {
+            action = checked::CaptureAction.Forward
+            captured = value.mode
+        } else {
+            action = checked::CaptureAction.Snapshot
+            captured = checked::Mode.Copy
+        }
+        rows->push_capture(
+            checked::Capture{
+                source: checked::CaptureSource.Operand{ operand: operand },
+                role: checked::CaptureRole.Worker{ index: i },
+                type: checked::ValueType{ source: source, mode: captured },
+                action: action,
+                uses: checked::Uses{
+                    read: true,
+                    write: writable,
+                    borrow: action == checked::CaptureAction.Forward,
+                    move: take,
+                },
+                delivery: delivery,
+            },
+        )
+    }
+    var slot: u32 = slots.start
+    for i in 0..<slots.len {
+        let operand = checked::OccId{ index: layout.start(slot) }
+        rows->push_capture(
+            checked::Capture{
+                source: checked::CaptureSource.Operand{ operand: operand },
+                role: checked::CaptureRole.SavedOperand{ index: i },
+                type: checked::ValueType{
+                    source: f.outer_value(slot).source,
+                    mode: checked::Mode.Copy,
+                },
+                action: checked::CaptureAction.Snapshot,
+                uses: checked::Uses{ read: true, .. },
+                ..
+            },
+        )
+        slot = f.uses[usize(slot - 1)].end
+    }
+    rows->push_capture_site(
+        checked::CaptureSite{
+            site: site,
+            entries: checked::Range{ start: captures, len: task.count + slots.len },
+        },
+    )
+    let result_home: ?checked::PlaceId
+    if task.home != null {
+        result_home = checked::PlaceId{ index: layout.places + task.home }
+    } else {
+        result_home = null
+    }
+    rows->push_task_record(
+        checked::TaskRecord{
+            site: site,
+            call: call,
+            publication: publication,
+            result_home: result_home,
+            group: binding,
+            propagates_error: task.fails,
+        },
+    )
+    return task.count + slots.len
+}
+
+fn (p: mut WalkPacket)->worker_points(
+    rows: mut checked::FactRows,
+    site: checked::OccId,
+    layout: WalkLayout,
+    args: []WalkArgument,
+) {
+    for arg in args {
+        if arg.run != 0 {
+            let run: WalkRun = layout.runs[usize(arg.run - 1)]
+            if run.items == checked::ItemsIntent.List {
+                run.worker_list(mut rows, p.mark, layout, site)
+            }
+        }
+    }
+    // Before invocation the record drops its arguments in reverse. At
+    // invocation it transfers owned formals in order. Retained arguments
+    // still belong to the record and drop in reverse at completion.
+    var actions: checked::Range = rows->add_actions(p.mark, [])
+    var i: usize = args.len()
+    for i > 0 {
+        i -= 1
+        let release: checked::Action
+        if args[i].run != 0 {
+            let run: WalkRun = layout.runs[usize(args[i].run - 1)]
+            if run.items == checked::ItemsIntent.List {
+                continue
+            }
+            release = run.drop_action(layout)
+        } else if args[i].pending {
+            let input = checked::OccId{ index: layout.start(args[i].worker_operand()) }
+            release = checked::Action{
+                target: checked::Target.Temporary{ site: input },
+                kind: checked::ActionKind.Drop,
+                ..
+            }
+        } else {
+            continue
+        }
+        if p.census != null {
+            p.census->effect(site, checked::PointRole.TaskUnstarted, release)
+        }
+        rows->push_action(release)
+        actions.len += 1
+    }
+    p->call_point(mut rows, site, checked::PointRole.TaskUnstarted, actions)
+    // Invocation and completion belong to the worker, outside the parent
+    // unwind path. They still contribute transitions to this packet.
+    p.tail = null
+    p->invoke(mut rows, site, layout, args, checked::PointRole.TaskInvoked)
+    var complete: checked::Range = rows->add_actions(p.mark, [])
+    for arg in args.reversed() {
+        if arg.retained && arg.pending {
+            let input = checked::OccId{ index: layout.start(arg.worker_operand()) }
+            let release = checked::Action{
+                target: checked::Target.Temporary{ site: input },
+                kind: checked::ActionKind.Drop,
+                ..
+            }
+            if p.census != null {
+                p.census->effect(site, checked::PointRole.TaskCompleted, release)
+            }
+            rows->push_action(release)
+            complete.len += 1
+        }
+    }
+    p->call_point(mut rows, site, checked::PointRole.TaskCompleted, complete)
+}
+
+fn (p: mut WalkPacket)->open_workers(rows: mut checked::FactRows, local: u32) {
+    let actions: checked::Range = rows->add_actions(
+        p.mark,
+        [
+            group_action(local, checked::ActionKind.Cancel),
+            group_action(local, checked::ActionKind.Wait),
+            group_action(local, checked::ActionKind.Close),
+            group_action(local, checked::ActionKind.EndBorrow),
+        ],
+    )
+    if p.census != null {
+        p.census->keep(
+            p.tail,
+            Duty{
+                target: group_action(local, checked::ActionKind.Close).target,
+                resource: RulesDutyResource.Group,
+                ..
+            },
+        )
+    }
+    p.tail = rows->add_tail(p.mark, p.tail, actions)
+}
+
+fn (p: mut WalkPacket)->join_workers(
+    rows: mut checked::FactRows,
+    site: checked::OccId,
+    local: u32,
+    opened: ?checked::TailId,
+    fails: bool,
+) {
+    let after: checked::Range = rows->add_actions(
+        p.mark,
+        [
+            group_action(local, checked::ActionKind.Close),
+            group_action(local, checked::ActionKind.EndBorrow),
+        ],
+    )
+    let actions: checked::Range = rows->add_actions(
+        p.mark,
+        [
+            group_action(local, checked::ActionKind.Wait),
+            group_action(local, checked::ActionKind.Publish),
+        ],
+    )
+    if p.census != null {
+        let role = checked::PointRole.GroupSuccess
+        p.census->edge(site, role, p.tail, opened)
+        p.census->effect(site, role, group_action(local, checked::ActionKind.Publish))
+        p.census->effect(site, role, group_action(local, checked::ActionKind.Close))
+    }
+    rows->add_point(
+        checked::Cleanup{
+            point: checked::Point{ site: site, role: checked::PointRole.GroupSuccess, .. },
+            actions: actions,
+            head: p.tail,
+            stop: opened,
+            after: after,
+        },
+    )
+    if fails {
+        let failure: checked::Range = rows->add_actions(
+            p.mark,
+            [
+                group_action(local, checked::ActionKind.Wait),
+                group_action(local, checked::ActionKind.TakeError),
+            ],
+        )
+        if p.census != null {
+            let role = checked::PointRole.GroupFailure
+            p.census->edge(site, role, p.tail, opened)
+            p.census->effect(site, role, group_action(local, checked::ActionKind.TakeError))
+            p.census->effect(site, role, group_action(local, checked::ActionKind.Close))
+        }
+        rows->add_point(
+            checked::Cleanup{
+                point: checked::Point{ site: site, role: checked::PointRole.GroupFailure, .. },
+                actions: failure,
+                head: p.tail,
+                stop: opened,
+                after: after,
+            },
+        )
+    }
+}
+
+// Enqueue hands the intact List to the record. Only invocation separates
+// the live items from the buffer, which stays until the worker completes.
+fn (r: WalkRun).worker_list(
+    rows: mut checked::FactRows,
+    mark: checked::FactMark,
+    layout: WalkLayout,
+    site: checked::OccId,
+) {
+    let record = checked::Target.Storage{
+        place: checked::PlaceId{ index: layout.places + r.home + 1 },
+    }
+    let parent = checked::Target.Temporary{ site: r.source(layout) }
+    let roles: [_]checked::PointRole = [
+        checked::PointRole.TaskEnqueue,
+        checked::PointRole.TaskUnstarted,
+        checked::PointRole.TaskInvoked,
+        checked::PointRole.TaskCompleted,
+    ]
+    let actions: [_]checked::Action = [
+        checked::Action{ target: parent, kind: checked::ActionKind.Transfer, .. },
+        checked::Action{ target: record, kind: checked::ActionKind.Drop, .. },
+        checked::Action{ target: record, kind: checked::ActionKind.Transfer, .. },
+        r.release(layout),
+    ]
+    for i, role in roles {
+        let span: checked::Range = rows->add_actions(mark, [actions[i]])
+        rows->add_point(
+            checked::Cleanup{
+                point: checked::Point{ site: site, role: role, ordinal: r.worker },
+                actions: span,
+                ..
+            },
+        )
+    }
+}
+
+fn (arg: WalkArgument).worker_operand() u32 {
+    return arg.input + u32(arg.backing)
+}

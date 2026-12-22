@@ -1,0 +1,929 @@
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+// Equality observes each handle field in place. Do not extend that
+// permission to a nested receiver, call argument, or stored copy.
+fn (s: mut Walk)->observe_field(a: ast::Arena, e: ast::ExprRef) {
+    let inner: ast::ExprRef = e.strip_parens(a)
+    let k: ast::ExprKind = a.expr(inner).kind
+    match k {
+        ast::ExprKind.Field => s.observed_field = inner.index
+        // An item of a field that is an array of pointers.
+        ast::ExprKind.Index => s->observe_field(a, k.object)
+        _ => {}
+    }
+}
+
+// Whether `whole` is `e` or an item of it, at any depth of arrays.
+fn item_of(a: ast::Arena, whole: ast::ExprRef, e: ast::ExprRef) bool {
+    var at: ast::ExprRef = whole.strip_parens(a)
+    for at != e {
+        let k: ast::ExprKind = a.expr(at).kind
+        match k {
+            ast::ExprKind.Index => at = k.object.strip_parens(a)
+            _ => return false
+        }
+    }
+    return true
+}
+
+// Whether the expression `at` is `e` or an item of it.
+fn names_item(a: ast::Arena, at: ?u32, e: ast::ExprRef) bool {
+    return at != null && item_of(a, ast::ExprRef{ index: at }, e)
+}
+
+// Whether `t` is a raw pointer, or an array of them at any depth.
+fn (types: TypeStore).pointer_items(t: checked::Type) bool {
+    let item: ?checked::Type = types.array_item(t)
+    if item != null {
+        return types.pointer_items(item)
+    }
+    return types.pointee(t.base()) != null
+}
+
+struct WalkHandleField {
+    expr: ast::ExprRef,
+    owner: checked::Type,
+}
+
+// The type alone proves nothing: a comparison, a C call and `ptr::read` use
+// the pointer where it lies. A binding, a result, an ordinary argument and
+// the operands of `ptr::of` and `ptr::cast` copy it.
+fn (s: mut Walk)->handle_read(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    owner: checked::Type,
+    root: ?ast::ExprRef,
+) {
+    let id: ?u32 = owner.named_index()
+    if id == null || !b.types.holds(id) || b.is_from_std(b.types.row(id).src) {
+        return
+    }
+    let row: TypeRow = b.types.row(id)
+    if row.exported || row.param || row.c_record != null {
+        return
+    }
+    s.handle_field = WalkHandleField{ expr: e, owner: owner }
+    var whole: ast::ExprRef = e
+    var copied: bool = s.copied_pointer == e.index
+    if root != null && item_of(a, root, e) {
+        whole = root.strip_parens(a)
+        copied = true
+    }
+    if !copied {
+        let kept: ?ast::ExprRef = s.kept_part(a, e)
+        if kept != null {
+            whole = kept
+            copied = true
+        }
+    }
+    if copied {
+        s->handle_pointer(b, src, a, whole)
+    }
+}
+
+fn (s: mut Walk)->handle_argument(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+    f: Callee,
+) {
+    let h: ?WalkHandleField = s.handle_field
+    if (
+        h == null
+        || s.reason != 302
+        || s.refusal != 0
+        || f.type_params.len() != 0
+        || b.is_from_std(f.access.src)
+    ) {
+        return
+    }
+    let k: ast::ExprKind = a.expr(arg.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.BorrowMut => {
+            if k.value.strip_parens(a) == h.expr {
+                s->handle_pointer(b, src, a, h.expr)
+            }
+        }
+        _ => {
+            if item_of(a, arg, h.expr) {
+                s->handle_pointer(b, src, a, arg.strip_parens(a))
+            }
+        }
+    }
+}
+
+// The name a place starts with, or `h` where it starts with anything else.
+fn place_name(src: diag::Source, a: ast::Arena, e: ast::ExprRef) String {
+    var base: ast::ExprRef = e.strip_parens(a)
+    for {
+        let k: ast::ExprKind = a.expr(base).kind
+        match k {
+            ast::ExprKind.Field => base = k.object.strip_parens(a)
+            ast::ExprKind.Index => base = k.object.strip_parens(a)
+            ast::ExprKind.Name => return src.spelling(k.text).clone()
+            _ => return "h"
+        }
+    }
+}
+
+fn (s: mut Walk)->handle_pointer(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) {
+    let h: ?WalkHandleField = s.handle_field
+    if h == null {
+        return
+    }
+    let x: String = source_of(src, a, e)
+    let holder: String = b.table_type_name(h.owner, src, b.units)
+    let name: String = place_name(src, a, h.expr)
+    var at: u32 = a.expr(e).start
+    if s.copied_pointer == e.index && s.copied_at != null {
+        at = s.copied_at
+    }
+    if s.copied_pointer == e.index {
+        let message: String
+        let fix: String
+        if s.copied_at == null {
+            message = "`${x}` is a pointer into `${holder}`, a handle: casting it would copy the pointer away from the handle"
+            fix = "use the pointer in place at its declared type, or wrap the operation in C and pass the field directly to that wrapper"
+        } else {
+            message = "`${x}` is `${holder}`'s pointer, used where it lies: its address is a second way to it, which `ptr::read` copies out, and `mut` and `lock` on the handle can't see"
+            fix = "give C the pointer itself, `${x}`; where C writes one there during the call, pass the field, `mut ${x}`"
+        }
+        s.reports->add(src, at, "handle-pointer", own message, own fix)
+        s.refusal = 302
+        return
+    }
+    s.reports->add(
+        src,
+        at,
+        "handle-pointer",
+        "`${x}` is `${holder}`'s pointer, used where it lies: a copy would be a second way into the C object, which `mut` and `lock` on `${name}` can't see",
+        "use it in place, in a comparison or as an argument of a `ptr::` call, and test it again where a narrowing is needed; or declare the helper on the handle, `fn (${name}: mut ${holder})->…()`",
+    )
+    s.refusal = 302
+}
+
+// What C keeps in a handle is used where it lies: an `indirect` field isn't
+// read whole, nor is a pointer of a C struct or a C struct that holds one.
+fn (s: mut Walk)->held_in_place(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    object: checked::ExprId,
+    field: ?Field,
+) {
+    let at: u32 = e.index
+    if (
+        src.in_std
+        || s.reason != 0
+        || s.base_expr == at
+        || s.borrow_wrapper == at
+        || s.write_expr == at
+        || names_item(a, s.target, e)
+        || (s.observed_field != null && item_of(a, e, ast::ExprRef{ index: s.observed_field }))
+        || names_item(a, s.pointer_input, e)
+    ) {
+        return
+    }
+    let t: checked::Type = b.held_type(s.out.expr(object).type, field)
+    let whole: bool = field != null && field.is_indirect && field.c_written != null
+    if (!whole && !b.types.reaches_c(t)) || lent_mut(a, e) {
+        return
+    }
+    let x: String = source_of(src, a, e)
+    // `ptr::of(x.part)` takes the place, not what lies in it.
+    if whole && s.borrow_literal != at && s.address_of != e {
+        if s.keeps_value(a, e) {
+            let part: String = b.types.first_part(t)
+            s.reports->add(
+                src,
+                a.expr(e).start,
+                "indirect-copy",
+                "`${x}` is an `indirect` field of a C type, which stays at one address, as C may keep it, and isn't read whole: a copy elsewhere is a value C doesn't know",
+                "pass it where it lies, `mut ${x}` or `${x}` to a function, or `ptr::of(mut ${x})` where C keeps the address; or read the fields wanted, as `${x}.${part}`",
+            )
+            s->told(b, src, a, e)
+        }
+        s->stop(302)
+        return
+    }
+    if !b.types.reaches_c(t) {
+        return
+    }
+    let holder: ?checked::Type = s.holder_of(b, object)
+    if holder == null {
+        return
+    }
+    s->stop(302)
+    if b.types.pointee(t.base()) != null {
+        // An item of a Kova array of pointers is reported with its field.
+        if field != null {
+            s->handle_read(b, src, a, e, holder, null)
+            if s.refusal == 0 && s.keeps_value(a, e) {
+                s->handle_pointer(b, src, a, e)
+            }
+        }
+    } else if s.keeps_value(a, e) || s.borrow_literal == at {
+        let part: String = b.types.first_part(t)
+        let root: String = place_name(src, a, e)
+        let ty: String = b.table_type_name(holder, src, b.units)
+        s.reason = 0
+        s.reports->add(
+            src,
+            a.expr(e).start,
+            "handle-pointer",
+            "`${x}` is a C struct that holds a raw pointer, in `${ty}`, a handle: a copy would be a second way into the C object, which `mut` and `lock` on the handle can't see",
+            "use it in place: pass it to a C function, or read the fields wanted, as `${x}.${part}`; or declare the helper on the handle, `fn (${root}: mut ${ty})->…()`",
+        )
+        s->told(b, src, a, e)
+        s->stop(302)
+    }
+}
+
+fn (b: BodyInput).held_type(object: checked::Type, field: ?Field) checked::Type {
+    if field == null {
+        return b.items_of(object)
+    }
+    return field.type
+}
+
+// `mut e` lends the place, however the call then reads it.
+fn lent_mut(a: ast::Arena, e: ast::ExprRef) bool {
+    for x in a.all_exprs() {
+        match x.kind {
+            ast::ExprKind.BorrowMut => {
+                if x.kind.value.strip_parens(a) == e {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+// Whether the statement binds, stores or returns the value of `e` itself, or
+// puts it in a literal that it does so with.
+fn (s: Walk).keeps_value(a: ast::Arena, e: ast::ExprRef) bool {
+    return s.kept_part(a, e) == e
+}
+
+// What the statement keeps of `e`: its value, or an item of it.
+fn (s: Walk).kept_part(a: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
+    let at: u32 = s.drops.scopes[s.drops.scopes.len() - 1].statement
+    let stmt: ast::Stmt = a.all_statements()[usize(at)]
+    let kept: ?ast::ExprRef
+    match stmt {
+        ast::Stmt.Local => kept = stmt.value.value
+        ast::Stmt.Ret => kept = stmt.value.value
+        ast::Stmt.Assign => kept = stmt.value.value
+        _ => kept = null
+    }
+    if kept == null {
+        return null
+    }
+    return part_of(a, kept.strip_parens(a), e)
+}
+
+fn part_of(a: ast::Arena, kept: ast::ExprRef, e: ast::ExprRef) ?ast::ExprRef {
+    if item_of(a, kept, e) {
+        return kept
+    }
+    let k: ast::ExprKind = a.expr(kept).kind
+    match k {
+        ast::ExprKind.ArrayLit => {
+            for item in a.operands.get(k.items) {
+                let part: ?ast::ExprRef = part_of(a, item.strip_parens(a), e)
+                if part != null {
+                    return part
+                }
+            }
+        }
+        ast::ExprKind.StructLit => {
+            for field in a.field_inits.get(k.value.fields) {
+                let part: ?ast::ExprRef = part_of(a, field.value.strip_parens(a), e)
+                if part != null {
+                    return part
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// The handle whose pointer, or C struct with one, is reached through `object`.
+fn (s: Walk).holder_of(b: BodyInput, object: checked::ExprId) ?checked::Type {
+    var at: checked::ExprId = object
+    for {
+        let v: checked::Expr = s.out.expr(at)
+        let id: ?u32 = v.type.base().named_index()
+        if id != null && b.types.holds(id) && b.handle_row(b.types.row(id)) {
+            return v.type
+        }
+        match v.kind {
+            checked::ExprKind.Field => at = v.kind.object
+            checked::ExprKind.ListIndex => at = v.kind.object
+            checked::ExprKind.Payload => at = v.kind.operand
+            _ => return null
+        }
+    }
+}
+
+fn (b: BodyInput).handle_row(row: TypeRow) bool {
+    if row.exported || row.param || row.c_record != null || b.is_from_std(row.src) {
+        return false
+    }
+    for k in 0..<row.lists() {
+        for f in row.list(k) {
+            if b.types.reaches_c(f.type) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// A raw pointer, or an array, a C struct or an `export struct` that holds one.
+// None of them holds itself, so this ends.
+fn (types: TypeStore).reaches_c(t: checked::Type) bool {
+    let id: ?u32 = t.base().named_index()
+    if id == null || !types.holds(id) {
+        return false
+    }
+    let row: TypeRow = types.row(id)
+    if row.args.len() == 1 && row.generic != id {
+        if row.pointer {
+            return types.c_function(t.base()) == null
+        }
+        if row.array != null {
+            return types.reaches_c(row.args[0])
+        }
+    }
+    if !row.exported && row.c_record == null {
+        return false
+    }
+    for f in row.fields {
+        if types.reaches_c(f.type) {
+            return true
+        }
+    }
+    return false
+}
+
+// A field of the C type that can be read on its own, for a fix to name.
+fn (types: TypeStore).first_part(t: checked::Type) String {
+    var id: ?u32 = t.base().named_index()
+    for id != null && types.holds(id) {
+        let row: TypeRow = types.row(id)
+        if row.array == null || row.generic == id {
+            for f in row.fields {
+                if !types.reaches_c(f.type) && types.c_function(f.type) == null {
+                    return f.name.clone()
+                }
+            }
+            break
+        }
+        id = row.args[0].base().named_index()
+    }
+    return "field"
+}
+
+fn (s: mut Walk)->field_rules(b: BodyInput, t: checked::Type) {
+    let id: ?u32 = t.base().named_index()
+    if id != null && b.types.holds(id) {
+        let row: TypeRow = b.types.row(id)
+        // A C function address is a value, not a pointer into the handle.
+        if row.pointer && b.types.c_function(t) == null {
+            s->stop(302)
+        } else if row.array != null && row.args.len() == 1 {
+            s->field_rules(b, row.args[0])
+        }
+    }
+}
+
+// `.copy()` is never declared, and `.clone()` of a type parameter needs a
+// bound. Which fix fits depends on what keeps the type from being plain.
+fn (s: mut Walk)->copy_error(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    object: ast::ExprRef,
+    t: checked::Type,
+    args: []ast::ExprRef,
+) checked::Type {
+    let value = LentValue{ expr: object, type: t, .. }
+    return s->advise(mut b, src, a, e, "", value, args, 323, fn(c: mut Rules) !BodyError {
+        try c->failed_copy(e, object)
+    })
+}
+
+fn all_literals(a: ast::Arena, args: []ast::ExprRef) bool {
+    for arg in args {
+        match a.expr(arg).kind {
+            ast::ExprKind.Bool, ast::ExprKind.Int, ast::ExprKind.String => {}
+            _ => return false
+        }
+    }
+    return true
+}
+
+// The byte and length intrinsics use the call start for arity but the
+// member name for the arrow. Only a bare receiver has a trivial edit.
+fn (s: mut Walk)->string_call_error(
+    src: diag::Source,
+    a: ast::Arena,
+    at: u32,
+    obj: ast::ExprKind,
+    member: ast::Name,
+    arrow: bool,
+    args: []ast::ExprRef,
+) checked::Type {
+    if !s.single_receiver(a) || !all_literals(a, args) {
+        return s->stop(31)
+    }
+    let x: String
+    match obj {
+        ast::ExprKind.Name => x = src.spelling(obj.text)
+        _ => return s->stop(31)
+    }
+    let name: String = member.text(src)
+    if arrow {
+        s.reports->add(
+            src,
+            member.start,
+            "extra-arrow",
+            "`${name}` only reads the `String` it is called on, so it is called with `.`: `->` marks a call that may change the value it is called on",
+            "write `${x}.${name}()`",
+        )
+    } else {
+        var fix = "write `${x}.${name}()`"
+        if name == "bytes" {
+            fix->append("; a run of them is a slice of it, `${x}.bytes()[a..<b]`")
+        }
+        s.reports->add(
+            src,
+            at,
+            "argument-count",
+            "`${name}` takes no values besides the `String` it is called on, but is given ${args.len()}",
+            own fix,
+        )
+    }
+    return s->refuse(1121)
+}
+
+fn (s: Walk).single_receiver(a: ast::Arena) bool {
+    return (
+        s.depth == 1
+        && s.drops.scopes.len() == 1
+        && s.reason == 0
+        && s.pending == 0
+        && s.root_stmts.count == 1
+        && is_return(a.stmts(s.root_stmts)[0])
+    )
+}
+
+fn (s: mut Walk)->float_member_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    receiver: String,
+    word: String,
+    t: checked::Type,
+    canonical: String,
+) checked::Type {
+    let node: ast::Expr = a.expr(e)
+    let text: String = source_of(src, a, e)
+    if canonical == "MIN" {
+        report_float_minimum(mut s.reports, src, node.start, t, text)
+    } else {
+        let written = "${receiver}.${canonical}"
+        let message: String = constant_spelling_message(text, written, word, canonical, false)
+        let fix = "write `${written}`"
+        let edit = diag::Piece{ start: node.start, end: node.end, text: own written, .. }
+        s.reports->add_edit(
+            src,
+            node.start,
+            "type-constant",
+            own message,
+            own fix,
+            List<diag::Piece>.from([own edit]),
+        )
+    }
+    return s->proven_part(b, src, a, e, 1123)
+}
+
+// A source build of std has package file references, not installed ones.
+// A module spelling alone cannot distinguish the two source spaces.
+fn (b: BodyInput).sees_source(src: diag::Source, origin: SourceRef) bool {
+    if src.in_std {
+        match origin {
+            SourceRef.File => {
+                if origin == b.source_ref {
+                    return true
+                }
+                let file = usize(origin.index)
+                if file >= b.units.len() || !b.units[file].src.in_std {
+                    return false
+                }
+                let module: String = b.units[file].src.module
+                return src.module == module || src.internals.contains(module)
+            }
+            _ => {}
+        }
+    }
+    return b.sees_module(src, origin)
+}
+
+fn (b: BodyInput).is_from_std(origin: SourceRef) bool {
+    return origin.in_std_units(b.units)
+}
+
+fn (origin: SourceRef).in_std_units(units: []Unit) bool {
+    match origin {
+        SourceRef.File => {
+            let i = usize(origin.index)
+            return i < units.len() && units[i].src.in_std
+        }
+        _ => return origin.in_std()
+    }
+}
+
+// Unlike fields and types, functions may be called across std modules.
+// A dispatch slot has already been checked against its interface.
+fn (b: BodyInput).can_call(src: diag::Source, f: Callee) bool {
+    return (
+        (b.scope.is_test_file || !f.access.in_test_file)
+        && (
+            f.access.public
+            || f.kind != SignatureKind.Declared
+            || b.sees_source(src, f.access.src)
+            || (src.in_std && b.is_from_std(f.access.src))
+        )
+    )
+}
+
+// An ordinary function cannot know that its caller passed an unlimited
+// Io. Only startup and the test runner provide known unlimited parameters.
+// An immutable local inherits only a proven limit, never that exemption.
+fn (s: Walk).wait_source(src: diag::Source, k: ast::ExprKind, ordinary_parameters: bool) bool {
+    match k {
+        ast::ExprKind.Name => {
+            let slot: usize = s.slot(src.spelling(k.text))
+            return (
+                slot != 0
+                && (s.locals[slot - 1].limited || (ordinary_parameters && slot <= s.parameters))
+            )
+        }
+        ast::ExprKind.MethodCall => {
+            return (
+                !k.arrow && k.args.count == 1 && k.type_args == null && k.name.text(src) == "within"
+            )
+        }
+        _ => return false
+    }
+}
+
+// Number alone cannot choose between integer and floating conversion.
+// Conversions between two parameters need a grant on both sides.
+fn (types: TypeStore).parameter_conversion(from: checked::Type, to: checked::Type) bool {
+    let bounds: u8 = types.param_numeric_bound(to)
+    if bounds != 0 {
+        if from.is_number() || (from == checked::BOOL && (bounds & INTEGER_BOUND) != 0) {
+            return true
+        }
+    } else if !to.is_number() {
+        return false
+    }
+    return grant_met(types.param_numeric_bound(from), RulesGrantKey.Convert)
+}
+
+// The initializer has checked the call and all its arguments. It cannot
+// supply a value, but it still claims the name for the rest of the block.
+fn (s: mut Walk)->procedure_binding(b: BodyInput, src: diag::Source, a: ast::Arena, d: ast::Local) {
+    let call: ?ast::ExprRef = d.value
+    if (
+        call == null
+        || d.pull
+        || d.place != null
+        || d.go != null
+        || !s->void_call(b, src, a, call.strip_parens(a))
+        || !s->bind_poison(b, src, d)
+    ) {
+        s->stop(1112)
+    }
+}
+
+// Never lets a nested call supply a void operand.
+fn (s: mut Walk)->no_value(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+) checked::Type {
+    if s.reason != 0 || !s->void_call(b, src, a, e) {
+        return s->stop(1112)
+    }
+    return s->settled(b, src, a, e, 1112)
+}
+
+// Reports the checked call at `e`, which returns nothing where a value is
+// wanted. False where the callee has no name of its own.
+fn (s: mut Walk)->void_call(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        return false
+    }
+    let k: checked::ExprKind = s.out.expr(id).kind
+    let slot: u32
+    match k {
+        checked::ExprKind.Call => {
+            if k.call.through != null {
+                return false
+            }
+            slot = k.call.func
+        }
+        checked::ExprKind.Interp => {
+            if k.out == null {
+                return false
+            }
+            s->returns_nothing(src, a, e, "String.append")
+            return true
+        }
+        _ => return false
+    }
+    let row: SignatureRow!RowError = b.sig_at(slot)
+    if row.error != null || row.callee.types.ret != null {
+        return false
+    }
+    let node: ast::Expr = a.expr(e)
+    if row.name == "stderr::print" && b.is_from_std(row.callee.access.src) {
+        s->void_print(src, a, e)
+        return true
+    }
+    var name: String = row.name.clone()
+    if name == "testing::expect_equality" || name == "testing::expect_order" {
+        // The helper is not the call written here.
+        match node.kind {
+            ast::ExprKind.PathCall => {
+                let last: ast::Name = node.kind.name
+                name = src.text[usize(node.start)..<(
+                    usize(last.start) + last.text(src).len()
+                )].clone()
+            }
+            ast::ExprKind.Call => name = node.kind.callee.text(src).clone()
+            _ => return false
+        }
+    }
+    s->returns_nothing(src, a, e, name)
+    return true
+}
+
+fn (s: mut Walk)->returns_nothing(src: diag::Source, a: ast::Arena, e: ast::ExprRef, name: String) {
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "no-value",
+        "`${name}` returns nothing, so its call has no value",
+        "call it on a line of its own",
+    )
+}
+
+// The expression that is the statement being checked.
+fn (s: Walk).own_line(a: ast::Arena) ?ast::ExprRef {
+    let at: u32 = s.drops.scopes[s.drops.scopes.len() - 1].statement
+    let stmt: ast::Stmt = a.all_statements()[usize(at)]
+    match stmt {
+        ast::Stmt.Expr => return stmt.value
+        _ => return null
+    }
+}
+
+fn (s: mut Walk)->void_print(src: diag::Source, a: ast::Arena, e: ast::ExprRef) {
+    let at: u32 = a.expr(e).start
+    let message = "`stderr::print` returns nothing, so its call has no value: it can't fail, as a program has nowhere to report that standard error is gone"
+    let line: ?ast::ExprRef = s.own_line(a)
+    if line != null {
+        let node: ast::Expr = a.expr(line)
+        let k: ast::ExprKind = node.kind
+        match k {
+            ast::ExprKind.Try => {
+                if k.value.strip_parens(a) == e {
+                    let call: String = source_of(src, a, e).clone()
+                    let fix = "write `${call}`, with no `try`"
+                    let edit = diag::Piece{ start: node.start, end: node.end, text: own call, .. }
+                    s.reports->add_edit(
+                        src,
+                        at,
+                        "no-value",
+                        own message,
+                        own fix,
+                        List<diag::Piece>.from([own edit]),
+                    )
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    s.reports->add(src, at, "no-value", own message, "call it on a line of its own, with no `try`")
+}
+
+// A call-only builtin has no function value. A failed initializer can
+// still be followed by another, independent missing member.
+fn (s: mut Walk)->builtin_member(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    word: ast::Name,
+    t: checked::Type,
+    ty: String,
+) checked::Type {
+    if src.in_std || s.lookup_root(a) != e {
+        return s->stop(19)
+    }
+    let name: String = word.text(src)
+    let node: ast::Expr = a.expr(e)
+    let written: String = source_of(src, a, e)
+    if (
+        (t == checked::STRING && parser::is_one_of(name, ["from", "over", "len", "bytes", "clone"]))
+        || (t.is_lanes() && s->direct_method(b, t, name) != null)
+    ) {
+        s.reports->add(
+            src,
+            word.start,
+            "not-built",
+            "`${written}` as a value is not built yet: the compiler provides it for calls only",
+            "declare a function that calls it, and pass that one",
+        )
+    } else if t.is_int() && name == "BITS" {
+        let width = "${t.bits()}"
+        let edit = diag::Piece{ start: node.start, end: node.end, text: width.clone(), .. }
+        s.reports->add_edit(
+            src,
+            word.start,
+            "type-constant",
+            "`${ty}` has no constant `BITS`: its width is the number `${width}`",
+            "write `${width}`",
+            List<diag::Piece>.from([own edit]),
+        )
+    } else if t.is_number() {
+        let example: String
+        if (
+            name == "parse"
+            || (t.is_int() && !t.is_signed() && (name == "parse_hex" || name == "parse_octal"))
+        ) {
+            example = "`${written}(text)`, with the text a `String`"
+        } else if name == "wrap" && t.is_int() {
+            example = "`${written}(n)`, with the integer to convert"
+        } else if name == "checked" && (t.is_int() || t == checked::TYPE_F32) {
+            example = "`${written}(n)`, with the number to convert"
+        } else if name == "to_bits" && t.is_float() {
+            example = "`${written}(x)`, with `x` the `${ty}` whose bits it gives"
+        } else if name == "from_bits" && t.is_float() {
+            let pair: ?checked::Type = t.bits_pair()
+            if pair == null {
+                return s->stop(19)
+            }
+            example = "`${written}(n)`, with `n` the `${b.table_type_name(pair, src, b.units)}` whose bits it takes"
+        } else {
+            // Without an attached function or a constant, checking reaches
+            // the type name itself as a value. A file declaration could win.
+            if (
+                s->direct_method(b, t, name) != null
+                || !b.absent_from_modules(b.consts.by_name, ty)
+                || !b.absent_from_modules(b.function_names, ty)
+                || !b.absent_from_modules(b.type_names, ty)
+            ) {
+                return s->stop(19)
+            }
+            let fix: String
+            if t.is_float() {
+                fix = "for a constant of a float type, write `f64.INF`, `f64.NAN`, `f64.MAX` or `f64.EPSILON`"
+            } else {
+                fix = "for its smallest or largest value, write `${ty}.MIN` or `${ty}.MAX`"
+            }
+            s.reports->add(
+                src,
+                node.start,
+                "not-a-value",
+                "`${ty}` is a type, not a value",
+                own fix,
+            )
+            return s->lookup_failure(a, 1137)
+        }
+        s.reports->add(
+            src,
+            node.start,
+            "not-a-value",
+            "`${written}` is a function of the type, which is called",
+            "call it, as in ${example}",
+        )
+    } else {
+        return s->stop(19)
+    }
+    return s->lookup_failure(a, 1137)
+}
+
+// A function the type of `object` doesn't have, or the type written there.
+// `name.format(mut out)`, where `name` is text already.
+fn (s: mut Walk)->text_format(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    object: ast::ExprRef,
+    at: u32,
+    args: []ast::ExprRef,
+) checked::Type {
+    let into: String
+    let given: ast::ExprKind
+    if args.len() == 1 {
+        let arg: ast::ExprRef = parser::strip_parens(args[0], a)
+        into = source_of(src, a, arg).clone()
+        given = a.expr(arg).kind
+    } else {
+        into = "out"
+        given = ast::ExprKind.Null
+    }
+    let message = "a `String` already holds text: append it directly; `.format` writes a value as text"
+    match given {
+        ast::ExprKind.BorrowMut => {
+            let out: ?WalkLocal = s.named_local(src, a, given.value)
+            if out == null || !out.writable {
+                return s->stop(28)
+            }
+            let node: ast::Expr = a.expr(e)
+            let edit = RulesEdit{
+                start: node.start,
+                end: node.end,
+                text: "${source_of(src, a, given.value)}->append(${source_of(src, a, object)})",
+                ..
+            }
+            s->control_fix(b, src, at, "string-format", own message, own edit)
+        }
+        _ => {
+            // On a literal it may stand for Python's.
+            if literal_body(src, a, object) != null {
+                return s->stop(28)
+            }
+            s.reports->add(
+                src,
+                at,
+                "string-format",
+                own message,
+                "write `${into}->append(${source_of(src, a, object)})` on a `String` or byte list",
+            )
+        }
+    }
+    return s->settled(b, src, a, e, 28)
+}
+
+fn (s: mut Walk)->missing_method(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    object: ast::ExprRef,
+    word: ast::Name,
+    t: checked::Type,
+    on_type: bool,
+    args: []ast::ExprRef,
+) checked::Type {
+    let name: String = word.text(src)
+    if (
+        name == "format"
+        || name == "clone"
+        // Comparing with zero needs parentheses before a suffix.
+        || ((name == "empty" || name == "is_empty") && object_of(a, e) != null)
+    ) {
+        return s->stop(28)
+    }
+    let type: ?checked::Type
+    let value: ?LentValue
+    if on_type {
+        type = t
+        value = null
+        let id: ?u32 = t.named_index()
+        if id != null && b.types.row(id).variant(name) != null {
+            return s->called_variant(mut b, src, a, e, id, args)
+        }
+    } else {
+        type = null
+        value = LentValue{ expr: object, type: t, .. }
+    }
+    let range: ?ast::Range = s.range_ending(a, e)
+    return s->advise(mut b, src, a, e, "", value, args, 28, fn(c: mut Rules) !BodyError {
+        c.ctx.range_end = range
+        try c->failed_method(e, type)
+    })
+}

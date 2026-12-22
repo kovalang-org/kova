@@ -1,0 +1,602 @@
+//! Why `ptr::of` can't give an address, or a function can't return one.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// An address whose place ends with the body. The rule asks only what is
+// written: the value itself, a field or an item of it, or an offset from it.
+// False where the place's kind isn't known.
+fn (s: mut Walk)->address_returned(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    value: ast::ExprRef,
+) bool {
+    let e: ?ast::ExprRef = s.address_within(src, a, value)
+    if e == null {
+        return true
+    }
+    let arg: ast::ExprRef
+    let node: ast::Expr = a.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.PathCall => arg = a.operands.get(k.args)[0]
+        _ => return true
+    }
+    let place: ast::ExprRef = address_place(a, arg)
+    let slot: usize = s.slot(place_name(src, a, place))
+    let local: WalkLocal = s.locals[slot - 1]
+    if s.child || s.poisoned || (slot > s.parameters && !s.declared_here(src, slot)) {
+        return false
+    }
+    let body: String
+    let ends: String
+    if s.iterator_ {
+        body = "the iterator"
+        ends = "ends"
+    } else {
+        body = "the function"
+        ends = "returns"
+    }
+    let name: String = s.source_name(checked::LocalId.of(s.local_base + local.index))
+    let what: String
+    if slot <= s.parameters {
+        what = "a parameter not taken with `mut`, which may be a copy that ends with ${body}"
+    } else {
+        what = "a local, which ends with ${body}"
+    }
+    let x: String = source_of(src, a, place)
+    let fix: String
+    if s.iterator_ {
+        fix = "yield `${x}` itself"
+    } else if local.type.base() == checked::STRING {
+        fix = "return `${x}` itself, or take its address with `ptr::of` where the string outlives its use"
+    } else {
+        fix = "return `${x}` itself, or take the place as a `mut` parameter, `${name}: mut ${b.table_type_name(local.type, src, b.units)}`, and return its address"
+    }
+    s.reports->add(
+        src,
+        node.start,
+        "return-address",
+        "`${name}` is ${what}: its address would point at nothing once ${body} ${ends}",
+        own fix,
+    )
+    return true
+}
+
+// The first `ptr::of` of a place that isn't the caller's.
+fn (s: Walk).address_within(src: diag::Source, a: ast::Arena, value: ast::ExprRef) ?ast::ExprRef {
+    let e: ast::ExprRef = value.strip_parens(a)
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.StructLit => {
+            for f in a.field_inits.get(k.value.fields) {
+                let found: ?ast::ExprRef = s.address_within(src, a, f.value)
+                if found != null {
+                    return found
+                }
+            }
+            return null
+        }
+        ast::ExprKind.ArrayLit => {
+            for x in a.operands.get(k.items) {
+                let found: ?ast::ExprRef = s.address_within(src, a, x)
+                if found != null {
+                    return found
+                }
+            }
+            return null
+        }
+        ast::ExprKind.PathCall => {
+            if k.module.text(src) != "ptr" {
+                return null
+            }
+            let args: []ast::ExprRef = a.operands.get(k.args)
+            if k.name.text(src) == "add" && args.len() == 2 {
+                return s.address_within(src, a, args[0])
+            }
+            if k.name.text(src) != "of" || args.len() != 1 {
+                return null
+            }
+            let base: ast::ExprRef = lent_root(a, address_place(a, args[0]))
+            match a.expr(base).kind {
+                ast::ExprKind.Name => {}
+                _ => return null
+            }
+            let slot: usize = s.slot(source_of(src, a, base))
+            if (
+                slot == 0
+                || (
+                    slot <= s.parameters && s.locals[slot - 1].writable && !s.locals[slot - 1].owned
+                )
+            ) {
+                return null
+            }
+            return e
+        }
+        _ => return null
+    }
+}
+
+// A local of a `let` or a `var`, not a loop's item or a lock's data.
+fn (s: Walk).declared_here(src: diag::Source, slot: usize) bool {
+    let at: usize = usize(s.locals[slot - 1].start)
+    return (
+        s.declared_let(src, slot)
+        || (slot > s.parameters && at >= 4 && src.text[(at - 4)..<at] == "var ")
+    )
+}
+
+// Whether a place is a name, or fields, items and bytes of one.
+fn (s: Walk).place_named(b: BodyInput, src: diag::Source, a: ast::Arena, place: ast::ExprRef) bool {
+    let root: ast::ExprRef = lent_root(a, place)
+    let k: ast::ExprKind = a.expr(root).kind
+    match k {
+        ast::ExprKind.Name => return true
+        ast::ExprKind.MethodCall => {
+            // The bytes lie where the string keeps them.
+            return (
+                k.name.text(src) == "bytes"
+                && s.declared_type(b, src, a, k.object) == checked::STRING
+                && s.place_named(b, src, a, k.object)
+            )
+        }
+        _ => return false
+    }
+}
+
+// Reports the address of a value made in the line, or of a part of one.
+fn (s: mut Walk)->made_here(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    place: ast::ExprRef,
+    lent: bool,
+) bool {
+    // What the value leaves open for a publication doesn't matter to a body
+    // that is refused.
+    let pending: usize = s.pending
+    let unsure: bool = s.unsure
+    s->expr(mut b, src, a, place, checked::ERR)
+    s.pending = pending
+    s.unsure = unsure
+    let value: ?checked::ExprId = s.value
+    if s.reason != 0 || value == null {
+        return false
+    }
+    var at: checked::ExprId = value
+    var base: ast::ExprRef = place.strip_parens(a)
+    var array: ?RulesArrayKey = null
+    var viewed = false
+    for {
+        let kind: checked::ExprKind = s.out.expr(at).kind
+        let written: ast::ExprKind = a.expr(base.strip_parens(a)).kind
+        match kind {
+            checked::ExprKind.Field => {
+                match written {
+                    ast::ExprKind.Field => base = written.object
+                    _ => return false
+                }
+                at = kind.object
+            }
+            checked::ExprKind.ListIndex => {
+                match written {
+                    ast::ExprKind.Index => base = written.object
+                    _ => return false
+                }
+                at = kind.object
+                match kind.at.of {
+                    checked::IndexOf.Array => {
+                        array = RulesArrayKey{ expr: base, type: s.out.expr(at).type }
+                    }
+                    _ => {}
+                }
+            }
+            checked::ExprKind.StrBytes => {
+                if lent {
+                    viewed = true
+                    break
+                }
+                at = kind.operand
+            }
+            checked::ExprKind.Payload => at = kind.operand
+            checked::ExprKind.Local => return false
+            checked::ExprKind.Call => {
+                let callee: Callee = b.loaded_declaration(kind.call.func).callee
+                if lent && callee.place != checked::ResultPlace.None {
+                    return false
+                }
+                viewed = callee.view != null || callee.place != checked::ResultPlace.None
+                break
+            }
+            _ => break
+        }
+    }
+    let t: checked::Type = s.out.expr(at).type
+    if t == checked::ERR || t == checked::VOID {
+        return false
+    }
+    let inner: ast::ExprRef = place.strip_parens(a)
+    if lent && base == inner {
+        return false
+    }
+    let whole: String = source_of(src, a, base)
+    let mark: String
+    let word: String
+    if lent {
+        mark = "mut "
+        word = "var"
+    } else {
+        mark = ""
+        word = "let"
+    }
+    let fix: String
+    if lent && viewed {
+        fix = "take the address of a place in a named, writable buffer with `ptr::of(mut …)`; this view is read-only"
+    } else if viewed && b.types.array_item(t) == null && s->plain(b, t) {
+        if array == null {
+            var from = ""
+            let call: ast::ExprKind = a.expr(base.strip_parens(a)).kind
+            match call {
+                ast::ExprKind.MethodCall => {
+                    if s.place_named(b, src, a, call.object) {
+                        from = ", starting from `${source_of(src, a, call.object)}`"
+                    }
+                }
+                _ => {}
+            }
+            fix = "a `let` copies ${diag::an(b.table_type_name(t, src, b.units))}, so naming `${whole}` would give C the copy's address: write the place it views${from}"
+        } else {
+            let last: String = s.fresh_name(b, src, written_last(src, a, array.expr)) ?? "items"
+            let item: String = b.table_type_name(b.run_item(array.type), src, b.units)
+            let tail: String = source_after(src, a, array.expr, inner)
+            fix = "name the array as a slice, a view of it, as in `let ${last}: []${item} = ${source_of(src, a, array.expr)}`, then write `ptr::of(${last}${tail})`"
+        }
+    } else {
+        var hint = "held"
+        var ty = ": ${b.table_type_name(t, src, b.units)}"
+        let k: ast::ExprKind = a.expr(base.strip_parens(a)).kind
+        match k {
+            ast::ExprKind.MethodCall => {
+                if base != inner {
+                    hint = k.name.text(src).clone()
+                }
+            }
+            // These show their type.
+            ast::ExprKind.StructLit, ast::ExprKind.String => ty = ""
+            _ => {}
+        }
+        let name: String = s.fresh_name(b, src, hint) ?? hint.clone()
+        let bind = "${word} ${name}${ty} = ${whole}"
+        if base == inner {
+            fix = "hold it in a local first, as in `${bind}`, then write `ptr::of(${name})`"
+        } else {
+            let tail: String = source_after(src, a, base, inner)
+            fix = "name what holds it first, as in `${bind}`, then write `ptr::of(${mark}${name}${tail})`"
+        }
+    }
+    s.reports->add(
+        src,
+        a.expr(place).start,
+        "borrow-value",
+        "`ptr::of` takes the address of a place that stays, and `${source_of(src, a, inner)}` is a value made here, which ends with its line",
+        own fix,
+    )
+    return true
+}
+
+// What is written of `whole` after its part `e`.
+fn source_after(src: diag::Source, a: ast::Arena, e: ast::ExprRef, whole: ast::ExprRef) String {
+    return src.text[usize(a.expr(e).end)..<usize(a.expr(whole).end)].clone()
+}
+
+fn address_place(a: ast::Arena, arg: ast::ExprRef) ast::ExprRef {
+    let k: ast::ExprKind = a.expr(arg).kind
+    match k {
+        ast::ExprKind.BorrowMut => return k.value.strip_parens(a)
+        _ => return arg.strip_parens(a)
+    }
+}
+
+fn written_last(src: diag::Source, a: ast::Arena, place: ast::ExprRef) String {
+    let k: ast::ExprKind = a.expr(place.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Field => return k.name.text(src).clone()
+        ast::ExprKind.Name => return src.spelling(k.text).clone()
+        _ => return "v"
+    }
+}
+
+// `ptr::of(xs)` of a list, a slice or an array where a pointer to its items is
+// wanted.
+fn (s: mut Walk)->run_address(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    want: checked::Type,
+) bool {
+    let to: ?checked::Type = b.types.pointee(want.base())
+    if (
+        to == null
+        || src.in_std
+        || s.child
+        || s.poisoned
+        || s.constant
+        || s.reason != 0
+        || !b.scope.imported(PTR_MODULE)
+        || b.scope.bad_imports.len() != 0
+    ) {
+        return false
+    }
+    let place: ast::ExprRef = address_place(a, arg)
+    let t: checked::Type = s.declared_type(b, src, a, place)
+    if (
+        t == checked::ERR
+        || b.run_item(t) != to
+        || !s.plain_way(b, src, a, place)
+        || !b.spelling_ready(t, 0, true)
+        || !b.spelling_ready(want, 0, true)
+    ) {
+        return false
+    }
+    let mark: String
+    if place == arg.strip_parens(a) {
+        mark = ""
+    } else {
+        mark = "mut "
+    }
+    let first = "ptr::of(${mark}${source_of(src, a, place)}[0])"
+    let node: ast::Expr = a.expr(e)
+    s.reports->add_edit(
+        src,
+        node.start,
+        "type-mismatch",
+        "`${source_of(src, a, e)}` is the address of ${diag::an(b.table_type_name(t, src, b.units))} itself, and ${diag::an(b.table_type_name(want, src, b.units))} is wanted here: its first item's address is `${first}`",
+        "write `${first}`",
+        piece_of(node, first.clone()),
+    )
+    return true
+}
+
+// Why the walk found no address for `ptr::of(arg)`, which stands at `at`.
+fn (s: mut Walk)->address_refused(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    at: u32,
+    arg: ast::ExprRef,
+) bool {
+    if src.in_std || s.child || s.poisoned || s.reason != 0 {
+        return false
+    }
+    let place: ast::ExprRef = address_place(a, arg)
+    let start: u32 = a.expr(place).start
+    var lent = false
+    match a.expr(arg).kind {
+        ast::ExprKind.BorrowMut => lent = true
+        _ => {}
+    }
+    if !lent && !s.place_named(b, src, a, arg) {
+        return s->made_here(mut b, src, a, arg, false)
+    }
+    if lent && s->made_here(mut b, src, a, place, true) {
+        return true
+    }
+    if s.reason != 0 {
+        return false
+    }
+    let x: String = source_of(src, a, place)
+    let root: ast::ExprRef = lent_root(a, place)
+    let base: ast::ExprKind = a.expr(root).kind
+    let whole: checked::Type
+    match base {
+        ast::ExprKind.Name => {
+            let slot: usize = s.slot(src.spelling(base.text))
+            if slot == 0 {
+                // A constant has no place.
+                return !lent && s->made_here(mut b, src, a, arg, false)
+            }
+            let local: WalkLocal = s.locals[slot - 1]
+            whole = local.type
+            let t: checked::Type = s.declared_type(b, src, a, place)
+            if t == checked::ERR || !b.types.is_known_type(t) {
+                return false
+            }
+            if !lent && !s.item_of_run(b, src, a, place) {
+                if slot <= s.parameters && !local.owned && !local.writable {
+                    let name: String = src.spelling(base.text)
+                    let id: ?u32 = t.named_index()
+                    let items: String
+                    // The items of a list lie outside the parameter, an array's don't.
+                    if (
+                        id != null && b.run_item(t) != checked::ERR && b.types.row(id).array == null
+                    ) {
+                        items = "`ptr::of(${x}[0])` is the address of its first item; for its own address, "
+                    } else {
+                        items = ""
+                    }
+                    s.reports->add(
+                        src,
+                        start,
+                        "borrow-parameter",
+                        "`${name}` is a parameter taken read-only, which may be a copy of the caller's value, so its address ends with the call",
+                        "${items}take it as `mut`, `${name}: mut ${b.table_type_name(local.type, src, b.units)}`, and write `ptr::of(mut ${x})`",
+                    )
+                    return true
+                }
+                if slot > s.parameters && s->copied_view(mut b, src, a, place, local, t, x) {
+                    return true
+                }
+            }
+        }
+        _ => {
+            // Only the type is asked for: what the value leaves open for a
+            // publication doesn't matter to a body that is refused.
+            let pending: usize = s.pending
+            let unsure: bool = s.unsure
+            whole = s->expr(mut b, src, a, root, checked::ERR)
+            s.pending = pending
+            s.unsure = unsure
+            if s.reason != 0 || s.value == null || whole == checked::ERR || whole == checked::VOID {
+                return false
+            }
+            if !lent || !s.view {
+                return false
+            }
+        }
+    }
+    let kept: ?WalkPlaced = b.written_place(src, a, place, root, whole)
+    if kept == null || !kept.off() {
+        return false
+    }
+    let t: checked::Type = kept.type
+    let ty: String = b.table_type_name(t, src, b.units)
+    let y: String = s.fresh_name(b, src, written_last(src, a, place)) ?? "v"
+    s.reports->add(
+        src,
+        at,
+        "off-alignment",
+        "`${x}` is a field C put off its alignment: ${lies_at(kept.base ?? 1)}, and ${diag::an(ty)} is aligned to ${kept.need}, so no pointer to one reaches it",
+        "copy it into a `var` and take that one's address: `var ${y}: ${ty} = ${x}`, `ptr::of(mut ${y})`; then, where C has written it, `${x} = ${y}`",
+    )
+    return true
+}
+
+// A `let` that views a small value holds a copy of it.
+fn (s: mut Walk)->copied_view(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    place: ast::ExprRef,
+    local: WalkLocal,
+    t: checked::Type,
+    x: String,
+) bool {
+    if local.writable || (local.owned && !local.initial_view && local.state.loan == 0) {
+        return false
+    }
+    let viewed: checked::Type = local.type.base()
+    let id: ?u32 = viewed.named_index()
+    if id == null || viewed.is_union() {
+        return false
+    }
+    let held: ?Held = s->held_of_record(mut b, id)
+    if s.reason != 0 || held == null || !held.copies {
+        return false
+    }
+    let name: String = s.source_name(checked::LocalId.of(s.local_base + local.index))
+    let y: String = s.fresh_name(b, src, written_last(src, a, place)) ?? "v"
+    let copy: String
+    if b.types.is_plain(t) {
+        copy = ""
+    } else {
+        copy = ".clone()"
+    }
+    s.reports->add(
+        src,
+        a.expr(place).start,
+        "borrow-copy",
+        "`${name}` views ${diag::an(b.table_type_name(viewed, src, b.units))} and holds it as a copy: the address of `${x}` would be the copy's, not that of the place `${name}` views",
+        "take the address through a writable view of that place, `ptr::of(mut …)`; or copy it into a local and take that one's address: `let ${y}: ${b.table_type_name(t, src, b.units)} = ${x}${copy}`, `ptr::of(${y})`",
+    )
+    return true
+}
+
+// Whether the way to the place goes through items that lie outside the local.
+fn (s: Walk).item_of_run(b: BodyInput, src: diag::Source, a: ast::Arena, place: ast::ExprRef) bool {
+    var x: ast::ExprRef = place.strip_parens(a)
+    for {
+        let k: ast::ExprKind = a.expr(x).kind
+        match k {
+            ast::ExprKind.Field => x = k.object.strip_parens(a)
+            ast::ExprKind.Index => {
+                x = k.object.strip_parens(a)
+                if b.types.array_item(s.declared_type(b, src, a, x).base()) == null {
+                    return true
+                }
+            }
+            _ => return false
+        }
+    }
+}
+
+// The item of a string is no place at all, whoever asks for one.
+fn (s: mut Walk)->byte_changed(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    place: ast::ExprRef,
+) bool {
+    let inner: ast::ExprRef = place.strip_parens(a)
+    let k: ast::ExprKind = a.expr(inner).kind
+    match k {
+        ast::ExprKind.Index => {
+            if s.declared_type(b, src, a, k.object) != checked::STRING {
+                return false
+            }
+            s.reason = 0
+            if s.told_at(src, k.open) {
+                return true
+            }
+            let x: String = source_of(src, a, inner)
+            s.reports->add(
+                src,
+                k.open,
+                "string-bytes",
+                "the bytes of a `String` can't change, so `${x}` can't be used as a writable place",
+                "make in-place byte edits in a `List<u8>`; `String.from(own list)` makes a string of the edited bytes",
+            )
+            return true
+        }
+        _ => return false
+    }
+}
+
+// A place written as fields and items of `root`, a `whole`.
+fn (b: BodyInput).written_place(
+    src: diag::Source,
+    a: ast::Arena,
+    place: ast::ExprRef,
+    root: ast::ExprRef,
+    whole: checked::Type,
+) ?WalkPlaced {
+    let x: ast::ExprRef = place.strip_parens(a)
+    if x == root {
+        return WalkPlaced{ type: whole.base(), .. }
+    }
+    let k: ast::ExprKind = a.expr(x).kind
+    match k {
+        ast::ExprKind.Field => {
+            let holder: ?WalkPlaced = b.written_place(src, a, k.object, root, whole)
+            if holder == null {
+                return null
+            }
+            let id: ?u32 = holder.type.named_index()
+            if id == null || !b.types.holds(id) {
+                return null
+            }
+            let field: ?u32 = record_field(b.types.row(id).fields, k.name.text(src))
+            if field == null {
+                return null
+            }
+            return b.placed_field(holder, usize(field))
+        }
+        ast::ExprKind.Index => {
+            let holder: ?WalkPlaced = b.written_place(src, a, k.object, root, whole)
+            if holder == null {
+                return null
+            }
+            return b.placed_item(holder)
+        }
+        _ => return null
+    }
+}
+
+fn lies_at(known: u64) String {
+    if known == 1 {
+        return "it may lie at any byte"
+    }
+    return "it lies at a multiple of ${known} bytes"
+}

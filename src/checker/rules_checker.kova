@@ -1,0 +1,419 @@
+import kova_compiler::target
+import kova_compiler::parser
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// The rules outside the walk's own steps, with the state they read: those on
+// declarations, constants and lookups, and the errors that explain a refusal.
+struct Rules {
+    tokens: NameTokens = NameTokens{ .. },
+    // Present only while collecting declarations, before functions and fields are complete.
+    deferred_args: ?RulesDeferredArgs = null,
+    confirmed: List<RulesGenericUse> = List<RulesGenericUse>.new(),
+    // Reads.current follows the result hash walk, including abandoned trials.
+    // A missing-type probe diagnoses referenced constants in the outer list.
+    const_diagnostics: List<diag::DiagnosticList> = List<diag::DiagnosticList>.new(),
+    src: diag::Source,
+    file: ast::File,
+    decl: usize,
+    file_name: checked::Text = checked::EMPTY_TEXT,
+    input: BodyInput,
+    out: checked::Bodies,
+    diags: diag::DiagnosticList,
+    warnings: diag::DiagnosticList,
+    // The checker of constant values and field defaults, made on first use.
+    initializers: List<Walk> = List<Walk>.new(),
+    // Set only while the rules here explain a lookup that failed in the
+    // walk, which has checked the expressions they ask about.
+    lent: ?List<LentValue> = null,
+    lent_read: bool = false,
+    // Body-local override or snapshot of the source indexes.
+    builtin_indexes: ?RulesTypeIndexes = null,
+    rows: RulesRows = RulesRows{ .. },
+    ctx: RulesContext = RulesContext{ .. },
+    refused: String = "",
+}
+
+pub fn (c: mut Rules)->append_local(local: RulesLocal) !BodyError {
+    // Reserve the checked slot immediately; capture and move discovery
+    // determine its final flags only at the end of the walk.
+    var d: RulesLocal = local
+    if local.local.index == c.out.next_local().index {
+        // Place and capture checks read names before flags are finalized.
+        let spelling: ?diag::Spelling = local.name
+        let name: checked::Text
+        if spelling != null {
+            name = c.out->intern(c.src.spelling(spelling))
+        } else {
+            name = checked::EMPTY_TEXT
+        }
+        d.local = c.out->add_local(checked::Local{ name: name, type: local.type, .. })
+    }
+    c->push_local(d)
+}
+
+pub fn (l: RulesLocal).local_decl_uses() u32 {
+    return l.reads + l.writes + l.moves
+}
+
+pub fn (_: Rules).local_decl_pulled(l: RulesLocal) bool!BodyError {
+    return l.bound != null && l.bound_decl != null && l.bound_decl.pull
+}
+
+pub fn (_: mut Rules)->binding_binder(_: RulesBinding) String!BodyError {
+    return "a writable `let`"
+}
+
+pub fn (_: mut Rules)->binding_binder_line(b: RulesBinding) String!BodyError {
+    if b.stands {
+        return "the call"
+    }
+    return "the `let`"
+}
+
+pub fn (c: mut Rules)->fix_if(exact: bool, edit: own RulesEdit) RulesFix!BodyError {
+    let fix: RulesFix = try c->fix_of(own edit)
+    if exact {
+        return fix
+    }
+    return RulesFix{ text: own fix.text, .. }
+}
+
+// Caller storage, not membership in the signature.
+fn (l: RulesLocal).caller_param() bool {
+    return l.param == ParamMode.Borrow || l.param == ParamMode.Mut
+}
+
+// Also covers mutable loop items and lock data, neither of which is a caller
+// parameter.
+pub fn (c: Rules).mut_param(d: RulesLocal) bool {
+    return (
+        !d.capture
+        && (d.param == ParamMode.Mut || c.mut_item(d) || d.locked != null || d.locked_data != null)
+    )
+}
+
+pub fn (_: Rules).mut_item(d: RulesLocal) bool {
+    let each: ?RulesEachItem = d.each
+    return each != null && each.writable
+}
+
+pub fn (_: Rules).is_run(d: RulesLocal) bool {
+    let each: ?RulesEachItem = d.each
+    return each != null && each.run
+}
+
+pub fn (c: Rules).loop_names_of(d: RulesLocal) String {
+    let other: ?checked::Text = d.other
+    if other != null {
+        return "${String.over(c.out.text(other))}, ${c.local_name(d)}"
+    }
+    return c.local_name(d)
+}
+
+pub fn (c: Rules).model() target::CdataModel {
+    return c.input.types.build_for.c_data_model()
+}
+
+pub fn (c: mut Rules)->mut_value(short: String, name: String, t: checked::Type) String!BodyError {
+    if t == checked::ERR {
+        return "declare `${short}` on a `mut` value, with `mut` before the type of `${name}` and `->` before `${short}`"
+    }
+    return "declare `${short}` on a `mut` value, `fn (${name}: mut ${try c->type_text(t)})->${short}(…)`"
+}
+
+pub fn (c: mut Rules)->foreign_call(at: u32, name: ?String) {
+    let first: ?checked::ForeignCall = c.ctx.foreign_call
+    if first != null && first.at <= at {
+        return
+    }
+    let text: ?checked::Text
+    if name != null {
+        text = c.out->intern(name)
+    } else {
+        text = null
+    }
+    c.ctx.foreign_call = checked::ForeignCall{ at: at, name: text }
+}
+
+pub fn (c: Rules).bound_spelling(e: ast::ExprRef) String {
+    return parser::range_bound_text(c.src.text, e, c.file.arena)
+}
+
+pub fn (c: mut Rules)->unknown_name(offset: u32, name: String, keyword: String) !BodyError {
+    if name == "_" {
+        c->report(
+            offset,
+            "unknown-name",
+            "`_` binds nothing, so it can't be read or assigned",
+            "to use the value, give it a name in place of `_`, as in `n: u32`",
+        )
+        return
+    }
+    if c.file_erred(name) {
+        let k: ?usize = name.last_index_of("::")
+        if k == null {
+            return
+        }
+        let module: String = name[..<k]
+        let m: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, module)
+        if m != null && !c.input.scope.imported(m) {
+            c.input.scope.missing_import(
+                c.src,
+                offset,
+                "`${module}` is not imported in this file",
+                m,
+                c.input.modules,
+                c.input.packages,
+                mut c.diags,
+            )
+        }
+        return
+    }
+    let end: u32 = offset + u32(name.len())
+    var locked: ?RulesLock = null
+    for held in c.rows.locks {
+        if held.field == null || String.over(c.out.text(held.field)) != name {
+            continue
+        }
+        if locked != null {
+            locked = null
+            break
+        }
+        locked = held
+    }
+    if locked != null {
+        let data = String.over(c.out.text(locked.data)).clone()
+        let message = "inside `lock`, the data is named by its full place, `${data}`; the lock does not bind `${name}`"
+        let place: ?ast::ExprRef = c.ctx.borrowed_place
+        let writes: bool = (
+            keyword == "var"
+            || (place != null && c.file.arena.expr(c.place_root(place)).start == offset)
+        )
+        if !locked.mutable && writes {
+            c->report(
+                offset,
+                "unknown-name",
+                own message,
+                "to change the data, write `lock mut ${data}` and use `${data}` in its block",
+            )
+            return
+        }
+        try c->report_edit(
+            offset,
+            "unknown-name",
+            own message,
+            RulesEdit{ start: offset, end: end, text: own data, .. },
+        )
+        return
+    }
+    var i: usize = c.rows.locals.rows.len()
+    for i > 0 {
+        i -= 1
+        let l: RulesLocal = c.rows.locals.rows[i]
+        if c.local_name(l) != name {
+            continue
+        }
+        if l.in_header {
+            let ty: String
+            if l.type == checked::ERR {
+                ty = "u32"
+            } else {
+                ty = try c->type_text(l.type)
+            }
+            c->report(
+                offset,
+                "unknown-name",
+                "`${name}` is the counter of the loop on line ${l.line}, and is not visible after the loop",
+                "to use its last value, declare a `var` before the loop, as in `var last: ${ty} = …`, and assign it in the body",
+            )
+            return
+        }
+        if try c.local_decl_pulled(l) {
+            let ty: String
+            if l.type == checked::ERR {
+                ty = "?u32"
+            } else {
+                ty = try c->type_text(l.type)
+            }
+            c->report(
+                offset,
+                "unknown-name",
+                "`${name}` is the value of the `for let` on line ${l.line}, and is not visible after the loop",
+                "to keep the last one, declare a `var` before the loop, as in `var last: ${ty} = null`, and assign it in the body",
+            )
+            return
+        }
+        let decl_text: String = typed(name, l.type, try c->type_text(l.type))
+        c->report(
+            offset,
+            "unknown-name",
+            "`${name}` is declared inside a block, on line ${l.line}, and is not visible after the block ends",
+            "declare it before the block, as in `var ${decl_text} = …`, and assign it inside",
+        )
+        return
+    }
+    match name {
+        "io" => return try c->missing_capability(offset, RulesCapability.Io)
+        "cpu" => return try c->missing_capability(offset, RulesCapability.Cpu)
+        "capability" => return try c->missing_capability(offset, RulesCapability.Capability)
+        _ => {}
+    }
+    let written: String = name[..<(name.index_of("<") ?? name.len())]
+    let bare: ?String = c.input.scope.std_builtin(c.input.modules, written)
+    if bare != null {
+        c->builtin_path(offset, bare)
+        return
+    }
+    if (
+        (ast::is_type_shaped(written) || written.len() < name.len() || written.starts_with("std::"))
+        && c->type_rule(offset, written)
+    ) {
+        return
+    }
+    if name.starts_with("std::") && name.len() > 5 && name[5] >= 'A' && name[5] <= 'Z' {
+        let fix: ?String = try c->near_std_type_fix(written)
+        c->report(offset, "unknown-type", "there is no type `${written}`", own fix)
+        c.diags->suggest_std("", written)
+        return
+    }
+    let k: ?usize = name.last_index_of("::")
+    if k != null {
+        let module: String = name[..<k]
+        let last: String = name[(k + 2)..]
+        let bad: ?RejectedImport = c.input.scope.rejected_import(module)
+        if bad != null && bad.handles_uses {
+            return
+        }
+        let found: ?u32 = c.input.modules.modules_find(module)
+        if found == null {
+            if c->module_rule(offset, module) {
+                return
+            }
+            let fix: ?String = c.near_module(module)
+            c->report(offset, "unknown-module", "there is no module `${module}`", own fix)
+            c.diags->suggest_std(module, last)
+            return
+        }
+        let fix: ?String
+        if found == 0 {
+            fix = try c->std_function_fix(last, null)
+        } else if (try c->module_fn(found, last)) != null {
+            fix = "`${name}` is a function: call it, as in `${name}(…)`"
+        } else {
+            var near = Nearest{ name: last.clone(), .. }
+            try c->near_module_types(mut near, found)
+            try c->near_functions(mut near, found)
+            fix = near.fix()
+        }
+        c->report(offset, "unknown-name", "`${module}` has no `${last}`", own fix)
+        c.diags->suggest_std(module, last)
+        return
+    }
+    let constant: ?u32 = try c->other_module(name, RulesLookup.Constant)
+    if constant != null {
+        let message = "there is no `${name}` here, and `${c.input.modules.path(constant)}` has a constant of that name"
+        let edit = RulesEdit{
+            start: offset,
+            end: end,
+            text: "${c.input.modules.last(constant)}::${name}",
+            import_: c.input.modules.path(constant).clone(),
+            ..
+        }
+        try c->report_edit(offset, "unknown-name", own message, own edit)
+        return
+    }
+    let other: ?u32 = try c->other_module_type(name)
+    if other != null {
+        let message = "there is no `${name}` here, and `${c.input.modules.path(other)}` has a type of that name"
+        let edit = RulesEdit{
+            start: offset,
+            end: end,
+            text: "${c.input.modules.last(other)}::${name}",
+            import_: c.input.modules.path(other).clone(),
+            ..
+        }
+        try c->report_edit(offset, "unknown-name", own message, own edit)
+        return
+    }
+    if ast::is_constant_name(name) {
+        c->report(
+            offset,
+            "unknown-name",
+            "there is no `${name}` here",
+            "declare it at the top level of a file, as in `const ${name}: usize = 1000`",
+        )
+        c.diags->suggest_std("", lookup_spelling(c.src.text, usize(offset), name))
+        return
+    }
+    let upper: bool = name[0] >= 'A' && name[0] <= 'Z'
+    if upper {
+        c->report(offset, "unknown-name", "there is no `${name}` here", missing_type_fix(written))
+        c.diags->suggest_std("", lookup_spelling(c.src.text, usize(offset), written))
+        return
+    }
+    let spelled: String = ast::to_constant_name(name)
+    let slot: ?u32 = try c.find_const(spelled)
+    if slot != null && try c.const_visible(slot) {
+        try c->report_edit(
+            offset,
+            "unknown-name",
+            "there is no `${name}` here: a constant's name is in capitals, `${spelled}`",
+            RulesEdit{ start: offset, end: end, text: own spelled, .. },
+        )
+        return
+    }
+    let e = usize(end)
+    let file: String = c.src.text
+    if (
+        e + 1 < file.len()
+        && file[usize(offset)..<e] == name
+        && ((file[e] == '.' && file[e + 1] != '.') || (file[e] == '-' && file[e + 1] == '>'))
+    ) {
+        c->report(
+            offset,
+            "unknown-name",
+            "there is no `${name}` here",
+            "declare it on an earlier line, as in `${keyword} ${name} = …`",
+        )
+        c.diags->suggest_std("", lookup_spelling(c.src.text, usize(offset), name))
+        return
+    }
+    c->report(
+        offset,
+        "unknown-name",
+        "there is no `${name}` here",
+        "declare it on an earlier line, as in `${keyword} ${name}: u32 = 0`",
+    )
+    c.diags->suggest_std("", name)
+}
+
+pub fn (c: Rules).place_held(p: RulesPath, other: RulesPath) ?String!BodyError {
+    let i: ?u32 = p.local
+    if i == null || other.local == i {
+        return null
+    }
+    let l: RulesLocal = c.rows.locals.rows[usize(i)]
+    if !c.place_in(l) {
+        return null
+    }
+    for j in l.holds.start..<l.holds.end() {
+        let w: RulesPath = c.rows.paths[usize(j)]
+        if (
+            w.kind == RulesWithinKind.Place
+            && (try c.path_holds(w, other) || try c.path_holds(other, w))
+        ) {
+            return String.over(c.out.text(w.text)).clone()
+        }
+    }
+    return null
+}
+
+pub fn (_: Rules).writable(d: RulesLocal) bool {
+    return d.binding != null || d.writable_in != null
+}
+
+pub fn (c: Rules).place_in(d: RulesLocal) bool {
+    return c.writable(d) || c.mut_item(d)
+}

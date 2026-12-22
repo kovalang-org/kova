@@ -1,0 +1,263 @@
+//! Advice can name a new binding without trying a changed statement only
+//! when its spelling, type and imports are already known.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::lexer
+import std::ascii
+
+// The first name of `y`, `y2`, `y3`, … that the file and the body leave free.
+fn (s: Walk).fresh_name(b: BodyInput, src: diag::Source, base: String) ?String {
+    if s.free_advice_name(b, src, base) {
+        return base.clone()
+    }
+    if checked::Type.from_name(base) != null || lexer::word_tag(base) != lexer::Tag.Ident {
+        return null
+    }
+    let sep: String
+    if ascii::is_digit(base[base.len() - 1]) {
+        sep = "_"
+    } else {
+        sep = ""
+    }
+    for k in 2..<100 {
+        let name = "${base}${sep}${k}"
+        if s.free_advice_name(b, src, name) {
+            return name
+        }
+    }
+    return null
+}
+
+fn (s: Walk).free_advice_name(b: BodyInput, src: diag::Source, name: String) bool {
+    if (
+        !s.fresh_result(b, src, name)
+        || checked::Type.from_name(name) != null
+        || lexer::word_tag(name) != lexer::Tag.Ident
+        || name == "c"
+        || source_mentions(src, b.span, name)
+    ) {
+        return false
+    }
+    let key: String = key_of(src.prefix(), name)
+    let function: ?u32!RowError = b.function_names.get(b.types.installed(), key)
+    return function.error == null && function == null
+}
+
+// A static constructor spells the payload type already. Reuse its checked
+// result and the declaration's ending instructions; never re-run the call.
+fn (s: Walk).writer_advice(
+    b: mut BodyInput,
+    src: diag::Source,
+    text: String,
+    t: checked::Type,
+    id: checked::ExprId,
+) ?WriterAdvice {
+    let on_value: bool
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Call => {
+            if k.call.through != null || k.call.func >= b.written.start {
+                return null
+            }
+            let sig: SignatureRow!RowError = b.sig_at(k.call.func)
+            if sig.error != null || sig.callee.must_use {
+                return null
+            }
+            on_value = sig.callee.on_value
+            if on_value {
+                if sig.callee.short != "finish" || !text.starts_with("(own ") {
+                    return null
+                }
+            } else if sig.callee.types.ret != t {
+                return null
+            }
+        }
+        _ => return null
+    }
+    let row_id: ?u32 = t.union_value().named_index()
+    if (
+        row_id == null
+        || !b.types.holds(row_id)
+        || !b.imported_io_error(t)
+        || !b.stable_qualifiers(text)
+    ) {
+        return null
+    }
+    let row: TypeRow = b.types.row(row_id)
+    let header: ?String = b.pass_header(src, t)
+    if (
+        row.used_up == null
+        || row.generic != null
+        || (!on_value && !text.starts_with("${row.name}."))
+    ) {
+        return null
+    }
+    let mark: UsedUp!RowError = b.types.used_up_mark(row.used_up)
+    let base: String = ast::to_snake_case(last_name(row.name))
+    let name: String
+    if s.slot(base) != 0 {
+        name = "${base}2"
+    } else {
+        name = own base
+    }
+    if mark.error != null || !s.free_advice_name(b, src, name) {
+        return null
+    }
+    // Extra bindings in the ending instructions can need their own
+    // annotations. Never publish only the first part of that repair.
+    let binding: bool = has_name(mark.fix, "let")
+    if has_name(mark.fix, "var") || (binding && header == null) {
+        return null
+    }
+    let message: String = mark.dropped_writer_message(text)
+    if header == null {
+        if b.result == null || !b.result.is_union() || b.fact_key.test_ || s.child {
+            return null
+        }
+        let wrap: ?RulesWrapFix = b.result_wrap(src, t, b.result, name)
+        if wrap == null {
+            return null
+        }
+        let ty: String = b.table_type_name(t, src, b.units)
+        let words: String = own mark.fix_without_try ?? own mark.fix
+        let end: String = used_up_fill(words, name, 0)
+        let fix = "bind it, `let ${name}: ${ty} = ${text}`, then ${wrap.lead} `if ${name}.error != null { ${wrap.leave} }`, then end it: ${end}"
+        return WriterAdvice{ fix: own fix, message: own message }
+    }
+    var fix: String = mark.writer_binding(name, "try ${text}", header)
+    if on_value {
+        let ty: ?String = b.insertion_type(src, t.union_value(), 0)
+        if ty == null {
+            return null
+        }
+        fix = fix.replace_all("`let ${name} = ", "`let ${name}: ${ty} = ")
+    }
+    if binding {
+        let at: ?usize = fix.index_of(" = try (own ${name}).finish(io)`")
+        if at == null {
+            return null
+        }
+        let annotated: ?String = s.finish_binding(mut b, src, row_id, true, fix, at)
+        if annotated == null {
+            return null
+        }
+        fix = own annotated
+    }
+    return WriterAdvice{ fix: own fix, message: own message }
+}
+
+// How to end a dropped writer, whatever makes it. The line that would bind
+// it may need an annotation, or an error type this function doesn't return.
+fn (b: BodyInput).plain_writer_advice(text: String, t: checked::Type) ?WriterAdvice {
+    let id: ?u32 = t.base().named_index()
+    if id == null || !b.types.holds(id) {
+        return null
+    }
+    let decl: u32 = b.types.row(id).decl(id)
+    if !b.types.holds(decl) {
+        return null
+    }
+    let marked: ?ObjectRef = b.types.row(decl).used_up
+    if marked == null {
+        return null
+    }
+    let mark: UsedUp!RowError = b.types.used_up_mark(marked)
+    if mark.error != null {
+        return null
+    }
+    let message: String = mark.dropped_writer_message(text)
+    let words: String = own mark.fix_without_try ?? own mark.fix
+    let end: String = used_up_fill(words, "y", 0)
+    return WriterAdvice{
+        fix: "bind it, as in `let y = …`, then end it: ${end}",
+        message: own message,
+    }
+}
+
+// Both a discard binding and a bare try drop the checked payload. Only
+// a direct constructor proves the suggested binding needs no annotation.
+fn (s: Walk).tried_writer(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    id: checked::ExprId,
+    t: checked::Type,
+) ?WriterAdvice {
+    let tried: ast::ExprKind = a.expr(e).kind
+    let k: checked::ExprKind = s.out.expr(id).kind
+    let operand: checked::ExprId
+    match k {
+        checked::ExprKind.Try => operand = k.operand
+        _ => return null
+    }
+    let call: String
+    match tried {
+        ast::ExprKind.Try => call = source_of(src, a, tried.value)
+        _ => return null
+    }
+    let ret: checked::Type = s.out.expr(operand).type
+    if !ret.is_union() || ret.union_value() != t || source_of(src, a, e) != "try ${call}" {
+        return null
+    }
+    return s.writer_advice(mut b, src, call, ret, operand)
+}
+
+// A visible field proves this record has a use beyond its cleanup. A
+// same-module free function does not show its result type at the call.
+fn (s: Walk).cleanup_advice(
+    b: BodyInput,
+    src: diag::Source,
+    value: ast::ExprRef,
+    a: ast::Arena,
+    t: checked::Type,
+    id: checked::ExprId,
+    keep: String,
+    mutable: bool,
+) ?RulesDiscardedCleanupResult {
+    let row_id: ?u32 = t.named_index()
+    if row_id == null || !b.display_ready(t, 0) || b.is_writer(t) {
+        return null
+    }
+    let row: TypeRow = b.types.row(row_id)
+    if !row.drops || row.generic != null || row.fields.len() == 0 || !b.sees_module(src, row.src) {
+        return null
+    }
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Call => {
+            let sig: ?SignatureRow = b.written_signature(k.call.func)
+            if (
+                k.call.through != null
+                || sig == null
+                || sig.callee.must_use
+                || sig.callee.owner != null
+                || sig.callee.types.ret != t
+                || !b.sees_module(src, sig.callee.access.src)
+            ) {
+                return null
+            }
+        }
+        _ => return null
+    }
+    let ty: String = b.table_type_name(t, src, b.units)
+    let name: String = ast::type_word(ty) ?? "value"
+    if !s.free_advice_name(b, src, name) || ty.contains("::") || keep == "remove it" {
+        return null
+    }
+    let keyword: String
+    if mutable {
+        keyword = "var"
+    } else {
+        keyword = "let"
+    }
+    let text: String = source_of(src, a, value)
+    return RulesDiscardedCleanupResult{
+        message: "`${keyword} _` drops ${diag::an(ty)} at once: its `cleanup` runs here",
+        fix: RulesFix{
+            text: "to keep it, name it, `${keyword} ${name}: ${ty} = ${text}`, and read `${name}` where it is needed; or, ${keep}",
+            ..
+        },
+    }
+}

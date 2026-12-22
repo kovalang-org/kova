@@ -1,0 +1,238 @@
+//! A short declaration binds like an inferred local. Its replacement
+//! depends on actual writes, so finish it while the block slots are live.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (s: mut Walk)->short_declaration(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    stmt: ast::Stmt,
+) {
+    let d: ast::Local
+    match stmt {
+        ast::Stmt.Local => d = stmt.value
+        _ => panic("expected a short declaration")
+    }
+    let name: String = d.name.text(src)
+    let slot: usize = s.slot(name)
+    if (
+        d.go == null
+        || d.value == null
+        || s.pending != 0
+        || s.child
+        || s.dead
+        || s.reports.items.len() != 0
+    ) {
+        s->stop(304)
+        return
+    }
+    let go: ast::Go = a.go.get(d.go)
+    let check: ?ast::GoCheck = go.check
+    if name == "_" {
+        let call: String = source_of(src, a, d.value)
+        let text: String
+        let message: String
+        let end: u32
+        if check != null {
+            text = "try ${call}"
+            message = short_pair_message(go.more[0].text(src))
+            end = check.end
+        } else {
+            text = call.clone()
+            message = "there is no `:=`, and `_` keeps nothing: a call whose value isn't kept is a line of its own"
+            end = a.expr(d.value).end
+        }
+        var pieces = List<diag::Piece>.from([
+            diag::Piece{ start: d.start, end: end, text: text.clone(), .. },
+        ])
+        let unused: String = b.scope.left_unused(src, mut pieces)
+        s.reports->add_edit(
+            src,
+            go.at,
+            "short-decl",
+            own message,
+            "write `${text}`${unused}",
+            own pieces,
+        )
+        return
+    }
+    if slot == 0 || s.locals[slot - 1].start != d.name.start {
+        s->stop(304)
+        return
+    }
+    let local: WalkLocal = s.locals[slot - 1]
+    if local.type == checked::ERR {
+        s->stop(304)
+        return
+    }
+    let annotation: String
+    if !b->shows_local_type(src, a, d.value, local.type, d.name.start) {
+        let text: ?String = scalar_spelling(local.type)
+        if text == null || b.alias_targets.len() != 0 {
+            s->stop(304)
+            return
+        }
+        annotation = ": ${text}"
+    } else {
+        annotation = ""
+    }
+    let h: ?ast::GoHeader = go.header
+    let message: String
+    let keyword: String
+    if local.changed {
+        keyword = "var"
+    } else {
+        keyword = "let"
+    }
+    var text = "${keyword} ${name}${annotation} ="
+    var edit = List<diag::Piece>.new()
+    let note: String
+    if check != null {
+        message = short_pair_message(go.more[0].text(src))
+    } else {
+        message = short_decl_message(name, local.changed, h != null, h != null && h.match_)
+    }
+    if check != null {
+        text->append(" try ${source_of(src, a, d.value)}")
+        note = ""
+        edit->push(diag::Piece{ start: d.start, end: check.end, text: text.clone(), .. })
+    } else if h != null {
+        text->append(" ${source_of(src, a, d.value)}")
+        let before: RulesBeforeIfResultKey = short_header(src, h)
+        if before.words != null {
+            s.reports->add(src, go.at, "short-decl", own message, "write `${text}` ${before.words}")
+            return
+        }
+        note = own before.note
+        edit->push(diag::Piece{ start: before.start, end: before.end, text: text.clone(), .. })
+        edit->append(own before.also)
+    } else {
+        note = " in place of `${name} :=`"
+        edit->push(diag::Piece{ start: d.start, end: go.at + 2, text: text.clone(), .. })
+    }
+    let unused: String = b.scope.left_unused(src, mut edit)
+    s.reports->add_edit(
+        src,
+        go.at,
+        "short-decl",
+        own message,
+        "write `${text}`${note}${unused}",
+        own edit,
+    )
+}
+
+// Whether no other declaration has the name yet.
+fn (s: Walk).new_name(src: diag::Source, d: ast::Local) bool {
+    let slot: usize = s.slot(d.name.text(src))
+    return slot == 0 || s.locals[slot - 1].start == d.name.start
+}
+
+// `:=` is an error whatever it declares. When the block stopped before its
+// tailored edit was known, say what replaces it in general. The caller has
+// seen that nothing above it was left open.
+fn (s: mut Walk)->short_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    stmt: ast::Stmt,
+    statement: u32,
+) {
+    let d: ast::Local
+    match stmt {
+        ast::Stmt.Local => d = stmt.value
+        _ => return
+    }
+    if d.go == null {
+        return
+    }
+    let name: String = d.name.text(src)
+    let slot: usize = s.slot(name)
+    // A name that can't change, or that another declaration has, is reported
+    // first, at the name.
+    if slot != 0 {
+        let start: u32 = s.locals[slot - 1].start
+        if start > d.name.start && a.go.get(d.go).header != null {
+            // The header's name ends with its `if`; the parser put it in the
+            // block, where a later declaration of the name looks like a clash.
+            for i in (0..<s.reports.items.len()).reversed() {
+                let r: diag::Diagnostic = s.reports.items[i]
+                let from: diag::LineCol = src.line_col(d.name.start)
+                if !shown_above(diag::LineCol{ line: r.line, col: r.col }, from) {
+                    s.reports.items->remove_at(i)
+                }
+            }
+        } else if start != d.name.start && !s.locals[slot - 1].writable {
+            return
+        }
+    } else if name != "_" && !s.fresh_result(b, src, name) {
+        return
+    }
+    let at: u32 = a.go.get(d.go).at
+    s->undecided(src, a, stmt, statement, statement, null)
+    s.reports->add(
+        src,
+        at,
+        "short-decl",
+        "there is no `:=`",
+        "declare a local on a line of its own with `let`, or with `var` if it changes, as in `let ${name} = …`; to change a name declared already, write `=`; a call gives one value, and `try` before it passes its error up",
+    )
+    s.failure.at = src.line_col(at + 1)
+    // Whatever is still open was met below `:=`.
+    s.unsure = false
+}
+
+// The parser folds a Go error check and its return into the declaration.
+// Resolve its one call once; on the continuing edge only success is bound.
+fn (s: mut Walk)->short_call(b: mut BodyInput, src: diag::Source, a: ast::Arena, d: ast::Local) {
+    if d.go == null || d.value == null || !is_call_statement(src, a.expr(d.value).kind) {
+        s->stop(304)
+        return
+    }
+    let go: ast::Go = a.go.get(d.go)
+    let t: checked::Type = s->expr(mut b, src, a, d.value, checked::ERR)
+    let id: ?checked::ExprId = s.value
+    if s.reason != 0 || id == null || s.view || t == checked::ERR {
+        s->stop(304)
+        return
+    }
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Call => {
+            let row: SignatureRow!RowError = b.sig_at(k.call.func)
+            if row.error != null || k.call.through != null || row.callee.must_use {
+                s->stop(304)
+                return
+            }
+        }
+        _ => {
+            s->stop(304)
+            return
+        }
+    }
+    if go.check == null {
+        if go.header != null || d.name.text(src) != "_" || !b.is_discardable(src, t) {
+            s->stop(304)
+        }
+        return
+    }
+    if (
+        go.more.len() != 1
+        || !t.is_union()
+        || b.result == null
+        || !b.result.is_union()
+        || b.result.union_error() != t.union_error()
+    ) {
+        s->stop(304)
+        return
+    }
+    let value: checked::Type = t.union_value()
+    if d.name.text(src) == "_" {
+        if value != checked::VOID && !b.is_discardable(src, value) {
+            s->stop(304)
+        }
+    } else if scalar_spelling(value) == null || !s->recover_name(b, src, d.name, d.mutable, value) {
+        s->stop(304)
+    }
+}

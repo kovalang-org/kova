@@ -1,0 +1,2879 @@
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+fn (b: mut BodyInput)->resolve_written_name(src: diag::Source, name: String) checked::Type {
+    return b->resolve_type_at(src, name, 0, null)
+}
+
+fn (b: mut BodyInput)->local_decl_type(
+    src: diag::Source,
+    a: ast::Arena,
+    decl: ast::Local,
+    name: String,
+) checked::Type {
+    let at: ?u32
+    if decl.type_name != null {
+        at = decl.type_name.start
+    } else {
+        at = null
+    }
+    return b->type_with_value(src, a, name, decl.value, at)
+}
+
+fn (b: mut BodyInput)->type_with_value(
+    src: diag::Source,
+    a: ast::Arena,
+    name: String,
+    value: ?ast::ExprRef,
+    at: ?u32,
+) checked::Type {
+    if !name.starts_with("[_]") {
+        return b->resolve_type_name(src, name, 0, at, false)
+    }
+    if value == null {
+        return checked::ERR
+    }
+    let k: ast::ExprKind = a.expr(value).kind
+    match k {
+        ast::ExprKind.ArrayLit => {
+            let item: checked::Type = b->resolve_type_name(
+                src,
+                name[3..],
+                1,
+                type_offset(at, 3),
+                false,
+            )
+            let t: checked::Type = b->array_type(k.items.len(), item)
+            if at != null {
+                b->mark_written_type(t, at)
+            }
+            return t
+        }
+        _ => return checked::ERR
+    }
+}
+
+fn (b: mut BodyInput)->array_type(n: usize, item: checked::Type) checked::Type {
+    if item == checked::ERR || b.types.std_origin == null {
+        return checked::ERR
+    }
+    return b.types->array(u64(n), item)
+}
+
+fn (b: mut BodyInput)->slice_type(item: checked::Type) checked::Type {
+    let decl: ?u32!RowError = b.type_names.get(b.types.installed(), SLICE_DECL)
+    if decl.error != null || decl == null {
+        return checked::ERR
+    }
+    return b->instance_of(decl, List<checked::Type>.from([item]))
+}
+
+fn (b: mut BodyInput)->resolve_type_at(
+    src: diag::Source,
+    name: String,
+    depth: usize,
+    written: ?u32,
+) checked::Type {
+    return b->resolve_type_name(src, name, depth, written, written != null)
+}
+
+fn (b: mut BodyInput)->source_type(src: diag::Source, name: ast::Name) checked::Type {
+    return b->spelled_type(src, name.text(src), name.start)
+}
+
+// Marks the type as written at `at`. Only lookups without a site don't.
+fn (b: mut BodyInput)->spelled_type(src: diag::Source, name: String, at: u32) checked::Type {
+    return b->resolve_type_name(src, name, 0, at, false)
+}
+
+// A type the body already has, by the text that would name it: `c.h` can
+// also name one with a typedef, which this doesn't count as a use of. A
+// probe, so the type stays first seen where the source uses it.
+fn (b: mut BodyInput)->named_type(src: diag::Source, name: String, at: u32) checked::Type {
+    let outer: bool = b.types.inferring
+    b.types.inferring = true
+    let t: checked::Type
+    if name.starts_with("c::") && b.c != null && b.c.record_spelling(name[3..]) == null {
+        t = b->typedef_type(src, name[3..], at)
+    } else {
+        t = b->spelled_type(src, name, at)
+    }
+    b.types.inferring = outer
+    return t
+}
+
+fn type_offset(at: ?u32, skip: usize) ?u32 {
+    if at == null {
+        return null
+    }
+    return at + u32(skip)
+}
+
+// A pointer obtained from a local place may be legal to hold even when
+// its pointee cannot be named in a written Ptr<T> outside std.
+fn (types: TypeStore).written_pointee(to: checked::Type) bool {
+    if to.is_number() || to == checked::BOOL || to == checked::VOID {
+        return true
+    }
+    let id: ?u32 = to.base().named_index()
+    if id == null || !types.holds(id) {
+        return false
+    }
+    let row: TypeRow = types.row(id)
+    if to.is_optional() {
+        return to.depth() == 1 && row.pointer
+    }
+    return row.param || row.pointer || row.exported || row.c_record != null
+}
+
+// Whether this file imports the module that the type `name` is written with.
+fn (b: BodyInput).module_in_reach(src: diag::Source, name: String) bool {
+    let sep: ?usize = name.last_index_of("::")
+    if sep == null || src.in_std {
+        return true
+    }
+    let module: ?u32 = b.scope.lookup(b.modules, name[..<sep])
+    return module != null && !b.modules.std_only(module) && b.scope.imported(module)
+}
+
+fn (b: mut BodyInput)->resolve_type_name(
+    src: diag::Source,
+    name: String,
+    depth: usize,
+    written: ?u32,
+    argument: bool,
+) checked::Type {
+    if depth >= 16 {
+        return checked::ERR
+    }
+    let bang: ?usize = name.index_of("!")
+    if bang != null && !name.starts_with("fn(") {
+        if name.contains("fn(") {
+            return checked::ERR
+        }
+        let t: checked::Type
+        if bang == 0 {
+            t = checked::VOID
+        } else {
+            t = b->resolve_type_name(src, name[..<bang], depth + 1, written, argument)
+            if t == checked::ERR || t.base().is_union() {
+                return checked::ERR
+            }
+        }
+        let err: checked::Type = b->resolve_type_name(
+            src,
+            name[(bang + 1)..],
+            depth + 1,
+            type_offset(written, bang + 1),
+            argument,
+        )
+        let id: ?u32 = err.named_index()
+        if id == null || !b.types.holds(id) || !b.types.row(id).is_error {
+            return checked::ERR
+        }
+        return t.error_union(err)
+    }
+    var start: usize = 0
+    for start < name.len() && name[start] == '?' {
+        start += 1
+    }
+    if start > 8 {
+        return checked::ERR
+    }
+    let text: String = name[start..]
+    // Lookup recovers a built-in written through std. It is not a valid
+    // spelling, even when the recovered instance is already available.
+    if b.scope.std_builtin(b.modules, text) != null {
+        return checked::ERR
+    }
+    var t: checked::Type = checked::Type.from_name(text) ?? checked::ERR
+    if text.starts_with("fn(") {
+        if argument {
+            return checked::ERR
+        }
+        t = b->callback_type(src, text, depth, type_offset(written, start))
+        if t == checked::ERR {
+            return t
+        }
+    }
+    if text.starts_with("export fn(") {
+        let file: ?u32 = b.source_ref.declaration_unit()
+        if argument || written == null || file == null || src.in_std {
+            return checked::ERR
+        }
+        let at: u32 = written + u32(start)
+        let f: checked::Type = b->callback_type(src, text[7..], depth, at + 7)
+        if f == checked::ERR {
+            return f
+        }
+        var reports = diag::DiagnosticList{ .. }
+        t = b.types->written_callback(src, file, at, text, f, mut reports)
+        if t == checked::ERR || reports.items.len() != 0 {
+            return checked::ERR
+        }
+    }
+    if text.starts_with("c::") {
+        t = b->written_record(text, type_offset(written, start))
+    }
+    if text == "AnyPtr" {
+        t = b.types->pointer(checked::VOID)
+    }
+    if text.starts_with("Ptr<") && text.ends_with(">") {
+        let to: checked::Type = b->pointed_type(
+            src,
+            text[4..<(text.len() - 1)],
+            depth + 1,
+            type_offset(written, start + 4),
+            argument,
+        )
+        if to == checked::ERR || to.base().is_union() || to == checked::VOID {
+            return checked::ERR
+        }
+        if !src.in_std && !b.types.written_pointee(to) {
+            return checked::ERR
+        }
+        t = b.types->pointer(to)
+    }
+    if text == "String" {
+        t = checked::STRING
+    }
+    if t == checked::ERR && text.starts_with("[") && !text.starts_with("[]") {
+        let close: ?usize = text.index_of("]")
+        if close == null || close <= 1 {
+            return checked::ERR
+        }
+        let n: ?usize = b.array_bound(src, text[1..<close])
+        if n == null {
+            return checked::ERR
+        }
+        let item: checked::Type = b->resolve_type_name(
+            src,
+            text[(close + 1)..],
+            depth + 1,
+            type_offset(written, start + close + 1),
+            argument,
+        )
+        t = b->array_type(n, item)
+    } else if t == checked::ERR && (text.starts_with("[]") || text.ends_with(">")) {
+        let generic: ?u32
+        var args = List<checked::Type>.new()
+        if text.starts_with("[]") {
+            let decl: ?u32!RowError = b.type_names.get(b.types.installed(), SLICE_DECL)
+            if decl.error != null {
+                return checked::ERR
+            }
+            generic = decl
+            args->push(
+                b->resolve_type_name(
+                    src,
+                    text[2..],
+                    depth + 1,
+                    type_offset(written, start + 2),
+                    argument,
+                ),
+            )
+        } else {
+            let open: ?usize = text.index_of("<")
+            if (
+                open == null || open + 1 >= text.len() || (argument && text[..<open].contains("::"))
+            ) {
+                return checked::ERR
+            }
+            let decl: ?u32!RowError = b.type_names.type_index(
+                b.types.installed(),
+                b.modules,
+                src,
+                b.scope,
+                text[..<open],
+            )
+            if decl.error != null || !b.module_in_reach(src, text[..<open]) {
+                return checked::ERR
+            }
+            generic = decl
+            var first: usize = open + 1
+            var level: usize = 0
+            for i in first..<text.len() {
+                if level == 0 && (text[i] == ',' || text[i] == '>') {
+                    let offset: ?u32
+                    if written != null {
+                        for first < i && text[first] <= ' ' {
+                            first += 1
+                        }
+                        offset = written + u32(start + first)
+                    } else {
+                        offset = null
+                    }
+                    args->push(
+                        b->resolve_type_name(
+                            src,
+                            text[first..<i].trim(),
+                            depth + 1,
+                            offset,
+                            argument,
+                        ),
+                    )
+                    first = i + 1
+                } else if text[i] == '<' || text[i] == '(' {
+                    level += 1
+                } else if level != 0 && (text[i] == '>' || text[i] == ')') {
+                    level -= 1
+                }
+            }
+        }
+        if generic == null || generic >= b.types.len() || b.types->demand(generic) == null {
+            return checked::ERR
+        }
+        let row: TypeRow = b.types.row(generic)
+        if !text.starts_with("[]") && !row.public && !b.sees_source(src, row.src) {
+            return checked::ERR
+        }
+        if argument && !b.written_bounds(src, row, args) {
+            return checked::ERR
+        }
+        if (
+            written != null
+            && !b.types.inferring
+            && !text.starts_with("[]")
+            && !b.meets_parameters(src, row, args)
+        ) {
+            return checked::ERR
+        }
+        t = b->instance_of(generic, args)
+    } else if t == checked::ERR {
+        let parameter: ?checked::Type = b.type_parameters.get(text)
+        if parameter != null {
+            if start + usize(parameter.depth()) > usize(checked::MAX_DEPTH) {
+                return checked::ERR
+            }
+            if written != null {
+                b->mark_written_type(parameter, written + u32(start))
+            }
+            t = parameter
+            for _ in 0..<start {
+                t = t.optional()
+            }
+            return t
+        }
+        let id: ?u32!RowError = b.type_names.type_index(
+            b.types.installed(),
+            b.modules,
+            src,
+            b.scope,
+            text,
+        )
+        if id.error != null || id == null || id >= b.types.len() || b.types->demand(id) == null {
+            return checked::ERR
+        }
+        let row: TypeRow = b.types.row(id)
+        if !row.public && !b.sees_source(src, row.src) {
+            return checked::ERR
+        }
+        if !b.module_in_reach(src, text) {
+            return checked::ERR
+        }
+        if row.in_test_file && !b.scope.is_test_file {
+            return checked::ERR
+        }
+        if written != null && !b.types.inferring && row.args.len() != 0 {
+            // The name of a generic type without its arguments is no type.
+            return checked::ERR
+        }
+        if row.alias != null {
+            t = b.alias_targets.get(id) ?? checked::ERR
+        } else {
+            t = checked::Type.of_named(id)
+        }
+    }
+    if t == checked::ERR {
+        return t
+    }
+    if argument {
+        if t.base().is_union() {
+            return checked::ERR
+        }
+        let id: ?u32 = t.base().named_index()
+        if id != null {
+            if !b.types.holds(id) || b.types.row(id).generic == id || b.types.row(id).pointer {
+                return checked::ERR
+            }
+        }
+    }
+    if written != null {
+        b->mark_written_type(t, written + u32(start))
+    }
+    for _ in 0..<start {
+        t = t.optional()
+    }
+    return t
+}
+
+fn is_float_literal(k: ast::ExprKind) bool {
+    match k {
+        ast::ExprKind.Float => return k.c == null
+        _ => return false
+    }
+}
+
+fn is_number_literal(k: ast::ExprKind) bool {
+    match k {
+        ast::ExprKind.Int, ast::ExprKind.Float => return true
+        _ => return false
+    }
+}
+
+// What `op` gives from two operands of the type `t`.
+fn operated(op: ast::BinOp, t: checked::Type) checked::Type {
+    if !op.is_comparison() {
+        return t
+    }
+    if t.is_lanes() {
+        return t.mask_of()
+    }
+    return checked::BOOL
+}
+
+// A parent never publishes one of its children as its own result. During
+// partial walks a missing child still allows type checking to continue.
+fn (s: mut Walk)->missing_value(t: checked::Type) checked::Type {
+    s.value = null
+    s->missing(1000)
+    return t
+}
+
+fn (s: mut Walk)->float_value(t: checked::Type, magnitude: f64, negative: bool) checked::Type {
+    var x: f64 = magnitude
+    if negative {
+        x = -x
+    }
+    return s->emit(t, checked::ExprKind.Float{ bits: f64.to_bits(x) })
+}
+
+// A let can retain a place loan and a view result can forward one.
+// local_loan and view_return validate its backing after the conversion.
+fn (s: mut Walk)->view_sink(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    want: checked::Type,
+    moving: bool,
+) checked::Type {
+    let outer: ?u32 = s.borrow_literal
+    var needs_path = false
+    if want.depth() <= 1 && b.is_loaded_slice(want.base()) {
+        let k: ast::ExprKind = a.expr(e).kind
+        match k {
+            // A literal's bytes outlive the function: any sink may view them.
+            ast::ExprKind.String => s.borrow_literal = e.index
+            ast::ExprKind.PathCall => {
+                s.borrow_literal = e.index
+                needs_path = !moving || !k.value
+            }
+            ast::ExprKind.Name, ast::ExprKind.Field, ast::ExprKind.Index => {
+                s.borrow_literal = e.index
+            }
+            ast::ExprKind.Slice, ast::ExprKind.MethodCall, ast::ExprKind.Call => {
+                s.borrow_literal = e.index
+                needs_path = true
+            }
+            _ => {}
+        }
+    }
+    let t: checked::Type = s->sink_expr(mut b, src, a, e, want, moving)
+    s.borrow_literal = outer
+    // A new collection backs no view that outlives the statement: whatever
+    // keeps this one reports it.
+    if needs_path && s.actual != t && s.actual != t.base() && s.path == 0 {
+        // The right side of `??` has no place only if it is a constant.
+        if !moving {
+            return s->stop(1102)
+        }
+        s.view = true
+    }
+    return t
+}
+
+// Move sinks check ?? directly, not through the expression origin writer.
+// Only parentheses pass this position through to their child.
+fn (s: mut Walk)->sink_expr(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    want: checked::Type,
+    moving: bool,
+) checked::Type {
+    s.moving = moving
+    let t: checked::Type = s->expr(mut b, src, a, e, want)
+    s.moving = false
+    if moving && s.reason == 0 {
+        // Whole-collection views are formed before the move; optional
+        // and result injections occur afterwards.
+        if s.actual != t && b.is_loaded_slice(t.base()) {
+            s->move_plain(mut b, t)
+        } else {
+            let actual: checked::Type = s.actual
+            s->move_plain(mut b, actual)
+        }
+    }
+    return t
+}
+
+// A borrowed result exposes only its success payload as a view.
+fn (s: mut Walk)->copied_part(b: mut BodyInput, t: checked::Type) {
+    if t.is_union() {
+        s->move_plain(mut b, t.union_value())
+    } else if t.base().named_index() != null {
+        s->move_plain(mut b, t)
+    }
+}
+
+// Borrowing a literal also borrows aggregate values written inside it.
+// The nested expression owns its loan suffix until its parent takes it;
+// every such loan conflicts at the depth of the original call.
+fn (s: mut Walk)->literal_part(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    want: checked::Type,
+    borrowed: bool,
+) checked::Type {
+    if borrowed {
+        let inner: ast::ExprRef = e.strip_parens(a)
+        let kind: ast::ExprKind = a.expr(inner).kind
+        match kind {
+            ast::ExprKind.ArrayLit, ast::ExprKind.StructLit => {
+                let outer: ?u32 = s.borrow_literal
+                let formal: checked::Type = s.borrow_formal
+                s.borrow_literal = inner.index
+                // The formal is the outer literal's: an item stays an array.
+                s.borrow_formal = checked::ERR
+                let t: checked::Type = s->expr(mut b, src, a, inner, want)
+                s.borrow_literal = outer
+                s.borrow_formal = formal
+                return t
+            }
+            ast::ExprKind.Give => {
+                let x: String = source_of(src, a, kind.value)
+                let who: String
+                if s.borrow_depth == 0 {
+                    who = "loop"
+                } else {
+                    who = "call"
+                }
+                let message = "the ${who} borrows this literal and what it is made of, so `${x}` is not given away: `own` stands only where a value is taken"
+                s->own_edit(src, a.expr(inner), x, "own-param", own message)
+                return s->expr(mut b, src, a, kind.value, want)
+            }
+            _ => {}
+        }
+        // A nonliteral part keeps move syntax (in particular the direct
+        // ?? origin), but a call takes part loans only at literal close.
+        // A loop holds each nonliteral part immediately instead.
+        s.moving = true
+        let t: checked::Type = s->expr(mut b, src, a, e, want)
+        s.moving = false
+        if s.borrow_depth == 0 && s.reason == 0 {
+            s->copied_part(mut b, t)
+        }
+        return t
+    }
+    return s->sink_expr(mut b, src, a, e, want, true)
+}
+
+fn (s: mut Walk)->types_expr(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    k: ast::ExprKind,
+    want: checked::Type,
+    borrowed: bool,
+) checked::Type {
+    let any: checked::Type = checked::ERR
+    match k {
+        ast::ExprKind.Span => {
+            let nanos: Exact = Exact.literal(k.nanos, k.negative)
+            let at: checked::Loc = s->location(src, a.expr(e).start)
+            return s->span_literal(mut b, nanos, at)
+        }
+        ast::ExprKind.Bool => {
+            return s->emit(checked::BOOL, checked::ExprKind.Bool{ value: k.value })
+        }
+        ast::ExprKind.String => return s->static_text(src.spelling(k.bytes))
+        ast::ExprKind.Char => {
+            let bits: checked::Int128 = Exact.of_u64(u64(k.value)).bits()
+            return s->emit(checked::TYPE_U8, checked::ExprKind.Int{ value: bits })
+        }
+        ast::ExprKind.Null => {
+            if want.is_optional() {
+                return s->emit(want, checked::ExprKind.Null)
+            }
+            return s->unfit(12)
+        }
+        ast::ExprKind.Int => {
+            let t: checked::Type = want.base()
+            if t == checked::TYPE_F32 {
+                // Every u64 is within the range of an f32.
+                return s->float_value(t, f64(f32(k.magnitude)), k.negative)
+            }
+            if t == checked::TYPE_F64 {
+                return s->float_value(t, f64(k.magnitude), k.negative)
+            }
+            if !t.is_int() {
+                let bounds: u8 = b.types.param_numeric_bound(t)
+                if bounds == 0 || k.c != null {
+                    return s->unfit(39)
+                }
+                let value = Exact.literal(k.magnitude, k.negative)
+                for member in checked::INTEGERS {
+                    if numeric_admits(bounds, member) && !value.fits(member) {
+                        return s->parameter_misfit(b, src, a, e, t, bounds, member, value)
+                    }
+                }
+                return s->emit(t, checked::ExprKind.Int{ value: value.bits() })
+            }
+            let n = checked::IntBound{
+                negative: k.negative && k.magnitude != 0,
+                magnitude: k.magnitude,
+            }
+            // A C constant already carries its exact parsed magnitude.
+            // Its C spelling matters only for a failed fit.
+            if n < t.min() || n > t.max() {
+                return s->integer_misfit(b, src, a, e, t, n)
+            }
+            let bits: checked::Int128 = Exact.literal(k.magnitude, k.negative).bits()
+            return s->emit(t, checked::ExprKind.Int{ value: bits })
+        }
+        ast::ExprKind.Float => {
+            var t: checked::Type = want.base()
+            // An interface gives no numeric width. The normal borrow fit
+            // must still prove that f64 supplies its witness.
+            if borrowed {
+                let id: ?u32 = want.named_index()
+                if id != null && b.types.holds(id) && b.types.row(id).iface != null {
+                    t = checked::TYPE_F64
+                }
+            }
+            let digits: String = src.spelling(k.digits)
+            if t.is_float() {
+                let value: f64
+                if t == checked::TYPE_F32 {
+                    value = f64(f32.parse(digits) ?? f32.INF)
+                } else {
+                    value = f64.parse(digits) ?? f64.INF
+                }
+                if value == f64.INF {
+                    return s->float_range_error(src, a.expr(e), t, k.negative, k.c != null, digits)
+                }
+                return s->float_value(t, value, k.negative)
+            }
+            let bounds: u8 = b.types.param_numeric_bound(t)
+            if grant_met(bounds, RulesGrantKey.Float) {
+                // Parse independently: rounding via f64 can change the f32 value.
+                var wide: f64 = f64.parse(digits) ?? f64.INF
+                var narrow: f64 = f64(f32.parse(digits) ?? f32.INF)
+                if wide == f64.INF || narrow == f64.INF {
+                    let x: String = source_of(src, a, e)
+                    let now: String = spelled_in(bounds)
+                    let holds: String
+                    let fix: String
+                    if wide == f64.INF {
+                        holds = "`f64`, which holds about -1.8e308 to 1.8e308"
+                        fix = "the largest type is `f64`"
+                    } else {
+                        holds = "`f32`, which holds about -3.4e38 to 3.4e38"
+                        fix = "convert a value with a type, as in `${b.table_type_name(t, src, b.units)}(f64(${x}))`, which fails its check for a type argument that can't hold it"
+                    }
+                    s.reports->add(
+                        src,
+                        a.expr(e).start,
+                        "literal-range",
+                        "`${x}` doesn't fit every type `${now}` admits: ${holds}",
+                        own fix,
+                    )
+                    return s->missing_value(t)
+                }
+                if k.negative {
+                    wide = -wide
+                    narrow = -narrow
+                }
+                return s->emit(
+                    t,
+                    checked::ExprKind.ParamFloat{
+                        f64_bits: f64.to_bits(wide),
+                        f32_bits: f64.to_bits(narrow),
+                    },
+                )
+            }
+            return s->unfit(39)
+        }
+        ast::ExprKind.Paren => {
+            let t: checked::Type = s->expr(mut b, src, a, k.value, want)
+            if s.misfit_depth == s.depth + 1 {
+                s.misfit_depth = s.depth
+            }
+            return t
+        }
+        ast::ExprKind.Unary => {
+            if !s.child && b.type_parameters.len() != 0 && k.op == ast::UnaryOp.Neg {
+                s->confirmation_slot()
+            }
+            if k.op == ast::UnaryOp.Deref || k.op == ast::UnaryOp.DerefAfter {
+                return s->deref_fault(mut b, src, a, e, k.operand, k.op, k.op_start)
+            }
+            var hint: checked::Type = want.base()
+            if k.op == ast::UnaryOp.Not {
+                hint = any
+            }
+            var t: checked::Type = s->expr(mut b, src, a, k.operand, hint)
+            let operand: ?checked::ExprId = s.value
+            if k.op == ast::UnaryOp.Not && s.untyped_stop() {
+                s->literal_misfit(b, src, a, k.operand, checked::BOOL)
+            } else if s.untyped_stop() && s.misfit_depth == s.depth + 1 {
+                if parser::needs_context(e, a) {
+                    s.misfit_depth = s.depth
+                } else if hint != any {
+                    s->literal_misfit(b, src, a, k.operand, hint)
+                } else if is_null_literal(a.expr(k.operand.strip_parens(a)).kind) {
+                    s->untyped_null(src, a, k.operand)
+                }
+                return any
+            }
+            // What is no number at all has no negative, whatever is wanted.
+            let given: checked::Type = s.actual
+            if (
+                s.reason == 11
+                && s.misfit_depth == s.depth + 1
+                && (given == checked::STRING || given == checked::BOOL)
+            ) {
+                s.reason = 0
+                s.misfit_depth = 0
+                if s->unary_fault(b, src, a, e, given) {
+                    return s->missing_value(given)
+                }
+                return s->stop(11)
+            }
+            if s.reason == 11 && s.misfit_depth == s.depth + 1 && given.is_optional() {
+                let symbol: String
+                if k.op == ast::UnaryOp.Neg {
+                    symbol = "-"
+                } else {
+                    symbol = "~"
+                }
+                if (
+                    s->lost_proof(b, src, a, k.operand, given)
+                    || s->optional_operand(b, src, a, symbol, k.operand, given)
+                ) {
+                    return s->missing_value(given.base())
+                }
+            }
+            if s.reason == 11 && given.is_number() && s->keep_operand(b, given, hint) {
+                t = given
+            }
+            if operand == null {
+                return s->missing_value(t)
+            }
+            if k.op == ast::UnaryOp.Not {
+                if t != checked::BOOL {
+                    return s->not_type(b, src, a, k.operand, t)
+                }
+                return s->emit(t, checked::ExprKind.Not{ operand: operand })
+            }
+            if (
+                k.op == ast::UnaryOp.BitNot && (t.is_mask() || (t.is_vector() && t.lane().is_int()))
+            ) {
+                return s->emit(t, checked::ExprKind.BitNot{ operand: operand })
+            }
+            if k.op == ast::UnaryOp.BitNot && t.is_int() {
+                s->emit(t, checked::ExprKind.BitNot{ operand: operand })
+                return s->integer_unary(src, a, e, t, operand, true)
+            }
+            if (
+                k.op == ast::UnaryOp.BitNot
+                && grant_met(b.types.param_numeric_bound(t), RulesGrantKey.Bits)
+            ) {
+                s->emit(t, checked::ExprKind.BitNot{ operand: operand })
+                if !s.constant && !s.runtime_number(operand) {
+                    return s->parameter_negation(mut b, src, a, e, t, operand)
+                }
+                return t
+            }
+            if (
+                k.op == ast::UnaryOp.Neg
+                && (
+                    t.is_float()
+                    || (t.is_vector() && t.lane().is_float())
+                    || (t.is_int() && t.is_signed())
+                    || grant_met(b.types.param_numeric_bound(t), RulesGrantKey.Negate)
+                )
+            ) {
+                let loc: checked::Loc = s->location(src, k.op_start)
+                s->emit(t, checked::ExprKind.Neg{ operand: operand, loc: loc })
+                if s.width_constants.contains(operand.index) {
+                    return s->width_constant(mut b, src, a, e, t)
+                }
+                if t.is_int() {
+                    return s->integer_unary(src, a, e, t, operand, false)
+                }
+                if t.is_float() {
+                    return s->float_negation(b, src, a, t, operand)
+                }
+                if t.named_index() != null && !s.constant && !s.runtime_number(operand) {
+                    return s->parameter_negation(mut b, src, a, e, t, operand)
+                }
+                return t
+            }
+            if k.op == ast::UnaryOp.Neg && t.named_index() != null {
+                let loc: checked::Loc = s->location(src, k.op_start)
+                // Inside its own declaration, only `-a` of the parameter makes no progress.
+                let progresses: bool = s.own_operand(src, a, k.operand, false) == 0
+                if b.types.generic_operand(t) {
+                    s.progresses = progresses
+                    let made: checked::Type = s->arithmetic_call(
+                        mut b,
+                        src,
+                        a,
+                        e,
+                        t,
+                        ast::Operator.Neg,
+                        operand,
+                        null,
+                        loc,
+                        false,
+                    )
+                    s.progresses = false
+                    return made
+                }
+                if s.constant && b.time_value(t) {
+                    let nanos: checked::ExprId = s->nanos_of(operand, t)
+                    s->emit(checked::TYPE_I64, checked::ExprKind.Neg{ operand: nanos, loc: loc })
+                    return s->span_of_nanos(t, loc)
+                }
+                if b.time_value(t) {
+                    let sig: SignatureRow!RowError = b->time_operator(
+                        ast::Operator.Neg,
+                        t,
+                        checked::VOID,
+                    )
+                    if sig.error != null || sig.callee.types.ret != t {
+                        if s->negated_point(b, src, a, e, k.operand, t) {
+                            return s->settled(b, src, a, e, 1318)
+                        }
+                        return s->stop(1318)
+                    }
+                    let args: checked::ExprRun = s.out->add_items([operand])
+                    return s->operator_call(
+                        b,
+                        sig.callee,
+                        args,
+                        t,
+                        loc,
+                        null,
+                        false,
+                        checked::Run<checked::Type>{ .. },
+                    )
+                }
+                let key: RulesOperatorKey = b.types.operator_key(
+                    ast::Operator.Neg,
+                    t,
+                    b.types.operator_right_key(checked::VOID),
+                )
+                if b.operator_undeclared(key) || (b.own_operator(key) && !progresses) {
+                    return s->arithmetic_fault(mut b, src, a, e, key, false, operand, null)
+                }
+                s.progresses = progresses
+                let made: checked::Type = s->declared_operator(
+                    b,
+                    src,
+                    t,
+                    ast::Operator.Neg,
+                    operand,
+                    null,
+                    loc,
+                    null,
+                )
+                s.progresses = false
+                return made
+            }
+            if s->unary_fault(b, src, a, e, t) {
+                return s->missing_value(t)
+            }
+            return s->stop(16)
+        }
+        ast::ExprKind.Binary => {
+            // The parser shares Default with the rejected `catch` spelling.
+            if k.catch {
+                return s->catch_default(mut b, src, a, e, k.lhs, k.rhs, k.op_start)
+            }
+            let op: ast::BinOp = k.op
+            if op == ast::BinOp.And || op == ast::BinOp.Or {
+                return s->logical_test(mut b, src, a, e, op, k.op_start, k.lhs, k.rhs)
+            }
+            if (
+                (op == ast::BinOp.Eq || op == ast::BinOp.Ne)
+                && is_null_literal(a.expr(k.lhs).kind)
+                && !is_null_literal(a.expr(k.rhs).kind)
+            ) {
+                return s->leading_null(mut b, src, a, op, k.op_start, k.lhs, k.rhs)
+            }
+            // A generic operator confirms its call before its operand calls.
+            if !s.child && b.type_parameters.len() != 0 && ast::Operator.from_binary(op) != null {
+                s->confirmation_slot()
+            }
+            // The operation produces a value before its consumer wraps it.
+            // An optional target must not lift either operand independently.
+            var hint: checked::Type = want.base()
+            if hint != any && b.interface_type(hint) {
+                // An interface borrows the result and says nothing of the operands.
+                // Literals alone, one with a point, are `f64` there.
+                if literal_sites(a, e) != 0 && floats_default(a, [e]) {
+                    hint = checked::TYPE_F64
+                } else {
+                    hint = any
+                }
+            }
+            // A ratio of spans is an i64, and subtracting points gives a
+            // span. Only the operation receives the contextual result type.
+            if (
+                op.is_comparison()
+                || op == ast::BinOp.Default
+                || (
+                    op == ast::BinOp.Div
+                    && hint == checked::TYPE_I64
+                    && !is_number_literal(a.expr(k.lhs).kind)
+                )
+                || ((op == ast::BinOp.Sub || op == ast::BinOp.Mul) && b.time_value(hint))
+                || (
+                    hint != any
+                    && (b.operators.len() != 0 || b.types.generic_operand(hint))
+                    && ast::Operator.from_binary(op) != null
+                    && (
+                        (hint.named_index() != null && b.types.param_numeric_bound(hint) == 0)
+                        || (hint.is_number() && independent_operand(a.expr(k.lhs).kind))
+                    )
+                )
+            ) {
+                hint = any
+            }
+            // Most left sides are a name or a field, which settles their type.
+            let unsettled: bool = hint == any && !typed_place(a.expr(k.lhs).kind)
+            let peer: WalkPeer
+            if unsettled && (op.is_comparison() || op.is_arithmetic()) {
+                // Only a comparison closes the numeric context. An outer
+                // peer can still give nested arithmetic a narrower width.
+                peer = s.literal_peer(b, src, a, op, k.lhs, k.rhs)
+            } else {
+                peer = WalkPeer{ .. }
+            }
+            let late: usize = s.demands.late.len()
+            var left: checked::Type = any
+            var literals: u32 = 0
+            var array = false
+            if unsettled && op != ast::BinOp.Default {
+                literals = literal_sites(a, k.lhs)
+                if literals == 0 && (op == ast::BinOp.Eq || op == ast::BinOp.Ne) {
+                    literals = array_sites(a, k.lhs)
+                    array = literals != 0
+                }
+                if (
+                    literals != 0
+                    && op.is_comparison()
+                    && !array
+                    && literal_sites(a, k.rhs) != 0
+                    && floats_default(a, [k.lhs, k.rhs])
+                ) {
+                    hint = checked::TYPE_F64
+                    literals = 0
+                }
+            }
+            let right_first: bool = literals != 0
+            var array_view: checked::Type = any
+            var rhs_id: ?checked::ExprId = null
+            if right_first {
+                let literal: u32 = s.events->reserve_literals(literals)
+                let rhs: checked::Type = s->expr(mut b, src, a, k.rhs, any)
+                rhs_id = s.value
+                let right_site: u32 = s.events.completed
+                if op.is_comparison() {
+                    s->pending_argument(false)
+                }
+                if (
+                    !rhs.is_number()
+                    && is_number_literal(a.expr(k.lhs).kind)
+                    && s->beside_number(b, src, a, op, k.rhs, rhs)
+                ) {
+                    return s->missing_value(operated(op, rhs))
+                }
+                if op.is_comparison() && s->minus_one_test(b, src, a, e, k.rhs, k.lhs, rhs) {
+                    return s->missing_value(checked::BOOL)
+                }
+                // A right side that failed has no value to take a type from.
+                if array && rhs_id != null {
+                    array_view = s->equality_type(mut b, src, a, k.lhs.strip_parens(a), rhs)
+                    left = s.out.expr(rhs_id).type
+                } else if op == ast::BinOp.Mul && b.time_value(rhs) {
+                    left = s->expr(mut b, src, a, k.lhs, time_factor(a.expr(k.lhs).kind))
+                } else if (
+                    op == ast::BinOp.Mul
+                    && rhs.named_index() != null
+                    && b.types.param_numeric_bound(rhs) == 0
+                ) {
+                    let factor_type: checked::Type = b->scale_hint(op, rhs)
+                    left = s->expr(mut b, src, a, k.lhs, factor_type)
+                } else {
+                    left = s->expr(mut b, src, a, k.lhs, rhs)
+                }
+                s->literal_fact(literal)
+                s.events.completed = right_site
+            } else {
+                let outer: ?ast::ExprRef = s.error_probe
+                let observed: ?u32 = s.observed_field
+                let whole: u32 = s.whole_read
+                if op == ast::BinOp.Eq || op == ast::BinOp.Ne || op == ast::BinOp.Default {
+                    s.whole_read = s.path_of(src, a, k.lhs)
+                }
+                if op == ast::BinOp.Eq || op == ast::BinOp.Ne {
+                    if is_null_literal(a.expr(k.rhs).kind) {
+                        s.error_probe = k.lhs
+                    }
+                    s->observe_field(a, k.lhs)
+                }
+                if op == ast::BinOp.Default {
+                    s.moving = true
+                }
+                let held: ?WalkPassed
+                if op.is_comparison() {
+                    held = s->passing(a, k.lhs)
+                } else {
+                    held = null
+                }
+                if peer.hint != any {
+                    let outer_peer: WalkPeer = s.demands.peer
+                    s.demands.peer = peer
+                    left = s->expr(mut b, src, a, k.lhs, hint)
+                    s.demands.peer = outer_peer
+                } else {
+                    left = s->expr(mut b, src, a, k.lhs, hint)
+                }
+                if held != null {
+                    s->reserve_passed(held)
+                }
+                s.error_probe = outer
+                s.whole_read = whole
+                s.observed_field = observed
+                if op == ast::BinOp.Default {
+                    let into = "into the value of `??`"
+                    s->kept_given(b, src, a, k.lhs, into, KeptSink.Owner)
+                }
+            }
+            let lhs_id: ?checked::ExprId = s.value
+            let lhs_path: u32 = s.path
+            if s.reason == 11 && op != ast::BinOp.Default {
+                // The operand failed the type its context wants, not the
+                // operator, which takes no optional and no result either.
+                let given: checked::Type = s.actual
+                if s->lost_proof(b, src, a, k.lhs, given) {
+                    return any
+                }
+                if (
+                    given.is_optional()
+                    && s.misfit_depth == s.depth + 1
+                    && s->optional_operand(b, src, a, op.symbol(), k.lhs, given)
+                ) {
+                    return s->missing_value(given.base())
+                }
+                if !right_first && s->keep_operand(b, given, hint) {
+                    left = given
+                }
+            }
+            if left == any {
+                if s.reason == 1128 && s.literal_poison != null {
+                    let other: ?ast::ExprRef
+                    if right_first {
+                        other = null
+                    } else {
+                        other = k.rhs
+                    }
+                    return s->literal_binary(mut b, src, a, op, other)
+                }
+                if s.untyped_stop() && !op.is_comparison() {
+                    if parser::needs_context(e, a) {
+                        // Numbers alone: the whole operation fits its place or doesn't.
+                        s.misfit_depth = s.depth
+                        return any
+                    }
+                    if hint != any && !right_first && is_number_literal(a.expr(k.lhs).kind) {
+                        // The place gave a number no type. The right operand decides.
+                        let why: usize = s.reason
+                        let depth: usize = s.misfit_depth
+                        s.reason = 0
+                        s->expr(mut b, src, a, k.rhs, any)
+                        if s.reason != 0 {
+                            return any
+                        }
+                        rhs_id = s.value
+                        if rhs_id != null && want != any {
+                            let given: checked::Type = s.out.expr(rhs_id).type
+                            if (
+                                (given.is_float() || (given.is_int() && whole_literal(a, k.lhs)))
+                                && b.never_converts(given, want, false)
+                            ) {
+                                // The number would take that type, and the operation with it.
+                                s.actual = given
+                                s.misfit_depth = s.depth
+                                return s->stop(11)
+                            }
+                        }
+                        s.reason = why
+                        s.misfit_depth = depth
+                    }
+                }
+                if s->literal_operand(mut b, src, a, op, k.op_start, rhs_id, k.lhs) {
+                    return any
+                }
+                if (
+                    op == ast::BinOp.Default
+                    && s.untyped_stop()
+                    && is_number_literal(a.expr(k.lhs).kind)
+                ) {
+                    s.reason = 0
+                    return s->needless_default(
+                        mut b,
+                        src,
+                        a,
+                        e,
+                        k.lhs,
+                        k.rhs,
+                        k.op_start,
+                        checked::TYPE_U32,
+                    )
+                }
+                if op.is_comparison() {
+                    s->untyped_literal(b, src, a, k.lhs, k.rhs, null)
+                }
+                if s.reason == 2007 && !right_first {
+                    if (
+                        s.pending == 1310
+                        && op == ast::BinOp.Eq
+                        && s->failed_text_pair(src, a, k.lhs, k.rhs)
+                    ) {
+                        return s->missing_value(checked::BOOL)
+                    }
+                }
+                return any
+            }
+            if left.is_union() {
+                return s->result_operator(mut b, src, a, e, left, op, k.op_start, k.lhs, k.rhs)
+            }
+            if (
+                !right_first
+                && op.is_comparison()
+                && s->minus_one_test(b, src, a, e, k.lhs, k.rhs, left)
+            ) {
+                return s->missing_value(checked::BOOL)
+            }
+            if !right_first && s->far_shift(b, src, a, op, k.op_start, k.lhs, k.rhs, left) {
+                return s->missing_value(left)
+            }
+            let takes_null: bool = (
+                op == ast::BinOp.Eq || op == ast::BinOp.Ne || op == ast::BinOp.Default
+            )
+            if left.is_optional() && s.reason == 0 && !takes_null {
+                // A literal on the left took its type from the right operand.
+                let place: ast::ExprRef
+                if right_first {
+                    place = k.rhs
+                } else {
+                    place = k.lhs
+                    // Text and lanes on the right are the error, whatever is left.
+                    let other: ast::ExprKind = a.expr(k.rhs).kind
+                    if !is_number_literal(other) && !is_null_literal(other) {
+                        let right: checked::Type = s->expr(mut b, src, a, k.rhs, any)
+                        if s.reason != 0 {
+                            return any
+                        }
+                        if right != any && s->pair_fault(b, src, a, e, left, right) {
+                            return s->missing_value(operated(op, right))
+                        }
+                    }
+                }
+                if !absence_test(src, a, op, left, k.rhs) && s->lost_proof(b, src, a, place, left) {
+                    return any
+                }
+                if s->optional_operand(b, src, a, op.symbol(), place, left) {
+                    return s->missing_value(operated(op, left.base()))
+                }
+                return s->stop(18)
+            }
+            // Each comparison operand is borrowed to expression end. Keep
+            // the left owner live even if evaluation of the right exits.
+            let home: usize = s.events.projections.len()
+            let acquisition: usize = s.events.cleanup.len()
+            if !right_first && op.is_comparison() {
+                s->pending_argument(false)
+            }
+            if left == checked::STRING && op == ast::BinOp.Add {
+                // In a chain, the join on the left is already the one to show.
+                if !right_first && lhs_id == null {
+                    return s->missing_value(left)
+                }
+                if !right_first && !is_number_literal(a.expr(k.rhs).kind) {
+                    let right: checked::Type = s->expr(mut b, src, a, k.rhs, any)
+                    if right == any || right.is_union() {
+                        return s->stop(332)
+                    }
+                }
+                s->fresh_join(src, a, a.expr(e))
+                return s->missing_value(left)
+            }
+            if (
+                left == checked::STRING
+                && op == ast::BinOp.Rem
+                && literal_body(src, a, k.lhs) != null
+            ) {
+                return s->format_fault(mut b, src, a, e, k.op_start, [k.lhs, k.rhs])
+            }
+            if (
+                !left.is_number()
+                && !right_first
+                && (
+                    is_number_literal(a.expr(k.rhs).kind)
+                    || (array_literal(a, k.rhs) && b.std_name(left) == "List")
+                )
+                && s->beside_number(b, src, a, op, k.lhs, left)
+            ) {
+                if b.std_name(left) == "List" {
+                    // Where a slice goes, a list without a value would be lent.
+                    return s->fail_site(a, 1001)
+                }
+                return s->missing_value(operated(op, left))
+            }
+            s->binary_rules(a, left, op, k.rhs)
+            if op == ast::BinOp.Default {
+                if !left.is_optional() {
+                    return s->needless_default(mut b, src, a, e, k.lhs, k.rhs, k.op_start, left)
+                }
+                // The optional must be classified before the fallback can
+                // write (or demand) the same type. Even calls with no path
+                // participate in the first-use journal.
+                s->copied_part(mut b, left.item())
+                if (
+                    borrowed
+                    && left == checked::STRING.optional()
+                    && lhs_path != 0
+                    && !s.view
+                    && s.reports.items.len() == 0
+                    && s.path_of(src, a, k.lhs) == lhs_path
+                ) {
+                    let local: WalkLocal = s.locals[s.root(lhs_path) - 1]
+                    if local.owned && local.state.loan == 0 && !local.lock_data {
+                        s.missing_sink = e
+                        s->unmarked(b, src, a, k.lhs, "into the value of `??`")
+                    }
+                }
+                var loaned: bool = s.path != 0 && !s->plain(b, left.item())
+                // The optional can also be a view of a constant or of a value
+                // nothing names. It has no path, but it is no owner either.
+                // A field of a new value is taken out of it, unless the whole is lent.
+                let unnamed: bool = (
+                    s.path == 0
+                    && s.view
+                    && !s->plain(b, left.item())
+                    && (borrowed || !s->take_temporary(b))
+                )
+                // Only what reads the value or names it can take a view. Anything
+                // else needs an owner, and is told so at the name on the left.
+                let read: bool = (
+                    borrowed
+                    || s.let_value == e.index
+                    || s.passed == e.index
+                    || s.lent_part == e.index
+                )
+                let on_loan: bool = loaned && s.default_loan(src, a, k.lhs, lhs_path)
+                if loaned && !on_loan && !(read && s.names_view(src, a, k.lhs)) {
+                    if want != any && want.base() != left.item() && want.base() != left {
+                        // The wrong type is told first, and alone.
+                        s.actual = left.item()
+                        return s->stop(11)
+                    }
+                    s->stop(57)
+                    s->kept_value(b, src, a, k.lhs, left, "into the value of `??`", KeptSink.Owner)
+                    if s.reason != 0 {
+                        return left.item()
+                    }
+                    loaned = false
+                }
+                var fork: WalkFork = s->fork()
+                s.drops->transfer()
+                let temps: usize = s.drops.stack.len()
+                let t: checked::Type
+                if loaned {
+                    // A borrowed fallback can lend its whole collection. Both
+                    // backing places must then survive the default.
+                    let passed: ?u32 = s.passed
+                    let part: ?u32 = s.lent_part
+                    // In `a ?? (b ?? c)` the inner one goes where this one goes.
+                    if passed == e.index {
+                        s.passed = k.rhs.strip_parens(a).index
+                    } else if s.pointer_cast == e.index || part == e.index {
+                        s.lent_part = k.rhs.strip_parens(a).index
+                    }
+                    t = s->view_sink(mut b, src, a, k.rhs, left.item(), false)
+                    s.passed = passed
+                    s.lent_part = part
+                    if !s->default_sources(b, src, a, k.rhs, lhs_path, e) {
+                        s->stop(57)
+                        if !on_loan {
+                            // The right side gives an owner, so the left must too.
+                            let alt: ?checked::ExprId = s.value
+                            s.path = lhs_path
+                            s.view = false
+                            s->kept_value(
+                                b,
+                                src,
+                                a,
+                                k.lhs,
+                                left,
+                                "into the value of `??`",
+                                KeptSink.Owner,
+                            )
+                            s.value = alt
+                        }
+                        if s.reason != 0 {
+                            return left.item()
+                        }
+                        loaned = false
+                    }
+                } else {
+                    t = s->sink_expr(mut b, src, a, k.rhs, left.item(), true)
+                    s->kept_given(b, src, a, k.rhs, "into the value of `??`", KeptSink.Default)
+                    // Nothing would drop a new owner beside a view, and no
+                    // single path could keep a second place borrowed.
+                    if (
+                        unnamed
+                        && s.reason == 0
+                        && !s.static_view(b, src, a, k.rhs)
+                        && (s.path != 0 || s.value == null || !s.constant_view(s.value))
+                    ) {
+                        return s->stop(57)
+                    }
+                    if !unnamed {
+                        s->store(b, t, false)
+                        s->kept_value(
+                            b,
+                            src,
+                            a,
+                            k.rhs,
+                            t,
+                            "into the value of `??`",
+                            KeptSink.Default,
+                        )
+                    }
+                }
+                if s.reason == 11 {
+                    let given: checked::Type = s.actual
+                    if given.is_optional() {
+                        // One that was never tested has a code of its own.
+                        if !s->lost_proof(b, src, a, k.rhs, given) && given.item() == left.item() {
+                            s->optional_default(b, src, a, k.lhs, k.rhs, given)
+                        }
+                    } else {
+                        s->misfit(b, src, a, k.rhs, left.item(), null)
+                    }
+                } else if s.untyped_stop() && !loaned {
+                    s->literal_misfit(b, src, a, k.rhs, left.item())
+                }
+                s.drops->transfer()
+                s.drops->finish(temps, true)
+                s->arm(mut fork)
+                s->arm(mut fork)
+                s->join(fork)
+                let alt: ?checked::ExprId = s.value
+                if lhs_id == null || alt == null {
+                    return s->missing_value(t)
+                }
+                s.path = 0
+                s.view = loaned || unnamed
+                if loaned {
+                    s.path = lhs_path
+                }
+                return s->emit(t, checked::ExprKind.Default{ optional: lhs_id, alt: alt })
+            }
+            var compared: checked::Type = left
+            if array {
+                compared = array_view
+            }
+            var run_view: checked::Type = any
+            var declared = false
+            if !right_first {
+                s->fact_input(b, lhs_id)
+            }
+            let after_left: usize = s.fact_proofs.len()
+            if !right_first {
+                s.left_operand = k.lhs
+                s.left_type = left
+                // A comparison snapshots a primitive operand before the
+                // right side can invalidate its place. Reuse the argument
+                // turn journal so nested calls mark exactly those reads.
+                let turns: usize = s.events.turns.len()
+                if s.path != 0 {
+                    // A bare array compares as a borrowed slice, whereas
+                    // an optional array compares as a copied value.
+                    if !op.is_comparison() && left.named_index() != null && s->plain(b, left) {
+                        // Arithmetic on a plain record copies the operand
+                        // before evaluating a right-hand side that writes it.
+                    } else if !b.types.primitive(left) || b.types.array_item(left) != null {
+                        s->reserve(s.path, false, s.depth)
+                    } else if b.export_facts && op.is_comparison() && lhs_id != null {
+                        let path: u32 = s.origin(s.path)
+                        s.events.turns->push(WalkTurn{ path: path, read: lhs_id })
+                    }
+                }
+                if op == ast::BinOp.Eq || op == ast::BinOp.Ne {
+                    match a.expr(k.rhs).kind {
+                        // Null tests synthesize the null operand, without an origin.
+                        ast::ExprKind.Null => {
+                            if !left.is_optional() {
+                                return s->never_null(b, src, a, op, k.lhs, left)
+                            }
+                            let site: u32 = s.events->reserve()
+                            s->emit(left, checked::ExprKind.Null)
+                            let value: ?checked::ExprId = s.value
+                            s->expression_fact(b, site, value)
+                        }
+                        _ => {
+                            let observed: ?u32 = s.observed_field
+                            s->observe_field(a, k.rhs)
+                            let held: WalkPassed = s->passing(a, k.rhs)
+                            compared = s->equality_type(mut b, src, a, k.rhs, left)
+                            s->reserve_passed(held)
+                            s.observed_field = observed
+                        }
+                    }
+                } else if (
+                    op == ast::BinOp.Mul
+                    && left.is_number()
+                    && (
+                        left == checked::TYPE_I64
+                        || b.operators.len() != 0
+                        || (left.is_float() && b.time_value(want))
+                    )
+                    && !is_number_literal(a.expr(k.rhs).kind)
+                ) {
+                    s->expr(mut b, src, a, k.rhs, any)
+                    if s.value == null {
+                        return s->stop(11)
+                    }
+                } else if !op.is_comparison() && b.time_value(left) {
+                    var other: checked::Type = any
+                    if (
+                        (op == ast::BinOp.Mul || op == ast::BinOp.Div)
+                        && is_number_literal(a.expr(k.rhs).kind)
+                    ) {
+                        other = time_factor(a.expr(k.rhs).kind)
+                    }
+                    s->expr(mut b, src, a, k.rhs, other)
+                } else if (
+                    !op.is_comparison()
+                    && left.named_index() != null
+                    && b.types.param_numeric_bound(left) == 0
+                ) {
+                    let other: checked::Type = b->operand_hint(a, op, left, k.rhs)
+                    s->expr(mut b, src, a, k.rhs, other)
+                } else {
+                    s->expr(mut b, src, a, k.rhs, left)
+                }
+                if s->literal_operand(mut b, src, a, op, k.op_start, lhs_id, k.rhs) {
+                    return any
+                }
+                if (
+                    s.reason == 11
+                    && s->operand_misfit(b, src, a, op, k.op_start, left, k.lhs, k.rhs)
+                ) {
+                    return any
+                }
+                if s->unfit_shift(src, a, k.lhs, k.op_start, k.rhs, op, left) {
+                    return left
+                }
+                if s.reason == 11 {
+                    let given: checked::Type = s.actual
+                    if given.is_union() && s.misfit_depth == s.depth + 1 && !takes_null {
+                        s->result_value(b, src, a, k.rhs, given)
+                        return any
+                    }
+                    if (
+                        given.is_optional()
+                        && s.misfit_depth == s.depth + 1
+                        && !takes_null
+                        && !absence_test(src, a, op, given, k.lhs)
+                        && (b.operand_taken(op, left) || (left.is_lanes() && given.base() == left))
+                    ) {
+                        if s->lost_proof(b, src, a, k.rhs, given) {
+                            return any
+                        }
+                        if s->optional_operand(b, src, a, op.symbol(), k.rhs, given) {
+                            return s->missing_value(operated(op, left))
+                        }
+                    }
+                    // Values of two types aren't equal, whatever each one is.
+                    let timed: bool = (
+                        (b.time_value(left) || b.time_value(given)) && !given.is_optional()
+                    )
+                    if (
+                        (!takes_null || left.is_lanes() || given.is_lanes() || timed)
+                        && s->operand_kind(b, src, a, e, left)
+                    ) {
+                        return s->missing_value(operated(op, left))
+                    }
+                }
+                if peer.hint != any {
+                    s.demands->reach_late(late)
+                }
+                s.events.turns->keep_first(turns)
+                rhs_id = s.value
+                if op.is_comparison() {
+                    if s.reason != 0 {
+                        s->later_operand_use(b, src, a, e, op, left)
+                        return any
+                    }
+                    s->pending_argument(false)
+                }
+            }
+            if !left.is_number() && rhs_id != null && b.time_value(left) {
+                let right: checked::Type = s.out.expr(rhs_id).type
+                if s->time_misuse(b, src, k.op_start, op.symbol(), op, left, right) {
+                    return s->settled(b, src, a, e, 1318)
+                }
+            }
+            if op == ast::BinOp.Mul && left.is_number() && lhs_id != null && rhs_id != null {
+                let right: checked::Type = s.out.expr(rhs_id).type
+                if right != left {
+                    let loc: checked::Loc = s->location(src, k.op_start)
+                    if left == checked::TYPE_I64 && b.time_value(right) {
+                        return s->time_binary(
+                            mut b,
+                            left,
+                            ast::Operator.Mul,
+                            lhs_id,
+                            rhs_id,
+                            loc,
+                            null,
+                        )
+                    }
+                    if left.is_float() && b.time_value(right) {
+                        return s->scale_product(b, src, a, e, left, right)
+                    }
+                    if right.named_index() == null || b.time_value(right) {
+                        return s->stop(11)
+                    }
+                    return s->arithmetic_call(
+                        mut b,
+                        src,
+                        a,
+                        e,
+                        right,
+                        ast::Operator.Mul,
+                        lhs_id,
+                        rhs_id,
+                        loc,
+                        true,
+                    )
+                }
+            }
+            var constants = false
+            var folded = false
+            var result: checked::Type = left
+            if left.is_lanes() {
+                if rhs_id == null || s.out.expr(rhs_id).type != left {
+                    return s->stop(18)
+                }
+                if !lane_operator(left, op) {
+                    return s->lane_fault(b, src, a, e, left)
+                }
+                if op.is_comparison() {
+                    result = left.mask_of()
+                }
+            } else if op.is_comparison() {
+                result = checked::BOOL
+                if op == ast::BinOp.Eq || op == ast::BinOp.Ne {
+                    match a.expr(k.rhs).kind {
+                        ast::ExprKind.Null => {}
+                        _ => {
+                            let id: ?u32 = left.base().named_index()
+                            if id != null && !b.types.holds(id) {
+                                return s->stop(34)
+                            }
+                            if compared == checked::STRING.optional() {
+                                s->dotted_extension(b, src, a, e, lhs_id, rhs_id)
+                                if s.reason != 0 {
+                                    return any
+                                }
+                            }
+                            let lack: ComparisonLack = b.types.unequal_but(compared, [])
+                            if lack.refusal != null {
+                                return s->stop(34)
+                            }
+                            if lack.blocker != null {
+                                if rhs_id == null {
+                                    return s->missing_value(checked::BOOL)
+                                }
+                                // Two types that don't meet are the error to show.
+                                let given: checked::Type = s.out.expr(rhs_id).type
+                                if (
+                                    !b.compared_as(left, compared)
+                                    || !b.compared_as(given, compared)
+                                ) {
+                                    return s->stop(34)
+                                }
+                                let advice: OperatorAdvice = b.unequal_advice(
+                                    src,
+                                    a,
+                                    op,
+                                    k.lhs,
+                                    compared,
+                                    lack.blocker,
+                                )
+                                let at: u32 = a.expr(k.lhs).start
+                                return s->operator_fault(b, src, at, own advice, checked::BOOL)
+                            }
+                            if id != null {
+                                let row: TypeRow = b.types.row(id)
+                                let decl: u32 = row.decl(id)
+                                if !b.types.holds(decl) || row.alias != null {
+                                    return s->stop(1001)
+                                }
+                                // Collection equality bypasses declared operators.
+                                // Arrays compare their items via two whole slices.
+                                if b.is_loaded_slice(compared) {
+                                    run_view = compared
+                                } else if !compared.is_optional() && row.array != null {
+                                    if row.args.len() != 1 {
+                                        return s->stop(1001)
+                                    }
+                                    let item: checked::Type = row.args[0]
+                                    run_view = b->slice_type(item)
+                                    if run_view == any {
+                                        return s->stop(36)
+                                    }
+                                } else if (
+                                    // Equality on two optionals compares their tags
+                                    // first. Neither operand is a nominal receiver.
+                                    !compared.is_optional()
+                                    && b.types.row(decl).own_eq
+                                    && b.types.list_fields(row, false) == null
+                                ) {
+                                    declared = true
+                                }
+                            }
+                        }
+                    }
+                } else if !left.is_number() && left != checked::STRING {
+                    let id: ?u32 = left.named_index()
+                    if (
+                        id == null
+                        || !b.types.holds(id)
+                        || !b.types.holds(b.types.row(id).decl(id))
+                        || b.types.ordered_of(left) != Has.Yes
+                    ) {
+                        if s->operand_fault(b, src, a, e, left, null) {
+                            return s->missing_value(checked::BOOL)
+                        }
+                        return s->stop(18)
+                    }
+                    declared = !b.types.row(id).param
+                }
+            } else if !left.is_int() && !(left.is_float() && !op.is_integer_only()) {
+                if lhs_id == null || rhs_id == null {
+                    return s->missing_value(result)
+                }
+                let bounds: u8 = b.types.param_numeric_bound(left)
+                if s.parameter_arithmetic(bounds, op, lhs_id, rhs_id) {
+                    // A runtime input decides it as the program runs.
+                } else if s.parameter_operator(a, bounds, op, lhs_id, rhs_id, k.rhs) {
+                    constants = !s.runtime_number(lhs_id) && !s.runtime_number(rhs_id)
+                    folded = constants || op == ast::BinOp.Div || op == ast::BinOp.Rem
+                } else {
+                    let kind: ?ast::Operator = ast::Operator.from_binary(op)
+                    if s->parameter_shift(b, src, a, e, left) {
+                        return s->missing_value(result)
+                    }
+                    if kind == null || left.named_index() == null {
+                        let given: checked::Type = s.out.expr(rhs_id).type
+                        if s->operand_fault(b, src, a, e, left, given) {
+                            return s->missing_value(result)
+                        }
+                        return s->stop(18)
+                    }
+                    let loc: checked::Loc = s->location(src, k.op_start)
+                    if b.time_value(left) {
+                        let right: checked::Type = s.out.expr(rhs_id).type
+                        if op == ast::BinOp.Mul && right.is_float() {
+                            return s->scale_product(b, src, a, e, left, right)
+                        }
+                        return s->time_binary(mut b, left, kind, lhs_id, rhs_id, loc, null)
+                    }
+                    s.progresses = !s.own_operands(src, a, k.lhs, k.rhs, false)
+                    let made: checked::Type = s->arithmetic_call(
+                        mut b,
+                        src,
+                        a,
+                        e,
+                        left,
+                        kind,
+                        lhs_id,
+                        rhs_id,
+                        loc,
+                        false,
+                    )
+                    s.progresses = false
+                    return made
+                }
+            }
+            if lhs_id == null || rhs_id == null {
+                return s->missing_value(result)
+            }
+            if declared && s->self_comparison(b, src, a, e, compared) {
+                return s->missing_value(checked::BOOL)
+            }
+            if declared && !(s.constant && b.time_value(compared)) {
+                let loc: checked::Loc = s->location(src, k.op_start)
+                if b.time_value(compared) {
+                    let form: ?ast::Comparison = ast::Operator.comparison(op)
+                    if form != null {
+                        return s->time_binary(mut b, compared, form.base, lhs_id, rhs_id, loc, form)
+                    }
+                }
+                if b.types.generic_operand(compared) {
+                    let form: ?ast::Comparison = ast::Operator.comparison(op)
+                    if (
+                        form == null
+                        || s.out.expr(lhs_id).type != compared
+                        || s.out.expr(rhs_id).type != compared
+                    ) {
+                        return s->stop(1001)
+                    }
+                    s.progresses = !s.own_operands(src, a, k.lhs, k.rhs, true)
+                    let call: ?WalkOperation = s->operation(
+                        mut b,
+                        src,
+                        a,
+                        e,
+                        form.base,
+                        compared,
+                        compared,
+                    )
+                    s.progresses = false
+                    if call == null || call.result != checked::BOOL {
+                        return s->stop(1001)
+                    }
+                    let args: checked::ExprRun = s.out->add_items([lhs_id, rhs_id])
+                    return s->operator_call(
+                        b,
+                        call.callee,
+                        args,
+                        call.result,
+                        loc,
+                        form,
+                        false,
+                        call.args,
+                    )
+                }
+                s.progresses = !s.own_operands(src, a, k.lhs, k.rhs, true)
+                let made: checked::Type = s->declared_comparison(
+                    b,
+                    src,
+                    compared,
+                    op,
+                    lhs_id,
+                    rhs_id,
+                    loc,
+                )
+                s.progresses = false
+                return made
+            }
+            let numeric: u8
+            if op.is_comparison() && left.named_index() != null {
+                numeric = b.types.param_numeric_bound(left)
+            } else {
+                numeric = 0
+            }
+            // What a reported operand works out to says nothing more.
+            let told: bool = s.reported_in(src, a, e)
+            if !told && (left.is_float() || (numeric & FLOAT_BOUND) != 0) && op.is_comparison() {
+                if (
+                    !s.comparable_float(lhs_id)
+                    || !s.comparable_float(rhs_id)
+                    || (
+                        op != ast::BinOp.Lt
+                        && op != ast::BinOp.Gt
+                        && same_float_place(src, a, k.lhs, k.rhs)
+                    )
+                ) {
+                    let advice: ?OperatorAdvice = s.float_comparison(b, src, a, e, lhs_id, rhs_id)
+                    if advice != null {
+                        return s->operator_fault(b, src, k.op_start, own advice, checked::BOOL)
+                    }
+                    // Whether a side of `==` works out to a NaN isn't known here.
+                    if op == ast::BinOp.Eq || op == ast::BinOp.Ne {
+                        return s->stop(333)
+                    }
+                }
+            }
+            if (
+                !told
+                && (left.is_int() || (numeric & INTEGER_BOUND) != 0)
+                && op.is_comparison()
+                && op != ast::BinOp.Eq
+                && op != ast::BinOp.Ne
+            ) {
+                let upper: bool = op == ast::BinOp.Lt || op == ast::BinOp.Ge
+                if s.fixed_bound(lhs_id, upper) || s.fixed_bound(rhs_id, !upper) {
+                    let advice: ?OperatorAdvice = s.same_answer(b, src, a, e, lhs_id, rhs_id)
+                    if advice == null {
+                        return s->stop(334)
+                    }
+                    return s->operator_fault(b, src, k.op_start, own advice, checked::BOOL)
+                }
+            }
+            var lhs: checked::ExprId = lhs_id
+            var rhs: checked::ExprId = rhs_id
+            if run_view != any {
+                // The fit is decided after both operands, but the left
+                // slice borrow precedes the right operand's reads.
+                if b.export_facts && run_view != left && !right_first {
+                    s.fact_proofs->insert_at(after_left, run_view)
+                }
+                lhs = s->comparison_view(b, lhs, run_view, s.events.current + 1)
+                rhs = s->comparison_view(b, rhs, run_view, s.events.completed)
+            } else if compared != left {
+                s->emit(compared, checked::ExprKind.Wrap{ operand: lhs })
+                lhs = s.value ?? lhs
+                s->lift_comparison(b, home, acquisition, lhs_id, lhs, compared)
+            }
+            let loc: checked::Loc = s->location(src, k.op_start)
+            let kind = checked::ExprKind.Binary{ op: op, lhs: lhs, rhs: rhs, loc: loc }
+            s->emit(result, kind)
+            if op.is_arithmetic() && s.width_step(lhs, rhs) {
+                if !b.types.floats(result) {
+                    return s->stop(25)
+                }
+                if s.known_float(lhs) && s.known_float(rhs) {
+                    return s->width_constant(mut b, src, a, e, result)
+                }
+                return result
+            }
+            if folded {
+                let made: ?checked::ExprId = s.value
+                if made == null {
+                    return s->missing_value(result)
+                }
+                if constants && s->parameter_literal(b, src, a, e, result) {
+                    return s->missing_value(result)
+                }
+                if s->parameter_zero(src, a, op, k.rhs, b.types.param_numeric_bound(result)) {
+                    return s->missing_value(result)
+                }
+                if !constants {
+                    return result
+                }
+                let fault: ParameterFault = s->parameter_step(mut b, src, made)
+                return s->parameter_fault(b, src, a, e, result, fault)
+            }
+            if result.is_int() {
+                return s->integer_binary(src, a, e, k.lhs, k.op_start, result, k.rhs, op, lhs, rhs)
+            }
+            if result.is_float() {
+                return s->float_binary(b, src, a, e, result, op, lhs, rhs)
+            }
+            return result
+        }
+        ast::ExprKind.StructLit => return s->record_literal(mut b, src, a, e, k.value, borrowed)
+        ast::ExprKind.Slice => {
+            let t: checked::Type = s->expr(mut b, src, a, k.object, any)
+            if k.colon != null {
+                s->colon_slice(src, a, e, k.colon, false)
+                // The empty range is repaired to the original value, not
+                // a new slice. Keep its type, path and ownership intact.
+                if k.start == null && k.end == null {
+                    return t
+                }
+            }
+            if b.items_of(t) == any {
+                return s->unsliced(b, src, a, e, t)
+            }
+            s->pending_argument(false)
+            s->pass_borrow(s.path)
+            s->reserve(s.path, false, s.depth)
+            let slice: checked::Type = s->slice_tail(
+                mut b,
+                src,
+                a,
+                e,
+                t,
+                k.start,
+                k.end,
+                k.inclusive,
+                k.open,
+            )
+            if s.reason == 52 || s.reason == 100 {
+                for bound in [k.start, k.end] {
+                    if bound != null && s.refusal == 0 {
+                        s->later_index_use(b, src, a, e, k.object, bound)
+                    }
+                }
+            }
+            return slice
+        }
+        ast::ExprKind.ArrayLit => {
+            var element: checked::Type = any
+            var make_array: bool = want == any
+            var miscounted = false
+            if want == any {
+                if array_sites(a, e) != 0 && floats_default(a, a.operands.get(k.items)) {
+                    element = checked::TYPE_F64
+                }
+                if k.items.len() == 0 {
+                    return s->stop(37)
+                }
+            } else {
+                let id: ?u32 = want.base().named_index()
+                if id == null || !b.types.holds(id) {
+                    return s->unfit(37)
+                }
+                let row: TypeRow = b.types.row(id)
+                if row.args.len() != 1 || row.generic == null || !b.types.holds(row.generic) {
+                    return s->unfit(37)
+                }
+                make_array = row.array == null
+                if make_array && !b.types.is_slice(want.base()) {
+                    return s->unfit(37)
+                }
+                // An item of the wrong type is told before the length.
+                miscounted = !make_array && row.array != u64(k.items.len())
+                element = row.args[0]
+            }
+            var values = List<checked::ExprId>.new()
+            let first_report: usize = s.reports.items.len()
+            let items: []ast::ExprRef = a.operands.get(k.items)
+            let parent: ?u32 = s.bound_part
+            let ends: bool = (s.pointer_cast == e.index || parent == e.index) && !s.dead
+            var first: u32 = 0
+            for i, item in items {
+                let leaf: ast::ExprKind = a.expr(item).kind
+                if element == any && (is_number_literal(leaf) || is_null_literal(leaf)) {
+                    let site: u32 = s.events->reserve_literal()
+                    if i == 0 {
+                        first = site
+                    }
+                    continue
+                }
+                if ends && !element.is_optional() {
+                    s.bound_part = item.strip_parens(a).index
+                }
+                let got: checked::Type = s->literal_part(mut b, src, a, item, element, borrowed)
+                s.bound_part = parent
+                s->kept_given(b, src, a, item, "into the array", KeptSink.Owner)
+                if s.reason != 0 {
+                    s->misfit(b, src, a, item, element, null)
+                }
+                if element == any {
+                    if got.is_union() && s.reason == 0 {
+                        s->result_value(b, src, a, item, got)
+                        return any
+                    }
+                    if !b->inferred_item(got) {
+                        return s->stop(37)
+                    }
+                    element = got
+                    if i != 0 {
+                        // Earlier numbers and nulls have no loans or cleanup.
+                        // Fill their reserved slots at the first known width.
+                        let peer: ?checked::ExprId = s.value
+                        for j in 0..<i {
+                            s->expr(mut b, src, a, items[j], got)
+                            if s.reason != 0 && s->misfit(b, src, a, items[j], got, null) {
+                                return any
+                            }
+                            if first != 0 {
+                                s->literal_fact(first + u32(j))
+                            }
+                            if s.value == null {
+                                return s->stop(39)
+                            }
+                            values->push(s.value)
+                        }
+                        s.value = peer
+                    }
+                }
+                if got != element {
+                    return s->stop(37)
+                }
+                if !borrowed && s.path != 0 && s.reason == 0 && !s->plain(b, element) {
+                    s->array_move(b, src, a, item, element)
+                }
+                let v: ?checked::ExprId = s.value
+                if v != null {
+                    values->push(v)
+                    if (
+                        !borrowed
+                        && s.pointer_cast == e.index
+                        && s.sender_clones.len() != 0
+                        && b.channel_kind(element, "std::Sender")
+                    ) {
+                        for j in 0..<s.sender_clones.len() {
+                            if s.sender_clones[j].value == v {
+                                s.sender_clones[j].container = e.index
+                            }
+                        }
+                    }
+                }
+                if !borrowed && element == checked::STRING && s.unmarked_string(a, item) {
+                    s->unmarked(b, src, a, item, "into the array")
+                }
+                s->part(b, item, element, borrowed, values.len() < k.items.len())
+                s->kept_value(b, src, a, item, element, "into the array", KeptSink.Owner)
+            }
+            if element == any {
+                return s->stop(39)
+            }
+            if miscounted {
+                if s.reports.items.len() > first_report {
+                    return s->missing_value(want.base())
+                }
+                return s->unfit(37)
+            }
+            if s.reports.items.len() > first_report {
+                s->array_edits(src, a, e, items, first_report)
+            }
+            var result: checked::Type = want.base()
+            if make_array {
+                result = b->array_type(k.items.len(), element)
+                if result == any {
+                    return s->stop(37)
+                }
+            }
+            if values.len() != k.items.len() {
+                return s->missing_value(result)
+            }
+            let run: checked::ExprRun = s.out->add_items(values)
+            if borrowed {
+                if values.len() != 0 {
+                    s->copied_part(mut b, element)
+                }
+                return s->emit(result, checked::ExprKind.BorrowedItems{ items: run })
+            }
+            s.value = s->put_expr(
+                checked::Expr{
+                    type: result,
+                    kind: checked::ExprKind.ArrayLit{ items: run },
+                    constant_array: values.len() == 0,
+                    ..
+                },
+            )
+            return result
+        }
+        ast::ExprKind.Index => {
+            // A read address collects the base projections without writing the item.
+            let writing: bool = s.write_expr == k.object.index && s.address_index != k.object.index
+            let retained: bool = !writing || s.retained_place == k.object.index
+            // An immediate scalar subscript reads the temporary here;
+            // a range or view must instead preserve its backing.
+            let wrapper: ?u32 = s.borrow_wrapper
+            if b.c != null && !writing {
+                s.borrow_wrapper = k.object.index
+            }
+            let base: ?u32 = s.base_expr
+            if writing {
+                // As the object of a field: the item is written, and only
+                // that meets a name of another place in the list.
+                s.base_expr = k.object.index
+            }
+            let several: WalkPassed = s->passing(a, k.object)
+            if writing {
+                s.passed = null
+            }
+            let t: checked::Type = s->expr(mut b, src, a, k.object, any)
+            s.lenders = s->reserve_passed(several)
+            s.base_expr = base
+            s.borrow_wrapper = wrapper
+            let item: checked::Type = b.items_of(t)
+            if item == any {
+                if s->untyped_literal(b, src, a, k.object, null, null) {
+                    return any
+                }
+                return s->unindexed(b, src, a, e, t)
+            }
+            s->pending_argument(false)
+            let source: u32 = s.path
+            if source == 0 && names_constant(a, k.object) {
+                s.drops->transfer()
+            }
+            s.addressing = s.address_of != null && projects_from(a, s.address_of, k.object)
+            s.locating = writing
+            let held: usize = s.loans.len()
+            s->reserve(source, false, s.depth)
+            s.addressing = false
+            s.locating = false
+            if writing && !s.view && source != 0 && s.reason == 0 {
+                // A subscript locates the item after the index runs. A
+                // fixed header can be replaced even via its parent.
+                if s.assigning && s.fixed_address(source) {
+                    // What an `indirect` field holds was found before it.
+                    let last: usize = s.loans.len() - 1
+                    s.loans[last].stable = !s.lies_apart(source)
+                    s.loans[last].located = !s.loans[last].stable
+                } else {
+                    s.loans[s.loans.len() - 1].indexing = t
+                }
+            }
+            var indexed: checked::Type = t
+            if (
+                t == checked::STRING
+                && writing
+                && s.reason == 0
+                && !src.in_std
+                && (s.assigning || s.root_writable(src, a, k.object))
+            ) {
+                return s->byte_written(mut b, src, a, e, k.open, k.index)
+            }
+            if t == checked::STRING {
+                s->pass_borrow(source)
+                indexed = b->slice_type(checked::TYPE_U8)
+                let text: ?checked::ExprId = s.value
+                if indexed == any {
+                    return s->stop(36)
+                }
+                if text != null {
+                    s->emit(indexed, checked::ExprKind.StrBytes{ operand: text })
+                    let view: ?checked::ExprId = s.value
+                    s->injection_fact(b, s.events.completed, view)
+                }
+            }
+            let object: ?checked::ExprId = s.value
+            if retained {
+                s->fact_input(b, object)
+            }
+            let constant: bool = (
+                source == 0
+                && object != null
+                && (s.out.expr(object).constant_array || s.worker_constants.contains(object))
+            )
+            let opaque: bool = s.view && !writing
+            // Only the collection is assigned. A writable argument used to
+            // compute the subscript is still a read of that argument.
+            let assigning: bool = s.assigning
+            s.assigning = false
+            let known: ?checked::ExprId
+            if s.publishing == 0 {
+                s->expr(mut b, src, a, k.index, checked::USIZE)
+                known = s.value
+            } else {
+                known = s->bound_index()
+            }
+            s.assigning = assigning
+            s->place_misfit(b, src, a, t, k.index)
+            if (
+                (s.reason == 52 || s.reason == 100)
+                && !(writing && s->lost_place(b, src, a, k.object, true, held))
+            ) {
+                s->index_conflict(b, src, a, e, k.object, k.index, source, writing)
+            }
+            if opaque && s.place_of(src, a, k.object) != source {
+                s.path = source
+            } else {
+                s.path = s->project(source, u32.MAX)
+            }
+            s.view = true
+            let subscript: ?checked::ExprId = s.value
+            if object == null || subscript == null || known == null {
+                return s->missing_value(item)
+            }
+            let id: ?u32 = indexed.named_index()
+            if id == null || !b.types.holds(id) {
+                return s->stop(36)
+            }
+            // A list or an array owns the item. A slice needs separate
+            // writable backing evidence, and string bytes never have it.
+            if writing && b.types.is_slice(indexed) {
+                let slot: usize = s.root(source)
+                if (
+                    source == 0
+                    || source != u32(slot) * 2
+                    || !s.locals[slot - 1].writable
+                    || s.locals[slot - 1].owned
+                    || s.locals[slot - 1].type != indexed
+                ) {
+                    s->missing(1115)
+                }
+            }
+            let at: ?checked::Index = s->item_index(
+                b,
+                src,
+                a,
+                k.object,
+                k.index,
+                id,
+                subscript,
+                known,
+                k.open,
+            )
+            if at == null {
+                return any
+            }
+            if b.c != null {
+                s->held_in_place(b, src, a, e, object, null)
+            }
+            s->emit(item, checked::ExprKind.ListIndex{ object: object, at: at })
+            let made: ?checked::ExprId = s.value
+            if constant && made != null {
+                // Workers retain every argument until publication. A local
+                // slice needs only its latest projected operand.
+                if s.spawn_depth == null {
+                    s.worker_constants->clear()
+                }
+                s.worker_constants->push(made)
+            }
+            return item
+        }
+        _ => panic("unexpected expression")
+    }
+}
+
+fn (s: mut Walk)->item_index(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    object: ast::ExprRef,
+    at: ast::ExprRef,
+    id: u32,
+    subscript: checked::ExprId,
+    known: checked::ExprId,
+    open: u32,
+) ?checked::Index {
+    let row: TypeRow = b.types.row(id)
+    let of: checked::IndexOf
+    if row.array != null {
+        let literal: checked::ExprKind = s.out.expr(known).kind
+        match literal {
+            checked::ExprKind.Int => {
+                if Exact.of_bits(literal.value) >= Exact.of_u64(row.array) {
+                    if src.in_std || s.poisoned || !s.result_evidence() || s.reason != 0 {
+                        s->stop(43)
+                        return null
+                    }
+                    let last: String
+                    let fix: String
+                    if row.array == 0 {
+                        last = "which has no items"
+                        fix = "an array of no items has no item to index"
+                    } else {
+                        last = "whose last item is at ${row.array - 1}"
+                        fix = "index from 0 to ${row.array - 1}"
+                    }
+                    s.reports->add(
+                        src,
+                        a.expr(at).start,
+                        "index-range",
+                        "`${source_of(src, a, object)}` is ${diag::an(b.table_type_name(checked::Type.of_named(id), src, b.units))}, ${last}, and the index is ${Exact.of_bits(literal.value).text()}",
+                        own fix,
+                    )
+                    s->reported()
+                    return null
+                }
+            }
+            _ => {}
+        }
+        of = checked::IndexOf.Array
+    } else {
+        // An open item still uses the same physical items/count fields.
+        let fields: ?checked::ListFields = b.types.list_fields(row, false)
+        if fields == null {
+            s->stop(36)
+            return null
+        }
+        of = checked::IndexOf.List{ items: fields.items, count: fields.count }
+    }
+    return checked::Index{ index: subscript, of: of, loc: s->location(src, open) }
+}
+
+// As for a written array type, an inferred item must be storable: not a
+// view, and not an interface value. Ownership was settled by the item.
+fn (b: mut BodyInput)->inferred_item(item: checked::Type) bool {
+    // Optionality belongs to the item, not to its storage category.
+    let t: checked::Type = item.base()
+    if t == checked::STRING || t == checked::BOOL || t.is_number() || t.is_lanes() {
+        return true
+    }
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return false
+    }
+    let row: TypeRow = b.types.row(id)
+    if row.iface != null {
+        return false
+    }
+    let generic: ?u32 = row.generic
+    return generic == null || (b.types->demand(generic) != null && !b.types.is_slice(t))
+}
+
+fn (b: BodyInput).is_loaded_slice(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return false
+    }
+    let generic: ?u32 = b.types.row(id).generic
+    return generic != null && b.types.holds(generic) && b.types.is_slice(t)
+}
+
+// An own-slice formal consumes the items, not a view of the collection.
+// Preserve the operand: the move checker still needs its type.
+fn (s: mut Walk)->fit_items(
+    b: mut BodyInput,
+    t: checked::Type,
+    formal: checked::Type,
+) checked::Type {
+    // An open own []T formal cannot hint the argument. A view already
+    // supplies the exact slice to bind; a collection supplies its item.
+    var want: checked::Type = formal
+    if want == checked::ERR && s.reason == 0 {
+        if b.is_loaded_slice(t) {
+            return t
+        }
+        let item: checked::Type = b.run_item(t)
+        if item != checked::ERR && t != checked::STRING {
+            want = b->slice_type(item)
+        }
+    }
+    // A String supplies a byte view, not an owning collection. The call
+    // copies its items before evaluating the next argument.
+    if t == checked::STRING && b.is_loaded_slice(want) {
+        return s->fit_value(b, t, want, true)
+    }
+    let id: ?u32 = t.named_index()
+    let operand: ?checked::ExprId = s.value
+    if (
+        operand == null
+        && s.reason == 0
+        && s.pending != 0
+        && b.is_loaded_slice(want)
+        && s->item(b, t) == s->item(b, want)
+    ) {
+        // An item was reported: its collection has the right type, no value.
+        return s->missing_value(want)
+    }
+    if (
+        s.reason != 0
+        || operand == null
+        || id == null
+        || !b.types.holds(id)
+        || !b.is_loaded_slice(want)
+        || s->item(b, t) != s->item(b, want)
+    ) {
+        if s.reason == 0 && operand != null && b.is_loaded_slice(want) {
+            // Items of another type, or no items at all.
+            s.actual = t
+            s.misfit_depth = s.depth + 1
+            return s->stop(11)
+        }
+        return s->stop(1011)
+    }
+    let intent: checked::ItemsIntent
+    let collection: TypeRow = b.types.row(id)
+    if collection.array != null {
+        intent = checked::ItemsIntent.Array
+    } else if (
+        b.is_from_std(collection.src)
+        // A temporary with a cleanup obligation already owns the items.
+        // A named list still needs an explicit move.
+        && (s.out.expr(operand).intent.take || (s.drops.result != 0 && s.path == 0 && !s.view))
+        && !b.types.is_slice(t)
+        && b.types.list_fields(collection, false) != null
+    ) {
+        intent = checked::ItemsIntent.List
+    } else if (
+        s.path != 0
+        && !s.view
+        && b.is_from_std(collection.src)
+        && b.types.list_fields(collection, false) != null
+    ) {
+        // A named list without `own`: the call refuses it as any owner.
+        return t
+    } else {
+        return s->stop(1011)
+    }
+    s->move_plain(mut b, t)
+    s->emit(want, checked::ExprKind.OwnItems{ operand: operand })
+    let value: ?checked::ExprId = s.value
+    if value == null {
+        return s->missing_value(want)
+    }
+    var row: checked::Expr = s.out.expr(value)
+    row.intent.items = intent
+    s.out->set_expr(value, row)
+    return want
+}
+
+fn (s: mut Walk)->static_text(bytes: String) checked::Type {
+    let text: checked::Text = s.out->intern(bytes)
+    s.value = s->put_expr(
+        checked::Expr{
+            type: checked::STRING,
+            kind: checked::ExprKind.String{ text: text },
+            intent: checked::Intent{ static_string: true, .. },
+            ..
+        },
+    )
+    return checked::STRING
+}
+
+// Written comparisons evaluate in source order. `>` and `<=` reverse the
+// parameter assignment, not the argument run. Only a monomorphic package
+// declaration needs neither generic binding nor prefix signature loading.
+fn (s: mut Walk)->declared_comparison(
+    b: BodyInput,
+    src: diag::Source,
+    t: checked::Type,
+    op: ast::BinOp,
+    lhs: checked::ExprId,
+    rhs: checked::ExprId,
+    loc: checked::Loc,
+) checked::Type {
+    let form: ?ast::Comparison = ast::Operator.comparison(op)
+    if form == null {
+        return s->stop(1001)
+    }
+    return s->declared_operator(b, src, t, form.base, lhs, rhs, loc, form)
+}
+
+fn (s: mut Walk)->declared_operator(
+    b: BodyInput,
+    src: diag::Source,
+    t: checked::Type,
+    op: ast::Operator,
+    lhs: checked::ExprId,
+    rhs: ?checked::ExprId,
+    loc: checked::Loc,
+    form: ?ast::Comparison,
+) checked::Type {
+    let id: ?u32 = t.named_index()
+    if (
+        id == null
+        || (b.fixed_by != null && !s.progresses)
+        || !b.types.holds(id)
+        || b.types.row(id).generic != null
+        || s.out.expr(lhs).type != t
+        || (rhs != null && s.out.expr(rhs).type != t)
+    ) {
+        return s->stop(1001)
+    }
+    let result: checked::Type
+    if form == null {
+        if !s->plain(b, t) {
+            return s->stop(1001)
+        }
+        result = t
+    } else {
+        result = checked::BOOL
+    }
+    for d in b.operators {
+        let f: Callee = d.callee
+        if d.op != op || f.types.params.len() == 0 || f.types.params[0].type != t {
+            continue
+        }
+        if !b.can_call(src, f) {
+            return s->stop(41)
+        }
+        // Applied to its own parameters it would only call itself again.
+        if (
+            f.type_params.len() != 0
+            || f.types.ret != result
+            || (!b.fact_key.test_ && b.fact_key.ordinal == f.slot && !s.progresses)
+        ) {
+            return s->stop(1001)
+        }
+        let args: checked::ExprRun
+        if rhs == null {
+            if f.types.params.len() != 1 {
+                return s->stop(1001)
+            }
+            args = s.out->add_items([lhs])
+        } else {
+            if f.types.params.len() != 2 || f.types.params[1].type != t {
+                return s->stop(1001)
+            }
+            args = s.out->add_items([lhs, rhs])
+        }
+        return s->operator_call(
+            b,
+            f,
+            args,
+            result,
+            loc,
+            form,
+            false,
+            checked::Run<checked::Type>{ .. },
+        )
+    }
+    return s->stop(1001)
+}
+
+// Whether both operands are parameters, as they are where an operator only
+// applies itself again. A comparison sees through their copies.
+fn (s: Walk).own_operands(
+    src: diag::Source,
+    a: ast::Arena,
+    lhs: ast::ExprRef,
+    rhs: ast::ExprRef,
+    comparison: bool,
+) bool {
+    let left: usize = s.own_operand(src, a, lhs, comparison)
+    let right: usize = s.own_operand(src, a, rhs, comparison)
+    return left != 0 && right != 0 && (comparison || left != right)
+}
+
+fn (s: Walk).own_operand(src: diag::Source, a: ast::Arena, e: ast::ExprRef, copies: bool) usize {
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Name => {
+            let slot: usize = s.slot(src.spelling(k.text))
+            if slot <= s.parameters {
+                return slot
+            }
+            return 0
+        }
+        ast::ExprKind.MethodCall => {
+            if copies && k.name.text(src) == "clone" {
+                return s.own_operand(src, a, k.object, copies)
+            }
+            return 0
+        }
+        _ => return 0
+    }
+}
+
+// A null test of a value that is never null: its type has no null, or an
+// earlier test proved it. A later pass of a loop may lose such a proof, so
+// there the report waits until the loops have closed: a lost proof stops.
+fn (s: mut Walk)->never_null(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    side: ast::ExprRef,
+    t: checked::Type,
+) checked::Type {
+    if s.reason != 0 || b.fixed_by != null || t.is_union() || t == checked::ERR {
+        return s->stop(12)
+    }
+    s.idle_tests->push(side.index)
+    let proven: bool = s.may_rest_on_proof(s.path_of(src, a, side), t)
+    if proven && s.child {
+        return s->stop(12)
+    }
+    // A value that was itself reported proves nothing about its name.
+    var doubted = false
+    for d in s.reports.items {
+        doubted = doubted || d.name != "never-null"
+    }
+    if proven && doubted {
+        return s->missing_value(checked::BOOL)
+    }
+    let always: String
+    if op == ast::BinOp.Ne {
+        always = "true"
+    } else {
+        always = "false"
+    }
+    let x: String = source_of(src, a, side)
+    let ty: String = b.table_type_name(t, src, b.units)
+    let start: u32 = a.expr(side).start
+    let message = "`${x}` is ${diag::an(ty)} here, which is never null, so this test is always ${always}"
+    let fix = "remove the test, or write `${always}` in its place"
+    if proven && s.edges.len() != 0 {
+        s.loop_reports->add(src, start, "never-null", own message, own fix)
+    } else {
+        s.reports->add(src, start, "never-null", own message, own fix)
+    }
+    return s->missing_value(checked::BOOL)
+}
+
+// `null == x`: the operand decides the type, and `null` keeps its place.
+fn (s: mut Walk)->leading_null(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    at: u32,
+    empty: ast::ExprRef,
+    side: ast::ExprRef,
+) checked::Type {
+    let place: u32 = s.events->reserve_literal()
+    let outer: ?ast::ExprRef = s.error_probe
+    let observed: ?u32 = s.observed_field
+    s.error_probe = side
+    s->observe_field(a, side)
+    let t: checked::Type = s->expr(mut b, src, a, side, checked::ERR)
+    s.error_probe = outer
+    s.observed_field = observed
+    let value: ?checked::ExprId = s.value
+    if t == checked::ERR {
+        return t
+    }
+    if !t.is_optional() {
+        return s->never_null(b, src, a, op, side, t)
+    }
+    s->pending_argument(false)
+    s->binary_rules(a, t, op, empty)
+    s->fact_input(b, value)
+    let site: u32 = s.events->reserve()
+    s->emit(t, checked::ExprKind.Null)
+    let none: ?checked::ExprId = s.value
+    s->expression_fact(b, site, none)
+    s->literal_fact(place)
+    if value == null || none == null {
+        return s->missing_value(checked::BOOL)
+    }
+    let loc: checked::Loc = s->location(src, at)
+    return s->emit(
+        checked::BOOL,
+        checked::ExprKind.Binary{ op: op, lhs: none, rhs: value, loc: loc },
+    )
+}
+
+fn (types: TypeStore).generic_operand(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    return id != null && types.holds(id) && types.row(id).generic != null
+}
+
+fn (s: mut Walk)->operator_call(
+    b: BodyInput,
+    f: Callee,
+    args: checked::ExprRun,
+    result: checked::Type,
+    loc: checked::Loc,
+    form: ?ast::Comparison,
+    commute: bool,
+    types: checked::Run<checked::Type>,
+) checked::Type {
+    if s.constant {
+        return s->stop(1001)
+    }
+    s.called->push(f.slot)
+    let call = checked::Call{
+        func: f.slot,
+        args: args,
+        type_args: types,
+        loc: s.out->add_loc(loc),
+        reversed: commute || (form != null && form.reversed),
+        ..
+    }
+    s->emit(result, checked::ExprKind.Call{ call: call })
+    let value: ?checked::ExprId = s.value
+    if s.aliases.tracking && form == null && value != null {
+        s.aliases->operator_alias(b, s.out, value, f, args, result)
+    }
+    // Assertion helpers invoke comparisons themselves and own their operands.
+    if s.events.enabled && (form == null || s.events.current != s.events.comparison_site) {
+        for i in 0..<args.count {
+            let arg: checked::ExprId = s.out.item_run(args)[usize(i)]
+            s->fact_input(b, arg)
+        }
+        s->call_fact(b, s.events.current, f, value, true)
+    }
+    if form != null && form.negate && value != null {
+        return s->emit(checked::BOOL, checked::ExprKind.Not{ operand: value })
+    }
+    return result
+}
+
+fn (types: TypeStore).param_numeric_bound(t: checked::Type) u8 {
+    let id: ?u32 = t.named_index()
+    if id == null || !types.holds(id) || !types.row(id).param {
+        return 0
+    }
+    return types.row(id).numeric
+}
+
+fn (s: Walk).runtime_number(id: checked::ExprId) bool {
+    match s.out.expr(id).kind {
+        // Generic binary and negation nodes have a runtime input unless they
+        // are recorded. Keep that proof through compound expressions.
+        checked::ExprKind.Local,
+        checked::ExprKind.Field,
+        checked::ExprKind.ListIndex,
+        checked::ExprKind.Default,
+        checked::ExprKind.Payload,
+        checked::ExprKind.Try,
+        checked::ExprKind.PtrRead,
+        checked::ExprKind.ForeignCall,
+        checked::ExprKind.PointerCall,
+        checked::ExprKind.Call => return true
+        checked::ExprKind.Binary, checked::ExprKind.Neg, checked::ExprKind.BitNot => {
+            return !s.parameter_constants.contains(id.index)
+        }
+        _ => return false
+    }
+}
+
+// A checked conversion that traps at one width prevents every enclosing
+// step from overflowing at *all* widths. Do not extend that proof to a
+// wrapping conversion, or one whose operand fits every admitted type.
+fn width_dependent_cast(bounds: u8, value: Exact) bool {
+    if !grant_met(bounds, RulesGrantKey.Integer) {
+        return false
+    }
+    var fits: ?bool = null
+    for t in checked::INTEGERS {
+        if !numeric_admits(bounds, t) {
+            continue
+        }
+        let here: bool = Range.of(t).holds(value)
+        if fits != null && fits != here {
+            return true
+        }
+        fits = here
+    }
+    return false
+}
+
+fn (s: Walk).checked_width(bounds: u8, id: checked::ExprId) bool {
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.Convert => {
+            let n: ?Exact = s.integer_operand(k.operand)
+            return n != null && width_dependent_cast(bounds, n)
+        }
+        _ => return false
+    }
+}
+
+// A folded operation may overflow every integer width or be nonfinite at
+// just one float width. An earlier runtime check can also prevent the step.
+fn (s: Walk).parameter_arithmetic(
+    bounds: u8,
+    op: ast::BinOp,
+    lhs: checked::ExprId,
+    rhs: checked::ExprId,
+) bool {
+    if bounds == 0 {
+        return false
+    }
+    // Folding a default at each given type reports what its literals do.
+    let runtime: bool = s.constant || s.runtime_number(lhs) || s.runtime_number(rhs)
+    match op {
+        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul => {
+            return runtime || s.checked_width(bounds, lhs) || s.checked_width(bounds, rhs)
+        }
+        ast::BinOp.Div, ast::BinOp.Rem => {
+            if !runtime {
+                return false
+            }
+            if grant_met(bounds, RulesGrantKey.Float) {
+                return true
+            }
+            if !grant_met(bounds, RulesGrantKey.Integer) {
+                return false
+            }
+            let k: checked::ExprKind = s.out.expr(rhs).kind
+            match k {
+                checked::ExprKind.Int => return !Exact.of_bits(k.value).is_zero()
+                _ => return s.runtime_number(rhs)
+            }
+        }
+        _ => return false
+    }
+}
+
+// Lane arithmetic never promotes a scalar or changes the width. A comparison
+// produces one bit per lane rather than a scalar condition.
+fn lane_operator(t: checked::Type, op: ast::BinOp) bool {
+    if t.is_mask() {
+        return op == ast::BinOp.BitAnd || op == ast::BinOp.BitOr
+    }
+    if op.is_comparison() {
+        return true
+    }
+    match op {
+        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul, ast::BinOp.Div => return t.lane().is_float()
+        ast::BinOp.AddWrap,
+        ast::BinOp.SubWrap,
+        ast::BinOp.MulWrap,
+        ast::BinOp.BitAnd,
+        ast::BinOp.BitOr,
+        ast::BinOp.BitXor,
+        ast::BinOp.Shl,
+        ast::BinOp.Shr => return t.lane().is_int()
+        _ => return false
+    }
+}
+
+// A returned place supplies the collection directly, but bounds and the
+// resulting view follow the same rules as an ordinary slice expression.
+fn (s: mut Walk)->slice_tail(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    lo: ?ast::ExprRef,
+    hi: ?ast::ExprRef,
+    inclusive: bool,
+    open: u32,
+) checked::Type {
+    let source: u32 = s.path
+    var result: checked::Type = t
+    if t != checked::STRING {
+        let item: checked::Type = s->item(b, t)
+        result = b->slice_type(item)
+        if result == checked::ERR {
+            return s->stop(36)
+        }
+        let id: ?u32 = t.named_index()
+        let whole: ?checked::ExprId = s.value
+        if id != null && b.types.holds(id) && b.types.row(id).array != null && whole != null {
+            s->fact_input(b, whole)
+            s->emit(result, checked::ExprKind.ArraySlice{ operand: whole })
+            let view: ?checked::ExprId = s.value
+            s->injection_fact(b, s.events.completed, view)
+        }
+    }
+    let object: ?checked::ExprId = s.value
+    s->fact_input(b, object)
+    let start: ?checked::ExprId
+    let end: ?checked::ExprId
+    if lo != null {
+        s->expr(mut b, src, a, lo, checked::USIZE)
+        s->place_misfit(b, src, a, t, lo)
+        start = s.value
+    } else {
+        start = null
+    }
+    if hi != null {
+        s->expr(mut b, src, a, hi, checked::USIZE)
+        s->piece_as_end(b, src, a, e)
+        s->place_misfit(b, src, a, t, hi)
+        end = s.value
+    } else {
+        end = null
+    }
+    s.path = source
+    s.view = true
+    if object == null || (lo != null && start == null) || (hi != null && end == null) {
+        return s->missing_value(result)
+    }
+    let slice = checked::Slicing{
+        object: object,
+        start: start,
+        end: end,
+        inclusive: inclusive,
+        loc: s->location(src, open),
+    }
+    if t == checked::STRING {
+        return s->emit(t, checked::ExprKind.StrSlice{ slice: slice })
+    }
+    return s->emit(result, checked::ExprKind.ListSlice{ slice: slice })
+}

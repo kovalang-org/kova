@@ -16,12 +16,12 @@ import oracle
 from routing import command_ratchet
 
 X86_LINUX = sys.platform == 'linux' and os.uname().machine == 'x86_64'
-VERDICTS = ('equal', 'unported')
+VERDICTS = ('equal', 'unhandled')
 BOOTSTRAP_STD = ('KOVA_SELFHOST_STD_SOURCE', 'KOVA_SELFHOST_STD_PREFIX')
 BOOTSTRAP_PATHS = (*BOOTSTRAP_STD, 'KOVA_SELFHOST_RUNTIME_BIN')
 BOOTSTRAP_ID = 'KOVA_SELFHOST_RUNTIME_ID'
 ERROR = re.compile(rb'(?:[^\n]+:\d+:\d+: )?error\[([\w-]+)\]: ([^\r\n]+)')
-REFUSAL = re.compile(rb'^(?:unported:|(?:[^\n]+:\d+:\d+: )?error\[unported\])', re.MULTILINE)
+REFUSAL = re.compile(rb'^(?:unhandled:|(?:[^\n]+:\d+:\d+: )?error\[unhandled\])', re.MULTILINE)
 CRASH = re.compile(rb'^(?:thread \d+ )?panic:|^Aborted(?: \(core dumped\))?$|this is a bug in kova: please report',
                    re.MULTILINE)
 
@@ -71,14 +71,14 @@ def actions(path, lane_root=None):
     return result
 
 
-def unported(fields):
+def unhandled(fields):
     if fields['exit'] == b'3':
         # Thin check refuses the whole attempt, with no result on stdout.
         if fields['stdout']:
             return ''
         line = fields['stderr'].removesuffix(b'\n')
-        reason, _, site = line.removeprefix(b'unported: ').rpartition(b' at ')
-        if line.startswith(b'unported: ') and not (b'\n' in line or b'\r' in line) and reason.strip() and site.strip():
+        reason, _, site = line.removeprefix(b'unhandled: ').rpartition(b' at ')
+        if line.startswith(b'unhandled: ') and not (b'\n' in line or b'\r' in line) and reason.strip() and site.strip():
             return reason.decode(errors='replace')
         return ''
     if fields['exit'] not in (b'1', b'125'):
@@ -86,7 +86,7 @@ def unported(fields):
     for stream in ('stderr', 'stdout'):
         for line in fields[stream].splitlines():
             if match := ERROR.fullmatch(line):
-                return match[2].decode(errors='replace') if match[1] == b'unported' else ''
+                return match[2].decode(errors='replace') if match[1] == b'unhandled' else ''
     return ''
 
 
@@ -100,7 +100,7 @@ def checked_rows(data):
 
 
 def missing_rows(data):
-    return re.fullmatch(rb'receipt unported: zig:[\w./-]+\.zig:[\w.]+\n', data)
+    return re.fullmatch(rb'receipt unhandled: [\w./-]+:[\w.]+\n', data)
 
 
 # The recorded second check replays a summary. The compiler's unchanged_job() deliberately
@@ -142,9 +142,9 @@ def write_reports(output, rows, elapsed):
                  f'| Cases | {len(cases - changed)}/{len(cases)} cases | {len(cases - incomplete)}/{len(cases)} cases |', '',
                  *table(selected, lambda row: row[2], 'Command'), '',
                  *table(selected, lambda row: row[1].split('/')[0], 'Case directory')]
-        reasons = Counter(row[7] for row in selected if row[5] == 'unported')
+        reasons = Counter(row[7] for row in selected if row[5] == 'unhandled')
         if reasons:
-            text += ['', 'Top unported reasons:', '',
+            text += ['', 'Top unhandled reasons:', '',
                      *(f'- {n}: {reason}' for reason, n in sorted(reasons.items(), key=lambda r: (-r[1], r[0]))[:15])]
     output.write_text('\n'.join(text) + '\n', encoding='utf-8')
 
@@ -155,7 +155,7 @@ def ratchet_failures(entries, rows):
         verdict, stream, detail = by_key.get(key, ('missing', '', 'no action receipt'))
         # This ratchet pins command behavior, not recorder availability. A
         # rows gap requires all command fields to agree; changed rows fail.
-        if verdict != 'equal' and (verdict, stream) != ('unported', 'rows'):
+        if verdict != 'equal' and (verdict, stream) != ('unhandled', 'rows'):
             yield f'{key}: {verdict}: {stream} {detail}'
 
 
@@ -174,7 +174,7 @@ def check_health(fields, inventory=None):
         if not ended:
             return 'check did not finish its inventory'
         return ''
-    if (status in (b'3', b'125') or any(REFUSAL.search(stream) for stream in output)) and not unported(fields):
+    if (status in (b'3', b'125') or any(REFUSAL.search(stream) for stream in output)) and not unhandled(fields):
         return f'malformed check refusal (exit {status.decode()}): {output[1][:480]!r}'
     return ''
 

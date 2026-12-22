@@ -135,9 +135,9 @@ class Sections(unittest.TestCase):
             for command in ('build', 'run', 'test'):
                 core_check.invoke([pair, command, 'program'], cwd='.')
                 self.assertEqual(run.call_args.args[0], [pair.native, command, '--internal-verify-lowered', 'program'])
-            result.stderr = b'package demo\nunported: missing command'
+            result.stderr = b'package demo\nunhandled: missing command'
             for command, llvm in (('test', False), ('--internal-llvm-tests', True)):
-                with self.assertRaisesRegex(AssertionError, 'unported:'):
+                with self.assertRaisesRegex(AssertionError, 'unhandled:'):
                     core_check.invoke([pair, command], cwd='.', llvm=llvm)
 
     def test_cli_rejects_unknown_sections_before_starting(self):

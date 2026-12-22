@@ -1,0 +1,414 @@
+import std
+import std::testing
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+struct HeldTrial {
+    src: diag::Source,
+    file: ast::File,
+    block: ast::Block,
+}
+
+fn held_trial(body: String, io: std::Io) HeldTrial!parser::Error {
+    var src = diag::Source.init("held.kova", "fn f() {\n${body}\n}\n")
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let block: ast::Block
+    let d: ast::Decl = file.decls[0]
+    match d {
+        ast::Decl.Func => {
+            let f: ast::Fn = d.value
+            block = ast::Block{ stmts: f.body, start: f.open, end: f.end, .. }
+        }
+        _ => panic("expected a function")
+    }
+    return HeldTrial{ src: own src, file: own file, block: block }
+}
+
+// The walk has met an error at `x` and stops in the statement numbered `stop`.
+fn (t: HeldTrial).held(x: String, stop: u32) Walk {
+    var s = Walk{ out: checked::Bodies.new(), reason: 28, .. }
+    let at = u32(t.src.text.index_of(x) ?? 0)
+    s.reports->add(t.src, at, "unknown-name", "there is no `${x}` here", "declare it")
+    let slot: u32 = t.block.stmts.start + stop
+    let stmt: ast::Stmt = t.file.arena.all_statements()[usize(slot)]
+    s->undecided(t.src, t.file.arena, stmt, slot, t.block.stmts.start, null)
+    return s
+}
+
+test "an error held before the undecided statement stands" (io: std::Io) {
+    let t: HeldTrial = try held_trial("    first()\n    second()", io)
+    let s: Walk = t.held("first", 1)
+    testing::expect(s.held_stands(t.src, t.file.arena, t.block))
+    // An operator or a call can still be reported above its own operand.
+    let same: Walk = t.held("second", 1)
+    testing::expect(!same.held_stands(t.src, t.file.arena, t.block))
+}
+
+test "a held error waits for what can still be shown above it" (io: std::Io) {
+    let t: HeldTrial = try held_trial("    first()\n    second()", io)
+    var unsure: Walk = t.held("first", 1)
+    unsure.unsure = true
+    testing::expect(!unsure.held_stands(t.src, t.file.arena, t.block))
+    var unheld: Walk = t.held("first", 1)
+    unheld.failure.unheld = t.block.start
+    testing::expect(!unheld.held_stands(t.src, t.file.arena, t.block))
+    unheld.failure.unheld = t.block.end
+    testing::expect(unheld.held_stands(t.src, t.file.arena, t.block))
+    let c: HeldTrial = try held_trial("    first()\n    c::second()", io)
+    var call: Walk = c.held("first", 1)
+    testing::expect(!call.held_stands(c.src, c.file.arena, c.block))
+    call.c_marked = true
+    testing::expect(call.held_stands(c.src, c.file.arena, c.block))
+}
+
+test "an offer to give a value away waits for its last use" (io: std::Io) {
+    for used in [false, true] {
+        let last: String
+        if used {
+            last = "second(x)"
+        } else {
+            last = "second(\"x\")"
+        }
+        for given in ["own x", "String.from(own x)"] {
+            let t: HeldTrial = try held_trial("    first(x)\n    ${last}", io)
+            var s: Walk = t.held("first", 1)
+            let at = u32(t.src.text.index_of("x") ?? 0)
+            s.reports.items[0].edit->push(
+                diag::Piece{ start: at, end: at + 1, text: given.clone(), .. },
+            )
+            testing::expect(s.held_stands(t.src, t.file.arena, t.block) == !used)
+        }
+    }
+}
+
+test "an undecided body gets one report, at the innermost statement that stopped" (io: std::Io) {
+    let t: HeldTrial = try held_trial("    first()\n    second()", io)
+    var s: Walk = t.held("first", 1)
+    // The statement around it comes next on the way out.
+    s->undecided(
+        t.src,
+        t.file.arena,
+        t.file.arena.stmts(t.block.stmts)[0],
+        t.block.stmts.start,
+        t.block.stmts.start,
+        null,
+    )
+    s->cannot_check(t.src, t.file.arena, 0)
+    let rows: []diag::Diagnostic = s.reports.items
+    testing::expect(rows.len() == 1 && rows[0].name == "cannot-check")
+    testing::expect(rows[0].line == 3 && rows[0].col == 5 && !rows[0].warning)
+}
+
+test "a value the parser refused stands before a loop's next pass" (io: std::Io) {
+    for text in [
+        "for i in 0..<3 {\n        let a = break\n    }",
+        "for i in xs {\n        let a = break\n    }",
+        "for x() {\n        let a = break\n    }",
+        "for i in 0..<3 {\n        x()\n        let a = break\n    }",
+    ] {
+        let t: HeldTrial = try held_trial("    ${text}", io)
+        var s: Walk = t.printed("break", 0)
+        // The walk stopped at the inner statement first.
+        let inside = u32(t.src.text.index_of("let") ?? 0)
+        s.failure.at = t.src.line_col(inside)
+        s->undecided(
+            t.src,
+            t.file.arena,
+            t.file.arena.stmts(t.block.stmts)[0],
+            t.block.stmts.start,
+            t.block.stmts.start,
+            null,
+        )
+        testing::expect(s.failure.at.line == t.src.line_col(inside).line)
+    }
+}
+
+test "a stop outside the statements is reported at the body" (io: std::Io) {
+    let t: HeldTrial = try held_trial("    first()", io)
+    var s = Walk{ out: checked::Bodies.new(), reason: 28, .. }
+    s->cannot_check(t.src, t.file.arena, 0)
+    testing::expect(s.reports.items.len() == 1 && s.reports.items[0].line == 1)
+    s.stopped.pending = t.block.stmts.start
+    s->cannot_check(t.src, t.file.arena, 0)
+    testing::expect(s.reports.items.len() == 1 && s.reports.items[0].line == 2)
+}
+
+// The walk stops at `stop`, in a body where the parser reported `x`.
+fn (t: HeldTrial).printed(x: String, stop: u32) Walk {
+    let at = u32(t.src.text.index_of(x) ?? 0)
+    var s = Walk{
+        out: checked::Bodies.new(),
+        printed: WalkPrinted{ at: t.src.line_col(at), header: false, refined: false, .. },
+        reason: 2007,
+        ..
+    }
+    let slot: u32 = t.block.stmts.start + stop
+    let stmt: ast::Stmt = t.file.arena.all_statements()[usize(slot)]
+    s->undecided(t.src, t.file.arena, stmt, slot, t.block.stmts.start, null)
+    return s
+}
+
+test "an error printed before the walk stands for the body" (io: std::Io) {
+    let t: HeldTrial = try held_trial("    first()\n    second()", io)
+    var s: Walk = t.printed("first", 1)
+    testing::expect(s.printed_first_shown(t.src, t.file.arena, t.block))
+    // The undecided statement itself may hold an error above the printed one.
+    testing::expect(!t.printed("second", 1).printed_first_shown(t.src, t.file.arena, t.block))
+    // An error the walk holds above it is the first one shown.
+    s.reports->add(t.src, t.block.start, "unknown-name", "there is no `x` here", "declare it")
+    testing::expect(!s.printed_first_shown(t.src, t.file.arena, t.block))
+    // Nothing in the body is shown above its header.
+    var header: Walk = t.printed("second", 0)
+    header.printed = WalkPrinted{ at: t.src.line_col(0), header: true, refined: false, .. }
+    testing::expect(header.printed_first_shown(t.src, t.file.arena, t.block))
+}
+
+test "a missing return is shown above an error inside the statement that falls through" (
+    io: std::Io,
+) {
+    var b: BodyInput = trial_rules().input
+    let s = Walk{ out: checked::Bodies.new(), .. }
+    let open: HeldTrial = try held_trial("    if ready {\n        first()\n    }", io)
+    let at: diag::LineCol = open.src.line_col(u32(open.src.text.index_of("first") ?? 0))
+    testing::expect(s.above_fall(b, open.src, open.file.arena, open.block, at))
+    b.result = checked::TYPE_U32
+    testing::expect(!s.above_fall(b, open.src, open.file.arena, open.block, at))
+    // Every path returns, so nothing is left to say above the arms.
+    let closed: HeldTrial = try held_trial(
+        "    if ready {\n        first()\n        return 1\n    }\n    return 2",
+        io,
+    )
+    testing::expect(s.above_fall(b, closed.src, closed.file.arena, closed.block, at))
+}
+
+test "a `match` that covers its type leaves nothing to report at its start" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.types = boxed()
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Op",
+            src: c.input.source_ref,
+            variants: List<Variant>.from([
+                Variant{ name: Name{ text: "Add", start: 0 }, .. },
+                Variant{ name: Name{ text: "Mul", start: 0 }, .. },
+            ]),
+            ..
+        },
+    )
+    let arms: [5]String = [
+        "Op.Add => {}\nOp.Mul => {}",
+        "Op.Add, Op.Mul => {}",
+        "Op.Add => {}\n_ => {}",
+        "Op.Add => {}",
+        "Op.Add => {}\nOp.Sub => {}",
+    ]
+    for i, text in arms {
+        let trial: HeldTrial = try held_trial("match op {\n${text}\n}", io)
+        let a: ast::Arena = trial.file.arena
+        let stmt: ast::Stmt = a.all_statements()[usize(trial.block.stmts.start)]
+        let e: ast::ExprRef
+        match stmt {
+            ast::Stmt.Expr => e = stmt.value
+            _ => panic("expected an expression")
+        }
+        let k: ast::ExprKind = a.expr(e).kind
+        match k {
+            ast::ExprKind.Match => {
+                let run: ast::Run<ast::Arm> = k.value.arms
+                testing::expect(c.input.covers_type(trial.src, a, run, t) == (i < 3))
+                testing::expect(!c.input.covers_type(trial.src, a, run, t.optional()))
+            }
+            _ => panic("expected a match")
+        }
+    }
+}
+
+test "only a C call needs its function's mark" (io: std::Io) {
+    let s = Walk{ out: checked::Bodies.new(), .. }
+    for name in ["c::counter", "c::struct_tm.zero()"] {
+        let t: HeldTrial = try held_trial("    first(${name})", io)
+        testing::expect(!s.unmarked_c(t.src, t.file.arena, t.block))
+    }
+    for call in ["c::count()", "c::struct_size(1)", "ptr::call(f)"] {
+        let t: HeldTrial = try held_trial("    first(${call})", io)
+        testing::expect(s.unmarked_c(t.src, t.file.arena, t.block))
+    }
+}
+
+test "the end of a `lock` speaks only of errors on lines that name its mutex" (io: std::Io) {
+    let t: HeldTrial = try held_trial(
+        "    lock m {\n        first()\n        m.second()\n    }",
+        io,
+    )
+    let lock_: ast::Stmt = t.file.arena.stmts(t.block.stmts)[0]
+    let mutex: ast::ExprRef
+    match lock_ {
+        ast::Stmt.Lock => mutex = lock_.value.mutex
+        _ => panic("expected a `lock`")
+    }
+    for name in ["unknown-name", "unknown-function", "no-field"] {
+        for at in ["first", "second"] {
+            var s = Walk{ out: checked::Bodies.new(), .. }
+            let start = u32(t.src.text.index_of(at) ?? 0)
+            s.reports->add(t.src, start, name.clone(), "there is no `x` here", "declare it")
+            let speaks: bool = s.names_mutex(t.src, t.file.arena, mutex)
+            testing::expect(speaks == (name != "unknown-name" && at == "second"))
+            // Told already.
+            s.reports.items[0].detail = "  note: `m` is the data\n"
+            testing::expect(!s.names_mutex(t.src, t.file.arena, mutex))
+        }
+    }
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let start = u32(t.src.text.index_of("second") ?? 0)
+    s.reports->add(t.src, start, "type-mismatch", "`m` is a `std::Mutex<u64>`", "read it")
+    testing::expect(s.names_mutex(t.src, t.file.arena, mutex))
+}
+
+test "a `hold` has nothing left to say above an error in its block" (io: std::Io) {
+    for i, text in ["hold x() {\n        second()\n    }", "hold second() {\n    }"] {
+        let t: HeldTrial = try held_trial("    ${text}", io)
+        var s = Walk{ out: checked::Bodies.new(), .. }
+        let inside = u32(t.src.text.index_of("second") ?? 0)
+        if i == 0 {
+            s.failure.at = t.src.line_col(inside)
+        }
+        s->undecided(
+            t.src,
+            t.file.arena,
+            t.file.arena.stmts(t.block.stmts)[0],
+            t.block.stmts.start,
+            t.block.stmts.start,
+            null,
+        )
+        testing::expect((s.failure.at.line == 3) == (i == 0))
+    }
+}
+
+test "an error in a loop stands where no pass changes anything for the next" (io: std::Io) {
+    let bodies: [13][2]String = [
+        ["for {\nfirst(x)\nsecond()\n}", "yes"],
+        ["for {\nfirst(x)\nn += 1\nsecond()\n}", "yes"],
+        ["for let a = xs->pop() {\nfirst(a)\n}", "yes"],
+        ["for let a = xs->pop() {\nxs->push(a)\n}", "no"],
+        ["for {\nxs->push(1)\nsecond()\n}", "yes"],
+        ["for {\nadd(mut xs, 1)\nxs.n->push(second())\n}", "yes"],
+        ["for {\nfirst(xs.len())\nxs->push(second())\n}", "no"],
+        ["for {\nrows()->push(second())\n}", "no"],
+        ["for let a = m->rows()->pop() {\nfirst(a)\n}", "yes"],
+        ["for {\nfirst(x)\nsecond(own x)\n}", "no"],
+        ["for {\nfirst(x)\nsecond(mut x)\n}", "no"],
+        ["for {\nfirst(x)\nx->second()\n}", "no"],
+        ["for {\nfirst(x)\nx.n = second()\n}", "no"],
+    ]
+    let s = Walk{ out: checked::Bodies.new(), .. }
+    for row in bodies {
+        let t: HeldTrial = try held_trial(row[0], io)
+        let a: ast::Arena = t.file.arena
+        let stmt: ast::Stmt = a.all_statements()[usize(t.block.stmts.start)]
+        match stmt {
+            ast::Stmt.For => {
+                let end = u32(t.src.text.index_of("second") ?? t.src.text.len())
+                let quiet: bool = s.quiet_loop(t.src, a, stmt.value, end)
+                testing::expect(quiet == (row[1] == "yes"))
+            }
+            _ => panic("expected a loop")
+        }
+    }
+}
+
+test "a use that its own call has reported leaves the change open only for later ones" (
+    io: std::Io,
+) {
+    for last in ["second()", "second(v)"] {
+        let t: HeldTrial = try held_trial("    first(v)\n    ${last}", io)
+        var s = Walk{ end: t.block.end, out: checked::Bodies.new(), reason: 2007, .. }
+        let at = u32(t.src.text.index_of("v") ?? 0)
+        s.reports->add(t.src, at, "same-value", "`first` borrows `v` twice", "pass a copy")
+        let name: checked::Text = s.out->intern("v")
+        s.out->add_local(checked::Local{ name: name, type: checked::STRING, .. })
+        s.locals->push(WalkLocal{ index: 0, start: 0, id: 0, type: checked::STRING, .. })
+        let first: u32 = t.block.stmts.start
+        s.changes->push(
+            WalkChange{ local: 0, path: 2, statement: first, call: null, replaceable: false, .. },
+        )
+        let stmt: ast::Stmt = t.file.arena.all_statements()[usize(first + 1)]
+        s->undecided(t.src, t.file.arena, stmt, first + 1, first, null)
+        testing::expect(s.failure.open == (last == "second(v)"))
+    }
+}
+
+test "an error stands in a loop whose passes differ only if the first pass proves it" (
+    io: std::Io,
+) {
+    let t: HeldTrial = try held_trial(
+        "    for {\n        first(own x)\n        second()\n    }",
+        io,
+    )
+    let a: ast::Arena = t.file.arena
+    let first = u32(t.src.text.index_of("first") ?? 0)
+    let second = u32(t.src.text.index_of("second") ?? 0)
+    for row in [
+        ["", "unknown-function", "yes"],
+        ["", "type-mismatch", "yes"],
+        // Each speaks of every pass, or of a proof that a pass can change.
+        ["", "never-null", "no"],
+        ["", "moved", "no"],
+        ["", "maybe-null", "no"],
+        ["", "borrowed", "no"],
+        ["never-null", "unknown-function", "no"],
+        ["unknown-name", "never-null", "yes"],
+    ] {
+        var s = Walk{ out: checked::Bodies.new(), .. }
+        if row[0] != "" {
+            s.reports->add(t.src, first, row[0].clone(), "`x` is wrong", "change it")
+        }
+        s.reports->add(t.src, second, row[1].clone(), "`second` is wrong", "change it")
+        let at: diag::LineCol = t.src.line_col(second)
+        s.failure.at = diag::LineCol{ line: at.line, col: at.col + 1 }
+        s->undecided(
+            t.src,
+            a,
+            a.stmts(t.block.stmts)[0],
+            t.block.stmts.start,
+            t.block.stmts.start,
+            null,
+        )
+        testing::expect(s.held_stands(t.src, a, t.block) == (row[2] == "yes"))
+    }
+}
+
+test "an error of the parser stands in any loop, unless a pass may change what is reported above it" (
+    io: std::Io,
+) {
+    let t: HeldTrial = try held_trial(
+        "    for {\n        first(own x)\n        second()\n    }",
+        io,
+    )
+    let a: ast::Arena = t.file.arena
+    let first = u32(t.src.text.index_of("first") ?? 0)
+    let second = u32(t.src.text.index_of("second") ?? 0)
+    for row in [["", "yes"], ["unknown-name", "yes"], ["maybe-null", "no"]] {
+        var s = Walk{ out: checked::Bodies.new(), .. }
+        if row[0] != "" {
+            s.reports->add(t.src, first, row[0].clone(), "`x` is wrong", "change it")
+        }
+        s.printed = WalkPrinted{ at: t.src.line_col(second), header: false, refined: false, .. }
+        let at: diag::LineCol = t.src.line_col(second)
+        s.failure.at = diag::LineCol{ line: at.line, col: at.col + 1 }
+        s->undecided(
+            t.src,
+            a,
+            a.stmts(t.block.stmts)[0],
+            t.block.stmts.start,
+            t.block.stmts.start,
+            null,
+        )
+        let stands: bool = (
+            s.held_stands(t.src, a, t.block) || s.printed_first_shown(t.src, a, t.block)
+        )
+        testing::expect(stands == (row[1] == "yes"))
+    }
+}

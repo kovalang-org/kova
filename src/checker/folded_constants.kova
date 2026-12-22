@@ -1,11 +1,10 @@
 import std::mem
-import kova_selfhost::ast
-import kova_selfhost::checked
-import kova_selfhost::std_assets
-import kova_selfhost::diag
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::std_assets
+import kova_compiler::diag
 
-// zig: tables.zig:Consts.markUsed
-fn (consts: mut PackageConsts)->engine_mark_used(k: u32) {
+fn (consts: mut PackageConsts)->mark_used(k: u32) {
     if k >= consts.frozen {
         let local = usize(k - consts.frozen)
         consts.rows[local].used = true
@@ -16,8 +15,8 @@ fn (consts: mut PackageConsts)->engine_mark_used(k: u32) {
 }
 
 // Whether this file can read a constant that a test file declares.
-fn (c: mut Engine)->const_shown(at: u32, name: String, k: u32) bool!BodyError {
-    if try c.engine_const_visible(k) {
+fn (c: mut Rules)->const_shown(at: u32, name: String, k: u32) bool!BodyError {
+    if try c.const_visible(k) {
         return true
     }
     let ct: ConstantRow = try c.input.constant_at(k)
@@ -33,7 +32,7 @@ fn (c: mut Engine)->const_shown(at: u32, name: String, k: u32) bool!BodyError {
         }
         _ => return BodyError.PrefixDamage
     }
-    c->engine_report(
+    c->report(
         at,
         "test-only",
         "`${name}` is declared in the test file ${file}, and an ordinary file can't use what a test file declares",
@@ -42,47 +41,47 @@ fn (c: mut Engine)->const_shown(at: u32, name: String, k: u32) bool!BodyError {
     return false
 }
 
-fn (c: mut Engine)->constant_named(at: u32, name: String, k: u32) checked::ExprId!BodyError {
+fn (c: mut Rules)->constant_named(at: u32, name: String, k: u32) checked::ExprId!BodyError {
     var ct: ConstantRow = try c.input.constant_at(k)
     if !try c->const_shown(at, name, k) {
-        return c->engine_err_expr()
+        return c->err_expr()
     }
     if (
         (c.input.consts.resolving || c.input.consts.values.resolving)
-        && try c->engine_aggregate_const_type(ct.type)
+        && try c->aggregate_const_type(ct.type)
     ) {
-        c->engine_report(
+        c->report(
             at,
             "constant-value",
             "an array length must be computed without struct or enum values",
             "write an integer constant using only numbers and built-in operators",
         )
-        return c->engine_err_expr()
+        return c->err_expr()
     }
     // Declaration checking owns file-local slots. Body reads use the package
     // table, whose installed prefix does not take part in the dependency stack.
     if c.input.consts.stack.len() != 0 || c.input.consts.values.stack.len() != 0 {
-        c.input.consts->engine_mark_used(k)
+        c.input.consts->mark_used(k)
     }
     if ct.state == ConstState.Refused {
-        return c->unported("zig:declarations.zig:checkConstant")
+        return c->unhandled("declarations:checkConstant")
     }
     if ct.state != ConstState.Checked {
         let local = usize(k - c.input.consts.frozen)
         if local >= c.input.consts.values.rows.len() {
-            return c->unported("zig:declarations.zig:checkConstant")
+            return c->unhandled("declarations:checkConstant")
         }
         let state: ConstState = c.input.consts.values.rows[local].state
         if state == ConstState.Checking {
             c.input.consts.values.constant_cycle(c.src, u32(local), at, mut c.diags)
-            return c->engine_err_expr()
+            return c->err_expr()
         }
         if state == ConstState.Refused {
             let why: String = c.input.consts.values.rows[local].why.clone()
-            return c->unported(why)
+            return c->unhandled(why)
         }
-        // checkConstant shares Resolver.constType with declaration collection;
-        // a read must not independently resolve an annotation in the use scope.
+        // Declaration collection has resolved the constant's type; a read must not
+        // independently resolve an annotation in the use scope.
         let outer: ?usize = c.ctx.const_diags
         if outer != null {
             mem::swap(mut c.diags, mut c.const_diagnostics[outer])
@@ -98,21 +97,21 @@ fn (c: mut Engine)->constant_named(at: u32, name: String, k: u32) checked::ExprI
     }
     c.rows.consts->push(k)
     if ct.type == checked::ERR {
-        return c->engine_err_expr()
+        return c->err_expr()
     }
     let cached: ?checked::ExprId = c.constant_template(k)
     let root: checked::ExprId
     if cached != null {
         root = cached
     } else {
-        root = try c->engine_folded_constant(ct, k)
+        root = try c->folded_constant(ct, k)
         c->cache_constant_template(k, root)
     }
     let template: checked::Expr = c.out.expr(root)
     if template.type == checked::ERR {
-        return c->engine_err_expr()
+        return c->err_expr()
     }
-    let read: checked::ExprId = c->engine_new(template.type, template.kind)
+    let read: checked::ExprId = c->new_expr(template.type, template.kind)
     match template.kind {
         checked::ExprKind.ArrayLit => {
             var row: checked::Expr = c.out.expr(read)
@@ -129,8 +128,8 @@ fn (c: mut Engine)->constant_named(at: u32, name: String, k: u32) checked::ExprI
         type_start = ct.installed_type_start
     }
     if type_start != null {
-        let site = EngineTypeSite{ src: ct.access.src, start: type_start }
-        let spelling: ?checked::Id<EngineAliasSpelling> = try c->engine_spelling_at(site)
+        let site = RulesTypeSite{ src: ct.access.src, start: type_start }
+        let spelling: ?checked::Id<RulesAliasSpelling> = try c->spelling_at(site)
         if spelling != null {
             c->set_constant_spelling(read, spelling)
         }
@@ -138,7 +137,7 @@ fn (c: mut Engine)->constant_named(at: u32, name: String, k: u32) checked::ExprI
     return read
 }
 
-fn (c: mut Engine)->engine_folded_constant(ct: ConstantRow, k: u32) checked::ExprId!BodyError {
+fn (c: mut Rules)->folded_constant(ct: ConstantRow, k: u32) checked::ExprId!BodyError {
     let empty: ?u32 = ct.empty_at
     if empty != null {
         let fields: checked::ExprRun = empty_list_fields(mut c.out, c.input.types, ct.type)
@@ -173,7 +172,7 @@ fn (c: mut Engine)->engine_folded_constant(ct: ConstantRow, k: u32) checked::Exp
     if prefix.live.len() != 0 {
         return prefix.live[0].constants.values.literal(mut c.out, root)
     }
-    let read: ?checked::ExprId!RowError = engine_folded_image(
+    let read: ?checked::ExprId!RowError = folded_image(
         mut c.out,
         prefix.section(std_assets::PrefixSection.Objects),
         root,

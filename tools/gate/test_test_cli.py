@@ -183,7 +183,7 @@ class Routing(unittest.TestCase):
 
     def test_kova_behavior_routes_cover_the_corresponding_contracts(self):
         for path, contract in (
-            ('checker/engine_moves.kova', 'move, view or spawn rules'), ('checker/engine_operators.kova', 'value walks'),
+            ('checker/rules_moves.kova', 'move, view or spawn rules'), ('checker/rules_operators.kova', 'value walks'),
             ('check_report.kova', 'front end'), ('apply.kova', 'front end'), ('parser/expr.kova', 'front end'),
             ('init.kova', 'package initialization'), ('add.kova', 'Git dependencies'),
             ('command_line.kova', 'CLI output contract'), ('command_line.kova', 'command line and package lookup'),
@@ -279,7 +279,7 @@ class Fast(unittest.TestCase):
             steps(diff, only='command-ratchet')
 
     def test_checker_keeps_focused_tests_and_routed_cases(self):
-        path = 'src/checker/engine_moves.kova'
+        path = 'src/checker/rules_moves.kova'
         planned, _ = steps(Diff((path, 'tests/cases/programs/hello/src/main.kova')))
         self.assertNotIn('command-ratchet', planned)
         self.assertEqual(planned['compiler-tests'].argv[8:], ['src/checker'])
@@ -534,7 +534,7 @@ class Fast(unittest.TestCase):
                           " the runtime's C suite for arm64 Linux and macOS", ' planned test files'])
 
     def test_compiler_and_python_check_share_the_candidate(self):
-        changed = Diff(('src/checker/engine_moves.kova', 'tools/gate/check_cases.py'))
+        changed = Diff(('src/checker/rules_moves.kova', 'tools/gate/check_cases.py'))
         planned, _ = steps(changed)
         for name in ('compiler-build', 'compiler-tests', 'check'):
             self.assertIn('<scratch>/bootstrap/dev/bin/kova', planned[name].argv)
@@ -559,7 +559,7 @@ class Fast(unittest.TestCase):
         self.assertIn('<scratch>/bootstrap/target/bin/kova', planned['cases'].argv)
 
     def test_mixed_edits_use_the_local_linux_kits_and_python_runner(self):
-        compiler = 'src/checker/engine_moves.kova'
+        compiler = 'src/checker/rules_moves.kova'
         with patch.object(t.shutil, 'which', return_value='/usr/bin/qemu-aarch64-static'):
             planned, _ = steps(Diff((compiler, 'tests/cases/collections/chunks/runs.txt')))
             core, _ = steps(Diff((compiler, 'tests/cases/programs/hello/runs.txt')))
@@ -1600,7 +1600,7 @@ class FastSelection(FastCheckout):
                          [str(self.dev), 'test', '--no-cache', str(self.package / 'compiler')])
 
     def test_compiler_and_filtered_host_cases_run_the_bootstrapped_compiler(self):
-        self.write('src/checker/engine_moves.kova')
+        self.write('src/checker/rules_moves.kova')
         self.fast('--filter', '=example', '--no-cache')
         for step in ('compiler-build', 'compiler-tests', 'cases'):
             self.assertIn(str(self.dev), self.commands[step])
@@ -1674,7 +1674,7 @@ class FastSelection(FastCheckout):
         self.enterContext(patch.dict('os.environ', KOVA_TOOL_LINKER_DIR='/test/linker'))
         package = {'compiler-build', 'compiler-tests', 'facts-witnesses'}
         for path, extra, dev in (
-            ('checker/engine_moves.kova', [], []), ('parser/new.kova', ['selfhost'], []),
+            ('checker/rules_moves.kova', [], []), ('parser/new.kova', ['selfhost'], []),
             ('mir/allocate.kova', ['core'], ['core']), ('target/target.kova', [], []),
             ('native_link.kova', ['core', 'cli-smoke'], ['core', 'cli-smoke']),
             ('check_report.kova', ['core', 'cli-smoke'], ['core', 'cli-smoke']),

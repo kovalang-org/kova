@@ -1,10 +1,10 @@
 import c
-import kova_selfhost::host
-import kova_selfhost::diag
-import kova_selfhost::ast
-import kova_selfhost::checked
+import kova_compiler::host
+import kova_compiler::diag
+import kova_compiler::ast
+import kova_compiler::checked
 
-enum EngineHoldTest {
+enum RulesHoldTest {
     None,
     NullTest,
     One {
@@ -13,29 +13,27 @@ enum EngineHoldTest {
     Match,
 }
 
-// zig: held.zig:heldOnly
-pub fn (c: mut Engine)->engine_held_only(t: checked::Type) bool!BodyError {
+pub fn (c: mut Rules)->held_only(t: checked::Type) bool!BodyError {
     let i: ?u32 = t.named_index()
-    if i == null || !(try c->engine_table_type_at(i)).drops {
+    if i == null || !(try c->table_type_at(i)).drops {
         return false
     }
-    return try c->engine_held_why(t) == null
+    return try c->held_why(t) == null
 }
 
-// zig: held.zig:heldWhy
-pub fn (c: mut Engine)->engine_held_why(t: checked::Type) ?String!BodyError {
+pub fn (c: mut Rules)->held_why(t: checked::Type) ?String!BodyError {
     let i: ?u32 = t.named_index()
     if i == null {
         return "it is no struct"
     }
-    let info: TypeRow = try c->engine_table_type_at(i)
+    let info: TypeRow = try c->table_type_at(i)
     if info.param {
         return "it is a type parameter, which may be any type"
     }
-    if info.engine_types_is_enum() {
+    if info.types_is_enum() {
         return "its variant is read by a `match`"
     }
-    if try c->engine_mutex_of(t) != null {
+    if try c->mutex_of(t) != null {
         return "its data is reached by `lock`"
     }
     for f in c.input.types.row(i).fields {
@@ -43,20 +41,20 @@ pub fn (c: mut Engine)->engine_held_why(t: checked::Type) ?String!BodyError {
             return "its field `${f.name}` is read"
         }
     }
-    if c.input.types.row(i).fields.len() > 0 && !try c->engine_hidden(i) {
+    if c.input.types.row(i).fields.len() > 0 && !try c->has_hidden_field(i) {
         return "its module reads its field `${c.input.types.row(i).fields[0].name}`"
     }
     let named: u8 = c.input.types.row(i).std_ifaces & ~ANY_THREAD
     for tag in 0..<STD_TAG_NAMES.len() {
         if (named & (u8(1) << u8(tag))) != 0 {
-            let name: String = engine_std_iface_name(u8(tag))
+            let name: String = std_iface_name(u8(tag))
             return "it implements `${name}`, whose functions read it"
         }
     }
-    let decl: u32 = c.input.types.row(i).engine_types_decl(i)
+    let decl: u32 = c.input.types.row(i).types_decl(i)
     let slot: ?u32 = c.input.methods.value_fns.get(decl)
     if slot != null {
-        let sig: EngineSignature = try c->engine_signature_at(slot)
+        let sig: RulesSignature = try c->signature_at(slot)
         let row: SignatureRow = try c->signature_declaration(sig)
         return "its function `${row.callee.short}` reads it"
     }
@@ -64,14 +62,10 @@ pub fn (c: mut Engine)->engine_held_why(t: checked::Type) ?String!BodyError {
 }
 
 #c(blocks)
-// zig: held.zig:holdsHeld
-fn (c: mut Engine)->engine_holds_held(
-    t: checked::Type,
-    walk: mut EngineCleanupWalk,
-) bool!BodyError {
+fn (c: mut Rules)->holds_held(t: checked::Type, walk: mut RulesCleanupWalk) bool!BodyError {
     if host::stack_low() {
-        let request = EngineCleanupRequest.Held{ type: t }
-        let err: i32 = c::kova_host_fresh_stack(engine_cleanup_continue, mut c, request, mut walk)
+        let request = RulesCleanupRequest.Held{ type: t }
+        let err: i32 = c::kova_host_fresh_stack(rules_cleanup_continue, mut c, request, mut walk)
         if err != 0 {
             panic("could not start a thread for a deeply nested check: ${err}")
         }
@@ -84,7 +78,7 @@ fn (c: mut Engine)->engine_holds_held(
     if b.is_union() {
         return false
     }
-    if try c->engine_held_only(b) {
+    if try c->held_only(b) {
         return true
     }
     let i: ?u32 = b.named_index()
@@ -92,14 +86,14 @@ fn (c: mut Engine)->engine_holds_held(
         return false
     }
     walk.seen[usize(i)] = true
-    let info: TypeRow = try c->engine_table_type_at(i)
-    let decl: u32 = info.engine_types_decl(i)
-    if (try c->engine_table_type_at(decl)).name == SLICE_DECL {
+    let info: TypeRow = try c->table_type_at(i)
+    let decl: u32 = info.types_decl(i)
+    if (try c->table_type_at(decl)).name == SLICE_DECL {
         return false
     }
     for j in 0..<c.input.types.row(i).args.len() {
         let arg: checked::Type = c.input.types.row(i).args[j]
-        if try c->engine_holds_held(arg, mut walk) {
+        if try c->holds_held(arg, mut walk) {
             return true
         }
     }
@@ -107,7 +101,7 @@ fn (c: mut Engine)->engine_holds_held(
         let count: usize = c.input.types.row(i).list(k).len()
         for j in 0..<count {
             let field: checked::Type = c.input.types.row(i).list(k)[j].type
-            if try c->engine_holds_held(field, mut walk) {
+            if try c->holds_held(field, mut walk) {
                 return true
             }
         }
@@ -115,13 +109,13 @@ fn (c: mut Engine)->engine_holds_held(
     return false
 }
 
-struct EngineCleanupWalk {
+struct RulesCleanupWalk {
     seen: List<bool> = List<bool>.new(),
     answer: bool = false,
     failure: ?BodyError = null,
 }
 
-enum EngineCleanupRequest {
+enum RulesCleanupRequest {
     Held {
         type: checked::Type,
     },
@@ -131,16 +125,16 @@ enum EngineCleanupRequest {
     },
 }
 
-export fn engine_cleanup_continue(
-    c: mut Engine,
-    request: EngineCleanupRequest,
-    walk: mut EngineCleanupWalk,
+export fn rules_cleanup_continue(
+    c: mut Rules,
+    request: RulesCleanupRequest,
+    walk: mut RulesCleanupWalk,
 ) {
     let answer: bool!BodyError
     match request {
-        EngineCleanupRequest.Held => answer = c->engine_holds_held(request.type, mut walk)
-        EngineCleanupRequest.Cleanup => {
-            answer = c->engine_runs_cleanup(request.type, mut walk, request.items)
+        RulesCleanupRequest.Held => answer = c->holds_held(request.type, mut walk)
+        RulesCleanupRequest.Cleanup => {
+            answer = c->runs_cleanup(request.type, mut walk, request.items)
         }
     }
     if answer.error != null {
@@ -151,15 +145,14 @@ export fn engine_cleanup_continue(
 }
 
 #c(blocks)
-// zig: held.zig:runsCleanup
-fn (c: mut Engine)->engine_runs_cleanup(
+fn (c: mut Rules)->runs_cleanup(
     t: checked::Type,
-    walk: mut EngineCleanupWalk,
+    walk: mut RulesCleanupWalk,
     items: bool,
 ) bool!BodyError {
     if host::stack_low() {
-        let request = EngineCleanupRequest.Cleanup{ type: t, items: items }
-        let err: i32 = c::kova_host_fresh_stack(engine_cleanup_continue, mut c, request, mut walk)
+        let request = RulesCleanupRequest.Cleanup{ type: t, items: items }
+        let err: i32 = c::kova_host_fresh_stack(rules_cleanup_continue, mut c, request, mut walk)
         if err != 0 {
             panic("could not start a thread for a deeply nested check: ${err}")
         }
@@ -173,8 +166,8 @@ fn (c: mut Engine)->engine_runs_cleanup(
         return (
             !items
             && (
-                try c->engine_runs_cleanup(b.union_value(), mut walk, items)
-                || try c->engine_runs_cleanup(b.union_error(), mut walk, items)
+                try c->runs_cleanup(b.union_value(), mut walk, items)
+                || try c->runs_cleanup(b.union_error(), mut walk, items)
             )
         )
     }
@@ -183,9 +176,9 @@ fn (c: mut Engine)->engine_runs_cleanup(
         return false
     }
     walk.seen[usize(i)] = true
-    let info: TypeRow = try c->engine_info_at(i)
-    let d: u32 = info.engine_types_decl(i)
-    let decl: String = (try c->engine_info_at(d)).name
+    let info: TypeRow = try c->info_at(i)
+    let d: u32 = info.types_decl(i)
+    let decl: String = (try c->info_at(d)).name
     let row: TypeRow = c.input.types.row(i)
     if decl == SLICE_DECL {
         return false
@@ -193,7 +186,7 @@ fn (c: mut Engine)->engine_runs_cleanup(
     if items && row.cleanup_through_items(decl) {
         for j in 0..<row.args.len() {
             let a: checked::Type = c.input.types.row(i).args[j]
-            if try c->engine_runs_cleanup(a, mut walk, items) {
+            if try c->runs_cleanup(a, mut walk, items) {
                 return true
             }
         }
@@ -206,7 +199,7 @@ fn (c: mut Engine)->engine_runs_cleanup(
         let count: usize = c.input.types.row(i).list(k).len()
         for j in 0..<count {
             let field: checked::Type = c.input.types.row(i).list(k)[j].type
-            if try c->engine_runs_cleanup(field, mut walk, items) {
+            if try c->runs_cleanup(field, mut walk, items) {
                 return true
             }
         }
@@ -269,7 +262,7 @@ fn hold_error_report(
     start: u32,
     name: String,
     leave: String,
-    tested: EngineHoldTest,
+    tested: RulesHoldTest,
     tried: bool,
 ) {
     let written: String
@@ -279,7 +272,7 @@ fn hold_error_report(
         written = ""
     }
     match tested {
-        EngineHoldTest.Match => {
+        RulesHoldTest.Match => {
             reports->add(
                 src,
                 start,
@@ -353,7 +346,7 @@ fn move_hold_edit(
     end: u32,
     line: u32,
     fixed: own String,
-) EngineEdit {
+) RulesEdit {
     let first: u32 = src.line_starts[usize(src.line_col(at).line - 1)]
     var after: usize = usize(at)
     for after < src.text.len() {
@@ -362,7 +355,7 @@ fn move_hold_edit(
             break
         }
     }
-    return EngineEdit{
+    return RulesEdit{
         start: start,
         end: end,
         text: own fixed,
@@ -452,12 +445,12 @@ fn one_hold_edit(
     name: String,
     leave: String,
     tried: bool,
-) EngineEdit {
+) RulesEdit {
     let line: u32 = src.line_starts[usize(src.line_col(at).line - 1)]
     let indent: String = src.text[usize(line)..<usize(at)]
     let test_text = "${indent}if ${name}.error != null {\n${indent}    ${leave}\n${indent}}\n"
     let tests = "test the rest of its errors on the line before: `if ${name}.error != null { ${leave} }`"
-    var edit = EngineEdit{ start: start, end: end, text: "own ${name}", .. }
+    var edit = RulesEdit{ start: start, end: end, text: "own ${name}", .. }
     edit.also->push(diag::Piece{ start: line, end: line, text: own test_text, .. })
     if tried {
         edit.note = ", and ${tests}"

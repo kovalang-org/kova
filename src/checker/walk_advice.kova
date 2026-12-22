@@ -1,0 +1,961 @@
+//! A failed lookup has many possible causes, each with its own words and
+//! edit. The rules that choose one read declarations and spellings, and need
+//! only the types of the arguments from the walk, which lends them here.
+import std::math
+import std::mem
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+// What the walk knows of an argument. Without a type, only a rule that does
+// not ask for one applies.
+struct LentValue {
+    expr: ast::ExprRef,
+    type: ?checked::Type,
+    // The function it calls, where a rule repairs the call itself.
+    call: ?u32 = null,
+    // The function it names, as a value.
+    func: ?u32 = null,
+    // Not the value whose member is missing.
+    argument: bool = false,
+}
+
+// The expressions that a rule may ask about, each checked already.
+fn (c: mut Rules)->lent_value(e: ast::ExprRef) checked::ExprId!BodyError {
+    let v: ?LentValue = c.lent_at(e)
+    if v == null || v.argument {
+        c.lent_read = true
+    }
+    if v == null {
+        match c.file.arena.expr(e).kind {
+            // Zig's `.{…}` has no type: its items are lent one by one.
+            ast::ExprKind.Tuple => return c->err_expr()
+            _ => return BodyError.OutsideSlice
+        }
+    }
+    let t: ?checked::Type = v.type
+    if t == null {
+        return BodyError.OutsideSlice
+    }
+    let slot: ?u32 = v.call
+    if slot != null {
+        let row: SignatureRow!RowError = c.input.sig_at(slot)
+        if row.error == null && row.callee.place != checked::ResultPlace.None {
+            let text: String = c.source(e)
+            let place = RulesPath{ text: c.out->intern(text), .. }
+            c.rows.called->push(RulesEntry<RulesPath>{ key: e.index, value: place })
+        }
+        let call = checked::Call{ func: slot, args: checked::ExprRun{ .. }, .. }
+        return c->new_expr(t, checked::ExprKind.Call{ call: call })
+    }
+    let named: ?u32 = v.func
+    if named != null {
+        return c->new_expr(
+            t,
+            checked::ExprKind.Func{ func: named, type_args: checked::Run<checked::Type>{ .. } },
+        )
+    }
+    return c->new_expr(t, checked::ExprKind.Bool{ value: false })
+}
+
+fn (c: Rules).lent_at(e: ast::ExprRef) ?LentValue {
+    if c.lent != null {
+        for v in c.lent {
+            if v.expr == e {
+                return v
+            }
+        }
+    }
+    return null
+}
+
+// The declaration that holds the body: anonymous functions are inside one.
+fn (b: BodyInput).body_decl(decls: []ast::Decl) ?usize {
+    for i, d in decls {
+        match d {
+            ast::Decl.Func => {
+                if (
+                    !b.fact_key.test_
+                    && !d.value.synthetic_twin
+                    && span_holds(b.span, d.value.name.start)
+                ) {
+                    return i
+                }
+            }
+            ast::Decl.Test => {
+                if b.fact_key.test_ && span_holds(b.span, d.value.name_start) {
+                    return i
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+// Null where the body has no declaration of its own to repair.
+fn (s: Walk).advice_state(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    values: own List<LentValue>,
+) ?Rules {
+    let unit: Unit = b.units[usize(b.source_file())]
+    let decl: ?usize = b.body_decl(unit.file.decls)
+    if decl == null {
+        return null
+    }
+    var bodies = checked::Bodies.new()
+    let name: checked::Text = bodies->intern(src.name)
+    var c = Rules{
+        src: src.clone(),
+        file: ast::File{
+            arena: a.clone(),
+            imports: List<ast::Import>.new(),
+            decls: unit.file.decls.clone(),
+            ..
+        },
+        decl: decl,
+        file_name: name,
+        input: BodyInput.new(TypeStore.new(null)),
+        out: own bodies,
+        diags: diag::DiagnosticList{ .. },
+        warnings: diag::DiagnosticList{ .. },
+        lent: own values,
+        ..
+    }
+    c.ctx.anon = s.child
+    c.ctx.statement.repair = checked::Span{
+        start: b.span.start,
+        end: math::min(b.span.end, u32(src.text.len())),
+    }
+    if !s.child {
+        c.ctx.header = decl
+    }
+    c->lend_statement(s)
+    return c
+}
+
+fn (c: mut Rules)->lend_statement(s: Walk) {
+    let scope: WalkScope = s.drops.scopes[s.drops.scopes.len() - 1]
+    let at = ast::Ref<ast::Stmt>{ index: scope.statement }
+    c.ctx.statement.body = s.root_stmts
+    c.ctx.statement.current = at
+    c.ctx.list = ast::Stmts{
+        start: scope.statement_start,
+        count: scope.statement_end - scope.statement_start,
+    }
+    let stmt: ast::Stmt = c.file.arena.all_statements()[usize(at.index)]
+    match stmt {
+        ast::Stmt.Expr => c.ctx.statement.alone = stmt.value
+        ast::Stmt.Ret => {
+            c.ctx.statement.alone = stmt.value.value
+            c.ctx.statement.alone_ret = stmt.value.value != null
+            // An anonymous function's own result isn't lent.
+            c.ctx.statement.returning = !s.child
+            c.ctx.statement.value = stmt.value.value
+        }
+        ast::Stmt.Local => {
+            c.ctx.statement.value = stmt.value.value
+            let value: ?ast::ExprRef = stmt.value.value
+            if value != null && stmt.value.type_name == null && stmt.value.place == null {
+                let word: String
+                if stmt.value.mutable {
+                    word = "var"
+                } else {
+                    word = "let"
+                }
+                c.ctx.statement.untyped_let = RulesUntyped{
+                    value: parser::strip_parens(value, c.file.arena),
+                    decl: c.out->intern("${word} ${stmt.value.name.text(c.src)}"),
+                    span: checked::Span{
+                        start: stmt.value.start,
+                        end: c.file.arena.expr(value).end,
+                    },
+                }
+            }
+        }
+        ast::Stmt.Assign => {
+            if stmt.value.op == null {
+                c.ctx.statement.value = stmt.value.value
+            }
+        }
+        ast::Stmt.Yield => c.ctx.statement.value = stmt.value.value
+        _ => {}
+    }
+}
+
+// The locals in scope and the data of each `lock`.
+fn (c: mut Rules)->lend_locals(s: Walk) {
+    for i, local in s.locals {
+        if local.lock_data {
+            continue
+        }
+        let param: ?ParamMode
+        if i >= s.parameters {
+            param = null
+        } else if local.owned {
+            param = ParamMode.Own
+        } else if local.writable {
+            param = ParamMode.Mut
+        } else {
+            param = ParamMode.Borrow
+        }
+        let row: checked::Local = s.out.local_row(
+            checked::LocalId{ index: s.local_base + local.index },
+        )
+        let size = u32(String.over(s.out.text(row.name)).len())
+        c->push_local(
+            RulesLocal{
+                local: checked::LocalId{ index: local.index },
+                name: diag::Spelling.span(local.start, local.start + size),
+                type: local.type,
+                start: local.start,
+                line: c.src.line_col(local.start).line,
+                mutable: local.writable,
+                param: param,
+                ..
+            },
+        )
+    }
+    for i in 0..<c.file.arena.all_statements().len() {
+        let stmt: ast::Stmt = c.file.arena.all_statements()[i]
+        match stmt {
+            ast::Stmt.Local => {
+                let made: ast::Local = stmt.value
+                c->lend_call(made)
+            }
+            _ => {}
+        }
+    }
+    for e in s.locked_places {
+        let place: ast::Expr = c.file.arena.expr(e.strip_parens(c.file.arena))
+        let text: String = c.src.text[usize(place.start)..<usize(place.end)]
+        let slot: usize = s.slot(text)
+        match place.kind {
+            ast::ExprKind.Field => {
+                if slot != 0 {
+                    c.rows.locks->push(
+                        RulesLock{
+                            path: RulesPath{ .. },
+                            at: s.locals[slot - 1].start,
+                            data: c.out->intern(text),
+                            mutable: s.locals[slot - 1].writable,
+                            field: c.out->intern(place.kind.name.text(c.src)),
+                        },
+                    )
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// The call that made a local, which a repair may put elsewhere.
+fn (c: mut Rules)->lend_call(l: ast::Local) {
+    let value: ?ast::ExprRef = l.value
+    if value == null {
+        return
+    }
+    let made: ast::ExprRef = parser::strip_parens(value, c.file.arena)
+    match c.file.arena.expr(made).kind {
+        ast::ExprKind.Try => {}
+        ast::ExprKind.Call, ast::ExprKind.PathCall, ast::ExprKind.MethodCall => {}
+        _ => return
+    }
+    for i in 0..<c.rows.locals.rows.len() {
+        if c.rows.locals.rows[i].start == l.name.start {
+            c.rows.locals.rows[i].call = c.out->intern(c.source(made))
+        }
+    }
+}
+
+// The last local of this name whose block ended before `at`. False where
+// one had the name but isn't a plain declaration or a loop's item.
+fn (c: mut Rules)->lend_past(s: Walk, span: checked::Span, name: String, at: u32) bool {
+    var type: ?checked::Type = null
+    for i in s.local_base..<s.out.next_local().index {
+        let row: checked::Local = s.out.local_row(checked::LocalId{ index: i })
+        if String.over(s.out.text(row.name)) == name {
+            type = row.type
+        }
+    }
+    if type == null {
+        return true
+    }
+    var word: ?ast::Name = null
+    var counter = false
+    var pulled: ?ast::Local = null
+    for stmt in c.file.arena.all_statements() {
+        var names: [2]?ast::Name = [null, null]
+        match stmt {
+            ast::Stmt.Local => names[0] = stmt.value.name
+            ast::Stmt.For => {
+                match stmt.value.header {
+                    ast::ForHeader.Range => names[0] = stmt.value.header.value.counter
+                    ast::ForHeader.Each => {
+                        names[0] = stmt.value.header.value.item
+                        names[1] = stmt.value.header.value.position
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        for n in names {
+            if (
+                n == null
+                || n.start < span.start
+                || n.start >= at
+                || (word != null && n.start < word.start)
+                || n.text(c.src) != name
+            ) {
+                continue
+            }
+            word = n
+            match stmt {
+                ast::Stmt.Local => {
+                    counter = false
+                    pulled = stmt.value
+                }
+                _ => {
+                    counter = true
+                    pulled = null
+                }
+            }
+        }
+    }
+    if word == null {
+        return false
+    }
+    var local = RulesLocal{
+        local: checked::LocalId{ index: 0 },
+        name: word.spelling,
+        type: type,
+        start: word.start,
+        line: c.src.line_col(word.start).line,
+        hidden: true,
+        in_header: counter,
+        ..
+    }
+    if pulled != null && pulled.pull {
+        local.bound = c->err_expr()
+        local.bound_decl = pulled
+    }
+    c->push_local(local)
+    return true
+}
+
+// Lends the body to a rule and takes over what it reports. Null where no rule
+// applies, or one asked for a type the walk doesn't know.
+fn (s: mut Walk)->explain(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    at: u32,
+    name: String,
+    values: own List<LentValue>,
+    given: usize,
+    ask: fn(mut Rules) !BodyError,
+) bool {
+    let state: ?Rules = s.advice_state(b, src, a, own values)
+    if state == null {
+        return false
+    }
+    var lent: Rules = own state
+    if !lent->lend_past(s, b.span, name, at) {
+        return false
+    }
+    lent.input = mem::replace(mut b, BodyInput.new(TypeStore.new(null)))
+    lent->lend_locals(s)
+    lent.ctx.lacks = s.lacks
+    if s.c_marked {
+        // A fix that calls C asks for a mark only where there is none.
+        lent.ctx.test_c_mark = ast::CcallMark.ThreadBound
+    }
+    var asked: !BodyError = ask(mut lent)
+    if asked.error == null && lent.rows.taken_over.len() != 0 {
+        // The rule offers to take a list over, for it knows no later line.
+        for j in 0..<lent.rows.taken_over.len() {
+            if s.list_stays(src, a, lent, j, at) {
+                // Any other count is a use since then.
+                lent.rows.taken_over[j].uses = u32.MAX
+            }
+        }
+        asked = lent->take_over_fixes()
+    }
+    mem::swap(mut b, mut lent.input)
+    // A capability already reported missing has nothing new to say.
+    let silent: bool = lent.diags.items.len() == 0 && lent.ctx.lacks == 0
+    if asked.error != null || silent {
+        return false
+    }
+    s.lacks = lent.ctx.lacks
+    if !lent.lent_read {
+        // The rule says nothing of the arguments, which mean what the missing
+        // function would make of them.
+        s.reports.items->keep_first(given)
+    }
+    s.reports.items->append(own lent.diags.items)
+    return true
+}
+
+// Whether something may still read the list offered for a take-over in the call
+// at `at`: a later line, a view of it, or the next pass of a loop.
+fn (s: Walk).list_stays(src: diag::Source, a: ast::Arena, lent: Rules, row: usize, at: u32) bool {
+    if s.loops != 0 {
+        return true
+    }
+    for l in lent.rows.locals.rows {
+        if usize(l.taken_over.start) <= row && row < usize(l.taken_over.end()) {
+            let list: String = lent.local_name(l)
+            let slot: usize = s.slot(list)
+            for local in s.locals {
+                if local.state.loan == 0 || s.root(local.state.loan) != slot {
+                    continue
+                }
+                let view: String = s.source_name(checked::LocalId.of(s.local_base + local.index))
+                if times_named(src, a, view, at, s.end) != 0 {
+                    return true
+                }
+            }
+            // Once is the call itself.
+            return times_named(src, a, list, at, s.end) > 1
+        }
+    }
+    return true
+}
+
+// Reports the failed lookup at `e` with the words, fix and edit of the rule
+// it breaks. The report comes before any about an argument, which starts
+// later, and holds whatever the arguments and the rest of the body do.
+fn (s: mut Walk)->advise(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    name: String,
+    object: ?LentValue,
+    args: []ast::ExprRef,
+    reason: usize,
+    ask: fn(mut Rules) !BodyError,
+) checked::Type {
+    // The value of a constant is no statement of a body, and its errors are
+    // reported by its declaration.
+    if src.in_std || s.constant || s.reason != 0 {
+        return s->stop(reason)
+    }
+    var settled: bool = s.lookup_receiver(src, a, e)
+    let given: usize = s.reports.items.len()
+    var values = List<LentValue>.new()
+    if object != null {
+        values->push(object)
+    }
+    for written in args {
+        var arg: ast::ExprRef = written
+        let named: ast::ExprKind = a.expr(arg).kind
+        match named {
+            ast::ExprKind.NamedArg => arg = named.value
+            _ => {}
+        }
+        let literal: ast::ExprKind = a.expr(parser::strip_parens(arg, a)).kind
+        match literal {
+            // No type yet, and nothing wrong without one.
+            ast::ExprKind.Int, ast::ExprKind.Float, ast::ExprKind.Null => {
+                values->push(LentValue{ expr: arg, type: checked::ERR, argument: true, .. })
+                continue
+            }
+            ast::ExprKind.ArrayLit => {
+                if literal.items.len() == 0 {
+                    values->push(LentValue{ expr: arg, type: checked::ERR, argument: true, .. })
+                    continue
+                }
+            }
+            _ => {}
+        }
+        let before: usize = s.reports.items.len()
+        let calls: usize = s.called.len()
+        let t: ?checked::Type = s->alone_type(mut b, src, a, arg)
+        s.reason = 0
+        s.refusal = 0
+        if t == null || t == checked::ERR || s.reports.items.len() != before {
+            settled = false
+        }
+        let k: ast::ExprKind = a.expr(arg).kind
+        match k {
+            ast::ExprKind.BorrowMut => arg = k.value
+            ast::ExprKind.Give => arg = k.value
+            _ => {}
+        }
+        // A function's name reaches that function and nothing else.
+        var func: ?u32 = null
+        if t != null && s.called.len() == calls + 1 && b.types.func_of(t) != null {
+            match literal {
+                ast::ExprKind.Name, ast::ExprKind.Field => func = s.called[calls]
+                ast::ExprKind.PathCall => {
+                    if literal.value {
+                        func = s.called[calls]
+                    }
+                }
+                _ => {}
+            }
+        }
+        values->push(LentValue{ expr: arg, type: t, func: func, argument: true, .. })
+    }
+    if !s->explain(mut b, src, a, a.expr(e).start, name, own values, given, ask) {
+        s.reports.items->keep_first(given)
+        return s->stop(reason)
+    }
+    s->on_locked(b, src, a, e)
+    if settled && (!s.keeps_type() || s.lookup_root(a) == e) {
+        s->left_unheld(b, src, a, e)
+        return s->fail_site(a, reason)
+    }
+    // Not 1128, after which a declaration would go on: an argument the walk
+    // left open may have changed what later lines are told.
+    s->told(b, src, a, e)
+    return s->stop(reason)
+}
+
+// `Some(x)`, `None` and `x.await` still have a type for what is around them.
+fn (s: Walk).keeps_type() bool {
+    let last: diag::Diagnostic = s.reports.items[s.reports.items.len() - 1]
+    return parser::is_one_of(last.name, ["some", "result-wrap", "null-word", "await"])
+}
+
+// The last report names the lookup that failed at `e`.
+fn (s: mut Walk)->told(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) {
+    if s.constant {
+        return
+    }
+    let last: diag::Diagnostic = s.reports.items[s.reports.items.len() - 1]
+    if s.told_first(b, src, a, e, s.keeps_type()) {
+        s.failure.told = diag::LineCol{ line: last.line, col: last.col }
+        if named_object(a, e) {
+            s->explained_place()
+        }
+        s->left_unheld(b, src, a, e)
+    }
+}
+
+// Says of a method that is missing on the data of a `lock` that its name isn't
+// the mutex there.
+fn (s: mut Walk)->on_locked(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) {
+    let k: ast::ExprKind = a.expr(e).kind
+    let object: ast::ExprRef
+    match k {
+        ast::ExprKind.MethodCall => object = k.object
+        _ => return
+    }
+    // A `lock` binds the place as it is written.
+    let slot: usize = s.slot(source_of(src, a, object.strip_parens(a)))
+    let last: usize = s.reports.items.len() - 1
+    if (
+        slot == 0
+        || !s.locals[slot - 1].lock_data
+        || !parser::is_one_of(s.reports.items[last].name, ["unknown-function", "lock-form"])
+    ) {
+        return
+    }
+    let local: WalkLocal = s.locals[slot - 1]
+    let line: u32 = src.line_col(local.start).line
+    let ty: String = b.table_type_name(local.type, src, b.units)
+    s.reports.items[last].detail = "  note: inside the block of the `lock` on line ${line}, `${source_of(src, a, object)}` is the data, ${diag::an(ty)}, and not the mutex, which the block can't name\n"
+}
+
+// Values to `hold` that no line from here on names outside the failed call
+// `e`: whatever that line does, each is let go at the end of its scope.
+fn (s: mut Walk)->left_unheld(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) {
+    if s.child {
+        return
+    }
+    let line: u32 = stmt_start(a, s.drops.scopes[s.drops.scopes.len() - 1].statement)
+    let from: u32 = a.expr(e).start
+    var to: u32 = from
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.MethodCall => to = k.name.start
+        _ => {}
+    }
+    for i in 0..<s.locals.len() {
+        let local: WalkLocal = s.locals[i]
+        if !local.held || local.taken {
+            continue
+        }
+        for stmt in a.all_statements() {
+            match stmt {
+                ast::Stmt.Local => {
+                    let d: ast::Local = stmt.value
+                    let made: ?ast::ExprRef = d.value
+                    if d.name.start != local.start || made == null || d.type_name != null {
+                        continue
+                    }
+                    let name: String = d.name.text(src)
+                    let later: usize = times_named(src, a, name, line, s.end)
+                    if later == times_named(src, a, name, from, to) {
+                        s->unheld_binding(b, src, a, d, made, local.type)
+                        if s.reason != 0 {
+                            return
+                        }
+                        s.locals[i].taken = true
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+// Whether a method is called on a name or a field reached from one, lent or
+// given away.
+fn named_object(a: ast::Arena, e: ast::ExprRef) bool {
+    var object: ast::ExprRef = e
+    match a.expr(e).kind {
+        ast::ExprKind.MethodCall => {}
+        _ => return false
+    }
+    for {
+        let k: ast::ExprKind = a.expr(object).kind
+        match k {
+            ast::ExprKind.Name => return true
+            ast::ExprKind.Field => object = k.object
+            ast::ExprKind.Paren => object = k.value
+            ast::ExprKind.Give => object = k.value
+            ast::ExprKind.MethodCall => {
+                if object != e {
+                    return false
+                }
+                object = k.object
+            }
+            _ => return false
+        }
+    }
+}
+
+fn (b: BodyInput).source_file() u32 {
+    match b.source_ref {
+        SourceRef.File => return b.source_ref.index
+        _ => panic("a checked body is in a package file")
+    }
+}
+
+fn span_holds(span: checked::Span, at: u32) bool {
+    return span.start <= at && at < span.end
+}
+
+// An argument checked without the parameter it is meant for. Null when it
+// can't be told without the parameter.
+fn (s: mut Walk)->alone_type(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+) ?checked::Type {
+    match a.expr(parser::strip_parens(arg, a)).kind {
+        ast::ExprKind.Anon => return checked::ERR
+        _ => {}
+    }
+    let k: ast::ExprKind = a.expr(arg).kind
+    var e: ast::ExprRef = arg
+    match k {
+        ast::ExprKind.BorrowMut => e = k.value
+        ast::ExprKind.Give => e = k.value
+        _ => {}
+    }
+    let before: usize = s.reports.items.len()
+    let t: checked::Type = s->expr(mut b, src, a, e, checked::ERR)
+    if s.reason == 0 {
+        return t
+    }
+    if s.reports.items.len() == before {
+        return null
+    }
+    // Its own error is reported, so its type says nothing more.
+    s.reason = 0
+    s.refusal = 0
+    return checked::ERR
+}
+
+// The access of which a name is the object. Only a failed lookup asks.
+fn object_of(a: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
+    for i, x in a.expressions(a.exprs_since(0)) {
+        let k: ast::ExprKind = x.kind
+        let object: ast::ExprRef
+        match k {
+            ast::ExprKind.Field => object = k.object
+            ast::ExprKind.MethodCall => object = k.object
+            _ => continue
+        }
+        if parser::strip_parens(object, a) == e {
+            return ast::ExprRef{ index: u32(i) }
+        }
+    }
+    return null
+}
+
+// A name that is no local, constant or function.
+fn (s: mut Walk)->unknown_local(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    name: String,
+    want: checked::Type,
+    writing: bool,
+) checked::Type {
+    let parent: ?ast::ExprRef = object_of(a, e)
+    var at: ast::ExprRef = e
+    var given = PrintedArgs.of(a, [])
+    if parent != null {
+        let k: ast::ExprKind = a.expr(parent).kind
+        match k {
+            ast::ExprKind.MethodCall => {
+                at = parent
+                given = PrintedArgs.of(a, a.operands.get(k.args))
+            }
+            _ => {}
+        }
+    }
+    let hint: ?checked::Type
+    if want == checked::ERR {
+        hint = null
+    } else {
+        hint = want
+    }
+    let t: checked::Type = s->advise(
+        mut b,
+        src,
+        a,
+        at,
+        name,
+        null,
+        given.args,
+        14,
+        fn(c: mut Rules) !BodyError {
+            if writing {
+                c.ctx.borrowed_place = e
+            }
+            try c->failed_name(e, parent, name, hint)
+        },
+    )
+    if at != e && t != checked::ERR {
+        // The value lets a condition go on, but it isn't the receiver's.
+        s->told(b, src, a, at)
+        return s->stop(14)
+    }
+    return t
+}
+
+// A bare call of no function, conversion or local.
+fn (s: mut Walk)->unknown_call(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    want: checked::Type,
+    args: []ast::ExprRef,
+) checked::Type {
+    let hint: ?checked::Type
+    if want == checked::ERR {
+        hint = null
+    } else {
+        hint = want
+    }
+    let given: PrintedArgs = PrintedArgs.of(a, args)
+    return s->advise(mut b, src, a, e, "", null, given.args, 26, fn(c: mut Rules) !BodyError {
+        try c->failed_call(e, hint)
+    })
+}
+
+// A module that isn't there or isn't imported, or a member it lacks.
+fn (s: mut Walk)->unknown_path(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    args: []ast::ExprRef,
+) checked::Type {
+    let given: PrintedArgs = PrintedArgs.of(a, args)
+    return s->advise(mut b, src, a, e, "", null, given.args, 27, fn(c: mut Rules) !BodyError {
+        try c->failed_path(e)
+    })
+}
+
+// Whether `k` is a name after `c::`, not called, that no function of `c.h` has.
+fn (b: BodyInput).no_c_function(src: diag::Source, k: ast::ExprKind) bool {
+    match k {
+        ast::ExprKind.PathCall => {
+            return (
+                k.value
+                && k.type_args == null
+                && k.module.text(src) == "c"
+                && b.c != null
+                && !b.c.functions.contains(k.name.text(src))
+            )
+        }
+        _ => return false
+    }
+}
+
+// A name that `c.h` doesn't declare as anything a program can use.
+fn (s: mut Walk)->unknown_c_name(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    args: []ast::ExprRef,
+    reason: usize,
+) checked::Type {
+    return s->advise(mut b, src, a, e, "", null, args, reason, fn(c: mut Rules) !BodyError {
+        try c->failed_c_name(e)
+    })
+}
+
+fn pointer_form_met(name: String, given: usize) bool {
+    let form: ?RulesForm = pointer_form(name)
+    return form != null && usize(form.count) == given
+}
+
+// A name `std::ptr` doesn't have for a package, or one given another number of
+// values than it takes.
+fn (s: mut Walk)->no_pointer_form(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    args: []ast::ExprRef,
+) checked::Type {
+    if b.scope.bad_imports.len() != 0 {
+        return s->stop(1803)
+    }
+    return s->advise(mut b, src, a, e, "", null, args, 1802, fn(c: mut Rules) !BodyError {
+        if try c->form_of(e) != null {
+            return BodyError.OutsideSlice
+        }
+    })
+}
+
+// `ptr::write` or `ptr::copy` where a value is wanted.
+fn (s: mut Walk)->valueless_pointer(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    args: []ast::ExprRef,
+) checked::Type {
+    return s->advise(mut b, src, a, e, "", null, args, 1802, fn(c: mut Rules) !BodyError {
+        let node: ast::Expr = c.file.arena.expr(e)
+        match node.kind {
+            ast::ExprKind.PathCall => {
+                c->report(
+                    node.start,
+                    "operand-type",
+                    "`ptr::${node.kind.name.text(c.src)}` gives no value",
+                    "call it on a line of its own",
+                )
+            }
+            _ => return BodyError.OutsideSlice
+        }
+    })
+}
+
+// A constant this file may not name: of another module, or of a test file.
+fn (s: mut Walk)->hidden_constant(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    slot: u32,
+) checked::Type {
+    return s->advise(mut b, src, a, e, "", null, [], 1110, fn(c: mut Rules) !BodyError {
+        try c->failed_constant(e, slot)
+    })
+}
+
+// A variant with fields, called as if it were a function of its type.
+fn (s: mut Walk)->called_variant(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    id: u32,
+    args: []ast::ExprRef,
+) checked::Type {
+    return s->advise(mut b, src, a, e, "", null, args, 28, fn(c: mut Rules) !BodyError {
+        try c->failed_variant(e, id)
+    })
+}
+
+// Too many or too few values for a function that was found.
+fn (s: mut Walk)->wrong_count(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    slot: u32,
+    on_value: bool,
+    callback: bool,
+) checked::Type {
+    let k: ast::ExprKind = a.expr(e).kind
+    let args: ast::Run<ast::ExprRef>
+    match k {
+        ast::ExprKind.Call => args = k.args
+        ast::ExprKind.PathCall => args = k.args
+        ast::ExprKind.MethodCall => args = k.args
+        _ => return s->stop(31)
+    }
+    let calls: usize = s.called.len()
+    let values: usize = s.function_values.len()
+    let t: checked::Type = s->advise(
+        mut b,
+        src,
+        a,
+        e,
+        "",
+        null,
+        a.operands.get(args),
+        31,
+        fn(c: mut Rules) !BodyError {
+            try c->failed_count(e, slot, on_value, args)
+        },
+    )
+    // Which value belongs to which parameter is open, so none of them count
+    // as reached. Only a callback followed by its arguments is still read.
+    if !callback {
+        s.called->keep_first(calls)
+        s.function_values->keep_first(values)
+    }
+    return t
+}
+
+// A function that was found, called as its declaration doesn't allow.
+fn (s: mut Walk)->misused(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    slot: u32,
+    receiver: checked::Type,
+    on_type: bool,
+    args: []ast::ExprRef,
+    reason: usize,
+) checked::Type {
+    let object: ?LentValue
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            if on_type {
+                object = null
+            } else {
+                object = LentValue{ expr: k.object, type: receiver, .. }
+            }
+        }
+        ast::ExprKind.Call, ast::ExprKind.PathCall => object = null
+        _ => return s->stop(reason)
+    }
+    let walked: bool = s.iteration.depth == s.depth && s.iteration.header != null
+    return s->advise(mut b, src, a, e, "", object, args, reason, fn(c: mut Rules) !BodyError {
+        try c->failed_use(e, slot, on_type, walked)
+    })
+}

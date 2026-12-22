@@ -1,0 +1,1140 @@
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// Outside a group the call itself isn't resolved. Its arguments can still
+// produce diagnostics. Only commit the recipe when nothing else can report.
+fn task_argument_alone(a: ast::Arena, e: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Int => return k.c == null && k.magnitude <= u64(u32.MAX)
+        ast::ExprKind.String, ast::ExprKind.Char, ast::ExprKind.Bool => return true
+        _ => return false
+    }
+}
+
+fn (s: mut Walk)->outside_task(b: BodyInput, src: diag::Source, a: ast::Arena, stmt: ast::Stmt) {
+    if b.result != null {
+        return
+    }
+    match stmt {
+        ast::Stmt.Expr => {
+            let e: ?ast::ExprRef = spawn_of(a, stmt.value)
+            if e == null {
+                return
+            }
+            let spawn_: ast::Expr = a.expr(e)
+            match spawn_.kind {
+                ast::ExprKind.Spawn => {
+                    let k: ast::ExprKind = a.expr(spawn_.kind.value.strip_parens(a)).kind
+                    let args: ast::Run<ast::ExprRef>
+                    match k {
+                        ast::ExprKind.Call => args = k.args
+                        ast::ExprKind.PathCall => args = k.args
+                        _ => return
+                    }
+                    for arg in a.operands.get(args) {
+                        if !task_argument_alone(a, arg) {
+                            return
+                        }
+                    }
+                }
+                _ => return
+            }
+            s.reports->add(
+                src,
+                spawn_.start,
+                "spawn-outside",
+                "`spawn` runs its call on a task of the `taskgroup` block around it, and this line is in none",
+                "open a block around it, `taskgroup (io) {`, whose `}` waits for its tasks; a function that needs tasks opens a block of its own",
+            )
+            s->refuse(1711)
+        }
+        _ => {}
+    }
+}
+
+fn (s: mut Walk)->misplaced_anon(
+    src: diag::Source,
+    a: ast::Arena,
+    value: ast::ExprRef,
+) checked::Type {
+    let anon: ast::ExprKind = a.expr(value).kind
+    match anon {
+        ast::ExprKind.Anon => {
+            let issue: ?ast::Ref<ast::Reported> = anon.value.reported
+            if issue != null {
+                // Only an argument's parameter has more to say of it.
+                if (
+                    s.printed != null
+                    && same_position(src.line_col(a.reported.get(issue).at), s.printed.at)
+                ) {
+                    s.printed.refined = false
+                }
+                return s->malformed(a, value)
+            }
+        }
+        _ => {}
+    }
+    if s.pending != 0 {
+        return s->stop(1701)
+    }
+    s->returned_anon(src, a, value)
+    return s->stop(1701)
+}
+
+fn (s: mut Walk)->returned_anon(src: diag::Source, a: ast::Arena, value: ast::ExprRef) {
+    let e: ast::Expr = a.expr(value.strip_parens(a))
+    let anon: ast::Anon
+    match e.kind {
+        ast::ExprKind.Anon => anon = e.kind.value
+        _ => return
+    }
+    if anon.reported != null || anon.form != ast::AnonForm.Fn {
+        return
+    }
+    let name: ?String = anon_reads(src, a, anon, fn(text: String) bool {
+        return s.slot(text) != 0
+    })
+    anon_place_report(mut s.reports, src, a, anon, e.start, name)
+    // The value has no type, and what it is given to says nothing of that.
+    s->reported()
+}
+
+// Reject the callee before trying to resolve a call: only its arguments
+// are expressions in their own right, without a parameter's type hint.
+fn (s: mut Walk)->invalid_spawn_target(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    target: ast::ExprRef,
+) bool {
+    let node: ast::Expr = a.expr(target)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Anon => spawn_anon_report(mut s.reports, src, node.start)
+        ast::ExprKind.PathCall => {
+            if k.module.text(src) != "c" {
+                return false
+            }
+            for arg in a.operands.get(k.args) {
+                if !task_argument_alone(a, arg) {
+                    s->expr(mut b, src, a, arg, checked::ERR)
+                }
+            }
+            spawn_c_report(mut s.reports, src, node.start, k.name.text(src))
+        }
+        ast::ExprKind.Call => {
+            let name: String = k.callee.text(src)
+            let slot: usize = s.slot(name)
+            if slot == 0 {
+                return false
+            }
+            for arg in a.operands.get(k.args) {
+                if !task_argument_alone(a, arg) {
+                    s->expr(mut b, src, a, arg, checked::ERR)
+                }
+            }
+            let what: String
+            if slot <= s.parameters && !s.locals[slot - 1].owned {
+                what = "a parameter"
+            } else {
+                what = "a local"
+            }
+            spawn_local_report(mut s.reports, src, k.callee.start, name, what)
+        }
+        _ => {
+            if !task_argument_alone(a, target) {
+                return false
+            }
+            spawn_noncall_report(mut s.reports, src, node.start, source_of(src, a, target))
+        }
+    }
+    s->missing(1727)
+    return true
+}
+
+fn (s: mut Walk)->spawn_try_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    target: ast::ExprRef,
+    t: checked::Type,
+    ret: checked::Type,
+) {
+    let k: ast::ExprKind = a.expr(target).kind
+    let callee: String
+    match k {
+        ast::ExprKind.Call => callee = k.callee.text(src)
+        _ => {
+            s->stop(1726)
+            return
+        }
+    }
+    let at: u32 = a.expr(e).start
+    let result: String = b.table_type_name(t, src, b.units)
+    if !t.is_union() {
+        let what: String
+        if t == checked::VOID {
+            what = "nothing"
+        } else {
+            what = "${diag::an(result)}"
+        }
+        spawn_no_error_report(mut s.reports, src, at, callee, source_of(src, a, target), what)
+    } else if !ret.is_union() {
+        let has: String
+        if ret == checked::VOID {
+            has = "nothing"
+        } else {
+            has = "${diag::an(b.table_type_name(ret, src, b.units))}, which holds no error"
+        }
+        let suggested: String = b.table_type_name(
+            ret.base().error_union(t.union_error()),
+            src,
+            b.units,
+        )
+        spawn_outside_error_report(mut s.reports, src, at, b.name, has, suggested, result)
+    } else {
+        let err: String = b.table_type_name(t.union_error(), src, b.units)
+        let ours: String = b.table_type_name(ret.union_error(), src, b.units)
+        spawn_wrap_report(mut s.reports, src, at, callee, b.name, err, ours, result)
+    }
+    s->missing(1726)
+}
+
+// A worker result cannot be published to a local that ends at the join.
+// Check the call normally to recover the type for its declaration above.
+fn (s: mut Walk)->bound_spawn(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    local: ast::Local,
+    e: ast::ExprRef,
+) {
+    let sp: ?ast::ExprRef = spawn_of(a, e)
+    if sp == null {
+        s->stop(1701)
+        return
+    }
+    let node: ast::Expr = a.expr(sp)
+    let t: checked::Type
+    match node.kind {
+        ast::ExprKind.Spawn => t = s->expr(mut b, src, a, node.kind.value, checked::ERR)
+        _ => {
+            s->stop(1701)
+            return
+        }
+    }
+    let word: String
+    if local.mutable {
+        word = "var"
+    } else {
+        word = "let"
+    }
+    var result: checked::Type = t
+    if sp != e && t.is_union() {
+        result = t.union_value()
+    }
+    let ty: String
+    if result == checked::ERR || result == checked::VOID {
+        ty = "T"
+    } else {
+        ty = b.table_type_name(result, src, b.units)
+    }
+    spawn_bound_report(
+        mut s.reports,
+        src,
+        node.start,
+        local.name.text(src),
+        word,
+        ty,
+        source_of(src, a, e),
+    )
+    s->missing(1701)
+}
+
+fn (s: mut Walk)->spawn_arguments(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    sp: ast::ExprRef,
+) bool {
+    let k: ast::ExprKind = a.expr(sp).kind
+    match k {
+        ast::ExprKind.Spawn => {
+            let target: ast::ExprKind = a.expr(k.value.strip_parens(a)).kind
+            match target {
+                ast::ExprKind.Call => {
+                    for arg in a.operands.get(target.args) {
+                        if !task_argument_alone(a, arg) {
+                            s->expr(mut b, src, a, arg, checked::ERR)
+                        }
+                    }
+                    return true
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+fn (s: mut Walk)->spawn_method_arguments(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    k: ast::ExprKind,
+) bool {
+    match k {
+        ast::ExprKind.MethodCall => {
+            if k.args.count < 2 {
+                return false
+            }
+            for arg in a.operands.get(k.args) {
+                let sp: ?ast::ExprRef = spawn_of(a, arg)
+                if sp == null {
+                    continue
+                }
+                for other in a.operands.get(k.args) {
+                    if other != arg && !task_argument_alone(a, other) {
+                        s->expr(mut b, src, a, other, checked::ERR)
+                    }
+                }
+                if !s->spawn_arguments(mut b, src, a, sp) {
+                    s->stop(1701)
+                    return true
+                }
+                spawn_method_report(mut s.reports, src, a, e, sp, k.name)
+                s->missing(1701)
+                return true
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+fn (s: mut Walk)->outer_spawn(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    at: u32,
+) bool {
+    let sp: ?ast::ExprRef = spawn_of(a, e)
+    if sp == null || !s->spawn_arguments(mut b, src, a, sp) {
+        return false
+    }
+    spawn_outer_report(
+        mut s.reports,
+        src,
+        a.expr(sp).start,
+        "the `taskgroup` on line ${src.line_col(at).line}",
+    )
+    return true
+}
+
+// A missing path can also denote static storage. Follow a returned view's
+// declared lending argument or an indexed item to an actual owner call.
+fn (s: mut Walk)->short_worker_view(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    target: ast::ExprRef,
+    i: usize,
+    input: WorkerInput,
+) bool {
+    if s.group_scope < 2 {
+        return false
+    }
+    let call: ast::ExprKind = a.expr(target).kind
+    let arg: ast::ExprRef
+    match call {
+        ast::ExprKind.Call => {
+            if i >= call.args.len() {
+                return false
+            }
+            arg = a.operands.get(call.args)[i]
+        }
+        _ => return false
+    }
+    let inner: ast::ExprRef = arg.strip_parens(a)
+    let k: ast::ExprKind = a.expr(inner).kind
+    let owner: ast::ExprRef
+    match k {
+        ast::ExprKind.Call => {
+            let f: ?Callee = b.callees.get(k.callee.text(src))
+            if !input.view || f == null || f.view == null || f.view >= k.args.count {
+                return false
+            }
+            owner = a.operands.get(k.args)[usize(f.view)].strip_parens(a)
+        }
+        ast::ExprKind.Index => owner = k.object.strip_parens(a)
+        ast::ExprKind.Field => {
+            let item: ast::ExprKind = a.expr(k.object.strip_parens(a)).kind
+            match item {
+                ast::ExprKind.Index => owner = item.object.strip_parens(a)
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    // An indexed value may itself come from a lending call. Follow
+    // only that declared argument to its actual temporary owner.
+    let backing: ast::ExprKind = a.expr(owner).kind
+    match backing {
+        ast::ExprKind.Call => {
+            let name: String = backing.callee.text(src)
+            let f: ?Callee = b.callees.get(name)
+            if f == null || f.types.ret == null || s.slot(name) != 0 {
+                return false
+            }
+            let lender: ?u32 = f.view
+            if lender != null {
+                if lender >= backing.args.count || !b.is_loaded_slice(f.types.ret) {
+                    return false
+                }
+                let item: ast::ExprRef = a.operands.get(backing.args)[usize(lender)]
+                let origin: ast::ExprKind = a.expr(item.strip_parens(a)).kind
+                match origin {
+                    ast::ExprKind.Call => {
+                        let base: String = origin.callee.text(src)
+                        let made: ?Callee = b.callees.get(base)
+                        if (
+                            made == null
+                            || made.view != null
+                            || made.types.ret == null
+                            || s.slot(base) != 0
+                        ) {
+                            return false
+                        }
+                    }
+                    _ => return false
+                }
+            }
+        }
+        _ => return false
+    }
+    let block: ?String = s.worker_block(src, a)
+    if block == null {
+        return false
+    }
+    let text: String = source_of(src, a, inner)
+    let message: String = short_temporary_message(text, block, true)
+    let node: ast::Expr = a.expr(arg)
+    let t: checked::Type = input.formal
+    let strings: bool = b.is_loaded_slice(t.base()) && b.run_item(t.base()) == checked::STRING
+    if strings && t.is_optional() {
+        let bind = "bind `${source_of(src, a, owner)}` to a local"
+        s.reports->add(src, node.start, "spawn-borrow", own message, short_view_fix(bind, block))
+    } else if t.base() == checked::STRING || strings {
+        let edit: RulesEdit = short_view_edit(node, "${text}.clone()")
+        s->control_fix(b, src, node.start, "spawn-borrow", own message, own edit)
+    } else {
+        return false
+    }
+    return true
+}
+
+fn (s: Walk).worker_block(src: diag::Source, a: ast::Arena) ?String {
+    if s.group_scope < 2 || s.group_scope > s.drops.scopes.len() {
+        return null
+    }
+    let at: u32 = s.drops.scopes[s.group_scope - 2].statement
+    let parent: ast::Stmt = a.all_statements()[usize(at)]
+    let line: u32
+    match parent {
+        ast::Stmt.Taskgroup => line = src.line_col(parent.value.start).line
+        _ => return null
+    }
+    return "the `taskgroup` on line ${line}"
+}
+
+fn (s: mut Walk)->short_worker_write(
+    src: diag::Source,
+    a: ast::Arena,
+    target: ast::ExprRef,
+    i: usize,
+    group: u32,
+    path: u32,
+) bool {
+    let block: ?String = s.worker_block(src, a)
+    if block == null {
+        return false
+    }
+    let k: ast::ExprKind = a.expr(target).kind
+    let arg: ast::ExprRef
+    let callee: String
+    match k {
+        ast::ExprKind.Call => {
+            if i >= k.args.len() {
+                return false
+            }
+            callee = k.callee.text(src)
+            arg = a.operands.get(k.args)[i]
+        }
+        _ => return false
+    }
+    let node: ast::Expr = a.expr(arg)
+    let place: ast::ExprRef
+    match node.kind {
+        ast::ExprKind.BorrowMut => place = node.kind.value.strip_parens(a)
+        _ => return false
+    }
+    let name: String = source_of(src, a, place)
+    let slot: usize = s.root(path)
+    let inner: bool = s.locals[slot - 1].index >= group
+    let spelling: ast::ExprKind = a.expr(place).kind
+    match spelling {
+        ast::ExprKind.Name => {
+            if s.slot(name) != slot {
+                return false
+            }
+        }
+        ast::ExprKind.Index => {
+            if inner || s.path_of(src, a, spelling.object) != u32(slot) * 2 {
+                return false
+            }
+        }
+        _ => return false
+    }
+    if inner && s.group_scope != s.drops.scopes.len() {
+        return s->repeated_item(src, a, slot, name, node.start, block, group)
+    }
+    if s.locals[slot - 1].state.loan != 0 {
+        return false
+    }
+    if inner {
+        short_mut_worker(mut s.reports, src, node.start, name, block, callee)
+    } else {
+        let at: u32 = s.drops.scopes[s.group_scope - 1].statement
+        let loop: ast::Stmt = a.all_statements()[usize(at)]
+        let line: u32
+        match loop {
+            ast::Stmt.For => line = src.line_col(loop.value.start).line
+            _ => return false
+        }
+        repeated_mut_worker(mut s.reports, src, node.start, name, block, callee, line)
+    }
+    return true
+}
+
+fn (s: mut Walk)->unchecked_hold(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    h: ast::Hold,
+    t: checked::Type,
+    tested: ?RulesHoldTest,
+) bool {
+    if s.child || h.body.stmts.count == 0 || !b.must_be_held(src, t.union_value()) {
+        return false
+    }
+    let node: ast::Expr = a.expr(h.value)
+    let k: ast::ExprKind = a.expr(h.value.strip_parens(a)).kind
+    let place: ?ast::ExprRef
+    let tried: bool
+    match k {
+        ast::ExprKind.Give => {
+            place = k.value
+            tried = false
+        }
+        ast::ExprKind.Try => {
+            place = k.value
+            tried = true
+        }
+        _ => {
+            place = null
+            tried = false
+        }
+    }
+    match k {
+        ast::ExprKind.Give, ast::ExprKind.Try => {
+            if place == null {
+                return false
+            }
+            // This transfer passed tested_hold: the preceding statement
+            // tested this local, but did not prove success on all paths.
+            let name: String = source_of(src, a, place.strip_parens(a))
+            let leave: String
+            if tested == null || b.fact_key.test_ || b.scope.is_test_file || s.edges.len() != 0 {
+                return false
+            }
+            if b.result == null {
+                leave = "return"
+            } else if b.result.is_union() && b.result.union_error() == t.union_error() {
+                leave = "return ${name}.error"
+            } else {
+                return false
+            }
+            match tested {
+                RulesHoldTest.One => {
+                    if leave == "return" {
+                        return false
+                    }
+                    let message: String = one_hold_message(name, source_of(src, a, tested.rhs))
+                    let edit: RulesEdit = one_hold_edit(
+                        src,
+                        h.start,
+                        node.start,
+                        node.end,
+                        name,
+                        leave,
+                        tried,
+                    )
+                    s->control_fix(b, src, node.start, "hold-type", own message, own edit)
+                    return true
+                }
+                _ => {}
+            }
+            hold_error_report(mut s.reports, src, node.start, name, leave, tested, tried)
+            return true
+        }
+        ast::ExprKind.Call, ast::ExprKind.PathCall, ast::ExprKind.MethodCall => {}
+        _ => return false
+    }
+    let text: String = source_of(src, a, h.value.strip_parens(a))
+    let ty: String = b.table_type_name(t, src, b.units)
+    let message = "`${text}` is ${diag::an(ty)}, a value or an error, and a `hold` holds a value: it would hold the error too, and hold nothing"
+    let header: ?String = b.pass_header(src, t)
+    if header == "" {
+        let edit = RulesEdit{
+            start: node.start,
+            end: node.end,
+            text: "try ${source_of(src, a, h.value)}",
+            lead: "pass its error up: ",
+            ..
+        }
+        s->control_fix(b, src, node.start, "hold-type", own message, own edit)
+    } else if header != null {
+        let fix = "pass its error up: `try ${source_of(src, a, h.value)}`${header}"
+        s.reports->add(src, node.start, "hold-type", own message, own fix)
+    } else if b.result != null && b.result.is_union() && s.can_suggest_y(b, src) {
+        s.reports->add(src, node.start, "hold-type", own message, b.tested_guard(src, text, t))
+    } else {
+        return false
+    }
+    return true
+}
+
+fn (s: mut Walk)->empty_hold(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    h: ast::Hold,
+    t: checked::Type,
+) bool {
+    let scope: WalkScope = s.drops.scopes[s.drops.scopes.len() - 1]
+    var fix: String = hold_inside(scope.statement + 1 < scope.statement_end)
+    let k: ast::ExprKind = a.expr(h.value.strip_parens(a)).kind
+    let open: String
+    match k {
+        ast::ExprKind.Try => open = source_of(src, a, k.value.strip_parens(a))
+        ast::ExprKind.Call, ast::ExprKind.PathCall => open = source_of(src, a, h.value)
+        _ => return false
+    }
+    if b.lock_wait(t, open) != "" {
+        if b.scope.is_test_file {
+            fix->append(
+                "; to check that the lock is free, with nothing to run under it, write `testing::expect(${open}.error == null)`, which lets go of it at once",
+            )
+        } else if (
+            b.result != null
+            && b.result.is_union()
+            && b.imported_io_error(b.result)
+            && s.can_suggest_y(b, src)
+        ) {
+            let ty: String = b.table_type_name(t, src, b.units)
+            let advice: String = typed_hold_advice("y", open, "${ty}!std::IoError", "")
+            fix->append(
+                "; to choose what runs where another holds the lock, and the open fails with `std::IoError.TimedOut`, ${advice}",
+            )
+        } else {
+            return false
+        }
+    }
+    s.reports->add(
+        src,
+        h.start,
+        "hold-empty",
+        "this `hold` has an empty block, so it lets go of its value as soon as it holds it",
+        own fix,
+    )
+    return true
+}
+
+// A successful refinement is not enough: the hold must immediately
+// follow the error test in the same block as the original binding.
+fn (s: mut Walk)->late_hold(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    h: ast::Hold,
+    value: ast::ExprRef,
+    tried: bool,
+) bool {
+    let inner: ast::ExprRef = value.strip_parens(a)
+    match a.expr(inner).kind {
+        ast::ExprKind.Name => {}
+        _ => return false
+    }
+    let name: String = source_of(src, a, inner)
+    let slot: usize = s.slot(name)
+    if slot <= s.parameters || s.child || h.body.stmts.count == 0 {
+        return false
+    }
+    let local: WalkLocal = s.locals[slot - 1]
+    if !local.held || !local.owned || !local.state.live || local.writable || local.taken {
+        return false
+    }
+    let decl: ?ast::Local = s.flow_declaration(a, slot)
+    if decl == null || decl.value == null || decl.mutable {
+        return false
+    }
+    let ty: checked::Type
+    if tried {
+        // `try` of a name takes nothing, but it is the use it was held for.
+        ty = s->expr(mut b, src, a, value, checked::ERR)
+        s.locals[slot - 1].taken = true
+    } else {
+        ty = s->sink_expr(mut b, src, a, h.value, checked::ERR, true)
+    }
+    if s.reason != 0 || ty == checked::ERR {
+        return false
+    }
+    let at: u32 = a.expr(h.value).start
+    let line: u32 = src.line_col(local.start).line
+    let depth: usize = s.drops.scopes.len()
+    let current: u32 = s.drops.scopes[depth - 1].statement
+    if local.type.is_union() && ty == local.type.union_value() {
+        let first: bool = current == s.drops.scopes[depth - 1].statement_start
+        narrowed_hold_report(mut s.reports, src, at, name, line, first)
+        return true
+    }
+    if depth != 1 || current <= s.root_stmts.start || ty != local.type {
+        return false
+    }
+    let prev: ast::Stmt = a.all_statements()[usize(current - 1)]
+    let adjacent: bool
+    match prev {
+        ast::Stmt.Local => adjacent = prev.value.start == decl.start
+        ast::Stmt.Expr => {
+            match a.expr(prev.value).kind {
+                ast::ExprKind.Call => adjacent = false
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    let message: String = held_since_binding(name, line)
+    let fixed: String = hold_at_binding(src, a, decl.value, ty.is_union())
+    if adjacent {
+        let edit: RulesEdit = move_hold_edit(
+            src,
+            h.start,
+            decl.start,
+            a.expr(decl.value).end,
+            line,
+            own fixed,
+        )
+        s->control_fix(b, src, at, "hold-late", own message, own edit)
+    } else {
+        s.reports->add(src, at, "hold-late", own message, hold_around(fixed, line))
+    }
+    return true
+}
+
+// Only a value with a known reason to read it can get a binding suggestion.
+// Installed and local signatures use the same declaration slot.
+fn (b: BodyInput).guard_reader(src: diag::Source, t: checked::Type) ?String {
+    let id: ?u32 = t.base().named_index()
+    if id == null || !b.types.holds(id) {
+        return null
+    }
+    let row: TypeRow = b.types.row(id)
+    if row.param || !row.drops || !b.types.holds(row.decl(id)) {
+        return null
+    }
+    if row.variants != null {
+        return "its variant is read by a `match`"
+    }
+    if b.mutex_info(t) != null {
+        return "its data is reached by `lock`"
+    }
+    for field in row.fields {
+        if field.public {
+            return "its field `${field.name}` is read"
+        }
+    }
+    if row.fields.len() != 0 {
+        if b.sees_module(src, row.src) {
+            return "its module reads its field `${row.fields[0].name}`"
+        }
+        if src.in_std || src.internals.len() != 0 {
+            return null
+        }
+    }
+    let named: u8 = row.std_ifaces & ~ANY_THREAD
+    for i, iface in STD_TAG_NAMES {
+        if (named & (u8(1) << u8(i))) != 0 {
+            return "it implements `${iface}`, whose functions read it"
+        }
+    }
+    let slot: ?u32 = b.methods.value_fns.get(row.decl(id))
+    if slot == null {
+        return null
+    }
+    let sig: SignatureRow!RowError = b.sig_at(slot)
+    if sig.error != null {
+        return null
+    }
+    return "its function `${sig.callee.short}` reads it"
+}
+
+fn (s: mut Walk)->not_held(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    h: ast::Hold,
+    t: checked::Type,
+    local: bool,
+) bool {
+    if (
+        t == checked::ERR
+        || t.is_union()
+        || h.body.stmts.count == 0
+        || (local && b.contains_guard(src, t))
+        || !b.display_ready(t, 0)
+    ) {
+        return false
+    }
+    let at: u32 = a.expr(h.value).start
+    let text: String = source_of(src, a, h.value.strip_parens(a))
+    let name: String = b.table_type_name(t, src, b.units)
+    if b.is_loaded_slice(t) {
+        slice_hold_report(mut s.reports, src, at, text, name)
+        return true
+    }
+    let drops: ?bool = b.types.runs_cleanup(t, true)
+    if drops == null {
+        return false
+    }
+    if !drops {
+        let frees: ?bool = b.types.runs_cleanup(t, false)
+        if frees == null {
+            return false
+        }
+        plain_hold_report(mut s.reports, src, at, text, name, frees)
+        return true
+    }
+    let reads: ?String = b.guard_reader(src, t)
+    if reads == null {
+        return false
+    }
+    let suggest: ?String
+    if local {
+        suggest = null
+    } else {
+        let y: String = ast::type_word(name) ?? "value"
+        if !s.fresh_result(b, src, y) {
+            return false
+        }
+        suggest = y.clone()
+    }
+    readable_hold_report(mut s.reports, src, at, text, name, reads, suggest)
+    return true
+}
+
+fn (s: mut Walk)->held_spawn(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    sp: ast::ExprRef,
+) bool {
+    let block: ?String = s.worker_block(src, a)
+    if block == null {
+        return false
+    }
+    let group: ast::Stmt = a.all_statements()[usize(s.drops.scopes[s.group_scope - 2].statement)]
+    let cap: String
+    match group {
+        ast::Stmt.Taskgroup => cap = source_of(src, a, group.value.cap)
+        _ => return false
+    }
+    let stmt: ast::Stmt = a.all_statements()[usize(s.drops.scopes[s.hold_scope - 1].statement)]
+    match stmt {
+        ast::Stmt.Hold => {
+            if !s->spawn_arguments(mut b, src, a, sp) {
+                return false
+            }
+            spawn_hold_report(
+                mut s.reports,
+                src,
+                a.expr(sp).start,
+                block,
+                src.line_col(stmt.value.start).line,
+                source_of(src, a, stmt.value.value),
+                cap,
+            )
+            return true
+        }
+        _ => return false
+    }
+}
+
+// Only a binding prolongs a temporary world past the statement. Follow
+// the written receiver chain, never an unrelated narrowing in an argument.
+fn (s: mut Walk)->unnamed_world(b: BodyInput, src: diag::Source, a: ast::Arena, e: ast::ExprRef) {
+    if (
+        s.path != 0 || !s.simulated_io_root(b, s.value) || s.drops.scopes.len() == 0 || s.loops != 0
+    ) {
+        return
+    }
+    let stmt: ast::Stmt = (
+        a.all_statements()[usize(s.drops.scopes[s.drops.scopes.len() - 1].statement)]
+    )
+    let name: String
+    var expr: ast::ExprRef = e
+    match stmt {
+        ast::Stmt.Local => {
+            let init: ?ast::ExprRef = stmt.value.value
+            if init == null {
+                return
+            }
+            name = stmt.value.name.text(src).clone()
+            expr = init
+        }
+        ast::Stmt.Assign => {
+            name = source_of(src, a, stmt.value.target)
+            if s.slot(name) == 0 {
+                return
+            }
+            expr = stmt.value.value
+        }
+        _ => return
+    }
+    var fresh: String = "io_x"
+    if name == fresh || !s.fresh_result(b, src, fresh) {
+        fresh = "io_x2"
+    }
+    if (
+        name == "_"
+        || name == "sim"
+        || !s.fresh_result(b, src, "sim")
+        || !s.fresh_result(b, src, fresh)
+    ) {
+        return
+    }
+    if !narrowing_chain(src, a, expr, e) {
+        return
+    }
+    let call: ast::ExprKind = a.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => expr = call.object.strip_parens(a)
+        _ => return
+    }
+    let receiver: ast::Expr = a.expr(expr)
+    match receiver.kind {
+        ast::ExprKind.MethodCall => {
+            unnamed_world_report(
+                mut s.reports,
+                src,
+                receiver.start,
+                source_of(src, a, expr),
+                source_of(src, a, receiver.kind.object),
+                name,
+                "sim",
+                fresh,
+            )
+            s->refuse(1753)
+        }
+        _ => return
+    }
+}
+
+fn (s: mut Walk)->world_escape(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    slot: usize,
+) {
+    let world: u32 = s.narrowed_world
+    if s->loan_lives(slot, world) {
+        return
+    }
+    let inner: ast::ExprRef = write.value.strip_parens(a)
+    let k: ast::ExprKind = a.expr(inner).kind
+    let given: String = source_of(src, a, inner)
+    let text: String
+    match k {
+        ast::ExprKind.Give => text = source_of(src, a, k.value)
+        _ => text = given.clone()
+    }
+    let root: usize = s.root(world)
+    let other: String = s.parameter_name(root).clone()
+    let name: String = s.parameter_name(slot).clone()
+    let kind: String
+    match b.types.capability_of(s.locals[slot - 1].type) {
+        RulesCapability.Io => kind = "Io"
+        RulesCapability.Cpu => kind = "Cpu"
+        null, _ => return
+    }
+    world_escape_report(
+        mut s.reports,
+        src,
+        a.expr(write.value).start,
+        text,
+        other,
+        name,
+        src.line_col(s.locals[slot - 1].start).line,
+        other,
+        src.line_col(s.locals[root - 1].start).line,
+        "${name}: std::${kind}",
+        given,
+    )
+    s->refuse(1753)
+}
+
+fn (s: mut Walk)->world_read(src: diag::Source, a: ast::Arena, slot: usize, e: ast::ExprRef) bool {
+    let local: WalkLocal = s.locals[slot - 1]
+    for i in 0..<s.changes.len() {
+        let change: WalkChange = s.changes[i]
+        if change.local != local.index || change.path != local.world {
+            continue
+        }
+        let site: ?FlowChangeSite = s.change_site(src, a, change)
+        if site == null {
+            return false
+        }
+        let at: u32 = a.expr(site.place).start
+        let line: u32 = src.line_col(a.expr(e).start).line
+        let bound: u32 = src.line_col(local.start).line
+        let holder: String = source_of(src, a, site.place)
+        let name: String = s.parameter_name(slot).clone()
+        let message = "`${holder}` is borrowed while `${name}` is in use, so it can't be ${site.how}: `${name}`, bound on line ${bound}, is narrowed from `${holder}`, whose world it runs on, and is read on line ${line}"
+        let fix = "move the change below the last read of `${name}`, on line ${line} or later"
+        s.reports->add(src, at, "borrowed", own message, own fix)
+        s->refuse(1753)
+        return true
+    }
+    return false
+}
+
+// A worker borrows the handle itself, not merely its world. Attribute
+// a rejected world replacement to the actual header or spawn argument.
+fn (s: mut Walk)->worker_world(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    place: ast::ExprRef,
+    target: u32,
+) {
+    if !s.locals[s.root(target) - 1].frozen_world {
+        return
+    }
+    for i in 0..<s.loans.len() {
+        let loan: WalkLoan = s.loans[i]
+        if (
+            loan.worker != 0
+            && !loan.publication
+            && !loan.write
+            && loan.path != 0
+            && (loan.path & 1) == 0
+            && s.root(loan.path) <= s.locals.len()
+            && s.locals[s.root(loan.path) - 1].world == target
+        ) {
+            s->report_worker(b, src, a, loan, place, "assigned")
+            return
+        }
+    }
+}
+
+// Even a deadline the task only reads owns a stop chain. Its backing
+// world being stable does not make a handle created in the group live
+// until the join. Report it without reserving a fictitious worker loan.
+fn (s: mut Walk)->short_capability(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    target: ast::ExprRef,
+    i: usize,
+    group: u32,
+    kind: checked::ExprKind,
+    formal: checked::Type,
+) bool {
+    let call: ast::ExprKind = a.expr(target).kind
+    let callee: String
+    match call {
+        ast::ExprKind.Call => callee = call.callee.text(src).clone()
+        _ => return false
+    }
+    let arg: ?ast::ExprRef = worker_argument(a, target, i)
+    if arg == null {
+        return false
+    }
+    let cap: ?RulesCapability = b.worker_capability(formal)
+    let text: String = source_of(src, a, arg)
+    let at: u32 = a.expr(arg).start
+    match kind {
+        checked::ExprKind.Local => {
+            if kind.local <= group {
+                return false
+            }
+            let slot: usize = s.slot(text)
+            let block: ?String = s.worker_block(src, a)
+            if slot == 0 || s.locals[slot - 1].index != kind.local || block == null {
+                return false
+            }
+            local_capability_report(
+                mut s.reports,
+                src,
+                at,
+                text,
+                block,
+                callee,
+                cap == RulesCapability.Io && s.locals[slot - 1].narrowed,
+            )
+        }
+        checked::ExprKind.Call => {
+            let k: ast::ExprKind = a.expr(arg.strip_parens(a)).kind
+            let short: String
+            match k {
+                ast::ExprKind.MethodCall => short = k.name.text(src).clone()
+                _ => return false
+            }
+            let fix: String
+            if cap == RulesCapability.Cpu {
+                var name = "cpu"
+                if !s.fresh_result(b, src, name) {
+                    name = "cpu_work"
+                }
+                if !s.fresh_result(b, src, name) {
+                    return false
+                }
+                fix = "narrow `cpu` inside the task, or bind it before the block: `let ${name}: std::Cpu = ${text}`; pass `${name}` on the spawn line"
+            } else if cap == RulesCapability.Io && (short == "within" || short == "until") {
+                fix = "narrow `io` inside the function the task runs, from the `io` it is given, where a time limit counts from the task's start: a function of your own around `${callee}` if it is another's; or declare `let io_x: std::Io = ${text}` above the block, one for every task, and pass `io_x`"
+            } else if (
+                cap == RulesCapability.Io && short == "io" && s.fresh_result(b, src, "io_sim")
+            ) {
+                if kind.call.through != null || kind.call.func >= b.written.start {
+                    return false
+                }
+                let sig: SignatureRow!RowError = b.sig_at(kind.call.func)
+                if sig.error != null || sig.name != "testing::World.io" {
+                    return false
+                }
+                fix = "bind the view above the block: `let io_sim: std::Io = ${text}`; pass `io_sim` on the spawn line"
+            } else {
+                return false
+            }
+            made_capability_report(mut s.reports, src, at, text, own fix)
+        }
+        _ => return false
+    }
+    return true
+}

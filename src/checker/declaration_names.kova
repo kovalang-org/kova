@@ -1,14 +1,13 @@
-import kova_selfhost::package
-import kova_selfhost::target
+import kova_compiler::package
+import kova_compiler::target
 import c
-import kova_selfhost::host
+import kova_compiler::host
 import std
-import kova_selfhost::ast
-import kova_selfhost::checked
-import kova_selfhost::diag
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
 
-// zig: declarations.zig:capabilityMode
-fn engine_capability_mode(name: String, writable: bool) String {
+fn capability_mode(name: String, writable: bool) String {
     let what: String
     if name.len() > 0 {
         what = "`${name}` is"
@@ -21,18 +20,11 @@ fn engine_capability_mode(name: String, writable: bool) String {
     return "a capability is taken read-only, and ${what} taken with `own`: it is borrowed for the call, and nothing keeps one"
 }
 
-// zig: declarations.zig:secondIoMessage
-fn engine_second_io_message(param: String) String {
+fn second_io_message(param: String) String {
     return "`${param}` is a second `std::Io`: a function takes one, the world, and what its caller decides about part of its waits arrives as a `std::Stop` or a `std::Duration`, by which the function narrows its `io` where the wait is"
 }
 
-// zig: declarations.zig:checkName
-fn engine_check_name(
-    diags: mut diag::DiagnosticList,
-    src: diag::Source,
-    name: ast::Name,
-    what: String,
-) {
+fn check_name(diags: mut diag::DiagnosticList, src: diag::Source, name: ast::Name, what: String) {
     let text: String = name.text(src)
     if checked::Type.from_name(text) != null {
         report(
@@ -81,33 +73,31 @@ fn engine_check_name(
     }
 }
 
-// zig: declarations.zig:isContainer
-fn (c: mut Engine)->engine_is_container(t: checked::Type) bool!BodyError {
+fn (c: mut Rules)->is_container(t: checked::Type) bool!BodyError {
     let i: ?u32 = t.named_index()
     if i == null {
         return false
     }
-    let info: TypeRow = try c->engine_stored_type_at(i)
-    if info.param || !c.engine_source_in_std(info.src) {
+    let info: TypeRow = try c->stored_type_at(i)
+    if info.param || !c.source_in_std(info.src) {
         return false
     }
-    let decl: u32 = info.engine_types_decl(i)
-    let base: TypeRow = try c->engine_stored_type_at(decl)
+    let decl: u32 = info.types_decl(i)
+    let base: TypeRow = try c->stored_type_at(decl)
     let name: String = base.name.trim_prefix("std::")
     return name == "List" || name == "Map" || name == "Set"
 }
 
-// zig: declarations.zig:aggregateConstType
-fn (c: mut Engine)->engine_aggregate_const_type(t: checked::Type) bool!BodyError {
+fn (c: mut Rules)->aggregate_const_type(t: checked::Type) bool!BodyError {
     var item: checked::Type = t
-    for let array = try c->engine_array_of(item) {
+    for let array = try c->array_of(item) {
         item = array.item
     }
     let i: ?u32 = item.named_index()
     if i == null {
         return false
     }
-    let info: TypeRow = try c->engine_stored_type_at(i)
+    let info: TypeRow = try c->stored_type_at(i)
     return (
         !info.open
         && !info.param
@@ -116,33 +106,30 @@ fn (c: mut Engine)->engine_aggregate_const_type(t: checked::Type) bool!BodyError
         && info.func == null
         && info.c_record == null
         && info.alias == null
-        && !c.engine_std_time(info, "std::Duration")
+        && !c.std_time(info, "std::Duration")
     )
 }
 
-// zig: declarations.zig:stdTime
-fn (c: Engine).engine_std_time(info: TypeRow, name: String) bool {
-    return c.engine_source_in_std(info.src) && info.name == name
+fn (c: Rules).std_time(info: TypeRow, name: String) bool {
+    return c.source_in_std(info.src) && info.name == name
 }
 
-enum EngineConstClock implements std::Equality {
+enum RulesConstClock implements std::Equality {
     Instant,
     Timestamp,
 }
 
-// zig: declarations.zig:Clock.of
-fn (c: Engine).engine_const_clock_of(info: TypeRow) ?EngineConstClock {
-    if c.engine_std_time(info, "std::Instant") {
-        return EngineConstClock.Instant
+fn (c: Rules).const_clock_of(info: TypeRow) ?RulesConstClock {
+    if c.std_time(info, "std::Instant") {
+        return RulesConstClock.Instant
     }
-    if c.engine_std_time(info, "std::Timestamp") {
-        return EngineConstClock.Timestamp
+    if c.std_time(info, "std::Timestamp") {
+        return RulesConstClock.Timestamp
     }
     return null
 }
 
-// zig: declarations.zig:constFunctionFix
-fn (c: Engine).engine_const_function_fix(d: ast::Const, t: String) String {
+fn (c: Rules).const_function_fix(d: ast::Const, t: String) String {
     let name: String = ast::to_snake_case(d.name.text(c.src))
     let written: String
     if d.type_name != null {
@@ -153,18 +140,13 @@ fn (c: Engine).engine_const_function_fix(d: ast::Const, t: String) String {
     return "make it once, as `let ${name}: ${written} = …` in `main` or in a constructor, and pass `${name}` to what needs it"
 }
 
-// zig: declarations.zig:notConstType
-fn (c: mut Engine)->engine_not_const_type(
-    at: u32,
-    d: ?ast::Const,
-    t: checked::Type,
-) bool!BodyError {
+fn (c: mut Rules)->not_const_type(at: u32, d: ?ast::Const, t: checked::Type) bool!BodyError {
     let type_reader: SourceRef = c.input.source_ref
-    if try c->engine_is_container(t) {
+    if try c->is_container(t) {
         return false
     }
     var item: checked::Type = t
-    for let array = try c->engine_array_of(item) {
+    for let array = try c->array_of(item) {
         item = array.item
     }
     if (
@@ -173,24 +155,22 @@ fn (c: mut Engine)->engine_not_const_type(
         return false
     }
     let i: ?u32 = item.named_index()
-    let clock: ?EngineConstClock
+    let clock: ?RulesConstClock
     if i != null {
-        let info: TypeRow = try c->engine_stored_type_at(i)
-        clock = c.engine_const_clock_of(info)
-        if c.engine_std_time(info, "std::Duration") {
+        let info: TypeRow = try c->stored_type_at(i)
+        clock = c.const_clock_of(info)
+        if c.std_time(info, "std::Duration") {
             return false
         }
     } else {
         clock = null
     }
-    if (
-        clock == null && try c->engine_aggregate_const_type(item) && try c->engine_is_plain_in(item)
-    ) {
+    if clock == null && try c->aggregate_const_type(item) && try c->is_plain_in(item) {
         return false
     }
-    let written: String = try c->engine_type_name_in(t, type_reader)
+    let written: String = try c->type_name_in(t, type_reader)
     if item.is_optional() {
-        let base: String = try c->engine_type_name_in(item.base(), type_reader)
+        let base: String = try c->type_name_in(item.base(), type_reader)
         let fix: String
         if d == null {
             fix = "use `${base}` in place of the optional field type, or build the value in a function instead"
@@ -207,18 +187,18 @@ fn (c: mut Engine)->engine_not_const_type(
         )
         return true
     }
-    let cap: ?EngineCapability = try c->engine_types_capability_in(t)
+    let cap: ?RulesCapability = try c->types_capability_in(t)
     if cap != null {
-        let source: String = cap.engine_capability_source()
+        let source: String = cap.capability_source()
         report(
             mut c.diags,
             c.src,
             at,
             "constant-type",
-            "a constant can't hold `${written}`: `${cap.engine_capability_type_name()}` is a capability, which only a parameter or a local holds, and ${source}",
-            cap.engine_pass_fix(),
+            "a constant can't hold `${written}`: `${cap.capability_type_name()}` is a capability, which only a parameter or a local holds, and ${source}",
+            cap.pass_fix(),
         )
-    } else if clock == EngineConstClock.Instant {
+    } else if clock == RulesConstClock.Instant {
         report(
             mut c.diags,
             c.src,
@@ -227,7 +207,7 @@ fn (c: mut Engine)->engine_not_const_type(
             "a constant can't hold `${written}`: a point in time has no literal, and only a clock gives one, `time::monotonic(io)`, when the program runs",
             "read the clock in the function that needs the point, `time::monotonic(io)`; a constant holds a span of time, as `const IDLE: std::Duration = 30s`, and `time::monotonic(io) + IDLE` is a point that far ahead",
         )
-    } else if clock == EngineConstClock.Timestamp {
+    } else if clock == RulesConstClock.Timestamp {
         report(
             mut c.diags,
             c.src,
@@ -239,7 +219,7 @@ fn (c: mut Engine)->engine_not_const_type(
     } else {
         let fix: String
         if d != null {
-            fix = c.engine_const_function_fix(d, written)
+            fix = c.const_function_fix(d, written)
         } else {
             fix = "write the value it comes to; or make it once, in `main` or in a constructor, and pass it to what needs it"
         }
@@ -255,26 +235,24 @@ fn (c: mut Engine)->engine_not_const_type(
     return true
 }
 
-// zig: declarations.zig:Clock.name
-fn (clock: EngineConstClock).clock_name() String {
+fn (clock: RulesConstClock).clock_name() String {
     match clock {
-        EngineConstClock.Instant => return "std::Instant"
-        EngineConstClock.Timestamp => return "std::Timestamp"
+        RulesConstClock.Instant => return "std::Instant"
+        RulesConstClock.Timestamp => return "std::Timestamp"
     }
 }
 
-struct EngineClockWalk {
+struct RulesClockWalk {
     visited: Set<u32> = Set<u32>.new(),
     path: List<u32> = List<u32>.new(),
-    answer: ?EngineConstClock = null,
+    answer: ?RulesConstClock = null,
     failure: ?BodyError = null,
 }
 
-// zig: helpers.zig:Visited.deinit
-fn (_: own EngineClockWalk).finish_clock_walk() {}
+fn (_: own RulesClockWalk).finish_clock_walk() {}
 
-export fn engine_clock_continue(c: mut Engine, t: checked::Type, walk: mut EngineClockWalk) {
-    let result: ?EngineConstClock!BodyError = c->engine_clock_within_inner(t, mut walk)
+export fn rules_clock_continue(c: mut Rules, t: checked::Type, walk: mut RulesClockWalk) {
+    let result: ?RulesConstClock!BodyError = c->clock_within_inner(t, mut walk)
     if result.error != null {
         walk.failure = result.error
     } else {
@@ -283,13 +261,12 @@ export fn engine_clock_continue(c: mut Engine, t: checked::Type, walk: mut Engin
 }
 
 #c(blocks)
-// zig: declarations.zig:clockWithin
-fn (c: mut Engine)->engine_clock_within(
+fn (c: mut Rules)->clock_within(
     t: checked::Type,
-    walk: mut EngineClockWalk,
-) ?EngineConstClock!BodyError {
+    walk: mut RulesClockWalk,
+) ?RulesConstClock!BodyError {
     if host::stack_low() {
-        let err: i32 = c::kova_host_fresh_stack(engine_clock_continue, mut c, t, mut walk)
+        let err: i32 = c::kova_host_fresh_stack(rules_clock_continue, mut c, t, mut walk)
         if err != 0 {
             panic("could not start a thread for a deeply nested check: ${err}")
         }
@@ -298,51 +275,48 @@ fn (c: mut Engine)->engine_clock_within(
         }
         return walk.answer
     }
-    return try c->engine_clock_within_inner(t, mut walk)
+    return try c->clock_within_inner(t, mut walk)
 }
 
-fn (c: mut Engine)->engine_clock_within_inner(
+fn (c: mut Rules)->clock_within_inner(
     t: checked::Type,
-    walk: mut EngineClockWalk,
-) ?EngineConstClock!BodyError {
+    walk: mut RulesClockWalk,
+) ?RulesConstClock!BodyError {
     let b: checked::Type = t.base()
     if b.is_union() {
-        let value: ?EngineConstClock = try c->engine_clock_within(b.union_value(), mut walk)
+        let value: ?RulesConstClock = try c->clock_within(b.union_value(), mut walk)
         if value != null {
             return value
         }
-        return try c->engine_clock_within(b.union_error(), mut walk)
+        return try c->clock_within(b.union_error(), mut walk)
     }
     let i: ?u32 = b.named_index()
     if i == null {
         return null
     }
-    let info: TypeRow = try c->engine_stored_type_at(i)
-    let clock: ?EngineConstClock = c.engine_const_clock_of(info)
-    if clock != null || engine_type_visited(mut walk.visited, walk.path, i) {
+    let info: TypeRow = try c->stored_type_at(i)
+    let clock: ?RulesConstClock = c.const_clock_of(info)
+    if clock != null || type_visited(mut walk.visited, walk.path, i) {
         return clock
     }
-    let array: ?EngineTypesArrayOf = try c->engine_array_of(b)
+    let array: ?RulesTypesArrayOf = try c->array_of(b)
     if array != null {
         walk.path->push(i)
-        let result: ?EngineConstClock!BodyError = c->engine_clock_within(array.item, mut walk)
+        let result: ?RulesConstClock!BodyError = c->clock_within(array.item, mut walk)
         walk.path->pop()
         if result.error != null {
             return result.error
         }
         return result
     }
-    if (
-        !try c->engine_aggregate_const_type(b)
-        || c.engine_std_time(c.input.types.row(i), "std::Duration")
-    ) {
+    if !try c->aggregate_const_type(b) || c.std_time(c.input.types.row(i), "std::Duration") {
         return null
     }
     for k in 0..<c.input.types.row(i).lists() {
         for j in 0..<c.input.types.row(i).list(k).len() {
             let child: checked::Type = c.input.types.row(i).list(k)[j].type
             walk.path->push(i)
-            let result: ?EngineConstClock!BodyError = c->engine_clock_within(child, mut walk)
+            let result: ?RulesConstClock!BodyError = c->clock_within(child, mut walk)
             walk.path->pop()
             if result.error != null {
                 return result.error
@@ -355,10 +329,9 @@ fn (c: mut Engine)->engine_clock_within_inner(
     return null
 }
 
-// zig: declarations.zig:clockInConst
-fn (c: mut Engine)->engine_clock_in_const(at: u32, d: ast::Const, t: checked::Type) bool!BodyError {
-    var walk = EngineClockWalk{ .. }
-    let clock: ?EngineConstClock!BodyError = c->engine_clock_within(t, mut walk)
+fn (c: mut Rules)->clock_in_const(at: u32, d: ast::Const, t: checked::Type) bool!BodyError {
+    var walk = RulesClockWalk{ .. }
+    let clock: ?RulesConstClock!BodyError = c->clock_within(t, mut walk)
     (own walk).finish_clock_walk()
     if clock.error != null {
         return clock.error
@@ -367,8 +340,8 @@ fn (c: mut Engine)->engine_clock_in_const(at: u32, d: ast::Const, t: checked::Ty
         return false
     }
     let reader: SourceRef = c.input.source_ref
-    let written: String = try c->engine_type_name_in(t, reader)
-    let fix: String = c.engine_const_function_fix(d, written)
+    let written: String = try c->type_name_in(t, reader)
+    let fix: String = c.const_function_fix(d, written)
     report(
         mut c.diags,
         c.src,
@@ -380,23 +353,20 @@ fn (c: mut Engine)->engine_clock_in_const(at: u32, d: ast::Const, t: checked::Ty
     return true
 }
 
-// zig: declarations.zig:isTestFile
-fn engine_is_test_file(src: diag::Source) bool {
+fn is_test_source(src: diag::Source) bool {
     return target::is_test(src.name)
 }
 
-// zig: declarations.zig:checkTypeName
-fn engine_check_type_name(
+fn check_type_name(
     diags: mut diag::DiagnosticList,
     src: diag::Source,
     name: ast::Name,
     what: String,
 ) {
-    engine_report_type_name(mut diags, src, name, what, null)
+    report_type_name(mut diags, src, name, what, null)
 }
 
-// zig: declarations.zig:reportTypeName
-fn engine_report_type_name(
+fn report_type_name(
     diags: mut diag::DiagnosticList,
     src: diag::Source,
     name: ast::Name,
@@ -436,8 +406,7 @@ fn engine_report_type_name(
     }
 }
 
-// zig: declarations.zig:builtinName
-fn engine_builtin_name(
+fn report_builtin_name(
     diags: mut diag::DiagnosticList,
     src: diag::Source,
     packages: package::Packages,
@@ -460,7 +429,7 @@ fn engine_builtin_name(
         }
     }
     let kind: String
-    if engine_is_pointer_name(text) {
+    if is_pointer_name(text) {
         kind = "raw pointer type"
     } else {
         kind = "container"
@@ -478,7 +447,7 @@ fn engine_builtin_name(
         suffix = " of a module"
     }
     let fix: String
-    if engine_of_dep(src) {
+    if of_dep(src) {
         let pkg: ?package::Package = packages.get(src.package)
         if pkg == null {
             panic("dependency has no package")

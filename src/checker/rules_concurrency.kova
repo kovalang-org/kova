@@ -1,0 +1,264 @@
+import kova_compiler::checked
+import kova_compiler::ast
+import kova_compiler::parser
+
+pub fn (c: Rules).lock_fix(m: ast::ExprRef) String!BodyError {
+    let x: String = c.source(parser::strip_parens(m, c.file.arena))
+    return "write `lock ${x} { … }` to read, or `lock mut ${x} { … }` to change: inside the block `${x}` is the data"
+}
+
+pub fn (c: mut Rules)->lock_read(at: u32, l: RulesLocal, what: String) !BodyError {
+    let name: String = c.local_name(l)
+    c->report(
+        at,
+        "lock-read",
+        "`${name}` is the data of the `lock` on line ${l.line}, which only reads it, so it can't ${what}",
+        "write `lock mut ${name} {` on line ${l.line}, which may change it",
+    )
+}
+
+pub fn (c: Rules).block_name(gi: u32) String {
+    return "the `taskgroup` on line ${c.rows.locals.rows[usize(gi)].line}"
+}
+
+pub fn (c: Rules).inner_block_index() ?u32 {
+    var i: usize = c.rows.locals.rows.len()
+    for i > 0 {
+        i -= 1
+        let l: RulesLocal = c.rows.locals.rows[i]
+        if l.group != null && !l.hidden {
+            return u32(i)
+        }
+    }
+    return null
+}
+
+pub fn (c: Rules).spawn_of(e: ast::ExprRef) ?ast::ExprRef!BodyError {
+    return spawn_of(c.file.arena, e)
+}
+
+pub fn (c: Rules).narrowed_from(ln: RulesTaskBorrow) String!BodyError {
+    if !ln.narrowed {
+        return ""
+    }
+    return ", and `${String.over(c.out.text(ln.arg))}` is narrowed from `${String.over(c.out.text(ln.path.text))}`, whose world it runs on"
+}
+
+pub fn (c: Rules).narrowed_fix(ln: RulesTaskBorrow, how: ?String) String!BodyError {
+    let action: String
+    if how != null && how.starts_with("moved") {
+        action = "move it"
+    } else {
+        action = "make the change"
+    }
+    return "${action} after the `}` of the block, where its tasks have ended, and below the last read of `${String.over(c.out.text(ln.arg))}`"
+}
+
+pub fn (c: mut Rules)->borrow_met(p: RulesPath, at: u32, how: ?String) bool!BodyError {
+    return try c->borrow_met_in(p, p, at, how, null)
+}
+
+pub fn (c: Rules).at_dest(p: RulesPath) ?u32!BodyError {
+    let d: ?RulesSpawnDest = c.ctx.spawn_dest
+    if d == null || d.path.local == null {
+        return null
+    }
+    if try c.path_holds(d.path, p) || try c.path_holds(p, d.path) {
+        return d.gi
+    }
+    let local: RulesLocal = c.rows.locals.rows[usize(d.path.local)]
+    if c.place_in(local) {
+        for i in local.holds.start..<local.holds.end() {
+            let h: RulesPath = c.rows.paths[usize(i)]
+            if (
+                h.kind == RulesWithinKind.Place
+                && (try c.path_holds(h, p) || try c.path_holds(p, h))
+            ) {
+                return d.gi
+            }
+        }
+    }
+    return null
+}
+
+pub fn (c: mut Rules)->borrow_met_in(
+    p: RulesPath,
+    shown: RulesPath,
+    at: u32,
+    how: ?String,
+    through: ?u32,
+) bool!BodyError {
+    if c.ctx.dead {
+        return false
+    }
+    let written: ?u32 = try c.at_dest(p)
+    for k in 0..<c.rows.locals.rows.len() {
+        let local: RulesLocal = c.rows.locals.rows[k]
+        if local.group == null || local.hidden || written == u32(k) {
+            continue
+        }
+        let borrows: checked::Run<RulesTaskBorrow> = c.rows.flows[usize(local.flow.index)].borrows
+        for j in borrows.start..<borrows.end() {
+            let loan: RulesTaskBorrow = c.rows.task_borrows[usize(j)]
+            if how == null && !loan.writable {
+                continue
+            }
+            if through != null && through == loan.through {
+                continue
+            }
+            if !(try c.path_holds(loan.path, p) || try c.path_holds(p, loan.path)) {
+                continue
+            }
+            let name: String = c.block_name(u32(k))
+            try c->report_borrow(name, loan, shown, at, how, null, through)
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (c: mut Rules)->report_closed(
+    at: u32,
+    what: String,
+    m: RulesMove,
+    earlier_pass: bool,
+) !BodyError {
+    let line: u32 = c.src.line_col(m.at).line
+    let where: String
+    if c.src.line_col(at).line == line {
+        where = "on this line"
+    } else {
+        where = "on line ${line}"
+    }
+    let pass: String
+    if earlier_pass {
+        pass = " in an earlier pass of the loop"
+    } else {
+        pass = ""
+    }
+    let copy: ?String = try c->copy_of(what, null)
+    if copy == null {
+        panic("channel end without a copy")
+    }
+    c->report(
+        at,
+        "moved",
+        "`${what}` was closed ${where}${pass}, so it can't be used here: `close()` ends it, as a drop does",
+        "close it once, after its last use: `(own ${what}).close()` there; or keep another end of the channel, `${copy}`, made before the close",
+    )
+}
+
+pub fn (c: mut Rules)->report_borrow(
+    name: String,
+    ln: RulesTaskBorrow,
+    p: RulesPath,
+    at: u32,
+    how: ?String,
+    loop_at: ?u32,
+    through: ?u32,
+) !BodyError {
+    let key: u64 = try c->move_key(0xfffffffe, at)
+    if c.rows.reported_moves.contains(key) {
+        return
+    }
+    c.rows.reported_moves->push(key)
+    let line: u32 = c.line_of(ln.at)
+    let when: String
+    if loop_at != null {
+        when = "in the next pass of the loop on line ${c.line_of(loop_at)}, "
+    } else {
+        when = ""
+    }
+    let arg: String = String.over(c.out.text(ln.arg)).clone()
+    let text: String = String.over(c.out.text(p.text)).clone()
+    let path: String = String.over(c.out.text(ln.path.text)).clone()
+    let task: String = String.over(c.out.text(ln.task)).clone()
+    let action: String = how.clone() ?? "read"
+    let what: String
+    if arg == text {
+        what = "it"
+    } else if ln.write || ln.header || arg == path || ln.narrowed {
+        what = "`${arg}`"
+    } else {
+        what = "`${arg}`, which lies in `${path}`,"
+    }
+    if ln.write {
+        let message = "`${text}` can't be ${action} here: ${when}the `spawn` on line ${line} writes ${what} at the `}` of ${name}, the result of `${task}`, and nothing looks at it before then"
+        let fix: String
+        if how == null {
+            fix = "read it after the `}`, or before the `spawn` on line ${line}"
+        } else {
+            fix = "make the change after the `}`, or before the `spawn` on line ${line}; a second result goes to a place of its own"
+        }
+        c->report(at, "borrowed-by-task", own message, own fix)
+        return
+    }
+    if ln.header {
+        let message = "`${text}` can't be ${action} here: ${name} runs its tasks on ${what}, `taskgroup (${arg}) {`, until its `}`${try c.narrowed_from(ln)}"
+        let fix: String
+        if ln.narrowed {
+            fix = try c.narrowed_fix(ln, how)
+        } else if how != null && how.starts_with("moved") {
+            fix = "move it after the `}` of the block, where its tasks have ended"
+        } else {
+            fix = "make the change after the `}` of the block, where its tasks have ended, or before the block on line ${line}"
+        }
+        c->report(at, "borrowed-by-task", own message, own fix)
+        return
+    }
+    let does: String
+    if ln.writable {
+        does = "may change"
+    } else {
+        does = "reads"
+    }
+    let tail: String
+    if ln.writable {
+        tail = " with `mut`,"
+    } else if what.ends_with(",") {
+        tail = ""
+    } else {
+        tail = ","
+    }
+    let message = "`${text}` can't be ${action} here: ${when}the task `${task}`, spawned on line ${line}, borrows ${what}${tail} and ${does} it until the `}` of ${name}${try c.narrowed_from(ln)}"
+    let before: String
+    let l: ?u32
+    if loop_at != null {
+        l = loop_at
+    } else {
+        l = ln.through
+    }
+    if l != null {
+        before = "before the loop on line ${c.line_of(l)}"
+    } else {
+        before = "before the `spawn` on line ${line}"
+    }
+    let fix: String
+    if ln.narrowed {
+        fix = try c.narrowed_fix(ln, how)
+    } else if through != null {
+        fix = "make the change after the `}` of the block, where its tasks have ended; or spawn `${task}` after the loop on line ${c.line_of(through)}, once every item is changed"
+    } else if ln.slice && ln.writable && how != null && how == "borrowed with `mut`" {
+        fix = "split `${path}` into runs with `for part in mut ${path}.chunks(n) {`, and spawn with `mut part`: the compiler tells the runs of `chunks` apart, but not two parts split at an index"
+    } else if how != null && how.starts_with("moved") {
+        let copy: ?String = try c->copy_of(arg, try c->views_path_type(ln.path))
+        if copy != null {
+            fix = "move it after the `}` of the block, where its tasks have ended; or give the task a copy of its own: `own ${copy}`"
+        } else {
+            fix = "move it after the `}` of the block, where its tasks have ended"
+        }
+    } else if c.ctx.spawn_at != null {
+        let verb: String
+        if how == null {
+            verb = "read"
+        } else {
+            verb = "change"
+        }
+        fix = "${verb} it in a task of a `taskgroup` block after the `}` of this one, where its tasks have ended"
+    } else if how == null {
+        fix = "read it after the `}` of the block, where its tasks have ended, or ${before}"
+    } else {
+        fix = "make the change after the `}` of the block, where its tasks have ended, or ${before}"
+    }
+    c->report(at, "borrowed-by-task", own message, own fix)
+}

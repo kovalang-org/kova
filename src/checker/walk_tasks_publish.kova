@@ -1,0 +1,984 @@
+import std::mem
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn push_spawn(src: diag::Source, a: ast::Arena, k: ast::ExprKind) ?ast::ExprRef {
+    match k {
+        ast::ExprKind.MethodCall => {
+            if k.arrow && k.args.count == 1 && k.name.text(src) == "push" {
+                let arg: ast::ExprRef = a.operands.get(k.args)[0]
+                if spawn_of(a, arg) != null {
+                    return arg
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (s: Walk).in_item(src: diag::Source, a: ast::Arena, place: ast::ExprRef) bool {
+    let k: ast::ExprKind = s.access_kind(src, a, place)
+    match k {
+        ast::ExprKind.Index => return true
+        ast::ExprKind.Field => return s.in_item(src, a, k.object)
+        _ => return false
+    }
+}
+
+fn (b: BodyInput).worker_result_type(t: checked::Type) bool {
+    return !b.types.is_func(t) && (b.types.body_plain(t) || b.fact_owner(t))
+}
+
+// Whether `a` and `b`, written out in names, fields and indexes, may lie in one
+// another. Two items count as one, and a slice is no such place.
+fn (s: Walk).written_overlap(
+    src: diag::Source,
+    a: ast::Arena,
+    x: ast::ExprRef,
+    y: ast::ExprRef,
+) bool {
+    var xs = List<String>.new()
+    var ys = List<String>.new()
+    let root: usize = s.written_steps(src, a, x, mut xs)
+    if root == 0 || root != s.written_steps(src, a, y, mut ys) {
+        return false
+    }
+    for i in 1..=xs.len() {
+        if i > ys.len() {
+            break
+        }
+        if xs[xs.len() - i] != ys[ys.len() - i] {
+            return false
+        }
+    }
+    return true
+}
+
+// The local a place starts at, and its steps from the last to the first. 0 if
+// it isn't written out.
+fn (s: Walk).written_steps(
+    src: diag::Source,
+    a: ast::Arena,
+    place: ast::ExprRef,
+    steps: mut List<String>,
+) usize {
+    var e: ast::ExprRef = place
+    for {
+        let k: ast::ExprKind = s.access_kind(src, a, e.strip_parens(a))
+        match k {
+            ast::ExprKind.Give => e = k.value
+            ast::ExprKind.BorrowMut => e = k.value
+            ast::ExprKind.Field => {
+                steps->push(k.name.text(src).clone())
+                e = k.object
+            }
+            ast::ExprKind.Index => {
+                steps->push("[]")
+                e = k.object
+            }
+            ast::ExprKind.Name => return s.slot(src.spelling(k.text))
+            _ => return 0
+        }
+    }
+}
+
+// The place a task's result goes to: the target, or the list it is pushed to.
+fn result_target(a: ast::Arena, write: ast::Stmt) ?ast::ExprRef {
+    match write {
+        ast::Stmt.Assign => return write.value.target.whole_write(a) ?? write.value.target
+        ast::Stmt.Expr => {
+            let k: ast::ExprKind = a.expr(write.value).kind
+            match k {
+                ast::ExprKind.MethodCall => return k.object
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+// A task given a view of the place its own result goes to.
+fn (s: mut Walk)->given_result_place(
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    write: ast::Stmt,
+) bool {
+    let target: ?ast::ExprRef = result_target(a, write)
+    if target == null {
+        return false
+    }
+    var given = List<ast::ExprRef>.new()
+    let k: ast::ExprKind = a.expr(call).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            given->push(k.object)
+            given->append(a.operands.get(k.args))
+        }
+        ast::ExprKind.Call => given->append(a.operands.get(k.args))
+        ast::ExprKind.PathCall => given->append(a.operands.get(k.args))
+        _ => return false
+    }
+    for x in given {
+        if !s.written_overlap(src, a, x, target) {
+            continue
+        }
+        var place: ast::ExprRef = x
+        let marked: ast::ExprKind = a.expr(x).kind
+        match marked {
+            ast::ExprKind.Give => place = marked.value
+            ast::ExprKind.BorrowMut => place = marked.value
+            _ => {}
+        }
+        s.reports->add(
+            src,
+            a.expr(x).start,
+            "spawn-place",
+            "`${source_of(src, a, place)}` is given to the task, and is also the place its result is written to at the `}`",
+            "write the result to another place, declared above the block, and assign `${source_of(src, a, target)}` from it after the `}`",
+        )
+        return true
+    }
+    return false
+}
+
+// The results of a group go to their places one after the other at its end,
+// when its tasks have ended. So such a write conflicts neither with another
+// one nor with what those tasks borrow. A task of an outer group still runs.
+// What a `spawn` gives its task is read before any of them, unless a loop of
+// the group comes back to it: then the result of the pass before is pending
+// (`giving` stays 0).
+fn (s: Walk).own_result(loan: WalkLoan) bool {
+    if s.giving != 0 && loan.publication && loan.task == s.giving {
+        return true
+    }
+    return (
+        s.publishing != 0
+        && loan.until_group != null
+        && loan.until_group == s.group
+        // To find the item it goes to, the list is read first.
+        && (s.locating || s.overlap(s.publishing, loan.path))
+    )
+}
+
+// The place that names, fields and items spell out, by the paths the walk gives
+// them, and its type. No path if a step isn't known. A field of the variant that a
+// `match` around it proves is known only as the last step, and only if `matched`.
+fn (s: mut Walk)->written_place(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    matched: bool,
+) WalkChain {
+    let k: ast::ExprKind = s.access_kind(src, a, e)
+    match k {
+        ast::ExprKind.Paren => return s->written_place(mut b, src, a, k.value, matched)
+        ast::ExprKind.Name => {
+            let slot: usize = s.slot(src.spelling(k.text))
+            if slot != 0 {
+                let path: u32 = u32(slot) * 2
+                return WalkChain{ path: path, type: s.narrow(path, s.locals[slot - 1].type) }
+            }
+        }
+        ast::ExprKind.Index => {
+            let base: WalkChain = s->written_place(mut b, src, a, k.object, false)
+            let item: ?checked::Type = b.types.place_item(base.type)
+            if base.path != 0 && item != null {
+                return WalkChain{ path: s->project(base.path, u32.MAX), type: item }
+            }
+        }
+        ast::ExprKind.Field => {
+            let base: WalkChain = s->written_place(mut b, src, a, k.object, false)
+            let id: ?u32 = base.type.named_index()
+            if base.path == 0 || id == null || !s->indexed(b.types, id) {
+                return WalkChain{ .. }
+            }
+            let name: String = k.name.text(src)
+            let variants: ?List<Variant> = b.types.row(id).variants
+            if variants != null {
+                return s->matched_field(variants, id, base.path, name, matched)
+            }
+            let native: bool = b.types.row(id).c_record != null
+            let at: ?u32
+            if native {
+                at = b->c_member(id, name)
+            } else {
+                at = record_field(b.types.row(id).fields, name)
+            }
+            if at == null {
+                return WalkChain{ .. }
+            }
+            let f: Field = b.types.row(id).fields[usize(at)]
+            let path: u32 = s->member_path(b, base.type, f, base.path)
+            if path != 0 {
+                return WalkChain{ path: path, type: s.narrow(path, f.type) }
+            }
+        }
+        _ => {}
+    }
+    return WalkChain{ .. }
+}
+
+// The field `name` of the variant that the closest `match` on the place `base` proves.
+fn (s: mut Walk)->matched_field(
+    variants: List<Variant>,
+    owner: u32,
+    base: u32,
+    name: String,
+    matched: bool,
+) WalkChain {
+    var left: usize = s.cases.len()
+    for matched && left != 0 {
+        left -= 1
+        let arm: WalkCase = s.cases[left]
+        if arm.path != base || arm.owner != owner {
+            continue
+        }
+        if !s.case_live(arm) {
+            break
+        }
+        for f in variants[arm.variant].fields {
+            if f.name == name {
+                let key: u32 = s.names->identify(name).index
+                let path: u32 = s->project_field(base, key, f.is_indirect)
+                return WalkChain{ path: path, type: s.narrow(path, f.type) }
+            }
+        }
+        break
+    }
+    return WalkChain{ .. }
+}
+
+// What an index of `t` gives, if `t` is a list, an array or a slice.
+fn (s: TypeStore).place_item(t: checked::Type) ?checked::Type {
+    let id: ?u32 = t.named_index()
+    if id == null || !s.holds(id) {
+        return null
+    }
+    let r: TypeRow = s.row(id)
+    if r.args.len() != 1 || r.generic == null || !s.holds(r.generic) {
+        return null
+    }
+    let name: String = s.row(r.generic).name
+    if name == SLICE_DECL || r.array != null || name == "List" || name == "std::List" {
+        return r.args[0]
+    }
+    return null
+}
+
+// Reserve the destination before checking the task arguments. At the same
+// join, publications to a writable root share its exclusive loan. The
+// worker results are installed in spawn order, not simultaneously.
+fn (s: mut Walk)->worker_destination(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    group: u32,
+    write: ast::Stmt,
+) usize {
+    if s.reason != 0 {
+        return 0
+    }
+    var indexed = false
+    let written: ?ast::ExprRef = result_target(a, write)
+    if written == null {
+        return 0
+    }
+    let whole: ast::ExprRef = written
+    if s->written_each_pass(src, a, group, write) {
+        return 0
+    }
+    let append: bool
+    let repeats: bool
+    match write {
+        ast::Stmt.Expr => {
+            append = true
+            repeats = true
+        }
+        ast::Stmt.Assign => {
+            // A simple write needs a distinct destination on every pass.
+            if write.value.op == null && s.same_each_pass(src, a, whole) != null {
+                return 0
+            }
+            append = false
+            repeats = write.value.op != null
+        }
+        _ => return 0
+    }
+    // What of it comes before the first item.
+    var root: ast::ExprRef = whole
+    for {
+        let k: ast::ExprKind = s.access_kind(src, a, root)
+        match k {
+            ast::ExprKind.Index => {
+                if append && s.iteration.outline.active {
+                    return 0
+                }
+                indexed = true
+                root = k.object
+            }
+            ast::ExprKind.Field => {
+                // A field of an item goes with the item's list.
+                if !s.in_item(src, a, k.object) {
+                    break
+                }
+                root = k.object
+            }
+            _ => break
+        }
+    }
+    var target: ast::ExprKind = s.access_kind(src, a, root)
+    var field = false
+    for {
+        match target {
+            ast::ExprKind.Field => {
+                field = true
+                target = s.access_kind(src, a, target.object)
+            }
+            _ => break
+        }
+    }
+    let slot: usize
+    match target {
+        ast::ExprKind.Name => slot = s.slot(src.spelling(target.text))
+        _ => return 0
+    }
+    if slot == 0 {
+        return 0
+    }
+    let l: WalkLocal = s.locals[slot - 1]
+    if l.index >= group || l.state.loan != 0 {
+        return 0
+    }
+    // Only the place it writes stays reserved, not what lies beside it. What
+    // that lies in, as an item's list, can't change either: they overlap.
+    var path = u32(slot) * 2
+    if field || indexed {
+        path = s->written_place(mut b, src, a, whole, append && !indexed).path
+        if path == 0 {
+            return 0
+        }
+    }
+    if append || indexed || field {
+        if !l.writable {
+            return 0
+        }
+    } else if !b.worker_result_type(l.type) {
+        return 0
+    } else if !l.writable {
+        // A let declared on this pass is fresh. A destination declared
+        // outside the loop could already have been filled by an earlier join.
+        let outside: bool = s.edges.len() != 0 && slot <= s.edges[s.edges.len() - 1].limit
+        if repeats || l.state.once != 1 || l.once_issue != 0 || outside {
+            return 0
+        }
+    }
+    for i, loan in s.loans {
+        if (
+            loan.publication
+            && loan.until_group == group
+            && loan.path == path
+            && !loan.left
+            && loan.pass == 0
+        ) {
+            return i + 1
+        }
+    }
+    // The first pass must not have used it before the loan starts: the next
+    // one would do so under the loan.
+    let loop: ?WalkLoop = s.group_loop()
+    if loop != null && !s.worker_scope(a) && !s.unused_on_pass(slot, loop) {
+        return 0
+    }
+    // The reservation excludes the parent, but is not itself a borrow
+    // by the pass. The eventual write records its own capture (a push
+    // borrows the list, a reduction only reads and writes its slot).
+    if l.writable {
+        s.publishing = path
+        s->invalidate(path, 0)
+        s.publishing = 0
+        if s.reason != 0 {
+            return 0
+        }
+    }
+    s.loans->push(WalkLoan{ depth: 0, path: path, write: true, .. })
+    s.loans[s.loans.len() - 1].until_group = group
+    s.loans[s.loans.len() - 1].publication = true
+    s.loans[s.loans.len() - 1].task = s.tasks
+    return s.loans.len()
+}
+
+// Resolve the publication with the ordinary statement checker, substituting
+// the worker result only at the spawn argument. Keep its writable
+// receiver unavailable to the parent until the join.
+fn (s: mut Walk)->publish_worker(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Stmt,
+    t: checked::Type,
+    destination: usize,
+) ?checked::StmtId {
+    if s.reason != 0 || !b.worker_result_type(t) {
+        return null
+    }
+    let slot: usize = s.root(s.loans[destination - 1].path)
+    s.results->push(
+        WalkResult{
+            state: s.locals[slot - 1].state,
+            scope: s.group_scope,
+            prior: s.loans[destination - 1].given,
+        },
+    )
+    s.loans[destination - 1].given = u32(s.results.len())
+    // The publication itself is the only operation allowed to write here.
+    s.publishing = s.loans[destination - 1].path
+    let base: usize = s.rows.len()
+    let site: u32 = s.events->reserve()
+    s.steps->clear()
+    s.worker_value = t
+    let first: usize = s.events.cleanup.len()
+    let outer: usize = s.events.borrowed_temps.len()
+    s->binding_statement(mut b, src, a, write)
+    s.publishing = 0
+    let claimed: bool = s.worker_value == null
+    s.worker_value = null
+    if !claimed || s.reason != 0 || s.rows.len() != base + 1 {
+        return null
+    }
+    // The later publication runs without the enqueue expression's loans.
+    if outer == 0 {
+        s->statement_fact(b, site, base)
+    } else {
+        if s.events.borrowed_temps.len() != outer {
+            s->missing(1750)
+            return null
+        }
+        var borrowed = List<u32>.new()
+        mem::swap(mut borrowed, mut s.events.borrowed_temps)
+        s->statement_fact(b, site, base)
+        mem::swap(mut borrowed, mut s.events.borrowed_temps)
+        if first < s.events.cleanup.len() {
+            let debt: WalkDebt = s.events.cleanup[first]
+            if (
+                first + 1 != s.events.cleanup.len()
+                || !(
+                    debt.role == checked::PointRole.BeforeReplace
+                    || (debt.role == checked::PointRole.Acquisition && debt.owner && !debt.run)
+                )
+            ) {
+                s->missing(1750)
+                return null
+            }
+            s.events.cleanup[first].keep = u32(outer)
+        }
+    }
+    let rows: checked::Run<checked::Stmt> = s->task_rows(base)
+    return checked::StmtId.of(rows.start)
+}
+
+// An index of the place a task's result goes to, bound to a local of its own.
+struct WorkerIndex {
+    value: checked::ExprId,
+    local: u32,
+}
+
+// The site and the row of a statement.
+struct StatementStart {
+    site: u32,
+    row: usize,
+}
+
+struct PlaceIndex {
+    // `object[index]`, as a whole.
+    whole: ast::ExprRef,
+    object: ast::ExprRef,
+    index: ast::ExprRef,
+}
+
+// The index expressions of a place, in the order they run.
+fn (s: Walk).place_indices(
+    src: diag::Source,
+    a: ast::Arena,
+    place: ast::ExprRef,
+    out: mut List<PlaceIndex>,
+) {
+    let k: ast::ExprKind = s.access_kind(src, a, place)
+    match k {
+        ast::ExprKind.Index => {
+            s.place_indices(src, a, k.object, mut out)
+            out->push(PlaceIndex{ whole: place, object: k.object, index: k.index })
+        }
+        ast::ExprKind.Field => s.place_indices(src, a, k.object, mut out)
+        _ => {}
+    }
+}
+
+// The indexes run before the arguments of the call, and the result is written at
+// the end of the group. So each is a statement of its own before the `spawn`, which
+// gives a local without a name its value, and the task keeps a copy of that local.
+fn (s: mut Walk)->bind_indices(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Stmt,
+) {
+    let target: ?ast::ExprRef = result_target(a, write)
+    var places = List<PlaceIndex>.new()
+    if target != null {
+        s.place_indices(src, a, target, mut places)
+    }
+    if places.len() == 0 {
+        return
+    }
+    // The `spawn` has nothing under its site yet: its site moves behind theirs.
+    let site: u32 = s.events.current
+    let parent: u32
+    if site != 0 {
+        if usize(site) != s.events.uses.len() {
+            s->missing(1754)
+            return
+        }
+        parent = s.events.uses[usize(site - 1)].parent
+        s.events.current = parent
+        s.events.uses->keep_first(usize(site - 1))
+    } else {
+        parent = 0
+    }
+    for place in places {
+        s->bind_index(mut b, src, a, place)
+        if s.reason != 0 {
+            break
+        }
+    }
+    s.events.current = parent
+    s.moved_start = StatementStart{ site: s.events->reserve(), row: s.rows.len() }
+}
+
+fn (s: mut Walk)->bind_index(b: mut BodyInput, src: diag::Source, a: ast::Arena, at: PlaceIndex) {
+    let base: usize = s.rows.len()
+    let site: u32 = s.events->reserve()
+    let temps: usize = s.drops.stack.len()
+    let told: usize = s.reports.items.len()
+    let skipped: bool = s.skipped
+    let once: bool = s.worker_once()
+    if once {
+        s.giving = s.tasks
+    }
+    s->expr(mut b, src, a, at.index, checked::USIZE)
+    s.giving = 0
+    s->index_misfit(b, src, a, at.index)
+    if s.reason == 52 || s.reason == 100 {
+        s->index_conflict(
+            b,
+            src,
+            a,
+            at.whole,
+            at.object,
+            at.index,
+            s.path_of(src, a, at.object),
+            true,
+        )
+    }
+    // In a loop it can meet the result of an earlier pass. That isn't proven, so
+    // it is undecided.
+    var held: bool = !once && (s.reason == 52 || s.reason == 100)
+    for r in s.reports.items[told..] {
+        held = held || (!once && r.name == "borrowed-by-task")
+    }
+    if held {
+        s.reports.items->keep_first(told)
+        s.skipped = skipped
+        s.reason = 0
+        s->stop(1751)
+    }
+    let value: ?checked::ExprId = s.value
+    if s.reason != 0 {
+        return
+    }
+    if value == null {
+        s->missing(1754)
+        return
+    }
+    s.drops->transfer()
+    let local: u32 = s.next_local
+    let t: checked::Type = s.out.expr(value).type
+    s->add_local(checked::Local{ name: s.out->intern("${local}index"), type: t, .. })
+    s.rows->push(checked::Stmt.Local{ local: local, value: value })
+    s->statement_fact(b, site, base)
+    s.drops->finish(temps, true)
+    s.worker_indices->push(WorkerIndex{ value: value, local: local })
+}
+
+// The next index of the place a result goes to: the write reads the task's copy.
+// Gives the index as it was written.
+fn (s: mut Walk)->bound_index() ?checked::ExprId {
+    let slot: usize = s.worker_slots.len()
+    s.value = null
+    s.view = false
+    s.path = 0
+    if s.reason != 0 {
+        return null
+    }
+    if slot >= s.worker_indices.len() {
+        s->missing(1754)
+        return null
+    }
+    let bound: WorkerIndex = s.worker_indices[slot]
+    let t: checked::Type = s.out.expr(bound.value).type
+    let read: checked::ExprId = s->put_expr(
+        checked::Expr{ type: t, kind: checked::ExprKind.Local{ local: bound.local }, .. },
+    )
+    s.worker_slots->push(read)
+    let copy: checked::ExprId = s->put_expr(
+        checked::Expr{ type: t, kind: checked::ExprKind.TaskSlot{ slot: u32(slot) }, .. },
+    )
+    s->index_use(copy, t)
+    s.value = copy
+    s.actual = t
+    return bound.value
+}
+
+fn (s: mut Walk)->index_use(e: checked::ExprId, t: checked::Type) {
+    let site: u32 = s.events->reserve()
+    if site != 0 {
+        s.events->finish(site)
+        s.events.uses[usize(site - 1)].expr = e
+        s.events.uses[usize(site - 1)].value.source = t
+    }
+}
+
+// Every pass of a loop inside the block starts a task, and all of them write at
+// its end. Only a place indexed by the loop's own counter is another one each time.
+fn (s: mut Walk)->written_each_pass(
+    src: diag::Source,
+    a: ast::Arena,
+    group: u32,
+    write: ast::Stmt,
+) bool {
+    let target: ast::ExprRef
+    let value: ast::ExprRef
+    let at: u32
+    match write {
+        ast::Stmt.Assign => {
+            if write.value.op != null {
+                return false
+            }
+            target = (write.value.target.whole_write(a) ?? write.value.target).strip_parens(a)
+            value = write.value.value
+            at = a.expr(write.value.target).start
+        }
+        _ => return false
+    }
+    let slot: usize = s.place_slot(src, a, target)
+    if s.child || slot == 0 || s.locals[slot - 1].index >= group {
+        return false
+    }
+    let loop: ?ast::For = s.same_each_pass(src, a, target)
+    if loop != null {
+        let opened: u32 = s.drops.scopes[s.group_scope - 2].statement
+        let block: u32 = stmt_start(a, opened)
+        let place: String = source_of(src, a, target)
+        let why: String
+        match a.expr(target).kind {
+            ast::ExprKind.Index => {
+                why = " and no index of `${place}` is that loop's own range counter or list index, so one item may be written in more than one pass, at the `}`, and the last write would win"
+            }
+            _ => {
+                why = " so `${place}` would be written once for each pass, at the `}`, and the last write would win"
+            }
+        }
+        s.reports->add(
+            src,
+            at,
+            "spawn-place",
+            "this `spawn` is in the loop on line ${s->location(src, loop.start).line}, inside the `taskgroup` on line ${s->location(src, block).line},${why}",
+            "collect the results in a list declared above the block, `results->push(${source_of(src, a, value)})`, and use it after the `}`",
+        )
+        s->refuse(1751)
+        return true
+    }
+    return false
+}
+
+// The innermost loop of the group in which each pass writes the same `target`.
+fn (s: Walk).same_each_pass(src: diag::Source, a: ast::Arena, target: ast::ExprRef) ?ast::For {
+    for level in (s.group_scope..<s.drops.scopes.len()).reversed() {
+        let stmt: ast::Stmt = a.all_statements()[usize(s.drops.scopes[level - 1].statement)]
+        match stmt {
+            ast::Stmt.For => {
+                let counter: ?ast::Name = s.worker_counter(a, level - 1)
+                if counter == null || !indexed_by(src, a, target, counter.text(src)) {
+                    return stmt.value
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+// The local a written place starts at, through any fields and items.
+fn (s: Walk).place_slot(src: diag::Source, a: ast::Arena, place: ast::ExprRef) usize {
+    var e: ast::ExprRef = place
+    for {
+        let k: ast::ExprKind = s.access_kind(src, a, e.strip_parens(a))
+        match k {
+            ast::ExprKind.Field => e = k.object
+            ast::ExprKind.Index => e = k.object
+            ast::ExprKind.Name => return s.slot(src.spelling(k.text))
+            _ => return 0
+        }
+    }
+}
+
+fn indexed_by(src: diag::Source, a: ast::Arena, place: ast::ExprRef, counter: String) bool {
+    var e: ast::ExprRef = place
+    for {
+        let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+        match k {
+            ast::ExprKind.Field => e = k.object
+            ast::ExprKind.Index => {
+                var sub: ast::ExprKind = a.expr(k.index.strip_parens(a)).kind
+                match sub {
+                    ast::ExprKind.Call => {
+                        if sub.callee.text(src) == "usize" && sub.args.count == 1 {
+                            sub = a.expr(a.operands.get(sub.args)[0].strip_parens(a)).kind
+                        }
+                    }
+                    _ => {}
+                }
+                match sub {
+                    ast::ExprKind.Name => {
+                        if src.spelling(sub.text) == counter {
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+                e = k.object
+            }
+            _ => return false
+        }
+    }
+}
+
+fn (s: Walk).worker_counter(a: ast::Arena, level: usize) ?ast::Name {
+    let stmt: ast::Stmt = a.all_statements()[usize(s.drops.scopes[level].statement)]
+    match stmt {
+        ast::Stmt.For => {
+            match stmt.value.header {
+                ast::ForHeader.Range => return stmt.value.header.value.counter
+                ast::ForHeader.Each => {
+                    // The position in an iterator is no index of a list.
+                    for loop in s.edges {
+                        if loop.start == stmt.value.start && loop.iterator_header {
+                            return null
+                        }
+                    }
+                    return stmt.value.header.value.position
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// The access epoch is monotone across nested loops and branch rollback:
+// the next pass could take a different branch before reaching this spawn.
+fn (s: Walk).unused_on_pass(slot: usize, loop: WalkLoop) bool {
+    return s.locals[slot - 1].group_access < loop.number
+}
+
+// Only the outer header runs once. Repeated headers cannot touch a
+// destination that was reserved by a worker on an earlier pass.
+fn (s: Walk).worker_scope(a: ast::Arena) bool {
+    if s.group_scope == 0 || s.group_scope > s.drops.scopes.len() {
+        return false
+    }
+    for level in s.group_scope..<s.drops.scopes.len() {
+        let at: u32 = s.drops.scopes[level - 1].statement
+        let stmt: ast::Stmt = a.all_statements()[usize(at)]
+        match stmt {
+            // A lock runs its body once; publication still targets a
+            // binding outside the group, never the guarded data itself.
+            ast::Stmt.Lock => {
+                if level != s.group_scope {
+                    return false
+                }
+            }
+            ast::Stmt.For => {
+                if stmt.value.body.stmts.count != 1 {
+                    return false
+                }
+                let h: ast::ForHeader = stmt.value.header
+                match h {
+                    ast::ForHeader.Range => {
+                        if (
+                            level != s.group_scope
+                            && !(
+                                is_int_literal(a.expr(h.value.start).kind)
+                                && is_int_literal(a.expr(h.value.end).kind)
+                            )
+                        ) {
+                            return false
+                        }
+                    }
+                    ast::ForHeader.Each => {
+                        if (
+                            level != s.group_scope
+                            || h.value.mut_ != null
+                            || s.iteration.outline.active
+                        ) {
+                            return false
+                        }
+                    }
+                    _ => return false
+                }
+            }
+            _ => return false
+        }
+    }
+    return true
+}
+
+// An arm of an `if` or a `match` ends. Its tasks run on, but not beside the
+// other arms: what they hold comes back where the arms join. After an arm that
+// returned nothing of them is left. In a loop the next pass can take another
+// arm, so there only what lies in this pass's item goes.
+fn (s: mut Walk)->part_tasks(f: WalkFork) {
+    if s.dead {
+        return
+    }
+    let first: ?WalkLoop = s.group_loop()
+    var keep: usize = 0
+    for i in 0..<s.loans.len() {
+        var loan: WalkLoan = s.loans[i]
+        if loan.task > f.arm_tasks && !loan.left {
+            if first == null || s.root(loan.path) > s.edges[s.edges.len() - 1].limit {
+                if !s.terminal {
+                    s.apart->push(loan)
+                }
+                continue
+            }
+            let inner: u32 = s.edges[s.edges.len() - 1].number
+            loan.pass = inner
+            if s.terminal {
+                loan.left = true
+                loan.returned = s.jumps == f.jumps
+                loan.unsure = first.number != inner
+            }
+        }
+        s.loans[keep] = loan
+        keep += 1
+    }
+    s.loans->keep_first(keep)
+}
+
+// The arms since `tasks` have joined: all their tasks may be running.
+fn (s: mut Walk)->join_tasks(tasks: u32, apart: usize) {
+    if s.tasks == tasks {
+        return
+    }
+    for i in 0..<s.loans.len() {
+        if s.loans[i].task > tasks && !s.loans[i].left {
+            s.loans[i].pass = 0
+        }
+    }
+    s.loans->append(s.apart[apart..])
+    s.apart->keep_first(apart)
+}
+
+// A place that a task's result goes to.
+struct WalkResult {
+    // The local before the write.
+    state: WalkState,
+    // The scope of the group whose `}` writes it.
+    scope: usize,
+    // The one before it under the same loan, as `given` counts them.
+    prior: u32 = 0,
+}
+
+// A `break` or `continue` that leaves a group drops the results of its tasks:
+// what they give a place holds from the `}` on, and not on this way. The walk
+// applies it at the `spawn`, since nothing in the group can use the place until
+// then, so every edge of a loop joins the state with each one from before a
+// result. No order counts, though a second result can cover the first.
+fn (s: mut Walk)->drop_results() {
+    if s.reason != 0 || s.dead || s.results.len() == 0 {
+        return
+    }
+    let loop: WalkLoop = s.edges[s.edges.len() - 1]
+    for i in 0..<s.loans.len() {
+        if s.loans[i].left {
+            continue
+        }
+        let slot: usize = s.root(s.loans[i].path)
+        var at: u32 = s.loans[i].given
+        for at != 0 {
+            let row: WalkResult = s.results[usize(at - 1)]
+            at = row.prior
+            // The loop runs inside this group.
+            if loop.scopes >= row.scope {
+                continue
+            }
+            let now: WalkState = s.locals[slot - 1].state
+            if now != row.state {
+                let state: WalkState = s->combine(slot, row.state, now, loop.exits)
+                s->update(slot, state)
+            }
+        }
+    }
+}
+
+// The loop has ended, and with it its own names, from `base` on. A task that
+// an arm started before it returned runs no more, and none that a pass started
+// if every pass leaves the function (`ended`).
+fn (s: mut Walk)->leave_loop_tasks(loop: WalkLoop, base: usize, ended: bool) {
+    let outer: bool = s.group_loop() != null
+    var keep: usize = 0
+    for i in 0..<s.loans.len() {
+        var loan: WalkLoan = s.loans[i]
+        if loan.task != 0 && loop.scopes >= s.group_scope {
+            if s.root(loan.path) > base {
+                continue
+            }
+            // An older loan that a task shares is still its own loop's.
+            if ended && i >= loop.first_loan && loan.task > loop.exits.tasks {
+                continue
+            }
+            if loan.left && !outer {
+                if loan.returned {
+                    continue
+                }
+                loan.pass = 0
+                loan.left = false
+                loan.unsure = false
+            }
+        }
+        s.loans[keep] = loan
+        keep += 1
+    }
+    s.loans->keep_first(keep)
+}
+
+// Every block ends its loans here, except the group's own: what a task holds
+// stays lent until the group ends, wherever the task was started.
+fn (s: mut Walk)->close_scope_loans(start: usize) {
+    var keep: usize = start
+    if s.group != null {
+        for i in start..<s.loans.len() {
+            if s.loans[i].until_group != null {
+                s.loans[keep] = s.loans[i]
+                s.loans[keep].item_slot = 0
+                keep += 1
+            }
+        }
+    }
+    s.loans->keep_first(keep)
+}

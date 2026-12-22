@@ -1,0 +1,409 @@
+//! Fits and receiver resolution can add parents to completed operands.
+//! Record it at that decision. Only packets containing such fits need a
+//! relocation table: start includes the conversion, inner names its operand.
+import kova_compiler::checked
+
+struct WalkInjection {
+    value: checked::ValueRow,
+    adjustment: ?checked::Adjustment,
+    inner: u32,
+    operand: ?checked::ExprId,
+}
+
+struct WalkLayout {
+    runs: List<WalkRun> = List<WalkRun>.new(),
+    choices: List<WalkSelection> = List<WalkSelection>.new(),
+    places: u32 = 0,
+    prefix: u32,
+    starts: List<u32> = List<u32>.new(),
+}
+
+fn (l: WalkLayout).start(site: u32) u32 {
+    if l.starts.len() == 0 {
+        return site + l.prefix
+    }
+    return l.starts[usize(site - 1)]
+}
+
+fn (l: WalkLayout).inner(site: u32) u32 {
+    if l.starts.len() == 0 {
+        return site + l.prefix
+    }
+    return l.starts[usize(site)] - 1
+}
+
+fn (f: WalkEvents).outer_value(site: u32) checked::ValueRow {
+    let use: WalkUse = f.uses[usize(site - 1)]
+    if use.injection == 0 {
+        return use.value
+    }
+    return f.injections[usize(use.injection - 1)].value
+}
+
+fn (f: mut WalkEvents)->borrow_outer(site: u32) {
+    let link: u32 = f.uses[usize(site - 1)].injection
+    if link == 0 {
+        f.uses[usize(site - 1)].value.mode = checked::Mode.ReadView
+    } else {
+        f.injections[usize(link - 1)].value.mode = checked::Mode.ReadView
+    }
+}
+
+// The right operand can require an optional around the left after its
+// temporary was borrowed. Ownership follows the wrap, unlike a view fit.
+// Move the home and acquisition together without changing their order.
+fn (s: mut Walk)->lift_comparison(
+    b: BodyInput,
+    home: usize,
+    acquisition: usize,
+    operand: checked::ExprId,
+    wrapped: checked::ExprId,
+    t: checked::Type,
+) {
+    let f: mut WalkEvents = mut s.events
+    if !f.enabled || s.reason != 0 || s.pending != 0 {
+        return
+    }
+    let site: u32 = f.current + 1
+    if home >= f.projections.len() || f.projections[home].site != site {
+        s->injection_fact(b, site, wrapped)
+        return
+    }
+    if (
+        acquisition >= f.cleanup.len()
+        || f.cleanup[acquisition].site != site
+        || f.uses[usize(site - 1)].owner != WalkOwner.Borrowed
+        || f.uses[usize(site - 1)].expr != operand
+    ) {
+        s->missing(1613)
+        return
+    }
+    f.projections[home].depth += 1
+    f.cleanup[acquisition].local += 1
+    f->inject(site, checked::ValueRow{ source: t, .. }, checked::Adjustment.InjectOptional)
+    f.uses[usize(site - 1)].expr = wrapped
+}
+
+fn (s: mut Walk)->injection_fact(b: BodyInput, site: u32, expr: ?checked::ExprId) {
+    if !s.events.enabled || site == 0 || s.reason != 0 || s.pending != 0 || expr == null {
+        return
+    }
+    if usize(site) > s.events.uses.len() {
+        s->missing(1613)
+        return
+    }
+    let outer: checked::Expr = s.out.expr(expr)
+    let adjustment: ?checked::Adjustment
+    let operand: ?checked::ExprId
+    var writable = false
+    match outer.kind {
+        checked::ExprKind.Dyn => {
+            adjustment = checked::Adjustment.EraseInterface
+            operand = outer.kind.operand
+            writable = outer.kind.borrowed
+        }
+        checked::ExprKind.Upcast => {
+            adjustment = checked::Adjustment.EraseInterface
+            operand = outer.kind.operand
+            writable = outer.kind.borrowed
+        }
+        checked::ExprKind.AsVoid => {
+            if outer.kind.operand != s.events.uses[usize(site - 1)].expr {
+                s->missing(1613)
+                return
+            }
+            s.events->inject(site, checked::ValueRow{ source: outer.type, .. }, null)
+            s.events.uses[usize(site - 1)].expr = expr
+            return
+        }
+        checked::ExprKind.OwnItems => {
+            if outer.kind.operand != s.events.uses[usize(site - 1)].expr {
+                s->missing(1615)
+                return
+            }
+            s.events->inject(
+                site,
+                checked::ValueRow{ source: outer.type, mode: checked::Mode.ItemRun, .. },
+                null,
+            )
+            s.events.uses[usize(site - 1)].expr = expr
+            return
+        }
+        checked::ExprKind.BorrowedSlice => {
+            writable = true
+            adjustment = null
+            operand = outer.kind.operand
+        }
+        checked::ExprKind.ArraySlice => {
+            adjustment = null
+            operand = outer.kind.operand
+        }
+        checked::ExprKind.StrBytes => {
+            adjustment = null
+            operand = outer.kind.operand
+        }
+        checked::ExprKind.AsSlice => {
+            adjustment = null
+            operand = outer.kind.operand
+        }
+        checked::ExprKind.Wrap => {
+            adjustment = checked::Adjustment.InjectOptional
+            operand = outer.kind.operand
+            if operand != s.events.uses[usize(site - 1)].expr {
+                s.events->restore_payload(site, outer.kind.operand, outer.type.item())
+            }
+        }
+        checked::ExprKind.Ok => {
+            adjustment = checked::Adjustment.InjectSuccess
+            operand = outer.kind.operand
+            // wrap_result may introduce both ?T and ?T!E in a single fit.
+            if operand != null && operand != s.events.uses[usize(site - 1)].expr {
+                match s.out.expr(operand).kind {
+                    checked::ExprKind.Wrap => s->injection_fact(b, site, operand)
+                    // When the error type is also the success payload,
+                    // wrap_result restores the original optional success.
+                    _ => s.events->restore_payload(site, operand, outer.type.union_value())
+                }
+            }
+        }
+        checked::ExprKind.Fail => {
+            adjustment = checked::Adjustment.InjectError
+            operand = outer.kind.operand
+        }
+        _ => {
+            s->missing(1613)
+            return
+        }
+    }
+    let value: checked::ValueRow = s.events.outer_value(site)
+    // The fit already replaced s.value. Borrow the staged owner before
+    // adding its view, so the home stays on the inner occurrence.
+    if (
+        (adjustment == null || adjustment == checked::Adjustment.EraseInterface)
+        && !writable
+        && operand != null
+        && s.events.completed == site
+        && s.events.uses[usize(site - 1)].owner == WalkOwner.Value
+    ) {
+        s->pending_owner(site, operand, false, false)
+    }
+    // Optional injection preserves borrowed payloads, including call views.
+    let borrowed_view: bool = (
+        adjustment == checked::Adjustment.InjectOptional && value.mode == checked::Mode.ReadView
+    )
+    // Only this return's fitted operand can borrow a non-plain payload.
+    // A failure is still passed by value; an owner can't enter this path.
+    let result: bool = (
+        site == s.events.returning_view
+        && adjustment != checked::Adjustment.InjectError
+        && (
+            value.mode == checked::Mode.ReadPlace
+            || value.mode == checked::Mode.ReadView
+            || value.mode == checked::Mode.ReadPlaceLeaf
+            || value.mode == checked::Mode.WritePlace
+            || value.mode == checked::Mode.WritePlaceSuccess
+            || value.mode == checked::Mode.Copy
+        )
+    )
+    if (
+        operand == null
+        || operand != s.events.uses[usize(site - 1)].expr
+        || (
+            (
+                (
+                    adjustment != null
+                    && adjustment != checked::Adjustment.EraseInterface
+                    && s.events.uses[usize(site - 1)].owner != WalkOwner.Value
+                    && value.mode != checked::Mode.Copy
+                    && value.backing != checked::Backing.Place
+                    && s.events.uses[usize(site - 1)].value.backing != checked::Backing.Place
+                )
+                || (
+                    (adjustment == null || adjustment == checked::Adjustment.EraseInterface)
+                    && value.backing != checked::Backing.Place
+                    && s.events.uses[usize(site - 1)].owner != WalkOwner.Borrowed
+                    && value.mode == checked::Mode.Value
+                )
+            )
+            && !result
+            && !borrowed_view
+            && !s->plain(b, value.source)
+        )
+    ) {
+        s->missing(1613)
+        return
+    }
+    var mode: checked::Mode = value.mode
+    if writable {
+        mode = checked::Mode.WriteView
+    } else if adjustment == null || adjustment == checked::Adjustment.EraseInterface {
+        mode = checked::Mode.ReadView
+    } else if adjustment == checked::Adjustment.InjectError {
+        mode = checked::Mode.Value
+    } else if mode == checked::Mode.ReadPlace {
+        mode = checked::Mode.ReadPlaceLeaf
+    } else if mode == checked::Mode.WritePlace {
+        if adjustment == checked::Adjustment.InjectSuccess {
+            mode = checked::Mode.WritePlaceSuccess
+        } else {
+            mode = checked::Mode.WritePlaceLeaf
+        }
+    }
+    s.events->inject(site, checked::ValueRow{ source: outer.type, mode: mode, .. }, adjustment)
+    s.events.uses[usize(site - 1)].expr = expr
+}
+
+fn (f: mut WalkEvents)->inject(
+    site: u32,
+    value: checked::ValueRow,
+    adjustment: ?checked::Adjustment,
+) {
+    let use: mut WalkUse = mut f.uses[usize(site - 1)]
+    let inner: u32 = use.injection
+    f.injections->push(
+        WalkInjection{ value: value, adjustment: adjustment, inner: inner, operand: use.expr },
+    )
+    if adjustment != checked::Adjustment.InjectOptional {
+        use.static_borrow = false
+    }
+    use.injection = u32(f.injections.len())
+}
+
+fn (i: WalkInjection).publish(
+    rows: mut checked::FactRows,
+    site: checked::OccId,
+    occ: checked::Occurrence,
+    next: u32,
+    prefix: u32,
+) {
+    var wrapper: checked::Occurrence = occ
+    wrapper.role = checked::Role.Expression
+    wrapper.value = checked::ValueId{ index: next }
+    var value: checked::ValueRow = i.value
+    if value.backing == checked::Backing.Place {
+        value.place.index += prefix
+    }
+    rows->push_value(value)
+    rows->push_occurrence(wrapper)
+    if i.adjustment == null {
+        return
+    }
+    rows->add_boundary(
+        checked::Boundary{
+            site: site,
+            role: checked::BoundaryRole.Projection,
+            input: checked::OccId{ index: site.index + 1 },
+            destination: checked::Destination.Join{ site: site },
+            adjustment: i.adjustment,
+            ..
+        },
+    )
+}
+
+// Slots for an operand of literals, whose first one says how many.
+fn (f: mut WalkEvents)->reserve_literals(count: u32) u32 {
+    let site: u32 = f->reserve_literal()
+    if site != 0 && count > 1 {
+        for _ in 1..<count {
+            f->reserve_literal()
+        }
+        f.uses[usize(site - 1)].end = site + count
+    }
+    return site
+}
+
+fn (f: mut WalkEvents)->reserve_literal() u32 {
+    let site: u32 = f->reserve()
+    if site != 0 {
+        f->finish(site)
+    }
+    return site
+}
+
+// The checker infers the right type before a leading numeric literal. Its
+// wire position was reserved before the right subtree, so only the literals
+// move. No right-hand site or cleanup reference needs patching.
+fn (s: mut Walk)->literal_fact(site: u32) {
+    if site == 0 || s.reason != 0 || s.pending != 0 {
+        return
+    }
+    let f: mut WalkEvents = mut s.events
+    let count: usize = usize(f.uses[usize(site - 1)].end - site)
+    let from: usize = f.uses.len() - count
+    let root: WalkUse = f.uses[from]
+    if root.expr != s.value || root.parent != f.current || from < usize(site - 1) + count {
+        s->missing(1606)
+        return
+    }
+    let shift = u32(from) - (site - 1)
+    for i in 0..<count {
+        var use: WalkUse = f.uses[from + i]
+        use.end -= shift
+        if i != 0 {
+            use.parent -= shift
+        }
+        f.uses[usize(site - 1) + i] = use
+    }
+    f.uses->keep_first(from)
+}
+
+// The narrowed read and its place share a reservation. Finish the declared
+// read first; each successful narrowing projects the preceding place.
+fn (s: mut Walk)->payload_fact(b: BodyInput, site: u32, t: checked::Type, depth: u32) {
+    if site == 0 || s.reason != 0 || s.pending != 0 {
+        return
+    }
+    let input: checked::ValueRow = s.events.outer_value(site)
+    if input.backing != checked::Backing.Place {
+        s->missing(1609)
+        return
+    }
+    var mode: checked::Mode = input.mode
+    if mode == checked::Mode.Value && !s->plain(b, t) {
+        mode = checked::Mode.ReadView
+    }
+    let f: mut WalkEvents = mut s.events
+    let value = checked::ValueRow{
+        source: t,
+        mode: mode,
+        place: checked::PlaceId{ index: u32(f.projections.len()) },
+        backing: checked::Backing.Place,
+    }
+    f.projections->push(WalkProjection{ site: site, step: checked::Step.Payload, depth: depth, .. })
+    f->inject(site, value, checked::Adjustment.Unwrap)
+    f.uses[usize(site - 1)].expr = s.value
+}
+
+// recover_optional can wrap a shallower payload than the narrowed read.
+// Withdraw just the projection suffix created at this site, preserving
+// the underlying place and all projections belonging to its children.
+fn (f: mut WalkEvents)->restore_payload(site: u32, operand: checked::ExprId, want: checked::Type) {
+    var link: u32 = f.uses[usize(site - 1)].injection
+    var end: usize = f.projections.len()
+    for link != 0 && end > 0 {
+        let previous: WalkInjection = f.injections[usize(link - 1)]
+        if (
+            (
+                previous.adjustment != checked::Adjustment.Unwrap
+                && previous.adjustment != checked::Adjustment.Take
+            )
+            || f.projections[end - 1].site != site
+        ) {
+            return
+        }
+        end -= 1
+        link = previous.inner
+        let t: checked::Type
+        if link == 0 {
+            t = f.uses[usize(site - 1)].value.source
+        } else {
+            t = f.injections[usize(link - 1)].value.source
+        }
+        if t == want {
+            f.projections->keep_first(end)
+            f.uses[usize(site - 1)].expr = operand
+            f.uses[usize(site - 1)].injection = link
+            return
+        }
+    }
+}

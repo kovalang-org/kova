@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Check that a body starts with nothing left over from the one before it.
 
-One `Forward` checks every body. A mark or a list that outlives its body can
+One `Walk` checks every body. A mark or a list that outlives its body can
 prove something about the next one, whose expressions and places have the same
-numbers. So `start_job` sets every field of `Forward` back, and `reset` every
+numbers. So `start_job` sets every field of `Walk` back, and `reset` every
 field of the records in it that keep their lists; a field that must stay is
 named here, with the reason.
 """
@@ -13,17 +13,17 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-READS = r'src/checker/(?:forward|forward_facts|forward_demand|forward_cleanup|forward_iteration|forward_finish_aliases)\.kova$'
+READS = r'src/checker/(?:walk|walk_facts|walk_demand|walk_cleanup|walk_iteration|walk_finish_aliases)\.kova$'
 WHERE = 'src/checker'
 
 # (file, record, the function that empties it)
 RECORDS = [
-    ('forward.kova', 'Forward', 'start_job'),
-    ('forward_facts.kova', 'ForwardEvents', 'reset'),
-    ('forward_demand.kova', 'ForwardDemands', 'reset'),
-    ('forward_cleanup.kova', 'ForwardCleanup', 'reset'),
-    ('forward_iteration.kova', 'ForwardIteration', 'reset'),
-    ('forward_finish_aliases.kova', 'ForwardAliases', 'reset'),
+    ('walk.kova', 'Walk', 'start_job'),
+    ('walk_facts.kova', 'WalkEvents', 'reset'),
+    ('walk_demand.kova', 'WalkDemands', 'reset'),
+    ('walk_cleanup.kova', 'WalkCleanup', 'reset'),
+    ('walk_iteration.kova', 'WalkIteration', 'reset'),
+    ('walk_finish_aliases.kova', 'WalkAliases', 'reset'),
 ]
 NAMES = 'the local of each name, taken out when its block ends, however the body ends'
 MODE = 'how this checker runs, the same for every body'
@@ -31,14 +31,14 @@ CALLER = 'set for the body by its caller, before the start'
 PACKAGE = 'a fact of the package, set once before its bodies'
 TABLE = 'a table of the package, which only grows'
 WALK = 'carried from one walk of a body to the next, and emptied by its caller'
-STAYS = {'Forward': {
+STAYS = {'Walk': {
     'child': MODE, 'constant': MODE,
     'supplied': CALLER, 'start': CALLER, 'end': CALLER, 'file': CALLER, 'recover_syntax': CALLER,
     'open_defaults': CALLER, 'printed': CALLER,
     'out': TABLE, 'names': TABLE, 'builtins': TABLE, 'records': TABLE,
     'slots': NAMES,
     'rewalks': WALK, 'lost': WALK, 'walks': WALK,
-}, 'ForwardDemands': {'c_marked': PACKAGE}}
+}, 'WalkDemands': {'c_marked': PACKAGE}}
 
 
 def fields(text, record):

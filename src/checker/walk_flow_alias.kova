@@ -1,0 +1,620 @@
+//! A conflicting argument has already been checked. Diagnose the
+//! overlapping loans at that turn, before the call releases them. Leave
+//! unresolved item addresses and multi-argument ordering to fallback.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// The argument which triggered the conflict can be either the reader
+// or the writer. Match its neighbour to the pending loan, then describe
+// the writer first and edit only the read, regardless of argument order.
+fn (s: mut Walk)->call_alias(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    f: Callee,
+    args: []ast::ExprRef,
+    j: usize,
+    errors: usize,
+    changes: usize,
+    received: usize,
+) bool {
+    if s.child || s.spawn_depth != null || f.types.params.len() < 2 || args.len() == 0 {
+        return false
+    }
+    let pair: ?FlowPair = s.held_pair(b, src, a, call, f, args, j)
+    if pair == null || !s->held_together(b, src, a, call, f, pair) {
+        return s->later_argument_use(b, src, a, call, f, args, j)
+    }
+    // The argument's own report comes before the conflict in this list.
+    if (
+        s.reports.items.len() == errors + 2
+        && !s.held_view(a, pair.x)
+        && !s.held_view(a, pair.y)
+        && s.explained(errors)
+    ) {
+        s->told_by(errors, a.expr(call).start)
+    }
+    if received < errors {
+        s->explain_receiver(received, pair, a.expr(call).start)
+    }
+    s->refused_writes(src, a, call, args, changes)
+    return true
+}
+
+fn flow_label(name: String, i: usize) String {
+    if name == "_" {
+        return "for its ${ordinal_word(i)} value"
+    }
+    return "for `${name}`"
+}
+
+// A streaming hole reads while append is already writing. A non-streaming
+// call does not hold this exclusive loan until argument evaluation ends.
+fn (s: mut Walk)->append_conflict(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    let call: ?ast::ExprRef = s.void_try
+    if call == null || s.child || s.path == 0 {
+        return false
+    }
+    let k: ast::ExprKind = a.expr(call).kind
+    let dest: ast::ExprRef
+    match k {
+        ast::ExprKind.MethodCall => {
+            if !k.arrow || k.name.text(src) != "append" {
+                return false
+            }
+            dest = k.object
+        }
+        _ => return false
+    }
+    let path: u32 = s.path_of(src, a, dest)
+    if path == 0 || a.expr(e).start < a.expr(dest).end {
+        return false
+    }
+    for loan in s.loans {
+        if !loan.streaming || loan.path != path {
+            continue
+        }
+        let out: String = source_of(src, a, dest)
+        let x: String = source_of(src, a, e)
+        let what: String
+        if (
+            s.overlap(path, s.path)
+            || (
+                s.writable_binding(s.root(s.path)) && s.binding_root(s.root(s.path)) == s.root(path)
+            )
+        ) {
+            what = "`${x}`"
+        } else if s.overlap(path, s.origin(s.path)) {
+            what = "`${x}`, a view of `${out}`"
+        } else {
+            return false
+        }
+        let message = "`append` writes straight into `${out}`, so its interpolation can't read or borrow ${what}"
+        let fix = "compute the `\${…}` value in a `let` before `append`, then interpolate that local; if it's a view of the destination, make an owned copy first"
+        s.reports->add(src, a.expr(e).start, "same-value", own message, own fix)
+        s.reason = 1128
+        return true
+    }
+    return false
+}
+
+fn (s: Walk).alias_source(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    loan: u32,
+) ?String in src {
+    var path: u32 = s.path_of(src, a, e)
+    for path != 0 && path != loan && s.origin(path) == loan {
+        let init: ?ast::ExprRef = s.binding_value(a, s.root(path))
+        if init == null {
+            return null
+        }
+        let next: u32 = s.path_of(src, a, init)
+        if next == loan {
+            return source_of(src, a, init)
+        }
+        let k: ast::ExprKind = a.expr(init).kind
+        match k {
+            ast::ExprKind.MethodCall => {
+                if !k.arrow && s.path_of(src, a, k.object) == loan {
+                    return source_of(src, a, k.object)
+                }
+            }
+            ast::ExprKind.Index => {
+                if s.item_access(src, a, k.object, loan) {
+                    return source_of(src, a, init)
+                }
+            }
+            _ => {}
+        }
+        if next == 0 || s.root(next) >= s.root(path) {
+            return null
+        }
+        path = next
+    }
+    return null
+}
+
+// A place given, with `mut` or without, for a raw pointer: the call may keep
+// that past the borrow, so the address is taken in words.
+fn (s: mut Walk)->kept_borrow(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    f: Callee,
+    p: ParamType,
+) bool {
+    if (
+        s.child
+        || src.in_std
+        || f.access.src.in_std()
+        || f.iterator_
+        || p.writable
+        || p.owned
+        || p.name == ""
+        || b.types.pointee(p.type.base()) == null
+        || (s.depth != 1 && !s.told_first(b, src, a, e, false))
+    ) {
+        return false
+    }
+    let node: ast::Expr = a.expr(arg)
+    let place: ast::ExprRef
+    let mark: String
+    match node.kind {
+        ast::ExprKind.BorrowMut => {
+            place = node.kind.value.strip_parens(a)
+            mark = "mut "
+        }
+        ast::ExprKind.Name, ast::ExprKind.Paren => {
+            place = arg.strip_parens(a)
+            mark = ""
+        }
+        _ => return false
+    }
+    let held: checked::Type = s.declared_type(b, src, a, place)
+    let decl: SignatureRow!RowError = b.sig_at(f.slot)
+    if (
+        held == checked::ERR
+        || held.is_union()
+        || b.types.pointee(held.base()) != null
+        || b.types.c_function(held.base()) != null
+        || decl.error != null
+    ) {
+        return false
+    }
+    s->control_fix(
+        b,
+        src,
+        node.start,
+        "borrow-pointer",
+        "`${p.name}` of `${decl.name}` is a raw pointer, which `${decl.name}` may keep past the call, and a borrow ends with the call",
+        RulesEdit{
+            start: node.start,
+            end: node.end,
+            text: "ptr::of(${mark}${source_of(src, a, place)})",
+            import_: "std::ptr",
+            ..
+        },
+    )
+    let last: diag::Diagnostic = s.reports.items[s.reports.items.len() - 1]
+    s.failure.told = diag::LineCol{ line: last.line, col: last.col }
+    return true
+}
+
+// The argument wrapper was rejected before any operand was evaluated.
+// Keep an edit only for a place we can identify at this turn. No call
+// row survives, and the declaration supplies the parameter wording.
+fn (s: mut Walk)->argument_mode(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    f: Callee,
+    p: ParamType,
+    want: checked::Type,
+    rest: []ast::ExprRef,
+) bool {
+    if (
+        s.child
+        || f.iterator_
+        || p.name == ""
+        || p.name == "_"
+        || (s.depth != 1 && !s.told_first(b, src, a, e, false))
+    ) {
+        return false
+    }
+    let span: ast::Expr = a.expr(e)
+    let node: ast::Expr = a.expr(arg)
+    let value: ast::ExprRef
+    match node.kind {
+        ast::ExprKind.BorrowMut => {
+            if p.writable {
+                return false
+            }
+            value = node.kind.value
+        }
+        ast::ExprKind.Give => {
+            if !p.writable {
+                return false
+            }
+            value = node.kind.value
+        }
+        _ => {
+            if !p.writable {
+                return false
+            }
+            value = arg
+        }
+    }
+    let decl: SignatureRow!RowError = b.sig_at(f.slot)
+    if decl.error != null {
+        return false
+    }
+    let callee: String = decl.name
+    let name = "`${p.name}`"
+    let x: String = source_of(src, a, value)
+    let before: String = src.text[usize(span.start)..<usize(node.start)]
+    let after: String = src.text[usize(node.end)..<usize(span.end)]
+    var path: u32 = s.path_of(src, a, value)
+    var t: checked::Type = s.declared_type(b, src, a, value)
+    if path == 0 && p.writable && s.reason == 58 && binding_root(src, a, value) != null {
+        // An item, or a field nothing has read yet: its own errors come first.
+        let errors: usize = s.reports.items.len()
+        s.reason = 0
+        t = s->expr(mut b, src, a, value, checked::ERR)
+        path = s.path
+        if s.reason != 0 || path == 0 || s.reports.items.len() != errors {
+            s.reason = 58
+            return false
+        }
+        s.reason = 58
+    }
+    if path != 0 && t == checked::ERR {
+        return false
+    }
+    if !p.writable {
+        if path == 0 {
+            return false
+        }
+        // Numeric intrinsic operands are described by role, not by
+        // the parameter name on the implementing declaration.
+        let op: ?RulesNumberTypeOp = number_type_op(f.short)
+        if f.access.src.in_std() && !f.on_value && op != null {
+            let what: String
+            match op {
+                RulesNumberTypeOp.Parse, RulesNumberTypeOp.ParseUnsigned => what = "the text"
+                _ => return false
+            }
+            return s->sole_mut(b, src, a, e, arg, what)
+        }
+        let msg: String
+        let input: String
+        if p.owned {
+            msg = "`${callee}` takes ${name} with `own`, so it is passed without `mut`: the value moves to the function, which with `mut` would only borrow it"
+            if b.types.body_plain(t) {
+                input = x.clone()
+            } else {
+                input = "own ${x}"
+            }
+        } else {
+            msg = "`${callee}` takes ${name} read-only, so it is passed without `mut`: `mut` marks a value the call may change"
+            input = x.clone()
+        }
+        var fix = "write `${before}${input}${after}`"
+        if p.owned && b.is_loaded_slice(p.type) && b.types.list_item(t) != null {
+            let ty: String = b.table_type_name(t, src, b.units)
+            fix->append(
+                ", which consumes `${x}`; to keep `${x}`, empty: `${before}mem::replace(mut ${x}, ${ty}.new())${after}`",
+            )
+        }
+        s.reports->add(src, node.start, "extra-mut", own msg, own fix)
+        return true
+    }
+    let msg = "`${callee}` takes ${name} as `mut`, so it may change it, and the call says so: the value is borrowed with `mut`"
+    if path == 0 {
+        if !want.is_int() || !s.can_suggest_y(b, src) {
+            return false
+        }
+        match node.kind {
+            ast::ExprKind.Int => {}
+            _ => return false
+        }
+        let ty: String = b.table_type_name(want, src, b.units)
+        let fix = "with `mut`, the call borrows a place: hold the value in a `var` first, as in `var y: ${ty} = ${x}`, and pass `mut y`"
+        s.reports->add(src, node.start, "missing-mut", own msg, own fix)
+        return true
+    }
+    // One call shows every `mut` it needs, and each place without one is
+    // reported beside the first.
+    var marks = List<u32>.new()
+    for n, other in rest {
+        let formal: ParamType = f.types.params[f.types.params.len() - rest.len() + n]
+        match a.expr(other).kind {
+            ast::ExprKind.BorrowMut => {
+                if !formal.writable {
+                    return false
+                }
+            }
+            _ => {
+                if formal.writable {
+                    // One that needs other words leaves the call undecided.
+                    if !s.unmarked_place(b, src, a, other, formal) {
+                        return false
+                    }
+                    marks->push(u32(n))
+                }
+            }
+        }
+    }
+    var call = "${before}mut ${x}"
+    var from: u32 = node.end
+    for n in marks {
+        let start: u32 = a.expr(rest[usize(n)]).start
+        call->append("${src.text[usize(from)..<usize(start)]}mut ")
+        from = start
+    }
+    call->append(src.text[usize(from)..<usize(span.end)])
+    if !s->report_unmarked(b, src, a, node.start, value, path, msg, call) {
+        return false
+    }
+    for n in marks {
+        let other: ast::ExprRef = rest[usize(n)]
+        let formal: ParamType = f.types.params[f.types.params.len() - rest.len() + usize(n)]
+        s->report_unmarked(
+            b,
+            src,
+            a,
+            a.expr(other).start,
+            other,
+            s.path_of(src, a, other),
+            "`${callee}` takes `${formal.name}` as `mut`, so it may change it, and the call says so: the value is borrowed with `mut`",
+            call,
+        )
+    }
+    return true
+}
+
+// `u8.wrap(mut n)`: what a number type's function takes is told by its role.
+fn (s: mut Walk)->sole_mut(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    what: String,
+) bool {
+    let value: ast::ExprRef
+    let mark: ast::ExprKind = a.expr(arg).kind
+    match mark {
+        ast::ExprKind.BorrowMut => value = mark.value
+        _ => return false
+    }
+    let call: ast::Expr = a.expr(e)
+    match call.kind {
+        ast::ExprKind.MethodCall => {
+            let callee = "${source_of(src, a, call.kind.object)}.${call.kind.name.text(src)}"
+            s->control_fix(
+                b,
+                src,
+                a.expr(arg).start,
+                "extra-mut",
+                "`${callee}` takes ${what} read-only, so it is passed without `mut`: `mut` marks a value the call may change",
+                RulesEdit.of(call, "${callee}(${source_of(src, a, value)})"),
+            )
+            return true
+        }
+        _ => return false
+    }
+}
+
+// `n.format(out)`: the string that a value is written into needs its `mut`.
+fn (s: mut Walk)->unmarked_out(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+) bool {
+    let node: ast::Expr = a.expr(arg)
+    match node.kind {
+        ast::ExprKind.Name, ast::ExprKind.Field => {}
+        _ => return false
+    }
+    let path: u32 = s.path_of(src, a, arg)
+    if s.reason != 0 || path == 0 || s.declared_type(b, src, a, arg) != checked::STRING {
+        return false
+    }
+    let span: ast::Expr = a.expr(e)
+    let call = "${src.text[usize(span.start)..<usize(node.start)]}mut ${src.text[usize(node.start)..<usize(span.end)]}"
+    let msg = "`format` takes `${source_of(src, a, arg)}` as `mut`, so it may change it, and the call says so: the value is borrowed with `mut`"
+    return s->report_unmarked(b, src, a, node.start, arg, path, msg, call)
+}
+
+// Whether a later argument is a place that only lacks the `mut` its parameter
+// asks for. Its type isn't compared before the mark is there.
+fn (s: Walk).unmarked_place(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+    p: ParamType,
+) bool {
+    match a.expr(arg).kind {
+        ast::ExprKind.Name => {}
+        _ => return false
+    }
+    if p.name == "" || p.name == "_" {
+        return false
+    }
+    let path: u32 = s.path_of(src, a, arg)
+    if path == 0 {
+        return false
+    }
+    let slot: usize = s.root(path)
+    return (
+        (s.locals[slot - 1].writable || s.declared_let(src, slot))
+        && s.declared_type(b, src, a, arg) != checked::ERR
+    )
+}
+
+// A local whose `let` can become a `var`.
+fn (s: Walk).declared_let(src: diag::Source, slot: usize) bool {
+    let start: usize = usize(s.locals[slot - 1].start)
+    return slot > s.parameters && start >= 4 && src.text[(start - 4)..<start] == "let "
+}
+
+// How a name that is no `let` of its own can be lent with `mut`.
+fn (s: Walk).writable_name(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    slot: usize,
+    call: String,
+) ?String {
+    let local: WalkLocal = s.locals[slot - 1]
+    if s.child || b.fact_key.test_ || !b.display_ready(local.type, 0) || local.lock_data {
+        return null
+    }
+    let name: String = s.source_name(checked::LocalId.of(s.local_base + local.index))
+    let ty: String = b.table_type_name(local.type, src, b.units)
+    if slot > s.parameters {
+        let loop: ?ItemLoop = s.item_loop(src, a, local.start)
+        let kept: String
+        if loop != null && !loop.is_position {
+            let line: ?String = s.lendable_list(src, a, loop.items)
+            if line != null {
+                return "${line}${loop.writable_header()}, and `${call}`"
+            }
+            kept = "; the list stays as it is"
+        } else {
+            kept = ""
+        }
+        var copy: String = name.clone()
+        if !b.types.is_plain(local.type) {
+            var seen = Set<u32>.new()
+            if b.types.is_slice(local.type) || b.types.cloned_of(local.type, mut seen) != Has.Yes {
+                return null
+            }
+            copy->append(".clone()")
+        }
+        return "`${name}` is read-only: copy it into a `var`, as in `var ${name}_copy: ${ty} = ${copy}`, and pass that with `mut`${kept}"
+    }
+    if local.owned {
+        return null
+    }
+    if local.index == 0 && s.method != null {
+        let short: String = s.method.text(src)
+        return "write `${call}`, and declare `${short}` on a `mut` value: `fn (${name}: mut ${ty})->${short}(…)`"
+    }
+    return "write `${call}`, and take `${name}` as `mut`: `${name}: mut ${ty}`"
+}
+
+// What has to change before a loop can borrow `items` with `mut`, as the
+// start of a sentence, or null where the list is only read here. A row of a
+// list of lists needs the loop that gives it changed too.
+fn (s: Walk).lendable_list(src: diag::Source, a: ast::Arena, items: ast::ExprRef) ?String {
+    var from: ast::ExprRef = place_start(a, items)
+    let k: ast::ExprKind = a.expr(from).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            if k.name.text(src) == "chunks" {
+                from = place_start(a, k.object)
+            }
+        }
+        _ => {}
+    }
+    let slot: usize
+    let start: ast::ExprKind = a.expr(from).kind
+    match start {
+        ast::ExprKind.Name => slot = s.slot(src.spelling(start.text))
+        _ => return null
+    }
+    if slot == 0 {
+        return null
+    }
+    let local: WalkLocal = s.locals[slot - 1]
+    if local.writable {
+        return ""
+    }
+    let outer: ?ItemLoop = s.item_loop(src, a, local.start)
+    if outer != null {
+        if outer.is_position || outer.iterator_ {
+            return null
+        }
+        let before: ?String = s.lendable_list(src, a, outer.items)
+        if before == null {
+            return null
+        }
+        return "${before}write `for ${outer.vars} in mut ${outer.list} {`, then "
+    }
+    if !local.owned || local.state.loan != 0 || !s.declared_let(src, slot) {
+        return null
+    }
+    return "declare `${s.source_name(checked::LocalId.of(s.local_base + local.index))}` with `var` on line ${src.line_col(local.start).line}, then "
+}
+
+fn (s: mut Walk)->report_unmarked(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    at: u32,
+    value: ast::ExprRef,
+    path: u32,
+    msg: String,
+    call: String,
+) bool {
+    let slot: usize = s.root(path)
+    let local: WalkLocal = s.locals[slot - 1]
+    let mut_arg = diag::Piece{ start: at, end: a.expr(value).start, text: "mut ", .. }
+    var pieces = List<diag::Piece>.from([own mut_arg])
+    var fix = "write `${call}`"
+    if !local.writable && !s.declared_let(src, slot) {
+        let note: ?String = s.writable_name(b, src, a, slot, call)
+        if note == null {
+            return false
+        }
+        fix = note.clone()
+        pieces->clear()
+    } else if !local.writable {
+        let line: u32 = src.line_col(local.start).line
+        let root = String.over(
+            s.out.text(s.out.local_row(checked::LocalId.of(s.local_base + local.index)).name),
+        )
+        fix->append(", and declare `${root}` with `var` on line ${line}")
+        pieces->push(diag::Piece{ start: local.start - 4, end: local.start - 1, text: "var", .. })
+    }
+    s.reports->add_edit(src, at, "missing-mut", msg.clone(), own fix, own pieces)
+    return true
+}
+
+fn (s: Walk).failed_flow_expression() bool {
+    if s.literal_poison != null {
+        return true
+    }
+    let last: diag::Diagnostic = s.reports.items[s.reports.items.len() - 1]
+    let told: ?diag::LineCol = s.failure.told
+    if told != null && told.line == last.line && told.col == last.col {
+        return true
+    }
+    let code: String = last.name
+    return (
+        code == "same-value"
+        || code == "same-place"
+        || code == "moved"
+        || code == "borrowed"
+        || code == "missing-mut"
+        || code == "extra-mut"
+        || code == "type-mismatch"
+        || code == "pointer-cast-needed"
+        || code == "maybe-null"
+        || code == "maybe-error"
+        || code == "narrowing-ended"
+        || code == "not-a-path"
+    )
+}

@@ -1,0 +1,627 @@
+import kova_compiler::diag
+import kova_compiler::ast
+import kova_compiler::c_table
+import kova_compiler::checked
+
+pub fn (c: mut Rules)->type_call(e: ast::ExprRef) ?RulesMethod!BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    let object: ast::ExprRef
+    let name: ast::Name
+    let args: ast::Run<ast::ExprRef>
+    let arrow: bool
+    match call {
+        ast::ExprKind.MethodCall => {
+            object = call.object
+            name = call.name
+            args = call.args
+            arrow = call.arrow
+        }
+        _ => panic("C type call must be a method call")
+    }
+    let pc: ast::ExprKind = c.file.arena.expr(object).kind
+    let written: String
+    let start: u32
+    let type_at: u32
+    match pc {
+        ast::ExprKind.PathCall => {
+            written = "c::${pc.name.text(c.src)}"
+            start = pc.module.start
+            type_at = pc.name.start
+        }
+        _ => panic("C type must be a path")
+    }
+    let t: checked::Type = try c->written_c_type(written, start, null)
+    if t == checked::ERR {
+        for j in 0..<args.len() {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+            try c->arg_alone(arg)
+        }
+        return null
+    }
+    let called: String = name.text(c.src).clone()
+    if called != "zero" || args.len() > 0 || arrow {
+        for j in 0..<args.len() {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+            try c->arg_alone(arg)
+        }
+        let idx: ?u32 = t.named_index()
+        let row: ?TypeRow
+        if idx != null {
+            row = try c->table_type_at(idx)
+        } else {
+            row = null
+        }
+        let first: ?String
+        if row != null && row.fields.len() > 0 {
+            first = row.fields[0].name.clone()
+        } else {
+            first = null
+        }
+        let v: String = try c.fresh_named("v")
+        let fix: String
+        if first != null {
+            fix = "write `var ${v} = ${written}.zero()`, then assign the fields that aren't zero, as `${v}.${first} = …`"
+        } else {
+            fix = "write `${written}.zero()`"
+        }
+        let join: String
+        if arrow {
+            join = "->"
+        } else {
+            join = "."
+        }
+        c->report(
+            name.start,
+            "unknown-function",
+            "a type of `c.h` has one function, `zero()`, which gives a value of it with every byte zero, and `${written}${join}${called}(…)` is not it",
+            own fix,
+        )
+        return null
+    }
+    let unbuilt: ?RulesUnbuilt = try c->unbuilt(t)
+    if unbuilt != null {
+        try c->unbuilt_record(type_at, unbuilt.why, written)
+        return null
+    }
+    let zero: checked::ExprKind
+    if t.named_index() != null {
+        zero = checked::ExprKind.ZeroRecord
+    } else if t.is_optional() {
+        zero = checked::ExprKind.Null
+    } else if t == checked::BOOL {
+        zero = checked::ExprKind.Bool{ value: false }
+    } else if t.is_float() {
+        zero = checked::ExprKind.Float{ bits: 0 }
+    } else {
+        zero = checked::ExprKind.Int{ value: checked::Int128.of_u64(0) }
+    }
+    return RulesMethod.Value{ expr: c->new_expr(t, zero) }
+}
+
+pub fn (c: mut Rules)->c_struct_field(
+    s: u32,
+    record: ObjectRef,
+    object: ast::ExprRef,
+    name: ast::Name,
+    write: bool,
+) ?u32!BodyError {
+    let x: String = c.source(object)
+    let word: String = name.text(c.src).clone()
+    let r: ?ForeignLayout = c.input.types.record_layout(checked::Type.of_named(record.id))
+    if r == null {
+        return c->unhandled("c_structs:recordType")
+    }
+    let spelling: String = r.spelling.clone()
+    // The record carries its header even when this file doesn't bind `c`.
+    let h: ForeignHeader = c.abi_header(r.header)
+    let slot: ?u32 = h.macros.get(word)
+    if slot != null {
+        let mac: c_table::Macro = h.table.macros()[usize(slot)].value
+        if !mac.function_like {
+            if mac.path.len() > 0 {
+                return try c->macro_field(s, object, name, h.number, slot)
+            }
+            let text: String = one_space(h.text(mac.at.text))
+            let fix: String = c.accessor_fix(spelling, object, word, "T", write)
+            c->report(
+                name.start,
+                "c-macro",
+                "`${word}` is a macro of `c.h`, `${text}`, and after `.` a macro is a field's name only where its text is names joined by `.`",
+                own fix,
+            )
+            return null
+        }
+    }
+    let info: TypeRow = try c->table_type_at(s)
+    let count: usize = info.fields.len()
+    // The declaration collector stores direct fields inline. Anonymous and
+    // promoted fields carry a C place descriptor.
+    let field: ?u32 = c.types_field(s, word)
+    if field != null {
+        if info.fields[usize(field)].declared_c_field() {
+            return field
+        }
+    }
+    let m: ?RulesHeldMember = try c->held_member(s, word)
+    if m != null {
+        if m.no_form {
+            let what: String
+            let ct: String
+            if m.bits != null {
+                what = "a bit-field, `${m.c_type} ${m.name} : ${m.bits}`,"
+                ct = m.c_type.clone()
+            } else if m.why.contains("volatile") {
+                what = "a `volatile` field, `volatile ${m.c_type} ${m.name}`,"
+                ct = m.c_type.clone()
+            } else {
+                what = "a `${m.c_type}`,"
+                if m.c_type.starts_with("long double") {
+                    ct = "double"
+                } else {
+                    ct = "T"
+                }
+            }
+            let named: String = try c->type_named_text(s)
+            let fix: String = c.accessor_fix(spelling, object, word, ct, write)
+            c->report(
+                name.start,
+                "c-field",
+                "`${x}.${word}` is ${what} which has no form here: the rest of `${named}` is reached, and this field is read and assigned in C",
+                own fix,
+            )
+            return null
+        }
+        c->report(
+            name.start,
+            "not-built",
+            "`${x}.${word}` is ${m.why} not built yet",
+            "until it is, read and assign it in C: a function of the package's C sources, declared in `c.h`, that takes the struct",
+        )
+        return null
+    }
+    var near: Nearest = Nearest{ name: word.clone(), .. }
+    var list = ""
+    var shown: usize = 0
+    for i in 0..<count {
+        if c.input.types.row(s).fields[i].declared_c_field() {
+            let n: String = c.input.types.row(s).fields[i].name
+            near->add(n, "${x}.${n}")
+            shown += 1
+        }
+    }
+    var k: usize = 0
+    for i in 0..<count {
+        if c.input.types.row(s).fields[i].declared_c_field() {
+            if k != 0 {
+                if k + 1 == shown {
+                    list->append(" and ")
+                } else {
+                    list->append(", ")
+                }
+            }
+            list->append("`${c.input.types.row(s).fields[i].name}`")
+            k += 1
+        }
+    }
+    let named: String = try c->type_named_text(s)
+    let fix: String = near.fix() ?? "the fields of `${named}` are ${list}"
+    c->report(name.start, "unknown-field", "`${named}` has no field `${word}`", own fix)
+    return null
+}
+
+pub fn (c: Rules).accessor_fix(
+    spelling: String,
+    object: ast::ExprRef,
+    name: String,
+    c_type: String,
+    write: bool,
+) String {
+    let x: String = c.source(object)
+    let k: ?usize = spelling.index_of(" ")
+    let word: String
+    if k != null {
+        word = spelling[(k + 1)..]
+    } else {
+        word = spelling
+    }
+    let tag: String = word.replace_all(".", "_")
+    let holder: String
+    if spelling.contains(".") {
+        holder = "T"
+    } else {
+        holder = spelling
+    }
+    let type_hint: String
+    if c_type == "T" || holder == "T" {
+        type_hint = ", with a type the language has for `T`,"
+    } else {
+        type_hint = ""
+    }
+    if write {
+        return "add to `c.h` `static inline void ${tag}_set_${name}(${holder} *s, ${c_type} v) { s->${name} = v; }`${type_hint} and write `c::${tag}_set_${name}(mut ${x}, …)`"
+    }
+    return "add to `c.h` `static inline ${c_type} ${tag}_${name}(const ${holder} *s) { return s->${name}; }`${type_hint} and write `c::${tag}_${name}(${x})`"
+}
+
+pub fn (c: mut Rules)->macro_field(
+    s: u32,
+    object: ast::ExprRef,
+    name: ast::Name,
+    number: u32,
+    slot: u32,
+) ?u32!BodyError {
+    let header: ForeignHeader = c.abi_header(number)
+    let text: String = one_space(header.text(header.table.macros()[usize(slot)].value.at.text))
+    let word: String = name.text(c.src).clone()
+    let row: TypeRow = try c->table_type_at(s)
+    for k, field in row.fields {
+        if field.c != null && (field.c.id & MACRO_FIELD) != 0 && field.name == word {
+            return u32(k)
+        }
+    }
+    var expansion = RulesFieldExpansion{ .. }
+    c->expand_field_macro(number, slot, mut expansion)
+    var cur: u32 = s
+    var place = List<String>.new()
+    var offset: u64 = 0
+    var size: u64 = 0
+    var alignment: u64 = 0
+    var last: checked::Type = checked::ERR
+    for j, n in expansion.out {
+        let info: TypeRow = try c->table_type_at(cur)
+        if info.c_record == null {
+            let message = "`${word}` is a macro of `c.h`, `${text}`, and `${expansion.out[..<j].join(".")}` is ${diag::an(try c->type_named_text(cur))}, which has no field `${n}`"
+            try c->table_type_at(s)
+            let record: ?ForeignLayout = c.input.types.record_layout(checked::Type.of_named(s))
+            if record == null {
+                return c->unhandled("c_structs:recordType")
+            }
+            let fix: String = c.accessor_fix(record.spelling, object, word, "T", false)
+            c->report(name.start, "c-macro", own message, own fix)
+            return null
+        }
+        let k: ?u32 = c.types_field(cur, n)
+        if k == null || !info.fields[usize(k)].declared_c_field() {
+            let named: String = try c->type_named_text(cur)
+            let what: String
+            if try c->held_member(cur, n) != null {
+                what = "a field no body reaches,"
+            } else {
+                what = "no field"
+            }
+            let message = "`${word}` is a macro of `c.h`, `${text}`, and `${named}` has ${what} `${n}`"
+            if j == 0 {
+                try c->table_type_at(s)
+                if c.types_field(s, word) != null {
+                    let x: String = c.source(object)
+                    let fix = "C reads `${x}.${word}` as `${x}.${expansion.out[0..].join(".")}` too: in `c.h`, `#undef ${word}` after the `#include` that defines it, or rename the field"
+                    c->report(name.start, "c-macro", own message, own fix)
+                    return null
+                }
+            }
+            try c->table_type_at(s)
+            let record: ?ForeignLayout = c.input.types.record_layout(checked::Type.of_named(s))
+            if record == null {
+                return c->unhandled("c_structs:recordType")
+            }
+            let fix: String = c.accessor_fix(record.spelling, object, word, "T", false)
+            c->report(name.start, "c-macro", own message, own fix)
+            return null
+        }
+        last = info.fields[usize(k)].type
+        let cf: ?RulesCfieldKey = try c->record_field_place(cur, usize(k))
+        if cf == null {
+            return c->unhandled("c_structs:recordType")
+        }
+        place->append(own cf.place)
+        offset += cf.offset
+        size = cf.size
+        alignment = cf.alignment
+        if j + 1 < expansion.out.len() {
+            cur = last.named_index() ?? 0
+        }
+    }
+    let cf = RulesCfieldKey{
+        place: own place,
+        offset: offset,
+        size: size,
+        alignment: alignment,
+        macro: own text,
+        ..
+    }
+    let changed: TypeRow = try c->types_edit(s)
+    let r: ?ForeignLayout = c.input.types.record_layout(checked::Type.of_named(s))
+    if r == null || r.record == null {
+        return c->unhandled("c_structs:recordType")
+    }
+    let h: ForeignHeader = c.abi_header(number)
+    let holder: String = h.macro_holder(r, r.record)
+    return c.input.types->install_macro_field(
+        s,
+        own changed,
+        number,
+        slot,
+        own holder,
+        own word,
+        last,
+        own cf,
+    )
+}
+
+pub fn (c: mut Rules)->borrowed_bool(place: ast::ExprRef, v: checked::ExprId) bool!BodyError {
+    let f: checked::ExprKind = c.out.expr(v).kind
+    match f {
+        checked::ExprKind.Field => {
+            if f.arm != null {
+                return false
+            }
+            let s: ?u32 = c.out.expr(f.object).type.named_index()
+            if s == null {
+                return false
+            }
+            let row: TypeRow = try c->table_type_at(s)
+            let fd: Field = row.fields[usize(f.index)]
+            // Every field of a C record has C placement. Kept rows store
+            // that membership on the record, not on each field.
+            if row.c_record != null && fd.type == checked::BOOL {
+                let x: String = c.source(place)
+                let stem: String = fd.name.clone()
+                let y: String = try c.fresh_named(stem)
+                c->report(
+                    c.file.arena.expr(place).start,
+                    "not-built",
+                    "`${x}` is a `bool` of a C struct, which C may leave at any byte and is read as \"not zero\", and borrowing one with `mut` is not built yet",
+                    "pass a copy and assign it back: `var ${y} = ${x}`, `mut ${y}`, then `${x} = ${y}`",
+                )
+                return true
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+pub fn (c: mut Rules)->off_align(
+    local: u32,
+    steps: checked::Run<checked::PathStep>,
+) ?RulesOffAlign!BodyError {
+    let root: checked::Type = c.rows.locals.rows[usize(local)].type
+    return try c->off_align_steps(root, steps)
+}
+
+pub fn (c: mut Rules)->off_align_steps(
+    root: checked::Type,
+    steps: checked::Run<checked::PathStep>,
+) ?RulesOffAlign!BodyError {
+    var t: checked::Type = root
+    var known: ?u64 = null
+    var need: u64 = 1
+    var size: u64 = 0
+    for j in 0..<usize(steps.count) {
+        let step: checked::PathStep = c.out.step_run(steps)[j]
+        match step {
+            checked::PathStep.Field => {
+                let idx: ?u32 = t.named_index()
+                if idx == null {
+                    return null
+                }
+                let row: TypeRow = try c->table_type_at(idx)
+                let field: Field = row.fields[usize(step.field)]
+                let field_type: checked::Type = field.type
+                if row.c_record == null {
+                    known = null
+                } else {
+                    let record: ?ForeignLayout = c.input.types.record_layout(t)
+                    if record == null || record.layout == null {
+                        return c->unhandled("c_structs:recordType")
+                    }
+                    let base: u64 = known ?? record.layout.align
+                    let place: ?RulesCfieldKey = try c->record_field_place(idx, usize(step.field))
+                    if place == null {
+                        return c->unhandled("c_structs:recordType")
+                    }
+                    known = gcd(base, place.offset)
+                    need = place.alignment
+                    size = place.size
+                }
+                t = field_type
+            }
+            checked::PathStep.VariantField => {
+                known = null
+                let idx: ?u32 = t.named_index()
+                if idx == null {
+                    return null
+                }
+                let row: TypeRow = try c->table_type_at(idx)
+                let arm: u32 = c.out.arm(step.arm).index
+                t = row.variant_record(arm)[usize(step.index)].type
+            }
+            checked::PathStep.Item => {
+                let a: ?u64 = known
+                if a != null {
+                    let array: ?RulesTypesArrayOf = try c->array_of(t)
+                    if array != null {
+                        if array.len != 0 {
+                            size /= array.len
+                        }
+                        known = gcd(a, size)
+                    }
+                }
+                let item: ?checked::Type = try c->alignment_indexed(t)
+                if item == null {
+                    return null
+                }
+                t = item
+            }
+            checked::PathStep.Payload => {
+                known = null
+                let payload: ?checked::Type = narrowed_type(t)
+                if payload == null {
+                    return null
+                }
+                t = payload
+            }
+            checked::PathStep.ErrorOf => return null
+        }
+    }
+    if known != null && known < need {
+        return RulesOffAlign{ known: known, need: need }
+    }
+    return null
+}
+
+fn (s: TypeRow).variant_record(v: u32) []Field in s {
+    let variants: ?List<Variant> = s.variants
+    if variants == null {
+        panic("expected variant record")
+    }
+    return variants[usize(v)].fields
+}
+
+fn field_step(arm: ?checked::ArmId, k: u32) checked::PathStep {
+    if arm != null {
+        return checked::PathStep.VariantField{ arm: arm, index: k }
+    }
+    return checked::PathStep.Field{ field: k }
+}
+
+pub fn (c: mut Rules)->off_align_of(v: checked::ExprId) ?RulesOffAlign!BodyError {
+    var steps = List<checked::PathStep>.new()
+    var base: checked::ExprId = v
+    for {
+        let row: checked::Expr = c.out.expr(base)
+        let k: checked::ExprKind = row.kind
+        match k {
+            checked::ExprKind.Field => {
+                steps->push(field_step(k.arm, k.index))
+                base = k.object
+            }
+            checked::ExprKind.ListIndex => {
+                steps->push(checked::PathStep.Item{ at: k.at })
+                base = k.object
+            }
+            checked::ExprKind.Payload => {
+                steps->push(checked::PathStep.Payload)
+                base = k.operand
+            }
+            checked::ExprKind.ArraySlice => base = k.operand
+            checked::ExprKind.BorrowedSlice => base = k.operand
+            checked::ExprKind.PlaceBound => base = k.then
+            checked::ExprKind.Ref => return try c->off_align(k.local, k.path)
+            _ => {
+                steps->reverse()
+                let before: checked::BodyMark = c.out.extent()
+                let run: checked::Run<checked::PathStep> = c.out->add_steps(steps)
+                let off: ?RulesOffAlign!BodyError = c->off_align_steps(row.type, run)
+                c.out->rewind_to(before)
+                if off.error != null {
+                    return off.error
+                }
+                return off
+            }
+        }
+    }
+}
+
+pub fn (c: mut Rules)->off_align_path(p: RulesPath) ?RulesOffAlign!BodyError {
+    let local: ?u32 = p.local
+    if local == null {
+        return null
+    }
+    var steps = List<checked::PathStep>.new()
+    var t: checked::Type = c.rows.locals.rows[usize(local)].type
+    for j in 0..<usize(p.fields.count) {
+        let step: checked::Text = c.out.text_run(p.fields)[j]
+        let name = String.over(c.out.text(step)).clone()
+        if name == "[]" {
+            // Alignment only reads the step tag, never the subscript.
+            let unused = checked::Index{
+                index: checked::ExprId.of(0),
+                of: checked::IndexOf.Array,
+                loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 0, col: 0, .. },
+            }
+            steps->push(checked::PathStep.Item{ at: unused })
+            let item: ?checked::Type = try c->alignment_indexed(t)
+            if item == null {
+                return null
+            }
+            t = item
+            continue
+        }
+        for t.is_optional() {
+            steps->push(checked::PathStep.Payload)
+            let payload: ?checked::Type = narrowed_type(t)
+            if payload == null {
+                return null
+            }
+            t = payload
+        }
+        let i: ?u32 = t.named_index()
+        if i == null {
+            return null
+        }
+        let row: TypeRow = try c->table_type_at(i)
+        if row.is_enum() {
+            return null
+        }
+        var start: usize = 0
+        for start < name.len() && name[start] == '|' {
+            start += 1
+        }
+        let field: ?u32 = c.type_info_field(i, name[start..])
+        if field == null {
+            return null
+        }
+        steps->push(checked::PathStep.Field{ field: field })
+        t = row.fields[usize(field)].type
+    }
+    // These steps are scratch for the alignment reader, not a checked borrow path.
+    let before: checked::BodyMark = c.out.extent()
+    let run: checked::Run<checked::PathStep> = c.out->add_steps(steps)
+    let off: ?RulesOffAlign!BodyError = c->off_align(local, run)
+    c.out->rewind_to(before)
+    if off.error != null {
+        return off.error
+    }
+    return off
+}
+
+fn (s: TypeRow).is_enum() bool {
+    return s.variants != null
+}
+
+fn (c: Rules).type_info_field(i: u32, name: String) ?u32 {
+    let record: RulesRecordKey = types_record(i)
+    return record_field(c.input.types.row(record.index).fields, name)
+}
+
+pub fn (c: mut Rules)->items_off(place: ast::ExprRef, v: checked::ExprId) bool!BodyError {
+    let off: ?RulesOffAlign = try c->off_align_of(v)
+    if off == null {
+        return false
+    }
+    let x: String = c.source(place)
+    let dot: ?usize = x.last_index_of(".")
+    let stem: String
+    if dot != null {
+        stem = x[(dot + 1)..]
+    } else {
+        stem = "items"
+    }
+    let y: String = try c.fresh_named(stem)
+    let lies: String = try c->lies(off)
+    c->report(
+        c.file.arena.expr(place).start,
+        "off-alignment",
+        "`${x}` is an array C put off its alignment: ${lies}, and its items are aligned to ${off.need}, so they can't be borrowed where they lie",
+        "copy it into a `var`, pass that, and assign it back: `var ${y} = ${x}`, `mut ${y}`, then `${x} = ${y}`",
+    )
+    return true
+}
+
+pub fn (_: mut Rules)->lies(off: RulesOffAlign) String!BodyError {
+    if off.known == 1 {
+        return "it may lie at any byte"
+    }
+    return "it lies at a multiple of ${off.known} bytes"
+}

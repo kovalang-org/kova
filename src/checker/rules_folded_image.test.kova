@@ -1,0 +1,105 @@
+import std::testing
+import kova_compiler::checked
+import kova_compiler::image
+
+fn (objects: mut Out)->folded_object(row: mut Out) u32 {
+    row->flag(false)
+    row->flag(false)
+    row->wide(0)
+    row->maybe_word(null)
+    let offset = u32(objects.bytes.len())
+    objects->word(u32(row.bytes.len()))
+    objects->wide(image::wyhash(row_kind("checked.Expr") ^ u64(offset), row.bytes))
+    for b in row.bytes {
+        objects.bytes->push(b)
+    }
+    return offset
+}
+
+test "installed floating constants keep their bits inside deep folded records" {
+    var out = checked::Bodies.new()
+    var objects = Out{ .. }
+    var leaf = Out{ .. }
+    leaf->type(checked::TYPE_F64)
+    leaf->int(22, 1)
+    leaf->wide(0x8000000000000000)
+    var offset: u32 = objects->folded_object(mut leaf)
+    for _ in 0..<1500 {
+        var row = Out{ .. }
+        row->type(checked::Type.of_named(1))
+        row->int(44, 1)
+        row->word(3)
+        row->word(1)
+        row->word(offset)
+        row->flag(false)
+        row->flag(false)
+        offset = objects->folded_object(mut row)
+    }
+    var id: ?checked::Id<checked::Expr> = try folded_image(mut out, objects.bytes, offset)
+    for _ in 0..<1500 {
+        if id == null {
+            panic("missing folded record")
+        }
+        let k: checked::ExprKind = out.expr(id).kind
+        match k {
+            checked::ExprKind.Variant => {
+                testing::expect(k.index == 3)
+                id = out.item_run(k.fields)[0]
+            }
+            _ => panic("expected variant")
+        }
+    }
+    if id == null {
+        panic("missing folded leaf")
+    }
+    let k: checked::ExprKind = out.expr(id).kind
+    match k {
+        checked::ExprKind.Float => testing::expect(k.bits == 0x8000000000000000)
+        _ => panic("expected float")
+    }
+}
+
+test "installed arithmetic waits for the concrete default parameter" {
+    var c: Rules = trial_rules()
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: SourceRef.Std{ index: 0 }, param: true, open: true, .. },
+    )
+    var objects = Out{ .. }
+    var leaf = Out{ .. }
+    leaf->type(t)
+    leaf->int(0, 1)
+    leaf->wide(3)
+    leaf->wide(0)
+    let three: u32 = objects->folded_object(mut leaf)
+    var sum = Out{ .. }
+    sum->type(t)
+    sum->int(33, 1)
+    sum->int(3, 1)
+    sum->word(three)
+    sum->word(three)
+    sum->text("std/box.kova")
+    sum->word(2)
+    sum->word(10)
+    sum->flag(true)
+    let root: u32 = objects->folded_object(mut sum)
+    let v: ?checked::ExprId = try folded_image(mut c.out, objects.bytes, root)
+    if v == null {
+        panic("expected deferred arithmetic")
+    }
+    let types = RulesFoldTypes{
+        from: c.out->add_types([t]),
+        to: c.out->add_types([checked::TYPE_U32]),
+        ..
+    }
+    var needed: ?checked::Type = null
+    let value: ?checked::ExprId = try c->fold(v, types, mut needed)
+    if value == null {
+        panic("expected specialized value")
+    }
+    testing::expect(c.out.expr(value).type == checked::TYPE_U32)
+    let kind: checked::ExprKind = c.out.expr(value).kind
+    match kind {
+        checked::ExprKind.Int => testing::expect(kind.value == checked::Int128.of_u64(6))
+        _ => panic("expected integer")
+    }
+}

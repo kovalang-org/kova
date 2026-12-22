@@ -1,0 +1,2680 @@
+import kova_compiler::host
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::parser
+import kova_compiler::diag
+import kova_compiler::std_assets
+
+fn (c: mut Rules)->as_slice(v: checked::ExprId, expected: checked::Type) checked::ExprId!BodyError {
+    var want: checked::Type = expected
+    if want.is_optional() {
+        want = want.item()
+    }
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::STRING {
+        return try c->calls_string_bytes(v, want)
+    }
+    if t == checked::ERR || !try c->types_is_slice(want) || try c->types_is_slice(t) {
+        return v
+    }
+    let array: ?RulesTypesArrayOf = try c->array_of(t)
+    if array != null {
+        let slice: checked::Type = try c->slice(array.item)
+        if !try c->types_is_open(want) && slice != want {
+            return v
+        }
+        return c->new_expr(slice, checked::ExprKind.ArraySlice{ operand: v })
+    }
+    let list: ?RulesTypesListOf = try c->types_list_of(t)
+    if list == null {
+        return v
+    }
+    let slice: checked::Type = try c->slice(list.item)
+    if !try c->types_is_open(want) && slice != want {
+        return v
+    }
+    return c->new_expr(slice, checked::ExprKind.AsSlice{ operand: v })
+}
+
+// A bare call of a name that no function here has.
+fn (c: mut Rules)->unknown_call(e: ast::ExprRef, name: String) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.Call => {
+            if c.input.modules.erred.contains(key_of(c.src.prefix(), name)) {
+                for j in 0..<call.args.len() {
+                    let a: ast::ExprRef = c.file.arena.operands.get(call.args)[j]
+                    try c->arg_alone(a)
+                }
+                return
+            }
+            if name == "String" && call.args.len() == 1 {
+                try c->unknown_type_call(e, name, call.callee.start, call.args)
+                return
+            }
+            if ast::is_type_shaped(name) && c->type_rule(call.callee.start, name) {
+                try c->path_args_alone(call.args)
+                return
+            }
+            if try c->parse_habit(e, null, false) {
+                return
+            }
+            c.ctx.want = null
+            if try c->call_rule(e, "call", name, call.callee.start, call.args) {
+                return
+            }
+            let m: ?u32 = try c->other_module(name, RulesLookup.Function)
+            if m != null {
+                for j in 0..<call.args.len() {
+                    let a: ast::ExprRef = c.file.arena.operands.get(call.args)[j]
+                    try c->arg_alone(a)
+                }
+                let sig: ?RulesSignature = try c->module_fn(m, name)
+                if sig == null {
+                    panic("the other module has the named function")
+                }
+                let result: SignatureRow = try c->signature_row(sig)
+                let message = "there is no function `${name}` in this module, and `${c.input.modules.path(m)}` has one"
+                let edit = RulesEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: "${c.input.modules.last(m)}::${c.source(e)}",
+                    import_: c.input.modules.path(m).clone(),
+                    ..
+                }
+                let fix: RulesFix = try c->call_fix(edit, result.callee.types.ret ?? checked::VOID)
+                c->report_fix(call.callee.start, "unknown-function", own message, own fix)
+                return
+            }
+            if name == "string" && call.args.len() == 1 {
+                let a: RulesArgsAlone = try c->calls_args_alone(call.args)
+                let arg: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
+                let text = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+                let t: checked::Type = c.out.type_run(a.types)[0]
+                if try c->string_bytes_call(e, name, call.callee.start, arg, text, t) {
+                    return
+                }
+            }
+            let similar: ?String = try c->similar_function(name)
+            let fix: String = (
+                own similar
+                ?? "check the spelling and the module: call an imported function as `module::${name}(…)`; search the standard library with `kova doc --search ${name}`"
+            )
+            c->report(
+                call.callee.start,
+                "unknown-function",
+                "there is no function `${name}`",
+                own fix,
+            )
+            c.diags->suggest_std("", name)
+        }
+        _ => panic("expected a bare call")
+    }
+}
+
+pub fn (c: mut Rules)->callee_name(e: ast::ExprRef, call: checked::Call) String!BodyError {
+    if call.through != null {
+        let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+        let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+        match kind {
+            ast::ExprKind.Call => return kind.callee.text(c.src).clone()
+            _ => panic("expected a call through a function value")
+        }
+    }
+    let written: ?String = try c->written_callee(call.func, e)
+    if written != null {
+        return written
+    }
+    let sig: RulesSignature = try c->signature_at(call.func)
+    return try c->named(sig)
+}
+
+pub fn (c: mut Rules)->call_ret(call: checked::Call) ?checked::Type!BodyError {
+    let v: ?checked::Id<checked::Expr> = call.through
+    if v != null {
+        let func_ty: checked::Type = c.out.expr(v).type
+        let f: ?RulesTypesFuncOf = try c->types_func_of(func_ty)
+        if f == null {
+            panic("expected a function value")
+        }
+        return f.ret
+    }
+    let sig: RulesSignature = try c->signature_at(call.func)
+    let result: RulesResultType = try c->signature_result(sig)
+    let r: ?checked::Type = result.ret
+    if r == null || call.type_args.count == 0 {
+        return r
+    }
+    let params: List<checked::Type> = try c->call_parameters(sig)
+    let from: checked::Run<checked::Type> = c.out->add_types(params)
+    return try c->types_subst(r, from, call.type_args)
+}
+
+pub fn (c: mut Rules)->string_bytes_call(
+    e: ast::ExprRef,
+    name: String,
+    at: u32,
+    arg: ast::ExprRef,
+    x: String,
+    ty: checked::Type,
+) bool!BodyError {
+    if ty == checked::STRING || try c->run_items_of(ty) != checked::TYPE_U8 {
+        return false
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let copy: RulesFix = try c->fix_of(
+        RulesEdit{
+            start: node.start,
+            end: node.end,
+            text: "String.over(${x}).clone()",
+            lead: "copy them into a `String` that owns them: ",
+            note: "; or, where a view does, as a `let` or a `String` parameter, `String.over(${x})`",
+            ..
+        },
+    )
+    let fix: RulesFix
+    if ty == try c->byte_list() {
+        fix = (try c->take_over(arg, e, copy, false)) ?? own copy
+    } else {
+        fix = own copy
+    }
+    c->report_fix(
+        at,
+        "string-call",
+        "`${name}(x)` makes no string: bytes are read as a `String` with `String.over(${x})`, a view of them, with no copy",
+        own fix,
+    )
+    return true
+}
+
+pub fn (c: mut Rules)->unknown_type_call(
+    e: ast::ExprRef,
+    name: String,
+    at: u32,
+    args: ast::Run<ast::ExprRef>,
+) !BodyError {
+    let a: RulesArgsAlone = try c->calls_args_alone(args)
+    if name == "String" && args.len() == 1 {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[0]
+        let x = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+        let ty: checked::Type = c.out.type_run(a.types)[0]
+        if try c->string_bytes_call(e, name, at, arg, x, ty) {
+            return
+        }
+        c->report(
+            at,
+            "string-call",
+            "`String(x)` makes no string: text is made from a value by interpolation",
+            "write `\"\${${x}}\"`",
+        )
+        return
+    }
+    let written: String = name[..<(name.index_of("<") ?? name.len())]
+    if c->type_rule(at, written) {
+        return
+    }
+    c->report(at, "unknown-type", "there is no type `${name}`", missing_type_fix(written))
+    c.diags->suggest_std("", written)
+}
+
+pub fn (c: mut Rules)->iterator_in_loop(
+    e: ast::ExprRef,
+    at: u32,
+    sig: RulesSignature,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    let callee: ?Callee = c.signature_callee(sig)
+    if callee == null {
+        return c->missing_callee(sig)
+    }
+    if !callee.iterator_ {
+        return true
+    }
+    let form: ?RulesLoopForm = c.ctx.form
+    if form != null && form.call == e {
+        return true
+    }
+    let arrow: bool = callee.on_value && callee.types.params[0].writable
+    for j in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
+        try c->arg_alone(a)
+    }
+    let kind: ast::ExprKind = c.file.arena.expr(e).kind
+    var fix = false
+    match kind {
+        ast::ExprKind.MethodCall => fix = kind.arrow != arrow
+        _ => {}
+    }
+    let text: String
+    if fix {
+        text = try c->fixed_call(e, sig)
+    } else {
+        text = c.source(e)
+    }
+    try c->iterator_call(at, sig, text)
+    return false
+}
+
+// A call with too many or too few values.
+fn (c: mut Rules)->wrong_count(
+    sig: RulesSignature,
+    e: ast::ExprRef,
+    on_value: bool,
+    name: String,
+    args: ast::Run<ast::ExprRef>,
+) !BodyError {
+    let signature: ?Callee = c.signature_callee(sig)
+    if signature == null {
+        return c->missing_callee(sig)
+    }
+    let arity: usize = signature.types.params.len()
+    let ret: ?checked::Type = signature.types.ret
+    let skip: usize
+    if on_value {
+        skip = 1
+    } else {
+        skip = 0
+    }
+    let count: usize = arity - skip
+    let params = checked::Run<u32>{ start: u32(skip), count: u32(count) }
+    let node: ast::Expr = c.file.arena.expr(e)
+    if try c->arguments_beside(e, sig, on_value, params, args) {
+        return
+    }
+    let input: []ast::ExprRef = c.file.arena.operands.get(args)
+    var last_given = false
+    if args.len() != 0 {
+        let l: ?u32 = c.find_local(c.source(input[args.len() - 1]))
+        if l != null {
+            let ty: checked::Type = c.rows.locals.rows[usize(l)].type
+            last_given = try c->types_capability(ty) != null
+        }
+    }
+    if args.len() + 1 == count {
+        let formals: ?Callee = c.signature_callee(sig)
+        if formals == null {
+            return c->missing_callee(sig)
+        }
+        let last_formal: checked::Type = formals.types.params[arity - 1].type
+        if last_given && count >= 2 && try c->types_capability(last_formal) != null {
+            let head: String = try c->type_args_head(e, sig, on_value)
+            let current: ?Callee = c.signature_callee(sig)
+            if current == null {
+                return c->missing_callee(sig)
+            }
+            let p: ParamType = current.types.params[arity - 2].clone()
+            let given: []ast::ExprRef = c.file.arena.operands.get(args)
+            var written = "${head}("
+            for j in 0..<(args.len() - 1) {
+                written->append("${c.source(given[j])}, ")
+            }
+            let last: String = c.source(given[args.len() - 1]).clone()
+            written->append("${p.name}, ${last})")
+            var values = ""
+            let k: ?u32 = p.type.named_index()
+            if k != null {
+                if (try c->table_type_at(k)).variants != null {
+                    let vs: ?List<Variant> = (try c->table_type_at(k)).variants.clone()
+                    if vs == null {
+                        panic("missing variants")
+                    }
+                    for n, v in vs {
+                        if v.fields.len() > 0 {
+                            values = ""
+                            break
+                        }
+                        if n > 0 {
+                            if n + 1 == vs.len() {
+                                values->append(" or ")
+                            } else {
+                                values->append(", ")
+                            }
+                        }
+                        values->append("`${try c->type_text(p.type)}.${v.name.text}`")
+                    }
+                }
+            }
+            let with: String
+            if values.len() > 0 {
+                with = ", with ${values} for `${p.name}`"
+            } else {
+                with = ", with ${diag::an(try c->type_text(p.type))} for `${p.name}`"
+            }
+            let message = "`${name}` takes `${p.name}: ${try c->type_text(p.type)}` before `${last}`, and is given none"
+            c->report(node.start, "argument-count", own message, "write `${written}`${with}")
+            return
+        }
+        let cap: ?RulesCapability = try c->types_capability(last_formal)
+        if cap != null {
+            let last: u32
+            var comma = ""
+            if args.len() > 0 {
+                last = c.file.arena.expr(c.file.arena.operands.get(args)[args.len() - 1]).end
+                comma = ", "
+            } else {
+                last = node.end - 1
+            }
+            let word: String = cap.word()
+            let does: String
+            if cap == RulesCapability.Io {
+                does = "does I/O"
+            } else {
+                does = "runs tasks"
+            }
+            let written = "${c.src.text[usize(node.start)..<usize(last)]}${comma}${word}${c.src.text[usize(last)..<usize(node.end)]}"
+            let edit = RulesEdit{
+                start: node.start,
+                end: node.end,
+                text: own written,
+                io: cap == RulesCapability.Io,
+                cpu: cap == RulesCapability.Cpu,
+                ..
+            }
+            let message = "`${name}` takes `${cap.param()}` as its last argument, and is given none: a call that ${does} shows `${word}` among its arguments"
+            let fix: RulesFix = try c->call_fix(edit, ret ?? checked::VOID)
+            c->report_fix(node.start, "argument-count", own message, own fix)
+            return
+        }
+    }
+    var example = ""
+    let s: ?Callee = c.signature_callee(sig)
+    if s == null {
+        return c->missing_callee(sig)
+    }
+    let example_params: List<ParamType> = s.types.params.clone()
+    for j in skip..<arity {
+        let p: ParamType = example_params[j]
+        if j > skip {
+            example->append(", ")
+        }
+        if p.writable {
+            example->append("mut ")
+        } else if p.owned && !try c->is_plain(p.type) {
+            example->append("own ")
+        }
+        if p.name == "_" {
+            example->append("…")
+        } else {
+            example->append("${p.name}")
+        }
+    }
+    let values: String
+    if count == 1 {
+        values = "value"
+    } else {
+        values = "values"
+    }
+    let message: String
+    if on_value {
+        let kind: ast::ExprKind = node.kind
+        let object: String
+        match kind {
+            ast::ExprKind.MethodCall => object = c.source(kind.object)
+            _ => panic("receiver outside method call")
+        }
+        let takes: String
+        if count == 0 {
+            takes = "no values"
+        } else {
+            takes = "${count} ${values}"
+        }
+        let self_type: checked::Type = example_params[0].type
+        if name == "http::Client.send" && args.len() == 3 {
+            let first: ast::ExprRef = c.file.arena.operands.get(args)[0]
+            let second: ast::ExprRef = c.file.arena.operands.get(args)[1]
+            let third: ast::ExprRef = c.file.arena.operands.get(args)[2]
+            let t: checked::Type = try c->arg_alone_type(second)
+            if try c->is_std_type(t, "std::Duration") {
+                try c->arg_alone(first)
+                try c->arg_alone(third)
+                let edit = RulesEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: "${object}.send(${c.source(first)}, ${c.source(third)}.within(${c.source(second)}))",
+                    ..
+                }
+                try c->report_edit(
+                    node.start,
+                    "argument-count",
+                    "`${name}` takes the request and an `io` with a time limit, and is given ${args.len()} values: a time limit is the `io`'s, so every wait of the call, its body's reads included, is held to it",
+                    own edit,
+                )
+                return
+            }
+        }
+        message = "`${name}` takes ${takes} besides the `${try c->type_text(self_type)}` it is called on, but is given ${args.len()}"
+    } else {
+        message = "`${name}` takes ${count} ${values}, but is given ${args.len()}"
+    }
+    let head: String = try c->type_args_head(e, sig, on_value)
+    c->report(node.start, "argument-count", own message, "write `${head}(${example})`")
+}
+
+pub fn (c: mut Rules)->keyword_args(
+    sig: RulesSignature,
+    e: ast::ExprRef,
+    name: String,
+    params: checked::Run<u32>,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    var first: ?ast::Name = null
+    let input: []ast::ExprRef = c.file.arena.operands.get(args)
+    for a in input {
+        let kind: ast::ExprKind = c.file.arena.expr(a).kind
+        match kind {
+            ast::ExprKind.NamedArg => {
+                first = kind.name
+                break
+            }
+            _ => {}
+        }
+    }
+    if first == null {
+        return false
+    }
+    let signature: ?Callee = c.signature_callee(sig)
+    if signature == null {
+        return c->missing_callee(sig)
+    }
+    let ps: []ParamType = signature.types.params[usize(params.start)..<usize(params.end())]
+    for a in input {
+        let kind: ast::ExprKind = c.file.arena.expr(a).kind
+        match kind {
+            ast::ExprKind.NamedArg => {
+                if c.find_local(kind.name.text(c.src)) != null {
+                    var found = false
+                    for p in ps {
+                        if p.name == kind.name.text(c.src) {
+                            found = true
+                            break
+                        }
+                    }
+                    if !found {
+                        return false
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    var values = List<ast::ExprRef>.new()
+    for a in input {
+        let kind: ast::ExprKind = c.file.arena.expr(a).kind
+        match kind {
+            ast::ExprKind.NamedArg => values->push(kind.value)
+            _ => values->push(a)
+        }
+    }
+    for v in values {
+        try c->arg_alone(v)
+    }
+    let callee: ?Callee = c.signature_callee(sig)
+    if callee == null {
+        return c->missing_callee(sig)
+    }
+    let parameters: []ParamType = callee.types.params[usize(params.start)..<usize(params.end())]
+    var taken = List<?usize>.new()
+    for _ in parameters {
+        taken->push(null)
+    }
+    var unplaced: ?ast::Name = null
+    var twice = false
+    var left = ""
+    var lefts: usize = 0
+    let operands: []ast::ExprRef = c.file.arena.operands.get(args)
+    for i, a in operands {
+        let kind: ast::ExprKind = c.file.arena.expr(a).kind
+        var k: usize = i
+        match kind {
+            ast::ExprKind.NamedArg => {
+                k = parameters.len()
+                for j, p in parameters {
+                    if p.name == kind.name.text(c.src) {
+                        k = j
+                        break
+                    }
+                }
+            }
+            _ => {}
+        }
+        if k >= parameters.len() || taken[k] != null {
+            match kind {
+                ast::ExprKind.NamedArg => {
+                    if unplaced == null {
+                        unplaced = kind.name
+                        twice = k < parameters.len()
+                    }
+                }
+                _ => {}
+            }
+            if lefts != 0 {
+                left->append(", ")
+            }
+            left->append("`${c.source(values[i])}`")
+            lefts += 1
+            continue
+        }
+        taken[k] = i
+    }
+    let sure: bool = lefts == 0 && args.len() == parameters.len()
+    var list = ""
+    for k, p in parameters {
+        if k != 0 {
+            list->append(", ")
+        }
+        let i: ?usize = taken[k]
+        if i != null {
+            list->append(c.source(values[i]))
+        } else if p.name == "_" {
+            list->append("…")
+        } else {
+            list->append(p.name)
+        }
+    }
+    let last: ast::Expr = c.file.arena.expr(operands[args.len() - 1])
+    let node: ast::Expr = c.file.arena.expr(e)
+    let begin: u32 = c.file.arena.expr(operands[0]).start
+    let call = "${c.src.text[usize(node.start)..<usize(begin)]}${list}${c.src.text[usize(last.end)..<usize(node.end)]}"
+    let message = "`${name}` takes its arguments by position: there are no keyword arguments, as `${first.text(c.src)} = …`"
+    if sure {
+        let fix: RulesFix = try c->ordered_fix(
+            e,
+            call,
+            values,
+            taken,
+            "a call evaluates its arguments in the order written",
+        )
+        c->report_fix(node.start, "named-argument", own message, own fix)
+        return true
+    }
+    let why: String
+    if unplaced != null {
+        if twice {
+            why = "`${unplaced.text(c.src)}` is given twice"
+        } else {
+            why = "`${name}` has no parameter `${unplaced.text(c.src)}`"
+        }
+    } else {
+        why = "a call passes each argument in the place of its parameter"
+    }
+    let with: String
+    if lefts == 0 {
+        with = ""
+    } else if lefts == 1 {
+        with = ", with ${left} in the place of the parameter it is for"
+    } else {
+        with = ", with ${left} in the place of the parameter each is for"
+    }
+    c->report(node.start, "named-argument", own message, "write `${call}`${with}: ${why}")
+    return true
+}
+
+fn (c: mut Rules)->arguments_beside(
+    e: ast::ExprRef,
+    sig: RulesSignature,
+    on_value: bool,
+    params: checked::Run<u32>,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    let count = usize(params.count)
+    if args.len() <= count || count == 0 {
+        return false
+    }
+    let target: ?Callee = c.signature_callee(sig)
+    if target == null {
+        return c->missing_callee(sig)
+    }
+    let want: ?RulesTypesFuncOf = try c->types_func_of(
+        target.types.params[usize(params.start) + count - 1].type,
+    )
+    if want == null {
+        return false
+    }
+    let cb: ast::ExprRef = c.file.arena.operands.get(args)[count - 1]
+    let inner: ast::ExprRef = parser::strip_parens(cb, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    match kind {
+        ast::ExprKind.Name, ast::ExprKind.Field => {}
+        ast::ExprKind.PathCall => {
+            if !kind.value {
+                return false
+            }
+        }
+        _ => return false
+    }
+    let errors: usize = c.diags.items.len()
+    let outer: bool = c.ctx.callback_ok
+    c.ctx.callback_ok = true
+    let value: checked::ExprId!BodyError = c->expr(cb, null)
+    c.ctx.callback_ok = outer
+    if value.error != null {
+        return value.error
+    }
+    let v: checked::ExprId = value
+    if c.diags.items.len() > errors {
+        for j in 0..<args.len() {
+            let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
+            if a != cb {
+                try c->arg_alone(a)
+            }
+        }
+        return true
+    }
+    let func_ty: checked::Type = c.out.expr(v).type
+    let f: ?RulesTypesFuncOf = try c->types_func_of(func_ty)
+    if f == null || f.count != want.count + (args.len() - count) {
+        return false
+    }
+    for j in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
+        if a != cb {
+            try c->arg_alone(a)
+        }
+    }
+    let takes: String
+    if count == 1 {
+        takes = "1 value"
+    } else {
+        takes = "${count} values"
+    }
+    let besides: String
+    if on_value {
+        let receiver: ?Callee = c.signature_callee(sig)
+        if receiver == null {
+            return c->missing_callee(sig)
+        }
+        besides = " besides the `${try c->type_text(receiver.types.params[0].type)}` it is called on"
+    } else {
+        besides = ""
+    }
+    let name: String = try c->named(sig)
+    let message = "`${name}` takes ${takes}${besides}, and is given ${args.len()}: `${c.source(cb)}` is followed by its arguments, and there are no packs: a callback gets no arguments passed beside it, so a call always shows the call that runs"
+    let named: ?RulesSignature
+    let k: checked::ExprKind = c.out.expr(v).kind
+    match k {
+        checked::ExprKind.Func => named = try c->signature_at(k.func)
+        _ => named = null
+    }
+    let given: ?FuncShape = c.input.types.row(f.index).func
+    let expected: ?FuncShape = c.input.types.row(want.index).func
+    if given == null || expected == null {
+        panic("expected callback shapes")
+    }
+    let extra: []ast::ExprRef = c.file.arena.operands.get(args)[count..]
+    var fits = true
+    for j, mode in expected.modes {
+        if given.modes[j] != mode {
+            fits = false
+            break
+        }
+    }
+    if fits {
+        for j, x in extra {
+            if given.modes[want.count + j] != ParamMode.Borrow {
+                fits = false
+                break
+            }
+            match c.file.arena.expr(x).kind {
+                ast::ExprKind.BorrowMut => {
+                    fits = false
+                    break
+                }
+                _ => {}
+            }
+        }
+    }
+    let at: u32 = c.file.arena.expr(cb).start
+    if !fits {
+        var fix: String = ast::PACK_FIX
+        for x in extra {
+            match c.file.arena.expr(x).kind {
+                ast::ExprKind.BorrowMut => {
+                    fix = "write a `for` loop in place, where `${c.source(x)}` may be passed to a call as anywhere else: an anonymous function changes nothing around it"
+                    break
+                }
+                _ => {}
+            }
+        }
+        c->report(at, "pack", own message, own fix)
+        return true
+    }
+    var names = List<checked::Text>.new()
+    for j in 0..<want.count {
+        var base = "x"
+        if named != null {
+            let s: ?Callee = c.signature_callee(named)
+            if s == null {
+                return c->missing_callee(named)
+            }
+            if s.types.params[j].name != "_" {
+                base = s.types.params[j].name.clone()
+            }
+        }
+        let avoid: checked::Run<checked::Text> = c.out->add_text_run(names)
+        let local: String = try c.fresh_avoiding(base, avoid)
+        names->push(c.out->intern(local))
+    }
+    var call = ""
+    var first: usize = 0
+    if named != null && names.len() != 0 {
+        let row: SignatureRow = try c->signature_declaration(named)
+        if row.callee.on_value {
+            call->append(String.over(c.out.text(names[0])))
+            if row.arrow() {
+                call->append("->")
+            } else {
+                call->append(".")
+            }
+            call->append("${row.callee.short}(")
+            first = 1
+        }
+    }
+    if first == 0 {
+        call->append("${c.source(cb)}(")
+    }
+    let shape: ?FuncShape = c.input.types.row(want.index).func.clone()
+    if shape == null {
+        panic("expected callback type")
+    }
+    for j in first..<names.len() {
+        if j > first {
+            call->append(", ")
+        }
+        if shape.modes[j] == ParamMode.Mut {
+            call->append("mut ")
+        }
+        call->append(String.over(c.out.text(names[j])))
+    }
+    for j, x in c.file.arena.operands.get(args)[count..] {
+        if j + names.len() > first {
+            call->append(", ")
+        }
+        call->append(c.source(x))
+    }
+    call->append(")")
+    var params_text = ""
+    for j, n in names {
+        if j != 0 {
+            params_text->append(", ")
+        }
+        let pt: checked::Type = c.input.types.row(want.index).args[j]
+        params_text->append(
+            "${String.over(c.out.text(n)).clone()}: ${shape.modes[j].mode_word()}${try c->type_text(pt)}",
+        )
+    }
+    let result: String
+    let ret: String
+    let r: ?checked::Type = want.ret
+    if r != null {
+        result = " ${try c->type_text(r)}"
+        if r.is_union() {
+            ret = "return try "
+        } else {
+            ret = "return "
+        }
+    } else {
+        result = ""
+        ret = ""
+    }
+    let anon = "fn(${params_text})${result} { ${ret}${call} }"
+    let prefix: String = c.src.text[usize(c.file.arena.expr(e).start)..<usize(at)]
+    let fix = "pass an anonymous function that calls it with them: `${prefix}${anon})`; or write a `for` loop in place"
+    c->report(at, "pack", own message, own fix)
+    return true
+}
+
+fn (c: Rules).names_use(x: ast::ExprRef, name: String) bool {
+    return names_use(c.file.arena, c.src, x, name)
+}
+
+pub fn (c: mut Rules)->whole_slice(
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    want: ?checked::Type,
+) checked::ExprId!BodyError {
+    if want == null {
+        return v
+    }
+    let slice: checked::ExprId = try c->as_slice(v, want)
+    if slice == v {
+        return v
+    }
+    let paths: checked::Run<RulesPath> = try c->within_of_value(e, v)
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    c.rows.within->push(RulesEntry<checked::Run<RulesPath>>{ key: inner.index, value: paths })
+    return slice
+}
+
+fn (c: mut Rules)->calls_string_bytes(
+    v: checked::ExprId,
+    want: ?checked::Type,
+) checked::ExprId!BodyError {
+    if c.out.expr(v).type != checked::STRING {
+        return v
+    }
+    let bytes: checked::Type = try c->slice(checked::TYPE_U8)
+    if want != bytes {
+        return v
+    }
+    return c->new_expr(bytes, checked::ExprKind.StrBytes{ operand: v })
+}
+
+pub fn (use: RulesCallUse).generic_use_text() String {
+    if use == RulesCallUse.Call {
+        return "call"
+    }
+    return "function type"
+}
+
+pub fn (c: mut Rules)->module_on_local(e: ast::ExprRef, mark: usize) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let q: String
+    let name: String
+    let at: u32
+    match call {
+        ast::ExprKind.MethodCall => {
+            let object: ast::ExprRef = parser::strip_parens(call.object, c.file.arena)
+            let kind: ast::ExprKind = c.file.arena.expr(object).kind
+            match kind {
+                ast::ExprKind.Name => q = c.src.spelling(kind.text).clone()
+                _ => panic("expected a local receiver")
+            }
+            name = call.name.text(c.src).clone()
+            at = call.name.start
+        }
+        _ => panic("expected method call")
+    }
+    let scratch: usize = c.diags.items.len()
+    if scratch != mark + 1 || c.diags.items[mark].edit.len() != 0 {
+        return
+    }
+    let d: diag::Diagnostic = c.diags.items[mark]
+    if !parser::is_one_of(d.name, ["unknown-function", "no-function"]) {
+        return
+    }
+    let lc: diag::LineCol = c.src.line_col(at)
+    if d.line != lc.line || d.col != lc.col {
+        return
+    }
+    let m: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, q)
+    if m == null {
+        return
+    }
+    // Only the last diagnostic of the module interpretation can supply the fix.
+    let lines: usize = captured_line_count(c.diags)
+    let flags: usize = c.rows.typed_fixes.len()
+    var found: bool!BodyError = c->receiver_first(e, m)
+    if found.error == null && !found {
+        let sig: ?RulesSignature!BodyError = c->module_fn(m, name)
+        if sig.error != null {
+            found = sig.error
+        } else if sig != null {
+            found = c->module_dot(e)
+        }
+    }
+    if found.error == null && found && c.diags.items.len() > scratch {
+        let last: usize = c.diags.items.len() - 1
+        if c.diags.items[last].fix != null {
+            let module: diag::Diagnostic = c.replacement_diagnostic(false, last)
+            var local: diag::Diagnostic = c.replacement_diagnostic(false, mark)
+            let alias: String = c.input.scope.binds[usize(m)].clone() ?? q.clone()
+            local.message->append(
+                "; here `${q}` is a local, and `${alias}::` the module `${c.input.modules.path(m)}`",
+            )
+            local.fix = own module.fix
+            local.edit = own module.edit
+            c->patch_diagnostic(false, mark, own local)
+        }
+    }
+    c.diags.items->keep_first(scratch)
+    if c.diags.captured_lines != null {
+        c.diags.captured_lines->keep_first(lines)
+    }
+    c.rows.typed_fixes->keep_first(flags)
+    if found.error != null {
+        return found.error
+    }
+}
+
+pub fn (c: mut Rules)->receiver_first(e: ast::ExprRef, m: u32) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let object: ast::ExprRef = parser::strip_parens(call.object, c.file.arena)
+            let kind: ast::ExprKind = c.file.arena.expr(object).kind
+            let q: String
+            match kind {
+                ast::ExprKind.Name => q = c.src.spelling(kind.text).clone()
+                _ => panic("expected a local receiver")
+            }
+            let name: String = call.name.text(c.src).clone()
+            let sig: ?RulesSignature = try c->module_fn(m, name)
+            if sig == null {
+                return false
+            }
+            let row: SignatureRow = (try c->signature_row(sig)).clone()
+            if row.callee.types.params.len() != call.args.len() + 1 {
+                return false
+            }
+            let i: ?u32 = c.find_local(q)
+            if i == null {
+                panic("expected a local receiver")
+            }
+            if row.callee.types.params[0].type != c.rows.locals.rows[usize(i)].type {
+                return false
+            }
+            try c->calls_args_alone(call.args)
+            let start: usize = usize(call.name.start)
+            var open: usize = start
+            for c.src.text[open] != '(' {
+                open += 1
+            }
+            open += 1
+            let sep: String
+            if call.args.len() > 0 {
+                sep = ", "
+            } else {
+                sep = ""
+            }
+            let edit = RulesEdit{
+                start: node.start,
+                end: node.end,
+                text: "${c.input.modules.last(m)}::${c.src.text[start..<open]}${q}${sep}${c.src.text[open..<usize(node.end)]}",
+                import_: c.input.modules.path(m).clone(),
+                ..
+            }
+            let fix: RulesFix = try c->call_fix(edit, row.callee.types.ret ?? checked::VOID)
+            c->report_fix(call.name.start, "unknown-function", "", own fix)
+            return true
+        }
+        _ => panic("expected method call")
+    }
+}
+
+fn (c: mut Rules)->call_on_value(e: ast::ExprRef, sig: RulesSignature) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let row: SignatureRow = (try c->signature_declaration(sig)).clone()
+            let name: String = call.name.text(c.src).clone()
+            let types: ?ast::Ref<ast::TypeArgs> = call.type_args
+            let written: String
+            if types != null {
+                written = c.src.spelling(c.file.arena.type_args.get(types).text).clone()
+            } else {
+                written = ""
+            }
+            let args: []ast::ExprRef = c.file.arena.operands.get(call.args)
+            let fix: RulesFix
+            if args.len() > 0 {
+                let text: String = c.members_value_call(row, written, args[0], args[1..])
+                fix = try c->fix_of(RulesEdit.of(node, own text))
+            } else {
+                let p: ParamType = row.callee.types.params[0]
+                let ty: String = try c->type_text(p.type)
+                let value: String = helpers_value_name(p.name, try c->type_text(p.type))
+                let joint: String
+                if row.arrow() {
+                    joint = "->"
+                } else {
+                    joint = "."
+                }
+                fix = RulesFix{
+                    text: "call it on ${diag::an(ty)}, as in `${value}${joint}${name}${written}()`",
+                    ..
+                }
+            }
+            let label: String = try c->named(sig)
+            let head: String = try c->signature_head(sig)
+            let more: String
+            if row.callee.types.params.len() > 1 {
+                more = "…"
+            } else {
+                more = ""
+            }
+            c->report_fix(
+                call.name.start,
+                "call-on-value",
+                "`${label}` is declared on a value, `${head}(${more})`, so it is called on a value, not on the type",
+                own fix,
+            )
+        }
+        _ => panic("expected a method call")
+    }
+}
+
+pub fn (c: mut Rules)->type_has_function(written: String, name: String) bool!BodyError {
+    let base: String = written[..<(written.index_of("<") ?? written.len())]
+    let scope: List<Scoped> = try c->type_scope()
+    for param in scope {
+        if param.name == base {
+            return false
+        }
+    }
+    let row: ?u32 = try c.table_find_type(base)
+    if row == null || (try c->table_type_at(row)).alias != null {
+        return false
+    }
+    let slot: ?u32 = try c->find_attached(row, name)
+    if slot == null {
+        return false
+    }
+    return try c->reaches(c.signature_scan_key(slot))
+}
+
+// A method called on a name that is no local and no type.
+fn (c: mut Rules)->unknown_receiver(
+    e: ast::ExprRef,
+    on: String,
+    name: String,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    let module: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, on)
+    if (
+        (module == null || (!c.src.in_std && c.input.modules.std_only(module)))
+        && try c.find_const(on) == null
+        && try c->find_fn(on) == null
+        && try c->call_rule(e, "call", "${on}.${name}", c.file.arena.expr(e).start, args)
+    ) {
+        return true
+    }
+    return try c->module_dot(e)
+}
+
+// A number, a `bool` or a function has no functions attached to it.
+fn (c: mut Rules)->builtin_miss(e: ast::ExprRef, t: checked::Type) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let object: ast::ExprRef
+    let word: ast::Name
+    let args: ast::Run<ast::ExprRef>
+    match call {
+        ast::ExprKind.MethodCall => {
+            object = call.object
+            word = call.name
+            args = call.args
+        }
+        _ => panic("expected method call")
+    }
+    let name: String = word.text(c.src).clone()
+    let ty: String = try c->type_text(t)
+    if t.is_number() && try c->call_rule(e, "number", name, word.start, args) {
+        return
+    }
+    if try c->call_rule(e, "method", name, word.start, args) {
+        return
+    }
+    if c.is_rejected(ty, name) {
+        return
+    }
+    for j in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
+        try c->arg_alone(a)
+    }
+    let x: String = try c->text(object)
+    var module_fn: ?RulesSignature = null
+    var path: ?String = null
+    for m in 2..<c.input.modules.paths.len() {
+        let sig: ?RulesSignature = try c->module_fn(u32(m), name)
+        if sig != null {
+            module_fn = sig
+            path = c.input.modules.path(u32(m)).clone()
+            break
+        }
+    }
+    var rest = ""
+    for a in c.file.arena.operands.get(args) {
+        rest->append(", ${c.source(a)}")
+    }
+    let fix: RulesFix
+    if (try c->find_fn(name)) != null {
+        fix = try c->fix_of(
+            RulesEdit{
+                start: node.start,
+                end: node.end,
+                text: "${name}(${x}${rest})",
+                lead: "pass it to the function instead: ",
+                ..
+            },
+        )
+    } else if module_fn != null {
+        let target: String = try c->named(module_fn)
+        let row: SignatureRow = try c->signature_row(module_fn)
+        let params: List<ParamType> = row.callee.types.params
+        if params.len() != args.len() + 1 {
+            fix = RulesFix{
+                text: "check the arguments: `${target}` takes ${params.len()}, counting `${x}` first would give ${args.len() + 1}",
+                ..
+            }
+        } else if row.callee.type_params.len() == 0 && params[0].type != t {
+            let first: String = try c->type_text(params[0].type)
+            fix = RulesFix{
+                text: "check the argument types: `${target}` takes `${first}` first, and `${x}` is `${ty}`",
+                ..
+            }
+        } else {
+            fix = try c->fix_of(
+                RulesEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: "${target}(${x}${rest})",
+                    import_: own path,
+                    ..
+                },
+            )
+        }
+    } else {
+        let more: String
+        if args.len() > 0 {
+            more = ", …"
+        } else {
+            more = ""
+        }
+        fix = RulesFix{
+            text: "pass it to a function instead: declare one, as in `fn ${name}(x: ${ty}${more}) …`, and call it `${name}(${x}${rest})`",
+            ..
+        }
+    }
+    try c->no_functions(e, x, t, own fix)
+}
+
+// `p.f(x)` where `f` is a field that holds a function.
+fn (c: mut Rules)->field_called(
+    e: ast::ExprRef,
+    t: checked::Type,
+    field: checked::Type,
+) !BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    let object: ast::ExprRef
+    let word: ast::Name
+    let args: ast::Run<ast::ExprRef>
+    match call {
+        ast::ExprKind.MethodCall => {
+            object = call.object
+            word = call.name
+            args = call.args
+        }
+        _ => panic("expected method call")
+    }
+    let name: String = word.text(c.src).clone()
+    for j in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
+        try c->arg_alone(a)
+    }
+    var rest = ""
+    for j, a in c.file.arena.operands.get(args) {
+        if j > 0 {
+            rest->append(", ")
+        }
+        rest->append(c.source(a))
+    }
+    let local: String = try c.fresh_named(name)
+    let x: String = c.source(object)
+    let message = "`${x}.${name}` is a field that holds a function, and `${x}.${name}(…)` calls a function attached to ${diag::an(try c->type_text(t))}"
+    c->report(
+        word.start,
+        "field-call",
+        own message,
+        "read the field into a local, then call that: `let ${local}: ${try c->type_text(field)} = ${x}.${name}`, then `${local}(${rest})`",
+    )
+}
+
+fn (c: mut Rules)->refuse_cpu_within(word: ast::Name, args: ast::Run<ast::ExprRef>) !BodyError {
+    for j in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+        try c->arg_alone(arg)
+    }
+    c->report(
+        word.start,
+        "cpu-within",
+        "`std::Cpu` has no `.within()`: a time limit needs an `io` clock",
+        "start the deadline in the caller with `let cpu = io.within(limit).cpu()`, or take a `std::Stop` and narrow with `cpu.until(stop)`",
+    )
+}
+
+// `0..<n.reversed()`, where the whole range is meant.
+fn (c: mut Rules)->range_end_reversed(e: ast::ExprRef, original: checked::Type) bool!BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    let object: ast::ExprRef
+    let word: ast::Name
+    let args: ast::Run<ast::ExprRef>
+    match call {
+        ast::ExprKind.MethodCall => {
+            object = call.object
+            word = call.name
+            args = call.args
+        }
+        _ => panic("expected method call")
+    }
+    let name: String = word.text(c.src)
+    let r: ?ast::Range = c.ctx.range_end
+    if (
+        r != null
+        && r.end.strip_parens(c.file.arena) == e
+        && name == "reversed"
+        && args.len() == 0
+        && try c->counts(original)
+    ) {
+        let start: u32 = c.file.arena.expr(r.start).start
+        let end: u32 = c.file.arena.expr(r.end).end
+        let left: String = c.bound_spelling(r.start)
+        let op: String
+        if r.inclusive {
+            op = "..="
+        } else {
+            op = "..<"
+        }
+        let right: String = c.bound_spelling(object)
+        let edit = RulesEdit{
+            start: start,
+            end: end,
+            text: "(${left}${op}${right}).reversed()",
+            ..
+        }
+        try c->report_edit(
+            word.start,
+            "reverse-loop",
+            "`.reversed()` goes on the whole range, not its end",
+            own edit,
+        )
+        return true
+    }
+    return false
+}
+
+pub fn (c: mut Rules)->freed_by(object: ast::ExprRef, t: checked::Type) RulesFreedBy!BodyError {
+    let x: String = c.source(object).clone()
+    let p: RulesPath = try c->path_of(object)
+    let i: ?u32 = p.local
+    let root: ?RulesLocal
+    if i != null {
+        root = c.rows.locals.rows[usize(i)]
+    } else {
+        root = null
+    }
+    let owned: bool = root != null && p.fields.count == 0 && !root.caller_param()
+    let assignable: bool = root == null || root.mutable
+    let k: ?u32 = t.named_index()
+    let has_new: bool = k != null && (try c->find_attached(k, "new")) != null
+    let sooner: String
+    if assignable && has_new {
+        sooner = "; to free it sooner, give it a new value, as in `${x} = ${try c->type_text(t)}.new()`"
+    } else {
+        sooner = ""
+    }
+    var value: checked::Type = t
+    if t.is_union() {
+        value = t.union_value()
+    }
+    if try c->held_only(value) {
+        if owned && i != null {
+            c.rows.locals->edit(i).moves += 1
+        }
+        let example: String = c.hold_of(x, "hold try … { … }`")
+        return RulesFreedBy{
+            when: "",
+            fix: "remove the call, and hold it by a block around the lines that need it: `${example}",
+            held: true,
+        }
+    }
+    let fix: String
+    if owned {
+        fix = "remove the call, and let `${x}` go out of scope${sooner}"
+    } else if root != null && root.caller_param() && p.fields.count == 0 {
+        fix = "remove the call: `${x}` is borrowed from the caller, which frees it when it goes out of scope there${sooner}"
+    } else {
+        fix = "remove the call: `${x}` is freed when what holds it goes out of scope or is given a new value${sooner}"
+    }
+    let when: String
+    if assignable {
+        when = " or is given a new value"
+    } else {
+        when = ""
+    }
+    return RulesFreedBy{ when: own when, fix: own fix, .. }
+}
+
+// The argument bindings are in declaration order. Only the kept installed
+// attachment projection drops the owner's parameters.
+fn (c: mut Rules)->call_parameters(sig: RulesSignature) List<checked::Type>!BodyError {
+    let callee: ?Callee = c.signature_callee(sig)
+    if callee == null {
+        return c->missing_callee(sig)
+    }
+    let slot: u32 = callee.slot
+    if slot < c.input.written.start && callee.owner != null {
+        let declaration: SignatureRow = try c->signature_declaration(sig)
+        return declaration.callee.type_params.clone()
+    }
+    return callee.type_params.clone()
+}
+
+// What is wrong with calling a function that was found on a value: an iterator
+// outside a loop's header, `cleanup` by hand, a function of the type, or the
+// wrong arrow. The walk has checked what the call is given.
+fn (c: mut Rules)->call_told(e: ast::ExprRef, written: u32, receiver: checked::ExprId) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let object: ast::ExprRef
+    let at: u32
+    let args: ast::Run<ast::ExprRef>
+    let mark: bool
+    match call {
+        ast::ExprKind.MethodCall => {
+            object = call.object
+            at = call.name.start
+            args = call.args
+            mark = call.arrow
+        }
+        _ => return BodyError.WrongDeclaration
+    }
+    let i: u32 = try c->chosen_twin(e, written)
+    let taken: bool = try c.twins_taken(e)
+    let arrow: bool = (taken && c.input.loaded_declaration(i).arrow()) || mark
+    let sig: RulesSignature = try c->signature_key(i)
+    let s: ?Callee = c.signature_callee(sig)
+    if s == null {
+        return c->missing_callee(sig)
+    }
+    let on_value: bool = s.on_value
+    let writable: bool = on_value && s.types.params[0].writable
+    let owned: bool = on_value && s.types.params[0].owned
+    let has_args: bool = s.types.params.len() > 1
+    let iterator_: bool = s.iterator_
+    let t: checked::Type = c.out.expr(receiver).type
+    if !try c->iterator_in_loop(e, at, sig, args) {
+        return
+    }
+    if c.input.loaded_declaration(i).fixed_by == "std::Cleanup" {
+        for j in 0..<args.len() {
+            let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
+            try c->arg_alone(a)
+        }
+        let x: String = c.source(object)
+        let freed: RulesFreedBy = try c->freed_by(object, t)
+        c->report(
+            at,
+            "cleanup-call",
+            "`cleanup` frees what `${x}` holds, and is called once, by the compiler, when `${x}` goes out of scope${freed.when}",
+            own freed.fix,
+        )
+        return
+    }
+    if !on_value {
+        var text = ""
+        for j in 0..<args.len() {
+            if j > 0 {
+                text->append(", ")
+            }
+            text->append(c.source(c.file.arena.operands.get(args)[j]))
+        }
+        let named: String = try c->named(sig)
+        let label: String = try c->named(sig)
+        c->report(
+            at,
+            "call-on-type",
+            "`${named}` is declared on the type, so it is called on the type, not on a value",
+            "write `${label}(${text})`",
+        )
+        return
+    }
+    if arrow != writable && !c.input.loaded_declaration(i).any_shape() {
+        let x: String = c.source(object)
+        if writable || owned || !try c->unmarked(e, sig) {
+            if !writable && owned {
+                try c->writer_ended(object)
+            }
+            let name: String = try c->named(sig)
+            let head: String = try c->signature_head(sig)
+            let rest: String
+            if has_args {
+                rest = "…"
+            } else {
+                rest = ""
+            }
+            let fixed: String = try c->fixed_call(e, sig)
+            if writable {
+                let root: ?u32 = (try c->path_of(object)).local
+                let first: String
+                if root != null {
+                    first = try c->borrow_first(root)
+                } else {
+                    first = ""
+                }
+                c->report(
+                    at,
+                    "missing-arrow",
+                    "`${name}` is declared on a `mut` value, `${head}(${rest})`, so it is called with `->`, which shows that the call may change `${x}`",
+                    "write `${fixed}`${first}",
+                )
+            } else if owned {
+                c->report(
+                    at,
+                    "extra-arrow",
+                    "`${name}` is declared on an `own` value, `${head}(${rest})`, which the call gives away, so it is called with `.`: `->` marks a call that borrows the value it is called on, to change it",
+                    "write `${fixed}`",
+                )
+            } else {
+                let message = "`${name}` is declared on a read-only value, `${head}(${rest})`, so it is called with `.`: `->` marks a call that may change the value it is called on"
+                if iterator_ {
+                    try c->report_edit(
+                        at,
+                        "extra-arrow",
+                        own message,
+                        RulesEdit.of(node, own fixed),
+                    )
+                } else {
+                    c->report(at, "extra-arrow", own message, "write `${fixed}`")
+                }
+            }
+        }
+    }
+}
+
+pub fn (c: mut Rules)->line_iface(t: checked::Type, name: String) ?u32!BodyError {
+    let indexes: RulesTypeIndexes = try c->indexes()
+    var lines = List<List<u32>>.new()
+    for line in indexes.lines {
+        lines->push(line.implemented.clone())
+    }
+    if lines.len() == 0 {
+        return null
+    }
+    // The declaration store flattens both slot lists into generated signatures.
+    // Decode them once, not once per builtin line. The short name is the
+    // original declaration's even when its receiver has been rebound.
+    var receivers = List<SignatureRow>.new()
+    var statics = List<SignatureRow>.new()
+    for i in 0..<(c.input.written.start + u32(c.input.sigs.len())) {
+        let key: RulesSignature = c.signature_scan_key(i)
+        let decl: SignatureRow = try c->signature_declaration(key)
+        match decl.callee.kind {
+            SignatureKind.Dispatch => receivers->push(decl.clone())
+            SignatureKind.Required => statics->push(decl.clone())
+            _ => {}
+        }
+    }
+    for implemented in lines {
+        for k in implemented {
+            try c->table_type_at(k)
+            for row in receivers {
+                if row.callee.owner != k || row.callee.short != name {
+                    continue
+                }
+                // Only a dispatch slot can carry the implicit format bit.
+                for slot in try c->dispatch_slots(k) {
+                    if slot.sig == row.callee.slot && !slot.format && !try c->satisfies(t, k) {
+                        return k
+                    }
+                }
+            }
+            for row in statics {
+                if row.callee.owner == k && row.callee.short == name && !try c->satisfies(t, k) {
+                    return k
+                }
+            }
+        }
+    }
+    return null
+}
+
+// The function of `std::serde` for one `u8`, which is no line of its own.
+fn wire_helper(t: checked::Type, name: String, code: String, call: ast::ExprKind) ?String {
+    match call {
+        ast::ExprKind.MethodCall => {
+            if t != checked::TYPE_U8 || call.arrow || call.type_args != null {
+                return null
+            }
+            if code == "no-function" && name == "serialize" {
+                return "write_field"
+            }
+            if code != "no-function" && name == "deserialize" {
+                return "read_u8"
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (c: mut Rules)->line_told(
+    e: ast::ExprRef,
+    t: checked::Type,
+    code: String,
+    // The argument is a writer or reader that `helper` takes.
+    taken: bool,
+) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let name: String = call.name.text(c.src).clone()
+            let k: ?u32 = try c->line_iface(t, name)
+            if k == null {
+                return false
+            }
+            let on_value: bool = code == "no-function"
+            let what: String
+            if on_value {
+                let x: String = try c->text(call.object)
+                what = "`${x}` is ${diag::an(try c->type_text(t))}, which has"
+            } else {
+                what = "`${try c->type_text(t)}` has"
+            }
+            try c->info_at(k)
+            let iface: String = try c->record_named(RulesRecordKey{ index: k, .. })
+            let message = "${what} no function `${name}`: it is `${iface}`'s, and `${try c->type_text(t)}` doesn't implement it"
+            let helper: ?String = wire_helper(t, name, code, call)
+            if helper != null && taken {
+                let i: ?u32 = try c->std_fn("std::serde", helper)
+                if i == null {
+                    return BodyError.WrongDeclaration
+                }
+                let a: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
+                let place: ast::ExprRef
+                let arg: ast::ExprKind = c.file.arena.expr(a).kind
+                match arg {
+                    ast::ExprKind.BorrowMut => place = arg.value
+                    _ => return BodyError.WrongDeclaration
+                }
+                let edit: RulesEdit
+                if on_value {
+                    let replacement = "${c.source(place)}->write_uint(u64(${c.source(call.object)}))"
+                    var writer: RulesEdit = RulesEdit.of(node, own replacement)
+                    writer.lead = "`List<u8>` is bytes on the wire; to write one `u8` as a number, write "
+                    edit = own writer
+                } else {
+                    let sig: RulesSignature = try c->signature_at(i)
+                    let row: Callee = c.table_callee(sig)
+                    let module: ?String = c.source_module(row.access.src)
+                    if module == null {
+                        return c->unhandled("tables:Table.sigAt")
+                    }
+                    var reader: RulesEdit = RulesEdit.of(
+                        node,
+                        "${last_name(module)}::${row.short}(${c.source(a)})",
+                    )
+                    reader.import_ = module.clone()
+                    reader.lead = "`u8` is bytes, so that a `List<u8>` is bytes on the wire, and one `u8` a number through `std::serde`'s function for it: write "
+                    edit = own reader
+                }
+                try c->report_edit(call.name.start, code.clone(), own message, own edit)
+                return true
+            }
+            let fix: String = try c->unmet_fix(t, k)
+            c->report(call.name.start, code.clone(), own message, own fix)
+            return true
+        }
+        _ => panic("lineFunction expects a method call")
+    }
+}
+
+pub fn (c: mut Rules)->no_functions(
+    e: ast::ExprRef,
+    x: String,
+    t: checked::Type,
+    fix: own RulesFix,
+) !BodyError {
+    let orders: String = byte_order_advice(t)
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            c->report_fix(
+                call.name.start,
+                "no-function",
+                "`${x}` is ${diag::an(try c->type_text(t))}, which has no functions attached to it: a struct, an enum and the types of `std` do${orders}",
+                own fix,
+            )
+            c.diags->suggest_std(try c->type_text(t), call.name.text(c.src))
+        }
+        _ => panic("expected a method call")
+    }
+}
+
+pub fn (c: mut Rules)->other_module(name: String, what: RulesLookup) ?u32!BodyError {
+    var found: ?u32 = null
+    for k in 0..<c.input.modules.paths.len() {
+        let m = u32(k)
+        if (
+            c.input.modules.std_only(m)
+            || c.input.modules.of_file(c.src) == m
+            || !c.lookup_can_import(m)
+        ) {
+            continue
+        }
+        match what {
+            RulesLookup.Function => {
+                let i: ?RulesSignature = try c->module_fn(m, name)
+                if i == null {
+                    continue
+                }
+                if (
+                    (try c->signature_row(i)).callee.owner != null
+                    || (try c->signature_row(i)).callee.kind != SignatureKind.Declared
+                    || !try c->reaches(i)
+                ) {
+                    continue
+                }
+            }
+            RulesLookup.Constant => {
+                let i: ?u32 = try c.module_const_slot(m, name)
+                if (
+                    i == null
+                    || !(try c.input.constant_at(i)).access.public
+                    || !try c.const_visible(i)
+                ) {
+                    continue
+                }
+            }
+        }
+        if c.input.scope.imported(m) {
+            return m
+        }
+        if found == null {
+            found = m
+        }
+    }
+    return found
+}
+
+pub fn (c: mut Rules)->similar_function(name: String) ?String!BodyError {
+    var near = Nearest{ name: name.clone(), .. }
+    let runs: [2]RulesSigRun = try c.sig_runs()
+    for run in runs {
+        for j, row in run.rows {
+            let s: Callee = row.callee
+            let src: SourceRef = s.access.src
+            if (
+                s.owner == null
+                && c.source_in_std(src) == c.src.in_std
+                && c.source_module(src) == c.src.module
+                && try c->sees_function(c.signature_scan_key(run.start + u32(j)))
+            ) {
+                near->add(s.short, s.short)
+            }
+        }
+    }
+    return near.fix()
+}
+
+pub fn (c: mut Rules)->module_fn(m: u32, name: String) ?RulesSignature!BodyError {
+    let prefix: ?Prefix = c.input.types.installed()
+    let slot: ?u32!RowError = c.input.function_names.in_module(prefix, c.input.modules, m, name)
+    if slot.error != null {
+        return BodyError.PrefixDamage
+    }
+    if slot == null {
+        return null
+    }
+    // A name probe needs the slot, not a materialized signature.
+    if prefix != null {
+        let count: usize!RowError = prefix.count(std_assets::PrefixSection.Signatures)
+        if count.error != null {
+            return BodyError.PrefixDamage
+        }
+        if usize(slot) < count {
+            return RulesSignature.Installed{ slot: slot }
+        }
+    }
+    if c.input.qualified_callee(u64(slot)) != null {
+        return RulesSignature.Qualified{ key: u64(slot) }
+    }
+    return try c->signature_key(slot)
+}
+
+pub fn (c: mut Rules)->std_fn(module: String, name: String) ?u32!BodyError {
+    let m: ?u32 = c.input.modules.find(module)
+    if m == null {
+        return null
+    }
+    let sig: ?RulesSignature = try c->module_fn(m, name)
+    if sig == null {
+        return null
+    }
+    match sig {
+        RulesSignature.Installed => return sig.slot
+        RulesSignature.Current => return c.input.fact_key.ordinal
+        _ => {
+            let callee: ?Callee = c.signature_callee(sig)
+            if callee == null {
+                return c->missing_callee(sig)
+            }
+            return callee.slot
+        }
+    }
+}
+
+pub fn (c: mut Rules)->std_ret(path: String, name: String) checked::Type!BodyError {
+    let i: ?u32 = try c->std_fn(path, name)
+    if i == null {
+        return checked::VOID
+    }
+    let sig: RulesSignature = try c->signature_at(i)
+    let result: RulesResultType = try c->signature_result(sig)
+    return result.ret ?? checked::VOID
+}
+
+pub fn (c: mut Rules)->module_dot(e: ast::ExprRef) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let object: ast::Expr = c.file.arena.expr(
+                parser::strip_parens(call.object, c.file.arena),
+            )
+            let kind: ast::ExprKind = object.kind
+            let q: String
+            match kind {
+                ast::ExprKind.Name => q = c.src.spelling(kind.text).clone()
+                _ => return false
+            }
+            if try c.find_const(q) != null || try c->find_fn(q) != null {
+                return false
+            }
+            let m: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, q)
+            if m == null || m == ROOT_MODULE || (!c.src.in_std && c.input.modules.std_only(m)) {
+                return false
+            }
+            let name: String = call.name.text(c.src).clone()
+            let sig: ?RulesSignature = try c->module_fn(m, name)
+            if sig == null && !c.input.scope.imported(m) {
+                return false
+            }
+            if (
+                sig == null
+                && m < c.input.modules.user
+                && try c->call_rule(
+                    e,
+                    "call",
+                    "${c.input.modules.last(m)}.${name}",
+                    node.start,
+                    call.args,
+                )
+            ) {
+                return true
+            }
+            try c->calls_args_alone(call.args)
+            let path: String = c.input.modules.path(m).clone()
+            let mark: String
+            if call.arrow {
+                mark = "->"
+            } else {
+                mark = "."
+            }
+            let message = "`${q}` is a module, `${path}`, and no value: a module's function is called with `::`, not `${mark}`"
+            if sig != null {
+                let t: checked::Type = (try c->signature_row(sig)).callee.types.ret ?? checked::VOID
+                let suffix: String = c.src.text[usize(call.name.start)..<usize(node.end)]
+                let edit = RulesEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: "${c.input.modules.last(m)}::${suffix}",
+                    import_: own path,
+                    ..
+                }
+                let fix: RulesFix = try c->call_fix(edit, t)
+                c->report_fix(object.start, "module-dot", own message, own fix)
+                return true
+            }
+            let fix: ?String = try c->missing_fix(m, name)
+            c->report(
+                object.start,
+                "module-dot",
+                "${message}; and `${path}` has no function `${name}`",
+                own fix,
+            )
+            c.diags->suggest_std(path, name)
+            return true
+        }
+        _ => panic("moduleDot expects a method call")
+    }
+}
+
+pub fn (c: mut Rules)->module_dot_name(e: ast::ExprRef) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let field: ast::ExprKind = node.kind
+    match field {
+        ast::ExprKind.Field => {
+            let object: ast::Expr = c.file.arena.expr(
+                parser::strip_parens(field.object, c.file.arena),
+            )
+            let object_kind: ast::ExprKind = object.kind
+            let q: String
+            match object_kind {
+                ast::ExprKind.Name => q = c.src.spelling(object_kind.text).clone()
+                _ => return false
+            }
+            if c.find_local(q) != null || try c.find_const(q) != null || try c->find_fn(q) != null {
+                return false
+            }
+            let m: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, q)
+            let name: String = field.name.text(c.src).clone()
+            if m == null {
+                return false
+            }
+            if m == ROOT_MODULE {
+                return false
+            }
+            let path: String = c.input.modules.path(m).clone()
+            let what: ?String
+            if try c->written_types_names_type("${path}::${name}") {
+                what = "type"
+            } else if try c.module_const_slot(m, name) != null {
+                what = "constant"
+            } else if try c->module_fn(m, name) != null {
+                what = "function"
+            } else {
+                what = null
+            }
+            if what == null && !c.input.scope.imported(m) {
+                return false
+            }
+            let found: bool = what != null
+            let description: String = own what ?? "type, constant or function"
+            let message = "`${q}` is a module, `${path}`, and no value: a module's ${description} is named with `::`, not `.`"
+            if found {
+                let edit = RulesEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: "${c.input.modules.last(m)}::${name}",
+                    import_: path.clone(),
+                    ..
+                }
+                try c->report_edit(object.start, "module-dot", own message, own edit)
+                return true
+            }
+            var near = Nearest{ name: name.clone(), .. }
+            try c->near_module_types(mut near, m)
+            try c->near_functions(mut near, m)
+            c->report(
+                object.start,
+                "module-dot",
+                "${message}; and `${path}` has no `${name}`",
+                near.fix(),
+            )
+            c.diags->suggest_std(path, name)
+            return true
+        }
+        _ => panic("moduleDotName expects a field expression")
+    }
+}
+
+pub fn (c: mut Rules)->missing_fix(m: u32, name: String) ?String!BodyError {
+    var near = Nearest{ name: name.clone(), .. }
+    try c->near_functions(mut near, m)
+    let fix: ?String = near.fix()
+    if fix != null {
+        return fix
+    }
+    let path: String = c.input.modules.path(m).clone()
+    if m < c.input.modules.user {
+        return "see `kova doc ${path}` for the functions of `${path}`"
+    }
+    return null
+}
+
+pub fn (c: mut Rules)->module_functions(m: u32) String!BodyError {
+    var found = List<String>.new()
+    let runs: [2]RulesSigRun = try c.sig_runs()
+    for run in runs {
+        for j, row in run.rows {
+            let sig: Callee = row.callee
+            let src: SourceRef = sig.access.src
+            if (
+                sig.owner != null
+                || sig.kind != SignatureKind.Declared
+                || c.source_module(src) != c.input.modules.path(m)
+                || c.source_in_std(src) != (m < c.input.modules.user)
+            ) {
+                continue
+            }
+            let key: RulesSignature = c.signature_scan_key(run.start + u32(j))
+            if !try c->reaches(key) {
+                continue
+            }
+            var one = "`${try c->named(key)}("
+            for k, param in sig.types.params {
+                if k != 0 {
+                    one->append(", ")
+                }
+                one->append("${param.name}: ")
+                if param.writable {
+                    one->append("mut ")
+                } else if param.owned {
+                    one->append("own ")
+                }
+                one->append(try c->type_text(param.type))
+            }
+            one->append(")")
+            let r: ?checked::Type = sig.types.ret
+            if r != null {
+                one->append(" ${try c->type_text(r)}")
+            }
+            one->append("`")
+            found->push(own one)
+        }
+    }
+    var out = ""
+    for k, f in found {
+        if k != 0 {
+            if k + 1 == found.len() {
+                out->append(" and ")
+            } else {
+                out->append(", ")
+            }
+        }
+        out->append(f)
+    }
+    return out
+}
+
+pub fn (c: mut Rules)->near_functions(near: mut Nearest, m: u32) !BodyError {
+    let runs: [2]RulesSigRun = try c.sig_runs()
+    for run in runs {
+        for j, row in run.rows {
+            let sig: Callee = row.callee
+            let src: SourceRef = sig.access.src
+            if (
+                sig.owner != null
+                || sig.kind != SignatureKind.Declared
+                || c.source_module(src) != c.input.modules.path(m)
+                || c.source_in_std(src) != (m < c.input.modules.user)
+            ) {
+                continue
+            }
+            let key: RulesSignature = c.signature_scan_key(run.start + u32(j))
+            if !try c->reaches(key) {
+                continue
+            }
+            if !suggest_function(c.input.modules.path(m), sig.short) {
+                continue
+            }
+            near->add(sig.short, try c->named(key))
+        }
+    }
+}
+
+pub fn (c: mut Rules)->module_unknown(e: ast::ExprRef, m: u32) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let name: String = call.name.text(c.src).clone()
+            if c.input.modules.erred_in(m, name) {
+                try c->calls_args_alone(call.args)
+                return
+            }
+            if try c->type_called(e) {
+                return
+            }
+            if (
+                m < c.input.modules.user
+                && try c->call_rule(
+                    e,
+                    "module-call",
+                    "${c.input.modules.last(m)}::${name}",
+                    node.start,
+                    call.args,
+                )
+            ) {
+                return
+            }
+            try c->calls_args_alone(call.args)
+            let module: String = c.input.modules.path(m).clone()
+            let message = "`${module}` has no function `${name}`"
+            let fix: ?String = try c->missing_fix(m, name)
+            c->report(call.name.start, "unknown-function", own message, own fix)
+            c.diags->suggest_std(module, name)
+        }
+        _ => panic("moduleUnknown expects a path call")
+    }
+}
+
+pub fn (c: mut Rules)->type_path(e: ast::ExprRef) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            for i in 0..<call.args.len() {
+                let arg: ast::ExprRef = c.file.arena.operands.get(call.args)[i]
+                try c->arg_alone(arg)
+            }
+            let module: String = call.module.text(c.src).clone()
+            let name: String = call.name.text(c.src).clone()
+            let message = "`::` follows a module, and `${module}` is a type: `.` follows a type"
+            let at: u32 = call.name.start - 2
+            if try c->type_has_function(module, name) {
+                let fixed = "${module}.${c.src.text[usize(call.name.start)..<usize(node.end)]}"
+                return try c->report_edit(
+                    at,
+                    "type-path",
+                    own message,
+                    RulesEdit.of(node, own fixed),
+                )
+            }
+            c->report(at, "type-path", own message, "write `${module}.${name}(…)`")
+            c.diags->suggest_std(module, name)
+        }
+        _ => panic("expected a path call")
+    }
+}
+
+pub fn (c: mut Rules)->path_module(e: ast::ExprRef) ?u32!BodyError {
+    c.ctx.want = null
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let module: String = call.module.text(c.src).clone()
+            let name: String = call.name.text(c.src).clone()
+            let at: u32 = call.module.start
+            for i in 0..<c.input.scope.bad_imports.len() {
+                if c.input.scope.bad_imports[i].name == module {
+                    try c->path_args_alone(call.args)
+                    return null
+                }
+            }
+            if (
+                name == "String"
+                && call.args.len() == 1
+                && c.input.scope.file_scope_lookup(c.input.modules, module) == ROOT_MODULE
+            ) {
+                try c->unknown_type_call(e, name, at, call.args)
+                return null
+            }
+            let ty: ?checked::Type = checked::Type.from_name(module)
+            if name == "parse" && (ty != null || module == "float" || module == "std::float") {
+                try c->path_args_alone(call.args)
+                let given: String
+                if call.args.len() == 1 {
+                    given = c.source(c.file.arena.operands.get(call.args)[0])
+                } else {
+                    given = "text"
+                }
+                let number: String
+                if ty != null && ty.is_number() {
+                    number = module.clone()
+                } else {
+                    number = "f64"
+                }
+                let message = "`${module}` is not a module: text becomes ${diag::an(number)} through `${number}.parse(text)`, a function on the number type"
+                c->report(at, "unknown-module", own message, "write `${number}.parse(${given})`")
+                return null
+            }
+            let found: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, module)
+            if found == null {
+                if !try c->written_types_names_type(module) && c->type_rule(at, module) {
+                    try c->path_args_alone(call.args)
+                    return null
+                }
+            }
+            let missing: bool = (
+                found == null || (!c.src.in_std && (try c->module_fn(found, name)) == null)
+            )
+            // Don't recommend importing a module that cannot supply the call.
+            if (
+                missing
+                && (
+                    found == null
+                    || (found < c.input.modules.user && !c.input.scope.imported(found))
+                )
+                && try c->call_rule(e, "call", "${module}::${name}", at, call.args)
+            ) {
+                return null
+            }
+            if found == null && c->module_rule(at, module) {
+                try c->path_args_alone(call.args)
+                return null
+            }
+            if found == null && ast::is_type_shaped(module) {
+                try c->type_path(e)
+                return null
+            }
+            if module.contains("::") {
+                let m: ?u32 = c.input.modules.find(module)
+                if m == null {
+                    try c->path_args_alone(call.args)
+                    let fix: ?String = c.input.modules.near(module, c.input.packages)
+                    c->report(at, "unknown-module", "there is no module `${module}`", own fix)
+                    c.diags->suggest_std(module, name)
+                    return null
+                }
+                if try c->std_only_call(e, m) {
+                    return null
+                }
+                if foreign_module(c.src, c.input.modules, m, at, c.input.packages, mut c.diags) {
+                    try c->path_args_alone(call.args)
+                    return null
+                }
+                c.rows.names->push(m)
+                let sig: ?RulesSignature = try c->module_fn(m, name)
+                if sig == null {
+                    return m
+                }
+                try c->calls_args_alone(call.args)
+                let written: String
+                if call.value {
+                    written = try c->named(try c->signature_at(try c->signature_slot(sig)))
+                } else {
+                    written = try c->fixed_call(e, try c->signature_at(try c->signature_slot(sig)))
+                }
+                let edit = RulesEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: own written,
+                    import_: c.input.modules.path(m).clone(),
+                    ..
+                }
+                let named: String = try c->named(try c->signature_at(try c->signature_slot(sig)))
+                let message = "a function of a module is called by the module's last name, as in `${named}`, and not by its whole path"
+                try c->report_edit(at, "module-path", own message, own edit)
+                return null
+            }
+            if module == "std" {
+                if try c->type_called(e) {
+                    return null
+                }
+                if try c->call_rule(e, "call", "std::${name}", at, call.args) {
+                    return null
+                }
+                try c->std_unknown(e)
+                return null
+            }
+            let m: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, module)
+            if m != null && m != ROOT_MODULE {
+                if try c->std_only_call(e, m) {
+                    return null
+                }
+                c.rows.names->push(m)
+                let unknown_ptr: bool = m == PTR_MODULE && !c.src.in_std && !try c->is_form(name)
+                if (
+                    !c.input.scope.imported(m)
+                    && !unknown_ptr
+                    && !(
+                        missing
+                        && body_lookup_only(c.input.modules.path(m), name, call.value)
+                        && (!call.value || (try c.module_const_slot(m, name)) == null)
+                    )
+                ) {
+                    c.input.scope.habit_missing_import(
+                        c.input.modules,
+                        c.input.packages,
+                        c.src,
+                        at,
+                        module,
+                        m,
+                        mut c.diags,
+                    )
+                }
+                return m
+            }
+            try c->path_args_alone(call.args)
+            let fix: ?String = c.input.modules.near(module, c.input.packages)
+            c->report(at, "unknown-module", "`${module}` is not an imported module", own fix)
+            c.diags->suggest_std(module, name)
+            return null
+        }
+        _ => panic("expected a path call")
+    }
+}
+
+fn (c: mut Rules)->path_args_alone(args: ast::Run<ast::ExprRef>) !BodyError {
+    for i in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        try c->arg_alone(arg)
+    }
+}
+
+pub fn (c: mut Rules)->std_only_call(e: ast::ExprRef, m: u32) bool!BodyError {
+    if c.src.in_std || !c.input.modules.std_only(m) {
+        return false
+    }
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.PathCall => {
+            try c->path_args_alone(call.args)
+            let only: ?StdOnly = std_only_of(c.input.modules.path(m))
+            if only == null {
+                panic("expected a module reserved for std")
+            }
+            let fix: String
+            if only.path == "std::os" && call.name.text(c.src) == "find_byte" {
+                if call.args.len() == 2 {
+                    let args: []ast::ExprRef = c.file.arena.operands.get(call.args)
+                    let b: String = c.source(args[1])
+                    let bytes: String = c.source(args[0])
+                    fix = "the position of the first byte equal to `${b}` is `${bytes}.index_of(${b})`, null where there is none"
+                } else {
+                    fix = "the position of the first byte equal to `b` is `bytes.index_of(b)`, null where there is none"
+                }
+            } else if only.path == "std::os" {
+                fix = "do I/O through a function of a module that takes `io`, as `stdout::print(text, io)`"
+            } else {
+                fix = only.instead.clone()
+            }
+            let message = "`${last_name(only.path)}::` holds ${only.holds}, which only `std` ${only.verb} so far"
+            c->report(call.module.start, "not-built", own message, own fix)
+            return true
+        }
+        _ => panic("expected a path call")
+    }
+}
+
+pub fn (c: mut Rules)->type_called(e: ast::ExprRef) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let name: String = call.name.text(c.src).clone()
+            let written: ast::Name = ast::Name.span(node.start, call.name.start + u32(name.len()))
+            if (
+                call.value
+                || !ast::is_type_shaped(name)
+                || !try c->written_types_names_type(written.text(c.src).clone())
+            ) {
+                return false
+            }
+            let t: checked::Type = try c->resolve_type(written)
+            try c->struct_call(e, t, written, call.args)
+            return true
+        }
+        _ => panic("typeCalled expects a path call")
+    }
+}
+
+pub fn (c: mut Rules)->std_unknown(e: ast::ExprRef) !BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let args: RulesArgsAlone = try c->calls_args_alone(call.args)
+            let types: ?checked::Run<checked::Type>
+            if call.value {
+                types = null
+            } else {
+                types = args.types
+            }
+            let name: String = call.name.text(c.src).clone()
+            let fix: String = try c->std_function_fix(name, types)
+            if !c.input.scope.imported(ROOT_MODULE) {
+                c->report(
+                    call.module.start,
+                    "unknown-module",
+                    "`std` is not an imported module",
+                    own fix,
+                )
+                c.diags->suggest_std("", name)
+                return
+            }
+            c.rows.names->push(ROOT_MODULE)
+            c->report(
+                call.name.start,
+                "unknown-function",
+                "`std` has no function `${name}`",
+                own fix,
+            )
+            c.diags->suggest_std("", name)
+        }
+        _ => panic("stdUnknown expects a path call")
+    }
+}
+
+pub fn (c: mut Rules)->std_function_fix(
+    name: String,
+    args: ?checked::Run<checked::Type>,
+) String!BodyError {
+    var near: Nearest = Nearest{ name: name.clone(), .. }
+    var preferred: Nearest = Nearest{ name: name.clone(), .. }
+    var exact: ?u32 = null
+    for m in 2..<c.input.modules.user {
+        if !c.src.in_std && c.input.modules.std_only(m) {
+            continue
+        }
+        let key: ?RulesSignature = try c->module_fn(m, name)
+        if key == null || !try c->reaches(key) {
+            continue
+        }
+        let slot: u32 = try c->signature_slot(key)
+        let sig: RulesSignature = try c->signature_at(slot)
+        let full: String = try c->signature_raw_name(sig)
+        near->add_at(0, full)
+        if exact == null {
+            exact = m
+        }
+        if try c->prefer_function(m, sig, args) {
+            preferred->add_at(0, full)
+            exact = m
+        }
+    }
+    if exact == null {
+        let end: u32 = try c.sig_scan_end()
+        for i in 0..<end {
+            let sig: RulesSignature = try c->signature_at(i)
+            let row: Callee = c.table_callee(sig)
+            let src: SourceRef = row.access.src
+            if !c.source_in_std(src) || row.owner != null || row.kind != SignatureKind.Declared {
+                continue
+            }
+            let short: String = row.short.clone()
+            if !try c->reaches(sig) {
+                continue
+            }
+            let path: ?String = c.source_module(src)
+            if path == null {
+                return c->unhandled("tables:Table.sigAt")
+            }
+            let m: ?u32 = c.input.modules.modules_find(path)
+            if m == null || m < 2 || (!c.src.in_std && c.input.modules.std_only(m)) {
+                continue
+            }
+            if !suggest_function(path, short) {
+                continue
+            }
+            let full: String = try c->signature_raw_name(sig)
+            near->add(short, full)
+            if try c->prefer_function(m, sig, args) {
+                preferred->add(short, full)
+            }
+        }
+    }
+    return c.input.scope.std_function_fix(c.input.modules, args != null, exact, near, preferred)
+}
+
+pub fn (c: mut Rules)->prefer_function(
+    m: u32,
+    sig: RulesSignature,
+    args: ?checked::Run<checked::Type>,
+) bool!BodyError {
+    if args == null {
+        return c.input.scope.imported(m)
+    }
+    if usize(args.count) != c.table_callee(sig).types.params.len() {
+        return false
+    }
+    for i in 0..<usize(args.count) {
+        let t: checked::Type = c.out.type_run(args)[i]
+        let param: checked::Type = c.table_callee(sig).types.params[i].type
+        if t == checked::ERR {
+            return false
+        }
+        if t == param {
+            continue
+        }
+        if c.table_callee(sig).type_params.len() == 0 {
+            return false
+        }
+        let k: ?u32 = param.named_index()
+        if k == null {
+            continue
+        }
+        let info: TypeRow = try c->table_type_at(k)
+        let numeric: u8 = info.numeric
+        let lanes: ?u8 = info.lanes
+        if numeric != 0 && !try c->meets_all(numeric, t) {
+            return false
+        }
+        if lanes != null && !try c->lanes_meets(lanes, t) {
+            let actual: ?u32 = t.named_index()
+            if actual == null {
+                return false
+            }
+            let under: ?u8 = (try c->table_type_at(actual)).lanes
+            if under == null || !try c->lanes_implied(lanes, under) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+pub fn (c: mut Rules)->leave_value(t: checked::Type) ?String!BodyError {
+    if t.is_optional() {
+        return "null"
+    }
+    if t == checked::STRING {
+        return "\"\""
+    }
+    if t == checked::BOOL {
+        return "false"
+    }
+    if t.is_int() {
+        return "0"
+    }
+    if t.is_float() {
+        return "0.0"
+    }
+    let s: ?u32 = t.named_index()
+    if s == null {
+        return null
+    }
+    let variants: ?List<Variant> = (try c->table_type_at(s)).variants
+    if variants == null {
+        return null
+    }
+    for k in 0..<variants.len() {
+        if variants[k].fields.len() == 0 {
+            try c->table_type_at(s)
+            return try c->record_named(types_variant_record(s, u32(k)))
+        }
+    }
+    return null
+}
+
+pub fn (c: mut Rules)->calls_args_alone(args: ast::Run<ast::ExprRef>) RulesArgsAlone!BodyError {
+    var texts = List<checked::Text>.new()
+    var types = List<checked::Type>.new()
+    for j in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
+        let kind: ast::ExprKind = c.file.arena.expr(a).kind
+        let v: ast::ExprRef
+        match kind {
+            ast::ExprKind.BorrowMut => v = kind.value
+            _ => v = past_own(c.file.arena, a)
+        }
+        let t: checked::Type
+        if try c.is_null(v) {
+            t = checked::ERR
+        } else {
+            let want: ?checked::Type
+            if parser::needs_context(v, c.file.arena) {
+                want = checked::ERR
+            } else {
+                want = null
+            }
+            let value: checked::ExprId = try c->expr(v, want)
+            t = c.out.expr(value).type
+        }
+        types->push(t)
+        let text: String = c.source(v)
+        texts->push(c.out->intern(text))
+    }
+    return RulesArgsAlone{ texts: c.out->add_text_run(texts), types: c.out->add_types(types) }
+}
+
+pub fn (c: mut Rules)->called_fn(e: ast::ExprRef) ?RulesCalledFn!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Call => {
+            let name: String = k.callee.text(c.src).clone()
+            if (
+                checked::Type.from_name(name) != null
+                || c.local_token(e) != null
+                || try c->written_types_names_type(name)
+            ) {
+                return null
+            }
+            let sig: ?RulesSignature = try c->find_fn(name)
+            if sig == null {
+                return null
+            }
+            return RulesCalledFn{ sig: sig, args: k.args }
+        }
+        ast::ExprKind.PathCall => {
+            if k.value {
+                return null
+            }
+            let m: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, k.module.text(c.src))
+            if m == null || !c.input.scope.imported(m) {
+                return null
+            }
+            let sig: ?RulesSignature = try c->module_fn(m, k.name.text(c.src).clone())
+            if sig == null {
+                return null
+            }
+            return RulesCalledFn{ sig: sig, args: k.args }
+        }
+        _ => return null
+    }
+}
+
+pub fn (c: mut Rules)->literal_call(e: ast::ExprRef) bool!BodyError {
+    return (try c->literal_callee(e)) != null
+}
+
+pub fn (c: mut Rules)->literal_callee(e: ast::ExprRef) ?RulesLiteralCallee!BodyError {
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    match c.file.arena.expr(x).kind {
+        ast::ExprKind.Call, ast::ExprKind.PathCall, ast::ExprKind.MethodCall => {}
+        _ => return null
+    }
+    let f: ?RulesLiteralCallee = try c->literal_head(x)
+    if f == null || !(try c->literal_args(f.result, f.sig, f.args)) {
+        return null
+    }
+    return f
+}
+
+pub fn (c: mut Rules)->literal_head(x: ast::ExprRef) ?RulesLiteralCallee!BodyError {
+    if (try c.of_call(x)) != null {
+        return null
+    }
+    let key: ?checked::Id<RulesPrepared> = try c.prepared(x)
+    if key != null {
+        let args: ?RulesPreparedArgs = c.rows.prepared.rows[usize(key.index)].args
+        if args != null {
+            match args {
+                RulesPreparedArgs.Done => return null
+                RulesPreparedArgs.Pending => {}
+            }
+        }
+        return c.rows.prepared.rows[usize(key.index)].head
+    }
+    match c.file.arena.expr(x).kind {
+        ast::ExprKind.MethodCall => return null
+        _ => {}
+    }
+    let f: ?RulesCalledFn = try c->called_fn(x)
+    if f == null {
+        return null
+    }
+    return try c->literal_signature(f.sig, f.args, false)
+}
+
+fn (c: mut Rules)->literal_signature(
+    sig: RulesSignature,
+    args: ast::Run<ast::ExprRef>,
+    attached: bool,
+) ?RulesLiteralCallee!BodyError {
+    let row: SignatureRow = try c->signature_row(sig)
+    let callee: Callee = row.callee
+    let r: ?checked::Type = callee.types.ret
+    if r == null {
+        return null
+    }
+    let first: usize
+    if attached && callee.on_value {
+        first = 1
+    } else {
+        first = 0
+    }
+    if callee.types.params.len() != first + args.len() {
+        return null
+    }
+    let skip: usize = row.owner_type_params
+    for i in skip..<callee.type_params.len() {
+        if callee.type_params[i] == r {
+            try c->project_signature(sig)
+            return RulesLiteralCallee{ sig: sig, args: args, result: r }
+        }
+    }
+    return null
+}
+
+pub fn (c: Rules).prepared(e: ast::ExprRef) ?checked::Id<RulesPrepared>!BodyError {
+    for i, packet in c.rows.prepared.rows {
+        if packet.expr == e {
+            return checked::Id<RulesPrepared>{ index: u32(i) }
+        }
+    }
+    return null
+}
+
+pub fn (c: mut Rules)->literal_args(
+    r: checked::Type,
+    sig: RulesSignature,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    try c->project_signature(sig)
+    let signature: ?Callee = c.signature_callee(sig)
+    if signature == null {
+        return c->missing_callee(sig)
+    }
+    // The resolved call has already matched arity; a receiver precedes the written args.
+    let first: usize = signature.types.params.len() - args.len()
+    var any = false
+    for j in 0..<args.len() {
+        let callee: ?Callee = c.signature_callee(sig)
+        if callee == null {
+            return c->missing_callee(sig)
+        }
+        let formal: checked::Type = callee.types.params[first + j].type
+        if !try c->mentions(formal, r) {
+            continue
+        }
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+        if !try c->literal_like(arg) {
+            return false
+        }
+        any = true
+    }
+    return any
+}
+
+pub fn (c: mut Rules)->literal_like(e: ast::ExprRef) bool!BodyError {
+    if host::stack_low() {
+        let turn = RulesTurn.LiteralLike{ e: e }
+        let reply: RulesAnswer = try c->fresh_stack(turn)
+        return reply.yes
+    }
+    return try c->literal_like_inner(e)
+}
+
+fn (c: mut Rules)->literal_like_inner(e: ast::ExprRef) bool!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Paren => return try c->literal_like(k.value)
+        ast::ExprKind.Unary => return k.op != ast::UnaryOp.Not && try c->literal_like(k.operand)
+        ast::ExprKind.Binary => {
+            var x: ast::ExprRef = e
+            for {
+                let side: ast::ExprKind = c.file.arena.expr(x).kind
+                match side {
+                    ast::ExprKind.Binary => {
+                        if !side.op.is_arithmetic() || !(try c->literal_like(side.rhs)) {
+                            return false
+                        }
+                        x = side.lhs
+                    }
+                    _ => return try c->literal_like(x)
+                }
+            }
+        }
+        ast::ExprKind.Call, ast::ExprKind.PathCall, ast::ExprKind.MethodCall => {
+            return try c->literal_call(e)
+        }
+        _ => return parser::needs_context(e, c.file.arena)
+    }
+}

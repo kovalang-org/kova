@@ -78,15 +78,15 @@ class CasesRunner(unittest.TestCase):
             self.assertIn('crashed', check_health(fields | {'exit': status}))
         self.assertIn('crashed', check_health(fields | {'stderr': b'panic: unexpected\n'}))
         self.assertIn('malformed', check_health(fields | {'exit': b'3'}))
-        self.assertIn('malformed', check_health(fields | {'stderr': b'unported: bad at site\n'}))
-        self.assertFalse(check_health({'exit': b'3', 'stdout': b'', 'stderr': b'unported: valid at site\n'}))
+        self.assertIn('malformed', check_health(fields | {'stderr': b'unhandled: bad at site\n'}))
+        self.assertFalse(check_health({'exit': b'3', 'stdout': b'', 'stderr': b'unhandled: valid at site\n'}))
         inventory = check_inventory.refusal_records
         bodies = b'kova-inventory\tbodies\t\tMA==\n'
         self.assertIn('did not finish', check_health(fields | {'stderr': bodies}, inventory))
         end = b'kova-inventory\tend\t\tMQ==\n'
         self.assertEqual(check_health(fields | {'stderr': bodies + end}, inventory), '')
 
-    def test_ratchet_rejects_unported_and_vanished_actions(self):
+    def test_ratchet_rejects_unhandled_and_vanished_actions(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             file = root / 'tools/selfhost/cases-ratchet.tsv'
@@ -95,10 +95,10 @@ class CasesRunner(unittest.TestCase):
             keys = command_ratchet(root)
             key, = keys
             self.assertFalse(list(ratchet_failures(keys, [('absent', *key, 'equal', '', '')])))
-            self.assertFalse(list(ratchet_failures(keys, [('absent', *key, 'unported', 'rows', 'no dump')])))
+            self.assertFalse(list(ratchet_failures(keys, [('absent', *key, 'unhandled', 'rows', 'no dump')])))
             self.assertIn('differs: rows', next(ratchet_failures(keys, [('absent', *key, 'differs', 'rows', '')])))
             self.assertIn('missing', next(ratchet_failures(keys, [])))
-            self.assertIn('unported', next(ratchet_failures(keys, [('absent', *key, 'unported', '', 'reason')])))
+            self.assertIn('unhandled', next(ratchet_failures(keys, [('absent', *key, 'unhandled', '', 'reason')])))
             self.assertIn('differs: stderr', next(ratchet_failures(keys, [('absent', *key, 'differs', 'stderr', '')])))
             file.write_text(file.read_text() + file.read_text())
             with self.assertRaisesRegex(ValueError, 'duplicate'):
@@ -198,7 +198,7 @@ class CheckContract(unittest.TestCase):
         self.expected = []
         self.validate()
         (self.trace / '0/exit').write_bytes(b'3')
-        (self.trace / '0/stderr').write_bytes(b'unported: call at a:1:1\n')
+        (self.trace / '0/stderr').write_bytes(b'unhandled: call at a:1:1\n')
         with self.assertRaisesRegex(ValueError, 'malformed check refusal'):
             self.validate()
 
@@ -209,13 +209,13 @@ class CheckContract(unittest.TestCase):
         self.validate()
         with self.assertRaisesRegex(ValueError, 'bodies.tsv'):
             self.validate(reference=True)
-        path.write_bytes(b'receipt unported: zig:check.zig:call\n')
+        path.write_bytes(b'receipt unhandled: check:call\n')
         self.validate()
         (self.trace / '3/stderr').write_bytes(b'\x00')
         with self.assertRaisesRegex(ValueError, 'stderr'):
             self.validate()
         (self.trace / '3/stderr').write_bytes(b'')
-        for data in (b'checked-bodies\t3\n', b'receipt unported: zig:check.zig:call\npartial\n'):
+        for data in (b'checked-bodies\t3\n', b'receipt unhandled: check:call\npartial\n'):
             path.write_bytes(data)
             with self.assertRaises(ValueError):
                 self.validate()
@@ -306,7 +306,7 @@ class CheckContract(unittest.TestCase):
         for change in ({'exit': b'SIGABRT'}, {'stdout': b'partial'}, {'stderr': gap}, {'stderr': end},
                        {'stderr': b'panic: broken\n' + gap + end}, {'stderr': gap + end + end},
                        {'stderr': gap + end.rstrip()}, {'stderr': gap + end + b'partial\n'},
-                       {'stderr': gap + end.removeprefix(BODIES)}, {'stderr': b'unported: partial\n' + gap + end}):
+                       {'stderr': gap + end.removeprefix(BODIES)}, {'stderr': b'unhandled: partial\n' + gap + end}):
             self.assertTrue(check_health(fields | change, reader), change)
 
     def test_baseline_capture_uses_only_decisions_and_candidate_for_both_passes(self):

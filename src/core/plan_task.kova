@@ -2,7 +2,7 @@
 //! in checked occurrence order. The layout uses only sealed checked facts.
 
 import std
-import kova_selfhost::checked
+import kova_compiler::checked
 
 pub const TASK_SCOPE: String = "core task"
 pub const PASS_SCOPE: String = "core continuation"
@@ -109,7 +109,6 @@ struct TaskLayout {
     alignment: u32,
 }
 
-// zig: task_record.zig:field
 fn (r: mut TaskLayout)->field(extent: checked::Layout) u32 {
     let offset = u32(align_to(u64(r.size), extent.align))
     r.size = offset + u32(extent.size)
@@ -230,7 +229,6 @@ fn task_record_at(
     return null
 }
 
-// zig: plan.zig:spawn
 fn (p: mut Plan)->plan_task(
     m: checked::Module,
     s: Scanned,
@@ -242,12 +240,12 @@ fn (p: mut Plan)->plan_task(
     let b: checked::Bodies = m.bodies
     let rows: checked::FactRows = b.fact_rows()
     if task.call.through != null || task.call.func >= function_count(m) {
-        return p.unported(PlanForm.Task)
+        return p.unhandled(PlanForm.Task)
     }
     let worker: checked::Function = try p.function_row(m, task.call.func)
     let at: ?checked::FactsId = b.body(worker.body).facts
     if at == null {
-        return p.unported(PlanForm.Task)
+        return p.unhandled(PlanForm.Task)
     }
     let worker_facts: checked::Facts = rows.facts(at)
     let sig: checked::Signature = rows.template(worker_facts.template).signature
@@ -263,7 +261,7 @@ fn (p: mut Plan)->plan_task(
         || seen.source != result.source
         || seen.mode != result.mode
     ) {
-        return p.unported(PlanForm.Task)
+        return p.unhandled(PlanForm.Task)
     }
     var error_tag: u32 = 0
     if task.fails {
@@ -276,17 +274,17 @@ fn (p: mut Plan)->plan_task(
             }
         }
         if error_tag == 0 {
-            return p.unported(PlanForm.Task)
+            return p.unhandled(PlanForm.Task)
         }
     }
     if !try p->require_drop(m, result) {
-        return p.unported(PlanForm.Task)
+        return p.unhandled(PlanForm.Task)
     }
     var layout = TaskLayout{ alignment: u32(result_layout.extent().align), .. }
     let captures: []checked::Capture = capture_entries(rows, s.template, site)
     let n: u32 = sig.formals.len
     if captures.len() != usize(n + task.slots.count) {
-        return p.unported(PlanForm.Task)
+        return p.unhandled(PlanForm.Task)
     }
     let args = Run<PlanTaskArgument>{ start: u32(p.tasks.arguments.len()), count: n }
     for k in 0..<n {
@@ -301,7 +299,7 @@ fn (p: mut Plan)->plan_task(
             || boundary.write_back
             || boundary.borrow_group != checked::BindingId{ index: task.group }
         ) {
-            return p.unported(PlanForm.Task)
+            return p.unhandled(PlanForm.Task)
         }
         let arg: PlanTaskArgument = try p->task_value(
             m,
@@ -317,7 +315,7 @@ fn (p: mut Plan)->plan_task(
     }
     let arguments: []PlanTaskArgument = p.tasks.arguments[usize(args.start)..<args.end()]
     if !task_actions(rows, s.facts, site, arguments) {
-        return p.unported(PlanForm.Task)
+        return p.unhandled(PlanForm.Task)
     }
     let published: ?checked::OccId = sites.write
     let publication: ?PlanTaskPublication
@@ -388,7 +386,7 @@ fn (p: mut Plan)->task_value(
     }
     let repr: ?ValueLayout = try p.value_layout(m, formal)
     if repr == null || repr == ValueLayout.Unit {
-        return p.unported(PlanForm.Task)
+        return p.unhandled(PlanForm.Task)
     }
     var owner: checked::OccId = source
     var stored: checked::ValueType = formal
@@ -406,7 +404,7 @@ fn (p: mut Plan)->task_value(
             || !home.is_home()
             || !try p->require_drop(m, stored)
         ) {
-            return p.unported(PlanForm.Task)
+            return p.unhandled(PlanForm.Task)
         }
         let view: ?TaskTransport = try p.owner_view(m, formal, stored)
         if view != null {
@@ -414,7 +412,7 @@ fn (p: mut Plan)->task_value(
         } else {
             let item: ?checked::ValueType = try p.owner_item(m, s.facts, formal, owner, operand)
             if item == null {
-                return p.unported(PlanForm.Task)
+                return p.unhandled(PlanForm.Task)
             }
             let bytes: ?ValueLayout = try p.value_layout(m, item)
             if bytes == null {
@@ -435,7 +433,7 @@ fn (p: mut Plan)->task_value(
                     items.items,
                 )
                 if parent == null {
-                    return p.unported(PlanForm.Task)
+                    return p.unhandled(PlanForm.Task)
                 }
                 list = items.items
                 owner = parent
@@ -443,7 +441,7 @@ fn (p: mut Plan)->task_value(
             }
             checked::ItemAdaptation.Array => {
                 if items.items.owner == null {
-                    return p.unported(PlanForm.Task)
+                    return p.unhandled(PlanForm.Task)
                 }
                 owner = items.items.source
                 transport = TaskTransport.Array
@@ -451,13 +449,13 @@ fn (p: mut Plan)->task_value(
             checked::ItemAdaptation.Forward => {
                 for effect in rows.run_effect_rows(s.template) {
                     match effect.effect {
-                        checked::RunEffectKind.TakePrefix => return p.unported(PlanForm.Task)
+                        checked::RunEffectKind.TakePrefix => return p.unhandled(PlanForm.Task)
                         _ => {}
                     }
                 }
                 transport = TaskTransport.Forward
             }
-            checked::ItemAdaptation.Snapshot => return p.unported(PlanForm.Task)
+            checked::ItemAdaptation.Snapshot => return p.unhandled(PlanForm.Task)
         }
         if transport != TaskTransport.Forward {
             let value: ?checked::ValueType = at_type(rows, s.facts, owner)
@@ -476,22 +474,22 @@ fn (p: mut Plan)->task_value(
                     || from.item.source != to.item.source
                     || from.item.mode != to.item.mode
                 ) {
-                    return p.unported(PlanForm.Task)
+                    return p.unhandled(PlanForm.Task)
                 }
             } else if try p.list_shape(m, stored.source) == null {
-                return p.unported(PlanForm.Task)
+                return p.unhandled(PlanForm.Task)
             }
         }
         if !try p->require_drop(m, stored) {
-            return p.unported(PlanForm.Task)
+            return p.unhandled(PlanForm.Task)
         }
     } else {
         match cap.action {
-            // The checker narrows only a capability, which the record holds as
-            // its address (Zig `capability.implementor`).
+            // The checker narrows only a capability, which the record holds as its
+            // address.
             checked::CaptureAction.Narrow => {
                 if repr != ValueLayout.Address || !task_capability(m, formal) {
-                    return p.unported(PlanForm.Task)
+                    return p.unhandled(PlanForm.Task)
                 }
             }
             checked::CaptureAction.Take => {
@@ -502,7 +500,7 @@ fn (p: mut Plan)->task_value(
                         || repr == ValueLayout.Address
                     )
                 ) {
-                    return p.unported(PlanForm.Task)
+                    return p.unhandled(PlanForm.Task)
                 }
             }
             checked::CaptureAction.Snapshot => {
@@ -513,7 +511,7 @@ fn (p: mut Plan)->task_value(
                     checked::Mode.ReadPlaceLeaf => {
                         if !try p.same_repr(m, formal, data) {
                             if try p.needs_drop(m, data) || !try p.installs(m, data, formal) {
-                                return p.unported(PlanForm.Task)
+                                return p.unhandled(PlanForm.Task)
                             }
                             stored = data
                         }
@@ -522,12 +520,12 @@ fn (p: mut Plan)->task_value(
                 }
             }
             checked::CaptureAction.Forward => {}
-            _ => return p.unported(PlanForm.Task)
+            _ => return p.unhandled(PlanForm.Task)
         }
     }
     let held: ?ValueLayout = try p.value_layout(m, stored)
     if held == null {
-        return p.unported(PlanForm.Task)
+        return p.unhandled(PlanForm.Task)
     }
     let offset: u32 = layout->field(held.extent())
     let site = TaskSite{ function: s.function, lexical: s.lexical, site: operand }
@@ -537,7 +535,7 @@ fn (p: mut Plan)->task_value(
             (action != checked::CaptureAction.Forward && action != checked::CaptureAction.Snapshot)
             || !try p.interface_pair(m, formal)
         ) {
-            return p.unported(PlanForm.Task)
+            return p.unhandled(PlanForm.Task)
         }
         let data: ?checked::ValueType = at_type(
             rows,
@@ -550,7 +548,7 @@ fn (p: mut Plan)->task_value(
         let receiver = checked::ValueType{ source: data.source, .. }
         let bytes: ?ValueLayout = try p.value_layout(m, receiver)
         if bytes == null {
-            return p.unported(PlanForm.Task)
+            return p.unhandled(PlanForm.Task)
         }
         copy = TaskCopy{ type: receiver, offset: layout->field(bytes.extent()) }
         transport = TaskTransport.Receiver
@@ -574,7 +572,6 @@ fn (p: mut Plan)->task_value(
     }
 }
 
-// zig: capability.zig:implementor
 fn task_capability(m: checked::Module, formal: checked::ValueType) bool {
     let decl: ?checked::TypeDecl = m.declaration(formal.source)
     return (
@@ -583,7 +580,6 @@ fn task_capability(m: checked::Module, formal: checked::ValueType) bool {
     )
 }
 
-// zig: task_record.zig:ownerView
 fn (p: Plan).owner_view(
     m: checked::Module,
     formal: checked::ValueType,
@@ -610,7 +606,6 @@ fn (p: Plan).owner_view(
     return TaskTransport.Run
 }
 
-// zig: task_record.zig:ownerItem
 fn (p: Plan).owner_item(
     m: checked::Module,
     facts: checked::Facts,
@@ -658,7 +653,6 @@ fn (p: Plan).owner_item(
     return item
 }
 
-// zig: task_record.zig:list
 fn task_list(
     rows: checked::FactRows,
     facts: checked::Facts,
@@ -757,7 +751,6 @@ fn task_list(
     }
 }
 
-// zig: task_record.zig:checkpoint
 fn task_checkpoint(
     rows: checked::FactRows,
     facts: checked::Facts,
@@ -793,7 +786,6 @@ fn task_checkpoint(
     }
 }
 
-// zig: task_record.zig:recordActions
 // The three record-wide outcome points act only on captures that own data.
 // Invocation transfers them in argument order; cancellation drops them in reverse.
 fn task_actions(
@@ -879,7 +871,6 @@ fn task_actions(
 
 // A deferred write can reach a parent binding by a read, destination,
 // replacement or cleanup. Save each such binding once, in binding order.
-// zig: plan.zig:publicationBindings
 fn (p: mut Plan)->task_publication(
     m: checked::Module,
     s: Scanned,
@@ -933,7 +924,7 @@ fn (p: mut Plan)->task_publication(
         match effect.effect {
             checked::RunEffectKind.TakePrefix => {
                 if used[usize(effect.run.index)] {
-                    return p.unported(PlanForm.Task)
+                    return p.unhandled(PlanForm.Task)
                 }
             }
             _ => {}
@@ -967,7 +958,7 @@ fn (p: mut Plan)->task_publication(
         }
         let held: ?ValueLayout = try p.value_layout(m, cap.type)
         if cap.action != checked::CaptureAction.Snapshot || held == null || held.lane_of() == null {
-            return p.unported(PlanForm.Task)
+            return p.unhandled(PlanForm.Task)
         }
         p.tasks.slots->push(layout->field(held.extent()))
     }
@@ -1030,7 +1021,6 @@ fn (p: Plan).task_use_actions(
     }
 }
 
-// zig: plan.zig:publicationPlace
 fn task_use_place(
     rows: checked::FactRows,
     facts: checked::Facts,
@@ -1139,8 +1129,7 @@ pub fn (p: Plan).task_outline(index: u32, role: TaskCallback) u32 {
     return p.pass_count() + 4 * index + role.index()
 }
 
-// The whole Outlines space, as Zig's image builder binds it: the iterator
-// passes, then four names per record.
+// The whole Outlines space, the iterator passes, then four names per record.
 pub fn (p: Plan).outline_count() u32 {
     return p.pass_count() + 4 * p.task_count()
 }
@@ -1163,8 +1152,7 @@ pub fn (p: Plan).task_name(m: checked::Module, index: u32, role: TaskCallback) S
     return "${task.site.index}.${TASK_CALLBACKS[usize(role.index())]}.${owner_name}"
 }
 
-// Whether the runtime calls `role` for record `index` (Zig `hasCallback`).
-// zig: task_record.zig:hasCallback
+// Whether the runtime calls `role` for record `index`.
 pub fn (p: Plan).task_callback(m: checked::Module, index: u32, role: TaskCallback) bool!PlanFault {
     let task: PlannedTask = p.tasks.records[usize(index)]
     match role {

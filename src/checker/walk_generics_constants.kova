@@ -1,0 +1,511 @@
+//! Arithmetic on constants of a type parameter: `T.MAX / 2`, `(1 << 7) +% 1`.
+//! It overflows or not by the type each instance gives, so it is an error only
+//! where no admitted type holds the result, or a float width isn't finite.
+import std::math
+import std::mem
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// What working out constants of a type parameter for each type it admits shows.
+enum ParameterFault {
+    None,
+    // Some step has no value here, so nothing is proven.
+    Unknown,
+    // No admitted type holds the result.
+    Overflow,
+    // The float widths where it isn't finite: `narrow` in `f32`, `wide` in `f64`.
+    NotFinite {
+        narrow: ?f64,
+        wide: ?f64,
+    },
+}
+
+// The declaration readers and constant folding take a whole `Rules`. Lend it
+// this body's input and checked rows; `reclaim` takes both back.
+fn (s: mut Walk)->lend(b: mut BodyInput, src: diag::Source) Rules {
+    return Rules{
+        src: src.clone(),
+        file: ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
+        decl: 0,
+        file_name: checked::EMPTY_TEXT,
+        input: mem::replace(mut b, BodyInput.new(TypeStore.new(null))),
+        out: mem::replace(mut s.out, checked::Bodies.new()),
+        diags: diag::DiagnosticList{ .. },
+        warnings: diag::DiagnosticList{ .. },
+        ..
+    }
+}
+
+fn (s: mut Walk)->reclaim(b: mut BodyInput, c: mut Rules) {
+    mem::swap(mut b, mut c.input)
+    mem::swap(mut s.out, mut c.out)
+}
+
+// The operators a numeric bound grants on two operands of its parameter.
+fn (s: Walk).parameter_operator(
+    a: ast::Arena,
+    bounds: u8,
+    op: ast::BinOp,
+    lhs: checked::ExprId,
+    rhs: checked::ExprId,
+    r: ast::ExprRef,
+) bool {
+    if bounds == 0 || s.out.expr(lhs).type != s.out.expr(rhs).type {
+        return false
+    }
+    match op {
+        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul => return true
+        ast::BinOp.Div, ast::BinOp.Rem => return grant_met(bounds, RulesGrantKey.Divide)
+        ast::BinOp.Shl, ast::BinOp.Shr => {
+            if !grant_met(bounds, RulesGrantKey.Bits) {
+                return false
+            }
+            // A written amount has to be one the narrowest type shifts by.
+            let k: ast::ExprKind = a.expr(r.strip_parens(a)).kind
+            match k {
+                ast::ExprKind.Int => return !k.negative && k.magnitude < 8
+                ast::ExprKind.Unary => return s.runtime_number(rhs)
+                _ => return true
+            }
+        }
+        _ => return op.is_arithmetic() && grant_met(bounds, RulesGrantKey.Bits)
+    }
+}
+
+// How the operation just emitted, on constants alone, comes out in each instance.
+fn (s: mut Walk)->parameter_step(
+    b: mut BodyInput,
+    src: diag::Source,
+    id: checked::ExprId,
+) ParameterFault {
+    let t: checked::Type = s.out.expr(id).type
+    let bounds: u8 = b.types.param_numeric_bound(t)
+    var c: Rules = s->lend(mut b, src)
+    let found: ParameterFault!BodyError = c->parameter_value(id, t, bounds)
+    s->reclaim(mut b, mut c)
+    s.parameter_constants->add(id.index)
+    if found.error != null {
+        return ParameterFault.Unknown
+    }
+    return found
+}
+
+fn (c: mut Rules)->parameter_value(
+    id: checked::ExprId,
+    t: checked::Type,
+    bounds: u8,
+) ParameterFault!BodyError {
+    let types = RulesFoldTypes{ body: true, .. }
+    let folded: ?RulesFolded = try c->fold_step(false, id, types)
+    if folded == null {
+        return ParameterFault.None
+    }
+    match folded {
+        RulesFolded.Deferred => {
+            var budget: usize = 256
+            if try c->all_overflow_deep(id, types, folded.param, mut budget) {
+                return ParameterFault.Overflow
+            }
+        }
+        _ => {}
+    }
+    var narrow: ?f64 = null
+    var wide: ?f64 = null
+    for member in checked::FLOATS {
+        if !numeric_admits(bounds, member) {
+            continue
+        }
+        c.rows.fold_bindings->push(RulesFoldBinding{ parent: 0, param: t, member: member })
+        let at = RulesFoldTypes{ body: true, binding: c.rows.fold_bindings.len(), .. }
+        let x: ?f64 = try c->parameter_float(id, member, at, 32)
+        if x == null {
+            return ParameterFault.Unknown
+        }
+        if math::is_finite(x) {
+            continue
+        }
+        if member == checked::TYPE_F32 {
+            narrow = x
+        } else {
+            wide = x
+        }
+    }
+    if narrow != null || wide != null {
+        return ParameterFault.NotFinite{ narrow: narrow, wide: wide }
+    }
+    return ParameterFault.None
+}
+
+// A float constant's value with the parameter bound. Folding has none for an
+// operation that isn't finite, so its operands give it, `depth` levels down.
+fn (c: mut Rules)->parameter_float(
+    id: checked::ExprId,
+    member: checked::Type,
+    at: RulesFoldTypes,
+    depth: u32,
+) ?f64!BodyError {
+    let value: ?RulesFolded = try c->fold_value(false, id, at)
+    if value != null {
+        match value {
+            RulesFolded.Float => return value.value
+            _ => return null
+        }
+    }
+    if depth == 0 {
+        return null
+    }
+    let k: checked::ExprKind = c.out.expr(id).kind
+    match k {
+        checked::ExprKind.Neg => {
+            let x: ?f64 = try c->parameter_float(k.operand, member, at, depth - 1)
+            if x == null {
+                return null
+            }
+            return -x
+        }
+        checked::ExprKind.Binary => {
+            let x: ?f64 = try c->parameter_float(k.lhs, member, at, depth - 1)
+            let y: ?f64 = try c->parameter_float(k.rhs, member, at, depth - 1)
+            if x == null || y == null {
+                return null
+            }
+            return float_operation(member, k.op, x, y)
+        }
+        _ => return null
+    }
+}
+
+// A float constant of the parameter's, `T.INF`, or its negation.
+fn (s: Walk).names_float(id: checked::ExprId) bool {
+    var at: checked::ExprId = id
+    for {
+        let k: checked::ExprKind = s.out.expr(at).kind
+        match k {
+            checked::ExprKind.TypeConstant, checked::ExprKind.ParamFloat => return true
+            checked::ExprKind.Neg => at = k.operand
+            _ => return false
+        }
+    }
+}
+
+fn (s: mut Walk)->parameter_negation(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    operand: checked::ExprId,
+) checked::Type {
+    let made: ?checked::ExprId = s.value
+    if made == null {
+        return s->missing_value(t)
+    }
+    if s->parameter_literal(b, src, a, e, t) {
+        return s->missing_value(t)
+    }
+    let fault: ParameterFault = s->parameter_step(mut b, src, made)
+    match fault {
+        ParameterFault.NotFinite => {
+            // Negating a named infinity gives the other one.
+            let nan: bool = math::is_nan(fault.narrow ?? 0) || math::is_nan(fault.wide ?? 0)
+            if !nan && s.names_float(operand) {
+                return t
+            }
+        }
+        _ => {}
+    }
+    return s->parameter_fault(b, src, a, e, t, fault)
+}
+
+// The outermost operation without a finite value is the one shown.
+fn (s: mut Walk)->drop_inner(src: diag::Source, node: ast::Expr) {
+    let start: diag::LineCol = src.line_col(node.start)
+    let end: diag::LineCol = src.line_col(node.end)
+    for {
+        let count: usize = s.reports.items.len()
+        if count == 0 {
+            break
+        }
+        let inner: diag::Diagnostic = s.reports.items[count - 1]
+        if (
+            (inner.name != "not-finite" && inner.name != "constant-range")
+            || inner.line < start.line
+            || (inner.line == start.line && inner.col < start.col)
+            || inner.line > end.line
+            || (inner.line == end.line && inner.col >= end.col)
+        ) {
+            break
+        }
+        s.reports.items->keep_first(count - 1)
+    }
+}
+
+// Any float, or a parameter that only a float is given for.
+fn (types: TypeStore).floats(t: checked::Type) bool {
+    return t.is_float() || grant_met(types.param_numeric_bound(t), RulesGrantKey.Float)
+}
+
+// Whether a step on `lhs` and `rhs` differs with a parameter's width. It is
+// worked out only where the other side is a constant, too.
+fn (s: Walk).width_step(lhs: checked::ExprId, rhs: checked::ExprId) bool {
+    return s.width_constants.contains(lhs.index) || s.width_constants.contains(rhs.index)
+}
+
+fn (s: Walk).known_float(id: checked::ExprId) bool {
+    return (
+        s.width_constants.contains(id.index)
+        || (!s.runtime_number(id) && !s.float_operand(id, false))
+    )
+}
+
+// The float just emitted for `e` is worked out from constants, one of them
+// converted from or to a parameter, so each width gives its own value. An
+// error is one that some width doesn't hold.
+fn (s: mut Walk)->width_constant(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) checked::Type {
+    let made: ?checked::ExprId = s.value
+    if made == null {
+        return s->missing_value(t)
+    }
+    s.width_constants->add(made.index)
+    var c: Rules = s->lend(mut b, src)
+    c.file.arena = a.clone()
+    let found: bool!BodyError = c->scan_in(e, made, false)
+    s->reclaim(mut b, mut c)
+    if found.error != null {
+        return s->stop(25)
+    }
+    if !found {
+        return t
+    }
+    s->drop_inner(src, a.expr(e))
+    s.reports.items->append(own c.diags.items)
+    // The value stays, so that an operation around it is worked out too.
+    s->missing_value(t)
+    s.value = made
+    return t
+}
+
+// Reports what `parameter_step` proved of `e`, of the parameter's type `t`.
+fn (s: mut Walk)->parameter_fault(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    fault: ParameterFault,
+) checked::Type {
+    let node: ast::Expr = a.expr(e)
+    let k: ast::ExprKind = node.kind
+    let at: u32
+    let op: ?ast::BinOp
+    match k {
+        ast::ExprKind.Binary => {
+            at = k.op_start
+            op = k.op
+        }
+        ast::ExprKind.Unary => {
+            at = k.op_start
+            op = null
+        }
+        _ => return s->stop(18)
+    }
+    match fault {
+        ParameterFault.None => return t
+        ParameterFault.Unknown => return s->stop(18)
+        ParameterFault.Overflow => {
+            let wrapping: ?ast::BinOp
+            if op == null {
+                wrapping = null
+            } else {
+                wrapping = wrapping_op(op)
+            }
+            let fix: String
+            if op == null {
+                fix = "negate a value other than the minimum"
+            } else if wrapping != null {
+                fix = "change the operands so the result fits, or use `${wrapping.symbol()}` if wrapping is intended"
+            } else {
+                fix = "use a dividend other than the minimum or a nonzero divisor other than `-1`"
+            }
+            let text: String = expression_text(src, a, e)
+            s.reports->add(
+                src,
+                at,
+                "constant-range",
+                "`${text}` overflows for every type argument allowed by the bounds",
+                own fix,
+            )
+        }
+        ParameterFault.NotFinite => {
+            s->drop_inner(src, node)
+            let made: ?checked::ExprId = s.value
+            let ty: String = b.table_type_name(t, src, b.units)
+            let x: f64 = fault.narrow ?? (fault.wide ?? 0)
+            let name: String = float_name(x, ty)
+            let message: String = float_message(x, ty)
+            let both: bool = fault.narrow != null && fault.wide != null
+            if both && float_name(fault.wide ?? 0, ty) == name {
+                s->control_fix(b, src, at, "not-finite", own message, RulesEdit.of(node, own name))
+            } else {
+                let width: String
+                if fault.narrow != null {
+                    width = "f32"
+                } else {
+                    width = "f64"
+                }
+                s.reports->add(
+                    src,
+                    at,
+                    "not-finite",
+                    "with `${width}` for `${ty}`, ${message}",
+                    "correct the expression, or write `${name}` if that is the value you want in every instance",
+                )
+            }
+            // The value stays, so that an operation around it is worked out too.
+            s->missing_value(t)
+            s.value = made
+            return t
+        }
+    }
+    return s->missing_value(t)
+}
+
+// The step of literals alone that overflows a type `bounds` admits. Such a step
+// fits every instance, as each literal does: only a constant of the type
+// itself, as `T.MAX`, may differ between them.
+fn literal_over(a: ast::Arena, e: ast::ExprRef, bounds: u8) ?Over {
+    let r: ?Range = Range.admitted(bounds)
+    if r == null {
+        return null
+    }
+    var work = FoldWork.new()
+    work->literal(a, e, r)
+    return work.over
+}
+
+// Whether a step of literals alone, `100 + 100`, comes to a value that some
+// type the parameter admits doesn't hold. It is reported then.
+fn (s: mut Walk)->parameter_literal(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    let bounds: u8 = b.types.param_numeric_bound(t)
+    let over: ?Over = literal_over(a, e, bounds)
+    if over == null {
+        return false
+    }
+    let at: u32 = a.expr(over.at).start
+    let text: String = source_of(src, a, over.at)
+    let value: ?Exact = over.value
+    if over.by_zero || value == null {
+        s.reports->add(src, at, "literal-range", "`${text}` divides by zero", "correct the value")
+        return true
+    }
+    let p: String = b.table_type_name(t, src, b.units)
+    let spelled: String = spelled_in(bounds)
+    for member in checked::INTEGERS {
+        if numeric_admits(bounds, member) && !value.fits(member) {
+            let floor: String
+            if value.negative {
+                floor = "i32"
+            } else {
+                floor = "u32"
+            }
+            let holds = "holds ${Exact.of_bound(member.min()).text()} to ${Exact.of_bound(member.max()).text()}"
+            s.reports->add(
+                src,
+                at,
+                "literal-range",
+                "`${text}` is ${value.text()}, which doesn't fit every type `${spelled}` admits: `${SPELLINGS[usize(member.word())]}`, given for `${p}`, ${holds}",
+                numeric_convert_fix(bounds, p, "${floor}(${source_of(src, a, e)})"),
+            )
+            return true
+        }
+    }
+    return false
+}
+
+// A written shift amount that the narrowest type the parameter admits can't take.
+fn (s: mut Walk)->parameter_shift(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    let bounds: u8 = b.types.param_numeric_bound(t)
+    if !grant_met(bounds, RulesGrantKey.Bits) {
+        return false
+    }
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Binary => {
+            if k.op != ast::BinOp.Shl && k.op != ast::BinOp.Shr {
+                return false
+            }
+            let amount: ast::ExprKind = a.expr(k.rhs.strip_parens(a)).kind
+            match amount {
+                ast::ExprKind.Int => {
+                    if amount.negative || amount.magnitude < 8 {
+                        return false
+                    }
+                    let spelled: String = spelled_in(bounds)
+                    let narrow: String
+                    if (bounds & SIGNED_BOUND) != 0 {
+                        narrow = "i8"
+                    } else {
+                        narrow = "u8"
+                    }
+                    let ty: String = b.table_type_name(t, src, b.units)
+                    let symbol: String = k.op.symbol()
+                    s.reports->add(
+                        src,
+                        k.op_start,
+                        "shift-amount",
+                        "`${symbol}` shifts ${diag::an(ty)} by ${amount.magnitude}, and ${diag::an(narrow)}, which `${spelled}` admits, shifts by 0 to 7, so it fails a check every time for one",
+                        "shift by 0 to 7, as every type `${spelled}` admits does; or by an amount the caller passes, as `${source_of(src, a, k.lhs)} ${symbol} k` with `k: ${ty}`",
+                    )
+                    return true
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+// Whether the divisor is written as literals that come to zero in every type
+// the parameter admits. It is reported then.
+fn (s: mut Walk)->parameter_zero(
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    divisor: ast::ExprRef,
+    bounds: u8,
+) bool {
+    if (op != ast::BinOp.Div && op != ast::BinOp.Rem) || (bounds & INTEGER_BOUND) == 0 {
+        return false
+    }
+    var work = FoldWork.new()
+    for member in checked::INTEGERS {
+        if !numeric_admits(bounds, member) {
+            continue
+        }
+        let value: ?Exact = work->literal(a, divisor, Range.of(member))
+        if value == null || !value.is_zero() {
+            return false
+        }
+    }
+    report_zero_divisor(mut s.reports, src, a, op, divisor, op.symbol())
+    return true
+}

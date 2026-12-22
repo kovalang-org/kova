@@ -1,0 +1,180 @@
+//! Rejected tuple patterns still select a variant. Their apparent bindings
+//! are ERR locals for one arm, never projections of its payload.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (s: mut Walk)->tuple_variant(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    key: ast::ExprRef,
+    subject: ast::ExprRef,
+    path: u32,
+    t: checked::Type,
+) ?usize {
+    let id: ?u32 = t.named_index()
+    if (
+        id == null || t.is_optional() || !b.types.holds(id) || (s.pending != 0 && s.pending != 1322)
+    ) {
+        return null
+    }
+    let node: ast::Expr = a.expr(key)
+    let k: ast::ExprKind = node.kind
+    let ty: String = b.table_type_name(t, src, b.units)
+    let label: ast::Name
+    let args: ast::Run<ast::ExprRef>
+    let message: String
+    match k {
+        ast::ExprKind.MethodCall => {
+            let obj: ast::Expr = a.expr(k.object)
+            match obj.kind {
+                ast::ExprKind.Name => {
+                    let word: String = src.spelling(obj.kind.text)
+                    if s.slot(word) != 0 || b->spelled_type(src, word, obj.start) != t {
+                        return null
+                    }
+                }
+                _ => return null
+            }
+            label = k.name
+            args = k.args
+            message = "`${ty}.${label.text(src)}` is a variant, not a function: a pattern is just the variant name"
+        }
+        ast::ExprKind.Call => {
+            label = k.callee
+            args = k.args
+            if s.slot(label.text(src)) != 0 {
+                return null
+            }
+            let end: usize = usize(label.start) + label.text(src).len()
+            let written: String = src.text[usize(node.start)..<end]
+            message = "`${written}` is a variant of `${ty}`, not a function: a pattern is just the variant's full name"
+        }
+        _ => return null
+    }
+    let row: TypeRow = b.types.row(id)
+    if row.generic != null || row.variants == null {
+        return null
+    }
+    let v: ?u32 = row.variant(label.text(src))
+    if v == null {
+        return null
+    }
+    let full = "${ty}.${label.text(src)}"
+    var binds = false
+    var compared: ?ast::ExprRef = null
+    var outer = ""
+    for arg in a.operands.get(args) {
+        let actual: ast::Expr = a.expr(arg.strip_parens(a))
+        match actual.kind {
+            ast::ExprKind.Name => {
+                let x: String = src.spelling(actual.kind.text)
+                if x == "_" {
+                    continue
+                }
+                if s.slot(x) != 0 {
+                    binds = true
+                    outer->append(
+                        "; the arm's `${x}` is the `${x}` declared before the match, not a field",
+                    )
+                    continue
+                }
+                let n = ast::Name{ start: actual.start, spelling: actual.kind.text }
+                if (
+                    ast::is_type_shaped(x)
+                    || !s.fresh_result(b, src, x)
+                    || !s->poison_name(b, src, n, true)
+                ) {
+                    return null
+                }
+                binds = true
+            }
+            ast::ExprKind.Int, ast::ExprKind.Float, ast::ExprKind.Bool, ast::ExprKind.String => {
+                if compared == null {
+                    compared = arg.strip_parens(a)
+                }
+            }
+            _ => return null
+        }
+    }
+    if compared != null {
+        s.reports->add(
+            src,
+            label.start,
+            "variant-call",
+            own message,
+            "write `${full}`, and move the comparison with `${source_of(src, a, compared)}` into the arm as an `if` on the field it means, read through the subject; the arms of one variant become one",
+        )
+        // The arm takes only some values of its variant, so it covers none.
+        return null
+    } else if !binds {
+        s->control_edit(
+            src,
+            node.start,
+            node.end,
+            label.start,
+            "variant-call",
+            own message,
+            own full,
+        )
+    } else {
+        let fields: []Field = row.list(usize(v) + 1)
+        let fix: String
+        if fields.len() == 0 {
+            fix = "write `${full}`, which has no fields to read"
+        } else {
+            let bare: ast::ExprRef = subject.strip_parens(a)
+            let name: String
+            let lead: String
+            match a.expr(bare).kind {
+                ast::ExprKind.Name => {
+                    name = source_of(src, a, bare).clone()
+                    lead = "write "
+                }
+                ast::ExprKind.Call => {
+                    if !s.fresh_result(b, src, "matched") {
+                        return null
+                    }
+                    name = "matched"
+                    lead = "name the subject first, `let ${name}: ${ty} = ${source_of(src, a, subject)}`, then write `match ${name}` and "
+                }
+                _ => return null
+            }
+            let reads: String = variant_field_reads(fields, name)
+            fix = "${lead}`${full}`, and read its fields through `${name}` in the arm: ${reads}${outer}"
+        }
+        s.reports->add(src, label.start, "variant-call", own message, own fix)
+    }
+    s->select_variant(path, id, usize(v))
+    s->missing(1322)
+    return usize(v)
+}
+
+fn (s: Walk).refused_pattern_name(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Name => {
+            let slot: usize = s.slot(src.spelling(k.text))
+            return slot > s.parameters && s.locals[slot - 1].type == checked::ERR
+        }
+        _ => return false
+    }
+}
+
+fn (s: Walk).refused_pattern_return(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    if s.iterator_ || !s.in_arm || s.pending != 1322 || s.literals.len() != 0 || s.refusal != 0 {
+        return false
+    }
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Binary => {
+            return (
+                (k.op == ast::BinOp.Add || k.op == ast::BinOp.Mul)
+                && s.refused_pattern_name(src, a, k.lhs)
+                && s.refused_pattern_name(src, a, k.rhs)
+            )
+        }
+        _ => return s.refused_pattern_name(src, a, e)
+    }
+}

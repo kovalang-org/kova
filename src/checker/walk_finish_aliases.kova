@@ -1,0 +1,297 @@
+//! A type alias survives a primitive operator only when all operands name
+//! the same alias. Track just the inferred initializer, not every expression.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+enum WalkAlias {
+    Named {
+        id: u32,
+    },
+    Written {
+        spelling: diag::Spelling,
+    },
+    Declared {
+        site: RulesTypeSite,
+    },
+    Unknown,
+}
+
+// Compound spellings belong to the value, not to results of its operators.
+fn (r: WalkAliases).operand(id: u32) ?u32 {
+    let alias: ?WalkAlias = r.values.get(id)
+    if alias == null {
+        return null
+    }
+    match alias {
+        WalkAlias.Named => return alias.id
+        WalkAlias.Unknown => return u32.MAX
+        _ => return null
+    }
+}
+
+struct WalkAliases {
+    tracking: bool = false,
+    locals: Map<u32, WalkAlias> = Map<u32, WalkAlias>.new(),
+    values: Map<u32, WalkAlias> = Map<u32, WalkAlias>.new(),
+}
+
+fn (r: mut WalkAliases)->reset() {
+    r.tracking = false
+    r.locals->clear()
+    r.values->clear()
+}
+
+// Preserve the source span now, but only resolve the spelling if this
+// binding is read while deciding an inferred type insertion.
+fn (r: mut WalkAliases)->written(src: diag::Source, local: u32, name: ast::Name) {
+    let text: String = name.text(src)
+    if checked::Type.from_name(text) == null && text != "String" {
+        r.locals->put(local, WalkAlias.Written{ spelling: name.spelling })
+    }
+}
+
+fn (r: WalkAliases).local_alias(b: BodyInput, src: diag::Source, local: u32) ?WalkAlias {
+    let saved: ?WalkAlias = r.locals.get(local)
+    if saved == null {
+        return null
+    }
+    let text: String
+    match saved {
+        WalkAlias.Written => text = src.spelling(saved.spelling)
+        _ => return saved
+    }
+    // Peel only closed optional/array/slice prefixes. The full type is
+    // resolved again when an insertion is actually requested.
+    var start: usize = 0
+    for start < text.len() {
+        if text[start] == '?' {
+            start += 1
+        } else if text[start] == '[' {
+            let close: ?usize = text[start..].index_of("]")
+            if (
+                close == null
+                || (close > 1 && decimal_bound(text[(start + 1)..<(start + close)]) == null)
+            ) {
+                return WalkAlias.Unknown
+            }
+            start += close + 1
+        } else {
+            break
+        }
+    }
+    let leaf: String = text[start..]
+    if leaf.contains("<") || leaf.contains("!") || leaf.contains("(") {
+        return WalkAlias.Unknown
+    }
+    let alias: ?u32!BodyError = b.written_alias(src, leaf)
+    if alias.error != null {
+        return WalkAlias.Unknown
+    }
+    if alias == null {
+        return null
+    }
+    if start == 0 {
+        return WalkAlias.Named{ id: alias }
+    }
+    return saved
+}
+
+// For Vec3.filled(x), the qualifier can supply an alias even when the
+// definition returns the underlying vector. It wins over the return spelling.
+fn (r: mut WalkAliases)->static_alias(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    value: u32,
+    f: Callee,
+    result: checked::Type,
+) {
+    let kind: ast::ExprKind = a.expr(e).kind
+    match kind {
+        ast::ExprKind.MethodCall => {
+            let object: ast::ExprKind = a.expr(kind.object).kind
+            match object {
+                ast::ExprKind.Name => {
+                    let alias: ?u32!BodyError = b.written_alias(src, src.spelling(object.text))
+                    if alias.error != null {
+                        r.values->put(value, WalkAlias.Unknown)
+                        return
+                    }
+                    if alias != null && b.alias_targets.get(alias) == result {
+                        r.values->put(value, WalkAlias.Named{ id: alias })
+                        return
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    if !b.types.plain_return(f.access.src, f.types.ret_at) {
+        r->declared_alias(b, value, f.access.src, f.types.ret_at)
+    }
+}
+
+fn (r: mut WalkAliases)->declared_alias(b: BodyInput, value: u32, src: SourceRef, at: ?u32) {
+    if at == null {
+        return
+    }
+    match src {
+        SourceRef.File => {
+            let site = RulesTypeSite{ src: src, start: at }
+            let spelling: ?RulesAliasSpelling = b.types.type_spellings.get(site)
+            if spelling != null {
+                if spelling.declaration != null {
+                    r.values->put(value, WalkAlias.Named{ id: spelling.declaration })
+                } else if b.type_parameters.len() == 0 {
+                    r.values->put(value, WalkAlias.Declared{ site: site })
+                } else {
+                    r.values->put(value, WalkAlias.Unknown)
+                }
+            }
+        }
+        _ => {
+            // Installed sources index each type that is written with an alias.
+            if !b.types.plain_return(src, at) {
+                r.values->put(value, WalkAlias.Unknown)
+            }
+        }
+    }
+}
+
+// A prefix return spelling wins over the operands. Probe without warming
+// the installed indexes on a speculative job; unknown is not absence.
+fn (types: TypeStore).plain_return(src: SourceRef, at: ?u32) bool {
+    if at == null {
+        return true
+    }
+    match src {
+        SourceRef.Std => {
+            let key: u64 = (u64(src.index) << 32) | u64(at)
+            let prefix: ?Prefix = types.installed()
+            if prefix == null {
+                return !types.source_indexes.type_spellings.contains(key)
+            }
+            if types.prefix_indexes.len() != 0 {
+                return !types.prefix_indexes[0].type_spellings.contains(key)
+            }
+            if prefix.live.len() != 0 {
+                return !prefix.live[0].indexes.type_spellings.contains(key)
+            }
+            let indexes: RulesTypeIndexes!RowError = prefix.type_indexes()
+            return indexes.error == null && !indexes.type_spellings.contains(key)
+        }
+        _ => return false
+    }
+}
+
+fn (r: mut WalkAliases)->operator_alias(
+    b: BodyInput,
+    out: checked::Bodies,
+    value: checked::ExprId,
+    f: Callee,
+    args: checked::ExprRun,
+    result: checked::Type,
+) {
+    if !b.types.plain_return(f.access.src, f.types.ret_at) {
+        r->declared_alias(b, value.index, f.access.src, f.types.ret_at)
+        if r.values.contains(value.index) {
+            return
+        }
+    }
+    var shared: ?u32 = null
+    for arg in out.item_run(args) {
+        if out.expr(arg).type != result {
+            return
+        }
+        let alias: ?u32 = r.operand(arg.index)
+        if alias == u32.MAX {
+            r.values->put(value.index, WalkAlias.Unknown)
+            return
+        }
+        if alias == null || (shared != null && shared != alias) {
+            return
+        }
+        shared = alias
+    }
+    if shared != null {
+        r.values->put(value.index, WalkAlias.Named{ id: shared })
+    }
+}
+
+fn (r: mut WalkAliases)->record(
+    b: BodyInput,
+    src: diag::Source,
+    out: checked::Bodies,
+    id: checked::ExprId,
+    k: checked::ExprKind,
+    syntax: ast::ExprKind,
+) {
+    match syntax {
+        ast::ExprKind.Paren => return
+        _ => {}
+    }
+    let alias: ?WalkAlias
+    match k {
+        checked::ExprKind.Local => alias = r.local_alias(b, src, k.local)
+        checked::ExprKind.Moved => alias = r.local_alias(b, src, k.local)
+        checked::ExprKind.Binary => {
+            if k.op.is_comparison() {
+                return
+            }
+            let left: ?u32 = r.operand(k.lhs.index)
+            let right: ?u32 = r.operand(k.rhs.index)
+            if left == u32.MAX || right == u32.MAX {
+                alias = WalkAlias.Unknown
+            } else if left != null && left == right {
+                alias = WalkAlias.Named{ id: left }
+            } else {
+                return
+            }
+        }
+        checked::ExprKind.Not => alias = r.values.get(k.operand.index)
+        checked::ExprKind.Neg => alias = r.values.get(k.operand.index)
+        checked::ExprKind.BitNot => alias = r.values.get(k.operand.index)
+        checked::ExprKind.Field => {
+            let parent: ?u32 = out.expr(k.object).type.base().named_index()
+            if parent != null && b.types.holds(parent) && k.arm == null {
+                let row: TypeRow = b.types.row(parent)
+                r->declared_alias(b, id.index, row.src, row.fields[usize(k.index)].start)
+                return
+            }
+            alias = WalkAlias.Unknown
+        }
+        checked::ExprKind.Int, checked::ExprKind.Float => {
+            match syntax {
+                ast::ExprKind.Field => {
+                    if syntax.colons {
+                        alias = WalkAlias.Unknown
+                    } else {
+                        // A numeric bound like u32.MAX has no declared alias.
+                        return
+                    }
+                }
+                ast::ExprKind.Name => alias = WalkAlias.Unknown
+                _ => return
+            }
+        }
+        checked::ExprKind.Func,
+        checked::ExprKind.Prototype,
+        checked::ExprKind.Call,
+        checked::ExprKind.Clone,
+        checked::ExprKind.StrLen => return
+        _ => {
+            match syntax {
+                ast::ExprKind.Name, ast::ExprKind.PathCall, ast::ExprKind.Field => {
+                    alias = WalkAlias.Unknown
+                }
+                _ => return
+            }
+        }
+    }
+    if alias != null {
+        r.values->put(id.index, alias)
+    }
+}

@@ -1,0 +1,1000 @@
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+fn (s: mut Walk)->binding_statement(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    stmt: ast::Stmt,
+) {
+    let any: checked::Type = checked::ERR
+    match stmt {
+        ast::Stmt.Local => {
+            let decl: ast::Local = stmt.value
+            if decl.go != null && (a.go.get(decl.go).check != null || decl.name.text(src) == "_") {
+                s->short_call(mut b, src, a, decl)
+                return
+            }
+            if decl.name.text(src) == "_" {
+                s->discard_binding(mut b, src, a, decl)
+                return
+            }
+            let calls: usize = s.called.len()
+            var t: checked::Type = any
+            if decl.type_name != null {
+                let name: String = decl.type_name.text(src)
+                if name.starts_with("c::") && b.c != null {
+                    t = s->foreign_local(mut b, src, name[3..], decl.type_name.start)
+                } else {
+                    t = b->local_decl_type(src, a, decl, name)
+                }
+                if t == any {
+                    t = s->written_local(mut b, src, a, decl, decl.type_name)
+                    if t == any {
+                        s->stop(3)
+                        return
+                    }
+                }
+            }
+            if s->slice_var(b, src, decl, t) {
+                return
+            }
+            var place: bool = decl.place != null
+            if !place && decl.value != null {
+                match a.expr(decl.value).kind {
+                    ast::ExprKind.BorrowMut => place = true
+                    _ => {}
+                }
+            }
+            if place {
+                s->place_binding(mut b, src, a, decl, t)
+                // The place is reported. Its name stands for anything.
+                if s.reason == 1128 && s->recover_name(b, src, decl.name, true, checked::ERR) {
+                    s.reason = 0
+                }
+                return
+            }
+            if s->interface_name(b, src, decl, t) {
+                return
+            }
+            if s->packed_view(b, src, a, decl, t) {
+                s->reported_here(1115)
+                if s->recover_name(b, src, decl.name, false, checked::ERR) {
+                    s.reason = 0
+                }
+                return
+            }
+            let candidate: bool
+            if decl.value != null {
+                let k: ast::ExprKind = a.expr(decl.value).kind
+                match k {
+                    ast::ExprKind.Int => {
+                        // Its uses can still say which type.
+                        if t == any && !k.negative && k.c == null {
+                            s->untyped_integer(b, src, a, decl, decl.value)
+                            return
+                        }
+                    }
+                    _ => {}
+                }
+                let track: bool = s.aliases.tracking
+                s.aliases.tracking = (
+                    b.request_types && decl.type_name == null && b.alias_targets.len() != 0
+                )
+                let ends: usize = s.end_proofs.len()
+                let outer: ?u32 = s.pointer_cast
+                let target: checked::Type = s.cast_type
+                s.pointer_cast = decl.value.strip_parens(a).index
+                let outer_let: ?u32 = s.let_value
+                if decl.mutable {
+                    s.let_value = null
+                } else {
+                    s.let_value = s.pointer_cast
+                }
+                s.beside = 0
+                s.cast_type = t
+                // A trap or move anywhere in the initializer prevents
+                // deleting it, even when the outer record is plain.
+                let enclosing: bool = s.branch_pure
+                s.branch_pure = decl.mutable
+                let got: checked::Type
+                if (
+                    t == any && literal_sites(a, decl.value) != 0 && floats_default(a, [decl.value])
+                ) {
+                    // Nothing else gives these literals a type: a point makes them `f64`.
+                    got = s->sink_expr(mut b, src, a, decl.value, checked::TYPE_F64, true)
+                } else if decl.mutable || t == any {
+                    got = s->sink_expr(mut b, src, a, decl.value, t, true)
+                } else {
+                    got = s->view_sink(mut b, src, a, decl.value, t, true)
+                }
+                // End collection belongs to the binding, after every
+                // initializer and default has made its own type demands.
+                if s.end_proofs.len() != ends {
+                    if s.reason == 0 && !s.view && s.actual == got {
+                        for i in ends..<s.end_proofs.len() {
+                            let part: checked::Type = s.end_proofs[i]
+                            s->move_plain(mut b, part)
+                        }
+                    }
+                    s.end_proofs->keep_first(ends)
+                }
+                // A result injection is not a plain literal, even if its
+                // payload was. The branch edit cannot remove the tag.
+                candidate = s.branch_pure && (!got.is_union() || s.actual == got)
+                s.branch_pure = enclosing
+                s.pointer_cast = outer
+                s.let_value = outer_let
+                s.cast_type = target
+                s.aliases.tracking = track
+                if t == any && !decl.pull && decl.go == null {
+                    s->untyped_literal(b, src, a, decl.value, null, decl)
+                }
+                if s.reason == 11 || s.untyped_stop() {
+                    s.fitting = WalkFitting.Declared
+                    s->misfit(b, src, a, decl.value, t, null)
+                    s.fitting = WalkFitting.Used
+                }
+                if s.reason == 1128 || (s.reason == 1302 && s->choice_binding(src, a, decl, t)) {
+                    // A declared type stands whatever its initializer was.
+                    if s->recover_name(b, src, decl.name, decl.mutable, t) {
+                        if s.reason == 1302 {
+                            s->missing(1302)
+                        }
+                        s.reason = 0
+                    }
+                    return
+                }
+                if got == checked::VOID && s.reason == 0 {
+                    s->procedure_binding(b, src, a, decl)
+                    return
+                }
+                if t == any {
+                    t = got
+                }
+            } else {
+                candidate = false
+            }
+            if s.reason == 0 {
+                if decl.pull && (!t.is_optional() || t.is_union()) {
+                    if !s->rejected_pull(b, src, a, decl, t) {
+                        return
+                    }
+                    t = t.optional()
+                }
+                s->local_rules(mut b, src, a, decl, t)
+            }
+            let loan: u32
+            if decl.value != null {
+                // Only the success payload can be a copied view.
+                if s.reason == 0 && !s.dead {
+                    if t.is_union() {
+                        s->move_plain(mut b, t.union_value())
+                    } else {
+                        s->move_plain(mut b, t)
+                    }
+                }
+                loan = s->local_loan(b, src, a, decl, t)
+                if s.reason == 306 && s->rejected_slice(b, src, a, decl, decl.value, t) {
+                    s.reason = 0
+                    if !s->recover_name(b, src, decl.name, decl.mutable, t) {
+                        s->stop(306)
+                    }
+                    return
+                }
+            } else {
+                loan = 0
+            }
+            if loan != 0 && loan == u32(s.inline_move.slot) * 2 {
+                s.inline_move.kept = true
+            }
+            s.drops->transfer()
+            // Read the initializer's origin before introducing its name.
+            let binds_io: bool = (
+                !decl.mutable
+                && decl.value != null
+                && !decl.pull
+                && b.types.capability_of(t) == RulesCapability.Io
+            )
+            let limited: bool = (
+                !decl.mutable
+                && !decl.pull
+                && decl.value != null
+                && (
+                    (s.value != null && s.value == s.narrowed && s.narrowed_limit)
+                    || (
+                        binds_io
+                        && s.wait_source(src, a.expr(decl.value.strip_parens(a)).kind, false)
+                    )
+                )
+            )
+            let unlimited: ?RulesUnlimited
+            if binds_io && !limited && decl.value != null {
+                unlimited = s.unlimited_io(b, src, a, decl.value, s.value)
+            } else {
+                unlimited = null
+            }
+            let issue: usize = s->try_bind(
+                b,
+                decl.name.text(src),
+                decl.name.start,
+                t,
+                true,
+                decl.mutable,
+                decl.value != null,
+                loan,
+            )
+            if s.reason != 0 {
+                return
+            }
+            if issue != 0 {
+                // `x := 1` for a name declared already changes it.
+                let again: bool = decl.go != null && s.slot(decl.name.text(src)) != 0
+                if decl.value == null || decl.pull || again {
+                    s->stop(issue)
+                    return
+                }
+                s->recover_binding(b, src, decl.name, t, false, decl.mutable, issue, loan)
+                if s.reason != 0 {
+                    return
+                }
+            }
+            if loan != 0 && s.root(loan) < s.locals.len() {
+                let world: u32 = s.locals[s.root(loan) - 1].world
+                s.locals[s.locals.len() - 1].world = world
+            }
+            if limited {
+                s.locals[s.locals.len() - 1].limited = true
+            } else if unlimited != null {
+                s.locals[s.locals.len() - 1].unlimited = unlimited
+            }
+            if s.view && decl.value != null {
+                s.locals[s.locals.len() - 1].initial_view = true
+            }
+            // A result may borrow a constant on success but its error
+            // still lives in this local. Never let that arm escape as static.
+            if loan != 0 && s.beside != 0 {
+                var rest: u32 = s.beside
+                s.beside = 0
+                for rest != 0 {
+                    let link: WalkOmission = s.field_link(rest)
+                    if !s->join_source(s.locals.len(), link.field) {
+                        s->stop(57)
+                        return
+                    }
+                    rest = link.prior
+                }
+            } else if loan != 0 && loan == u32(s.locals.len()) * 2 {
+                if !t.is_union() {
+                    s.locals[s.locals.len() - 1].static_loan = true
+                } else if s.value != null && !s.null_lender(s.out.expr(s.value)) {
+                    s.locals[s.locals.len() - 1].static_success = true
+                }
+            }
+            // A lending call owns its failure. A binding made by reading
+            // another result instead borrows both arms from that result.
+            if loan != 0 && t.is_union() && s.view && s.value != null && b.owns_error(t) {
+                match s.out.expr(s.value).kind {
+                    checked::ExprKind.Call => {
+                        let field: u32 = s.names->identify("error").index
+                        let error_path: u32 = s->project(u32(s.locals.len()) * 2, field)
+                        s.locals[s.locals.len() - 1].owned_error = error_path
+                    }
+                    _ => {}
+                }
+            }
+            if b.held_result(src, t) {
+                s.locals[s.locals.len() - 1].held = true
+            }
+            let number: u32 = s.next_local
+            if b.request_types && b.alias_targets.len() != 0 && decl.type_name != null {
+                s.aliases->written(src, number, decl.type_name)
+            }
+            let value: ?checked::ExprId
+            if decl.value == null {
+                value = null
+            } else {
+                value = s.value
+                if value != null && !decl.mutable && s.reads_piece(b, value) {
+                    s.locals[s.locals.len() - 1].piece = true
+                }
+                if value == null {
+                    s->missing(1502)
+                } else if value == s.narrowed {
+                    s.locals[s.locals.len() - 1].narrowed = !decl.mutable
+                    s.locals[s.locals.len() - 1].world = s.narrowed_world
+                    s.locals[s.locals.len() - 1].known_world = true
+                } else if (
+                    !decl.mutable
+                    && s.channel_pairs.len() != 0
+                    && s.channel_pairs[s.channel_pairs.len() - 1].value == value
+                ) {
+                    s.channel_pairs[s.channel_pairs.len() - 1].local = number
+                } else if !decl.mutable && value == s.channel {
+                    s.locals[s.locals.len() - 1].state.sender = WalkSender.Held
+                } else if candidate && s.branch_calls(b, calls) {
+                    s.locals[s.locals.len() - 1].branch = 1
+                }
+                if value != null && s.sender_clones.len() != 0 {
+                    s->bind_clones(b, value, decl.value.strip_parens(a).index, t, decl.mutable)
+                }
+            }
+            s->add_local(
+                checked::Local{
+                    name: s.out->intern(decl.name.text(src)),
+                    type: t,
+                    mutable: decl.mutable,
+                    once: decl.value == null,
+                    ..
+                },
+            )
+            if s.events.enabled && loan != 0 {
+                s.events.borrowed->push(number)
+            }
+            // Installation checks whether an owned result is live. The
+            // call may own its error independently of its success value.
+            if b.export_facts && value != null && t.is_union() && b.fact_owner(t) {
+                s->fact_input(b, value)
+            }
+            s.rows->push(checked::Stmt.Local{ local: number, value: value })
+            if decl.value != null && decl.type_name != null {
+                s->wrapped(s.locals.len(), t)
+            }
+        }
+        ast::Stmt.Assign => {
+            if stmt.value.go_more != null {
+                s->multi_assign(mut b, src, a, stmt.value, a.go_more.get(stmt.value.go_more))
+                return
+            }
+            if s->constant_write(b, src, a, stmt.value) {
+                return
+            }
+            let lhs: ast::ExprRef = stmt.value.target.strip_parens(a)
+            let target_kind: ast::ExprKind = a.expr(lhs).kind
+            match target_kind {
+                ast::ExprKind.Try => {
+                    if (
+                        lhs != stmt.value.target
+                        || !s->call_store(
+                            mut b,
+                            src,
+                            a,
+                            stmt.value,
+                            target_kind.value.strip_parens(a),
+                            true,
+                        )
+                    ) {
+                        s->stop(1909)
+                    }
+                    return
+                }
+                ast::ExprKind.Field, ast::ExprKind.Index, ast::ExprKind.Unary => {
+                    if s->call_store(mut b, src, a, stmt.value, lhs, false) {
+                        return
+                    }
+                }
+                ast::ExprKind.PathCall => {
+                    if b.no_c_function(src, target_kind) {
+                        s->unknown_c_name(mut b, src, a, lhs, [], 27)
+                        return
+                    }
+                }
+                ast::ExprKind.Slice => {
+                    if target_kind.colon != null && stmt.value.op == null {
+                        s->colon_slice(src, a, lhs, target_kind.colon, true)
+                    }
+                    s->copy_run(
+                        mut b,
+                        src,
+                        a,
+                        stmt.value,
+                        target_kind.object,
+                        [target_kind.start, target_kind.end],
+                        target_kind.inclusive,
+                        target_kind.open,
+                    )
+                    return
+                }
+                _ => {}
+            }
+            if s->placeless_write(mut b, src, a, stmt.value) {
+                return
+            }
+            let written: ast::ExprRef = s->write_target(mut b, src, a, stmt.value)
+            if stmt.value.op == null {
+                s.target = written.index
+            }
+            // Confirmation visits the assignment operator before calls in
+            // either its target indices or the right operand.
+            if !s.child && b.type_parameters.len() != 0 && stmt.value.op != null {
+                s->confirmation_slot()
+            }
+            s.steps->clear()
+            s.write_expr = written.index
+            s.assigning = true
+            let t: checked::Type = s->expr(mut b, src, a, written, any)
+            s.write_expr = null
+            s.assigning = false
+            s.target = null
+            if s.reason == 1128 && s.reports.items.len() != 0 && s.failed_flow_expression() {
+                s.reason = 0
+                s->untyped_let(src, a, written)
+                return
+            }
+            let op: ?ast::BinOp = stmt.value.op
+            let time: bool = op != null && !t.is_number() && b.time_value(t)
+            var func: ?u32 = null
+            var types = checked::Run<checked::Type>{ .. }
+            let target: u32 = s.path
+            if (
+                ((op == ast::BinOp.Add && !t.is_number()) || (op == null && t == checked::STRING))
+                && s->join_write(mut b, src, a, stmt.value, written, target, t)
+            ) {
+                return
+            }
+            if op != null && s->pointer_moved(b, src, a, stmt.value, op, target, t) {
+                s.reason = 0
+                return
+            }
+            let through: bool = written.index != stmt.value.target.index
+            let view: bool = s.reason == 0 && s.bare_view(b, target, t, through)
+            if view && s->wrong_whole_write(mut b, src, a, stmt.value, written, target, t) {
+                return
+            }
+            // The indices run before the right side. The place is found after it.
+            let proofs: usize = s.proofs_over(target, op != null)
+            let custom: bool = op != null && !time && !b.types.builtin_compound_assignment(t, op)
+            s->assignment_target_fact(b, t, op == null)
+            let path: checked::Run<checked::PathStep> = s.out->add_steps(s.steps)
+            var several: u32 = 0
+            if (
+                stmt.value.op == null
+                && target != 0
+                && (target & 1) == 0
+                && s.locals[usize(target >> 1) - 1].state.once == 1
+                && !s.locals[usize(target >> 1) - 1].writable
+            ) {
+                let held: WalkPassed = s->passing(a, stmt.value.value)
+                let outer: ?u32 = s.let_value
+                s.let_value = s.passed
+                s->view_sink(mut b, src, a, stmt.value.value, t, true)
+                s.let_value = outer
+                several = s->passed_places(held)
+                if s.reason == 0 && s.view && s.path == 0 {
+                    let source: ast::ExprKind = a.expr(stmt.value.value.strip_parens(a)).kind
+                    if (
+                        s.static_return(b, src, a, source)
+                        || s.static_view(b, src, a, stmt.value.value)
+                    ) {
+                        s.path = target
+                    }
+                }
+            } else if custom && op != null {
+                let call: ?WalkOperation = s->assignment_operation(mut b, src, a, stmt.value, op, t)
+                if call == null {
+                    if s->compound_fault(mut b, src, a, stmt.value, op, t, target) {
+                        return
+                    }
+                    s->assigned_misfit(b, src, a, stmt.value, t, target)
+                    if s.reason == 1128 {
+                        s.reason = 0
+                    }
+                    return
+                }
+                types = call.args
+                func = call.callee.slot
+            } else if time && op != null {
+                var hint: checked::Type = any
+                let rhs: ast::ExprKind = a.expr(stmt.value.value).kind
+                if op == ast::BinOp.Div {
+                    hint = checked::TYPE_I64
+                } else if op == ast::BinOp.Mul && is_number_literal(rhs) {
+                    hint = time_factor(rhs)
+                }
+                let right: checked::Type = s->expr(mut b, src, a, stmt.value.value, hint)
+                if (
+                    op == ast::BinOp.Mul
+                    && right.is_float()
+                    && written == stmt.value.target
+                    && target != 0
+                    && (target & 1) == 0
+                    && s.locals[usize(target >> 1) - 1].writable
+                ) {
+                    s->scaled_span(
+                        b,
+                        src,
+                        a,
+                        written,
+                        stmt.value.value,
+                        stmt.value.op_start,
+                        t,
+                        right,
+                        true,
+                    )
+                    return
+                }
+                let assigned = "${op.symbol()}="
+                if s->time_misuse(b, src, stmt.value.op_start, assigned, op, t, right) {
+                    s->missing(1318)
+                    return
+                }
+                func = s->time_assignment(mut b, op, t, right)
+                if func == null {
+                    s->assigned_misfit(b, src, a, stmt.value, t, target)
+                    if s.reason == 1128 {
+                        s.reason = 0
+                    }
+                    return
+                }
+            } else {
+                s->sink_expr(mut b, src, a, stmt.value.value, t, stmt.value.op == null)
+                if s.reason == 1302 && op == null && target != 0 && (target & 1) == 0 {
+                    s->choice_sink(src, a, stmt.value.value)
+                }
+                if (
+                    s.reason == 2007
+                    && (op != null || s.pending == 1314)
+                    && t.is_int()
+                    && s.pull_operand(src, a, stmt.value.value, t)
+                ) {
+                    s.reason = 0
+                    s.value = null
+                }
+            }
+            s->assigned_misfit(b, src, a, stmt.value, t, target)
+            if s.reason == 1128 && s.reports.items.len() != 0 && s.failed_flow_expression() {
+                s.reason = 0
+                if op == null {
+                    s->assigned_anyway(target)
+                }
+                return
+            }
+            s->lost_target(b, src, a, stmt.value.target, target, op != null, proofs)
+            if s.reason == 1128 {
+                s.reason = 0
+                return
+            }
+            let rhs: ?checked::ExprId = s.value
+            if stmt.value.op != null && t.is_int() && rhs != null {
+                s->integer_binary(
+                    src,
+                    a,
+                    null,
+                    stmt.value.target,
+                    stmt.value.op_start,
+                    t,
+                    stmt.value.value,
+                    stmt.value.op,
+                    null,
+                    rhs,
+                )
+            }
+            if stmt.value.op == null {
+                if t.is_union() && s.reason == 0 {
+                    s->replace_result(b, t, target)
+                }
+                if target != 0 && (target & 1) == 0 && path.count != 0 {
+                    s->write_place(target, WalkWrite.Payload)
+                } else {
+                    s->write_place(target, WalkWrite.Replace)
+                }
+            } else {
+                s->write_place(target, WalkWrite.Payload)
+            }
+            if (
+                s.reason == 100
+                && target != 0
+                && s->binding_conflict(b, src, a, target, written, false)
+            ) {
+                s.reason = 0
+                return
+            }
+            if target != 0 && s.reason == 0 {
+                s->target_rules(mut b, target, t, src, a, stmt.value, through || view)
+            }
+            if s->slice_storage(b, t) {
+                let slot: usize = s.root(target)
+                if slot == 0 || target != u32(slot) * 2 || s.locals[slot - 1].state.once != 1 {
+                    s->stop(306)
+                }
+            } else if target != 0 && s.locals[s.root(target) - 1].state.once == 1 {
+                s->slice_ends(
+                    b,
+                    src,
+                    a,
+                    s.root(target),
+                    source_of(src, a, stmt.value.target),
+                    t,
+                    stmt.value.value,
+                )
+            }
+            if s.iteration.outline.active && target != 0 {
+                s->pass_use(s.root(target), stmt.value.op != null, true, false)
+            }
+            if (target & 1) != 0 && s.reason == 0 && s.locals[s.root(target) - 1].state.once != 0 {
+                s->once_field_write(b, src, a, stmt.value, target)
+                return
+            }
+            if target != 0 && s.reason == 0 {
+                let owner: WalkLocal = s.locals[s.root(target) - 1]
+                if !owner.writable && owner.state.once == 0 {
+                    // Rejecting a destination skips assign/store, but a non-plain
+                    // RHS still tries to take ownership from its parameter.
+                    if (
+                        s.reason == 0
+                        && op == null
+                        && s.path != 0
+                        && s.root(s.path) <= s.parameters
+                        && !s.locals[s.root(s.path) - 1].owned
+                        && !s->plain(b, t)
+                    ) {
+                        if !s->borrowed_binding(b, src, a, stmt.value.value, t, true) {
+                            s->stop(55)
+                        }
+                    }
+                    s->immutable(b, src, a, target, a.expr(written).start, null, path.count != 0)
+                    return
+                }
+            }
+            if (
+                s.reason == 0
+                && op == null
+                && t == checked::STRING
+                && s.path != 0
+                && target != 0
+                && s.locals[s.root(target) - 1].writable
+            ) {
+                if s.unmarked_string(a, stmt.value.value) {
+                    s->unmarked(b, src, a, stmt.value.value, "into `${source_of(src,a,written)}`")
+                } else if s.view && s->borrowed_binding(b, src, a, stmt.value.value, t, true) {
+                    // An item, which what holds it keeps. Told once.
+                    s.path = 0
+                    s.view = false
+                } else if s.view || s.locals[s.root(s.path) - 1].state.loan != 0 {
+                    s->reject_view(
+                        b,
+                        src,
+                        a,
+                        stmt.value.value,
+                        source_of(src, a, written),
+                        a.expr(written).start,
+                        a.expr(stmt.value.value).end,
+                    )
+                }
+            }
+            if (
+                s.reason == 0
+                && target != 0
+                && (target & 1) == 0
+                && s.value != null
+                && s.value == s.narrowed
+                && s.narrowed_world != 0
+            ) {
+                s->world_escape(b, src, a, stmt.value, usize(target >> 1))
+            }
+            let standing: u32
+            if op != null && target != 0 {
+                standing = s.locals[s.root(target) - 1].state.present_field
+            } else {
+                standing = 0
+            }
+            s->assign(
+                b,
+                src,
+                a,
+                stmt.value,
+                target,
+                t,
+                s.drops.scopes[s.drops.scopes.len() - 1].statement,
+                several,
+            )
+            if s.reason == 1753 && s.group != null && target != 0 && s.refusal == 0 {
+                s->worker_world(b, src, a, stmt.value.target, target)
+            }
+            if s.reason == 0 && target != 0 && (target & 1) == 0 {
+                let slot = usize(target >> 1)
+                let declared: checked::Type = s.locals[slot - 1].type
+                if (
+                    declared.is_union()
+                    && s.locals[slot - 1].state.loan != 0
+                    && !s->result_loan(b, src, a, stmt.value, slot, declared)
+                ) {
+                    s->stop(202)
+                }
+                s->wrapped(slot, declared)
+                if op != null {
+                    // It wrote into the payload, so a proof that stood before a
+                    // `lock` or `taskgroup` block still stands.
+                    s.locals[slot - 1].state.present_field = standing
+                }
+            } else if (
+                s.reason == 0
+                && t.is_optional()
+                && !t.item().is_optional()
+                && s.actual == t.item()
+                && s.path_of(src, a, written) == target
+            ) {
+                // Only a stable field path can carry a proof across reads.
+                let slot: usize = s.root(target)
+                var state: WalkState = s.locals[slot - 1].state
+                state.present_field = s->add_proof(state.present_field, target)
+                s->update(slot, state)
+            }
+            if s.reason == 0 {
+                let assigned: ?checked::ExprId = s.value
+                s->fact_input(b, assigned)
+                s->assignment_row(src, stmt.value, t, target, path, func, types)
+            }
+        }
+        ast::Stmt.Expr => {
+            // A block inside a choice already has a nonzero expression
+            // depth. Only this statement's root may discard a call result.
+            let outer: usize = s.discard_depth
+            let k: ast::ExprKind = a.expr(stmt.value).kind
+            // A pointer's read or offset is a value, not a call to be dropped.
+            let discard: bool = is_call_statement(src, k) && !b.pointer_value(src, k)
+            if discard {
+                s.discard_depth = s.depth + 1
+            } else {
+                s.discard_depth = 0
+            }
+            let outer_mark: ?u32 = s.marked_drop
+            s.marked_drop = null
+            s.void_try = stmt.value
+            let value: checked::Type = s->expr(mut b, src, a, stmt.value, any)
+            let marked: ?u32 = s.marked_drop
+            s.marked_drop = outer_mark
+            s.void_try = null
+            s.discard_depth = outer
+            if marked != null && (s.reason != 0 || value == checked::VOID) {
+                s->stop(311)
+                return
+            }
+            if s.untyped_stop() {
+                if parser::needs_context(stmt.value, a) {
+                    s.reason = 0
+                    s->unused_expression(mut b, src, a, stmt.value, checked::TYPE_U32, false, null)
+                    return
+                }
+                s->untyped_literal(b, src, a, stmt.value, null, null)
+            }
+            if s.reason == 1128 {
+                s.reason = 0
+                return
+            }
+            if s.reason == 2009 {
+                // The failed assertion produced no row. Continue at the
+                // next root statement, never publish this job's packet.
+                s.reason = 0
+                s.events.current = 0
+                s->missing(2009)
+                return
+            }
+            if (
+                s.reason == 0
+                && value != checked::VOID
+                && (marked != null || !discard || !b.is_discardable(src, value))
+            ) {
+                s->unused_expression(mut b, src, a, stmt.value, value, discard, marked)
+                return
+            }
+            if s.reason == 0 {
+                s->expression_row(mut b, k, value)
+            }
+        }
+        _ => panic("unexpected statement")
+    }
+}
+
+// Checked local numbers survive lexical scope exit; slots do not.
+fn (s: mut Walk)->add_local(row: checked::Local) {
+    let id: checked::LocalId = s.out->add_local(row)
+    if s.next_local == 0 {
+        s.local_base = id.index
+    }
+    s.next_local += 1
+}
+
+fn (s: mut Walk)->parameters_for(b: BodyInput, src: diag::Source, f: ast::Fn) {
+    s.append_run = src.in_std && f.name.text(src) == "append"
+    s.method = null
+    if (
+        f.on_value
+        && f.exported == null
+        && b.fixed_by == null
+        && !f.iterator_
+        && f.type_params.len() == 0
+    ) {
+        s.method = f.name
+    }
+    for i, p in f.params {
+        if s.reason != 0 {
+            return
+        }
+        let t: checked::Type = b.params[i]
+        let mode: ?ast::Mode = b.signature_mode(f, i)
+        let owner: bool = mode != null && mode.kind == ast::ModeKind.Own
+        let writable: bool = mode != null && mode.kind == ast::ModeKind.Mut
+        let name: String = p.name.text(src)
+        if b.request_types && b.alias_targets.len() != 0 {
+            s.aliases->written(src, s.next_local, p.type_name)
+        }
+        let issue: usize = s->try_bind(b, name, p.name.start, t, owner, mode != null, true, 0)
+        if issue != 0 {
+            s->recover_binding(b, src, p.name, t, true, mode != null, issue, 0)
+        }
+        if s.reason != 0 {
+            return
+        }
+        let id: ?u32 = t.named_index()
+        let callback: bool = (
+            !writable
+            && id != null
+            && b.types.holds(id)
+            && b.types.row(id).func != null
+            && b.types.row(id).generic != id
+        )
+        if callback && name != "_" {
+            s.locals[s.locals.len() - 1].callback = true
+        }
+        let read_only: bool = !writable && b.view == u32(i)
+        let text: checked::Text = s.out->intern(name)
+        s->add_local(
+            checked::Local{
+                name: text,
+                type: t,
+                mutable: mode != null && name != "_",
+                by_ref: writable || read_only,
+                read_only: read_only,
+                own_: owner,
+                callback: callback && !owner,
+                ..
+            },
+        )
+    }
+}
+
+fn (s: mut Walk)->assignment_row(
+    src: diag::Source,
+    a: ast::Assign,
+    t: checked::Type,
+    target: u32,
+    path: checked::Run<checked::PathStep>,
+    func: ?u32,
+    types: checked::Run<checked::Type>,
+) {
+    let value: ?checked::ExprId = s.value
+    if value == null || target == 0 {
+        s->missing(1503)
+        return
+    }
+    let local: WalkLocal = s.locals[s.root(target) - 1]
+    let number: u32 = local.index
+    if local.owned && !local.read {
+        s.unread->push(WalkStore{ local: number, target: a.target, value: a.value })
+    }
+    let write = checked::Assign{
+        local: number,
+        path: path,
+        type: t,
+        op: a.op,
+        value: value,
+        loc: source_loc(src, s.file, a.op_start),
+        func: func,
+        type_args: types,
+        ..
+    }
+    s.rows->push(checked::Stmt.Assign{ assign: write })
+}
+
+fn (s: mut Walk)->expression_row(b: mut BodyInput, k: ast::ExprKind, t: checked::Type) {
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        s->missing(1504)
+        return
+    }
+    if b.export_facts {
+        match s.out.expr(id).kind {
+            checked::ExprKind.Call => {
+                if !s.view {
+                    s->move_plain(mut b, t)
+                }
+            }
+            _ => s->fact_input(b, id)
+        }
+    }
+    match k {
+        ast::ExprKind.Try => s.rows->push(checked::Stmt.Eval{ value: id })
+        ast::ExprKind.Call, ast::ExprKind.MethodCall, ast::ExprKind.PathCall => {
+            let row: checked::ExprKind = s.out.expr(id).kind
+            match row {
+                checked::ExprKind.ForeignCall,
+                checked::ExprKind.PointerCall,
+                checked::ExprKind.PtrRead,
+                checked::ExprKind.PtrCopyItems => s.rows->push(checked::Stmt.Eval{ value: id })
+                checked::ExprKind.Call => {
+                    var call: checked::Call = row.call
+                    if (
+                        b.export_facts
+                        && !s.view
+                        && t != checked::VOID
+                        && !s->plain(b, t)
+                        && !b.types.is_slice(t)
+                    ) {
+                        call.facts_result = t
+                    }
+                    s.rows->push(checked::Stmt.Call{ call: call })
+                }
+                checked::ExprKind.Format, checked::ExprKind.Interp => {
+                    s.rows->push(checked::Stmt.Eval{ value: id })
+                }
+                _ => s->missing(1504)
+            }
+        }
+        _ => s->missing(1504)
+    }
+}
+
+fn (types: TypeStore).builtin_compound_assignment(t: checked::Type, op: ast::BinOp) bool {
+    if t.is_number() {
+        return t.is_int() || !op.is_integer_only()
+    }
+    if t.is_lanes() {
+        return lane_operator(t, op)
+    }
+    match op {
+        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul => return types.param_numeric_bound(t) != 0
+        _ => return false
+    }
+}
+
+fn (s: mut Walk)->time_assignment(
+    b: mut BodyInput,
+    op: ast::BinOp,
+    target: checked::Type,
+    right: checked::Type,
+) ?u32 {
+    let kind: ?ast::Operator = ast::Operator.from_binary(op)
+    if s.reason != 0 || kind == null || (right != checked::TYPE_I64 && !b.time_value(right)) {
+        s->stop(5)
+        return null
+    }
+    let sig: SignatureRow!RowError = b->time_operator(kind, target, right)
+    if sig.error != null || sig.callee.types.ret != target {
+        s->stop(5)
+        return null
+    }
+    s.called->push(sig.callee.slot)
+    return sig.callee.slot
+}
+
+// A bound place defers a literal until the call reveals its target type.
+// Both forms select the same compound operation and publish its arguments.
+fn (s: mut Walk)->assignment_operation(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    write: ast::Assign,
+    op: ast::BinOp,
+    t: checked::Type,
+) ?WalkOperation {
+    let kind: ?ast::Operator = ast::Operator.from_binary(op)
+    if kind == null || t.named_index() == null {
+        if t.is_lanes() && is_number_literal(a.expr(write.value).kind) {
+            s->expr(mut b, src, a, write.value, t)
+        }
+        s->stop(5)
+        return null
+    }
+    let hint: checked::Type = b->operand_hint(a, op, t, write.value)
+    let right: checked::Type = s->expr(mut b, src, a, write.value, hint)
+    let call: ?WalkOperation = s->operation(mut b, src, a, null, kind, t, right)
+    if call == null || call.result != t {
+        s->stop(5)
+        return null
+    }
+    s.called->push(call.callee.slot)
+    return call
+}

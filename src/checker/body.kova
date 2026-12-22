@@ -6,12 +6,12 @@
 //! and only for a body without one.
 import std
 import std::mem
-import kova_selfhost::ast
-import kova_selfhost::checked
-import kova_selfhost::diag
-import kova_selfhost::package
-import kova_selfhost::parser
-import kova_selfhost::std_assets
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::package
+import kova_compiler::parser
+import kova_compiler::std_assets
 
 pub enum BodyError implements std::Error {
     OutsideSlice,
@@ -27,7 +27,7 @@ pub struct BodyInput {
     pub span: checked::Span,
     // The body's run-local fact key.
     pub fact_key: checked::FactKey,
-    deferred_header: ?EngineHeader = null,
+    deferred_header: ?RulesHeader = null,
     export_facts: bool = true,
     demand: BodyDemand = BodyDemand.Packet,
     request_types: bool = false,
@@ -79,7 +79,6 @@ pub struct BodyInput {
     pub attached: List<Callee> = List<Callee>.new(),
     rejected: List<RejectedAttachment> = List<RejectedAttachment>.new(),
     // Module identities in the package source table's order.
-    // zig: tables.zig:Table.units
     units: List<Unit> = List<Unit>.new(),
     file_scopes: List<FileScope> = List<FileScope>.new(),
     pub source_modules: List<String> = List<String>.new(),
@@ -207,11 +206,11 @@ const DECL_BYTES: usize = 64
 const CHECK_KEEP_BYTES: usize = 16384
 
 pub struct BodyWorkspace {
-    forward: Forward,
-    engine: Engine,
-    generic_uses: List<EngineGenericUse> = List<EngineGenericUse>.new(),
-    confirmed: List<EngineGenericUse> = List<EngineGenericUse>.new(),
-    defaults: EngineDefaultState = EngineDefaultState{ .. },
+    walk: Walk,
+    rules: Rules,
+    generic_uses: List<RulesGenericUse> = List<RulesGenericUse>.new(),
+    confirmed: List<RulesGenericUse> = List<RulesGenericUse>.new(),
+    defaults: RulesDefaultState = RulesDefaultState{ .. },
     decls: List<LocalDecl> = List<LocalDecl>.new(),
     formats: List<checked::Type> = List<checked::Type>.new(),
     fact_gap: ?String = null,
@@ -247,14 +246,14 @@ pub fn (w: BodyWorkspace).typed_locals() List<diag::Piece> {
     return pieces
 }
 
-// Lend the recursive checker the actual type job and body stores.
-// Restore them before propagating a refusal as well as on success.
-fn (w: BodyWorkspace).borrow_engine(
+// Lend `Rules` the actual type job and body stores. Restore them before
+// propagating a refusal as well as on success.
+fn (w: BodyWorkspace).borrow_rules(
     out: mut checked::Bodies,
     input: mut BodyInput,
     diags: mut diag::DiagnosticList,
-) Engine {
-    return Engine{
+) Rules {
+    return Rules{
         src: diag::Source.empty(),
         file: ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
         decl: 0,
@@ -269,8 +268,8 @@ fn (w: BodyWorkspace).borrow_engine(
 
 pub fn BodyWorkspace.new() BodyWorkspace {
     return BodyWorkspace{
-        forward: Forward{ out: checked::Bodies.new(), .. },
-        engine: Engine{
+        walk: Walk{ out: checked::Bodies.new(), .. },
+        rules: Rules{
             src: diag::Source.empty(),
             file: ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
             decl: 0,
@@ -285,7 +284,7 @@ pub fn BodyWorkspace.new() BodyWorkspace {
 }
 
 fn (w: mut BodyWorkspace)->reset() {
-    w.defaults = EngineDefaultState{ .. }
+    w.defaults = RulesDefaultState{ .. }
     if w.decls.len() > CHECK_KEEP_BYTES / DECL_BYTES {
         w.decls = List<LocalDecl>.new()
     } else {
@@ -304,7 +303,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.c_mark = null
     w.failed = null
     w.fact_gap = null
-    w.engine.warnings.items->clear()
+    w.rules.warnings.items->clear()
     w.warned = false
 }
 
@@ -322,18 +321,18 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     diagnostics: mut diag::DiagnosticList,
     io: std::Io,
 ) BodyOutcome!BodyError {
-    w.engine->exchange_job(mut input, mut out, mut diagnostics)
-    w.engine->exchange_file(mut source, mut file)
+    w.rules->exchange_job(mut input, mut out, mut diagnostics)
+    w.rules->exchange_file(mut source, mut file)
     let result: BodyOutcome!BodyError = w->check_bound(decl, io)
-    w.engine->exchange_file(mut source, mut file)
-    w.engine->exchange_job(mut input, mut out, mut diagnostics)
+    w.rules->exchange_file(mut source, mut file)
+    w.rules->exchange_job(mut input, mut out, mut diagnostics)
     if result.error != null {
         return result.error
     }
     return result
 }
 
-fn (c: mut Engine)->exchange_job(
+fn (c: mut Rules)->exchange_job(
     input: mut BodyInput,
     out: mut checked::Bodies,
     diagnostics: mut diag::DiagnosticList,
@@ -343,7 +342,7 @@ fn (c: mut Engine)->exchange_job(
     mem::swap(mut diagnostics, mut c.diags)
 }
 
-fn (c: mut Engine)->exchange_file(source: mut diag::Source, file: mut ast::File) {
+fn (c: mut Rules)->exchange_file(source: mut diag::Source, file: mut ast::File) {
     mem::swap(mut source, mut c.src)
     mem::swap(mut file, mut c.file)
 }
@@ -351,20 +350,20 @@ fn (c: mut Engine)->exchange_file(source: mut diag::Source, file: mut ast::File)
 fn (w: mut BodyWorkspace)->check_bound(decl: usize, io: std::Io) BodyOutcome!BodyError {
     w->reset()
     // Discarded jobs can reuse body indices in the next check.
-    if w.engine.input.facts_census != null {
-        w.engine.input.facts_census.verified->clear()
+    if w.rules.input.facts_census != null {
+        w.rules.input.facts_census.verified->clear()
     }
     // A detached declaration scope gets its source slot when bound to the file.
     // Keep an existing slot: a diagnostic can refer to a different source.
-    if w.engine.input.scope.source_index == null {
-        w.engine.input.scope.source_index = w.engine.src.source_index
+    if w.rules.input.scope.source_index == null {
+        w.rules.input.scope.source_index = w.rules.src.source_index
     }
-    if !sealable_result_place(w.engine.input.place, w.engine.input.result) {
-        w->note_fact_gap("zig:facts.zig:Builder.originalPlace")
+    if !sealable_result_place(w.rules.input.place, w.rules.input.result) {
+        w->note_fact_gap("facts:Builder.originalPlace")
     }
-    let input: mut BodyInput = mut w.engine.input
-    let first_diag: usize = w.engine.diags.items.len()
-    let written: ast::Decl = w.engine.file.decls[decl]
+    let input: mut BodyInput = mut w.rules.input
+    let first_diag: usize = w.rules.diags.items.len()
+    let written: ast::Decl = w.rules.file.decls[decl]
     let pending: ?ast::Ref<ast::Pending>
     let start: u32
     let end: u32
@@ -416,15 +415,15 @@ fn (w: mut BodyWorkspace)->check_bound(decl: usize, io: std::Io) BodyOutcome!Bod
     let block: ast::Block
     if pending != null {
         block = parser::pending_body(
-            mut w.engine.file,
-            mut w.engine.src,
+            mut w.rules.file,
+            mut w.rules.src,
             pending,
             start,
             end,
-            mut w.engine.diags,
+            mut w.rules.diags,
             io,
         )
-        exprs = w.engine.file.arena.pending.get(pending).body_exprs
+        exprs = w.rules.file.arena.pending.get(pending).body_exprs
     } else {
         exprs = written_exprs
         block = eager
@@ -434,8 +433,8 @@ fn (w: mut BodyWorkspace)->check_bound(decl: usize, io: std::Io) BodyOutcome!Bod
     let header: ?ForeignHeader = input.c
     if pending != null && header != null {
         let uses: List<String> = header.body_literals(
-            mut w.engine.src,
-            mut w.engine.file.arena,
+            mut w.rules.src,
+            mut w.rules.file.arena,
             block.stmts,
         )
         for name in uses {
@@ -445,15 +444,15 @@ fn (w: mut BodyWorkspace)->check_bound(decl: usize, io: std::Io) BodyOutcome!Bod
     if block.incomplete {
         return BodyOutcome.Unparsed
     }
-    w->try_forward(decl, block, exprs, w.engine.diags.items.len() != first_diag)
-    let body: ?checked::BodyId = w.forward.published
+    w->try_walk(decl, block, exprs, w.rules.diags.items.len() != first_diag)
+    let body: ?checked::BodyId = w.walk.published
     // Every body is published, also one the walk can't decide, unless the
     // installed image is damaged.
-    if body == null || w.engine.input.types.prefix_status().error != null {
-        w.engine.diags.items->keep_first(first_diag)
+    if body == null || w.rules.input.types.prefix_status().error != null {
+        w.rules.diags.items->keep_first(first_diag)
         return BodyError.PrefixDamage
     }
-    try w->publish_forward(decl)
+    try w->publish_walk(decl)
     return BodyOutcome.Published{ body: body }
 }
 
@@ -468,7 +467,7 @@ pub fn (input: BodyInput).startup_format() ?checked::Type {
 
 // Open defaults retain this body's arena for later specialization. This
 // additional consumer only becomes known while checking the body.
-fn (input: BodyInput).needs_packet(defaults: EngineDefaultState) bool {
+fn (input: BodyInput).needs_packet(defaults: RulesDefaultState) bool {
     return input.demand == BodyDemand.Packet || defaults.uses.len() != 0
 }
 
@@ -509,8 +508,8 @@ fn errors_on_lines(
 }
 
 fn (w: mut BodyWorkspace)->prepare_body(slot: usize) {
-    let source: diag::Source = w.engine.src
-    let decl: ast::Decl = w.engine.file.decls[slot]
+    let source: diag::Source = w.rules.src
+    let decl: ast::Decl = w.rules.file.decls[slot]
     match decl {
         ast::Decl.Func => w.c_mark = ast::CcallMark.of(decl.value.marks, source)
         ast::Decl.Test => w.c_mark = ast::CcallMark.of(decl.value.marks, source)
@@ -588,7 +587,7 @@ fn missing_return(
 }
 
 // `name: T`, or the name alone where its type had an error.
-fn typed(name: String, ty: checked::Type, written: String) String {
+pub fn typed(name: String, ty: checked::Type, written: String) String {
     if ty == checked::ERR {
         return name.clone()
     }

@@ -1,8 +1,8 @@
 //! AnyThread follows fields in declaration order. A cycle may hide the
 //! first offending field, so only keep an answer independent of its path.
 import c
-import kova_selfhost::checked
-import kova_selfhost::host
+import kova_compiler::checked
+import kova_compiler::host
 
 struct ThreadWalk {
     path: List<u32> = List<u32>.new(),
@@ -13,15 +13,13 @@ struct ThreadWalk {
     failure: ?BodyError = null,
 }
 
-// zig: types.zig:Types.threadBound
-fn (c: mut Engine)->thread_bound(t: checked::Type) ?ThreadBound!BodyError {
+fn (c: mut Rules)->thread_bound(t: checked::Type) ?ThreadBound!BodyError {
     var walk = ThreadWalk{ .. }
     return try c->thread_bound_in(t, mut walk)
 }
 
 #c(blocks)
-// zig: types.zig:Types.threadBoundIn
-fn (c: mut Engine)->thread_bound_in(t: checked::Type, walk: mut ThreadWalk) ?ThreadBound!BodyError {
+fn (c: mut Rules)->thread_bound_in(t: checked::Type, walk: mut ThreadWalk) ?ThreadBound!BodyError {
     if host::stack_low() {
         let options = ThreadOperand{ type: t }
         let err: i32 = c::kova_host_fresh_stack(thread_bound_continue, mut c, options, mut walk)
@@ -40,7 +38,7 @@ struct ThreadOperand {
     type: checked::Type,
 }
 
-export fn thread_bound_continue(c: mut Engine, arg: ThreadOperand, walk: mut ThreadWalk) {
+export fn thread_bound_continue(c: mut Rules, arg: ThreadOperand, walk: mut ThreadWalk) {
     let result: ?ThreadBound!BodyError = c->thread_bound_in_inner(arg.type, mut walk)
     walk.failure = result.error
     if result.error == null {
@@ -48,7 +46,7 @@ export fn thread_bound_continue(c: mut Engine, arg: ThreadOperand, walk: mut Thr
     }
 }
 
-fn (c: mut Engine)->thread_bound_in_inner(
+fn (c: mut Rules)->thread_bound_in_inner(
     t: checked::Type,
     walk: mut ThreadWalk,
 ) ?ThreadBound!BodyError {
@@ -67,7 +65,7 @@ fn (c: mut Engine)->thread_bound_in_inner(
     if i == null {
         return null
     }
-    let info: TypeRow = try c->engine_stored_type_at(i)
+    let info: TypeRow = try c->stored_type_at(i)
     if info.param {
         walk.settled = false
         if (info.std_ifaces & ANY_THREAD) != 0 {
@@ -76,12 +74,12 @@ fn (c: mut Engine)->thread_bound_in_inner(
         return ThreadBound.Param{ type: b }
     }
     if info.pointer && info.generic != i {
-        if try c->engine_ours(b) != null {
+        if try c->export_fn_record(b) != null {
             return null
         }
         return ThreadBound.Pointer{ type: b }
     }
-    if try c->engine_types_capability(b) != null || c.input.types.row(i).func != null {
+    if try c->types_capability(b) != null || c.input.types.row(i).func != null {
         return null
     }
     if c.input.types.row(i).iface != null {
@@ -117,7 +115,7 @@ fn (c: mut Engine)->thread_bound_in_inner(
     walk.path->pop()
     let anywhere: bool = walk.met == null || (bound == null && walk.met >= depth)
     if i >= c.input.types.frozen_len() && c.input.types.ready && walk.settled && anywhere {
-        var row: TypeRow = (try c->engine_stored_type_at(i)).clone()
+        var row: TypeRow = (try c->stored_type_at(i)).clone()
         row.thread = ThreadState.Known{ bound: bound.clone() }
         c.input.types->edit(i, own row)
     } else if bound == null {
@@ -130,15 +128,14 @@ fn (c: mut Engine)->thread_bound_in_inner(
     return bound
 }
 
-// zig: types.zig:Types.threadFields
-fn (c: mut Engine)->thread_fields(i: u32, walk: mut ThreadWalk) ?ThreadBound!BodyError {
-    let info: TypeRow = try c->engine_stored_type_at(i)
+fn (c: mut Rules)->thread_fields(i: u32, walk: mut ThreadWalk) ?ThreadBound!BodyError {
+    let info: TypeRow = try c->stored_type_at(i)
     let b: checked::Type = checked::Type.of_named(i)
     let d: u32 = info.decl(i)
-    let std_: bool = c.engine_source_in_std(info.src)
+    let std_: bool = c.source_in_std(info.src)
     let local: bool = !std_ && !info.exported && info.c_record == null
     let count: usize = info.lists()
-    let decl: TypeRow = try c->engine_stored_type_at(d)
+    let decl: TypeRow = try c->stored_type_at(d)
     if !std_ && (decl.std_ifaces & ANY_THREAD) != 0 {
         return null
     }
@@ -150,21 +147,21 @@ fn (c: mut Engine)->thread_fields(i: u32, walk: mut ThreadWalk) ?ThreadBound!Bod
                 var ft: checked::Type = f.type
                 if std_ {
                     let declared: checked::Type = c.input.types.row(d).list(k)[j].type
-                    if try c->engine_is_raw(declared) {
+                    if try c->is_raw(declared) {
                         let ptr_index: ?u32 = ft.base().named_index()
                         if ptr_index == null {
                             panic("expected a pointer instance")
                         }
-                        ft = (try c->engine_stored_type_at(ptr_index)).args[0]
+                        ft = (try c->stored_type_at(ptr_index)).args[0]
                     }
                 }
                 if direct {
                     if local {
                         let x: ?u32 = ft.base().named_index()
-                        if x != null && try c->engine_held_of(x) == null {
+                        if x != null && try c->held_of(x) == null {
                             walk.settled = false
                         }
-                        let pointer: bool = try c->engine_holds_pointer(ft)
+                        let pointer: bool = try c->holds_pointer(ft)
                         let field: Field = c.input.types.row(i).list(k)[j]
                         if pointer || field.c_written != null {
                             let written: ?String
@@ -193,17 +190,13 @@ fn (c: mut Engine)->thread_fields(i: u32, walk: mut ThreadWalk) ?ThreadBound!Bod
     return null
 }
 
-// zig: types.zig:Types.isRaw
-fn (c: mut Engine)->engine_is_raw(t: checked::Type) bool!BodyError {
+fn (c: mut Rules)->is_raw(t: checked::Type) bool!BodyError {
     let i: ?u32 = t.base().named_index()
     return (
-        i != null
-        && (try c->engine_stored_type_at(i)).pointer
-        && (try c->engine_stored_type_at(i)).generic != i
+        i != null && (try c->stored_type_at(i)).pointer && (try c->stored_type_at(i)).generic != i
     )
 }
 
-// zig: fn_pointers.zig:ours
 fn (s: TypeStore).exported_pointer(t: checked::Type) ?Callback in s {
     var p: checked::Type = t
     if t.is_optional() && t.depth() == 1 {

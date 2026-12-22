@@ -1,0 +1,1267 @@
+import std::mem
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::lexer
+
+// Keep the body transaction and indexed package shared; all lexical decisions
+// (including the current occurrence and loan stack) belong to just one frame.
+fn (s: mut Walk)->exchange_child(child: mut Walk) {
+    mem::swap(mut s.out, mut child.out)
+    mem::swap(mut s.demands, mut child.demands)
+    mem::swap(mut s.names, mut child.names)
+    mem::swap(mut s.builtins, mut child.builtins)
+    mem::swap(mut s.records, mut child.records)
+}
+
+fn (s: mut Walk)->callback(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::Expr,
+    anon: ast::Anon,
+    target: checked::Type,
+    p: ParamType,
+    call: ?ast::ExprRef,
+    callee: ?u32,
+) checked::Type {
+    let inferred: bool = target == checked::ERR
+    let id: ?u32
+    if inferred {
+        id = p.type.named_index()
+    } else {
+        id = target.named_index()
+    }
+    let generic: ?u32 = p.type.named_index()
+    if s.pending != 0 {
+        // An error that waits for the loop to close needs the rest of the
+        // pass, and an anonymous function changes nothing around it.
+        if s.reason == 0 && !inferred && s.waits_for_loop() {
+            return s->missing_value(target)
+        }
+        return s->stop(s.pending)
+    }
+    if (
+        s.reason != 0
+        // Anonymous bodies do not inherit the enclosing operator's lines.
+        || (src.in_std && b.operator_body())
+        || (anon.reported != null && (inferred || !s.recover_syntax || s.child))
+        || (anon.reported == null && anon.form != ast::AnonForm.Fn)
+    ) {
+        return s->stop(1701)
+    }
+    if (
+        p.owned
+        || p.writable
+        || id == null
+        || generic == null
+        || !b.types.holds(id)
+        || !b.types.holds(generic)
+        || b.types.row(generic).func == null
+    ) {
+        return s->wrong_callback_place(b, src, a, e, anon, target, p, callee)
+    }
+    let shape: ?FuncShape = b.types.row(id).func.clone()
+    if shape == null {
+        return s->stop(1740)
+    }
+    if shape.modes.len() != anon.params.len() {
+        if anon.reported != null {
+            return s->stop(1740)
+        }
+        return s->callback_mismatch(b, src, a, anon, target, p, callee, 0, null, ParamMode.Borrow)
+    }
+    // The parser already complained. As in the declaration the argument
+    // stands for, the contextual type now supplies the entire signature.
+    let repair: ?ast::Ref<ast::Reported> = anon.reported
+    if repair != null {
+        let header: ?String = s.callback_header(b, src, a, anon, b.types.row(id), shape)
+        if header == null {
+            return s->stop(1740)
+        }
+        let written: String = anon_written(src, a, anon, header)
+        s.anon_fixes->push(WalkAnonFix{ ref: repair, text: "write `${written}`", .. })
+    }
+    var params = List<checked::Type>.new()
+    for i, x in a.anon_params.get(anon.params) {
+        if repair != null {
+            params->push(b.types.row(id).args[i])
+            continue
+        }
+        let pt: checked::Type = s->written_part(mut b, src, x.type_name)
+        if s.reason != 0 {
+            return checked::ERR
+        }
+        let mode: ParamMode
+        if x.mode == null {
+            mode = ParamMode.Borrow
+        } else if x.mode.kind == ast::ModeKind.Mut {
+            mode = ParamMode.Mut
+        } else {
+            mode = ParamMode.Own
+        }
+        if (
+            pt == checked::ERR
+            || (mode == ParamMode.Own && !b.fact_owner(pt) && !b.types.body_plain(pt))
+        ) {
+            return s->stop(1740)
+        }
+        if mode != shape.modes[i] || (!inferred && pt != b.types.row(id).args[i]) {
+            return s->callback_mismatch(b, src, a, anon, target, p, callee, i, pt, mode)
+        }
+        params->push(pt)
+    }
+    let ret: ?checked::Type
+    if repair != null && shape.ret {
+        ret = b.types.row(id).args[params.len()]
+    } else if repair == null && anon.ret != null {
+        let result_type: checked::Type = s->written_part(mut b, src, anon.ret)
+        if s.reason != 0 {
+            return checked::ERR
+        }
+        if (
+            result_type == checked::ERR
+            || !(
+                b.fact_owner(result_type)
+                || error_only(result_type)
+                || b.types.body_plain(result_type)
+            )
+        ) {
+            return s->stop(1740)
+        }
+        ret = result_type
+    } else {
+        ret = null
+    }
+    if (
+        shape.ret != (ret != null)
+        || (!inferred && ret != null && b.types.row(id).args[params.len()] != ret)
+    ) {
+        return s->callback_mismatch(
+            b,
+            src,
+            a,
+            anon,
+            target,
+            p,
+            callee,
+            params.len(),
+            ret,
+            ParamMode.Borrow,
+        )
+    }
+    let t: checked::Type
+    if inferred {
+        if ret != null {
+            params->push(ret)
+        }
+        t = b.types->function(shape, params)
+        if t == checked::ERR {
+            return s->stop(1701)
+        }
+        params->keep_first(anon.params.len())
+    } else {
+        t = target
+    }
+    let outer: u32 = s.next_local
+    let ordinal = u32(s.anons.len())
+    var child = Walk{
+        child: true,
+        outer: outer,
+        start: anon.body.start,
+        end: anon.body.end,
+        out: checked::Bodies.new(),
+        file: s.file,
+        ..
+    }
+    child.root_stmts = anon.body.stmts
+    child.generic = s.generic
+    child.rewalks = s.rewalks
+    child.lost = s.lost.clone()
+    child.outer_group_at = s.outer_group_at
+    if s.group != null && s.group_scope >= 2 {
+        let at: u32 = s.drops.scopes[s.group_scope - 2].statement
+        let parent: ast::Stmt = a.all_statements()[usize(at)]
+        match parent {
+            ast::Stmt.Taskgroup => child.outer_group_at = parent.value.start
+            _ => child.outer_group_at = null
+        }
+    }
+    child.events->reset(s.events.enabled && b.export_facts)
+    child.slots->append(s.slots[0..])
+    child.locked_places->append(s.locked_places[0..])
+    child.in_iterator = s.iterator_ || s.in_iterator
+    let key: checked::FactKey = b.fact_key
+    if child.events.enabled {
+        b.fact_key.lexical = (
+            s.out
+            ->fact_rows()
+            ->add_frame(checked::Frame{ parent: key.lexical, ordinal: ordinal })
+        )
+    }
+    let result: ?checked::Type = b.result
+    let view: ?u32 = b.view
+    let place: checked::ResultPlace = b.place
+    b.view = null
+    b.place = checked::ResultPlace.None
+    b.result = ret
+    mem::swap(mut b.params, mut params)
+    s->exchange_child(mut child)
+    // A closed block leaves a checked row but no name slot. Copy the full
+    // positional prefix for the child, and only live slots for lookup.
+    var hidden: usize = 0
+    for i in 0..<outer {
+        let row: checked::Local = child.out.local_row(checked::LocalId.of(s.local_base + i))
+        // Only the declaring frame has the synthetic place binding.
+        // Its lexical copy keeps the original call spelling instead.
+        var name: checked::Text = row.name
+        if hidden < s.hidden_places.len() && s.hidden_places[hidden].local == i {
+            name = child.out->intern(source_of(src, a, s.hidden_places[hidden].source))
+            hidden += 1
+        }
+        child->add_local(
+            checked::Local{
+                name: name,
+                type: row.type,
+                callback: row.callback,
+                group: row.group,
+                lock_: row.lock_,
+                ..
+            },
+        )
+    }
+    s.capture_proofs(mut child)
+    for i, x in a.anon_params.get(anon.params) {
+        let name: String = x.name.text(src)
+        let writable: bool = shape.modes[i] == ParamMode.Mut
+        let owner: bool = shape.modes[i] == ParamMode.Own
+        let issue: usize = child->try_bind(
+            b,
+            name,
+            x.name.start,
+            b.params[i],
+            owner,
+            shape.modes[i] != ParamMode.Borrow,
+            true,
+            0,
+        )
+        if issue == 2 && x.mode == null {
+            child->recover_binding(b, src, x.name, b.params[i], true, false, issue, 0)
+        } else if issue != 0 {
+            child->stop(issue)
+        }
+        if child.reason != 0 {
+            break
+        }
+        let callback: bool = shape.modes[i] == ParamMode.Borrow && b.types.is_func(b.params[i])
+        if name != "_" {
+            child.locals[child.locals.len() - 1].callback = callback
+            child.locals[child.locals.len() - 1].anon_param = true
+        }
+        let text: checked::Text = child.out->intern(name)
+        child->add_local(
+            checked::Local{
+                name: text,
+                type: b.params[i],
+                mutable: x.mode != null,
+                by_ref: writable,
+                own_: owner,
+                callback: callback,
+                ..
+            },
+        )
+    }
+    child.parameters = child.locals.len()
+    child->block(mut b, src, a, anon.body)
+    // Where the walk stopped behind an error that stands, whatever the rest of
+    // this body holds. What the call adds is judged as for any argument.
+    child->settle_literals(src, a, anon.body.end)
+    let stands: bool = (
+        child.reason != 0
+        && child.refusal == 0
+        && !child.again
+        && child.held_stands(src, a, anon.body)
+        && child.held_above_fall(b, src, a, anon.body)
+    )
+    if child.reason == 0 && ret != null && error_only(ret) {
+        child->implicit_success(b, src, anon.body.end, ret)
+    }
+    if !child.terminal && child.reason == 0 {
+        child->drop_locals(b, 0, child.locals.len(), 2)
+    }
+    let missing: bool = ret != null && !error_only(ret) && !child.terminal
+    let known: bool = child.pending == 0 || (!child.unsure && child.reports.items.len() != 0)
+    if child.reason == 0 && known && s.settles_captures(b, child, outer) {
+        if !src.in_std {
+            child->require_c_mark(b, src, a, anon.body, e.start)
+        }
+        if child.reason == 0 && !child.self_contained_reports() {
+            child->refuse(1742)
+        }
+    }
+    if child.pending != 0 || !child.self_contained_reports() || child.foreign_call != null {
+        child->stop(1742)
+    }
+    for i in 0..<child.locals.len() {
+        let l: WalkLocal = child.locals[i]
+        if l.index < outer {
+            if (l.taken && !(l.callback && l.owned)) || b.writes_capture(l) {
+                child->stop(1743)
+            }
+        } else if !l.writable {
+            // The callback signature fixes mut and own; only its borrowed
+            // parameters can trigger an unused-parameter warning.
+            let notice: usize = l.warning(true)
+            if notice != 0 && notice != 63 {
+                child->stop(1743)
+            } else if notice == 63 && child.reports.items.len() == 0 && child.reason == 0 {
+                for at, given in a.anon_params.get(anon.params) {
+                    if child.names.find(given.name.text(src)).index == l.id {
+                        child->unread_callback(b, src, a, anon, at, shape)
+                    }
+                }
+            }
+        }
+    }
+    if child.reason == 0 && child.unused.len() != 0 {
+        child->binding_warnings(mut b, src, a)
+    }
+    if missing {
+        let result_id: ?u32 = t.named_index()
+        if (
+            child.reason == 0
+            && result_id != null
+            && child.reports.items.len() == 0
+            && ret != null
+            && s.settles_captures(b, child, outer)
+        ) {
+            let fall: ?FallOff = child.fall_off(a, anon.body)
+            let header: ?String = s.callback_header(b, src, a, anon, b.types.row(result_id), shape)
+            if fall != null && header != null && b.display_ready(ret, 0) {
+                missing_return(
+                    src,
+                    "${header} { … }",
+                    b.table_type_name(ret, src, b.units),
+                    fall,
+                    anon.body.end,
+                    mut s.reports,
+                )
+                s->reported()
+            }
+        }
+        child->stop(1742)
+    }
+    let body: ?checked::BodyId
+    if child.reason == 0 {
+        body = child.out->add_body(
+            checked::Body{
+                locals: checked::Run<checked::Local>{
+                    start: child.local_base,
+                    count: child.next_local,
+                },
+                stmts: child->root_rows(),
+                end: source_loc(src, child.file, anon.body.end),
+                formats: child.out->add_types(child.formats),
+                anons: child->put_anons(),
+                ..
+            },
+        )
+        if child.bad_expression {
+            s.bad_expression = true
+        } else if child.events.enabled {
+            child->facts(mut b, body)
+        }
+    } else {
+        body = null
+    }
+    s->exchange_child(mut child)
+    mem::swap(mut b.params, mut params)
+    b.view = view
+    b.place = place
+    b.result = result
+    b.fact_key = key
+    s.doubted = s.doubted || child.doubted
+    if child.again {
+        s.lost = mem::replace(mut child.lost, List<WalkLost>.new())
+        s.again = true
+    }
+    if child.refusal != 0 && child.reports.items.len() != 0 && s.settles_captures(b, child, outer) {
+        // What refuses the anonymous function refuses the body around it.
+        s.reports.items->append(own child.reports.items)
+        s.skipped = s.skipped || child.skipped
+        return s->refuse(child.refusal)
+    }
+    if stands && s.reason == 0 && s.settles_captures(b, child, outer) {
+        let first: diag::Diagnostic = child.reports.items[child.first_held()]
+        if call != null && s.told_first(b, src, a, call, false) {
+            s.failure.told = diag::LineCol{ line: first.line, col: first.col }
+        }
+        s.reports.items->append(own child.reports.items)
+        return s->stop(child.reason)
+    }
+    if child.reason != 0 || body == null {
+        return s->stop(child.reason)
+    }
+    for proof in child.outer_proofs {
+        // As for a captured optional below: an enclosing loop's next pass
+        // must still have the proof the body read by.
+        if proof.read {
+            s->proof_used(proof.outer)
+        }
+    }
+    let first = u32(s.events.lexical.len())
+    var demands: DemandRun = s.lexical_demands
+    let nested: checked::Body = s.out.body(body)
+    s.demands->note(mut demands, DemandEvent.Header{ id: body })
+    s.demands->statements(mut demands, nested.stmts)
+    var captures = List<checked::AnonCapture>.new()
+    var kept_function = false
+    for slot in 0..<s.locals.len() {
+        if !child.locals[slot].read {
+            continue
+        }
+        let l: WalkLocal = s.locals[slot]
+        let i: u32 = l.index
+        let parent: checked::Local = s.out.local_row(checked::LocalId.of(s.local_base + i))
+        let cap: ?RulesCapability = b.types.capability_of(l.type)
+        if cap != null {
+            let read: ?CapturedCapability = child.captured_cap
+            if (
+                read == null
+                || read.local != i
+                || callee == null
+                || child.reports.items.len() != 0
+                || !s.settles_captures(b, child, outer)
+            ) {
+                return s->stop(1744)
+            }
+            let label: ?String = b.callback_label(src, callee)
+            if label == null {
+                return s->stop(1744)
+            }
+            let ty: String = b.table_type_name(l.type, src, b.units)
+            let name = String.over(s.out.text(parent.name))
+            let type_name: String = cap.capability_type_name()
+            var with = "fn("
+            for j, mode in shape.modes {
+                with->append("${mode.mode_word()}${b.table_type_name(params[j], src, b.units)}, ")
+            }
+            with->append("${type_name})")
+            if ret != null {
+                with->append(" ${b.table_type_name(ret, src, b.units)}")
+            }
+            anon_capability_report(mut s.reports, src, read.at, name, label, ty, type_name, with)
+            s->reported()
+            return checked::ERR
+        }
+        if parent.once && l.state.once == 1 && l.once_issue == 0 && !l.state.live {
+            s->unset_capture(b, src, a, child.captured_unset, slot, e.start)
+            if s.reason != 0 {
+                return checked::ERR
+            }
+        } else if (
+            (parent.once && (l.state.once <= 1 || l.once_issue != 0))
+            || (l.state.loan != 0 && (l.writable || parent.by_ref))
+        ) {
+            return s->stop(1744)
+        }
+        if !l.callback && b.types.is_func(l.type) {
+            kept_function = true
+        }
+        // Keeping a declared function copies its value; it counts as
+        // using the enclosing owner without invalidating that slot.
+        if child.locals[slot].taken {
+            s.locals[slot].taken = true
+        }
+        if child.locals[slot].wrote_inside {
+            s->wrote_locked(slot + 1)
+        }
+        let path: u32 = u32(slot + 1) * 2
+        // A captured read still depends on the enclosing loop's proof.
+        // Record it only after the body proved it reads this slot.
+        if (
+            (l.type.is_optional() || (l.type.is_union() && l.type.union_value() != checked::VOID))
+            && s->read_type(path, l.type) == checked::ERR
+        ) {
+            return checked::ERR
+        }
+        if !s->record_read(path, false, true) {
+            if s.reason == 100 {
+                s->captured_held(b, src, a, anon, path)
+            } else if !s->moved_capture(b, src, a, e, call, slot + 1) {
+                s->stop(51)
+            }
+        }
+        s->pass_borrow(path)
+        // A captured view holds its entire backing binding for the call,
+        // including siblings of the field that supplied the view.
+        let root: usize = s->hold_owners(s.origin(path))
+        if s.reason != 0 {
+            if s.reason == 52 && s.loans.len() != 0 {
+                let last: usize = s.loans.len() - 1
+                let prior: WalkLoan = s.loans[last]
+                if prior.depth == s.depth && prior.write && s.root(prior.path) == root {
+                    s.loans[last].capture = u32(slot + 1)
+                }
+            }
+            // The walk goes on after this refusal, so what the child calls
+            // still counts as reached.
+            s.called->append(child.called[0..])
+            s.function_values->append(child.function_values[0..])
+            return checked::ERR
+        }
+        s.loans[s.loans.len() - 1].capture = u32(slot + 1)
+        let value: checked::ExprId = s->put_expr(
+            checked::Expr{ type: l.type, kind: checked::ExprKind.Local{ local: i }, .. },
+        )
+        if s.events.enabled {
+            let binding = checked::BindingId{ index: i }
+            let mode: checked::Mode
+            let action: checked::CaptureAction
+            if parent.callback {
+                action = checked::CaptureAction.Snapshot
+                mode = checked::Mode.Callback
+            } else if parent.by_ref {
+                action = checked::CaptureAction.Forward
+                // The result lender is passed by address but is not writable.
+                if parent.read_only && i >= s.outer && b.view == i - s.outer {
+                    mode = checked::Mode.ReadPlace
+                } else {
+                    mode = checked::Mode.WritePlace
+                }
+            } else if s.capture_view(b, i, parent) || !s->plain(b, l.type) {
+                action = checked::CaptureAction.Forward
+                mode = checked::Mode.ReadView
+            } else {
+                if i < s.outer {
+                    mode = checked::Mode.Copy
+                } else {
+                    mode = checked::Mode.Value
+                }
+                action = checked::CaptureAction.Snapshot
+            }
+            s.events.lexical->push(
+                checked::Capture{
+                    source: checked::CaptureSource.Binding{ binding: binding },
+                    role: checked::CaptureRole.Lexical{ binding: binding },
+                    type: checked::ValueType{ source: l.type, mode: mode },
+                    action: action,
+                    uses: checked::Uses{ read: true, .. },
+                    ..
+                },
+            )
+        }
+        s.demands->operand(mut demands, value)
+        captures->push(checked::AnonCapture{ local: i, value: value })
+    }
+    if child.called.len() != 0 || captures.len() != 0 {
+        let reports: usize = s.reports.items.len()
+        if (
+            !s->callback_target(
+                mut b,
+                src,
+                a,
+                e,
+                anon,
+                child.called,
+                child.forwarded_types,
+                t,
+                p.name,
+                call,
+            )
+        ) {
+            return s->stop(1742)
+        }
+        // A rejected wrapper does not need a runtime capture layout.
+        if kept_function && reports == s.reports.items.len() {
+            return s->stop(1744)
+        }
+    }
+    if child.reports.items.len() != 0 {
+        s.reports.items->append(own child.reports.items)
+    }
+    // Package usage belongs to the enclosing declaration, including calls in callbacks.
+    s.formats->append(child.formats[0..])
+    s.called->append(child.called[0..])
+    s.function_values->append(child.function_values[0..])
+    if child.generic_uses.len() != 0 {
+        s.generic_uses->append(child.generic_uses[0..])
+        s.lexical_confirmed->append(child.confirmed[0..])
+    }
+    s.warnings.items->append(own child.warnings.items)
+    s.typed->append(own child.typed)
+    s.lexical_demands = demands
+    let run: checked::Run<checked::AnonCapture> = s.out->add_anon_captures(captures)
+    s.anons->push(
+        checked::Anon{
+            body: body,
+            span: checked::Span{ start: e.start, end: e.end },
+            first_param: outer,
+            params: u32(params.len()),
+            ret: ret,
+            captures: run,
+            file: s.file,
+            in_std: src.in_std,
+            own_lines: src.own_lines,
+        },
+    )
+    // Child slots interrupted the parent run. Preserve relative local numbers.
+    let base: u32 = s.out.next_local().index
+    for i in 0..<outer {
+        let row: checked::Local = s.out.local_row(checked::LocalId.of(s.local_base + i))
+        s.out->add_local(row)
+    }
+    s.local_base = base
+    s.path = 0
+    s.view = false
+    s->emit(t, checked::ExprKind.Anon{ anon: ordinal })
+    let site: u32 = s.events->reserve()
+    if site != 0 {
+        s.events->finish(site)
+        let use: mut WalkUse = mut s.events.uses[usize(site - 1)]
+        use.expr = s.value
+        use.edge = WalkEdge.Callback{ captures: checked::Range{ start: first, len: run.count } }
+        use.value = checked::ValueRow{ source: t, mode: checked::Mode.Callback, .. }
+    }
+    return t
+}
+
+// Whether a body changes the captured `l` itself. Changing what a captured
+// mutex guards, under its `lock mut`, only borrows the mutex.
+fn (b: BodyInput).writes_capture(l: WalkLocal) bool {
+    return l.changed && !(l.only_locked && b.mutex_info(l.type) != null)
+}
+
+// Whether taking the locals that `child` reads has nothing to report, which
+// would stand above an error further down in it.
+fn (s: Walk).settles_captures(b: BodyInput, child: Walk, outer: u32) bool {
+    for read in child.captured_unset {
+        if read.at != 0 {
+            return false
+        }
+    }
+    var reads = false
+    for i in 0..<s.locals.len() {
+        let l: WalkLocal = child.locals[i]
+        if l.index >= outer || (!l.read && !l.taken && !l.changed) {
+            continue
+        }
+        reads = true
+        let held: WalkLocal = s.locals[i]
+        if (
+            (l.taken && !(l.callback && l.owned))
+            || b.writes_capture(l)
+            || !held.state.live
+            || held.state.maybe
+            || held.state.missing != 0
+        ) {
+            return false
+        }
+    }
+    for loan in s.loans {
+        if reads && loan.write {
+            return false
+        }
+    }
+    return true
+}
+
+// The child's header, statements and capture operands precede all parent statements.
+fn (s: mut Walk)->root_rows() checked::Run<checked::Stmt> {
+    // Confirm nested bodies before their enclosing body. Keep the parent
+    // reservation indices stable until all its generic calls are resolved.
+    if s.lexical_confirmed.len() != 0 {
+        s.lexical_confirmed->append(s.confirmed[0..])
+        mem::swap(mut s.lexical_confirmed, mut s.confirmed)
+    }
+    let run: checked::Run<checked::Stmt> = s->put_stmts(0)
+    if s.lexical_demands.first != 0 {
+        if run.count == 0 {
+            // A statement with an error of its own leaves no row.
+            if s.reports.items.len() == 0 {
+                s->stop(1745)
+            }
+            return run
+        }
+        var joined: DemandRun = s.lexical_demands
+        s.demands->statements(mut joined, run)
+        s.demands.stmts[s.demands.stmts.len() - 1] = joined
+    }
+    return run
+}
+
+// A local function stands for its wrapper only at exactly the wanted
+// type. A declared method has to include the receiver in its signature.
+fn (s: mut Walk)->callback_target(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    node: ast::Expr,
+    anon: ast::Anon,
+    calls: []u32,
+    actual_types: checked::Run<checked::Type>,
+    t: checked::Type,
+    param: String,
+    call: ?ast::ExprRef,
+) bool {
+    let target: ?ForwardedCall = forwarded_call(src, a, anon)
+    if target == null {
+        return true
+    }
+    let k: ast::ExprKind = a.expr(target.body).kind
+    var receiver: checked::Type = checked::ERR
+    var local = false
+    match k {
+        ast::ExprKind.Call => {
+            let i: usize = s.slot(k.callee.text(src))
+            if i != 0 {
+                if s.locals[i - 1].type != t {
+                    return true
+                }
+                local = true
+            }
+        }
+        ast::ExprKind.MethodCall => {
+            if target.name == null {
+                let id: ?u32 = t.named_index()
+                if id == null {
+                    return false
+                }
+                receiver = b.types.row(id).args[0]
+            } else {
+                let object: ast::ExprKind = a.expr(k.object).kind
+                match object {
+                    ast::ExprKind.Name => {
+                        let i: usize = s.slot(src.spelling(object.text))
+                        if i != 0 {
+                            receiver = s.locals[i - 1].type
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    let named: String
+    var inferred = false
+    if !local {
+        if calls.len() != 1 || calls[0] >= b.written.end {
+            return false
+        }
+        let row: SignatureRow!RowError = b.sig_at(calls[0])
+        if row.error != null {
+            return false
+        }
+        let f: Callee = row.callee
+        if f.kind != SignatureKind.Declared || f.view != null {
+            return true
+        }
+        inferred = f.type_params.len() > row.owner_type_params
+        var g = WalkBindings.new(mut b, f, receiver, WalkGenericDecl.of(row))
+        if !g.valid {
+            return false
+        }
+        if inferred {
+            // The forwarded function must infer the same instantiation
+            // from the wrapper signature as it did from the call.
+            if usize(actual_types.count) != f.type_params.len() {
+                return false
+            }
+            let id: ?u32 = t.named_index()
+            if id == null {
+                return false
+            }
+            let shape: TypeRow = b.types.row(id).clone()
+            let result: ?checked::Type = f.types.ret
+            if (
+                result != null
+                && (
+                    shape.args.len() != f.types.params.len() + 1
+                    || !g->bind(mut b, f, result, shape.args[f.types.params.len()])
+                )
+            ) {
+                return false
+            }
+            if g->match_function(mut b, mut s, f, t, shape) != t {
+                return false
+            }
+            for i, actual in s.out.type_run(actual_types) {
+                if g.args[i] != actual {
+                    return false
+                }
+            }
+        }
+        if g.args.contains(checked::ERR) {
+            return false
+        }
+        let actual: checked::Type = g.function_type(mut b, f)
+        if actual == checked::ERR {
+            return false
+        }
+        if f.types.params.len() != anon.params.len() {
+            return true
+        }
+        if actual != t {
+            return false
+        }
+        if target.name == null {
+            if inferred {
+                let first: ast::Param = a.anon_params.get(anon.params)[0]
+                named = "${first.type_name.text(src)}.${f.short}"
+            } else {
+                named = "${b.table_type_name(receiver, src, b.units)}.${f.short}"
+            }
+        } else {
+            named = target.name.clone()
+        }
+    } else {
+        if target.name == null {
+            return false
+        }
+        named = target.name.clone()
+    }
+    if call == null {
+        return false
+    }
+    let whole: ast::Expr = a.expr(call)
+    let label: String
+    match whole.kind {
+        ast::ExprKind.MethodCall => label = whole.kind.name.text(src)
+        ast::ExprKind.Call => label = whole.kind.callee.text(src)
+        _ => return false
+    }
+    let ty: String = b.table_type_name(t, src, b.units)
+    let message: String = forwarding_message(src, node, anon, named, label, "`${param}`", ty)
+    let before: String = src.text[usize(whole.start)..<usize(node.start)]
+    let after: String = src.text[usize(node.end)..<usize(whole.end)]
+    if inferred && !before.contains("\n") && !after.contains("\n") {
+        let edit = diag::Piece{ start: node.start, end: node.end, text: named.clone(), .. }
+        s.reports->add_edit(
+            src,
+            node.start,
+            "anonymous-forward",
+            own message,
+            "pass its name: `${named}`",
+            List<diag::Piece>.from([own edit]),
+        )
+        return true
+    }
+    let fix: String
+    if inferred {
+        fix = "replace the anonymous function with `${named}`"
+    } else {
+        fix = "pass its name: `${before}${named}${after}`"
+    }
+    s.reports->add(src, node.start, "anonymous-forward", own message, own fix)
+    return true
+}
+
+// Capability reports use declaration order, then the first read of that slot.
+struct CapturedCapability {
+    local: u32,
+    at: u32,
+}
+
+struct WalkAnonFix {
+    report: usize = 0,
+    ref: ast::Ref<ast::Reported>,
+    text: String,
+}
+
+fn (s: Walk).callback_header(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    anon: ast::Anon,
+    row: TypeRow,
+    shape: FuncShape,
+) ?String {
+    var header = "fn("
+    var added = List<String>.new()
+    for i, mode in shape.modes {
+        if i != 0 {
+            header->append(", ")
+        }
+        let name: String
+        if i < anon.params.len() {
+            name = a.anon_params.get(anon.params)[i].name.text(src)
+        } else {
+            let fresh: ?String = s.callback_name(b, src, row.args[i], added)
+            if fresh == null {
+                return null
+            }
+            name = fresh.clone()
+            added->push(own fresh)
+        }
+        let ty: String = b.table_type_name(row.args[i], src, b.units)
+        header->append("${name}: ${mode.mode_word()}${ty}")
+    }
+    header->append(")")
+    if shape.ret {
+        header->append(" ${b.table_type_name(row.args[shape.modes.len()], src, b.units)}")
+    }
+    return header
+}
+
+// The function type fixes how many parameters there are, so one that is
+// never read keeps its place and gives up its name.
+fn (s: mut Walk)->unread_callback(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    anon: ast::Anon,
+    at: usize,
+    shape: FuncShape,
+) {
+    var header = "fn("
+    let params: []ast::Param = a.anon_params.get(anon.params)
+    for i, p in params {
+        if i != 0 {
+            header->append(", ")
+        }
+        if i == at {
+            header->append("_: ")
+        } else {
+            header->append("${p.name.text(src)}: ")
+        }
+        let ty: String = b.table_type_name(b.params[i], src, b.units)
+        header->append("${shape.modes[i].mode_word()}${ty}")
+    }
+    header->append(")")
+    if b.result != null {
+        header->append(" ${b.table_type_name(b.result, src, b.units)}")
+    }
+    let name: ast::Name = params[at].name
+    s.warnings->add(
+        src,
+        name.start,
+        "unused-parameter",
+        "the parameter `${name.text(src)}` is never read",
+        "name it `_`, as the function type it is passed for gives it: `${header} {`",
+    )
+}
+
+// A suggested parameter becomes a binding in the literal. Match the
+// source scanner used for repairs: comments, field labels and literal text
+// introduce no bindings; reads inside interpolation holes do.
+fn (s: Walk).callback_name_free(b: BodyInput, src: diag::Source, name: String) bool {
+    if (
+        !s.fresh_result(b, src, name)
+        || checked::Type.from_name(name) != null
+        || lexer::word_tag(name) != lexer::Tag.Ident
+        || (name == "c" && b.scope.c_import != null)
+        || source_mentions(src, b.span, name)
+    ) {
+        return false
+    }
+    let id: ?u32!RowError = b.type_names.type_index(
+        b.types.installed(),
+        b.modules,
+        src,
+        b.scope,
+        name,
+    )
+    return id.error == null && id == null
+}
+
+fn (s: Walk).callback_name(
+    b: BodyInput,
+    src: diag::Source,
+    t: checked::Type,
+    added: []String,
+) ?String {
+    let id: ?u32 = t.base().named_index()
+    if id != null {
+        let hint: ?String = b.types.row(id).anon_type_hint()
+        if hint != null && !added.contains(hint) && s.callback_name_free(b, src, hint) {
+            return hint
+        }
+    }
+    let letters = "abcdefghijklmnopqrstuvwxyz"
+    for i in 0..<letters.len() {
+        let letter: String = letters[i..<(i + 1)]
+        if !added.contains(letter) && s.callback_name_free(b, src, letter) {
+            return letter.clone()
+        }
+    }
+    return null
+}
+
+fn (s: mut Walk)->callback_mismatch(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    anon: ast::Anon,
+    t: checked::Type,
+    p: ParamType,
+    callee: ?u32,
+    i: usize,
+    written: ?checked::Type,
+    mode: ParamMode,
+) checked::Type {
+    let id: ?u32 = t.named_index()
+    if callee == null || id == null {
+        return s->stop(1740)
+    }
+    let row: TypeRow = b.types.row(id)
+    let shape: ?FuncShape = row.func
+    if shape == null {
+        return s->stop(1740)
+    }
+    let label: ?String = b.callback_label(src, callee)
+    if label == null {
+        return s->stop(1740)
+    }
+    let takes = "`${label}` takes `${b.table_type_name(t, src, b.units)}` for `${p.name}`"
+    let header: ?String = s.callback_header(b, src, a, anon, row, shape)
+    if header == null {
+        return s->stop(1740)
+    }
+    let at: u32
+    let message: String
+    if shape.modes.len() != anon.params.len() {
+        if anon.params.len() > shape.modes.len() {
+            at = a.anon_params.get(anon.params)[shape.modes.len()].name.start
+        } else {
+            at = anon.body.start
+        }
+        message = anon_arity(takes, shape.modes.len(), anon.params.len())
+    } else if i < anon.params.len() {
+        let q: ast::Param = a.anon_params.get(anon.params)[i]
+        if written == null {
+            return s->stop(1740)
+        }
+        if row.args[i] != written {
+            at = q.type_name.start
+            message = anon_param_type(
+                takes,
+                i,
+                q.name.text(src),
+                b.table_type_name(row.args[i], src, b.units),
+                b.table_type_name(written, src, b.units),
+            )
+        } else {
+            if q.mode != null {
+                at = q.mode.start
+            } else {
+                at = q.type_name.start
+            }
+            message = anon_param_mode(
+                takes,
+                i,
+                q.name.text(src),
+                shape.modes[i].mode_said(),
+                mode.mode_said(),
+            )
+        }
+    } else {
+        let expected: String
+        if shape.ret {
+            expected = "returns ${diag::an(b.table_type_name(row.args[i], src, b.units))}"
+        } else {
+            expected = "returns nothing"
+        }
+        let actual: String
+        if written != null && anon.ret != null {
+            actual = "returns ${diag::an(b.table_type_name(written, src, b.units))}"
+            at = anon.ret.start
+        } else {
+            actual = "returns nothing"
+            at = anon.body.start
+        }
+        message = anon_result(takes, expected, actual)
+    }
+    s.reports->add(src, at, "anonymous-header", own message, "write `${header} { … }`")
+    // As for any argument of a wrong type, the statements after it go on.
+    s->reported()
+    return checked::ERR
+}
+
+fn (b: BodyInput).callback_label(src: diag::Source, callee: u32) ?String {
+    let sig: SignatureRow!RowError = b.sig_at(callee)
+    if sig.error != null {
+        return null
+    }
+    if callee < b.written.start {
+        return sig.name.clone()
+    }
+    if !b.sees_module(src, sig.callee.access.src) {
+        return null
+    }
+    if sig.callee.owner == null {
+        return sig.callee.short.clone()
+    }
+    let owner: ?String = sig.owner_text
+    if owner != null && sig.callee.kind == SignatureKind.Declared {
+        return "${ast::without_type_constraints(owner)}.${sig.callee.short}"
+    }
+    return null
+}
+
+fn (s: mut Walk)->wrong_callback_place(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::Expr,
+    anon: ast::Anon,
+    target: checked::Type,
+    p: ParamType,
+    callee: ?u32,
+) checked::Type {
+    if !b.types.is_known_type(p.type) {
+        return s->stop(1701)
+    }
+    let generic: ?String
+    if b.types.is_func(p.type) {
+        if !p.writable && !p.owned {
+            return s->stop(1701)
+        }
+        generic = null
+    } else {
+        if target == checked::ERR || !b.types.is_known_type(target) {
+            return s->stop(1701)
+        }
+        generic = b.table_type_name(p.type, src, b.units)
+    }
+    let given: ?AnonArgument = anon_argument(a, anon)
+    if given == null {
+        return s->stop(1701)
+    }
+    let label: ?String
+    let param: String
+    if callee != null {
+        if b.unheld_param(a, given.call, callee) {
+            return s->stop(1701)
+        }
+        label = b.callback_label(src, callee)
+        param = "`${p.name}`"
+    } else {
+        label = called_name(src, a.expr(given.call).kind).clone()
+        param = "its parameter ${given.index + 1}"
+    }
+    if label == null {
+        return s->stop(1701)
+    }
+    let optional: bool = target.is_optional() && b.types.is_func(target.item())
+    let named: String = anon_named_header(src, a, anon)
+    anon_argument_report(
+        mut s.reports,
+        src,
+        e.start,
+        label,
+        param,
+        named,
+        p.writable,
+        generic,
+        optional,
+    )
+    // Neither the function's body nor what the call is part of is checked.
+    s->reported()
+    return checked::ERR
+}
+
+// Whether the call leaves out type arguments that no parameter gives, which is
+// said before anything about its values.
+fn (b: BodyInput).unheld_param(a: ast::Arena, call: ast::ExprRef, callee: u32) bool {
+    let k: ast::ExprKind = a.expr(call).kind
+    match k {
+        ast::ExprKind.Call => {
+            if k.type_args != null {
+                return false
+            }
+        }
+        ast::ExprKind.PathCall => {
+            if k.type_args != null {
+                return false
+            }
+        }
+        ast::ExprKind.MethodCall => {
+            if k.type_args != null {
+                return false
+            }
+        }
+        _ => return true
+    }
+    let sig: SignatureRow!RowError = b.sig_at(callee)
+    if sig.error != null {
+        return true
+    }
+    let f: Callee = sig.callee
+    var held = WalkBindings{
+        args: List<checked::Type>.filled(f.type_params.len(), checked::ERR),
+        ..
+    }
+    for p in f.types.params {
+        held->unify(b.types, f.type_params, p.type, p.type, 0)
+    }
+    return held.args.contains(checked::ERR)
+}
+
+struct AnonArgument {
+    call: ast::ExprRef,
+    arg: ast::ExprRef,
+    index: usize,
+}
+
+// The call an anonymous function is written in, as an argument.
+fn anon_argument(a: ast::Arena, anon: ast::Anon) ?AnonArgument {
+    for i, x in a.expressions(a.exprs_since(0)) {
+        let args: ast::Run<ast::ExprRef>
+        match x.kind {
+            ast::ExprKind.Call => args = x.kind.args
+            ast::ExprKind.PathCall => args = x.kind.args
+            ast::ExprKind.MethodCall => args = x.kind.args
+            _ => continue
+        }
+        for k, arg in a.operands.get(args) {
+            let value: ast::ExprKind = a.expr(arg).kind
+            match value {
+                ast::ExprKind.Anon => {
+                    if value.value.body.start == anon.body.start {
+                        return AnonArgument{
+                            call: ast::ExprRef{ index: u32(i) },
+                            arg: arg,
+                            index: k,
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return null
+}
+
+// Every other argument has bound what it can, so a type parameter that the
+// header leaves open too is the header's error.
+fn (s: mut Walk)->callback_inference_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    f: Callee,
+    bound: WalkBindings,
+    arg: ast::ExprRef,
+    generic: checked::Type,
+) bool {
+    let label: ?String = b.callback_label(src, f.slot)
+    if s.reason != 0 || label == null {
+        return false
+    }
+    for i, q in f.type_params {
+        if bound.args[i] != checked::ERR || !b.types.mentions_parameter(generic, q) {
+            continue
+        }
+        callback_inference_report(
+            mut s.reports,
+            src,
+            a.expr(arg).start,
+            label,
+            b.table_type_name(q, src, b.units),
+            b.table_type_name(generic, src, b.units),
+        )
+        s->reported()
+        return true
+    }
+    return false
+}

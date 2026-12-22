@@ -1,0 +1,295 @@
+import kova_compiler::parser
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+pub fn (c: Rules).twins_taken(e: ast::ExprRef) bool!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.MethodCall => return k.arrow || c.rows.returned.contains(e)
+        _ => panic("expected method call")
+    }
+}
+
+pub fn (c: mut Rules)->chosen_twin(e: ast::ExprRef, i: u32) u32!BodyError {
+    let sig: SignatureRow = try c->signature_row(c.signature_scan_key(i))
+    let taken: bool = try c.twins_taken(e)
+    let k: u32 = sig.for_mark(i, taken)
+    if k != i {
+        try c->signature_row(c.signature_scan_key(k))
+    }
+    let picked: SignatureRow = c.input.loaded_declaration(k)
+    if picked.callee.twin && !picked.callee.iterator_ {
+        let call: ast::ExprKind = c.file.arena.expr(e).kind
+        match call {
+            ast::ExprKind.MethodCall => {
+                if call.arrow && !c.rows.arrowed.contains(e) {
+                    c.rows.arrowed->push(e)
+                }
+            }
+            _ => panic("expected method call")
+        }
+    }
+    return k
+}
+
+pub fn (c: mut Rules)->wrote(root: ast::ExprRef) !BodyError {
+    var x: ast::ExprRef = parser::strip_parens(root, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    match k {
+        ast::ExprKind.Try => x = parser::strip_parens(k.value, c.file.arena)
+        _ => {}
+    }
+    if !c.rows.written.contains(x) {
+        c.rows.written->push(x)
+    }
+}
+
+pub fn (c: mut Rules)->unmarked(e: ast::ExprRef, sig: RulesSignature) bool!BodyError {
+    let check: SignatureRow = try c->signature_declaration(sig)
+    let check_callee: Callee = check.callee
+    if (
+        !check_callee.on_value
+        || check_callee.view != 0
+        || check.arrow()
+        || check_callee.types.params[0].owned
+        || check.pair != null
+        || check_callee.place != checked::ResultPlace.None
+    ) {
+        return false
+    }
+    let row: SignatureRow = check.clone()
+    let s: Callee = row.callee
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    let arrow: bool
+    let at: u32
+    match call {
+        ast::ExprKind.MethodCall => {
+            arrow = call.arrow
+            at = call.name.start
+        }
+        _ => panic("expected a method call")
+    }
+    let name: String = try c->named(sig)
+    let message = "`${name}` returns a read-only view: it has no writable twin `->${s.short}`"
+    let fallback: RulesFix
+    if arrow {
+        let fixed: String = try c->fixed_call(e, sig)
+        fallback = RulesFix{
+            text: "to read it, write `${fixed}`; to change it, use a separate operation that writes to the receiver",
+            ..
+        }
+    } else {
+        fallback = RulesFix{
+            text: "change the receiver directly or use one of its writable operations; this call only reads it",
+            ..
+        }
+    }
+    var fix: RulesFix = own fallback
+    let source: SourceRef = s.access.src
+    match source {
+        SourceRef.File => {
+            let home: diag::Source = c.declaration_source(usize(source.index))
+            if !home.in_std && !of_dep(home) && s.kind == SignatureKind.Declared {
+                var text = "put `#also_mut` above `.${s.short}` at ${home.name}:${row.line}"
+                if !arrow {
+                    text->append(" and call `->${s.short}` to change the place")
+                }
+                var suggest = true
+                for d in c.declaration_file(usize(source.index)).decls {
+                    match d {
+                        ast::Decl.Func => {
+                            let f: ast::Fn = d.value
+                            if f.name.start != row.name_start {
+                                continue
+                            }
+                            let h: ?ast::FnHeader = f.writable_header(home)
+                            if (
+                                h == null
+                                || f.also_mut(home) != null
+                                || (
+                                    h.place != null
+                                    && h.place.maybe
+                                    && (f.iterator_ || (h.ret != null && h.ret.starts_with("??")))
+                                )
+                            ) {
+                                suggest = false
+                                break
+                            }
+                            if source != c.input.source_ref {
+                                break
+                            }
+                            let line: u32 = (
+                                c.src.line_starts[usize(c.src.line_col(f.start).line - 1)]
+                            )
+                            var edit = List<diag::Piece>.new()
+                            edit->push(
+                                diag::Piece{ start: line, end: line, text: "#also_mut\n", .. },
+                            )
+                            if !arrow {
+                                let piece: ?diag::Piece = c.dot_to_arrow(e)
+                                if piece == null {
+                                    break
+                                }
+                                edit->push(own piece)
+                            }
+                            fix.edit = own edit
+                            break
+                        }
+                        _ => {}
+                    }
+                }
+                if suggest {
+                    fix.text = own text
+                }
+            }
+        }
+        SourceRef.Std => {}
+        SourceRef.Object => return c->unhandled("twins:unmarked")
+    }
+    c->report_fix(at, "also-mut", own message, own fix)
+    return true
+}
+
+fn (c: Rules).dot_to_arrow(e: ast::ExprRef) ?diag::Piece {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let end: u32 = c.file.arena.expr(call.object).end
+            let between: String = c.src.text[usize(end)..<usize(call.name.start)]
+            let pos: ?usize = between.last_index_of(".")
+            if pos == null {
+                return null
+            }
+            let dot: u32 = end + u32(pos)
+            return diag::Piece{ start: dot, end: dot + 1, text: "->", .. }
+        }
+        _ => panic("expected a method call")
+    }
+}
+
+pub fn (c: mut Rules)->write_error(
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    at: u32,
+    code: String,
+    message: String,
+) bool!BodyError {
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let call: ast::ExprKind = c.file.arena.expr(x).kind
+    let object: ast::ExprRef
+    let start: u32
+    match call {
+        ast::ExprKind.MethodCall => {
+            object = call.object
+            start = call.name.start
+        }
+        _ => return false
+    }
+    let k: checked::ExprKind = c.out.expr(v).kind
+    let slot: u32
+    match k {
+        checked::ExprKind.Call => {
+            if k.call.through != null {
+                return false
+            }
+            slot = k.call.func
+        }
+        _ => return false
+    }
+    let sig: RulesSignature = try c->signature_at(slot)
+    let row: SignatureRow = try c->signature_declaration(sig)
+    if row.pair == null {
+        return try c->unmarked(x, sig)
+    }
+    if row.callee.twin {
+        return false
+    }
+    let piece: ?diag::Piece = c.dot_to_arrow(x)
+    if piece == null {
+        return false
+    }
+    let rest: String = c.src.text[usize(start)..<usize(c.file.arena.expr(x).end)]
+    let fix = RulesFix{
+        text: "write `${c.source(object)}->${rest}`, which hands out the same place to change",
+        edit: List<diag::Piece>.from([own piece]),
+        ..
+    }
+    c->report_fix(at, code.clone(), message.clone(), own fix)
+    return true
+}
+
+pub fn (c: mut Rules)->place_error(place: ast::ExprRef, message: String) bool!BodyError {
+    var root: ast::ExprRef = parser::strip_parens(place, c.file.arena)
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(root).kind
+        match k {
+            ast::ExprKind.Field => root = parser::strip_parens(k.object, c.file.arena)
+            ast::ExprKind.Index => root = parser::strip_parens(k.object, c.file.arena)
+            _ => break
+        }
+    }
+    var i: usize = c.rows.checked_values.len()
+    for i > 0 {
+        i -= 1
+        let entry: RulesEntry<checked::ExprId> = c.rows.checked_values[i]
+        if entry.key == root.index {
+            let v: checked::ExprId = entry.value
+            return try c->write_error(
+                root,
+                v,
+                c.file.arena.expr(place).start,
+                "borrow-value",
+                message,
+            )
+        }
+    }
+    return false
+}
+
+pub fn (c: mut Rules)->twins_habit(e: ast::ExprRef, s: u32, name: String) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let to: String
+            let arrow: bool
+            if name == "at_mut" || name == "index_mut" {
+                to = "at"
+                arrow = true
+            } else if name == "get_mut" || name == "find" {
+                // A slice search and a read by index can both take an integer.
+                if name == "find" && try c->types_is_slice(checked::Type.of_named(s)) {
+                    return false
+                }
+                to = "get"
+                arrow = name == "get_mut" || call.arrow
+            } else {
+                return false
+            }
+            if (try c->find_attached(s, to)) == null {
+                return false
+            }
+            for i in 0..<call.args.len() {
+                let a: ast::ExprRef = c.file.arena.operands.get(call.args)[i]
+                try c->arg_alone(a)
+            }
+            let end: u32 = call.name.start + u32(name.len())
+            let fix: RulesFix = twin_spelling_fix(
+                c.src,
+                c.file.arena,
+                call.object,
+                end,
+                node.end,
+                to,
+                arrow,
+            )
+            try c->table_type_at(s)
+            let ty: String = try c->type_named_text(s)
+            let message: String = twin_spelling_message(ty, name, to)
+            c->report_fix(call.name.start, "unknown-function", own message, own fix)
+            return true
+        }
+        _ => return false
+    }
+}

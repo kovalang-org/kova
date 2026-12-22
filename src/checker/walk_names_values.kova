@@ -1,0 +1,217 @@
+import std::ascii
+import std::math
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::std_assets
+
+// Refinements project a payload; the underlying place still has its declared type.
+fn (s: mut Walk)->read_value(
+    b: BodyInput,
+    t: checked::Type,
+    kind: checked::ExprKind,
+    writing: bool,
+) checked::Type {
+    let result: checked::Type = s->read_type(s.path, t)
+    if result == checked::ERR {
+        return result
+    }
+    var current: checked::Type = s->emit(t, kind)
+    let site: u32 = s.events.current
+    var depth: u32 = 0
+    for current != result {
+        let next: ?checked::Type = narrowed_type(current)
+        let operand: ?checked::ExprId = s.value
+        if next == null || operand == null {
+            return s->stop(1109)
+        }
+        if depth == 0 && site != 0 && s.pending == 0 {
+            s->expression_value(b, site, operand)
+        }
+        current = s->emit(next, checked::ExprKind.Payload{ operand: operand })
+        if writing {
+            if depth == 0 {
+                s->projection_step(kind)
+            }
+            s.steps->push(checked::PathStep.Payload)
+        }
+        depth += 1
+        s->payload_fact(b, site, current, depth)
+    }
+    return current
+}
+
+fn (s: mut Walk)->read_type(path: u32, t: checked::Type) checked::Type {
+    let result: checked::Type = s.narrow(path, t)
+    if result == checked::ERR || result == checked::VOID {
+        return s->stop(1109)
+    }
+    if result != t {
+        s->proof_used(path)
+    }
+    return result
+}
+
+fn (s: mut Walk)->proof_used(path: u32) {
+    for i in 0..<s.outer_proofs.len() {
+        if s.outer_proofs[i].path == path {
+            s.outer_proofs[i].read = true
+        }
+    }
+    if s.edges.len() != 0 {
+        s.rested->push(path)
+        for i in 0..<s.edges[s.edges.len() - 1].guards {
+            if s.refinements[i].path == path {
+                s.refinements[i].read_in = s.loop_number
+            }
+        }
+    }
+}
+
+// A bound names a folded count, not a runtime read of the constant.
+fn (b: BodyInput).array_bound(src: diag::Source, text: String) ?usize {
+    if text[0] >= '0' && text[0] <= '9' {
+        return decimal_bound(text)
+    }
+    let slot: ?u32!RowError = b.consts.by_name.get(b.types.installed(), key_of(src.prefix(), text))
+    if slot.error != null || slot == null || slot < b.consts.frozen {
+        return null
+    }
+    let row: ConstantRow = b.consts.rows[usize(slot - b.consts.frozen)]
+    if (
+        row.state != ConstState.Checked
+        || row.value == null
+        || row.c_from != null
+        || !row.type.is_int()
+        || b.hides(src, row)
+    ) {
+        return null
+    }
+    let value: ConstPart = b.consts.values.parts[usize(row.value)]
+    match value {
+        ConstPart.Scalar => {
+            if value.bits.high == 0 && value.bits.low <= u64(usize.MAX) {
+                return usize(value.bits.low)
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// Whether `slot` is a constant that `src` may not name.
+fn (b: BodyInput).hides_constant(src: diag::Source, slot: u32) bool {
+    let row: ConstantRow!BodyError = b.constant_at(slot)
+    return row.error == null && b.hides(src, row)
+}
+
+fn (b: BodyInput).hides(src: diag::Source, row: ConstantRow) bool {
+    return (
+        !row.access.visible_from(src) || (!row.access.public && !b.sees_source(src, row.access.src))
+    )
+}
+
+// Share immutable children within one body. The root is copied on every
+// read, since its origin and ownership intent belong to the occurrence.
+fn (s: mut Walk)->read_constant(b: mut BodyInput, src: diag::Source, slot: u32) checked::Type {
+    if s.constant && s->unread_constant(b, src, slot) {
+        return s->missing_value(checked::ERR)
+    }
+    let cached: ?checked::ExprId = s.constants.get(slot)
+    let root: checked::ExprId
+    if cached != null {
+        root = cached
+    } else {
+        let row: ConstantRow!BodyError = b.constant_at(slot)
+        s.inherits = (
+            row.error == null && row.state == ConstState.Checked && row.type == checked::ERR
+        )
+        if (
+            row.error != null
+            || row.state != ConstState.Checked
+            || b.hides(src, row)
+            || row.type == checked::ERR
+            || row.empty_at != null
+        ) {
+            s.inherits = (
+                row.error == null && row.state == ConstState.Checked && row.type == checked::ERR
+            )
+            return s->stop(1110)
+        }
+        let value: ?u32 = row.value
+        if value == null {
+            return s->stop(1110)
+        }
+        if slot >= b.consts.frozen {
+            root = b.consts.values.literal(mut s.out, value)
+        } else {
+            let prefix: ?Prefix = b.types.installed()
+            if prefix == null {
+                return s->stop(1110)
+            }
+            if prefix.live.len() != 0 {
+                root = prefix.live[0].constants.values.literal(mut s.out, value)
+            } else {
+                let read: ?checked::ExprId!RowError = folded_image(
+                    mut s.out,
+                    prefix.section(std_assets::PrefixSection.Objects),
+                    value,
+                )
+                if read.error != null || read == null {
+                    return s->stop(1110)
+                }
+                root = read
+            }
+        }
+        if s.out.expr(root).type != row.type {
+            return s->stop(1110)
+        }
+        s.constants->put(slot, root)
+    }
+    var expr: checked::Expr = s.out.expr(root)
+    match expr.kind {
+        checked::ExprKind.ArrayLit => expr.constant_array = true
+        checked::ExprKind.String => expr.intent.static_string = true
+        _ => {}
+    }
+    if s.events.enabled {
+        s->constant_inputs(mut b, expr.kind)
+    }
+    s.value = s->put_expr(expr)
+    return expr.type
+}
+
+fn decimal_bound(text: String) ?usize {
+    let sign: ?u8 = text.get(0)
+    let start: usize
+    if sign == '+' || sign == '-' {
+        start = 1
+    } else {
+        start = 0
+    }
+    let digits: String = text[start..]
+    if digits == "" || digits.starts_with("_") || digits.ends_with("_") {
+        return null
+    }
+    var n: usize = 0
+    for b in digits.bytes() {
+        if b == '_' {
+            continue
+        }
+        if !ascii::is_digit(b) {
+            return null
+        }
+        let tens: ?usize = math::checked_mul(n, 10)
+        if tens == null {
+            return null
+        }
+        let next: ?usize = math::checked_add(tens, usize(b - '0'))
+        if next == null {
+            return null
+        }
+        n = next
+    }
+    if sign == '-' && n != 0 {
+        return null
+    }
+    return n
+}

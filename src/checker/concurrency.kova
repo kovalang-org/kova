@@ -1,10 +1,10 @@
-import kova_selfhost::ast
+import kova_compiler::ast
 import std
 import c
-import kova_selfhost::host
-import kova_selfhost::checked
-import kova_selfhost::diag
-import kova_selfhost::parser
+import kova_compiler::host
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
 
 fn spawn_of(arena: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
     let kind: ast::ExprKind = arena.expr(e).kind
@@ -46,8 +46,8 @@ fn short_temporary_message(arg: String, block: String, view: bool) String {
     return "`${arg}` is ${what} dropped at the end of this line, and the task would borrow it until the `}` of ${block}"
 }
 
-fn short_view_edit(v: ast::Expr, copy: String) EngineEdit {
-    return EngineEdit{
+fn short_view_edit(v: ast::Expr, copy: String) RulesEdit {
+    return RulesEdit{
         start: v.start,
         end: v.end,
         text: "own ${copy}",
@@ -60,44 +60,39 @@ fn short_view_fix(bind: String, block: String) String {
     return "${bind} before ${block} and borrow from that local, if moving the binding preserves evaluation order and which values are made; otherwise bind it on the `spawn` path and open the group after the binding in that scope, if the tasks can join there"
 }
 
-// zig: concurrency.zig:channelKind
-pub fn (c: mut Engine)->engine_channel_kind(s: u32) ?EngineChannelKind!BodyError {
-    let info: TypeRow = try c->engine_table_type_at(s)
+pub fn (c: mut Rules)->channel_kind(s: u32) ?RulesChannelKind!BodyError {
+    let info: TypeRow = try c->table_type_at(s)
     if !info.src.in_std() || info.param {
         return null
     }
-    let decl: u32 = info.engine_types_decl(s)
-    let name: String = (try c->engine_table_type_at(decl)).name
+    let decl: u32 = info.types_decl(s)
+    let name: String = (try c->table_type_at(decl)).name
     if name == "std::Channel" {
-        return EngineChannelKind.Channel
+        return RulesChannelKind.Channel
     }
     if name == "std::Sender" {
-        return EngineChannelKind.Sender
+        return RulesChannelKind.Sender
     }
     if name == "std::Receiver" {
-        return EngineChannelKind.Receiver
+        return RulesChannelKind.Receiver
     }
     return null
 }
 
-struct EngineSenderRequest {
+struct RulesSenderRequest {
     type: checked::Type,
     held: checked::Type,
     sent: bool,
 }
 
-struct EngineSenderWalk {
+struct RulesSenderWalk {
     seen: List<bool> = List<bool>.new(),
     failure: ?BodyError = null,
     answer: bool = false,
 }
 
-export fn engine_sender_continue(
-    c: mut Engine,
-    req: EngineSenderRequest,
-    walk: mut EngineSenderWalk,
-) {
-    let result: bool!BodyError = c->engine_may_hold(req.type, req.held, req.sent, mut walk)
+export fn rules_sender_continue(c: mut Rules, req: RulesSenderRequest, walk: mut RulesSenderWalk) {
+    let result: bool!BodyError = c->may_hold(req.type, req.held, req.sent, mut walk)
     if result.error != null {
         walk.failure = result.error
     } else {
@@ -106,16 +101,15 @@ export fn engine_sender_continue(
 }
 
 #c(blocks)
-// zig: concurrency.zig:mayHold
-fn (c: mut Engine)->engine_may_hold(
+fn (c: mut Rules)->may_hold(
     t: checked::Type,
     h: checked::Type,
     sent: bool,
-    walk: mut EngineSenderWalk,
+    walk: mut RulesSenderWalk,
 ) bool!BodyError {
     if host::stack_low() {
-        let req = EngineSenderRequest{ type: t, held: h, sent: sent }
-        let err: i32 = c::kova_host_fresh_stack(engine_sender_continue, mut c, req, mut walk)
+        let req = RulesSenderRequest{ type: t, held: h, sent: sent }
+        let err: i32 = c::kova_host_fresh_stack(rules_sender_continue, mut c, req, mut walk)
         if err != 0 {
             panic("could not start a thread for a deeply nested check: ${err}")
         }
@@ -130,8 +124,8 @@ fn (c: mut Engine)->engine_may_hold(
     let b: checked::Type = t.base()
     if b.is_union() {
         return (
-            try c->engine_may_hold(b.union_value(), h, sent, mut walk)
-            || try c->engine_may_hold(b.union_error(), h, sent, mut walk)
+            try c->may_hold(b.union_value(), h, sent, mut walk)
+            || try c->may_hold(b.union_error(), h, sent, mut walk)
         )
     }
     if !sent && b == h.base() {
@@ -142,11 +136,11 @@ fn (c: mut Engine)->engine_may_hold(
         return false
     }
     walk.seen[usize(i)] = true
-    let info: TypeRow = try c->engine_info_at(i)
+    let info: TypeRow = try c->info_at(i)
     if info.iface != null {
-        let slots: List<EngineDispatchSlot> = try c->engine_dispatch_slots(i)
+        let slots: List<RulesDispatchSlot> = try c->dispatch_slots(i)
         for slot in slots {
-            let sig: EngineSignature = try c->engine_signature_at(slot.sig)
+            let sig: RulesSignature = try c->signature_at(slot.sig)
             let callee: ?Callee = c.signature_callee(sig)
             if callee == null {
                 return c->missing_callee(sig)
@@ -157,44 +151,44 @@ fn (c: mut Engine)->engine_may_hold(
                     return c->missing_callee(sig)
                 }
                 let param: checked::Type = row.types.params[j].type
-                var taken = EngineSenderWalk{ .. }
+                var taken = RulesSenderWalk{ .. }
                 for k in 0..<c.input.types.len() {
                     taken.seen->push(k == i)
                 }
-                if try c->engine_may_hold(param, h, false, mut taken) {
+                if try c->may_hold(param, h, false, mut taken) {
                     return true
                 }
             }
         }
         return false
     }
-    let decl: u32 = info.engine_types_decl(i)
-    if (try c->engine_info_at(decl)).name == SLICE_DECL {
+    let decl: u32 = info.types_decl(i)
+    if (try c->info_at(decl)).name == SLICE_DECL {
         return false
     }
     let count: usize = c.input.types.row(i).args.len()
-    if sent && try c->engine_channel_kind(i) != null {
+    if sent && try c->channel_kind(i) != null {
         for j in 0..<count {
             let a: checked::Type = c.input.types.row(i).args[j]
-            var carried = EngineSenderWalk{ .. }
+            var carried = RulesSenderWalk{ .. }
             for _ in 0..<c.input.types.len() {
                 carried.seen->push(false)
             }
-            if try c->engine_may_hold(a, h, false, mut carried) {
+            if try c->may_hold(a, h, false, mut carried) {
                 return true
             }
         }
     }
     for j in 0..<count {
         let a: checked::Type = c.input.types.row(i).args[j]
-        if try c->engine_may_hold(a, h, sent, mut walk) {
+        if try c->may_hold(a, h, sent, mut walk) {
             return true
         }
     }
     for k in 0..<c.input.types.row(i).lists() {
         for j in 0..<c.input.types.row(i).list(k).len() {
             let field: checked::Type = c.input.types.row(i).list(k)[j].type
-            if try c->engine_may_hold(field, h, sent, mut walk) {
+            if try c->may_hold(field, h, sent, mut walk) {
                 return true
             }
         }
@@ -202,7 +196,7 @@ fn (c: mut Engine)->engine_may_hold(
     return false
 }
 
-fn (ends: mut EngineHeldEnds)->add_holder(text: String, how: EngineSenderHow, caller_owns: bool) {
+fn (ends: mut RulesHeldEnds)->add_holder(text: String, how: RulesSenderHow, caller_owns: bool) {
     if ends.names.len() != 0 {
         ends.names->append(", ")
     }
@@ -214,17 +208,17 @@ fn (ends: mut EngineHeldEnds)->add_holder(text: String, how: EngineSenderHow, ca
         ends.closes->append("; ")
     }
     match how {
-        EngineSenderHow.End => ends.closes->append("`(own ${text}).close()`")
-        EngineSenderHow.Collection => {
+        RulesSenderHow.End => ends.closes->append("`(own ${text}).close()`")
+        RulesSenderHow.Collection => {
             ends.closes->append("let the collection in `${text}` go out of scope")
         }
-        EngineSenderHow.Value => {
+        RulesSenderHow.Value => {
             ends.closes->append("keep no sender in `${text}` past a pass of the loop")
         }
     }
 }
 
-fn (ends: EngineHeldEnds).report_holders(
+fn (ends: RulesHeldEnds).report_holders(
     reports: mut diag::DiagnosticList,
     src: diag::Source,
     at: u32,
@@ -258,7 +252,7 @@ fn (ends: EngineHeldEnds).report_holders(
     )
 }
 
-fn receive_drain_of(a: ast::Arena, src: diag::Source, f: ast::For) ?EngineReceiveDrainKey {
+fn receive_drain_of(a: ast::Arena, src: diag::Source, f: ast::For) ?RulesReceiveDrainKey {
     if f.has_break {
         return null
     }
@@ -302,7 +296,7 @@ fn receive_drain_of(a: ast::Arena, src: diag::Source, f: ast::For) ?EngineReceiv
         }
         _ => return null
     }
-    return EngineReceiveDrainKey{ head: value, body: f.body.stmts, .. }
+    return RulesReceiveDrainKey{ head: value, body: f.body.stmts, .. }
 }
 
 fn null_operand(a: ast::Arena, value: ast::ExprRef) bool {
@@ -334,7 +328,7 @@ fn borrowed_sender_report(
         let close = "(own ${text}).close()"
         let words = "give each task a sender of its own, `${clone}`, then close the original after the spawn loop and before receiving: `${close}`"
         if insertion != null {
-            var fix = EngineFix{ text: own words, .. }
+            var fix = RulesFix{ text: own words, .. }
             fix.edit->push(
                 diag::Piece{ start: site, end: site + u32(arg.len()), text: own clone, .. },
             )
@@ -409,7 +403,6 @@ fn held_sender_report(
     )
 }
 
-// zig: concurrency.zig:closeAfterLoop
 fn close_after_loop(
     arena: ast::Arena,
     src: diag::Source,
@@ -516,7 +509,7 @@ fn close_after_loop(
             }
             _ => return null
         }
-        var uses = EngineSenderUse{ receive: receive, arg_at: arg_at, .. }
+        var uses = RulesSenderUse{ receive: receive, arg_at: arg_at, .. }
         var walk: ast::Walker = ast::Walker.new()
         walk->stmts(root)
         for walk->visit(arena, mut uses) == ast::Walked.Stop {
@@ -541,7 +534,6 @@ fn close_after_loop(
     return null
 }
 
-// zig: concurrency.zig:sameLiteralBound
 fn same_literal_bound(arena: ast::Arena, a: ast::ExprRef, b: ast::ExprRef) bool {
     let x: ast::ExprKind = arena.expr(parser::strip_parens(a, arena)).kind
     let y: ast::ExprKind = arena.expr(parser::strip_parens(b, arena)).kind
@@ -563,11 +555,10 @@ fn same_literal_bound(arena: ast::Arena, a: ast::ExprRef, b: ast::ExprRef) bool 
     }
 }
 
-// zig: concurrency.zig:SenderUse.expr
 fn sender_use_expr(
     arena: ast::Arena,
     src: diag::Source,
-    u: mut EngineSenderUse,
+    u: mut RulesSenderUse,
     e: ast::ExprRef,
     channel: String,
     walk: mut ast::Walker,
@@ -603,41 +594,39 @@ fn sender_use_expr(
 }
 
 // enum { end, collection, value }
-enum EngineSenderHow implements std::Equality {
+enum RulesSenderHow implements std::Equality {
     End,
     Collection,
     Value,
 }
 
-// HeldEnds
-struct EngineHeldEnds {
+struct RulesHeldEnds {
     names: String = "",
     closes: String = "",
     task_sender: ?String = null,
 }
 
-// SenderUse
-struct EngineSenderUse implements ast::Visitor {
+struct RulesSenderUse implements ast::Visitor {
     receive: ast::ExprRef,
     arg_at: u32,
     current: ?ast::ExprRef = null,
     found: bool = false,
 }
 
-fn (u: mut EngineSenderUse)->expr(e: ast::ExprRef, _: ast::Arena) ast::Walked {
+fn (u: mut RulesSenderUse)->expr(e: ast::ExprRef, _: ast::Arena) ast::Walked {
     u.current = e
     return ast::Walked.Stop
 }
 
-fn (_: mut EngineSenderUse)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+fn (_: mut RulesSenderUse)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
     return ast::Walked.Descend
 }
 
-fn (_: mut EngineSenderUse)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+fn (_: mut RulesSenderUse)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
     return ast::Walked.Descend
 }
 
-fn (_: mut EngineSenderUse)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+fn (_: mut RulesSenderUse)->loop(_: ast::For, _: ast::Arena) ast::Walked {
     return ast::Walked.Descend
 }
 
@@ -961,10 +950,10 @@ fn task_capability_result(
     reports: mut diag::DiagnosticList,
     src: diag::Source,
     at_call: u32,
-    cap: EngineCapability,
+    cap: RulesCapability,
     text: String,
 ) {
-    let name: String = cap.engine_capability_type_name()
+    let name: String = cap.capability_type_name()
     reports->add(
         src,
         at_call,

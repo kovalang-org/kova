@@ -1,0 +1,185 @@
+//! Items a place can't lend with `mut`: a string's bytes, which never change,
+//! and items of another type than the callee writes.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// `s[i]` of a string, written or lent. The index is checked, and the
+// statement ends.
+fn (s: mut Walk)->byte_written(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    open: u32,
+    position: ast::ExprRef,
+) checked::Type {
+    let use: String
+    if s.assigning {
+        use = "assigned"
+    } else {
+        use = "used as a writable place"
+    }
+    s.reports->add(
+        src,
+        open,
+        "string-bytes",
+        "the bytes of a `String` can't change, so `${source_of(src, a, e)}` can't be ${use}",
+        "make in-place byte edits in a `List<u8>`; `String.from(own list)` makes a string of the edited bytes",
+    )
+    let last: diag::Diagnostic = s.reports.items[s.reports.items.len() - 1]
+    var at = diag::LineCol{ line: last.line, col: last.col }
+    let assigning: bool = s.assigning
+    s.assigning = false
+    s->expr(mut b, src, a, position, checked::USIZE)
+    s.assigning = assigning
+    if s.reports.items.len() != 0 {
+        let after: diag::Diagnostic = s.reports.items[s.reports.items.len() - 1]
+        at = diag::LineCol{ line: after.line, col: after.col }
+    }
+    if s.child || (s.reason != 0 && s.reason != 1128) || !s.told_first(b, src, a, e, false) {
+        s.reason = 0
+        return s->stop(1115)
+    }
+    s.reason = 0
+    s.failure.told = at
+    s->missing(1115)
+    s.skipped = true
+    return s->stop(1128)
+}
+
+// `mut s` or `mut s[a..<b]` of a string, where its items are asked for.
+fn (s: mut Walk)->bytes_lent(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    named: bool,
+) bool {
+    let whole: ast::ExprRef = whole_of_part(a, e)
+    if (
+        s.child
+        || s.poisoned
+        || src.in_std
+        || !s.root_writable(src, a, whole)
+        || !s.plain_way(b, src, a, e)
+        || s.declared_type(b, src, a, whole) != checked::STRING
+    ) {
+        return false
+    }
+    let how: String
+    let use: String
+    if named {
+        how = "named"
+        use = "change those"
+    } else {
+        how = "borrowed"
+        use = "pass `mut bytes`"
+    }
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "string-bytes",
+        "the bytes of a `String` can't change, so `${source_of(src, a, e.strip_parens(a))}` can't be ${how} with `mut`",
+        "copy the bytes into a list, `var bytes: List<u8> = ${source_of(src, a, whole)}.bytes().clone()`, and ${use}; `String.from(own bytes)` makes a string of them after",
+    )
+    return true
+}
+
+// The argument `arg`, lent with `mut` for a slice of other items.
+fn (s: mut Walk)->items_misfit(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    f: Callee,
+    p: ParamType,
+    arg: ast::ExprRef,
+    want: checked::Type,
+) bool {
+    let e: ast::ExprRef = address_place(a, arg)
+    if !b.is_loaded_slice(p.type) {
+        return false
+    }
+    if s.immutable_told(src, a, e) {
+        s->reported_here(1115)
+        return true
+    }
+    if s->bytes_lent(b, src, a, e, false) {
+        s->reported_here(1115)
+        return true
+    }
+    let whole: ast::ExprRef = whole_of_part(a, e)
+    let given: checked::Type = s.declared_type(b, src, a, whole)
+    let item: checked::Type = b.run_item(given)
+    if (
+        s.child
+        || s.poisoned
+        || src.in_std
+        || want == checked::ERR
+        || item == checked::ERR
+        || item == b.run_item(want)
+        || !s.root_writable(src, a, whole)
+        || !s.plain_way(b, src, a, e)
+        || !b.spelling_ready(item, 0, true)
+        || !b.spelling_ready(want, 0, true)
+    ) {
+        return false
+    }
+    let ty: String = b.table_type_name(want, src, b.units)
+    let got: String
+    if whole == e {
+        got = b.table_type_name(given, src, b.units)
+    } else {
+        got = "[]${b.table_type_name(item, src, b.units)}"
+    }
+    let pass: String
+    if whole == e && b.is_loaded_slice(given) {
+        pass = "${diag::an(ty)}"
+    } else {
+        pass = "a list or a slice of `${b.table_type_name(b.run_item(want), src, b.units)}`"
+    }
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "type-mismatch",
+        "`${f.short}` takes ${diag::an(ty)} for `${p.name}`, but `${source_of(src, a, e)}` is ${diag::an(got)}",
+        "pass ${pass}: a place borrowed with `mut` is never converted, as the callee writes it",
+    )
+    s->reported_here(1115)
+    return true
+}
+
+// `let name = mut s[a..<b]` of a string.
+fn (s: mut Walk)->named_bytes(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    declared: checked::Type,
+) bool {
+    return (
+        s.reason == 0
+        && declared == checked::ERR
+        && whole_of_part(a, e) != e.strip_parens(a)
+        && s->bytes_lent(b, src, a, e, true)
+    )
+}
+
+// Whether the last report says that `e` can't be borrowed with `mut` at all.
+fn (s: Walk).immutable_told(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    if s.root_writable(src, a, whole_of_part(a, e)) || !s.told_at(src, a.expr(e).start) {
+        return false
+    }
+    let name: String = s.reports.items[s.reports.items.len() - 1].name
+    return name == "borrow-parameter" || name == "borrow-let"
+}
+
+// Whether the last report stands at `at`.
+fn (s: Walk).told_at(src: diag::Source, at: u32) bool {
+    if s.reports.items.len() == 0 {
+        return false
+    }
+    let last: diag::Diagnostic = s.reports.items[s.reports.items.len() - 1]
+    let place: diag::LineCol = src.line_col(at)
+    return last.line == place.line && last.col == place.col
+}

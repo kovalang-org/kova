@@ -1,0 +1,412 @@
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import std
+
+// The members of a C union share their bytes. Each lies below one step of
+// this field, so two members differ there and nowhere above it.
+const UNION_FIELD: u32 = u32.MAX - 1
+
+// One field below another place, or the unnamed tag of a match arm.
+struct WalkPath {
+    parent: u32,
+    field: u32 = u32.MAX,
+    // An `indirect` field: it lies in memory of its own, which goes when
+    // anything above it is given a new value.
+    apart: bool = false,
+}
+
+// One step of a path, and what it leads to.
+enum WalkStep implements std::Equality {
+    // A field, by the index of its name.
+    Field {
+        name: u32,
+    },
+    // An item of a collection: every index is one place.
+    Item,
+    // What the members of a C union share.
+    Union,
+    // The proof of a matched variant.
+    Tag,
+}
+
+fn (s: Walk).step(path: u32) WalkStep {
+    let row: WalkPath = s.parents[usize(path >> 1)]
+    if row.field == UNION_FIELD {
+        return WalkStep.Union
+    }
+    if row.field != u32.MAX {
+        return WalkStep.Field{ name: row.field }
+    }
+    // Only an item is found again through its parent.
+    if s.projections.get((u64(row.parent) << 32) | u64(u32.MAX)) == path {
+        return WalkStep.Item
+    }
+    return WalkStep.Tag
+}
+
+fn (s: Walk).parent(path: u32) u32 {
+    return s.parents[usize(path >> 1)].parent
+}
+
+// How many tests and `match` arms the way to `path` goes through: an optional
+// or a variant above it, and with `value` an optional at `path` itself. Nothing
+// inside an expression renews a proof, so fewer afterwards means that one ended.
+fn (s: Walk).proofs_over(path: u32, value: bool) usize {
+    if path == 0 {
+        return 0
+    }
+    let state: WalkState = s.locals[s.root(path) - 1].state
+    var n: usize = 0
+    var at: u32 = path
+    var counts: bool = value
+    for {
+        let field: bool = (at & 1) != 0
+        if counts {
+            if !field {
+                n += usize(state.present)
+            } else if s.field_present(state.present_field, at) {
+                n += 1
+            }
+            for arm in s.cases {
+                if arm.path == at && s.case_live(arm) {
+                    n += 1
+                }
+            }
+        }
+        if !field {
+            return n
+        }
+        counts = true
+        at = s.parent(at)
+    }
+}
+
+fn (s: mut Walk)->project(parent: u32, field: u32) u32 {
+    if parent == 0 {
+        return 0
+    }
+    let key: u64 = (u64(parent) << 32) | u64(field)
+    let old: ?u32 = s.projections.get(key)
+    if old != null {
+        return old
+    }
+    let path: u32 = s->child_path(parent)
+    s.parents[usize(path >> 1)].field = field
+    s.projections->put(key, path)
+    return path
+}
+
+fn (s: mut Walk)->child_path(parent: u32) u32 {
+    let path: u32 = u32(s.parents.len()) * 2 + 1
+    s.parents->push(WalkPath{ parent: parent, .. })
+    return path
+}
+
+fn (s: Walk).within(path: u32, base: u32) bool {
+    var p: u32 = path
+    for p != base && (p & 1) != 0 {
+        p = s.parent(p)
+    }
+    return p == base
+}
+
+fn (s: Walk).union_step(path: u32) bool {
+    return (path & 1) != 0 && s.parents[usize(path >> 1)].field == UNION_FIELD
+}
+
+// Paths which part at a union name the same bytes through two members,
+// whatever fields or items follow.
+fn (s: Walk).unions_meet(x: u32, y: u32) bool {
+    if !s.unions {
+        return false
+    }
+    var p: u32 = x
+    for (p & 1) != 0 {
+        let outer: u32 = s.parent(p)
+        if s.union_step(outer) && s.within(y, outer) {
+            return y != outer && !s.within(y, p)
+        }
+        p = outer
+    }
+    return false
+}
+
+// Both paths go on below their members. Neither names a member whole.
+fn (s: Walk).unions_meet_inside(x: u32, y: u32) bool {
+    return s.unions_meet(x, y) && !s.union_step(s.parent(x)) && !s.union_step(s.parent(y))
+}
+
+fn (s: mut Walk)->union_member(parent: u32, member: u32) u32 {
+    s.unions = true
+    let shared: u32 = s->project(parent, UNION_FIELD)
+    return s->project(shared, member)
+}
+
+// `mut` before a value that nothing borrows.
+fn (s: mut Walk)->stray_mut(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    value: ast::ExprRef,
+    want: checked::Type,
+) checked::Type {
+    let errors: usize = s.reports.items.len()
+    let t: checked::Type = s->expr(mut b, src, a, value, want)
+    if s.reason != 0 || t == checked::ERR || s.reports.items.len() != errors {
+        return s->stop(58)
+    }
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "extra-mut",
+        "`mut` marks an argument a function's `mut` parameter borrows, and this is not one: nothing here can change it",
+        "write `${source_of(src, a, value)}` without `mut`",
+    )
+    return s->settled(b, src, a, e, 58)
+}
+
+fn (s: mut Walk)->places_expr(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    k: ast::ExprKind,
+    want: checked::Type,
+) checked::Type {
+    let any: checked::Type = checked::ERR
+    match k {
+        ast::ExprKind.BorrowMut => {
+            let argument: bool = s.write_expr == k.value.index
+            // Only a call's argument borrows, and it says so first. Anywhere
+            // else nothing would read the word.
+            if !argument && !writable_range(a, k.value) {
+                return s->stray_mut(mut b, src, a, e, k.value, want)
+            }
+            let outer: ?u32 = s.borrow_wrapper
+            if want.is_optional() {
+                s.borrow_wrapper = k.value.strip_parens(a).index
+            }
+            let errors: usize = s.reports.items.len()
+            let t: checked::Type = s->expr(mut b, src, a, k.value, want)
+            s.borrow_wrapper = outer
+            let held: checked::Type = s.actual
+            // `?mut T` is a place or none: there is no optional to lend, whatever
+            // the other arguments do. The type decides, before a loan exists.
+            let leaf: usize = s.maybe_slot(src, a, k.value.strip_parens(a))
+            if leaf != 0 && s.reason == 0 {
+                let whole: checked::Type = s.locals[leaf - 1].type
+                if want == whole || (want == any && t == whole) {
+                    s.absent_lent = !s.child
+                    return s->stop(304)
+                }
+            }
+            if want != any && held != want {
+                if s.reports.items.len() == errors && s->wrong_place(b, src, a, e, held, want) {
+                    return checked::ERR
+                }
+                if (
+                    s.reason == 0
+                    && s.reports.items.len() == errors
+                    && !s.child
+                    && s.path != 0
+                    && held != checked::ERR
+                    && !s.locals[s.root(s.path) - 1].writable
+                    && binding_root(src, a, k.value) != null
+                ) {
+                    s->immutable(
+                        b,
+                        src,
+                        a,
+                        s.path,
+                        a.expr(k.value.strip_parens(a)).start,
+                        "mut",
+                        false,
+                    )
+                    if s.reports.items.len() != errors {
+                        s->reported()
+                        return checked::ERR
+                    }
+                }
+                s->stop(309)
+            }
+            // A reference to the tested payload cannot replace its wrapper.
+            var mode: WalkWrite = WalkWrite.Borrow
+            let id: ?checked::ExprId = s.value
+            if id != null {
+                match s.out.expr(id).kind {
+                    checked::ExprKind.Payload => mode = WalkWrite.Payload
+                    checked::ExprKind.Local, checked::ExprKind.Field => {
+                        if want.is_optional() && t == want && s.path != 0 {
+                            mode = WalkWrite.Replace
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Reserving an enum local takes its address, not its current
+            // arm. A later argument can still copy from the matched arm.
+            if (
+                argument
+                && mode == WalkWrite.Borrow
+                && s.late_expr == k.value.index
+                && !s.proven_whole(s.path)
+            ) {
+                s.late_expr = null
+                s.late_path = s.path
+            } else if !argument || mode != WalkWrite.Borrow || !s.matched_local(s.path) {
+                s->write_place(s.path, mode)
+            }
+            return t
+        }
+        _ => panic("unexpected expression")
+    }
+}
+
+// Whether the place itself, not something in it, rests on a proof.
+fn (s: Walk).proven_whole(path: u32) bool {
+    for guard in s.refinements {
+        if guard.path == path && !guard.settled {
+            return true
+        }
+    }
+    if path == 0 {
+        return true
+    }
+    let state: WalkState = s.locals[s.root(path) - 1].state
+    return ((path & 1) == 0 && state.present != 0) || s.field_present(state.present_field, path)
+}
+
+// Only the object is part of the destination. The subscript, if present,
+// is evaluated normally and contributes no steps of its own.
+fn (s: mut Walk)->write_base(k: ast::ExprKind) {
+    match k {
+        ast::ExprKind.Field => s.write_expr = k.object.index
+        ast::ExprKind.Index => s.write_expr = k.object.index
+        ast::ExprKind.Paren => s.write_expr = k.value.index
+        ast::ExprKind.Name => {}
+        _ => {
+            s.write_expr = null
+            if s.pending == 0 && !s.unsure && s.drops.scopes.len() != 0 {
+                s.failure.placed = s.drops.scopes[s.drops.scopes.len() - 1].statement
+            }
+            s->missing(1503)
+        }
+    }
+}
+
+fn (s: mut Walk)->write_step(k: ast::ExprKind) {
+    match k {
+        ast::ExprKind.Paren => return
+        _ => {}
+    }
+    let id: ?checked::ExprId = s.value
+    if id == null {
+        s->missing(1503)
+        return
+    }
+    let row: checked::ExprKind = s.out.expr(id).kind
+    match row {
+        // read_value recorded the projection as it narrowed the place.
+        checked::ExprKind.Payload => {}
+        _ => s->projection_step(row)
+    }
+}
+
+fn (s: mut Walk)->projection_step(k: checked::ExprKind) {
+    match k {
+        checked::ExprKind.Local => {}
+        checked::ExprKind.Field => {
+            if k.arm == null {
+                s.steps->push(checked::PathStep.Field{ field: k.index })
+            } else {
+                s.steps->push(checked::PathStep.VariantField{ arm: k.arm, index: k.index })
+            }
+        }
+        checked::ExprKind.ListIndex => s.steps->push(checked::PathStep.Item{ at: k.at })
+        _ => s->missing(1503)
+    }
+}
+
+// A subrange borrows the backing place, not the temporary slice header.
+// Evaluate the range normally (including its loan while checking bounds)
+// and keep that backing reserved by the enclosing call.
+fn writable_range(a: ast::Arena, e: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    let root: ast::ExprRef
+    match k {
+        ast::ExprKind.Slice => root = k.object
+        _ => return false
+    }
+    var place: ast::ExprRef = root
+    for {
+        let base: ast::ExprKind = a.expr(place.strip_parens(a)).kind
+        match base {
+            ast::ExprKind.Name => return true
+            ast::ExprKind.Field => place = base.object
+            ast::ExprKind.Index => place = base.object
+            _ => return false
+        }
+    }
+}
+
+// Writable arguments inject BorrowedSlice; Each takes the slice itself.
+// Both borrow the same validated backing, never the temporary descriptor.
+fn (s: Walk).range_backing(b: BodyInput, t: checked::Type) ?checked::ExprId {
+    let id: ?checked::ExprId = s.value
+    if id == null || s.path == 0 || !b.is_loaded_slice(t) || s.reason != 0 {
+        return null
+    }
+    let slot: usize = s.root(s.path)
+    let local: WalkLocal = s.locals[slot - 1]
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.ListSlice => {
+            let input: checked::Expr = s.out.expr(k.slice.object)
+            match input.kind {
+                checked::ExprKind.ArraySlice => {}
+                checked::ExprKind.Field, checked::ExprKind.Local, checked::ExprKind.ListIndex => {
+                    if (
+                        b.is_loaded_slice(input.type)
+                        && (s.path != u32(slot) * 2 || local.owned || local.type != input.type)
+                    ) {
+                        return null
+                    }
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+    return id
+}
+
+fn (s: mut Walk)->borrow_range(b: BodyInput, t: checked::Type) checked::Type {
+    let id: ?checked::ExprId = s.range_backing(b, t)
+    if id == null {
+        return s->stop(1115)
+    }
+    return s->writable_slice(b, t, id)
+}
+
+// The place of a field. `apart`: the field is `indirect`.
+fn (s: mut Walk)->project_field(parent: u32, field: u32, apart: bool) u32 {
+    let path: u32 = s->project(parent, field)
+    if apart && path != 0 {
+        s.parents[usize(path >> 1)].apart = true
+    }
+    return path
+}
+
+// Whether what `path` lies in can go while the local at its root stays.
+fn (s: Walk).lies_apart(path: u32) bool {
+    var at: u32 = path
+    for (at & 1) != 0 {
+        if s.parents[usize(at >> 1)].apart {
+            return true
+        }
+        at = s.parent(at)
+    }
+    return false
+}

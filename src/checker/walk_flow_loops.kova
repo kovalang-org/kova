@@ -1,0 +1,539 @@
+//! A write which meets a loop's header loan. The statement still has
+//! the exact source spelling; the loop edge owns the header and loan.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (s: mut Walk)->loop_change(b: BodyInput, src: diag::Source, a: ast::Arena, stmt: ast::Stmt) {
+    let edge: WalkLoop = s.edges[s.edges.len() - 1]
+    if edge.changed_loan == 0 || edge.changed_loan > s.loans.len() || s.child {
+        return
+    }
+    s.edges[s.edges.len() - 1].changed_loan = 0
+    // The change ends the writable name the loop's source begins with.
+    let i: usize = s.source_loan(edge, edge.changed_loan - 1)
+    let loan: WalkLoan = s.loans[i]
+    if i < edge.first_loan || edge.scopes == 0 || loan.binding != 0 || loan.path == 0 {
+        return
+    }
+    if s.group != null && loan.until_group != null && loan.pass == 0 {
+        // A task of this very pass holds it.
+        return
+    }
+    let changed: ast::ExprRef
+    let how: String
+    match stmt {
+        ast::Stmt.Assign => {
+            changed = stmt.value.target
+            how = "assigned"
+            // The change can be in what is assigned.
+            let place: ?FlowPlace = s.held_place(b, src, a, changed, 0)
+            if place == null || s.held_apart(place.path, loan.path) {
+                return
+            }
+        }
+        ast::Stmt.Expr => {
+            let k: ast::ExprKind = a.expr(stmt.value).kind
+            match k {
+                ast::ExprKind.MethodCall => {
+                    if !k.arrow {
+                        return
+                    }
+                    changed = k.object
+                    how = "borrowed with `->`"
+                }
+                ast::ExprKind.Call => {
+                    if k.args.count == 0 {
+                        return
+                    }
+                    var last: ast::ExprKind = (
+                        a.expr(a.operands.get(k.args)[usize(k.args.count - 1)]).kind
+                    )
+                    match last {
+                        ast::ExprKind.Call => {
+                            if last.args.count != 1 {
+                                return
+                            }
+                            last = a.expr(a.operands.get(last.args)[0]).kind
+                        }
+                        _ => {}
+                    }
+                    match last {
+                        ast::ExprKind.BorrowMut => changed = last.value
+                        _ => return
+                    }
+                    how = "borrowed with `mut`"
+                }
+                _ => return
+            }
+        }
+        _ => return
+    }
+    let through: ?ast::ExprRef = written_through(a, changed)
+    let path: u32 = s.place_of(src, a, through ?? changed)
+    if (
+        path == 0
+        || (
+            !s.overlap(path, loan.path)
+            && !s->item_overlap(path, i)
+            && !s->meets_behind(path, loan.path)
+        )
+    ) {
+        // Something else in the statement changes the list.
+        return
+    }
+    if through != null {
+        s->loop_changed(src, a, i, through, "borrowed with `->`")
+    } else {
+        s->loop_changed(src, a, i, changed, how)
+    }
+}
+
+// The loan of the innermost loop whose source begins with the name of loan `i`,
+// maybe through others, else `i` itself.
+fn (s: Walk).source_loan(edge: WalkLoop, i: usize) usize {
+    let name: u32 = s.loans[i].binding
+    if name == 0 {
+        return i
+    }
+    for k in edge.first_loan..<s.loans.len() {
+        let loan: WalkLoan = s.loans[k]
+        if loan.depth != 0 || loan.binding != 0 || loan.path == 0 {
+            continue
+        }
+        var place: u32 = loan.path
+        for place != 0 {
+            if s.root(place) == usize(name) {
+                return k
+            }
+            place = s.named_by(s.root(place))
+        }
+    }
+    return i
+}
+
+// What `m->at(k)` borrows to give the place that is changed.
+fn written_through(a: ast::Arena, target: ast::ExprRef) ?ast::ExprRef {
+    var at: ast::ExprRef = (target.whole_write(a) ?? target).strip_parens(a)
+    for {
+        let k: ast::ExprKind = a.expr(at).kind
+        match k {
+            ast::ExprKind.Field => at = k.object.strip_parens(a)
+            ast::ExprKind.Index => at = k.object.strip_parens(a)
+            ast::ExprKind.MethodCall => {
+                if k.arrow {
+                    return written_through(a, k.object) ?? k.object
+                }
+                return null
+            }
+            _ => return null
+        }
+    }
+}
+
+// The loan `path` meets of a loop's or a lock's header, not of a name.
+fn (s: Walk).header_loan(path: u32) usize {
+    for i, loan in s.loans {
+        if loan.depth == 0 && loan.binding == 0 && loan.path != 0 && s.overlap(path, loan.path) {
+            return i + 1
+        }
+    }
+    return 0
+}
+
+// An argument changes the list of the innermost loop, and another is a view
+// in it. If the view comes first, the call holds it before the change: that
+// error isn't reported here.
+fn (s: mut Walk)->loop_argument(
+    src: diag::Source,
+    a: ast::Arena,
+    x: FlowHeld,
+    loan: usize,
+    later: bool,
+    taker: ?String,
+) bool {
+    if s.edges.len() == 0 {
+        return false
+    }
+    s.edges[s.edges.len() - 1].changed_loan = 0
+    if later || s.group != null || loan <= s.edges[s.edges.len() - 1].first_loan {
+        return false
+    }
+    let reports: usize = s.reports.items.len()
+    let how: String
+    if taker != null {
+        how = "moved into `${taker}`"
+    } else if x.receiver {
+        how = "borrowed with `->`"
+    } else {
+        how = "borrowed with `mut`"
+    }
+    s->loop_changed(src, a, loan - 1, x.expr, how)
+    return s.reports.items.len() != reports
+}
+
+fn (s: mut Walk)->loop_changed(
+    src: diag::Source,
+    a: ast::Arena,
+    i: usize,
+    changed: ast::ExprRef,
+    how: String,
+) {
+    let edge: WalkLoop = s.edges[s.edges.len() - 1]
+    let loan: WalkLoan = s.loans[i]
+    if edge.scopes == 0 {
+        return
+    }
+    let enclosing: ast::Stmt = a.all_statements()[usize(s.drops.scopes[edge.scopes - 1].statement)]
+    let items: ast::ExprRef
+    let line: u32
+    match enclosing {
+        ast::Stmt.For => {
+            let h: ast::ForHeader = enclosing.value.header
+            match h {
+                ast::ForHeader.Each => items = h.value.items
+                _ => return
+            }
+            line = src.line_col(enclosing.value.start).line
+        }
+        _ => return
+    }
+    let path: u32 = s.place_of(src, a, changed)
+    let root: usize = s.binding_root(s.root(loan.path))
+    let id: checked::LocalId = checked::LocalId.of(s.local_base + s.locals[root - 1].index)
+    let owner: String = s.source_name(id)
+    let list: String = source_of(src, a, items)
+    let text: String = source_of(src, a, changed)
+    if loan.capture != 0 {
+        let slot: usize = usize(loan.capture)
+        let captured: checked::LocalId = checked::LocalId.of(
+            s.local_base + s.locals[slot - 1].index,
+        )
+        let name: String = s.source_name(captured)
+        let backing: String
+        if slot != root {
+            let decl: ?ast::Local = s.flow_declaration(a, slot)
+            if decl == null || decl.value == null {
+                return
+            }
+            let part: String
+            match a.expr(decl.value).kind {
+                ast::ExprKind.Index => part = source_of(src, a, decl.value)
+                ast::ExprKind.MethodCall => part = owner.clone()
+                _ => return
+            }
+            backing = ", which lies in `${part}`"
+        } else {
+            backing = ""
+        }
+        let msg = "`${text}` is ${how} in the loop on line ${line}, whose anonymous function argument reads `${name}`${backing}"
+        s.reports->add(
+            src,
+            a.expr(changed).start,
+            "loop-change",
+            own msg,
+            "make the change after the loop, or have the anonymous function read a copy made before the loop",
+        )
+        s.reason = 0
+        return
+    }
+    let reads: String
+    let fix: String
+    match a.expr(items).kind {
+        ast::ExprKind.ArrayLit => {
+            if text != owner || s.locals[root - 1].type != checked::STRING {
+                return
+            }
+            let msg = "`${text}` is ${how} while the loop over `${list}` on line ${line} borrows `${owner}`"
+            let edit = "use `${owner}.clone()` instead of `${owner}` in the array literal, or make the change outside the loop"
+            s.reports->add(src, a.expr(changed).start, "loop-change", own msg, own edit)
+            s.reason = 0
+            return
+        }
+        _ => {}
+    }
+    if edge.iterator_header {
+        if loan.write {
+            return
+        }
+        let source: ?ast::ExprRef = loan.source
+        if source != null {
+            reads = "whose iterator reads what lies in `${source_of(src, a, source)}`"
+        } else {
+            reads = "whose iterator reads it"
+        }
+        fix = "make the change after the loop, keeping what it needs in a `var`"
+    } else if s.items_of(src, a, items, loan.path) && !s->meets_behind(path, loan.path) {
+        reads = "which reads its items in place"
+        fix = "count the indices instead, `for i in 0..<${list}.len() {`, which reads the length once; or keep the changes in another list, and make them after the loop"
+    } else {
+        reads = "whose items lie in `${s.items_place(src, a, i) ?? owner.clone()}`"
+        fix = "keep the changes in a list, and make them after the loop"
+    }
+    let message = "`${text}` is ${how} in the loop over `${list}` on line ${line}, ${reads}, so the loop can't change it"
+    s.reports->add(src, a.expr(changed).start, "loop-change", own message, own fix)
+    s.reason = 0
+}
+
+// Where the items of loan `i` lie: what a slice, a call or a view of them is
+// taken of, or the place a writable `let` names.
+fn (s: Walk).items_place(src: diag::Source, a: ast::Arena, i: usize) ?String {
+    let loan: WalkLoan = s.loans[i]
+    let source: ?ast::ExprRef = loan.source
+    if source != null {
+        return source_of(src, a, source).clone()
+    }
+    let slot: usize = s.root(loan.path)
+    for outer in s.loans[0..<i] {
+        if usize(outer.binding) != slot {
+            continue
+        }
+        let name: ?String = s.place_text(outer.path)
+        if name != null {
+            return name
+        }
+        let decl: ?ast::Local = s.flow_declaration(a, slot)
+        if decl == null || decl.value == null {
+            return null
+        }
+        let bound: ast::ExprKind = a.expr(decl.value).kind
+        match bound {
+            ast::ExprKind.BorrowMut => return source_of(src, a, bound.value).clone()
+            _ => return null
+        }
+    }
+    return null
+}
+
+// Whether they are the items, or the pieces, of a list written as a place
+// in what the loop holds: neither through a view nor through a call.
+fn (s: Walk).items_of(src: diag::Source, a: ast::Arena, e: ast::ExprRef, held: u32) bool {
+    var at: ast::ExprRef = e.strip_parens(a)
+    let whole: ast::ExprKind = s.access_kind(src, a, at)
+    match whole {
+        ast::ExprKind.MethodCall => {
+            if whole.arrow || whole.name.text(src) != "chunks" {
+                return false
+            }
+            at = whole.object.strip_parens(a)
+        }
+        _ => {}
+    }
+    for {
+        let k: ast::ExprKind = s.access_kind(src, a, at)
+        match k {
+            ast::ExprKind.Field => at = k.object.strip_parens(a)
+            ast::ExprKind.Index => at = k.object.strip_parens(a)
+            ast::ExprKind.Name => {
+                let path: u32 = s.path_of(src, a, at)
+                return path != 0 && s.root(path) == s.root(held)
+            }
+            _ => return false
+        }
+    }
+}
+
+// The loop over a list's items that declares a name.
+struct ItemLoop {
+    items: ast::ExprRef,
+    list: String,
+    // The names of the header, as written.
+    vars: String,
+    item: String,
+    is_position: bool,
+    iterator_: bool,
+}
+
+fn (s: Walk).item_loop(src: diag::Source, a: ast::Arena, declared: u32) ?ItemLoop {
+    for edge in s.edges {
+        if edge.scopes == 0 {
+            continue
+        }
+        let stmt: ast::Stmt = a.all_statements()[usize(s.drops.scopes[edge.scopes - 1].statement)]
+        let x: ast::Each
+        match stmt {
+            ast::Stmt.For => {
+                let h: ast::ForHeader = stmt.value.header
+                match h {
+                    ast::ForHeader.Each => x = h.value
+                    _ => continue
+                }
+            }
+            _ => continue
+        }
+        let pos: ?ast::Name = x.position
+        let is_position: bool = pos != null && pos.start == declared
+        if !is_position && x.item.start != declared {
+            continue
+        }
+        let items: ast::ExprRef = x.items.strip_parens(a)
+        var vars: String = x.item.text(src).clone()
+        if pos != null {
+            vars = "${pos.text(src)}, ${vars}"
+        }
+        var item = "item"
+        let k: ast::ExprKind = a.expr(items).kind
+        match k {
+            ast::ExprKind.MethodCall => {
+                if k.name.text(src) == "chunks" {
+                    item = "run"
+                }
+            }
+            _ => {}
+        }
+        return ItemLoop{
+            items: items,
+            list: source_of(src, a, items).clone(),
+            vars: own vars,
+            item: own item,
+            is_position: is_position,
+            iterator_: edge.iterator_header,
+        }
+    }
+    return null
+}
+
+fn (l: ItemLoop).writable_header() String {
+    return "write `for ${l.vars} in mut ${l.list} {`, which makes each ${l.item} a place the body can change"
+}
+
+// The loop edge still owns the header, even in a nested branch. Use
+// declaration offsets so that a nested loop cannot steal the report.
+fn (s: mut Walk)->immutable_item(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    local: WalkLocal,
+    name: String,
+    at: u32,
+    borrow: ?String,
+    field: bool,
+) bool {
+    for edge in s.edges {
+        if edge.scopes == 0 {
+            continue
+        }
+        let stmt: ast::Stmt = a.all_statements()[usize(s.drops.scopes[edge.scopes - 1].statement)]
+        match stmt {
+            ast::Stmt.For => {
+                if !field && local.type.is_optional() && local.type.item().is_int() {
+                    let pull: ?WalkPull = pull_head(src, a, stmt.value)
+                    if pull != null && pull.written && pull.name.start == local.start {
+                        let ty: String
+                        let change: String
+                        let code: String
+                        if borrow != null {
+                            ty = b.table_type_name(local.type.item(), src, b.units)
+                            change = borrow_change(borrow)
+                            code = "borrow-let"
+                        } else {
+                            ty = b.table_type_name(local.type, src, b.units)
+                            change = "change"
+                            code = "assign-let"
+                        }
+                        s.reports->add(
+                            src,
+                            at,
+                            own code,
+                            "`${name}` is the value of `for let`, a `let` new each pass, so it can't ${change}",
+                            "change a copy, declared in the body: `var ${name}_copy: ${ty} = ${name}`",
+                        )
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let found: ?ItemLoop = s.item_loop(src, a, local.start)
+    if found == null {
+        return false
+    }
+    let list: String = found.list
+    let item: String = found.item
+    let vars: String = found.vars
+    let change: String
+    let code: String
+    let verb: String
+    if borrow == null {
+        change = "change"
+        verb = "change"
+        code = "assign-item"
+    } else {
+        change = borrow_change(borrow)
+        verb = "pass"
+        code = "borrow-item"
+    }
+    if found.is_position || found.iterator_ {
+        let label: String
+        let copy: String
+        if found.is_position {
+            label = "the index of an item of `${list}`, which the loop gives each pass"
+            copy = name.clone()
+        } else {
+            label = "an item `${list}` gives, which the loop holds for its pass"
+            if b.types.is_plain(local.type) {
+                copy = name.clone()
+            } else {
+                var seen = Set<u32>.new()
+                if b.types.cloned_of(local.type, mut seen) != Has.Yes {
+                    return false
+                }
+                copy = "${name}.clone()"
+            }
+        }
+        let binding: String
+        if local.type.is_number() || local.type == checked::STRING || local.type == checked::BOOL {
+            binding = "${name}_copy: ${b.table_type_name(local.type, src, b.units)}"
+        } else {
+            binding = "${name}_copy"
+        }
+        s.reports->add(
+            src,
+            at,
+            own code,
+            "`${name}` is ${label}, so it can't ${change}",
+            "copy it into a `var` and ${verb} that: `var ${binding} = ${copy}`",
+        )
+        return true
+    }
+    var literal = false
+    match a.expr(found.items).kind {
+        ast::ExprKind.ArrayLit => literal = true
+        _ => {}
+    }
+    let fix: String
+    if literal {
+        var seen = Set<u32>.new()
+        let copy: String
+        if b.types.is_plain(local.type) {
+            copy = name.clone()
+        } else if b.types.cloned_of(local.type, mut seen) == Has.Yes {
+            copy = "${name}.clone()"
+        } else {
+            return false
+        }
+        if b.types.is_slice(local.type) || !b.display_ready(local.type, 0) {
+            return false
+        }
+        let star: String
+        if src.text[(usize(at) + name.len())..].starts_with(".*") {
+            star = ", without `.*` on the assignment"
+        } else {
+            star = ""
+        }
+        let ty: String = b.table_type_name(local.type, src, b.units)
+        fix = "in the loop, write `var ${name}_copy: ${ty} = ${copy}` and use `${name}_copy` instead of `${name}`${star}"
+    } else {
+        fix = found.writable_header()
+    }
+    let what: String
+    if field && borrow == null {
+        what = "what it holds"
+    } else {
+        what = "it"
+    }
+    let msg = "`${name}` is ${diag::article(item)} ${item} of `${list}`, which `for ${vars} in ${list}` reads in place, so ${what} can't ${change}"
+    s.reports->add(src, at, own code, own msg, own fix)
+    return true
+}

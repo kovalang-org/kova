@@ -73,7 +73,7 @@ class ReleaseBuild(unittest.TestCase):
             self.assertEqual(args, ['C', 'test', flag, '.'])
             (root / f'{name}.log').write_text(logs[name])
 
-        logs = {'list': 'package kova_selfhost at .\na.test.kova: first\n',
+        logs = {'list': 'package kova_compiler at .\na.test.kova: first\n',
                 'tests': 'pass  a.test.kova "first"\n1 test: 1 passed, 0 failed\n'}
         release_seed.check_package(run, root, 'C', {})
         logs['list'] += 'b.test.kova: second\n'

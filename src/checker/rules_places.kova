@@ -1,0 +1,435 @@
+import kova_compiler::diag
+import kova_compiler::checked
+import kova_compiler::parser
+import kova_compiler::ast
+
+pub fn (c: Rules).place_root(e: ast::ExprRef) ast::ExprRef {
+    var root: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(root).kind
+        match k {
+            ast::ExprKind.Field => root = parser::strip_parens(k.object, c.file.arena)
+            ast::ExprKind.Index => root = parser::strip_parens(k.object, c.file.arena)
+            ast::ExprKind.Paren => root = parser::strip_parens(k.value, c.file.arena)
+            ast::ExprKind.Try => root = parser::strip_parens(k.value, c.file.arena)
+            _ => return root
+        }
+    }
+}
+
+pub fn (c: Rules).is_place_call(e: ast::ExprRef) bool {
+    return c.call_place(e) != null
+}
+
+pub fn (c: Rules).call_place(e: ast::ExprRef) ?RulesPath {
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let call: ast::ExprRef
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    match k {
+        ast::ExprKind.Try => call = parser::strip_parens(k.value, c.file.arena)
+        _ => call = x
+    }
+    for entry in c.rows.called.reversed() {
+        if entry.key == call.index {
+            return entry.value
+        }
+    }
+    return null
+}
+
+pub fn (c: mut Rules)->untried(
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    led: ?ast::ExprRef,
+    fix: own RulesFix,
+) bool!BodyError {
+    if !c.out.expr(v).type.is_union() {
+        return false
+    }
+    let other: String
+    if led != null {
+        other = ", and the `try` that leads the line takes `${c.source(led)}`"
+    } else {
+        other = ""
+    }
+    let k: checked::ExprKind = c.out.expr(v).kind
+    let f: u32
+    match k {
+        checked::ExprKind.Call => f = k.call.func
+        _ => panic("expected a call returning a place or an error")
+    }
+    let sig: RulesSignature = try c->signature_at(f)
+    let ret: String = try c->result_text(sig)
+    c->report_fix(
+        c.file.arena.expr(e).start,
+        "result-value",
+        "`${c.source(e)}` gives `${ret}`, a place or an error, so it is changed only past its error, which `try` passes up${other}",
+        own fix,
+    )
+    return true
+}
+
+pub fn (c: mut Rules)->result_text(sig: RulesSignature) String!BodyError {
+    let result: RulesResultType = try c->signature_result(sig)
+    if result.ret == null {
+        panic("expected a place result")
+    }
+    let t: String = try c->type_text(result.ret)
+    if result.place == checked::ResultPlace.Maybe {
+        return "?mut ${t[1..]}"
+    }
+    return "mut ${t}"
+}
+
+pub fn (c: mut Rules)->read_only_place(
+    at: u32,
+    i: u32,
+    code: String,
+    what: String,
+    right: ?ast::ExprRef,
+    whole: ?String,
+) bool!BodyError {
+    let l: RulesLocal = c.rows.locals.rows[usize(i)]
+    if l.mutable || l.caller_param() || l.binding != null || try c.local_decl_pulled(l) {
+        return false
+    }
+    let decl: ?ast::Local = l.bound_decl
+    if decl == null || decl.value == null {
+        return false
+    }
+    let value: ast::ExprRef = decl.value
+    if !c.is_place_call(value) {
+        return false
+    }
+    let v: ?checked::ExprId = l.bound
+    if v == null {
+        panic("missing checked binding")
+    }
+    let k: checked::ExprKind = c.out.expr(v).kind
+    match k {
+        checked::ExprKind.Call => {}
+        checked::ExprKind.Try => {
+            match c.out.expr(k.operand).kind {
+                checked::ExprKind.Call => {}
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    let func: u32 = c.places_call_of(v)
+    let sig: RulesSignature = try c->signature_at(func)
+    let t: checked::Type = c.out.expr(v).type
+    let ty: checked::Type
+    if t.is_union() {
+        ty = t.union_value()
+    } else {
+        ty = t
+    }
+    let result: RulesResultType = try c->signature_result(sig)
+    let s: ?RulesSpelling = try c->place_spelling(
+        ty,
+        v,
+        l.start,
+        result.place == checked::ResultPlace.Maybe,
+    )
+    let annotation: String
+    if s != null && s.imports.len() == 0 {
+        annotation = ": ${s.text}"
+    } else {
+        annotation = ""
+    }
+    let prefix: String
+    if l.type.is_union() {
+        prefix = "try "
+    } else {
+        prefix = ""
+    }
+    let name: String = c.local_name(l)
+    let named = "let ${name}${annotation} = mut ${prefix}${c.source(value)}"
+    let text: String = try c->result_text(sig)
+    let callee: String = try c->named(sig)
+    let message = "`${name}` is bound with `let` to `${c.source(parser::strip_parens(value, c.file.arena))}`, ${diag::an(text)} that `${callee}` hands out, and with no `mut` the name is read-only, so it can't ${what}"
+    let by: checked::Type
+    if right != null {
+        by = try c->arg_alone_type(right)
+    } else {
+        by = checked::ERR
+    }
+    if whole != null {
+        if l.type.is_union() && by == l.type.union_error() {
+            let fix = "the place holds a `${try c->type_text(l.type.union_value())}`, never an error: to hold a `${try c->type_text(l.type)}` of its own, declare it with `var` on line ${l.line}: `var ${name}: ${try c->type_text(l.type)} = …`"
+            c->report(at, code.clone(), own message, own fix)
+            return true
+        }
+        let o: ?String = c.owned_var(l)
+        let owner: String
+        if o != null {
+            owner = "; or, to hold a value of its own, ${o}"
+        } else {
+            owner = ""
+        }
+        c->report(
+            at,
+            code.clone(),
+            own message,
+            "name it writable on line ${l.line}, `${named}`, and write the whole place through it, `${name}.* ${whole} …`${owner}",
+        )
+        return true
+    }
+    let edit = RulesEdit{
+        start: decl.start,
+        end: c.file.arena.expr(value).end,
+        text: own named,
+        lead: "name it writable on line ${l.line}: write ",
+        ..
+    }
+    try c->report_edit(at, code.clone(), own message, own edit)
+    return true
+}
+
+pub fn (c: mut Rules)->stand_borrowed(place: ast::ExprRef) bool!BodyError {
+    let base: ast::ExprRef = c.borrowed_base(place)
+    let root: ast::ExprRef = parser::strip_parens(base, c.file.arena)
+    let node: ast::Expr = c.file.arena.expr(root)
+    let tried: bool
+    match node.kind {
+        ast::ExprKind.Try => tried = true
+        _ => tried = false
+    }
+    if !c.is_call(root) && !tried {
+        return true
+    }
+    // A loop may already have checked this place in the current walk.
+    for entry in c.rows.stood.reversed() {
+        if entry.key == root.index {
+            if usize(entry.value) < c.rows.locals.rows.len() {
+                let l: RulesLocal = c.rows.locals.rows[usize(entry.value)]
+                let b: ?RulesBinding = l.binding
+                if b != null && b.stands && l.start == node.start {
+                    return true
+                }
+            }
+            break
+        }
+    }
+    for entry in c.rows.checked_values.reversed() {
+        if entry.key == root.index {
+            match c.out.expr(entry.value).kind {
+                checked::ExprKind.Local => break
+                _ => return true
+            }
+        }
+    }
+    let outer: ?RulesTryAt = c.ctx.statement.try_at
+    if tried {
+        c.ctx.statement.try_at = RulesTryAt{
+            e: root,
+            place: RulesTryPlace.Nested,
+            writes: true,
+            ..
+        }
+    }
+    let result: checked::ExprId!BodyError = c->expr_any(root, null)
+    c.ctx.statement.try_at = outer
+    if result.error != null {
+        return result.error
+    }
+    let v: checked::ExprId = result
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::ERR {
+        return false
+    }
+    if !c.is_place_call(root) {
+        if t.is_union() {
+            try c->result_use(root, t)
+            return false
+        }
+        c.rows.checked_values->push(RulesEntry<checked::ExprId>{ key: root.index, value: v })
+        return true
+    }
+    if tried && base != place {
+        let y: String = try c.fresh_name()
+        let part: ast::Expr = c.file.arena.expr(place)
+        let tail: String = c.src.text[usize(c.file.arena.expr(base).end)..<usize(part.end)]
+        c->report(
+            part.start,
+            "borrow-value",
+            "`${c.source(base)}` is a value, not a writable place: `mut try` borrows the whole result of the call",
+            "name the writable place on the line before, `let ${y} = mut ${c.source(root)}`, then use `${y}${tail}` in place of `${c.source(place)}`",
+        )
+        return false
+    }
+    if t.is_union() {
+        let y: String = try c.fresh_name()
+        let x: String = c.source(root)
+        var led: ?ast::ExprRef = null
+        if outer != null {
+            let k: ast::ExprKind = c.file.arena.expr(outer.e).kind
+            match k {
+                ast::ExprKind.Try => led = parser::strip_parens(k.value, c.file.arena)
+                _ => {}
+            }
+        }
+        let fix = RulesFix{
+            text: "name the place on the line before, `let ${y} = mut try ${x}`, and write `${c.source(place).replace_all(x, y)}` here",
+            ..
+        }
+        try c->untried(root, v, led, own fix)
+        return false
+    }
+    let h: u32 = try c->hidden_local(root, v)
+    c.rows.stood->push(RulesEntry<u32>{ key: root.index, value: h })
+    c.rows.binds.rows->push(RulesEntry<?checked::ExprId>{ key: h, value: v })
+    let local: checked::ExprId = c->new_expr(t, checked::ExprKind.Local{ local: h })
+    c.rows.checked_values->push(RulesEntry<checked::ExprId>{ key: root.index, value: local })
+    return true
+}
+
+pub fn (c: Rules).borrowed_base(place: ast::ExprRef) ast::ExprRef {
+    var base: ast::ExprRef = place
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(parser::strip_parens(base, c.file.arena)).kind
+        match k {
+            ast::ExprKind.Field => base = k.object
+            ast::ExprKind.Index => base = k.object
+            ast::ExprKind.Slice => base = k.object
+            _ => return base
+        }
+    }
+}
+
+pub fn (c: mut Rules)->made_at(i: ?u32, v: checked::ExprId) checked::ExprId!BodyError {
+    if i == null {
+        return v
+    }
+    let call: ?checked::ExprId = c->take_binding(i)
+    if call == null {
+        return v
+    }
+    let t: checked::Type = c.out.expr(v).type
+    return c->new_expr(t, checked::ExprKind.PlaceBound{ local: i, call: call, then: v })
+}
+
+pub fn (c: mut Rules)->made_for(
+    borrowed: checked::ExprId,
+    v: checked::ExprId,
+) checked::ExprId!BodyError {
+    let b: checked::ExprKind = c.out.expr(borrowed).kind
+    match b {
+        checked::ExprKind.PlaceBound => {
+            let t: checked::Type = c.out.expr(v).type
+            return c->new_expr(
+                t,
+                checked::ExprKind.PlaceBound{ local: b.local, call: b.call, then: v },
+            )
+        }
+        _ => return v
+    }
+}
+
+pub fn (c: Rules).places_call_of(v: checked::ExprId) u32 {
+    var k: checked::ExprKind = c.out.expr(v).kind
+    match k {
+        checked::ExprKind.Try => k = c.out.expr(k.operand).kind
+        _ => {}
+    }
+    match k {
+        checked::ExprKind.Call => return k.call.func
+        _ => panic("expected a call returning a place")
+    }
+}
+
+pub fn (c: mut Rules)->hidden_local(root: ast::ExprRef, v: checked::ExprId) u32!BodyError {
+    try c->wrote(root)
+    let x: String = c.source(root)
+    let f: u32 = c.places_call_of(v)
+    var lies = checked::Run<RulesPath>{ .. }
+    for entry in c.rows.within.reversed() {
+        if entry.key == root.index {
+            lies = entry.value
+            break
+        }
+    }
+    let node: ast::Expr = c.file.arena.expr(root)
+    try c->append_local(
+        RulesLocal{
+            local: c.out.next_local(),
+            name: diag::Spelling.span(node.start, node.end),
+            type: c.out.expr(v).type,
+            start: node.start,
+            line: c.src.line_col(node.start).line,
+            mutable: true,
+            in_unreachable_code: c.ctx.unreachable_code,
+            block_start: c.ctx.block_start,
+            ..
+        },
+    )
+    let h = u32(c.rows.locals.rows.len() - 1)
+    let sig: RulesSignature = try c->signature_at(f)
+    let maybe: bool = (try c->signature_result(sig)).place == checked::ResultPlace.Maybe
+    c.rows.locals.rows[usize(h)].binding = RulesBinding{
+        subject: c.out->intern(x),
+        match_at: node.start,
+        call: f,
+        maybe: maybe,
+        stands: true,
+        ..
+    }
+    c.rows.locals.rows[usize(h)].lies = lies
+    c.rows.locals.rows[usize(h)].holds = lies
+    let p: ?RulesPath = c.call_place(root)
+    if p != null {
+        c.rows.locals.rows[usize(h)].origin = RulesPlaceOrigin{ path: p, exact: false }
+    }
+    return h
+}
+
+pub fn (c: mut Rules)->call_note_since(i: u32, errors: usize) !BodyError {
+    let b: ?RulesBinding = c.rows.locals.rows[usize(i)].binding
+    if b == null || b.call == null {
+        return
+    }
+    let note: String = try c->returns_note(b.call)
+    for j in errors..<c.diags.items.len() {
+        if c.diags.items[j].detail == null {
+            c.diags.items[j].detail = note.clone()
+        }
+    }
+}
+
+pub fn (c: mut Rules)->returns_note(f: u32) String!BodyError {
+    let key: RulesSignature = try c->signature_at(f)
+    let sig: SignatureRow = (try c->signature_declaration(key)).clone()
+    let ret: String
+    if sig.callee.place != checked::ResultPlace.None {
+        ret = try c->result_text(key)
+    } else {
+        let t: ?checked::Type = sig.callee.types.ret
+        if t == null {
+            panic("expected a view result")
+        }
+        ret = try c->type_text(t)
+    }
+    let view: ?u32 = sig.callee.view
+    let suffix: String
+    if view != null {
+        suffix = " in ${sig.callee.types.params[usize(view)].name}"
+    } else {
+        suffix = ""
+    }
+    let name: String = try c->named(key)
+    let origin: SourceRef = sig.callee.access.src
+    let file: String
+    match origin {
+        SourceRef.File => file = c.declaration_source(usize(origin.index)).name.clone()
+        SourceRef.Std => {
+            let prefix: ?Prefix = c.input.types.installed()
+            if prefix == null || usize(origin.index) >= prefix.std_files().len() {
+                return BodyError.PrefixDamage
+            }
+            file = prefix.std_files().at(usize(origin.index)).name.clone()
+        }
+        SourceRef.Object => return c->unhandled("tables:Table.sigAt")
+    }
+    return "  note: `${name}` returns `${ret}${suffix}` (${file}:${sig.line})\n"
+}

@@ -1,12 +1,12 @@
 //! Project the live declaration or its cached callee; no parameter lists
 //! are copied across recursive calls.
 import std::math
-import kova_selfhost::ast
-import kova_selfhost::checked
-import kova_selfhost::diag
-import kova_selfhost::std_assets
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::std_assets
 
-struct EngineResultType {
+struct RulesResultType {
     ret: ?checked::Type,
     place: checked::ResultPlace,
     view: ?u32,
@@ -15,31 +15,29 @@ struct EngineResultType {
     ret_at: ?u32 = null,
 }
 
-fn (c: Engine).signature_callee(sig: EngineSignature) ?Callee in c {
+fn (c: Rules).signature_callee(sig: RulesSignature) ?Callee in c {
     match sig {
-        EngineSignature.Current => {
+        RulesSignature.Current => {
             let slot: u32 = c.input.fact_key.ordinal
             return c.input.sigs[usize(slot - c.input.written.start)].callee
         }
-        EngineSignature.ProjectedFunction => {
-            return c.rows.function_signatures[usize(sig.projection)]
-        }
-        EngineSignature.Candidate => return c.input.methods.candidates.get(sig.slot)
-        EngineSignature.Named => return c.input.callees.get(String.over(c.out.text(sig.name)))
-        EngineSignature.Attached => return c.input.attached[usize(sig.slot)]
-        EngineSignature.Installed => {
+        RulesSignature.ProjectedFunction => return c.rows.function_signatures[usize(sig.projection)]
+        RulesSignature.Candidate => return c.input.methods.candidates.get(sig.slot)
+        RulesSignature.Named => return c.input.callees.get(String.over(c.out.text(sig.name)))
+        RulesSignature.Attached => return c.input.attached[usize(sig.slot)]
+        RulesSignature.Installed => {
             if c.input.installed_callees.contains(sig.slot) {
                 return c.input.installed_callees.get(sig.slot)
             }
             return c.input.qualified.get(u64(sig.slot))
         }
-        EngineSignature.Qualified => return c.input.qualified_callee(sig.key)
+        RulesSignature.Qualified => return c.input.qualified_callee(sig.key)
         _ => return null
     }
 }
 
-// storage: A key obtained from the signature table always denotes a declaration.
-fn (c: Engine).table_callee(sig: EngineSignature) Callee in c {
+// A key obtained from the signature table always denotes a declaration.
+fn (c: Rules).table_callee(sig: RulesSignature) Callee in c {
     let callee: ?Callee = c.signature_callee(sig)
     if callee == null {
         panic("expected a table signature")
@@ -47,13 +45,14 @@ fn (c: Engine).table_callee(sig: EngineSignature) Callee in c {
     return callee
 }
 
-// moduleFn also serves existence probes. Only a reader of the declaration
-// needs to decode it; subsequent borrows use signature_callee directly.
-// storage: Installed callee by slot, decoded lazily into the journaled lookup cache.
-fn (c: mut Engine)->project_signature(sig: EngineSignature) !BodyError {
+// A lookup may only ask whether the function exists. Only a reader of the
+// declaration needs to decode it; subsequent borrows use signature_callee
+// directly. Installed callee by slot, decoded lazily into the journaled lookup
+// cache.
+fn (c: mut Rules)->project_signature(sig: RulesSignature) !BodyError {
     let slot: u32
     match sig {
-        EngineSignature.Installed => slot = sig.slot
+        RulesSignature.Installed => slot = sig.slot
         _ => return
     }
     if c.signature_callee(sig) != null {
@@ -64,7 +63,7 @@ fn (c: mut Engine)->project_signature(sig: EngineSignature) !BodyError {
     // carries its slot, just as for an ordinary Kova function.
     let decl: SignatureRow = try c->signature_declaration(sig)
     if decl.is_main || decl.misdeclared || decl.shape_error || decl.view_error {
-        return c->unported("zig:tables.zig:Table.sigAt")
+        return c->unhandled("tables:Table.sigAt")
     }
     let owner_count: usize = decl.owner_type_params
     var callee: Callee = decl.callee.clone()
@@ -91,32 +90,30 @@ fn (c: mut Engine)->project_signature(sig: EngineSignature) !BodyError {
     c.input->cache_qualified(u64(slot), own callee)
 }
 
-// zig: tables.zig:Signature.drops
-fn (sig: SignatureRow).engine_drops() bool {
+fn (sig: SignatureRow).drops() bool {
     return sig.fixed_by == "std::Cleanup"
 }
 
-// zig: tables.zig:Signature.arrow
 fn (sig: SignatureRow).arrow() bool {
     return sig.callee.on_value && sig.callee.types.params[0].writable
 }
 
-// A function value has no declaration row: callThrough synthesizes its
-// formals from the function type. All other keys project a table row.
-// storage: Kind of missing signature row, for propagating a failed projection.
-fn (c: mut Engine)->missing_callee(sig: EngineSignature) BodyError {
+// A function value has no declaration row: its formals come from the function
+// type. All other keys project a table row. Kind of missing signature row, for
+// propagating a failed projection.
+fn (c: mut Rules)->missing_callee(sig: RulesSignature) BodyError {
     match sig {
-        EngineSignature.Function, EngineSignature.ProjectedFunction => {
-            return c->unported("zig:calls.zig:callThrough")
+        RulesSignature.Function, RulesSignature.ProjectedFunction => {
+            return c->unhandled("calls:callThrough")
         }
-        _ => return c->unported("zig:tables.zig:Table.sigAt")
+        _ => return c->unhandled("tables:Table.sigAt")
     }
 }
 
-// storage: Offset of a parameter's written type in its declaring file.
-fn (c: mut Engine)->signature_param_start(sig: EngineSignature, k: usize) u32!BodyError {
+// Offset of a parameter's written type in its declaring file.
+fn (c: mut Rules)->signature_param_start(sig: RulesSignature, k: usize) u32!BodyError {
     match sig {
-        EngineSignature.Current => {
+        RulesSignature.Current => {
             let d: ast::Decl = c.file.decls[c.decl]
             match d {
                 ast::Decl.Func => return d.value.params[k].type_name.start
@@ -132,12 +129,12 @@ fn (c: mut Engine)->signature_param_start(sig: EngineSignature, k: usize) u32!Bo
     return callee.types.params[k].start
 }
 
-// storage: Return, place and view fields of the active or selected signature.
-fn (c: mut Engine)->signature_result(sig: EngineSignature) EngineResultType!BodyError {
+// Return, place and view fields of the active or selected signature.
+fn (c: mut Rules)->signature_result(sig: RulesSignature) RulesResultType!BodyError {
     match sig {
-        EngineSignature.Current => {
-            var result = EngineResultType{
-                ret: c.engine_current_result(),
+        RulesSignature.Current => {
+            var result = RulesResultType{
+                ret: c.current_result(),
                 place: c.input.place,
                 view: c.input.view,
                 src: c.input.source_ref,
@@ -170,7 +167,7 @@ fn (c: mut Engine)->signature_result(sig: EngineSignature) EngineResultType!Body
     if callee == null {
         return c->missing_callee(sig)
     }
-    return EngineResultType{
+    return RulesResultType{
         ret: callee.types.ret,
         place: callee.place,
         view: callee.view,
@@ -180,17 +177,16 @@ fn (c: mut Engine)->signature_result(sig: EngineSignature) EngineResultType!Body
     }
 }
 
-// zig: tables.zig:Table.head
-pub fn (c: mut Engine)->engine_head(sig: EngineSignature) String!BodyError {
+pub fn (c: mut Rules)->signature_head(sig: RulesSignature) String!BodyError {
     // A function value's synthetic signature has no declaration or receiver.
     match sig {
-        EngineSignature.ProjectedFunction => {
+        RulesSignature.ProjectedFunction => {
             return "fn ${c.rows.function_signatures[usize(sig.projection)].short}"
         }
         _ => {}
     }
     let row: SignatureRow = try c->signature_declaration(sig)
-    let word: String = engine_fn_word(row.callee.iterator_)
+    let word: String = fn_word(row.callee.iterator_)
     let short: String = row.callee.short.clone()
     let owner: ?String = row.owner_text
     if row.callee.on_value {
@@ -216,7 +212,7 @@ pub fn (c: mut Engine)->engine_head(sig: EngineSignature) String!BodyError {
             // the declaring module, not in the module reporting the error.
             let origin: SourceRef = row.callee.access.src
             let receiver: checked::Type = p.type
-            ty = try c->engine_table_type_name(receiver, origin)
+            ty = try c->table_type_name(receiver, origin)
         }
         return "${word} (${param_name}: ${mode}${ty})${joint}${short}"
     }
@@ -226,72 +222,63 @@ pub fn (c: mut Engine)->engine_head(sig: EngineSignature) String!BodyError {
     return "${word} ${short}"
 }
 
-fn engine_fn_word(iterator_: bool) String {
+fn fn_word(iterator_: bool) String {
     if iterator_ {
         return "iterator"
     }
     return "fn"
 }
 
-// zig: checked.zig:Frozen.get
-fn (s: mut TypeStore)->engine_frozen_info(i: u32) TypeRow!BodyError in s {
+fn (s: mut TypeStore)->frozen_info(i: u32) TypeRow!BodyError in s {
     if s->demand(i) == null {
         return BodyError.PrefixDamage
     }
     return s.row(i)
 }
 
-// zig: checked.zig:Frozen.all
-fn (s: mut TypeStore)->engine_frozen_infos(end: u32) !BodyError {
+fn (s: mut TypeStore)->frozen_infos(end: u32) !BodyError {
     for i in 0..<end {
-        try s->engine_frozen_info(i)
+        try s->frozen_info(i)
     }
 }
 
-// zig: tables.zig:infoAt
-fn (c: mut Engine)->engine_info_at(i: u32) TypeRow!BodyError in c {
+fn (c: mut Rules)->info_at(i: u32) TypeRow!BodyError in c {
     if i < c.input.types.frozen_len() {
-        return try c.input.types->engine_frozen_info(i)
+        return try c.input.types->frozen_info(i)
     }
     return c.input.types.row(i)
 }
 
-// zig: tables.zig:storedTypeAt
-fn (c: mut Engine)->engine_stored_type_at(i: u32) TypeRow!BodyError in c {
-    return try c->engine_info_at(i)
+fn (c: mut Rules)->stored_type_at(i: u32) TypeRow!BodyError in c {
+    return try c->info_at(i)
 }
 
-// zig: tables.zig:Table.typeAt
-fn (c: mut Engine)->engine_table_type_at(i: u32) TypeRow!BodyError in c {
-    return try c->engine_stored_type_at(i)
+fn (c: mut Rules)->table_type_at(i: u32) TypeRow!BodyError in c {
+    return try c->stored_type_at(i)
 }
 
 // The frozen and local runs share one index space. Capture the end before
 // walking, since a body can append instances during a scan.
-// zig: tables.zig:allInfos
-fn (c: mut Engine)->engine_all_infos(end: u32) u32!BodyError {
-    try c.input.types->engine_frozen_infos(math::min(end, c.input.types.frozen_len()))
+fn (c: mut Rules)->all_infos(end: u32) u32!BodyError {
+    try c.input.types->frozen_infos(math::min(end, c.input.types.frozen_len()))
     return end
 }
 
-// zig: tables.zig:storedTypes
-fn (c: Engine).engine_stored_types() u32!BodyError {
+fn (c: Rules).stored_types() u32!BodyError {
     return c.input.types.len()
 }
 
-// zig: tables.zig:Table.allTypes
-fn (c: Engine).engine_table_all_types() u32!BodyError {
-    return try c.engine_stored_types()
+fn (c: Rules).table_all_types() u32!BodyError {
+    return try c.stored_types()
 }
 
 // Rows stay valid while the diagnostic search re-enters the checker.
-struct EngineSigRun {
+struct RulesSigRun {
     start: u32,
     rows: List<SignatureRow> = List<SignatureRow>.new(),
 }
 
-// zig: checked.zig:Frozen.get
-fn (p: Prefix).engine_frozen_signature(slot: u32) SignatureRow!BodyError {
+fn (p: Prefix).frozen_signature(slot: u32) SignatureRow!BodyError {
     let row: SignatureRow!RowError = p.signature_row(slot)
     if row.error != null {
         return BodyError.PrefixDamage
@@ -299,112 +286,95 @@ fn (p: Prefix).engine_frozen_signature(slot: u32) SignatureRow!BodyError {
     return row
 }
 
-// zig: checked.zig:Frozen.all
-fn (input: BodyInput).engine_all_signatures(prefix: ?Prefix) EngineSigRun!BodyError {
+fn (input: BodyInput).all_signatures(prefix: ?Prefix) RulesSigRun!BodyError {
     if prefix != null {
-        var run = EngineSigRun{ start: 0, .. }
+        var run = RulesSigRun{ start: 0, .. }
         for i in 0..<input.written.start {
-            run.rows->push(try prefix.engine_frozen_signature(i))
+            run.rows->push(try prefix.frozen_signature(i))
         }
         return run
     }
-    return EngineSigRun{ start: input.written.start, rows: input.sigs.clone() }
+    return RulesSigRun{ start: input.written.start, rows: input.sigs.clone() }
 }
 
-// zig: tables.zig:Runs.count
 fn (r: DeclarationRuns).count() u32 {
     return r.end - r.start + r.prefix_end
 }
 
-// zig: tables.zig:Runs.idAt
-fn (r: DeclarationRuns).engine_id_at(k: u32) u32 {
-    let n: u32 = r.end - r.start
-    if k < n {
-        return r.start + k
-    }
-    return k - n
-}
-
-// zig: tables.zig:Table.sigCount
-fn (c: Engine).engine_sig_count() u32 {
+fn (c: Rules).sig_count() u32 {
     return u32(c.input.sigs.len()) + c.input.written.start
 }
 
-// zig: tables.zig:Table.sigScanEnd
-fn (c: Engine).engine_sig_scan_end() u32!BodyError {
-    return c.engine_sig_count()
+fn (c: Rules).sig_scan_end() u32!BodyError {
+    return c.sig_count()
 }
 
 // Local rows already live in a contiguous run. Borrow them for the scan.
-// zig: checked.zig:Frozen.all
-fn (input: BodyInput).engine_local_signature_rows() []SignatureRow in input {
+fn (input: BodyInput).local_signature_rows() []SignatureRow in input {
     return input.sigs
 }
 
-// zig: tables.zig:Table.localSigs
-fn (c: Engine).engine_local_sigs() []SignatureRow!BodyError in c {
-    return c.input.engine_local_signature_rows()
+fn (c: Rules).local_sigs() []SignatureRow!BodyError in c {
+    return c.input.local_signature_rows()
 }
 
-// zig: tables.zig:Table.sigRuns
-pub fn (c: Engine).engine_sig_runs() [2]EngineSigRun!BodyError {
-    let installed: EngineSigRun
+pub fn (c: Rules).sig_runs() [2]RulesSigRun!BodyError {
+    let installed: RulesSigRun
     let prefix: ?Prefix = c.input.types.installed()
     if prefix != null {
-        installed = try c.input.engine_all_signatures(prefix)
+        installed = try c.input.all_signatures(prefix)
     } else {
-        installed = EngineSigRun{ start: 0, .. }
+        installed = RulesSigRun{ start: 0, .. }
     }
-    return [own installed, try c.input.engine_all_signatures(null)]
+    return [own installed, try c.input.all_signatures(null)]
 }
 
-// storage: Unbound signature key for a slot in the installed or local run.
-fn (c: Engine).signature_scan_key(slot: u32) EngineSignature {
+// Unbound signature key for a slot in the installed or local run.
+fn (c: Rules).signature_scan_key(slot: u32) RulesSignature {
     if slot < c.input.written.start {
-        return EngineSignature.Installed{ slot: slot }
+        return RulesSignature.Installed{ slot: slot }
     }
-    return EngineSignature.Qualified{ key: u64(slot) }
+    return RulesSignature.Qualified{ key: u64(slot) }
 }
 
-// zig: tables.zig:Table.sigAt
-fn (c: mut Engine)->engine_signature_at(func: u32) EngineSignature!BodyError {
+fn (c: mut Rules)->signature_at(func: u32) RulesSignature!BodyError {
     return try c->signature_key(func)
 }
 
-// storage: Bind a slot to a callable when the declaration is already read.
-fn (c: mut Engine)->signature_key(func: u32) EngineSignature!BodyError {
+// Bind a slot to a callable when the declaration is already read.
+fn (c: mut Rules)->signature_key(func: u32) RulesSignature!BodyError {
     if func < c.input.written.start {
-        let sig = EngineSignature.Installed{ slot: func }
+        let sig = RulesSignature.Installed{ slot: func }
         try c->project_signature(sig)
         return sig
     }
     if c.input.methods.indexed {
         let name: ?String = c.input.named_by_slot.get(func)
         if name != null {
-            return EngineSignature.Named{ name: c.out->intern(name) }
+            return RulesSignature.Named{ name: c.out->intern(name) }
         }
         let attached: ?u32 = c.input.methods.attached_by_slot.get(func)
         if attached != null {
-            return EngineSignature.Attached{ slot: attached }
+            return RulesSignature.Attached{ slot: attached }
         }
     } else {
         // Early checks and standalone inputs have no package indexes.
         for entry in c.input.callees.entries() {
             if entry.value.slot == func {
-                return EngineSignature.Named{ name: c.out->intern(entry.key) }
+                return RulesSignature.Named{ name: c.out->intern(entry.key) }
             }
         }
         for i, callee in c.input.attached {
             if callee.slot == func {
-                return EngineSignature.Attached{ slot: u32(i) }
+                return RulesSignature.Attached{ slot: u32(i) }
             }
         }
     }
     if c.input.qualified_callee(u64(func)) != null {
-        return EngineSignature.Qualified{ key: u64(func) }
+        return RulesSignature.Qualified{ key: u64(func) }
     }
     if !c.input.fact_key.test_ && func == c.input.fact_key.ordinal {
-        return EngineSignature.Current
+        return RulesSignature.Current
     }
     // File call indexes omit declarations not callable by name in this
     // file, including the interface's flattened dispatch slots.
@@ -412,24 +382,24 @@ fn (c: mut Engine)->signature_key(func: u32) EngineSignature!BodyError {
     if local < c.input.sigs.len() && c.input.sigs[local].callee.slot == func {
         let decl: SignatureRow = c.input.sigs[local]
         if decl.misdeclared || decl.shape_error || decl.view_error {
-            return c->unported("zig:tables.zig:Table.sigAt")
+            return c->unhandled("tables:Table.sigAt")
         }
         let callee: Callee = decl.callee.clone()
         c.input->cache_qualified(u64(func), own callee)
-        return EngineSignature.Qualified{ key: u64(func) }
+        return RulesSignature.Qualified{ key: u64(func) }
     }
-    return c->unported("zig:tables.zig:Table.sigAt")
+    return c->unhandled("tables:Table.sigAt")
 }
 
-// storage: File name of a package or installed signature source.
-fn (c: mut Engine)->engine_source_file(origin: SourceRef) String!BodyError {
+// File name of a package or installed signature source.
+fn (c: mut Rules)->source_file(origin: SourceRef) String!BodyError {
     let file: String
     match origin {
         SourceRef.File => file = c.input.source_files[usize(origin.index)].clone()
         SourceRef.Std => {
             let prefix: ?Prefix = c.input.types.installed()
             if prefix == null {
-                return c->unported("zig:tables.zig:Table.sigAt")
+                return c->unhandled("tables:Table.sigAt")
             }
             if usize(origin.index) >= prefix.std_files().len() {
                 return BodyError.PrefixDamage
@@ -437,20 +407,20 @@ fn (c: mut Engine)->engine_source_file(origin: SourceRef) String!BodyError {
             file = prefix.std_files().at(usize(origin.index)).name.clone()
         }
         // The table must resolve the source object before we can quote its file name.
-        SourceRef.Object => return c->unported("zig:tables.zig:Table.sigAt")
+        SourceRef.Object => return c->unhandled("tables:Table.sigAt")
     }
     return file
 }
 
 // A dispatch slot for a std interface can be generated in the package.
-// storage: Signature.name in the local suffix or the installed prefix.
-fn (c: mut Engine)->signature_std_name(slot: u32) String!BodyError {
+// Signature.name in the local suffix or the installed prefix.
+fn (c: mut Rules)->signature_std_name(slot: u32) String!BodyError {
     if slot >= c.input.written.start {
         return c.input.sigs[usize(slot - c.input.written.start)].name.clone()
     }
     let prefix: ?Prefix = c.input.types.installed()
     if prefix == null {
-        return c->unported("zig:tables.zig:Table.sigAt")
+        return c->unhandled("tables:Table.sigAt")
     }
     let name: String!RowError = prefix.signature_spelling_at(slot)
     if name.error != null {
@@ -472,8 +442,9 @@ fn (p: Prefix).signature_spelling_at(slot: u32) String!RowError in p {
     return String.over(try reader->bytes(row))
 }
 
-// storage: Standard-library bit on the declaring source, including package units built as std.
-fn (c: Engine).engine_source_in_std(src: SourceRef) bool {
+// Standard-library bit on the declaring source, including package units built
+// as std.
+fn (c: Rules).source_in_std(src: SourceRef) bool {
     match src {
         SourceRef.File => {
             // A standalone body has no package source table.
@@ -484,7 +455,7 @@ fn (c: Engine).engine_source_in_std(src: SourceRef) bool {
     }
 }
 
-// storage: Source files of the installed type prefix, absent for source-only stores.
+// Source files of the installed type prefix, absent for source-only stores.
 fn (store: TypeStore).installed_files() ?StdFiles in store {
     let prefix: ?Prefix = store.installed()
     if prefix == null {
@@ -493,7 +464,7 @@ fn (store: TypeStore).installed_files() ?StdFiles in store {
     return prefix.std_files()
 }
 
-// storage: Module path at an installed file index.
+// Module path at an installed file index.
 fn installed_module(files: ?StdFiles, file: u32) ?String in files {
     if files == null || usize(file) >= files.files.len() {
         return null
@@ -501,7 +472,8 @@ fn installed_module(files: ?StdFiles, file: u32) ?String in files {
     return files.files[usize(file)].module
 }
 
-// storage: Module ID of a package unit or an installed file, in separate file index spaces.
+// Module ID of a package unit or an installed file, in separate file index
+// spaces.
 fn (m: Modules).type_module(origin: SourceRef, files: ?StdFiles) ?u32 {
     match origin {
         SourceRef.File => return m.origins[usize(origin.index)].module
@@ -516,8 +488,9 @@ fn (m: Modules).type_module(origin: SourceRef, files: ?StdFiles) ?u32 {
     }
 }
 
-// storage: Module spelling on the source unit or installed file. Standalone fixture objects lack a reader.
-fn (c: Engine).engine_source_module(src: SourceRef) ?String in c {
+// Module spelling on the source unit or installed file. Standalone fixture
+// objects lack a reader.
+fn (c: Rules).source_module(src: SourceRef) ?String in c {
     match src {
         SourceRef.File => {
             let file_no: usize = usize(src.index)
@@ -531,52 +504,47 @@ fn (c: Engine).engine_source_module(src: SourceRef) ?String in c {
     }
 }
 
-// zig: tables.zig:sameModule
-fn (c: mut Engine)->engine_same_module(of: SourceRef) bool!BodyError {
-    if c.src.in_std != c.engine_source_in_std(of) {
+fn (c: mut Rules)->same_module(of: SourceRef) bool!BodyError {
+    if c.src.in_std != c.source_in_std(of) {
         return false
     }
-    let module: ?String = c.engine_source_module(of)
+    let module: ?String = c.source_module(of)
     if module == null {
-        return c->unported("zig:tables.zig:sameModule")
+        return c->unhandled("tables:sameModule")
     }
     return c.src.module == module
 }
 
-// zig: tables.zig:seesOwn
-fn (c: mut Engine)->engine_sees_own(of: SourceRef) bool!BodyError {
-    if try c->engine_same_module(of) {
+fn (c: mut Rules)->sees_own(of: SourceRef) bool!BodyError {
+    if try c->same_module(of) {
         return true
     }
-    if !c.engine_source_in_std(of) || c.src.internals.len() == 0 {
+    if !c.source_in_std(of) || c.src.internals.len() == 0 {
         return false
     }
-    let module: ?String = c.engine_source_module(of)
+    let module: ?String = c.source_module(of)
     if module == null {
-        return c->unported("zig:tables.zig:seesOwn")
+        return c->unhandled("tables:seesOwn")
     }
     return c.src.internals.contains(module)
 }
 
-// zig: tables.zig:ofDep
-fn engine_of_dep(src: diag::Source) bool {
+fn of_dep(src: diag::Source) bool {
     return src.in_dependency()
 }
 
-// zig: tables.zig:editableSource
-fn (c: Engine).engine_editable_source(source: SourceRef) bool {
+fn (c: Rules).editable_source(source: SourceRef) bool {
     match source {
         SourceRef.File => {
             let src: diag::Source = c.declaration_source(usize(source.index))
-            return !src.in_std && !engine_of_dep(src)
+            return !src.in_std && !of_dep(src)
         }
         // Both installed files and the source objects of std fixtures are std.
         SourceRef.Std, SourceRef.Object => return false
     }
 }
 
-// zig: tables.zig:Table.find
-fn (c: Engine).engine_table_find(name: String) ?u32!BodyError {
+fn (c: Rules).table_find(name: String) ?u32!BodyError {
     let slot: ?u32!RowError = c.input.function_names.get(c.input.types.installed(), name)
     if slot.error != null {
         return BodyError.PrefixDamage
@@ -584,8 +552,7 @@ fn (c: Engine).engine_table_find(name: String) ?u32!BodyError {
     return slot
 }
 
-// zig: tables.zig:Modules.find
-fn (m: Modules).engine_modules_find(path: String) ?u32 {
+fn (m: Modules).modules_find(path: String) ?u32 {
     let exact: ?u32 = m.by_path.get(path)
     if exact != null {
         return exact
@@ -593,8 +560,7 @@ fn (m: Modules).engine_modules_find(path: String) ?u32 {
     return m.by_names.get(path)
 }
 
-// zig: tables.zig:FileScope.lookup
-fn (f: FileScope).engine_file_scope_lookup(modules: Modules, name: String) ?u32 {
+fn (f: FileScope).file_scope_lookup(modules: Modules, name: String) ?u32 {
     if f.bound_modules != null {
         return f.lookup(modules, name)
     }
@@ -619,16 +585,14 @@ fn (f: FileScope).engine_file_scope_lookup(modules: Modules, name: String) ?u32 
     if found != null {
         return found
     }
-    return modules.engine_modules_find(name)
+    return modules.modules_find(name)
 }
 
-// zig: tables.zig:Table.findType
-fn (c: Engine).engine_table_find_type(name: String) ?u32!BodyError {
-    return try c.engine_type_index(name)
+fn (c: Rules).table_find_type(name: String) ?u32!BodyError {
+    return try c.type_index(name)
 }
 
-// zig: types.zig:typeIndex
-fn (c: Engine).engine_type_index(text: String) ?u32!BodyError {
+fn (c: Rules).type_index(text: String) ?u32!BodyError {
     let installed: ?Prefix = c.input.types.installed()
     let sep: ?usize = text.last_index_of("::")
     if sep == null {
@@ -640,14 +604,14 @@ fn (c: Engine).engine_type_index(text: String) ?u32!BodyError {
         }
         let local: ?u32
         if !c.src.in_std && prefix.len() == 0 {
-            local = try c.input.type_names.engine_slot(installed, text)
+            local = try c.input.type_names.slot(installed, text)
         } else {
             if prefix.len() + 2 + text.len() > 256 {
                 return null
             }
             local = try c.input.type_names.qualified_slot(installed, prefix, text)
         }
-        if local == null && (c.src.in_std || engine_is_builtin_name(text)) {
+        if local == null && (c.src.in_std || is_library_type_name(text)) {
             if 5 + text.len() > 256 {
                 return null
             }
@@ -660,16 +624,16 @@ fn (c: Engine).engine_type_index(text: String) ?u32!BodyError {
     }
     let head: String = text[..<sep]
     if head == "std" {
-        return try c.input.type_names.engine_slot(installed, text)
+        return try c.input.type_names.slot(installed, text)
     }
-    let m: ?u32 = c.input.scope.engine_file_scope_lookup(c.input.modules, head)
+    let m: ?u32 = c.input.scope.file_scope_lookup(c.input.modules, head)
     if m == null {
         return null
     }
     let prefix: String = c.input.modules.prefixes[usize(m)]
     let rest: String = text[(sep + 2)..]
     if prefix.len() == 0 {
-        return try c.input.type_names.engine_slot(installed, rest)
+        return try c.input.type_names.slot(installed, rest)
     }
     if prefix.len() + 2 + rest.len() > 256 {
         return null
@@ -685,10 +649,10 @@ fn (names: Names).qualified_slot(installed: ?Prefix, prefix: String, name: Strin
     key[..<split] = prefix
     key[split..<(split + 2)] = "::"
     key[(split + 2)..<end] = name
-    return try names.engine_slot(installed, String.over(key[..<end]))
+    return try names.slot(installed, String.over(key[..<end]))
 }
 
-fn (names: Names).engine_slot(installed: ?Prefix, key: String) ?u32!BodyError {
+fn (names: Names).slot(installed: ?Prefix, key: String) ?u32!BodyError {
     let slot: ?u32!RowError = names.get(installed, key)
     if slot.error != null {
         return BodyError.PrefixDamage
@@ -696,7 +660,6 @@ fn (names: Names).engine_slot(installed: ?Prefix, key: String) ?u32!BodyError {
     return slot
 }
 
-// zig: tables.zig:Signature.attachedTo
 fn (sig: SignatureRow).attached_to() ?u32 {
     if sig.callee.owner != null {
         return sig.callee.owner
@@ -707,7 +670,6 @@ fn (sig: SignatureRow).attached_to() ?u32 {
     return null
 }
 
-// zig: tables.zig:Signature.builtin
 pub fn (sig: SignatureRow).builtin() ?checked::Type {
     if sig.callee.owner == null {
         return sig.owner_type
@@ -715,12 +677,11 @@ pub fn (sig: SignatureRow).builtin() ?checked::Type {
     return null
 }
 
-// zig: tables.zig:Table.findBuiltin
-pub fn (c: mut Engine)->engine_find_builtin(t: checked::Type, name: String) ?u32!BodyError {
-    let indexes: EngineTypeIndexes = try c->engine_indexes()
+pub fn (c: mut Rules)->find_builtin(t: checked::Type, name: String) ?u32!BodyError {
+    let indexes: RulesTypeIndexes = try c->indexes()
     let count: usize = indexes.builtins.len()
     for i in 0..<count {
-        let scan: EngineTypeIndexes = try c->engine_indexes()
+        let scan: RulesTypeIndexes = try c->indexes()
         let slot: u32 = scan.builtins[i]
         let cached: usize = scan.builtin_keys.len()
         if c.builtin_indexes != null || slot >= c.input.written.start || i > cached {
@@ -747,13 +708,12 @@ pub fn (c: mut Engine)->engine_find_builtin(t: checked::Type, name: String) ?u32
     return null
 }
 
-// zig: tables.zig:Table.stdType
-fn (c: mut Engine)->engine_std_type(name: String) ?u32!BodyError {
+fn (c: mut Rules)->std_type(name: String) ?u32!BodyError {
     // std_decls uses declaration spellings such as tty::Terminal. The
     // package lookup index instead keys that type by std::tty::Terminal.
     let slot: ?u32
     if c.input.types.installed() != null {
-        let indexes: EngineTypeIndexes = try c->engine_indexes()
+        let indexes: RulesTypeIndexes = try c->indexes()
         slot = indexes.std_decls.get(name)
     } else {
         let read: ?u32!RowError = c.input.types.std_decl(name)
@@ -768,9 +728,8 @@ fn (c: mut Engine)->engine_std_type(name: String) ?u32!BodyError {
     return slot
 }
 
-// zig: tables.zig:Table.findAttached
-fn (c: mut Engine)->engine_find_attached(s: u32, name: String) ?u32!BodyError {
-    let decl: u32 = (try c->engine_table_type_at(s)).decl(s)
+fn (c: mut Rules)->find_attached(s: u32, name: String) ?u32!BodyError {
+    let decl: u32 = (try c->table_type_at(s)).decl(s)
     if c.input.methods.indexed {
         let bucket: ?usize = c.input.methods.owners.get(decl)
         if bucket != null {
@@ -805,8 +764,7 @@ fn (c: mut Engine)->engine_find_attached(s: u32, name: String) ?u32!BodyError {
     return slot
 }
 
-// zig: tables.zig:Table.isRejected
-pub fn (c: Engine).engine_is_rejected(receiver: String, name: String) bool {
+pub fn (c: Rules).is_rejected(receiver: String, name: String) bool {
     for r in c.input.rejected {
         if r.receiver == receiver && r.name == name {
             return true
@@ -815,19 +773,19 @@ pub fn (c: Engine).engine_is_rejected(receiver: String, name: String) bool {
     return false
 }
 
-// storage: Declaration ordinal from the active body or the selected callee.
-fn (c: mut Engine)->signature_slot(sig: EngineSignature) u32!BodyError {
+// Declaration ordinal from the active body or the selected callee.
+fn (c: mut Rules)->signature_slot(sig: RulesSignature) u32!BodyError {
     // An unbound qualified key names the declaration directly, even when a
     // scan has not (and need not) projected the callable.
     match sig {
-        EngineSignature.Qualified => {
+        RulesSignature.Qualified => {
             if sig.key <= u64(u32.MAX) {
                 return u32(sig.key)
             }
         }
-        EngineSignature.Installed => return sig.slot
-        EngineSignature.ProjectedFunction => return c->missing_callee(sig)
-        EngineSignature.Current => {
+        RulesSignature.Installed => return sig.slot
+        RulesSignature.ProjectedFunction => return c->missing_callee(sig)
+        RulesSignature.Current => {
             if c.input.fact_key.test_ {
                 return c->missing_callee(sig)
             }
@@ -843,14 +801,13 @@ fn (c: mut Engine)->signature_slot(sig: EngineSignature) u32!BodyError {
 }
 
 // Read by key without projecting the callable.
-// zig: tables.zig:Table.sigAt
-fn (c: mut Engine)->engine_signature_row(sig: EngineSignature) SignatureRow!BodyError in c {
+fn (c: mut Rules)->signature_row(sig: RulesSignature) SignatureRow!BodyError in c {
     let slot: u32 = try c->signature_slot(sig)
     return try c.input->declaration_at(slot)
 }
 
-// storage: Unbound declaration row for a signature key.
-fn (c: mut Engine)->signature_declaration(sig: EngineSignature) SignatureRow!BodyError in c {
+// Unbound declaration row for a signature key.
+fn (c: mut Rules)->signature_declaration(sig: RulesSignature) SignatureRow!BodyError in c {
     let slot: u32 = try c->signature_slot(sig)
     return try c.input->declaration_at(slot)
 }
@@ -871,7 +828,7 @@ fn (input: mut BodyInput)->declaration_at(slot: u32) SignatureRow!BodyError in i
     if prefix == null {
         return BodyError.PrefixDamage
     }
-    let row: SignatureRow = try prefix.engine_frozen_signature(slot)
+    let row: SignatureRow = try prefix.frozen_signature(slot)
     input.types.prefix_signatures->put(slot, own row)
     return input.loaded_declaration(slot)
 }
@@ -893,8 +850,8 @@ fn (row: SignatureRow).std_runtime_body(module: String, installed: bool) ?checke
         if row.name == "[]T.sum" {
             return checked::Runtime.Sum
         }
-        // The source row keeps the receiver's spelling, before declaredName
-        // rewrites Slice<T> to []T and removes its constraints.
+        // The source row keeps the receiver's spelling, before Slice<T> becomes []T
+        // and loses its constraints.
         let receiver: ?String = row.owner_text
         if (
             !installed
@@ -945,8 +902,7 @@ fn (row: SignatureRow).std_runtime_body(module: String, installed: bool) ?checke
     return null
 }
 
-// zig: tables.zig:Iface.reaches
-fn (c: mut Engine)->engine_iface_reaches(k: u32, to: u32) bool!BodyError {
+fn (c: mut Rules)->iface_reaches(k: u32, to: u32) bool!BodyError {
     if k == to {
         return true
     }
@@ -977,27 +933,25 @@ fn (p: Prefix).installed_iface_ancestors(object: ObjectRef) List<u32>!RowError {
     return try reader->frozen_iface_ancestors(row, mut src)
 }
 
-// zig: tables.zig:Iface.statics
-pub fn (c: mut Engine)->engine_required_type_header(iface: u32, name: String) ?String!BodyError {
-    let entry: ?EngineRequiredSlot = try c->engine_required_slot(iface, name)
+pub fn (c: mut Rules)->required_type_header(iface: u32, name: String) ?String!BodyError {
+    let entry: ?RulesRequiredSlot = try c->required_slot(iface, name)
     if entry == null {
         return null
     }
     if entry.header == null {
-        return c->unported("zig:tables.zig:Iface.statics")
+        return c->unhandled("tables:Iface.statics")
     }
     return entry.header
 }
 
-struct EngineRequiredSlot {
+struct RulesRequiredSlot {
     iface: u32,
     slot: u32,
     name: String,
     header: ?String,
 }
 
-// zig: tables.zig:Iface.statics
-fn (c: mut Engine)->engine_required_slot(iface: u32, name: ?String) ?EngineRequiredSlot!BodyError {
+fn (c: mut Rules)->required_slot(iface: u32, name: ?String) ?RulesRequiredSlot!BodyError {
     if c.input.types->demand(iface) == null {
         return BodyError.PrefixDamage
     }
@@ -1010,7 +964,7 @@ fn (c: mut Engine)->engine_required_slot(iface: u32, name: ?String) ?EngineRequi
         if prefix == null {
             return BodyError.PrefixDamage
         }
-        let header: ?EngineRequiredSlot!RowError = prefix.required_slot(iface, object, name)
+        let header: ?RulesRequiredSlot!RowError = prefix.required_slot(iface, object, name)
         if header.error != null {
             return BodyError.PrefixDamage
         }
@@ -1019,14 +973,14 @@ fn (c: mut Engine)->engine_required_slot(iface: u32, name: ?String) ?EngineRequi
     return source_required_slot(c.input.sigs, iface, name)
 }
 
-fn source_required_slot(sigs: []SignatureRow, iface: u32, name: ?String) ?EngineRequiredSlot {
+fn source_required_slot(sigs: []SignatureRow, iface: u32, name: ?String) ?RulesRequiredSlot {
     for decl in sigs {
         if (
             decl.callee.owner == iface
             && decl.callee.kind == SignatureKind.Required
             && (name == null || decl.callee.short == name)
         ) {
-            return EngineRequiredSlot{
+            return RulesRequiredSlot{
                 iface: iface,
                 slot: decl.callee.slot,
                 name: decl.callee.short.clone(),
@@ -1041,7 +995,7 @@ fn (p: Prefix).required_slot(
     iface: u32,
     object: ObjectRef,
     name: ?String,
-) ?EngineRequiredSlot!RowError {
+) ?RulesRequiredSlot!RowError {
     if p.from_source() {
         return source_required_slot(p.live[0].sigs, iface, name)
     }
@@ -1068,7 +1022,7 @@ fn (reader: mut In)->frozen_iface_ancestors(row: []u8, src: mut diag::Source) Li
     return try reader->words(row)
 }
 
-fn frozen_required_slot(iface: u32, row: []u8, name: ?String) ?EngineRequiredSlot!RowError {
+fn frozen_required_slot(iface: u32, row: []u8, name: ?String) ?RulesRequiredSlot!RowError {
     var reader = In{ form: RefForm.Image, .. }
     var src: diag::Source = diag::Source.init("", "")
     try reader->frozen_iface_ancestors(row, mut src)
@@ -1079,7 +1033,7 @@ fn frozen_required_slot(iface: u32, row: []u8, name: ?String) ?EngineRequiredSlo
         try reader->flag(row)  // automatic format
         if name == null || header.name == name {
             let text: String = header.render(src)
-            return EngineRequiredSlot{
+            return RulesRequiredSlot{
                 iface: iface,
                 slot: slot,
                 name: own header.name,
@@ -1245,13 +1199,12 @@ fn (r: mut In)->frozen_ast_name(row: []u8, src: mut diag::Source) ast::Name!RowE
     return ast::Name{ start: n.start, spelling: src->synthesize_spelling(n.text) }
 }
 
-struct EngineDispatchSlot {
+struct RulesDispatchSlot {
     sig: u32,
     format: bool,
 }
 
-// zig: tables.zig:Iface.functions
-fn engine_count_interface_methods(slots: []EngineDispatchSlot) usize {
+fn count_interface_methods(slots: []RulesDispatchSlot) usize {
     var n: usize = 0
     for slot in slots {
         if !slot.format {
@@ -1261,8 +1214,8 @@ fn engine_count_interface_methods(slots: []EngineDispatchSlot) usize {
     return n
 }
 
-// storage: Iface.slots is the owner's dispatch run, including automatic format.
-fn (c: mut Engine)->engine_dispatch_slots(iface: u32) List<EngineDispatchSlot>!BodyError {
+// Iface.slots is the owner's dispatch run, including automatic format.
+fn (c: mut Rules)->dispatch_slots(iface: u32) List<RulesDispatchSlot>!BodyError {
     if c.input.types->demand(iface) == null {
         return BodyError.PrefixDamage
     }
@@ -1273,27 +1226,27 @@ fn (c: mut Engine)->engine_dispatch_slots(iface: u32) List<EngineDispatchSlot>!B
             return BodyError.PrefixDamage
         }
         if c.input.types.prefix_dispatch == null {
-            let runs: Map<u32, List<EngineDispatchSlot>>!RowError = p.installed_dispatch_runs()
+            let runs: Map<u32, List<RulesDispatchSlot>>!RowError = p.installed_dispatch_runs()
             if runs.error != null {
                 return BodyError.PrefixDamage
             }
             c.input.types.prefix_dispatch = own runs
         }
-        let run: ?List<EngineDispatchSlot> = c.input.types.prefix_dispatch.get(iface)
+        let run: ?List<RulesDispatchSlot> = c.input.types.prefix_dispatch.get(iface)
         if run == null {
-            return List<EngineDispatchSlot>.new()
+            return List<RulesDispatchSlot>.new()
         }
         return run.clone()
     }
-    var slots = List<EngineDispatchSlot>.new()
-    let every: bool = info.name == "std::Format" && c.engine_source_in_std(info.src)
+    var slots = List<RulesDispatchSlot>.new()
+    let every: bool = info.name == "std::Format" && c.source_in_std(info.src)
     for decl in c.input.sigs {
         if decl.callee.owner == iface && decl.callee.kind == SignatureKind.Dispatch {
             // Package signatures use an absent declaring position for implicit format.
             let automatic: bool = (
                 every || (decl.callee.short == "format" && decl.line == 0 && decl.name_start == 0)
             )
-            slots->push(EngineDispatchSlot{ sig: decl.callee.slot, format: automatic })
+            slots->push(RulesDispatchSlot{ sig: decl.callee.slot, format: automatic })
         }
     }
     return slots
@@ -1309,8 +1262,8 @@ struct DispatchFormat {
 // Rebound slots keep the declaring source position. The original format
 // may come later, so resolve the last format of each interface only after
 // every signature (including non-dispatch rows) has decoded successfully.
-fn (p: Prefix).installed_dispatch_runs() Map<u32, List<EngineDispatchSlot>>!RowError {
-    var runs = Map<u32, List<EngineDispatchSlot>>.new()
+fn (p: Prefix).installed_dispatch_runs() Map<u32, List<RulesDispatchSlot>>!RowError {
+    var runs = Map<u32, List<RulesDispatchSlot>>.new()
     var rebound = Map<u32, DispatchFormat>.new()
     var originals = List<DispatchFormat>.new()
     for j in 0..<try p.count(std_assets::PrefixSection.Signatures) {
@@ -1333,14 +1286,14 @@ fn (p: Prefix).installed_dispatch_runs() Map<u32, List<EngineDispatchSlot>>!RowE
             continue
         }
         if !runs.contains(owner) {
-            runs->put(owner, List<EngineDispatchSlot>.new())
+            runs->put(owner, List<RulesDispatchSlot>.new())
         }
-        let slots: mut List<EngineDispatchSlot> = mut runs->at(owner)
+        let slots: mut List<RulesDispatchSlot> = mut runs->at(owner)
         if !original && decl.callee.short == "format" {
             site.at = slots.len()
             rebound->put(owner, site)
         }
-        slots->push(EngineDispatchSlot{ sig: u32(j), format: original })
+        slots->push(RulesDispatchSlot{ sig: u32(j), format: original })
     }
     for entry in rebound.entries() {
         let site: DispatchFormat = entry.value
@@ -1355,10 +1308,10 @@ fn (p: Prefix).installed_dispatch_runs() Map<u32, List<EngineDispatchSlot>>!RowE
     return runs
 }
 
-// storage: Signature.name before diagnostic qualification.
-fn (c: mut Engine)->signature_raw_name(sig: EngineSignature) String!BodyError {
+// Signature.name before diagnostic qualification.
+fn (c: mut Rules)->signature_raw_name(sig: RulesSignature) String!BodyError {
     match sig {
-        EngineSignature.ProjectedFunction => {
+        RulesSignature.ProjectedFunction => {
             let callee: ?Callee = c.signature_callee(sig)
             if callee == null {
                 return c->missing_callee(sig)
@@ -1371,8 +1324,8 @@ fn (c: mut Engine)->signature_raw_name(sig: EngineSignature) String!BodyError {
     return try c->signature_std_name(slot)
 }
 
-// storage: Bind a deferred argument's declaring source in the package checker.
-fn (c: mut Engine)->argument_source(src: SourceRef) {
+// Bind a deferred argument's declaring source in the package checker.
+fn (c: mut Rules)->argument_source(src: SourceRef) {
     if src != c.input.source_ref {
         match src {
             SourceRef.File => c.src = c.declaration_source(usize(src.index)).clone()
@@ -1382,8 +1335,7 @@ fn (c: mut Engine)->argument_source(src: SourceRef) {
     }
 }
 
-// zig: checked.zig:Frozen.get
-fn (p: Prefix).engine_frozen_constant(slot: u32) ConstantRow!BodyError {
+fn (p: Prefix).frozen_constant(slot: u32) ConstantRow!BodyError {
     let row: ConstantRow!RowError = p.constant_row(slot)
     if row.error != null {
         return BodyError.PrefixDamage
@@ -1391,45 +1343,37 @@ fn (p: Prefix).engine_frozen_constant(slot: u32) ConstantRow!BodyError {
     return row
 }
 
-// zig: checked.zig:Frozen.all
-fn (input: BodyInput).engine_frozen_constants() List<ConstantRow>!BodyError {
+fn (input: BodyInput).frozen_constants() List<ConstantRow>!BodyError {
     var rows = List<ConstantRow>.new()
     let prefix: ?Prefix = input.types.installed()
     for i in 0..<input.consts.frozen {
         if prefix == null {
             return BodyError.PrefixDamage
         }
-        rows->push(try prefix.engine_frozen_constant(i))
+        rows->push(try prefix.frozen_constant(i))
     }
     return rows
 }
 
 // The local run stays in the input. Capture its end alongside the decoded prefix.
-struct EngineConstRuns {
+struct RulesConstRuns {
     installed: List<ConstantRow>,
     end: u32,
 }
 
-// zig: tables.zig:Consts.runs
-fn (c: Engine).engine_const_runs() EngineConstRuns!BodyError {
-    return EngineConstRuns{
-        installed: try c.input.engine_frozen_constants(),
+fn (c: Rules).const_runs() RulesConstRuns!BodyError {
+    return RulesConstRuns{
+        installed: try c.input.frozen_constants(),
         end: c.input.consts.frozen + u32(c.input.consts.rows.len()),
     }
 }
 
-// zig: tables.zig:Signatures.edit
 // The caller holds the local job index. Test jobs occupy rows but not signature slots.
-fn engine_signatures_edit(jobs: mut List<PackageJob>, at: usize, pair: u32) {
+fn signatures_edit(jobs: mut List<PackageJob>, at: usize, pair: u32) {
     jobs[at].pair = pair
 }
 
-// zig: tables.zig:Signatures.append
-fn engine_signatures_append(
-    jobs: mut List<PackageJob>,
-    attached: mut List<Callee>,
-    job: own PackageJob,
-) {
+fn signatures_append(jobs: mut List<PackageJob>, attached: mut List<Callee>, job: own PackageJob) {
     let sig: ?Callee = job.callee
     if sig != null && sig.kind == SignatureKind.Declared && sig.owner != null {
         // Attached lookups retain declaration order: the original wins over its twin.
@@ -1438,13 +1382,13 @@ fn engine_signatures_append(
     jobs->push(own job)
 }
 
-// storage: Type arguments of a call or instance in the demand tape.
+// Type arguments of a call or instance in the demand tape.
 pub fn (w: WitnessReplay).arguments(run: checked::Range) []checked::Type in w {
     return w.type_words[usize(run.start)..<usize(run.start + run.len)]
 }
 
-// storage: A cached ownership witness points at the prefix's field object.
-fn (c: Engine).engine_held_field(ref: ObjectRef) Field!BodyError {
+// A cached ownership witness points at the prefix's field object.
+fn (c: Rules).held_field(ref: ObjectRef) Field!BodyError {
     let prefix: ?Prefix = c.input.types.installed()
     if prefix == null {
         return BodyError.PrefixDamage
@@ -1467,8 +1411,9 @@ fn (c: Engine).engine_held_field(ref: ObjectRef) Field!BodyError {
     return field
 }
 
-// storage: Project a package source offset into the saved demand site's line and column.
-fn (c: Engine).instance_site(src: SourceRef, at: u32) ?InstanceSite {
+// Project a package source offset into the saved demand site's line and
+// column.
+fn (c: Rules).instance_site(src: SourceRef, at: u32) ?InstanceSite {
     match src {
         SourceRef.File => {
             let unit = usize(src.index)

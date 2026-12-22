@@ -1,0 +1,1288 @@
+//! A read-only receiver is not an owner. Moving out of a writable
+//! receiver also needs a replacement: the caller still owns the record.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (s: mut Walk)->move_at(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    explicit: bool,
+) {
+    if (
+        s.reason == 0
+        && !s.view
+        && (s.path & 1) != 0
+        && s.parameters == 1
+        && s.method != null
+        && s.root(s.path) == 1
+        && !s.locals[0].owned
+        && !s->plain(b, t)
+    ) {
+        // An explicit take may instead suggest removing `own`. That edit
+        // needs a proof about later uses of the binding and its root.
+        if !explicit && s->receiver_move(b, src, a, e, t) {
+            s.path = 0
+            return
+        }
+    }
+    let sink: ?OwnerSink = s.statement_sink(b, src, a, e, t)
+    if s->items_moved(b, src, a, e, t, sink) {
+        return
+    }
+    if explicit && s.reason == 0 && s.view && sink != null && !s->plain(b, t) {
+        let before: usize = s.reports.items.len()
+        s->item_sink(b, src, a, e, t, sink)
+        if s.reports.items.len() != before {
+            return
+        }
+    }
+    if explicit && s.view && s.in_own_items(b) {
+        s->stop(55)
+        return
+    }
+    if (
+        explicit
+        && s.reason == 0
+        && s.path != 0
+        && (
+            s.view
+            || !s.locals[s.root(s.path) - 1].owned
+            || s.locals[s.root(s.path) - 1].state.loan != 0
+        )
+        && s->borrowed_binding(b, src, a, e, t, false)
+    ) {
+        s.path = 0
+        s.view = false
+        return
+    }
+    // An item read never transfers the container's ownership. Only the
+    // proven item refusal above can consume that form.
+    if explicit {
+        match s.access_kind(src, a, e.strip_parens(a)) {
+            ast::ExprKind.Index, ast::ExprKind.MethodCall => {
+                if !s->held_item(b, src, a, e, t) {
+                    s->stop(308)
+                }
+                return
+            }
+            _ => {}
+        }
+    }
+    s->take(b, t, explicit)
+    if s.reason == 55 && s->returned_parameter(b, src, a, e, t) {
+        s.reason = 0
+        s.path = 0
+    }
+    if s.reason == 55 {
+        if sink != null {
+            if !s->move_stays(b, src, a, e, t, sink) && s.view && !explicit {
+                let before: usize = s.reports.items.len()
+                s->item_sink(b, src, a, e, t, sink)
+                if s.reports.items.len() != before {
+                    s.reason = 0
+                }
+            }
+            if s.reason == 55 {
+                s->made_field(b, src, a, e, t, sink)
+            }
+        }
+        if s.reason == 55 && explicit && t == checked::STRING && s.drops.scopes.len() != 0 {
+            let stmt: ast::Stmt = (
+                a.all_statements()[usize(s.drops.scopes[s.drops.scopes.len() - 1].statement)]
+            )
+            match stmt {
+                ast::Stmt.Local => {
+                    let d: ast::Local = stmt.value
+                    if sink != null && d.mutable {
+                        s->view_variable(b, src, a, d, e)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if s.reason == 55 || s.reason == 56 {
+        s.unmoved = WalkUnmoved{ path: s.path, view: s.view, type: t }
+    }
+    if s.reason == 56 && s->blocked_field(b, src, a, e, t, explicit) {
+        s.reason = 0
+        s.path = 0
+    }
+}
+
+// Whether `e` is given to a parameter that takes its items with `own []T`.
+fn (s: Walk).is_items_arg(a: ast::Arena, e: ast::ExprRef) bool {
+    let arg: ?u32 = s.own_items_arg
+    if arg == null {
+        return false
+    }
+    return taken_place(a, ast::ExprRef{ index: arg }).strip_parens(a) == e.strip_parens(a)
+}
+
+fn (b: BodyInput).holds_items(t: checked::Type) bool {
+    let id: ?u32 = t.named_index()
+    return (
+        id != null
+        && b.types.holds(id)
+        && (
+            b.is_loaded_slice(t)
+            || b.types.row(id).array != null
+            || b.types.list_fields(b.types.row(id), false) != null
+        )
+    )
+}
+
+// Whether the value just read lies in what an `own []T` parameter holds.
+fn (s: Walk).in_own_items(b: BodyInput) bool {
+    let slot: usize = s.root(s.path)
+    return (
+        slot != 0
+        && slot <= s.parameters
+        && s.locals[slot - 1].owned
+        && b.is_loaded_slice(s.locals[slot - 1].type)
+    )
+}
+
+// The items an `own []T` parameter holds go on whole only to another one.
+fn (s: mut Walk)->items_moved(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    sink: ?OwnerSink,
+) bool {
+    let slot: usize = s.root(s.path)
+    if (
+        s.reason != 0
+        || s.view
+        || !s.in_own_items(b)
+        || s.path != u32(slot) * 2
+        || s->plain(b, t)
+        || s.is_items_arg(a, e)
+    ) {
+        return false
+    }
+    let id: ?u32 = t.named_index()
+    if sink == null || id == null {
+        s->stop(55)
+        return true
+    }
+    let x: String = s.parameter_name(slot)
+    let item: String = b.table_type_name(b.types.row(id).args[0], src, b.units)
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "own-items",
+        "`${x}` holds the items `${b.name}` takes with `own`, which go on whole only where `own []T` takes them, so they can't be moved ${sink.into}",
+        "read them where they lie, as `${x}[i]` or `for x in ${x}`; to keep them, move them into a list: `List<${item}>.from(${x})`",
+    )
+    s.path = 0
+    return true
+}
+
+// `own xs[i]` and `own m.at(k)`: the container still holds the item.
+fn (s: mut Walk)->held_item(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    if s.reason != 0 || !s.view || s->plain(b, t) {
+        return false
+    }
+    // One item where a run of them goes has the wrong type first.
+    if s.is_items_arg(a, e) && !b.holds_items(t) {
+        return false
+    }
+    let node: ast::Expr = a.expr(e.strip_parens(a))
+    let x: String = src.text[usize(node.start)..<usize(node.end)]
+    let holder: ast::ExprRef
+    let what: String
+    let place: String
+    match node.kind {
+        ast::ExprKind.Index => {
+            holder = node.kind.object
+            what = "an item of"
+            place = x.clone()
+        }
+        ast::ExprKind.MethodCall => {
+            // Any other call may hand out a view that nothing can replace.
+            if node.kind.name.text(src) != "at" || node.kind.args.count != 1 {
+                return false
+            }
+            holder = node.kind.object
+            what = "a value in"
+            place = "${source_of(src, a, holder)}->${src.text[usize(node.kind.name.start)..<usize(node.end)]}"
+        }
+        _ => return false
+    }
+    let root: String = source_of(src, a, holder)
+    let take: String
+    if s.path == 0 {
+        take = "name `${root}` in a `var` first, and take the item out of that"
+    } else {
+        take = "take it out with `mem::replace(mut ${place}, …)`, which leaves another in its place"
+    }
+    var seen = Set<u32>.new()
+    let fix: String
+    if b.types.cloned_of(t, mut seen) == Has.Yes {
+        fix = "to only read it, remove `own`; or move a copy: `${x}.clone()`; or ${take}"
+    } else {
+        fix = "to only read it, remove `own`; or ${take}"
+    }
+    s.reports->add(
+        src,
+        node.start,
+        "move-item",
+        "`${x}` is ${what} `${root}`, which still holds it, so it can't be moved out",
+        own fix,
+    )
+    s.path = 0
+    s.view = false
+    return true
+}
+
+fn (s: mut Walk)->receiver_move(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    let member_name: ?ast::Name = s.method
+    let receiver: WalkLocal = s.locals[0]
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Field => {}
+        _ => return false
+    }
+    if (
+        member_name == null
+        || t.is_optional()
+        || t.is_union()
+        || receiver.index != 0
+        || receiver.type.is_optional()
+        || b.result != t
+        || b.view != null
+    ) {
+        return false
+    }
+    var seen = Set<u32>.new()
+    if b.types.cloned_of(t, mut seen) != Has.Yes {
+        return false
+    }
+    let field: String = source_of(src, a, e)
+    let ty: String = b.table_type_name(t, src, b.units)
+    let owner: String = b.table_type_name(receiver.type, src, b.units)
+    let name = String.over(s.out.text(s.out.local_row(checked::LocalId.of(s.local_base)).name))
+    let short: String = member_name.text(src)
+    let message: String
+    let advice: String
+    let head: String
+    if receiver.writable {
+        message = "this moves `${field}`, ${diag::an(ty)}, out of the `mut` parameter `${name}`, whose value the caller still owns: something must stay behind"
+        head = "fn (${name}: mut ${owner})->${short}()"
+        let replace: ?String = b.return_replacement(field, t)
+        if replace == null {
+            return false
+        }
+        advice = replace.clone()
+    } else {
+        message = "this moves `${field}`, ${diag::an(ty)}, out of the parameter `${name}`, which only borrows its value"
+        head = "fn (${name}: ${owner}).${short}()"
+        advice = "declare `${short}` on an `own` value, `fn (${name}: own ${owner}).${short}()`, so its callers give `${name}` away, as `(own ${name}).${short}()`"
+    }
+    let view = "return a view: `${head} ${ty} in ${name}`"
+    let copy = "return ${field}.clone()"
+    let fix: String = view_first(view, "${advice}; or move a copy: `${copy}`", false)
+    s.reports->add(src, a.expr(e).start, "move-field", own message, own fix)
+    return true
+}
+
+const CAPABILITY_STAYS: String = "use it where it is: a capability is borrowed, and never given away"
+
+fn (s: Walk).parameter_take(
+    b: BodyInput,
+    src: diag::Source,
+    l: WalkLocal,
+    name: String,
+    ty: String,
+) ?String {
+    if b.types.capability_of(l.type) != null {
+        return CAPABILITY_STAYS
+    }
+    if b.fact_key.test_ {
+        // Its caller is the test runner, which gives nothing away.
+        return null
+    }
+    // Only a handle can be surrendered by a C caller. Other exports
+    // can still copy the parameter, but cannot change its mode to own.
+    if s.exported {
+        if !b.callback_handle(l.type) {
+            return null
+        }
+        return "take it with `own`, `${name}: own ${ty}`, so C gives the handle up"
+    }
+    let take: String
+    if l.index == 0 && s.method != null {
+        let short: String = s.method.text(src)
+        let args: String
+        if s.parameters > 1 {
+            args = "…"
+        } else {
+            args = ""
+        }
+        take = "declare `${short}` on an `own` value, `fn (${name}: own ${ty}).${short}(${args})`, so its callers give `${name}` away, as `(own ${name}).${short}(${args})`"
+    } else {
+        take = "take it with `own`, `${name}: own ${ty}`, so its callers give it away, with `own` before it"
+    }
+    return take
+}
+
+// The move is already illegal. Only the edit depends on later syntax:
+// removing `own` must not leave a view across a write to its source.
+fn (s: mut Walk)->borrowed_binding(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    replacement: bool,
+) bool {
+    if !b.display_ready(t, 0) || t.is_union() || t.is_optional() {
+        return false
+    }
+    var seen = Set<u32>.new()
+    if t != checked::STRING && (s.view || b.types.cloned_of(t, mut seen) != Has.Yes) {
+        return false
+    }
+    let held: String = b.table_type_name(t, src, b.units)
+    let slot: usize = s.root(s.path)
+    let local: WalkLocal = s.locals[slot - 1]
+    if local.state.loan != 0 {
+        return t == checked::STRING && s->given_view(src, a, e, slot, local)
+    }
+    if local.type.is_union() || s.child || s.drops.scopes.len() == 0 || s.root_stmts.count == 0 {
+        return false
+    }
+    let current: u32 = s.drops.scopes[0].statement
+    if current < s.root_stmts.start || current >= s.root_stmts.start + s.root_stmts.count {
+        return false
+    }
+    let scope: WalkScope = s.drops.scopes[s.drops.scopes.len() - 1]
+    let stmt: ast::Stmt = a.all_statements()[usize(scope.statement)]
+    let init: ast::Expr
+    let start: u32
+    let y: String
+    let before: String
+    match stmt {
+        ast::Stmt.Local => {
+            let d: ast::Local = stmt.value
+            if d.value == null || d.pull || d.mutable || scope.statement_end <= scope.statement {
+                return false
+            }
+            init = a.expr(d.value)
+            start = d.start
+            y = d.name.text(src)
+            if d.type_name == null {
+                let end: usize = usize(d.name.start) + y.len()
+                before = "${src.text[usize(start)..<end]}: ${held}${src.text[end..<usize(init.start)]}"
+            } else {
+                before = src.text[usize(start)..<usize(init.start)]
+            }
+        }
+        ast::Stmt.Assign => {
+            let write: ast::Assign = stmt.value
+            let target: u32 = s.path_of(src, a, write.target)
+            if target == 0 || (target & 1) != 0 || write.op != null || write.go_more != null {
+                return false
+            }
+            let dest: usize = s.root(target)
+            if (
+                !replacement
+                && (
+                    s.locals[dest - 1].state.once != 1 || s.declaring_statement(dest) != current + 2
+                )
+            ) {
+                return false
+            }
+            init = a.expr(write.value)
+            start = a.expr(write.target).start
+            y = source_of(src, a, write.target)
+            before = src.text[usize(start)..<usize(init.start)]
+        }
+        _ => return false
+    }
+    if !replacement {
+        match init.kind {
+            ast::ExprKind.Give => {
+                if init.kind.value != e {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    if b.types.unjudged(t) {
+        return false
+    }
+    let x: String = source_of(src, a, e)
+    let id: checked::LocalId = checked::LocalId.of(s.local_base + local.index)
+    let root: String = s.source_name(id)
+    if y == "_" || before.contains("\n") || x.contains("\n") {
+        return false
+    }
+    let copy = "move a copy: `${before}${x}.clone()`"
+    let message: String
+    let fix: String
+    let code: String
+    if s.view {
+        let id_: ?u32 = local.type.named_index()
+        if id_ == null || !b.types.holds(id_) {
+            return false
+        }
+        let row: TypeRow = b.types.row(id_)
+        let k: ast::ExprKind = s.access_kind(src, a, e)
+        code = "move-item"
+        match k {
+            ast::ExprKind.Index => {
+                if source_of(src, a, k.object) != root || b.types.list_fields(row, false) == null {
+                    return false
+                }
+                message = "`${x}` is an item of `${root}`, which the list still holds, so it can't be moved into `${y}`"
+                fix = "${copy}; or take it out of the list: `${root}->pop()` gives the last item, and `mem::replace(mut ${x}, \"\")` leaves another in its place"
+            }
+            ast::ExprKind.MethodCall => {
+                if (
+                    row.generic == null
+                    || !b.types.holds(row.generic)
+                    || k.arrow
+                    || k.name.text(src) != "at"
+                    || k.args.count != 1
+                    || source_of(src, a, k.object) != root
+                ) {
+                    return false
+                }
+                let decl: TypeRow = b.types.row(row.generic)
+                if !decl.src.in_std() || (decl.name != "Map" && decl.name != "std::HandleMap") {
+                    return false
+                }
+                let key: String = source_of(src, a, a.operands.get(k.args)[0])
+                message = "`${x}` is a value in `${root}`, which still holds it, so it can't be moved into `${y}`"
+                fix = "${copy}; or take it out of `${root}`: `${root}->remove(${key})` gives it, and `mem::replace(mut ${root}->at(${key}), \"\")` leaves another in its place"
+            }
+            _ => return false
+        }
+    } else if !local.writable {
+        if (
+            slot > s.parameters
+            || local.owned
+            || s.path_of(src, a, e) != s.path
+            || b.view != null
+            || !b.display_ready(local.type, 0)
+        ) {
+            return false
+        }
+        let ty: String = b.table_type_name(local.type, src, b.units)
+        let take: ?String = s.parameter_take(b, src, local, root, ty)
+        if (s.path & 1) != 0 {
+            code = "move-field"
+            message = "this moves `${x}`, ${diag::an(held)}, out of the parameter `${root}`, which only borrows its value"
+        } else {
+            code = "move-parameter"
+            message = "`${root}` is a parameter, which borrows ${diag::an(ty)} the caller still owns, so it can't be moved into `${y}`"
+        }
+        fix = either_fix(own take, own copy)
+    } else {
+        if slot > s.parameters || local.owned || s.path_of(src, a, e) != s.path {
+            return false
+        }
+        if (s.path & 1) != 0 {
+            code = "move-field"
+            message = "this moves `${x}`, ${diag::an(held)}, out of the `mut` parameter `${root}`, whose value the caller still owns: something must stay behind"
+        } else {
+            code = "move-parameter"
+            message = "`${x}` is a `mut` parameter, whose value the caller still owns and sees after the call, so it can't be moved into `${y}`: something must stay behind"
+        }
+        let mem: ?u32 = b.modules.modules_find("std::mem")
+        if mem == null || b.scope.imported(mem) {
+            return false
+        }
+        if t == checked::STRING {
+            fix = "move it out and leave `\"\"` in its place: `${before}mem::replace(mut ${x}, \"\")`, with `import std::mem`; or ${copy}"
+        } else {
+            let raw: String = src.text[usize(start)..<usize(init.start)]
+            fix = "move it out and leave another value in its place: `${raw}mem::replace(mut ${x}, …)`, with `import std::mem`; or ${copy}"
+        }
+    }
+    let at: u32 = a.expr(e).start
+    let remainder: WalkScope
+    match stmt {
+        ast::Stmt.Assign => remainder = s.drops.scopes[0]
+        _ => remainder = scope
+    }
+    if replacement || b.move_view_breaks(src, a, remainder, y, root) {
+        s.reports->add(src, at, own code, own message, own fix)
+    } else {
+        let view = "${before}${x}"
+        let advice = "remove `own`: `${view}`, a read-only view of it; or ${fix}"
+        let piece = diag::Piece{ start: start, end: init.end, text: own view, .. }
+        s.reports->add_edit(
+            src,
+            at,
+            own code,
+            own message,
+            own advice,
+            List<diag::Piece>.from([own piece]),
+        )
+    }
+    return true
+}
+
+fn (s: mut Walk)->given_view(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    slot: usize,
+    local: WalkLocal,
+) bool {
+    if (
+        s.child
+        || s.drops.scopes.len() == 0
+        || local.state.sources != 0
+        || local.writable
+        || local.type != checked::STRING
+        || slot <= s.parameters
+        || s.path != u32(slot) * 2
+    ) {
+        return false
+    }
+    let stmt: ast::Stmt = (
+        a.all_statements()[usize(s.drops.scopes[s.drops.scopes.len() - 1].statement)]
+    )
+    let value: ?ast::ExprRef
+    match stmt {
+        ast::Stmt.Ret => value = stmt.value.value
+        _ => return false
+    }
+    if value == null {
+        return false
+    }
+    let given: ?FlowGiven = flow_given(src, a, value)
+    if given == null || given.place != e {
+        return false
+    }
+    let loan: u32 = local.state.loan
+    let root: usize = s.root(loan)
+    let owner: WalkLocal = s.locals[root - 1]
+    let place: String
+    let give: String
+    if root <= s.parameters && !owner.owned && owner.type == checked::STRING && (loan & 1) == 0 {
+        place = s.parameter_name(root).clone()
+        give = ""
+    } else if root > s.parameters && root < slot && owner.owned && (loan & 1) != 0 {
+        let init: ?ast::ExprRef = s.binding_value(a, slot)
+        if init == null || s.path_of(src, a, init) != loan || !s.fixed_address(loan) {
+            return false
+        }
+        place = source_of(src, a, init)
+        give = "give the place itself, which gives it up: `${given.name}(own ${place})`; or "
+    } else {
+        return false
+    }
+    let x: String = source_of(src, a, e)
+    let message = "`${x}` is a view of `${place}`, so it can't be moved into `${given.name}`: only an owner can"
+    let fix = "${give}move an owner: `${given.name}(${test_receiver(a, e, x)}.clone())`"
+    s.reports->add(src, a.expr(e).start, "view-store", own message, own fix)
+    return true
+}
+
+// Unlike an owner missing its mark, a caller's parameter cannot be
+// surrendered at all. Keep the whole call in replacement/copy advice.
+fn (s: mut Walk)->parameter_call(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: ast::ExprRef,
+    e: ast::ExprRef,
+    t: checked::Type,
+    callee: u32,
+) {
+    if s.reason != 0 || s.child || s->plain(b, t) || b.fixed_by != null {
+        return
+    }
+    if b.types.capability_of(t) != null {
+        // No parameter can own one: `own std::Io` is refused where it is
+        // declared, and a type parameter at the call.
+        s.path = 0
+        return
+    }
+    // A call alias takes precedence over either operand's move error.
+    for held in s.loans {
+        if held.depth == s.depth && s.argument_overlap(held.path, s.path) {
+            return
+        }
+    }
+    if t == checked::STRING && (s.view || s.locals[s.root(s.path) - 1].state.loan != 0) {
+        let decl: SignatureRow!RowError = b.sig_at(callee)
+        if (
+            decl.error == null
+            && s->reject_view(b, src, a, e, decl.name, a.expr(call).start, a.expr(call).end)
+        ) {
+            return
+        }
+    }
+    if s.view {
+        let row: SignatureRow!RowError = b.sig_at(callee)
+        if row.error == null {
+            s->item_sink(b, src, a, e, t, call_sink(a, call, row.name))
+        }
+        return
+    }
+    let slot: usize = s.root(s.path)
+    if slot > s.parameters {
+        return
+    }
+    let l: WalkLocal = s.locals[slot - 1]
+    if (
+        l.owned
+        || l.state.loan != 0
+        || l.type.is_optional()
+        || l.type.is_union()
+        || t.is_optional()
+        || t.is_union()
+        || s.path_of(src, a, e) != s.path
+        || !b.display_ready(l.type, 0)
+        || !b.display_ready(t, 0)
+    ) {
+        return
+    }
+    let sig: SignatureRow!RowError = b.sig_at(callee)
+    if sig.error != null || b.is_loaded_slice(t) || sig.name == "String.from" {
+        return
+    }
+    if b.types.body_plainness(t) != Plainness.Not {
+        return
+    }
+    let into = "into `${sig.name}`"
+    let id: checked::LocalId = checked::LocalId.of(s.local_base + l.index)
+    let name: String = s.source_name(id)
+    let held: String = b.table_type_name(t, src, b.units)
+    let node: ast::Expr = a.expr(e)
+    let span: ast::Expr = a.expr(call)
+    let before: String = src.text[usize(span.start)..<usize(node.start)]
+    let after: String = src.text[usize(node.end)..<usize(span.end)]
+    let x: String = source_of(src, a, e)
+    let close: bool = closed_into(into)
+    var seen = Set<u32>.new()
+    let copy: ?String
+    if !close && b.types.cloned_of(t, mut seen) == Has.Yes {
+        copy = "move a copy: `${before}${x}.clone()${after}`"
+    } else {
+        copy = null
+    }
+    let message: String
+    let take: ?String
+    let field: bool = (s.path & 1) != 0
+    if l.writable {
+        if !close && t != checked::STRING {
+            return
+        }
+        let mem: ?u32 = b.modules.modules_find("std::mem")
+        if mem == null || b.scope.imported(mem) {
+            return
+        }
+        if close {
+            take = "move it out and leave another value in its place: `${before}mem::replace(mut ${x}, …)${after}`, with `import std::mem`"
+        } else {
+            take = "move it out and leave `\"\"` in its place: `${before}mem::replace(mut ${x}, \"\")${after}`, with `import std::mem`"
+        }
+        if field {
+            message = "this moves `${x}`, ${diag::an(held)}, out of the `mut` parameter `${name}`, whose value the caller still owns: something must stay behind"
+        } else {
+            message = "`${name}` is a `mut` parameter, whose value the caller still owns and sees after the call, so it can't be moved ${into}: something must stay behind"
+        }
+    } else {
+        let ty: String = b.table_type_name(l.type, src, b.units)
+        take = s.parameter_take(b, src, l, name, ty)
+        if take == null {
+            return
+        }
+        if field {
+            message = "this moves `${x}`, ${diag::an(held)}, out of the parameter `${name}`, which only borrows its value"
+        } else {
+            message = "`${name}` is a parameter, which borrows ${diag::an(held)} the caller still owns, so it can't be moved ${into}"
+        }
+    }
+    let fix: String = either_fix(own take, own copy)
+    if field {
+        s.reports->add(src, node.start, "move-field", own message, own fix)
+    } else {
+        s.reports->add(src, node.start, "move-parameter", own message, own fix)
+    }
+    s.path = 0
+}
+
+// The item that `xs[i]`, `xs[i].a` or `xs[i].a.b` names or lies in.
+fn (s: Walk).item_of(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
+    var at: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = s.access_kind(src, a, at)
+        match k {
+            ast::ExprKind.Paren => at = k.value
+            ast::ExprKind.Field => at = k.object
+            ast::ExprKind.Index => return at
+            _ => return null
+        }
+    }
+}
+
+// The container still owns an indexed value, even if its root is owned.
+// The same proof applies to every place that takes an owner.
+fn (s: mut Walk)->item_sink(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    sink: OwnerSink,
+) {
+    let node: ast::Expr = a.expr(e)
+    let base: ?ast::ExprRef = s.item_of(src, a, e)
+    if base == null || !b.display_ready(t, 0) {
+        return
+    }
+    let object: ast::ExprRef
+    let k: ast::ExprKind = a.expr(base).kind
+    match k {
+        ast::ExprKind.Index => object = k.object
+        _ => return
+    }
+    if sink.into == "into `String.from`" {
+        return
+    }
+    let x: String = source_of(src, a, e)
+    let root: String = source_of(src, a, object)
+    let what: String
+    if base == e {
+        what = "`${x}` is an item of `${root}`"
+    } else {
+        what = "`${x}` is in an item of `${root}`"
+    }
+    var seen = Set<u32>.new()
+    let copies: Has = b.types.cloned_of(t, mut seen)
+    let copy: ?String = b.copy_for(src, node, t, sink)
+    let why: String
+    let fix: String
+    let slot: usize = s.root(s.path)
+    if slot == 0 {
+        if copies == Has.Unknown || !s.static_return(b, src, a, a.expr(object).kind) {
+            return
+        }
+        why = "a constant, which is the program's and nothing takes"
+        fix = own copy ?? "view it with a `let`".clone()
+    } else {
+        let l: WalkLocal = s.locals[slot - 1]
+        let holder: checked::Type = s.declared_type(b, src, a, object)
+        let id: ?u32 = holder.named_index()
+        if (
+            holder == checked::ERR
+            || holder.is_optional()
+            || id == null
+            || !b.types.holds(id)
+            || s.path_of(src, a, object) == 0
+        ) {
+            return
+        }
+        let slice: bool = b.is_loaded_slice(holder)
+        let array: bool = !slice && b.types.row(id).array != null
+        if !slice && !array && b.types.list_fields(b.types.row(id), false) == null {
+            return
+        }
+        if s.in_own_items(b) {
+            let ys: ?String = s.fresh_name(b, src, "ys")
+            if copy == null || ys == null {
+                return
+            }
+            let item: String = b.table_type_name(b.types.row(id).args[0], src, b.units)
+            s.reports->add(
+                src,
+                node.start,
+                "not-built",
+                "${what}, which `${b.name}` takes with `own`, and moving its items out one by one is not built yet",
+                "${copy}; or move them all into a list, `var ${ys} = List<${item}>.from(${root})`, and take one out of that: `${ys}->pop()` gives the last item, and `mem::replace(mut ${ys}[i], …)` leaves another in its place",
+            )
+            s.path = 0
+            s.view = false
+            return
+        }
+        let replace = "`mem::replace(mut ${x}, ${b.left_behind(src, t)})`"
+        let out: ?String
+        if slice && (!l.writable || slot > s.parameters) {
+            out = null
+        } else if !slice && !array && base == e {
+            out = "take it out of the list: `${root}->pop()` gives the last item, and ${replace} leaves another in its place"
+        } else {
+            out = "take it out with ${replace}, which leaves another in its place"
+        }
+        let keep: ?String
+        if copy != null || !slice {
+            keep = own copy
+        } else if closed_into(sink.into) {
+            keep = "call `close` on `${x}` where it is owned instead: on a copy, `close` would leave `${x}` open"
+        } else {
+            let ty: String = b.table_type_name(t, src, b.units)
+            keep = "pass `${x}` where it is used instead: ${diag::an(ty)} has no copy"
+        }
+        if copies == Has.Unknown && !closed_into(sink.into) {
+            return
+        }
+        if slice {
+            why = "a slice, which views items another value holds"
+        } else if array {
+            why = "which the array still holds"
+        } else {
+            why = "which the list still holds"
+        }
+        fix = either_fix(own keep, own out)
+    }
+    let message = "${what}, ${why}, so it can't be moved ${sink.into}"
+    if sink.name != null && slot != 0 {
+        s->refuse_move(b, src, a, e, sink, root, "move-item".clone(), own message, own fix)
+        return
+    }
+    s.reports->add(src, node.start, "move-item", own message, own fix)
+    s.path = 0
+    s.view = false
+}
+
+fn (b: BodyInput).return_replacement(field: String, t: checked::Type) ?String {
+    let mem: ?u32 = b.modules.modules_find("std::mem")
+    if mem == null {
+        return null
+    }
+    let suffix: String
+    if !b.scope.imported(mem) {
+        suffix = ", with `import std::mem`"
+    } else {
+        suffix = ""
+    }
+    if t.is_optional() {
+        return "move it out and leave `null` in its place: `return mem::replace(mut ${field}, null)`${suffix}"
+    }
+    if t == checked::STRING {
+        return "move it out and leave `\"\"` in its place: `return mem::replace(mut ${field}, \"\")`${suffix}"
+    } else {
+        let id: ?u32 = t.named_index()
+        if id == null || !b.types.holds(id) {
+            return null
+        }
+        let variants: ?List<Variant> = b.types.row(id).variants
+        if variants != null {
+            for v in variants {
+                if v.fields.len() == 0 {
+                    return null
+                }
+            }
+        }
+        return "move it out and leave another value in its place: `return mem::replace(mut ${field}, …)`${suffix}"
+    }
+}
+
+// `own r.error` once a part of `r` was moved out: the error takes `r` whole.
+fn (s: mut Walk)->error_of_moved(src: diag::Source, a: ast::Arena, e: ast::ExprRef) bool {
+    let slot: usize = s.root(s.path)
+    let local: WalkLocal = s.locals[slot - 1]
+    if s.parent(s.path) != u32(slot) * 2 || !local.type.is_union() || local.state.missing == 0 {
+        return false
+    }
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Field => {
+            if s.dead || k.name.text(src) != "error" {
+                return false
+            }
+            let r: String = source_of(src, a, k.object)
+            s.reports->add(
+                src,
+                a.expr(e).start,
+                "moved",
+                "`${r}.error` and `${r}` are one value, so taking `${r}.error` takes `${r}` whole, and a part of `${r}` was moved out before it",
+                "take the error where it is known, inside `if ${r}.error != null { … }`, where `${r}` holds no success; or move a copy of the part, with `.clone()`",
+            )
+            return true
+        }
+        _ => return false
+    }
+}
+
+// A non-copy field has already failed the move path. Classify the barrier
+// from its parent type; a cleanup receives its entire enclosing value.
+fn (s: mut Walk)->blocked_field(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    explicit: bool,
+) bool {
+    if (s.path & 1) == 0 || s.child || !b.display_ready(t, 0) || s.drops.scopes.len() == 0 {
+        return false
+    }
+    if explicit && s->error_of_moved(src, a, e) {
+        return true
+    }
+    if !(explicit && s.binds(a)) && s->optional_part(b, src, a, e, t) {
+        return true
+    }
+    let k: ast::ExprKind = s.access_kind(src, a, e)
+    let object: ast::ExprRef
+    let part: ast::Name
+    match k {
+        ast::ExprKind.Field => {
+            object = k.object
+            part = k.name
+        }
+        _ => return false
+    }
+    let local: WalkLocal = s.locals[s.root(s.path) - 1]
+    let root = String.over(
+        s.out.text(s.out.local_row(checked::LocalId.of(s.local_base + local.index)).name),
+    )
+    let parent: u32 = s.parent(s.path)
+    var steps = List<checked::Part>.new()
+    let container: checked::Type = s.move_path(b, local.type, parent, mut steps)
+    let field: String = source_of(src, a, e)
+    let ty: String = b.table_type_name(t, src, b.units)
+    var seen = Set<u32>.new()
+    let copies: Has = b.types.cloned_of(t, mut seen)
+    if !explicit {
+        let id: ?u32 = local.type.named_index()
+        if id == null || !b.types.holds(id) || copies == Has.Unknown {
+            return false
+        }
+        let reason: String
+        if b.types.row(id).drops {
+            reason = "${diag::an(b.table_type_name(local.type, src, b.units))}"
+        } else {
+            let held: ?u32 = container.named_index()
+            if held == null || !b.types.holds(held) || !b.types.row(held).drops {
+                return false
+            }
+            reason = "a value that holds ${diag::an(b.table_type_name(container,src,b.units))}"
+        }
+        let replace: ?String = b.return_replacement(field, t)
+        if replace == null {
+            return false
+        }
+        let message = "this moves `${field}`, ${diag::an(ty)}, out of `${root}`, ${reason}, which implements `std::Cleanup`: its `cleanup` is given the whole value, so no part of it moves out"
+        let fix: String
+        if copies == Has.Yes {
+            fix = "${replace}; or move a copy: `return ${field}.clone()`"
+        } else {
+            fix = replace.clone()
+        }
+        s.reports->add(src, a.expr(e).start, "move-field", own message, own fix)
+        return true
+    }
+    if copies != Has.Yes || s.path_of(src, a, object) != parent {
+        return false
+    }
+    let subject: String = source_of(src, a, object)
+    let message: String
+    let payload: checked::Type
+    if local.type.is_union() && subject == "${root}.error" {
+        payload = local.type.union_error()
+        message = "this moves `${field}`, ${diag::an(ty)}, out of what `${subject}` holds, and an error is changed as a whole"
+    } else if container.is_optional() {
+        payload = container.item()
+        message = "this moves `${field}`, ${diag::an(ty)}, out of what the optional `${subject}` holds, and an optional is changed as a whole"
+    } else {
+        return false
+    }
+    let id: ?u32 = payload.named_index()
+    if id == null || !b.types.holds(id) {
+        return false
+    }
+    let scope: WalkScope = s.drops.scopes[s.drops.scopes.len() - 1]
+    let stmt: ast::Stmt = a.all_statements()[usize(scope.statement)]
+    match stmt {
+        ast::Stmt.Local => {
+            let d: ast::Local = stmt.value
+            if d.mutable || d.value == null || d.type_name != null {
+                return false
+            }
+            let init: ast::Expr = a.expr(d.value)
+            match init.kind {
+                ast::ExprKind.Give => {
+                    if init.kind.value != e {
+                        return false
+                    }
+                }
+                _ => return false
+            }
+            let base: String = helpers_value_name("_", b.types.row(id).name)
+            let name: String
+            if s.fresh_result(b, src, base) {
+                name = base.clone()
+            } else if s.fresh_result(b, src, "${base}2") {
+                name = "${base}2"
+            } else {
+                return false
+            }
+            let item: String = b.table_type_name(payload, src, b.units)
+            let before = "let ${d.name.text(src)}: ${ty} = "
+            let view = "${before}${field}"
+            let advice = "name the value first, as in `let ${name}: ${item} = own ${subject}`, then take `own ${name}.${part.text(src)}`; or move a copy: `${view}.clone()`"
+            if b.move_view_breaks(src, a, scope, d.name.text(src), root) {
+                s.reports->add(src, a.expr(e).start, "move-field", own message, own advice)
+                return true
+            }
+            let fix = "remove `own`: `${view}`, a read-only view of it; or ${advice}"
+            let piece = diag::Piece{ start: d.start, end: init.end, text: own view, .. }
+            s.reports->add_edit(
+                src,
+                a.expr(e).start,
+                "move-field",
+                own message,
+                own fix,
+                List<diag::Piece>.from([own piece]),
+            )
+            return true
+        }
+        _ => return false
+    }
+}
+
+// A `let` or `var` offers to drop the `own` before its value.
+fn (s: Walk).binds(a: ast::Arena) bool {
+    let scope: WalkScope = s.drops.scopes[s.drops.scopes.len() - 1]
+    match a.all_statements()[usize(scope.statement)] {
+        ast::Stmt.Local => return true
+        _ => return false
+    }
+}
+
+// A field, without a copy to offer, that is moved out of a tested optional.
+fn (s: mut Walk)->optional_part(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    if (s.path & 1) == 0 || s.child || !b.display_ready(t, 0) {
+        return false
+    }
+    let k: ast::ExprKind = s.access_kind(src, a, e)
+    let object: ast::ExprRef
+    let part: ast::Name
+    match k {
+        ast::ExprKind.Field => {
+            object = k.object
+            part = k.name
+        }
+        _ => return false
+    }
+    let local: WalkLocal = s.locals[s.root(s.path) - 1]
+    let parent: u32 = s.parent(s.path)
+    var steps = List<checked::Part>.new()
+    let container: checked::Type = s.move_path(b, local.type, parent, mut steps)
+    let id: ?u32 = container.base().named_index()
+    var seen = Set<u32>.new()
+    if (
+        !container.is_optional()
+        || id == null
+        || !b.types.holds(id)
+        || !b.display_ready(container, 0)
+        || !local.owned
+        || local.state.loan != 0
+        || s.path_of(src, a, object) != parent
+        || b.types.cloned_of(t, mut seen) != Has.No
+    ) {
+        return false
+    }
+    let base: String = helpers_value_name("_", b.types.row(id).name)
+    if !s.fresh_result(b, src, base) {
+        return false
+    }
+    let subject: String = source_of(src, a, object)
+    let item: String = b.table_type_name(container.item(), src, b.units)
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "move-field",
+        "this moves `${source_of(src, a, e)}`, ${diag::an(b.table_type_name(t, src, b.units))}, out of what the optional `${subject}` holds, and an optional is changed as a whole",
+        "name the value first, as in `let ${base}: ${item} = own ${subject}`, then take `own ${base}.${part.text(src)}`",
+    )
+    return true
+}
+
+// Whether a value of type `t` is the result of a function that gives
+// `result`, or the value inside it when that may be null or an error.
+fn returned_as(result: checked::Type, t: checked::Type) bool {
+    var r: checked::Type = result
+    if r.is_union() {
+        r = r.union_value()
+    }
+    return r == t || (r.is_optional() && r.item() == t)
+}
+
+// A value returned or yielded directly has no own mark to remove. A
+// lending signature is possible if the result has exactly this type.
+fn (s: mut Walk)->returned_parameter(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    if (
+        s.path == 0
+        || s.view
+        || s.child
+        || s.exported
+        || b.fixed_by != null
+        || b.view != null
+        || b.result == null
+        || !returned_as(b.result, t)
+        || t.is_union()
+        || s.path_of(src, a, e) != s.path
+        || !b.display_ready(t, 0)
+    ) {
+        return false
+    }
+    let slot: usize = s.root(s.path)
+    if slot > s.parameters {
+        return false
+    }
+    let local: WalkLocal = s.locals[slot - 1]
+    if (
+        local.owned
+        || local.state.loan != 0
+        || local.type.is_union()
+        || !b.display_ready(local.type, 0)
+    ) {
+        return false
+    }
+    let field: bool = (s.path & 1) != 0
+    let x: String = source_of(src, a, e)
+    let name: String = s.parameter_name(slot)
+    let owner: String = b.table_type_name(local.type, src, b.units)
+    // A proof has taken the null out of `t`, not out of the place.
+    let declared: checked::Type = s.read_type_of(b, src, a, e) ?? t
+    let ty: String = b.table_type_name(declared, src, b.units)
+    let gives: String = b.table_type_name(b.result, src, b.units)
+    let head: String
+    let row: ?SignatureRow = b.written_signature(b.fact_key.ordinal)
+    if row != null && row.callee.on_value && row.owner_text != null {
+        let first: WalkLocal = s.locals[0]
+        if first.owned || first.writable {
+            return false
+        }
+        let args: String
+        if s.parameters == 1 {
+            args = ""
+        } else {
+            args = "…"
+        }
+        head = "(${s.parameter_name(1)}: ${row.owner_text}).${row.callee.short}(${args})"
+    } else {
+        if b.name.contains(".") {
+            return false
+        }
+        head = "${b.name}(…)"
+    }
+    let into: String
+    let view: String
+    let verb: String
+    if s.iterator_ {
+        into = "the item yielded"
+        view = "yield views: `iterator ${head} ${gives} in ${name}`"
+        verb = "yield"
+    } else {
+        into = "the returned value"
+        view = "return a view: `fn ${head} ${gives} in ${name}`"
+        verb = "return"
+    }
+    let message: String
+    let take: ?String
+    if local.writable {
+        if s.iterator_ {
+            return false
+        }
+        if field {
+            message = "this moves `${x}`, ${diag::an(ty)}, out of the `mut` parameter `${name}`, whose value the caller still owns: something must stay behind"
+        } else {
+            message = "`${name}` is a `mut` parameter, whose value the caller still owns and sees after the call, so it can't be moved into ${into}: something must stay behind"
+        }
+        if t != declared {
+            // `replace` gives the null back too, which the result can't hold.
+            take = null
+        } else {
+            take = b.return_replacement(x, t)
+        }
+    } else if field {
+        message = "this moves `${x}`, ${diag::an(ty)}, out of the parameter `${name}`, which only borrows its value"
+        if s.iterator_ {
+            take = null
+        } else {
+            take = s.parameter_take(b, src, local, name, owner)
+        }
+    } else {
+        message = "`${name}` is a parameter, which borrows ${diag::an(owner)} the caller still owns, so it can't be moved into ${into}"
+        if s.iterator_ {
+            take = null
+        } else {
+            take = s.parameter_take(b, src, local, name, owner)
+        }
+    }
+    var seen = Set<u32>.new()
+    let copy: ?String
+    match b.types.cloned_of(t, mut seen) {
+        Has.Yes => copy = "move a copy: `${verb} ${x}.clone()`"
+        Has.No => copy = null
+        _ => return false
+    }
+    if copy == null && take == null {
+        return false
+    }
+    let fix: String = view_first(view, either_fix(own take, own copy), false)
+    if field {
+        s.reports->add(src, a.expr(e).start, "move-field", own message, own fix)
+    } else {
+        s.reports->add(src, a.expr(e).start, "move-parameter", own message, own fix)
+    }
+    return true
+}
+
+// The only input needed beyond the conflict is the lexical suffix for
+// the optional remove-own edit, never the checked tree.
+fn (b: BodyInput).move_view_breaks(
+    src: diag::Source,
+    a: ast::Arena,
+    scope: WalkScope,
+    y: String,
+    root: String,
+) bool {
+    let current: u32 = scope.statement
+    if current >= scope.statement_end {
+        return true
+    }
+    var uses = RulesViewUses{
+        src: src.clone(),
+        name: y.clone(),
+        root: root.clone(),
+        owner: b.view == null,
+        ..
+    }
+    let after = ast::Stmts{ start: current + 1, count: scope.statement_end - current - 1 }
+    ast::walk(after, a, mut uses)
+    return uses.given || uses.read >= uses.changed
+}

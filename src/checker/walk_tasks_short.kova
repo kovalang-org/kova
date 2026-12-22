@@ -1,0 +1,751 @@
+//! A worker loan which failed the join proof is not itself evidence of
+//! a short lifetime. Diagnose only a definite temporary or inner owner.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (s: mut Walk)->short_place(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    target: ast::ExprRef,
+    i: usize,
+    group: u32,
+    input: WorkerInput,
+    func: u32,
+) bool {
+    let block: ?String = s.worker_block(src, a)
+    let arg: ?ast::ExprRef = worker_argument(a, target, i)
+    if block == null || arg == null {
+        return false
+    }
+    let elected: ast::ExprKind = a.expr(target).kind
+    let receiver: bool
+    match elected {
+        ast::ExprKind.MethodCall => receiver = i == 0
+        ast::ExprKind.Call => receiver = false
+        _ => return false
+    }
+    let inner: ast::ExprRef = arg.strip_parens(a)
+    let k: ast::ExprKind = a.expr(inner).kind
+    let text: String = source_of(src, a, inner)
+    let node: ast::Expr = a.expr(arg)
+    let message: String
+    var owner: ?String = null
+    var copy = false
+    if input.path == 0 {
+        if input.writable {
+            return false
+        }
+        match k {
+            ast::ExprKind.ArrayLit => {
+                // A rejected array never becomes a loan. Keep the move
+                // error already attached to its offending element.
+                if s.reports.items.len() == 0 {
+                    return false
+                }
+                let last: diag::Diagnostic = s.reports.items[s.reports.items.len() - 1]
+                if last.name != "move-parameter" && last.name != "move-field" {
+                    return false
+                }
+                for item in a.operands.get(k.items) {
+                    let loc: diag::LineCol = src.line_col(a.expr(item).start)
+                    if last.line == loc.line && last.col == loc.col {
+                        return true
+                    }
+                }
+                return false
+            }
+            ast::ExprKind.Interp, ast::ExprKind.StructLit => {}
+            ast::ExprKind.Call, ast::ExprKind.MethodCall => {
+                if input.view && !b.is_loaded_slice(input.formal) {
+                    return false
+                }
+            }
+            _ => return false
+        }
+        message = short_temporary_message(text, block, false)
+    } else {
+        var slot: usize = s.root(s.origin(input.path))
+        for loan in s.loans.reversed() {
+            if loan.item_slot == slot && loan.path != 0 {
+                slot = s.root(loan.path)
+                copy = true
+            }
+        }
+        // A writable `let` owns nothing: only the place it names can be short.
+        let place: u32 = s.named_place(slot)
+        if place != 0 && s.locals[s.root(place) - 1].index <= group {
+            return false
+        }
+        let local: WalkLocal = s.locals[slot - 1]
+        if (
+            local.index <= group
+            || local.state.sources != 0
+            || local.state.loan != 0
+            || local.id == 0
+        ) {
+            return false
+        }
+        let name: String = s.parameter_name(slot).clone()
+        if local.lock_data {
+            let enclosing: ast::Stmt = (
+                a.all_statements()[usize(s.drops.scopes[s.group_scope - 2].statement)]
+            )
+            match enclosing {
+                ast::Stmt.Taskgroup => {
+                    if text != name || input.writable || local.writable {
+                        return false
+                    }
+                    let cap: String = source_of(src, a, enclosing.value.cap)
+                    s.reports->add(
+                        src,
+                        node.start,
+                        "spawn-borrow",
+                        "`${name}` is the data of a `lock`, which unlocks before the `}` of ${block}, and the task borrows it until that `}`",
+                        "open the block inside the `lock`'s block, so that its tasks end first: `lock ${name} { taskgroup (${cap}) { … } }`",
+                    )
+                    return true
+                }
+                _ => return false
+            }
+        }
+        match k {
+            ast::ExprKind.Index => copy = true
+            ast::ExprKind.Name => copy = copy || name != text
+            ast::ExprKind.Field => {}
+            _ => return false
+        }
+        message = short_place_message(text, name, block)
+        owner = own name
+    }
+    if copy {
+        var seen = Set<u32>.new()
+        if b.types.cloned_of(input.formal, mut seen) != Has.Yes {
+            return false
+        }
+    }
+    if receiver {
+        let sig: SignatureRow!RowError = b.sig_at(func)
+        if sig.error != null || !sig.callee.on_value || sig.callee.types.params.len() == 0 {
+            return false
+        }
+        if input.writable {
+            if owner != text || copy {
+                return false
+            }
+            let ty: String = b.table_type_name(input.formal, src, b.units)
+            short_mut_worker(
+                mut s.reports,
+                src,
+                node.start,
+                text,
+                block,
+                "${ty}.${sig.callee.short}",
+            )
+            return true
+        }
+        var actual: checked::Type = input.formal
+        if owner == text && input.path != 0 {
+            actual = s.locals[s.root(input.path) - 1].type
+        }
+        let advice: ?String = b.short_receiver_fix(
+            src,
+            sig.callee,
+            actual,
+            block,
+            owner,
+            text,
+            copy,
+        )
+        if advice == null {
+            return false
+        }
+        s.reports->add(src, node.start, "spawn-borrow", own message, advice.clone())
+    } else if input.writable {
+        return false
+    } else if copy {
+        let edit: RulesEdit = short_view_edit(node, "${text}.clone()")
+        s->control_fix(b, src, node.start, "spawn-borrow", own message, own edit)
+    } else {
+        s.reports->add(
+            src,
+            node.start,
+            "spawn-borrow",
+            own message,
+            "give the task a value of its own, which it drops when it ends: `own ${text}`",
+        )
+    }
+    return true
+}
+
+// Whether a borrow of the value `id` is one of a copy: C put a field that it
+// lies in off its alignment, so reading the field copies it.
+fn (s: Walk).reads_copy(b: BodyInput, id: checked::ExprId) bool {
+    let row: checked::Expr = s.out.expr(id)
+    match row.kind {
+        checked::ExprKind.Field => {
+            let t: checked::Type = s.out.expr(row.kind.object).type
+            let owner: ?u32 = t.named_index()
+            if owner != null && b.types.row(owner).c_record != null {
+                let f: Field = b.types.row(owner).fields[usize(row.kind.index)]
+                let base: ?u64 = s.place_alignment(b, row.kind.object)
+                let off: ?WalkAlignment = b.field_alignment(t, f, base)
+                if off == null || off.known < off.need {
+                    return true
+                }
+            }
+            return s.reads_copy(b, row.kind.object)
+        }
+        checked::ExprKind.ListIndex => return s.reads_copy(b, row.kind.object)
+        checked::ExprKind.BorrowedSlice => return s.reads_copy(b, row.kind.operand)
+        checked::ExprKind.AsSlice => return s.reads_copy(b, row.kind.operand)
+        checked::ExprKind.ArraySlice => return s.reads_copy(b, row.kind.operand)
+        checked::ExprKind.ListSlice => return s.reads_copy(b, row.kind.slice.object)
+        checked::ExprKind.Wrap => return s.reads_copy(b, row.kind.operand)
+        checked::ExprKind.Payload => return s.reads_copy(b, row.kind.operand)
+        checked::ExprKind.Call => {
+            // A view that a call gives lies in one of its arguments.
+            for arg in s.out.item_run(row.kind.call.args) {
+                if b.is_loaded_slice(row.type) && s.reads_copy(b, arg) {
+                    return true
+                }
+            }
+            return false
+        }
+        _ => return false
+    }
+}
+
+fn (s: mut Walk)->short_copy(
+    src: diag::Source,
+    a: ast::Arena,
+    target: ast::ExprRef,
+    i: usize,
+) bool {
+    let block: ?String = s.worker_block(src, a)
+    let arg: ?ast::ExprRef = worker_argument(a, target, i)
+    if block == null || arg == null {
+        return false
+    }
+    let k: ast::ExprKind = a.expr(arg.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Field => {}
+        _ => return false
+    }
+    let text: String = source_of(src, a, arg.strip_parens(a))
+    s.reports->add(
+        src,
+        a.expr(arg).start,
+        "spawn-borrow",
+        "`${text}` is read as a copy, as C put it off its alignment, which nothing names, dropped at the end of this line, and the task would borrow it until the `}` of ${block}",
+        "give the task a value of its own, which it drops when it ends: `own ${text}`",
+    )
+    return true
+}
+
+fn (b: BodyInput).short_receiver_fix(
+    src: diag::Source,
+    f: Callee,
+    t: checked::Type,
+    block: String,
+    owner: ?String,
+    arg: String,
+    copy: bool,
+) ?String {
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return null
+    }
+    let above: String
+    if owner == null {
+        above = "make it above ${block}, in a local the task borrows"
+    } else {
+        above = "declare `${owner}` above ${block}, and the task borrows it"
+    }
+    let cleanup: ?bool = b.types.owner_cleanup(t)
+    if cleanup == null {
+        return null
+    }
+    if !cleanup {
+        return above
+    }
+    let take: String
+    if !b.sees_module(src, f.access.src) {
+        take = "spawn a function of your own that takes it with `own` and calls `${f.short}` on it"
+    } else {
+        if f.types.params.len() != 1 || f.types.params[0].type != t {
+            return null
+        }
+        let ty: String = b.table_type_name(t, src, b.units)
+        take = "spawn a method that takes its receiver with `own`, as `fn (${f.types.params[0].name}: own ${ty}).${f.short}()` does"
+    }
+    if copy {
+        return "${above}; or ${take}, and a copy, `${arg}.clone()`, moves into the task"
+    }
+    return "${above}; or ${take}, and `${arg}` moves into the task"
+}
+
+fn (s: mut Walk)->short_loan(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    target: ast::ExprRef,
+    i: usize,
+    group: u32,
+    input: WorkerInput,
+    kind: checked::ExprKind,
+    cap: bool,
+    func: u32,
+) bool {
+    if cap {
+        return (
+            !input.writable && s->short_capability(b, src, a, target, i, group, kind, input.formal)
+        )
+    }
+    if input.writable {
+        match kind {
+            checked::ExprKind.PlaceBound => {
+                if i == 0 {
+                    return s->short_worker_place(b, src, a, target, input.formal)
+                }
+                return false
+            }
+            _ => {}
+        }
+        if input.path == 0 {
+            return false
+        }
+        if (
+            (s.locals[s.root(input.path) - 1].index >= group || !s.worker_once())
+            && s->short_worker_write(src, a, target, i, group, input.path)
+        ) {
+            return true
+        }
+    } else if input.path == 0 && s->short_worker_view(b, src, a, target, i, input) {
+        return true
+    }
+    return s->short_place(b, src, a, target, i, group, input, func)
+}
+
+// `own x` for a task whose function only borrows it, where the value has no
+// owner that could give it up.
+fn (s: mut Walk)->given_wrong(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    want: checked::Type,
+) bool {
+    let mark: ast::Expr = a.expr(arg)
+    let value: ast::ExprRef
+    match mark.kind {
+        ast::ExprKind.Give => value = mark.kind.value
+        _ => return false
+    }
+    let call: ast::Expr = a.expr(e)
+    let before: String = src.text[usize(call.start)..<usize(mark.start)]
+    let after: String = src.text[usize(a.expr(value).start)..<usize(call.end)]
+    let edit = RulesEdit{ start: call.start, end: call.end, text: "${before}${after}", .. }
+    let x: String = source_of(src, a, value)
+    let inner: ast::ExprRef = value.strip_parens(a)
+    let k: ast::ExprKind = a.expr(inner).kind
+    let what: ?String = s.lasting_value(b, src, a, inner, want)
+    if what != null {
+        let message = "`${x}` is ${what}, so a task borrows it with no word: `own x` gives a task a value that its function only borrows"
+        s->control_fix(b, src, mark.start, "own-literal", own message, own edit)
+        return true
+    }
+    if b.worker_capability(want) != null {
+        return false
+    }
+    match k {
+        ast::ExprKind.Name => {
+            let slot: usize = s.slot(src.spelling(k.text))
+            if slot != 0 && slot <= s.parameters && !s.locals[slot - 1].owned && !s.child {
+                let ty: String = b.table_type_name(s.locals[slot - 1].type, src, b.units)
+                s.reports->add(
+                    src,
+                    mark.start,
+                    "move-parameter",
+                    "`${x}` is a parameter, which borrows ${diag::an(ty)} the caller still owns, so it can't be moved into the task; it lies outside the block, so the task can borrow it",
+                    "write `${edit.text}`: the task borrows `${x}` until the `}`",
+                )
+                return true
+            }
+        }
+        _ => {}
+    }
+    if !b.types.body_plain(want) {
+        return false
+    }
+    let errors: usize = s.reports.items.len()
+    let t: checked::Type = s->expr(mut b, src, a, value, want)
+    if s.reason != 0 || t != want || s.reports.items.len() != errors {
+        return false
+    }
+    let ty: String = b.table_type_name(t, src, b.units)
+    let message = "`${x}` is plain data, ${diag::an(ty)}, which a task is given a copy of with no word: `own x` gives a task a value that its function only borrows"
+    s->control_fix(b, src, mark.start, "own-plain", own message, own edit)
+    return true
+}
+
+// What outlives every task whatever the block does.
+fn (s: Walk).lasting_value(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    want: checked::Type,
+) ?String {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.String => return "a string literal, whose bytes outlive every task"
+        ast::ExprKind.Null => {
+            if want.is_optional() && !b.types.body_plain(want) {
+                return "a literal, which outlives every task"
+            }
+        }
+        ast::ExprKind.Name, ast::ExprKind.PathCall, ast::ExprKind.Index => {
+            let root: ?ConstantRoot = s.constant_root(b, src, a, e)
+            if root == null {
+                return null
+            }
+            let row: ConstantRow!BodyError = b.constant_at(root.slot)
+            if row.error != null || row.type == checked::ERR || b.types.body_plain(row.type) {
+                return null
+            }
+            match k {
+                ast::ExprKind.Index => {
+                    return "an item of a constant, whose value outlives every task"
+                }
+                _ => return "a constant, whose value outlives every task"
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// The iteration loan records which collection an item came from. Only
+// disjoint items of the group's first loop are fresh at every submission.
+fn (s: mut Walk)->repeated_item(
+    src: diag::Source,
+    a: ast::Arena,
+    slot: usize,
+    place: String,
+    at: u32,
+    block: String,
+    group: u32,
+) bool {
+    if s.edges.len() == 0 || s.group_scope == 0 {
+        return false
+    }
+    var first: ?u32 = null
+    var line: ?u32 = null
+    var header = ""
+    var what = "item"
+    for edge in s.edges {
+        if edge.scopes < s.group_scope || edge.scopes == 0 || edge.scopes > s.drops.scopes.len() {
+            continue
+        }
+        let enclosing: ast::Stmt = (
+            a.all_statements()[usize(s.drops.scopes[edge.scopes - 1].statement)]
+        )
+        let loop: ast::For
+        match enclosing {
+            ast::Stmt.For => loop = enclosing.value
+            _ => return false
+        }
+        let here: u32 = src.line_col(loop.start).line
+        if line != null {
+            inner_worker_loop(mut s.reports, src, at, place, header, line, here, what)
+            return true
+        }
+        let h: ast::ForHeader = loop.header
+        match h {
+            ast::ForHeader.Each => {
+                if h.value.mut_ != null && h.value.item.start == s.locals[slot - 1].start {
+                    let name: String = h.value.item.text(src)
+                    let items: String = source_of(src, a, h.value.items)
+                    header = "for ${name} in mut ${items}"
+                    let k: ast::ExprKind = a.expr(h.value.items).kind
+                    match k {
+                        ast::ExprKind.MethodCall => {
+                            if k.name.text(src) != "chunks" {
+                                return false
+                            }
+                            what = "run"
+                        }
+                        ast::ExprKind.Name => {}
+                        ast::ExprKind.Field => {
+                            if s.path_of(src, a, h.value.items) == 0 {
+                                return false
+                            }
+                        }
+                        _ => return false
+                    }
+                    if first != null {
+                        outer_worker_loop(
+                            mut s.reports,
+                            src,
+                            at,
+                            place,
+                            header,
+                            here,
+                            first,
+                            what,
+                            block,
+                        )
+                        return true
+                    }
+                    line = here
+                }
+            }
+            _ => {}
+        }
+        if first == null {
+            first = here
+        }
+    }
+    if line == null {
+        return false
+    }
+    for loan in s.loans {
+        if loan.item_slot == slot && loan.write && loan.path != 0 {
+            let backing: usize = s.root(loan.path)
+            if s.locals[backing - 1].index > group {
+                let list: String = s.parameter_name(backing).clone()
+                inner_worker_list(mut s.reports, src, at, place, list, block)
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// The place returned by a writable method is bound at the call site,
+// even when its container was declared above the task group.
+fn (s: mut Walk)->short_worker_place(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    target: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    let block: ?String = s.worker_block(src, a)
+    if block == null {
+        return false
+    }
+    let outer: ast::ExprKind = a.expr(target).kind
+    let subject: ast::ExprRef
+    match outer {
+        ast::ExprKind.MethodCall => subject = outer.object.strip_parens(a)
+        _ => return false
+    }
+    let call: ast::Expr = a.expr(subject)
+    match call.kind {
+        ast::ExprKind.MethodCall => {
+            let short: String = call.kind.name.text(src)
+            let slot: usize = s.slot(source_of(src, a, call.kind.object))
+            if slot == 0 || !call.kind.arrow || !s.fresh_result(b, src, short) {
+                return false
+            }
+            let owner: String = b.table_type_name(s.locals[slot - 1].type, src, b.units)
+            let ty: String = b.table_type_name(t, src, b.units)
+            let text: String = source_of(src, a, subject)
+            s.reports->add(
+                src,
+                call.start,
+                "spawn-borrow",
+                "`${text}` is the place `${owner}.${short}` hands out, found inside ${block}, and the task changes it until the `}`: a place a task borrows with `mut` is found outside the block, where what it lies in stays borrowed until the task has ended",
+                "name it above the block, `let ${short}: mut ${ty} = mut ${text}`, and give the task `${short}` instead",
+            )
+            return true
+        }
+        _ => return false
+    }
+}
+
+// Whether a place lies in what a loop walks that has no name: a call's result,
+// or an array literal whatever its items are. A task borrows only what is named.
+fn (s: Walk).walks_unnamed(b: BodyInput, src: diag::Source, a: ast::Arena, path: u32) Has {
+    if path == 0 {
+        return Has.No
+    }
+    let slot: usize = s.root(s.origin(path))
+    if s.literal_item(a, slot) {
+        return Has.Yes
+    }
+    let home: usize = s.locals[slot - 1].unnamed
+    if home == 0 {
+        return Has.No
+    }
+    let walked: ?LoopWalked = s.locals[home - 1].walked
+    if walked == null {
+        return Has.No
+    }
+    match s.view_from(b, src, a, walked.place, walked.value, true) {
+        ViewFrom.Static => return Has.No
+        ViewFrom.Unnamed => return Has.Yes
+        ViewFrom.Unknown => {}
+    }
+    if s.holds_named(src, a, walked.place, true, 0) {
+        return Has.No
+    }
+    return Has.Unknown
+}
+
+// Whether a value is a place or text, or a literal made of such alone. `lent`:
+// or what a call lends out of those.
+fn (s: Walk).holds_named(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    lent: bool,
+    depth: usize,
+) bool {
+    if depth == 48 {
+        return false
+    }
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.String => return true
+        ast::ExprKind.Int => return lent
+        ast::ExprKind.Name => return s.slot(src.spelling(k.text)) != 0
+        ast::ExprKind.Field => return s.holds_named(src, a, k.object, lent, depth + 1)
+        ast::ExprKind.Index => return s.holds_named(src, a, k.object, lent, depth + 1)
+        ast::ExprKind.Slice => return s.holds_named(src, a, k.object, lent, depth + 1)
+        ast::ExprKind.MethodCall => {
+            return (
+                lent
+                && s.holds_named(src, a, k.object, true, depth + 1)
+                && s.all_named(src, a, a.operands.get(k.args), true, depth + 1)
+            )
+        }
+        ast::ExprKind.Call => {
+            return (
+                lent
+                && k.args.count != 0
+                && s.all_named(src, a, a.operands.get(k.args), true, depth + 1)
+            )
+        }
+        ast::ExprKind.ArrayLit => {
+            return s.all_named(src, a, a.operands.get(k.items), false, depth + 1)
+        }
+        ast::ExprKind.StructLit => {
+            for init in a.field_inits.get(k.value.fields) {
+                if !s.holds_named(src, a, init.value, false, depth + 1) {
+                    return false
+                }
+            }
+            return k.value.rest == null
+        }
+        _ => return false
+    }
+}
+
+fn (s: Walk).all_named(
+    src: diag::Source,
+    a: ast::Arena,
+    values: []ast::ExprRef,
+    lent: bool,
+    depth: usize,
+) bool {
+    for e in values {
+        if !s.holds_named(src, a, e, lent, depth) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (s: mut Walk)->short_item(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    target: ast::ExprRef,
+    i: usize,
+    input: WorkerInput,
+) bool {
+    let block: ?String = s.worker_block(src, a)
+    let arg: ?ast::ExprRef = worker_argument(a, target, i)
+    var seen = Set<u32>.new()
+    if block == null || arg == null || b.types.cloned_of(input.formal, mut seen) != Has.Yes {
+        return false
+    }
+    let inner: ast::ExprRef = arg.strip_parens(a)
+    let text: String = source_of(src, a, inner)
+    let slot: usize = s.root(s.origin(input.path))
+    let item: bool = text == s.parameter_name(slot) && s.literal_item(a, slot)
+    let message: String
+    if item {
+        message = "`${text}` is an item borrowed from the loop's array literal; the task would keep borrowing it until the `}` of ${block}"
+    } else {
+        message = "`${text}` lies in a value that the header of a loop inside ${block} makes, which is dropped as that loop ends; the task would keep borrowing it until the `}`"
+    }
+    let node: ast::Expr = a.expr(arg)
+    match a.expr(inner).kind {
+        ast::ExprKind.Try, ast::ExprKind.Binary => return false
+        _ => {}
+    }
+    match a.expr(target).kind {
+        ast::ExprKind.Call => {
+            if item {
+                s.reports->add(
+                    src,
+                    node.start,
+                    "spawn-borrow",
+                    own message,
+                    "give the task a copy of its own: `own ${text}.clone()`",
+                )
+            } else {
+                let edit: RulesEdit = short_view_edit(node, "${text}.clone()")
+                s->control_fix(b, src, node.start, "spawn-borrow", own message, own edit)
+            }
+        }
+        ast::ExprKind.MethodCall => {
+            if i != 0 {
+                return false
+            }
+            s.reports->add(
+                src,
+                node.start,
+                "spawn-borrow",
+                own message,
+                "spawn a function that takes a copy of the item, with `own ${text}.clone()` as its argument",
+            )
+        }
+        _ => return false
+    }
+    return true
+}
+
+// Whether a loop over an array literal gives this name its items.
+fn (s: Walk).literal_item(a: ast::Arena, slot: usize) bool {
+    for edge in s.edges {
+        if edge.scopes == 0 {
+            continue
+        }
+        let stmt: ast::Stmt = a.all_statements()[usize(s.drops.scopes[edge.scopes - 1].statement)]
+        match stmt {
+            ast::Stmt.For => {
+                let h: ast::ForHeader = stmt.value.header
+                match h {
+                    ast::ForHeader.Each => {
+                        if h.value.item.start == s.locals[slot - 1].start {
+                            match a.expr(h.value.items.strip_parens(a)).kind {
+                                ast::ExprKind.ArrayLit => return true
+                                _ => return false
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}

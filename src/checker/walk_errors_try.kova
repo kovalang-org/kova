@@ -1,0 +1,600 @@
+//! Cold diagnostics for a failing propagation. Only finish the job here
+//! when no independent statement remains to check.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+// A failed initializer poisons its binding. A return of just that name
+// (or arithmetic with a literal) adds no independent check.
+fn result_use(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ?String {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Name => return src.spelling(k.text).clone()
+        ast::ExprKind.Binary => {
+            if !is_number_literal(a.expr(k.rhs).kind) {
+                return null
+            }
+            let left: ast::ExprKind = a.expr(k.lhs).kind
+            match left {
+                ast::ExprKind.Name => return src.spelling(left.text).clone()
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+// When a comparison or default follows a leading try, a repair must
+// retain that suffix. Never drop another unevaluated expression.
+fn result_tail(a: ast::Arena, root: ast::ExprRef, e: ast::ExprRef) bool {
+    if root == e {
+        return true
+    }
+    let k: ast::ExprKind = a.expr(root).kind
+    match k {
+        ast::ExprKind.Binary => {
+            if k.rhs == e {
+                return is_number_literal(a.expr(k.lhs).kind)
+            }
+            if k.lhs != e || (!k.op.is_comparison() && k.op != ast::BinOp.Default) {
+                return false
+            }
+            match a.expr(k.rhs).kind {
+                ast::ExprKind.Int, ast::ExprKind.Bool, ast::ExprKind.Null => return true
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+fn (s: Walk).terminal_try(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ?usize {
+    if (
+        s.depth > 2
+        || s.pending != 0
+        || s.reason != 0
+        || s.iterator_
+        || s.root_stmts.count == 0
+        || s.drops.scopes.len() != 1
+        || s.try_guards.len() != 0
+        || s.warnings.items.len() != 0
+    ) {
+        return null
+    }
+    let stmts: []ast::Stmt = a.stmts(s.root_stmts)
+    var i: usize = stmts.len() - 1
+    let last: ast::Stmt = stmts[i]
+    var used: ?String = null
+    match last {
+        ast::Stmt.Ret => {
+            let value: ?ast::ExprRef = last.value.value
+            if value == null {
+                return null
+            }
+            if result_tail(a, value, e) {
+                return i
+            }
+            used = result_use(src, a, value)
+            if i == 0 || used == null {
+                return null
+            }
+            i -= 1
+        }
+        _ => {}
+    }
+    let site: ast::Stmt = stmts[i]
+    match site {
+        ast::Stmt.Local => {
+            let d: ast::Local = site.value
+            let name: String = d.name.text(src)
+            if (
+                d.value != null
+                && result_tail(a, d.value, e)
+                && !d.mutable
+                && !d.pull
+                && d.type_name == null
+                && d.go == null
+                && name != "_"
+                && (used == null || used == name)
+                && s.slot(name) == 0
+            ) {
+                return i
+            }
+        }
+        ast::Stmt.Assign => {
+            let d: ast::Assign = site.value
+            let k: ast::ExprKind = a.expr(d.target).kind
+            match k {
+                ast::ExprKind.Name => {
+                    let name: String = src.spelling(k.text)
+                    let slot: usize = s.slot(name)
+                    if (
+                        d.value == e
+                        && d.op == null
+                        && slot != 0
+                        && s.locals[slot - 1].writable
+                        && (used == null || used == name)
+                    ) {
+                        return i
+                    }
+                }
+                _ => {}
+            }
+        }
+        ast::Stmt.Expr => {
+            if site.value == e {
+                return i
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (s: mut Walk)->try_stored(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    operand: ast::ExprRef,
+    t: checked::Type,
+) checked::Type {
+    let site_i: ?usize = s.terminal_try(src, a, e)
+    let ret: ?checked::Type = b.result
+    if (
+        site_i == null
+        || site_i == 0
+        || ret == null
+        || !ret.is_union()
+        || ret.union_error() != t.union_error()
+        || !b.reportable_result(t)
+        || t.union_value() == checked::VOID
+    ) {
+        return s->stop(313)
+    }
+    let name: ast::ExprKind = a.expr(operand).kind
+    let x: String
+    match name {
+        ast::ExprKind.Name => x = src.spelling(name.text)
+        _ => return s->stop(313)
+    }
+    let slot: usize = s.slot(x)
+    if slot == 0 {
+        return s->stop(313)
+    }
+    let ty: String = b.types.type_name(t.union_value())
+    let fix: String
+    if s.locals[slot - 1].changed {
+        fix = "test its error instead, as in `if ${x}.error != null { return ${x}.error }`, after which `${x}` is the `${ty}`"
+    } else {
+        let binding: ?String = b.result_binding(
+            src,
+            a,
+            a.stmts(s.root_stmts)[site_i - 1],
+            x,
+            t.union_value(),
+        )
+        if binding == null {
+            return s->stop(313)
+        }
+        fix = "write `try` where `${x}` is bound: ${binding}"
+    }
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "try-operand",
+        "`try` takes the call that gives a value or an error, and `${x}` is not a call",
+        own fix,
+    )
+    return s->refuse(1413)
+}
+
+fn (s: mut Walk)->try_mismatch(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    operand: ast::ExprRef,
+    t: checked::Type,
+    ret: checked::Type,
+) checked::Type {
+    // The header has its own error, and says nothing of what it returns.
+    if ret.base() == checked::ERR {
+        return s->missing_value(t.union_value())
+    }
+    let at: u32 = a.expr(e).start
+    let x: String = source_of(src, a, operand)
+    let site_i: ?usize = s.terminal_try(src, a, e)
+    if (
+        site_i == null
+        || s.child
+        || !b.reportable_result(t)
+        || b.name.contains(".")
+        || b.name.contains(":")
+    ) {
+        return s->plain_mismatch(b, src, a, at, x, t, ret)
+    }
+    match a.expr(operand).kind {
+        ast::ExprKind.Call => {}
+        _ => return s->plain_mismatch(b, src, a, at, x, t, ret)
+    }
+    let site: ast::Stmt = a.stmts(s.root_stmts)[site_i]
+    let y: String
+    let after: String
+    match site {
+        ast::Stmt.Local => {
+            let v: ?ast::ExprRef = site.value.value
+            if v == null {
+                return s->plain_mismatch(b, src, a, at, x, t, ret)
+            }
+            let name: String = site.value.name.text(src)
+            if v == e {
+                y = name
+                after = ""
+            } else if result_nested(a, v, e) {
+                y = "y"
+                after = "    // on success, use `y` in place of `try ${x}`\n"
+            } else {
+                y = "y"
+                let rest: String = src.text[usize(a.expr(e).end)..<usize(a.expr(v).end)]
+                after = "    let ${name} = y${rest}\n"
+            }
+        }
+        ast::Stmt.Assign => {
+            y = "y"
+            after = "    ${source_of(src, a, site.value.target)} = y\n"
+        }
+        ast::Stmt.Expr => {
+            y = "y"
+            after = ""
+        }
+        ast::Stmt.Ret => {
+            let v: ?ast::ExprRef = site.value.value
+            if v == null {
+                return s->plain_mismatch(b, src, a, at, x, t, ret)
+            }
+            y = "y"
+            if result_nested(a, v, e) {
+                after = "    // on success, use `y` in place of `try ${x}`\n"
+            } else if t.union_value() == checked::VOID {
+                after = "    return\n"
+            } else {
+                let rest: String = src.text[usize(a.expr(e).end)..<usize(a.expr(v).end)]
+                after = "    return y${rest}\n"
+            }
+        }
+        _ => return s->plain_mismatch(b, src, a, at, x, t, ret)
+    }
+    if y == "y" && !s.can_suggest_y(b, src) {
+        return s->plain_mismatch(b, src, a, at, x, t, ret)
+    }
+    let explained: ?checked::Type = s->explain_propagation(b, src, at, x, t, ret, y, after)
+    return explained ?? s->plain_mismatch(b, src, a, at, x, t, ret)
+}
+
+fn result_nested(a: ast::Arena, root: ast::ExprRef, e: ast::ExprRef) bool {
+    let k: ast::ExprKind = a.expr(root).kind
+    match k {
+        ast::ExprKind.Binary => return k.rhs == e
+        _ => return false
+    }
+}
+
+// Null, with nothing reported, when no repair can be written out.
+fn (s: mut Walk)->explain_propagation(
+    b: BodyInput,
+    src: diag::Source,
+    at: u32,
+    x: String,
+    t: checked::Type,
+    ret: checked::Type,
+    y: String,
+    after: String,
+) ?checked::Type {
+    let code: String
+    let message: String
+    let lead: String
+    let leave: String
+    let ty: String = b.table_type_name(t, src, b.units)
+    if ret.is_union() {
+        if !b.reportable_error(ret) || ret.union_error() == t.union_error() {
+            return null
+        }
+        let wrap: ?RulesWrapFix = b.wrap_failure(src, t, ret, y)
+        if wrap == null {
+            return null
+        }
+        let ours: String = b.table_type_name(ret.union_error(), src, b.units)
+        let error: String = b.table_type_name(t.union_error(), src, b.units)
+        code = "try-wrap"
+        message = "`${x}` may hold ${diag::an(error)}, but `${b.name}` returns errors of `${ours}`, ${NEVER_WRAPS}"
+        lead = own wrap.lead
+        leave = own wrap.leave
+    } else {
+        if ret.base().is_union() || ret.base().named_index() != null {
+            return null
+        }
+        code = "try-outside"
+        if ret == checked::VOID {
+            message = "`${b.name}` returns nothing, so `try` can't pass an error up from it"
+            leave = "return"
+        } else {
+            message = "`${b.name}` returns ${diag::an(b.types.type_name(ret))}, which holds no error, so `try` can't pass one up from it"
+            leave = "return …"
+        }
+        let suggested: String = b.table_type_name(ret.error_union(t.union_error()), src, b.units)
+        lead = "make it return a value or an error, `fn ${b.name}(…) ${suggested} {`; or test the error here, as in:"
+    }
+    let detail = "    let ${y}: ${ty} = ${x}\n    if ${y}.error != null {\n        ${leave}\n    }\n${after}"
+    s.reports->add_detail(src, at, own code, own message, own lead, own detail)
+    return s->refuse(1417)
+}
+
+// The binding whose value this is, if it keeps nothing: `let _ = …`.
+fn (s: Walk).discarding(src: diag::Source, a: ast::Arena) ?ast::Local {
+    let scope: WalkScope = s.drops.scopes[s.drops.scopes.len() - 1]
+    let stmt: ast::Stmt = a.all_statements()[usize(scope.statement)]
+    match stmt {
+        ast::Stmt.Local => {
+            if stmt.value.name.text(src) == "_" {
+                return stmt.value
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// A `try` whose error can't leave this function, wherever it stands. What
+// to write in its place depends on the statement, so only the rule is said.
+fn (s: mut Walk)->plain_mismatch(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    at: u32,
+    x: String,
+    t: checked::Type,
+    ret: checked::Type,
+) checked::Type {
+    if (
+        t.union_error() == checked::ERR
+        || ret.base() == checked::ERR
+        || (ret.is_union() && ret.union_error() == checked::ERR)
+    ) {
+        return s->stop(15)
+    }
+    let dropped: ?ast::Local = s.discarding(src, a)
+    if dropped != null {
+        s.reports->add(
+            src,
+            dropped.name.start,
+            "discard",
+            discard_message(dropped),
+            b.plain_discard_fix(src, x, t),
+        )
+        return s->refuse(1417)
+    }
+    if s.iterator_ {
+        s.reports->add(
+            src,
+            at,
+            "iterator-try",
+            "`try` passes an error up, and `${b.name}` is an iterator, which can't fail: its loop has no error to receive",
+            "handle the error here, as in `let r = ${x}`, then `if r.error != null { … }`; or, for a walk that may fail, declare a function that gives `?T!E`, null past the end, and loop with `for let x = try …`",
+        )
+        return s->refuse(1417)
+    }
+    let theirs: String = b.table_type_name(t.union_error(), src, b.units)
+    let y: String = s.repair_name(b)
+    let this: String
+    if s.child {
+        this = "this anonymous function"
+    } else {
+        this = "`${b.name}`"
+    }
+    // The call hands out a place, which only `try` makes writable.
+    let placed: bool = (
+        s.place_expr == null && s.place_kind != null && s.place_kind != checked::ResultPlace.None
+    )
+    var value: checked::Type = ret
+    if ret.is_union() {
+        value = ret.union_value()
+    }
+    let wanted: String = b.result_text(value.error_union(t.union_error()), src)
+    let fix: String
+    if placed {
+        fix = "have ${this} return errors of `${theirs}`, as in `${wanted}`: a place beside an error is changed only past it, with `try`, which passes the error up as it is"
+    } else if ret.is_union() {
+        fix = "test the error here and return ${diag::an(b.table_type_name(ret.union_error(), src, b.units))} for it, as in `let ${y} = ${x}`, then `if ${y}.error != null { … }`"
+    } else {
+        fix = "test the error here, as in `let ${y} = ${x}`, then `if ${y}.error != null { … }`; or make ${this} return a value or an error of `${theirs}`"
+    }
+    if ret.is_union() {
+        let ours: String = b.table_type_name(ret.union_error(), src, b.units)
+        s.reports->add(
+            src,
+            at,
+            "try-wrap",
+            "`${x}` may hold ${diag::an(theirs)}, but ${this} returns errors of `${ours}`, ${NEVER_WRAPS}",
+            own fix,
+        )
+        return s->refuse(1417)
+    }
+    let message: String
+    if ret == checked::VOID {
+        message = "${this} returns nothing, so `try` can't pass an error up from it"
+    } else {
+        let given: String = b.result_text(ret, src)
+        let shown: String
+        if b.place == checked::ResultPlace.None {
+            shown = "${diag::an(given)}"
+        } else {
+            shown = "`${given}`"
+        }
+        message = "${this} returns ${shown}, which holds no error, so `try` can't pass one up from it"
+    }
+    s.reports->add(src, at, "try-outside", own message, own fix)
+    return s->refuse(1417)
+}
+
+// The body's result type as its header writes it, with the place it hands out.
+fn (b: BodyInput).result_text(t: checked::Type, src: diag::Source) String {
+    let name: String = b.table_type_name(t, src, b.units)
+    match b.place {
+        checked::ResultPlace.None => return name
+        checked::ResultPlace.Whole => return "mut ${name}"
+        checked::ResultPlace.Maybe => return "?mut ${name[1..]}"
+    }
+}
+
+// Describe a conversion the caller can write, never an implicit one.
+// Only suggest constructors whose fields are visible in this module.
+fn (b: BodyInput).result_wrap(
+    src: diag::Source,
+    t: checked::Type,
+    ret: checked::Type,
+    y: String,
+) ?RulesWrapFix {
+    if !b.reportable_result(ret) || ret.union_error() == t.union_error() {
+        return null
+    }
+    return b.wrap_failure(src, t, ret, y)
+}
+
+// A dropped call needs the error conversion, not a spelling for the
+// success type of the enclosing function.
+fn (b: BodyInput).wrap_failure(
+    src: diag::Source,
+    t: checked::Type,
+    ret: checked::Type,
+    y: String,
+) ?RulesWrapFix {
+    let id: ?u32 = ret.union_error().named_index()
+    if id == null || !b.types.holds(id) {
+        return null
+    }
+    let row: TypeRow = b.types.row(id)
+    if !row.src.in_std() && !b.sees_module(src, row.src) {
+        return null
+    }
+    let from: checked::Type = t.union_error()
+    let ours: String = b.table_type_name(ret.union_error(), src, b.units)
+    let theirs: String = b.table_type_name(from, src, b.units)
+    let variants: ?List<Variant> = row.variants
+    if row.src.in_std() {
+        let from_id: ?u32 = from.named_index()
+        if (
+            from_id == null
+            || b.types.row(from_id).src.in_std()
+            || variants == null
+            || variants.len() == 0
+            || variants[0].fields.len() != 0
+        ) {
+            return null
+        }
+        for variant in variants {
+            if field_of_type(variant.fields, from) != null {
+                return null
+            }
+        }
+        return RulesWrapFix{
+            lead: "return an error type of your own, with a variant that holds ${diag::an(theirs)}, as `${ours}` can't have one added; or test the error and return ${diag::an(ours)} in its place, as in:",
+            leave: "return ${ours}.${variants[0].name.text}",
+        }
+    }
+    let how: String
+    let example: String
+    if variants == null {
+        var values = List<String>.new()
+        for f in row.fields {
+            if f.type == from {
+                values->push("${y}.error")
+            } else {
+                values->push("…")
+            }
+        }
+        example = write_fields(ours, row.fields, values)
+        if field_of_type(row.fields, from) == null {
+            how = "return ${diag::an(ours)} in its place"
+        } else {
+            how = "return ${diag::an(ours)} that holds it"
+        }
+    } else {
+        var holders = List<String>.new()
+        var field: ?String = null
+        for v in variants {
+            let f: ?Field = field_of_type(v.fields, from)
+            if f != null {
+                holders->push("`${ours}.${v.name.text}`")
+                if field == null || field == f.name {
+                    field = f.name.clone()
+                } else {
+                    field = "cause"
+                }
+            }
+        }
+        let held: String
+        if holders.len() == 0 {
+            held = "none holds ${diag::an(theirs)} yet: add one"
+        } else if holders.len() == 1 {
+            held = "${holders[0]} holds ${diag::an(theirs)}"
+        } else {
+            let last: usize = holders.len() - 1
+            let names: String = holders[..<last].join(", ")
+            held = "${names} and ${holders[last]} hold ${diag::an(theirs)}"
+        }
+        how = "wrap it in the variant of `${ours}` that says what failed (${held})"
+        let key: String = own field ?? "cause"
+        example = "${ours}.…{ ${key}: ${y}.error }"
+    }
+    return RulesWrapFix{ lead: "test the error and ${how}, as in:", leave: "return ${example}" }
+}
+
+fn (b: BodyInput).result_binding(
+    src: diag::Source,
+    a: ast::Arena,
+    stmt: ast::Stmt,
+    x: String,
+    value: checked::Type,
+) ?String {
+    let d: ast::Local
+    match stmt {
+        ast::Stmt.Local => d = stmt.value
+        _ => return null
+    }
+    if d.name.text(src) != x || d.value == null {
+        return null
+    }
+    if !parser::is_call(d.value, a) {
+        return null
+    }
+    let call: String = source_of(src, a, d.value)
+    let line: u32 = src.line_col(d.name.start).line
+    if value == checked::VOID {
+        return "`try ${call}` on a line of its own, in place of line ${line}"
+    }
+    let word: String
+    if d.mutable {
+        word = "var"
+    } else {
+        word = "let"
+    }
+    return "`${b.tried(src, word, x, value, call)}` on line ${line}"
+}
+
+// A declaration of `x` with the value of `call`, whose type is left out where
+// the call starts with it, as `File.open(…)` does.
+fn (b: BodyInput).tried(
+    src: diag::Source,
+    word: String,
+    x: String,
+    value: checked::Type,
+    call: String,
+) String {
+    let ty: String = b.table_type_name(value, src, b.units)
+    if call.starts_with("${ty}.") {
+        return "${word} ${x} = try ${call}"
+    }
+    return "${word} ${x}: ${ty} = try ${call}"
+}

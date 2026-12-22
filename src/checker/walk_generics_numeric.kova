@@ -1,0 +1,386 @@
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// Render only a complete diagnostic sequence. In particular, an explicit
+// argument fails at its type name, an inferred one at the call. A caller
+// with unread parameters or a second statement still needs recovery.
+fn (s: mut Walk)->constraint_call_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    f: Callee,
+    p: TypeRow,
+    actual: checked::Type,
+) {
+    if p.constraints.len() != 0 && p.numeric == 0 && p.lanes == null {
+        s->wire_call_error(b, src, a, f, p, actual)
+        if s.reason != 0 {
+            return
+        }
+    }
+    if f.on_value && f.short == "sort" && f.slot < b.written.start {
+        s->sort_order_error(b, src, a, f, p, actual)
+        return
+    }
+    // A failed initializer can resume at the next statement with a
+    // poisoned binding. Do not recover inside a larger expression.
+    let local: bool = s.depth == 1 && s.pointer_cast != null && p.numeric != 0 && p.lanes == null
+    let value: ?ast::ExprRef
+    if s.depth == 2 && p.numeric != 0 {
+        // A scalar conversion of the failed call has no siblings and
+        // propagates its error without a conversion or result mismatch.
+        let outer: ?ast::ExprRef = s.generic_return(b, a, f, 2)
+        if outer == null || b.result == null || !b.result.is_number() {
+            return
+        }
+        let cast: ast::ExprKind = a.expr(outer).kind
+        match cast {
+            ast::ExprKind.Call => {
+                if (
+                    cast.type_args != null
+                    || cast.args.len() != 1
+                    || checked::Type.from_name(cast.callee.text(src)) != b.result
+                ) {
+                    return
+                }
+                value = a.operands.get(cast.args)[0]
+            }
+            _ => return
+        }
+    } else if local {
+        value = s.lookup_root(a)
+        if value == null {
+            return
+        }
+        let i = usize(s.drops.scopes[0].statement - s.root_stmts.start)
+        match a.stmts(s.root_stmts)[i] {
+            ast::Stmt.Local => {}
+            _ => return
+        }
+    } else {
+        value = s.generic_return(b, a, f, 1)
+    }
+    if value == null || !p.param || p.constraint_error || p.is_error {
+        return
+    }
+    let k: ast::ExprKind = a.expr(value).kind
+    let at: u32
+    let name: String
+    match k {
+        ast::ExprKind.Unary, ast::ExprKind.Binary => {
+            if local || p.numeric == 0 || s.depth != 1 || f.type_params.len() != 1 {
+                return
+            }
+            let row: SignatureRow!RowError = b.sig_at(f.slot)
+            if row.error != null || row.operator == null {
+                return
+            }
+            match k {
+                ast::ExprKind.Unary => {
+                    if k.op != ast::UnaryOp.Neg || row.operator != ast::Operator.Neg {
+                        return
+                    }
+                    at = k.op_start
+                }
+                ast::ExprKind.Binary => {
+                    if ast::Operator.from_binary(k.op) != row.operator {
+                        return
+                    }
+                    at = k.op_start
+                }
+                _ => return
+            }
+            name = row.name.clone()
+        }
+        ast::ExprKind.Call => {
+            if f.owner != null || k.callee.text(src) != f.short {
+                return
+            }
+            name = f.short.clone()
+            if k.type_args != null {
+                let written: ast::TypeArgs = a.type_args.get(k.type_args)
+                if written.list.len() != 1 || k.args.len() != 0 {
+                    return
+                }
+                at = written.list[0].start
+            } else {
+                at = k.callee.start
+            }
+        }
+        ast::ExprKind.PathCall => {
+            if (
+                (p.numeric == 0 && p.lanes == null && p.std_ifaces == 0)
+                || k.value
+                || k.type_args != null
+                || f.owner != null
+                || f.slot >= b.written.start
+                || k.name.text(src) != f.short
+            ) {
+                return
+            }
+            let row: SignatureRow!RowError = b.sig_at(f.slot)
+            if row.error != null {
+                return
+            }
+            name = row.name.clone()
+            at = a.expr(value).start
+        }
+        ast::ExprKind.MethodCall => {
+            if (
+                !f.on_value
+                || f.owner == null
+                || k.type_args != null
+                || k.name.text(src) != f.short
+                || f.slot >= b.written.end
+            ) {
+                return
+            }
+            if f.slot < b.written.start {
+                let row: SignatureRow!RowError = b.sig_at(f.slot)
+                if row.error != null || p.numeric == 0 {
+                    return
+                }
+                name = row.name.clone()
+            } else {
+                let owner: ?String = b.loaded_declaration(f.slot).owner_text
+                if owner == null || !b.sees_module(src, f.access.src) {
+                    return
+                }
+                name = "${ast::without_type_constraints(owner)}.${f.short}"
+            }
+            at = a.expr(value).start
+        }
+        _ => return
+    }
+    if p.lanes != null {
+        let bound: u8 = p.lanes
+        if (
+            !(
+                actual.is_lanes()
+                || actual.is_number()
+                || actual == checked::STRING
+                || actual == checked::BOOL
+            )
+            || lanes_admit(bound, actual, null)
+        ) {
+            return
+        }
+        let issue: RulesNumericUnmet = lanes_unmet(
+            name,
+            p.name,
+            bound,
+            "`${p.name}` is ${diag::an(b.types.type_name(actual))} in this call",
+        )
+        s.reports->add(src, at, "unmet-constraint", own issue.message, own issue.fix)
+        s->refuse(1209)
+        return
+    }
+    if p.numeric == 0 {
+        s->interface_call_error(b, src, name, at, p, actual)
+        return
+    }
+    let id: ?u32 = actual.named_index()
+    let supplied: ?u8
+    if id != null {
+        // A view, interface or capability cannot instantiate an owner.
+        // That diagnostic precedes the numeric constraint.
+        if (
+            !b.display_ready(actual, 0)
+            || b.types.row(id).constraint_error
+            || b.types.slice_in(actual) != null
+            || b.types.iface_in(actual) != null
+            || b.types.written_capability(actual, src) != null
+        ) {
+            return
+        }
+        let row: TypeRow = b.types.row(id)
+        if row.param {
+            supplied = row.numeric
+        } else if row.func == null && row.iface == null && row.c_record == null {
+            supplied = null
+        } else {
+            return
+        }
+    } else if (
+        !actual.is_number()
+        && !actual.is_lanes()
+        && actual != checked::BOOL
+        && actual != checked::STRING
+    ) {
+        return
+    } else {
+        supplied = null
+    }
+    if numeric_meets(p.numeric, actual, supplied ?? 0) {
+        return
+    }
+    let issue: RulesNumericUnmet = numeric_bound_unmet(
+        name,
+        p.name,
+        p.numeric,
+        b.table_type_name(actual, src, b.units),
+        actual,
+        supplied,
+        RulesCallUse.Call,
+    )
+    s.reports->add(src, at, "unmet-constraint", own issue.message, own issue.fix)
+    if local {
+        s->lookup_failure(a, 1209)
+    } else {
+        s->refuse(1209)
+    }
+}
+
+fn lanes_unmet(name: String, param: String, bound: u8, what: String) RulesNumericUnmet {
+    let admitted: String
+    match bound {
+        0 => admitted = "a vector"
+        1 => admitted = "a float vector"
+        2 => admitted = "a float vector or one of signed integers"
+        3 => admitted = "an integer vector"
+        _ => panic("invalid vector constraint")
+    }
+    var choices = ""
+    var last = ""
+    for t in checked::VECTORS {
+        if lanes_admit(bound, t, null) {
+            if choices != "" {
+                choices->append(", ")
+            }
+            choices->append(last)
+            last = "`${checked::BUILTIN_NAMES[usize(t.word())]}`"
+        }
+    }
+    return RulesNumericUnmet{
+        message: "`${name}` takes ${admitted} for `${param}`, and ${what}",
+        fix: "pass ${admitted}, as ${choices} or ${last}",
+    }
+}
+
+fn numeric_bound_unmet(
+    name: String,
+    param: String,
+    bounds: u8,
+    given: String,
+    actual: checked::Type,
+    supplied: ?u8,
+    use: RulesCallUse,
+) RulesNumericUnmet {
+    let wanted: String = spelled_in(bounds)
+    let choices: String = numeric_choices(bounds)
+    let what: String
+    let fix: String
+    if supplied != null {
+        what = "this ${use.generic_use_text()} gives `${param}` the caller's type parameter `${given}`"
+        var both: u8 = supplied | bounds
+        if (both & (both - 1)) != 0 {
+            both &= ~u8(1)
+        }
+        if (both & FLOAT_BOUND) != 0 {
+            both &= ~SIGNED_BOUND
+        }
+        let combined: String = spelled_in(both)
+        if (both & FLOAT_BOUND) != 0 && (both & INTEGER_BOUND) != 0 {
+            fix = "no type meets both `${spelled_in(supplied)}` and `${wanted}`: call `${name}` where the type is known, in the caller of this function"
+        } else if (both & supplied) != supplied {
+            fix = "constrain `${given}` by `${combined}` in place of `${spelled_in(supplied)}`, where the caller declares it"
+        } else {
+            fix = "constrain `${given}` by `${wanted}` too, as in `${given}: ${combined}` where the caller declares it"
+        }
+    } else {
+        what = "`${param}` is ${diag::an(given)} in this ${use.generic_use_text()}"
+        let example: String
+        if (bounds & INTEGER_BOUND) != 0 {
+            example = "i64"
+        } else {
+            example = "f64"
+        }
+        if actual.is_number() {
+            fix = "pass ${choices}: `${example}(x)` converts a number to one"
+        } else {
+            fix = "pass ${choices}, as `${example}`: only the built-in numbers meet `${wanted}`"
+        }
+    }
+    return RulesNumericUnmet{
+        message: "`${name}` takes ${diag::an(param)} under `${wanted}`, ${choices}, and ${what}",
+        fix: own fix,
+    }
+}
+
+fn numeric_choices(bounds: u8) String {
+    if (bounds & (FLOAT_BOUND | SIGNED_BOUND)) == 0 {
+        if (bounds & INTEGER_BOUND) != 0 {
+            return "an integer type"
+        }
+        return "a number type"
+    }
+    var choices = ""
+    var last = ""
+    for i in 0..<(checked::INTEGERS.len() + checked::FLOATS.len()) {
+        if numeric_admits(bounds, builtin_number(i)) {
+            if last != "" {
+                if choices != "" {
+                    choices->append(", ")
+                }
+                choices->append(last)
+            }
+            last = "`${checked::BUILTIN_NAMES[i]}`"
+        }
+    }
+    if choices == "" {
+        return last
+    }
+    return "${choices} or ${last}"
+}
+
+// A failing Order bound on the built-in sort has its own alternative:
+// the caller need not add an order to the element type.
+fn (s: mut Walk)->sort_order_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    f: Callee,
+    p: TypeRow,
+    actual: checked::Type,
+) {
+    let e: ?ast::ExprRef = s.lookup_root(a)
+    if (
+        e == null
+        || s.depth != 1
+        || s.discard_depth != 1
+        || !p.param
+        || p.constraint_error
+        || p.std_ifaces != std_bit(ORD_TAG)
+        || !b.display_ready(actual, 0)
+        || b.types.meets(actual, Target.Std{ tag: ORD_TAG }) != Has.No
+    ) {
+        return
+    }
+    let id: ?u32 = actual.named_index()
+    if id != null && b.types.row(id).param {
+        return
+    }
+    let row: SignatureRow!RowError = b.sig_at(f.slot)
+    if row.error != null || row.name != "[]T.sort" {
+        return
+    }
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            if !k.arrow || k.type_args != null || k.args.count != 0 {
+                return
+            }
+        }
+        _ => return
+    }
+    let given: String = b.table_type_name(actual, src, b.units)
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "unmet-constraint",
+        "`${row.name}` takes ${diag::an(p.name)} that ${std_meeting(ORD_TAG)}, and `${p.name}` is ${diag::an(given)} in this call, which doesn't",
+        "use `->sort_by(less)` and pass a function that returns true when its first item comes before its second",
+    )
+    s->lookup_failure(a, 1215)
+}

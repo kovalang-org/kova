@@ -1,0 +1,1029 @@
+import kova_compiler::diag
+import kova_compiler::parser
+import kova_compiler::ast
+import kova_compiler::checked
+
+const RULES_WHAT_COPY: String = "`ptr::copy(dst, src)` copies a run of items between a slice and the memory a raw pointer points to, destination first, and the slice gives the count"
+
+const RULES_COPY_SLICES: String = "`ptr::copy` copies between a slice and the memory a raw pointer points to, and both are slices: the items of a list, an array or a slice are copied over a run of another's with `=`, for plain data"
+
+pub fn (c: mut Rules)->ptr_copy(e: ast::ExprRef) ?checked::ExprId!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let args: ast::Run<ast::ExprRef>
+    let at: u32
+    match call {
+        ast::ExprKind.PathCall => {
+            args = call.args
+            at = call.name.start
+        }
+        _ => panic("expected a path call")
+    }
+    if args.len() == 3 {
+        try c->refuse_ptr_copy_count(e, null)
+        return null
+    }
+    if args.len() != 2 {
+        for k in 0..<args.len() {
+            let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
+            try c->arg_alone(a)
+        }
+        c->report(
+            node.start,
+            "argument-count",
+            "`ptr::copy` takes 2 values, but is given ${args.len()}",
+            RULES_COPY_FORMS.clone(),
+        )
+        return null
+    }
+    let dst: ast::ExprRef = c.file.arena.operands.get(args)[0]
+    let src: ast::ExprRef = c.file.arena.operands.get(args)[1]
+    let source: ast::Expr = c.file.arena.expr(src)
+    let sk: ast::ExprKind = source.kind
+    match sk {
+        ast::ExprKind.BorrowMut => {
+            let first: checked::Type = try c->arg_alone_type(dst)
+            let second: checked::Type = try c->arg_alone_type(src)
+            let dk: ast::ExprKind = c.file.arena.expr(dst).kind
+            match dk {
+                ast::ExprKind.BorrowMut => {
+                    let item: ?checked::Type = try c->run_items_of(first)
+                    if item != null && try c->run_items_of(second) != null {
+                        let message: String = RULES_COPY_SLICES
+                        let place: ast::ExprRef = parser::strip_parens(dk.value, c.file.arena)
+                        let text: String = c.source(parser::strip_parens(sk.value, c.file.arena))
+                        try c->report_copy(e, at, message, place, text, second, item)
+                        return null
+                    }
+                    let edit = RulesEdit.of(source, c.source(sk.value))
+                    try c->report_edit(
+                        source.start,
+                        "extra-mut",
+                        "`ptr::copy` reads its second value, the source, so it is passed without `mut`: `mut` marks the slice it writes, the destination, which comes first",
+                        own edit,
+                    )
+                }
+                _ => {
+                    let message = "`ptr::copy` takes the destination first, as `buf[..] = src` does, and `${c.source(sk.value)}` is written: `mut` marks the slice it fills"
+                    let callee: String = c.ptr_copy_name(e)
+                    let text = "${callee}(${c.source(src)}, ${c.source(dst)})"
+                    try c->report_edit(
+                        node.start,
+                        "copy-order",
+                        own message,
+                        RulesEdit{ start: node.start, end: node.end, text: own text, .. },
+                    )
+                }
+            }
+            return null
+        }
+        _ => {}
+    }
+    for k in 0..<2 {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
+        match c.file.arena.expr(parser::strip_parens(a, c.file.arena)).kind {
+            ast::ExprKind.Null => {
+                let other: ast::ExprRef = c.file.arena.operands.get(args)[1 - k]
+                try c->arg_alone(other)
+                c->report(
+                    c.file.arena.expr(a).start,
+                    "null-pointer",
+                    "`ptr::copy` is given `null`, which has nothing to copy to or from",
+                    "pass the pointer C handed over: a `?Ptr<T>` that holds null copies nothing for an empty slice, and panics for another",
+                )
+                return null
+            }
+            _ => {}
+        }
+    }
+    let mark: usize = c.rows.borrowed_log.len()
+    let dest: ast::Expr = c.file.arena.expr(dst)
+    let dk: ast::ExprKind = dest.kind
+    match dk {
+        ast::ExprKind.BorrowMut => {
+            let b: ?RulesWrittenKey = try c->ptr_copy_written(dst)
+            if b == null {
+                try c->arg_alone(src)
+                return null
+            }
+            let t: checked::Type = c.out.expr(b.items).type
+            let p: ?checked::ExprId!BodyError = c->ptr_copy_from(e, src, dst, t)
+            if p.error != null {
+                try c->end_borrowed(b.borrowing)
+                return p.error
+            }
+            if p == null {
+                try c->end_borrowed(b.borrowing)
+                return null
+            }
+            let changed: !BodyError = c->borrowed_change(b.borrowing)
+            if changed.error != null {
+                try c->end_borrowed(b.borrowing)
+                return changed.error
+            }
+            let g = RulesGiven{
+                expr: parser::strip_parens(dk.value, c.file.arena),
+                at: dest.start,
+                param: null,
+                held: RulesHold.Write,
+                receiver: false,
+                type: b.type,
+                view: true,
+                label: c.out->intern("for its destination"),
+                ..
+            }
+            let later: bool!BodyError = c->later_use(e, g, mark, RulesReaderKey.Call)
+            if later.error != null {
+                try c->end_borrowed(b.borrowing)
+                return later.error
+            }
+            if later {
+                try c->end_borrowed(b.borrowing)
+                return null
+            }
+            let narrowed: bool!BodyError = c->borrowed_narrowed(
+                e,
+                null,
+                args,
+                b.borrowing,
+                RulesNarrowedBy.Call,
+            )
+            if narrowed.error != null {
+                try c->end_borrowed(b.borrowing)
+                return narrowed.error
+            }
+            if narrowed {
+                try c->end_borrowed(b.borrowing)
+                return null
+            }
+            let pair: [_]checked::ForeignArg = [
+                checked::ForeignArg.Items{ value: b.items },
+                checked::ForeignArg.Pointer{ value: p },
+            ]
+            let run: checked::Run<checked::ForeignArg> = c.out->add_foreign_args(pair)
+            let result: checked::ExprId!BodyError = c->ptr_copy_expr(e, run)
+            try c->end_borrowed(b.borrowing)
+            if result.error != null {
+                return result.error
+            }
+            return result
+        }
+        _ => {}
+    }
+    let first: checked::ExprId = try c->expr_in_place(dst, null)
+    let ft: checked::Type = c.out.expr(first).type
+    if ft == checked::ERR {
+        try c->arg_alone(src)
+        return null
+    }
+    if ft == checked::STRING || try c->run_items_of(ft) != null {
+        try c->slice_first(e, ft)
+        return null
+    }
+    let to: ?checked::Type = try c->ptr_copy_pointee(dst, first, src)
+    if to == null {
+        return null
+    }
+    let cause = "`ptr::copy` changes what `${c.source(parser::strip_parens(dst, c.file.arena))}` points to"
+    if !try c->pointee_may_change(dst, first, cause) {
+        try c->arg_alone(src)
+        return null
+    }
+    let v: checked::ExprId = try c->expr_in_place(src, null)
+    let vt: checked::Type = c.out.expr(v).type
+    if vt == checked::ERR {
+        return null
+    }
+    if vt == checked::STRING {
+        let stripped: ast::ExprRef = parser::strip_parens(src, c.file.arena)
+        let x: String = c.source(stripped)
+        let bytes: String
+        match c.file.arena.expr(stripped).kind {
+            ast::ExprKind.Binary => bytes = "(${x}).bytes()"
+            _ => bytes = "${x}.bytes()"
+        }
+        let message = "`ptr::copy` copies the items of a slice, and `${x}` is a `String`, whose bytes are `${bytes}`"
+        try c->report_edit(
+            source.start,
+            "type-mismatch",
+            own message,
+            RulesEdit.of(source, own bytes),
+        )
+        return null
+    }
+    if try c->ptr_copy_raw_pointer(vt) != null {
+        c->two_pointers(e)
+        return null
+    }
+    let item: ?checked::Type = try c->run_items_of(vt)
+    if item == null {
+        let x: String = c.source(parser::strip_parens(dst, c.file.arena))
+        let y: String = c.source(parser::strip_parens(src, c.file.arena))
+        c->report(
+            source.start,
+            "type-mismatch",
+            "`ptr::copy` copies the items of a slice to `${x}`, and `${y}` is ${diag::an(try c->type_text(vt))}",
+            "give a `List`, an array or a slice, or a part of one, as `items[0..<n]`",
+        )
+        return null
+    }
+    if !try c->ptr_copy_fits(e, dst, src, to, item) {
+        return null
+    }
+    var items: checked::ExprId = v
+    if !try c->types_is_slice(vt) {
+        let slice: checked::Type = try c->slice(item)
+        items = try c->whole_slice(src, v, slice)
+    }
+    if c.out.expr(items).type == checked::ERR {
+        return null
+    }
+    let pair: [_]checked::ForeignArg = [
+        checked::ForeignArg.Pointer{ value: first },
+        checked::ForeignArg.Items{ value: items },
+    ]
+    let run: checked::Run<checked::ForeignArg> = c.out->add_foreign_args(pair)
+    return try c->ptr_copy_expr(e, run)
+}
+
+pub fn (c: mut Rules)->ptr_copy_expr(
+    e: ast::ExprRef,
+    args: checked::Run<checked::ForeignArg>,
+) checked::ExprId!BodyError {
+    let loc: checked::Loc = c.loc(c.file.arena.expr(e).start)
+    return c->new_expr(checked::VOID, checked::ExprKind.PtrCopyItems{ args: args, loc: loc })
+}
+
+fn (c: Rules).ptr_copy_name(e: ast::ExprRef) String {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let end: usize = usize(call.name.start) + call.name.text(c.src).len()
+            return c.src.text[usize(node.start)..<end].clone()
+        }
+        _ => panic("expected a path call")
+    }
+}
+
+fn (c: mut Rules)->ptr_copy_raw_pointer(t: checked::Type) ?checked::Type!BodyError {
+    let to: ?checked::Type = try c->types_pointee(t)
+    if to != null {
+        return to
+    }
+    if t.is_optional() && t.depth() == 1 {
+        return try c->types_pointee(t.item())
+    }
+    return null
+}
+
+fn (c: mut Rules)->ptr_copy_written(a: ast::ExprRef) ?RulesWrittenKey!BodyError {
+    let node: ast::Expr = c.file.arena.expr(a)
+    let arg: ast::ExprKind = node.kind
+    let place: ast::ExprRef
+    match arg {
+        ast::ExprKind.BorrowMut => place = arg.value
+        _ => panic("expected a writable destination")
+    }
+    let inner: ast::ExprRef = parser::strip_parens(place, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    let whole: ast::ExprRef
+    match kind {
+        ast::ExprKind.Slice => whole = kind.object
+        _ => whole = inner
+    }
+    let how = RulesHow{
+        arrow: false,
+        callee: c.out->intern("ptr::copy"),
+        param: c.out->intern("its destination"),
+        short: c.out->intern("copy"),
+        want: checked::ERR,
+        ..
+    }
+    let mark: usize = c.rows.borrowed_log.len()
+    if (try c->path_type(whole)) == checked::STRING {
+        try c->arg_alone(place)
+        try c->string_written(place)
+        return null
+    }
+    if !try c->borrowable(whole, how, null) {
+        return null
+    }
+    try c->pointers_enter(whole)
+    let v: checked::ExprId!BodyError = c->place_expr(whole)
+    try c->pointers_leave()
+    if v.error != null {
+        return v.error
+    }
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::ERR {
+        return null
+    }
+    if t.base() == checked::STRING {
+        try c->string_written(place)
+        return null
+    }
+    let item: ?checked::Type = try c->run_items_of(t)
+    if item == null {
+        match kind {
+            ast::ExprKind.Slice => {
+                try c->slice_of(inner, v, mark)
+                return null
+            }
+            _ => {}
+        }
+        let x: String = c.source(inner)
+        if try c->ptr_copy_raw_pointer(t) != null {
+            let message = "`${x}` is a raw pointer, ${diag::an(try c->type_text(t))}, which `ptr::copy` follows as it is: `mut` marks a slice it writes"
+            try c->report_edit(node.start, "extra-mut", own message, RulesEdit.of(node, own x))
+        } else {
+            c->report(
+                c.file.arena.expr(place).start,
+                "type-mismatch",
+                "`ptr::copy` fills the items of a slice, and `${x}` is ${diag::an(try c->type_text(t))}",
+                "give a `List`, an array or a slice, or a part of one, as `mut buf[0..<n]`; a value of its own is written with `ptr::write(p, x)` or read with `ptr::read(p)`",
+            )
+        }
+        return null
+    }
+    let borrow: ?RulesBorrowResult = try c->borrowed_ref(whole, v, t, how)
+    if borrow == null {
+        return null
+    }
+    if try c->items_off(whole, borrow.value) {
+        try c->end_borrowed(borrow.borrowing)
+        return null
+    }
+    let items: checked::ExprId
+    match kind {
+        ast::ExprKind.Slice => items = try c->slice_of(inner, v, mark)
+        _ => {
+            if try c->types_is_slice(t) {
+                items = v
+            } else if try c->array_of(t) != null {
+                items = try c->array_slice(v)
+            } else {
+                let slice: checked::Type = try c->slice(item)
+                items = c->new_expr(slice, checked::ExprKind.AsSlice{ operand: v })
+            }
+        }
+    }
+    if c.out.expr(items).type == checked::ERR {
+        try c->end_borrowed(borrow.borrowing)
+        return null
+    }
+    let address: checked::ExprId = try c->made_for(borrow.value, items)
+    if c.ctx.export_facts {
+        try c->note_writable_items(address)
+    }
+    return RulesWrittenKey{ items: address, type: t, borrowing: borrow.borrowing }
+}
+
+pub fn (c: mut Rules)->string_written(place: ast::ExprRef) !BodyError {
+    let x: String = c.source(parser::strip_parens(place, c.file.arena))
+    c->report(
+        c.file.arena.expr(place).start,
+        "string-bytes",
+        "the bytes of a `String` can't change, so `ptr::copy` can't fill `${x}`",
+        "fill a `List<u8>` or an array, as `var buf = List<u8>.filled(n, 0)` and `ptr::copy(mut buf, p)`; `String.over(buf).clone()` makes a string of them",
+    )
+}
+
+pub fn (c: mut Rules)->ptr_copy_from(
+    e: ast::ExprRef,
+    a: ast::ExprRef,
+    dst: ast::ExprRef,
+    slice: checked::Type,
+) ?checked::ExprId!BodyError {
+    let v: checked::ExprId = try c->expr_in_place(a, null)
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::ERR {
+        return null
+    }
+    let item: ?checked::Type = try c->run_items_of(slice)
+    if item == null {
+        panic("expected a slice destination")
+    }
+    if try c->ptr_copy_raw_pointer(t) == null {
+        let d: ast::ExprKind = c.file.arena.expr(dst).kind
+        let place: ast::ExprRef
+        match d {
+            ast::ExprKind.BorrowMut => place = parser::strip_parens(d.value, c.file.arena)
+            _ => panic("expected a writable destination")
+        }
+        let x: String = c.source(parser::strip_parens(a, c.file.arena))
+        if try c->run_items_of(t) != null || t == checked::STRING {
+            let message = "`ptr::copy` copies between a slice and the memory a raw pointer points to, and `${x}` is ${diag::an(try c->type_text(t))}: the items of a list, an array or a slice are copied over a run of another's with `=`, for plain data"
+            let call: ast::ExprKind = c.file.arena.expr(e).kind
+            match call {
+                ast::ExprKind.PathCall => {
+                    try c->report_copy(e, call.name.start, message, place, x, t, item)
+                }
+                _ => panic("expected a path call")
+            }
+            return null
+        }
+        c->report(
+            c.file.arena.expr(a).start,
+            "type-mismatch",
+            "`ptr::copy` fills `${c.source(place)}` from the memory a raw pointer points to, and `${x}` is ${diag::an(try c->type_text(t))}",
+            "give a `Ptr<T>` or a `?Ptr<T>`, as C hands over, or `ptr::add(p, i)` of one",
+        )
+        return null
+    }
+    let to: ?checked::Type = try c->ptr_copy_pointee(a, v, null)
+    if to == null || !try c->ptr_copy_fits(e, a, dst, to, item) {
+        return null
+    }
+    return v
+}
+
+pub fn (c: mut Rules)->ptr_copy_pointee(
+    a: ast::ExprRef,
+    v: checked::ExprId,
+    rest: ?ast::ExprRef,
+) ?checked::Type!BodyError {
+    let base_ty: checked::Type = c.out.expr(v).type
+    let to: ?checked::Type = try c->ptr_copy_raw_pointer(base_ty)
+    if to == null {
+        if rest != null {
+            try c->arg_alone(rest)
+        }
+        let x: String = c.source(parser::strip_parens(a, c.file.arena))
+        let expr_type: checked::Type = c.out.expr(v).type
+        let ty: String = try c->type_text(expr_type)
+        c->report(
+            c.file.arena.expr(a).start,
+            "type-mismatch",
+            "`ptr::copy` copies between a slice and the memory a raw pointer points to, and `${x}` is ${diag::an(ty)}",
+            "give a `Ptr<T>` or a `?Ptr<T>`, as C hands over, or `ptr::add(p, i)` of one; then the slice",
+        )
+        return null
+    }
+    return to
+}
+
+pub fn (c: mut Rules)->ptr_copy_fits(
+    e: ast::ExprRef,
+    p: ast::ExprRef,
+    slice: ast::ExprRef,
+    to: checked::Type,
+    item: checked::Type,
+) bool!BodyError {
+    let x: String = c.source(parser::strip_parens(p, c.file.arena))
+    let kind: ast::ExprKind = c.file.arena.expr(slice).kind
+    let value: ast::ExprRef
+    match kind {
+        ast::ExprKind.BorrowMut => value = kind.value
+        _ => value = slice
+    }
+    let s: String = c.source(parser::strip_parens(value, c.file.arena))
+    if to == checked::VOID {
+        if item == checked::TYPE_U8 {
+            return true
+        }
+        let name: String = try c->type_text(item)
+        c->report(
+            c.file.arena.expr(p).start,
+            "type-mismatch",
+            "`${x}` is an `AnyPtr`, which points to something the program can't name, and `${s}` holds `${name}`s: only a slice of bytes takes it",
+            "cast it to the pointer it is on a typed binding first, as `let typed: Ptr<${name}> = ptr::cast(${x})`, and copy from that",
+        )
+        return false
+    }
+    if to != item {
+        let name: String = try c->type_text(item)
+        let target: String = try c->type_text(to)
+        c->report(
+            c.file.arena.expr(p).start,
+            "type-mismatch",
+            "`ptr::copy` copies items of one type, and `${x}` points to `${target}`s where `${s}` holds `${name}`s",
+            "give a slice of `${target}`s, or cast the pointer on a typed binding first, as `let typed: Ptr<${name}> = ptr::cast(${x})`",
+        )
+        return false
+    }
+    return try c->pointee_copies(e, p, to, "copy")
+}
+
+fn (c: mut Rules)->slice_first(e: ast::ExprRef, t: checked::Type) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let dst: ast::ExprRef
+    let src: ast::ExprRef
+    let at: u32
+    match call {
+        ast::ExprKind.PathCall => {
+            dst = c.file.arena.operands.get(call.args)[0]
+            src = c.file.arena.operands.get(call.args)[1]
+            at = call.name.start
+        }
+        _ => panic("expected a path call")
+    }
+    let second: checked::Type = try c->arg_alone_type(src)
+    let inner: ast::ExprRef = parser::strip_parens(dst, c.file.arena)
+    let x: String = c.source(inner)
+    let y: String = c.source(parser::strip_parens(src, c.file.arena))
+    if try c->ptr_copy_raw_pointer(second) != null {
+        let message = "`ptr::copy` takes the destination first, as `buf[..] = src` does, and a slice it fills carries `mut`: `${x}` comes first with none"
+        if t == checked::STRING {
+            let bytes: String
+            match c.file.arena.expr(inner).kind {
+                ast::ExprKind.Binary => bytes = "(${x}).bytes()"
+                _ => bytes = "${x}.bytes()"
+            }
+            let text = "${c.ptr_copy_name(e)}(${y}, ${bytes})"
+            try c->report_edit(
+                node.start,
+                "copy-order",
+                own message,
+                RulesEdit{ start: node.start, end: node.end, text: own text, .. },
+            )
+            return
+        }
+        let fix = "to fill `${x}` from `${y}`, write `${c.ptr_copy_name(e)}(mut ${x}, ${y})`; to copy `${x}` to the memory `${y}` points to, write `${c.ptr_copy_name(e)}(${y}, ${x})`"
+        c->report(node.start, "copy-order", own message, own fix)
+        return
+    }
+    let item: ?checked::Type = try c->run_items_of(second)
+    if item != null && try c->run_items_of(t) != null {
+        let message: String = RULES_COPY_SLICES
+        try c->report_copy(e, at, message, inner, y, second, item)
+        return
+    }
+    c->report(
+        c.file.arena.expr(src).start,
+        "type-mismatch",
+        "`ptr::copy` copies between a slice and the memory a raw pointer points to, and `${y}` is ${diag::an(try c->type_text(second))}",
+        RULES_WHAT_COPY.clone(),
+    )
+}
+
+fn (c: mut Rules)->two_pointers(e: ast::ExprRef) {
+    let at: u32 = c.file.arena.expr(e).start
+    if c.src.in_std {
+        c->report(
+            at,
+            "copy-pointers",
+            "`ptr::copy` copies between a slice and the memory a raw pointer points to, and both are raw pointers",
+            "`std` moves items between two raw pointers with `ptr::move_items(to, from, count)`",
+        )
+        return
+    }
+    c->report(
+        at,
+        "copy-pointers",
+        "`ptr::copy` copies between a slice and the memory a raw pointer points to, and both are raw pointers: nothing of the program's says how many items either holds",
+        "copy between two of C's buffers in C, with `memmove(to, from, n)` declared by `#include <string.h>` in `c.h`, called as `c::memmove`; or copy one side into a slice of the program's first",
+    )
+}
+
+pub fn (c: mut Rules)->refuse_ptr_copy_count(e: ast::ExprRef, dst_at: ?usize) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let args: ast::Run<ast::ExprRef>
+    let name: ast::Name
+    match call {
+        ast::ExprKind.PathCall => {
+            args = call.args
+            name = call.name
+        }
+        _ => panic("expected a path call")
+    }
+    var types: [_]checked::Type = [checked::ERR, checked::ERR, checked::ERR]
+    for k in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
+        let t: checked::Type = try c->arg_alone_type(a)
+        if k < 3 {
+            types[k] = t
+        }
+    }
+    let copy: bool = name.text(c.src) == "copy"
+    let message: String
+    if copy {
+        message = "`ptr::copy` takes no count: the slice it copies to or from gives it, so the copy can't run past it"
+    } else {
+        message = "`std::ptr` has no function `${name.text(c.src)}`: ${RULES_WHAT_COPY}"
+    }
+    if args.len() < 2 || args.len() > 3 {
+        c->report(name.start, "unknown-function", own message, RULES_COPY_FORMS.clone())
+        return
+    }
+    var slice_at: ?usize = null
+    for k in 0..<2 {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
+        match c.file.arena.expr(a).kind {
+            ast::ExprKind.BorrowMut => {
+                slice_at = k
+                break
+            }
+            _ => {}
+        }
+        if types[k] == checked::STRING || try c->run_items_of(types[k]) != null {
+            slice_at = k
+            break
+        }
+    }
+    if slice_at == null {
+        if (
+            try c->ptr_copy_raw_pointer(types[0]) != null
+            && try c->ptr_copy_raw_pointer(types[1]) != null
+        ) {
+            c->two_pointers(e)
+            return
+        }
+        c->report(name.start, "unknown-function", own message, RULES_COPY_FORMS.clone())
+        return
+    }
+    let p_at: usize = 1 - slice_at
+    let a: ast::ExprRef = c.file.arena.operands.get(args)[slice_at]
+    let kind: ast::ExprKind = c.file.arena.expr(a).kind
+    let borrowed: bool
+    let operand: ast::ExprRef
+    match kind {
+        ast::ExprKind.BorrowMut => {
+            borrowed = true
+            operand = kind.value
+        }
+        _ => {
+            borrowed = false
+            operand = a
+        }
+    }
+    let fills: bool = borrowed || dst_at == slice_at
+    if (
+        try c->ptr_copy_raw_pointer(types[p_at]) == null
+        || (fills && types[slice_at] == checked::STRING)
+    ) {
+        c->report(name.start, "unknown-function", own message, RULES_COPY_FORMS.clone())
+        return
+    }
+    let place: ast::ExprRef = parser::strip_parens(operand, c.file.arena)
+    var s: String = c.source(place)
+    if types[slice_at] == checked::STRING {
+        s = "${s}.bytes()"
+    }
+    if args.len() == 3 {
+        let count: ast::ExprRef = c.file.arena.operands.get(args)[2]
+        let cut: ?String = c.counted_slice(place, s, count)
+        if cut == null {
+            c->report(
+                name.start,
+                "unknown-function",
+                own message,
+                "${RULES_COPY_FORMS}, with the slice cut to the run, as `buf[a..<b]`",
+            )
+            return
+        }
+        s = own cut
+    }
+    let ptr: ast::ExprRef = c.file.arena.operands.get(args)[p_at]
+    let p: String = c.source(parser::strip_parens(ptr, c.file.arena))
+    if copy && !borrowed && types[slice_at] != checked::STRING {
+        let fix = "to fill `${c.source(place)}` from `${p}`, write `ptr::copy(mut ${s}, ${p})`; to copy `${c.source(place)}` to the memory `${p}` points to, write `ptr::copy(${p}, ${s})`"
+        c->report(name.start, "unknown-function", own message, own fix)
+        return
+    }
+    let text: String
+    if fills {
+        text = "ptr::copy(mut ${s}, ${p})"
+    } else {
+        text = "ptr::copy(${p}, ${s})"
+    }
+    try c->report_edit(
+        name.start,
+        "unknown-function",
+        own message,
+        RulesEdit{ start: node.start, end: node.end, text: own text, import_: "std::ptr", .. },
+    )
+}
+
+fn (c: Rules).counted_slice(place: ast::ExprRef, s: String, n: ast::ExprRef) ?String {
+    let count: String = c.source(parser::strip_parens(n, c.file.arena))
+    if count == "${s}.len()" {
+        return s.clone()
+    }
+    let suffix = ".bytes()"
+    if s.ends_with(suffix) && count == "${s[..<(s.len() - suffix.len())]}.len()" {
+        return s.clone()
+    }
+    let kind: ast::ExprKind = c.file.arena.expr(place).kind
+    match kind {
+        ast::ExprKind.Slice => {
+            if kind.end != null {
+                return null
+            }
+            let object: String = c.source(kind.object)
+            let start: ?ast::ExprRef = kind.start
+            if start == null {
+                let bound: String = c.bound_spelling(n)
+                return "${object}[..<${bound}]"
+            }
+            let a: String = c.bound_spelling(start)
+            return "${object}[${a}..<(${a} + ${count})]"
+        }
+        _ => {}
+    }
+    let bound: String = c.bound_spelling(n)
+    return "${s}[0..<${bound}]"
+}
+
+pub fn (c: mut Rules)->read_into(e: ast::ExprRef) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            if call.args.len() != 2 {
+                return false
+            }
+            let ptr: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
+            let arg: ast::ExprRef = c.file.arena.operands.get(call.args)[1]
+            let t: checked::Type = try c->arg_alone_type(arg)
+            let kind: ast::ExprKind = c.file.arena.expr(arg).kind
+            let place: ast::ExprRef
+            match kind {
+                ast::ExprKind.BorrowMut => place = kind.value
+                _ => {
+                    if try c->run_items_of(t) == null {
+                        // Not a slice: the count's error is the call's.
+                        try c->arg_alone(ptr)
+                        c->report(
+                            node.start,
+                            "argument-count",
+                            "`ptr::read` takes 1 value, but is given 2",
+                            "write `ptr::read(p)`, and item `i` of a C array `ptr::read(ptr::add(p, i))`",
+                        )
+                        return true
+                    }
+                    place = arg
+                }
+            }
+            try c->arg_alone(ptr)
+            let buf: String = c.source(parser::strip_parens(place, c.file.arena))
+            let callee: String = c.copy_callee(e)
+            let text: String = "${callee}(mut ${buf}, ${c.source(parser::strip_parens(ptr, c.file.arena))})"
+            try c->report_edit(
+                call.name.start,
+                "unknown-function",
+                "`ptr::read` reads one item: a run of them is copied into a slice with `ptr::copy(mut buf, p)`, the destination first, and the slice gives the count",
+                RulesEdit{ start: node.start, end: node.end, text: own text, .. },
+            )
+            return true
+        }
+        _ => panic("expected a path call")
+    }
+}
+
+fn (c: Rules).copy_callee(e: ast::ExprRef) String {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let prefix: String = c.src.text[usize(node.start)..<usize(call.name.start)]
+            return "${prefix}copy"
+        }
+        _ => panic("expected a path call")
+    }
+}
+
+pub fn (c: mut Rules)->write_run(
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    to: checked::Type,
+) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let run_ty: checked::Type = c.out.expr(v).type
+            let item: ?checked::Type = try c->run_items_of(run_ty)
+            if item == null || item != to {
+                return false
+            }
+            let args: []ast::ExprRef = c.file.arena.operands.get(call.args)
+            let items: String = c.source(parser::strip_parens(args[1], c.file.arena))
+            let message: String = "`ptr::write` writes one item, and `${items}` is a run of them: a run is copied with `ptr::copy(p, items)`, and the slice gives the count"
+            let callee: String = c.copy_callee(e)
+            let ptr: String = c.source(parser::strip_parens(args[0], c.file.arena))
+            let text: String = "${callee}(${ptr}, ${items})"
+            try c->report_edit(
+                call.name.start,
+                "unknown-function",
+                own message,
+                RulesEdit{ start: node.start, end: node.end, text: own text, .. },
+            )
+            return true
+        }
+        _ => panic("expected a path call")
+    }
+}
+
+pub fn (c: mut Rules)->refuse_memcpy(
+    e: ast::ExprRef,
+    name: String,
+    args: checked::Run<checked::ForeignArg>,
+) bool!BodyError {
+    if !parser::is_one_of(name, ["memcpy", "memmove"]) || args.count != 3 {
+        return false
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let written: ast::Run<ast::ExprRef>
+    match call {
+        ast::ExprKind.PathCall => written = call.args
+        _ => panic("expected a C call")
+    }
+    let own_at: usize
+    if own_memory(c.out.foreign_arg_run(args)[0]) {
+        own_at = 0
+    } else if own_memory(c.out.foreign_arg_run(args)[1]) {
+        own_at = 1
+    } else {
+        return false
+    }
+    let a: ast::ExprRef = c.file.arena.operands.get(written)[own_at]
+    let kind: ast::ExprKind = c.file.arena.expr(a).kind
+    let operand: ast::ExprRef
+    match kind {
+        ast::ExprKind.BorrowMut => operand = kind.value
+        _ => operand = a
+    }
+    let place: ast::ExprRef = parser::strip_parens(operand, c.file.arena)
+    let x: String = c.source(place)
+    let how: String
+    let past: String
+    if own_at == 0 {
+        how = "writes"
+        past = "it writes over the program's memory"
+    } else {
+        how = "reads"
+        past = "it copies what lies beyond"
+    }
+    let message = "`c::${name}` is given `${x}`, the program's own memory, and ${how} as many bytes as its count says, which nothing checks against `${x}`: past its end, ${past}"
+    let other: usize = 1 - own_at
+    let words = "copy between a slice and a raw pointer with `ptr::copy(mut buf, p)` or `ptr::copy(p, items)`, whose count is the slice's: cut the slice to the run, as `buf[0..<n]`; a single value is read with `ptr::read(p)` and written with `ptr::write(p, x)`"
+    let arg: checked::ForeignArg = c.out.foreign_arg_run(args)[other]
+    if own_memory(arg) {
+        return c->report_true(
+            e,
+            "c-memcpy",
+            own message,
+            "between the program's own lists, arrays and slices, copy with `=`, as `dst[..<n] = src[..<n]`, for plain data",
+        )
+    }
+    let to: checked::Type
+    match arg {
+        checked::ForeignArg.Pointer => {
+            let arg_ty: checked::Type = c.out.expr(arg.value).type
+            to = try c->ptr_copy_raw_pointer(arg_ty) ?? checked::ERR
+        }
+        _ => return c->report_true(e, "c-memcpy", own message, own words)
+    }
+    let memory: checked::ForeignArg = c.out.foreign_arg_run(args)[own_at]
+    var bytes: ?String = null
+    match memory {
+        checked::ForeignArg.Items => {
+            let run_ty: checked::Type = c.out.expr(memory.value).type
+            let item: ?checked::Type = try c->run_items_of(run_ty)
+            if (
+                (item == checked::TYPE_U8 || item == checked::TYPE_I8)
+                && (to == item || (to == checked::VOID && item == checked::TYPE_U8))
+            ) {
+                bytes = x.clone()
+            }
+        }
+        checked::ForeignArg.String => {
+            if own_at == 1 && (to == checked::TYPE_U8 || to == checked::VOID) {
+                match c.file.arena.expr(place).kind {
+                    ast::ExprKind.Binary => bytes = "(${x}).bytes()"
+                    _ => bytes = "${x}.bytes()"
+                }
+            }
+        }
+        _ => {}
+    }
+    if bytes == null {
+        return c->report_true(e, "c-memcpy", own message, own words)
+    }
+    let s: ?String = c.counted_slice(place, bytes, c.file.arena.operands.get(written)[2])
+    if s == null {
+        return c->report_true(e, "c-memcpy", own message, own words)
+    }
+    let ptr: ast::ExprRef = c.file.arena.operands.get(written)[other]
+    let p: String = c.source(parser::strip_parens(ptr, c.file.arena))
+    let text: String
+    if own_at == 0 {
+        text = "ptr::copy(mut ${s}, ${p})"
+    } else {
+        text = "ptr::copy(${p}, ${s})"
+    }
+    try c->report_edit(
+        node.start,
+        "c-memcpy",
+        own message,
+        RulesEdit{
+            start: node.start,
+            end: node.end,
+            text: own text,
+            import_: "std::ptr",
+            note: ", whose count is the slice's",
+            ..
+        },
+    )
+    return true
+}
+
+fn (c: mut Rules)->report_true(
+    e: ast::ExprRef,
+    rule: own String,
+    message: own String,
+    fix: own String,
+) bool {
+    c->report(c.file.arena.expr(e).start, own rule, own message, own fix)
+    return true
+}
+
+fn own_memory(a: checked::ForeignArg) bool {
+    match a {
+        checked::ForeignArg.Items,
+        checked::ForeignArg.Borrowed,
+        checked::ForeignArg.Read,
+        checked::ForeignArg.String,
+        checked::ForeignArg.Counted,
+        checked::ForeignArg.Context => return true
+        checked::ForeignArg.Value, checked::ForeignArg.Null, checked::ForeignArg.Pointer => {
+            return false
+        }
+    }
+}
+
+struct RulesWrittenKey {
+    items: checked::ExprId,
+    type: checked::Type,
+    borrowing: RulesBorrow,
+}
+
+pub fn (c: mut Rules)->report_copy(
+    call: ast::ExprRef,
+    at: u32,
+    message: String,
+    dst: ast::ExprRef,
+    src: String,
+    src_type: checked::Type,
+    item: checked::Type,
+) !BodyError {
+    if !try c->is_plain(item) {
+        let fix: String = try c->clone_loop(dst, src, item)
+        c->report(at, "unknown-function", message.clone(), own fix)
+        return
+    }
+    let ar: ?RulesTypesArrayOf = try c->array_of(src_type)
+    let length: String
+    if ar != null {
+        length = "${ar.len}"
+    } else {
+        length = "${src}.len()"
+    }
+    let text: String = c.copy_over(dst, src, length)
+    let edit = RulesEdit.of(c.file.arena.expr(call), own text)
+    try c->report_edit(at, "unknown-function", message.clone(), own edit)
+}
+
+pub fn (c: Rules).copy_over(dst: ast::ExprRef, src: String, len: String) String {
+    let x: ast::ExprKind = c.file.arena.expr(dst).kind
+    match x {
+        ast::ExprKind.Slice => {
+            if x.end != null {
+                return "${c.source(dst)} = ${src}"
+            }
+            let object: String = c.source(x.object).clone()
+            let start: ?ast::ExprRef = x.start
+            if start == null {
+                return "${object}[..<${len}] = ${src}"
+            }
+            let at: String = c.bound_spelling(start)
+            let bound: String = parser::binary_range_bound("${at} + ${len}")
+            return "${object}[${at}..<${bound}] = ${src}"
+        }
+        _ => return "${c.source(dst)}[..<${len}] = ${src}"
+    }
+}
+
+pub fn (c: mut Rules)->clone_loop(
+    dst: ast::ExprRef,
+    src: String,
+    item: checked::Type,
+) String!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(dst).kind
+    var object: ast::ExprRef = dst
+    var at: String = ""
+    match k {
+        ast::ExprKind.Slice => {
+            object = k.object
+            if k.start != null {
+                at = "${c.source(k.start)} + "
+            }
+        }
+        _ => {}
+    }
+    return "`${try c->type_text(item)}`s own what they hold, and a copy of them over a run is not built yet: copy each in a loop, with `.clone()`: `for i, y in ${src} { ${c.source(object)}[${at}i] = y.clone() }`"
+}

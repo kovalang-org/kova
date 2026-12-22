@@ -1,0 +1,1018 @@
+//! Literals take their type from where they stand, however deep in
+//! arithmetic they are and whatever call their own type runs through.
+import std
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+// The checked expressions an operand of literals alone is made of, or 0 if
+// something in it has a type of its own.
+fn literal_sites(a: ast::Arena, e: ast::ExprRef) u32 {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Int, ast::ExprKind.Float => return 1
+        ast::ExprKind.Paren => return literal_sites(a, k.value)
+        ast::ExprKind.Unary => {
+            if k.op == ast::UnaryOp.Not {
+                return 0
+            }
+            let n: u32 = literal_sites(a, k.operand)
+            if n == 0 {
+                return 0
+            }
+            return n + 1
+        }
+        ast::ExprKind.Binary => {
+            if !k.op.is_arithmetic() {
+                return 0
+            }
+            // The right side is the short one: a run leans to the left.
+            let right: u32 = literal_sites(a, k.rhs)
+            if right == 0 {
+                return 0
+            }
+            let left: u32 = literal_sites(a, k.lhs)
+            if left == 0 {
+                return 0
+            }
+            return left + right + 1
+        }
+        _ => return 0
+    }
+}
+
+fn typed_place(k: ast::ExprKind) bool {
+    match k {
+        ast::ExprKind.Name, ast::ExprKind.Field, ast::ExprKind.Index => return true
+        _ => return false
+    }
+}
+
+fn array_sites(a: ast::Arena, e: ast::ExprRef) u32 {
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.ArrayLit => {
+            var n: u32 = 1
+            for item in a.operands.get(k.items) {
+                let part: u32 = literal_sites(a, item)
+                if part == 0 {
+                    return 0
+                }
+                n += part
+            }
+            if n == 1 {
+                return 0
+            }
+            return n
+        }
+        _ => return 0
+    }
+}
+
+enum LiteralKind implements std::Equality {
+    Ints,
+    Float,
+    Other,
+}
+
+fn (x: LiteralKind).joined(y: LiteralKind) LiteralKind {
+    if x == LiteralKind.Other || y == LiteralKind.Other {
+        return LiteralKind.Other
+    }
+    if x == LiteralKind.Float {
+        return x
+    }
+    return y
+}
+
+fn literal_kinds(a: ast::Arena, items: []ast::ExprRef) LiteralKind {
+    var all = LiteralKind.Ints
+    for e in items {
+        if all == LiteralKind.Other {
+            return all
+        }
+        let k: ast::ExprKind = a.expr(e).kind
+        match k {
+            ast::ExprKind.Int => {
+                if k.c != null {
+                    return LiteralKind.Other
+                }
+            }
+            ast::ExprKind.Float => {
+                if k.c != null {
+                    return LiteralKind.Other
+                }
+                all = LiteralKind.Float
+            }
+            ast::ExprKind.Paren => all = all.joined(literal_kinds(a, [k.value]))
+            ast::ExprKind.Unary => all = all.joined(literal_kinds(a, [k.operand]))
+            ast::ExprKind.Binary => all = all.joined(literal_kinds(a, [k.lhs, k.rhs]))
+            ast::ExprKind.ArrayLit => all = all.joined(literal_kinds(a, a.operands.get(k.items)))
+            ast::ExprKind.Call => all = all.joined(literal_kinds(a, a.operands.get(k.args)))
+            ast::ExprKind.PathCall => all = all.joined(literal_kinds(a, a.operands.get(k.args)))
+            ast::ExprKind.MethodCall => all = all.joined(literal_kinds(a, a.operands.get(k.args)))
+            _ => return LiteralKind.Other
+        }
+    }
+    return all
+}
+
+// With no other context, a literal with a point is an `f64`.
+fn floats_default(a: ast::Arena, items: []ast::ExprRef) bool {
+    return literal_kinds(a, items) == LiteralKind.Float
+}
+
+// Whether a call could take its type from its context, by its shape. Only
+// its declaration decides, once the call is checked.
+fn may_take_type(a: ast::Arena, e: ast::ExprRef, depth: usize) bool {
+    if depth > 32 {
+        return false
+    }
+    let k: ast::ExprKind = a.expr(e).kind
+    let args: []ast::ExprRef
+    match k {
+        ast::ExprKind.Paren => return may_take_type(a, k.value, depth + 1)
+        ast::ExprKind.Unary => {
+            return k.op != ast::UnaryOp.Not && may_take_type(a, k.operand, depth + 1)
+        }
+        ast::ExprKind.Binary => {
+            return (
+                k.op.is_arithmetic()
+                && (may_take_type(a, k.rhs, depth + 1) || may_take_type(a, k.lhs, depth + 1))
+            )
+        }
+        ast::ExprKind.Call => args = a.operands.get(k.args)
+        ast::ExprKind.PathCall => args = a.operands.get(k.args)
+        ast::ExprKind.MethodCall => args = a.operands.get(k.args)
+        _ => return false
+    }
+    for arg in args {
+        if literal_sites(a, arg) != 0 || may_take_type(a, arg, depth + 1) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether an expression passes its own type on to the operand `at`.
+fn passes_type(a: ast::Arena, e: ast::ExprRef, at: u32) bool {
+    if e.index == at {
+        return true
+    }
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Paren => return passes_type(a, k.value, at)
+        ast::ExprKind.Unary => return k.op != ast::UnaryOp.Not && passes_type(a, k.operand, at)
+        ast::ExprKind.Binary => {
+            return k.op.is_arithmetic() && (passes_type(a, k.rhs, at) || passes_type(a, k.lhs, at))
+        }
+        _ => return false
+    }
+}
+
+// The operand a type is known for before it is checked: the other side's
+// type, which the calls under `root` that need one take.
+struct WalkPeer {
+    root: ?ast::ExprRef = null,
+    hint: checked::Type = checked::ERR,
+}
+
+fn (p: WalkPeer).context(a: ast::Arena, e: ast::ExprRef, want: checked::Type) checked::Type {
+    if want == checked::ERR && p.takes(a, e) {
+        return p.hint
+    }
+    return want
+}
+
+fn (p: WalkPeer).takes(a: ast::Arena, e: ast::ExprRef) bool {
+    return p.hint != checked::ERR && p.root != null && passes_type(a, p.root, e.index)
+}
+
+fn (s: Walk).literal_peer(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    lhs: ast::ExprRef,
+    rhs: ast::ExprRef,
+) WalkPeer {
+    if !may_take_type(a, lhs, 0) {
+        return WalkPeer{ .. }
+    }
+    var hint: checked::Type = s.number_of(b, src, a, rhs, 0)
+    if hint == checked::ERR && op.is_comparison() && floats_default(a, [lhs, rhs]) {
+        hint = checked::TYPE_F64
+    }
+    return WalkPeer{ root: lhs, hint: hint }
+}
+
+// A number's type, read without checking the operand, demanding a
+// declaration or moving a call ahead of its receiver. The check that
+// follows still verifies the operation and both types.
+fn (s: Walk).number_of(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    depth: usize,
+) checked::Type {
+    let any: checked::Type = checked::ERR
+    if depth > 32 {
+        return any
+    }
+    let k: ast::ExprKind = a.expr(e).kind
+    let t: checked::Type
+    match k {
+        ast::ExprKind.Paren => return s.number_of(b, src, a, k.value, depth + 1)
+        ast::ExprKind.Unary => {
+            if k.op == ast::UnaryOp.Not {
+                return any
+            }
+            return s.number_of(b, src, a, k.operand, depth + 1)
+        }
+        ast::ExprKind.Binary => {
+            if !k.op.is_arithmetic() {
+                return any
+            }
+            let left: checked::Type = s.number_of(b, src, a, k.lhs, depth + 1)
+            // A declared operator can take a number and return no number.
+            if left != any && k.op == ast::BinOp.Mul && literal_sites(a, k.rhs) == 0 {
+                if s.number_of(b, src, a, k.rhs, depth + 1) != left {
+                    return any
+                }
+            }
+            if left != any {
+                return left
+            }
+            if literal_sites(a, k.lhs) == 0 && !may_take_type(a, k.lhs, 0) {
+                return any
+            }
+            return s.number_of(b, src, a, k.rhs, depth + 1)
+        }
+        ast::ExprKind.Name => t = s.narrow(s.path_of(src, a, e), s.declared_type(b, src, a, e))
+        ast::ExprKind.Field => {
+            t = (
+                type_constant(src, a, k.object, k.name.text(src))
+                ?? s.narrow(s.path_of(src, a, e), s.declared_type(b, src, a, e))
+            )
+        }
+        ast::ExprKind.Call => {
+            let name: String = k.callee.text(src)
+            let cast: ?checked::Type = checked::Type.from_name(name)
+            if cast != null {
+                t = cast
+            } else {
+                let f: ?Callee = b.callees.get(name)
+                if f == null || s.slot(name) != 0 {
+                    return any
+                }
+                t = s.returned_number(b, src, a, f, a.operands.get(k.args), depth)
+            }
+        }
+        ast::ExprKind.PathCall => {
+            if k.value {
+                return any
+            }
+            let sig: ?SignatureRow = b.path_signature(k.module.text(src), k.name.text(src))
+            if sig == null {
+                return any
+            }
+            t = s.returned_number(b, src, a, sig.callee, a.operands.get(k.args), depth)
+        }
+        ast::ExprKind.MethodCall => t = s.method_number(b, src, a, k.object, k.name.text(src))
+        _ => return any
+    }
+    if t.is_number() || b.types.param_numeric_bound(t) != 0 {
+        return t
+    }
+    return any
+}
+
+// The type of `f64.NAN` or `usize.MAX`: the number type it is written on.
+fn type_constant(
+    src: diag::Source,
+    a: ast::Arena,
+    object: ast::ExprRef,
+    name: String,
+) ?checked::Type {
+    let k: ast::ExprKind = a.expr(object).kind
+    match k {
+        ast::ExprKind.Name => {
+            let t: ?checked::Type = checked::Type.from_name(src.spelling(k.text))
+            if t == null {
+                return null
+            }
+            if t.is_int() && (name == "MIN" || name == "MAX") {
+                return t
+            }
+            if t.is_float() && float_constant(t, name) != null {
+                return t
+            }
+            return null
+        }
+        _ => return null
+    }
+}
+
+// What a call returns: its declared type, or for a type parameter the type
+// of the first operand that fixes it.
+fn (s: Walk).returned_number(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    f: Callee,
+    args: []ast::ExprRef,
+    depth: usize,
+) checked::Type {
+    let ret: checked::Type = f.types.ret ?? checked::ERR
+    if !f.type_params.contains(ret) || args.len() != f.types.params.len() {
+        return ret
+    }
+    for i, arg in args {
+        if f.types.params[i].type == ret && !s.literal_like(b, src, a, arg, depth + 1) {
+            return s.number_of(b, src, a, arg, depth + 1)
+        }
+    }
+    return checked::ERR
+}
+
+fn (s: Walk).method_number(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    object: ast::ExprRef,
+    name: String,
+) checked::Type {
+    let k: ast::ExprKind = a.expr(object).kind
+    match k {
+        ast::ExprKind.Name => {
+            let t: ?checked::Type = checked::Type.from_name(src.spelling(k.text))
+            if t != null && t.is_int() && name == "wrap" {
+                return t
+            }
+        }
+        _ => {}
+    }
+    let on: checked::Type = s.receiver_type(b, src, a, object, 0)
+    let sig: ?SignatureRow = b.method_signature(on, name)
+    if sig == null {
+        return checked::ERR
+    }
+    let ret: checked::Type = sig.callee.types.ret ?? checked::ERR
+    let id: ?u32 = on.named_index()
+    for i in 0..<sig.owner_type_params {
+        if sig.callee.type_params[i] == ret && id != null {
+            let args: []checked::Type = b.types.row(id).args
+            if i < args.len() {
+                return args[i]
+            }
+            return checked::ERR
+        }
+    }
+    if sig.callee.type_params.contains(ret) {
+        return checked::ERR
+    }
+    return ret
+}
+
+// The type of the value a method is called on, known from declarations.
+fn (s: Walk).receiver_type(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    depth: usize,
+) checked::Type {
+    if depth > 32 {
+        return checked::ERR
+    }
+    let k: ast::ExprKind = s.access_kind(src, a, e)
+    match k {
+        ast::ExprKind.Paren => return s.receiver_type(b, src, a, k.value, depth + 1)
+        ast::ExprKind.Give => return s.receiver_type(b, src, a, k.value, depth + 1)
+        ast::ExprKind.BorrowMut => return s.receiver_type(b, src, a, k.value, depth + 1)
+        ast::ExprKind.Index => {
+            let item: checked::Type = b.run_item(s.receiver_type(b, src, a, k.object, depth + 1))
+            return s.narrow(s.place_of(src, a, e), item)
+        }
+        ast::ExprKind.Name, ast::ExprKind.Field => {
+            return s.narrow(s.path_of(src, a, e), s.declared_type(b, src, a, e))
+        }
+        ast::ExprKind.Call => {
+            let name: String = k.callee.text(src)
+            let f: ?Callee = b.callees.get(name)
+            if f == null || k.type_args != null || s.slot(name) != 0 {
+                return checked::ERR
+            }
+            return s.returned_type(b, src, a, f, 0, checked::ERR, k.args, depth)
+        }
+        ast::ExprKind.Try => {
+            let t: checked::Type = s.receiver_type(b, src, a, k.value, depth + 1)
+            if t.is_union() {
+                return t.union_value()
+            }
+            return checked::ERR
+        }
+        ast::ExprKind.PathCall => {
+            if k.value {
+                return checked::ERR
+            }
+            let sig: ?SignatureRow = b.path_signature(k.module.text(src), k.name.text(src))
+            if sig == null || k.type_args != null {
+                return checked::ERR
+            }
+            return s.returned_type(b, src, a, sig.callee, 0, checked::ERR, k.args, depth)
+        }
+        ast::ExprKind.MethodCall => {
+            let on: checked::Type = s.receiver_type(b, src, a, k.object, depth + 1)
+            if on.is_optional() && k.name.text(src) == "clone" && k.args.count == 0 {
+                return on
+            }
+            let sig: ?SignatureRow = b.method_signature(on, k.name.text(src))
+            if sig == null || k.type_args != null {
+                return checked::ERR
+            }
+            let owned: usize = sig.owner_type_params
+            return s.returned_type(b, src, a, sig.callee, owned, on, k.args, depth)
+        }
+        _ => return checked::ERR
+    }
+}
+
+// What a call returns: a type made of no parameter, or a parameter itself,
+// optional or not. The first `owned` parameters are those of the type `on`,
+// as in `m.get(k)`; another is known if every argument of that type agrees.
+fn (s: Walk).returned_type(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    f: Callee,
+    owned: usize,
+    on: checked::Type,
+    args: ast::Run<ast::ExprRef>,
+    depth: usize,
+) checked::Type {
+    let ret: checked::Type = f.types.ret ?? checked::ERR
+    let slot: ?usize = f.type_params.index_of(ret.base())
+    if slot == null {
+        for p in f.type_params {
+            if b.types.mentions_parameter(ret, p) {
+                return checked::ERR
+            }
+        }
+        return ret
+    }
+    var t: checked::Type = checked::ERR
+    if slot < owned {
+        let id: ?u32 = on.named_index()
+        if id != null && slot < b.types.row(id).args.len() {
+            t = b.types.row(id).args[slot]
+        }
+    } else {
+        let first = usize(f.on_value)
+        let p: checked::Type = f.type_params[slot]
+        var lent: checked::Type = checked::ERR
+        for i, arg in a.operands.get(args) {
+            if first + i >= f.types.params.len() {
+                return checked::ERR
+            }
+            let formal: checked::Type = f.types.params[first + i].type
+            if formal != p {
+                if b.types.mentions_parameter(formal, p) {
+                    return checked::ERR
+                }
+                continue
+            }
+            let tested: ?checked::Type = s.tested_place(b, src, a, arg)
+            if tested != null {
+                lent = tested
+                continue
+            }
+            let given: checked::Type = s.receiver_type(b, src, a, arg, depth + 1)
+            if given != checked::ERR && f.types.params[first + i].writable {
+                // A place lent with `mut` has its own type; a value may be lifted.
+                t = given
+                break
+            }
+            if given == checked::ERR || (t != checked::ERR && t != given) {
+                return checked::ERR
+            }
+            t = given
+        }
+        // A tested optional is lent whole or as what it holds, as the other
+        // arguments have it.
+        if lent != checked::ERR && t != lent && t != lent.item() {
+            return checked::ERR
+        }
+    }
+    if t == checked::ERR {
+        return t
+    }
+    for _ in 0..<ret.depth() {
+        t = t.optional()
+    }
+    return t
+}
+
+fn (b: BodyInput).method_signature(on: checked::Type, name: String) ?SignatureRow {
+    let id: ?u32 = on.named_index()
+    if id == null || !b.types.holds(id) {
+        return null
+    }
+    let slot: ?u32 = b.method_slot(b.types.row(id).decl(id), name)
+    if slot == null {
+        return null
+    }
+    let sig: SignatureRow!RowError = b.sig_at(slot)
+    if sig.error != null || !sig.callee.on_value {
+        return null
+    }
+    return sig
+}
+
+fn (b: BodyInput).path_signature(path: String, name: String) ?SignatureRow {
+    let module: ?u32 = b.scope.lookup(b.modules, path)
+    if module == null || !b.scope.imported(module) {
+        return null
+    }
+    let slot: ?u32!RowError = b.function_names.in_module(
+        b.types.installed(),
+        b.modules,
+        module,
+        name,
+    )
+    if slot.error != null || slot == null {
+        return null
+    }
+    let sig: SignatureRow!RowError = b.sig_at(slot)
+    if sig.error != null {
+        return null
+    }
+    return sig
+}
+
+// An operand that has no type of its own: literals, arithmetic on them, and
+// calls whose result is the type parameter only such operands fix.
+fn (s: Walk).literal_like(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    depth: usize,
+) bool {
+    if depth > 32 {
+        return false
+    }
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Paren => return s.literal_like(b, src, a, k.value, depth + 1)
+        ast::ExprKind.Unary => {
+            return k.op != ast::UnaryOp.Not && s.literal_like(b, src, a, k.operand, depth + 1)
+        }
+        ast::ExprKind.Binary => {
+            return (
+                k.op.is_arithmetic()
+                && s.literal_like(b, src, a, k.rhs, depth + 1)
+                && s.literal_like(b, src, a, k.lhs, depth + 1)
+            )
+        }
+        ast::ExprKind.Call, ast::ExprKind.PathCall, ast::ExprKind.MethodCall => {
+            return s.literal_call(b, src, a, e, depth) != null
+        }
+        _ => return parser::needs_context(e, a)
+    }
+}
+
+// What `e` calls, if its result is a type parameter that only literals fill.
+fn (s: Walk).literal_call(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    depth: usize,
+) ?SignatureRow {
+    let args: []ast::ExprRef
+    let sig: ?SignatureRow
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Call => {
+            args = a.operands.get(k.args)
+            let name: String = k.callee.text(src)
+            let f: ?Callee = b.callees.get(name)
+            if k.type_args != null || args.len() == 0 || f == null || s.slot(name) != 0 {
+                return null
+            }
+            if f.type_params.len() == 0 {
+                return null
+            }
+            let row: SignatureRow!RowError = b.sig_at(f.slot)
+            if row.error != null {
+                return null
+            }
+            sig = row.clone()
+        }
+        ast::ExprKind.PathCall => {
+            args = a.operands.get(k.args)
+            if k.value || k.type_args != null || args.len() == 0 {
+                return null
+            }
+            sig = b.path_signature(k.module.text(src), k.name.text(src))
+        }
+        ast::ExprKind.MethodCall => {
+            args = a.operands.get(k.args)
+            if k.type_args != null || args.len() == 0 {
+                return null
+            }
+            sig = b.method_signature(s.receiver_type(b, src, a, k.object, 0), k.name.text(src))
+        }
+        _ => return null
+    }
+    if sig == null {
+        return null
+    }
+    let f: Callee = sig.callee
+    let ret: ?checked::Type = f.types.ret
+    let first = usize(f.on_value)
+    if (
+        ret == null
+        || f.types.params.len() != args.len() + first
+        || !f.type_params[sig.owner_type_params..].contains(ret)
+    ) {
+        return null
+    }
+    var found = false
+    for i, arg in args {
+        let formal: checked::Type = f.types.params[i + first].type
+        if formal != ret {
+            if b.types.mentions_parameter(formal, ret) {
+                return null
+            }
+            continue
+        }
+        if !s.literal_like(b, src, a, arg, depth + 1) {
+            return null
+        }
+        found = true
+    }
+    if !found {
+        return null
+    }
+    return sig
+}
+
+// The types a fix names as an example, the plainest first.
+const EXAMPLE_NUMBERS: [_]checked::Type = [
+    checked::TYPE_U32,
+    checked::TYPE_I32,
+    checked::TYPE_U64,
+    checked::TYPE_I64,
+    checked::TYPE_F64,
+]
+
+// A type for the literals of `items`, which have none of their own: the first
+// that holds each number and that every call in them takes.
+fn (s: Walk).example_number(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    items: []ast::ExprRef,
+) ?checked::Type {
+    for t in EXAMPLE_NUMBERS {
+        var fits = true
+        for e in items {
+            fits = fits && s.takes_number(b, src, a, e, t, 0)
+        }
+        if fits {
+            return t
+        }
+    }
+    return null
+}
+
+// Whether `t` is a type to propose for the literals `e`. `10 / 0`, and a
+// number past every integer, get none, not even a float.
+fn literal_fits(a: ast::Arena, e: ast::ExprRef, t: checked::Type) bool {
+    match literal_kinds(a, [e]) {
+        LiteralKind.Other => return false
+        LiteralKind.Ints => {}
+        _ => return t.is_float()
+    }
+    var work = FoldWork.new()
+    if t.is_float() {
+        return (
+            work->literal(a, e, Range.of(checked::TYPE_I64)) != null
+            || work->literal(a, e, Range.of(checked::TYPE_U64)) != null
+        )
+    }
+    return work->literal(a, e, Range.of(t)) != null
+}
+
+fn (s: Walk).takes_number(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    depth: usize,
+) bool {
+    if depth > 32 {
+        return false
+    }
+    if literal_sites(a, e) != 0 {
+        return literal_fits(a, e, t)
+    }
+    let k: ast::ExprKind = a.expr(e).kind
+    let args: []ast::ExprRef
+    match k {
+        ast::ExprKind.Paren => return s.takes_number(b, src, a, k.value, t, depth + 1)
+        ast::ExprKind.Unary => {
+            return (
+                (t.is_signed() || t.is_float())
+                && s.takes_number(b, src, a, k.operand, t, depth + 1)
+            )
+        }
+        ast::ExprKind.Binary => {
+            return (
+                s.takes_number(b, src, a, k.lhs, t, depth + 1)
+                && s.takes_number(b, src, a, k.rhs, t, depth + 1)
+            )
+        }
+        ast::ExprKind.Call => args = a.operands.get(k.args)
+        ast::ExprKind.PathCall => args = a.operands.get(k.args)
+        ast::ExprKind.MethodCall => args = a.operands.get(k.args)
+        _ => return false
+    }
+    let sig: ?SignatureRow = s.literal_call(b, src, a, e, depth)
+    if sig == null {
+        return false
+    }
+    let f: Callee = sig.callee
+    let ret: checked::Type = f.types.ret ?? checked::VOID
+    let id: ?u32 = ret.named_index()
+    if id == null || !b.types.holds(id) || !numeric_admits(b.types.row(id).numeric, t) {
+        return false
+    }
+    for i, arg in args {
+        if (
+            f.types.params[i + usize(f.on_value)].type == ret
+            && !s.takes_number(b, src, a, arg, t, depth + 1)
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether an argument has no type of its own: a literal, `null` or an array
+// of those. It is checked after the arguments that have one.
+fn (s: Walk).untyped_argument(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+) bool {
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.Null => return true
+        ast::ExprKind.ArrayLit => {
+            for item in a.operands.get(k.items) {
+                if !s.untyped_argument(b, src, a, item) {
+                    return false
+                }
+            }
+            return true
+        }
+        _ => return s.literal_like(b, src, a, e, 0)
+    }
+}
+
+// Types are numbered as they are made. A generic call checks the arguments
+// with a type of their own first, then asks for the default type of each
+// float literal, and only then checks the literals and anonymous functions.
+// `args` starts at the first of those.
+fn (s: Walk).waiting_types(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    args: []ast::ExprRef,
+) {
+    for arg in args {
+        let k: ast::ExprKind = a.expr(arg.strip_parens(a)).kind
+        match k {
+            ast::ExprKind.Name => {
+                let name: String = src.spelling(k.text)
+                let f: ?Callee = b.callees.get(name).clone()
+                if f != null && f.type_params.len() == 0 && s.slot(name) == 0 {
+                    b->concrete_function(f)
+                }
+            }
+            _ => {}
+        }
+    }
+    for arg in args {
+        if array_literal(a, arg) && floats_default(a, [arg]) && s.untyped_argument(b, src, a, arg) {
+            b->literal_type(a, arg)
+        }
+    }
+}
+
+fn waits_for_types(a: ast::Arena, e: ast::ExprRef) bool {
+    match a.expr(e.strip_parens(a)).kind {
+        ast::ExprKind.ArrayLit, ast::ExprKind.Anon, ast::ExprKind.Null => return true
+        _ => return literal_sites(a, e) != 0
+    }
+}
+
+fn whole_literal(a: ast::Arena, e: ast::ExprRef) bool {
+    match a.expr(e.strip_parens(a)).kind {
+        ast::ExprKind.Int => return true
+        _ => return false
+    }
+}
+
+fn array_literal(a: ast::Arena, e: ast::ExprRef) bool {
+    match a.expr(e.strip_parens(a)).kind {
+        ast::ExprKind.ArrayLit => return true
+        _ => return false
+    }
+}
+
+fn (b: mut BodyInput)->literal_type(a: ast::Arena, e: ast::ExprRef) checked::Type {
+    let k: ast::ExprKind = a.expr(e.strip_parens(a)).kind
+    match k {
+        ast::ExprKind.ArrayLit => {
+            for item in a.operands.get(k.items) {
+                if floats_default(a, [item]) {
+                    let of: checked::Type = b->literal_type(a, item)
+                    return b.types->array(u64(k.items.len()), of)
+                }
+            }
+        }
+        _ => {}
+    }
+    return checked::TYPE_F64
+}
+
+// The type the untyped argument `args[0]` takes from the ones after it, as
+// the `T` of `fn put<T>(v: own T, xs: mut List<T>)`; or, if none of them has
+// one, from the first float literal, an `f64`. Nothing is checked here: each
+// argument's own turn verifies the binding.
+fn (s: Walk).later_type(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    f: Callee,
+    bindings: WalkBindings,
+    params: []ParamType,
+    args: []ast::ExprRef,
+) checked::Type {
+    var trial = WalkBindings{ args: bindings.args.clone(), .. }
+    for i, arg in args {
+        if s.untyped_argument(b, src, a, arg) {
+            continue
+        }
+        // An anonymous function's own type is made at its turn.
+        let formal: checked::Type = params[i].type
+        if !written_function(a, arg) && trial.applied(mut b, f, formal) != checked::ERR {
+            continue
+        }
+        if !s.unify_unchecked(mut b, src, a, f, mut trial, formal, arg) {
+            return checked::ERR
+        }
+    }
+    let ret: checked::Type = f.types.ret ?? checked::VOID
+    // A result that is the type parameter takes the caller's context first.
+    let waits: bool = f.type_params.contains(ret)
+    for i, arg in args {
+        let formal: checked::Type = params[i].type
+        if (
+            !(waits && b.types.mentions_parameter(formal, ret))
+            && floats_default(a, [arg])
+            && s.untyped_argument(b, src, a, arg)
+        ) {
+            let made: checked::Type = b->literal_type(a, arg)
+            trial->unify(b.types, f.type_params, formal, made, 0)
+        }
+    }
+    return trial.applied(mut b, f, params[0].type)
+}
+
+fn written_function(a: ast::Arena, e: ast::ExprRef) bool {
+    match a.expr(e.strip_parens(a)).kind {
+        ast::ExprKind.Anon => return true
+        _ => return false
+    }
+}
+
+// The function type of `Type.method`, whose type has no parameters.
+fn (s: Walk).method_type(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    object: ast::ExprRef,
+    name: String,
+) checked::Type {
+    let k: ast::ExprKind = a.expr(object).kind
+    match k {
+        ast::ExprKind.Name => {
+            let text: String = src.spelling(k.text)
+            if s.slot(text) != 0 {
+                return checked::ERR
+            }
+            let on: checked::Type = b->spelled_type(src, text, a.expr(object).start)
+            if on == checked::ERR {
+                return checked::ERR
+            }
+            let sig: ?SignatureRow = b.method_signature(on, name)
+            if sig == null || sig.callee.type_params.len() != 0 {
+                return checked::ERR
+            }
+            return b->concrete_function(sig.callee.clone())
+        }
+        _ => return checked::ERR
+    }
+}
+
+fn (s: Walk).unify_unchecked(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    f: Callee,
+    trial: mut WalkBindings,
+    formal: checked::Type,
+    arg: ast::ExprRef,
+) bool {
+    let k: ast::ExprKind = a.expr(arg.strip_parens(a)).kind
+    var actual: checked::Type = checked::ERR
+    match k {
+        ast::ExprKind.Anon => {
+            let id: ?u32 = formal.named_index()
+            if id == null || !b.types.holds(id) || b.types.row(id).func == null {
+                return false
+            }
+            let parts: List<checked::Type> = b.types.row(id).args.clone()
+            var count: usize = parts.len()
+            let shape: ?FuncShape = b.types.row(id).func
+            if shape != null && shape.ret {
+                count -= 1
+            }
+            for i, x in a.anon_params.get(k.value.params) {
+                let t: checked::Type = b->source_type(src, x.type_name)
+                if t == checked::ERR {
+                    return false
+                }
+                // One too many gives nothing, and the others still do.
+                if i < count {
+                    trial->unify(b.types, f.type_params, parts[i], t, 0)
+                }
+            }
+            if k.value.ret != null {
+                let t: checked::Type = b->source_type(src, k.value.ret)
+                if t == checked::ERR {
+                    return false
+                }
+                if parts.len() > count {
+                    trial->unify(b.types, f.type_params, parts[count], t, 0)
+                }
+            }
+            return true
+        }
+        ast::ExprKind.BorrowMut => actual = s.receiver_type(b, src, a, k.value, 0)
+        ast::ExprKind.StructLit => actual = s.written_literal(mut b, src, k.value.type_name)
+        ast::ExprKind.Name => {
+            let name: String = src.spelling(k.text)
+            let callee: ?Callee = b.callees.get(name)
+            if s.slot(name) == 0 && callee != null && callee.type_params.len() == 0 {
+                actual = b->concrete_function(callee.clone())
+            } else {
+                actual = s.receiver_type(b, src, a, arg, 0)
+            }
+        }
+        ast::ExprKind.Field => {
+            actual = s.receiver_type(b, src, a, arg, 0)
+            if actual == checked::ERR {
+                actual = s.method_type(mut b, src, a, k.object, k.name.text(src))
+            }
+        }
+        _ => actual = s.receiver_type(b, src, a, arg, 0)
+    }
+    if actual == checked::ERR {
+        actual = s.number_of(b, src, a, arg, 0)
+    }
+    if actual != checked::ERR && b.is_loaded_slice(formal) && !b.types.is_slice(actual) {
+        actual = b->inferred_borrow(formal, actual)
+    }
+    if actual == checked::ERR {
+        return false
+    }
+    trial->unify(b.types, f.type_params, formal, actual, 0)
+    return true
+}
+
+fn (d: mut WalkDemands)->reach_late(from: usize) {
+    for i in from..<d.late.len() {
+        d.reach->push(d.late[i])
+    }
+    d.late->keep_first(from)
+}

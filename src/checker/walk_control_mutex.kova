@@ -1,0 +1,145 @@
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// Only failed display proofs need a source path. Follow literal formatting
+// order here: fields before variants, and collection items rather than the
+// implementation fields. An unavailable row is not evidence of a mutex.
+struct WalkMutexPath {
+    seen: List<u32> = List<u32>.new(),
+    unknown: bool = false,
+}
+
+fn (walk: mut WalkMutexPath)->locate(
+    b: BodyInput,
+    t: checked::Type,
+    path: String,
+    inside: bool,
+    text: bool,
+) ?RulesMutexAtKey {
+    let base: checked::Type = t.base()
+    let within: bool = inside || base != t
+    let id: ?u32 = base.named_index()
+    if base.is_union() || walk.seen.len() >= 32 {
+        walk.unknown = true
+    }
+    if walk.unknown || id == null || walk.seen.contains(id) {
+        return null
+    }
+    if !b.types.holds(id) {
+        walk.unknown = true
+        return null
+    }
+    let row: TypeRow = b.types.row(id)
+    let decl: u32 = row.decl(id)
+    if !b.types.holds(decl) || row.pending || (row.open && !row.is_instance(id)) {
+        walk.unknown = true
+        return null
+    }
+    let mutex: ?MutexInfo = b.mutex_info(base)
+    if mutex != null {
+        return RulesMutexAtKey{ type: base, mutex: mutex, path: path.clone(), inside: within, .. }
+    }
+    walk.seen->push(id)
+    if row.param || row.iface != null || row.pointer || row.func != null {
+        return null
+    }
+    if b.has_format(base) {
+        if b.types.row(decl).literal_formatter() {
+            for arg in row.args {
+                let hit: ?RulesMutexAtKey = walk->locate(b, arg, path, true, false)
+                if hit != null {
+                    return hit
+                }
+            }
+            return null
+        }
+        if text {
+            return null
+        }
+    }
+    let run: ?RunItems = b.types.run_items_in(base, b.units)
+    if run != null || row.array != null {
+        let item: checked::Type
+        if run != null {
+            item = run.item
+        } else {
+            item = row.fields[0].type
+        }
+        if within {
+            return walk->locate(b, item, path, true, false)
+        }
+        return walk->locate(b, item, "${path}[i]", false, false)
+    }
+    for field in row.fields {
+        let next: String
+        if within {
+            next = path
+        } else {
+            next = "${path}.${field.name}"
+        }
+        let hit: ?RulesMutexAtKey = walk->locate(b, field.type, next, within, false)
+        if hit != null {
+            return hit
+        }
+    }
+    let variants: ?List<Variant> = row.variants
+    if variants != null {
+        for variant in variants {
+            for field in variant.fields {
+                let hit: ?RulesMutexAtKey = walk->locate(b, field.type, path, true, false)
+                if hit != null {
+                    return hit
+                }
+            }
+        }
+    }
+    return null
+}
+
+fn (s: mut Walk)->mutex_interpolation(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    use: RulesFormatUseKey,
+) bool {
+    let literal: bool = !use.format_use_as_text()
+    let x: String = source_of(src, a, e.strip_parens(a))
+    let top: ?u32 = t.base().named_index()
+    if s.reason != 0 || top == null {
+        return false
+    }
+    var walk = WalkMutexPath{ .. }
+    let at: ?RulesMutexAtKey = walk->locate(b, t, x, false, !literal)
+    if at == null || walk.unknown {
+        return false
+    }
+    let row: TypeRow = b.types.row(top)
+    let decl: u32 = row.decl(top)
+    var advice = MutexAdvice{ .. }
+    if literal {
+        if b.has_format(t.base()) && !b.types.row(decl).literal_formatter() {
+            advice.text_name = b.table_type_name(t.base(), src, b.units)
+        }
+    } else {
+        if (
+            !row.src.in_std()
+            && row.array == null
+            && b.types.run_items_in(t.base(), b.units) == null
+        ) {
+            advice.outer = b.table_type_name(checked::Type.of_named(decl), src, b.units)
+            advice.variant = row.variants != null
+        }
+    }
+    let issue: MutexReport = advice.render(
+        use,
+        at,
+        x,
+        b.table_type_name(t, src, b.units),
+        b.table_type_name(at.type, src, b.units),
+    )
+    s.reports->add(src, a.expr(e).start, "format-mutex", own issue.message, own issue.fix)
+    return true
+}

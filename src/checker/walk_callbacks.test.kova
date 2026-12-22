@@ -1,0 +1,334 @@
+import std
+import std::testing
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+test "callback keeps outer indices and seals only its own parameter" (io: std::Io) {
+    for full in [true, false] {
+        try callback_frame(full, io)
+    }
+}
+
+fn callback_frame(full: bool, io: std::Io) !parser::Error {
+    var c: Rules = trial_rules()
+    c.input.export_facts = full
+    c.input.types = boxed()
+    // Calls in a generic body reserve a slot even when they use no type arguments.
+    c.input.type_parameters->put("T", checked::BOOL)
+    let e: ast::ExprRef = try c->parse_name_call(
+        "apply(fn(x: bool) bool { return read(f(x)) && n })",
+        io,
+    )
+    let t: checked::Type = c.input.types->function(
+        FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true },
+        [checked::BOOL, checked::BOOL],
+    )
+    var apply: Callee = call_reader(t)
+    apply.types.ret = checked::BOOL
+    c.input.callees->put("apply", own apply)
+    var read: Callee = call_reader(checked::BOOL)
+    read.slot = 2
+    read.types.ret = checked::BOOL
+    c.input.callees->put("read", own read)
+    c->call_table()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let mark: checked::BodyMark = s.out->mark()
+    s.file = s.out->intern(c.src.name)
+    s.events->reset(true)
+    s.events->reserve()
+    s->add_local(checked::Local{ name: s.out->intern("closed"), type: checked::BOOL, .. })
+    s->bind(c.input, "f", 0, t, false, false, true, 0)
+    s.locals[0].callback = true
+    s->add_local(checked::Local{ name: s.out->intern("f"), type: t, callback: true, .. })
+    s->bind(c.input, "n", 0, checked::BOOL, false, false, true, 0)
+    s->add_local(checked::Local{ name: s.out->intern("n"), type: checked::BOOL, .. })
+    c.input.view = 0
+    c.input.place = checked::ResultPlace.Whole
+    let result: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::BOOL)
+    testing::expect(c.input.view == 0 && c.input.place == checked::ResultPlace.Whole)
+    testing::expect(result == checked::BOOL && s.reason == 0 && s.pending == 0)
+    testing::expect(s.called == [1, 2])
+    testing::expect(
+        s.locals[0].read && s.locals[1].read && s.anons.len() == 1 && s.loans.len() == 0,
+    )
+    let anon: checked::Anon = s.anons[0]
+    testing::expect(anon.first_param == 3 && anon.params == 1 && anon.captures.count == 2)
+    testing::expect(s.out.anon_capture_run(anon.captures)[0].local == 1)
+    let capture: checked::Capture = s.events.lexical[0]
+    testing::expect(capture.action == checked::CaptureAction.Snapshot)
+    testing::expect(capture.type.mode == checked::Mode.Callback)
+    let body: checked::Body = s.out.body(anon.body)
+    testing::expect((body.facts != null) == full && body.locals.count == 4)
+    testing::expect(s.out.local(body, 3).type == checked::BOOL)
+    s.out->rollback(mark)
+}
+
+test "an owned callback parameter drops in the child frame" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.export_facts = true
+    c.input.facts_census = OwnershipCensus{ .. }
+    c.input.types = boxed()
+    let e: ast::ExprRef = try c->parse_name_call(
+        "invoke(fn(x: own String) usize { return x.len() + 1 })",
+        io,
+    )
+    let t: checked::Type = c.input.types->function(
+        FuncShape{ modes: List<ParamMode>.from([ParamMode.Own]), ret: true },
+        [checked::STRING, checked::USIZE],
+    )
+    var invoke: Callee = call_reader(t)
+    invoke.types.ret = checked::USIZE
+    c.input.callees->put("invoke", own invoke)
+    c->call_table()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s.events->reset(true)
+    s.events->reserve()
+    let result: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::USIZE)
+    testing::expect(result == checked::USIZE && s.reason == 0 && s.pending == 0)
+    let body: checked::Body = s.out.body(s.anons[0].body)
+    let local: checked::Local = s.out.local(body, 0)
+    testing::expect(local.own_ && local.mutable && !local.by_ref)
+    testing::expect(body.facts != null && s.drops.stack.len() == 0)
+    if c.input.facts_census == null {
+        panic("missing child census")
+    }
+    let counts: ?ObligationCounts = c.input.facts_census.verified.get(s.anons[0].body.index)
+    testing::expect(counts != null && counts.edges == 3 && counts.transitions == 1)
+}
+
+test "a typed peer binds a generic callback before its body reads a function" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.types = boxed()
+    c.input.export_facts = true
+    let e: ast::ExprRef = try c->parse_name_call(
+        "apply(fn(f: fn(bool) bool) fn(bool) bool { debug_print(f(true))\nreturn flip }, keep)",
+        io,
+    )
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: SourceRef.File{ index: 0 }, param: true, open: true, .. },
+    )
+    let shape = FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true }
+    let formal: checked::Type = c.input.types->function(shape, [t, t])
+    let actual: checked::Type = c.input.types->function(shape, [checked::BOOL, checked::BOOL])
+    var apply: Callee = call_reader(formal)
+    apply.types.params->push(call_param(t, false))
+    apply.type_params->push(t)
+    apply.types.ret = t
+    var keep: Callee = call_reader(checked::BOOL)
+    keep.slot = 2
+    keep.types.ret = checked::BOOL
+    var flip: Callee = keep.clone()
+    flip.slot = 3
+    c.input.callees->put("apply", own apply)
+    c.input.callees->put("keep", own keep)
+    c.input.callees->put("flip", own flip)
+    c->call_table()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s.events->reset(true)
+    s.events->reserve()
+    let result: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, actual)
+    testing::expect(result == actual && s.reason == 0 && s.pending == 0)
+    testing::expect(s.called == [1, 2, 3] && s.function_values == [2, 3])
+    testing::expect(s.anons.len() == 1 && s.anons[0].ret == actual)
+}
+
+test "the callback signature alone binds an open generic" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.types = boxed()
+    c.input.export_facts = true
+    let e: ast::ExprRef = try c->parse_name_call("apply(fn(x: bool) bool { return x })", io)
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: SourceRef.File{ index: 0 }, param: true, open: true, .. },
+    )
+    let shape = FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true }
+    let formal: checked::Type = c.input.types->function(shape, [t, t])
+    var apply: Callee = call_reader(formal)
+    apply.type_params->push(t)
+    apply.types.ret = t
+    c.input.callees->put("apply", own apply)
+    c->call_table()
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    s.file = s.out->intern(c.src.name)
+    s.events->reset(true)
+    s.events->reserve()
+    let result: checked::Type = s->expr(mut c.input, c.src, c.file.arena, e, checked::ERR)
+    testing::expect(result == checked::BOOL && s.reason == 0 && s.pending == 0)
+    testing::expect(s.anons.len() == 1 && s.anons[0].ret == checked::BOOL)
+}
+
+test "a recovered callback refines only its parser diagnostic on commit" (io: std::Io) {
+    var c: Rules = trial_rules()
+    c.input.types = boxed()
+    c.input.name = "f"
+    c.input.result = checked::BOOL
+    c.src = diag::Source.init(
+        "callback.kova",
+        "fn f() bool {\n    return apply(fn(x) bool {\n        return x\n    })\n}",
+    )
+    c.input.span.end = u32(c.src.text.len())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let t: checked::Type = c.input.types->function(
+        FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true },
+        [checked::BOOL, checked::BOOL],
+    )
+    var apply: Callee = call_reader(t)
+    apply.types.ret = checked::BOOL
+    c.input.callees->put("apply", own apply)
+    c->call_table()
+    var w = BodyWorkspace.new()
+    try w->check_deferred(mut c.out, mut c.src, mut c.file, 0, mut c.input, mut c.diags, io)
+    testing::expect(w.walk.accepted != null && c.diags.items.len() == 1)
+    testing::expect(c.diags.items[0].fix == "write `fn(x: bool) bool { … }`")
+    testing::expect(c.file.arena.reported.get(c.file.anon_errors[0]).fix == null)
+}
+
+test "a callback with a missing parameter suggests a fresh name before checking its body" (
+    io: std::Io,
+) {
+    var c: Rules = trial_rules()
+    c.input.types = boxed()
+    c.input.name = "f"
+    c.input.result = checked::BOOL
+    c.src = diag::Source.init(
+        "callback.kova",
+        "fn f() bool {\n    return apply(fn() bool {\n        return true\n    })\n}",
+    )
+    c.input.span.end = u32(c.src.text.len())
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let t: checked::Type = c.input.types->function(
+        FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true },
+        [checked::BOOL, checked::BOOL],
+    )
+    var apply: Callee = call_reader(t)
+    apply.short = "apply"
+    apply.types.ret = checked::BOOL
+    c.input.callees->put("apply", own apply)
+    c->call_table()
+    c.input.source_modules->push(c.src.module.clone())
+    var s = Walk{ out: checked::Bodies.new(), .. }
+    let d: ast::Decl = c.file.decls[0]
+    match d {
+        ast::Decl.Func => {
+            let block = ast::Block{ stmts: d.value.body, start: 0, end: c.input.span.end, .. }
+            s->attempt(mut c.input, c.src, c.file.arena, d, block, false, [])
+        }
+        _ => panic("expected function")
+    }
+    testing::expect(s.refusal != 0 && s.reports.items.len() == 1)
+    testing::expect(s.reports.items[0].fix == "write `fn(a: bool) bool { … }`")
+}
+
+const RUNNERS: String = "\nfn run(f: fn(u32) u32) u32 {\n    return f(1)\n}\n\nfn made<U>(n: u32, f: fn(u32) U) U {\n    return f(n)\n}\n"
+
+test "an anonymous function of the wrong header is an argument of the wrong type" (io: std::Io) {
+    expect_verdicts(
+        "import std\n",
+        "(k: u32) u32",
+        RUNNERS,
+        [
+            ["let n = run(fn(x: u64) u32 { return 1 })\n    return n + k", "anonymous-header"],
+            ["return k + run(fn() u32 { return 1 })", "anonymous-header"],
+            ["let n = run(fn(x: u32) u64 { return 1 })\n    return n + k", "anonymous-header"],
+            ["let n = run(fn(x: u32) u32 { return x })\n    return n + k", ""],
+            ["let n = made(k, fn(x: u64) u32 { return 1 })\n    return n", "anonymous-header"],
+            [
+                "let n = made(k, fn(x: u32, y: u32) u32 { return x })\n    return n",
+                "anonymous-header",
+            ],
+            ["made(k, fn(x: u32) { })\n    return k", "type-argument-unknown"],
+            ["let n = made(k, fn(x: u32) u32 { return x })\n    return n", ""],
+        ],
+        io,
+    )
+}
+
+test "an anonymous function has no place but an argument's" (io: std::Io) {
+    expect_verdicts(
+        "import std\n\nstruct Op {\n    run: fn(u32) u32,\n}\n",
+        "(k: u32) u32",
+        RUNNERS,
+        [
+            [
+                "let g = fn(x: u32) u32 { return x }\n    let n = g(k)\n    return n",
+                "anonymous-place",
+            ],
+            [
+                "let o = Op{ run: fn(x: u32) u32 { return x } }\n    let g = o.run\n    return g(k)",
+                "anonymous-place",
+            ],
+            ["let o = Op{ run: run2 }\n    let g = o.run\n    return g(k)", "unknown-name"],
+            ["let g = run\n    return g(fn(x: u32) u32 { return x })", ""],
+        ],
+        io,
+    )
+}
+
+test "a warning in an anonymous function leaves the body around it valid" (io: std::Io) {
+    let rows: [_][2]String = [
+        ["return run(fn(x: u32) u32 {\n        let y = x\n        return 1\n    }) + k", ""],
+        ["return run(fn(x: u32) u32 {\n        var y = \"a\"\n        return x\n    }) + k", ""],
+        ["return run(fn(x: u32) u32 {\n        if x > k { return 1 }\n    })", "missing-return"],
+        [
+            "let n = run(fn(x: u32) u32 {\n        if x > k { return 1 }\n    })\n    return n",
+            "missing-return",
+        ],
+    ]
+    expect_verdicts("import std\n", "(k: u32) u32", RUNNERS, rows, io)
+}
+
+test "an anonymous function changes a captured name only as the data of a `lock mut`" (
+    io: std::Io,
+) {
+    expect_verdicts(
+        "import std\n\nstruct Home {\n    m: std::Mutex<u32>,\n}\n",
+        "(m: std::Mutex<u32>, n: std::Mutex<u32>, h: Home, k: u32) u32",
+        "\nfn run_now(f: fn()) {\n    f()\n}\n",
+        [
+            [
+                "run_now(fn() {\n        lock mut m {\n            m.* += k\n        }\n    })\n    return k",
+                "",
+            ],
+            [
+                "run_now(fn() {\n        lock mut m {\n            m.* += k\n        }\n        lock mut m {\n            m.* = 1\n        }\n    })\n    return k",
+                "",
+            ],
+            [
+                "run_now(fn() {\n        lock mut m {\n            m.* += k\n        }\n        m = n\n    })\n    return k",
+                "capture-change",
+            ],
+            [
+                "run_now(fn() {\n        lock mut m {\n            m.* += k\n        }\n        k += 1\n    })\n    return k",
+                "capture-change",
+            ],
+            [
+                "run_now(fn() {\n        lock mut m {\n            m.* += k\n        }\n        m.* += 1\n    })\n    return k",
+                "stopped at 16",
+            ],
+            [
+                "run_now(fn() {\n        lock m {\n            m.* += k\n        }\n    })\n    return k",
+                "lock-read",
+            ],
+            [
+                "lock mut m {\n        run_now(fn() {\n            m.* += k\n        })\n    }\n    return k",
+                "stopped at 1742",
+            ],
+            [
+                "lock mut m {\n        run_now(fn() {\n            lock mut m {\n                m.* += k\n            }\n        })\n    }\n    return k",
+                "lock-type",
+            ],
+            [
+                "run_now(fn() {\n        lock mut m {\n            lock mut m {\n                m.* += k\n            }\n        }\n    })\n    return k",
+                "lock-twice",
+            ],
+            [
+                "run_now(fn() {\n        lock mut h.m {\n            h.m.* += k\n        }\n    })\n    return k",
+                "stopped at 1743",
+            ],
+        ],
+        io,
+    )
+}

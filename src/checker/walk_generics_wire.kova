@@ -1,0 +1,280 @@
+//! Follow the first unsatisfied wire condition to its repair. A nested
+//! optional explains itself, not the collection that happens to contain it.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (s: mut Walk)->wire_call_error(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    f: Callee,
+    p: TypeRow,
+    actual: checked::Type,
+) {
+    let root: ?ast::ExprRef = s.lookup_root(a)
+    if (
+        root == null
+        || p.is_error
+        || p.constraint_error
+        || s.reports.items.len() != 0
+        || s.root_stmts.count != 1
+        || f.owner != null
+        || !b.display_ready(actual, 0)
+    ) {
+        return
+    }
+    let call: ast::ExprRef
+    let mixed: bool = p.std_ifaces == std_bit(EQ_TAG)
+    match a.stmts(s.root_stmts)[0] {
+        ast::Stmt.Expr => {
+            if (
+                !mixed
+                || s.depth != 1
+                || !b.fact_key.test_
+                || s.child
+                || s.locals.len() != 0
+                || f.type_params.len() != 1
+                || !b.plain_wire_decl(src, actual)
+            ) {
+                return
+            }
+            call = root
+        }
+        ast::Stmt.Ret => {
+            if s.depth != 2 || p.constraints.len() != 1 || p.std_ifaces != 0 {
+                return
+            }
+            let tried: ast::ExprKind = a.expr(root).kind
+            match tried {
+                ast::ExprKind.Try => call = tried.value
+                _ => return
+            }
+        }
+        _ => return
+    }
+    let k: ast::ExprKind = a.expr(call).kind
+    let name: String
+    let at: u32
+    match k {
+        ast::ExprKind.PathCall => {
+            if (
+                k.value
+                || k.name.text(src) != f.short
+                || (k.type_args == null) != mixed
+                || !f.access.src.in_std()
+            ) {
+                return
+            }
+            let row: SignatureRow!RowError = b.sig_at(f.slot)
+            if row.error != null {
+                return
+            }
+            name = row.name.clone()
+            if k.type_args == null {
+                at = a.expr(call).start
+            } else {
+                let args: ast::TypeArgs = a.type_args.get(k.type_args)
+                if args.list.len() != 1 {
+                    return
+                }
+                at = args.list[0].start
+            }
+        }
+        ast::ExprKind.Call => {
+            if mixed || k.callee.text(src) != f.short || k.type_args != null {
+                return
+            }
+            name = f.short.clone()
+            at = k.callee.start
+        }
+        _ => return
+    }
+    if (
+        b.types.slice_in(actual) != null
+        || b.types.iface_in(actual) != null
+        || b.types.written_capability(actual, src) != null
+    ) {
+        return
+    }
+    // Declared interfaces precede equality, in declaration order. An
+    // unknown answer cannot justify skipping a possible earlier failure.
+    var iface = "std::Equality"
+    var fix: ?String = null
+    for to in p.constraints {
+        if !b.types.holds(to) || !b.is_from_std(b.types.row(to).src) {
+            return
+        }
+        let bound: String = b.types.row(to).name
+        if bound != "serde::Deserialize" && bound != "serde::Serialize" {
+            return
+        }
+        if mixed {
+            match b.types.satisfies(actual, to) {
+                Has.Yes => continue
+                Has.No => {}
+                _ => return
+            }
+        }
+        iface = bound.clone()
+        fix = b.wire_repair(src, actual, to, 0)
+        break
+    }
+    if iface == "std::Equality" {
+        let id: ?u32 = actual.named_index()
+        if !mixed || id == null || b.types.meets(actual, Target.Std{ tag: EQ_TAG }) != Has.No {
+            return
+        }
+        fix = b.types.field_equality_fix(b.units, actual, b.types.row(id))
+    }
+    if fix == null {
+        return
+    }
+    let given: String = b.table_type_name(actual, src, b.units)
+    s.reports->add(
+        src,
+        at,
+        "unmet-constraint",
+        "`${name}` takes ${diag::an(p.name)} that implements `${iface}`, and `${p.name}` is ${diag::an(given)} in this call, which doesn't",
+        own fix,
+    )
+    s->refuse(1206)
+}
+
+fn (b: BodyInput).plain_wire_decl(src: diag::Source, actual: checked::Type) bool {
+    let id: ?u32 = actual.named_index()
+    if id == null || !b.types.holds(id) {
+        return false
+    }
+    let decl: TypeRow = b.types.row(id)
+    return (
+        decl.editable(b.units)
+        && b.sees_module(src, decl.src)
+        && !decl.param
+        && decl.args.len() == 0
+        && decl.conditions.len() == 0
+        && decl.implemented.len() == decl.implements_at.len()
+        && decl.iface == null
+        && decl.func == null
+        && decl.c_record == null
+        && !decl.exported
+    )
+}
+
+fn (b: BodyInput).wire_repair(src: diag::Source, t: checked::Type, to: u32, depth: usize) ?String {
+    let iface: String = b.types.row(to).name
+    if t.depth() == 2 {
+        let inner: String = b.table_type_name(t.item(), src, b.units)
+        let value: String = b.table_type_name(t.base(), src, b.units)
+        return "`?${inner}` is an optional of an optional, which has no form on the wire: a null is one null there, so the inner optional's null would read back as the outer's; tell the two nulls apart in a type of its own, a struct holding the inner optional as a field (`value: ${inner}`) or an enum with a variant for each state, or, for a field whose key may be left out, `serde::Presence<${value}>` (absent, null or a value)"
+    }
+    if t.is_optional() || depth > 1 {
+        return null
+    }
+    let id: ?u32 = t.named_index()
+    if id == null {
+        if iface == "serde::MapKey" && t.is_number() {
+            return "a map's keys are text on the wire, and `String` is the one built-in `${iface}`: make its keys `String`s, written from each key with `\${k}` and read back with its type's `parse`"
+        }
+        if t == checked::TYPE_U8 {
+            return b.byte_wire_fix(iface)
+        }
+        return null
+    }
+    let row: TypeRow = b.types.row(id)
+    let base: u32 = row.decl(id)
+    let decl: TypeRow = b.types.row(base)
+    if (
+        decl.param
+        || decl.iface != null
+        || decl.func != null
+        || decl.c_record != null
+        || decl.array != null
+    ) {
+        return null
+    }
+    if !decl.implemented.contains(to) {
+        if (
+            !b.sees_module(src, decl.src)
+            || decl.args.len() != 0
+            || decl.conditions.len() != 0
+            || decl.implemented.len() != decl.implements_at.len()
+            || iface == "serde::MapKey"
+        ) {
+            return null
+        }
+        let verb: String
+        if iface == "serde::Serialize" {
+            verb = "serialize"
+        } else {
+            verb = "deserialize"
+        }
+        let line: String = b.types.implements_line(base, iface)
+        let marks: String
+        if decl.marks_whole {
+            marks = "its marks"
+        } else {
+            marks = "them"
+        }
+        return "add `${iface}` to what `${decl.spelled_in(src, b.units)}` implements, `${line}`${decl.wire_marks_of()}: the compiler writes its `${verb}` from ${marks}"
+    }
+    if !decl.src.in_std() || (decl.name != "List" && decl.name != "Map") || depth != 0 {
+        return null
+    }
+    let on = Target.Iface{ index: to }
+    for cond in decl.conditions {
+        if cond.on != on {
+            continue
+        }
+        let bound: Target = cond.bound
+        match bound {
+            Target.Iface => {
+                if !b.types.holds(bound.index) || usize(cond.parameter) >= row.args.len() {
+                    return null
+                }
+                let item: checked::Type = row.args[usize(cond.parameter)]
+                if b.types.wire_proof(item, bound.index) {
+                    continue
+                }
+                let fix: ?String = b.wire_repair(src, item, bound.index, depth + 1)
+                if item.depth() > 1 || fix == null {
+                    return fix
+                }
+                let given: String = b.table_type_name(item, src, b.units)
+                return "`${decl.name}` implements `${iface}` if `${decl.said_text(b.types, on)}`, and `${given}` doesn't implement `${b.types.row(bound.index).name}`: ${fix}"
+            }
+            _ => return null
+        }
+    }
+    return null
+}
+
+fn (b: BodyInput).byte_wire_fix(iface: String) ?String {
+    let prefix: ?Prefix = b.types.installed()
+    if prefix == null {
+        return null
+    }
+    let indexes: RulesTypeIndexes!RowError = prefix.type_indexes()
+    if indexes.error != null {
+        return null
+    }
+    let l: ?RulesLineOf = indexes.line_of(checked::TYPE_U8)
+    if l == null {
+        return null
+    }
+    let line: RulesBuiltinLine = indexes.lines[usize(l.line)]
+    let origin: SourceRef = line.src
+    match origin {
+        SourceRef.Std => {
+            let file: BoundFile!RowError = prefix.scope(usize(origin.index))
+            if file.error != null {
+                return null
+            }
+            var location: diag::Source = diag::Source.init("", "")
+            location.line_starts = own file.line_starts
+            let where = "${prefix.std_files().at(usize(origin.index)).name}:${location.line_col(line.at).line}"
+            return "`u8` is bytes (${where}): it implements no `${iface}`, so that a struct's `List<u8>` field is written as bytes, not as numbers; hold `u16`s for numbers, or the bytes in a field of a struct of your own"
+        }
+        _ => return null
+    }
+}

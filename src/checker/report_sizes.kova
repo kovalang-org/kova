@@ -2,9 +2,9 @@
 //! the implementation types created while instantiating a generic field.
 import c
 import std
-import kova_selfhost::host
-import kova_selfhost::checked
-import kova_selfhost::diag
+import kova_compiler::host
+import kova_compiler::checked
+import kova_compiler::diag
 
 const SIZE_LIMIT: String = "2^50 bytes (1 PiB) or more, past any machine's memory, and no value may"
 
@@ -23,12 +23,10 @@ struct SizeWalk {
     error_side: bool = false,
 }
 
-// zig: type_sizes.zig:Sizes.held
 fn size_held(i: u32) SizeWalk {
     return SizeWalk{ index: i, .. }
 }
 
-// zig: type_sizes.zig:Sizes.Held.next
 fn (h: mut SizeWalk)->next_part(store: TypeStore) ?u32 {
     let row: TypeRow = store.row(h.index)
     for h.variant < row.lists() {
@@ -58,12 +56,10 @@ fn (h: mut SizeWalk)->next_part(store: TypeStore) ?u32 {
     return null
 }
 
-// zig: tables.zig:Runs.contains
 fn (r: DeclarationRuns).contains_declaration(i: u32) bool {
     return i < r.prefix_end || (r.start <= i && i < r.end)
 }
 
-// zig: checked.zig:sizeOf
 fn (layouts: Layouts).size_of(t: checked::Type) u64 {
     return layouts.of(t).size
 }
@@ -81,13 +77,12 @@ struct SizeIndex {
     slot: u32,
 }
 
-// zig: type_sizes.zig:report
-fn (c: mut Engine)->report_sizes(s: mut Sizes) !BodyError {
+fn (c: mut Rules)->report_sizes(s: mut Sizes) !BodyError {
     let declared: DeclarationRuns = s.declared
     let end: u32 = c.input.types.len()
     var big = false
     for i in declared.start..<end {
-        if s.layouts.engine_too_big(checked::Type.of_named(i)) {
+        if s.layouts.too_big(checked::Type.of_named(i)) {
             big = true
             break
         }
@@ -110,7 +105,7 @@ fn (c: mut Engine)->report_sizes(s: mut Sizes) !BodyError {
     }
     for i in 0..<end {
         if s.states[usize(i)] == SizeState.Uncovered && !inner[usize(i)] {
-            var seen: ?Seen = (try c->engine_info_at(i)).seen
+            var seen: ?Seen = (try c->info_at(i)).seen
             if seen == null {
                 let fallback: u32
                 if declared.start < end {
@@ -118,7 +113,7 @@ fn (c: mut Engine)->report_sizes(s: mut Sizes) !BodyError {
                 } else {
                     fallback = 0
                 }
-                seen = Seen{ src: (try c->engine_info_at(fallback)).src, at: 0, written: false }
+                seen = Seen{ src: (try c->info_at(fallback)).src, at: 0, written: false }
             }
             try c->too_big_error(i, s.layouts, s.units, seen.src, seen.at)
             c->cover_size(i, mut s)
@@ -126,7 +121,7 @@ fn (c: mut Engine)->report_sizes(s: mut Sizes) !BodyError {
     }
 }
 
-export fn size_state_continue(c: mut Engine, at: SizeIndex, s: mut Sizes) {
+export fn size_state_continue(c: mut Rules, at: SizeIndex, s: mut Sizes) {
     let result: SizeState!BodyError = c->size_state(at.slot, mut s)
     s.failure = result.error
     if result.error == null {
@@ -135,8 +130,7 @@ export fn size_state_continue(c: mut Engine, at: SizeIndex, s: mut Sizes) {
 }
 
 #c(blocks)
-// zig: type_sizes.zig:Sizes.state
-fn (c: mut Engine)->size_state(i: u32, s: mut Sizes) SizeState!BodyError {
+fn (c: mut Rules)->size_state(i: u32, s: mut Sizes) SizeState!BodyError {
     if host::stack_low() {
         let at = SizeIndex{ slot: i }
         let err: i32 = c::kova_host_fresh_stack(size_state_continue, mut c, at, mut s)
@@ -155,7 +149,7 @@ fn (c: mut Engine)->size_state(i: u32, s: mut Sizes) SizeState!BodyError {
     if state != SizeState.Unknown {
         return state
     }
-    if !s.layouts.engine_too_big(checked::Type.of_named(i)) {
+    if !s.layouts.too_big(checked::Type.of_named(i)) {
         s.states[usize(i)] = SizeState.Fits
         return SizeState.Fits
     }
@@ -167,7 +161,7 @@ fn (c: mut Engine)->size_state(i: u32, s: mut Sizes) SizeState!BodyError {
             covered = true
         }
     }
-    let row: TypeRow = try c->engine_info_at(i)
+    let row: TypeRow = try c->info_at(i)
     let seen: ?Seen = row.seen
     s.states[usize(i)] = SizeState.Uncovered
     if covered {
@@ -184,13 +178,12 @@ fn (c: mut Engine)->size_state(i: u32, s: mut Sizes) SizeState!BodyError {
     return s.states[usize(i)]
 }
 
-export fn size_cover_continue(c: mut Engine, at: SizeIndex, s: mut Sizes) {
+export fn size_cover_continue(c: mut Rules, at: SizeIndex, s: mut Sizes) {
     c->cover_size(at.slot, mut s)
 }
 
 #c(blocks)
-// zig: type_sizes.zig:Sizes.cover
-fn (c: mut Engine)->cover_size(i: u32, s: mut Sizes) {
+fn (c: mut Rules)->cover_size(i: u32, s: mut Sizes) {
     if host::stack_low() {
         let at = SizeIndex{ slot: i }
         let err: i32 = c::kova_host_fresh_stack(size_cover_continue, mut c, at, mut s)
@@ -208,9 +201,8 @@ fn (c: mut Engine)->cover_size(i: u32, s: mut Sizes) {
     }
 }
 
-// zig: type_sizes.zig:Sizes.sizeText
 fn (layouts: Layouts).size_text(t: checked::Type) String {
-    if layouts.engine_too_big(t) {
+    if layouts.too_big(t) {
         return "2^50 bytes or more"
     }
     let size: u64 = layouts.size_of(t)
@@ -220,8 +212,7 @@ fn (layouts: Layouts).size_text(t: checked::Type) String {
     return "${size} bytes"
 }
 
-// zig: type_sizes.zig:Sizes.tooBigError
-fn (c: mut Engine)->too_big_error(
+fn (c: mut Rules)->too_big_error(
     i: u32,
     layouts: Layouts,
     units: []Unit,
@@ -296,8 +287,8 @@ fn (c: mut Engine)->too_big_error(
         }
     }
     let is_indirect: bool = f.is_indirect
-    let g: u32 = (try c->engine_info_at(i)).generic ?? i
-    let decl: TypeRow = try c->engine_info_at(g)
+    let g: u32 = (try c->info_at(i)).generic ?? i
+    let decl: TypeRow = try c->info_at(g)
     let written: checked::Type = decl.list(variant)[big_index].type
     if g != i {
         field->append(
@@ -307,8 +298,8 @@ fn (c: mut Engine)->too_big_error(
     var item: ?checked::Type = null
     if !is_indirect {
         let k: ?u32 = written.base().named_index()
-        if k != null && (try c->engine_info_at(k)).array != null {
-            item = (try c->engine_info_at(k)).fields[0].type
+        if k != null && (try c->info_at(k)).array != null {
+            item = (try c->info_at(k)).fields[0].type
         }
     }
     let fix: String

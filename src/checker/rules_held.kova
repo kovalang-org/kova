@@ -1,0 +1,121 @@
+import kova_compiler::parser
+import kova_compiler::ast
+import kova_compiler::checked
+
+pub fn (c: mut Rules)->hold_fix(
+    start: u32,
+    end: u32,
+    x: String,
+    t: checked::Type,
+) RulesFix!BodyError {
+    if !t.is_union() || try c->may_try(t) {
+        let text: String
+        if t.is_union() {
+            text = "hold try ${x} { … }"
+        } else {
+            text = "hold ${x} { … }"
+        }
+        let fix: RulesFix = try c->fix_of(
+            RulesEdit{
+                start: start,
+                end: end,
+                text: own text,
+                fails: t.is_union(),
+                lead: "hold it by a block around the lines that need it: ",
+                ..
+            },
+        )
+        return RulesFix{ text: own fix.text, .. }
+    }
+    return RulesFix{ text: try c->tested_hold(x, t), .. }
+}
+
+pub fn (c: mut Rules)->tested_hold(x: String, t: checked::Type) String!BodyError {
+    let said: String = try c->busy_note(x, t)
+    return try c.tested_hold_saying(x, said)
+}
+
+pub fn (c: Rules).tested_hold_saying(x: String, said: String) String!BodyError {
+    let y: String = try c.fresh_name()
+    return "bind it and test its error, then hold it on the line after the test: `let ${y} = ${x}`, `if ${y}.error != null { … }`, whose block leaves${said}, then `hold own ${y} { … }`"
+}
+
+pub fn (c: mut Rules)->busy_note(x: String, t: checked::Type) String!BodyError {
+    if try c->busy_try(x, t) {
+        return " (its error is `std::IoError.TimedOut` while another holds the lock)"
+    }
+    return ""
+}
+
+pub fn (c: mut Rules)->lock_probe(x: String, t: checked::Type) ?String!BodyError {
+    if !c.input.scope.is_test_file || !try c->busy_try(x, t) {
+        return null
+    }
+    return "to check that the lock is free, with nothing to run under it, write `testing::expect(${x}.error == null)`, which lets go of it at once"
+}
+
+fn (c: mut Rules)->busy_try(x: String, t: checked::Type) bool!BodyError {
+    var value: checked::Type = t
+    if t.is_union() {
+        value = t.union_value()
+    }
+    return try c->is_lock(value) && x.contains(".within(")
+}
+
+pub fn (c: mut Rules)->held_use(e: ast::ExprRef, t: checked::Type) String!BodyError {
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let x: String = c.source(inner).clone()
+    match c.file.arena.expr(inner).kind {
+        ast::ExprKind.Name => {
+            let busy: String = try c->busy_note(x, t)
+            return "a `hold` holds it, by a block around the lines that need it: test its error in an `if` whose block leaves, `if ${x}.error != null { … }`${busy}, and hold it on the line after the test, `hold own ${x} { … }`"
+        }
+        _ => {}
+    }
+    if !t.is_union() || !try c->may_try(t) {
+        return try c->tested_hold(x, t)
+    }
+    let tested: String = try c.tested_hold_saying(x, "")
+    let busy: String
+    if try c->busy_try(x, t) {
+        busy = ", which fails with `std::IoError.TimedOut` while another holds the lock"
+    } else {
+        busy = ""
+    }
+    return "hold it by a block around the lines that need it, `hold try ${x} { … }`${busy}; or, to choose what runs where it can't be held, ${tested}"
+}
+
+fn (c: mut Rules)->is_lock(t: checked::Type) bool!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let info: TypeRow = try c->table_type_at(i)
+    return c.source_in_std(info.src) && info.name == "fs::Lock"
+}
+
+pub fn (c: Rules).hold_of(x: String, fallback: String) String {
+    let i: ?u32 = c.find_local(x)
+    if i != null {
+        let l: RulesLocal = c.rows.locals.rows[usize(i)]
+        if l.call != null {
+            let call: String = String.over(c.out.text(l.call))
+            let prefix: String
+            if !call.starts_with("try ") && l.type.is_union() {
+                prefix = "try "
+            } else {
+                prefix = ""
+            }
+            return "hold ${prefix}${call} { … }` in place of the `let` on line ${l.line}"
+        }
+    }
+    return fallback.clone()
+}
+
+pub fn (c: mut Rules)->holds_held_only(t: checked::Type) bool!BodyError {
+    var walk = RulesCleanupWalk{ .. }
+    for _ in 0..<c.input.types.len() {
+        walk.seen->push(false)
+    }
+    return try c->holds_held(t, mut walk)
+}

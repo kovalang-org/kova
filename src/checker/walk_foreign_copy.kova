@@ -1,0 +1,829 @@
+//! `ptr::copy`, a run of items between a slice and the memory a raw pointer
+//! points to, and why a call of it isn't one.
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::parser
+
+// A call as it is written: `text[start..<end]`, with its operands.
+struct WalkCopy {
+    start: u32,
+    end: u32,
+    name: ast::Name,
+    args: ast::Run<ast::ExprRef>,
+}
+
+fn (c: WalkCopy).callee(src: diag::Source) String {
+    return "${src.text[usize(c.start)..<usize(c.name.start)]}${c.name.text(src)}"
+}
+
+fn (s: mut Walk)->copy_items(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    k: ast::ExprKind,
+) checked::Type {
+    match k {
+        ast::ExprKind.PathCall => {
+            let args: []ast::ExprRef = a.operands.get(k.args)
+            let call: WalkCopy = copy_written(src, a, k.module.start, k.name, k.args)
+            if args.len() != 2 || s.copy_misfits(b, src, a, args) {
+                return s->no_copy(mut b, src, a, call)
+            }
+            return s->pointer_copy(mut b, src, a, call)
+        }
+        _ => panic("expected a call of `ptr::copy`")
+    }
+}
+
+fn (s: mut Walk)->pointer_copy(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: WalkCopy,
+) checked::Type {
+    let args: []ast::ExprRef = a.operands.get(call.args)
+    let inner: ast::ExprRef = args[0].strip_parens(a)
+    let first: ast::ExprKind = a.expr(inner).kind
+    let into: bool
+    let dest: ?checked::ExprId
+    let outer: ?u32 = s.pointer_input
+    match first {
+        ast::ExprKind.BorrowMut => {
+            into = true
+            dest = s->foreign_place(mut b, src, a, first.value, false)
+        }
+        _ => {
+            // The copy uses the pointer where it lies, so a handle's own one
+            // will do, or an offset into it; it changes what that points to.
+            into = false
+            let changing: bool = s.pointer_write
+            s.pointer_input = inner.index
+            s.pointer_write = true
+            s->expr(mut b, src, a, args[0], checked::ERR)
+            s.pointer_input = outer
+            s.pointer_write = changing
+            if s->pointer_changed(b, src, a, args[0], "ptr::copy") {
+                s.skipped = true
+                return s->settled(b, src, a, args[0], 1823)
+            }
+            dest = s.value
+        }
+    }
+    if s.reason != 0 {
+        return s->stop(1825)
+    }
+    if dest == null {
+        return s->no_copy(mut b, src, a, call)
+    }
+    // The source pointer is consumed here, including offsets into a
+    // handle. Neither the original address nor the offset may escape.
+    if into {
+        s.pointer_input = args[1].strip_parens(a).index
+    }
+    let second: checked::Type = s->expr(mut b, src, a, args[1], checked::ERR)
+    s.pointer_input = outer
+    if s.reason != 0 || s.value == null {
+        return s->stop(1825)
+    }
+    let t: checked::Type = s.out.expr(dest).type
+    let pointer: checked::Type
+    let source: ?checked::ExprId
+    if into {
+        pointer = second
+        source = s.value
+    } else {
+        pointer = t
+        if b.run_item(second) == checked::ERR || second == checked::STRING {
+            source = null
+        } else {
+            source = s->foreign_items(mut b, second, false)
+        }
+    }
+    if source == null || !b.types.raw_pointer(pointer) || b.types.c_function(pointer) != null {
+        return s->uncopied(b, src, a, call, t, second)
+    }
+    let run: checked::Type
+    let pair: [2]checked::ForeignArg
+    if into {
+        run = t
+        pair = [
+            checked::ForeignArg.Items{ value: dest },
+            checked::ForeignArg.Pointer{ value: source },
+        ]
+    } else {
+        run = s.out.expr(source).type
+        pair = [
+            checked::ForeignArg.Pointer{ value: dest },
+            checked::ForeignArg.Items{ value: source },
+        ]
+    }
+    if !b.is_loaded_slice(run) {
+        return s->stop(1825)
+    }
+    let item: checked::Type = s->item(b, run)
+    let to: checked::Type = b.types.pointee(pointer.base()) ?? checked::ERR
+    let bytes: bool = to == checked::VOID && item == checked::TYPE_U8
+    if !bytes && (to != item || !s->followed(b, to, "copy")) {
+        return s->uncopied(b, src, a, call, t, second)
+    }
+    let loc: checked::Loc = source_loc(src, s.file, call.start)
+    let operands: checked::Run<checked::ForeignArg> = s.out->add_foreign_args(pair)
+    let origin: checked::LocId = s.out->add_loc(loc)
+    s.value = s->put_expr(
+        checked::Expr{
+            type: checked::VOID,
+            kind: checked::ExprKind.PtrCopyItems{ args: operands, loc: loc },
+            origin: origin,
+            ..
+        },
+    )
+    return checked::VOID
+}
+
+// Whether the operands' declared types already show that the call is no copy
+// between a slice and a raw pointer. False where a type isn't known.
+fn (s: Walk).copy_misfits(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    args: []ast::ExprRef,
+) bool {
+    var mut_ = false
+    for i, arg in args {
+        let inner: ast::ExprRef = arg.strip_parens(a)
+        let k: ast::ExprKind = a.expr(inner).kind
+        match k {
+            ast::ExprKind.Null => return true
+            ast::ExprKind.BorrowMut => {
+                if i == 1 {
+                    return true
+                }
+                mut_ = true
+            }
+            _ => {}
+        }
+        let t: checked::Type = s.copied_type(b, src, a, address_place(a, inner))
+        if t == checked::ERR {
+            continue
+        }
+        let fits: bool
+        if (i == 0) == mut_ {
+            fits = t != checked::STRING && b.run_item(t) != checked::ERR
+        } else {
+            fits = b.types.raw_pointer(t)
+        }
+        if !fits {
+            return true
+        }
+    }
+    return false
+}
+
+// A part of a list counts as the list: both hold the same items.
+fn (s: Walk).copied_type(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+) checked::Type {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Slice => return s.declared_type(b, src, a, k.object)
+        ast::ExprKind.String => return checked::STRING
+        _ => return s.declared_type(b, src, a, e)
+    }
+}
+
+// The type of an operand by itself, `void` for `null`. An error where it has
+// one of its own.
+fn (s: mut Walk)->copy_operand(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    arg: ast::ExprRef,
+) checked::Type {
+    let place: ast::ExprRef = address_place(a, arg.strip_parens(a))
+    match a.expr(place).kind {
+        ast::ExprKind.Null => return checked::VOID
+        _ => {}
+    }
+    let outer: ?u32 = s.pointer_input
+    let pending: usize = s.pending
+    let unsure: bool = s.unsure
+    s.pointer_input = place.index
+    // A number stands for a count.
+    let hint: checked::Type
+    if parser::needs_context(place, a) {
+        hint = checked::USIZE
+    } else {
+        hint = checked::ERR
+    }
+    let t: checked::Type = s->expr(mut b, src, a, place, hint)
+    s.pointer_input = outer
+    s.pending = pending
+    s.unsure = unsure
+    if s.reason != 0 {
+        return checked::ERR
+    }
+    return t
+}
+
+fn (s: mut Walk)->no_copy(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: WalkCopy,
+) checked::Type {
+    let args: []ast::ExprRef = a.operands.get(call.args)
+    if (src.in_std && args.len() != 2) || s.child || s.poisoned || args.len() == 0 {
+        return s->stop(1825)
+    }
+    var types = List<checked::Type>.new()
+    for arg in args {
+        let t: checked::Type = s->copy_operand(mut b, src, a, arg)
+        if t == checked::ERR || !b.types.is_known_type(t) {
+            return s->stop(1825)
+        }
+        types->push(t)
+    }
+    let told: bool
+    if args.len() == 3 {
+        told = s->counted_copy(b, src, a, call, types, null)
+    } else if args.len() != 2 {
+        s.reports->add(
+            src,
+            call.start,
+            "argument-count",
+            "`ptr::copy` takes 2 values, but is given ${args.len()}",
+            RULES_COPY_FORMS.clone(),
+        )
+        told = true
+    } else {
+        told = s->copy_refused(b, src, a, call, types[0], types[1])
+    }
+    if !told {
+        return s->stop(1825)
+    }
+    s.skipped = true
+    return s->settled(b, src, a, args[0], 1825)
+}
+
+fn (s: mut Walk)->uncopied(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: WalkCopy,
+    first: checked::Type,
+    second: checked::Type,
+) checked::Type {
+    if (
+        s.child
+        || s.poisoned
+        || s.reason != 0
+        || !b.types.is_known_type(first)
+        || !b.types.is_known_type(second)
+        || !s->copy_refused(b, src, a, call, first, second)
+    ) {
+        return s->stop(1825)
+    }
+    s.skipped = true
+    return s->settled(b, src, a, a.operands.get(call.args)[0], 1825)
+}
+
+fn copy_written(
+    src: diag::Source,
+    a: ast::Arena,
+    at: u32,
+    name: ast::Name,
+    args: ast::Run<ast::ExprRef>,
+) WalkCopy {
+    var end = usize(name.start)
+    if args.len() != 0 {
+        end = usize(a.expr(a.operands.get(args)[args.len() - 1]).end)
+    }
+    for src.text[end] != ')' {
+        end += 1
+    }
+    return WalkCopy{ start: at, end: u32(end + 1), name: name, args: args }
+}
+
+// Reports what is wrong with a copy of a `second` over a `first`.
+fn (s: mut Walk)->copy_refused(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: WalkCopy,
+    first: checked::Type,
+    second: checked::Type,
+) bool {
+    if src.in_std {
+        // The other rules name forms for programs. An owner has one of `std`'s own.
+        var to: ?checked::Type = b.types.pointee(first.base())
+        if to == null {
+            to = b.types.pointee(second.base())
+        }
+        return to != null && s->owner_copied(b, src, call.start, to, "copy")
+    }
+    let args: []ast::ExprRef = a.operands.get(call.args)
+    let dst: ast::Expr = a.expr(args[0].strip_parens(a))
+    let source: ast::Expr = a.expr(args[1].strip_parens(a))
+    let to: ast::ExprRef = address_place(a, args[0].strip_parens(a))
+    let from: ast::ExprRef = address_place(a, args[1].strip_parens(a))
+    let x: String = source_of(src, a, to)
+    let y: String = source_of(src, a, from)
+    let fills: bool = lends(dst.kind)
+    let into: checked::Type = b.run_item(first)
+    let items: checked::Type = b.run_item(second)
+    if lends(source.kind) {
+        if !fills {
+            s->copy_edit(
+                b,
+                src,
+                call.start,
+                "copy-order",
+                "`ptr::copy` takes the destination first, as `buf[..] = src` does, and `${y}` is written: `mut` marks the slice it fills",
+                "write ",
+                diag::Piece{
+                    start: call.start,
+                    end: call.end,
+                    text: "${call.callee(src)}(mut ${y}, ${source_of(src, a, args[0])})",
+                    ..
+                },
+            )
+        } else if into != checked::ERR && items != checked::ERR {
+            s->run_over_run(b, src, a, call, RULES_COPY_SLICES, to, y, second, into)
+        } else {
+            s->copy_edit(
+                b,
+                src,
+                source.start,
+                "extra-mut",
+                "`ptr::copy` reads its second value, the source, so it is passed without `mut`: `mut` marks the slice it writes, the destination, which comes first",
+                "write ",
+                diag::Piece{ start: source.start, end: source.end, text: y.clone(), .. },
+            )
+        }
+        return true
+    }
+    if first == checked::VOID || second == checked::VOID {
+        let at: u32
+        if first == checked::VOID {
+            at = dst.start
+        } else {
+            at = source.start
+        }
+        s.reports->add(
+            src,
+            at,
+            "null-pointer",
+            "`ptr::copy` is given `null`, which has nothing to copy to or from",
+            "pass the pointer C handed over: a `?Ptr<T>` that holds null copies nothing for an empty slice, and panics for another",
+        )
+        return true
+    }
+    let pointer: bool = b.types.raw_pointer(second)
+    if fills {
+        if first == checked::STRING {
+            s.reports->add(
+                src,
+                a.expr(to).start,
+                "string-bytes",
+                "the bytes of a `String` can't change, so `ptr::copy` can't fill `${x}`",
+                "fill a `List<u8>` or an array, as `var buf = List<u8>.filled(n, 0)` and `ptr::copy(mut buf, p)`; `String.over(buf).clone()` makes a string of them",
+            )
+            return true
+        }
+        // A name that can't be lent with `mut` is an error of its own.
+        let root: ast::ExprKind = a.expr(lent_root(a, whole_run(a, to))).kind
+        match root {
+            ast::ExprKind.Name => {
+                let slot: usize = s.slot(src.spelling(root.text))
+                if slot == 0 || !s.locals[slot - 1].writable {
+                    return false
+                }
+            }
+            _ => return false
+        }
+        if into == checked::ERR {
+            if b.types.raw_pointer(first) {
+                s->copy_edit(
+                    b,
+                    src,
+                    dst.start,
+                    "extra-mut",
+                    "`${x}` is a raw pointer, ${diag::an(b.table_type_name(first, src, b.units))}, which `ptr::copy` follows as it is: `mut` marks a slice it writes",
+                    "write ",
+                    diag::Piece{ start: dst.start, end: dst.end, text: x.clone(), .. },
+                )
+                return true
+            }
+            s.reports->add(
+                src,
+                a.expr(to).start,
+                "type-mismatch",
+                "`ptr::copy` fills the items of a slice, and `${x}` is ${diag::an(b.table_type_name(first, src, b.units))}",
+                "give a `List`, an array or a slice, or a part of one, as `mut buf[0..<n]`; a value of its own is written with `ptr::write(p, x)` or read with `ptr::read(p)`",
+            )
+            return true
+        }
+        if !pointer {
+            let ty: String = b.table_type_name(second, src, b.units)
+            if items != checked::ERR || second == checked::STRING {
+                let message = "`ptr::copy` copies between a slice and the memory a raw pointer points to, and `${y}` is ${diag::an(ty)}: the items of a list, an array or a slice are copied over a run of another's with `=`, for plain data"
+                s->run_over_run(b, src, a, call, message, to, y, second, into)
+                return true
+            }
+            s.reports->add(
+                src,
+                source.start,
+                "type-mismatch",
+                "`ptr::copy` fills `${x}` from the memory a raw pointer points to, and `${y}` is ${diag::an(ty)}",
+                "give a `Ptr<T>` or a `?Ptr<T>`, as C hands over, or `ptr::add(p, i)` of one",
+            )
+            return true
+        }
+        return s->copy_of_others(b, src, call, source.start, y, x, second, into)
+    }
+    if first == checked::STRING || into != checked::ERR {
+        return s->slice_first(b, src, a, call, to, first, second)
+    }
+    if !b.types.raw_pointer(first) {
+        s.reports->add(
+            src,
+            dst.start,
+            "type-mismatch",
+            "`ptr::copy` copies between a slice and the memory a raw pointer points to, and `${x}` is ${diag::an(b.table_type_name(first, src, b.units))}",
+            "give a `Ptr<T>` or a `?Ptr<T>`, as C hands over, or `ptr::add(p, i)` of one; then the slice",
+        )
+        return true
+    }
+    if second == checked::STRING {
+        let bytes: String = bytes_of(source.kind, y)
+        s->copy_edit(
+            b,
+            src,
+            source.start,
+            "type-mismatch",
+            "`ptr::copy` copies the items of a slice, and `${y}` is a `String`, whose bytes are `${bytes}`",
+            "write ",
+            diag::Piece{ start: source.start, end: source.end, text: own bytes, .. },
+        )
+        return true
+    }
+    if pointer {
+        s->two_pointers(src, call.start)
+        return true
+    }
+    if items == checked::ERR {
+        s.reports->add(
+            src,
+            source.start,
+            "type-mismatch",
+            "`ptr::copy` copies the items of a slice to `${x}`, and `${y}` is ${diag::an(b.table_type_name(second, src, b.units))}",
+            "give a `List`, an array or a slice, or a part of one, as `items[0..<n]`",
+        )
+        return true
+    }
+    return s->copy_of_others(b, src, call, dst.start, x, y, first, items)
+}
+
+// The list a part is taken of.
+fn whole_run(a: ast::Arena, place: ast::ExprRef) ast::ExprRef {
+    let k: ast::ExprKind = a.expr(place).kind
+    match k {
+        ast::ExprKind.Slice => return k.object
+        _ => return place
+    }
+}
+
+fn lends(k: ast::ExprKind) bool {
+    match k {
+        ast::ExprKind.BorrowMut => return true
+        _ => return false
+    }
+}
+
+fn bytes_of(k: ast::ExprKind, x: String) String {
+    match k {
+        ast::ExprKind.Binary => return "(${x}).bytes()"
+        _ => return "${x}.bytes()"
+    }
+}
+
+// The slice stands first without `mut`.
+fn (s: mut Walk)->slice_first(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: WalkCopy,
+    to: ast::ExprRef,
+    first: checked::Type,
+    second: checked::Type,
+) bool {
+    let x: String = source_of(src, a, to)
+    let from: ast::ExprRef = a.operands.get(call.args)[1].strip_parens(a)
+    let y: String = source_of(src, a, from)
+    let callee: String = call.callee(src)
+    if b.types.raw_pointer(second) {
+        let message = "`ptr::copy` takes the destination first, as `buf[..] = src` does, and a slice it fills carries `mut`: `${x}` comes first with none"
+        if first == checked::STRING {
+            let text = "${callee}(${y}, ${bytes_of(a.expr(to).kind, x)})"
+            s->copy_edit(
+                b,
+                src,
+                call.start,
+                "copy-order",
+                own message,
+                "write ",
+                diag::Piece{ start: call.start, end: call.end, text: own text, .. },
+            )
+            return true
+        }
+        s.reports->add(
+            src,
+            call.start,
+            "copy-order",
+            own message,
+            "to fill `${x}` from `${y}`, write `${callee}(mut ${x}, ${y})`; to copy `${x}` to the memory `${y}` points to, write `${callee}(${y}, ${x})`",
+        )
+        return true
+    }
+    let items: checked::Type = b.run_item(second)
+    if items != checked::ERR && first != checked::STRING {
+        s->run_over_run(b, src, a, call, RULES_COPY_SLICES, to, y, second, items)
+        return true
+    }
+    s.reports->add(
+        src,
+        a.expr(from).start,
+        "type-mismatch",
+        "`ptr::copy` copies between a slice and the memory a raw pointer points to, and `${y}` is ${diag::an(b.table_type_name(second, src, b.units))}",
+        RULES_WHAT_COPY.clone(),
+    )
+    return true
+}
+
+// The pointer `x`, a `t`, and the run `items` hold different things, or things
+// that can't be copied.
+fn (s: mut Walk)->copy_of_others(
+    b: BodyInput,
+    src: diag::Source,
+    call: WalkCopy,
+    at: u32,
+    x: String,
+    items: String,
+    t: checked::Type,
+    item: checked::Type,
+) bool {
+    let to: checked::Type = b.types.pointee(t.base()) ?? checked::ERR
+    if !b.types.is_known_type(to) || !b.types.is_known_type(item) {
+        return false
+    }
+    let name: String = b.table_type_name(item, src, b.units)
+    if to == checked::VOID {
+        if item == checked::TYPE_U8 {
+            return false
+        }
+        s.reports->add(
+            src,
+            at,
+            "type-mismatch",
+            "`${x}` is an `AnyPtr`, which points to something the program can't name, and `${items}` holds `${name}`s: only a slice of bytes takes it",
+            "cast it to the pointer it is on a typed binding first, as `let typed: Ptr<${name}> = ptr::cast(${x})`, and copy from that",
+        )
+        return true
+    }
+    if to != item {
+        let target: String = b.table_type_name(to, src, b.units)
+        s.reports->add(
+            src,
+            at,
+            "type-mismatch",
+            "`ptr::copy` copies items of one type, and `${x}` points to `${target}`s where `${items}` holds `${name}`s",
+            "give a slice of `${target}`s, or cast the pointer on a typed binding first, as `let typed: Ptr<${name}> = ptr::cast(${x})`",
+        )
+        return true
+    }
+    return (
+        s->unsized(b, src, call.start, x, to, "copy")
+        || s->owner_copied(b, src, call.start, to, "copy")
+    )
+}
+
+// Both are slices: `=` copies a run of plain items.
+fn (s: mut Walk)->run_over_run(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: WalkCopy,
+    message: String,
+    to: ast::ExprRef,
+    y: String,
+    second: checked::Type,
+    item: checked::Type,
+) {
+    let place: ast::ExprKind = a.expr(to).kind
+    var object: ast::ExprRef = to
+    var start: ?ast::ExprRef = null
+    var ends = false
+    match place {
+        ast::ExprKind.Slice => {
+            object = place.object
+            start = place.start
+            ends = place.end != null
+        }
+        _ => {}
+    }
+    let x: String = source_of(src, a, object)
+    if !s->plain(b, item) {
+        let from: String
+        if start == null {
+            from = ""
+        } else {
+            from = "${source_of(src, a, start)} + "
+        }
+        let name: String = b.table_type_name(item, src, b.units)
+        s.reports->add(
+            src,
+            call.name.start,
+            "unknown-function",
+            message.clone(),
+            "`${name}`s own what they hold, and a copy of them over a run is not built yet: copy each in a loop, with `.clone()`: `for i, y in ${y} { ${x}[${from}i] = y.clone() }`",
+        )
+        return
+    }
+    let id: ?u32 = second.named_index()
+    let count: ?u64
+    if id != null {
+        count = b.types.row(id).array
+    } else {
+        count = null
+    }
+    let length: String
+    if count != null {
+        length = "${count}"
+    } else {
+        length = "${y}.len()"
+    }
+    let text: String
+    if ends {
+        text = "${source_of(src, a, to)} = ${y}"
+    } else if start == null {
+        text = "${x}[..<${length}] = ${y}"
+    } else {
+        let at: String = parser::range_bound_text(src.text, start, a)
+        text = "${x}[${at}..<${parser::binary_range_bound("${at} + ${length}")}] = ${y}"
+    }
+    s->copy_edit(
+        b,
+        src,
+        call.name.start,
+        "unknown-function",
+        message.clone(),
+        "write ",
+        diag::Piece{ start: call.start, end: call.end, text: own text, .. },
+    )
+}
+
+fn (s: mut Walk)->two_pointers(src: diag::Source, at: u32) {
+    s.reports->add(
+        src,
+        at,
+        "copy-pointers",
+        "`ptr::copy` copies between a slice and the memory a raw pointer points to, and both are raw pointers: nothing of the program's says how many items either holds",
+        "copy between two of C's buffers in C, with `memmove(to, from, n)` declared by `#include <string.h>` in `c.h`, called as `c::memmove`; or copy one side into a slice of the program's first",
+    )
+}
+
+// A copy with a count, or under another library's name. The slice gives the
+// count. `dst_at` is the operand that name writes to.
+fn (s: mut Walk)->counted_copy(
+    b: BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    call: WalkCopy,
+    types: []checked::Type,
+    dst_at: ?usize,
+) bool {
+    let copy: bool = call.name.text(src) == "copy"
+    let message: String
+    if copy {
+        message = "`ptr::copy` takes no count: the slice it copies to or from gives it, so the copy can't run past it"
+    } else {
+        message = "`std::ptr` has no function `${call.name.text(src)}`: ${RULES_WHAT_COPY}"
+    }
+    let at: u32 = call.name.start
+    let args: []ast::ExprRef = a.operands.get(call.args)
+    var slice_at: ?usize = null
+    if args.len() == 2 || args.len() == 3 {
+        for k in 0..<2 {
+            if (
+                lends(a.expr(args[k]).kind)
+                || types[k] == checked::STRING
+                || b.run_item(types[k]) != checked::ERR
+            ) {
+                slice_at = k
+                break
+            }
+        }
+        if slice_at == null && b.types.raw_pointer(types[0]) && b.types.raw_pointer(types[1]) {
+            s->two_pointers(src, call.start)
+            return true
+        }
+    }
+    if slice_at == null {
+        s.reports->add(src, at, "unknown-function", own message, RULES_COPY_FORMS.clone())
+        return true
+    }
+    let p_at: usize = 1 - slice_at
+    let text_: bool = types[slice_at] == checked::STRING
+    let borrowed: bool = lends(a.expr(args[slice_at]).kind)
+    let fills: bool = borrowed || dst_at == slice_at
+    if !b.types.raw_pointer(types[p_at]) || (fills && text_) {
+        s.reports->add(src, at, "unknown-function", own message, RULES_COPY_FORMS.clone())
+        return true
+    }
+    let place: ast::ExprRef = address_place(a, args[slice_at])
+    let x: String = source_of(src, a, place)
+    var run: String = x.clone()
+    if text_ {
+        run = "${x}.bytes()"
+    }
+    if args.len() == 3 {
+        let cut: ?String = copy_cut(src, a, place, run, args[2])
+        if cut == null {
+            s.reports->add(
+                src,
+                at,
+                "unknown-function",
+                own message,
+                "${RULES_COPY_FORMS}, with the slice cut to the run, as `buf[a..<b]`",
+            )
+            return true
+        }
+        run = cut.clone()
+    }
+    let p: String = source_of(src, a, args[p_at].strip_parens(a))
+    if copy && !borrowed && !text_ {
+        s.reports->add(
+            src,
+            at,
+            "unknown-function",
+            own message,
+            "to fill `${x}` from `${p}`, write `ptr::copy(mut ${run}, ${p})`; to copy `${x}` to the memory `${p}` points to, write `ptr::copy(${p}, ${run})`",
+        )
+        return true
+    }
+    let text: String
+    if fills {
+        text = "ptr::copy(mut ${run}, ${p})"
+    } else {
+        text = "ptr::copy(${p}, ${run})"
+    }
+    s->copy_edit(
+        b,
+        src,
+        at,
+        "unknown-function",
+        own message,
+        "write ",
+        diag::Piece{ start: call.start, end: call.end, text: own text, .. },
+    )
+    return true
+}
+
+// The run `s`, written as `place`, cut to `n` items.
+fn copy_cut(
+    src: diag::Source,
+    a: ast::Arena,
+    place: ast::ExprRef,
+    s: String,
+    n: ast::ExprRef,
+) ?String {
+    let count: String = source_of(src, a, n.strip_parens(a))
+    if count == "${s}.len()" {
+        return s.clone()
+    }
+    let suffix = ".bytes()"
+    if s.ends_with(suffix) && count == "${s[..<(s.len() - suffix.len())]}.len()" {
+        return s.clone()
+    }
+    let bound: String = parser::range_bound_text(src.text, n, a)
+    let kind: ast::ExprKind = a.expr(place).kind
+    match kind {
+        ast::ExprKind.Slice => {
+            if kind.end != null {
+                return null
+            }
+            let object: String = source_of(src, a, kind.object)
+            let start: ?ast::ExprRef = kind.start
+            if start == null {
+                return "${object}[..<${bound}]"
+            }
+            let from: String = parser::range_bound_text(src.text, start, a)
+            return "${object}[${from}..<(${from} + ${count})]"
+        }
+        _ => return "${s}[0..<${bound}]"
+    }
+}

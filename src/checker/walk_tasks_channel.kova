@@ -1,0 +1,875 @@
+import std
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+// Track only fresh, immutable channel pairs. A missing sender field alone
+// is not enough: moving it into another pair can keep the original alive.
+enum WalkSender implements std::Equality {
+    Unknown,
+    Held,
+    Stored,
+    Packed,
+    Wrapped,
+    Guarded {
+        by: u32,
+    },
+    Moved,
+    // Nothing here holds one. A list is that from its `clear()` to its next
+    // change.
+    Released,
+    // A list with a sender of the channel `by`: `count` of them and nothing
+    // else, or anything besides if that is zero.
+    Filled {
+        by: u32,
+        count: u32,
+    },
+}
+
+// What a call of a method of the standard library does to a list with `->`.
+struct WalkListCall {
+    slot: usize,
+    fills: bool,
+    listed: ?WalkSender,
+}
+
+fn (s: Walk).list_call(b: BodyInput, receiver: checked::Type, f: Callee) ?WalkListCall {
+    if s.path == 0 || !b.types.default_list(receiver) {
+        return null
+    }
+    let slot: usize = s.root(s.path)
+    if (s.path & 1) != 0 || !s.clone_list(slot) {
+        // Of any other list only that it is empty is noted.
+        if f.short != "clear" || s.sender_clones.len() == 0 || !s.plain_path(s.path) {
+            return null
+        }
+        return WalkListCall{ slot: slot, fills: false, listed: WalkSender.Released }
+    }
+    let now: WalkSender = s.locals[slot - 1].state.sender
+    var fills = false
+    var listed: ?WalkSender = null
+    match f.short {
+        "clear" => listed = WalkSender.Released
+        "reserve" => listed = now
+        "push", "insert_at" => {
+            fills = true
+            listed = now
+        }
+        "pop", "pop_first", "remove_at" => {
+            match now {
+                WalkSender.Filled => {
+                    if now.count > 1 {
+                        listed = WalkSender.Filled{ by: now.by, count: now.count - 1 }
+                    } else if now.count == 1 {
+                        listed = WalkSender.Released
+                    }
+                }
+                WalkSender.Released => listed = now
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return WalkListCall{ slot: slot, fills: fills, listed: listed }
+}
+
+fn (s: mut Walk)->keep_list_call(call: ?WalkListCall) {
+    if call == null || s.reason != 0 {
+        return
+    }
+    s.loans[s.loans.len() - 1].fills = call.fills
+    s.loans[s.loans.len() - 1].listed = call.listed
+}
+
+// Whether the state says what is in a list. A change of the list ends that.
+fn (sender: WalkSender).tells() bool {
+    match sender {
+        WalkSender.Released, WalkSender.Filled => return true
+        _ => return false
+    }
+}
+
+// Nothing is known of what a changed list holds, nor of one that the changed
+// place lies in. Every write passes here, through a writable name too.
+fn (s: mut Walk)->refilled(path: u32) {
+    var at: u32 = path
+    for at != 0 {
+        let slot: usize = s.root(at)
+        s.locals[slot - 1].written = true
+        let emptied: u32 = s.locals[slot - 1].state.emptied
+        if emptied != 0 {
+            var state: WalkState = s.locals[slot - 1].state
+            state.emptied = s->filled(emptied, at)
+            s->update(slot, state)
+        }
+        if s.locals[slot - 1].writable && s.sender_clones.len() != 0 {
+            var state: WalkState = s.locals[slot - 1].state
+            if state.sender.tells() {
+                state.sender = WalkSender.Unknown
+                s->update(slot, state)
+            }
+        }
+        at = s.lies_in(at)
+    }
+}
+
+// The empty lists that stay so when `path` is written: neither in it nor
+// around it.
+fn (s: mut Walk)->filled(emptied: u32, path: u32) u32 {
+    var kept: u32 = 0
+    var rest: u32 = emptied
+    for rest != 0 {
+        let link: WalkOmission = s.field_link(rest)
+        if (
+            !s.within(link.field, path)
+            && !s.within(path, link.field)
+            && !s.unions_meet(link.field, path)
+        ) {
+            kept = s->add_proof(kept, link.field)
+        }
+        rest = link.prior
+    }
+    return kept
+}
+
+// Whether `path` is a local or a field of a field of one: no item, and nothing
+// that a test found.
+fn (s: Walk).plain_path(path: u32) bool {
+    var at: u32 = path
+    for (at & 1) != 0 {
+        if s.last_field(at) == "" {
+            return false
+        }
+        at = s.parent(at)
+    }
+    return true
+}
+
+// The call of `loan` has run: only now is a list empty that it clears, and
+// only now does it hold the sender that it puts there.
+fn (s: mut Walk)->listed(loan: WalkLoan) {
+    if loan.listed == null {
+        return
+    }
+    let slot: usize = s.root(loan.path)
+    var state: WalkState = s.locals[slot - 1].state
+    if (loan.path & 1) != 0 || !s.clone_list(slot) {
+        if !s.field_present(state.emptied, loan.path) {
+            state.emptied = s->add_proof(state.emptied, loan.path)
+            s->update(slot, state)
+        }
+        return
+    }
+    if loan.fills {
+        state.sender = loan.listed.with(s->put_source(slot))
+    } else {
+        state.sender = loan.listed
+    }
+    s->update(slot, state)
+}
+
+// The list after one more sender, of the channel `source` if that is known.
+fn (before: WalkSender).with(source: ?u32) WalkSender {
+    match before {
+        WalkSender.Released => {
+            if source != null {
+                return WalkSender.Filled{ by: source, count: 1 }
+            }
+        }
+        WalkSender.Filled => {
+            if before.count != 0 && source == before.by {
+                return WalkSender.Filled{ by: before.by, count: before.count + 1 }
+            }
+            return WalkSender.Filled{ by: before.by, count: 0 }
+        }
+        _ => {
+            if source != null {
+                return WalkSender.Filled{ by: source, count: 0 }
+            }
+        }
+    }
+    return WalkSender.Unknown
+}
+
+// The channel of the sender that the call just checked puts in the list.
+fn (s: mut Walk)->put_source(slot: usize) ?u32 {
+    if s.value == null {
+        return null
+    }
+    let put: checked::ExprId
+    let call: checked::ExprKind = s.out.expr(s.value).kind
+    match call {
+        checked::ExprKind.Call => {
+            let args: []checked::ExprId = s.out.item_run(call.call.args)
+            put = args[args.len() - 1]
+        }
+        _ => return null
+    }
+    let value: checked::ExprKind = s.out.expr(put).kind
+    let named: usize
+    match value {
+        checked::ExprKind.Moved => named = s.slot_of(value.local)
+        _ => named = 0
+    }
+    for i in 0..<s.sender_clones.len() {
+        let copy: WalkClone = s.sender_clones[i]
+        if copy.slot == 0 && copy.value == put {
+            s.sender_clones[i].slot = slot
+            s.sender_clones[i].local = s.locals[slot - 1].index
+            return copy.source
+        }
+        if named != 0 && copy.slot == named && copy.local == s.locals[named - 1].index {
+            return copy.source
+        }
+    }
+    return null
+}
+
+// How many items the list literal `value` has. Zero if it isn't one.
+fn (s: Walk).literal_items(value: checked::ExprId) u32 {
+    let made: checked::ExprKind = s.out.expr(value).kind
+    match made {
+        checked::ExprKind.Call => {
+            if made.call.args.count != 1 {
+                return 0
+            }
+            let arg: checked::ExprKind = s.out.expr(s.out.item_run(made.call.args)[0]).kind
+            match arg {
+                checked::ExprKind.OwnItems => {
+                    let items: checked::ExprKind = s.out.expr(arg.operand).kind
+                    match items {
+                        checked::ExprKind.ArrayLit => return items.items.count
+                        _ => return 0
+                    }
+                }
+                _ => return 0
+            }
+        }
+        _ => return 0
+    }
+}
+
+// Follow direct bindings, single-field records and owned collection
+// literals. A clone without a proven local destination stays outstanding.
+struct WalkClone {
+    source: ?u32 = null,
+    value: checked::ExprId,
+    container: ?u32 = null,
+    wrapped: bool = false,
+    slot: usize = 0,
+    local: u32 = 0,
+    // The loops over the channel's receiver whose pass can leave it held, one
+    // bit each.
+    kept: u32 = 0,
+    // The same for a list of another channel's senders.
+    open: u32 = 0,
+}
+
+// A reconstructed channel can pair ends from different fresh bindings.
+// Their slots outlive the new binding. Use its unique local number for
+// lookup so a later binding cannot inherit the pair by slot reuse.
+struct WalkPair {
+    value: checked::ExprId,
+    local: ?u32 = null,
+    sender: usize,
+    receiver: usize,
+}
+
+fn (s: Walk).taken_end(value: checked::ExprId, field: u32) usize {
+    let k: checked::ExprKind = s.out.expr(value).kind
+    match k {
+        checked::ExprKind.Taken => {
+            if k.path.count == 1 && s.out.part_run(k.path)[0].field == field {
+                for i in (0..<s.locals.len()).reversed() {
+                    if (
+                        s.locals[i].index == k.local
+                        && s.locals[i].state.sender != WalkSender.Unknown
+                        && s.locals[i].state.sender != WalkSender.Wrapped
+                    ) {
+                        return i + 1
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return 0
+}
+
+fn (s: mut Walk)->pair_ends(tx: checked::ExprId, rx: checked::ExprId) {
+    let value: ?checked::ExprId = s.value
+    let sender: usize = s.taken_end(tx, 0)
+    let receiver: usize = s.taken_end(rx, 1)
+    if value != null && sender != 0 && receiver != 0 {
+        s.channel_pairs->push(WalkPair{ value: value, sender: sender, receiver: receiver, .. })
+    }
+}
+
+fn (s: Walk).channel_end(sender: bool) usize {
+    if (s.path & 1) == 0 {
+        return 0
+    }
+    let parent: u32 = s.parent(s.path)
+    if parent == 0 || (parent & 1) != 0 {
+        return 0
+    }
+    let slot = usize(parent >> 1)
+    for pair in s.channel_pairs {
+        if pair.local == s.locals[slot - 1].index {
+            if sender {
+                return pair.sender
+            }
+            return pair.receiver
+        }
+    }
+    return slot
+}
+
+// The parameter whose sender `s.path` is. Zero if this function made the
+// channel, or if the name can stand for another one later.
+fn (s: Walk).given_channel() usize {
+    let slot: usize = s.channel_end(true)
+    if slot == 0 || slot > s.parameters {
+        return 0
+    }
+    let l: WalkLocal = s.locals[slot - 1]
+    if !l.owned || l.changed {
+        return 0
+    }
+    return slot
+}
+
+fn (s: Walk).clone_channel() ?u32 {
+    let slot: usize = s.channel_end(true)
+    let given: usize = s.given_channel()
+    if given != 0 {
+        return s.locals[given - 1].index
+    }
+    if slot == 0 || s.locals[slot - 1].state.sender == WalkSender.Unknown {
+        return null
+    }
+    if s.locals[slot - 1].state.sender == WalkSender.Wrapped {
+        return null
+    }
+    return s.locals[slot - 1].index
+}
+
+fn (b: BodyInput).channel_type(t: checked::Type) bool {
+    return b.channel_kind(t, "std::Channel")
+}
+
+fn (b: BodyInput).channel_kind(t: checked::Type, name: String) bool {
+    let id: ?u32 = t.named_index()
+    if id == null || !b.types.holds(id) {
+        return false
+    }
+    let decl: u32 = b.types.row(id).decl(id)
+    return b.types.holds(decl) && b.types.row(decl).name == name
+}
+
+// Closing the original sender or handing it to an owning worker rules
+// out a local holder. A clone does neither. Forks must agree on release.
+fn (s: mut Walk)->release_sender(value: checked::ExprId) {
+    if s.reason != 0 {
+        return
+    }
+    let k: checked::ExprKind = s.out.expr(value).kind
+    let local: u32
+    let expected: WalkSender
+    match k {
+        checked::ExprKind.Clone => {
+            // A clone handed directly to an owning worker (or closed
+            // immediately) never creates a local holder on either arm.
+            for i in (0..<s.sender_clones.len()).reversed() {
+                if s.sender_clones[i].value == value {
+                    s.sender_clones[i] = s.sender_clones[s.sender_clones.len() - 1]
+                    s.sender_clones->pop()
+                    break
+                }
+            }
+            return
+        }
+        checked::ExprKind.Moved => {
+            local = k.local
+            expected = WalkSender.Held
+        }
+        checked::ExprKind.Taken => {
+            if k.path.count != 1 || s.out.part_run(k.path)[0].field != 0 {
+                return
+            }
+            local = k.local
+            expected = WalkSender.Moved
+        }
+        _ => return
+    }
+    let row: checked::Local = s.out.local_row(checked::LocalId.of(s.local_base + local))
+    let slot: usize = s.slot(String.over(s.out.text(row.name)))
+    if slot == 0 || s.locals[slot - 1].index != local {
+        return
+    }
+    var state: WalkState = s.locals[slot - 1].state
+    if state.sender == expected || state.sender == WalkSender.Wrapped {
+        state.sender = WalkSender.Released
+        s->update(slot, state)
+    }
+}
+
+// Only a move of a local created after the last fork can change the
+// identity of its owner without also needing a rollback on the other arm.
+fn (s: mut Walk)->transfer_clone(slot: usize, read: checked::ExprId) {
+    for i in 0..<s.sender_clones.len() {
+        let copy: WalkClone = s.sender_clones[i]
+        if copy.slot == slot && copy.local == s.locals[slot - 1].index {
+            s.sender_clones[i] = WalkClone{ source: copy.source, value: read, .. }
+        }
+    }
+}
+
+fn (s: mut Walk)->bind_clones(
+    b: BodyInput,
+    value: checked::ExprId,
+    root: u32,
+    t: checked::Type,
+    mutable: bool,
+) {
+    let slot: usize = s.locals.len()
+    var listed = WalkSender.Released
+    for i in 0..<s.sender_clones.len() {
+        let copy: WalkClone = s.sender_clones[i]
+        if copy.slot != 0 {
+            continue
+        }
+        let state: WalkSender
+        if !mutable && copy.value == value {
+            if copy.wrapped {
+                state = WalkSender.Wrapped
+            } else {
+                state = WalkSender.Held
+            }
+        } else if copy.container == root {
+            let id: ?u32 = t.named_index()
+            if mutable && b.types.default_list(t) {
+                listed = listed.with(copy.source)
+                state = listed
+            } else if !mutable && id != null && b.types.holds(id) && b.types.row(id).array != null {
+                state = WalkSender.Packed
+            } else {
+                continue
+            }
+        } else {
+            continue
+        }
+        s.sender_clones[i].slot = slot
+        s.sender_clones[i].local = s.locals[slot - 1].index
+        s.locals[slot - 1].state.sender = state
+    }
+    match listed {
+        WalkSender.Filled => {
+            // Another item may be a sender that nothing follows.
+            if listed.count != s.literal_items(value) {
+                s.locals[slot - 1].state.sender = WalkSender.Filled{ by: listed.by, count: 0 }
+            }
+        }
+        _ => {}
+    }
+}
+
+// A hidden immutable binding drops its sender unless it was moved.
+// Keep unknown destinations (including aggregates) outstanding.
+fn (s: mut Walk)->retire_clones(base: usize) {
+    for i in (0..<s.sender_clones.len()).reversed() {
+        let copy: WalkClone = s.sender_clones[i]
+        if copy.slot <= base || copy.slot > s.locals.len() {
+            continue
+        }
+        let local: WalkLocal = s.locals[copy.slot - 1]
+        if local.index != copy.local {
+            continue
+        }
+        let state: WalkState = local.state
+        if (
+            state.sender == WalkSender.Released
+            || (
+                (
+                    state.sender == WalkSender.Held
+                    || state.sender == WalkSender.Wrapped
+                    || state.sender == WalkSender.Packed
+                )
+                && !local.taken
+            )
+        ) {
+            s.sender_clones[i] = s.sender_clones[s.sender_clones.len() - 1]
+            s.sender_clones->pop()
+        }
+    }
+}
+
+// A second test of the same immutable argument identifies the arm that
+// closed the clone. A shadow, a writable place or a different test cannot.
+fn (s: Walk).sender_guard(src: diag::Source, a: ast::Arena, cond: ast::ExprRef, yes: bool) u32 {
+    var k: ast::ExprKind = a.expr(cond.strip_parens(a)).kind
+    if !yes {
+        match k {
+            ast::ExprKind.Unary => {
+                if k.op != ast::UnaryOp.Not {
+                    return 0
+                }
+                k = a.expr(k.operand.strip_parens(a)).kind
+            }
+            _ => return 0
+        }
+    }
+    match k {
+        ast::ExprKind.Name => {
+            let slot: usize = s.slot(src.spelling(k.text))
+            if slot != 0 && slot <= s.parameters && !s.locals[slot - 1].writable {
+                return u32(slot)
+            }
+        }
+        _ => {}
+    }
+    return 0
+}
+
+fn (s: mut Walk)->release_guarded(by: u32) {
+    if by == 0 {
+        return
+    }
+    for i in 0..<s.sender_clones.len() {
+        let copy: WalkClone = s.sender_clones[i]
+        if (
+            copy.slot == 0
+            || copy.slot > s.locals.len()
+            || s.locals[copy.slot - 1].index != copy.local
+        ) {
+            continue
+        }
+        var state: WalkState = s.locals[copy.slot - 1].state
+        if state.sender == WalkSender.Guarded{ by: by } {
+            state.sender = WalkSender.Released
+            s->update(copy.slot, state)
+        }
+    }
+}
+
+// A standalone binding is not a projection of a channel record, even if
+// it came from an identity or clone helper. Use the written receiver:
+// a synthesized method call need not have that shape.
+fn standalone_receiver(a: ast::Arena, e: ast::ExprRef) bool {
+    let call: ast::ExprKind = a.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            match a.expr(call.object.strip_parens(a)).kind {
+                ast::ExprKind.Name => return true
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+// A standalone parameter has no local sender. A time-bounded receive
+// need not observe closure, even if we still hold the original sender.
+fn (s: Walk).receivable(
+    src: diag::Source,
+    a: ast::Arena,
+    receiver: checked::Type,
+    args: []ast::ExprRef,
+) bool {
+    if (
+        s.receiver_parameter(receiver)
+        || (args.len() == 1 && s.wait_source(src, a.expr(args[0].strip_parens(a)).kind, false))
+    ) {
+        return true
+    }
+    let slot: usize = s.channel_end(false)
+    if slot == 0 {
+        return false
+    }
+    let sender: WalkSender = s.locals[slot - 1].state.sender
+    if sender != WalkSender.Released && (sender != WalkSender.Moved || s.paired_ends) {
+        return false
+    }
+    let channel: u32 = s.locals[slot - 1].index
+    return s.drain_released(a, sender, channel)
+}
+
+// Only an unbroken pull or conditional loop can wait for channel closure.
+// A counted receive still requires release of the original sender above.
+fn (s: Walk).drain_released(a: ast::Arena, sender: WalkSender, channel: u32) bool {
+    if s.edges.len() == 0 {
+        return true
+    }
+    let scopes: usize = s.edges[s.edges.len() - 1].scopes
+    if scopes == 0 || scopes > s.drops.scopes.len() {
+        return false
+    }
+    let at: u32 = s.drops.scopes[scopes - 1].statement
+    let stmt: ast::Stmt = a.all_statements()[usize(at)]
+    var pull = false
+    match stmt {
+        ast::Stmt.For => {
+            if stmt.value.has_break {
+                return true
+            }
+            // A direct return, like a break, can end the drain early.
+            let body: []ast::Stmt = a.stmts(stmt.value.body.stmts)
+            if body.len() != 0 {
+                match body[body.len() - 1] {
+                    ast::Stmt.Ret => return true
+                    _ => {}
+                }
+            }
+            match stmt.value.header {
+                ast::ForHeader.Cond => {}
+                _ => {
+                    pull = stmt.value.pull(a) != null
+                    if !pull {
+                        return true
+                    }
+                }
+            }
+        }
+        _ => return false
+    }
+    if sender != WalkSender.Released {
+        return false
+    }
+    // A list held on entry can release its contents during the pass:
+    // `track_drain` follows that.
+    return s.clones_released(channel)
+}
+
+fn (s: Walk).clones_released(channel: u32) bool {
+    for copy in s.sender_clones {
+        if copy.source != null && copy.source != channel {
+            continue
+        }
+        if (
+            copy.slot == 0
+            || copy.slot > s.locals.len()
+            || s.locals[copy.slot - 1].index != copy.local
+        ) {
+            return false
+        }
+        let state: WalkSender = s.locals[copy.slot - 1].state.sender
+        if state != WalkSender.Released {
+            return false
+        }
+    }
+    return true
+}
+
+fn (s: Walk).receiver_parameter(receiver: checked::Type) bool {
+    let slot = usize(s.path >> 1)
+    return (
+        (s.path & 1) == 0
+        && slot != 0
+        && slot <= s.parameters
+        && s.locals[slot - 1].type == receiver
+    )
+}
+
+// A narrowed Io owns its stop, so it must not become a view for cleanup.
+// Keep its world separately from the view loan. Zero is a caller-held
+// world; null means the source is not stable enough to track.
+fn (s: mut Walk)->stable_world(
+    b: BodyInput,
+    receiver: checked::Type,
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+) ?u32 {
+    if s.receiver_parameter(receiver) {
+        return 0
+    }
+    if s.value != null && s.value == s.narrowed {
+        return s.narrowed_world
+    }
+    if s.path == 0 {
+        return null
+    }
+    if (s.path & 1) == 0 && s.locals[usize(s.path >> 1) - 1].narrowed {
+        return s.locals[usize(s.path >> 1) - 1].world
+    }
+    let slot: usize = s.root(s.origin(s.path))
+    let owner: WalkLocal = s.locals[slot - 1]
+    if slot <= s.parameters && !owner.writable && !owner.owned {
+        return 0
+    }
+    let id: ?u32 = owner.type.named_index()
+    if (
+        slot <= s.parameters
+        || !owner.owned
+        || (owner.writable && (s.group != null || s.loops != 0))
+        || owner.state.sources != 0
+        || owner.state.loan != 0
+        || id == null
+        || !b.types.holds(id)
+        || !b.is_from_std(b.types.row(id).src)
+        || b.types.row(id).name != "testing::World"
+    ) {
+        return null
+    }
+    // A mutable world must not escape in an untracked nested value. A
+    // chain in a local initializer records its world at the outer call.
+    if owner.writable && s.depth != 1 {
+        let init: ?u32 = s.pointer_cast
+        if init == null || !narrowing_chain(src, a, ast::ExprRef{ index: init }, e) {
+            return null
+        }
+    }
+    s.locals[slot - 1].frozen_world = true
+    return u32(slot) * 2
+}
+
+// Whether each capability this body holds says whose world it runs on. Only a
+// local can hold one, so a value that came some other way than straight from
+// its narrowing call (moved out of a `var`, through `??`, `mem::swap` or a
+// writable name) is found where it is now, not on its way there.
+fn (s: Walk).worlds_known(b: BodyInput) bool {
+    for i in s.parameters..<s.locals.len() {
+        let local: WalkLocal = s.locals[i]
+        if local.known_world || !b.holds_capability(local.type) {
+            continue
+        }
+        // A view ends with what it lies in: the world, or the caller's.
+        if local.state.loan == 0 || local.state.sources != 0 || s.writable_binding(i + 1) {
+            return false
+        }
+        let from: usize = s.root(local.state.loan)
+        if from > s.parameters && b.holds_capability(s.locals[from - 1].type) {
+            return false
+        }
+    }
+    return true
+}
+
+// A straight-line replacement invalidates old handles without changing
+// who drops their stop. Rebinding the handle resets its state normally.
+// Calls, moves, forks and active workers still require a stable world, and so
+// does a `Cpu` narrowed from one of an unknown world: it can't be found by its.
+fn (s: mut Walk)->replace_world(b: BodyInput, slot: usize, target: u32) {
+    if s.cpu_narrowed || slot <= s.limit || s.group != null || s.loops != 0 || !s.worlds_known(b) {
+        return
+    }
+    for i in 0..<s.locals.len() {
+        if s.locals[i].world == target {
+            if !s.locals[i].state.invalid && s.drops.scopes.len() != 0 {
+                s.changes->push(
+                    WalkChange{
+                        local: s.locals[i].index,
+                        path: target,
+                        statement: s.drops.scopes[s.drops.scopes.len() - 1].statement,
+                        call: null,
+                        replaceable: false,
+                        ..
+                    },
+                )
+            }
+            var state: WalkState = s.locals[i].state
+            state.invalid = true
+            s->update(i + 1, state)
+        }
+    }
+    s.locals[slot - 1].frozen_world = false
+}
+
+// Only a rejected receive needs the source spellings or the optional
+// two-site fix. Retain the spawn site on the loan, not a copied message.
+fn (s: mut Walk)->borrowed_sender(
+    src: diag::Source,
+    a: ast::Arena,
+    at: u32,
+    ch: String,
+    text: String,
+    loan: WalkLoan,
+    several: bool,
+    whole: bool,
+) bool {
+    let spawned: ?ast::ExprRef = loan.sender_spawn
+    if spawned == null || s.drops.scopes.len() == 0 {
+        return false
+    }
+    let group: ast::Stmt = a.all_statements()[usize(s.drops.scopes[0].statement)]
+    let g: ast::TaskGroup
+    match group {
+        ast::Stmt.Taskgroup => g = group.value
+        _ => return false
+    }
+    let node: ast::Expr = a.expr(spawned)
+    let target: ast::ExprRef
+    match node.kind {
+        ast::ExprKind.Spawn => target = node.kind.value
+        _ => return false
+    }
+    let call: ast::ExprKind = a.expr(target.strip_parens(a)).kind
+    match call {
+        ast::ExprKind.Call => {
+            for arg in a.operands.get(call.args) {
+                if source_of(src, a, arg) != text {
+                    continue
+                }
+                let site: u32 = a.expr(arg).start
+                let insertion: ?diag::Piece
+                if loan.repeated_sender && whole {
+                    insertion = close_after_loop(
+                        a,
+                        src,
+                        s.root_stmts,
+                        g.body.stmts,
+                        at,
+                        node.start,
+                        site,
+                        ch,
+                        "(own ${text}).close()",
+                    )
+                } else {
+                    insertion = null
+                }
+                let block = "the `taskgroup` on line ${src.line_col(g.start).line}"
+                borrowed_sender_report(
+                    mut s.reports,
+                    src,
+                    at,
+                    ch,
+                    text,
+                    source_of(src, a, target),
+                    src.line_col(node.start).line,
+                    block,
+                    text,
+                    true,
+                    site,
+                    loan.repeated_sender,
+                    several,
+                    own insertion,
+                )
+                return true
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+fn narrowing_chain(src: diag::Source, a: ast::Arena, root: ast::ExprRef, e: ast::ExprRef) bool {
+    var expr: ast::ExprRef = root
+    for expr.strip_parens(a) != e {
+        let outer: ast::ExprKind = a.expr(expr.strip_parens(a)).kind
+        match outer {
+            ast::ExprKind.MethodCall => {
+                if (
+                    outer.name.text(src) != "within"
+                    && outer.name.text(src) != "cpu"
+                    && outer.name.text(src) != "until"
+                ) {
+                    return false
+                }
+                expr = outer.object
+            }
+            _ => return false
+        }
+    }
+    return true
+}

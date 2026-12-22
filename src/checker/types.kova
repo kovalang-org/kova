@@ -23,10 +23,10 @@
 
 import c
 import std
-import kova_selfhost::host
-import kova_selfhost::checked
-import kova_selfhost::std_assets
-import kova_selfhost::target
+import kova_compiler::host
+import kova_compiler::checked
+import kova_compiler::std_assets
+import kova_compiler::target
 
 // Where the caller is checking: a type made now is first seen there.
 pub struct Spot implements std::Equality {
@@ -73,7 +73,7 @@ struct Edited {
     row: TypeRow,
 }
 
-struct EngineEndless {
+struct RulesEndless {
     src: SourceRef,
     at: u32,
     unreached: ?usize = null,
@@ -82,7 +82,7 @@ struct EngineEndless {
 struct Job {
     callbacks: usize,
     fn_entries: usize,
-    endless: List<EngineEndless>,
+    endless: List<RulesEndless>,
     start: u32,
     made: MadeIndex = MadeIndex{ .. },
     // First changes only, in the order the journal must report them.
@@ -108,7 +108,7 @@ const UNREAD: u32 = u32.MAX
 
 pub struct TypeStore {
     used_up_marks: List<UsedUp> = List<UsedUp>.new(),
-    source_indexes: EngineTypeIndexes = EngineTypeIndexes{ .. },
+    source_indexes: RulesTypeIndexes = RulesTypeIndexes{ .. },
     // File ordinals name std units until freeze changes them to Std.
     producing: bool = false,
     pub build_for: target::Target = target::LINUX_X86_64,
@@ -116,12 +116,12 @@ pub struct TypeStore {
     // Full rows from the immutable prefix survive trials; callable projections do not.
     prefix_signatures: Map<u32, SignatureRow> = Map<u32, SignatureRow>.new(),
     // Zero or one decoded index row, retained across body jobs like prefix_rows.
-    prefix_indexes: List<EngineTypeIndexes> = List<EngineTypeIndexes>.new(),
+    prefix_indexes: List<RulesTypeIndexes> = List<RulesTypeIndexes>.new(),
     // Shared across body jobs after the first complete signature scan.
-    prefix_dispatch: ?Map<u32, List<EngineDispatchSlot>> = null,
+    prefix_dispatch: ?Map<u32, List<RulesDispatchSlot>> = null,
     // Package declarations use File ordinals. Installed sites live in the prefix.
     // Body readers use a synthetic file zero and keep their own journal.
-    type_spellings: Map<EngineTypeSite, EngineAliasSpelling> = Map<EngineTypeSite, EngineAliasSpelling>.new(),
+    type_spellings: Map<RulesTypeSite, RulesAliasSpelling> = Map<RulesTypeSite, RulesAliasSpelling>.new(),
     collecting_declarations: bool = false,
     // Each row of the prefix by index: its place in `prefix_rows` once
     // decoded, else `UNREAD`.
@@ -135,7 +135,7 @@ pub struct TypeStore {
     records: Map<u32, ForeignLayout> = Map<u32, ForeignLayout>.new(),
     // ExportFnId back to its record, including callbacks in open jobs.
     callback_slots: List<checked::Type> = List<checked::Type>.new(),
-    fn_entries: List<EngineFnEntry> = List<EngineFnEntry>.new(),
+    fn_entries: List<RulesFnEntry> = List<RulesFnEntry>.new(),
     // Every declaration's fields are read: an instance gets its own when
     // made, not at `fill_pending`.
     pub ready: bool = false,
@@ -152,7 +152,7 @@ pub struct TypeStore {
     // The source of the first row of `std`, for arrays and for function
     // types made before any package type.
     std_origin: ?SourceRef = null,
-    endless: List<EngineEndless> = List<EngineEndless>.new(),
+    endless: List<RulesEndless> = List<RulesEndless>.new(),
     filling: List<u32> = List<u32>.new(),
     unsure: bool = false,
     refill: List<u32> = List<u32>.new(),
@@ -162,21 +162,19 @@ pub struct TypeStore {
     bad_bucket: bool = false,
 }
 
-// zig: type_job.zig:Overlay.put
 fn (s: mut TypeStore)->put_declaration_spelling(
-    site: EngineTypeSite,
-    spelling: own EngineAliasSpelling,
+    site: RulesTypeSite,
+    spelling: own RulesAliasSpelling,
 ) {
     s.type_spellings->put(site, own spelling)
 }
 
-// zig: types.zig:Types.bindTypeSpelling
 fn (s: mut TypeStore)->bind_declaration_spelling(file: u32, written: u32, start: u32) {
     let src = SourceRef.File{ index: file }
-    let site = EngineTypeSite{ src: src, start: written }
-    let spelling: ?EngineAliasSpelling = s.type_spellings.get(site)
+    let site = RulesTypeSite{ src: src, start: written }
+    let spelling: ?RulesAliasSpelling = s.type_spellings.get(site)
     if spelling != null {
-        s->put_declaration_spelling(EngineTypeSite{ src: src, start: start }, spelling.clone())
+        s->put_declaration_spelling(RulesTypeSite{ src: src, start: start }, spelling.clone())
     }
 }
 
@@ -454,7 +452,6 @@ pub fn (s: mut TypeStore)->append(row: own TypeRow) checked::Type {
     return s->append_type(own row, standard)
 }
 
-// zig: types.zig:appendType
 fn (s: mut TypeStore)->append_type(row: own TypeRow, standard: bool) checked::Type {
     if !s->demand_named(row) {
         return checked::ERR
@@ -569,7 +566,6 @@ fn (s: mut TypeStore)->found(key: Made) ?u32 {
     return s->demand(hit)
 }
 
-// zig: type_job.zig:Overlay.put
 fn (s: mut TypeStore)->intern(key: own Made, row: u32) {
     let hash: u64 = key.bucket_hash()
     if s.jobs.len() > 0 {
@@ -597,7 +593,7 @@ pub fn (s: mut TypeStore)->begin() JobMark {
     if s.filling.len() > 0 {
         panic("a job begins while an instance is being given its fields")
     }
-    let endless: List<EngineEndless> = s.engine_endless().clone()
+    let endless: List<RulesEndless> = s.endless_sites().clone()
     s.jobs->push(
         Job{
             callbacks: s.callback_slots.len(),
@@ -783,7 +779,6 @@ pub fn (s: TypeStore).c_names(header: u32) []UsedName in s {
 
 // ---- queries ----
 
-// zig: types.zig:Types.isOpen
 pub fn (s: TypeStore).is_open(t: checked::Type) bool {
     if t == checked::ERR {
         return false
@@ -841,7 +836,6 @@ fn (s: TypeStore).growing(g: u32, args: []checked::Type) bool {
 
 // What `t`, a function type, takes and returns. The row stores modes in
 // `func` and the parameter types followed by the optional result in `args`.
-// zig: types.zig:Types.funcOf
 fn (s: TypeStore).func_of(t: checked::Type) ?TypeRow in s {
     let i: ?u32 = t.named_index()
     if i == null {
@@ -900,7 +894,6 @@ pub fn (s: TypeStore).pointer_to(t: checked::Type) ?checked::Type!RowError {
 }
 
 // The interface `t` is or holds, as `Writer` in `?Writer` or `Pair<Writer, u8>`.
-// zig: types.zig:Types.ifaceIn
 pub fn (s: TypeStore).iface_in(t: checked::Type) ?u32 {
     if t == checked::ERR {
         return null
@@ -937,7 +930,6 @@ pub fn (s: TypeStore).iface_in(t: checked::Type) ?u32 {
 // A number, `bool` or function, or an optional or array of one. A C
 // function pointer is one too, which the C record's payload decides: here
 // a raw pointer counts as none.
-// zig: types.zig:Types.primitive
 pub fn (s: TypeStore).primitive(t: checked::Type) bool {
     let b: checked::Type = t.base()
     if b.is_union() || b == checked::STRING {
@@ -1061,10 +1053,9 @@ pub fn (s: TypeStore).is_plain(t: checked::Type) bool {
     return s.plain_at(t, mut walk) == Plainness.Plain
 }
 
-// A plainness walk: the types on its path, and each answer it has worked
-// out. A cycle ends the walk, so every kept answer came from a walk that met
-// none, and a type held on many branches is walked once (as Zig's `heldOf`
-// keeps it), not once per path.
+// A plainness walk: the types on its path, and each answer it has worked out.
+// A cycle ends the walk, so every kept answer came from a walk that met none,
+// and a type held on many branches is walked once, not once per path.
 struct PlainWalk {
     callbacks: bool = false,
     path: List<u32> = List<u32>.new(),
@@ -1474,7 +1465,7 @@ pub fn (s: mut TypeStore)->instance(generic: u32, args: []checked::Type) checked
         if s.blame.kind == BlameKind.Type {
             let src: SourceRef = s.blame.src
             let at: u32 = s.blame.at
-            s->engine_types_claim(src, at)
+            s->types_claim(src, at)
         }
         return checked::ERR
     }

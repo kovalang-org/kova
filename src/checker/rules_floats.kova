@@ -1,0 +1,826 @@
+import std::math
+import kova_compiler::host
+import kova_compiler::parser
+import kova_compiler::ast
+import kova_compiler::checked
+
+pub fn (c: mut Rules)->is_operation(e: ast::ExprRef) bool!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Paren => return true
+        ast::ExprKind.Binary => return k.op.is_arithmetic()
+        ast::ExprKind.Unary => return k.op == ast::UnaryOp.Neg
+        ast::ExprKind.Call => {
+            if k.args.len() != 1 {
+                return false
+            }
+            let name: String = k.callee.text(c.src)
+            if checked::Type.from_name(name) != null {
+                return true
+            }
+            if !ast::is_type_name(name) {
+                return false
+            }
+            let param: ?checked::Type = try c->param_named(name.clone())
+            if param == null {
+                return false
+            }
+            return try c->is_float_param(param)
+        }
+        _ => return false
+    }
+}
+
+pub fn (c: mut Rules)->scan(e: ast::ExprRef, v: checked::ExprId) bool!BodyError {
+    return try c->scan_in(e, v, false)
+}
+
+pub fn (c: mut Rules)->scan_in(e: ast::ExprRef, v: checked::ExprId, bare: bool) bool!BodyError {
+    if host::stack_low() {
+        let turn = RulesTurn.ScanIn{ e: e, v: v, bare: bare }
+        let reply: RulesAnswer = try c->fresh_stack(turn)
+        return reply.yes
+    }
+    return try c->scan_in_inner(e, v, bare)
+}
+
+fn (c: mut Rules)->scan_in_inner(e: ast::ExprRef, v: checked::ExprId, bare: bool) bool!BodyError {
+    var sources = List<ast::ExprRef>.new()
+    var values = List<checked::ExprId>.new()
+    var side: ast::ExprRef = e
+    var value: checked::ExprId = v
+    var side_bare: bool = bare
+    var found = false
+    for {
+        let x: ast::ExprRef = parser::strip_parens(side, c.file.arena)
+        let k: ast::ExprKind = c.file.arena.expr(x).kind
+        match k {
+            ast::ExprKind.Binary => {
+                if !k.op.is_arithmetic() {
+                    break
+                }
+                let row: checked::Expr = c.out.expr(value)
+                match row.kind {
+                    checked::ExprKind.Binary => {
+                        let probe = RulesCheck{
+                            source: x,
+                            checked: value,
+                            kind: RulesFloatCheckKind.Binary,
+                            at: k.op_start,
+                        }
+                        if try c->check_report(probe, side, row.type, side_bare) {
+                            found = true
+                            break
+                        }
+                        sources->push(k.rhs)
+                        values->push(row.kind.rhs)
+                        side = k.lhs
+                        value = row.kind.lhs
+                        side_bare = true
+                    }
+                    _ => break
+                }
+            }
+            _ => {
+                found = try c->scan_operand(side, value, side_bare)
+                break
+            }
+        }
+    }
+    var i: usize = sources.len()
+    for i != 0 {
+        i -= 1
+        if try c->scan_in(sources[i], values[i], true) {
+            found = true
+        }
+    }
+    return found
+}
+
+pub fn (c: mut Rules)->scan_operand(
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    bare: bool,
+) bool!BodyError {
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    let row: checked::Expr = c.out.expr(v)
+    match k {
+        ast::ExprKind.Unary => {
+            if k.op != ast::UnaryOp.Neg {
+                return false
+            }
+            match row.kind {
+                checked::ExprKind.Neg => {
+                    let operand: checked::ExprId = row.kind.operand
+                    let probe = RulesCheck{
+                        source: k.operand,
+                        checked: operand,
+                        kind: RulesFloatCheckKind.Neg,
+                        at: k.op_start,
+                    }
+                    if try c->check_report(probe, e, row.type, bare) {
+                        return true
+                    }
+                    return try c->scan_in(k.operand, operand, false)
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Call => {
+            if !(try c->is_operation(x)) {
+                return false
+            }
+            let arg: ast::ExprRef = c.file.arena.operands.get(k.args)[0]
+            match row.kind {
+                checked::ExprKind.Convert => {
+                    let operand: checked::ExprId = row.kind.operand
+                    let probe = RulesCheck{
+                        source: arg,
+                        checked: operand,
+                        kind: RulesFloatCheckKind.Convert,
+                        at: k.callee.start,
+                    }
+                    if try c->check_report(probe, e, row.type, bare) {
+                        return true
+                    }
+                    return try c->scan_in(arg, operand, true)
+                }
+                _ => {
+                    let inner: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
+                    let part: ast::ExprKind = c.file.arena.expr(inner).kind
+                    let at: u32
+                    match part {
+                        ast::ExprKind.Binary => at = part.op_start
+                        ast::ExprKind.Unary => at = part.op_start
+                        _ => at = k.callee.start
+                    }
+                    let probe = RulesCheck{
+                        source: arg,
+                        checked: v,
+                        kind: RulesFloatCheckKind.TypedLiteral,
+                        at: at,
+                    }
+                    if try c->check_report(probe, e, row.type, bare) {
+                        return true
+                    }
+                    return try c->scan_in(arg, v, true)
+                }
+            }
+        }
+        _ => return false
+    }
+}
+
+pub fn (c: mut Rules)->check_failure(
+    probe: RulesCheck,
+    target: checked::Type,
+    widths: mut RulesWidths,
+) ?RulesFailure!BodyError {
+    let to: checked::Type = try c->widths_resolve(mut widths, target)
+    let o: ?RulesFloatValue = try c->floats_value(probe.source, probe.checked, mut widths)
+    if o == null {
+        return null
+    }
+    let f: f64
+    match o {
+        RulesFloatValue.Float => f = o.value
+        _ => return null
+    }
+    if math::is_finite(f) {
+        if (
+            probe.kind == RulesFloatCheckKind.Convert
+            && to == checked::TYPE_F32
+            && f32.checked(f) == null
+        ) {
+            return RulesFailure.Range{ value: f }
+        }
+        return null
+    }
+    let neg: bool = probe.kind == RulesFloatCheckKind.Neg
+    if (
+        probe.kind != RulesFloatCheckKind.Binary
+        && (try c->floats_named(probe.source, f))
+        && (!neg || !math::is_nan(f))
+    ) {
+        return null
+    }
+    if neg {
+        return RulesFailure.NonFinite{ value: -f }
+    }
+    return RulesFailure.NonFinite{ value: f }
+}
+
+pub fn (c: mut Rules)->check_report(
+    probe: RulesCheck,
+    e: ast::ExprRef,
+    t: checked::Type,
+    bare: bool,
+) bool!BodyError {
+    if !(try c->is_float(t)) {
+        return false
+    }
+    var widths = RulesWidths{ .. }
+    let narrow: ?RulesFailure = try c->check_failure(probe, t, mut widths)
+    var wide: ?RulesFailure = narrow
+    if widths.params[0] != null {
+        wide = try c->check_at_widths(probe, t, mut widths, 3)
+    }
+    let mixed_a: ?RulesFailure
+    let mixed_b: ?RulesFailure
+    if widths.params[1] != null && !widths.more {
+        mixed_a = try c->check_at_widths(probe, t, mut widths, 1)
+    } else {
+        mixed_a = null
+    }
+    if widths.params[1] != null && !widths.more {
+        mixed_b = try c->check_at_widths(probe, t, mut widths, 2)
+    } else {
+        mixed_b = null
+    }
+    let failed: RulesFailure
+    if narrow != null {
+        failed = narrow
+        widths.bits = 0
+    } else if wide != null {
+        failed = wide
+        widths.bits = 3
+    } else if !widths.more && mixed_a != null {
+        failed = mixed_a
+        widths.bits = 1
+    } else if !widths.more && mixed_b != null {
+        failed = mixed_b
+        widths.bits = 2
+    } else {
+        return false
+    }
+    match failed {
+        RulesFailure.Range => {
+            if widths.params[0] == null {
+                try c->report_f32_range(probe.at, failed.value)
+            } else {
+                let desc: String = try c->widths_description(widths)
+                let message = "${desc}, converting `${scientific(failed.value)}` to `${try c->type_text(t)}` doesn't fit in `f32`"
+                c->report(
+                    probe.at,
+                    "constant-range",
+                    own message,
+                    "correct the value so it fits in `f32` in that instance",
+                )
+            }
+        }
+        RulesFailure.NonFinite => {
+            let f: f64 = failed.value
+            if (
+                !widths.more
+                && check_agrees(narrow, f)
+                && check_agrees(wide, f)
+                && (
+                    widths.params[1] == null
+                    || (check_agrees(mixed_a, f) && check_agrees(mixed_b, f))
+                )
+            ) {
+                try c->not_finite(e, probe.at, f, t, bare)
+            } else {
+                let desc: String = try c->widths_description(widths)
+                let detail: String = try c->non_finite_message(f, t)
+                let name: String = try c->non_finite_name(f, t)
+                let fix = "correct the expression, or write `${name}` if that is the value you want in every instance"
+                c->report(probe.at, "not-finite", "${desc}, ${detail}", own fix)
+            }
+        }
+    }
+    return true
+}
+
+pub fn (c: mut Rules)->check_at_widths(
+    probe: RulesCheck,
+    t: checked::Type,
+    widths: mut RulesWidths,
+    bits: u8,
+) ?RulesFailure!BodyError {
+    widths.bits = bits
+    return try c->check_failure(probe, t, mut widths)
+}
+
+fn check_agrees(found: ?RulesFailure, f: f64) bool {
+    if found == null {
+        return false
+    }
+    match found {
+        RulesFailure.NonFinite => {
+            return found.value == f || (math::is_nan(found.value) && math::is_nan(f))
+        }
+        _ => return false
+    }
+}
+
+fn (w: RulesWidths).widths_width(i: u8) checked::Type {
+    if ((w.bits >> i) & 1) == 0 {
+        return checked::TYPE_F32
+    }
+    return checked::TYPE_F64
+}
+
+pub fn (c: mut Rules)->widths_resolve(
+    w: mut RulesWidths,
+    t: checked::Type,
+) checked::Type!BodyError {
+    if !try c->is_float_param(t) {
+        return t
+    }
+    for i in 0..<w.params.len() {
+        if w.params[i] != null && w.params[i] != t {
+            continue
+        }
+        w.params[i] = t
+        return w.widths_width(u8(i))
+    }
+    w.more = true
+    return w.widths_width(0)
+}
+
+fn (c: mut Rules)->widths_description(w: RulesWidths) String!BodyError {
+    let width: String = try c->type_text(w.widths_width(0))
+    if w.more {
+        return "with `${width}` for all float type parameters"
+    }
+    let param: ?checked::Type = w.params[0]
+    if param == null {
+        panic("missing float type parameter")
+    }
+    let first: String = try c->type_text(param)
+    let second: ?checked::Type = w.params[1]
+    if second != null {
+        return "with `${width}` for `${first}` and `${try c->type_text(w.widths_width(1))}` for `${try c->type_text(second)}`"
+    }
+    return "with `${width}` for `${first}`"
+}
+
+pub fn (c: mut Rules)->floats_named(e: ast::ExprRef, x: f64) bool!BodyError {
+    if host::stack_low() {
+        let reply: RulesAnswer = try c->fresh_stack(RulesTurn.FloatNamed{ e: e, x: x })
+        return reply.yes
+    }
+    let y: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(y).kind
+    match k {
+        ast::ExprKind.Name, ast::ExprKind.PathCall => return (try c.const_of(y)) != null
+        ast::ExprKind.Field => {
+            let object: ast::ExprKind = c.file.arena.expr(k.object).kind
+            match object {
+                ast::ExprKind.Name => {
+                    let name: String = c.src.spelling(object.text)
+                    return (
+                        checked::Type.from_name(name) != null
+                        || (try c->param_named(name.clone())) != null
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Unary => {
+            if k.op != ast::UnaryOp.Neg || math::is_nan(x) {
+                return false
+            }
+            return try c->floats_named(k.operand, x)
+        }
+        _ => return false
+    }
+}
+
+fn (c: mut Rules)->not_finite(
+    e: ast::ExprRef,
+    at: u32,
+    x: f64,
+    t: checked::Type,
+    bare: bool,
+) !BodyError {
+    let name: String = try c->non_finite_name(x, t)
+    var place: ast::ExprRef = e
+    if name.starts_with("-") && !bare {
+        place = parser::strip_parens(e, c.file.arena)
+    }
+    let edit: RulesEdit = RulesEdit.of(c.file.arena.expr(place), own name)
+    let message: String = try c->non_finite_message(x, t)
+    try c->report_edit(at, "not-finite", own message, own edit)
+}
+
+struct RulesFloatRunStep {
+    side: ast::ExprRef,
+    value: checked::ExprId,
+}
+
+pub fn (c: mut Rules)->value_of_run(
+    x: ast::ExprRef,
+    v: checked::ExprId,
+    widths: mut RulesWidths,
+) ?RulesFloatValue!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    let row: checked::Expr = c.out.expr(v)
+    match k {
+        ast::ExprKind.Binary => {
+            match row.kind {
+                checked::ExprKind.Binary => {
+                    let lhs: ast::ExprRef = parser::strip_parens(k.lhs, c.file.arena)
+                    var long: bool = false
+                    match c.file.arena.expr(lhs).kind {
+                        ast::ExprKind.Binary => {
+                            match c.out.expr(row.kind.lhs).kind {
+                                checked::ExprKind.Binary => long = true
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !long {
+                        let l: ?RulesFloatValue = try c->floats_value(lhs, row.kind.lhs, mut widths)
+                        if l == null {
+                            return null
+                        }
+                        let r: ?RulesFloatValue = try c->floats_value(
+                            k.rhs,
+                            row.kind.rhs,
+                            mut widths,
+                        )
+                        if r == null {
+                            return null
+                        }
+                        let t: checked::Type = try c->widths_resolve(mut widths, row.type)
+                        return try c.operate(k.op, t, l, r)
+                    }
+                }
+                _ => panic("expected a checked binary expression")
+            }
+        }
+        _ => panic("expected a written binary expression")
+    }
+    // List growth cannot report allocation failure here. Keep a bounded window
+    // on the stack instead. Rewalk only links, never an already evaluated operand.
+    let root = RulesFloatRunStep{ side: x, value: v }
+    var run = [64]RulesFloatRunStep.filled(root)
+    var stop: ?ast::ExprRef = null
+    var l: ?RulesFloatValue = null
+    for {
+        var node: RulesFloatRunStep = root
+        var count: usize = 0
+        for node.side != stop {
+            let written: ast::ExprKind = c.file.arena.expr(node.side).kind
+            let value: checked::ExprKind = c.out.expr(node.value).kind
+            match written {
+                ast::ExprKind.Binary => {
+                    match value {
+                        checked::ExprKind.Binary => {
+                            run[count % run.len()] = node
+                            count += 1
+                            node.side = parser::strip_parens(written.lhs, c.file.arena)
+                            node.value = value.lhs
+                        }
+                        _ => break
+                    }
+                }
+                _ => break
+            }
+        }
+        if stop == null {
+            l = try c->floats_value(node.side, node.value, mut widths)
+        }
+        var left: usize = run.len()
+        for count > 0 && left > 0 {
+            if l == null {
+                return null
+            }
+            count -= 1
+            left -= 1
+            let part: RulesFloatRunStep = run[count % run.len()]
+            stop = part.side
+            let written: ast::ExprKind = c.file.arena.expr(part.side).kind
+            let value: checked::Expr = c.out.expr(part.value)
+            match written {
+                ast::ExprKind.Binary => {
+                    match value.kind {
+                        checked::ExprKind.Binary => {
+                            let r: ?RulesFloatValue = try c->floats_value(
+                                written.rhs,
+                                value.kind.rhs,
+                                mut widths,
+                            )
+                            if r == null {
+                                return null
+                            }
+                            let t: checked::Type = try c->widths_resolve(mut widths, value.type)
+                            l = try c.operate(written.op, t, l, r)
+                        }
+                        _ => panic("expected a checked binary expression")
+                    }
+                }
+                _ => panic("expected a written binary expression")
+            }
+        }
+        if count == 0 || l == null {
+            return l
+        }
+    }
+}
+
+pub fn (c: mut Rules)->floats_value(
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    widths: mut RulesWidths,
+) ?RulesFloatValue!BodyError {
+    if host::stack_low() {
+        let answer: RulesAnswer = try c->fresh_stack(
+            RulesTurn.FloatValue{ e: e, v: v, widths: widths },
+        )
+        let reply: ?RulesFloatAnswer = answer.float_value
+        if reply == null {
+            panic("expected a float value answer")
+        }
+        widths.* = reply.widths
+        return reply.value
+    }
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    let row: checked::Expr = c.out.expr(v)
+    match k {
+        ast::ExprKind.Int => {
+            if k.c == null {
+                return try c->known(v, mut widths)
+            }
+        }
+        ast::ExprKind.Float => {
+            if k.c == null {
+                return try c->known(v, mut widths)
+            }
+        }
+        ast::ExprKind.Name, ast::ExprKind.PathCall => {
+            if (try c.const_of(x)) != null {
+                return try c->known(v, mut widths)
+            }
+        }
+        ast::ExprKind.Field => {
+            let object: ast::ExprKind = c.file.arena.expr(k.object).kind
+            match object {
+                ast::ExprKind.Name => {
+                    if checked::Type.from_name(c.src.spelling(object.text)) != null {
+                        return try c->known(v, mut widths)
+                    }
+                    match row.kind {
+                        checked::ExprKind.TypeConstant => return try c->known(v, mut widths)
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        ast::ExprKind.Unary => {
+            if k.op == ast::UnaryOp.Neg {
+                match row.kind {
+                    checked::ExprKind.Neg => {
+                        let operand: ?RulesFloatValue = try c->floats_value(
+                            k.operand,
+                            row.kind.operand,
+                            mut widths,
+                        )
+                        if operand == null {
+                            return null
+                        }
+                        match operand {
+                            RulesFloatValue.Float => {
+                                return RulesFloatValue.Float{ value: -operand.value }
+                            }
+                            RulesFloatValue.Int => return (-operand.value).floats_fits(row.type)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ast::ExprKind.Binary => {
+            match row.kind {
+                checked::ExprKind.Binary => return try c->value_of_run(x, v, mut widths)
+                _ => {}
+            }
+        }
+        ast::ExprKind.Call => {
+            if try c->is_operation(x) {
+                let arg: ast::ExprRef = c.file.arena.operands.get(k.args)[0]
+                match row.kind {
+                    checked::ExprKind.Convert => {
+                        let operand: ?RulesFloatValue = try c->floats_value(
+                            arg,
+                            row.kind.operand,
+                            mut widths,
+                        )
+                        if operand == null {
+                            return null
+                        }
+                        let t: checked::Type = try c->widths_resolve(mut widths, row.type)
+                        return try c->convert(operand, t)
+                    }
+                    // The conversion's literal already has its type.
+                    _ => return try c->floats_value(arg, v, mut widths)
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+pub fn (c: mut Rules)->known(
+    v: checked::ExprId,
+    widths: mut RulesWidths,
+) ?RulesFloatValue!BodyError {
+    let row: checked::Expr = c.out.expr(v)
+    let t: checked::Type = try c->widths_resolve(mut widths, row.type)
+    let k: checked::ExprKind = row.kind
+    match k {
+        checked::ExprKind.Int => {
+            let n: Exact = Exact.of_bits(k.value)
+            if !t.is_float() {
+                return RulesFloatValue.Int{ value: n }
+            }
+            let value: f64
+            if n.hi != 0 {
+                // Signed 128-bit integers fit either format. Parse the exact digits
+                // at the requested width to round once, not through an f64 for f32.
+                let digits: String = n.text()
+                if t == checked::TYPE_F32 {
+                    let parsed: ?f32 = f32.parse(digits)
+                    if parsed == null {
+                        panic("expected a finite f32")
+                    }
+                    value = f64(parsed)
+                } else {
+                    let parsed: ?f64 = f64.parse(digits)
+                    if parsed == null {
+                        panic("expected a finite f64")
+                    }
+                    value = parsed
+                }
+            } else if t == checked::TYPE_F32 {
+                value = f64(f32(n.lo))
+            } else {
+                value = f64(n.lo)
+            }
+            if n.hi == 0 && n.negative {
+                return RulesFloatValue.Float{ value: -value }
+            }
+            return RulesFloatValue.Float{ value: value }
+        }
+        checked::ExprKind.Float => return RulesFloatValue.Float{ value: f64.from_bits(k.bits) }
+        checked::ExprKind.ParamFloat => {
+            if t == checked::TYPE_F32 {
+                return RulesFloatValue.Float{ value: f64.from_bits(k.f32_bits) }
+            }
+            return RulesFloatValue.Float{ value: f64.from_bits(k.f64_bits) }
+        }
+        checked::ExprKind.TypeConstant => {
+            if !t.is_float() {
+                return null
+            }
+            let name: String
+            match k.which {
+                checked::TypeConst.Inf => name = "INF"
+                checked::TypeConst.Nan => name = "NAN"
+                checked::TypeConst.Max => name = "MAX"
+                checked::TypeConst.Epsilon => name = "EPSILON"
+                checked::TypeConst.Min => panic("a float has no MIN constant")
+            }
+            let bits: ?u64 = float_constant(t, name)
+            if bits == null {
+                panic("expected a float constant")
+            }
+            return RulesFloatValue.Float{ value: f64.from_bits(bits) }
+        }
+        _ => return null
+    }
+}
+
+pub fn (c: mut Rules)->is_float(t: checked::Type) bool!BodyError {
+    return t.is_float() || (try c->is_float_param(t))
+}
+
+pub fn (c: mut Rules)->is_float_param(t: checked::Type) bool!BodyError {
+    return ((try c->set_of(t)) & FLOAT_BOUND) != 0
+}
+
+fn (n: Exact).floats_fits(t: checked::Type) ?RulesFloatValue {
+    if t.is_int() && n >= Exact.of_bound(t.min()) && n <= Exact.of_bound(t.max()) {
+        return RulesFloatValue.Int{ value: n }
+    }
+    return null
+}
+
+fn (c: Rules).operate(
+    op: ast::BinOp,
+    t: checked::Type,
+    l: RulesFloatValue,
+    r: RulesFloatValue,
+) ?RulesFloatValue!BodyError {
+    if t.is_float() {
+        let x: f64
+        let y: f64
+        match l {
+            RulesFloatValue.Float => x = l.value
+            _ => return null
+        }
+        match r {
+            RulesFloatValue.Float => y = r.value
+            _ => return null
+        }
+        match op {
+            ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul, ast::BinOp.Div, ast::BinOp.Rem => {}
+            _ => return null
+        }
+        return RulesFloatValue.Float{ value: try c.float_op(t, op, x, y) }
+    }
+    let a: Exact
+    let b: Exact
+    match l {
+        RulesFloatValue.Int => a = l.value
+        _ => return null
+    }
+    match r {
+        RulesFloatValue.Int => b = r.value
+        _ => return null
+    }
+    // Any magnitude too large for Exact is also outside every integer type.
+    let n: ?Exact
+    match op {
+        ast::BinOp.Add => n = a.plus(b)
+        ast::BinOp.Sub => n = a.plus(-b)
+        ast::BinOp.Mul => n = a.times(b)
+        ast::BinOp.Div => {
+            if b.is_zero() {
+                return null
+            }
+            n = a.quotient(b)
+        }
+        ast::BinOp.Rem => {
+            if b.is_zero() {
+                return null
+            }
+            n = a.remainder(b)
+        }
+        _ => return null
+    }
+    if n == null {
+        return null
+    }
+    return n.floats_fits(t)
+}
+
+pub fn (c: mut Rules)->convert(x: RulesFloatValue, t: checked::Type) ?RulesFloatValue!BodyError {
+    if t.is_float() {
+        match x {
+            RulesFloatValue.Int => {
+                // The conversion rounds once, directly to the target width. Keep 64
+                // significant bits and fold discarded ones into the low sticky bit.
+                var hi: u64 = x.value.hi
+                var lo: u64 = x.value.lo
+                var scale: f64 = 1.0
+                for hi != 0 {
+                    lo = (hi << 63) | (lo >> 1) | (lo & 1)
+                    hi >>= 1
+                    scale *= 2.0
+                }
+                let magnitude: f64
+                if t == checked::TYPE_F32 {
+                    magnitude = f64(f32(lo)) * scale
+                } else {
+                    magnitude = f64(lo) * scale
+                }
+                if x.value.negative {
+                    return RulesFloatValue.Float{ value: -magnitude }
+                }
+                return RulesFloatValue.Float{ value: magnitude }
+            }
+            RulesFloatValue.Float => {
+                if t == checked::TYPE_F64 || !math::is_finite(x.value) {
+                    return x
+                }
+                let narrow: ?f32 = f32.checked(x.value)
+                if narrow == null {
+                    return null
+                }
+                return RulesFloatValue.Float{ value: f64(narrow) }
+            }
+        }
+    }
+    match x {
+        RulesFloatValue.Int => return x.value.floats_fits(t)
+        RulesFloatValue.Float => {
+            let n: ?checked::Int128 = try c->float_to_int(x.value, t)
+            if n == null {
+                return null
+            }
+            // Every target integer magnitude fits one word, including i64.MIN.
+            if n.high != 0 {
+                return RulesFloatValue.Int{ value: Exact{ negative: true, lo: ~n.low + 1, .. } }
+            }
+            return RulesFloatValue.Int{ value: Exact{ lo: n.low, .. } }
+        }
+    }
+}
