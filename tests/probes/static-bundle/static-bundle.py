@@ -63,7 +63,8 @@ def other_driver():
     root = Path(__file__).resolve().parents[3]
     sys.path.insert(0, str(root / 'tools'))
     import cread
-    deps = cread.compiler_env(root, 'linux-x86_64', kova.parent.parent)
+    from target_cases import host_target
+    deps = cread.release_env(root, host_target())  # the pinned reader: an install carries none
     deps['CC'] += ' -fno-inline -fno-omit-frame-pointer'
     copy_kova.unlink()
     subprocess.run([kova, 'build', '--no-cache', f'--out-dir={copy_bin}', 'compiler/cmd/kova'],

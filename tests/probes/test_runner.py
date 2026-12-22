@@ -100,6 +100,19 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'wrong adjacent'):
                 run.verify_install(kova, tools)
 
+    def test_static_bundle_gets_the_dependency_its_compiler_build_needs(self):
+        probe = self.probe('static-bundle', 'exit 0\n')
+        for machine, digest, staged in (('x86_64', '', 1), ('x86_64', 'digest', 1), ('aarch64', '', 1),
+                                        ('aarch64', 'digest', 0)):
+            scratch = Path(tempfile.mkdtemp(dir=self.root))
+            with (self.subTest(machine=machine, digest=digest), patch.object(run.platform, 'machine', return_value=machine),
+                  patch.dict(os.environ, KOVA_PROBE_ZIG_SHA256=digest), patch.object(run.seed, 'compiler_deps') as deps):
+                results = run.run([probe], 1, Path('kova'), '', scratch, lambda *_: None, lambda: False)
+                self.assertEqual(results[probe].verdict, 'passed')
+                self.assertEqual(deps.call_count, staged)
+                if staged:
+                    self.assertEqual(deps.call_args.args[1]['XDG_CACHE_HOME'], str(scratch / 'static-bundle/cache'))
+
     def test_parallel_with_serial_barrier_and_ordered_results(self):
         probes = [self.probe(name, header) for name, header in (
             ('a', '# out-of-line: app::f\n# out-of-line: app::T.g\n'), ('b', ''), ('c', '# serial\n'), ('d', ''),
