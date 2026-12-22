@@ -815,7 +815,7 @@ class NativeBuild(unittest.TestCase):
             g.import_worker(consumer)
 
     def test_fixture_workers_reject_missing_or_wrong_fixtures(self):
-        g = batch.Gate(self.root, {'shard': 'checks'}, 'commit')
+        g = batch.Gate(self.root, {'shard': 'suites'}, 'commit')
         consumer = self.root / 'bootstrap'
         with self.assertRaises(FileNotFoundError):
             g.import_worker(consumer)

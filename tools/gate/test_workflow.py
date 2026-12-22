@@ -333,19 +333,19 @@ class Matrix(unittest.TestCase):
                   patch.object(workflow, 'install_go') as go, patch.object(workflow, 'install_seed') as seed):
                 workflow.setup('/tools')
                 seed.assert_not_called()
-                extra = None if shard in batch.CASE_SHARDS else 'zig-reference' if shard == 'package' else 'fixtures'
-                self.assertEqual(zig.called, extra == 'fixtures')
-                self.assertEqual(go.called, extra == 'fixtures')
+                extra = {'package': 'zig-reference', 'suites': 'fixtures'}.get(shard)
+                self.assertEqual(zig.called, shard == 'checks')
+                self.assertEqual(go.called, shard in ('checks', 'suites'))
                 outputs = dict(line.split('=') for (dest, line), _ in output.call_args_list if dest == 'GITHUB_OUTPUT')
             env = dict(SHARD=shard, RUNNER_TEMP='/inputs', EXTRA=outputs.get('extra', ''), NO_ZIG=outputs.get('no_zig', ''))
             result = subprocess.run(['bash', '-ec', script], env=env, capture_output=True, text=True)
             expected = ['/inputs/bootstrap.tar.zst']
             if extra:
                 expected.append(f'/inputs/{extra}.tar.zst')
-            if extra != 'fixtures':
+            if shard != 'checks':
                 expected.append('zig')  # command -v found the poisoned PATH
                 self.assertIn('requires a PATH without Zig', result.stderr)
-            self.assertEqual(result.returncode, int(extra != 'fixtures'), result.stderr)
+            self.assertEqual(result.returncode, int(shard != 'checks'), result.stderr)
             self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_queue_and_shards(self):

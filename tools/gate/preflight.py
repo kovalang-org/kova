@@ -32,16 +32,21 @@ ALONE = TARGET_CHECKS | EVERY_MACHINE
 TIME, TIMEOUT = ('/usr/bin/time', 'timeout') if sys.platform == 'linux' else ('gtime', 'gtimeout')
 
 
-# Every worker imports bootstrap and Darwin. Only the fixture consumers
-# also build or invoke Zig tools; package uses the prebuilt comparison pair.
-WORKER_EXTRA = {'package': 'zig-reference', 'checks': 'fixtures', 'probes': 'fixtures', 'suites': 'fixtures',
+# Every worker imports bootstrap and Darwin; this names the one other install it imports. package uses the prebuilt
+# comparison pair, and suites the Zig-built compiler, only as core's LLVM oracle.
+WORKER_EXTRA = {'package': 'zig-reference', 'checks': None, 'probes': None, 'suites': 'fixtures',
                 **dict.fromkeys(CASE_SHARDS)}
+# Importing a Zig-built install takes no toolchain. checks builds the Debug and slow units and runs the Python tests
+# that call `zig fmt` and `zig cc`; None is an unsharded run.
+ZIG_SHARDS = {None, 'checks', 'fixtures', 'zig-reference'}
 
 
 def shard_needs_zig(shard):
-    if shard in WORKER_EXTRA:
-        return WORKER_EXTRA[shard] == 'fixtures'
-    return shard != 'bootstrap'
+    return (shard or None) in ZIG_SHARDS
+
+
+def shard_needs_go(shard):
+    return shard == 'suites' or shard_needs_zig(shard)
 
 
 # The lanes whose development run uses nothing Zig built: neither the reference compiler nor its case runner.
