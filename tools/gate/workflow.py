@@ -196,7 +196,7 @@ def setup(directory, *, archive=False):
     directory = Path(directory)
     if archive:
         return install_go(directory)
-    from preflight import WORKER_EXTRA, needs_zig, shard_needs_zig
+    from preflight import WORKER_EXTRA, needs_zig, shard_needs_go, shard_needs_zig
 
     if only == 'runtime-conformance':  # C tools only, on every machine.
         output('GITHUB_OUTPUT', 'no_zig=true')
@@ -215,7 +215,7 @@ def setup(directory, *, archive=False):
         output('GITHUB_OUTPUT', f'extra={extra}')
     if not shard_needs_zig(shard):
         output('GITHUB_OUTPUT', 'no_zig=true')
-        return 0
+        return install_go(directory) if shard_needs_go(shard) else 0
     zig(directory)
     return install_go(directory)
 

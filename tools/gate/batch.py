@@ -33,7 +33,7 @@ from chunks import (CASE_JOBS, CASE_SHARDS, CLASSES, PYTHON_RUNNER, CaseLanes, L
                     case_runner, check_rows, class_counts, compiler, development_group, diagnostic_only, group, select, stage_cases, subject)
 from extras import BENCHMARKS, benchmark_tiers
 from preflight import (EVERY_MACHINE, TIME, TIMEOUT, WORKER_EXTRA, check_tool_capabilities, native_lane,
-                       native_only, required_tools, shard_needs_zig)
+                       native_only, required_tools, shard_needs_go)
 import case_files
 import verdicts
 import verify_switch
@@ -243,11 +243,6 @@ def table_fixture():
     return () if target_cases().host_target() == 'linux-x86_64' else ('c-table-fixture',)
 
 
-def link_reference_tools(target, prefix):
-    for name in ('cases', *table_fixture()):
-        target.with_name(name).symlink_to(prefix / 'bin' / name)
-
-
 class Gate:
     def __init__(self, directory, config, sha, lock_fd=None, verbose=False):
         self.root = ROOT
@@ -308,8 +303,8 @@ class Gate:
         return verify_switch.import_install(self.root, bootstrap, self.sha)
 
     def stage_compiler(self, source):
-        # Probes and C table parity locate their fixtures relative to the real
-        # executable. Keep the supplied install intact and pin its bytes once.
+        # Probes locate their threaded fixture relative to the real executable.
+        # Keep the supplied install intact and pin its bytes once.
         if reference := self.config.get('reference_prefix'):
             self.prefix.symlink_to(reference, target_is_directory=True)
             self.compiler_roles[self.prefix / 'bin/kova'] = 'zig-reference'
@@ -319,8 +314,6 @@ class Gate:
         with target.open('rb') as binary:
             if binary.read(4) != b'\x7fELF':
                 raise ValueError(f'--candidate needs the compiler binary, not a script: {source}')
-        if self.config.get('compiler') and shard_needs_zig(self.config.get('shard')) and not native_only(self.config):
-            link_reference_tools(target, self.prefix)
         runtime = source.with_name('kova-runtime')
         if runtime.exists():
             target.with_name('kova-runtime').symlink_to(runtime)
@@ -361,7 +354,7 @@ class Gate:
     def preflight(self):
         # tls_suites describes the whole plan, not the worker partition.
         config = self.config
-        if not shard_needs_zig(config.get('shard')):
+        if not shard_needs_go(config.get('shard')):
             config = config | {'tls_suites': False}
         self.tools = required_tools(config, self.env)
         check_tool_capabilities(config, self.tools, self.env, self.tmp)
