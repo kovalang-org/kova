@@ -287,9 +287,11 @@ bool kova_host_is_self(int32_t fd) {
 #ifdef __linux__
     return kova_host_same_file(fd, "/proc/self/exe");
 #else
-    const uint64_t address = (uintptr_t)_dyld_get_image_header(0);
+    // The linker's name for the executable's header. dyld's image 0 can be an injected library.
+    extern const struct mach_header_64 _mh_execute_header;
+    const uint64_t address = (uintptr_t)&_mh_execute_header;
     struct proc_regionwithpathinfo region;
-    if (!address || proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, address, &region, sizeof region) != (int)sizeof region ||
+    if (proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, address, &region, sizeof region) != (int)sizeof region ||
         region.prp_prinfo.pri_address != address) return false;
     const struct vinfo_stat *image = &region.prp_vip.vip_vi.vi_stat;
     struct stat opened;

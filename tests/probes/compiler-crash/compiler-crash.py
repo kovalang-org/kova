@@ -56,6 +56,12 @@ def ended(kind, child, status, said):
     assert re.fullmatch(said, err), shown
 
 
+# The library alone changes nothing: the compiler still knows its own executable and finds its files.
+env = forced('')
+del env['KOVA_CRASH']
+child = subprocess.run([kova, 'check', scratch / 'package'], cwd=scratch, env=env, text=True, capture_output=True, timeout=60)
+assert child.returncode == 0, child.stderr
+
 # Each ends by the signal it would have without the line, which its parent sees.
 address = r'at address 0x[0-9a-f]+\n'
 trap = signal.SIGTRAP if os.uname().machine in ('arm64', 'aarch64') else signal.SIGILL
