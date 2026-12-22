@@ -531,6 +531,11 @@ class Pass:
         return self.target + self.suffix
 
     @property
+    def zig_flags(self):
+        """`flags` for the frozen Zig case runner (`zig-out/bin/cases`): it has no flag for the ordinary pass."""
+        return tuple(flag for flag in self.flags if flag != '--mode=ordinary')
+
+    @property
     def part(self):
         """Its name among the parts of the lane native times."""
         return 'cases' + self.suffix

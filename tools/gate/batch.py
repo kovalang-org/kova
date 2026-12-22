@@ -1801,7 +1801,12 @@ def std_case_pass(g, prefix, scope, lane, label):
     diff = lane != 'std-pack'
     native = target_cases().NATIVE.get(target_cases().host_target())
     case_pass = native.passes[0] if native and not diff else None
-    flags = ['--mode=check'] if diff else case_pass.flags if case_pass else ['--mode=ordinary'] if python else []
+    if diff:
+        flags = ['--mode=check']
+    elif case_pass:
+        flags = case_pass.flags if python else case_pass.zig_flags
+    else:
+        flags = ['--mode=ordinary'] if python else []
     cases, scope = case_input(g, lane, scope)
     step = g.run(lane, label, [*runner, kova, cases, *flags, f'--jobs={CASE_JOBS}',
                                f'--report={report}'], kind='cases', cap=IN_PLACE_WALL_CAP, evidence=(report,), env=env)
@@ -1814,7 +1819,7 @@ def std_case_pass(g, prefix, scope, lane, label):
             if failures:
                 g.alarm(lane, label, failures)
             return failures
-        scope = set(scope)
+    scope = set(scope)  # `case_input` maps the names to their paths where it stages a copy
     try:
         rows = case_rows(report, scope)
     except (OSError, ValueError, KeyError, TypeError) as exc:

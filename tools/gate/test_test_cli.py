@@ -1548,13 +1548,19 @@ class MacPlan(unittest.TestCase):
         self.assertFalse([name for name in planned if name.startswith('py-')])
         self.assertTrue(all(t.HEAVY not in step.argv for step in planned.values() if step.argv))
         cases = planned['cases']
-        self.assertEqual(cases.argv[:3], ['zig-out/bin/cases', 'zig-out/bin/kova', 'tests/cases'])
-        self.assertIn('--report=<scratch>/cases.jsonl', cases.argv)
+        # The frozen Zig runner refuses a flag it doesn't know, `--mode=ordinary` among them.
+        only = [arg for arg in cases.argv if arg.startswith('--filter=')]
+        self.assertEqual(cases.argv, ['zig-out/bin/cases', 'zig-out/bin/kova', 'tests/cases', *only,
+                                      f'--jobs={t.CASE_JOBS}', '--report=<scratch>/cases.jsonl'])
+        self.assertEqual(len(only), 1)
+        self.assertIn('=hello', only[0].removeprefix('--filter=').split(','))
         self.assertEqual((cases.after, cases.passing), (('build',), (0, 1, 125)))
         self.assertEqual(cases.validate.args[0], 'macos-arm64')
         self.assertIn('hello', cases.validate.args[3])
         written = steps(diff, only='written-static')[0]['written-static']
-        self.assertIn('--target=macos-arm64', written.argv)
+        self.assertEqual(written.argv, ['zig-out/bin/cases', 'zig-out/bin/kova', '<scratch>/supplemental-cases',
+                                        '--mode=written-static', '--target=macos-arm64', f'--jobs={t.CASE_JOBS}',
+                                        '--report=<scratch>/written-static.jsonl'])
         self.assertEqual(written.validate.args[0], 'macos-arm64-written')
         self.assertEqual(planned['checked-heap'].validate.args[0], 'macos-arm64-checked-heap')
 

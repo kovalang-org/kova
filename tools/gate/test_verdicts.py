@@ -589,6 +589,21 @@ class Receipts(unittest.TestCase):
                 self.assertEqual(invoke.call_args.args[2][5:7], ['--mode=written-static', '--target=linux-arm64'])
                 validate.assert_called_once_with(report, paths, step.summary, 'written-static', 'linux-arm64')
 
+    def test_mac_pack_pass_gives_the_zig_runner_only_flags_it_knows(self):
+        from batch import CASE_JOBS, std_case_pass
+        ratchet = self.root / 'tests/targets/macos-arm64.txt'
+        ratchet.parent.mkdir(parents=True)
+        ratchet.write_text('example\n')
+        g = self.pack_driver()
+        g.root, g.config = self.root, {}
+        report = g.artifacts / 'std-pack/cases.jsonl'
+        report.write_text(json.dumps({'case': 'example', 'class': 'eligible', 'status': 'pass'}) + '\n')
+        with (patch.object(target_cases(), 'host_target', return_value='macos-arm64'),
+              patch.object(g, 'run', return_value=Step('std-pack', 'run', 0, 1, 1, [])) as invoke):
+            self.assertFalse(std_case_pass(g, g.prefix, {'example': self.root}, 'std-pack', 'run'))
+        self.assertEqual(invoke.call_args.args[2], [g.prefix / 'bin/cases', g.prefix / 'bin/kova', self.root / 'tests/cases',
+                                                    f'--jobs={CASE_JOBS}', f'--report={report}'])
+
     def test_pack_diff_rejects_unexplained_not_run_even_with_real_hits(self):
         g = self.driver()
         g.root = self.root
