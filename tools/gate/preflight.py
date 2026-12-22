@@ -44,16 +44,21 @@ def shard_needs_zig(shard):
     return shard != 'bootstrap'
 
 
-# These single lanes need no reference compiler.
-NATIVE_ONLY = {'cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity',
-               'check-docs', 'ownership-fuzz', 'value-fuzz', 'tls-suites', 'native-probes'}
+# The lanes whose development run uses nothing Zig built: neither the reference compiler nor its case runner.
+NATIVE_ONLY = {'cases', 'cases-diagnostics', 'checking-heap', 'sanitized-runtime', 'written-static', 'case-containment',
+               'case-classes', 'kova-check', 'difftest', 'c-table-parity', 'check-docs', 'ownership-fuzz', 'value-fuzz',
+               'tls-suites', 'native-probes', 'bench'}
+
+
+def native_lane(config, lane):
+    if config.get('development_groups'):
+        return lane != 'core' and development_group(config, lane)
+    return config.get('compiler') == 'development' and lane in NATIVE_ONLY
 
 
 def native_only(config):
-    if config.get('development_groups'):
-        return bool(config.get('only')) and config['only'] != 'core' and development_group(config, config['only'])
-    return (config.get('compiler') == 'development' and not config.get('shard')
-            and config.get('only') in NATIVE_ONLY)
+    """Whether the run is of one lane, and that lane needs no Zig."""
+    return bool(config.get('only')) and not config.get('shard') and native_lane(config, config['only'])
 
 
 def needs_zig(config):
