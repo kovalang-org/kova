@@ -453,7 +453,7 @@ with subprocess.Popen([install, 'test', 'sequence.test.kova'], cwd=started.paren
             child.kill()
 gone = subprocess.run([install, 'test', 'sequence.test.kova'], cwd=started.parent, env=env | live, text=True,
                       capture_output=True, timeout=30)
-assert gone.returncode != 0 and 'NativeRuntimeMissing' in gone.stdout + gone.stderr, gone
+assert gone.returncode != 0 and 'reinstall Kova' in gone.stdout + gone.stderr, gone
 assert not has_test_rows(gone.stdout, 'cached'), gone
 
 

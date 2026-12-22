@@ -1,7 +1,7 @@
 #!/bin/sh
 # Check a release archive on a machine of its platform, with nothing else installed: unpack it, then
 # run a program and tests with its `kova` alone, taking std's code and declarations from the archive,
-# also with the archive read-only, and once each without the packs and without the declarations image.
+# also with the archive read-only, and that a missing or damaged file is refused with a line that says to reinstall.
 #
 #   sh tools/release/check.sh ARCHIVE EXPECTED_VERSION [bare]
 #
@@ -100,21 +100,42 @@ packed hosted 'hello, world' "$kova" run hello
 installed_std
 chmod -R u+w "$(dirname "$kova")"
 
-# The packs and the declarations image are independent: each missing alone leaves the other in use.
-mkdir "$work/aside"
-mv "$runtime"/std-*.pack "$work/aside/"
-KOVA_INTERNAL_STD_PACK_STATS=1 step 'hello, world' "$kova" run hello
-grep -qE '^std pack: hosted linked=0/' out.txt || { echo "check: fragments linked with no std pack" >&2; exit 1; }
-installed_std
-mv "$work/aside"/std-*.pack "$runtime/"
-mv "$runtime/std-prefix.image" "$work/aside/"
-step 'hello, world' env KOVA_CACHE=0 "$kova" run hello
-installed_std
-# Produced here, the declarations match the packs, whatever C headers the machine has.
-packed hosted 'hello, world' "$kova" run hello
-ls "$XDG_CACHE_HOME/kova/std-prefix" 2>/dev/null | grep -q '\.image$' || {
-    echo "check: without the installed image, the build left no std declarations in the machine cache" >&2
-    exit 1
+# A published install is whole or refused: a command that needs a missing or damaged file ends there and says to
+# reinstall, never compiles std's source instead.
+refused() {
+    want=$1
+    shift
+    echo "\$ $*"
+    status=0
+    "$@" >out.txt 2>&1 || status=$?
+    cat out.txt
+    [ "$status" != 0 ] || { echo "check: a damaged install was used" >&2; exit 1; }
+    grep -qxF -- "$want" out.txt || { echo "check: no line \"$want\" in the output" >&2; exit 1; }
+    installed_std
 }
-mv "$work/aside/std-prefix.image" "$runtime/"
+mkdir "$work/aside"
+for file in std-prefix.image std-written.pack std-hosted.pack; do
+    damaged="error: damaged installation file \`$file\`; reinstall Kova"
+    mv "$runtime/$file" "$work/aside/"
+    refused "$damaged" "$kova" run hello
+    refused "$damaged" "$kova" verify
+    head -c 5000 "$work/aside/$file" >"$runtime/$file"
+    refused "$damaged" "$kova" run hello
+    refused "$damaged" "$kova" verify
+    mv -f "$work/aside/$file" "$runtime/"
+done
+mv "$runtime"/libkova-runtime-dev* "$work/aside/"
+refused "error: the runtime library in \`kova-runtime/\` is missing or doesn't load; reinstall Kova" "$kova" run hello
+mv "$work/aside"/libkova-runtime-dev* "$runtime/"
+case "$(uname -s) $(uname -m)" in
+    Darwin*) bundle=aarch64-macos ;;
+    *) bundle=$(uname -m)-linux-musl ;;
+esac
+mv "$runtime/$bundle" "$work/aside/"
+refused "note: kova checked this code but can't build it with a damaged installation; reinstall Kova" "$kova" build hello
+mv "$work/aside/$bundle" "$runtime/"
+
+# Whole again, and no command above changed it.
+step '' "$kova" verify
+packed hosted 'hello, world' "$kova" run hello
 echo "check: $(basename "$archive") passed"
