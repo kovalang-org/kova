@@ -797,7 +797,7 @@ class Layout(Images):
 
 # Each fixture checks for itself what its places hold, and fails if one is wrong. A pass is therefore the stated result,
 # but only for what the fixture checks: core_computed.py's `places` computes its values apart from any compiler.
-PLACES_DIGEST = '002fa7785261d34bcf560c3b5f084390265e92ce87dcbc9c1e7d122b02a79897'
+PLACES_DIGEST = 'b14e9e3ee24dc9a92e2f04d6dc18c15bf58ca4385f4224cd19e794aac3f75c61'
 PLACES_RECEIPT = f'core casebook: places source={PLACES_DIGEST} commands=269 native+LLVM'
 
 
