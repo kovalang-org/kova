@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Link against the install and an unsealed copy; diagnose damaged link inputs."""
-import hashlib
 import os
 from pathlib import Path
 import re
@@ -23,11 +22,6 @@ if binding.is_file():
     shutil.copy2(binding, copy_bin / 'kova-runtime')
 copy_kova = copy_bin / kova.name
 shutil.copy2(kova, copy_kova)
-# The target runner may instead be exercising the frozen reference.
-reference = False
-if digest := os.environ.get('KOVA_PROBE_ZIG_SHA256'):
-    with copy_kova.open('rb') as binary:
-        reference = hashlib.file_digest(binary, 'sha256').hexdigest() == digest
 package = scratch / 'program'
 package.mkdir()
 source = package / 'program.kova'
@@ -102,7 +96,7 @@ for flags, fault in (((), 'truncated'), (('--internal-checked-heap',), 'missing'
     mtime = closure.stat().st_mtime_ns
     os.utime(closure, ns=(mtime + 60_000_000_000, mtime))
     untouched = closure.stat().st_atime_ns
-    if not flags and not reference:
+    if not flags:
         other_driver()
         result = build(copy_kova, *flags)
         assert result.returncode == 0, result

@@ -156,7 +156,7 @@ def main():
     builders = parser.add_mutually_exclusive_group()
     builders.add_argument('--installed-builder', type=Path, help='build drivers with this compiler and its sibling runtime')
     builders.add_argument('--builder', type=Path, help='build drivers with this compiler instead of KOVA')
-    parser.add_argument('--completed', type=Path, help='write one name per successful driver execution')
+    parser.add_argument('--completed', type=Path, help='write one name per successful driver execution, or per build with --build-only')
     parser.add_argument('--driver', action='append', help='select this receipt driver (repeatable)')
     parser.add_argument('--queue', action='store_true', help='queue each active worker for a shared candidate slot')
     parser.add_argument('--fit-memory', action='store_true', help='reduce concurrency when memory is scarce')
@@ -240,6 +240,8 @@ def run_receipts(args, root):
             future.result()
 
     if args.build_only:
+        if args.completed:
+            args.completed.write_text(''.join(f'{d.name}\n' for d in drivers))
         return
     comparisons = [([args.out / d.name / d.name, *d.argv()], f'{d.name} receipt', d.spec.get('stack_kib'))
                    for d in drivers]

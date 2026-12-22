@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 
-from chunks import CASE_SHARDS, development_group
+from chunks import CASE_SHARDS
 
 
 BASE_TOOLS = '''ar as bash cat cc clang cp dd echo env false flock gcc git git-upload-pack head id
@@ -17,70 +17,33 @@ PROBE_TOOLS = 'chmod cmp ln stat strace touch /bin/false'.split()
 TLS_TOOLS = 'comm curl go gzip mkfifo od openssl paste seq sha256sum tar tr'.split()
 
 
-BUILD_CHECKS = {'compiler-package', 'python-tests', 'check-docs', 'debug-units', 'release-units', 'test-slow', 'release-build', 'zig-fmt'}
+BUILD_CHECKS = {'compiler-package', 'python-tests', 'check-docs'}
 # The target lanes run on their targets' machines, through tools/remote_run.py or in place on the target's own
 # machine, and check the tools they need there (a probe skipped for a missing tool fails the lane): a run of one alone
 # needs here only what starts its command.
 TARGET_CHECKS = {'linux-arm64', 'linux-arm64-16k', 'macos-arm64'}
 # The native suites also check what they build and run themselves, without the x86-64 Linux tool list.
 # tests.yml uses the same set to select runners for a single lane.
-EVERY_MACHINE = {'c-table-parity', 'fragment-cache', 'incremental', 'runtime-conformance', 'std-pack-build', 'std-pack',
-                 'std-pack-diff', 'std-prefix-diff'}
+EVERY_MACHINE = {'c-table-parity', 'runtime-conformance', 'std-pack', 'std-pack-diff'}
 ALONE = TARGET_CHECKS | EVERY_MACHINE
 # GNU time and timeout, which each of a run's commands runs under: the system's on Linux, Homebrew's (g-prefixed)
 # on macOS.
 TIME, TIMEOUT = ('/usr/bin/time', 'timeout') if sys.platform == 'linux' else ('gtime', 'gtimeout')
 
 
-# Every worker imports bootstrap and Darwin; this names the one other install it imports. package uses the prebuilt
-# comparison pair, and suites the Zig-built compiler, only as core's LLVM oracle.
-WORKER_EXTRA = {'package': 'zig-reference', 'checks': None, 'probes': None, 'suites': 'fixtures',
-                **dict.fromkeys(CASE_SHARDS)}
-# Importing a Zig-built install takes no toolchain. checks builds the Debug and slow units and runs the Python tests
-# that call `zig fmt` and `zig cc`; None is an unsharded run.
-ZIG_SHARDS = {None, 'checks', 'fixtures', 'zig-reference'}
-
-
-def shard_needs_zig(shard):
-    return (shard or None) in ZIG_SHARDS
+# The jobs of a hosted `main` on x86-64 Linux after `bootstrap`, whose install each of them imports.
+WORKERS = ('package', 'checks', 'probes', 'suites', *CASE_SHARDS)
 
 
 def shard_needs_go(shard):
-    return shard == 'suites' or shard_needs_zig(shard)
-
-
-# The lanes whose development run uses nothing Zig built: neither the reference compiler nor its case runner.
-NATIVE_ONLY = {'cases', 'cases-diagnostics', 'checking-heap', 'sanitized-runtime', 'written-static', 'case-containment',
-               'case-classes', 'kova-check', 'difftest', 'c-table-parity', 'check-docs', 'ownership-fuzz', 'value-fuzz',
-               'tls-suites', 'native-probes', 'bench'}
-
-
-def native_lane(config, lane):
-    if config.get('development_groups'):
-        return lane != 'core' and development_group(config, lane)
-    return config.get('compiler') == 'development' and lane in NATIVE_ONLY
-
-
-def native_only(config):
-    """Whether the run needs no Zig: one lane that uses none, or an arm64 Linux job's whole share of main."""
-    groups = config.get('development_groups', ())
-    if 'macos-arm64' in groups:  # the Mac's unit tests are Zig's
-        return False
-    if 'linux-arm64' in groups:
-        return not config.get('full')
-    return bool(config.get('only')) and not config.get('shard') and native_lane(config, config['only'])
-
-
-def needs_zig(config):
-    return shard_needs_zig(config.get('shard')) and not native_only(config)
+    """Only the TLS suites run Go: `suites` has them, or an unsharded run."""
+    return (shard or None) in (None, 'suites')
 
 
 def required_tools(config, env):
     if config.get('only') in ALONE:
         return found_tools([sys.executable, TIME, TIMEOUT, 'git', 'nice'], env)
     names = [sys.executable, TIME, *BASE_TOOLS]
-    if needs_zig(config):
-        names.append('zig')
     if config.get('only') not in BUILD_CHECKS:
         names += PROBE_TOOLS
     if config['tls_suites']:

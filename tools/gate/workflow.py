@@ -2,11 +2,11 @@
 """The GitHub Actions workflow's side of a `main` or `full` run (.github/workflows/tests.yml): what the run needs
 around tools/test.py, which plans, runs and judges it.
 
-  tools/gate/workflow.py setup DIR      the host's packages (and on Linux its user manager); Zig and Go in DIR when needed;
+  tools/gate/workflow.py setup DIR      the host's packages (and on Linux its user manager); the bootstrap seed, and Go in DIR;
                                         on another branch, its commit as main (in a GitHub Actions job only)
   tools/gate/workflow.py archive-setup DIR   host tools for archive cases (no Zig or seed)
   tools/gate/workflow.py seed [FILE]    install the public seed and dependency, or verify and install a local seed offline
-  tools/gate/workflow.py zig DIR        Zig alone, as setup installs it (the release workflow's build)
+  tools/gate/workflow.py zig DIR        Zig alone, for the external Zig consumer (tests/probes/zig_interop.py)
   tools/gate/workflow.py report OUT     the job summary, and the artifact's files in OUT
   tools/gate/workflow.py status start|end   the job's commit status, on a whole run only
 
@@ -16,8 +16,8 @@ that the image lacks, on Linux from apt, on macOS from Homebrew (GNU time and ti
 TIMEOUT name there); on Linux an AppArmor profile that lets bwrap make the user namespace of the build-cost replays' sandbox (bench/frozen/replay.py), which
 Ubuntu 24.04 refuses a program without one (`kernel.apparmor_restrict_unprivileged_userns`), checked by running
 bwrap, and a lingering user manager, so that `systemd-run --user --scope` can delegate the cgroup the case runner
-needs (its variables written to GITHUB_ENV); Zig from the community mirrors in random order, as ziglang.org asks of
-automated downloads, and from ziglang.org if none serves it; Go from go.dev, for the TLS suites. Each archive is
+needs (its variables written to GITHUB_ENV); for `compiler-receipts` alone, Zig from the community mirrors in random
+order, as ziglang.org asks of automated downloads, and from ziglang.org if none serves it; Go from go.dev, for the TLS suites. Each archive is
 checked against its pinned SHA-256 before it is unpacked. Writes the bin folders to GITHUB_PATH. On a ref other than
 main (GITHUB_REF), first makes the checkout's `main` at the commit checked out: test.py checks commits of main with
 main's tools, so a run on another branch checks that branch as if it were main. It runs only in a GitHub Actions job
@@ -57,7 +57,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import target_cases  # noqa: E402
 from target_cases import host_target  # noqa: E402
 
-# The Zig of the frozen reference compiler, the interoperability check and bench/Containerfile.
+# The Zig of the interoperability check, bench/Containerfile and the frozen compiler that compiler-receipts records with.
 ZIG = '0.17.1'
 ZIG_MIRRORS = 'https://ziglang.org/download/community-mirrors.txt'
 GO = '1.26.12'
@@ -196,25 +196,17 @@ def setup(directory, *, archive=False):
     directory = Path(directory)
     if archive:
         return install_go(directory)
-    from preflight import WORKER_EXTRA, needs_zig, shard_needs_go, shard_needs_zig
-
-    if only == 'runtime-conformance':  # C tools only, on every machine.
-        output('GITHUB_OUTPUT', 'no_zig=true')
-        return 0
-    shard = os.environ.get('SHARD')
-    target = host_target()
     from batch import development_roles
-    if (not shard or shard == 'bootstrap') and (roles := development_roles(os.environ.get('TIER'), only, target)):
-        install_seed()
-        if not needs_zig(dict(roles, only=only, shard=shard, full=os.environ.get('TIER') == 'full')):
-            output('GITHUB_OUTPUT', 'no_zig=true')
-            return install_go(directory) if only == 'tls-suites' else 0
-    if extra := WORKER_EXTRA.get(shard):
-        output('GITHUB_OUTPUT', f'extra={extra}')
-    if not shard_needs_zig(shard):
+    from preflight import shard_needs_go
+    shard = os.environ.get('SHARD')
+    if only != 'compiler-receipts':  # The Run step fails if a zig is on the PATH all the same.
         output('GITHUB_OUTPUT', 'no_zig=true')
-        return install_go(directory) if shard_needs_go(shard) else 0
-    zig(directory)
+    if (not shard or shard == 'bootstrap') and development_roles(only):
+        install_seed()
+    if only == 'compiler-receipts':
+        zig(directory)
+    if only == 'runtime-conformance' or not shard_needs_go(shard):
+        return 0
     return install_go(directory)
 
 

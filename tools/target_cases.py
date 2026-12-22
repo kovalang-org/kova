@@ -50,25 +50,25 @@ of those targets are) it runs `native` in place, in this checkout, on all the ma
 remote_run.py, and judges it the same way. Either way it prints `native`'s lines as they come and judges each pass
 as soon as `native` says the pass ended, so that a run cut short (a cap, a killed job) still shows how far it got,
 what each finished part cost and the verdicts of the finished passes. With `--kova KOVA`,
-only in place, the lane tests that installed compiler and its `kova-threads` (a hosted run's bootstrap, batch.py) and
-builds neither. `native` is its other side: in the checkout there, after
-remote_run.py built kova, it builds kova and the threaded fixture, runs each pass of
+only in place, the lane tests that installed compiler and its `kova-threads` (a hosted run's bootstrap, batch.py)
+instead of kova-out/compiler's. `native` is its other side: in the checkout there, with
+the development compiler and threaded fixture remote_run.py built (tools/dev_compiler.py), it runs each pass of
 the cases with the Python runner, tools/gate/check_cases.py (on Linux in a delegated cgroup scope) and prints the rows, each after its ratchet's name; then the native probes
 (tests/probes/run.py, paired-c-abi among them) but those whose header says `# x86-64-only`, and on macOS
 `# linux-only`, each with why, tools/difftest.py's seeds DIFFTEST_SEEDS, where NATIVE says
-so the unit tests (`zig build test-units`), and with `--tls` the TLS suites the target runs
-(tools/tls_suites), and prints their verdicts. Each part (the build, each pass, the probes, difftest, the unit
-tests, the TLS suites) prints `target times: TARGET: PART: W s wall, C s CPU` as it ends, a pass's after its
+so the Kova compiler's own package tests, and with `--tls` the TLS suites the target runs
+(tools/tls_suites), and prints their verdicts. Each part (each pass, the probes, difftest, the
+package tests, the TLS suites) prints `target times: TARGET: PART: W s wall, C s CPU` as it ends, a pass's after its
 rows; the CPU is its commands'. A failing probe that the target's
 `known_probe_failures` doesn't name, a probe skipped for a missing tool, a difftest mismatch, a
-failing unit test or suite fails the lane, as does a report the case runner left
+failing package test or suite fails the lane, as does a report the case runner left
 cut off mid-row (it stopped before finishing, whatever its exit status): none of it is judged.
 
 `--filter=A,B` narrows `remote` and `native` to what a change touched: a word selects cases as `test.py fast`'s
 --filter does (those whose name contains it; with `=NAME`, the case of that name alone; a path, SUBJECT/NAME or
 tests/cases/SUBJECT/NAME, the case there), and the native probes whose name starts with it, as tests/probes/run.py's
 does; a word that selects neither is refused before the run. Each pass runs only the
-selected cases, the probes only the selected probes, and difftest and the unit tests don't run; `check` judges only
+selected cases, the probes only the selected probes, and difftest and the package tests don't run; `check` judges only
 the selected cases, so a ratchet's other passes fail nothing, and `--record` adds only their new passes. A filtered
 run on the Mac holds its lock for the build and the selected work alone, about a minute for one case, where the whole
 lane holds it about ten. The whole lane (no `--filter`, `--record` included) runs only from the repository's main
@@ -77,7 +77,7 @@ full do: from another linked worktree, `remote` and `native` refuse to run witho
 
 `--sample` runs each pass over a fixed sample of its cases (`pass_sample`): `sample`'s pick of those the pass's
 ratchet names as passing, 3 a subject, the rule `test.py fast` samples linux-arm64's ratchet by, and the rest of the
-lane (probes, difftest, unit tests, TLS suites) whole. It reads the cases alone, so a run of a commit picks the same
+lane (probes, difftest, package tests, TLS suites) whole. It reads the cases alone, so a run of a commit picks the same
 cases every time, and a case recorded as passing can enter the sample. Each pass is judged on its sample's cases
 alone, as `--filter`'s are: a passing case outside it fails nothing and is never "missing", and the verdict line says
 it ran a sample, how many of how many. `main` runs the macOS lane this way (batch.py MAIN_SAMPLE); `full` runs it whole.
@@ -99,7 +99,6 @@ import sys
 import tempfile
 import time
 
-import zig_reference
 from remote_run import PAGE_SIZES
 
 sys.path.append(str(Path(__file__).resolve().parent / 'gate'))
@@ -113,6 +112,7 @@ PROBES = ROOT / 'tests/probes'
 TARGETS = {'linux-arm64': 'qemu-aarch64-static'}
 # The variable that holds the command running a program built for another target here (`kova run` reads it too).
 RUNNER = 'KOVA_INTERNAL_RUNNER'
+DEV_COMPILER = ROOT / 'kova-out/compiler/bin/kova'  # tools/dev_compiler.py's
 NOT_RUN = 75
 ROW = 'target row: '
 # How native's line for each part of the lane starts, as it ends: `target times: TARGET: PART: …`.
@@ -215,7 +215,7 @@ def load_probe_runner():
 
 
 def host_target():
-    """This machine's target, named as `Target.name` in src/target.zig (`linux-arm64`), or None for another."""
+    """This machine's target, named as compiler/src/target/target.kova names it (`linux-arm64`), or None for another."""
     os_name = {'Linux': 'linux', 'Darwin': 'macos', 'Windows': 'windows'}.get(platform.system())
     arch = {'x86_64': 'x86_64', 'AMD64': 'x86_64', 'aarch64': 'arm64', 'arm64': 'arm64'}.get(platform.machine())
     return f'{os_name}-{arch}' if os_name and arch else None
@@ -223,7 +223,7 @@ def host_target():
 
 def cross_c_tools(env=os.environ):
     """The programs `kova` runs here to build a program with C of its own for another Linux, as it picks
-    them (`Cross` in src/driver/native_build.zig): `$CC` when it is a Clang driver, else `clang`, and `ld.lld`."""
+    them (compiler/src/cross_cc.kova): `$CC` when it is a Clang driver, else `clang`, and `ld.lld`."""
     words = env.get('CC', '').split()
     clang = words[0] if words and re.fullmatch(r'clang(-[0-9]+)?', os.path.basename(words[0])) else 'clang'
     return [clang, 'ld.lld']
@@ -531,11 +531,6 @@ class Pass:
         return self.target + self.suffix
 
     @property
-    def zig_flags(self):
-        """`flags` for the frozen Zig case runner (`zig-out/bin/cases`): it has no flag for the ordinary pass."""
-        return tuple(flag for flag in self.flags if flag != '--mode=ordinary')
-
-    @property
     def part(self):
         """Its name among the parts of the lane native times."""
         return 'cases' + self.suffix
@@ -549,7 +544,7 @@ class Pass:
 @dataclass(frozen=True)
 class Native:
     """What a target's lane runs on its machine: its passes over the cases, in order, the native probes known to
-    fail there, each with why, whether it runs the unit tests, the TLS suites (tools/tls_suites) it runs when
+    fail there, each with why, whether it runs the compiler's package tests, the TLS suites (tools/tls_suites) it runs when
     asked."""
     passes: tuple
     share: float  # of the machine's CPUs, for the cases at once
@@ -590,11 +585,11 @@ RATCHETS = {p.ratchet: p for native in NATIVE.values() for p in native.passes}
 
 
 def run_native(target, jobs=None, tls=False, selected=None, sampled=False, candidate=None):
-    """On the target's machine, in its checkout, after remote_run.py built kova: build what the lane runs, run it,
+    """On the target's machine, in its checkout, after remote_run.py built the development compiler: run the lane,
     print the host, the case rows and the verdict of each other part. The exit status: 0 when every part but the
     cases passed (the ratchet judges those, on the other side). `selected`: --filter's `split_filter`, if any;
     `sampled`: each pass runs its sample (`pass_sample`) alone, the rest whole. `candidate`: the installed `kova` to
-    test, with its `kova-threads`, instead of building the reference here."""
+    test, with its `kova-threads`, instead of kova-out/compiler's."""
     native = NATIVE[target]
     case_words, probe_words, _ = selected or ((), (), None)
     filtered = selected is not None
@@ -612,14 +607,12 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False, candi
               flush=True)
 
     with tempfile.TemporaryDirectory(prefix='kova-target-') as scratch:
-        if not candidate:
-            with part('build'), zig_reference.checkout(ROOT) as checkout:
-                built = subprocess.run(['zig', 'build', 'install', 'kova-threads', '--summary', 'line'], cwd=checkout)
-            if built.returncode:
-                return built.returncode
-        binary, zig = Path(candidate or ROOT / 'zig-out/bin/kova'), shutil.which('zig')
+        binary = Path(candidate or DEV_COMPILER)
+        if not binary.is_file():
+            print(f'FAIL: no compiler to test at {binary}: build it with `python3 tools/dev_compiler.py`')
+            return 1
         kova = str(binary)
-        roles = ('candidate', 'candidate-threaded') if candidate else ('zig-target', 'zig-target')
+        roles = ('candidate', 'candidate-threaded') if candidate else ('target', 'target')
         identities = {path: compiler(path, role)
                       for path, role in zip((binary, binary.with_name('kova-threads')), roles)}
         for _, line in identities.values():
@@ -630,21 +623,15 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False, candi
         ok = True
         if filtered:
             print(f'target filter: {target}: cases {",".join(case_words) or "none"}; probes '
-                  f'{",".join(probe_words) or "none"}; difftest and unit tests not run', flush=True)
+                  f'{",".join(probe_words) or "none"}; difftest and package tests not run', flush=True)
         case_filter = [f'--filter={",".join(case_words)}'] if filtered else []
         paths = case_paths() if sampled else {}
-        if not candidate and not sampled and (not filtered or selected[2] & zig_reference.MMAP_CASES):
-            names = (selected[2] if filtered else corpus()) - zig_reference.MMAP_CASES
-            case_filter = ['--filter=' + ','.join(f'={name}' for name in sorted(names))]
         for case_pass in native.passes if case_words or not filtered else ():
             # Its rows go out before its time, the line `remote` judges the pass on.
             with part(case_pass.part):
                 report = case_pass.report(Path(scratch) / 'report.jsonl')
                 if sampled:  # exactly the sample's cases, each by its whole name
-                    sample = pass_sample(case_pass, paths)
-                    if not candidate:
-                        sample = sample - zig_reference.MMAP_CASES
-                    case_filter = ['--filter=' + ','.join(f'={name}' for name in sorted(sample))]
+                    case_filter = ['--filter=' + ','.join(f'={name}' for name in sorted(pass_sample(case_pass, paths)))]
                 ran = subprocess.run([*scope, sys.executable, '-B', str(ROOT / 'tools/gate/check_cases.py'), kova, str(CASES), *case_pass.flags,
                                       *case_filter, f'--jobs={jobs}', f'--report={report}'], cwd=ROOT)
                 if not report.is_file():
@@ -664,8 +651,7 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False, candi
                 ok &= ran.returncode in (0, 1, 125)
         if probe_words or not filtered:
             with part('probes'):
-                ok &= native_probes(target, native, scope, kova, zig, Path(scratch), probe_words,
-                                    reference_sha256='' if candidate else identities[binary][0])
+                ok &= native_probes(target, native, scope, kova, Path(scratch), probe_words)
         if not filtered:
             with part('difftest'):
                 ok &= subprocess.run([sys.executable, str(ROOT / 'tools/difftest.py'), kova,
@@ -673,7 +659,7 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False, candi
                                      cwd=ROOT).returncode == 0
         if native.units and not filtered:
             with part('units'):
-                ok &= native_units(target)
+                ok &= native_units(target, binary)
         if tls:
             with part('tls-suites'):
                 ok &= native_tls(target, native, kova)
@@ -704,17 +690,15 @@ def in_place_lane(target, page_size):
 IN_PLACE_LANE = in_place_lane(host_target(), os.sysconf('SC_PAGE_SIZE'))
 
 
-def native_probes(target, native, scope, kova, zig, scratch, words=None, *, reference_sha256):
+def native_probes(target, native, scope, kova, scratch, words=None):
     """Run every native probe but those the runner skips on this machine by their headers (`# x86-64-only`, and on
-    macOS `# linux-only`), or those whose name starts with one of `words`; print the verdict; whether it passes.
-    `zig`: the Zig executable, or None on a machine without one, where the runner refuses a probe that requires it."""
+    macOS `# linux-only`), or those whose name starts with one of `words`; print the verdict; whether it passes."""
     timings = scratch / 'probes.tsv'
     runner = load_probe_runner()
     by_design = {p.name for p in runner.platform_skips(runner.discover(PROBES, None, listing=True))}
-    ran = subprocess.run([*scope, sys.executable, str(ROOT / 'tests/probes/run.py'), kova, *([zig] if zig else []),
+    ran = subprocess.run([*scope, sys.executable, str(ROOT / 'tests/probes/run.py'), kova,
                           f'--jobs={CASE_JOBS}', f'--timings={timings}', *([f'--filter={",".join(words)}'] if words else [])],
-                         cwd=ROOT, env=dict(os.environ, KOVA_PROBE_RELEASE=kova,
-                                            KOVA_PROBE_ZIG_SHA256=reference_sha256))
+                         cwd=ROOT, env=dict(os.environ, KOVA_PROBE_RELEASE=kova))
     if not timings.is_file():
         print(f'target probes: {target}: FAIL: the probe runner wrote no timings (exit {ran.returncode})')
         return False
@@ -738,15 +722,32 @@ def native_probes(target, native, scope, kova, zig, scratch, words=None, *, refe
     return ran.returncode in (0, 1) and len(failed) == len(known) and not missing
 
 
-def native_units(target):
-    """The unit tests, all but the slow ones, as built for the target's machine: those of its own code among them."""
-    # They are the frozen compiler's own: a candidate's runtime is not theirs.
-    env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_SELFHOST_')}
-    with zig_reference.checkout(ROOT) as checkout:
-        ran = subprocess.run(['zig', 'build', 'test-units', '--summary', 'line'], cwd=checkout, env=env)
-    print(f'target units: {target}: ' + ('passed' if ran.returncode == 0 else f'FAIL (exit {ran.returncode})'),
-          flush=True)
-    return ran.returncode == 0
+def native_units(target, kova):
+    """The Kova compiler's own package tests on the target's machine, the macOS ones (its SDK lookup) among them: every
+    test its files declare is listed, runs and passes."""
+    import cread
+    from verdicts import package_results, unit_selection
+    import verify_switch
+    # A copy, since a development build can rewrite its sources, but inside the checkout: the tests of std's sources
+    # and the guides look for them in the directories above the package.
+    source, package = ROOT / 'compiler', ROOT / 'kova-out/package-tests/compiler'
+    shutil.rmtree(package.parent, ignore_errors=True)
+    shutil.copytree(source, package, ignore=shutil.ignore_patterns('kova-out'))
+    prefix = kova.with_name('kova-runtime').resolve(strict=True).parents[1]
+    env = cread.tool_env(os.environ | verify_switch.runtime(ROOT, prefix) | cread.compiler_env(ROOT, target, env=os.environ))
+    listed = subprocess.run([kova, 'test', '--list', package], cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
+    rows = listed.stdout.splitlines()
+    files = sorted(str(p.relative_to(source)) for p in (source / 'src').rglob('*.test.kova'))
+    failures = [f'exit {listed.returncode}: kova test --list'] if listed.returncode else unit_selection(source, rows, files)
+    if not failures:
+        ran = subprocess.run([kova, 'test', '--no-cache', package], cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, errors='replace')
+        failures = package_results(rows, ran.stdout.splitlines())
+        if ran.returncode or failures:  # the passing tests' lines say nothing more
+            print(ran.stdout, end='', flush=True)
+            failures.insert(0, f'exit {ran.returncode}: kova test')
+    print(f'target units: {target}: ' + (f'FAIL: {"; ".join(failures)}' if failures else 'passed'), flush=True)
+    return not failures
 
 
 def native_tls(target, native, kova):
@@ -783,8 +784,6 @@ def remote(lane, report, *, tls=False, record=False, first=False, selected=None,
     paths = case_paths() if sampled else {}
     # The cases each pass runs: the same sample `native` picks from the same commit.
     scopes = {p.ratchet: pass_sample(p, paths) if sampled else scope for p in passes}
-    if not candidate:
-        scopes = {k: (corpus() if v is None else set(v)) - zig_reference.MMAP_CASES for k, v in scopes.items()}
     judged = {}  # ratchet → its exit status
 
     def judge_pass(case_pass, rc=None):
@@ -873,7 +872,7 @@ def main(argv=None):
     n.add_argument('--tls', action='store_true')
     for command in (r, n):
         command.add_argument('--kova', type=Path, help="test this installed compiler, on the target's own machine, "
-                                                       'instead of the reference built there')
+                                                       'instead of kova-out/compiler\'s')
         command.add_argument('--sample', action='store_true', help='each pass over a fixed sample of its passing '
                                                                    f'cases, {TARGET_SAMPLE_PER_SUBJECT} a subject; '
                                                                    'the rest whole')

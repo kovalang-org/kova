@@ -22,40 +22,26 @@ class Preflight(unittest.TestCase):
             self.assertIn('strace', required_tools({'tls_suites': False}, {}))
             self.assertNotIn('strace', required_tools({'only': 'check-docs', 'tls_suites': False}, {}))
 
-    def test_single_development_lanes_do_not_look_up_zig(self):
+    def test_no_run_looks_up_zig(self):
         def which(name, **_):
             self.assertNotEqual(name, 'zig')
             return '/bin/' + name
 
-        cfg = dict(tier='main', compiler='development', tls_suites=False)
         with patch('preflight.shutil.which', which):
-            for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest',
-                         'check-docs', 'ownership-fuzz', 'value-fuzz'):
-                self.assertIn('gcc', required_tools(dict(cfg, only=only), {}))
-            for roles in (cfg, dict(tier='full', development_groups=['tls-suites'])):
-                tools = required_tools(dict(roles, only='tls-suites', tls_suites=True), {})
-                self.assertTrue({'go', 'openssl'} <= tools.keys())
-            sweep = dict(tier='full', development_groups=['bench', 'core-lox', 'difftest', 'release-compile', 'native-probes', 'facts-probes'], tls_suites=False)
-            for only in sweep['development_groups']:
-                self.assertIn('gcc', required_tools(dict(sweep, only=only), {}))
-            tools = required_tools(dict(sweep, only='core-acceptance', development_groups=['core-acceptance']), {})
-            self.assertTrue({'cc', 'clang'} <= tools.keys())
-        with patch('preflight.shutil.which', return_value='/bin/tool'):
-            self.assertIn('zig', required_tools(sweep, {}))
-            self.assertIn('zig', required_tools(dict(sweep, only='core', development_groups=['core']), {}))
-            for control in ({}, {'only': 'compiler-package'}, {'only': 'core'},
-                            {'only': 'value-fuzz', 'compiler': 'external'}, {'only': 'cases', 'compiler': 'external'},
-                            {'only': 'release-compile', 'tier': 'full', 'compiler': None}):
-                self.assertIn('zig', required_tools(cfg | control, {}))
+            for only in (None, 'cases', 'kova-check', 'compiler-package', 'core', 'value-fuzz', 'native-probes'):
+                self.assertIn('gcc', required_tools({'only': only, 'tls_suites': False}, {}))
+            self.assertTrue({'cc', 'clang'} <= required_tools({'only': 'core-acceptance', 'tls_suites': False}, {}).keys())
+            tools = required_tools({'only': 'tls-suites', 'tls_suites': True}, {})
+            self.assertTrue({'go', 'openssl'} <= tools.keys())
 
-    def test_workers_look_up_only_the_toolchains_they_use(self):
-        missing = {'zig', 'go'}
+    def test_only_the_suites_worker_looks_up_go(self):
+        missing = {'go'}
 
         def which(name, **_):
             return None if name in missing else '/bin/' + name
 
         with TemporaryDirectory() as tmp, patch('preflight.shutil.which', which), patch('preflight.subprocess.run'):
-            for shard in ('package', 'probes', *CASE_SHARDS):
+            for shard in ('package', 'checks', 'probes', *CASE_SHARDS):
                 gate = Gate(Path(tmp), {'shard': shard, 'tls_suites': True}, 'commit')
                 gate.preflight()
                 self.assertIn('gcc', gate.tools)
@@ -66,9 +52,6 @@ class Preflight(unittest.TestCase):
             with patch('batch.check_tool_capabilities'):
                 suites.preflight()
             self.assertIn('go', suites.tools)
-            for shard in (None, 'checks', 'fixtures', 'zig-reference'):
-                with self.assertRaisesRegex(ValueError, 'missing required host tools: zig$'):
-                    required_tools({'shard': shard, 'tls_suites': False}, {})
 
     def test_preflight_checks_sanitizers(self):
         for flag, label in [('-fsanitize=address,undefined', 'Clang ASan/UBSan'),

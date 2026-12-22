@@ -29,24 +29,19 @@ def executable(path, name, rc):
 
 class Candidate(unittest.TestCase):
     def test_every_lane_has_a_role(self):
-        other = {'zig-fmt', 'debug-units', 'release-units', 'test-slow', 'python-tests', 'runtime-conformance',
-                 'release-build', 'std-pack-build', 'case-containment', 'case-classes',
+        other = {'python-tests', 'compiler-package', 'runtime-conformance', 'case-containment', 'case-classes',
                  'linux-arm64', 'linux-arm64-16k', 'macos-arm64'}
         self.assertEqual(set(batch.available_lanes('full')), CANDIDATE | other)
         self.assertFalse(CANDIDATE & other)
 
-    def test_whole_main_waits_for_zig_builds_only_where_it_uses_them(self):
-        cfg = dict(batch.development_roles('main', None), tier='main', base='base',
-                   lanes=dict.fromkeys(batch.routing().GATE_TRIGGERED, []), heap_filter=[], sanitized_filter=[])
-        with patch.object(batch.target_cases(), 'host_target', return_value='linux-x86_64'):
-            rows = batch.plan(cfg, batch.Support(True, True))
-        waits = {lane: batch.needs(lane, cfg=cfg, release=True, builds=2) & {'debug-units', 'release-build'}
-                 for lane, (run, _) in rows.items() if run and lane not in batch.target_cases().REMOTE_LANES}
-        self.assertLessEqual({'kova-check', 'bench', 'tls-suites', 'cases', 'case-containment'}, waits.keys())
-        self.assertEqual({lane: builds for lane, builds in waits.items() if builds},
-                         {'core': {'release-build'}, 'test-slow': {'debug-units'}})
-        # The frozen compiler checks the cases of a run with no development compiler, from the Debug install.
-        self.assertEqual(batch.needs('kova-check', cfg={}, release=True, builds=2), {'debug-units'})
+    def test_only_the_recorded_receipts_name_zig(self):
+        """No lane of a tier needs Zig; the one that does runs by name alone, and no whole plan claims it."""
+        self.assertEqual(set(batch.available_lanes('main')) - set(batch.available_lanes('full')), {'compiler-receipts'})
+        for tier in ('main', 'full'):
+            for shard in (None, *batch.SHARDS):
+                cfg = dict(batch.development_roles(None), tier=tier, full=tier == 'full', shard=shard, base='base',
+                           lanes=dict.fromkeys(batch.routing().GATE_TRIGGERED, []), heap_filter=[], sanitized_filter=[])
+                self.assertNotIn('compiler-receipts', batch.plan(cfg))
 
     def test_main_kova_check_runs_the_candidate_with_the_python_runner(self):
         self.enterContext(patch.object(batch.target_cases(), 'host_target', return_value='linux-x86_64'))
@@ -54,50 +49,16 @@ class Candidate(unittest.TestCase):
             g = batch.Gate(Path(tmp), dict(tier='main', compiler='development', shard='checks'), 'commit')
             step = batch.Step('kova-check', 'run', 0, 1, 1, ['cases: cgroup v2 containment ready'])
             with patch.object(g, 'run', return_value=step) as run, patch('check_cases.validate', return_value=[]):
-                self.assertTrue(batch.kova_check(g, g.tmp / 'debug', {'hello': Path(tmp)}))
+                self.assertTrue(batch.kova_check(g, {'hello': Path(tmp)}))
             runner = [batch.sys.executable, '-B', chunks.PYTHON_RUNNER]
-            containment, check = (call.args[2] for call in run.call_args_list)
+            containment, check, std = (call.args[2] for call in run.call_args_list)
             self.assertEqual(containment, [*runner, '--check-cgroups'])
             self.assertEqual(check[:4], [*runner, g.candidate])
-            self.assertFalse([arg for arg in (*containment, *check) if str(g.tmp / 'debug') in str(arg)])
-
-    def test_install_records_the_compiler_that_builds_the_std_files(self):
-        with TemporaryDirectory() as tmp:
-            g = batch.Gate(Path(tmp), {}, 'commit')
-            path = g.prefix / 'bin/kova'
-            executable(path, 'release', 0)
-            executable(path.with_name('zig'), 'zig', 0)
-            g.env['PATH'] = f"{path.parent}:{g.env['PATH']}"
-            with patch.object(batch.target_cases(), 'DELEGATED', []):
-                step = g.run('release-build', 'run', ['zig', 'build', 'install', '-p', g.prefix])
-            self.assertEqual(step.rc, 0)
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            self.assertEqual(g.compilers['release-build'], [f'compiler: zig-release kova sha256={digest} version=kova release'])
-
-    def test_native_probes_identify_only_the_measured_zig_compiler(self):
-        with (TemporaryDirectory() as tmp, patch.object(batch.target_cases(), 'DELEGATED', []),
-              patch.dict(os.environ, KOVA_PROBE_ZIG_SHA256='ambient')):
-            g = batch.Gate(Path(tmp), {}, 'commit')
-            reference = g.prefix / 'bin/kova'
-            executable(reference, 'release', 0)
-            executable(reference.with_name('kova-threads'), 'threads', 0)
-            executable(g.candidate, 'candidate', 0)
-            executable(g.candidate.with_name('kova-threads'), 'native threads', 0)
-            g.threaded = batch.verify_switch.digest(g.candidate.with_name('kova-threads'))
-            digest = hashlib.sha256(reference.read_bytes()).hexdigest()
-            check = 'import os, sys; assert os.environ.get("KOVA_PROBE_ZIG_SHA256", "") == sys.argv[2]'
-            for lane, label, compiler, expected in (
-                    ('native-probes', 'run', reference, digest),
-                    ('facts-probes', 'native', reference, digest),
-                    ('facts-probes', 'probes', reference, ''),
-                    ('native-probes', 'run', g.candidate, '')):
-                with self.subTest(lane=lane, label=label, compiler=compiler):
-                    step = g.run(lane, label, [sys.executable, '-c', check, compiler, expected])
-                    self.assertEqual(step.rc, 0)
+            self.assertEqual(std, [g.candidate, 'check', '--release', '--std=lib/std', 'lib/std'])
 
     def test_native_and_nested_facts_probes_inherit_the_same_verified_pair(self):
         with TemporaryDirectory() as tmp, patch.object(batch.target_cases(), 'DELEGATED', []):
-            g = batch.Gate(Path(tmp), batch.development_roles('full', None), 'commit')
+            g = batch.Gate(Path(tmp), batch.development_roles(None), 'commit')
             executable(g.candidate, 'candidate', 0)
             fixture = g.candidate.with_name('kova-threads')
             executable(fixture, 'threads', 0)
@@ -128,23 +89,27 @@ class Candidate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'compiler changed'):
                 g.verify_compilers()
 
-    def test_docs_and_fuzz_reject_a_reference_compiler_before_launch(self):
-        for lane in ('check-docs', 'ownership-fuzz', 'value-fuzz'):
+    def test_a_lane_that_ran_another_compiler_cannot_pass(self):
+        for lane in sorted(batch.COMPILER_LANES):
             with self.subTest(lane=lane), TemporaryDirectory() as tmp:
                 g = batch.Gate(Path(tmp), dict(tier='main', compiler='development', only=lane), 'commit')
-                with self.assertRaisesRegex(ValueError, 'expected the candidate'):
-                    g.run(lane, 'run', [g.prefix / 'bin/kova', 'check'])
+                other = g.tmp / 'other/bin/kova'
+                g.compiler_roles[other] = 'zig-reference'
+                if lane in CANDIDATE:
+                    with self.assertRaisesRegex(ValueError, 'expected the candidate'):
+                        g.run(lane, 'run', [other, 'check'])
+                g.finish(lane)
+                with self.assertRaisesRegex(ValueError, f'{lane}: no candidate compiler recorded'):
+                    g.verify_compilers()
 
     def test_corpus_census_rejects_wrong_subject_and_empty_success(self):
         lane = 'facts'
         with TemporaryDirectory() as tmp, patch.object(batch.target_cases(), 'DELEGATED', []):
-            g = batch.Gate(Path(tmp), batch.development_roles('full', lane), 'commit')
-            with self.assertRaisesRegex(ValueError, 'expected the candidate'):
-                g.run(lane, 'bad', [g.prefix / 'bin/kova'])
+            g = batch.Gate(Path(tmp), batch.development_roles(lane), 'commit')
             executable(g.candidate, 'candidate', 0)
             runtime = g.candidate.with_name('kova-runtime')
             runtime.mkdir()
-            g.candidate_env = {'KOVA_SELFHOST_RUNTIME_BIN': str(g.prefix / 'bin')}
+            g.candidate_env = {'KOVA_SELFHOST_RUNTIME_BIN': str(g.tmp / 'other/bin')}
             with self.assertRaisesRegex(ValueError, 'wrong candidate runtime'):
                 batch.facts_census(g, {})
             g.candidate_env['KOVA_SELFHOST_RUNTIME_BIN'] = str(runtime.parent)
@@ -158,11 +123,11 @@ class Candidate(unittest.TestCase):
     def test_value_census_requires_adjacent_bootstrap_runtime_and_fresh_reports(self):
         lane = 'facts-value'
         with TemporaryDirectory() as tmp, patch.object(batch.target_cases(), 'DELEGATED', []):
-            g = batch.Gate(Path(tmp), batch.development_roles('full', lane), 'commit')
+            g = batch.Gate(Path(tmp), batch.development_roles(lane), 'commit')
             executable(g.candidate, 'candidate', 0)
             runtime = g.candidate.with_name('kova-runtime')
             runtime.mkdir()
-            g.candidate_env = {'KOVA_SELFHOST_RUNTIME_BIN': str(g.prefix / 'bin')}
+            g.candidate_env = {'KOVA_SELFHOST_RUNTIME_BIN': str(g.tmp / 'other/bin')}
             with self.assertRaisesRegex(ValueError, 'wrong candidate runtime'):
                 batch.facts_value(g)
             g.candidate_env['KOVA_SELFHOST_RUNTIME_BIN'] = str(runtime.parent)
@@ -178,12 +143,12 @@ class Candidate(unittest.TestCase):
         lane = 'core-lox'
         with (TemporaryDirectory() as tmp, patch.object(batch.target_cases(), 'DELEGATED', []),
               batch.in_checkout(Path(tmp)), redirect_stdout(io.StringIO())):
-            g = batch.Gate(Path(tmp), batch.development_roles('full', lane), 'commit')
+            g = batch.Gate(Path(tmp), batch.development_roles(lane), 'commit')
             executable(g.candidate, 'candidate', 0)
             g.candidate.with_name('kova-runtime').mkdir()
-            g.candidate_env = {'KOVA_SELFHOST_RUNTIME_BIN': str(g.prefix / 'bin')}
+            g.candidate_env = {'KOVA_SELFHOST_RUNTIME_BIN': str(g.tmp / 'other/bin')}
             checks = {}
-            batch.route_checks(g, g.prefix / 'bin/kova', checks, {lane}, {})
+            batch.route_checks(g, g.candidate, checks, {lane}, {})
             with self.assertRaisesRegex(ValueError, 'wrong candidate runtime'):
                 checks[lane]()
             g.candidate_env['KOVA_SELFHOST_RUNTIME_BIN'] = str(g.candidate.parent)
@@ -196,29 +161,29 @@ class Candidate(unittest.TestCase):
             self.assertFalse(receipt.exists())
             self.assertIn('lox.json', str(g.verdicts[lane]))
 
-    def test_core_refuses_swapped_roles_before_launch(self):
-        for tier in ('main', 'full'):
-            with self.subTest(tier=tier), TemporaryDirectory() as tmp:
-                g = batch.Gate(Path(tmp), batch.development_roles(tier, 'core'), 'commit')
-                with self.assertRaisesRegex(ValueError, 'expected the candidate'):
-                    g.run('core', 'check', [g.prefix / 'bin/kova', '--llvm-oracle', g.candidate])
-                with self.assertRaisesRegex(ValueError, 'expected the Zig LLVM oracle'):
-                    g.run('core', 'check', ['--llvm-oracle', g.candidate])
+    def test_core_compares_the_candidate_with_its_own_llvm_c(self):
+        with TemporaryDirectory() as tmp, patch.object(batch.target_cases(), 'DELEGATED', []):
+            g = batch.Gate(Path(tmp), batch.development_roles('core'), 'commit')
+            executable(g.candidate, 'candidate', 0)
+            g.tools = {'clang': g.candidate}
+            checks = {}
+            batch.route_checks(g, g.candidate, checks, {'core'}, {})
+            with (patch.object(g, 'run', return_value=batch.Step('core', 'check', 0, 1, 1, [])) as run,
+                  redirect_stdout(io.StringIO())):
+                self.assertFalse(checks['core']())  # a passing exit without its verdict lines
+            argv = run.call_args.args[2]
+            self.assertEqual(argv[argv.index('--own-llvm') - 2], g.candidate)
 
-    def test_single_development_lanes_dispatch_without_reference_installs(self):
+    def test_single_lanes_dispatch_with_the_bootstrapped_compiler_alone(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         (root / 'expected.txt').touch()
-        support = batch.Support(False, False)
         self.enterContext(patch.object(batch.target_cases(), 'host_target', return_value='linux-x86_64'))
 
-        def bootstrap(checkout, out, sha, *, mode, cross, reference, threaded):
+        def bootstrap(checkout, out, sha, *, mode, cross, threaded):
             self.assertFalse(threaded)
-            self.assertEqual((mode, cross, reference), ('hosted', True, only == 'compiler-package'))
+            self.assertEqual((mode, cross), ('hosted', True))
             out.mkdir()
             (out / 'builder.txt').write_text('seed')
-            if not reference:
-                (out / 'zig-reference').touch()
-                (out.parent / 'release').touch()
             (out / 'kova-runtime').mkdir()
             (out / 'kova').write_bytes(b'\x7fELF')
             return out / 'kova', {'KOVA_SELFHOST_RUNTIME_ID': 'runtime'}
@@ -247,30 +212,25 @@ class Candidate(unittest.TestCase):
                 rows = ['bench: sieve dev: pass', 'bench: sieve release: pass']
                 self.assertFalse(any(validate(rows)))
                 self.assertTrue(any(validate(rows[:1])))
-            if tier == 'full':
-                self.assertEqual(g.candidate_env, {'KOVA_SELFHOST_RUNTIME_ID': 'runtime'})
-                self.assertNotIn('KOVA_SELFHOST_RUNTIME_ID', g.env)
-                self.assertNotIn('KOVA_SELFHOST_STD_SOURCE', g.env)
+            self.assertEqual(g.candidate_env, {'KOVA_SELFHOST_RUNTIME_ID': 'runtime'})
+            self.assertEqual(g.env['KOVA_SELFHOST_RUNTIME_ID'], 'runtime')  # not the ambient one
+            self.assertNotIn('KOVA_SELFHOST_STD_SOURCE', g.env)
             self.assertEqual(set(jobs), expected)
-            if only == 'compiler-package':
-                self.assertEqual(g.reference, g.tmp / 'bootstrap/zig-reference')
-            else:
-                binary = batch.compiler(g, g.prefix, only)
-                self.assertEqual({p.name for p in binary.parent.iterdir()}, {'kova', 'kova-runtime'})
-                self.assertTrue(binary.with_name('kova-runtime').is_dir())
+            self.assertEqual({p.name for p in g.candidate.parent.iterdir()}, {'kova', 'kova-runtime'})
+            self.assertTrue(g.candidate.with_name('kova-runtime').is_dir())
 
         main = (*batch.ORDINARY, 'kova-check', 'c-table-parity', 'compiler-package', 'check-docs',
                 'ownership-fuzz', 'value-fuzz')
         full = (*batch.CASE_LANES, 'difftest', 'facts', 'facts-matrix', 'facts-value', 'bench', 'hand-probes', 'matrix',
-                'native-accept', 'core-acceptance', 'core-lox', 'std-pack')
+                'native-accept', 'core', 'core-acceptance', 'core-lox', *batch.STD_CASES, 'build-pairs')
         for tier, only in [('main', lane) for lane in main] + [('full', lane) for lane in full]:
-            cfg = dict(batch.development_roles(tier, only), tier=tier, full=tier == 'full', only=only, builder={'archive': 'seed'},
+            cfg = dict(batch.development_roles(only), tier=tier, full=tier == 'full', only=only, builder={'archive': 'seed'},
                        base='base', lanes={only: ['--only']}, ownership_fuzz=1, all_cases=True, heap_filter=[])
-            files = ['tests/cases/programs/hello/expected.txt\0'] if only in (*batch.CASE_LANES, 'kova-check', 'facts', 'std-pack') else []
+            files = ['tests/cases/programs/hello/expected.txt\0'] if only in (*batch.CASE_LANES, 'kova-check', 'facts', *batch.STD_CASES) else []
             with (self.subTest(tier=tier, only=only), redirect_stdout(io.StringIO()), patch('batch.headline'),
                   patch.dict(os.environ, KOVA_SELFHOST_STD_SOURCE='other', KOVA_SELFHOST_RUNTIME_ID='other'),
                   patch('batch.verify_switch.bootstrap', bootstrap), patch.object(batch.Gate, 'preflight'),
-                  patch('batch.Support.at', return_value=support), patch('batch.case_paths', return_value={'hello': root}),
+                  patch('batch.case_paths', return_value={'hello': root}),
                   patch('batch.git', side_effect=[*files, 'commit', '']), patch('batch.dispatch', wraps=dispatch) as run):
                 self.assertEqual(batch.execute(root / tier / only, cfg, None, 'commit'), 'pass')
                 run.assert_called_once()
@@ -279,10 +239,9 @@ class Candidate(unittest.TestCase):
         self.enterContext(patch.object(batch.target_cases(), 'host_target', return_value='linux-x86_64'))
 
         def which(name, **_):
-            if shard != 'checks':  # it builds the Zig unit tests
-                self.assertNotEqual(name, 'zig')
-                if shard != 'suites':  # it runs the TLS suites
-                    self.assertNotEqual(name, 'go')
+            self.assertNotEqual(name, 'zig')
+            if shard != 'suites':  # it runs the TLS suites
+                self.assertNotEqual(name, 'go')
             return '/bin/' + name
 
         schedule = batch.dispatch
@@ -292,21 +251,17 @@ class Candidate(unittest.TestCase):
             self.assertTrue(binary.with_name('kova-runtime').samefile(runtime))
             staged = {'kova', 'kova-runtime'} | ({'kova-threads'} if shard == 'probes' else set())
             self.assertEqual({path.name for path in binary.parent.iterdir()}, staged)
-            self.assertEqual(g.prefix.exists(), fixtures)
-            if expected := {'checks': {'debug-units', 'python-tests', 'kova-check', 'test-slow'},
+            if expected := {'checks': {'python-tests', 'kova-check'},
                             'probes': {'native-probes', 'difftest', 'c-table-parity'},
                             'suites': {'core', 'check-docs'}}.get(shard):
                 self.assertEqual(set(jobs), expected)
             if shard == 'package':
                 self.assertEqual(set(jobs), {'compiler-package'})
-                self.assertEqual(g.reference, installs / 'zig-reference')
-                verify.assert_called_once_with(g.root, g.reference, 'commit')
                 schedule(g, jobs, needs, stops)
                 package.assert_called_once_with(g, binary)
-            else:
-                verify.assert_not_called()
             if shard in ('package', 'probes'):
-                deps.assert_called_once_with(g.root, g.env, stage=False)
+                deps.assert_called_once()
+                self.assertEqual((deps.call_args.args[0], deps.call_args.kwargs), (g.root, {'stage': False}))
                 self.assertEqual(g.env['XDG_CACHE_HOME'], str(bootstrap / 'cache'))
             else:
                 deps.assert_not_called()
@@ -328,20 +283,15 @@ class Candidate(unittest.TestCase):
                     batch.verify_switch.bind_driver(binary, runtime)
                     batch.verify_switch.bind_driver(binary.with_name('kova-threads'), runtime, 'driver-threads')
                 (bootstrap / 'builder.txt').write_text('seed')
-                fixtures = shard == 'suites'  # core's LLVM oracle
-                if fixtures:
-                    for name in ('kova', 'cases'):
-                        executable(installs / 'fixtures/bin' / name, name, 0)
-                    batch.verify_switch.export_pair(installs / 'fixtures', 'commit')
                 cfg = dict(tier='main', shard=shard, compiler='development', base='base', lanes={'native-probes': []},
                            all_cases=True, tls_suites=True)
                 files = ['tests/cases/programs/hello/expected.txt\0'] if shard == 'checks' or shard in batch.CASE_SHARDS else []
                 imported = binary, {'KOVA_SELFHOST_RUNTIME_ID': 'runtime'}
                 with (patch.dict(os.environ, RUNNER_TEMP=tmp), redirect_stdout(io.StringIO()), patch('batch.headline'),
                       patch('batch.verify_switch.import_install', return_value=imported) as load,
-                      patch('batch.verify_switch.verify_reference') as verify, patch('preflight.shutil.which', which),
+                      patch('preflight.shutil.which', which),
                       patch('batch.seed.compiler_deps') as deps,
-                      patch('batch.check_tool_capabilities'), patch('batch.Support.at', return_value=batch.Support(True, True)),
+                      patch('batch.check_tool_capabilities'),
                       patch('batch.case_paths', return_value={'hello': root}), patch('batch.git', side_effect=[*files, 'commit', '']),
                       patch('batch.compiler_package', return_value=True) as package,
                       patch('batch.dispatch', wraps=dispatch) as run):
@@ -351,9 +301,8 @@ class Candidate(unittest.TestCase):
 
     def test_full_sweep_requires_the_bootstrapped_compiler_assets_and_flag(self):
         with TemporaryDirectory() as tmp, patch.object(batch.target_cases(), 'DELEGATED', []):
-            g = batch.Gate(Path(tmp), batch.development_roles('full', None), 'commit')
+            g = batch.Gate(Path(tmp), dict(batch.development_roles(None), tier='full'), 'commit')
             lane = 'release-compile'
-            self.assertEqual(batch.compiler(g, g.prefix, 'fragment-cache'), g.prefix / 'bin/kova')
             executable(g.candidate, 'verified', 0)
             runtime = g.candidate.with_name('kova-runtime')
             runtime.mkdir()
@@ -362,7 +311,7 @@ class Candidate(unittest.TestCase):
             g.finish(lane)
             with self.assertRaisesRegex(ValueError, 'no candidate'):
                 g.verify_compilers()
-            for argv in ([g.candidate], [g.prefix / 'bin/kova', '--verify-lowered']):
+            for argv in ([g.candidate], [g.tmp / 'other/bin/kova', '--verify-lowered']):
                 with self.assertRaisesRegex(ValueError, 'expected the candidate'):
                     g.run(lane, 'bad', argv)
                 with self.assertRaisesRegex(ValueError, 'expected the candidate'):
@@ -387,10 +336,10 @@ class Candidate(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 g.verify_compilers()
 
-    def test_python_case_inventory_and_chunks_do_not_use_the_reference(self):
+    def test_python_case_inventory_and_chunks_run_no_installed_runner(self):
         main = dict(tier='main', compiler='development')
         configs = [main, dict(main, shard='cases-1'), dict(main, compiler='external', only='cases')]
-        configs.extend(dict(batch.development_roles('full', only), tier='full', only=only)
+        configs.extend(dict(batch.development_roles(only), tier='full', only=only)
                        for only in (None, *batch.CASE_LANES))
         for config in configs:
             with (self.subTest(config=config), TemporaryDirectory() as tmp,
@@ -400,13 +349,10 @@ class Candidate(unittest.TestCase):
                 case = g.root / 'tests/cases/programs/example'
                 case.mkdir(parents=True)
                 (case / 'expected.txt').touch()
-                executable(g.prefix / 'bin/cases', 'poison', 99)
+                executable(g.candidate.with_name('cases'), 'poison', 99)
                 lane = chunks.Lane(config.get('only') or 'cases', {'example'}, 1)
                 self.assertEqual(set(batch.case_classes(g, lane.names)), lane.names)
                 self.assertEqual(set(g.identities), {chunks.PYTHON_RUNNER})
-                with (patch('chunks.compiler', return_value=g.prefix / 'bin/kova'),
-                      self.assertRaisesRegex(ValueError, 'expected the candidate')):
-                    chunks.run_chunk(g, lane, '001', ['example'], 1)
 
     def commands(self, g):
         # Stop each suite at its first compiler command, but still dispatch the
@@ -417,36 +363,24 @@ class Candidate(unittest.TestCase):
         def capture(lane, label, argv, **kwargs):
             binaries = [arg for arg in argv if isinstance(arg, Path) and arg.name == 'kova']
             if binaries:
-                if lane == 'core':
-                    if batch.subject(g.config, lane):
-                        self.assertEqual(binaries, [g.candidate, g.prefix / 'bin/kova'])
-                    self.assertEqual(argv[argv.index('--llvm-oracle') + 1], binaries.pop())
                 binary, = binaries
                 self.assertEqual(commands.setdefault(lane, binary), binary)
-                if lane in batch.CASE_LANES and batch.development_group(g.config, lane):
+                if lane in batch.CASE_LANES:
                     self.assertIn(chunks.PYTHON_RUNNER, argv)
-                    self.assertIn('--verify-lowered', argv)
+                    self.assertEqual('--verify-lowered' in argv, batch.verify_lowered(g.config, lane))
                 if lane == 'native-probes':
-                    self.assertNotIn(Path('zig'), argv)
                     self.assertEqual(kwargs['env']['KOVA_PROBE_RELEASE'], str(binary))
                 if g.config.get('compiler') and batch.group(lane) in CANDIDATE:
                     # Feed the real refusal back through each suite's own verdict logic.
                     probe = [binary, 'check']
-                    if lane == 'release-compile':
-                        self.assertIn('--verify-lowered', argv)
-                        probe.append('--verify-lowered')
-                    if lane == 'core':
-                        probe.extend(['--llvm-oracle', g.prefix / 'bin/kova'])
-                    step = run(lane, label, probe)
+                    probe += [flag for flag in ('--verify-lowered', '--verdict-only') if flag in argv]
+                    step = run(lane, label, probe, env=kwargs.get('env'))
                     self.assertEqual(step.rc, 1, lane)
                     return step
             receipt = 'watchdog controls passed' if '--check-containment' in argv else 'cgroup v2 containment ready'
             return batch.Step(lane, label, 1 if binaries else 0, 1, 1, ['cases: ' + receipt])
 
         def dispatch(gate, jobs, needs, stops):
-            for install in ('debug', 'release', 'std-pack'):
-                executable(g.tmp / install / 'bin/kova', install, 0)
-            executable(g.prefix / 'bin/kova-threads', 'threads', 0)
             for lane, job in jobs.items():
                 if lane == 'case lanes' or batch.group(lane) in CANDIDATE:
                     job()
@@ -457,71 +391,26 @@ class Candidate(unittest.TestCase):
             paths[name].mkdir()
             (paths[name] / 'expected.txt').write_text(text)
         files = ''.join(f'tests/cases/programs/{name}/expected.txt\0' for name in paths)
-        with (patch('batch.git', side_effect=['', files, '']), patch('batch.case_paths', return_value=paths),
-              patch('batch.Support.at', return_value=batch.Support(False, False)),
+        with (patch('batch.git', side_effect=[files, '']), patch('batch.case_paths', return_value=paths),
               patch('batch.dispatch', side_effect=dispatch), patch.object(g, 'run', side_effect=capture)):
             batch.batch(g)
         self.assertEqual(set(map(batch.group, commands)), CANDIDATE)
         return commands
 
-    def test_full_groups_select_expanded_commands_without_switching_siblings(self):
-        groups = batch.FULL_NATIVE | {'check-cache'}
-        with TemporaryDirectory() as tmp, patch.object(batch, 'FULL_NATIVE', groups), redirect_stdout(io.StringIO()):
-            cfg = dict(batch.development_roles('full', None), tier='full', full=True, base='base',
-                       lanes=batch.routing().gate_lanes(None, full=True), heap_filter=['hello'],
-                       sanitized_filter=['hello'], ownership_fuzz=1, slowest=1)
-            g = batch.Gate(Path(tmp), cfg, 'commit')
-            g.tools = {'zig': Path('zig')}
-            commands = self.commands(g)
-            for lane, binary in commands.items():
-                candidate = lane.startswith(('bench-', 'tls-', 'native-accept-')) or lane in groups
-                self.assertEqual(binary == g.candidate, candidate, lane)
-                if lane == 'core':
-                    self.assertIn('release-build', g.needs[lane])
-                elif candidate and lane not in (*batch.CASE_LANES, 'facts', 'facts-probes'):
-                    self.assertNotIn('release-build', g.needs[lane])
-            self.assertNotIn('threaded-fixture', g.needs['native-probes'])
-            self.assertFalse(g.needs['std-pack'])
-            self.assertIn('std-pack-build', g.needs['std-pack-diff'])
-            for only in groups - {'release-compile'}:
-                roles = batch.development_roles('full', only)
-                self.assertEqual(roles, {'development_groups': [only]})
-                rows = batch.plan(dict(cfg, only=only, **roles), batch.Support(False, False))
-                expected = {only, 'release-build'} if only == 'core' else {only}
-                if only in (*batch.CASE_LANES, 'facts', 'facts-probes'):
-                    expected.add('case-containment')
-                if only in (*batch.ORDINARY, 'sanitized-runtime'):
-                    expected.add('case-classes')
-                self.assertEqual({name for name, (run, _) in rows.items() if run}, expected)
-            self.assertEqual(batch.development_roles('full', 'fragment-cache'), {})
-            self.assertEqual(batch.development_roles('main', 'cases'), {'compiler': 'development'})
-
-    def test_full_groups_do_not_admit_reference_fixtures_or_external_overrides(self):
-        for lane in ('debug-units', 'std-pack-diff', 'std-prefix-diff'):
-            with patch.object(batch, 'FULL_NATIVE', {lane}), self.assertRaisesRegex(ValueError, 'unsupported'):
-                batch.development_roles('full', lane)
+    def test_std_pack_runs_the_candidate_with_its_own_runtime(self):
         with TemporaryDirectory() as tmp:
-            cfg = dict(tier='full', development_groups=['bench', 'native-accept', 'std-pack'])
-            with self.assertRaisesRegex(ValueError, 'separate bootstrap'):
-                batch.Gate(Path(tmp), dict(cfg, compiler='external'), 'commit')
-            g = batch.Gate(Path(tmp), cfg, 'commit')
-            with self.assertRaisesRegex(ValueError, 'unexpected candidate'):
-                g.run('facts', 'bad', [g.candidate])
+            g = batch.Gate(Path(tmp), dict(batch.development_roles('std-pack'), tier='full'), 'commit')
             runner = [sys.executable, '-B', chunks.PYTHON_RUNNER]
-            for argv in ([*runner, g.prefix / 'bin/kova', g.candidate], [g.candidate, *runner]):
+            for argv in ([*runner, g.tmp / 'other/bin/kova', g.candidate], [g.candidate, *runner]):
                 with self.assertRaisesRegex(ValueError, 'expected the candidate and Python case runner'):
                     g.run('std-pack', 'run', argv)
             g.candidate.with_name('kova-runtime').mkdir(parents=True)
-            g.candidate_env = {'KOVA_SELFHOST_RUNTIME_BIN': str(g.prefix / 'bin')}
+            g.candidate_env = {'KOVA_SELFHOST_RUNTIME_BIN': str(g.tmp / 'other/bin')}
             with self.assertRaisesRegex(ValueError, 'wrong candidate runtime'):
                 g.run('std-pack', 'run', [*runner, g.candidate])
             for lane in ('bench-example', 'native-accept-dev', 'native-accept-release'):
-                with self.assertRaisesRegex(ValueError, 'expected the candidate'):
-                    g.run(lane, 'bad', [g.prefix / 'bin/kova'])
                 with self.assertRaisesRegex(ValueError, 'lowered verification'):
                     g.run(lane, 'bad', [g.candidate])
-                with self.assertRaisesRegex(ValueError, 'unexpected reference runner'):
-                    g.run(lane, 'bad', [g.prefix / 'bin/cases', g.candidate])
 
     def test_check_lanes_without_installed_runners(self):
         root = Path(self.enterContext(TemporaryDirectory()))
@@ -544,25 +433,14 @@ class Candidate(unittest.TestCase):
             cache = Path(env['XDG_CACHE_HOME']) / 'kova'
             for name in ('obj', 'std-c', 'std-prefix', 'bodies'):
                 self.assertTrue((cache / name).is_symlink())
-            if lane == 'kova-check':
-                self.assertEqual(argv[1:3], ['check', '--release'])
-                self.assertEqual(cwd, case)
-            else:
-                self.assertNotEqual(cwd, case)
-                self.assertEqual(env['KOVA_INTERNAL_CONTAIN'], '1')
-                self.assertEqual(len(argv), 3)
-                if lane == 'fragment-cache':
-                    self.assertEqual(env['KOVA_INTERNAL_NO_STD_PACK'], '1')
-                    self.assertEqual(env['KOVA_INTERNAL_RESULT_HASHES_ONLY'], '1')
-                    (cwd / env['KOVA_INTERNAL_RESULT_HASHES']).write_text('frag\thosted\tmain\tkey\nstore\t1\n')
+            self.assertEqual(argv[1:3], ['check', '--release'])
+            self.assertEqual(cwd, case)
             calls.append((argv[1], env.get('KOVA_CACHE'), env.get('KOVA_CACHE_VERIFY')))
             return 0, b'', b''
 
         def step(lane, label, argv, **kwargs):
-            if label == 'store':
-                probe = 'cache-probe' if lane == 'check-cache' else 'fragment-probe'
-                self.assertEqual(argv[2:], [probe, '--kova', kova])
-                return batch.Step(lane, label, 0, 1, 1, [lane.replace('-', ' ') + ': linked'])
+            if label == 'std':
+                return batch.Step(lane, label, 0, 1, 1, [])
             self.assertEqual(argv[:3], [sys.executable, '-B', batch.PYTHON_RUNNER])
             if label == 'containment':
                 self.assertEqual(argv[3:], ['--check-cgroups'])
@@ -572,67 +450,49 @@ class Candidate(unittest.TestCase):
                 rc = check_cases.main()
             return batch.Step(lane, label, rc, 1, 1, log.getvalue().splitlines())
 
+        calls = []
         g = batch.Gate(root, {'full': True}, 'commit')
         g.root = root
         self.enterContext(patch.object(g, 'run', side_effect=step))
         self.enterContext(patch('case_watch.guarded', guarded))
         self.enterContext(patch('case_program.command', invoke))
-        for lane, commands in [('kova-check', []), ('check-cache', ['check']), ('fragment-cache', ['build', 'run', 'test'])]:
-            prefix = g.tmp / 'debug' if lane == 'kova-check' else g.prefix
-            kova = prefix / 'bin/kova'
-            executable(kova, lane, 1)
-            (g.artifacts / lane).mkdir()
-            calls = []
-            self.assertTrue(batch.kova_check(g, prefix, {'hello': case}, lane))
-            passes = [('1', '0'), ('0', '0'), ('1', '1'), ('1', '0')]
-            self.assertEqual(calls, [(cmd, *pair) for cmd in commands for pair in passes] or [('check', None, None)])
+        lane = 'kova-check'
+        kova = g.candidate
+        executable(kova, lane, 1)
+        (g.artifacts / lane).mkdir()
+        self.assertTrue(batch.kova_check(g, {'hello': case}))
+        self.assertEqual(calls, [('check', None, None)])
 
-    def test_refusing_compiler_fails_candidate_lanes_only(self):
+    def test_a_refusing_compiler_fails_every_lane_that_tests_it(self):
         with (TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()),
               patch.object(batch.target_cases(), 'DELEGATED', [])):
             root = Path(tmp)
             broken = root / 'kova'
             shutil.copy2(shutil.which('false'), broken)
             digest = hashlib.sha256(broken.read_bytes()).hexdigest()
-            for external in (False, True):
-                folder = root / str(external)
-                folder.mkdir()
-                cfg = dict(base='base', full=True, lanes=batch.routing().gate_lanes(None, full=True),
-                           heap_filter=['hello'], sanitized_filter=['hello'], ownership_fuzz=1, slowest=1)
-                if external:
-                    cfg['compiler'] = str(broken)
-                g = batch.Gate(folder, cfg, 'commit')
-                g.tools = {'zig': Path('zig')}
-                if external:
-                    executable(broken.with_name('kova-threads'), 'native threads', 0)
-                    with patch.object(batch.verify_switch, 'threaded_digest', return_value=batch.verify_switch.digest(broken.with_name('kova-threads'))):
-                        g.stage_compiler(broken)
-                    broken.unlink()  # the original path no longer identifies the executable
-                commands = self.commands(g)
-                # Stand in for each consumer with a single check. Use the real
-                # command runner, exit-status verdict, and report writer.
-                for lane, binary in commands.items():
-                    red = external and batch.group(lane) in CANDIDATE
-                    if red:
-                        self.assertEqual(g.verdicts[lane][0], 'FAIL', lane)
-                    else:
-                        self.assertTrue(g.check(lane, [binary, 'check'], validate=lambda _: []), lane)
-                g.verify_compilers()
-                g.report()
-                saved = json.loads((folder / 'verdicts.json').read_text())
-                report = (folder / 'REPORT.md').read_text()
-                for lane in commands:
-                    red = external and batch.group(lane) in CANDIDATE
-                    self.assertEqual(saved['lanes'][lane][0], 'FAIL' if red else 'pass', lane)
-                    line = saved['compilers'][lane][0]
-                    self.assertIn(line, report)
-                    if red:
-                        self.assertTrue(line.startswith(f'compiler: candidate kova sha256={digest} version='), line)
-                    else:
-                        self.assertIn('compiler: zig-', line)
-                if external:
-                    self.assertIn('zig-release kova ', saved['compilers']['core'][1])
-                self.assertIn(('candidate-threaded' if external else 'zig-release') + ' kova-threads', saved['compilers']['native-probes'][1])
+            folder = root / 'run'
+            folder.mkdir()
+            cfg = dict(base='base', tier='full', full=True, lanes=batch.routing().gate_lanes(None, full=True), compiler=str(broken),
+                       heap_filter=['hello'], sanitized_filter=['hello'], ownership_fuzz=1, slowest=1)
+            g = batch.Gate(folder, cfg, 'commit')
+            threads = broken.with_name('kova-threads')
+            executable(threads, 'native threads', 0)
+            with patch.object(batch.verify_switch, 'threaded_digest', return_value=batch.verify_switch.digest(threads)):
+                g.stage_compiler(broken)
+            g.candidate.with_name('kova-runtime').mkdir()
+            broken.unlink()  # the original path no longer identifies the executable
+            commands = self.commands(g)
+            g.verify_compilers()
+            g.report()
+            saved = json.loads((folder / 'verdicts.json').read_text())
+            report = (folder / 'REPORT.md').read_text()
+            for lane, binary in commands.items():
+                self.assertEqual(binary, g.candidate, lane)
+                self.assertEqual(saved['lanes'][lane][0], 'FAIL', lane)
+                line = saved['compilers'][lane][0]
+                self.assertIn(line, report)
+                self.assertTrue(line.startswith(f'compiler: candidate kova sha256={digest} version='), line)
+            self.assertIn('candidate-threaded kova-threads', saved['compilers']['native-probes'][1])
 
 
 class CompilerPackage(unittest.TestCase):
@@ -665,7 +525,7 @@ class CompilerPackage(unittest.TestCase):
                 report = '{"counts": {}, ' + report[1:]
             source.write_text(report)
 
-    def exercise(self, fault, qualification=None):
+    def exercise(self, fault):
         root = Path(self.enterContext(TemporaryDirectory()))
         lane = 'compiler-package'
         g = batch.Gate(root, dict(base='base', compiler='development', only=lane), 'commit')
@@ -678,19 +538,10 @@ class CompilerPackage(unittest.TestCase):
         (root / 'compiler/src/a.test.kova').write_text('test "first" {}')
         source = root / 'compiler/main.kova'
         source.write_text('original')
-        g.reference = root / 'reference'
-        reference = g.reference / 'bin/kova'
+        reference = root / 'reference/bin/kova'
         executable(reference, 'reference', 1)
-        g.env.pop('KOVA_COMMAND_QUALIFY', None)
-        if qualification:
-            g.config['command_qualification'] = qualification
-            g.env['KOVA_COMMAND_QUALIFY'] = qualification
-        if qualification in ('live-python', 'baseline-runner'):
-            executable(reference.with_name('cases'), 'runner', 1)
         g.env.update(KOVA_SELFHOST_RUNTIME_BIN=str(root / 'native/bin'), KOVA_SELFHOST_RUNTIME_ID='runtime',
                      KOVA_SELFHOST_STD_SOURCE='source', KOVA_SELFHOST_STD_PREFIX='prefix', FAULT=fault)
-        if fault == 'same-install':
-            g.env['KOVA_SELFHOST_RUNTIME_BIN'] = str(reference.parent)
         self.facts_inputs(g, fault)
         candidate = g.candidate
         candidate.parent.mkdir(parents=True)
@@ -779,14 +630,9 @@ print('command I/O: 7 passed' if os.environ['FAULT'] == 'io-short' else 'command
         smoke.with_name('cases_runner.py').write_text("""
 import os, sys
 from pathlib import Path
-mode = os.getenv('KOVA_COMMAND_QUALIFY', 'baseline-python')
 args = sys.argv[1:]
-if mode == 'live-python':
-    assert args.pop(0).endswith('/reference/bin/kova')
 assert args.pop(0).endswith('/compiler-package/build/kova')
-if mode != 'baseline-python':
-    assert args.pop(0) == '--runner' and args.pop(0).endswith('/reference/bin/cases')
-assert args.pop(0) == f'--qualify={mode}'
+assert args.pop(0) == '--qualify=baseline-python'
 assert args[:3] == ['--candidate-commands=check', '--ratchet', '--no-crash']
 assert args[-2] == '--output' and args[-1].endswith('/commands.md')
 with Path(args[-1]).with_suffix('.tsv').open('w') as report:
@@ -824,7 +670,7 @@ if fault == 'crash':
         smoke.with_name('receipts.py').write_text(r'''
 import os, sys
 from pathlib import Path
-assert sys.argv[1].endswith('/reference/bin/kova')
+assert sys.argv[1].endswith('/candidate/bin/kova') and '--build-only' in sys.argv
 assert os.environ['KOVA_SELFHOST_RUNTIME_BIN'].endswith('/native/bin')
 assert sys.argv[sys.argv.index('--builder') + 1].endswith('/candidate/bin/kova')
 assert os.environ['KOVA_SLICE_TRACE_LINES'] == '0'
@@ -839,18 +685,6 @@ if fault != 'no-report':
         self.assertEqual(ok, not fault)
         g.verify_compilers()
         return g
-
-    def test_command_substitutions_leave_other_package_reference_users_alone(self):
-        for mode in ('live-python', 'baseline-runner', 'baseline-python'):
-            with self.subTest(mode=mode):
-                g = self.exercise('', mode)
-                roles = [line.split()[1] for line in g.compilers['compiler-package']]
-                self.assertEqual('cases' in roles, mode != 'baseline-python')
-                self.assertIn('zig-reference', roles)
-
-    def test_package_cannot_use_the_candidate_install_as_its_reference(self):
-        with self.assertRaisesRegex(ValueError, 'separate installs'):
-            self.exercise('same-install')
 
     def test_facts_require_both_complete_inventories(self):
         for fault in ('facts-refuse', 'facts-input', 'facts-missing', 'facts-extra', 'facts-malformed', 'facts-type',
@@ -885,6 +719,10 @@ if fault != 'no-report':
         from workflow import keep
         self.assertIn('src/abi/arm_encode.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/abi/arm_immediate.test.kova', batch.UNIT_TEST_FILES)
+        self.assertIn('src/abi/placement.test.kova', batch.UNIT_TEST_FILES)
+        for unit in ('failure_words', 'fixes', 'io_reach', 'link/elf_layout', 'mir/allocate', 'mir/block_order',
+                     'mir/build_record', 'mir/emit', 'mir/frame', 'mir/liveness', 'mir/select'):
+            self.assertIn(f'src/{unit}.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/abi/relocation.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/abi/relocation_vectors.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/abi/x86_encode.test.kova', batch.UNIT_TEST_FILES)
@@ -923,7 +761,7 @@ if fault != 'no-report':
         self.assertIn('src/target/target.test.kova', batch.UNIT_TEST_FILES)
         g = self.exercise('')
         lane = 'compiler-package'
-        self.assertEqual([line.split()[1] for line in g.compilers[lane]], ['candidate', 'package', 'zig-reference'])
+        self.assertEqual([line.split()[1] for line in g.compilers[lane]], ['candidate', 'package'])
         g.report()
         artifact = g.directory / 'report'
         self.assertEqual(keep(g.directory, artifact), [])
@@ -956,13 +794,13 @@ class FastCandidate(FastCheckout):
         def refusing(*args, **kwargs):
             binary, env = bootstrap(*args, **kwargs)
             self.addCleanup(shutil.rmtree, binary.parents[3], ignore_errors=True)
-            marker = self.write('zig-out/invoked')
+            marker = self.write('kova-out/invoked')
             binary.write_text(f'#!/bin/sh\n[ "$1" = doc ] || exit 0\necho "$@" > "{marker}"\nexit 42\n')
             return binary, env
 
         with patch.object(batch.routing().verify_switch, 'bootstrap', refusing):
             self.assertIn('api failed', self.fast(status=1))
-        self.assertEqual((self.root / 'zig-out/invoked').read_text(), 'doc --list\n')
+        self.assertEqual((self.root / 'kova-out/invoked').read_text(), 'doc --list\n')
         self.assertFalse((self.root / '.git/kova-test/fast').exists())
 
     def test_mismatched_runtime_blocks_dispatch(self):

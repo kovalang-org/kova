@@ -233,7 +233,6 @@ class NativeProbes(unittest.TestCase):
     def verdict(self, statuses, code=1, target='linux-arm64', machine='aarch64'):
         def run(argv, *, env, **_):
             self.assertEqual(env['KOVA_PROBE_RELEASE'], 'kova')
-            self.assertEqual(env['KOVA_PROBE_ZIG_SHA256'], 'digest')
             timings = Path(next(a for a in argv if a.startswith('--timings='))[len('--timings='):])
             timings.write_text('probe\tstatus\twall_s\tcpu_s\n' + ''.join(f'{n}\t{s}\t1\t1\n' for n, s in statuses.items()))
             # The runner skips what the probes' headers keep from this machine itself: nothing is named here.
@@ -243,7 +242,7 @@ class NativeProbes(unittest.TestCase):
         out = io.StringIO()
         with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp, patch.object(tc.subprocess, 'run', run), \
                 patch.object(platform, 'machine', return_value=machine), patch('sys.stdout', out):
-            ok = tc.native_probes(target, tc.NATIVE[target], [], 'kova', 'zig', Path(tmp), reference_sha256='digest')
+            ok = tc.native_probes(target, tc.NATIVE[target], [], 'kova', Path(tmp))
             return ok, out.getvalue()
 
     def test_an_unknown_failure_or_a_missing_tool_fails_and_a_known_failure_shows(self):
@@ -260,15 +259,6 @@ class NativeProbes(unittest.TestCase):
             ok, text = self.verdict({'needs-tool': 'skipped'}, 0)
             self.assertFalse(ok)
             self.assertIn('FAIL probe needs-tool: skipped for a missing tool', text)
-
-    def test_a_machine_without_zig_gives_the_probe_runner_none(self):
-        for zig, given in ((None, []), ('/tools/zig', ['/tools/zig'])):
-            run = unittest.mock.Mock(return_value=unittest.mock.Mock(returncode=1))
-            with (self.subTest(zig=zig), tempfile.TemporaryDirectory(dir='/var/tmp') as tmp,
-                  patch.object(tc.subprocess, 'run', run), patch('sys.stdout', io.StringIO())):
-                tc.native_probes('linux-arm64', tc.NATIVE['linux-arm64'], [], 'kova', zig, Path(tmp), reference_sha256='')
-            argv = run.call_args.args[0]
-            self.assertEqual([a for a in argv[2:] if not a.startswith('--')], ['kova', *given])
 
     def test_the_arm64_lanes_skip_the_probes_their_headers_call_x86_64_only(self):
         # frame-sharing says `# x86-64-only` in its header; nothing in this file names it.
@@ -351,8 +341,7 @@ class Remote(unittest.TestCase):
         self.assertEqual([c.args for c in check.call_args_list],
                          [('macos-arm64', report), ('macos-arm64-written', Path(tmp) / 'cases-written.jsonl'),
                           ('macos-arm64-checked-heap', Path(tmp) / 'cases-checked-heap.jsonl')])
-        expected = tc.corpus() - tc.zig_reference.MMAP_CASES
-        self.assertEqual(check.call_args.kwargs, {'record': True, 'new_ok': False, 'scope': expected, 'sampled': False})
+        self.assertEqual(check.call_args.kwargs, {'record': True, 'new_ok': False, 'scope': None, 'sampled': False})
         self.assertNotIn(tc.ROW, out.getvalue())
         # A pass that wrote no rows fails the lane.
         ran.stdout = f'{tc.ROW}macos-arm64 {a}\n'
@@ -478,11 +467,54 @@ class Filter(unittest.TestCase):
 
 class Native(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.object(tc, 'compiler', return_value=('digest', 'compiler: zig-target')))
+        self.enterContext(patch.object(tc, 'compiler', return_value=('digest', 'compiler: target')))
         self.enterContext(patch.object(tc, 'verify_compilers'))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/var/tmp')))
+        self.kova = self.root / 'kova'
+        self.kova.touch()
+        self.enterContext(patch.object(tc, 'DEV_COMPILER', self.kova))
 
-    def test_a_candidate_runs_every_part_but_the_frozen_unit_tests(self):
-        candidate = Path('/install/bin/kova')
+    def test_without_a_built_compiler_the_lane_fails_and_says_what_builds_one(self):
+        self.kova.unlink()
+        with patch('sys.stdout', io.StringIO()) as out:
+            self.assertEqual(tc.run_native('macos-arm64', jobs=1), 1)
+        self.assertIn('python3 tools/dev_compiler.py', out.getvalue())
+
+    def test_the_package_tests_must_all_be_listed_run_and_pass(self):
+        import cread
+        import verify_switch
+        source = self.root / 'compiler/src'
+        source.mkdir(parents=True)
+        (source / 'sdk.test.kova').write_text('test "one" {\n}\n\ntest "two" {\n}\n')
+        runtime = self.root / 'install/bin/kova-runtime'
+        runtime.mkdir(parents=True)
+        (self.root / 'kova-runtime').symlink_to(runtime)
+        rows = ['src/sdk.test.kova: one', 'src/sdk.test.kova: two']
+        passed = ['pass  src/sdk.test.kova "one"', 'pass  src/sdk.test.kova "two"', '2 tests: 2 passed, 0 failed']
+
+        def verdict(listed=rows, lines=passed, code=0):
+            def run(argv, *, env, **_):
+                self.assertEqual(env['KOVA_SELFHOST_RUNTIME_BIN'], 'bin')
+                text = listed if '--list' in argv else lines
+                return unittest.mock.Mock(returncode=0 if '--list' in argv else code, stdout=''.join(f'{line}\n' for line in text))
+
+            with (patch.object(tc, 'ROOT', self.root), patch.object(tc.subprocess, 'run', run),
+                  patch.object(verify_switch, 'runtime', return_value={'KOVA_SELFHOST_RUNTIME_BIN': 'bin'}),
+                  patch.object(cread, 'compiler_env', return_value={}), patch.object(cread, 'tool_env', lambda env: env),
+                  patch('sys.stdout', io.StringIO()) as out):
+                return tc.native_units('macos-arm64', self.kova), out.getvalue().splitlines()[-1]
+
+        self.assertEqual(verdict(), (True, 'target units: macos-arm64: passed'))
+        for change in (dict(listed=rows[:1]), dict(listed=[]), dict(lines=passed[1:]), dict(code=1),
+                       dict(lines=['FAIL  src/sdk.test.kova "one"', *passed[1:]])):
+            with self.subTest(change):
+                ok, line = verdict(**change)
+                self.assertFalse(ok)
+                self.assertIn('target units: macos-arm64: FAIL: ', line)
+
+    def test_a_candidate_runs_every_part(self):
+        candidate = self.root / 'candidate'
+        candidate.touch()
         calls = []
 
         def run(argv, **options):
@@ -492,23 +524,20 @@ class Native(unittest.TestCase):
                     Path(arg.split('=', 1)[1]).write_text('{}\n')
             return unittest.mock.Mock(returncode=0)
 
-        for target, units in (('macos-arm64', 1), ('linux-arm64', 0)):
+        for target, units in (('macos-arm64', [('macos-arm64', candidate)]), ('linux-arm64', [])):
             calls.clear()
             with (self.subTest(target), patch.object(tc.subprocess, 'run', run), patch('sys.stdout', io.StringIO()),
                   patch.dict('os.environ', KOVA_SELFHOST_RUNTIME_BIN='/install/bin'),
-                  patch.object(tc.shutil, 'which', return_value=None),
+                  patch.object(tc, 'native_units', return_value=True) as package,
                   patch.object(tc, 'native_probes', return_value=True) as probes,
                   patch.object(tc, 'native_tls', return_value=True) as tls):
                 self.assertEqual(tc.run_native(target, jobs=1, tls=True, candidate=candidate), 0)
                 passes = [argv for argv, _ in calls if str(tc.ROOT / 'tools/gate/check_cases.py') in argv]
                 self.assertEqual(len(passes), len(tc.NATIVE[target].passes))
-                zig = [(argv, options) for argv, options in calls if argv[0] == 'zig']
-                self.assertEqual([argv[:3] for argv, _ in zig], [['zig', 'build', 'test-units']] * units)
-                self.assertFalse([k for _, options in zig for k in options['env'] if k.startswith('KOVA_SELFHOST_')])
+                self.assertEqual([c.args for c in package.call_args_list], units)
                 self.assertEqual(sum(str(candidate) in argv for argv, _ in calls), len(passes) + 1)  # and difftest
                 self.assertEqual(tls.call_args.args[-1], str(candidate))
-                self.assertEqual(probes.call_args.args[3:5], (str(candidate), None))  # no Zig on the PATH
-                self.assertEqual(probes.call_args.kwargs['reference_sha256'], '')
+                self.assertEqual(probes.call_args.args[3], str(candidate))
                 self.assertEqual([c.args for c in tc.compiler.call_args_list[-2:]],
                                  [(candidate, 'candidate'), (candidate.with_name('kova-threads'), 'candidate-threaded')])
 
@@ -518,7 +547,7 @@ class Native(unittest.TestCase):
             tc.main(['remote', 'macos-arm64', 'r.jsonl', '--kova', '/install/bin/kova'])
         self.assertIn("only on the lane's own machine", err.getvalue())
 
-    def test_a_filtered_run_passes_its_words_on_and_runs_no_difftest_or_unit_tests(self):
+    def test_a_filtered_run_passes_its_words_on_and_runs_no_difftest_or_package_tests(self):
         argvs = []
 
         def run(argv, **_):
@@ -529,13 +558,13 @@ class Native(unittest.TestCase):
             return unittest.mock.Mock(returncode=0)
 
         with patch.object(tc.subprocess, 'run', run), patch.object(tc, 'native_probes', return_value=True) as probes, \
-                patch('sys.stdout', io.StringIO()):
+                patch.object(tc, 'native_units') as units, patch('sys.stdout', io.StringIO()):
             self.assertEqual(tc.run_native('macos-arm64', jobs=1, selected=(['a'], ['p'], {'a'})), 0)
         runs = [argv for argv in argvs if '--filter=a' in argv]
         self.assertEqual(len(runs), len(tc.NATIVE['macos-arm64'].passes))
         self.assertEqual(probes.call_args.args[-1], ['p'])
-        self.assertEqual(probes.call_args.kwargs['reference_sha256'], 'digest')
-        self.assertFalse([argv for argv in argvs if 'test-units' in argv or any(Path(a).stem == 'difftest' for a in argv)])
+        units.assert_not_called()
+        self.assertFalse([argv for argv in argvs if any(Path(a).stem == 'difftest' for a in argv)])
 
     def test_a_sampled_run_gives_each_pass_exactly_its_sample_and_runs_the_rest_whole(self):
         ran = {}
@@ -544,23 +573,24 @@ class Native(unittest.TestCase):
             argv = [str(a) for a in argv]
             report = next((a for a in argv if a.startswith('--report=')), None)
             if report:
-                cases = argv[argv.index(str(tc.ROOT / 'zig-out/bin/kova')) + 1]
+                cases = argv[argv.index(str(self.kova)) + 1]
                 ran[Path(report).stem] = (cases, [a for a in argv if a.startswith('--filter=')])
                 Path(report[len('--report='):]).write_text(json.dumps({'case': 'a', 'status': 'pass'}) + '\n')
-            elif 'test-units' in argv or any(Path(a).stem == 'difftest' for a in argv):
-                ran[argv[2] if 'test-units' in argv else 'difftest'] = 'whole'
+            elif any(Path(a).stem == 'difftest' for a in argv):
+                ran['difftest'] = 'whole'
             return unittest.mock.Mock(returncode=0)
 
         # Each case by its whole name: `b` alone, never also a longer name that contains it.
         picks = {'cases': {'b', 'a'}, 'cases-written': {'c'}, 'cases-checked-heap': {'a'}}
         with patch.object(tc.subprocess, 'run', run), patch.object(tc, 'case_paths', return_value={}), \
                 patch.object(tc, 'pass_sample', lambda p, _: picks[p.part]), \
-                patch.object(tc, 'native_probes', return_value=True) as probes, patch('sys.stdout', io.StringIO()):
+                patch.object(tc, 'native_probes', return_value=True) as probes, \
+                patch.object(tc, 'native_units', return_value=True) as units, patch('sys.stdout', io.StringIO()):
             self.assertEqual(tc.run_native('macos-arm64', jobs=1, sampled=True), 0)
         cases = str(tc.CASES)
         self.assertEqual(ran, {'report': (cases, ['--filter==a,=b']), 'report-written': (cases, ['--filter==c']),
-                               'report-checked-heap': (cases, ['--filter==a']), 'difftest': 'whole',
-                               'test-units': 'whole'})
+                               'report-checked-heap': (cases, ['--filter==a']), 'difftest': 'whole'})
+        units.assert_called_once()
         self.assertEqual(probes.call_args.args[-1], ())  # every probe
 
     def test_each_part_prints_its_wall_and_cpu_as_it_ends_a_case_pass_after_its_rows(self):
@@ -579,10 +609,10 @@ class Native(unittest.TestCase):
             self.assertEqual(tc.run_native('macos-arm64', jobs=1, tls=True), 0)
         lines = [line[len(tc.TIMES):].split(': ')[1] if line.startswith(tc.TIMES) else 'row ' + line.split()[2]
                  for line in out.getvalue().splitlines() if line.startswith((tc.TIMES, tc.ROW))]
-        self.assertEqual(lines, ['build', 'row macos-arm64', 'cases', 'row macos-arm64-written', 'cases-written',
+        self.assertEqual(lines, ['row macos-arm64', 'cases', 'row macos-arm64-written', 'cases-written',
                                  'row macos-arm64-checked-heap', 'cases-checked-heap', 'probes', 'difftest', 'units',
                                  'tls-suites'])
-        self.assertRegex(out.getvalue(), r'target times: macos-arm64: build: \d+ s wall, \d+ s CPU\n')
+        self.assertRegex(out.getvalue(), r'target times: macos-arm64: cases: \d+ s wall, \d+ s CPU\n')
 
     def test_a_report_the_case_runner_left_mid_row_is_not_forwarded_and_fails(self):
         a = json.dumps({'case': 'a', 'status': 'pass'})

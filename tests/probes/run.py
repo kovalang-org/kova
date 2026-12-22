@@ -243,10 +243,8 @@ def run(probes, jobs, kova, zig, scratch, report, interrupted, skipped=None):
                 # a run, without writing in the user's cache or other runs' caches.
                 env = dict(os.environ, TMPDIR=str(work), XDG_CACHE_HOME=str(scratch / 'cache'),
                            KOVA_TEST_FRESH='1')
-                if probe.name == 'static-bundle' and (platform.machine() == 'x86_64'
-                                                      or not os.environ.get('KOVA_PROBE_ZIG_SHA256')):
-                    # This probe rebuilds the compiler with different C flags, unless it is the frozen
-                    # reference, which other machines test without the compiler's dependency.
+                if probe.name == 'static-bundle':
+                    # This probe rebuilds the compiler with different C flags.
                     env['XDG_CACHE_HOME'] = str(work / 'cache')
                     seed.compiler_deps(probe.script.parents[3], env)
                 if probe.out_of_line:
@@ -325,8 +323,8 @@ def main():
     parser.add_argument('--static-only', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--jobs', type=int, choices=(1, 2, 3), default=2,
                         help='maximum probes at once (default: 2)')
-    parser.add_argument('--timings', type=Path, default=Path('zig-out/native-probes.tsv'),
-                        help='output TSV (default: zig-out/native-probes.tsv)')
+    parser.add_argument('--timings', type=Path, default=Path('kova-out/native-probes.tsv'),
+                        help='output TSV (default: kova-out/native-probes.tsv)')
     args = parser.parse_args()
     try:
         probes = discover(Path(__file__).resolve().parent, args.filter, listing=args.list,

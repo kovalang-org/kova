@@ -267,8 +267,7 @@ def main():
         parser.error('native compiler acceptance requires x86-64 Linux')
     tracer, reader = map(executable, ('strace', 'readelf'))
     sha = capture('git', '-C', ROOT, 'rev-parse', 'HEAD')
-    sp.run(['git', 'diff', '--quiet', 'HEAD', '--', 'build.zig', 'build_runtime.zig', 'build.zig.zon',
-            'src', 'compiler', 'lib', 'vendor', 'docs', 'tests/cases', FIXTURES], check=True, cwd=ROOT)
+    sp.run(['git', 'diff', '--quiet', 'HEAD', '--', 'compiler', 'lib', 'vendor', 'docs', 'tests/cases', FIXTURES], check=True, cwd=ROOT)
     with tempfile.TemporaryDirectory(prefix='kova-native-') as directory:
         root = Path(directory)
         kova = options.installed.resolve(strict=True)

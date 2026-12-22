@@ -270,6 +270,7 @@ class BuildInputsTest(unittest.TestCase):
         self.assertEqual(len(blocks) - len(kept), 3)
         self.assertEqual(files[b'os/os.kova'], b'\n\n'.join(kept))
 
+    @unittest.skipUnless((shared_build.ROOT / 'build.zig').is_file(), 'no frozen compiler')
     def test_every_path_the_build_names_is_an_input_or_read_only_by_other_steps(self):
         root = shared_build.ROOT
         tops = {p.split('/')[0] for p in subprocess.check_output(['git', 'ls-files'], cwd=root, text=True).split()}
@@ -289,6 +290,7 @@ class BuildInputsTest(unittest.TestCase):
         for path in ('compiler/src/main.kova', 'tools/test.py', 'build.zig.zon.orig', 'srcx/a.zig', 'README.md'):
             self.assertFalse(shared_build.is_input(path), path)
 
+    @unittest.skipUnless((shared_build.ROOT / 'build.zig').is_file(), 'no frozen compiler')
     def test_the_commit_script_is_build_zigs(self):
         script = (shared_build.ROOT / 'build.zig').read_text().split('fn installCommit', 1)[1]
         lines = re.findall(r'^\s*\\\\(.*)$', script.split('});', 1)[0], re.M)

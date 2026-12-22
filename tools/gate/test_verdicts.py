@@ -11,9 +11,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from batch import (ROOT, PYTHON_RUNNER, UNITTESTS, Gate, Step, Support, development_roles, OWNERSHIP_FUZZ_STRIDE, VALUE_FUZZ_SEEDS,
+from batch import (ROOT, PYTHON_RUNNER, UNITTESTS, Gate, Step, development_roles, OWNERSHIP_FUZZ_STRIDE, VALUE_FUZZ_SEEDS,
                    VALUE_FUZZ_STRIDE, batch, kova_check, matrix, soundness_coverage, ownership_fuzz, pack_cases, routing,
                    soundness_checks, summary_lines, target_cases, value_fuzz)
 import verdicts
@@ -117,26 +117,6 @@ class Verdicts(unittest.TestCase):
         for bad in ([], [build, run], [build, run, test, run], [build.replace('12', '0'), run, test]):
             self.assertTrue(verdicts.pack_diff(bad, rows, []))
 
-    def test_prefix_diff_requires_every_pair_and_real_use_in_each_configuration(self):
-        rows = {'hello': {'status': 'pass'}, 'other': {'status': 'not-run'}}
-        lines = [f'std prefix matched: hello build {cache} used=1 packed=12 fragments=15 tests=0 warm={int(i >= 2)}'
-                 for i, cache in enumerate(('off', 'populate', 'verify', 'reuse'))]
-        self.assertEqual(verdicts.prefix_diff(lines, rows, [], 'build', True), [])
-        self.assertTrue(verdicts.prefix_diff(lines, rows, [], 'build', False))
-        for bad in [[], lines[:-1], lines * 2, [*lines, lines[0].replace('hello', 'other')],
-                    [*lines[:-1], lines[-1].replace('used=1', 'used=0')],
-                    [*lines[:-1], lines[-1].replace('packed=12', 'packed=0')],
-                    [*lines[:-1], lines[-1].replace('warm=1', 'warm=0')]]:
-            self.assertTrue(verdicts.prefix_diff(bad, rows, [], 'build', True))
-        release = [f'std prefix matched: hello {cmd} off used=1 packed=0 fragments={frags} tests={tests} warm=0'
-                   for cmd, frags, tests in [('check', 0, 0), ('build', 15, 0), ('test', 38, 4)]]
-        self.assertEqual(verdicts.prefix_diff(release, rows, [], 'release', False), [])
-        self.assertEqual(verdicts.prefix_diff(release[-1:], rows, [], 'test-off', False), [])
-        self.assertTrue(verdicts.prefix_diff(release[-1:], rows, [], 'test-verify', False))
-        for bad in (release[:-1], [line.replace('fragments=15', 'fragments=0') for line in release],
-                    [line.replace('tests=4', 'tests=0') for line in release]):
-            self.assertTrue(verdicts.prefix_diff(bad, rows, [], 'release', False))
-
     def test_qualification_requires_all_individual_check_verdicts(self):
         with TemporaryDirectory() as tmp:
             report = Path(tmp) / 'commands.tsv'
@@ -156,19 +136,10 @@ class Verdicts(unittest.TestCase):
                 self.assertTrue(verdicts.qualified_checks(report, keys))
 
     def test_missing_duplicate_and_red_summary(self):
-        self.assertIsNotNone(verdicts.build(['install success']))
-        self.assertIsNotNone(verdicts.build(['Build Summary: 4/4 steps succeeded'], units=True))
-        self.assertIsNotNone(verdicts.build(['Build Summary: 3/4 steps succeeded']))
-        green = 'Build Summary: 4/4 steps succeeded; 12/12 tests passed'
-        self.assertIsNone(verdicts.build([green], units=True))
-        self.assertIsNotNone(verdicts.build([green, 'Build Summary: partial'], units=True))
-
-    def test_units_pass_with_skips_counted_and_fail_otherwise(self):
-        build = lambda tail: verdicts.build([f'Build Summary: 4/4 steps succeeded; {tail}'], units=True)  # noqa: E731
-        self.assertIsNone(build('11/12 tests passed (1 skipped)'))
-        for red in ('10/12 tests passed (1 skipped)', '11/12 tests passed (1 failed)', '11/12 tests passed',
-                    '10/12 tests passed (1 skipped, 1 failed)', '11/12 tests passed (1 crashed)', '0/1 tests passed (1 skipped)'):
-            self.assertIsNotNone(build(red), red)
+        green = 'signature pairs: 9 passed'
+        self.assertIsNone(verdicts.require([green], green, candidates='signature pairs:'))
+        for bad in ([], ['signature pairs: 8 passed'], [green, 'signature pairs: partial'], [green, green]):
+            self.assertIsNotNone(verdicts.require(bad, green, candidates='signature pairs:'), bad)
 
     def test_cases_counts_and_skips(self):
         self.assertFalse(verdicts.cases(['checked-heap cases: 3 cases, 0 failed'], 'checked-heap', 3))
@@ -327,7 +298,7 @@ class Registrations(unittest.TestCase):
         is_check = lambda node: isinstance(node, ast.Attribute) and node.attr == 'check' and ast.unparse(node.value) == 'g'
         calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
                  and (is_check(node.func) or ast.unparse(node.func) == 'partial' and node.args and is_check(node.args[0]))]
-        self.assertGreater(len(calls), 10)
+        self.assertGreaterEqual(len(calls), 10)
         for call in calls:
             self.assertIn('validate', [k.arg for k in call.keywords], f'batch.py:{call.lineno}')
 
@@ -343,23 +314,23 @@ class Receipts(unittest.TestCase):
         self.enterContext(patch.object(target_cases(), 'DELEGATED', [str(scope)]))
         self.out = self.enterContext(redirect_stdout(io.StringIO()))
         # A Gate's slots come from the machine (a command per CPU); the side-by-side fuzz chunks need three at once.
-        self.enterContext(patch('batch.host_slots', return_value=(4, 2)))
+        self.enterContext(patch('batch.host_slots', return_value=4))
 
     def driver(self, verbose=False):
         g = Gate(self.root, {'ownership_fuzz': False, 'tls_suites': False},
                  'commit', verbose=verbose)
-        g.tools = {'zig': Path('/usr/bin/zig')}
+        g.tools = {}
         return g
 
-    def run_batch(self, g, support, checks):
-        with (patch('batch.git', side_effect=[f'100644 {"a" * 40} 0\tsrc/main.zig\0', 'tests/cases/programs/hello/expected.txt\0', '']),
-              patch('batch.Support.at', return_value=support),
+    def run_batch(self, g, checks):
+        with (patch('batch.git', side_effect=['tests/cases/programs/hello/expected.txt\0', '']),
               patch('batch.dispatch', side_effect=sequential),
               patch('batch.python_tests', return_value=True), patch('batch.kova_check', return_value=True),
-              patch('batch.pack_cases', return_value=True),
+              patch('batch.pack_cases', return_value=True), patch('batch.build_pairs', return_value=True),
               patch('batch.case_classes', return_value={'hello': {'class': 'eligible'}}) as classes,
               patch('batch.CaseLanes') as cases,
               patch.object(g, 'check', side_effect=checks) as check,
+              patch.object(g, 'run', return_value=Mock(errors=lambda **_: [])),
               patch('batch.route_checks'), patch('batch.soundness_checks') as soundness):
             cases.return_value.run.return_value = {'cases': {'hello': {'class': 'eligible'}}, 'cases-diagnostics': {}}
             batch(g)
@@ -367,11 +338,11 @@ class Receipts(unittest.TestCase):
 
     def test_native_tls_requires_each_script_target_and_compiler_action(self):
         only = 'tls-suites'
-        g = Gate(self.root, dict(development_roles('full', only), tier='full', full=True, base='base',
+        g = Gate(self.root, dict(development_roles(only), tier='full', full=True, base='base',
                                 lanes={only: ['full']}, only=only, tls_suites=True), 'commit')
         tools = ROOT / 'tools/tls_suites'
         with (patch.object(target_cases(), 'host_target', return_value='linux-x86_64'),
-              patch('batch.Support.at', return_value=Support(False, False)), patch('batch.dispatch', sequential),
+              patch('batch.dispatch', sequential),
               patch.object(g, 'check', return_value=True) as check):
             batch(g)
         jobs = {call.args[0]: call for call in check.call_args_list}
@@ -432,10 +403,10 @@ class Receipts(unittest.TestCase):
 
     def check_difftest(self, tier):
         g = self.driver()
-        g.config.update(tier=tier, base='base', lanes={}, only='difftest', **development_roles(tier, 'difftest'))
+        g.config.update(tier=tier, base='base', lanes={}, only='difftest', **development_roles('difftest'))
         g.tools = {}
         with (patch.object(target_cases(), 'host_target', return_value='linux-x86_64'),
-              patch('batch.Support.at', return_value=Support(False, False)), patch('batch.dispatch', sequential),
+              patch('batch.dispatch', sequential),
               patch.object(g, 'check', return_value=True) as check):
             batch(g)
         call, = check.call_args_list
@@ -466,12 +437,14 @@ class Receipts(unittest.TestCase):
         summary = 'check cases: 2 cases, 0 failed'
 
         def run(lane, label, argv, **kwargs):
+            if label == 'std':
+                return Step(lane, label, 0, 1, 1, [])
             self.assertEqual(argv[:3], [sys.executable, '-B', PYTHON_RUNNER])
             if label == 'containment':
                 self.assertEqual(argv[3:], ['--check-cgroups'])
                 return Step(lane, label, 0, 1, 1, ['cases: cgroup v2 containment ready'])
             report, = kwargs['evidence']
-            self.assertEqual(argv[3:], [g.tmp / 'debug/bin/kova', g.root / 'tests/cases', '--jobs=3',
+            self.assertEqual(argv[3:], [g.candidate, g.root / 'tests/cases', '--jobs=3',
                                         f'--report={report}', '--mode=check'])
             self.assertEqual((kwargs['kind'], kwargs['suite_cap']), ('cases', True))
             report.parent.mkdir(exist_ok=True)
@@ -485,51 +458,20 @@ class Receipts(unittest.TestCase):
             for actions, total, rc, ok in [(check, summary, 0, True), ([], summary, 0, False),
                                            (check, summary.replace('2 cases', '1 cases'), 0, False),
                                            (check, summary, 1, False)]:
-                self.assertEqual(kova_check(g, g.tmp / 'debug', paths), ok)
-
-    def test_bad_store_stops_before_the_sweep(self):
-        g = self.driver()
-        for lane in ('check-cache', 'fragment-cache'):
-            good = lane.replace('-', ' ') + ': linked'
-            for rc, lines in [(1, [good]), (0, []), (0, [good, good])]:
-                with patch.object(g, 'run', return_value=Step(lane, 'store', rc, 1, 1, lines)) as run:
-                    self.assertFalse(kova_check(g, g.prefix, {}, lane))
-                    self.assertEqual(run.call_count, 1)
-                    self.assertEqual(run.call_args.args[1], 'store')
-
-    def test_prefix_passes_run_with_and_without_the_packs_only_where_applicable(self):
-        g = self.driver()
-        lane = 'std-prefix-diff'
-        folder = g.artifacts / lane
-        folder.mkdir()
-
-        def run(lane, label, argv, *, env, evidence, **kw):
-            self.assertIn('--mode=check', argv)
-            report, = evidence
-            report.write_text(json.dumps({'case': 'hello', 'class': 'eligible', 'status': 'pass'}) + '\n')
-            (folder / f'{label}.log').touch()
-            return Step(lane, label, 0, 1, 1, ['check cases: 1 case, 0 failed'])
-
-        with patch.object(g, 'run', side_effect=run) as invoke, patch('verdicts.prefix_diff', return_value=[]):
-            self.assertTrue(pack_cases(g, g.prefix, {'hello'}, lane))
-        passes = [(c.kwargs['env']['KOVA_INTERNAL_STD_PREFIX_DIFF'], 'KOVA_INTERNAL_NO_STD_PACK' not in c.kwargs['env'])
-                  for c in invoke.call_args_list]
-        self.assertEqual(passes, [('release', False), ('check', False), ('build', False), ('build', True),
-                                  *((mode, packed) for packed in (False, True)
-                                    for mode in ('test-off', 'test-populate', 'test-verify', 'test-reuse'))])
+                self.assertEqual(kova_check(g, paths), ok)
 
     def test_pack_execution_rejects_source_fallback_even_if_hello_passes(self):
         for hosted, written in [(0, 12), (27, 0)]:
             g = self.driver()
-            steps = [Step('std-pack', cmd, 0, 1, 1, [f'std pack: {form} linked={hits}/38 std operator graphs=0'])
-                     for cmd, form, hits in [('test', 'hosted', hosted), ('build', 'written', written)]]
+            steps = [Step('std-pack', 'verify', 0, 1, 1, []), *(Step('std-pack', cmd, 0, 1, 1, [f'std pack: {form} linked={hits}/38 std operator graphs=0'])
+                     for cmd, form, hits in [('test', 'hosted', hosted), ('build', 'written', written)])]
             with patch.object(g, 'run', side_effect=steps):
-                self.assertFalse(pack_cases(g, g.prefix, {'hello'}, 'std-pack'))
+                self.assertFalse(pack_cases(g, {'hello'}, 'std-pack'))
             self.assertIn('expected one verdict', g.verdicts['std-pack'][1][0])
 
     def pack_driver(self):
         g = self.driver()
-        g.config.update(tier='full', **development_roles('full', 'std-pack'))
+        g.config.update(tier='full', **development_roles('std-pack'))
         g.candidate = g.tmp / 'candidate/bin/kova'
         (g.artifacts / 'std-pack').mkdir()
         return g
@@ -567,7 +509,7 @@ class Receipts(unittest.TestCase):
                 return Step(lane, label, int(label == fault), 1, 1, lines)
 
             with self.subTest(fault=fault), patch.object(g, 'run', side_effect=run) as invoke:
-                self.assertEqual(pack_cases(g, g.prefix, {'example': case}, 'std-pack'), fault is None, g.verdicts)
+                self.assertEqual(pack_cases(g, {'example': case}, 'std-pack'), fault is None, g.verdicts)
                 self.assertEqual(invoke.call_count, 1 if fault == 'verify' else 4 if fault in ('missing', 'reordered', None) else 3)
 
     def test_arm_pack_pass_preserves_written_target_and_ratchet(self):
@@ -584,12 +526,12 @@ class Receipts(unittest.TestCase):
             paths = {'example': self.root}
             with (self.subTest(rc=rc, status=status), patch.object(target_cases(), 'host_target', return_value='linux-arm64'),
                   patch.object(g, 'run', return_value=step) as invoke, patch('check_cases.validate', return_value=[]) as validate):
-                errors = std_case_pass(g, g.prefix, paths, 'std-pack', 'run')
+                errors = std_case_pass(g, paths, 'std-pack')
                 self.assertEqual(bool(errors), status == 'fail' or rc == 2)
                 self.assertEqual(invoke.call_args.args[2][5:7], ['--mode=written-static', '--target=linux-arm64'])
-                validate.assert_called_once_with(report, paths, step.summary, 'written-static', 'linux-arm64')
+                validate.assert_called_once_with(report, paths, step.summary, 'written-static', 'linux-arm64', cache=None)
 
-    def test_mac_pack_pass_gives_the_zig_runner_only_flags_it_knows(self):
+    def test_mac_pack_pass_is_its_lane_s_first_pass_on_the_candidate(self):
         from batch import CASE_JOBS, std_case_pass
         ratchet = self.root / 'tests/targets/macos-arm64.txt'
         ratchet.parent.mkdir(parents=True)
@@ -599,10 +541,12 @@ class Receipts(unittest.TestCase):
         report = g.artifacts / 'std-pack/cases.jsonl'
         report.write_text(json.dumps({'case': 'example', 'class': 'eligible', 'status': 'pass'}) + '\n')
         with (patch.object(target_cases(), 'host_target', return_value='macos-arm64'),
+              patch('check_cases.validate', return_value=[]) as validate,
               patch.object(g, 'run', return_value=Step('std-pack', 'run', 0, 1, 1, [])) as invoke):
-            self.assertFalse(std_case_pass(g, g.prefix, {'example': self.root}, 'std-pack', 'run'))
-        self.assertEqual(invoke.call_args.args[2], [g.prefix / 'bin/cases', g.prefix / 'bin/kova', self.root / 'tests/cases',
-                                                    f'--jobs={CASE_JOBS}', f'--report={report}'])
+            self.assertFalse(std_case_pass(g, {'example': self.root}, 'std-pack'))
+        self.assertEqual(invoke.call_args.args[2], [sys.executable, '-B', PYTHON_RUNNER, g.candidate, self.root / 'tests/cases',
+                                                    '--mode=ordinary', f'--jobs={CASE_JOBS}', f'--report={report}'])
+        self.assertEqual(validate.call_args.args[3:], ('ordinary', 'macos-arm64'))
 
     def test_pack_diff_rejects_unexplained_not_run_even_with_real_hits(self):
         g = self.driver()
@@ -613,65 +557,33 @@ class Receipts(unittest.TestCase):
         (folder / 'run.log').write_text(''.join(
             f'std pack matched: hello {cmd} hosted={hosted} written={written}\n'
             for cmd, hosted, written in [('build', 0, 12), ('run', 12, 0), ('test', 27, 0)]))
+        cost = dict(cpu_us=1, wall_us=1)
+        actions = [dict(kind='build', variant=cmd, cost=cost) for cmd in ('build', 'run', 'test') for _ in range(3)]
         (folder / 'cases.jsonl').write_text(''.join(
-            json.dumps({'case': name, 'class': 'eligible', 'status': status}) + '\n'
-            for name, status in [('hello', 'pass'), ('other', 'not-run')]))
+            json.dumps({'case': name, 'class': 'eligible', 'status': status, 'timing': dict(cost, actions=ran)}) + '\n'
+            for name, status, ran in [('hello', 'pass', actions), ('other', 'not-run', [])]))
+        paths = {name: g.root / 'tests/cases/modules' / name for name in ('hello', 'other')}
+        for path in paths.values():
+            path.mkdir(parents=True)
+            (path / 'main.kova').touch()
+            (path / 'expected.txt').write_text('exit: 0\n')
         with patch.object(g, 'run', return_value=Step(lane, 'run', 0, 1, 1, ['check cases: 2 cases, 0 failed'])):
-            self.assertFalse(pack_cases(g, g.prefix, {'hello', 'other'}, lane))
-            other = g.root / 'tests/cases/modules/other'
-            other.mkdir(parents=True)
-            (other / 'internals.txt').touch()
-            self.assertTrue(pack_cases(g, g.prefix, {'hello', 'other'}, lane))
+            self.assertFalse(pack_cases(g, paths, lane))
+            (paths['other'] / 'internals.txt').touch()
+            self.assertTrue(pack_cases(g, paths, lane), g.verdicts)
 
-    def test_committed_zig_format_checks_regular_files_only(self):
+    def test_full_batch_checks_the_candidate_alone_and_every_probe(self):
         g = self.driver()
-        g.config.update(base='base', only='zig-fmt', lanes={}, heap_filter=[])
-        blob = 'a' * 40
-        index = f'100644 {blob} 0\t copy.zig\0' f'120000 {blob} 0\tlink.zig\0' f'100755 {blob} 0\ttool.zig\0'
-        with (patch('batch.git', return_value=index) as git,
-              patch('batch.Support.at', return_value=Support(False, False)),
-              patch.object(g, 'check', return_value=True) as check):
-            batch(g)
-        git.assert_called_once_with('ls-files', '--stage', '-z', '--', '*.zig', ':(exclude)vendor/**')
-        self.assertEqual(check.call_args.args, ('zig-fmt', ['zig', 'fmt', '--check', './ copy.zig', './tool.zig']))
-
-    def test_full_batch_uses_one_verified_install_and_one_unfiltered_probe_run(self):
-        g = self.driver()
-        g.config.update(base='base', full=True, lanes=routing().gate_lanes(None, full=True),
+        g.config.update(tier='full', base='base', full=True, lanes=routing().gate_lanes(None, full=True),
                         heap_filter=[], sanitized_filter=[], tls_suites=True)
-        (g.prefix / 'bin').mkdir(parents=True)
-        (g.prefix / 'bin/stale').touch()
-        checks, classes, soundness = self.run_batch(g, Support(test_slow=False, probe_tier=False), lambda *a, **k: True)
-        # The builds install side by side into one folder, emptied before any starts.
-        self.assertFalse((g.prefix / 'bin/stale').exists())
-
-        self.assertEqual(checks.call_args_list[0].args, ('zig-fmt', ['zig', 'fmt', '--check', './src/main.zig']))
-        (install,) = [call for call in checks.call_args_list if call.args[0] == 'release-build']
-        self.assertEqual(install.args, ('release-build', ['zig', 'build', 'install', 'cases-runner',
-                         '--summary', 'all', '-p', g.prefix, '-Doptimize=ReleaseSafe',
-                         '-Dverify-lowered=true']))
-        self.assertIsNone(install.kwargs['prepare'])
-        self.assertEqual(install.kwargs['kind'], 'build')
-        self.assertIsNone(install.kwargs.get('suite_cap'))
-        debug = g.tmp / 'debug'
-        units = {'debug-units': ['zig', 'build', 'test-units', 'install', '--summary', 'all',
-                                 '-p', debug, '-Doptimize=Debug'],
-                 'std-pack-build': ['zig', 'build', 'install', 'cases-runner', '--summary', 'all',
-                                    '-p', g.tmp / 'std-pack', '-Doptimize=ReleaseFast'],
-                 'release-units': ['zig', 'build', 'test-units', '--summary', 'all', '-p', g.prefix,
-                                   '-Doptimize=ReleaseSafe', '-Dverify-lowered=true']}
-        kova = g.prefix / 'bin/kova'
+        checks, classes, soundness = self.run_batch(g, lambda *a, **k: True)
+        kova = g.candidate
         for call in checks.call_args_list:
             lane, argv = call.args
-            if lane in units:
-                self.assertEqual(argv, units.pop(lane))
-                # An optimized compile of every unit test dominates release-units: a build's cap, not a suite's.
-                self.assertEqual((call.kwargs['kind'], call.kwargs.get('suite_cap')), ('test' if lane == 'debug-units' else 'build', None))
-            elif lane not in {'zig-fmt', 'release-build', 'case-containment', 'runtime-conformance'}:
+            if lane not in {'case-containment', 'runtime-conformance'}:
                 self.assertIn(kova, argv, lane)
-        self.assertFalse(units)
         self.assertEqual(classes.call_args.args, (g, {'hello'}))
-        self.assertEqual(soundness.call_args.args[1]('hand-probes'), kova)
+        self.assertEqual(soundness.call_args.args[1], kova)
         self.assertIn('hand-probes', soundness.call_args.args[3])
 
         (conformance,) = [call for call in checks.call_args_list if call.args[0] == 'runtime-conformance']
@@ -700,43 +612,36 @@ class Receipts(unittest.TestCase):
         (probe,) = [call for call in checks.call_args_list if call.args[0] == 'native-probes']
         timings = g.artifacts / 'native-probes/probes.tsv'
         self.assertEqual(probe.args[1], [sys.executable, ROOT / 'tests/probes/run.py',
-                                        kova, '--jobs=3', f'--timings={timings}'])
+                                        kova, '--jobs=3', f'--timings={timings}', '--tier=full'])
         self.assertEqual(probe.kwargs['env'], {'KOVA_PROBE_RELEASE': str(kova)})
         self.assertEqual(probe.kwargs['evidence'], (timings,))
-        green = 'Build Summary: 1/1 steps succeeded'
         validate = probe.kwargs['validate']
-        self.assertTrue(any(validate([green, PROBE_PASS, *EPOLL_PASSES])))  # no timings
+        self.assertTrue(any(validate([PROBE_PASS, *EPOLL_PASSES])))  # no timings
         names = [p.name for p in target_cases().load_probe_runner().discover(ROOT / 'tests/probes', None)]
         timings.parent.mkdir(exist_ok=True)
         timings.write_text('probe\tstatus\twall_s\tcpu_s\n' + ''.join(f'{n}\tpassed\t1.000\t0.300\n' for n in names))
         self.assertFalse(any(validate([f'native-probes: 1.00 s wall, 1.23 s CPU; timings: {timings}',
                                        f'native-probes: {len(names)} passed, 0 failed, 0 skipped', *EPOLL_PASSES])))
-        self.assertTrue(any(validate([green, PROBE_PASS])))
+        self.assertTrue(any(validate([PROBE_PASS])))
 
-    def test_runtime_trigger_runs_the_fast_runtime_probes_and_slow_units_where_offered(self):
+    def test_runtime_trigger_runs_the_fast_runtime_probes(self):
         g = self.driver()
         g.config.update(base='base', lanes={'runtime-probes': ['runtime']}, heap_filter=[], sanitized_filter=[])
-        checks, _, _ = self.run_batch(g, Support(test_slow=True, probe_tier=True), lambda *a, **k: True)
+        checks, _, _ = self.run_batch(g, lambda *a, **k: True)
         (probe,) = [call for call in checks.call_args_list if call.args[0] == 'native-probes']
         self.assertEqual(probe.args[1][-2:], ['--tier=fast', '--filter=' + ','.join(routing().RUNTIME_PROBES)])
-        self.assertTrue(any(probe.kwargs['validate'](['Build Summary: 1/1 steps succeeded', PROBE_PASS])))
-        (slow,) = [call for call in checks.call_args_list if call.args[0] == 'test-slow']
-        self.assertEqual(slow.args[1][:3], ['zig', 'build', 'test-slow'])
-        self.assertEqual(slow.kwargs['kind'], 'test')
-        self.assertNotIn('release-units', [call.args[0] for call in checks.call_args_list])
+        self.assertTrue(any(probe.kwargs['validate']([PROBE_PASS])))
 
     def test_batch_refuses_to_dispatch_without_cgroup_v2(self):
         g = self.driver()
         g.config.update(tier='main', base='base', lanes={}, heap_filter=[], sanitized_filter=[])
-        with (patch('batch.git', side_effect=[f'100644 {"a" * 40} 0\tsrc/main.zig\0', 'tests/cases/programs/hello/expected.txt\0', '']),
-              patch('batch.Support.at', return_value=Support(test_slow=False, probe_tier=False)),
+        with (patch('batch.git', side_effect=['tests/cases/programs/hello/expected.txt\0', '']),
               patch('batch.dispatch', side_effect=sequential),
               patch('batch.python_tests', return_value=True), patch('batch.kova_check', return_value=True),
               patch.object(g, 'check', side_effect=lambda lane, *a, **k: lane != 'case-containment') as checks,
               self.assertRaisesRegex(ValueError, 'delegated cgroup v2 containment required')):
             batch(g)
-        self.assertEqual([call.args[0] for call in checks.call_args_list],
-                         ['zig-fmt', 'debug-units', 'release-build', 'case-containment'])
+        self.assertEqual([call.args[0] for call in checks.call_args_list], ['case-containment'])
         self.assertEqual(checks.call_args.args[1], [sys.executable, '-B', ROOT / 'tools/gate/check_cases.py', '--check-containment'])
         validate = checks.call_args.kwargs['validate']
         self.assertFalse(any(validate(['cases: watchdog controls passed'])))
@@ -745,32 +650,32 @@ class Receipts(unittest.TestCase):
 
     def test_exit_status_required_even_with_green_summary(self):
         g = self.driver()
+        judge = lambda lines: [verdicts.require(lines, 'native-probes: 1 passed', candidates='native-probes:')]  # noqa: E731
         for rc in (1, 124, 137):
-            self.assertFalse(g.check(f'exit-{rc}', ['sh', '-c', f'echo "Build Summary: 1/1 steps succeeded"; exit {rc}'],
-                                     validate=lambda lines: [verdicts.build(lines)]))
-        self.assertFalse(g.check('no-summary', ['true'], validate=lambda lines: [verdicts.build(lines)]))
+            self.assertFalse(g.check(f'exit-{rc}', ['sh', '-c', f'echo "native-probes: 1 passed"; exit {rc}'],
+                                     validate=judge))
+        self.assertFalse(g.check('no-summary', ['true'], validate=judge))
         # Each red command says so as it ends: its exit, log and why, never the command line.
         lines = self.out.getvalue().splitlines()
         self.assertEqual(lines[:2], [f'FAIL exit-1/run (exit 1)  log: {g.artifacts / "exit-1/run.log"}',
-                                     '  Build Summary: 1/1 steps succeeded'])
+                                     '  native-probes: 1 passed'])
         self.assertIn('FAIL no-summary/run (exit 0)  log: ', lines[-2])
-        self.assertIn('expected one Build Summary: verdict, got 0', lines[-1])
+        self.assertIn('expected one native-probes: verdict, got 0', lines[-1])
 
-    def test_build_wall_cap_wraps_the_command_after_admission(self):
+    def test_a_wall_cap_wraps_the_command_after_admission(self):
         g = self.driver()
-        g.run('release-build', 'run', ['true'], kind='build')
-        log = g.artifacts / 'release-build/run.log'
+        g.run('check-docs', 'run', ['true'], cap='1h')
+        log = g.artifacts / 'check-docs/run.log'
         cmd = shlex.split(log.read_text().splitlines()[0][2:])
         self.assertEqual(cmd[:3], ['nice', '-n', '19'])
         self.assertEqual(cmd[3:5], [str(self.root / 'scope'), '/usr/bin/time'])
         self.assertEqual(cmd[10:], ['timeout', '--verbose', '--kill-after=8s', '1h', 'true'])
 
-    def test_build_wall_cap_stops_a_stalled_command(self):
+    def test_a_wall_cap_stops_a_stalled_command(self):
         g = self.driver()
-        with patch('batch.BUILD_WALL_CAP', '0.05s'):
-            step = g.run('release-build', 'run', ['sleep', '1'], kind='build')
+        step = g.run('check-docs', 'run', ['sleep', '1'], cap='0.05s')
         self.assertEqual(step.rc, 124)
-        self.assertIn('sending signal TERM', (g.artifacts / 'release-build/run.log').read_text())
+        self.assertIn('sending signal TERM', (g.artifacts / 'check-docs/run.log').read_text())
 
     def test_a_passing_command_prints_nothing_unless_verbose(self):
         self.assertTrue(self.driver().check('quiet', ['true'], validate=lambda _: []))
@@ -832,7 +737,7 @@ else:
     def test_matrix_census_binds_each_verdict_to_all_its_reports(self):
         lane = 'facts-matrix'
         g = self.driver()
-        g.config.update(development_roles('full', lane))
+        g.config.update(development_roles(lane))
         kova = self.matrix_compiler(g)
         kova.with_name('kova-runtime').mkdir()
         g.candidate_env = {'KOVA_SELFHOST_RUNTIME_BIN': str(kova.parent)}
@@ -852,7 +757,7 @@ else:
 
         checks = {}
         with patch.object(g, 'run', side_effect=small), patch('batch.verify_switch.runtime', return_value=g.candidate_env):
-            soundness_checks(g, lambda lane: kova, checks, {lane})
+            soundness_checks(g, kova, checks, {lane})
             self.assertTrue(checks[lane](), self.out.getvalue())
         work = g.artifacts / lane
         reports = work / 'reports'
@@ -887,7 +792,7 @@ else:
 
     def test_whole_matrix_checks_generated_keys_modes_and_resumed_receipts(self):
         g = self.driver()
-        g.config.update(development_groups=['matrix'])
+        g.config.update(tier='full')
         kova = self.matrix_compiler(g)
         run = g.run
 
@@ -907,7 +812,7 @@ else:
 
         serial = {}
         with patch.object(g, 'run', side_effect=small) as commands:
-            soundness_checks(g, lambda lane: kova, serial, {'matrix'})
+            soundness_checks(g, kova, serial, {'matrix'})
             self.assertTrue(serial['matrix'](), self.out.getvalue())
         self.assertEqual([c.args[1] for c in commands.call_args_list], ['generate', 'token-0', 'token-1', 'merge'])
         receipts = g.artifacts / 'matrix/receipts'
@@ -948,7 +853,7 @@ else:
 
     def test_hand_probes_require_each_standalone_mode_and_expected_outcome(self):
         g = self.driver()
-        g.config.update(development_groups=['hand-probes'])
+        g.config.update(tier='full')
         kova = g.candidate
         kova.parent.mkdir(parents=True)
         kova.write_text(r'''#!/usr/bin/env python3
@@ -979,7 +884,7 @@ else:
             (tools / script).symlink_to(ROOT / 'tools/soundness' / script)
         serial = {}
         with patch('batch.ROOT', self.root):
-            soundness_checks(g, lambda lane: kova, serial, {'hand-probes'})
+            soundness_checks(g, kova, serial, {'hand-probes'})
         self.assertTrue(serial['hand-probes'](), self.out.getvalue())
         receipts = g.artifacts / 'hand-probes'
         coverage = receipts / 'coverage.json'
@@ -997,7 +902,7 @@ else:
                 g = self.driver()
                 g.config.update(base='main', slowest=1)
                 work = g.tmp / 'hand-probes'
-                kova = g.prefix / 'bin/kova'
+                kova = g.candidate
                 kova.parent.mkdir(parents=True, exist_ok=True)
                 kova.write_text('#!/bin/sh\necho kova\n')
                 kova.chmod(0o755)
@@ -1023,7 +928,7 @@ raise SystemExit({rc})
 ''')
                 serial = {}
                 with patch('batch.ROOT', self.root):
-                    soundness_checks(g, lambda lane: kova, serial, {'hand-probes'})
+                    soundness_checks(g, kova, serial, {'hand-probes'})
                 # Even a clean summary with exit zero cannot replace the mode receipts.
                 self.assertFalse(serial['hand-probes']())
                 self.assertTrue(g.failed('hand-probes'))
@@ -1045,7 +950,7 @@ raise SystemExit({rc})
         g = Gate(directory, cfg, 'commit')
         g.tools = {}
         with (patch.object(target_cases(), 'host_target', return_value='linux-x86_64'),
-              patch('batch.Support.at', return_value=Support(False, False)), patch('batch.dispatch', sequential),
+              patch('batch.dispatch', sequential),
               patch.object(g, 'run', side_effect=steps) as run):
             batch(g)
         self.assertTrue(g.failed(lane))
@@ -1165,7 +1070,7 @@ raise SystemExit({rc})
         cfg = {'base': 'base', 'lanes': {'value-fuzz': ['full']}, 'full': True,
                'value_fuzz_start': start}
         self.assertIn(f'from seeds {start}, {start + VALUE_FUZZ_STRIDE};',
-                      plan(cfg, Support(test_slow=True, probe_tier=True))['value-fuzz'][1])
+                      plan(cfg)['value-fuzz'][1])
         # A stand-in value_fuzz.py whose run reports the seeds it was given.
         tools = self.root / 'tools-start'
         tools.mkdir()
@@ -1222,14 +1127,13 @@ raise SystemExit({rc})
                 self.assertFalse(matrix(g, Path('/kova'), Path('/tools')))
             self.assertIn('invalid matrix window', (self.root / 'matrix/failed').read_text())
 
-    def test_full_sweep_records_each_chunk_and_scopes_its_runtime(self):
+    def test_full_sweep_records_each_chunk_s_compiler_and_binds_its_runtime(self):
         g = self.driver()
-        g.config.update(tier='full', development_groups=['release-compile', 'bench'])
+        g.config.update(tier='full')
         g.candidate.parent.mkdir(parents=True)
         g.candidate.symlink_to(sys.executable)
         key = 'KOVA_SELFHOST_RUNTIME_ID'
-        g.env.pop(key, None)
-        g.candidate_env = {key: 'bound'}
+        g.env[key] = 'bound'
         lane = 'release-compile'
         digest = verdicts.compiler_digest(g.candidate)
         for label in ('retry', 'next'):
@@ -1239,12 +1143,10 @@ raise SystemExit({rc})
             status = g.artifacts / lane / f'{label}.status.json'
             self.assertEqual(json.loads(status.read_text())['compiler_sha256'], digest)
         step = g.run('bench-example', 'run', [g.candidate, '-c', f'import os; assert os.environ["{key}"] == "bound"',
-                                              '--verify-lowered'], env={key: 'poison'})
+                                              '--verify-lowered'])
         self.assertEqual(step.rc, 0)
         status = g.artifacts / 'bench-example/run.status.json'
         self.assertEqual(json.loads(status.read_text())['compiler_sha256'], digest)
-        step = g.run('cases', 'ordinary', [sys.executable, '-c', f'import os; assert "{key}" not in os.environ'])
-        self.assertEqual(step.rc, 0)
 
     def test_previous_pass_never_supplies_a_verdict(self):
         flag = self.root / 'flag'

@@ -51,7 +51,8 @@ def linux_host():
 
 
 def main_builder():
-    if os.environ.get('GITHUB_ACTIONS') == 'true':
+    # Only x86-64 Linux has a seed of its own beside the public ones.
+    if os.environ.get('GITHUB_ACTIONS') == 'true' or sys.platform == 'darwin' or linux_host() != 'linux-x86_64':
         pin = PUBLIC['macos-arm64' if sys.platform == 'darwin' else linux_host()]
         return dict(manifest=pin.manifest, archive=pin.archive)
     return dict(manifest=PIN, toolchain=toolchain())

@@ -114,45 +114,26 @@ def group(lane):
     return next((name for prefix, name in GROUPS.items() if lane.startswith(prefix)), lane)
 
 
-def development_group(config, lane):
-    return group(lane) in config.get('development_groups', ())
+def verify_lowered(config, lane):
+    """Whether the compiler checks each lowered body: in every lane of `full` that takes the flag, and in the release
+    sweep, which `main --branch` runs too."""
+    return config.get('tier') == 'full' or group(lane) == 'release-compile'
 
 
-def subject(config, lane):
-    return 'development' if development_group(config, lane) else config.get('compiler')
-
-
-def compiler(gate, prefix, lane):
-    return gate.candidate if subject(gate.config, lane) else prefix / 'bin/kova'
-
-
-def case_runner(gate, lane=None):
-    # main --branch also schedules the release sweep.
-    tier = gate.config.get('tier', 'full' if gate.config.get('full') else 'main')
-    lane = lane or gate.config.get('only') or ''
-    if tier == 'main' or lane == 'release-compile' or development_group(gate.config, lane):
-        return [sys.executable, '-B', PYTHON_RUNNER]
-    return [gate.prefix / 'bin/cases']
+CASE_RUNNER = [sys.executable, '-B', PYTHON_RUNNER]
 
 
 def run_chunk(gate, lane, label, targets, jobs):
     receipt = gate.artifacts / lane.name / f'{label}.jsonl'
-    runner = case_runner(gate, lane.name)
-    python = PYTHON_RUNNER in runner
     mode = lane.route or 'ordinary'
     # --filter matches substrings. Stage exact copies so no chunk can run a
     # longer name in another chunk or a different lane partition.
     with TemporaryDirectory(prefix='chunk-', dir=gate.tmp) as scratch:
         cases = Path(scratch) / 'cases'
-        argv = [*runner, compiler(gate, gate.prefix, lane.name), cases, f'--jobs={min(jobs, len(targets))}',
-                f'--report={receipt}']
-        if python or lane.route:
-            argv.append(f'--mode={mode}')
-        # The reference has these checks compiled in. The development
-        # compiler selects them per invocation for the sweep and all full case lanes.
-        verify_lowered = (development_group(gate.config, lane.name)
-                          or (mode == 'release-compile' and bool(subject(gate.config, lane.name))))
-        if verify_lowered:
+        argv = [*CASE_RUNNER, gate.candidate, cases, f'--jobs={min(jobs, len(targets))}',
+                f'--report={receipt}', f'--mode={mode}']
+        verify = verify_lowered(gate.config, lane.name)
+        if verify:
             argv.append('--verify-lowered')
 
         selected = {}
@@ -175,12 +156,8 @@ def run_chunk(gate, lane, label, targets, jobs):
     # Retry only the failed cases if the runner accounts for the whole chunk.
     # A decline, a skip but by a case's `targets:` mark, a killed runner or an inconsistent verdict
     # makes the whole chunk red.
-    if python:
-        import check_cases
-        failures += check_cases.validate(receipt, selected, step.summary, mode, retry=rejected,
-                                         verify_lowered=verify_lowered)
-    else:
-        failures += verdicts.cases(step.summary, lane.route, len(targets), len(rejected))
+    import check_cases
+    failures += check_cases.validate(receipt, selected, step.summary, mode, retry=rejected, verify_lowered=verify)
     if step.rc != int(bool(rejected)):
         failures += [f'exit {step.rc} inconsistent with {len(rejected)} failed case rows']
     if step.wall is None or step.cpu is None:

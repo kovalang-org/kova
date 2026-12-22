@@ -191,7 +191,6 @@ class NativeBuild(unittest.TestCase):
             self.assertFalse(any(k.startswith('KOVA') for k in options['env']))
         elif cwd == self.root:  # current runtime, not the seed runtime
             self.assertNotIn('KOVA_TOOL_LINKER_DIR', options['env'])
-            self.assertNotIn('KOVA_COMMAND_QUALIFY', options['env'])
             prefix = args[args.index('--into') + 1]
             self.reference_assets(prefix)
             (prefix / 'bin/kova').write_text('reference')
@@ -368,12 +367,11 @@ class NativeBuild(unittest.TestCase):
             seed.verify_dependency(cache / seed.KSTASH_ENTRY)
         g = batch.Gate(self.root, {'shard': 'package'}, 'commit')
         g.root = self.root
-        with patch.object(verify_switch, 'verify_reference'):
+        g.import_worker(consumer)
+        self.assertEqual(seed.cache_home(g.env), consumer / 'cache')
+        (consumer / 'cache' / seed.KSTASH_ENTRY / 'extra').touch()
+        with self.assertRaisesRegex(ValueError, 'wrong SHA-256'):
             g.import_worker(consumer)
-            self.assertEqual(seed.cache_home(g.env), consumer / 'cache')
-            (consumer / 'cache' / seed.KSTASH_ENTRY / 'extra').touch()
-            with self.assertRaisesRegex(ValueError, 'wrong SHA-256'):
-                g.import_worker(consumer)
 
     def test_index_writer_hashes_and_stages_declared_dependencies(self):
         runtime = native_assets.runtime
@@ -817,62 +815,14 @@ class NativeBuild(unittest.TestCase):
         verify_switch.export_install(producer, consumer, 'commit')
         return consumer, original
 
-    def test_package_requires_the_matching_reference_pair_and_std(self):
+    def test_package_worker_checks_the_compiler_it_imports(self):
         consumer, _ = self.transfer()
         g = batch.Gate(self.root, {'shard': 'package'}, 'commit')
         g.root = self.root
-        reference = self.root / 'zig-reference'
-        self.reference_assets(reference)
-        verify_switch.bind_std(reference / seed.ASSETS, verify_switch.std_inputs(self.root), portable=True)
-        source = reference / 'source'
-        source.write_text('older')
-        with self.assertRaisesRegex(ValueError, 'reference commit'):
-            g.import_worker(consumer)
-        source.write_text('commit')
-        for name in ('kova', 'cases'):
-            with self.assertRaisesRegex(ValueError, 'invalid executable: .*' + name):
-                g.import_worker(consumer)
-            path = reference / 'bin' / name
-            path.write_text(name)
-            path.chmod(0o755)
-        verify_switch.export_pair(reference, 'commit')
-        for name in ('kova', 'cases'):
-            path = reference / 'bin' / name
-            path.write_text('changed')
-            with self.assertRaisesRegex(ValueError, 'reference executable mismatch'):
-                g.import_worker(consumer)
-            path.write_text(name)
-        record = reference / seed.ASSETS / 'std.inputs'
-        saved = record.read_bytes()
-        record.write_bytes(bytes(64))
-        with self.assertRaisesRegex(ValueError, 'std binding mismatch'):
-            g.import_worker(consumer)
-        record.write_bytes(saved)
         binary, _ = g.import_worker(consumer)
         self.check_driver(binary)
         binary.write_bytes(b'wrong')
         with self.assertRaisesRegex(ValueError, 'wrong development compiler'):
-            g.import_worker(consumer)
-
-    def test_fixture_workers_reject_missing_or_wrong_fixtures(self):
-        g = batch.Gate(self.root, {'shard': 'suites'}, 'commit')
-        consumer = self.root / 'bootstrap'
-        with self.assertRaises(FileNotFoundError):
-            g.import_worker(consumer)
-        fixtures = self.root / 'fixtures'
-        fixtures.mkdir()
-        (fixtures / 'source').write_text('older')
-        with self.assertRaisesRegex(ValueError, 'fixture commit'):
-            g.import_worker(consumer)
-        g.prefix.rename(fixtures)
-        (fixtures / 'bin').mkdir()
-        for name in ('kova', 'cases'):
-            path = fixtures / 'bin' / name
-            path.write_text(name)
-            path.chmod(0o755)
-        verify_switch.export_pair(fixtures, 'commit')
-        (fixtures / 'bin/kova').write_text('damaged')
-        with self.assertRaisesRegex(ValueError, 'fixture executable mismatch'):
             g.import_worker(consumer)
 
     def test_case_worker_rejects_wrong_darwin_manifest(self):
@@ -962,24 +912,17 @@ class NativeBuild(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, error):
                 self.request(name, threaded=True)
 
-    @patch.dict(os.environ, KOVA_COMMAND_QUALIFY='live-python')
     def test_unsharded_and_persistent_installs_keep_native_assets_beside_the_selected_compiler(self):
         self.darwin_bundle()
         with patch.dict(seed_build.PUBLIC, self.public_seed):
             for mode in ('hosted', 'main', 'install'):
                 with self.subTest(mode=mode):
-                    binary, env = self.request(mode, mode, cross=mode != 'install',
-                                               reference=mode != 'install')
+                    binary, env = self.request(mode, mode, cross=mode != 'install')
                     self.assertEqual(binary.read_text(), 'A' if mode == 'main' else 'B')
                     self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '79' * 32)
                     prefix = binary.with_name('kova-runtime') / 'std-prefix.image'
                     self.assertTrue(prefix.samefile(env['KOVA_SELFHOST_STD_PREFIX']))
                     self.assertEqual(prefix.read_text(), 'generated')
-                    oracle = self.root / mode / 'zig-reference' / seed.ASSETS
-                    if mode == 'install':
-                        self.assertFalse(oracle.exists())
-                    else:
-                        self.assertEqual((oracle / 'std-prefix.image').read_text(), 'wrong producer')
                     moved = (self.root / mode).rename(self.root / f'{mode}-moved')
                     self.check_driver(moved / binary.relative_to(self.root / mode))
 
@@ -1124,14 +1067,6 @@ class NativeBuild(unittest.TestCase):
 
 
 class Selection(unittest.TestCase):
-    def test_zig_byte_comparison_is_only_for_the_original_switch(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for source, mode in [('a' * 40, 'reference'), (verify_switch.SWITCH_SHA, 'hosted')]:
-                with self.assertRaisesRegex(ValueError, 'Zig byte comparisons'):
-                    verify_switch.bootstrap(root, root / 'out', source, mode=mode, compare=True)
-            self.assertFalse((root / 'out').exists())
-
     def test_install_shell_selects_tools_for_direct_builds(self):
         with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, KOVA_TOOL_LINKER_DIR=''),
               patch('sys.platform', 'linux'), patch('shutil.which', return_value='/usr/bin/ld.lld')):
@@ -1146,17 +1081,6 @@ class Selection(unittest.TestCase):
             self.assertIn('-fuse-ld=lld', lines[2])
             self.assertIn('-L', lines[2])
             self.assertIn('vendor/cread', lines[3])
-
-    def test_default_receipt_identifies_compiler_not_runner(self):
-        sha, binary, assets = 'a' * 40, 'b' * 64, 'c' * 64
-        with tempfile.TemporaryDirectory() as tmp, patch.object(verify_switch, 'check_report') as report:
-            log = Path(tmp) / 'fast'
-            log.write_text(f'PASS 1s · cases 1s\nnote: compiler: kova sha256={binary} source={sha} '
-                           f'runtime={assets} assets={assets}\nnote: runner: cases sha256={assets}\n')
-            verify_switch.defaults(sha, log)
-            self.assertEqual(report.call_args.args[1:], (sha, binary, 'development'))
-            with self.assertRaisesRegex(ValueError, 'wrong fast compiler source'):
-                verify_switch.defaults('d' * 40, log)
 
     def test_local_missing_seed_never_selects_reference(self):
         self.enterContext(patch.object(seed_build, 'toolchain', return_value={}))

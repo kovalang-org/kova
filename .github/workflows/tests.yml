@@ -1,11 +1,10 @@
 # Scheduled dispatches queue whole tiers. A whole main dispatch builds the x86-64
-# installs in parallel, then shares them across the checks. Each job reports its
+# install once, then shares it across the checks. Each job reports its
 # own verdict; only a successful whole run is a routing baseline.
 name: tests
 run-name: >-
   ${{ inputs.tier || 'main' }}${{ inputs.only && format(' --only {0}', inputs.only) || '' }}${{
-  inputs.at && format(' --at {0}', inputs.at) || '' }}${{
-  inputs.qualify && inputs.qualify != 'default' && format(' ({0})', inputs.qualify) || '' }}
+  inputs.at && format(' --at {0}', inputs.at) || '' }}
 
 on:
   workflow_call:  # release.yml: `main` on the release's commit
@@ -26,11 +25,6 @@ on:
         description: External Zig consumer (full; only native-probes, facts-probes, linux-arm64 or macos-arm64)
         type: boolean
         default: false
-      qualify:
-        description: Command comparison (main, compiler-package only)
-        type: choice
-        options: [default, live-python, baseline-runner, baseline-python]
-        default: default
       green:
         description: last successful whole run of this tier (full commit ID)
         required: false
@@ -58,10 +52,8 @@ env:
 
 jobs:
   darwin:
-    if: >-
-      ((inputs.tier || 'main') == 'main' && !startsWith(inputs.only, 'macos-arm64'))
-      || (inputs.tier == 'full' && contains(fromJSON('["c-table-parity","linux-arm64"]'), inputs.only))
-      || (inputs.tier == 'full' && (!inputs.only || contains(fromJSON('["bench","cases","cases-diagnostics","checking-heap","core","core-acceptance","core-lox","difftest","facts","facts-matrix","facts-probes","facts-value","hand-probes","matrix","native-accept","native-probes","release-compile","sanitized-runtime","std-pack","tls-suites","written-static"]'), inputs.only)))
+    # Every x86-64 or arm64 Linux run that builds the compiler links for macOS too.
+    if: ${{ !startsWith(inputs.only, 'macos-arm64') && !contains(fromJSON('["python-tests","runtime-conformance"]'), inputs.only) }}
     runs-on: macos-26
     timeout-minutes: 10
     outputs:
@@ -91,7 +83,7 @@ jobs:
 
   # The Mac's compiler install links Linux programs too: their C parts come from Linux's tools.
   linux-kits:
-    if: ${{ !inputs.only || contains(fromJSON('["c-table-parity","macos-arm64"]'), inputs.only) }}
+    if: ${{ !inputs.only || contains(fromJSON('["c-table-parity","macos-arm64","std-pack","std-pack-diff"]'), inputs.only) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -138,7 +130,7 @@ jobs:
         runner: >-
           ${{ fromJSON(startsWith(inputs.only, 'linux-arm64') && '["ubuntu-24.04-arm"]'
           || startsWith(inputs.only, 'macos-arm64') && '["macos-26"]'
-          || inputs.only && !contains(fromJSON('["c-table-parity", "fragment-cache", "incremental", "runtime-conformance", "std-pack-build", "std-pack", "std-pack-diff", "std-prefix-diff"]'), inputs.only) && '["ubuntu-24.04"]'
+          || inputs.only && !contains(fromJSON('["c-table-parity", "runtime-conformance", "std-pack", "std-pack-diff"]'), inputs.only) && '["ubuntu-24.04"]'
           || '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-26"]') }}
         # The two matrices below take x86-64 on a whole main dispatch.
         exclude:
@@ -190,32 +182,11 @@ jobs:
           git cat-file blob "${{ steps.headers.outputs.key }}" > "$RUNNER_TEMP/probe-c/compile_c.py"
           python3 "$RUNNER_TEMP/probe-c/compile_c.py" --provision
 
-      - name: Reference cache key
-        if: env.SHARD == 'zig-reference'
-        id: store
-        run: |
-          echo "path=$(python3 -c 'from tools.shared_build import STORE; print(STORE)')" >> "$GITHUB_OUTPUT"
-          echo "key=$(python3 -c 'import os; from tools import shared_build as b; print(b.baseline.digest(b.toolchain(os.environ)))')" >> "$GITHUB_OUTPUT"
-
-      - name: Reuse reference builds
-        if: env.SHARD == 'zig-reference'
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25  # v5
-        with:
-          path: ${{ steps.store.outputs.path }}
-          key: reference-${{ steps.store.outputs.key }}-${{ hashFiles('build*.zig*', 'src/**', 'lib/**', 'docs/**', 'vendor/**', 'tools/**/*.zig', 'tools/shared_build.py', 'tools/gate/verify_switch.py') }}
-
       - name: Fetch bootstrap
         if: github.job == 'workers'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: install-bootstrap
-          path: ${{ runner.temp }}
-
-      - name: Fetch comparison or fixtures
-        if: github.job == 'workers' && steps.setup.outputs.extra
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          name: install-${{ steps.setup.outputs.extra }}
           path: ${{ runner.temp }}
 
       - name: Fetch Darwin archives
@@ -235,28 +206,23 @@ jobs:
       - name: Run
         env:
           INTEROP: ${{ inputs.zig_interop }}
-          KOVA_COMMAND_QUALIFY: ${{ inputs.qualify }}
-          EXTRA: ${{ steps.setup.outputs.extra }}
           NO_ZIG: ${{ steps.setup.outputs.no_zig }}
           DARWIN_MANIFEST: ${{ needs.darwin.outputs.manifest }}
           LINUX_KITS: ${{ needs.linux-kits.outputs.sha256 }}
         run: |
           if [[ "$GITHUB_JOB" == workers ]]; then
-            for name in bootstrap ${EXTRA:+"$EXTRA"}; do
-              tar --zstd -xf "$RUNNER_TEMP/$name.tar.zst" -C "$RUNNER_TEMP"
-            done
+            tar --zstd -xf "$RUNNER_TEMP/bootstrap.tar.zst" -C "$RUNNER_TEMP"
           fi
           if [[ "$INTEROP" == true ]]; then
             [[ "$TIER" == full && "$ONLY" =~ ^(native-probes|facts-probes|linux-arm64|macos-arm64)$ ]] || exit 1
             export KOVA_ZIG_EXPORT="$RUNNER_TEMP/interop"
           fi
           unset SPLIT GREEN
-          if [[ "${KOVA_COMMAND_QUALIFY:-default}" == default ]]; then unset KOVA_COMMAND_QUALIFY; fi
           if [[ "$NO_ZIG" == true ]] && command -v zig; then
-            echo "$SHARD requires a PATH without Zig" >&2
+            echo "this run requires a PATH without Zig" >&2
             exit 1
           fi
-          if [[ "$SHARD" != zig-reference ]]; then export -n SHARD; fi
+          export -n SHARD
           python3 tools/test.py "$TIER" ${AT:+--at "$AT"} ${ONLY:+--only "$ONLY"} ${SHARD:+--shard "$SHARD"}
 
       - name: Identify C-tested libraries
@@ -322,7 +288,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [bootstrap, zig-reference, fixtures]
+        shard: [bootstrap]
     env:
       SHARD: ${{ matrix.shard }}
     steps: *test-steps

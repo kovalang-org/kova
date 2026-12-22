@@ -98,7 +98,7 @@ class AsMain(unittest.TestCase):
 
 
 class Setup(unittest.TestCase):
-    def test_arm64_jobs_fetch_their_own_seed_and_only_the_mac_installs_zig(self):
+    def test_arm64_jobs_fetch_their_own_seed_and_no_zig(self):
         import seed_build
 
         def unpack(url, digest, dest):
@@ -118,9 +118,8 @@ class Setup(unittest.TestCase):
                 self.assertTrue(url.endswith(f'/bootstrap-seed-{target}-{pin.source[:9]}/kova-bootstrap-{target}.tar.gz'))
                 self.assertEqual(archive, pin.archive)
                 verify.assert_called_once_with(dest, pin.manifest)
-                # The Mac's unit tests are Zig's; on Linux, tests.yml then requires a PATH without it.
-                self.assertEqual(zig.called, target == 'macos-arm64')
-                self.assertEqual(unittest.mock.call('GITHUB_OUTPUT', 'no_zig=true') in output.mock_calls, not zig.called)
+                zig.assert_not_called()
+                output.assert_any_call('GITHUB_OUTPUT', 'no_zig=true')  # tests.yml then requires a PATH without it
 
     def test_bad_offline_seed_is_rejected_before_unpacking(self):
         import seed_build
@@ -205,53 +204,27 @@ class Setup(unittest.TestCase):
             install.assert_not_called()
             self.assertEqual(fetch.call_count, 3)
 
-    def test_single_native_lanes_install_the_seed_but_not_zig(self):
-        with (patch.dict('os.environ', TIER='main', SHARD='', GREEN='', USER='runner'),
-              patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
-              patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
-              patch.object(workflow, 'fetch'), patch.object(workflow, 'install_seed') as install):
-            for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity',
-                         'check-docs', 'ownership-fuzz', 'value-fuzz', 'native-probes'):
-                with self.subTest(only=only), patch.dict('os.environ', ONLY=only):
-                    workflow.setup('/tools')
-                    install.assert_called_once_with()
-                    install.reset_mock()
-                    zig.assert_not_called()
-            with patch.dict('os.environ', ONLY='compiler-package'):
-                workflow.setup('/tools')
-                install.assert_called_once_with()
-                zig.assert_called_once()
-
-    def test_arm_machines_test_the_candidate_and_only_linux_its_packs(self):
-        for host in ('linux-arm64', 'macos-arm64'):
-            linux = host == 'linux-arm64'
-            for only in ('', host, 'std-pack'):
-                with (self.subTest(host=host, only=only), patch.dict('os.environ', TIER='full', ONLY=only,
-                      SHARD='', GREEN='', USER='runner'), patch.object(workflow, 'as_main'),
-                      patch.object(workflow, 'host_target', return_value=host), patch.object(workflow, 'output'),
-                      patch('subprocess.run'), patch.object(workflow, 'zig') as zig, patch.object(workflow, 'fetch'),
+    def test_only_the_recorded_receipts_install_zig(self):
+        lanes = sorted({*batch.available_lanes('main'), *batch.available_lanes('full')} - set(workflow.NO_JOB))
+        self.assertIn('compiler-receipts', lanes)
+        for host in ('linux-x86_64', 'linux-arm64', 'macos-arm64'):
+            for tier, only in [('main', ''), ('full', ''), *(('full', lane) for lane in lanes)]:
+                with (self.subTest(host=host, tier=tier, only=only),
+                      patch.dict('os.environ', TIER=tier, ONLY=only, SHARD='', GREEN='', USER='runner'),
+                      patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value=host),
+                      patch.object(workflow, 'output') as output, patch('subprocess.run'),
+                      patch.object(workflow, 'zig') as zig, patch.object(workflow, 'fetch'),
                       patch.object(workflow, 'install_seed') as install):
                     workflow.setup('/tools')
-                    groups = {'c-table-parity', host} if only != 'std-pack' else set()
-                    if linux:
-                        groups.add('std-pack')
-                    self.assertEqual(install.called, bool(groups))
-                    self.assertEqual(zig.called, not linux or only != 'std-pack')
-                    self.assertEqual(batch.development_roles('full', only, host),
-                                     {'development_groups': sorted(groups)} if groups else {})
-            self.assertFalse(batch.development_roles('full', 'std-pack-diff', host))
-            for only in ('', host):  # its own lane names the machine's whole share
-                self.assertEqual(batch.development_roles('main', only, host),
-                                 {'development_groups': sorted(['c-table-parity', host])})
-                self.assertTrue(batch.needs_threads(batch.development_roles('main', only, host)))
-            alone = batch.development_roles('main', 'c-table-parity', host)
-            self.assertEqual(alone, {'development_groups': ['c-table-parity']})
-            self.assertFalse(batch.needs_threads(dict(alone, only='c-table-parity')))
+                    self.assertEqual(install.called, only not in batch.COMPILER_FREE)
+                    self.assertEqual(zig.called, only == 'compiler-receipts')
+                    self.assertEqual(unittest.mock.call('GITHUB_OUTPUT', 'no_zig=true') in output.mock_calls,
+                                     not zig.called)
 
     def test_each_machine_gets_the_other_system_s_kits(self):
         text = (WORKFLOWS / 'tests.yml').read_text()
         kits = text.split('\n  linux-kits:\n', 1)[1].split('\n  tests:\n', 1)[0]
-        lanes = {lane for lane in batch.ORDER for tier in ('main', 'full') if batch.development_roles(tier, lane, 'macos-arm64')}
+        lanes = {'macos-arm64', *batch.EVERY_MACHINE} - batch.COMPILER_FREE  # the Mac's, but those without a compiler
         self.assertEqual(set(json.loads(re.search(r"fromJSON\('(\[.*?\])'\)", kits)[1])), lanes)
         self.assertIn('tools/release/linux_kits.py', kits)
         # Failed kits leave the other machines' jobs running; the Mac's stops at the missing download.
@@ -260,23 +233,7 @@ class Setup(unittest.TestCase):
         self.assertIn('LINUX_KITS: ${{ needs.linux-kits.outputs.sha256 }}', text)
         # The Linux job fetches Darwin's in both tiers.
         self.assertIn("if: runner.os == 'Linux' && github.job != 'prepare' && needs.darwin.result == 'success'", text)
-        self.assertIn("inputs.tier == 'full' && contains(fromJSON('[\"c-table-parity\",\"linux-arm64\"]'), inputs.only)", text)
-
-    def test_full_installs_the_seed_for_the_sweep_and_static_bundle_probes(self):
-        for only in ('', 'fragment-cache', *sorted(batch.FULL_NATIVE)):
-            with (self.subTest(only=only), patch.dict('os.environ', TIER='full', ONLY=only, SHARD='', GREEN='', USER='runner'),
-                  patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
-                  patch.object(workflow, 'output') as output, patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
-                  patch.object(workflow, 'fetch'), patch.object(workflow, 'install_seed') as install):
-                workflow.setup('/tools')
-                self.assertEqual(install.call_count, 0 if only == 'fragment-cache' else 1)
-                self.assertEqual(zig.called, only in ('', 'fragment-cache', 'core'))
-                if not zig.called:
-                    output.assert_any_call('GITHUB_OUTPUT', 'no_zig=true')
-        text = (WORKFLOWS / 'tests.yml').read_text()
-        groups = json.dumps(sorted(batch.FULL_NATIVE), separators=(',', ':'))
-        self.assertIn(f"inputs.tier == 'full' && (!inputs.only || contains(fromJSON('{groups}'), inputs.only))", text)
-        self.assertIn("github.job != 'prepare' && needs.darwin.result == 'success'", text)
+        self.assertIn(f"!contains(fromJSON('{json.dumps(sorted(batch.COMPILER_FREE), separators=(',', ':'))}'), inputs.only)", text)
 
     def test_external_zig_job_only_receives_explicit_single_lane_exports(self):
         workflow_text = (WORKFLOWS / 'tests.yml').read_text()
@@ -345,33 +302,24 @@ class Matrix(unittest.TestCase):
     def test_worker_downloads_and_unpack_match_setup(self):
         text = (WORKFLOWS / 'tests.yml').read_text()
         self.assertIn('name: install-bootstrap', text)
-        self.assertIn("if: github.job == 'workers' && steps.setup.outputs.extra", text)
-        self.assertIn('name: install-${{ steps.setup.outputs.extra }}', text)
-        self.assertIn('EXTRA: ${{ steps.setup.outputs.extra }}', text)
         self.assertIn('NO_ZIG: ${{ steps.setup.outputs.no_zig }}', text)
-        run = text.split('if [[ "$GITHUB_JOB" == workers ]]; then', 1)[1].split('if [[ "$SHARD" != zig-reference', 1)[0]
+        run = text.split('if [[ "$GITHUB_JOB" == workers ]]; then', 1)[1].split('export -n SHARD', 1)[0]
         script = 'tar() { echo "$3"; }; zig() { :; }; if true; then' + run
-        for shard in set(batch.SHARDS) - set(batch.PREPARE_SHARDS):
+        for shard in batch.WORKERS:
             with (self.subTest(shard=shard), patch.dict('os.environ', TIER='main', SHARD=shard, GREEN='', ONLY='', USER='runner'),
                   patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
                   patch.object(workflow, 'output') as output, patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
                   patch.object(workflow, 'install_go') as go, patch.object(workflow, 'install_seed') as seed):
                 workflow.setup('/tools')
                 seed.assert_not_called()
-                extra = {'package': 'zig-reference', 'suites': 'fixtures'}.get(shard)
-                self.assertEqual(zig.called, shard == 'checks')
-                self.assertEqual(go.called, shard in ('checks', 'suites'))
+                zig.assert_not_called()
+                self.assertEqual(go.called, shard == 'suites')
                 outputs = dict(line.split('=') for (dest, line), _ in output.call_args_list if dest == 'GITHUB_OUTPUT')
-            env = dict(SHARD=shard, RUNNER_TEMP='/inputs', EXTRA=outputs.get('extra', ''), NO_ZIG=outputs.get('no_zig', ''))
+            env = dict(SHARD=shard, RUNNER_TEMP='/inputs', NO_ZIG=outputs.get('no_zig', ''))
             result = subprocess.run(['bash', '-ec', script], env=env, capture_output=True, text=True)
-            expected = ['/inputs/bootstrap.tar.zst']
-            if extra:
-                expected.append(f'/inputs/{extra}.tar.zst')
-            if shard != 'checks':
-                expected.append('zig')  # command -v found the poisoned PATH
-                self.assertIn('requires a PATH without Zig', result.stderr)
-            self.assertEqual(result.returncode, int(shard != 'checks'), result.stderr)
-            self.assertEqual(result.stdout.splitlines(), expected)
+            self.assertIn('requires a PATH without Zig', result.stderr)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ['/inputs/bootstrap.tar.zst', 'zig'])  # what command -v found
 
     def test_queue_and_shards(self):
         text = (WORKFLOWS / 'tests.yml').read_text()
@@ -379,7 +327,7 @@ class Matrix(unittest.TestCase):
         self.assertIn('group: tests-${{ inputs.tick && inputs.tier || github.run_id }}', text)
         self.assertIn('cancel-in-progress: false', text)
         parts = re.findall(r'^ +shard: \[([^\]]+)\]', text, re.M)
-        self.assertEqual(parts[0].split(', '), list(batch.PREPARE_SHARDS))
+        self.assertEqual(parts[0].split(', '), ['bootstrap'])
         self.assertCountEqual(', '.join(parts).split(', '), batch.SHARDS)
         self.assertIn('needs: [prepare, darwin]', text)
         self.assertIn('DARWIN_MANIFEST: ${{ needs.darwin.outputs.manifest }}', text)

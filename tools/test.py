@@ -11,13 +11,13 @@
          linux-arm64 lane; a change to the lane's own tooling runs a sample), checked-heap, sanitized-runtime
          and written-static over a runtime change's routed cases (main's checking-heap, sanitized-runtime and
          written-static lanes), the documentation examples after a compiler change (main's check-docs
-         lane), every Zig unit after a runtime change (main's debug-units lane), the runtime's C suite beyond
+         lane), the runtime's C suite beyond
          this machine (main's runtime-conformance lane, on each CI machine), the self-checking programs
          but after a change to their generator (main's value-fuzz lane), the differential, the fuzzers and
          the native probes. fast notes each one the change routes, and --only STEP runs it by hand. A commit
          that adds to fast or widens a step states the step's measured cost and what it catches that the
-         scheduled runs would catch too late (tools/gate/README.md, "Working-tree checks"). It runs on a Mac too, its cases as the macOS lane's passes; what checks
-         x86-64 Linux alone says it didn't run.
+         scheduled runs would catch too late (tools/gate/README.md, "Working-tree checks"). It runs on a Mac and on arm64
+         Linux too, its cases as that machine's lane's passes; what checks x86-64 Linux alone says it didn't run.
   main   Whole-corpus checks and diff-routed lanes on a commit of main.
   full   Every lane on a commit of main.
 
@@ -30,13 +30,13 @@ Don't wrap this script in heavy.sh: checks take their own tokens.
 import argparse
 import ast
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import io
 import json
 import os
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 import re
@@ -61,8 +61,7 @@ import uuid
 #   case_text  `fast`: text whose presence in a case's snapshot (expected*.txt) selects that case
 #   probes  `fast`: native-probes name prefixes, for a change to a probe's own files alone (its directory, the
 #           case source it builds); a change a probe checks from outside routes main's native-probes instead
-#   fast    `fast`: extra checks: 'build' (the compiler, installed), 'units' (Zig unit tests, of the changed areas:
-#           unit_filters), 'api' (std/API.txt),
+#   fast    `fast`: extra checks: 'api' (std/API.txt),
 #           'checked-heap', 'sanitized-runtime' (those modes over the changed and routed cases),
 #           'value-fuzz' (soundness/value_fuzz.py, seeds FAST_VALUE_SEEDS: a change to the generator itself),
 #           'cli-smoke' (one item per CLI-output consumer), 'check' (`kova check` of the changed and routed
@@ -83,20 +82,12 @@ import uuid
 #           documentation example, with the changed compiler), 'check sample' (kova check of
 #           target_cases.sample over every subject), 'linux-arm64' (above), 'linux-arm64 corpus' (the lane over
 #           every case), 'checked-heap', 'sanitized-runtime', 'written-static' (over the routed cases; main's lanes
-#           of the first two add them: main_cases), 'units' (every Zig unit test, after a runtime change, whose own
-#           suite is runtime-conformance), 'runtime-conformance targets' (that suite for arm64 Linux and macOS)
+#           of the first two add them: main_cases), 'runtime-conformance targets' (that suite for arm64 Linux and macOS)
 #   python  `fast`, and the batch's python-tests beside GATE_PYTHON: folders of Python unit tests
 #   gate    main: lanes beyond the always-on checks (GATE_ALWAYS)
 C_ABI = ('c_library', 'export', 'cabi')
 RUNTIME_LANES = frozenset({'sanitized-runtime', 'written-static', 'runtime-probes'})
-DRIVER_CORE = r'src/driver/(?:route|fragment_cache_test|plan_receipt)\.zig$'
-CORE_SOURCE = (r'compiler/(?:cmd/kova/|src/(?:(?:core|mir|checked)/|start\.|native_|target_route|route_gap|check_report))|'
-               rf'(?:src/(?:core|mir)/.*\.zig$|src/driver/(?:core_oracle|diagnose)\.zig$|{DRIVER_CORE}'
-               r'|src/(?:main|facts|value_types|checked_walk)\.zig$)')
-# Writers of the build/test/diagnostic contract, not the whole driver or checker.
-CLI_OUTPUT = (r'src/(?:(?:main|diag|io_failure|native/report)\.zig|driver/'
-              r'(?:cli|target|diagnose|test_selection|test_replay|run_tests|core_oracle|programs|'
-              r'build_outputs|library|link_report|native_build|route)\.zig)$')
+CORE_SOURCE = r'compiler/(?:cmd/kova/|src/(?:(?:core|mir|checked)/|start\.|native_|target_route|route_gap|check_report))'
 
 
 @dataclass(frozen=True)
@@ -119,35 +110,9 @@ class Route:
 GATE_PYTHON = ('tools/gate', 'tools')
 PYTHON_ONLY = {'py-' + Path(folder).name: folder for folder in (*GATE_PYTHON, 'tests/probes')}
 PYTHON_ONLY['selfhost-units'] = 'tools/selfhost'
-ZIG_INTEGRATIONS = {
-    'tools/gate': ('zig fmt', ['test_test_cli.Fast.test_zig_format_checks_the_whole_snapshot_without_rewriting']),
-    'tools': ('arm64 assembler and C ABI tables', ['test_arm64_encodings', 'test_c_abi_tables']),
-}
-FIXTURE_SCHEMA = 'tools/selfhost/fixture-schema.txt'
-
-
-def fixture_schema_sources():
-    """The paths whose edit can change the seam fixtures' committed wire schema: its printer, the build step and
-    codec, and the file of each type it describes, which the entry's Zig type name gives (`checker.tables.Signature`:
-    src/checker/tables.zig). A type that enters the schema does so through a field of a type already in it."""
-    root = Path(__file__).resolve().parents[1]
-    files = {'build.zig', FIXTURE_SCHEMA, 'src/fixture_schema.zig', 'src/checker/std_prefix_wire.zig',
-             'src/driver/fixture_rows.zig'}
-    schema = root / FIXTURE_SCHEMA
-    for line in schema.read_text().splitlines() if schema.is_file() else ():
-        if line[:1] in ('', ' ', '#'):
-            continue
-        # A generic's name holds its arguments' names too: `enums.EnumSet(core.opt_policy.Pass)`.
-        for name in re.findall(r'[A-Za-z_][\w.]*', line.split(' ', 1)[0]):
-            parts = name.split('.')
-            files.update(next(([path] for k in range(len(parts) - 1, 0, -1)
-                               if (root / (path := 'src/' + '/'.join(parts[:k]) + '.zig')).is_file()), []))
-    return '(?:' + '|'.join(re.escape(path) for path in sorted(files)) + ')$'
-
 
 # Kova modules split several former files (notably the driver, instruction
-# encoders and checker). Match their contracts, including tests and generated
-# inputs, without selecting Zig unit tests for changes to the Kova package.
+# encoders and checker). Match their contracts, including tests and generated inputs.
 KOVA_NATIVE = (r'compiler/src/(?:(?:abi|core|lower|mir|native|opt|image|link|target)/|native_|cross_cc|target_route'
                r'|sanitized_image|c_build/system_link|(?:build|run|test)_command|test_cache|backend_report|route_gap'
                r'|library_outputs|checker/target_limit|seam/fragment_hashes)')
@@ -158,25 +123,23 @@ KOVA_CLI = (r'compiler/(?:cmd/kova/|src/(?:start\.|command_|\w+_command\.|\w+_re
             r'|source_std|std_executable|std_units|checker/target_limit))')
 
 ROUTES = (
-    Route('compiler source', r'(?:src/|lib/|vendor/|build(?:_runtime)?\.zig)(?!.*\.md$)', fast=frozenset({'units', 'build'}),
+    Route('library, runtime or vendored source', r'(?:lib|vendor)/(?!.*\.md$)',
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
-    Route('C reader archive', r'(?:build\.zig(?:\.zon)?$|src/c_header(?:_\w+)?\.zig$|vendor/(?:aro|cread)/(?!.*\.md$)'
-          r'|tools/(?:static_archive\.zig|cread\.py|check_cread_archive\.py)$)', fast=frozenset({'cread-archive'})),
-    Route('C table parity', r'(?:compiler/(?:src/c_table/|pilots/c_table/|c\.h$)|src/c_(?:header.*|symbols|target)\.zig$'
-          r'|vendor/(?:aro|cread)/(?!.*\.md$)|tools/selfhost/c_table_parity\.py$)', fast=frozenset({'c-table-parity'})),
+    Route('C reader archive', r'(?:vendor/(?:aro|cread)/(?!.*\.md$)|tools/(?:static_archive\.zig|cread\.py|check_cread_archive\.py)$)',
+          fast=frozenset({'cread-archive'})),
+    Route('C table parity', r'(?:compiler/(?:src/c_table/|pilots/c_table/|c\.h$)|vendor/(?:aro|cread)/(?!.*\.md$)'
+          r'|tools/selfhost/c_table_parity\.py$)', fast=frozenset({'c-table-parity'})),
     # What a program for arm64 Linux is made of: by hand, a sample of the cases that pass there.
-    Route('code generation or std', KOVA_NATIVE + rf'|(?:src/(?:core|lower|opt|mir|native|image)(?:/|\.zig$)'
-          rf'|{DRIVER_CORE}|src/system_cc\.zig$|lib/std/)(?!.*\.md$)',
+    Route('code generation or std', KOVA_NATIVE + r'|lib/std/(?!.*\.md$)',
           fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64'})),
     # How a program for arm64 Linux is built: by hand, every case, to find new passes too.
-    Route('arm64 code', r'compiler/src/(?:abi/arm|native/arm64/|mir/(?:emit_arm64|env)|link/elf|target/|target_route)|'
-          r'src/(?:native/arm64/|mir/(?:emit_arm64|arm64_env)\.zig|native/elf\.zig|target\.zig)',
+    Route('arm64 code', r'compiler/src/(?:abi/arm|native/arm64/|mir/(?:emit_arm64|env)|link/elf|target/|target_route)',
           fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64 corpus'})),
     # The lane's own tooling, which runs and judges the cases: the sample; by hand, every case.
-    Route('arm64 case lane', r'(?:src/cases(?:/|\.zig)|tests/targets/|tools/target_cases\.py$)',
+    Route('arm64 case lane', r'(?:tests/targets/|tools/target_cases\.py$)',
           fast=frozenset({'linux-arm64'}), hand=frozenset({'linux-arm64 corpus'})),
     # The case runner's own checks: its check mode over a sample of every subject too.
-    Route('case runner', r'src/cases(?:/|\.zig$)|tools/gate/(?:check_cases|run_cases|written_cases|case_cache|case_runtime|case_program|case_snapshot|case_files|case_watch)\.py$',
+    Route('case runner', r'tools/gate/(?:check_cases|run_cases|written_cases|case_cache|case_runtime|case_program|case_snapshot|case_files|case_watch)\.py$',
           fast=frozenset({'check sample'})),
     Route('written runner', r'tools/gate/(?:written_cases|case_program)\.py$', fast=frozenset({'linux-arm64'})),
     # Build the compiler, then test the edited modules (fast_plan's kova_steps).
@@ -199,26 +162,18 @@ ROUTES = (
     Route('compiler comparison', r'(?:tools/selfhost/|compiler/(?:src/(?:lexer|parser|ast|doc)|cmd/kova_format)/)',
           fast=frozenset({'selfhost'})),
     Route('self-host tools', r'tools/selfhost/', python=('tools/selfhost',)),
-    # The seam fixtures' writers and readers follow the checked row types: capture and replay one small program,
-    # from source and with the installed std packs.
-    Route('seam fixtures', r'(?:src/(?:checked\w*|seam_wire|std_pack|checker/std_prefix_wire|driver/(?:\w+_fixture|fixture_rows)'
-          r'|core/(?:backend_fixture|opt/kernel_wire))\.zig|tools/selfhost/(?:seam_(?:fixtures|corpus)\.py|seam_smoke\.kova))$',
-          fast=frozenset({'seam-fixtures'})),
-    Route('seam fixture schema', fixture_schema_sources(), fast=frozenset({'fixture-schema'})),
     Route('docs', r'(?:docs/.*\.md$|tools/(?:check_docs(?:_integration)?|test_check_docs|unwrap_md)\.py$)',
           fast=frozenset({'docs'})),
     # Each std module's C, built for programs and libraries; a library's object keeps its exports alone.
     Route('std C', r'compiler/src/(?:c_build/|build_package_c|std_|target/cflags|sanitized_image|seam/fragment_hashes)|'
-          r'(?:lib/std/.*\.(?:c|h|S|inc)|lib/std/kova\.toml|src/(?:std_c|cflags)\.zig)$',
+          r'(?:lib/std/.*\.(?:c|h|S|inc)|lib/std/kova\.toml)$',
           cases=('crypto', 'math', 'password')),
-    Route('library symbols', r'compiler/src/(?:library_outputs|link/elf_keep)|src/driver/(?:library|elf_keep)\.zig$', cases=C_ABI),
+    Route('library symbols', r'compiler/src/(?:library_outputs|link/elf_keep)', cases=C_ABI),
     # Whether a warm build reuses every C object: a flag the cache refuses recompiles all C each build.
-    Route('C object cache', r'compiler/src/(?:c_build/|c_objects|c_input|build_package_c|target/cflags)|'
-          r'src/(?:objects|cflags|c_cache|c_tools|c_include_closure|host/c_include_trace'
-          r'|driver/native_build)\.zig$', gate=frozenset({'native-probes'})),
-    # Where C calls and entries are placed: the probe that pairs Kova and C across every shape.
-    Route('C calling convention', KOVA_ABI + r'|src/core/(?:abi(?:/|\.zig$)|foreign\.zig$|c_entry\.zig$)', cases=C_ABI,
+    Route('C object cache', r'compiler/src/(?:c_build/|c_objects|c_input|build_package_c|target/cflags)',
           gate=frozenset({'native-probes'})),
+    # Where C calls and entries are placed: the probe that pairs Kova and C across every shape.
+    Route('C calling convention', KOVA_ABI, cases=C_ABI, gate=frozenset({'native-probes'})),
     # Only the native lanes exercise musl and the macOS SDK on their respective hosts.
     Route('runtime conformance inputs', r'tools/(?:build_runtime|macos_target)\.py$|vendor/runtime/.*\.tar\.xz$|'
           r'compiler/src/target/target\.kova$', gate=frozenset({'runtime-conformance'})),
@@ -228,7 +183,8 @@ ROUTES = (
     Route('macOS runtime heap', r'(?:vendor/mimalloc/|tools/heap_names\.py$)',
           fast=frozenset({'runtime-conformance'}), hand=frozenset({'runtime-conformance targets'}),
           gate=frozenset({'runtime-conformance'})),
-    Route('arm64 instruction vectors', r'compiler/src/abi/arm_encode\.test\.kova$', python=('tools',)),
+    # The tables two of the tools' tests check: the arm64 encoder's and the C ABI's, whose test also reads Clang's.
+    Route('arm64 instruction vectors and C ABI tables', r'compiler/src/abi/(?:arm_encode\.test\.kova$|testdata/)', python=('tools',)),
     Route('tools', r'(?:tools|tests/probes)/.*\.py$', python=GATE_PYTHON),
     # Git hooks are Python scripts without the suffix; tools/test_private_refs.py runs them.
     Route('git hooks', r'tools/hooks/', python=('tools',)),
@@ -247,22 +203,17 @@ ROUTES = (
     # The independent check baseline binds the entire case, including its snapshot.
     Route('case', r'tests/cases/[^/]+/([^/]+)/', cases=(r'\1',), python=('tools/selfhost',),
           fast=frozenset({'checked-heap', 'linux-arm64 cases'})),
-    Route('command line and package lookup', r'compiler/(?:cmd/kova/|src/(?:start\.|command_|doc_command|test_selection|std_executable|std_units))|'
-          r'src/(?:main\.zig|driver/(?:cli|target|doc)\.zig)$',
+    Route('command line and package lookup', r'compiler/(?:cmd/kova/|src/(?:start\.|command_|doc_command|test_selection|std_executable|std_units))',
           fast=frozenset({'api'}), gate=frozenset({'native-probes'})),
     # buildSearchIndex uses docTopicsModule's top-level Markdown and loadStdEmbedded's Kova sources.
     # Match whole std files: declarations as well as comments affect search and lookup.
-    Route('doc lookup and search', r'(?s)(?:compiler/src/doc_(?:api|command|search|topics)(?:\.test)?\.kova|'
-          r'src/(?:api|doc_index_gen|driver/doc(?:_search|_topics)?)\.zig'
+    Route('doc lookup and search', r'(?s)(?:compiler/src/doc_(?:api|command|search|topics)(?:\.test)?\.kova'
           r'|docs/[^/]*\.md|lib/std/.*\.kova)\Z', case_globs=('*/*/docs.txt', '*/*/expected-doc.txt')),
-    Route('CLI output contract', KOVA_CLI + '|' + CLI_OUTPUT + r'|tools/(?:kova_output|cli_smoke|gate/extras)\.py$',
+    Route('CLI output contract', KOVA_CLI + r'|tools/(?:kova_output|cli_smoke|gate/extras)\.py$',
           fast=frozenset({'cli-smoke'})),
-    Route('build outputs', r'compiler/src/(?:build_outputs|library_outputs|output_products)|'
-          r'src/driver/(?:build_outputs|library)\.zig$', gate=frozenset({'native-probes'})),
-    Route('package initialization', r'compiler/src/(?:package|command_line|init\.)|'
-          r'src/(?:package|driver/(?:cli|init))\.zig$', gate=frozenset({'native-probes'})),
-    Route('Git dependencies', r'compiler/src/(?:package|command_line|add\.)|'
-          r'src/(?:deps|package|driver/(?:add|cli))\.zig$',
+    Route('build outputs', r'compiler/src/(?:build_outputs|library_outputs|output_products)', gate=frozenset({'native-probes'})),
+    Route('package initialization', r'compiler/src/(?:package|command_line|init\.)', gate=frozenset({'native-probes'})),
+    Route('Git dependencies', r'compiler/src/(?:package|command_line|add\.)',
           cases=('deps', 'err_manifest', 'doc_deps', 'doc_written_deps', 'doc_written_partial_deps'),
           gate=frozenset({'native-probes'})),
     Route('native probe', r'tests/probes/([^/]+)/', probes=(r'\1',)),
@@ -285,27 +236,23 @@ ROUTES = (
     # A probe's C host binds runtime names; main's runtime-probes lane would be the first to build it.
     Route('runtime', r'lib/runtime/', cases=C_ABI, gate=RUNTIME_LANES | {'runtime-conformance'},
           fast=frozenset({'runtime-conformance', 'probe-c'}),
-          hand=frozenset({'checked-heap', 'sanitized-runtime', 'written-static', 'units', 'runtime-conformance targets'})),
-    Route('value walks', r'compiler/src/(?:core/|opt/memory|checker/.*(?:format|operators))|'
-          r'src/(?:core/(?:clone|display|drop|translate|values|walk)|checker/(?:format|operators))\.zig$',
+          hand=frozenset({'checked-heap', 'sanitized-runtime', 'written-static', 'runtime-conformance targets'})),
+    Route('value walks', r'compiler/src/(?:core/|opt/memory|checker/.*(?:format|operators))',
           gate=frozenset({'runtime-probes'})),
     Route('link or std I/O', r'compiler/src/(?:link/|native_link|native/(?:static_)?link)|'
-          r'(?:src/native/(?:static_)?link|lib/std/(?:net|io|fs|task|process)\b)', gate=RUNTIME_LANES),
-    Route('lowering, optimiser or native', KOVA_NATIVE + r'|compiler/src/(?:host|hosted|store)/|'
-          r'src/(?:lower|opt|mir|native|host|image|system_cc)(?:/|\.zig$)',
+          r'lib/std/(?:net|io|fs|task|process)\b', gate=RUNTIME_LANES),
+    Route('lowering, optimiser or native', KOVA_NATIVE + r'|compiler/src/(?:host|hosted|store)/',
           gate=frozenset({'native-probes'})),
     # Syntax, formatting and diagnostic handling can all change the check verdict.
     Route('front end', r'compiler/src/(?:(?:parser|lexer|ast|diag|doc)/|format_probe|fixes|apply[._]|check_report'
-          r'|check_command|test_command|source_std|std_headers)|'
-          r'src/(?:parser(?:/.*)?|lexer|ast|format|doc|diag|driver/(?:diagnose|fixes))\.zig$',
+          r'|check_command|test_command|source_std|std_headers)',
           fast=frozenset({'check'}), hand=frozenset({'check sample'})),
-    Route('checker', r'compiler/src/(?:checker|checked|seam)/|'
-          r'src/(?:checker(?:/|\.zig$)|driver/iterator_captures_test\.zig$)',
+    Route('checker', r'compiler/src/(?:checker|checked|seam)/',
           fast=frozenset({'check'}), hand=frozenset({'check sample'})),
-    Route('move, view or spawn rules', r'compiler/src/checker/|'
-          r'src/checker/(?:moves|views|concurrency|held)\.zig$',
+    Route('move, view or spawn rules', r'compiler/src/checker/',
           gate=frozenset({'ownership-fuzz'})),
-    Route('crypto, x509 or tls', r'lib/std/(?:crypto|x509|tls)/', gate=frozenset({'tls-suites'})),
+    Route('crypto, x509 or tls', r'lib/std/(?:crypto|x509|tls)/',
+          gate=frozenset({'tls-suites', 'native-probes'})),  # crypto-key-wipe reads what they free
     Route('bench', r'bench/', python=('bench',), gate=frozenset({'bench'})),
     # A representative few of the HTTP client's and TLS's own cases: the client, its streams and redirects; a
     # handshake each of TLS 1.3 and 1.2, and HTTPS over them; certificate verification, alone and in a handshake.
@@ -333,79 +280,66 @@ class Lint:
 # few seconds on their first compile). Each script declares in `READS` the paths it reads, as a pattern from the repository root,
 # and `fast` runs every lint a changed path matches, or its script or test does: what a lint reads is stated once,
 # beside the code that reads it, so a file it starts to read or a file added where it reads is routed with no
-# table to update. tools/gate/test_test_cli.py checks each READS against the files its lint opens, and that the
-# scripts `zig build test-units` runs are lints too.
+# table to update. tools/gate/test_test_cli.py checks each READS against the files its lint opens.
 LINTS = {
     'markdown': Lint('tools/unwrap_md.py', ('--check',), each=True),  # prose one line a paragraph
     'doc-links': Lint('tools/doc_links.py', ('--check',)),  # Markdown links and paths, to what exists
-    'src-map': Lint('tools/src_map.py', ('--check',)),  # src/MAP.md is current
-    'core-lint': Lint('tools/core_lint.py'),  # checked expression tags, MIR stores' readers
-    'table-reads': Lint('tools/table_reads.py'),  # shared declarations through accessors
     'host-lint': Lint('tools/host_lint.py'),  # host code only under src/host/
     'runtime-layout': Lint('tools/runtime_layout.py'),  # the runtime's OS and processor code where they belong
     'std-c-names': Lint('tools/std_c_names.py', ('--check',)),  # each std module's names header is current
     'heap-names': Lint('tools/heap_names.py', ('--check',)),  # the macOS runtime heap's names header is current
 }
 # Checks that run on every whole main or full run.
-GATE_ALWAYS = ('debug-units', 'python-tests', 'kova-check', 'zig-fmt', 'release-build',
-               'cases', 'cases-diagnostics', 'difftest', 'checking-heap', 'test-slow', 'check-docs', 'core', 'linux-arm64',
+GATE_ALWAYS = ('python-tests', 'kova-check',
+               'cases', 'cases-diagnostics', 'difftest', 'checking-heap', 'check-docs', 'core', 'linux-arm64',
                'macos-arm64', 'c-table-parity')
 # Lanes that main routes by change and full always includes.
 GATE_TRIGGERED = ('native-probes', 'sanitized-runtime', 'written-static', 'runtime-probes',
                   'ownership-fuzz', 'value-fuzz', 'tls-suites', 'bench', 'runtime-conformance')
-FULL_ONLY = ('incremental', 'check-cache', 'fragment-cache', 'native-accept', 'release-units', 'hand-probes', 'matrix', 'release-compile',
+FULL_ONLY = ('build-pairs', 'native-accept', 'hand-probes', 'matrix', 'release-compile',
              'core-acceptance', 'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value', 'linux-arm64-16k',
-             'std-pack-build', 'std-pack', 'std-pack-diff', 'std-prefix-diff')
+             'std-pack', 'std-pack-diff')
 SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 # The case modes whose main lane runs a fixed set: a route that leaves one to main has the lane add its routed cases.
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
-FAST_ONLY = (*PYTHON_ONLY, 'units', 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
-             'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'zig-fmt', 'std-check', 'core', 'cli-smoke', 'selfhost',
-             'compiler-tests', 'compiler-receipts', 'command-ratchet', 'seam-fixtures', 'fixture-schema', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
+FAST_ONLY = (*PYTHON_ONLY, 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
+             'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'std-check', 'core', 'cli-smoke', 'selfhost',
+             'compiler-tests', 'compiler-receipts', 'command-ratchet', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
 RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'child-pid-detach', 'launch-state',
                   'allocator-family', 'nonblocking-panic', 'tty-fatal', 'system-cc', 'c-ring-host',
                   'value-walk-growth-oom')
 # A detached branch commit can run a single lane only for changes to that lane's own tooling.
 # Routine inputs (compiler and runtime sources, case packages) don't authorize a whole lane.
-RUNNER_CODE = r'(?:src/cases(?:/[^/]+)?\.zig$|tools/gate/chunks\.py$)'
+RUNNER_CODE = r'tools/gate/(?:chunks|check_cases|run_cases|written_cases|case_\w+)\.py$'
 MATRIX_CODE = r'tools/soundness/(?:gen|run|driver|packs|packed|slices|kinds|views|moves|drops|same_call)\.py$'
-BUILD_CODE = r'build(?:_runtime)?\.zig(?:\.zon)?$'
 LANE_PATHS = {
-    'debug-units': BUILD_CODE,
-    'c-table-parity': rf'(?:{BUILD_CODE}|tools/selfhost/c_table_parity\.py$)',
+    'c-table-parity': r'tools/selfhost/c_table_parity\.py$',
     'python-tests': r'(?:tools/.*\.py$|bench/test_.*\.py$|tests/probes/test_.*\.py$)',
     'kova-check': RUNNER_CODE,
     'compiler-package': r'tools/(?:gate/batch|test|selfhost/(?:oracle|formatter_smoke|frontend|compare))\.py$',
-    'check-cache': RUNNER_CODE,
-    'fragment-cache': RUNNER_CODE,
-    'std-pack-build': BUILD_CODE,
+    'compiler-receipts': r'tools/(?:selfhost/(?:receipts|seam_fixtures)|zig_reference|shared_build)\.py$',
     'std-pack': RUNNER_CODE,
     'std-pack-diff': RUNNER_CODE,
-    'std-prefix-diff': RUNNER_CODE,
-    'release-build': BUILD_CODE,
-    'case-containment': (r'(?:src/(?:cases(?:\.zig|/pool\.zig)|host/case_group\.zig)|tools/heavy\.sh|'
+    'case-containment': (r'(?:tools/heavy\.sh|'
                          r'tools/gate/(?:case_containment\.c|(?:check_containment|case_watch|check_cases|case_program)\.py))$'),
     'case-classes': RUNNER_CODE,
     **dict.fromkeys(('cases', 'cases-diagnostics', 'checking-heap', 'sanitized-runtime',
                      'written-static', 'release-compile'), RUNNER_CODE),
     'difftest': r'tools/difftest[^/]*\.(?:py|jsonl)$',
     'runtime-conformance': r'tools/runtime_conformance\.py$',
-    'test-slow': BUILD_CODE,
     'check-docs': r'tools/check_docs\.py$',
-    'zig-fmt': r'tools/(?:test\.py|gate/batch\.py)$',
     'native-probes': r'tests/probes/.*\.(?:py|sh)$',
-    'release-units': BUILD_CODE,
     'native-accept': r'bench/native_accept\.py$',
     'bench': r'tools/gate/extras\.py$',
     'tls-suites': r'tools/tls_suites/.*\.(?:sh|py)$',
-    'incremental': r'tools/incremental/.*\.py$',
+    'build-pairs': r'tools/incremental/.*\.py$',
     'hand-probes': r'tools/soundness/(?:(?:driver|run|packs|packed|slices)\.py$|probes/)',
     'ownership-fuzz': r'tools/soundness/(?:fuzz|driver)\.py$',
     'value-fuzz': r'tools/soundness/(?:value_fuzz\.py$|declines/)',
     'matrix': MATRIX_CODE,
     'facts-matrix': rf'(?:{MATRIX_CODE}|tools/facts_check\.py$)',
-    'core': r'tools/core_(?:(?:lint|check|casebook)\.py$|cases/)',
+    'core': r'tools/core_(?:(?:check|casebook|computed)\.py$|cases/)',
     'core-acceptance': r'tools/core_acceptance\.(?:py|json)$',
     'core-lox': r'(?:tools/core_lox\.py$|bench/scoreboard_inputs\.py$|bench/frozen/oracle/)',
     'facts': r'(?:tools/(?:facts_check|gate/(?:check_cases|run_cases|chunks))\.py$|bench/(?:build_cost|scoreboard_inputs)\.py$)',
@@ -419,24 +353,20 @@ ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / 'tools/gate'
 CHECK_RUNNER = str(GATE / 'check_cases.py')
 HEAVY = str(ROOT / 'tools/heavy.sh')
-SHARED_BUILD = str(ROOT / 'tools/shared_build.py')
-# Where fast installs the ReleaseFast compiler that builds and tests compiler/, and the copy of compiler/ it does so
-# in: one each per checkout, kept between runs.
-RELEASE_PREFIX = ROOT / 'zig-out/release-fast'
-COMPILER_SCRATCH = ROOT / 'zig-out/fast-compiler'
+# The copy of compiler/ that fast builds and tests, one per checkout, kept between runs.
+COMPILER_SCRATCH = ROOT / 'kova-out/fast-compiler'
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(GATE), str(ROOT / 'tools')]
 from core_check import routed_sections  # noqa: E402
-from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, case_rows, check_rows, diagnostic_only, select, stage_cases  # noqa: E402
-from verdicts import (DIFFTEST, SUMMARY, UNITS, build as build_verdict, c_table as table_verdict,  # noqa: E402
-                      cases as case_verdict, completed, excerpt, probe_receipts, require, target_skips)
+from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, diagnostic_only, select, stage_cases  # noqa: E402
+from verdicts import (DIFFTEST, SUMMARY, c_table as table_verdict,  # noqa: E402
+                      completed, excerpt, probe_receipts, require)
 import cread  # noqa: E402
 import verify_switch  # noqa: E402
 import native_assets  # noqa: E402
 import seed_build  # noqa: E402
 import batch  # noqa: E402
-import zig_reference  # noqa: E402
-import shared_build  # noqa: E402
+import dev_compiler  # noqa: E402
 from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGETS,  # noqa: E402
                           RUNNER as target_runner, check as target_check, host_target, load_probe_runner, missing_cross_c_tools,
                           main_checkout, read_ratchet, recordable, sample as target_sample, CHECK_SAMPLE_PER_SUBJECT,
@@ -457,8 +387,8 @@ X86_LINUX_STEPS = {
     'cli-smoke': 'what the lanes read of the command line, including internal recorder output',
     'heavy-queue': "heavy.sh, a shared x86-64 Linux host's queue",
     'python': "the tools' unit tests, written for the x86-64 Linux host most of the tools serve",
-    'probes': "the native probes, x86-64 Linux's programs and expectations (`zig build native-probes` skips them "
-              'elsewhere)',
+    'probes': "the native probes, x86-64 Linux's programs and expectations (that machine's "
+              'lane runs those that apply there)',
 }
 
 
@@ -493,8 +423,6 @@ HAND = {
                           'sanitized-runtime', 'it'),
     'written-static': ('written-static over the routed cases', "main's written-static lane runs every executable case",
                        'written-static', 'it'),
-    'units': ('the Zig unit tests a runtime change could reach', "main's debug-units lane runs every one", 'units',
-              'every one'),
     # The build compiles the runtime for both already (the static bundles, macOS's archives), which finds a name the
     # other OS lacks.
     'runtime-conformance targets': ("the runtime's C suite for arm64 Linux and macOS",
@@ -505,20 +433,6 @@ HAND = {
 RUN_WHOLE = frozenset({'docs', 'check sample'})
 # Set for fast's Python suites: tools/gate/test_heavy.py then leaves heavy.sh's queue to the 'heavy-queue' step.
 HEAVY_QUEUE_TEST = 'KOVA_HEAVY_QUEUE_TEST'
-VERIFY = '-Dverify-lowered=true'
-# The unit tests that read std's sources as data: `std_units`, `std_c`, `std_reach`; `api`; `doc`, `doc_search`, ...
-STD_UNIT_TESTS = ('std_', 'api.', 'doc')
-# Unit tests outside a file's own area that exercise it, as (paths, test name filter): an integration test lives
-# above the code it reaches, so a change on either side of the seam runs it.
-SEAM_TESTS = (
-    (DRIVER_CORE, 'core.'),
-    (r'src/(?:image|system_cc)(?:/|\.zig$)', 'native.'),
-    (r'src/(?:core|package_store)(?:/|\.zig$)', 'driver.fragment_cache_test.'),
-    (r'src/checker(?:/|\.zig$)', 'driver.iterator_captures_test.'),
-    (r'src/driver/iterator_captures_test\.zig$', 'checker.'),
-    (r'src/checker/world_tests\.zig$', 'driver.std_units.'),
-    (r'src/native/writer\.zig$', 'driver.backend_test.'),
-)
 # Over this many changed paths, `fast`'s private-reference check scans the whole snapshot: an argument list's bound.
 PRIVATE_REFS_PATHS = 2000
 
@@ -550,7 +464,7 @@ def lint_command(name, read=(), root=ROOT):
 def whole_lints(root=ROOT):
     """Each lint of the tree at `root` over the whole tree, as main's python-tests lane runs them: `fast` runs one
     only after a change to what it declares it reads, so a wrong declaration, or a lint that fails with no change of
-    its own (a new Zig), still turns main red."""
+    its own, still turns main red."""
     tracked = [path for path in git('ls-files', '-z', cwd=root).split('\0') if path]
     return {name: lint_command(name, [path for path in tracked if LINT_PATHS[name].match(path)], root)
             for name, lint in LINTS.items() if (root / lint.script).is_file()}
@@ -668,13 +582,6 @@ class Step:
     threaded: bool = False
 
 
-# The steps that run the compiler or the case runner `build` installs: they start once `build` passed.
-# Every other step starts at once, beside `build`, a `zig build` step too (docs, difftest, probes, cases):
-# Zig's cache builds an artifact two of them need once, and the install replaces a file whole.
-AFTER_BUILD = frozenset({'std-check', 'api', 'core', 'cli-smoke', 'c-table-parity', 'value-fuzz',
-                         'seam-fixtures', *SUPPLEMENTAL, *TARGETS})
-
-
 def routable_probe(name):
     """A live probe that isn't opt-in: an opt-in probe runs only when named by hand. `name` is a
     probe's directory under tests/probes, or one of its variants, as `warm-object-cache-system`."""
@@ -729,7 +636,7 @@ def fast_compiler(modules, cases):
 
 
 def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snapshot_checks=False, update=False,
-              cold=False, receipt_drivers=(), development=False, compiler_mode=None, no_darwin=None):
+              cold=False, receipt_drivers=(), compiler_mode=None, no_darwin=None):
     """The steps `fast` runs for `changed`, and the routes behind them; `cold` runs compiler/'s tests without the
     pass cache."""
     routes = matches(changed)
@@ -758,13 +665,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     probes = sorted(p for p in set(probes) if routable_probe(p)) if only in (None, 'probes') else []
     heavy = queued('test')
     steps = []
-    dev = str(scratch / 'bootstrap/dev/bin/kova') if development else None
-    native = dev or 'zig-out/bin/kova'
-    python_check = development and X86_LINUX
-
-    def zig_build(*targets):
-        # Through the per-user store of installs: a checkout with the same Zig build inputs reuses one built before.
-        return [sys.executable, '-B', SHARED_BUILD, *heavy, 'zig', 'build', *targets, VERIFY, '--summary', 'line']
+    dev = str(fast_kova(scratch))
     # In HAND's order: a route's checks are a set. A case mode this machine's lane lacks can't run here at all.
     lacks = {mode: HOST_PASSES['cases'].target for mode in SUPPLEMENTAL if HOST_PASSES and mode not in HOST_PASSES}
     notes = list(dict.fromkeys(
@@ -777,33 +678,25 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         notes.append("not run: broad compiler checks: main's compiler-package lane runs the command comparison and "
                      'inventory sweep and all package tests; use --only command-ratchet or --only compiler-tests')
         if 'compiler-receipts' not in extra:
-            notes.append("not run: full receipt suite: main's compiler-package lane runs all receipts; "
-                         '--only compiler-receipts runs the routed drivers here')
+            notes.append("not run: the receipt drivers' build: main's compiler-package lane builds every one; "
+                         '--only compiler-receipts builds the routed drivers here')
     wants_ratchet = only == 'command-ratchet'
-    auto_candidate = wants_ratchet and not os.environ.get('KOVA_COMMAND_CANDIDATE')
-    qualification = command_qualification() if wants_ratchet else None
-    if auto_candidate and dev and X86_LINUX:
-        qualification = qualification or batch.DEFAULT_COMMAND_MODE
-    elif qualification:
-        raise ValueError('KOVA_COMMAND_QUALIFY requires the Linux x86-64 development compiler and automatic candidate')
-    needs_pair = wants_ratchet and qualification != 'baseline-python'
+    if wants_ratchet and not X86_LINUX:
+        raise ValueError("command-ratchet: its recorded results are x86-64 Linux's")
 
     def selected(name):
         return only == name or (only is None and name in extra)
 
     def add(name, why, argv=None, run=None, cwd=ROOT, passing=(0,), prepare=None, validate=None, env=None, after=(), threaded=False):
         # Prerequisites are planned from the selected checks below.
-        if (only in (None, name) or name in ('build', 'release-build', 'compiler-build')
+        if (only in (None, name) or name == 'compiler-build'
                 or (only == 'cases' and not update and name == 'selfhost-units')
                 or (only == 'selfhost' and name in ('selfhost-units', 'compiler-tests'))):
-            # A host pass runs the installed runner.
-            if name in AFTER_BUILD or name in HOST_PASSES or (dev and name in ('cases', 'probes')):
-                after = ('build', *after)
             steps.append(Step(name, why, argv, run, cwd, passing, prepare, validate, after=after, env=env, threaded=threaded))
 
     def host_pass(name, why, case_pass, where, names, report, *flags, prepare=None):
         """The step `name`: `case_pass` of this machine's lane over `names` in `where`, judged by its ratchet."""
-        add(name, why, [*queued('cases'), 'zig-out/bin/cases', native, str(where), *case_pass.zig_flags, *flags,
+        add(name, why, [*queued('cases'), sys.executable, '-B', CHECK_RUNNER, dev, str(where), *case_pass.flags, *flags,
                         f'--jobs={CASE_JOBS}', f'--report={report}'],
             passing=(0, 1, 125), prepare=prepare,  # a failed or declined case is its ratchet's to judge
             validate=partial(target_verdict, case_pass.ratchet, report, update and recordable(case_pass.ratchet, False),
@@ -817,11 +710,6 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         else:
             why, paths = f'{n} changed file{"s" * (n != 1)}', ['--', *changed.paths]
         add('private-refs', why, [sys.executable, '-B', str(ROOT / 'tools/private_refs.py'), '--strict', *paths])
-    if snapshot_checks and only in (None, 'zig-fmt'):
-        paths = None if only else changed.paths
-        if zig_files := snapshot_zig_files(paths):
-            scope = 'all' if only else 'changed'
-            add('zig-fmt', f'{scope} Zig files in the snapshot outside vendor/', zig_fmt_command(zig_files))
     for name, lint in LINTS.items():
         read = [path for path in changed.paths if LINT_PATHS[name].match(path)
                 and (not lint.each or (ROOT / path).is_file())]
@@ -839,14 +727,6 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         targets = ['host', *(['aarch64-linux-musl', 'aarch64-macos'] if only == 'runtime-conformance' else [])]
         add('runtime-conformance', extra.get('runtime-conformance', '--only=runtime-conformance'),
             [sys.executable, '-B', str(ROOT / 'tools/runtime_conformance.py'), *targets])
-    picked_units = unit_filters(changed.paths) if 'units' in extra or only == 'units' else None
-    if only == 'units' and picked_units is None:
-        picked_units = []
-    if picked_units is not None:
-        why = extra.get('units', '--only=units') + (f': tests named {", ".join(picked_units)}' if picked_units else '')
-        add('units', why, [*heavy, 'zig', 'build', 'test-units', VERIFY, *(f'-Dunit-filter={f}' for f in picked_units),
-                           '--summary', 'line'],
-            validate=lambda picked: [error] if (error := build_verdict(picked, units=True)) else [])
     # kova check: the changed and routed cases; after a change to the case runner, or with --only check, a sample of
     # every subject too.
     sample_check = only == 'check' or (only is None and 'check sample' in extra)
@@ -855,7 +735,6 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         paths = case_paths(ROOT)
         check_names = (touched | select(paths, routed_filters)) & paths.keys()
     wants_check = bool(check_names) or sample_check
-    zig_check = wants_check and not python_check
     wants_docs = 'docs' in extra or only == 'docs'
     wants_cli = selected('cli-smoke')
     wants_fuzz = selected('value-fuzz')
@@ -863,12 +742,6 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     core_change = any(re.match(CORE_SOURCE, path) for path in changed.paths)
     core_sections = routed_sections(changed.paths, shared_change=core_change) if only in (None, 'core') else ()
     suites = {PYTHON_ONLY[only]: [f'--only={only}']} if only in PYTHON_ONLY else python_suites(changed)
-    zig_edit = any(path.endswith('.zig') or path == 'build.zig.zon'
-                   or (path.startswith('src/') and not path.endswith('.md')) for path in changed.paths)
-    # A Zig change alone needs just the integrations, not both entire Python suites.
-    if zig_edit and only is None:
-        for folder in ZIG_INTEGRATIONS:
-            suites.setdefault(folder, [])
     selfhost_units = suites.pop('tools/selfhost', [])
     if selfhost_units or only == 'selfhost':
         add('selfhost-units', (selfhost_units or ['--only=selfhost'])[0],
@@ -881,21 +754,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         notes += [f'not run: {names}: {X86_LINUX_STEPS[key]}; main checks it' for names, key, on in wanted if on]
         core_sections, wants_cli, suites = (), False, {}
     for folder, whys in suites.items():
-        env = {HEAVY_QUEUE_TEST: 'routed'}
-        argv = batch.UNITTESTS
-        if not whys:
-            checks, tests = ZIG_INTEGRATIONS[folder]
-            why = f'Zig edit: {checks}'
-            argv = [sys.executable, '-B', '-m', 'unittest', *tests]
-        else:
-            why = whys[0]
-            if folder in ZIG_INTEGRATIONS and not zig_edit:
-                # The arm64 table also covers Zig edits but no longer needs Zig.
-                skipped = 'C ABI tables' if folder == 'tools' else 'zig fmt'
-                why += f'; skip {skipped} (no Zig edit; main runs it)'
-        if folder in ZIG_INTEGRATIONS:
-            env['KOVA_TEST_ZIG'] = 'run' if zig_edit else 'skip'
-        add('py-' + Path(folder).name, why, argv, cwd=ROOT / folder, env=env)
+        add('py-' + Path(folder).name, whys[0], batch.UNITTESTS, cwd=ROOT / folder, env={HEAVY_QUEUE_TEST: 'routed'})
     supplemental = [mode for mode in SUPPLEMENTAL if (only is None and mode in extra) or only == mode]
     if HOST_PASSES and (lacking := [mode for mode in supplemental if mode not in HOST_PASSES]):
         notes.append(f'not run: {", ".join(lacking)}: {HOST_PASSES["cases"].target}\'s lane has no such pass; '
@@ -924,34 +783,29 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             targets[target] = sorted((touched | select(paths, filters)) & paths.keys())
     targets = {target: names for target, names in targets.items() if names != []}
     ordinary_cases = cases and only in (None, 'cases')
-    # The reference provides headers, fixtures and the recording compiler. Development commands
-    # use the self-built compiler where supported, never the recording compiler as a fallback.
     if only is None and local_drivers and 'compiler-receipts' not in extra:
         receipt_drivers = sorted(local_drivers)
         extra['compiler-receipts'] = 'routed drivers: ' + ', '.join(receipt_drivers)
     receipts = selected('compiler-receipts')
     compare = selected('selfhost')
     package_tests = only == 'compiler-tests' or (only in (None, 'selfhost') and 'compiler-tests' in extra)
-    kova_steps = package_tests or compare or receipts or auto_candidate
-    reference = kova_steps and (not dev or receipts or needs_pair)
-    release = reference and not any(shared_build.is_input(path) for path in changed.paths)
+    kova_steps = package_tests or compare or receipts
     c_table = selected('c-table-parity')
-    seam = selected('seam-fixtures')
     cross_probes = set(probes) & {'cli-build-outputs', 'static-macho-zero-fill'}
-    if dev and no_darwin and cross_probes:
+    if no_darwin and cross_probes:
         notes.append(f'not run: probes {", ".join(sorted(cross_probes))}: {no_darwin}')
         probes = sorted(set(probes) - cross_probes)
     if 'c-library-linkers' in probes:
         notes.append('not run: external Zig interoperability requires a separate zig_interop dispatch')
     probe_tools = set()
-    if dev and probes:
+    if probes and X86_LINUX:
         runner = load_probe_runner()
         expanded = runner.discover(ROOT / 'tests/probes', ','.join(probes), tier='full')
         probe_tools = runner.required_tools(expanded, runner.platform_skips(expanded))
     probe_fixture = 'kova-threads' in probe_tools
     cross_cases = set()
     case_count = len(scoped_paths) * len(supplemental)
-    if dev and ordinary_cases:
+    if ordinary_cases and X86_LINUX:
         # Supplemental passes leave explicit cross builds to the ordinary pass.
         paths = case_paths(ROOT)
         selected_cases = select(paths, cases)
@@ -962,126 +816,79 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             ordinary_cases = bool(selected_cases)
             cases = ['=' + name for name in sorted(selected_cases)]
         case_count += len(selected_cases)
-    target_compiler = str(scratch / 'bootstrap/target/bin/kova') if dev and not no_darwin else native
-    case_compiler = target_compiler if cross_cases else native
-    probe_compiler = target_compiler if cross_probes else native
-    # Only selected actions consume the plain install. ReleaseFast has its own
-    # compiler and runner; an explicit ratchet candidate still needs both here.
-    health = only is None and 'build' in extra
-    runner = (health or (needs_pair and not release) or zig_check or
-              (not python_check and (ordinary_cases or scoped_paths or targets)))
-    host_compiler = not dev and (c_table or wants_fuzz or selected('api') or wants_std)
-    install = (runner or host_compiler or (reference and not release) or core_sections or wants_cli or seam)
-    tools = ['install'] if install else []
-    if runner:
-        tools.append('cases-runner')
-    if tools:
-        why = 'kova' + (' and the case runner' if runner else '') + ' for the checks below'
-        if not install:
-            why = 'standalone ' + ' and '.join(tools)
-        elif health and not (ordinary_cases or targets):
-            why = extra['build']
-        add('build', why, zig_build(*tools))
+    target_compiler = str(scratch / 'bootstrap/target/bin/kova') if X86_LINUX and not no_darwin else dev
+    case_compiler = target_compiler if cross_cases else dev
+    probe_compiler = target_compiler if cross_probes else dev
     ratchet_argv = [sys.executable, '-B', 'tools/selfhost/cases_runner.py']
     if wants_ratchet:
         command_count = len(command_ratchet(ROOT))
         if not command_count:
             raise ValueError('empty command ratchet')
-    if wants_ratchet and not auto_candidate:
-        add('command-ratchet', f'{command_count} ratcheted compiler actions',
-            [*ratchet_argv, 'zig-out/bin/kova', '--ratchet', '--scratch', str(scratch)],
-            after=('build',))
+        assets = Path(dev).with_name('kova-runtime')
+        add('command-ratchet', f'{command_count} ratcheted checks and check crash coverage',
+            [*ratchet_argv, *check_arguments(dev, scratch)], env={
+                'KOVA_SELFHOST_STD_SOURCE': str(ROOT / 'lib/std'),
+                'KOVA_SELFHOST_STD_PREFIX': str(assets / 'std-prefix.image'),
+            })
     if c_table:
         add('c-table-parity', 'C tables, include receipts and target check against reviewed vectors',
-            [*heavy, sys.executable, '-B', 'tools/selfhost/c_table_parity.py', str(scratch / 'c-table'), *([dev] if dev else [])],
+            [*heavy, sys.executable, '-B', 'tools/selfhost/c_table_parity.py', str(scratch / 'c-table'), dev],
             validate=partial(table_verdict, host_target()))
-    if seam:
-        add('seam-fixtures', extra.get('seam-fixtures', '--only=seam-fixtures'),
-            [sys.executable, '-B', 'tools/selfhost/seam_corpus.py', 'zig-out/bin/kova', str(scratch / 'seam-fixtures'),
-             '--only', 'scalar', 'pack-hello'])
-    if 'fixture-schema' in extra or only == 'fixture-schema':
-        add('fixture-schema', extra.get('fixture-schema', '--only=fixture-schema'),
-            [*heavy, 'zig', 'build', 'fixture-schema-check', '--summary', 'line'])
     if 'cread-archive' in extra or only == 'cread-archive':
         add('cread-archive', extra.get('cread-archive', '--only=cread-archive'),
             [*heavy, sys.executable, '-B', 'tools/check_cread_archive.py', str(scratch)])
     modules = []
     if kova_steps:
-        if release:
-            prefix, compiler = RELEASE_PREFIX, 'release-build'
-            # An optimised build on a miss: heavy.sh's build token. A hit copies the stored install, about a second.
-            add(compiler, 'ReleaseFast kova for compiler/: no Zig build input changed',
-                [sys.executable, '-B', SHARED_BUILD, '--into', str(prefix), *queued('build'),
-                 *verify_switch.reference_build()])
-        else:
-            prefix, compiler = ROOT / 'zig-out', 'build'
-        binary = str(prefix / 'bin/kova')
         package, output = COMPILER_SCRATCH / 'compiler', COMPILER_SCRATCH / 'compiler-out'
-        compiler_env, tool_env = package_environment(ROOT, prefix)
+        compiler_env, tool_env = package_environment(ROOT)
         # A development build may rewrite its inputs, so it and the tests check a copy, in the same place each run:
         # the compiler's caches reuse what they compiled of unchanged modules and the passes of unchanged tests. A
         # rewrite of the copy fails the step: compiler/ stays a fixed point of its own development build.
         # Share bootstrap's candidate budget. The ratchet takes its own cases token.
         candidate = queued('candidate')
-        add('compiler-build', 'development build of the formatter' if dev else 'development build of compiler/',
-            [*candidate, dev or binary, 'build', f'--out-dir={output}', str(package / 'cmd/kova_format' if dev else package)],
-            prepare=partial(mirror, ROOT / 'compiler', package), env=tool_env, after=(compiler,) if reference else (),
+        add('compiler-build', 'development build of the formatter',
+            [*candidate, dev, 'build', f'--out-dir={output}', str(package / 'cmd/kova_format')],
+            prepare=partial(mirror, ROOT / 'compiler', package), env=tool_env,
             validate=lambda _: rewritten(ROOT / 'compiler', package))
-        if auto_candidate:
-            assets = Path(dev).with_name('kova-runtime') if dev else prefix / 'bin/kova-runtime'
-            add('command-ratchet', f'{command_count} equal checks and check crash coverage',
-                [*ratchet_argv, *check_arguments(binary, dev or str(output / 'kova'), qualification, scratch)],
-                after=('compiler-build',), env={
-                    'KOVA_SELFHOST_STD_SOURCE': str(ROOT / 'lib/std'),
-                    'KOVA_SELFHOST_STD_PREFIX': str(assets / 'std-prefix.image'),
-                })
         if package_tests:
             modules = test_modules(changed.paths) if only is None else None
         if modules != []:
             flags = ['--no-cache'] if cold else []
-            # The reference compiler on other hosts only accepts one path.
-            argv = ([sys.executable, '-B', str(ROOT / 'tools/selfhost/routing.py'), dev, str(package),
-                     *modules, *flags] if dev and modules else [dev or binary, 'test', *flags, str(package)])
-            # Hosted resolver tests open the install's runtime. A already gets it from bootstrap.
-            test_env = tool_env if dev else dict(tool_env, KOVA_SELFHOST_RUNTIME_BIN=str(prefix / 'bin'))
+            argv = ([sys.executable, '-B', str(ROOT / 'tools/selfhost/routing.py'), dev, str(package), *modules, *flags]
+                    if modules else [dev, 'test', *flags, str(package)])
             add('compiler-tests', extra.get('compiler-tests', '--only=compiler-tests'), [*candidate, *argv],
-                after=('compiler-build',), env=test_env, validate=lambda _: rewritten(ROOT / 'compiler', package))
+                after=('compiler-build',), env=tool_env, validate=lambda _: rewritten(ROOT / 'compiler', package))
         if compare:
             add('selfhost', extra.get('selfhost', '--only=selfhost'),
                 [sys.executable, '-B', str(ROOT / 'tools/selfhost/formatter_smoke.py'),
                  '--formatter', str(output / 'kova_format'), '--scratch', str(scratch)], after=('compiler-build',))
         if receipts:
-            if release and only == 'compiler-receipts' and not receipt_drivers:
+            if only == 'compiler-receipts' and not receipt_drivers:
                 selection = receipt_selection(ROOT, changed.paths)
                 if selection is not None:
                     receipt_drivers, unaffected = selection
                     notes.extend(f'compiler-receipts/{name}: not run: unaffected' for name in unaffected)
             drivers = [f'--driver={name}' for name in receipt_drivers]
-            build_options, validate = [], None
-            if dev:
-                report = scratch / 'completed.txt'
-                build_options = ['--installed-builder', dev, '--completed', str(report)]
-                expected = sorted(name for name in batch.receipt_inventory(ROOT / 'compiler')
-                                  if not receipt_drivers or name in receipt_drivers)
-                notes.append(f'compiler-receipts: builder={dev} recorder={binary} drivers={", ".join(expected)}')
-                validate = partial(receipt_verdict, package, report, expected)
+            report = scratch / 'completed.txt'
+            expected = sorted(name for name in batch.receipt_inventory(ROOT / 'compiler')
+                              if not receipt_drivers or name in receipt_drivers)
+            notes.append(f'compiler-receipts: {", ".join(expected)}: built, not run: what they compare with is recorded '
+                         'by the frozen Zig compiler (main --only compiler-receipts)')
             add('compiler-receipts', extra.get('compiler-receipts', '--only=compiler-receipts'),
                 [*([] if SHARED_HOST else DELEGATED), sys.executable, '-B', str(ROOT / 'tools/selfhost/receipts.py'),
-                 binary, str(package),
-                 str(COMPILER_SCRATCH / 'receipts'), str(scratch / 'receipts'),
-                 *build_options, *(['--queue'] if SHARED_HOST else []), '--fit-memory', *drivers],
-                after=('compiler-build',), validate=validate,
-                # Use the recording compiler's verifier policy, independently of the recorded bytes.
-                env=dict(compiler_env, KOVA_SLICE_TRACE_LINES='0' if release else '1'))
+                 dev, str(package), str(COMPILER_SCRATCH / 'receipts'), str(scratch / 'receipts'), '--build-only',
+                 '--installed-builder', dev, '--completed', str(report),
+                 *(['--queue'] if SHARED_HOST else []), '--fit-memory', *drivers],
+                after=('compiler-build',), validate=partial(receipt_verdict, package, report, expected), env=compiler_env)
     if wants_std:
         # The compiler checks all of std together, including users of changed modules.
         add('std-check', extra['std-check'],
-            [*heavy, native, 'check', '--release', '--std=lib/std', 'lib/std'])
+            [*heavy, dev, 'check', '--release', '--std=lib/std', 'lib/std'])
     if ordinary_cases and 'cases' in HOST_PASSES:
         host_pass('cases', 'cases: ' + ', '.join(sorted(set(cases))), HOST_PASSES['cases'], 'tests/cases',
                   sorted(select(case_paths(ROOT), cases)), scratch / 'cases.jsonl',
                   '--filter=' + ','.join(cases), *(['--update'] if update else []))
-    elif ordinary_cases and python_check:
+    elif ordinary_cases:
         import check_cases
         ordinary_dir = scratch / 'ordinary-cases'
         ordinary_report = scratch / 'cases.jsonl'
@@ -1104,14 +911,6 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
              '--mode=ordinary', *flags, f'--jobs={CASE_JOBS}', f'--report={ordinary_report}'],
             prepare=None if update else stage_ordinary,
             validate=partial(check_cases.validate, ordinary_report, ordinary, mode='ordinary'))
-    elif ordinary_cases and dev:
-        add('cases', 'cases: ' + ', '.join(cases),
-            [*queued('cases'), 'zig-out/bin/cases', case_compiler, 'tests/cases', '--filter=' + ','.join(cases),
-             *(['--update'] if update else []), f'--jobs={CASE_JOBS}'])
-    elif ordinary_cases:
-        add('cases', 'cases: ' + ', '.join(sorted(set(cases))),
-            [*heavy, 'zig', 'build', 'cases', VERIFY, '-Dfilter=' + ','.join(cases),
-             *(['-Dupdate=true'] if update else []), f'-Djobs={CASE_JOBS}', '--summary', 'line'])
     if scoped_paths:
         scoped_dir = scratch / 'supplemental-cases'
         staging = threading.Lock()  # the modes' steps run at once and share one copy
@@ -1127,16 +926,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             if mode in HOST_PASSES:
                 host_pass(mode, why, HOST_PASSES[mode], scoped_dir, sorted(scoped_paths), report, prepare=stage)
                 continue
-            if python_check:
-                import check_cases
-                runner = [sys.executable, '-B', CHECK_RUNNER]
-                validate = partial(check_cases.validate, report, scoped_paths, mode=mode)
-            else:
-                runner = ['zig-out/bin/cases']
-                validate = partial(supplemental_verdict, mode, report, scoped_paths)
-            add(mode, why, [*queued('cases'), *runner, native, str(scoped_dir),
-                           f'--mode={mode}', f'--jobs={CASE_JOBS}', f'--report={report}'],
-                prepare=stage, validate=validate)
+            import check_cases
+            add(mode, why, [*queued('cases'), sys.executable, '-B', CHECK_RUNNER, dev, str(scoped_dir),
+                            f'--mode={mode}', f'--jobs={CASE_JOBS}', f'--report={report}'],
+                prepare=stage, validate=partial(check_cases.validate, report, scoped_paths, mode=mode))
     for target, names in targets.items():
         why = (extra.get(f'{target} corpus') or extra.get(target) or extra.get(f'{target} cases') or f'--only={target}') + (
             ': every case' if names is None else ': ' + (', '.join(names) or 'no case'))
@@ -1155,63 +948,49 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             if names is not None and not where.exists():
                 stage_cases(case_paths(ROOT), where, names)
 
-        runner = [sys.executable, '-B', CHECK_RUNNER] if python_check else ['zig-out/bin/cases']
         # An update probes native-only cases too: a new pass promotes the case in the ratchet.
         native_only = {}
-        if python_check and not update:
+        if not update:
             for name, why_not in read_ratchet(target).qemu.items():
                 if names is None or name in names:
                     native_only[name] = f'not run: {name} (checked on native {target}): {why_not}'
-        add(target, why, [*queued('cases'), *runner,
+        add(target, why, [*queued('cases'), sys.executable, '-B', CHECK_RUNNER,
                           *(arg for name, notice in native_only.items() for arg in ('--native-only', name, notice)),
-                          native, str(where), '--mode=written-static', f'--target={target}',
+                          dev, str(where), '--mode=written-static', f'--target={target}',
                           f'--jobs={CASE_JOBS}', f'--report={report}'],
             passing=(0, 1), prepare=stage, env={target_runner: TARGETS[target]},
             validate=partial(target_verdict, target, report, update, names, missing_cross_c_tools(),
-                             python_runner=python_check, native_only=native_only))
+                             python_runner=True, native_only=native_only))
     if 'api' in extra:
-        def current_api():
-            return check_api(Path(dev), verify_switch.runtime(ROOT, scratch / 'bootstrap/reference'))
-        add('api', extra['api'], run=current_api if dev else check_api)
+        add('api', extra['api'], run=partial(check_api, Path(dev)))
     if core_sections:
-        llvm_oracle = ['--llvm-oracle', 'zig-out/bin/kova'] if dev else []
         add('core', 'sections: ' + ', '.join(core_sections),
-            [*heavy, sys.executable, '-B', 'tools/core_check.py', native, str(scratch / 'core'),
-             *llvm_oracle,
+            [*heavy, sys.executable, '-B', 'tools/core_check.py', dev, str(scratch / 'core'), '--own-llvm',
              '--sections', ','.join(core_sections), '--jobs', '3'])
-    if wants_docs and dev and only in (None, 'docs'):
+    if wants_docs and only in (None, 'docs'):
         add('docs', extra.get('docs', '--only=docs'),
             [*heavy, 'bash', '-ec', 'python3 -B tools/check_docs_integration.py "$1"; python3 -B tools/check_docs.py "$1"',
              'docs', dev])
-    elif wants_docs:
-        add('docs', extra.get('docs', '--only=docs'),
-            [*heavy, 'zig', 'build', 'check-docs', VERIFY, '--summary', 'line'])
     if wants_cli:
-        recorder = ['--recorder', 'zig-out/bin/kova'] if dev else []
         add('cli-smoke', extra.get('cli-smoke', '--only=cli-smoke'),
-            [*heavy, sys.executable, '-B', 'tools/cli_smoke.py', native, str(scratch / 'cli-smoke'), *recorder])
+            [*heavy, sys.executable, '-B', 'tools/cli_smoke.py', dev, str(scratch / 'cli-smoke')])
     if 'difftest' in extra or only == 'difftest':
-        argv = ([sys.executable, '-B', 'tools/difftest.py', dev, '--seeds=0..127',
-                 f'--output={scratch / "difftest/failures"}'] if dev else
-                ['zig', 'build', 'difftest', VERIFY, '-Dseeds=0..127', '--summary', 'line'])
-        add('difftest', extra.get('difftest', '--only=difftest'), [*heavy, *argv],
+        add('difftest', extra.get('difftest', '--only=difftest'),
+            [*heavy, sys.executable, '-B', 'tools/difftest.py', dev, '--seeds=0..127',
+             f'--output={scratch / "difftest/failures"}'],
             validate=lambda lines: [error] if (error := require(lines, DIFFTEST)) else [])
     if wants_fuzz:
         # Exit 2: only declines the decline set records.
         add('value-fuzz', extra.get('value-fuzz', '--only=value-fuzz'),
             [*heavy, sys.executable, '-B', str(ROOT / 'tools/soundness/value_fuzz.py'), 'run',
-             '--seeds', FAST_VALUE_SEEDS, '-j', str(FAST_VALUE_JOBS), '--kova', dev or str(ROOT / 'zig-out/bin/kova'),
+             '--seeds', FAST_VALUE_SEEDS, '-j', str(FAST_VALUE_JOBS), '--kova', dev,
              '--out', str(scratch / 'value-fuzz')], passing=(0, 2))
-    if probes and dev:
+    if probes and X86_LINUX:
         timings = scratch / 'probes.tsv'
         add('probes', 'probes: ' + ', '.join(probes),
             [*heavy, sys.executable, '-B', 'tests/probes/run.py', f'--timings={timings}', probe_compiler,
-             *([shutil.which('zig') or 'zig'] if 'zig' in probe_tools else []),
              '--filter=' + ','.join(probes), '--tier=full'], threaded=probe_fixture,
             validate=partial(probe_receipts, timings=timings, names=[p.name for p in expanded]))
-    elif probes and X86_LINUX:
-        add('probes', 'probes: ' + ', '.join(probes),
-            [*heavy, 'zig', 'build', 'native-probes', VERIFY, '-Dfilter=' + ','.join(probes), '--summary', 'line'])
     if wants_check:
         # main's kova-check lane checks every case.
         # A sample is picked when the step starts: reading every case's sources takes about a second.
@@ -1231,22 +1010,16 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
 
         scope = (': a sample of each subject, and the changed and routed cases' if sample_check
                  else ': ' + ', '.join(sorted(check_names)))
-        runner = ['zig-out/bin/cases']
-        validate = None
-        if python_check:
-            import check_cases
-            runner = [sys.executable, '-B', CHECK_RUNNER]
-            validate = partial(check_cases.validate, report, selected)
-
+        import check_cases
         add('check', (extra.get('check') or extra.get('check sample') or '--only=check') + scope,
-            [*queued('cases'), *runner, native, str(where), '--mode=check',
-             f'--jobs={CASE_JOBS}', f'--report={report}'], prepare=stage, validate=validate,
-            after=() if python_check else ('build',))
+            [*queued('cases'), sys.executable, '-B', CHECK_RUNNER, dev, str(where), '--mode=check',
+             f'--jobs={CASE_JOBS}', f'--report={report}'], prepare=stage,
+            validate=partial(check_cases.validate, report, selected))
     if only in SUPPLEMENTAL and not scoped_paths:
         notes.append('no executable cases routed; rerun this command with --filter=CASE')
     if only == 'cases' and not cases and not cross_cases:
         notes.append('no cases: none changed or routed; rerun this command with --filter=CASE')
-    elif 'units' in extra and not cases and only is None:
+    elif not cases and only is None and any(route.why == 'library, runtime or vendored source' for route, _ in routes):
         notes.append('no cases routed: rerun this command with --filter=CASE')
     if only == 'probes' and not probes and not cross_probes:
         notes.append('no native probes routed: no remaining probe has changed files')
@@ -1254,11 +1027,12 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         notes.append('no core sections routed by changed paths')
     if only == 'std-check' and 'std-check' not in extra:
         notes.append('no changed standard library sources to check')
-    if dev and needs_bootstrap(steps):
-        # Receipt drivers use the reference compiler, so only count work done by A.
-        if compiler_mode:
+    if needs_bootstrap(steps):
+        if not X86_LINUX:
+            compiler_mode, mode_reason = 'development', 'the one mode of this machine\'s bootstrap'
+        elif compiler_mode:
             mode_reason = '--compiler-mode'
-        elif auto_candidate:
+        elif wants_ratchet:
             compiler_mode, mode_reason = 'release', 'command comparison and whole-corpus crash checks'
         else:
             compiler_mode, mode_reason = fast_compiler(modules, case_count)
@@ -1266,24 +1040,18 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     return routes, steps, notes, compiler_mode
 
 
-def command_qualification():
-    qualification = os.environ.get('KOVA_COMMAND_QUALIFY')
-    if qualification not in (None, 'live-python', 'baseline-runner', 'baseline-python'):
-        raise ValueError(f'unknown KOVA_COMMAND_QUALIFY: {qualification}')
-    return qualification
+def fast_kova(scratch):
+    """The compiler `fast` tests: x86-64 Linux's first generation, elsewhere the whole install dev_compiler.py makes."""
+    return scratch / ('bootstrap/dev/bin/kova' if X86_LINUX else 'bootstrap/bin/kova')
 
 
-def check_arguments(reference, candidate, qualification, scratch):
-    args = [reference, candidate] if qualification in (None, 'live-python') else [candidate]
-    if qualification != 'baseline-python':
-        args.extend(['--runner', str(Path(reference).with_name('cases'))])
-    if qualification:
-        args.append(f'--qualify={qualification}')
-    return [*args, '--candidate-commands=check', '--ratchet', '--no-crash', '--scratch', str(scratch)]
+def check_arguments(candidate, scratch):
+    return [candidate, '--qualify=baseline-python', '--candidate-commands=check', '--ratchet', '--no-crash',
+            '--scratch', str(scratch)]
 
 
-def package_environment(root, prefix):
-    compiler_env = cread.compiler_env(root, host_target(), prefix, os.environ)
+def package_environment(root):
+    compiler_env = cread.compiler_env(root, host_target(), env=os.environ)
     if X86_LINUX:  # The bootstrap already verified the entry. Don't repair it mid-run.
         compiler_env['GIT_ALLOW_PROTOCOL'] = 'none'
     return compiler_env, cread.tool_env(compiler_env)
@@ -1324,67 +1092,6 @@ def queued(token):
     return [HEAVY, token, '--'] if SHARED_HOST else DELEGATED
 
 
-def unit_filters(paths):
-    """The Zig unit tests `fast` runs for a change to `paths`, as name filters; empty: every test; None: none. A
-    test's name starts with its file's path under src/ (`core.verify.test.…`), so a change to compiler source runs
-    its own area's tests (`core.` for anything under src/core/), and Zig builds only the code they reach: a fifth of
-    the whole test build for src/core. A change to std's sources runs the tests that read them as data (its file
-    list, C and reach, its public names, its docs). A change to the runtime runs none: its own suite is the
-    runtime-conformance step. The tests of other areas that reach the change through the compiler are main's
-    debug-units lane's, which runs every test on every run; a change elsewhere (vendor/, the build script) or to an
-    area without tests of its own runs every test."""
-    filters = None
-    for path in paths:
-        if not any('units' in route.fast and re.match(route.paths, path) for route in ROUTES) or (
-                path.startswith('lib/runtime/')):
-            continue
-        filters = filters or set()
-        if path.startswith('lib/std/'):
-            filters.update(STD_UNIT_TESTS)
-            continue
-        area = re.match(r'src/(\w+)(?:/|\.zig$)', path)
-        if area is None:
-            return []
-        name = area[1]
-        if name == 'thread_owner':
-            # The ownership/allocator integration is now an arena test.
-            name = 'scratch_arena'
-        if not has_unit_tests(name):
-            return []
-        filters.add(name + '.')
-        filters.update(tests for seam, tests in SEAM_TESTS if re.match(seam, path))
-    return None if filters is None else sorted(filters)
-
-
-def has_unit_tests(area):
-    sources = [ROOT / 'src' / f'{area}.zig', *(ROOT / 'src' / area).rglob('*.zig')]
-    return any(re.search(r'^\s*test\b', path.read_text(errors='replace'), re.M) for path in sources if path.is_file())
-
-
-def snapshot_zig_files(paths):
-    """The regular Zig files `fast` snapshots (tracked or new, not ignored) outside vendor/, as `main` checks."""
-    if paths is not None and not any(path.endswith('.zig') for path in paths):
-        return []
-    listed = git('ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '*.zig', ':(exclude)vendor/**')
-    files = set(listed.split('\0'))
-    if paths is not None:
-        files.intersection_update(paths)
-    return sorted(path for path in files
-                  if path and (ROOT / path).is_file() and not (ROOT / path).is_symlink())
-
-
-def zig_fmt_command(paths):
-    return ['zig', 'fmt', '--check', *('./' + path for path in paths)]
-
-
-def supplemental_verdict(mode, report, paths, lines):
-    try:
-        rows = case_rows(report, paths)
-    except (OSError, ValueError) as exc:
-        return [str(exc)]
-    return case_verdict(lines, mode, len(paths)) + check_rows(rows, mode, target_skips(lines))
-
-
 def target_verdict(target, report, record, names, missing, lines, qemu=True, python_runner=False, native_only=()):
     """A target lane's verdict, under qemu-user (else on the target's machine, `qemu` false), against its ratchet
     (target_cases.py) over the cases it ran, `names` (None: every case); with `record`, its new passes are written
@@ -1410,15 +1117,14 @@ def target_verdict(target, report, record, names, missing, lines, qemu=True, pyt
     return [line for line in lines if failed and line.startswith('FAIL')] or (['FAIL ' + lines[0]] if failed else [])
 
 
-def check_api(kova=None, env=None):
-    kova = kova or ROOT / 'zig-out/bin/kova'
-    ran = subprocess.run([kova, 'doc', '--list'], cwd=ROOT / 'lib/std', text=True,
-                         env=os.environ | env if env else None,
+def check_api(kova):
+    env = verify_switch.runtime(ROOT, kova.with_name('kova-runtime').resolve().parents[1])
+    ran = subprocess.run([kova, 'doc', '--list'], cwd=ROOT / 'lib/std', text=True, env=os.environ | env,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if ran.returncode == 0 and ran.stdout == (ROOT / 'lib/std/API.txt').read_text():
         return True, 'API.txt: current'
-    return False, ('API.txt: stale; from the repository root: '
-                   '(cd lib/std && ../../zig-out/bin/kova doc --list > API.txt)')
+    return False, ('API.txt: stale; from the repository root, after python3 tools/dev_compiler.py: '
+                   '(cd lib/std && ../../kova-out/compiler/bin/kova doc --list > API.txt)')
 
 
 def print_changes(title, changed, routes):
@@ -1450,25 +1156,25 @@ def show(argv):
 
 
 def short(step):
-    """A step's command without what every step shares: heavy.sh, the verify flag, the summary."""
+    """A step's command without heavy.sh's token, which every step takes."""
     if step.run:
-        return f'in-process {step.run.__name__}'
+        return f'in-process {run_name(step)}'
     if step.argv == batch.UNITTESTS:
         return f'unittest in {step.cwd.relative_to(ROOT)}'
-    if step.argv[:3] == [sys.executable, '-B', SHARED_BUILD]:  # the build the store runs on a miss
-        return short(replace(step, argv=step.argv[5 if step.argv[3] == '--into' else 3:]))
     if step.argv[0] == sys.executable:
         script = str((ROOT / step.argv[2]).relative_to(ROOT))  # absolute or relative to the checkout
         if '--' in step.argv:  # a check of the changed files: the reason names them
             return shlex.join([script, *step.argv[3:step.argv.index('--')]])
         return shlex.join([script, *step.argv[3:]])
-    if step.argv[:3] == zig_fmt_command([]):
-        return f'zig fmt --check ({len(step.argv) - 3} files)'
-    argv = [str(a) for a in step.argv if a != VERIFY]
+    argv = [str(a) for a in step.argv]
     argv = argv[3:] if argv[0] == HEAVY else argv
     if argv[0] == sys.executable:
         argv = [str(Path(a).relative_to(ROOT)) if a.startswith(f'{ROOT}/') else a for a in argv[2:]]
-    return shlex.join(argv).replace(' --summary line', '')
+    return shlex.join(argv)
+
+
+def run_name(step):
+    return getattr(step.run, 'func', step.run).__name__
 
 
 def tally(lines):
@@ -1478,14 +1184,12 @@ def tally(lines):
             (r'\S+ outcomes: (\d+) passed, (\d+) not yet, (\d+) failed',
              lambda m: f'{m[1]} passed, {m[2]} not yet, {m[3]} known wrong' if m[3] != '0' else f'{m[1]} passed, {m[2]} not yet'),
             (r'cases: (\d+)(?: of \d+)? cases?\b.*?, (\d+) failed', lambda m: f'{int(m[1]) - int(m[2])}/{m[1]}'),
-            (UNITS, lambda m: f'{m[1]}/{m[2]}' + (f', {m[3]} skipped' if m[3] else '')),
             (r'difftest: (\d+) seeds', lambda m: f'{m[1]} seeds'),
             (r'value-fuzz: generator \S+, seeds \S+: (\d+) programs, (\d+) passed, (\d+) declined',
              lambda m: f'{m[2]} passed, {m[3]} known declines of {m[1]}'),
             # The docs step also runs Python fixtures; keep its corpus block count.
             (r'check_docs: \d+ files, (\d+) blocks checked, 0 failed', lambda m: f'{m[1]} blocks'),
-            (r'Ran (\d+) tests? in', lambda m: f'{m[1]} tests'),
-            (r'shared build: (hit|miss)', lambda m: f'shared {m[1]}')):
+            (r'Ran (\d+) tests? in', lambda m: f'{m[1]} tests')):
         if m := re.search(pattern, text):
             return render(m)
     return None
@@ -1551,21 +1255,16 @@ def run_step(step, commands, scratch, title, verbose, index_env):
     if verbose:
         print(f'{title}: {step.name}: {show(step.argv)}', flush=True)
     runner = next(((ROOT / arg, verify_switch.digest(ROOT / arg)) for arg in step.argv
-                   if str(arg).endswith('/bin/cases') or arg == CHECK_RUNNER), None)
+                   if arg == CHECK_RUNNER), None)
     env = index_env if step.name == 'private-refs' else os.environ | (step.env or {})
-    if step.argv[:3] == [sys.executable, '-B', SHARED_BUILD]:
-        env = verify_switch.zig_environment(env)
-    direct = ('zig', 'build') in zip(step.argv, step.argv[1:])
-    stage = zig_reference.checkout(ROOT) if direct and SHARED_BUILD not in step.argv else nullcontext(step.cwd)
-    with log.open('w') as out, stage as cwd:
-        ran = commands.call(step.argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env)
+    with log.open('w') as out:
+        ran = commands.call(step.argv, cwd=step.cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env)
     if ran is None:
         return None
     rc, cpu = ran
     lines = log.read_text(errors='replace').splitlines()
     picked = [line.strip() for line in lines if SUMMARY.match(line)]
-    # The checker's own verdict, else zig's build summary, else the last line.
-    summary = ([p for p in picked if not p.startswith('Build Summary:')] or picked or lines or [''])[-1].strip()
+    summary = (picked or lines or [''])[-1].strip()
     ok = rc in step.passing
     if not ok:
         summary = f'exit {rc}: {summary}'
@@ -1615,7 +1314,7 @@ def cost(start, scratch):
 
 
 def needs_bootstrap(steps):
-    return X86_LINUX and any(step.name in NATIVE_STEPS for step in steps)
+    return any(step.name in NATIVE_STEPS for step in steps)
 
 
 def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, verbose, index_env, update,
@@ -1636,8 +1335,16 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
         identity = head if git('rev-parse', head + '^{tree}').strip() == source else f'tree:{source} (HEAD={head})'
         before = time.monotonic()
         threaded = any(step.threaded for step in steps)
-        binary, env = verify_switch.bootstrap(ROOT, out, identity, mode='fast', queue_log=queue_log,
+        if X86_LINUX:
+            mode = 'fast'
+        else:  # The arm64 seeds are the public ones, and their bootstrap makes a whole install.
+            dev_compiler.provision()
+            mode = 'hosted' if sys.platform == 'linux' else 'install'
+        binary, env = verify_switch.bootstrap(ROOT, out, identity, mode=mode, queue_log=queue_log,
                                               compiler_mode=compiler_mode, threaded=threaded)
+        prefix = Path(env['KOVA_SELFHOST_RUNTIME_BIN']).parent
+        if not X86_LINUX:
+            (out / 'bin').symlink_to(os.path.relpath(binary.parent, out))
         bootstrap_seconds = time.monotonic() - before
         expected = verify_switch.digest(binary)
         assets = verify_switch.assets(binary)
@@ -1646,8 +1353,8 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
             notes.append(f'threaded compiler: kova-threads sha256={fixture_digest} source={identity}')
 
         def check_runtime():
-            if (not binary.with_name('kova-runtime').samefile(out / 'reference/bin/kova-runtime')
-                    or assets != verify_switch.assets(binary) or env != verify_switch.runtime(ROOT, out / 'reference')):
+            if (not binary.with_name('kova-runtime').samefile(prefix / 'bin/kova-runtime')
+                    or assets != verify_switch.assets(binary) or env != verify_switch.runtime(ROOT, prefix)):
                 raise ValueError('bootstrap runtime mismatch')
 
         check_runtime()
@@ -1666,16 +1373,11 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
             notes.append(f'target runtime={target_env["KOVA_SELFHOST_RUNTIME_ID"]} assets={target_digest}')
         if worktree_tree(scratch)[0] != source:
             raise ValueError('source changed during compiler bootstrap')
-        # Don't expose stale fixtures from another selection in either install.
-        build = next((step.argv for step in steps if step.name == 'build'), ())
-        if 'cases-runner' in build:
-            for compiler in ([binary, target_binary] if cross else [binary]):
-                compiler.with_name('cases').symlink_to(ROOT / 'zig-out/bin/cases')
         for step in steps:
-            if step.name in NATIVE_STEPS or step.name == 'command-ratchet':
+            if step.name in NATIVE_STEPS:
                 step.env = (step.env or {}) | (target_env if step in cross else env)
                 if step.name == 'probes':
-                    step.env.update(KOVA_PROBE_RELEASE=str(target_binary if step in cross else binary), KOVA_PROBE_ZIG_SHA256='',
+                    step.env.update(KOVA_PROBE_RELEASE=str(target_binary if step in cross else binary),
                                     KOVA_PROBE_COMPILER=expected, KOVA_PROBE_THREADS=fixture_digest if threaded else '')
         notes.append((out / 'builder.txt').read_text().strip())
         notes.append((out / 'compiler.txt').read_text().strip() + f' runtime={env["KOVA_SELFHOST_RUNTIME_ID"]} assets={assets}')
@@ -1777,7 +1479,7 @@ def dry_run(title, changed, routes, steps, notes, compiler_mode, verbose=False):
     if verbose:
         print_changes(f'{title} (dry run)', changed, routes)
         for step in steps:
-            what = show(step.argv) if step.argv else f'in-process {step.run.__name__}'
+            what = show(step.argv) if step.argv else f'in-process {run_name(step)}'
             print(f'  step {step.name}: {what}\n        why: {step.why}')
     else:
         print(headline(f'{title} (dry run)', changed, routes, target(changed)))
@@ -1825,14 +1527,14 @@ def fast_base(ref, tree):
     return git('merge-base', '--', ref, 'HEAD').strip()
 
 
-NATIVE_STEPS = {'compiler-build', 'compiler-tests', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'difftest',
+NATIVE_STEPS = {'compiler-build', 'compiler-tests', 'compiler-receipts', 'command-ratchet', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'difftest',
                 'core', 'probes', 'std-check', 'value-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS}
 
 
 def fast(args):
     start = time.monotonic(), usage()[0]
     drivers = args.receipts or ()
-    plan = dict(development=X86_LINUX, filters=args.filter or (), only='compiler-receipts' if drivers else args.only,
+    plan = dict(filters=args.filter or (), only='compiler-receipts' if drivers else args.only,
                 snapshot_checks=True, update=args.update, cold=args.no_cache, receipt_drivers=drivers,
                 compiler_mode=args.compiler_mode)
     scratch = Path(tempfile.mkdtemp(prefix='kova-fast.', dir='/var/tmp'))
@@ -1843,8 +1545,8 @@ def fast(args):
         changed = changes(base, worktree=True, end=tree, env=env)
         routes, steps, notes, compiler_mode = fast_plan(
             changed, scratch=Path('<scratch>') if args.dry_run else scratch, **plan)
-        # A cached verdict cannot attest to the actual builder, runtime, external ratchet candidate or probe headers.
-        cacheable = not (args.update or plan['only'] == 'command-ratchet' or needs_bootstrap(steps)
+        # A cached verdict cannot attest to the actual builder, runtime or probe headers.
+        cacheable = not (args.update or needs_bootstrap(steps)
                          or any(step.name == 'probe-c' for step in steps))
         darwin = None
         if not args.dry_run and any(str(scratch / 'bootstrap/target/bin/kova') in (step.argv or ()) for step in steps):
@@ -1970,14 +1672,9 @@ def run_lock(root, holder, *, wait):
 
 def integrated(args):
     tier, only = args.command, args.only
-    qualification = command_qualification()
-    if qualification and (tier != 'main' or only != 'compiler-package'):
-        raise ValueError('KOVA_COMMAND_QUALIFY requires main --only compiler-package')
-    if only == 'compiler-package' and args.candidate:
-        raise ValueError('compiler-package requires the development bootstrap')
+    if only in ('compiler-package', 'compiler-receipts') and args.candidate:
+        raise ValueError(f'{only} requires the development bootstrap')
     candidate_lane = tier == 'main' and args.candidate and only in batch.CANDIDATE_LANES
-    if args.reference_prefix and not (candidate_lane and only in batch.INSTALLED_LANES):
-        raise ValueError('--reference-prefix needs main --candidate KOVA --only ' + '|'.join(sorted(batch.INSTALLED_LANES)))
     if not (args.dry_run or candidate_lane or main_checkout()):
         raise ValueError(REFUSED)
     # A machine runs what it can (batch.not_here): x86-64 Linux every lane but the target lanes it has no route to;
@@ -2024,24 +1721,18 @@ def integrated(args):
         if not candidate.is_file() or not os.access(candidate, os.X_OK):
             raise ValueError(f'not an executable: {candidate}')
         suffix += '-candidate-' + uuid.uuid4().hex
-    if qualification:
-        # Neither a saved package pass nor a previous qualification proves this substitution.
-        suffix += f'-{qualification}-{uuid.uuid4().hex}'
     directory = root / tier / (sha + suffix)
     ref = f'refs/kova-test/{tier}-green'
     report = directory / 'REPORT.md'
     saved = directory / 'result'
 
-    roles = {}
-    if not args.candidate and (X86_LINUX or os.environ.get('GITHUB_ACTIONS') == 'true'):
-        roles = batch.development_roles(tier, only, host_target())
+    roles = {} if args.candidate else batch.development_roles(only)
     builder = seed_build.main_builder() if roles else None
-    if 'development_groups' in roles and 'archive' in builder:
+    if roles and 'archive' in builder:
         builder['darwin'] = os.environ.get('DARWIN_MANIFEST')
 
     def same_inputs(config):
-        return (config.get('builder') == builder and all(config.get(key) == roles.get(key)
-                for key in ('compiler', 'development_groups')))
+        return config.get('builder') == builder and config.get('compiler') == roles.get('compiler')
 
     def prepare():
         if (directory / 'plan.json').is_file():
@@ -2054,28 +1745,24 @@ def integrated(args):
             previous = root / tier / base / 'ordinary-cases.jsonl'
             changed = changes(base, worktree=False, end=sha)
             config = batch.configure(tier, only, changed, previous, branch=bool(args.branch))
-            if qualification:
-                config['command_qualification'] = qualification
             if shard:
                 config['shard'] = shard
             if roles:
                 config.update(roles, builder=builder)
             if args.candidate:
                 config['compiler'] = str(candidate)
-                if args.reference_prefix:
-                    config['reference_prefix'] = str(args.reference_prefix.resolve(strict=True))
             if config['full'] and not only:
                 config['lane_order'] = batch.timed_lane_order(batch.green_full_receipts(root))
             main = root / 'main' / sha
             # A whole `full` takes the lanes `main` already passed on this commit, planned the same.
             if tier == 'full' and not (only or args.branch or args.candidate) and (main / 'plan.json').is_file():
-                if reuse := batch.reuse(config, batch.Support.at(sha), main):
+                if reuse := batch.reuse(config, main):
                     config['reuse'] = reuse
         return config, changed
 
     if args.dry_run:
         config, changed = prepare()
-        batch.print_plan(config, batch.Support.at(sha), changed, sha=sha, verbose=args.verbose)
+        batch.print_plan(config, changed, sha=sha, verbose=args.verbose)
         return 0
 
     root.mkdir(parents=True, exist_ok=True)
@@ -2098,7 +1785,7 @@ def integrated(args):
         with detached(sha) as checkout, batch.in_checkout(checkout):
             verdict = batch.execute(directory, config, changed, sha, lock.fileno(), verbose=args.verbose)
         if verdict == 'pass' and not (shard or only or args.branch or args.candidate):
-            if left := batch.left_to_others(config, batch.Support.at(sha)):
+            if left := batch.left_to_others(config):
                 print(f'{ref} not moved: this machine passed its share of {tier}, not {", ".join(left)}')
             else:
                 git('update-ref', ref, sha)
@@ -2121,7 +1808,7 @@ def options(text):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='command', required=True)
-    fast_parser = sub.add_parser('fast', help='Debug checks for what changed in the working tree')
+    fast_parser = sub.add_parser('fast', help='checks for what changed in the working tree')
     fast_parser.add_argument('--base',
                              help='compare with the merge base of this ref (default: main; HEAD~1 if clean at main)')
     fast_parser.add_argument('--filter', type=options, metavar='CASE[,CASE...]',
@@ -2129,7 +1816,7 @@ def main(argv=None):
     selection = fast_parser.add_mutually_exclusive_group()
     selection.add_argument('--only', choices=FAST_ONLY, help='run this check alone')
     selection.add_argument('--receipts', metavar='DRIVER[,DRIVER...]',
-                           help='build the compiler and run only these receipt drivers')
+                           help='build the compiler and only these receipt drivers')
     fast_parser.add_argument('--compiler-mode', choices=('development', 'release'),
                              help='override how fast builds the local compiler on x86-64 Linux, not what it builds')
     fast_parser.add_argument('--no-cache', action='store_true',
@@ -2147,7 +1834,6 @@ def main(argv=None):
         source.add_argument('--at', metavar='SHA', help='commit to check (default: tip of main)')
         source.add_argument('--branch', metavar='REF', help='run every lane on this commit, which need not be on main')
         parser.add_argument('--only', choices=batch.available_lanes(tier), help='run this lane and its prerequisites')
-        parser.add_argument('--reference-prefix', type=Path, help='use installed reference tools for a single candidate lane')
         parser.add_argument('--candidate', type=Path, metavar='KOVA', help='test this installed kova on x86-64 Linux')
         parser.add_argument('--no-wait', action='store_true', help='exit 75 instead of waiting while another run holds the lock')
     for parser in (fast_parser, main_parser, full_parser):

@@ -33,7 +33,7 @@ class Sections(unittest.TestCase):
 
     def test_unregistered_core_route_paths_still_run_smoke(self):
         for path in ('tests/cases/native/dev_core_field_read/main.kova',
-                     'tools/core_cases/new_fixture/main.kova', 'src/core/README.md'):
+                     'tools/core_cases/new_fixture/main.kova', 'compiler/src/core/README.md'):
             with self.subTest(path=path):
                 self.assertEqual(core_check.routed_sections((path,)), core_check.SMOKE)
 
