@@ -40,7 +40,7 @@ for mode in dev release; do
         flags+=(--release)
         opt=-O2
     fi
-    (cd "$scratch/pkg" && CC=/dev/null "$kova" test "${flags[@]}") >"$scratch/native" 2>"$scratch/report" || { cat "$scratch/report" >&2; exit 1; }
+    (cd "$scratch/pkg" && CC=/dev/null "$kova" test "${flags[@]}") >"$scratch/native" 2>"$scratch/report" || { cat "$scratch/native" "$scratch/report" >&2; exit 1; }
     python3 -B "$output" "$scratch/native" counts 3 0
 
     (

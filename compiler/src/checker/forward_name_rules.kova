@@ -11,15 +11,36 @@ fn (s: mut Forward)->observe_field(a: ast::Arena, e: ast::ExprRef) {
     match k {
         ast::ExprKind.Field => s.observed_field = inner.index
         // An item of a field that is an array of pointers.
-        ast::ExprKind.Index => {
-            let object: ast::ExprRef = k.object.strip_parens(a)
-            match a.expr(object).kind {
-                ast::ExprKind.Field => s.observed_field = object.index
-                _ => {}
-            }
-        }
+        ast::ExprKind.Index => s->observe_field(a, k.object)
         _ => {}
     }
+}
+
+// Whether `whole` is `e` or an item of it, at any depth of arrays.
+fn item_of(a: ast::Arena, whole: ast::ExprRef, e: ast::ExprRef) bool {
+    var at: ast::ExprRef = whole.strip_parens(a)
+    for at != e {
+        let k: ast::ExprKind = a.expr(at).kind
+        match k {
+            ast::ExprKind.Index => at = k.object.strip_parens(a)
+            _ => return false
+        }
+    }
+    return true
+}
+
+// Whether the expression `at` is `e` or an item of it.
+fn names_item(a: ast::Arena, at: ?u32, e: ast::ExprRef) bool {
+    return at != null && item_of(a, ast::ExprRef{ index: at }, e)
+}
+
+// Whether `t` is a raw pointer, or an array of them at any depth.
+fn (types: TypeStore).pointer_items(t: checked::Type) bool {
+    let item: ?checked::Type = types.array_item(t)
+    if item != null {
+        return types.pointer_items(item)
+    }
+    return types.pointee(t.base()) != null
 }
 
 struct ForwardHandleField {
@@ -49,16 +70,15 @@ fn (s: mut Forward)->handle_read(
     s.handle_field = ForwardHandleField{ expr: e, owner: owner }
     var whole: ast::ExprRef = e
     var copied: bool = s.copied_pointer == e.index
-    if root != null {
-        let k: ast::ExprKind = a.expr(root.strip_parens(a)).kind
-        match k {
-            ast::ExprKind.Index => {
-                if k.object.strip_parens(a) == e {
-                    whole = root.strip_parens(a)
-                    copied = true
-                }
-            }
-            _ => copied = copied || root.strip_parens(a) == e
+    if root != null && item_of(a, root, e) {
+        whole = root.strip_parens(a)
+        copied = true
+    }
+    if !copied {
+        let kept: ?ast::ExprRef = s.kept_part(a, e)
+        if kept != null {
+            whole = kept
+            copied = true
         }
     }
     if copied {
@@ -90,7 +110,11 @@ fn (s: mut Forward)->handle_argument(
                 s->handle_pointer(b, src, a, h.expr)
             }
         }
-        _ => {}
+        _ => {
+            if item_of(a, arg, h.expr) {
+                s->handle_pointer(b, src, a, arg.strip_parens(a))
+            }
+        }
     }
 }
 
@@ -166,9 +190,9 @@ fn (s: mut Forward)->held_in_place(
         || s.base_expr == at
         || s.borrow_wrapper == at
         || s.write_expr == at
-        || s.target == at
-        || s.observed_field == at
-        || s.pointer_input == at
+        || names_item(a, s.target, e)
+        || (s.observed_field != null && item_of(a, e, ast::ExprRef{ index: s.observed_field }))
+        || names_item(a, s.pointer_input, e)
     ) {
         return
     }
@@ -249,8 +273,14 @@ fn lent_mut(a: ast::Arena, e: ast::ExprRef) bool {
     return false
 }
 
-// Whether the statement binds, stores or returns the value of `e` itself.
+// Whether the statement binds, stores or returns the value of `e` itself, or
+// puts it in a literal that it does so with.
 fn (s: Forward).keeps_value(a: ast::Arena, e: ast::ExprRef) bool {
+    return s.kept_part(a, e) == e
+}
+
+// What the statement keeps of `e`: its value, or an item of it.
+fn (s: Forward).kept_part(a: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
     let at: u32 = s.drops.scopes[s.drops.scopes.len() - 1].statement
     let stmt: ast::Stmt = a.all_statements()[usize(at)]
     let kept: ?ast::ExprRef
@@ -260,7 +290,37 @@ fn (s: Forward).keeps_value(a: ast::Arena, e: ast::ExprRef) bool {
         ast::Stmt.Assign => kept = stmt.value.value
         _ => kept = null
     }
-    return kept != null && kept.strip_parens(a) == e
+    if kept == null {
+        return null
+    }
+    return part_of(a, kept.strip_parens(a), e)
+}
+
+fn part_of(a: ast::Arena, kept: ast::ExprRef, e: ast::ExprRef) ?ast::ExprRef {
+    if item_of(a, kept, e) {
+        return kept
+    }
+    let k: ast::ExprKind = a.expr(kept).kind
+    match k {
+        ast::ExprKind.ArrayLit => {
+            for item in a.operands.get(k.items) {
+                let part: ?ast::ExprRef = part_of(a, item.strip_parens(a), e)
+                if part != null {
+                    return part
+                }
+            }
+        }
+        ast::ExprKind.StructLit => {
+            for field in a.field_inits.get(k.value.fields) {
+                let part: ?ast::ExprRef = part_of(a, field.value.strip_parens(a), e)
+                if part != null {
+                    return part
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
 }
 
 // The handle whose pointer, or C struct with one, is reached through `object`.
@@ -348,15 +408,7 @@ fn (s: mut Forward)->field_rules(b: BodyInput, t: checked::Type) {
         if row.pointer && b.types.c_function(t) == null {
             s->stop(302)
         } else if row.array != null && row.args.len() == 1 {
-            let item: ?u32 = row.args[0].base().named_index()
-            if (
-                item != null
-                && b.types.holds(item)
-                && b.types.row(item).pointer
-                && b.types.c_function(row.args[0]) == null
-            ) {
-                s->stop(302)
-            }
+            s->field_rules(b, row.args[0])
         }
     }
 }
