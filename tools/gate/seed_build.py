@@ -13,11 +13,10 @@ from bootstrap import seed
 import shared_build
 from shared_build import baseline
 
-PIN = '7a8e70f805996fac15dbaece2c15d4f792f9dc803a1a6636695a7afa66ba5d75'
-PUBLIC_SOURCE = 'b448fdc29cb090ea7f1c90633049e7f186fb8fd4'
-PUBLIC_PIN = '7870d69a540aee2963beeb4f423d9a122d64df8f658e34952c09a82555a3722e'
-PUBLIC_ARCHIVE = '0f32cc312ebc3cb923e2a795c236fa668f9e075c5aac1444290b264df583819b'
-ARM_SOURCE = 'c5f88c653540b224552e1bd08ef7968a20376b11'
+PIN = 'd6f98ddd00e942e7b404ee80ea611fe14ce7400cd2ca929356785cacce243bff'
+PUBLIC_SOURCE = '90fd482be5dec8e52f5e13f4014cfcbd7383a5aa'
+PUBLIC_PIN = 'b3b3e6c8f269e93a7360c814ccc628aa4032d09a9716dc68cbad5c05e81a2e8c'
+PUBLIC_ARCHIVE = '849e68d0d4e4e5a808b56471cd06494bf01d0491b2de8acbbf6206483edf0677'
 STORE = shared_build.STORE.with_name(f'kova-native-{os.geteuid()}')
 
 
@@ -29,12 +28,12 @@ class PublicSeed(NamedTuple):
 
 PUBLIC = {
     'linux-x86_64': PublicSeed(PUBLIC_SOURCE, PUBLIC_PIN, PUBLIC_ARCHIVE),
-    'linux-arm64': PublicSeed(ARM_SOURCE,
-                              '25b88f382b77261af4a7c9091d2000ff7a7d3c9257cbcc38835be49fe31cf86f',
-                              'f7a547a59b9ac9e09f3d316751204b49703c3d8762aa8d01f004f4441e93905e'),
-    'macos-arm64': PublicSeed(ARM_SOURCE,
-                              '86195c65eaff15d803d8740474a196f30a0e973d3364be6531e2aa800154d3f6',
-                              'f192a2310db9d0c847d694ecba1ba4336460dd5b0669d20a2f88ba337a2b3497'),
+    'linux-arm64': PublicSeed(PUBLIC_SOURCE,
+                              '0f5408f3b60e5e8d0e511391ce515270fc447255a2958a094532b17f1a565f9d',
+                              '5649a7bc23d3983bbff6147995fcc2017c83b890fe4fdb21753532ebbbe755ee'),
+    'macos-arm64': PublicSeed(PUBLIC_SOURCE,
+                              '9ced7fbf378b1cb8c1dd347a8dd49897349401502e969f70c7b6fa7df041bfa7',
+                              '5fc7732a9cc0ef0855708056ebec818b23100d786104c3b89c06eaf274b6a4cb'),
 }
 
 
