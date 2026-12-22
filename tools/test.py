@@ -975,8 +975,6 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     tools = ['install'] if install else []
     if runner:
         tools.append('cases-runner')
-    if c_table and not X86_LINUX:
-        tools.append('c-table-fixture')
     if tools:
         why = 'kova' + (' and the case runner' if runner else '') + ' for the checks below'
         if not install:
@@ -994,8 +992,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             [*ratchet_argv, 'zig-out/bin/kova', '--ratchet', '--scratch', str(scratch)],
             after=('build',))
     if c_table:
-        add('c-table-parity', 'C tables, include receipts and target check against ' +
-            ('reviewed vectors' if X86_LINUX else 'the native Zig fixture'),
+        add('c-table-parity', 'C tables, include receipts and target check against reviewed vectors',
             [*heavy, sys.executable, '-B', 'tools/selfhost/c_table_parity.py', str(scratch / 'c-table'), *([dev] if dev else [])],
             validate=partial(table_verdict, host_target()))
     if seam:
@@ -1671,11 +1668,9 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
             raise ValueError('source changed during compiler bootstrap')
         # Don't expose stale fixtures from another selection in either install.
         build = next((step.argv for step in steps if step.name == 'build'), ())
-        for tool in ('cases-runner', 'c-table-fixture'):
-            if tool in build:
-                name = 'cases' if tool == 'cases-runner' else tool
-                for compiler in ([binary, target_binary] if cross else [binary]):
-                    compiler.with_name(name).symlink_to(ROOT / 'zig-out/bin' / name)
+        if 'cases-runner' in build:
+            for compiler in ([binary, target_binary] if cross else [binary]):
+                compiler.with_name('cases').symlink_to(ROOT / 'zig-out/bin/cases')
         for step in steps:
             if step.name in NATIVE_STEPS or step.name == 'command-ratchet':
                 step.env = (step.env or {}) | (target_env if step in cross else env)
