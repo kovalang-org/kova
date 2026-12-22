@@ -31,13 +31,14 @@ HEADING = re.compile(r"^ {0,3}##[ \t](.*)$")  # a `kova doc <topic>#<section>` s
 MAX_SLUG_LEN = 24
 TOPIC_ID = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 KEBAB = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)+")
-CODE_LITERAL = re.compile(r'"([a-z][a-z0-9]*(?:-[a-z0-9]+)+)"')  # how src spells diagnostic codes
+# How compiler/src spells diagnostic codes: a string literal of its own, or inside a whole message.
+CODE_LITERAL = re.compile(r'"([a-z][a-z0-9]*(?:-[a-z0-9]+)+)"|\berror\[([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\]')
 CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 DOC_COMMAND = re.compile(r"\bkova doc ([^\s`]+)")
 C_HEADER_INFO = "c c.h"
 LEND_WORD = re.compile(r"\b(?:lend|lends|lent|lending|loan|loans)\b", re.I)  # one word: borrow
 # Backticked kebab-case words in prose that are neither a topic id nor a diagnostic code: target names
-# (`Target.name` in src/target.zig) and the form they take.
+# (`Target.name` in compiler/src/target/target.kova) and the form they take.
 NOT_DIAGNOSTIC_CODES: frozenset[str] = frozenset({'os-arch', 'linux-arm64', 'macos-arm64', 'windows-arm64', 'linux-amd64',
                                                   'darwin-arm64'})
 
@@ -251,11 +252,11 @@ def parse_doc(path_label: str, text: str) -> ParsedDoc:
 
 
 def build_index(root: Path, docs: list[ParsedDoc]) -> DocIndex:
-    """Topic ids and slugs from `docs`, diagnostic codes from src string literals, std module names."""
-    src = root / "src"
+    """Topic ids and slugs from `docs`, diagnostic codes from compiler/src outside its tests, std module names."""
     codes: set[str] = set()
-    for path in src.rglob("*.zig"):
-        codes.update(CODE_LITERAL.findall(path.read_text(encoding="utf-8", errors="replace")))
+    for path in (root / "compiler/src").rglob("*.kova"):
+        if not path.name.endswith(".test.kova"):
+            codes.update(m[1] or m[2] for m in CODE_LITERAL.finditer(path.read_text(encoding="utf-8")))
     std = root / "lib/std"
     modules = {"std"}
     if std.is_dir():
@@ -298,7 +299,7 @@ def check_references(doc: ParsedDoc, index: DocIndex) -> list[Failure]:
             elif KEBAB.fullmatch(span) and not (span in index.topics or span in index.codes
                                                 or span in NOT_DIAGNOSTIC_CODES):
                 failures.append(Failure(doc.file, lineno, 0, f"`{span}` is neither a docs topic id nor a "
-                                                             "diagnostic code in src"))
+                                                             "diagnostic code in compiler/src"))
     return failures
 
 

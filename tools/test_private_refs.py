@@ -44,13 +44,16 @@ class PrivateReferences(unittest.TestCase):
                    '// The text from @embedFile("not-embedded.txt") stays internal.\n'
                    f'// See {reference} in the source tree.\n'
                    f'const help = "For details, see {reference}";\n')
+        self.write('compiler/src/help.kova', f'// See {reference}.\nlet help: String = "For details, see {reference}"\n'
+                   'let from: String = "zig:core/build.zig:fragments: no such lane"\n')
+        self.write('compiler/src/help.test.kova', f'let help: String = "For details, see {reference}"\n')
         for path in ('docs/net.md', 'lib/std/net/net.kova', 'lib/runtime/net.c', 'src/driver/help.txt',
                      'src/driver/not-embedded.txt', 'tools/readme.md', 'tests/probes/readme.md'):
             self.write(path, reference)
         self.assertEqual({(path, line, rule) for path, line, rule, _ in refs.scan(self.root)}, {
             (path, 1, 'design path') for path in ('docs/net.md', 'lib/std/net/net.kova',
                                                  'lib/runtime/net.c', 'src/driver/help.txt')
-        } | {('src/driver/help.zig', 6, 'design path')})
+        } | {('src/driver/help.zig', 6, 'design path'), ('compiler/src/help.kova', 2, 'design path')})
 
     def test_patterns_and_normal_uses(self):
         planted = ('D' '5', 'S' '155', 'B' '54', 'ap' 'e/task.md', 're' 'f/note.md',
@@ -69,7 +72,7 @@ class PrivateReferences(unittest.TestCase):
             with self.subTest(sample=sample):
                 self.assertEqual(list(refs.matches(sample, refs.PRIVATE_SCAN)), [])
         for sample in ('BRIE' 'F', 'questio' 'n 12', 'questio' 'ns 64a', 'tests/case' 's/err',
-                       'src/cases/pool.zig', 'See vendor/aro/builtin_headers.zig', 'see lib/' 'std'):
+                       'src/cases/pool.zig', 'compiler/src/checker', 'See vendor/aro/builtin_headers.zig', 'see lib/' 'std'):
             with self.subTest(sample=sample):
                 self.assertTrue(list(refs.matches(sample, refs.STD_SCAN)))
         self.assertEqual(list(refs.matches('sources = ["vendor/fold.c"]', refs.STD_SCAN)), [])

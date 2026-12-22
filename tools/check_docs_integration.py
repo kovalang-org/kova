@@ -1,4 +1,4 @@
-"""Exercise doc fixtures with the compiler supplied by `zig build check-docs`."""
+"""Exercise doc fixtures with the compiler given as its argument."""
 
 import argparse
 from pathlib import Path

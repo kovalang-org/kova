@@ -63,7 +63,7 @@ STD = {
     'cases path': COMPONENT + r'tests/case[s]/',
     'numbered question': r'(?i:\bquestions?\s+[0-9]+[a-z]?\b)',
     # A package can use its own vendor directory for C sources.
-    'repository path': (COMPONENT + r'(?:src/(?:[\w.-]+/)*[\w.-]+\.(?:zig|md)|'
+    'repository path': (COMPONENT + r'(?:compiler/(?:src|cmd|tests|pilots)/|src/(?:[\w.-]+/)*[\w.-]+\.(?:zig|md)|'
                         r'lib/(?:std|runtime)(?:/|\b)|tests/probes/|tools/|bench/|vendor/(?:aro|mimalloc)(?:/|\b)|'
                         r'docs/[\w.-]+\.md|(?:\.\./)+[\w.-]+\.kova)|\bbuild(?:_runtime)?\.zig\b'),
 }
@@ -76,7 +76,11 @@ def patterns(rules):
 PRIVATE_SCAN = patterns(PRIVATE)
 STD_SCAN = patterns(STD)
 STD_TREES = ('lib/std/', 'docs/', 'lib/runtime/')
-# Match Zig literals (including multiline literal lines) but not comments.
+# The compiler's sources, in Kova and, while it is kept, in Zig: the text in their literals reaches users.
+COMPILER = re.compile(r'compiler/(?:src|cmd)/.*(?<!\.test)\.kova|src/.*\.zig')
+# How a Kova compiler message names the Zig function a refusal stands for, as `zig:core/build.zig:fragments`.
+PORTED_FROM = re.compile(r'\bzig:[\w./-]+')
+# Match Zig and Kova literals (including multiline literal lines) but not comments.
 ZIG_TEXT = re.compile(r'//[^\n]*|"(?:\\.|[^"\\\n])*"|\\\\[^\n]*')
 EMBED = re.compile(r'@embedFile\s*\(\s*"([^"\n]+)"\s*\)')
 # Long encoded tokens are data, not prose references even when punctuation
@@ -175,8 +179,8 @@ def scan(root, paths=None):
                     yield name, number, rule, token
             if whole:
                 literals = (line,)
-            elif name in zig:
-                literals = (m[0] for m in ZIG_TEXT.finditer(line) if not m[0].startswith('//'))
+            elif COMPILER.fullmatch(name):
+                literals = (PORTED_FROM.sub('', m[0]) for m in ZIG_TEXT.finditer(line) if not m[0].startswith('//'))
             else:
                 continue
             findings = set()
