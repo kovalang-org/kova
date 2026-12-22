@@ -56,5 +56,12 @@ bad(('help', 'not-a-command'), 'unknown command')
 bad(('add',), 'kova add <git-url>')
 bad(('test', '--seed'), 'needs a value')
 bad(('doc', '--search'), 'requires search words', doc)
+bad(('doc', '-s', ' \t '), 'requires search words', doc)
 bad(('doc', '--src'), 'requires a symbol name', doc)
+# These get their one line, without the usage.
+for args, line in [(args, '`--search`, `--list`, `--json`, `--src`, and `--lint` are mutually exclusive')
+                   for flag in ('--list', '--json', '--src')
+                   for args in (('-s', 'array', flag), (flag, '--search', 'array'))] + [
+                  (('-C', ''), '`kova doc` has no `-C`; change directory before running `kova doc`')]:
+    assert invoke('doc', *args, code=2) == ('', f'error: {line}\n'), args
 PY
