@@ -254,8 +254,9 @@ class Setup(unittest.TestCase):
         lanes = {lane for lane in batch.ORDER for tier in ('main', 'full') if batch.development_roles(tier, lane, 'macos-arm64')}
         self.assertEqual(set(json.loads(re.search(r"fromJSON\('(\[.*?\])'\)", kits)[1])), lanes)
         self.assertIn('tools/release/linux_kits.py', kits)
-        self.assertIn("needs.darwin.result != 'failure' && needs.linux-kits.result != 'failure'", text)
-        self.assertIn("if: runner.os == 'macOS' && needs.linux-kits.result == 'success'", text)
+        # Failed kits leave the other machines' jobs running; the Mac's stops at the missing download.
+        self.assertIn("    if: ${{ !cancelled() && needs.darwin.result != 'failure' }}\n", text)
+        self.assertIn("if: runner.os == 'macOS' && needs.linux-kits.result != 'skipped'", text)
         self.assertIn('LINUX_KITS: ${{ needs.linux-kits.outputs.sha256 }}', text)
         # The Linux job fetches Darwin's in both tiers.
         self.assertIn("if: runner.os == 'Linux' && github.job != 'prepare' && needs.darwin.result == 'success'", text)
