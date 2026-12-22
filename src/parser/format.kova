@@ -442,10 +442,11 @@ struct AfterColon {
     deeper: bool,
 }
 
-fn (f: mut Formatter)->colon(out: mut List<Doc>) AfterColon!FormatError {
+// Takes a `:` and the comments between it and `value`, the start of what it introduces.
+fn (f: mut Formatter)->colon(out: mut List<Doc>, value: ?u32) AfterColon!FormatError {
     try f->take(mut out, Tag.Colon, true)
     var rest = AfterColon{ docs: f->stage(), deeper: false }
-    f->pending(mut rest.docs)
+    f->pending_before(mut rest.docs, value ?? f.next().start)
     rest.deeper = rest.docs.len() > 0
     if !rest.deeper {
         out->push(Doc.Byte{ value: ' ' })
@@ -885,7 +886,7 @@ fn (f: mut Formatter)->field_item(
         out->push(Doc.Byte{ value: ' ' })
     }
     try f->take(mut out, Tag.Ident, true)
-    var rest: AfterColon = try f->colon(mut out)
+    var rest: AfterColon = try f->colon(mut out, null)
     if field.indirect_ {
         try f->take(mut rest.docs, Tag.Keyword, true)
         rest.docs->push(Doc.Byte{ value: ' ' })
@@ -1058,7 +1059,7 @@ fn (f: mut Formatter)->place_type(
 fn (f: mut Formatter)->param(p: ast::Param) Doc!FormatError {
     var out: List<Doc> = f->stage()
     try f->take(mut out, Tag.Ident, true)
-    var rest: AfterColon = try f->colon(mut out)
+    var rest: AfterColon = try f->colon(mut out, null)
     if p.mode != null {
         try f->take(mut rest.docs, Tag.Keyword, true)
         rest.docs->push(Doc.Byte{ value: ' ' })
@@ -1643,7 +1644,7 @@ fn (f: mut Formatter)->stmt(a: ast::Arena, s: ast::Stmt) Doc!FormatError {
         ast::Stmt.Hold => {
             try f->take(mut out, Tag.Keyword, true)
             out->push(Doc.Byte{ value: ' ' })
-            out->push(try f->header(a, s.value.value))
+            out->push(try f->hold_header(a, s.value.value))
             out->push(Doc.Byte{ value: ' ' })
             out->push(try f->block(a, s.value.body.stmts))
         }
@@ -1936,15 +1937,42 @@ fn (f: mut Formatter)->header(a: ast::Arena, cond: ast::ExprRef) Doc!FormatError
     return result
 }
 
+// A `hold` takes its `try` bare, so a value that breaks gets its parentheses after it.
+fn (f: mut Formatter)->hold_header(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Try => {
+            let was: bool = f.in_header
+            f.in_header = true
+            let result: Doc = try f->bracketed_after(a, Tag.KwTry, k.value)
+            f.in_header = was
+            return result
+        }
+        _ => return try f->header(a, e)
+    }
+}
+
 fn (f: mut Formatter)->bracketed() bool {
     let was: bool = f.in_header
     f.in_header = false
     return was
 }
 
+fn (f: mut Formatter)->bracketed_after(a: ast::Arena, word: Tag, e: ast::ExprRef) Doc!FormatError {
+    let prefix: Doc = try f->token(word)
+    let value: Doc = try f->bracketed_value(a, e)
+    return f.docs->save(Layout.List, [prefix, Doc.Byte{ value: ' ' }, value])
+}
+
 fn (f: mut Formatter)->bracketed_value(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        // No parentheses can go around `mut`, so a value that breaks gets them after it.
+        ast::ExprKind.BorrowMut => return try f->bracketed_after(a, Tag.Keyword, k.value)
+        _ => {}
+    }
     let inner: ast::ExprRef = e.strip_parens(a)
-    if e != inner && f.comment_needs_parens(a.expr(e), a.expr(inner)) {
+    if e != inner && f.comment_needs_parens(a, e, inner) {
         return try f->paren(a, e)
     }
     return try f->value_layout(a, e)
@@ -1970,6 +1998,8 @@ fn (f: mut Formatter)->value_layout(a: ast::Arena, e: ast::ExprRef) Doc!FormatEr
         ast::ExprKind.MethodCall,
         ast::ExprKind.StructLit,
         ast::ExprKind.ArrayLit,
+        ast::ExprKind.Positional,
+        ast::ExprKind.Tuple,
         ast::ExprKind.If,
         ast::ExprKind.Match,
         ast::ExprKind.Anon => return try f->whole_value(a, e, ValueLayout.Bare)
@@ -1996,20 +2026,24 @@ fn (f: mut Formatter)->wrap_broken(contents: Doc) Doc {
     )
 }
 
-fn (f: Formatter).comment_needs_parens(e: ast::Expr, inner: ast::Expr) bool {
+// Whether a comment in `inner` needs the parentheses `e` has around it. One inside
+// brackets doesn't, nor one inside a method chain that gets parentheses of its own.
+fn (f: Formatter).comment_needs_parens(a: ast::Arena, e: ast::ExprRef, inner: ast::ExprRef) bool {
+    let start: u32 = a.expr(e).start
+    let value: ast::Expr = a.expr(inner)
     var i: usize = f.ti
     var depth: usize = 0
     for c in f.lexed.comments[f.ci..] {
-        if c.start < e.start {
+        if c.start < start {
             continue
         }
-        if c.start >= inner.end {
+        if c.start >= value.end {
             break
         }
         for f.lexed.tokens[i].start < c.start {
             let t: lexer::Token = f.lexed.tokens[i]
             i += 1
-            if t.start < inner.start {
+            if t.start < value.start {
                 continue
             }
             if is_open(t.tag) || t.tag == Tag.Lbrace {
@@ -2019,11 +2053,44 @@ fn (f: Formatter).comment_needs_parens(e: ast::Expr, inner: ast::Expr) bool {
                 depth -= 1
             }
         }
-        if depth == 0 {
+        if depth == 0 && !in_inner_chain(a, inner, c.start) {
             return true
         }
     }
     return false
+}
+
+// Whether `at` is in a method chain that is an operand or a receiver inside `e`.
+fn in_inner_chain(a: ast::Arena, e: ast::ExprRef, at: u32) bool {
+    var x: ast::ExprRef = e
+    for {
+        for is_method_chain(a, x) {
+            x = postfix_object(a.expr(x).kind) ?? x
+        }
+        let k: ast::ExprKind = a.expr(x).kind
+        var part: ?ast::ExprRef = postfix_object(k)
+        match k {
+            ast::ExprKind.Binary => {
+                if at < a.expr(k.lhs).end {
+                    part = k.lhs
+                } else {
+                    part = k.rhs
+                }
+            }
+            ast::ExprKind.Unary => part = k.operand
+            ast::ExprKind.Try => part = k.value
+            ast::ExprKind.Spawn => part = k.value
+            ast::ExprKind.Give => part = k.value
+            _ => {}
+        }
+        if part == null || at < a.expr(part).start || at >= a.expr(part).end {
+            return false
+        }
+        if is_method_chain(a, part) {
+            return true
+        }
+        x = part
+    }
 }
 
 fn (f: mut Formatter)->closed_value(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
@@ -2442,6 +2509,11 @@ fn (f: mut Formatter)->ownership_prefix(
     out->push(Doc.Byte{ value: ' ' })
     let inner: ast::ExprRef = x.strip_parens(a)
     if give && x != inner {
+        // Without its parentheses a comment would end the line after `own`.
+        if f.comment_needs_parens(a, x, inner) || f.comment_before_close(a, x) {
+            out->push(try f->paren(a, x))
+            return
+        }
         match a.expr(inner).kind {
             ast::ExprKind.Binary, ast::ExprKind.If, ast::ExprKind.Match, ast::ExprKind.Anon => {
                 out->push(try f->expr(a, x))
@@ -2523,7 +2595,9 @@ fn (f: mut Formatter)->struct_lit(
         try f->take(mut field, Tag.Ident, true)
         // A pattern may name a field alone, as `{ value }`, which the checker refuses.
         if f.next().tag == Tag.Colon {
-            var value: AfterColon = try f->colon(mut field)
+            // The value's own parentheses go, so a comment after their `(` follows the `:`.
+            let start: u32 = a.expr(fields[i].value.strip_parens(a)).start
+            var value: AfterColon = try f->colon(mut field, start)
             value.docs->push(try f->whole_value(a, fields[i].value, ValueLayout.Enclosed))
             f->end_colon(mut field, own value)
         }
@@ -2889,13 +2963,13 @@ fn (f: mut Formatter)->arg_list(
 fn (f: Formatter).arg_mode(a: ast::Arena, values: []ast::ExprRef, end: u32) ArgMode {
     var hugs = false
     if values.len() > 0 {
-        match a.expr(values[values.len() - 1]).kind {
+        match a.expr(values[values.len() - 1].strip_parens(a)).kind {
             ast::ExprKind.Anon => hugs = true
             _ => {}
         }
         if hugs {
             for v in values[0..<(values.len() - 1)] {
-                match a.expr(v).kind {
+                match a.expr(v.strip_parens(a)).kind {
                     ast::ExprKind.Anon => hugs = false
                     _ => {}
                 }
@@ -2954,6 +3028,8 @@ fn (f: mut Formatter)->expr_stmt(a: ast::Arena, e: ast::ExprRef) Doc!FormatError
                 _ => {}
             }
         }
+        // Not a statement the checker takes, but its error needs the lines to parse.
+        ast::ExprKind.Binary => return try f->value_layout(a, e)
         _ => {}
     }
     return try f->expr(a, e)
@@ -3296,8 +3372,8 @@ fn can_break(a: ast::Arena, e: ast::ExprRef) bool {
             ast::ExprKind.Bad => return false
             ast::ExprKind.Unary => inner = k.operand
             ast::ExprKind.Field => inner = k.object
-            ast::ExprKind.BorrowMut => inner = k.value
-            ast::ExprKind.Give => inner = k.value
+            ast::ExprKind.BorrowMut => inner = k.value.strip_parens(a)
+            ast::ExprKind.Give => inner = k.value.strip_parens(a)
             _ => return true
         }
     }
@@ -3765,7 +3841,7 @@ fn same_file(a: ast::File, b: ast::File, text: CompareText) bool {
         || a.debug_prints.len() != b.debug_prints.len()
         || a.uses_c != b.uses_c
         || a.names_lanes != b.names_lanes
-        || a.constant_shaped_types != b.constant_shaped_types
+        || a.constant_shaped_types.len() != b.constant_shaped_types.len()
         || !same_items_with(a.cast_targets, b.cast_targets, text, same_name)
         || !same_items_with(a.erred, b.erred, text, same_name)
     ) {

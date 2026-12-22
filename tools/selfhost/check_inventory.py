@@ -80,7 +80,7 @@ def suggested_lane(reason):
     if text.startswith(('check option ', 'format probe ')) or text in {
         'testdata target routing', 'focused package target', 'package dependency checking',
         'empty package reporting', 'combined package layout and source diagnostics',
-        'formatter guard', 'isolated fix replay', 'numeric cast fix verification',
+        'isolated fix replay', 'numeric cast fix verification',
         'front end could not retain a source tree', 'std library reading',
     } or text.startswith('source std library'):
         return 'command-surface'
