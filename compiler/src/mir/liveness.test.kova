@@ -52,3 +52,135 @@ test "a body without back edges has no loop depth" {
         testing::expect(d == 0)
     }
 }
+
+// The control flow of a body whose block `k` has `sizes[k]` rows and ends in `terms[k]`; the
+// blocks of `calls` call in their last row.
+fn flow_of(terms: []?Op, sizes: []usize, calls: []usize, layout: bool) Live {
+    let tails: Func = body_of(terms)
+    var m: Func = body_of([])
+    m.blocks->clear()
+    for k in 0..<terms.len() {
+        m.params->push(core::Run<ValueId>{ .. })
+        m.blocks->push(u32(m.insts.len()))
+        for _ in 1..<sizes[k] {
+            m.insts->push(Inst{ block: to(u32(k)), op: Op.HashSeed, src: Run<Operand>{ .. }, .. })
+        }
+        m.insts->push(tails.insts[k])
+    }
+    for k in calls {
+        m.insts[usize(m.blocks[k]) + sizes[k] - 1].clobbers = m.env().call_clobbers
+    }
+    var input = Input{ .. }
+    let body: Body = input->classify(m, m.env(), 0, Mode.Full)
+    var l = Live.new()
+    l.cfg->build(input, body)
+    l.cfg->order(layout)
+    l->weigh_blocks(input, body)
+    return l
+}
+
+fn (l: Live).expect_weights(want: []u64) {
+    for k in 0..<want.len() {
+        testing::expect(l.call_weight[k] == want[k])
+    }
+}
+
+fn aligned(first: u32, skip: Skip, run_end: u32) LoopAlign {
+    return LoopAlign{ first: first, skip: skip, run_end: run_end }
+}
+
+test "layout keeps leaf loops, using the branch target of a rotated loop" {
+    // Entry 0 -> outer 1, whose body is loop 2..3. Its latch 4 loops to 1. At the outer exit,
+    // 7 is the header of loop 6..7, but 6 falls through to 7 on every iteration: align the
+    // backward branch's target 6 instead.
+    let l: Live = flow_of(
+        [
+            Op.Jump{ to: to(1) },
+            Op.Branch{ yes: to(2), no: to(5), cmp: null },
+            Op.Branch{ yes: to(3), no: to(4), cmp: null },
+            Op.Jump{ to: to(2) },
+            Op.Jump{ to: to(1) },
+            Op.Jump{ to: to(7) },
+            Op.Jump{ to: to(7) },
+            Op.Branch{ yes: to(6), no: to(8), cmp: null },
+            Op.Ret{ record: null },
+        ],
+        [1, 1, 2, 3, 1, 1, 1, 1, 1],
+        // The inner loop's exit runs on every outer trip: though it calls, it is not a side.
+        [4],
+        true,
+    )
+    let depth: [9]u8 = [0, 1, 2, 2, 1, 0, 1, 1, 0]
+    for k in 0..<9 {
+        testing::expect(l.cfg.depth[k] == depth[k])
+        testing::expect(l.call_weight[k] == loop_weight(depth[k]))
+    }
+    testing::expect(l.cfg.loops == [aligned(2, Skip.Full, 7), aligned(9, Skip.Full, 11)])
+}
+
+test "the sides of a branch in a loop weigh half, a side that calls an eighth" {
+    // Loop 1..5 with exit 6: 2 branches to 3, back to the header, or to 4, whose one successor
+    // 5 goes back too.
+    let terms: [_]?Op = [
+        Op.Jump{ to: to(1) },
+        Op.Branch{ yes: to(2), no: to(6), cmp: null },
+        Op.Branch{ yes: to(3), no: to(4), cmp: null },
+        Op.Jump{ to: to(1) },
+        Op.Jump{ to: to(5) },
+        Op.Jump{ to: to(1) },
+        Op.Ret{ record: null },
+    ]
+    let sizes: [7]usize = [1, 1, 1, 1, 1, 1, 1]
+    let out: u64 = loop_weight(0)
+    let loop: u64 = loop_weight(1)
+    // 5 calls: its side is the rare one; the loop's test passes all.
+    flow_of(terms, sizes, [5], false).expect_weights([
+        out,
+        loop,
+        loop,
+        loop - loop / 8,
+        loop / 8,
+        loop / 8,
+        out,
+    ])
+    // Both sides call, or neither, whatever comes before them: half each.
+    let halves: [7]u64 = [out, loop, loop, loop / 2, loop / 2, loop / 2, out]
+    flow_of(terms, sizes, [3, 5], false).expect_weights(halves)
+    flow_of(terms, sizes, [2], false).expect_weights(halves)
+    flow_of(terms, sizes, [], false).expect_weights(halves)
+}
+
+test "outside loops only a side that calls weighs less" {
+    // 0 branches to 1 or to the join 3; 1 jumps to 2, which jumps to 3.
+    let terms: [_]?Op = [
+        Op.Branch{ yes: to(1), no: to(3), cmp: null },
+        Op.Jump{ to: to(2) },
+        Op.Jump{ to: to(3) },
+        Op.Ret{ record: null },
+    ]
+    let sizes: [4]usize = [1, 1, 1, 1]
+    let out: u64 = loop_weight(0)
+    flow_of(terms, sizes, [], false).expect_weights([out, out, out, out])
+    // 2 calls: its side, and what it alone reaches, weigh an eighth; the join all.
+    flow_of(terms, sizes, [2], false).expect_weights([out, out / 8, out / 8, out])
+}
+
+test "layout aligns a larger loop's branch-only body, not its fallthrough guard" {
+    // Entry falls through to guard 1. Exit 2 is laid out before body 3, so every iteration
+    // reaches 3 by a taken branch over the exit.
+    let entry_test = Op.Branch{ yes: to(3), no: to(2), cmp: null }
+    let leave = Op.Ret{ record: null }
+    let enter = Op.Jump{ to: to(1) }
+    let repeats: Live = flow_of([enter, entry_test, leave, enter], [1, 4, 1, 19], [], true)
+    testing::expect(repeats.cfg.loops == [aligned(6, Skip.Full, NONE)])
+    // An early exit from the body reduces the expected benefit: a bounded skip.
+    let leaves = Op.Branch{ yes: to(1), no: to(2), cmp: null }
+    let early: Live = flow_of([enter, entry_test, leave, leaves], [1, 4, 1, 19], [], true)
+    testing::expect(early.cfg.loops == [aligned(6, Skip.Short, NONE)])
+    // If the body is laid out next instead, both the guard and the body have incoming
+    // fallthroughs; neither gets 16-byte padding. The guard starts a straight run instead,
+    // kept inside a fetch line if it fits.
+    let next = Op.Branch{ yes: to(2), no: to(3), cmp: null }
+    let straight: Live = flow_of([enter, next, enter, leave], [1, 4, 20, 1], [], true)
+    testing::expect(straight.cfg.loops == [aligned(1, Skip.None, 25)])
+}

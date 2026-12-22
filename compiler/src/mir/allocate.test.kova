@@ -1,0 +1,577 @@
+import std::testing
+import kova_selfhost::abi
+import kova_selfhost::core
+
+// Every allocator fixture runs on x86-64, two-address with 14 allocatable general
+// registers, and on arm64, three-address with 26.
+const TEST_ISAS: [2]Isa = [Isa.X8664, Isa.Arm64]
+
+// Two caller-saved general registers, the first argument register, the first preserved
+// general register and a caller-saved one apart from the first three.
+struct TestRegs {
+    r0: u8,
+    r1: u8,
+    arg0: u8,
+    saved: u8,
+    other: u8,
+}
+
+fn (isa: Isa).test_regs() TestRegs {
+    let env: abi::RegEnv = isa.env_of()
+    let volatile: u64 = env.class(abi::Class.Gpr) & env.call_clobbers
+    let r0: Preg = env.first(volatile)
+    let r1: Preg = env.first(volatile & ~r0.bit())
+    let arg0: Preg = env.private.arg(abi::Class.Gpr, 0)
+    return TestRegs{
+        r0: r0.n,
+        r1: r1.n,
+        arg0: arg0.n,
+        saved: env.first(env.preserved() & env.class(abi::Class.Gpr)).n,
+        other: env.first(volatile & ~(r0.bit() | r1.bit() | arg0.bit())).n,
+    }
+}
+
+// A body and a plan for it, both written by hand.
+struct Planned {
+    m: Func,
+    x: Allocator,
+}
+
+// A body whose operands read `uses` in order, block `b` starting at row `blocks[b]` with
+// the values of `params[b]`, a start and a count.
+fn (isa: Isa).planned(values: usize, uses: []u32, blocks: []u32, params: [][2]u32) Planned {
+    var m = Func.new()
+    m.isa = isa
+    for _ in 0..<values {
+        m.types->push(core::WORD)
+    }
+    for v in uses {
+        m.operands->push(Operand{ value: ValueId{ index: v }, .. })
+    }
+    m.blocks->append(blocks)
+    for run in params {
+        m.params->push(core::Run<ValueId>{ start: run[0], count: run[1] })
+    }
+    return Planned{ m: own m, x: Allocator.new() }
+}
+
+fn (f: mut Planned)->row(block: u32, op: Op, src: [2]u32, dst: ?u32) {
+    let def: ?Operand
+    if dst != null {
+        def = Operand{ value: ValueId{ index: dst }, .. }
+    } else {
+        def = null
+    }
+    f.m.insts->push(
+        Inst{
+            block: to(block),
+            op: op,
+            src: Run<Operand>{ start: src[0], count: src[1] },
+            dst: def,
+            ..
+        },
+    )
+}
+
+fn (f: mut Planned)->plan(
+    points: []Point,
+    uses: []u8,
+    slots: []u32,
+    edits: []Edit,
+    homes: []ParamHome,
+) {
+    let s: mut Scan = mut f.x.scan
+    s.points->clear()
+    s.points->append(points)
+    s.uses->clear()
+    s.uses->append(uses)
+    s.slots->clear()
+    s.slots->append(slots)
+    s.edits->clear()
+    s.edits->append(edits)
+    s.homes->clear()
+    s.homes->append(homes)
+}
+
+fn (f: mut Planned)->expect_check(want: ?AllocationFault) {
+    f.x.body = f.x.input->classify(f.m, f.m.env(), 0, Mode.Full)
+    let got: !AllocationFault = f.x.check(f.m)
+    if want == null {
+        testing::expect(got.error == null)
+    } else {
+        testing::expect(got.error != null && got.error == want)
+    }
+}
+
+const NO_RUN: [2]u32 = [0, 0]
+
+fn point(before: [2]u32, after: [2]u32, def: u8) Point {
+    return Point{
+        before: Span{ start: before[0], size: before[1] },
+        after: Span{ start: after[0], size: after[1] },
+        def: def,
+    }
+}
+
+fn (kind: EditKind).edit(a: u8, data: u32) Edit {
+    return Edit{ kind: kind, a: a, data: data }
+}
+
+fn (a: Edit).same_edit(b: Edit) bool {
+    return a.kind == b.kind && a.a == b.a && a.data == b.data
+}
+
+fn call_op() Op {
+    return Op.Call{ code: Code.Entry{ ordinal: 0 } }
+}
+
+test "allocation rejects a reload without a preceding spill at the definition" {
+    for isa in TEST_ISAS {
+        let r: u8 = isa.test_regs().r0
+        var f: Planned = isa.planned(2, [0], [0], [NO_RUN])
+        f->row(0, Op.Imm{ bits: 8 }, NO_RUN, 1)
+        f->row(0, Op.Imm{ bits: 7 }, NO_RUN, 0)
+        f->row(0, Op.Ret{ record: null }, [0, 1], null)
+        f->plan(
+            [point(NO_RUN, NO_RUN, r), point(NO_RUN, [0, 1], r), point([1, 1], NO_RUN, NO_PREG)],
+            [r],
+            [0],
+            [EditKind.Spill.edit(r, 0), EditKind.Reload.edit(r, 0)],
+            [],
+        )
+        f->expect_check(null)
+        f.x.scan.points[1].after = NO_SPAN
+        f->expect_check(AllocationFault.UnwrittenSpill)
+        // The reload comes before the definition that writes the slot, in its own
+        // instruction and in an earlier one.
+        f.x.scan.points[1] = point([1, 1], [0, 1], r)
+        f->expect_check(AllocationFault.UnwrittenSpill)
+        f.x.scan.points[1] = point(NO_RUN, [0, 1], r)
+        f.x.scan.points[0] = point([1, 1], NO_RUN, r)
+        f->expect_check(AllocationFault.UnwrittenSpill)
+    }
+}
+
+test "a spill forwards until its register is overwritten and still serves a successor" {
+    let compare = Op.Compare{ cmp: Compare{ cond: Cond.Equal, imm: 7, .. } }
+    for isa in TEST_ISAS {
+        let r: u8 = isa.test_regs().r0
+        let spill: Edit = EditKind.Spill.edit(r, 0)
+        let reload: Edit = EditKind.Reload.edit(r, 0)
+        for call in [false, true] {
+            var f: Planned = isa.planned(2, [0, 0, 0], [0, 5], [NO_RUN, NO_RUN])
+            f->row(0, Op.Imm{ bits: 7 }, NO_RUN, 0)
+            f->row(0, compare, [0, 1], null)
+            var def: u8 = r
+            if call {
+                f->row(0, call_op(), NO_RUN, null)
+                f.m.insts[2].clobbers = f.m.env().call_clobbers
+                def = NO_PREG
+            } else {
+                f->row(0, Op.Imm{ bits: 8 }, NO_RUN, 1)
+            }
+            f->row(0, compare, [1, 1], null)
+            f->row(0, Op.Jump{ to: to(1) }, NO_RUN, null)
+            f->row(1, Op.Ret{ record: null }, [2, 1], null)
+            f->plan(
+                [
+                    point(NO_RUN, [0, 1], r),
+                    point([1, 1], NO_RUN, NO_PREG),
+                    point(NO_RUN, NO_RUN, def),
+                    point([2, 1], NO_RUN, NO_PREG),
+                    point(NO_RUN, NO_RUN, NO_PREG),
+                    point([3, 1], NO_RUN, NO_PREG),
+                ],
+                [r, r, r],
+                [0],
+                [spill, reload, reload, reload],
+                [],
+            )
+            f->expect_check(null)
+            f.x.scan->forward_spills(f.x.input.rows, 0, 5, 0)
+            f->expect_check(null)
+            let edits: []Edit = f.x.scan.edits
+            testing::expect(edits[0].same_edit(spill))
+            testing::expect(edits[1].same_edit(EditKind.Move.edit(r, u32(r))))
+            testing::expect(edits[2].same_edit(reload))
+            testing::expect(edits[3].same_edit(reload))
+            f.x.scan.points[0].after = NO_SPAN
+            f->expect_check(AllocationFault.UnwrittenSpill)
+        }
+    }
+}
+
+test "allocation checks that a jump stores each argument into its parameter's slot" {
+    for isa in TEST_ISAS {
+        let t: TestRegs = isa.test_regs()
+        var f: Planned = isa.planned(2, [0, 1], [0, 2], [NO_RUN, [1, 1]])
+        f->row(0, Op.Imm{ bits: 7 }, NO_RUN, 0)
+        f->row(0, Op.Jump{ to: to(1) }, [0, 1], null)
+        f->row(1, Op.Ret{ record: null }, [1, 1], null)
+        f->plan(
+            [
+                point(NO_RUN, NO_RUN, t.r0),
+                point(NO_RUN, [0, 1], NO_PREG),
+                point([1, 1], NO_RUN, NO_PREG),
+            ],
+            [t.r0, t.r0],
+            [1],
+            [EditKind.Argument.edit(t.r0, 0), EditKind.Reload.edit(t.r0, 0)],
+            [NO_PARAM_HOME, ParamHome{ kind: HomeKind.Slot, data: 0 }],
+        )
+        f->expect_check(null)
+        // The argument comes from a register that does not hold it.
+        f.x.scan.edits[0].a = t.r1
+        f->expect_check(AllocationFault.InvalidSpill)
+        f.x.scan.edits[0].a = t.r0
+        // The jump stores no argument.
+        f.x.scan.points[1].after = NO_SPAN
+        f->expect_check(AllocationFault.InvalidSpill)
+    }
+}
+
+test "allocation checks that a jump passing a parameter in its slot back to itself needs no store" {
+    for isa in TEST_ISAS {
+        let r: u8 = isa.test_regs().r0
+        // entry: x = 7; jump loop(x). loop(p): jump loop(p), p in slot 0.
+        var f: Planned = isa.planned(2, [0, 1], [0, 2], [NO_RUN, [1, 1]])
+        f->row(0, Op.Imm{ bits: 7 }, NO_RUN, 0)
+        f->row(0, Op.Jump{ to: to(1) }, [0, 1], null)
+        f->row(1, Op.Jump{ to: to(1) }, [1, 1], null)
+        f->plan(
+            [
+                point(NO_RUN, NO_RUN, r),
+                point(NO_RUN, [0, 1], NO_PREG),
+                point(NO_RUN, NO_RUN, NO_PREG),
+            ],
+            [r, r],
+            [1],
+            [EditKind.Argument.edit(r, 0)],
+            [NO_PARAM_HOME, ParamHome{ kind: HomeKind.Slot, data: 0 }],
+        )
+        f->expect_check(null)
+        // Another value passed there is stored.
+        f.m.operands[1].value = ValueId{ index: 0 }
+        f->expect_check(AllocationFault.InvalidSpill)
+    }
+}
+
+test "allocation checks that a jump's parallel move renames arguments to parameters in registers" {
+    for isa in TEST_ISAS {
+        let t: TestRegs = isa.test_regs()
+        // entry: x = 1, y = 2; jump loop(x, y)
+        // loop(a, b): jump loop(b, a), with a in r0 and b in r1: one swap.
+        var f: Planned = isa.planned(4, [0, 1, 3, 2], [0, 3], [NO_RUN, [2, 2]])
+        f->row(0, Op.Imm{ bits: 1 }, NO_RUN, 0)
+        f->row(0, Op.Imm{ bits: 2 }, NO_RUN, 1)
+        f->row(0, Op.Jump{ to: to(1) }, [0, 2], null)
+        f->row(1, Op.Jump{ to: to(1) }, [2, 2], null)
+        f->plan(
+            [
+                point(NO_RUN, NO_RUN, t.r0),
+                point(NO_RUN, NO_RUN, t.r1),
+                point(NO_RUN, NO_RUN, NO_PREG),
+                point(NO_RUN, [0, 1], NO_PREG),
+            ],
+            [t.r0, t.r1, t.r1, t.r0],
+            [],
+            [EditKind.Swap.edit(t.r0, u32(t.r1))],
+            [
+                NO_PARAM_HOME,
+                NO_PARAM_HOME,
+                ParamHome{ kind: HomeKind.Reg, data: u32(t.r0) },
+                ParamHome{ kind: HomeKind.Reg, data: u32(t.r1) },
+            ],
+        )
+        f->expect_check(null)
+        // A move instead of the swap loses the first argument.
+        f.x.scan.edits[0].kind = EditKind.Move
+        f->expect_check(AllocationFault.WrongArgument)
+    }
+}
+
+test "an elided address keeps the reload from a global's last use" {
+    for isa in TEST_ISAS {
+        let r: Preg = Preg.of(isa.test_regs().r0)
+        // The unused lea still ends the global's range in r0. Scanning backwards from the
+        // return, activating that range cuts the local in the same register.
+        var f: Planned = isa.planned(3, [0, 1], [0, 2], [NO_RUN, NO_RUN])
+        f.m.types[0] = Lane.Ptr
+        f.m.types[2] = Lane.Ptr
+        f->row(0, Op.Parameter, NO_RUN, 0)
+        f.m.insts[0].dst = Operand{ value: ValueId{ index: 0 }, fixed: r }
+        f->row(0, Op.Jump{ to: to(1) }, NO_RUN, null)
+        f->row(1, Op.Imm{ bits: 42 }, NO_RUN, 1)
+        f->row(1, Op.LeaDisp{ disp: 8 }, [0, 1], 2)
+        f->row(1, Op.Ret{ record: null }, [1, 1], null)
+        f.m.operands[1].fixed = r
+        let vectors: u64 = f.m.env().class(abi::Class.Vec)
+        testing::expect(f.x->allocate(f.m, vectors, Mode.Full) == Outcome.Full)
+        testing::expect(f.x.scan.points[3].def == NO_PREG)
+        testing::expect(f.x.check(f.m).error == null)
+    }
+}
+
+test "full mode keeps a value read after calls in a loop in a preserved register, and the checker follows it" {
+    for isa in TEST_ISAS {
+        let t: TestRegs = isa.test_regs()
+        // entry(x in the first argument register): jump loop
+        // loop: call; branch x ? loop : done
+        // done: ret x
+        var f: Planned = isa.planned(1, [0, 0], [0, 2, 4], [NO_RUN, NO_RUN, NO_RUN])
+        f->row(0, Op.Parameter, NO_RUN, 0)
+        f.m.insts[0].dst = Operand{ value: ValueId{ index: 0 }, fixed: Preg.of(t.arg0) }
+        f->row(0, Op.Jump{ to: to(1) }, NO_RUN, null)
+        f->row(1, call_op(), NO_RUN, null)
+        f.m.insts[2].clobbers = f.m.env().call_clobbers
+        f->row(1, Op.Branch{ yes: to(1), no: to(2), cmp: null }, [0, 1], null)
+        f->row(2, Op.Ret{ record: null }, [1, 1], null)
+        testing::expect(f.x->allocate(f.m, 0, Mode.Full) == Outcome.Full)
+        testing::expect(f.x.scan.uses[0] == t.saved)
+        testing::expect(f.x.check(f.m).error == null)
+        // The same plan with x in a register the call writes.
+        for e in mut f.x.scan.edits {
+            if e.kind == EditKind.Move {
+                if e.a == t.saved {
+                    e.a = t.other
+                }
+                if e.data == u32(t.saved) {
+                    e.data = u32(t.other)
+                }
+            }
+        }
+        for r in mut f.x.scan.uses {
+            if r == t.saved {
+                r.* = t.other
+            }
+        }
+        f->expect_check(AllocationFault.WrongOperand)
+    }
+}
+
+test "the checker clears exactly the registers a clobber mask names, its highest bit included" {
+    for isa in TEST_ISAS {
+        let clobbers: u64 = isa.env_of().call_clobbers
+        var top: u8 = 0
+        for r in 0..<64 {
+            if (clobbers & reg_bit(u8(r))) != 0 {
+                top = u8(r)
+            }
+        }
+        // x = 7 in the highest register a call writes; call; ret x
+        var f: Planned = isa.planned(1, [0], [0], [NO_RUN])
+        f->row(0, Op.Imm{ bits: 7 }, NO_RUN, 0)
+        f->row(0, call_op(), NO_RUN, null)
+        f->row(0, Op.Ret{ record: null }, [0, 1], null)
+        f->plan(
+            [
+                point(NO_RUN, NO_RUN, top),
+                point(NO_RUN, NO_RUN, NO_PREG),
+                point(NO_RUN, NO_RUN, NO_PREG),
+            ],
+            [top],
+            [],
+            [],
+            [],
+        )
+        // An empty mask, and one naming every other register, keep x.
+        f->expect_check(null)
+        f.m.insts[1].clobbers = clobbers & ~reg_bit(top)
+        f->expect_check(null)
+        // The highest bit alone, or with the rest, clears it.
+        f.m.insts[1].clobbers = reg_bit(top)
+        f->expect_check(AllocationFault.WrongOperand)
+        f.m.insts[1].clobbers = clobbers
+        f->expect_check(AllocationFault.WrongOperand)
+    }
+}
+
+test "the checker reads a slot after a call only where its block saved it before" {
+    for isa in TEST_ISAS {
+        let t: TestRegs = isa.test_regs()
+        // entry: x = 7; call (save x, reload x); jump next
+        // next: call (save x, reload x); ret x
+        let save: [2]u32 = [0, 1]
+        let reload: [2]u32 = [1, 1]
+        var f: Planned = isa.planned(1, [0], [0, 3], [NO_RUN, NO_RUN])
+        f->row(0, Op.Imm{ bits: 7 }, NO_RUN, 0)
+        f->row(0, call_op(), NO_RUN, null)
+        f->row(0, Op.Jump{ to: to(1) }, NO_RUN, null)
+        f->row(1, call_op(), NO_RUN, null)
+        f->row(1, Op.Ret{ record: null }, [0, 1], null)
+        f.m.insts[1].clobbers = f.m.env().call_clobbers
+        f.m.insts[3].clobbers = f.m.env().call_clobbers
+        f->plan(
+            [
+                point(NO_RUN, NO_RUN, t.r0),
+                point(save, reload, NO_PREG),
+                point(NO_RUN, NO_RUN, NO_PREG),
+                point(save, reload, NO_PREG),
+                point(NO_RUN, NO_RUN, NO_PREG),
+            ],
+            [t.r0],
+            [0],
+            [EditKind.Save.edit(t.r0, 0), EditKind.Reload.edit(t.r0, 0)],
+            [],
+        )
+        f->expect_check(null)
+        // A save in an earlier block doesn't serve this one's reload.
+        f.x.scan.points[3].before = NO_SPAN
+        f->expect_check(AllocationFault.UnwrittenSpill)
+        f.x.scan.points[3] = point(save, reload, NO_PREG)
+        // Nor one after the call, nor one after the reload.
+        f.x.scan.points[1] = point(NO_RUN, [0, 2], NO_PREG)
+        f->expect_check(AllocationFault.InvalidSpill)
+        f.x.scan.points[1] = point(reload, NO_RUN, NO_PREG)
+        f.x.scan.points[2] = point(save, NO_RUN, NO_PREG)
+        f->expect_check(AllocationFault.UnwrittenSpill)
+        f.x.scan.points[1] = point(save, reload, NO_PREG)
+        f.x.scan.points[2] = point(NO_RUN, NO_RUN, NO_PREG)
+        // A save of a register that doesn't hold the value.
+        f.x.scan.edits[0].a = t.r1
+        f->expect_check(AllocationFault.InvalidSpill)
+    }
+}
+
+// Selects `g`, a body with `inputs` and `result`, for `isa`. A private body takes one more
+// input, last: the runtime's pointer.
+fn select_graph(
+    g: core::Graph,
+    p: core::Payloads,
+    inputs: []Lane,
+    result: ?Lane,
+    isa: Isa,
+    options: Options,
+) Func {
+    var x = core::Prototypes.new()
+    x.lanes->append(inputs)
+    x.rows->push(
+        core::Shape{
+            params: core::Run<Lane>{ start: 0, count: u32(inputs.len()) },
+            result: result,
+            ..
+        },
+    )
+    var s = Selector.new()
+    var m = Func.new()
+    s->select(g, p, x, 0, [], isa, options, mut m)
+    return m
+}
+
+fn value_at(k: u32) ValueId {
+    return ValueId{ index: k }
+}
+
+fn word(g: mut core::Graph, bits: u64) ValueId {
+    return g->emit(core::WORD, core::Op.Iconst{ bits: bits })
+}
+
+fn arith(g: mut core::Graph, kind: core::Arithmetic, a: ValueId, b: ValueId) ValueId {
+    return g->emit(
+        core::WORD,
+        core::Op.Arithmetic{ kind: kind, pair: [a, b], checked_at: null, overflow_at: null },
+    )
+}
+
+fn compared(g: mut core::Graph, kind: core::Comparison, a: ValueId, b: ValueId) ValueId {
+    return g->emit(Lane.Bool, core::Op.Compare{ kind: kind, pair: [a, b] })
+}
+
+fn jump(p: mut core::Payloads, b: BlockId, args: []ValueId) core::Term {
+    return core::Term.Jump{ to: b, args: p->add_values(args) }
+}
+
+test "a loop shares a wide multiplier, rematerializing a single instruction only under pressure" {
+    let prime: u64 = 0x9e3779b97f4a7c15
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([core::WORD, Lane.Ptr])
+    let x: ValueId = value_at(0)
+    let pre: BlockId = g->block([])
+    let head: BlockId = g->block([core::WORD])
+    let acc: ValueId = value_at(g.basic(head).params.start)
+    let body: BlockId = g->block([])
+    let done: BlockId = g->block([])
+    let skip: BlockId = g->block([])
+    let zero: ValueId = word(mut g, 0)
+    let run: ValueId = compared(mut g, core::Comparison.Ne, x, zero)
+    g->end(core::Term.Branch{ cond: run, yes: pre, no: skip })
+    g->begin(skip)
+    g->end(core::Term.Ret{ value: x })
+    g->begin(pre)
+    g->end(jump(mut p, head, [x]))
+    g->begin(head)
+    let again: ValueId = compared(mut g, core::Comparison.Le, acc, x)
+    g->end(core::Term.Branch{ cond: again, yes: body, no: done })
+    g->begin(done)
+    g->end(core::Term.Ret{ value: acc })
+    g->begin(body)
+    var product: ValueId = acc
+    for _ in 0..<4 {
+        let k: ValueId = word(mut g, prime)
+        product = arith(mut g, core::Arithmetic.Mul, product, k)
+    }
+    g->end(jump(mut p, head, [product]))
+
+    for isa in TEST_ISAS {
+        let m: Func = select_graph(
+            g,
+            p,
+            [core::WORD],
+            core::WORD,
+            isa,
+            Options{ block_layout: true, .. },
+        )
+        var a = Allocator.new()
+        testing::expect(a->allocate(m, 0, Mode.Full) == Outcome.Full)
+        testing::expect(a.check(m).error == null)
+        var definition: ?usize = null
+        var uses: usize = 0
+        for at, row in m.insts {
+            match row.op {
+                Op.Imm => {
+                    if row.op.bits == prime {
+                        testing::expect(definition == null)
+                        // One instruction on x86-64, several on arm64: only those pay for a
+                        // register held from the entry.
+                        if isa == Isa.X8664 {
+                            testing::expect(row.block == pre)
+                        } else {
+                            testing::expect(row.block == core::ENTRY)
+                        }
+                        definition = at
+                    }
+                }
+                Op.Mul => {
+                    testing::expect(definition != null)
+                    testing::expect(
+                        a.scan.uses[usize(row.src.start) + 1] == a.scan.points[definition ?? 0].def,
+                    )
+                    uses += 1
+                }
+                _ => {}
+            }
+        }
+        testing::expect(uses == 4 && definition != null)
+        let at: usize = definition ?? 0
+        for e in a.scan.edits {
+            testing::expect(e.kind != EditKind.Remat || usize(e.data) != at)
+        }
+        if isa == Isa.X8664 {
+            let t: TestRegs = isa.test_regs()
+            let few: u64 = reg_bit(t.r0) | reg_bit(t.r1) | reg_bit(t.arg0)
+            testing::expect(a->allocate(m, ~few, Mode.Full) == Outcome.Full)
+            testing::expect(a.check(m).error == null)
+            testing::expect(a.scan.points[at].def == NO_PREG)
+            let dst: ?Operand = m.insts[at].dst
+            for v in a.scan.slots {
+                testing::expect(dst != null && v != dst.value.index)
+            }
+            var recomputed = false
+            for e in a.scan.edits {
+                recomputed = recomputed || (e.kind == EditKind.Remat && usize(e.data) == at)
+            }
+            testing::expect(recomputed)
+        }
+    }
+}

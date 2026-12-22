@@ -1,0 +1,280 @@
+import std::testing
+import kova_selfhost::abi
+import kova_selfhost::core
+import kova_selfhost::image
+
+// The code of `m`, allocated in `mode` and checked.
+fn emitted(g: core::Graph, p: core::Payloads, m: Func, mode: Mode) List<u8> {
+    var out = image::Packet<image::Image>.new(image::Image.new())
+    var x = Allocator.new()
+    let bindings = core::Bindings.new()
+    let fragment: u32!EmitError
+    if m.isa == Isa.X8664 {
+        var w = Emitter.new()
+        w.check = true
+        var pool = Constants.new(abi::X86Fixup.Abs64.tag())
+        fragment = w->x86_fragment(
+            g,
+            p,
+            m,
+            mut x,
+            mode,
+            "test",
+            "body",
+            false,
+            bindings,
+            mut pool,
+            mut out,
+        )
+    } else {
+        var w = ArmEmitter.new()
+        w.check = true
+        var pool = Constants.new(abi::ArmFixup.Abs64.tag())
+        fragment = w->arm64_fragment(
+            g,
+            p,
+            m,
+            mut x,
+            mode,
+            "test",
+            "body",
+            false,
+            bindings,
+            mut pool,
+            mut out,
+        )
+    }
+    if fragment.error != null {
+        panic("the body has no code")
+    }
+    let row: image::Fragment = out.rows.fragments()[usize(fragment)]
+    var code = List<u8>.new()
+    code->append(out.bytes(out.rows.sections(row)[0].bytes))
+    return code
+}
+
+fn find(code: []u8, want: []u8, from: usize) ?usize {
+    for at in from..<code.len() {
+        if want.len() <= code.len() - at && code[at..<(at + want.len())] == want {
+            return at
+        }
+    }
+    return null
+}
+
+fn arm_words(code: []u8) List<u32> {
+    var words = List<u32>.new()
+    for k in 0..<(code.len() / 4) {
+        var w: u32 = 0
+        for j in 0..<4 {
+            w |= u32(code[4 * k + j]) << u32(8 * j)
+        }
+        words->push(w)
+    }
+    return words
+}
+
+// x86-64's `push rbp; mov rbp, rsp`.
+const ENTER: [4]u8 = [0x55, 0x48, 0x89, 0xe5]
+
+test "a rotated loop branches back to its aligned top, not the padding" {
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([core::WORD, Lane.Ptr])
+    let head: BlockId = g->block([core::WORD])
+    let index: ValueId = value_at(g.basic(head).params.start)
+    let done: BlockId = g->block([])
+    let body: BlockId = g->block([])
+    let latch: BlockId = g->block([core::WORD])
+    let latched: ValueId = value_at(g.basic(latch).params.start)
+    g->end(jump(mut p, head, [value_at(0)]))
+    g->begin(head)
+    let bound: ValueId = word(mut g, 100)
+    let more: ValueId = compared(mut g, LT, index, bound)
+    g->end(branch(more, body, done))
+    g->begin(done)
+    g->end(core::Term.Ret{ value: index })
+    g->begin(body)
+    let one: ValueId = word(mut g, 1)
+    let next: ValueId = arith(mut g, core::Arithmetic.Add, index, one)
+    g->end(jump(mut p, latch, [next]))
+    g->begin(latch)
+    let after: ValueId = arith(mut g, core::Arithmetic.Add, latched, one)
+    g->end(jump(mut p, head, [after]))
+    let m: Func = select_graph(
+        g,
+        p,
+        [core::WORD],
+        core::WORD,
+        Isa.X8664,
+        Options{ block_layout: true, .. },
+    )
+    let code: List<u8> = emitted(g, p, m, Mode.Full)
+    // Rotated: the entry jumps to the test at the bottom, whose conditional branch (`7x
+    // rel8`, in reach) is the only backward one, to the body's top.
+    var target: ?usize = null
+    for at in 4..<(code.len() - 1) {
+        if (code[at] & 0xf0) == 0x70 && code[at - 3] == 0x83 && code[at + 1] >= 0x80 {
+            testing::expect(target == null)
+            target = at + 2 - (256 - usize(code[at + 1]))
+        }
+    }
+    testing::expect(target != null && target % 16 == 0)
+}
+
+test "a body that needs no frame makes none, and its panic path makes one before the call" {
+    // f(x) { if x == 0 { panic } else { x } }
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([core::WORD, Lane.Ptr])
+    let fail: BlockId = g->block([])
+    let ok: BlockId = g->block([])
+    let none: ValueId = word(mut g, 0)
+    let zero: ValueId = compared(mut g, EQ, value_at(0), none)
+    g->end(branch(zero, fail, ok))
+    g->begin(fail)
+    let site: SiteId = p->add_site(
+        core::Site{
+            file: p->add_data("f.kova"),
+            line: 1,
+            col: 1,
+            inherited: false,
+            untraced: false,
+            relayed: false,
+        },
+    )
+    let reason = core::PanicReason.Message{ text: p->add_data("zero") }
+    g->end(core::Term.Panic{ payload: p->add_panic(core::PanicRow{ site: site, reason: reason }) })
+    g->begin(ok)
+    g->end(core::Term.Ret{ value: value_at(0) })
+    let m: Func = select_graph(
+        g,
+        p,
+        [core::WORD],
+        core::WORD,
+        Isa.X8664,
+        Options{ block_layout: true, .. },
+    )
+    let code: List<u8> = emitted(g, p, m, Mode.Full)
+    let enter: ?usize = find(code, ENTER, 0)
+    testing::expect(enter != null && enter != 0)
+    testing::expect(find(code, ENTER, (enter ?? 0) + 1) == null)
+    // No `leave; ret`.
+    testing::expect(find(code, [0xc9, 0xc3], 0) == null)
+}
+
+test "a frame of several pages touches each one, and its tail" {
+    // Checked with `objdump -d -Mintel`.
+    let pages: [_]u8 = [
+        0x55,
+        0x48,
+        0x89,
+        0xe5,  // frame pointer
+        0x4c,
+        0x8d,
+        0x9c,
+        0x24,
+        0,
+        0xe0,
+        0xff,
+        0xff,  // lea r11,[rsp-8192]
+        0x48,
+        0x81,
+        0xec,
+        0,
+        0x10,
+        0,
+        0,  // sub rsp,4096
+        0xf6,
+        0x04,
+        0x24,
+        0,  // test byte ptr [rsp],0, before the exit test
+        0x4c,
+        0x39,
+        0xdc,  // cmp rsp,r11
+        0x0f,
+        0x85,
+        0xec,
+        0xff,
+        0xff,
+        0xff,  // jne to sub
+    ]
+    var exact = Emitter.new()
+    exact->enter(8192)
+    testing::expect(exact.e.code == pages)
+    var more = Emitter.new()
+    more->enter(8192 + 16)
+    testing::expect(more.e.code[0..<pages.len()] == pages)
+    // sub rsp,16; test byte ptr [rsp],0
+    testing::expect(
+        more.e.code[pages.len()..] == [0x48, 0x81, 0xec, 0x10, 0, 0, 0, 0xf6, 0x04, 0x24, 0],
+    )
+}
+
+test "a conditional branch past 1 MiB goes over a `b`" {
+    // f(x) { if x == 0 { x + 1 + 1 + … (300,000 times) } else { 7 } }: the branch to the else
+    // block is past the 1 MiB a `cbnz` reaches.
+    var g = core::Graph.new()
+    let p = core::Payloads.new()
+    g->start([core::WORD, Lane.Ptr])
+    let long: BlockId = g->block([])
+    let short: BlockId = g->block([])
+    let none: ValueId = word(mut g, 0)
+    let zero: ValueId = compared(mut g, EQ, value_at(0), none)
+    g->end(branch(zero, long, short))
+    g->begin(long)
+    var sum: ValueId = value_at(0)
+    for _ in 0..<300_000 {
+        sum = add(mut g, sum, 1)
+    }
+    g->end(core::Term.Ret{ value: sum })
+    g->begin(short)
+    let seven: ValueId = word(mut g, 7)
+    g->end(core::Term.Ret{ value: seven })
+    let m: Func = select_graph(g, p, [core::WORD], core::WORD, Isa.Arm64, Options{ .. })
+    let words: List<u32> = arm_words(emitted(g, p, m, Mode.Fast))
+    let near: usize = 1 << 18
+    testing::expect(words.len() > near)
+    // `cbz x, .+8; b short`, the inverted branch over a jump that reaches the else block.
+    var over: ?usize = null
+    for k in 0..<(words.len() - 1) {
+        if (words[k] & 0xffffffe0) == 0xb4000040 && (words[k + 1] & 0xfc000000) == 0x14000000 {
+            over = k
+            break
+        }
+    }
+    if over == null {
+        panic("no branch goes over a `b`")
+    }
+    let target: usize = over + 1 + usize(words[over + 1] & 0x3ffffff)
+    testing::expect(target - over > near && target < words.len())
+}
+
+test "a frame record past `stp`'s reach and a 12-bit offset goes through x16, never `add x29, sp, x16`" {
+    // f(x) { x + 1 }, with an outgoing area of 4624 bytes, as a call with 578 stack arguments
+    // would have.
+    var g = core::Graph.new()
+    let p = core::Payloads.new()
+    g->start([core::WORD, Lane.Ptr])
+    let sum: ValueId = add(mut g, value_at(0), 1)
+    g->end(core::Term.Ret{ value: sum })
+    var m: Func = select_graph(g, p, [core::WORD], core::WORD, Isa.Arm64, Options{ .. })
+    m.outgoing = 4624
+    let code: List<u8> = emitted(g, p, m, Mode.Fast)
+    // The record's address in x16 by two immediates, stored there, then x29 from it; the
+    // epilogue loads it back from x29 as `sp`.
+    var saves = abi::ArmEncoder.new()
+    saves->arith_imm(abi::ArmArith.Add, abi::ArmWidth.X, xr(16), abi::ARM_SP, 1, true)
+    saves->arith_imm(abi::ArmArith.Add, abi::ArmWidth.X, xr(16), xr(16), 4624 - 4096, false)
+    saves->pair(false, abi::ArmPair.Offset, abi::ARM_FP, abi::ARM_LR, xr(16), 0)
+    saves->mov(abi::ArmWidth.X, abi::ARM_FP, xr(16))
+    testing::expect(find(code, saves.code, 0) != null)
+    var loads = abi::ArmEncoder.new()
+    loads->mov_sp(abi::ARM_SP, abi::ARM_FP)
+    loads->pair(true, abi::ArmPair.Offset, abi::ARM_FP, abi::ARM_LR, abi::ARM_SP, 0)
+    testing::expect(find(code, loads.code, 0) != null)
+    // No `add` of a register to register 31, which that form reads as the zero register.
+    for w in arm_words(code) {
+        testing::expect((w & 0xff200000) != 0x8b000000 || ((w >> 5) & 31) != 31)
+    }
+}

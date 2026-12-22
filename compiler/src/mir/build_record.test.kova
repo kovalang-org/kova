@@ -1,0 +1,91 @@
+import std::testing
+import kova_selfhost::core
+import kova_selfhost::opt
+
+// A body that calls nothing.
+struct NoCalls implements opt::AccessLookup, opt::ResultHomes {}
+
+fn (_: NoCalls).access(_: u32) opt::Access {
+    panic("the body calls nothing")
+}
+
+fn (r: mut NoCalls)->resolve_access(entry: u32) opt::Access {
+    return r.access(entry)
+}
+
+fn (_: NoCalls).result_home(_: u32) bool {
+    return false
+}
+
+const RECORD: u32 = 72
+
+fn record_slot(bounded: bool) core::SlotRow {
+    return core::SlotRow{ size: RECORD, alignment: 8, bounded: bounded, stored: 0, .. }
+}
+
+test "building a record at its copy removes the private home and keeps other extents" {
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([Lane.Ptr])
+    let temporary_slot: SlotId = g->add_slot(record_slot(false))
+    let temporary: ValueId = g->emit(Lane.Ptr, core::Op.SlotAddr{ slot: temporary_slot })
+    g.bounding = true
+    // What the destination holds is seen outside the body.
+    var seen: core::SlotRow = record_slot(true)
+    seen.exposed = true
+    let dest_slot: SlotId = g->add_slot(seen)
+    let dest: ValueId = g->emit(Lane.Ptr, core::Op.SlotAddr{ slot: dest_slot })
+    let peer_slot: SlotId = g->add_slot(record_slot(true))
+    let peer: ValueId = g->emit(Lane.Ptr, core::Op.SlotAddr{ slot: peer_slot })
+    g.bounding = false
+    let bits: ValueId = word(mut g, 42)
+    // The second home's last word is unknown: it is read outside its copy and keeps its
+    // extent.
+    for k in 0..<9 {
+        g->write_at(temporary, u32(k) * 8, bits)
+    }
+    for k in 0..<8 {
+        g->write_at(peer, u32(k) * 8, bits)
+    }
+    g->copy_at(dest, 0, temporary, 0, RECORD)
+    let last: ValueId = g->read_at(core::WORD, peer, RECORD - 8)
+    g->copy_at(dest, 0, peer, 0, RECORD)
+    g->effect(core::Op.Lifetime{ slot: peer_slot, live: false })
+    g->effect(core::Op.Lifetime{ slot: dest_slot, live: false })
+    g->end(core::Term.Ret{ value: last })
+
+    let sig = core::Signature{ inputs: 1, result: core::WORD }
+    var ix = core::Index.new()
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == null)
+    var counts = opt::MemoryCounts{ .. }
+    var out = core::Graph.new()
+    let calls = NoCalls{}
+    testing::expect(opt::memory_candidate(g, false))
+    testing::expect(
+        opt::run_memory_values(
+            g,
+            mut p,
+            mut ix,
+            sig.inputs,
+            false,
+            calls,
+            calls,
+            false,
+            false,
+            mut out,
+            mut counts,
+        ),
+    )
+    testing::expect(counts.built == 1)
+    testing::expect(out.slot_rows().len() == 2)
+    testing::expect(out.verify_local(p, sig, [], mut ix).error == null)
+    for isa in TEST_ISAS {
+        let m: Func = select_graph(out, p, [], core::WORD, isa, Options{ .. })
+        var x = Allocator.new()
+        testing::expect(x->allocate(m, 0, Mode.Full) == Outcome.Full)
+        var f = Frame.new()
+        f->read_slots(out, m)
+        testing::expect(f->layout(m, x, 40, Mode.Full).error == null)
+        testing::expect(f.positions[0] != f.positions[1])
+    }
+}

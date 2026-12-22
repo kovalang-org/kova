@@ -1,0 +1,286 @@
+import std::testing
+import kova_selfhost::core
+
+fn lived(first: u32, last: u32) Life {
+    return Life{ first: first, last: last, block: 0, pinned: false }
+}
+
+test "only disjoint initialized local homes overlap" {
+    var pool = Pool.at(40)
+    var first: Life = NO_LIFE
+    first->record(0, 1, true)
+    first->record(0, 4, false)
+    testing::expect(pool->place(8, 8, first) == 48)
+
+    // Beginning at another slot's last instruction still interferes.
+    var overlap: Life = NO_LIFE
+    overlap->record(0, 4, true)
+    testing::expect(pool->place(8, 8, overlap) == 56)
+
+    var next: Life = NO_LIFE
+    next->record(0, 5, true)
+    next->record(0, 9, false)
+    testing::expect(pool->place(8, 8, next) == 48)
+
+    // Read before it is written: the value comes from an earlier pass of a loop.
+    var loop_carried: Life = NO_LIFE
+    loop_carried->record(1, 10, false)
+    loop_carried->record(1, 11, true)
+    testing::expect(pool->place(8, 8, loop_carried) == 64)
+
+    var crosses: Life = NO_LIFE
+    crosses->record(0, 13, true)
+    crosses->record(1, 14, false)
+    testing::expect(pool->place(8, 8, crosses) == 72)
+}
+
+test "a wide home can reuse adjacent expired narrow ranges" {
+    var ranges = Ranges.at(40)
+    testing::expect(ranges->place(24, 8, lived(1, 4)) == 64)
+    // This lifetime overlaps the first at instruction 4.
+    testing::expect(ranges->place(24, 8, lived(4, 6)) == 88)
+    testing::expect(ranges->place(56, 8, lived(7, 11)) == 96)
+    testing::expect(ranges->place(24, 8, lived(12, 15)) == 64)
+    testing::expect(ranges.peak == 96)
+}
+
+test "ranges remain reusable after exceeding the active span budget" {
+    var ranges = Ranges.at(0)
+    for k in 0..<(ranges.active.len() + 1) {
+        testing::expect(ranges->place(8, 8, lived(1, 5)) == 8 * (u64(k) + 1))
+    }
+    testing::expect(ranges->place(8, 8, lived(6, 8)) == 8)
+}
+
+// A body of hand-written rows, none of whose values the plan places in a register unless
+// `points` says so.
+struct Homes {
+    m: Func,
+    x: Allocator,
+    f: Frame,
+}
+
+fn homes_of(slots: usize, bounded: bool, blocks: usize, values: usize) Homes {
+    var h = Homes{ m: Func.new(), x: Allocator.new(), f: Frame.new() }
+    for _ in 0..<slots {
+        h.f.shapes->push(
+            SlotShape{
+                size: 8,
+                alignment: 8,
+                slab: false,
+                bounded: bounded,
+                temporary_flag: false,
+            },
+        )
+    }
+    for _ in 0..<blocks {
+        h.m.blocks->push(NO_START)
+        h.m.params->push(core::Run<ValueId>{ .. })
+    }
+    for _ in 0..<values {
+        h.m.types->push(Lane.Ptr)
+        h.x.scan.homes->push(NO_PARAM_HOME)
+    }
+    return h
+}
+
+fn (h: mut Homes)->add(block: u32, op: Op) {
+    if h.m.blocks[usize(block)] == NO_START {
+        h.m.blocks[usize(block)] = u32(h.m.insts.len())
+    }
+    h.m.insts->push(Inst{ block: to(block), op: op, src: Run<Operand>{ .. }, .. })
+    h.x.scan.points->push(EMPTY_POINT)
+}
+
+fn life_op(slot: u32, live: bool) Op {
+    return Op.Lifetime{ slot: SlotId{ index: slot }, live: live }
+}
+
+fn begins(slot: u32) Op {
+    return life_op(slot, true)
+}
+
+fn ends(slot: u32) Op {
+    return life_op(slot, false)
+}
+
+fn store_op(slot: u32) Op {
+    return Op.Store{ mem: Memory{ ty: core::WORD, slot: SlotId{ index: slot }, .. } }
+}
+
+fn (h: mut Homes)->pack() ?FrameError {
+    // The control flow is read from the rows as allocation classified them.
+    h.x.body = h.x.input->classify(h.m, h.m.env(), 0, Mode.Full)
+    let slots: usize = h.f.shapes.len()
+    fit(mut h.f.positions, slots, 0)
+    fit(mut h.f.spill, h.x.scan.slots.len(), 0)
+    let laid: !FrameError = h.f->pack(h.m, h.x, 40)
+    return laid.error
+}
+
+fn (h: Homes).expect_positions(want: []u64) {
+    for k in 0..<want.len() {
+        testing::expect(h.f.positions[k] == want[k])
+    }
+}
+
+test "emitted and rematerialized addresses reserve distinct homes" {
+    let rax: u8 = X86_RAX
+    var h: Homes = homes_of(4, false, 1, 4)
+    for slot in 0..<4 {
+        h->add(0, store_op(u32(slot)))
+        if slot < 3 {
+            h->add(0, Op.Address{ slot: SlotId{ index: u32(slot) } })
+            h.m.insts[2 * slot + 1].dst = Operand{ value: value_at(u32(slot)), .. }
+        }
+    }
+    h.x.scan.points[1].def = rax
+    // The dead address at 3 need not pin slot 1. The equally dead original at 5 does pin
+    // slot 2 through the rematerialization at a later instruction.
+    h.x.scan.points[6].before = Span{ start: 0, size: 1 }
+    h.x.scan.edits->push(Edit{ kind: EditKind.Remat, a: rax, data: 5 })
+    testing::expect(h->pack() == null)
+    testing::expect(h.f.spill_base == 64)
+    h.expect_positions([48, 56, 64, 56])
+}
+
+test "bounded homes share bytes only where their extents are disjoint" {
+    // Slot 0 is live through the loop, slot 1 inside one pass of it, slot 2 after it: only
+    // slot 2 may reuse another's bytes.
+    var h: Homes = homes_of(3, true, 3, 0)
+    let loop = Op.Branch{ yes: to(1), no: to(2), cmp: null }
+    h->add(0, begins(0))
+    h->add(0, Op.Jump{ to: to(1) })
+    h->add(1, store_op(0))
+    h->add(1, begins(1))
+    h->add(1, store_op(1))
+    h->add(1, ends(1))
+    h->add(1, loop)
+    h->add(2, ends(0))
+    h->add(2, begins(2))
+    h->add(2, store_op(2))
+    h->add(2, ends(2))
+    testing::expect(h->pack() == null)
+    h.expect_positions([48, 56, 48])
+    // Slot 2 written after its end: the order its markers claim is false.
+    h.m.insts[9].op = ends(2)
+    h.m.insts[10].op = store_op(2)
+    testing::expect(h->pack() == FrameError.OutsideExtent)
+    // Slot 1 written in the loop before its begin.
+    h.m.insts[9].op = begins(2)
+    h.m.insts[10].op = ends(2)
+    testing::expect(h->pack() == null)
+    h.m.insts[3].op = store_op(1)
+    h.m.insts[4].op = begins(1)
+    testing::expect(h->pack() == FrameError.OutsideExtent)
+}
+
+test "a bounded home is live at a join only if every edge into it left it live" {
+    // Slot 0 is live on the direct edge to the join, but ended on the way through 1.
+    var h: Homes = homes_of(3, true, 3, 0)
+    h->add(0, begins(0))
+    h->add(0, Op.Branch{ yes: to(1), no: to(2), cmp: null })
+    h->add(1, begins(1))
+    h->add(1, store_op(1))
+    h->add(1, ends(1))
+    h->add(1, ends(0))
+    h->add(1, Op.Jump{ to: to(2) })
+    h->add(2, store_op(0))
+    testing::expect(h->pack() == FrameError.OutsideExtent)
+    h.m.insts[5].op = store_op(0)
+    testing::expect(h->pack() == null)
+}
+
+test "a nonfatal check's edge carries the homes live at the check" {
+    // Blocks 1 and 2 are reachable only through the failure edge, before slot 0's end.
+    var h: Homes = homes_of(3, true, 3, 0)
+    h->add(0, begins(0))
+    h->add(0, Op.ExitNonzero{ failure: to(1) })
+    h->add(0, ends(0))
+    h->add(0, Op.Ret{ record: null })
+    h->add(1, begins(1))
+    h->add(1, store_op(1))
+    h->add(1, ends(1))
+    h->add(1, Op.Jump{ to: to(2) })
+    h->add(2, store_op(0))
+    h->add(2, ends(0))
+    h->add(2, Op.Ret{ record: null })
+    testing::expect(h->pack() == null)
+    testing::expect(h.f.positions[0] != h.f.positions[1])
+    h.m.insts[8].op = ends(0)
+    h.m.insts[9].op = store_op(0)
+    testing::expect(h->pack() == FrameError.OutsideExtent)
+}
+
+test "extent checks see direct and projected addresses in compact copies" {
+    // Real bodies enable compact copies and bounded homes in different tiers. Together they
+    // exercise what selection promises layout.
+    for offset in [_]u32([0, 8]) {
+        for ended in [_]?u32([null, 0, 1]) {
+            var g = core::Graph.new()
+            g->start([Lane.Ptr])
+            g.compact_copies = true
+            g.bounding = true
+            let from: SlotId = g->add_slot(
+                core::SlotRow{ size: 32, alignment: 8, bounded: true, stored: 0, .. },
+            )
+            let source: ValueId = g->emit(Lane.Ptr, core::Op.SlotAddr{ slot: from })
+            let into: SlotId = g->add_slot(
+                core::SlotRow{ size: 40, alignment: 8, bounded: true, stored: 0, .. },
+            )
+            let dest: ValueId = g->emit(Lane.Ptr, core::Op.SlotAddr{ slot: into })
+            if ended != null {
+                g->effect(core::Op.Lifetime{ slot: SlotId{ index: ended }, live: false })
+            }
+            let at: ValueId
+            if offset != 0 {
+                let k: ValueId = word(mut g, u64(offset))
+                at = g->emit(Lane.Ptr, core::Op.PtrAdd{ pair: [dest, k] })
+            } else {
+                at = dest
+            }
+            g->copy_at(at, 0, source, 0, 32)
+            g->end(core::Term.Ret{ value: null })
+            for isa in TEST_ISAS {
+                let m: Func = select_graph(g, core::Payloads.new(), [], null, isa, Options{ .. })
+                var x = Allocator.new()
+                testing::expect(x->allocate(m, 0, Mode.Full) == Outcome.Full)
+                var f = Frame.new()
+                f->read_slots(g, m)
+                let laid: !FrameError = f->layout(m, x, 40, Mode.Full)
+                if ended == null {
+                    testing::expect(laid.error == null)
+                } else {
+                    testing::expect(laid.error == FrameError.OutsideExtent)
+                }
+            }
+        }
+    }
+}
+
+test "an address stored in an opaque cell keeps its original frame bytes" {
+    // The slot's own address, then one computed from it.
+    for stored in 0..<2 {
+        var h: Homes = homes_of(3, true, 1, 2)
+        h.f.shapes[0].size = 32
+        h.f.shapes[1].size = 32
+        h.f.shapes[2].bounded = false
+        h.m.operands->push(Operand{ value: value_at(0), .. })
+        h.m.operands->push(Operand{ value: value_at(u32(stored)), .. })
+        h->add(0, begins(0))
+        h->add(0, Op.Address{ slot: SlotId{ index: 0 } })
+        h.m.insts[1].dst = Operand{ value: value_at(0), .. }
+        h.x.scan.points[1].def = X86_RAX
+        h->add(0, Op.LeaDisp{ disp: 8 })
+        h.m.insts[2].src = Run<Operand>{ start: 0, count: 1 }
+        h.m.insts[2].dst = Operand{ value: value_at(1), .. }
+        h.x.scan.points[2].def = X86_RAX
+        h->add(0, Op.Store{ mem: Memory{ ty: Lane.Ptr, slot: SlotId{ index: 2 }, .. } })
+        h.m.insts[3].src = Run<Operand>{ start: 1, count: 1 }
+        h->add(0, ends(0))
+        h->add(0, begins(1))
+        h->add(0, ends(1))
+        testing::expect(h->pack() == null)
+        testing::expect(h.f.positions[0] != h.f.positions[1])
+    }
+}

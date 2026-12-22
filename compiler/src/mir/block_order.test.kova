@@ -1,0 +1,251 @@
+import std::testing
+import kova_selfhost::core
+
+// A release body's layout: every block starts a machine block.
+fn laid_out(g: core::Graph, p: core::Payloads) Layout {
+    var l = Layout.new()
+    var starts = List<bool>.filled(g.block_rows().len(), true)
+    l->lay_out(g, p, mut starts)
+    return l
+}
+
+fn (l: Layout).expect_order(want: []BlockId) {
+    testing::expect(l.order.len() == want.len())
+    for k in 0..<want.len() {
+        testing::expect(l.order[k] == want[k].index)
+    }
+}
+
+fn branch(cond: ValueId, yes: BlockId, no: BlockId) core::Term {
+    return core::Term.Branch{ cond: cond, yes: yes, no: no }
+}
+
+// `x + by`, the way a loop's latch steps its counter.
+fn add(g: mut core::Graph, x: ValueId, by: u64) ValueId {
+    let k: ValueId = word(mut g, by)
+    return arith(mut g, core::Arithmetic.Add, x, k)
+}
+
+fn call_with(g: mut core::Graph, p: mut core::Payloads, x: ValueId) ValueId {
+    let row = core::CallRow{ args: p->add_values([x]), .. }
+    return g->emit(core::WORD, core::Op.Call{ call: p->add_call(row) })
+}
+
+const LT: core::Comparison = core::Comparison.Lt
+
+const EQ: core::Comparison = core::Comparison.Eq
+
+fn ret() core::Term {
+    return core::Term.Ret{ value: null }
+}
+
+test "a header-tested loop is laid out with its test at the bottom" {
+    // entry -> head(0); head(i): i < n ? body : done; body -> step; step -> head(i + 1)
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([core::WORD])
+    let head: BlockId = g->block([core::WORD])
+    let i: ValueId = value_at(g.basic(head).params.start)
+    let done: BlockId = g->block([])
+    let body: BlockId = g->block([])
+    let step: BlockId = g->block([])
+    let zero: ValueId = word(mut g, 0)
+    g->end(jump(mut p, head, [zero]))
+    g->begin(head)
+    let more: ValueId = compared(mut g, LT, i, value_at(0))
+    g->end(branch(more, body, done))
+    g->begin(done)
+    g->end(ret())
+    g->begin(body)
+    g->end(jump(mut p, step, []))
+    g->begin(step)
+    let next: ValueId = add(mut g, i, 1)
+    g->end(jump(mut p, head, [next]))
+    let l: Layout = laid_out(g, p)
+    // `body` only jumps on: a branch to it goes to `step`, and it isn't laid out.
+    testing::expect(l.forward[usize(body.index)] == step)
+    l.expect_order([core::ENTRY, step, head, done])
+}
+
+test "nested loops rotate outer first, and a break leaves the inner one" {
+    // outer(i): i < n ? enter : done; enter -> inner(0)
+    // inner(j): j < n ? body : next; body: j == i ? next : step (a break)
+    // step -> inner(j + 1); next -> outer(i + 1)
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([core::WORD, core::WORD])
+    let n: ValueId = value_at(0)
+    let outer: BlockId = g->block([core::WORD])
+    let i: ValueId = value_at(g.basic(outer).params.start)
+    let done: BlockId = g->block([])
+    let enter: BlockId = g->block([])
+    let inner: BlockId = g->block([core::WORD])
+    let j: ValueId = value_at(g.basic(inner).params.start)
+    let body: BlockId = g->block([])
+    let step: BlockId = g->block([])
+    let next: BlockId = g->block([])
+    let zero: ValueId = word(mut g, 0)
+    g->end(jump(mut p, outer, [zero]))
+    g->begin(outer)
+    let more: ValueId = compared(mut g, LT, i, n)
+    g->end(branch(more, enter, done))
+    g->begin(done)
+    g->end(ret())
+    g->begin(enter)
+    let start: ValueId = word(mut g, 0)
+    g->end(jump(mut p, inner, [start]))
+    g->begin(inner)
+    let again: ValueId = compared(mut g, LT, j, n)
+    g->end(branch(again, body, next))
+    g->begin(body)
+    let hit: ValueId = compared(mut g, EQ, j, i)
+    g->end(branch(hit, next, step))
+    g->begin(step)
+    let step_j: ValueId = add(mut g, j, 1)
+    g->end(jump(mut p, inner, [step_j]))
+    g->begin(next)
+    let step_i: ValueId = add(mut g, i, 1)
+    g->end(jump(mut p, outer, [step_i]))
+    // Outer: enter, its inner loop, then next (the latch), outer, done. Inner, within it:
+    // body, step (the latch), inner; `next`, its exit, already follows.
+    laid_out(g, p).expect_order([core::ENTRY, enter, body, step, inner, next, outer, done])
+}
+
+test "an innermost loop's likely path falls through to its latch" {
+    // head(i): i < n ? body : done; body: i < k ? ascii : slow (slow calls);
+    // ascii, slow -> join(c); join: c < k ? fast : rare; fast, rare -> head
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([core::WORD, core::WORD])
+    let n: ValueId = value_at(0)
+    let k: ValueId = value_at(1)
+    let head: BlockId = g->block([core::WORD])
+    let i: ValueId = value_at(g.basic(head).params.start)
+    let done: BlockId = g->block([])
+    let body: BlockId = g->block([])
+    let slow: BlockId = g->block([])
+    let ascii: BlockId = g->block([])
+    let join: BlockId = g->block([core::WORD])
+    let c: ValueId = value_at(g.basic(join).params.start)
+    let rare: BlockId = g->block([])
+    let fast: BlockId = g->block([])
+    let zero: ValueId = word(mut g, 0)
+    g->end(jump(mut p, head, [zero]))
+    g->begin(head)
+    let more: ValueId = compared(mut g, LT, i, n)
+    g->end(branch(more, body, done))
+    g->begin(done)
+    g->end(ret())
+    g->begin(body)
+    let small: ValueId = compared(mut g, LT, i, k)
+    g->end(branch(small, ascii, slow))
+    g->begin(slow)
+    let decoded: ValueId = call_with(mut g, mut p, i)
+    g->end(jump(mut p, join, [decoded]))
+    g->begin(ascii)
+    g->end(jump(mut p, join, [i]))
+    g->begin(join)
+    let common: ValueId = compared(mut g, LT, c, k)
+    g->end(branch(common, fast, rare))
+    g->begin(rare)
+    let by_two: ValueId = add(mut g, i, 2)
+    g->end(jump(mut p, head, [by_two]))
+    g->begin(fast)
+    let by_one: ValueId = add(mut g, i, 1)
+    g->end(jump(mut p, head, [by_one]))
+    // The side that calls and the rare latch first, then body, ascii, join, fast, each
+    // falling into the next, the header, its exit.
+    laid_out(g, p).expect_order([core::ENTRY, slow, rare, body, ascii, join, fast, head, done])
+}
+
+test "a side whose arms join before a call is off the likely path" {
+    // head(i): i < n ? body : done; body: i == k ? arm : step; arm: i < k ? near : far;
+    // near, far -> join(c), which calls; join -> step -> head
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([core::WORD, core::WORD])
+    let n: ValueId = value_at(0)
+    let k: ValueId = value_at(1)
+    let head: BlockId = g->block([core::WORD])
+    let i: ValueId = value_at(g.basic(head).params.start)
+    let done: BlockId = g->block([])
+    let body: BlockId = g->block([])
+    let arm: BlockId = g->block([])
+    let near: BlockId = g->block([])
+    let far: BlockId = g->block([])
+    let join: BlockId = g->block([core::WORD])
+    let c: ValueId = value_at(g.basic(join).params.start)
+    let step: BlockId = g->block([])
+    let zero: ValueId = word(mut g, 0)
+    g->end(jump(mut p, head, [zero]))
+    g->begin(head)
+    let more: ValueId = compared(mut g, LT, i, n)
+    g->end(branch(more, body, done))
+    g->begin(done)
+    g->end(ret())
+    g->begin(body)
+    let line: ValueId = compared(mut g, EQ, i, k)
+    g->end(branch(line, arm, step))
+    g->begin(arm)
+    let small: ValueId = compared(mut g, LT, i, k)
+    g->end(branch(small, near, far))
+    g->begin(near)
+    g->end(jump(mut p, join, [i]))
+    g->begin(far)
+    g->end(jump(mut p, join, [k]))
+    g->begin(join)
+    call_with(mut g, mut p, c)
+    g->end(jump(mut p, step, []))
+    g->begin(step)
+    let next: ValueId = add(mut g, i, 1)
+    g->end(jump(mut p, head, [next]))
+    // `arm` calls on every way back, though only after its arms join: the path is body,
+    // step, the header; the arm's blocks come first.
+    laid_out(g, p).expect_order([core::ENTRY, arm, near, join, far, body, step, head, done])
+}
+
+test "a loop tested inside keeps its header first, then its likely path" {
+    // head(i): i < n ? slow : work (slow calls); slow -> head(i + a result);
+    // work: i == n ? done : step; step -> head(i + 1)
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([core::WORD])
+    let n: ValueId = value_at(0)
+    let head: BlockId = g->block([core::WORD])
+    let i: ValueId = value_at(g.basic(head).params.start)
+    let slow: BlockId = g->block([])
+    let work: BlockId = g->block([])
+    let done: BlockId = g->block([])
+    let step: BlockId = g->block([])
+    let zero: ValueId = word(mut g, 0)
+    g->end(jump(mut p, head, [zero]))
+    g->begin(head)
+    let small: ValueId = compared(mut g, LT, i, n)
+    g->end(branch(small, slow, work))
+    g->begin(slow)
+    let more: ValueId = call_with(mut g, mut p, i)
+    let far: ValueId = arith(mut g, core::Arithmetic.Add, i, more)
+    g->end(jump(mut p, head, [far]))
+    g->begin(work)
+    let end: ValueId = compared(mut g, EQ, i, n)
+    g->end(branch(end, done, step))
+    g->begin(done)
+    g->end(ret())
+    g->begin(step)
+    let next: ValueId = add(mut g, i, 1)
+    g->end(jump(mut p, head, [next]))
+    laid_out(g, p).expect_order([core::ENTRY, head, work, step, slow, done])
+}
+
+test "an empty endless loop stays laid out" {
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([])
+    let spin: BlockId = g->block([])
+    g->end(jump(mut p, spin, []))
+    g->begin(spin)
+    g->end(jump(mut p, spin, []))
+    let l: Layout = laid_out(g, p)
+    testing::expect(l.forward[usize(spin.index)] == spin)
+    l.expect_order([core::ENTRY, spin])
+}

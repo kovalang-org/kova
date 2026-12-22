@@ -1,0 +1,467 @@
+import std
+import std::testing
+import kova_selfhost::abi
+import kova_selfhost::core
+
+// Ends block `at` in a fatal check of `pred` and goes on in its success block. Returns the
+// block of the check, which guards what follows.
+fn guard(g: mut core::Graph, p: mut core::Payloads, at: BlockId, pred: core::Predicate) BlockId {
+    let failure: BlockId = g->block([])
+    let success: BlockId = g->block([])
+    g->end(
+        core::Term.Check{
+            pred: p->add_check(pred),
+            success: success,
+            failure: failure,
+            fatal: true,
+        },
+    )
+    g->begin(failure)
+    let site: SiteId = p->add_site(
+        core::Site{
+            file: p->add_data("t.kova"),
+            line: 1,
+            col: 1,
+            inherited: false,
+            untraced: false,
+            relayed: false,
+        },
+    )
+    let reason = core::PanicReason.Message{ text: p->add_data("failed") }
+    g->end(core::Term.Panic{ payload: p->add_panic(core::PanicRow{ site: site, reason: reason }) })
+    g->begin(success)
+    return at
+}
+
+fn (m: Func).expect_allocates() {
+    for mode in [Mode.Fast, Mode.Full] {
+        var x = Allocator.new()
+        let outcome: Outcome = x->allocate(m, 0, mode)
+        x.check_allocation(m, outcome, "test", "selected")
+    }
+}
+
+fn (i: Inst).defines(v: ValueId) bool {
+    return i.dst != null && i.dst.value == v
+}
+
+test "literal unsigned division and remainder select without an exit" {
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([core::WORD, Lane.Ptr])
+    let d: ValueId = word(mut g, 8)
+    let checked: BlockId = guard(mut g, mut p, core::ENTRY, core::Predicate.Nonzero{ value: d })
+    let q: ValueId = g->emit(
+        core::WORD,
+        core::Op.Arithmetic{
+            kind: core::Arithmetic.Div,
+            pair: [value_at(0), d],
+            checked_at: checked,
+            overflow_at: null,
+        },
+    )
+    let r: ValueId = g->emit(
+        core::WORD,
+        core::Op.Arithmetic{
+            kind: core::Arithmetic.Rem,
+            pair: [q, d],
+            checked_at: checked,
+            overflow_at: null,
+        },
+    )
+    g->end(core::Term.Ret{ value: r })
+    let m: Func = select_graph(g, p, [core::WORD], core::WORD, Isa.X8664, Options{ .. })
+    testing::expect(m.insts.len() == 5)
+    let shift: Op = m.insts[2].op
+    match shift {
+        Op.ShiftImm => testing::expect(shift.kind == Shift.Right && shift.count == 3)
+        _ => panic("a division by 8 is a shift")
+    }
+    let mask: Op = m.insts[3].op
+    match mask {
+        Op.AluImm => testing::expect(mask.kind == Alu.BitAnd && mask.value == 7)
+        _ => panic("a remainder by 8 is a mask")
+    }
+    match m.insts[4].op {
+        Op.Ret => {}
+        _ => panic("expected the return")
+    }
+}
+
+enum Counted implements std::Equality {
+    Literal,
+    Range,
+    SwappedRange,
+    OtherStart,
+    WrongWidth,
+}
+
+test "a byte-order count of a literal or a range `[a..<a + k]` selects without an exit; any other keeps it" {
+    for form in [
+        Counted.Literal,
+        Counted.Range,
+        Counted.SwappedRange,
+        Counted.OtherStart,
+        Counted.WrongWidth,
+    ] {
+        var g = core::Graph.new()
+        var p = core::Payloads.new()
+        g->start([Lane.Ptr, core::WORD, core::WORD, Lane.Ptr])
+        let a: ValueId = value_at(1)
+        let eight: ValueId = word(mut g, 8)
+        let stop: ValueId
+        if form == Counted.SwappedRange {
+            stop = arith(mut g, core::Arithmetic.Add, eight, a)
+        } else {
+            stop = arith(mut g, core::Arithmetic.Add, a, eight)
+        }
+        let count: ValueId
+        match form {
+            Counted.Literal => count = eight
+            Counted.OtherStart => count = arith(mut g, core::Arithmetic.Sub, stop, value_at(2))
+            _ => count = arith(mut g, core::Arithmetic.Sub, stop, a)
+        }
+        let width: u8
+        if form == Counted.WrongWidth {
+            width = 4
+        } else {
+            width = 8
+        }
+        guard(mut g, mut p, core::ENTRY, core::Predicate.ByteOrder{ count: count, width: width })
+        let raw: ValueId = g->read_at(core::WORD, value_at(0), 0)
+        let little: ValueId = g->emit(core::WORD, core::Op.ByteSwap{ value: raw })
+        g->end(core::Term.Ret{ value: little })
+        let m: Func = select_graph(
+            g,
+            p,
+            [Lane.Ptr, core::WORD, core::WORD],
+            core::WORD,
+            Isa.X8664,
+            Options{ .. },
+        )
+        var exits: usize = 0
+        for i in m.insts {
+            match i.op {
+                Op.ExitByteOrder => exits += 1
+                _ => {}
+            }
+        }
+        let kept: bool = form == Counted.OtherStart || form == Counted.WrongWidth
+        testing::expect(exits == usize(kept))
+    }
+}
+
+test "a negated test of a compare's bool is one compare in its branch" {
+    var g = core::Graph.new()
+    g->start([core::WORD, Lane.Ptr])
+    let yes: BlockId = g->block([])
+    let no: BlockId = g->block([])
+    let zero: ValueId = word(mut g, 0)
+    let is_zero: ValueId = compared(mut g, EQ, value_at(0), zero)
+    let false_: ValueId = g->emit(Lane.Bool, core::Op.Iconst{ bits: 0 })
+    let nonzero: ValueId = compared(mut g, EQ, is_zero, false_)
+    g->end(branch(nonzero, yes, no))
+    g->begin(yes)
+    g->end(core::Term.Ret{ value: value_at(0) })
+    g->begin(no)
+    g->end(core::Term.Ret{ value: value_at(0) })
+    for isa in TEST_ISAS {
+        let m: Func = select_graph(
+            g,
+            core::Payloads.new(),
+            [core::WORD],
+            core::WORD,
+            isa,
+            Options{ matcher: true, .. },
+        )
+        // Both compares are the branch's one, negated.
+        testing::expect(m.blocks[usize(yes.index)] == 3)
+        let last: Op = m.insts[2].op
+        match last {
+            Op.Branch => {
+                let want = Compare{ cond: Cond.NotEqual, imm: 0, .. }
+                testing::expect(last.cmp == BranchCompare.Int{ cmp: want })
+            }
+            _ => panic("expected the branch")
+        }
+    }
+}
+
+test "a select does not read the flags of a compare that allocation drops" {
+    var g = core::Graph.new()
+    g->start([core::WORD, core::WORD, Lane.Ptr])
+    let a: ValueId = value_at(0)
+    let b: ValueId = value_at(1)
+    let cond: ValueId = compared(mut g, core::Comparison.Gt, a, b)
+    // Nothing reads this one.
+    compared(mut g, core::Comparison.Le, a, b)
+    let min: ValueId = g->emit(core::WORD, core::Op.Select{ cond: cond, yes: b, no: a })
+    g->end(core::Term.Ret{ value: min })
+    for isa in TEST_ISAS {
+        var m: Func = select_graph(
+            g,
+            core::Payloads.new(),
+            [core::WORD, core::WORD],
+            core::WORD,
+            isa,
+            Options{ matcher: true, .. },
+        )
+        for mode in [Mode.Fast, Mode.Full] {
+            var x = Allocator.new()
+            x->allocate(m, 0, mode)
+            testing::expect(x.check(m).error == null)
+            var compares: usize = 0
+            for k, row in m.insts {
+                match row.op {
+                    Op.Compare => {
+                        if row.dst == null || x.scan.points[k].def != NO_PREG {
+                            compares += 1
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            testing::expect(compares == 1)
+        }
+        // A selector that reused the unused bool's compare instead of emitting its own:
+        // before allocation there still is a producer of the flags.
+        var dedicated: ?usize = null
+        for k, row in m.insts {
+            match row.op {
+                Op.Compare => {
+                    if row.dst == null {
+                        dedicated = k
+                    }
+                }
+                _ => {}
+            }
+        }
+        testing::expect(dedicated != null)
+        m.insts->remove_at(dedicated ?? 0)
+        for mode in [Mode.Fast, Mode.Full] {
+            var x = Allocator.new()
+            x->allocate(m, 0, mode)
+            testing::expect(x.check(m).error == AllocationFault.MissingCompareFlags)
+        }
+    }
+}
+
+test "a deferred literal between a live compare and its select keeps the flags" {
+    var g = core::Graph.new()
+    g->start([core::WORD, core::WORD, Lane.Ptr])
+    let a: ValueId = value_at(0)
+    let b: ValueId = value_at(1)
+    let cond: ValueId = compared(mut g, core::Comparison.Ne, a, b)
+    let arm: ValueId = compared(mut g, LT, a, b)
+    let literal: ValueId = g->emit(Lane.Bool, core::Op.Iconst{ bits: 1 })
+    let pick: ValueId = g->emit(Lane.Bool, core::Op.Select{ cond: cond, yes: arm, no: literal })
+    // A second use keeps the arm at its original position, before the literal.
+    let result: ValueId = compared(mut g, EQ, pick, arm)
+    g->end(core::Term.Ret{ value: result })
+    for isa in TEST_ISAS {
+        let m: Func = select_graph(
+            g,
+            core::Payloads.new(),
+            [core::WORD, core::WORD],
+            Lane.Bool,
+            isa,
+            Options{ matcher: true, .. },
+        )
+        match m.insts[3].op {
+            Op.Compare => {}
+            _ => panic("expected the arm's compare")
+        }
+        match m.insts[4].op {
+            Op.Imm => {}
+            _ => panic("expected the literal")
+        }
+        let picked: Op = m.insts[5].op
+        match picked {
+            Op.ScalarSelect => testing::expect(picked.select.cond != null)
+            _ => panic("expected the select, on the compare's flags")
+        }
+        m.expect_allocates()
+    }
+}
+
+test "folded addresses are absent but a join edge can demand an address chain" {
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    g->start([Lane.Bool, Lane.Ptr])
+    let join: BlockId = g->block([Lane.Ptr])
+    let edge: BlockId = g->block([])
+    let def: BlockId = g->block([])
+    let other: BlockId = g->block([])
+    g->end(branch(value_at(0), def, other))
+    g->begin(def)
+    let slot: SlotId = g->add_slot(core::SlotRow{ size: 24, alignment: 8, stored: 0, .. })
+    let base: ValueId = g->emit(Lane.Ptr, core::Op.SlotAddr{ slot: slot })
+    let eight: ValueId = word(mut g, 8)
+    let folded: ValueId = g->emit(Lane.Ptr, core::Op.PtrAdd{ pair: [base, eight] })
+    let bits: ValueId = word(mut g, 9)
+    g->write_at(folded, 0, bits)
+    let sixteen: ValueId = word(mut g, 16)
+    let needed: ValueId = g->emit(Lane.Ptr, core::Op.PtrAdd{ pair: [base, sixteen] })
+    g->end(jump(mut p, edge, []))
+    g->begin(edge)
+    g->end(jump(mut p, join, [needed]))
+    g->begin(other)
+    let none: ValueId = g->emit(Lane.Ptr, core::Op.Pnull)
+    g->end(jump(mut p, join, [none]))
+    g->begin(join)
+    g->end(core::Term.Ret{ value: value_at(g.basic(join).params.start) })
+    let m: Func = select_graph(g, p, [Lane.Bool], Lane.Ptr, Isa.X8664, Options{ .. })
+    let start = usize(m.blocks[usize(def.index)])
+    testing::expect(usize(m.blocks[usize(other.index)]) == start + 4)
+    let rows: []Inst = m.insts[start..<(start + 4)]
+    testing::expect(rows[0].defines(base) && rows[2].defines(needed))
+    // The constant is stored from the instruction.
+    let kept: Op = rows[1].op
+    match kept {
+        Op.Store => {
+            testing::expect(kept.mem == Memory{ ty: core::WORD, slot: slot, offset: 8, imm: 9, .. })
+        }
+        _ => panic("expected the store")
+    }
+    let taken: Op = rows[2].op
+    match taken {
+        Op.LeaDisp => testing::expect(taken.disp == 16)
+        _ => panic("expected the address the join takes")
+    }
+    m.expect_allocates()
+}
+
+fn (i: Inst).stored_at() Memory {
+    match i.op {
+        Op.Store => return i.op.mem
+        _ => panic("expected a store")
+    }
+}
+
+test "an overlapping development copy captures every source word before storing" {
+    for lanes in 2..<usize(MAX_COMPACT_COPY_WORDS + 1) {
+        var g = core::Graph.new()
+        g->start([Lane.Ptr])
+        g.compact_copies = true
+        let slot: SlotId = g->add_slot(
+            core::SlotRow{ size: u32(lanes + 1) * 8, alignment: 8, stored: 0, .. },
+        )
+        let src: ValueId = g->emit(Lane.Ptr, core::Op.SlotAddr{ slot: slot })
+        let first: ValueId = word(mut g, 1)
+        g->write_at(src, 0, first)
+        g->copy_at(src, 8, src, 0, u32(lanes) * 8)
+        g->end(core::Term.Ret{ value: null })
+        let m: Func = select_graph(g, core::Payloads.new(), [], null, Isa.X8664, Options{ .. })
+        // Before the return, the forwarded first word and all the loads precede even the first
+        // overlapping write.
+        let copy: []Inst = m.insts[(m.insts.len() - 1 - 2 * lanes)..<(m.insts.len() - 1)]
+        let base: i32 = copy[lanes].stored_at().offset
+        for k in 0..<lanes {
+            let read: Inst = copy[k]
+            match read.op {
+                Op.Canonical => testing::expect(k == 0 && m.uses(read)[0].value == first)
+                Op.Load => testing::expect(k != 0 && read.op.mem.offset == i32(k) * 8)
+                _ => panic("expected a captured word")
+            }
+            let write: Inst = copy[lanes + k]
+            match write.op {
+                Op.Store => {
+                    testing::expect(write.op.mem.offset == base + i32(k) * 8)
+                    testing::expect(read.defines(m.uses(write)[0].value))
+                }
+                _ => panic("expected a store")
+            }
+        }
+    }
+}
+
+// i: a word, b: a byte, f: an f64, s: an f32.
+const ARGUMENTS: [5]String = [
+    "iiiiiiiiii",
+    "ffffffffffff",
+    "ifsbifsbifsbifsbifsbifsb",
+    "ffffffffiiiiiiiiffi",
+    "",
+]
+
+fn lane_of(c: u8) Lane {
+    match c {
+        'i' => return core::WORD
+        'b' => return core::STATUS
+        'f' => return Lane.F64
+        _ => return Lane.F32
+    }
+}
+
+fn signature_of(lanes: String) abi::Signature {
+    var sig = abi::Signature.new()
+    for c in lanes.bytes() {
+        let v: abi::Value
+        match c {
+            'i' => v = sig->scalar(abi::LeafKind.Unsigned, 8)
+            'b' => v = sig->scalar(abi::LeafKind.Unsigned, 1)
+            'f' => v = sig->scalar(abi::LeafKind.Float, 8)
+            _ => v = sig->scalar(abi::LeafKind.Float, 4)
+        }
+        sig.params->push(v)
+    }
+    let result: abi::Value = sig->scalar(abi::LeafKind.Unsigned, 8)
+    sig.result = result
+    return sig
+}
+
+// Whether the cursor puts each of `lanes` where `plan` does.
+fn (cursor: mut ArgCursor)->expect_places(env: abi::RegEnv, lanes: String, plan: abi::Plan) {
+    testing::expect(plan.args.len() == lanes.len())
+    for k, c in lanes.bytes() {
+        let arg: abi::Arg = plan.args[k]
+        let loc: abi::Loc
+        match arg {
+            abi::Arg.Direct => loc = plan.parts_of(arg.parts)[0].loc
+            abi::Arg.Indirect => panic("a scalar travels in place")
+        }
+        let want: Arg
+        match loc {
+            abi::Loc.InReg => want = Arg.InReg{ reg: env.abi_reg(loc.reg) }
+            abi::Loc.Stack => want = Arg.Stack{ offset: loc.offset }
+        }
+        testing::expect(cursor->next(env, lane_of(c)) == want)
+    }
+}
+
+test "the scalar calls selection places itself go where the C convention's plan puts them" {
+    for isa in TEST_ISAS {
+        let env: abi::RegEnv = isa.env_of()
+        let convention: abi::Convention
+        if isa == Isa.X8664 {
+            convention = abi::Convention.Sysv
+        } else {
+            convention = abi::Convention.Aapcs64
+        }
+        for lanes in ARGUMENTS {
+            var plan = abi::Plan.new()
+            testing::expect(convention.place_call(signature_of(lanes), mut plan).error == null)
+            var cursor = ArgCursor{ private: false, .. }
+            cursor->expect_places(env, lanes, plan)
+            match plan.ret {
+                abi::Ret.Direct => {
+                    let back: abi::Part = plan.parts_of(plan.ret.parts)[0]
+                    testing::expect(env.abi_loc_reg(back.loc) == env.c.result_of(abi::Class.Gpr))
+                }
+                _ => panic("a word comes back in a register")
+            }
+            testing::expect(env.abi_clobbers(plan.clobbers) == env.call_clobbers)
+        }
+    }
+}
+
+test "private lanes go where selection's argument cursor puts them" {
+    let env: abi::RegEnv = Isa.X8664.env_of()
+    for lanes in ARGUMENTS {
+        var plan = abi::Plan.new()
+        testing::expect(signature_of(lanes).private_place(mut plan).error == null)
+        var cursor = ArgCursor{ .. }
+        cursor->expect_places(env, lanes, plan)
+        testing::expect(plan.stack_bytes == cursor.stack)
+    }
+}
