@@ -129,6 +129,62 @@ test "tentative repairs reject failed checks and require a cast probe to be reac
     testing::expect(narrowed.diags[0].fix == "choose a conversion")
 }
 
+// Answers each trial by its text: an edit that calls `only_from_a` is clean only where
+// `only_from_a` is declared.
+struct DeclaredRecheck implements EditRechecker {
+    texts: List<String> = List<String>.new(),
+}
+
+fn (check: mut DeclaredRecheck)->recheck(
+    inputs: SourceInputs,
+    _: std::Io,
+) ?FixSnapshot!host::FileFailure {
+    let text: String = inputs.text("f.kova").clone() ?? ""
+    check.texts->push(text.clone())
+    var left = List<diag::Diagnostic>.new()
+    if text.contains("return only_from_a") && !text.contains("fn only_from_a") {
+        left->push(apply_diagnostic("unknown-function", "f.kova", 7, []))
+    }
+    return FixSnapshot{
+        diags: own left,
+        sources: List<diag::Source>.from([diag::Source.init("f.kova", own text)]),
+        ..
+    }
+}
+
+test "each fix is rechecked without the declarations another fix adds" (io: std::Io) {
+    let text = "return other()"
+    let declares = "\nfn only_from_a() {}\n"
+    for swapped in [false, true] {
+        var before: FixSnapshot = fix_snapshot(
+            text.clone(),
+            [
+                apply_diagnostic(
+                    "declares",
+                    "f.kova",
+                    0,
+                    [applied_piece(14, 14, declares.clone())],
+                ),
+                apply_diagnostic("uses", "f.kova", 7, [applied_piece(7, 12, "only_from_a")]),
+            ],
+        )
+        if swapped {
+            before.diags->reverse()
+        }
+        var check = DeclaredRecheck{ .. }
+        let report: String = try before->check_fixes(mut check, FixOptions{ report: true, .. }, io)
+        var want: [2]String = ["${text}${declares}", "return only_from_a()"]
+        if swapped {
+            want->reverse()
+        }
+        testing::expect(check.texts == want)
+        testing::expect(report.contains("fix of f.kova:1:1 [declares]: clean\n"))
+        testing::expect(
+            report.contains("fix of f.kova:1:8 [uses]: 1 error, placed in the edited file\n"),
+        )
+    }
+}
+
 test "fix timing requires a report and writes an exclusive case cost" (io: std::Io) {
     let folder: String = try fs::mkdtemp(io)
     let path = "${folder}/cost"

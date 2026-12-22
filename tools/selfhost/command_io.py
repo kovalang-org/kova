@@ -136,6 +136,19 @@ class Commands(unittest.TestCase):
             if path.is_dir():
                 path.rmdir()
 
+    def edit_std(self, std, name, *edits):
+        text = (STD / name).read_text()
+        for old, new in edits:
+            self.assertEqual(text.count(old), 1, old)
+            text = text.replace(old, new)
+        (std / name).write_text(text)
+        return text
+
+    def rejected(self, *args):
+        result = subprocess.run([kova, 'check', *args], env=self.env, capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stderr), (1, ''))
+        return result.stdout
+
     def test_source_std(self):
         self.env['KOVA_CACHE'] = '0'
         std = shutil.copytree(STD, self.root / 'std')
@@ -154,6 +167,40 @@ class Commands(unittest.TestCase):
                    'there is no type `Missing`\n    pub fn broken() Missing {}\n                    ^\n'
                    '  fix: check the spelling or qualify the type with its module, as in `module::Missing`; '
                    'search with `kova doc --search Missing`\n\n1 error\n')
+        ascii_file.write_text(text)
+        self.std_body_errors(std)
+
+    def std_body_errors(self, std):
+        flag = f'--std={std}'
+        # Two broken bodies, the first of which the program doesn't call: its error is the whole report.
+        main = self.root / 'main.kova'
+        main.write_text('import std::hex\n\nfn main() {\n    if hex::decode("ab").error != null {\n'
+                        '        return\n    }\n}\n')
+        header = 'pub fn encode(bytes: []u8) String {\n'
+        text = self.edit_std(std, 'hex/hex.kova', (header, header + '    let decode: u32 = 1\n'),
+                             ('text.len() % 2 != 0', 'text.len() % 2 != missing_digit'))
+        line = text[:text.index('    let decode')].count('\n') + 1
+        shown = self.rejected(flag, main)
+        self.assertEqual([x for x in shown.splitlines() if 'error[' in x or 'warning[' in x],
+                         [f'std/hex/hex.kova:{line}:9: error[shadowing]: `decode` is the name of a function, at '
+                          f'std/hex/hex.kova:{text[:text.index("pub fn decode(")].count(chr(10)) + 1}'])
+        # std itself: a syntax error and a check's both, in bodies nothing calls.
+        self.edit_std(std, 'hex/hex.kova')
+        ascii_file = std / 'ascii/ascii.kova'
+        text = ascii_file.read_text()
+        ascii_file.write_text(text + '\nfn sum(xs: []u32) u32 {\n    var total: u32 = 0\n    for x, i in xs {\n'
+                              '        total = total + x * u32(i)\n    }\n    return total\n}\n\n'
+                              'pub fn all(xs: []u32) u32 {\n    return sum(xs[..])\n}\n')
+        shown = self.rejected('--release', flag, std)
+        self.assertIn('error[loop-order]', shown)
+        self.assertIn('error[whole-slice]', shown)
+        self.assertTrue(shown.endswith('\n2 errors\n'), shown)
+        # A release check reports std's formatting and leaves the file.
+        untidy = text.replace('{\n    ', '{\n     ', 1)
+        self.assertNotEqual(untidy, text)
+        ascii_file.write_text(untidy)
+        self.assertIn('error[format]: this file is not formatted', self.rejected('--release', flag, std))
+        self.assertEqual(ascii_file.read_text(), untidy)
 
 
 if __name__ == '__main__':
